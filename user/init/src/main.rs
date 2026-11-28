@@ -1862,6 +1862,21 @@ fn suite() -> u8 {
             check!(rtt >= 0, "ping 127.0.0.1 errno {rtt}");
             println!("init: OK  ping 127.0.0.1 {rtt} ms");
         }
+        {
+            // Batería por ACPI: el kernel carga la DSDT de QEMU en el intérprete AML.
+            // QEMU no tiene batería ni cargador (salvo con SOSO_QEMU_ACPITABLE), pero
+            // la carga tiene que salir bien y no tumbar nada.
+            let mut b = abi::Bateria::default();
+            let r = sys::bateria(&mut b);
+            check!(r == 0, "bateria errno {r} flags={:#x}", b.flags);
+            let mut c = abi::Bateria::default();
+            let r = sys::bateria_sin_esperar(&mut c);
+            check!(
+                r == 0 && c.flags == b.flags && c.porcentaje == b.porcentaje,
+                "bateria sin esperar = la última lectura ({r}, {:#x})",
+                c.flags
+            );
+        }
         check!(
             ALLOC_MAL.load(Ordering::Relaxed) == 0,
             "arena concurrente: {} bloques corruptos en {} hilos × 200 reservas",

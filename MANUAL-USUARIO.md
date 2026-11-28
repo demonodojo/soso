@@ -689,6 +689,27 @@ hijo, SIGPIPE al escribir en una tubería sin lector (no en sockets),
 SIGWINCH al cambiar el tamaño de un terminal del escritorio y SIGALRM al vencer
 una alarma.
 
+### bateria — estado de la batería
+
+```sh
+bateria
+```
+
+```text
+62 %  descargando, a batería
+quedan 2 h 00 min de batería
+potencia: 24.0 W
+carga: 48.0 de 76.8 Wh
+salud: 85 % de la capacidad de fábrica
+voltaje: 16.00 V
+```
+
+Los datos salen de la placa (ACPI): el kernel ejecuta los métodos de batería
+del firmware, que los leen del controlador embebido. La primera vez tras
+arrancar tarda un poco más, porque carga las tablas ACPI. La «salud» compara la
+capacidad actual con la de fábrica. En un sobremesa, o en una placa que no
+declara la batería en ACPI, dice `sin batería`.
+
 ### uname — versión y estado del equipo
 
 ```sh
@@ -912,6 +933,9 @@ movimiento del ratón lo cierra y el escritorio vuelve intacto.
 - Accesos directos de un clic a **Terminal**, **Navegador** y **Archivos**.
 - Las ventanas abiertas, con el icono de su aplicación; la que tiene el foco va
   resaltada. Un clic restaura o minimiza.
+- La **batería**, en los portátiles: una pila con el nivel de carga y el
+  porcentaje. El relleno se pone verde mientras carga y rojo por debajo del
+  15 %; con el cargador enchufado sale un rayo. El detalle, con `bateria`.
 - El **indicador de red**: el símbolo de red si vas por cable y barras de señal si
   vas por WiFi. Un punto ámbar quiere decir que hay enlace pero todavía no
   dirección (DHCP), y uno rojo, que no hay enlace.

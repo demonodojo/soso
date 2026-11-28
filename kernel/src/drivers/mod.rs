@@ -1,3 +1,4 @@
+pub mod bateria;
 pub mod blkstat;
 pub mod dma;
 #[cfg(any(feature = "drv-e1000e", feature = "lxdde"))]

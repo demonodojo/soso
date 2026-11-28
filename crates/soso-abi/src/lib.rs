@@ -153,6 +153,16 @@ pub const SYS_ISATTY: u64 = 114;
 /// hay (`0` = venció el plazo). Un fd que no sirve cuenta como listo. Syscall
 /// nuevo (no sube `ABI_VERSION`).
 pub const SYS_ESPERAR: u64 = 115;
+/// Batería y cargador: `(out: *mut Bateria, modo)`. El kernel ejecuta los
+/// métodos ACPI de la placa (`_BST`, `_BIF`/`_BIX`, `_PSR`) como mucho cada
+/// pocos segundos; entre medias devuelve lo último leído. La primera llamada
+/// carga las tablas ACPI y puede tardar. `0` = ok (con `flags == 0` si la
+/// máquina no tiene ni batería ni cargador). Con [`BATERIA_SIN_ESPERAR`] en
+/// `modo` no carga ni espera: `-EAGAIN` si aún no hay lectura. Syscall nuevo
+/// (no sube `ABI_VERSION`): un kernel viejo devuelve `-ENOSYS`.
+pub const SYS_BATERIA: u64 = 116;
+/// `modo` de `SYS_BATERIA`: devolver lo último sin cargar tablas ni esperar.
+pub const BATERIA_SIN_ESPERAR: u64 = 1;
 /// Entrada de `SYS_ESPERAR` que espera a la cola de entrada (teclado/ratón).
 pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
 /// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.
@@ -861,6 +871,36 @@ pub struct NetDetalle {
     pub lease_secs: u32,
     /// Los servidores a los que de verdad se pregunta, en orden.
     pub dns: [[u8; 4]; 3],
+}
+
+/// Hay al menos una batería presente.
+pub const BAT_PRESENTE: u32 = 1;
+/// Se sabe si está enchufada (hay cargador `ACPI0003` con `_PSR`).
+pub const BAT_RED_CONOCIDA: u32 = 2;
+/// Enchufada a la red (con [`BAT_RED_CONOCIDA`]).
+pub const BAT_EN_RED: u32 = 4;
+pub const BAT_CARGANDO: u32 = 8;
+pub const BAT_DESCARGANDO: u32 = 16;
+/// El firmware la marca como crítica.
+pub const BAT_CRITICA: u32 = 32;
+/// Campo numérico de [`Bateria`] que no se sabe.
+pub const BAT_DESCONOCIDO: u32 = u32::MAX;
+
+/// Respuesta de `SYS_BATERIA`. Todo en mW/mWh/mV aunque la placa cuente en mA
+/// (se convierte con el voltaje). Varias baterías van sumadas.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Bateria {
+    pub flags: u32,
+    /// 0–100 o [`BAT_DESCONOCIDO`].
+    pub porcentaje: u32,
+    /// Hasta vacía (descargando) o llena (cargando), o [`BAT_DESCONOCIDO`].
+    pub minutos: u32,
+    pub tasa_mw: u32,
+    pub restante_mwh: u32,
+    pub llena_mwh: u32,
+    pub diseno_mwh: u32,
+    pub voltaje_mv: u32,
 }
 
 /// Valores de `ProcInfo.state` (syscall `SYS_PSLIST`).

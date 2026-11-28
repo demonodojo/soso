@@ -1,0 +1,22 @@
+[package]
+# Copia de `acpi` 6.1.1 (rust-osdev, MIT/Apache-2.0) con el intérprete AML.
+# Cambios propios en SOSO-CAMBIOS.md: sobre todo, los accesos a regiones que el
+# crate no sabía hacer (EmbeddedControl) y errores en vez de pánicos.
+name = "acpi"
+version = "6.1.1"
+edition = "2024"
+license = "MIT/Apache-2.0"
+publish = false
+
+[features]
+default = ["alloc", "aml"]
+alloc = []
+aml = ["alloc"]
+
+[dependencies]
+bit_field = "0.10.2"
+bitflags = "2.5.0"
+byteorder = { version = "1.5.0", default-features = false }
+log = "0.4.20"
+pci_types = "0.10.0"
+spinning_top = "0.3.0"

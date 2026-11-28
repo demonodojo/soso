@@ -394,6 +394,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_TTY_SIZE => sys_tty_size(),
         abi::SYS_ISATTY => sys_isatty(a1),
         abi::SYS_ESPERAR => sys_esperar(f, a1, a2, a3),
+        abi::SYS_BATERIA => sys_bateria(a1, a2),
         abi::SYS_SIGACTION => sys_sigaction(a1, a2, a3, a4),
         abi::SYS_SIGRETURN => sys_sigreturn(f),
         abi::SYS_SIGPROCMASK => sys_sigprocmask(a1, a2),
@@ -2306,6 +2307,21 @@ fn sys_netinfo(out: u64) -> Result<u64, i64> {
     let bytes = unsafe {
         core::slice::from_raw_parts((&info as *const abi::NetInfo).cast::<u8>(), n as usize)
     };
+    super::with_current(|p| {
+        let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
+        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        Ok(0)
+    })
+}
+
+/// `SYS_BATERIA(out, modo)`: batería y cargador por ACPI (`drivers::bateria`).
+fn sys_bateria(out: u64, modo: u64) -> Result<u64, i64> {
+    let n = core::mem::size_of::<abi::Bateria>() as u64;
+    if !user_range_ok(out, n, true) {
+        return Err(-abi::EFAULT);
+    }
+    let b = crate::drivers::bateria::leer(modo & abi::BATERIA_SIN_ESPERAR != 0)?;
+    let bytes = unsafe { core::slice::from_raw_parts((&b as *const abi::Bateria).cast::<u8>(), n as usize) };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
         space.write(out, bytes).ok_or(-abi::EFAULT)?;

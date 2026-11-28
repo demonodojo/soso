@@ -408,6 +408,18 @@ pub fn netinfo(out: &mut abi::NetInfo) -> i64 {
     )
 }
 
+/// Batería y cargador (`SYS_BATERIA`). `-ENOSYS` con un kernel viejo. La
+/// primera llamada tras arrancar carga las tablas ACPI y tarda.
+pub fn bateria(out: &mut abi::Bateria) -> i64 {
+    syscall4(abi::SYS_BATERIA, out as *mut abi::Bateria as u64, 0, 0, 0)
+}
+
+/// Como [`bateria`] pero sin cargar tablas ni esperar: `-EAGAIN` si aún no hay
+/// ninguna lectura.
+pub fn bateria_sin_esperar(out: &mut abi::Bateria) -> i64 {
+    syscall4(abi::SYS_BATERIA, out as *mut abi::Bateria as u64, abi::BATERIA_SIN_ESPERAR, 0, 0)
+}
+
 /// Estado ampliado de la red: motivo de la dirección, lease, DNS.
 pub fn net_detalle(out: &mut abi::NetDetalle) -> i64 {
     syscall4(

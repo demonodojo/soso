@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "acpi"
+version = "6.1.1"
+dependencies = [
+ "bit_field",
+ "bitflags 2.13.0",
+ "byteorder",
+ "log",
+ "pci_types",
+ "spinning_top",
+]
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -495,6 +507,7 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "acpi",
  "block-dev",
  "bootloader_api",
  "ed25519-dalek",
@@ -511,6 +524,7 @@ dependencies = [
  "sha1",
  "smoltcp",
  "soso-abi",
+ "soso-bateria",
  "soso-hw",
  "soso-log-core",
  "soso-red-core",
@@ -631,6 +645,16 @@ checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
 dependencies = [
  "digest 0.10.7",
  "hmac",
+]
+
+[[package]]
+name = "pci_types"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0c2a105c657261a938ff68ee231c199a3d80eef33976004829de761ef5b1a9b"
+dependencies = [
+ "bit_field",
+ "bitflags 2.13.0",
 ]
 
 [[package]]
@@ -849,6 +873,14 @@ name = "soso-abi"
 version = "0.1.0"
 
 [[package]]
+name = "soso-bateria"
+version = "0.1.0"
+dependencies = [
+ "acpi",
+ "log",
+]
+
+[[package]]
 name = "soso-hw"
 version = "0.1.0"
 
@@ -921,6 +953,15 @@ name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
+name = "spinning_top"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cf02766a1eb909bc7653557c66b384e44edc3ad979e6257c6173c65ea51bc7d"
 dependencies = [
  "lock_api",
 ]

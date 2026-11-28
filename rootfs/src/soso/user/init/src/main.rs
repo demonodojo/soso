@@ -51,6 +51,36 @@ fn main(args: &[String]) -> u8 {
         let _ = sys::sleep_ms(ms);
         return 0;
     }
+    if cmd == "leer-texto" {
+        // Espera a que el padre reemplace el fichero del que se lanzó y luego
+        // toca cada página de su código: las que aún no se habían cargado
+        // tienen que salir del contenido que el kernel conservó.
+        // Un estático con valor inicial va en `.data`; `link.ld` pone código y
+        // `.rodata` contiguos desde 0x400000 y `.data` alineado detrás.
+        static mut EN_DATA: u64 = 1;
+        let _ = sys::sleep_ms(500);
+        let fin = core::ptr::addr_of!(EN_DATA) as u64 & !0xfff;
+        let mut suma = 0u8;
+        let mut va = 0x40_0000u64;
+        while va < fin {
+            suma = suma.wrapping_add(unsafe { core::ptr::read_volatile(va as *const u8) });
+            va += 4096;
+        }
+        core::hint::black_box(suma);
+        return 0;
+    }
+    if cmd == "fb-abandona" {
+        // Toma la pantalla y termina sin devolverla: con `exit` normal o con
+        // una falta (255). 3 = no pudo tomarla.
+        if sys::fb_set_mode(abi::FB_MODE_GRAPHICS).is_err() {
+            return 3;
+        }
+        let _ = sys::fb_keepalive(5_000);
+        if op == "fallo" {
+            unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };
+        }
+        return 0;
+    }
     if cmd == "crash" {
         // Para probar que una falta de usuario mata al proceso, no al kernel.
         unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };
@@ -114,7 +144,8 @@ fn main(args: &[String]) -> u8 {
         return 0;
     }
     if let Some(modo) = cmd.strip_prefix("sig-") {
-        return modo_senal(modo);
+        let padre = args.get(1).and_then(|a| a.parse::<i64>().ok());
+        return modo_senal(modo, padre);
     }
     println!("init: args desconocidos {args:?} (usa: test)");
     2
@@ -375,6 +406,66 @@ fn fpu_stress(seed: u8) -> u8 {
 use libsoso::senal;
 
 /// Espera a un hijo concreto con `waitpid` y devuelve `(tipo, código)`.
+/// `SYS_WRITE_TIMEOUT` a pelo: sólo lo usa esta prueba, y meterlo en libsoso
+/// cambiaría los binarios de todos los paquetes que la enlazan.
+fn write_timeout(fd: u64, buf: &[u8], plazo_ms: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") abi::SYS_WRITE_TIMEOUT => ret,
+            inlateout("rdi") fd => _,
+            inlateout("rsi") buf.as_ptr() as u64 => _,
+            inlateout("rdx") buf.len() as u64 => _,
+            inlateout("r10") plazo_ms => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
+/// Copia un fichero entero; devuelve los bytes copiados.
+fn copiar_fichero(origen: &str, destino: &str) -> Result<usize, i64> {
+    let fd = sys::open(origen, abi::O_RDONLY);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let mut datos = alloc::vec::Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = sys::read(fd as u64, &mut buf);
+        if n < 0 {
+            sys::close(fd as u64);
+            return Err(n);
+        }
+        if n == 0 {
+            break;
+        }
+        datos.extend_from_slice(&buf[..n as usize]);
+    }
+    sys::close(fd as u64);
+    let fd = sys::open(destino, abi::O_WRONLY);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let r = sys::write_all(fd as u64, &datos);
+    let c = sys::close(fd as u64);
+    r?;
+    if c < 0 {
+        return Err(c);
+    }
+    Ok(datos.len())
+}
+
+fn pantalla_en_grafico() -> bool {
+    let mut info = abi::FbInfo::default();
+    sys::fb_info(&mut info) >= 0 && info._pad & abi::FB_INFO_GRAFICO != 0
+}
+
 fn esperar(pid: i64, flags: u64) -> Option<(u8, u8)> {
     loop {
         match sys::waitpid(pid, flags) {
@@ -385,7 +476,53 @@ fn esperar(pid: i64, flags: u64) -> Option<(u8, u8)> {
     }
 }
 
+/// Lanza `/bin/init sig-<modo>` y espera a que el hijo diga (USR2) que ya
+/// tiene sus manejadores. Con un `sleep_ms` fijo, en un runner lento de CI
+/// la primera señal llegaba antes que `sigaction` y la acción por defecto lo
+/// mataba (USR1 → 138) sin dejar rastro en el serie: el padre veía ESRCH en
+/// el `kill` siguiente o un recuento que no cuadraba.
+fn lanzar_listo(modo: &str) -> Result<i64, String> {
+    let _ = senal::tomar(abi::SIGUSR2);
+    let h = sys::spawn("/bin/init", &alloc::format!("sig-{modo} {}", sys::getpid()));
+    if h <= 0 {
+        return Err(alloc::format!("spawn sig-{modo} ({h})"));
+    }
+    esperar_aviso(h).map(|()| h).map_err(|e| alloc::format!("sig-{modo}: {e}"))
+}
+
+/// Espera el USR2 con que un hijo de `modo_senal` confirma que está listo o
+/// que ya atendió una señal.
+fn esperar_aviso(h: i64) -> Result<(), String> {
+    let fin = sys::uptime_ms() + 60_000;
+    while !senal::tomar(abi::SIGUSR2) {
+        if sys::kill(h, abi::SIGPROBE) < 0 {
+            return Err(alloc::format!("murió sin avisar: {:?}", esperar(h, 0)));
+        }
+        if sys::uptime_ms() > fin {
+            let _ = sys::kill(h, abi::SIGKILL);
+            let _ = esperar(h, 0);
+            return Err("no avisó en 60 s".into());
+        }
+        let _ = sys::sleep_ms(10);
+    }
+    Ok(())
+}
+
+/// Lado del hijo de `esperar_aviso`.
+fn avisar(padre: Option<i64>) {
+    if let Some(p) = padre {
+        let _ = sys::kill(p, abi::SIGUSR2);
+    }
+}
+
 fn suite_senales() -> u8 {
+    check!(senal::capturar(abi::SIGUSR2).is_ok(), "capturar USR2 (avisos de los hijos)");
+    let r = suite_senales_casos();
+    let _ = senal::por_defecto(abi::SIGUSR2);
+    r
+}
+
+fn suite_senales_casos() -> u8 {
     use abi::{WAIT_CONT, WAIT_EXIT, WAIT_STOP};
     let salida = |code: u8| Some((WAIT_EXIT, code));
 
@@ -399,24 +536,42 @@ fn suite_senales() -> u8 {
     check!(ahora & abi::sig_bit(abi::SIGKILL) == 0, "SIGKILL no se puede bloquear");
 
     // 1. Un manejador cuenta las señales que le llegan.
-    let h = sys::spawn("/bin/init", "sig-usr1");
-    check!(h > 0, "spawn sig-usr1");
-    let _ = sys::sleep_ms(200);
-    for _ in 0..3 {
+    //    El hijo confirma cada una: dos USR1 sin atender se funden en uno.
+    let h = match lanzar_listo("usr1") {
+        Ok(h) => h,
+        Err(e) => {
+            println!("init: FALLO  {e}");
+            return 1;
+        }
+    };
+    for i in 0..3 {
         let _ = sys::kill(h, abi::SIGUSR1);
-        let _ = sys::sleep_ms(100);
+        if let Err(e) = esperar_aviso(h) {
+            println!("init: FALLO  sig-usr1 tras el USR1 #{i}: {e}");
+            return 1;
+        }
     }
     check!(esperar(h, 0) == salida(3), "manejador de USR1 ejecutado 3 veces");
 
     // 2. Una espera interrumpida por un manejador vuelve con EINTR.
-    let h = sys::spawn("/bin/init", "sig-eintr");
-    let _ = sys::sleep_ms(200);
+    let h = match lanzar_listo("eintr") {
+        Ok(h) => h,
+        Err(e) => {
+            println!("init: FALLO  {e}");
+            return 1;
+        }
+    };
     let _ = sys::kill(h, abi::SIGUSR1);
     check!(esperar(h, 0) == salida(42), "sleep interrumpido devuelve EINTR");
 
     // 3. Ignorada no mata; KILL sí.
-    let h = sys::spawn("/bin/init", "sig-ign");
-    let _ = sys::sleep_ms(200);
+    let h = match lanzar_listo("ign") {
+        Ok(h) => h,
+        Err(e) => {
+            println!("init: FALLO  {e}");
+            return 1;
+        }
+    };
     check!(sys::kill(h, abi::SIGTERM) > 0, "TERM a un proceso que la ignora");
     let _ = sys::sleep_ms(100);
     check!(sys::kill(h, abi::SIGPROBE) > 0, "sigue vivo tras TERM ignorada");
@@ -432,15 +587,21 @@ fn suite_senales() -> u8 {
     //    que los pisan, llegando en mitad del bucle (camino del temporizador).
     //    Señales iguales pendientes se funden en una, así que no se exige un
     //    número exacto de manejadores: USR2 dice al hijo que ya está.
-    let h = sys::spawn("/bin/init", "sig-ymm");
-    let _ = sys::sleep_ms(100);
-    if sys::kill(h, abi::SIGPROBE) < 0 {
-        let r = esperar(h, 0);
-        check!(false, "sig-ymm murió antes de tiempo: {r:?}");
-    }
+    let h = match lanzar_listo("ymm") {
+        Ok(h) => h,
+        Err(e) => {
+            println!("init: FALLO  {e}");
+            return 1;
+        }
+    };
     for i in 0..50 {
         let r = sys::kill(h, abi::SIGUSR1);
-        check!(r > 0, "kill USR1 #{i} a sig-ymm ({r})");
+        if r <= 0 {
+            // El hijo sale solo si ve un YMM o un registro cambiados tras un
+            // manejador: su código (1 = YMM, 2 = registro) dice cuál.
+            let c = esperar(h, 0);
+            check!(false, "sig-ymm salió tras el USR1 #{i}: {c:?} (1 = YMM pisado, 2 = registro pisado)");
+        }
         let _ = sys::sleep_ms(20);
     }
     let _ = sys::kill(h, abi::SIGUSR2);
@@ -560,11 +721,14 @@ fn marco_valido() -> abi::SigFrame {
     abi::SigFrame { restaurador: 0, sig: 0, mascara: 0, _reservado: 0, regs, fpu }
 }
 
-fn modo_senal(modo: &str) -> u8 {
+/// Hijos de `suite_senales`. `padre` es el pid al que avisar (USR2) en cuanto
+/// los manejadores están puestos; ver `lanzar_listo`.
+fn modo_senal(modo: &str, padre: Option<i64>) -> u8 {
     let usr1 = abi::sig_bit(abi::SIGUSR1);
     match modo {
         "usr1" => {
             let _ = senal::capturar(abi::SIGUSR1);
+            avisar(padre);
             let mut n = 0u8;
             while n < 3 {
                 if sys::sleep_ms(20_000) == 0 {
@@ -572,17 +736,20 @@ fn modo_senal(modo: &str) -> u8 {
                 }
                 if senal::tomar(abi::SIGUSR1) {
                     n += 1;
+                    avisar(padre);
                 }
             }
             n
         }
         "eintr" => {
             let _ = senal::capturar(abi::SIGUSR1);
+            avisar(padre);
             let r = sys::sleep_ms(30_000);
             if r == -abi::EINTR && senal::tomar(abi::SIGUSR1) { 42 } else { 1 }
         }
         "ign" => {
             let _ = senal::ignorar(abi::SIGTERM);
+            avisar(padre);
             let _ = sys::sleep_ms(30_000);
             0
         }
@@ -608,6 +775,7 @@ fn modo_senal(modo: &str) -> u8 {
         "ymm" => {
             let _ = senal::accion(abi::SIGUSR1, senal::Accion::Manejar(ensuciar));
             let _ = senal::capturar(abi::SIGUSR2);
+            avisar(padre);
             let pat = [7.25f32; 8];
             let fin = sys::uptime_ms() + 30_000;
             while sys::uptime_ms() < fin {
@@ -1042,6 +1210,69 @@ fn suite() -> u8 {
 
     if suite_senales() != 0 {
         return 1;
+    }
+
+    // El dueño del framebuffer lo sigue siendo aunque maten a otro proceso
+    // (antes cualquier muerte por señal —una sesión SSH que se cierra, un
+    // fallo— se lo quitaba, y la consola quedaba congelada al caer después el
+    // escritorio). Sin pantalla (`fb_set_mode` falla) no hay nada que probar.
+    if sys::fb_set_mode(abi::FB_MODE_GRAPHICS).is_ok() {
+        let h = sys::spawn("/bin/init", "sleep 30000");
+        let _ = sys::sleep_ms(100);
+        let _ = sys::kill(h, abi::SIGKILL);
+        let _ = esperar(h, 0);
+        let sigue = sys::fb_keepalive(5_000);
+        let _ = sys::fb_keepalive(0);
+        let suelta = sys::fb_set_mode(abi::FB_MODE_CONSOLE);
+        check!(sigue.is_ok(), "framebuffer: sigue siendo dueño tras morir otro proceso ({sigue:?})");
+        check!(suelta.is_ok(), "framebuffer: el dueño devuelve la consola ({suelta:?})");
+    }
+
+    // Un dueño que termina sin devolver la consola —`exit` normal o una falta—
+    // no la deja en modo gráfico. Sólo se soltaba al morir por señal: un
+    // escritorio que fallaba dejaba la pantalla congelada y el teclado en
+    // exclusiva para un proceso muerto, y ni Ctrl+Alt+Retroceso la recuperaba.
+    if sys::fb_set_mode(abi::FB_MODE_GRAPHICS).is_ok() {
+        let marca = pantalla_en_grafico();
+        let _ = sys::fb_set_mode(abi::FB_MODE_CONSOLE);
+        check!(marca, "framebuffer: fb_info indica el modo gráfico");
+        check!(!pantalla_en_grafico(), "framebuffer: fb_info indica la consola");
+        for (modo, esperado) in [("sale", 0u8), ("fallo", 255u8)] {
+            let h = sys::spawn("/bin/init", &alloc::format!("fb-abandona {modo}"));
+            let r = esperar(h, 0);
+            check!(
+                r == Some((abi::WAIT_EXIT, esperado)),
+                "framebuffer: el hijo tomó la pantalla y terminó ({modo}: {r:?})"
+            );
+            check!(
+                !pantalla_en_grafico(),
+                "framebuffer: vuelve la consola si el dueño termina sin soltarla ({modo})"
+            );
+        }
+    }
+
+    // Reemplazar el ejecutable de un proceso en marcha no lo mata: los ELF
+    // grandes se cargan bajo demanda y, antes, la primera página que faltaba
+    // tras el reemplazo era «lectura FS falló» (`soso-pkg` instalándose a sí
+    // mismo). `/bin/init` pasa del umbral de carga perezosa.
+    match copiar_fichero("/bin/init", "/tmp/init-copia") {
+        Ok(n) if n as u64 > abi::LAZY_FILE_THRESHOLD => {
+            let h = sys::spawn("/tmp/init-copia", "leer-texto");
+            check!(h > 0, "spawn de la copia de init ({h})");
+            let _ = sys::sleep_ms(100);
+            let fd = sys::open("/tmp/init-copia", abi::O_WRONLY);
+            let reemplazo = fd >= 0
+                && sys::write(fd as u64, b"reemplazado") == 11
+                && sys::close(fd as u64) == 0;
+            check!(reemplazo, "reemplazar el ejecutable en marcha");
+            let fin = esperar(h, 0);
+            check!(
+                fin == Some((abi::WAIT_EXIT, 0)),
+                "el proceso sobrevive a que reemplacen su ejecutable ({fin:?})"
+            );
+            let _ = sys::unlink("/tmp/init-copia");
+        }
+        r => check!(false, "copiar /bin/init: {r:?}"),
     }
 
     // Dos hijos de CPU pura: su salida intercalada demuestra la preempción.
@@ -1630,6 +1861,21 @@ fn suite() -> u8 {
             let rtt = sys::ping([127, 0, 0, 1], 1000);
             check!(rtt >= 0, "ping 127.0.0.1 errno {rtt}");
             println!("init: OK  ping 127.0.0.1 {rtt} ms");
+        }
+        {
+            // Batería por ACPI: el kernel carga la DSDT de QEMU en el intérprete AML.
+            // QEMU no tiene batería ni cargador (salvo con SOSO_QEMU_ACPITABLE), pero
+            // la carga tiene que salir bien y no tumbar nada.
+            let mut b = abi::Bateria::default();
+            let r = sys::bateria(&mut b);
+            check!(r == 0, "bateria errno {r} flags={:#x}", b.flags);
+            let mut c = abi::Bateria::default();
+            let r = sys::bateria_sin_esperar(&mut c);
+            check!(
+                r == 0 && c.flags == b.flags && c.porcentaje == b.porcentaje,
+                "bateria sin esperar = la última lectura ({r}, {:#x})",
+                c.flags
+            );
         }
         check!(
             ALLOC_MAL.load(Ordering::Relaxed) == 0,
@@ -2358,6 +2604,40 @@ fn suite() -> u8 {
         check!(client2 >= 0, "segundo tcp_connect loopback (rc={client2})");
         let server2 = sys::tcp_accept(listener, 5_000);
         check!(server2 >= 0, "segundo tcp_accept loopback (rc={server2})");
+        // Un par que no lee: llenar su socket con `write_timeout` no puede
+        // bloquear (el `write` normal esperaría hasta 30 s). Así el escritorio
+        // no se queda colgado con un cliente atascado.
+        {
+            let trozo = [0x5au8; 4096];
+            let t0 = sys::uptime_ms();
+            let mut total = 0usize;
+            let mut rc = 0i64;
+            while total < 1 << 20 {
+                rc = write_timeout(server2 as u64, &trozo, 0);
+                if rc <= 0 {
+                    break;
+                }
+                total += rc as usize;
+            }
+            check!(
+                rc == -(abi::EAGAIN as i64) && total > 0,
+                "write_timeout(0) con el socket lleno da EAGAIN (rc={rc}, {total} bytes)"
+            );
+            let t1 = sys::uptime_ms();
+            let rc = write_timeout(server2 as u64, &trozo, 200);
+            let espera = sys::uptime_ms() - t1;
+            check!(
+                rc == -(abi::EAGAIN as i64) && (150..5_000).contains(&espera),
+                "write_timeout(200) espera su plazo y da EAGAIN (rc={rc}, {espera} ms)"
+            );
+            check!(t1 - t0 < 5_000, "llenar el socket sin bloquear ({} ms)", t1 - t0);
+            // Al leer el otro extremo vuelve a caber.
+            let mut basura = [0u8; 4096];
+            let n = sys::read_timeout(client2 as u64, &mut basura, 1_000);
+            check!(n > 0, "leer del par lleno (n={n})");
+            let rc = write_timeout(server2 as u64, &trozo[..16], 0);
+            check!(rc == 16, "tras leer, write_timeout vuelve a escribir (rc={rc})");
+        }
         let _ = sys::close(client2 as u64);
         let _ = sys::close(server2 as u64);
         let _ = sys::close(listener);

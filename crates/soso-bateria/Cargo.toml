@@ -1,0 +1,12 @@
+[package]
+name = "soso-bateria"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+std = []
+
+[dependencies]
+acpi = { path = "../acpi-aml" }
+log = "0.4"

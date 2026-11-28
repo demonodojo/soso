@@ -1,0 +1,6 @@
+SOSOPKG v1
+nombre=soso-update
+version=0.1.6
+abi=1
+destino=sistema
+f 2430277b8b9104300fe5636642bbfe3cbcda7de9f0d860d9fca3c56cf100511e 1788216 bin/soso-update

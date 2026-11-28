@@ -284,3 +284,88 @@ fn icono_red_escena(e: Int, cap: Int, n0: Int, est: Int, x: Int, y: Int, s: Int,
         n = esc_rrect(e, cap, n, x + s - d + 1, y - 1, x + s + 1, y + d - 1, esc_radios(d / 2, d / 2, d / 2, d / 2), aviso, 255, bg, 1)
     n
 
+# ---- indicador de batería ----------------------------------------------------------
+# Estado: -1 sin indicador; si no, banderas * 1000 + porcentaje (999 = no se sabe).
+# Banderas de `SYS_BATERIA`: 1 presente, 2 se sabe si hay red, 4 enchufada,
+# 8 cargando, 16 descargando, 32 crítica.
+
+fn bat_estado(rc: Int, flags: Int, pct: Int) -> Int
+    if rc < 0
+        -1
+    elsif (flags & 1) == 0
+        -1
+    else
+        p = pct
+        if p < 0
+            p = 999
+        if p > 100
+            p = 999
+        fl = flags & 63
+        fl * 1000 + p
+
+fn bat_pct(est: Int) -> Int
+    est - (est / 1000) * 1000
+
+fn bat_flags(est: Int) -> Int
+    est / 1000
+
+# Enchufada (o cargando): se dibuja el rayo.
+fn bat_en_red(est: Int) -> Int
+    f = bat_flags(est)
+    if (f & 8) != 0
+        1
+    elsif (f & 6) == 6
+        1
+    else
+        0
+
+# Ancho del icono para un alto `s`: cuerpo apaisado y el borne.
+fn bat_icono_ancho(s: Int) -> Int
+    s * 3 / 2 + max(2, s / 8)
+
+fn icono_bat_escena(e: Int, cap: Int, n0: Int, est: Int, x: Int, y: Int, s: Int, fg: Int, tenue: Int, bg: Int) -> Int ! alloc
+    n = n0
+    pct = bat_pct(est)
+    f = bat_flags(est)
+    w = s * 3 / 2
+    h = max(6, s * 2 / 3)
+    y0 = y + (s - h) / 2
+    g = max(1, s / 10)
+    r = max(1, s / 6)
+    rs = esc_radios(r, r, r, r)
+    # Cuerpo: contorno y hueco.
+    n = esc_rrect(e, cap, n, x, y0, x + w, y0 + h, rs, fg, 255, 0, 0)
+    n = esc_rrect(e, cap, n, x + g, y0 + g, x + w - g, y0 + h - g, esc_radios(max(0, r - g), max(0, r - g), max(0, r - g), max(0, r - g)), bg, 255, 0, 0)
+    # Borne.
+    bw = max(2, s / 8)
+    n = esc_rrect(e, cap, n, x + w, y0 + h / 4, x + w + bw, y0 + h - h / 4, esc_radios(0, 1, 1, 0), fg, 255, 0, 0)
+    # Relleno según la carga: verde cargando, rojo si queda poco y descarga.
+    col = fg
+    if (f & 8) != 0
+        col = color_rgb(88, 200, 112)
+    elsif pct <= 15
+        col = color_rgb(232, 72, 72)
+    if (f & 32) != 0
+        col = color_rgb(232, 72, 72)
+    if pct <= 100
+        dentro = w - 4 * g
+        lleno = max(1, dentro * pct / 100)
+        n = esc_rrect(e, cap, n, x + 2 * g, y0 + 2 * g, x + 2 * g + lleno, y0 + h - 2 * g, esc_radios(1, 1, 1, 1), col, 255, 0, 0)
+    else
+        # Sin porcentaje: una raya tenue.
+        n = esc_rrect(e, cap, n, x + 2 * g, y0 + h / 2 - g, x + w - 2 * g, y0 + h / 2 + g, esc_radios(0, 0, 0, 0), tenue, 255, 0, 0)
+    if bat_en_red(est) != 0
+        # Rayo sobre el cuerpo, con un borde del color de la barra para que se lea.
+        cx = x + w / 2
+        a = max(2, h / 3)
+        t = max(1, s / 9)
+        ra = esc_radios(0, 0, 0, 0)
+        am = color_rgb(255, 214, 64)
+        n = esc_rrect(e, cap, n, cx - t - 1, y0 - 1, cx + 2 * t + 1, y0 + a + 1, ra, bg, 255, 0, 0)
+        n = esc_rrect(e, cap, n, cx - 2 * t - 1, y0 + a - t - 1, cx + 2 * t + 1, y0 + a + t + 1, ra, bg, 255, 0, 0)
+        n = esc_rrect(e, cap, n, cx - 2 * t - 1, y0 + a, cx + t + 1, y0 + h + 1, ra, bg, 255, 0, 0)
+        n = esc_rrect(e, cap, n, cx, y0, cx + 2 * t, y0 + a, ra, am, 255, 0, 0)
+        n = esc_rrect(e, cap, n, cx - 2 * t, y0 + a - t, cx + 2 * t, y0 + a + t, ra, am, 255, 0, 0)
+        n = esc_rrect(e, cap, n, cx - 2 * t, y0 + a, cx, y0 + h, ra, am, 255, 0, 0)
+    n
+

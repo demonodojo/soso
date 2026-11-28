@@ -111,9 +111,6 @@ pub const SYS_FB_KEEPALIVE: u64 = 104;
 pub const SYS_PTY_RESIZE: u64 = 105;
 /// Devuelve el tamaño de la consola actual: filas en los 32 bits altos, columnas en los bajos.
 pub const SYS_TTY_SIZE: u64 = 106;
-/// `(fd)` → `1` si el descriptor es una terminal (consola del proceso o
-/// maestro de PTY), `0` si no. Un fd cerrado o fuera de rango también da `0`.
-pub const SYS_ISATTY: u64 = 114;
 /// `(sig, manejador, flags, restaurador)` → manejador anterior.
 ///
 /// `manejador` es [`SIG_DFL`], [`SIG_IGN`] o la dirección de un
@@ -137,6 +134,41 @@ pub const SYS_ALARM: u64 = 111;
 /// a uno del grupo `-pid` (`pid < -1`) o del grupo propio (`0`). Devuelve
 /// [`waitpid_pack`]; con [`WNOHANG`] y nada que recoger, `0`.
 pub const SYS_WAITPID: u64 = 112;
+/// `write(fd, buf, len)` con plazo en ms para un socket TCP: si en ese tiempo
+/// no cabe ni un byte devuelve `EAGAIN` sin haber escrito nada; con `0` no
+/// duerme. Puede escribir menos de `len`, como `write`. Con otro tipo de fd es
+/// un `write` normal. Sirve para que un servidor no se quede colgado con un
+/// cliente que no lee (el `write` normal espera hasta 30 s).
+pub const SYS_WRITE_TIMEOUT: u64 = 113;
+/// `(fd)` → `1` si el descriptor es una terminal (consola del proceso o
+/// maestro de PTY), `0` si no. Un fd cerrado o fuera de rango no es error:
+/// también devuelve `0`, como `isatty(3)`.
+pub const SYS_ISATTY: u64 = 114;
+/// `(lista, n, plazo_ms)`: duerme hasta que alguna de las `n` entradas `u32` de
+/// `lista` esté lista o venza el plazo (`0` = sólo mirar; `u64::MAX` = sin
+/// plazo). Cada entrada es un fd o [`ESPERAR_ENTRADA`] (la cola de
+/// `input_poll`). Listo = leer no se bloquearía: datos, fin de flujo, conexión
+/// pendiente en un listener, o un PTY sin nadie vivo al otro lado. Al volver,
+/// el kernel pone [`ESPERAR_LISTO`] en las entradas listas y devuelve cuántas
+/// hay (`0` = venció el plazo). Un fd que no sirve cuenta como listo. Syscall
+/// nuevo (no sube `ABI_VERSION`).
+pub const SYS_ESPERAR: u64 = 115;
+/// Batería y cargador: `(out: *mut Bateria, modo)`. El kernel ejecuta los
+/// métodos ACPI de la placa (`_BST`, `_BIF`/`_BIX`, `_PSR`) como mucho cada
+/// pocos segundos; entre medias devuelve lo último leído. La primera llamada
+/// carga las tablas ACPI y puede tardar. `0` = ok (con `flags == 0` si la
+/// máquina no tiene ni batería ni cargador). Con [`BATERIA_SIN_ESPERAR`] en
+/// `modo` no carga ni espera: `-EAGAIN` si aún no hay lectura. Syscall nuevo
+/// (no sube `ABI_VERSION`): un kernel viejo devuelve `-ENOSYS`.
+pub const SYS_BATERIA: u64 = 116;
+/// `modo` de `SYS_BATERIA`: devolver lo último sin cargar tablas ni esperar.
+pub const BATERIA_SIN_ESPERAR: u64 = 1;
+/// Entrada de `SYS_ESPERAR` que espera a la cola de entrada (teclado/ratón).
+pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
+/// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.
+pub const ESPERAR_LISTO: u32 = 0x8000_0000;
+/// Máximo de entradas de `SYS_ESPERAR`.
+pub const ESPERAR_MAX: u64 = 64;
 /// Abre un pseudo-terminal: devuelve `(fd_maestro << 32) | ranura`.
 pub const SYS_PTY_OPEN: u64 = 98;
 /// Reserva memoria compartida (`len` alineado); devuelve `id`.
@@ -336,6 +368,10 @@ pub const FB_FMT_U8: u8 = 2;
 
 pub const FB_MODE_CONSOLE: u64 = 0;
 pub const FB_MODE_GRAPHICS: u64 = 1;
+
+/// Bit de `FbInfo::_pad`: algún proceso tiene la pantalla en modo gráfico.
+/// Un kernel anterior lo deja siempre a 0.
+pub const FB_INFO_GRAFICO: u8 = 1 << 0;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -837,6 +873,36 @@ pub struct NetDetalle {
     pub dns: [[u8; 4]; 3],
 }
 
+/// Hay al menos una batería presente.
+pub const BAT_PRESENTE: u32 = 1;
+/// Se sabe si está enchufada (hay cargador `ACPI0003` con `_PSR`).
+pub const BAT_RED_CONOCIDA: u32 = 2;
+/// Enchufada a la red (con [`BAT_RED_CONOCIDA`]).
+pub const BAT_EN_RED: u32 = 4;
+pub const BAT_CARGANDO: u32 = 8;
+pub const BAT_DESCARGANDO: u32 = 16;
+/// El firmware la marca como crítica.
+pub const BAT_CRITICA: u32 = 32;
+/// Campo numérico de [`Bateria`] que no se sabe.
+pub const BAT_DESCONOCIDO: u32 = u32::MAX;
+
+/// Respuesta de `SYS_BATERIA`. Todo en mW/mWh/mV aunque la placa cuente en mA
+/// (se convierte con el voltaje). Varias baterías van sumadas.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Bateria {
+    pub flags: u32,
+    /// 0–100 o [`BAT_DESCONOCIDO`].
+    pub porcentaje: u32,
+    /// Hasta vacía (descargando) o llena (cargando), o [`BAT_DESCONOCIDO`].
+    pub minutos: u32,
+    pub tasa_mw: u32,
+    pub restante_mwh: u32,
+    pub llena_mwh: u32,
+    pub diseno_mwh: u32,
+    pub voltaje_mv: u32,
+}
+
 /// Valores de `ProcInfo.state` (syscall `SYS_PSLIST`).
 pub const PROC_STATE_RUNNABLE: u8 = 0;
 pub const PROC_STATE_RUNNING: u8 = 1;
@@ -849,6 +915,8 @@ pub const PROC_STATE_WAIT_SOCKET: u8 = 7;
 pub const PROC_STATE_ZOMBIE: u8 = 8;
 /// Parado por SIGSTOP/SIGTSTP (hasta SIGCONT).
 pub const PROC_STATE_STOPPED: u8 = 9;
+/// Bloqueado en `SYS_ESPERAR`.
+pub const PROC_STATE_WAIT_EVENTOS: u8 = 10;
 
 pub const PROC_FLAG_THREAD: u8 = 1;
 

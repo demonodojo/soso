@@ -996,6 +996,7 @@ pub(crate) fn build_user() -> bool {
         "tail",
         "stat",
         "fondo",
+        "bateria",
         "hola-std",
         "soso-std-test",
         "soso-git",
@@ -2244,6 +2245,12 @@ pub(crate) fn run_qemu(img: &Path, gdb: bool) {
             );
         }
         println!("xtask: QEMU -display {display}");
+    }
+    // `SOSO_QEMU_ACPITABLE=<fichero>`: una tabla ACPI más (p. ej. la SSDT de batería
+    // sintética de `cargo run -p soso-bateria --example ssdt`). QEMU no tiene batería.
+    if let Some(t) = std::env::var_os("SOSO_QEMU_ACPITABLE") {
+        qemu.args(["-acpitable", &format!("file={}", PathBuf::from(t).display())]);
+        println!("xtask: tabla ACPI extra {:?}", PathBuf::from(std::env::var_os("SOSO_QEMU_ACPITABLE").unwrap()));
     }
     // `SOSO_QEMU_MONITOR=<socket>`: monitor en un socket UNIX y serie a
     // `<socket>.serial.log`, para manejar el guest desde fuera (screendump,

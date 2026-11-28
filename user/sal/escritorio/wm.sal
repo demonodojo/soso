@@ -212,6 +212,11 @@ struct Estado
     red_est: Int
     red_chk: Int
     red_buf: Int
+    # Indicador de batería (`bat_estado`), último sondeo y búfer de `SYS_BATERIA`.
+    bat_est: Int
+    bat_chk: Int
+    bat_buf: Int
+    bat_lanzado: Int
 
 init Estado(evt_buf: Int, msg_buf: Int) ! alloc
     Estado(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -225,7 +230,7 @@ init Estado(evt_buf: Int, msg_buf: Int) ! alloc
            0, bytes_ptr(bytes_new(wm_reg_max() * 32)), 0, 0, -1,
            0, 0, 0, 0, 0, bytes_ptr(bytes_new(wm_geo_bytes())), 0,
            bytes_ptr(bytes_new(wm_esp_bytes())), 65535, 1,
-           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_ptr(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_ptr(bytes_new(64)))
+           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_ptr(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_ptr(bytes_new(64)), -1, -100000, bytes_ptr(bytes_new(64)), 0)
 
 fn wm_escena_cap() -> Int
     160
@@ -3962,7 +3967,10 @@ fn wm_reloj_texto(st: &mut Estado) -> String ! io, alloc
         wm_dia_semana((dias + 4) % 7) + d" " + int_to_str(f % 100) + d" " + wm_mes((f / 100) % 100) + d"   " + wm_dos_cifras(seg / 3600) + d":" + wm_dos_cifras((seg / 60) % 60)
 
 fn wm_reloj_ancho(st: &mut Estado) -> Int ! io, alloc
-    wm_gw_wm(st) * 18 + wm_gh_wm(st) + 16
+    a = wm_gw_wm(st) * 18 + wm_gh_wm(st) + 16
+    if st.bat_est >= 0
+        a = a + wm_gh_wm(st) * 2 + wm_gw_wm(st) * 5 + 12
+    a
 
 fn wm_pintar_reloj(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! io, alloc
     txt = wm_reloj_texto(st)
@@ -3974,10 +3982,77 @@ fn wm_pintar_reloj(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, st
             ty = 1
         x = sw - wm_texto_ancho(st, &txt) - 2 * lanz_margen(wm_gw_wm(st))
         _t = wm_texto(st, compos, clen, stride, bpp, fmt, txt, x, ty + 2, wm_color_texto_barra(st), wm_barra_rgb_fila(st, ty + gh / 2, sh))
-        _r = wm_pintar_red(st, compos, clen, sw, sh, stride, bpp, fmt, x - 14)
+        xr = wm_pintar_red(st, compos, clen, sw, sh, stride, bpp, fmt, x - 14)
+        _b = wm_pintar_bat(st, compos, clen, sw, sh, stride, bpp, fmt, xr - 12)
     else
-        _r2 = wm_pintar_red(st, compos, clen, sw, sh, stride, bpp, fmt, sw - 2 * lanz_margen(wm_gw_wm(st)))
+        xr2 = wm_pintar_red(st, compos, clen, sw, sh, stride, bpp, fmt, sw - 2 * lanz_margen(wm_gw_wm(st)))
+        _b2 = wm_pintar_bat(st, compos, clen, sw, sh, stride, bpp, fmt, xr2 - 12)
     0
+
+# ---- indicador de batería ----------------------------------------------------------
+
+# Cada 10 s (el kernel vuelve a preguntar al firmware como mucho cada 5). La
+# primera llamada carga las tablas ACPI en el kernel y tarda algo más.
+fn wm_bat_sondear(st: &mut Estado) -> Int ! io, alloc
+    ahora = uptime_ms()
+    if ahora - st.bat_chk < 10000
+        return 0
+    st.bat_chk = ahora
+    b = st.bat_buf
+    v = bytes_view_mem(b, 32)
+    k = 0
+    while k < 32
+        _z = bytes_set_u32(v, k, 0)
+        k = k + 4
+    # Sin esperar (modo 1): la primera carga de las tablas ACPI puede costar
+    # segundos, así que la hace `bateria --iniciar` aparte y aquí sólo se mira.
+    rc = syscall(116, b, 1, 0, 0, 0, 0)
+    if rc == -11
+        if st.bat_lanzado == 0
+            st.bat_lanzado = 1
+            _sp = spawn_io_argv(d"/bin/bateria", d"--iniciar", d"", d"", d"", d"", 1, fd_tty_heredado(), fd_tty_heredado(), fd_tty_heredado(), fd_kernel_log())
+        # Se vuelve a mirar en 1 s, no en 10.
+        st.bat_chk = ahora - 9000
+        return 0
+    pct = bytes_get_u32(v, 4)
+    if pct > 1000
+        pct = -1
+    est = bat_estado(rc, bytes_get_u32(v, 0), pct)
+    if est != st.bat_est
+        st.bat_est = est
+        _d = wm_danar_barra(st)
+    0
+
+fn wm_bat_texto(st: &mut Estado) -> String ! alloc
+    p = bat_pct(st.bat_est)
+    if p > 100
+        d""
+    else
+        int_to_str(p) + d" %"
+
+# Icono y porcentaje con su borde derecho en `x1`.
+fn wm_pintar_bat(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int, x1: Int) -> Int ! io, alloc
+    if st.bat_est < 0
+        return 0
+    gh = wm_gh_wm(st)
+    s = max(8, gh - 4)
+    y = (wm_bar_h(st) - s) / 2
+    bg = wm_barra_rgb_fila(st, y + s / 2, sh)
+    txt = wm_bat_texto(st)
+    tw = wm_texto_ancho(st, &txt)
+    xt = x1 - tw
+    if tw > 0
+        bh = wm_bar_h(st)
+        ty = (bh - lanz_boton_alto(gh)) / 2
+        if ty < 1
+            ty = 1
+        _t = wm_texto(st, compos, clen, stride, bpp, fmt, txt, xt, ty + 2, wm_color_texto_barra(st), wm_barra_rgb_fila(st, ty + gh / 2, sh))
+        xt = xt - 6
+    tema = wm_tema_id(st)
+    e = st.escena
+    cap = wm_escena_cap()
+    n = icono_bat_escena(e, cap, 0, st.bat_est, xt - bat_icono_ancho(s), y, s, wm_color_texto_barra(st), tema_texto_tenue(tema), bg)
+    esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
 
 # ---- indicador de red ----------------------------------------------------------
 
@@ -4000,10 +4075,10 @@ fn wm_red_sondear(st: &mut Estado) -> Int ! io, alloc
         _d = wm_danar_barra(st)
     0
 
-# Icono de red con su borde derecho en `x1`.
+# Icono de red con su borde derecho en `x1`. Devuelve dónde empieza (o `x1`).
 fn wm_pintar_red(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int, x1: Int) -> Int ! alloc
     if st.red_est <= 0
-        return 0
+        return x1 + 12
     gh = wm_gh_wm(st)
     s = max(8, gh - 4)
     y = (wm_bar_h(st) - s) / 2
@@ -4012,7 +4087,8 @@ fn wm_pintar_red(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stri
     e = st.escena
     cap = wm_escena_cap()
     n = icono_red_escena(e, cap, 0, st.red_est, x1 - s, y, s, wm_color_texto_barra(st), tema_texto_tenue(tema), bg)
-    esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
+    _x = esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
+    x1 - s
 
 # Repinta la barra cuando cambia el minuto.
 fn wm_reloj_tick(st: &mut Estado) -> Int ! io, alloc
@@ -5233,6 +5309,7 @@ fn wm_tick(st: &mut Estado, listener: Int, compos: Int, clen: Int, sw: Int, sh: 
     _fv = wm_fondo_vigilar(st, sw, sh, fmt)
     _rt = wm_reloj_tick(st)
     _rs = wm_red_sondear(st)
+    _bs = wm_bat_sondear(st)
     if st.listo_lst != 0
         acc = tcp_accept(listener, 1)
         if acc > 0

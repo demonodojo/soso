@@ -105,6 +105,29 @@ fn red_ok() -> Int
     else
         0
 
+# Lo que devuelve SYS_BATERIA → estado del indicador.
+fn bat_ok() -> Int
+    if bat_estado(-38, 0, 0) != -1
+        1
+    elsif bat_estado(0, 0, 50) != -1
+        2
+    elsif bat_pct(bat_estado(0, 17, 62)) != 62
+        3
+    elsif bat_flags(bat_estado(0, 17, 62)) != 17
+        4
+    elsif bat_pct(bat_estado(0, 1, -1)) != 999
+        5
+    elsif bat_en_red(bat_estado(0, 17, 62)) != 0
+        6
+    elsif bat_en_red(bat_estado(0, 7, 100)) != 1
+        7
+    elsif bat_en_red(bat_estado(0, 9, 40)) != 1
+        8
+    elsif bat_estado(0, 1, 0) != 1000
+        9
+    else
+        0
+
 fn main() -> Int ! alloc
     gw = 8
     gh = 16
@@ -143,5 +166,7 @@ fn main() -> Int ! alloc
         300 + encaje_ok()
     elsif red_ok() != 0
         400 + red_ok()
+    elsif bat_ok() != 0
+        500 + bat_ok()
     else
         0
