@@ -45,28 +45,20 @@ pub fn run(args: &[String]) {
     }
     if pkg == SALVI_NOMBRE {
         let root = crate::project_root();
-        let out = args
-            .iter()
-            .skip(1)
-            .find_map(|a| a.strip_prefix("--out=").map(PathBuf::from));
-        let hecho = construir_salvi(&root).and_then(|data| match out {
-            Some(out) => {
-                let (man_text, pack, _) = empaquetar_salvi(SALVI_VERSION, &data)?;
-                escribir_paquete(&out, &man_text, &pack).map(|()| out)
+        let opcion = |pre: &str| args.iter().skip(1).find_map(|a| a.strip_prefix(pre).map(PathBuf::from));
+        let hecho = construir_salvi(&root).and_then(|data| {
+            let (man_text, pack, _) = empaquetar_salvi(SALVI_VERSION, &data)?;
+            if let Some(out) = opcion("--out=") {
+                return escribir_paquete(&out, &man_text, &pack).map(|()| out);
             }
-            None => materializar_en_catalogo(&root, SALVI_NOMBRE, SALVI_VERSION, |v| {
-                empaquetar_salvi(v, &data)
-            })
-            .map(|(v, ..)| root.join("rootfs/share/paquetes").join(SALVI_NOMBRE).join(v)),
+            // salvi publica su propio catálogo (`paquetes/` en su repositorio,
+            // origen `ORIGEN_SALVI` de soso-pkg); el de soso sólo conserva la
+            // 0.1.0, que salió antes.
+            let catalogo = opcion("--catalogo=").unwrap_or_else(|| root.join("../salvi/paquetes"));
+            publicar_en_catalogo(&catalogo, SALVI_NOMBRE, SALVI_VERSION, &man_text, &pack)
         });
         match hecho {
-            Ok(out) => {
-                if let Err(e) = generar_indice(&root) {
-                    eprintln!("xtask pkg-pack: no pude actualizar indice.txt: {e}");
-                    exit(1);
-                }
-                println!("xtask pkg-pack: {}", out.display());
-            }
+            Ok(out) => println!("xtask pkg-pack: {}", out.display()),
             Err(e) => {
                 eprintln!("xtask pkg-pack: {e}");
                 exit(1);
@@ -310,6 +302,31 @@ fn escribir_paquete(out: &Path, man_text: &str, pack: &[u8]) -> Result<(), Strin
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     fs::write(out.join("paquete.txt"), man_text).map_err(|e| e.to_string())?;
     fs::write(out.join("paquete.pack"), pack).map_err(|e| e.to_string())
+}
+
+/// Escribe `<catalogo>/<nombre>/<versión>/` y rehace `<catalogo>/indice.txt`.
+/// Una versión publicada no cambia: si ya está con otro contenido, es un error
+/// (hay que subir la versión); con el mismo, no se toca.
+fn publicar_en_catalogo(
+    catalogo: &Path,
+    nombre: &str,
+    version: &str,
+    man_text: &str,
+    pack: &[u8],
+) -> Result<PathBuf, String> {
+    let out = catalogo.join(nombre).join(version);
+    match fs::read_to_string(out.join("paquete.txt")) {
+        Ok(viejo) if viejo == man_text => {}
+        Ok(_) => {
+            return Err(format!(
+                "{nombre} {version} ya está publicado en {} con otro contenido; sube la versión",
+                catalogo.display()
+            ));
+        }
+        Err(_) => escribir_paquete(&out, man_text, pack)?,
+    }
+    generar_indice_en(catalogo, |_| true)?;
+    Ok(out)
 }
 
 /// Paquete de aplicación (sin `destino=sistema`): queda en `/var/paquetes/salvi`

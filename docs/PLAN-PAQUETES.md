@@ -39,7 +39,11 @@ Rutas en disco:
 `soso-pkg` 0.4.0 junta los índices de varios repositorios, en orden de
 prioridad: primero `url=` (el de soso) y luego cada `origen=`. Sin ninguna
 línea `origen=` usa los de por defecto (`ORIGENES_POR_DEFECTO` en
-`soso-pkg-core`: el de Sal); `origen=ninguno` deja sólo el principal. Gana la
+`soso-pkg-core`: los de Sal y salvi); `origen=ninguno` deja sólo el principal.
+Una lista que coincide con la de fábrica de una versión anterior
+(`ORIGENES_DE_FABRICA_VIEJOS`: sólo Sal) se lee como «por defecto», para que
+las máquinas instaladas vean los orígenes nuevos sin esperar a que una OTA les
+cambie `/etc/paquetes.conf`. Gana la
 versión más alta de cualquier origen y, si empatan, el primero. Las
 dependencias se resuelven en el conjunto: `sal` (repositorio de Sal) pide
 `soso-pkg` (repositorio de soso). Un origen que no responde se avisa (`sigo sin
@@ -124,6 +128,16 @@ soso-pkg borrar <nombre>
   instalada como paquete se puede actualizar sin que una OTA la sobrescriba.
   El empaquetado no mueve la transacción al gestor: el cliente sigue armando la
   pareja kernel+rootfs y el arranque confirma o revierte el cambio.
+
+## Paquete `salvi` (repositorio de salvi)
+
+- Desde la 0.2.0 lo publica el repositorio de salvi en `paquetes/`
+  (`https://raw.githubusercontent.com/demonodojo/salvi/main/paquetes`); el
+  catálogo de soso conserva sólo la 0.1.0. Lo genera el workflow de release de
+  salvi al empujar un tag (o a mano con `cargo xtask pkg-pack salvi`, que
+  escribe en `../salvi/paquetes` y rehace su índice; `--catalogo=DIR` y
+  `--out=DIR` para otro sitio). Una versión ya publicada con otro contenido es
+  un error: hay que subir la versión.
 
 ## Paquete `sal` (repositorio de Sal)
 

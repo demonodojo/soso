@@ -1216,16 +1216,19 @@ borrar ni degradar una versión que deje dependientes instalados incompatibles.
 Los manifiestos v1 siguen siendo válidos y representan paquetes sin dependencias.
 
 Configuración remota en `/etc/paquetes.conf`: `url=` es el repositorio de soso
-y cada `origen=` añade otro, en orden de prioridad. El compilador **Sal** lo
-publica su propio repositorio:
+y cada `origen=` añade otro, en orden de prioridad. El compilador **Sal** y el
+editor **salvi** se publican en sus propios repositorios:
 
 ```text
 url=https://raw.githubusercontent.com/demonodojo/soso/main/rootfs/share/paquetes
 origen=https://raw.githubusercontent.com/demonodojo/sal/main/paquetes
+origen=https://raw.githubusercontent.com/demonodojo/salvi/main/paquetes
 ```
 
-Sin ninguna línea `origen=` se usa el de Sal igualmente; `origen=ninguno` deja
-sólo el de soso. Si hay el mismo paquete en dos repositorios gana la versión
+Sin ninguna línea `origen=` se usan los de Sal y salvi igualmente;
+`origen=ninguno` deja sólo el de soso. Un `/etc/paquetes.conf` de antes de
+salvi (con sólo el origen de Sal) cuenta como el de fábrica: `soso-pkg` 0.4.7
+en adelante le suma el de salvi sin que tengas que editarlo. Si hay el mismo paquete en dos repositorios gana la versión
 más alta (y, si empatan, el que va antes), y las dependencias pueden venir de
 otro repositorio. Un repositorio que no responde no impide usar los demás:
 `soso-pkg` avisa con `sigo sin el origen …`. Con más de un repositorio, `buscar`

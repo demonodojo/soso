@@ -18,8 +18,15 @@ pub const ORIGEN_SOSO: &str =
     "https://raw.githubusercontent.com/demonodojo/soso/main/rootfs/share/paquetes";
 /// Repositorio de Sal: publica el paquete `sal` (compilador, LLVM y SDK).
 pub const ORIGEN_SAL: &str = "https://raw.githubusercontent.com/demonodojo/sal/main/paquetes";
+/// Repositorio de salvi (el editor vi en Sal): publica el paquete `salvi`.
+pub const ORIGEN_SALVI: &str = "https://raw.githubusercontent.com/demonodojo/salvi/main/paquetes";
 /// Orígenes extra cuando la configuración no dice nada.
-pub const ORIGENES_POR_DEFECTO: &[&str] = &[ORIGEN_SAL];
+pub const ORIGENES_POR_DEFECTO: &[&str] = &[ORIGEN_SAL, ORIGEN_SALVI];
+/// Los `origen=` que traía `/etc/paquetes.conf` de fábrica antes de salvi. Una
+/// configuración con exactamente éstos no es una elección del usuario: se
+/// leen como «los de por defecto», y así las máquinas ya instaladas ven los
+/// orígenes nuevos sin esperar a que una OTA les cambie `/etc`.
+const ORIGENES_DE_FABRICA_VIEJOS: &[&[&str]] = &[&[ORIGEN_SAL]];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conf {
@@ -62,9 +69,14 @@ impl Conf {
     pub fn origenes_efectivos(&self) -> Vec<String> {
         let principal = self.url.clone().unwrap_or_else(|| ORIGEN_SOSO.to_string());
         let mut todos = alloc::vec![principal];
+        let de_fabrica = |l: &Vec<String>| {
+            ORIGENES_DE_FABRICA_VIEJOS.iter().any(|f| {
+                f.len() == l.len() && f.iter().zip(l).all(|(a, b)| a.trim_end_matches('/') == b.trim_end_matches('/'))
+            })
+        };
         let extra: Vec<String> = match &self.origenes {
-            Some(lista) => lista.clone(),
-            None => ORIGENES_POR_DEFECTO.iter().map(|o| o.to_string()).collect(),
+            Some(lista) if !de_fabrica(lista) => lista.clone(),
+            _ => ORIGENES_POR_DEFECTO.iter().map(|o| o.to_string()).collect(),
         };
         for o in extra {
             if !todos.iter().any(|t| t.trim_end_matches('/') == o.trim_end_matches('/')) {
@@ -82,12 +94,28 @@ mod tests {
     #[test]
     fn sin_origenes_usa_los_de_por_defecto() {
         let c = Conf::parse("url=https://a/paquetes\n");
-        assert_eq!(c.origenes_efectivos(), ["https://a/paquetes", ORIGEN_SAL]);
+        assert_eq!(c.origenes_efectivos(), ["https://a/paquetes", ORIGEN_SAL, ORIGEN_SALVI]);
     }
 
     #[test]
-    fn conf_vacia_es_soso_mas_sal() {
-        assert_eq!(Conf::parse("").origenes_efectivos(), [ORIGEN_SOSO, ORIGEN_SAL]);
+    fn conf_vacia_es_soso_mas_sal_y_salvi() {
+        assert_eq!(Conf::parse("").origenes_efectivos(), [ORIGEN_SOSO, ORIGEN_SAL, ORIGEN_SALVI]);
+    }
+
+    #[test]
+    fn la_conf_de_fabrica_vieja_gana_salvi() {
+        // /etc/paquetes.conf de soso ≤ 0.3.51: sólo el origen de Sal.
+        let vieja = alloc::format!("url={ORIGEN_SOSO}\norigen={ORIGEN_SAL}\n");
+        assert_eq!(Conf::parse(&vieja).origenes_efectivos(), [ORIGEN_SOSO, ORIGEN_SAL, ORIGEN_SALVI]);
+        // La de ahora dice lo mismo explícitamente.
+        let nueva = include_str!("../../../rootfs/etc/paquetes.conf");
+        assert_eq!(Conf::parse(nueva).origenes_efectivos(), [ORIGEN_SOSO, ORIGEN_SAL, ORIGEN_SALVI]);
+    }
+
+    #[test]
+    fn una_lista_elegida_no_se_toca() {
+        let c = Conf::parse(&alloc::format!("origen={ORIGEN_SALVI}\n"));
+        assert_eq!(c.origenes_efectivos(), [ORIGEN_SOSO, ORIGEN_SALVI]);
     }
 
     #[test]

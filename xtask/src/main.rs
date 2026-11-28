@@ -176,6 +176,19 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(2).collect();
             pkg_pack::run(&args);
         }
+        // `pkg-indice DIR`: rehace `DIR/indice.txt` con todos los paquetes del
+        // árbol `<nombre>/<versión>/` (catálogos de otros repositorios, como salvi).
+        "pkg-indice" => {
+            let Some(dir) = std::env::args().nth(2) else {
+                eprintln!("uso: cargo xtask pkg-indice DIR");
+                std::process::exit(2);
+            };
+            if let Err(e) = pkg_pack::generar_indice_en(Path::new(&dir), |_| true) {
+                eprintln!("xtask pkg-indice: {e}");
+                std::process::exit(1);
+            }
+            println!("xtask pkg-indice: {dir}/indice.txt");
+        }
         "check" => {
             check::run();
         }

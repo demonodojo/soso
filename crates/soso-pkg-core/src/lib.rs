@@ -19,7 +19,7 @@ pub mod urls;
 pub mod version_req;
 
 pub use comandos::{EntradaComando, IndiceComandos, entrada_comando};
-pub use conf::{Conf, ORIGEN_SAL, ORIGEN_SOSO};
+pub use conf::{Conf, ORIGEN_SAL, ORIGEN_SALVI, ORIGEN_SOSO};
 pub use fuente::Fuente;
 #[cfg(feature = "std")]
 pub use fuente::MemFuente;
