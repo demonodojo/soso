@@ -14,15 +14,10 @@ fn ejecutar(cmd: &mut Command) {
     }
 }
 
-/// Binario `sal` del checkout hermano (`SOSO_SAL_SOURCE`, por defecto `../sal`).
-fn sal_source(root: &Path) -> std::path::PathBuf {
-    std::env::var_os("SOSO_SAL_SOURCE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| root.join("../sal"))
-}
-
-fn sal_compilado(root: &Path) -> std::path::PathBuf {
-    compilar_sal(root, &sal_source(root))
+/// Checkout de Sal en desarrollo, sólo si se pide con `SOSO_SAL_SOURCE`.
+/// Sin él, soso se construye con la versión publicada de `config/sal-version`.
+fn sal_source_dev() -> Option<std::path::PathBuf> {
+    std::env::var_os("SOSO_SAL_SOURCE").map(std::path::PathBuf::from)
 }
 
 fn compilar_sal(root: &Path, source: &Path) -> std::path::PathBuf {
@@ -65,141 +60,142 @@ fn rust_lld() -> std::path::PathBuf {
         .join("lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld")
 }
 
-/// Identificador del toolchain: los 12 primeros hex del sha256 del pin.
-fn id_toolchain(lock: &str) -> String {
-    let sha = lock
+/// Versión de Sal con la que se construye soso: `sal=X.Y.Z` en
+/// `config/sal-version`.
+pub fn version_fijada(root: &Path) -> String {
+    let texto = fs::read_to_string(root.join("config/sal-version"))
+        .expect("falta config/sal-version (sal=X.Y.Z)");
+    texto
         .lines()
-        .find_map(|l| l.strip_prefix("sha256="))
-        .expect("sha256= en sal-source.lock");
-    sha[..12].to_string()
+        .find_map(|l| l.trim().strip_prefix("sal="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("config/sal-version no tiene una línea sal=X.Y.Z")
 }
 
-fn nombre_paquete(id: &str) -> String {
-    format!("sal-toolchain-{id}-x86_64-linux.tar.gz")
+/// Procedencia que queda en `target/sal/version`: `sal=X.Y.Z` con la versión
+/// publicada, o `fuente=<checkout> <commit>` en modo desarrollo.
+fn procedencia_fijada(root: &Path) -> String {
+    format!("sal={}\n", version_fijada(root))
 }
 
-/// `cargo xtask sal-pack`: empaqueta el compilador host y el SDK freestanding
-/// de la revisión `base=` de `config/sal-source.lock` (sin tocar el pin), para
-/// que el CI no necesite el checkout `../sal`. Se compila en un worktree
-/// desechable junto a `soso` (Sal depende de `../soso/crates/sosomodel`).
-pub fn pack() {
-    let root = super::project_root();
-    let lock = fs::read_to_string(root.join("config/sal-source.lock")).unwrap();
-    let base = lock
-        .lines()
-        .find_map(|l| l.strip_prefix("base="))
-        .expect("base= en sal-source.lock")
-        .to_string();
-    let origen = sal_source(&root);
-    let wt = root.join("..").join(format!("sal-pin-{}", &base[..12]));
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(&origen)
-        .args(["worktree", "remove", "--force"])
-        .arg(&wt)
-        .status();
+const REPO_SAL: &str = "demonodojo/sal";
+
+fn descargar(url: &str, destino: &Path) {
+    println!("sal: descargando {url}");
     ejecutar(
-        Command::new("git")
-            .arg("-C")
-            .arg(&origen)
-            .args(["worktree", "add", "--detach"])
-            .arg(&wt)
-            .arg(&base),
+        Command::new("curl")
+            .args(["-fsSL", "--retry", "3", "-o"])
+            .arg(destino)
+            .arg(url),
     );
-    let sal_bin = compilar_sal(&root, &wt);
-    ejecutar(
-        Command::new("bash")
-            .current_dir(&root)
-            .env("SOSO_SAL_SOURCE", &wt)
-            .arg("scripts/sal-sdk.sh"),
-    );
-    let area = root.join("target/sal/paquete");
-    let _ = fs::remove_dir_all(&area);
-    fs::create_dir_all(area.join("sdk")).unwrap();
-    fs::copy(&sal_bin, area.join("sal")).expect("copiar sal");
-    for file in [
-        "runtime.o",
-        "kernels.o",
-        "libsal-soso.a",
-        "link.ld",
-        "sal_runtime.h",
-        "manifest.txt",
-    ] {
-        fs::copy(root.join("target/sal/sdk").join(file), area.join("sdk").join(file))
-            .unwrap_or_else(|e| panic!("{file}: {e}"));
+}
+
+fn sha256_hex(datos: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(datos)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Baja (una vez) la versión `v` publicada de Sal a `target/sal/v<v>/`:
+///
+/// - `sal`: el compilador para Linux de la release de GitHub;
+/// - `raiz/runtime` y `raiz/std`: las fuentes de la etiqueta `v<v>`. El
+///   runtime de C entra en el SDK de soso y el compilador lo busca en
+///   `<directorio actual>/runtime` al compilar para Linux (pruebas de host);
+/// - `native/sal` y `native/sal-llc`: el compilador nativo de soso, del
+///   paquete `sal` del catálogo de Sal (comprobado contra su manifiesto).
+///
+/// Nunca mira el checkout `../sal`.
+pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
+    let dir = root.join("target/sal").join(format!("v{v}"));
+    let listo = dir.join("listo");
+    if listo.is_file() {
+        return dir;
     }
-    fs::write(area.join("source.lock"), &lock).unwrap();
-    let out = root.join("target").join(nombre_paquete(&id_toolchain(&lock)));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("raiz")).unwrap();
+    // Compilador para Linux.
+    let sal = dir.join("sal");
+    descargar(
+        &format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-linux-x86_64"),
+        &sal,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sal, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Fuentes de la etiqueta: runtime/ y std/.
+    let tgz = dir.join("fuente.tar.gz");
+    descargar(
+        &format!("https://codeload.github.com/{REPO_SAL}/tar.gz/refs/tags/v{v}"),
+        &tgz,
+    );
     ejecutar(
         Command::new("tar")
-            .arg("-czf")
-            .arg(&out)
+            .arg("-xzf")
+            .arg(&tgz)
             .arg("-C")
-            .arg(&area)
-            .args(["sal", "sdk", "source.lock"]),
+            .arg(dir.join("raiz"))
+            .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
     );
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(&origen)
-        .args(["worktree", "remove", "--force"])
-        .arg(&wt)
-        .status();
-    let id = id_toolchain(&lock);
-    println!("Toolchain de Sal ({}): {}", &base[..12], out.display());
-    println!(
-        "Publicar: gh release create sal-toolchain-{id} {} -R demonodojo/soso --title \"Toolchain de Sal {id}\" --notes \"Compilador y SDK de Sal, base {}\"",
-        out.display(),
-        &base[..12],
-    );
-}
-
-/// `cargo xtask sal-fetch`: baja de la release del repo el toolchain del pin y
-/// construye con él.
-pub fn fetch() {
-    let root = super::project_root();
-    let lock = fs::read_to_string(root.join("config/sal-source.lock")).unwrap();
-    let id = id_toolchain(&lock);
-    let dir = root.join("target/sal/descarga");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    ejecutar(
-        Command::new("gh")
-            .current_dir(&root)
-            .args(["release", "download", &format!("sal-toolchain-{id}")])
-            .args(["-R", "demonodojo/soso", "-p", &nombre_paquete(&id), "-D"])
-            .arg(&dir),
-    );
-    build(&[
-        "--toolchain".to_string(),
-        dir.join(nombre_paquete(&id)).display().to_string(),
-    ]);
-}
-
-/// Deja listo `target/sal` desde un toolchain empaquetado (`.tar.gz` o carpeta).
-fn preparar_toolchain(root: &Path, ruta: &Path) -> std::path::PathBuf {
-    let dir = if ruta.is_dir() {
-        ruta.to_path_buf()
-    } else {
-        let dst = root.join("target/sal/toolchain");
-        let _ = fs::remove_dir_all(&dst);
-        fs::create_dir_all(&dst).unwrap();
-        ejecutar(Command::new("tar").arg("-xzf").arg(ruta).arg("-C").arg(&dst));
-        dst
-    };
-    let lock = fs::read(dir.join("source.lock")).expect("el paquete no trae source.lock");
-    assert_eq!(
-        lock,
-        fs::read(root.join("config/sal-source.lock")).unwrap(),
-        "el toolchain empaquetado no corresponde a config/sal-source.lock"
-    );
-    quitar(&root.join("target/sal/source.lock"));
-    let sdk = root.join("target/sal/sdk");
-    let _ = fs::remove_dir_all(&sdk);
-    fs::create_dir_all(&sdk).unwrap();
-    for entry in fs::read_dir(dir.join("sdk")).unwrap().flatten() {
-        fs::copy(entry.path(), sdk.join(entry.file_name())).unwrap();
+    let _ = fs::remove_file(&tgz);
+    // Paquete `sal` de su catálogo: compilador nativo y sal-llc.
+    let base = format!("https://raw.githubusercontent.com/{REPO_SAL}/main/paquetes/sal/{v}");
+    let txt_p = dir.join("paquete.txt");
+    let pack_p = dir.join("paquete.pack");
+    descargar(&format!("{base}/paquete.txt"), &txt_p);
+    descargar(&format!("{base}/paquete.pack"), &pack_p);
+    let txt = fs::read_to_string(&txt_p).unwrap();
+    let pack = fs::read(&pack_p).unwrap();
+    let man = soso_pkg_core::Manifest::parse(&txt)
+        .unwrap_or_else(|e| panic!("paquete sal {v}: manifiesto inválido: {e:?}"));
+    assert_eq!(man.version_raw, v, "el paquete sal no es la versión {v}");
+    let lector = soso_pkg_core::pack::PackReader::new(&pack);
+    let mut commit = String::new();
+    fs::create_dir_all(dir.join("native")).unwrap();
+    for f in &man.files {
+        let datos = lector
+            .read_entry(f)
+            .unwrap_or_else(|| panic!("paquete sal {v}: falta {}", f.path));
+        assert_eq!(sha256_hex(datos), f.hash_hex, "paquete sal {v}: {} no cuadra", f.path);
+        let destino = match f.path.as_str() {
+            "bin/sal" => Some(dir.join("native/sal")),
+            "lib/sal/bin/sal-llc" => Some(dir.join("native/sal-llc")),
+            _ => None,
+        };
+        if let Some(d) = destino {
+            fs::write(d, datos).unwrap();
+        }
+        if f.path == "lib/sal/origen.txt" {
+            let t = String::from_utf8_lossy(datos);
+            commit = t
+                .lines()
+                .find_map(|l| l.strip_prefix("commit="))
+                .unwrap_or("")
+                .to_string();
+        }
     }
-    dir.join("sal")
+    let _ = fs::remove_file(&pack_p);
+    for n in ["native/sal", "native/sal-llc"] {
+        assert!(dir.join(n).is_file(), "el paquete sal {v} no trae {n}");
+    }
+    // Lo que el SDK anota como origen (sal-sdk.sh) y lo que va a la imagen.
+    fs::write(
+        dir.join("raiz/ORIGEN-SAL"),
+        format!("sal {v} {commit}\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("origen.txt"),
+        format!("sal-version=1\nversion={v}\ncommit={commit}\nrepositorio=https://github.com/{REPO_SAL}\n"),
+    )
+    .unwrap();
+    fs::write(&listo, b"").unwrap();
+    dir
 }
 
 fn compilar_apps(root: &Path, sal_bin: &Path, lld: &Path) {
@@ -225,82 +221,89 @@ fn compilar_apps(root: &Path, sal_bin: &Path, lld: &Path) {
     }
 }
 
+/// `cargo xtask sal-build`: compila las aplicaciones Sal de soso y prepara el
+/// SDK y el compilador nativo para la imagen.
+///
+/// Por defecto con la versión publicada de `config/sal-version`
+/// ([`preparar_version`]). Con `SOSO_SAL_SOURCE=<checkout>` usa ese checkout
+/// en desarrollo (compila Sal, y con LLVM 19 el compilador nativo salvo
+/// `--cross-only`): es sólo para probar cambios de Sal.
 pub fn build(args: &[String]) {
     let root = super::project_root();
-    let (cross, toolchain) = match args {
-        [] => (false, None),
-        [a] if a == "--cross-only" => (true, None),
-        [a, ruta] if a == "--toolchain" => (true, Some(Path::new(ruta))),
+    let cross = match args {
+        [] => false,
+        [a] if a == "--cross-only" => true,
         _ => {
-            eprintln!("uso: cargo xtask sal-build [--cross-only | --toolchain <paquete.tar.gz|dir>]");
+            eprintln!("uso: cargo xtask sal-build [--cross-only]");
             exit(2);
         }
     };
-    if let Some(ruta) = toolchain {
-        let sal_bin = preparar_toolchain(&root, ruta);
-        compilar_apps(&root, &sal_bin, &rust_lld());
-        fs::copy(
-            root.join("config/sal-source.lock"),
-            root.join("target/sal/source.lock"),
-        )
-        .expect("procedencia Sal");
-        instalar_guest(&root, false);
-        return;
-    }
-    ejecutar(
-        Command::new("python3")
-            .current_dir(&root)
-            .arg("scripts/sal-source.py"),
-    );
-    // Un fallo posterior no debe dejar artefactos parciales marcados como listos.
-    quitar(&root.join("target/sal/source.lock"));
-    ejecutar(
-        Command::new("bash")
-            .current_dir(&root)
-            .arg("scripts/sal-sdk.sh"),
-    );
-    let sal_bin = sal_compilado(&root);
-    compilar_apps(&root, &sal_bin, &rust_lld());
-    // Empaqueta el escritorio en rootfs aunque falte el bootstrap nativo (sal-native.sh).
-    instalar_guest(&root, true);
-    if !cross {
+    // Un fallo a medias no debe dejar artefactos marcados como listos.
+    quitar(&root.join("target/sal/version"));
+    let std_io = root.join("target/sal/std/io");
+    let _ = fs::remove_dir_all(&std_io);
+    fs::create_dir_all(&std_io).unwrap();
+    let procedencia;
+    let sal_bin;
+    if let Some(fuente) = sal_source_dev() {
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&fuente)
+            .args(["describe", "--always", "--dirty"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        println!("sal: modo desarrollo con {} ({commit})", fuente.display());
+        procedencia = format!("fuente={} {commit}\n", fuente.display());
         ejecutar(
             Command::new("bash")
                 .current_dir(&root)
-                .arg("scripts/sal-native.sh"),
+                .env("SOSO_SAL_SOURCE", &fuente)
+                .arg("scripts/sal-sdk.sh"),
         );
-        fs::copy(
-            root.join("config/sal-source.lock"),
-            root.join("target/sal/native/source.lock"),
-        )
-        .expect("procedencia compilador Sal");
-        let mut elf = Command::new("python3");
-        elf.current_dir(&root).args([
-            "scripts/sal-elf.py",
-            "target/sal/native/sal",
-            "target/sal/native/sal-llc",
-        ]);
-        ejecutar(&mut elf);
-        fs::copy(
-            root.join("config/sal-source.lock"),
-            root.join("target/sal/source.lock"),
-        )
-        .expect("procedencia Sal");
-        install(&root);
-    }
-}
-
-fn instalar_guest(root: &Path, verificar_fuente: bool) {
-    if verificar_fuente {
+        sal_bin = compilar_sal(&root, &fuente);
+        copiar_std_io(&fuente.join("std/io"), &std_io);
+        let native = root.join("target/sal/native");
+        let _ = fs::remove_dir_all(&native);
+        if !cross {
+            ejecutar(
+                Command::new("bash")
+                    .current_dir(&root)
+                    .env("SOSO_SAL_SOURCE", &fuente)
+                    .arg("scripts/sal-native.sh"),
+            );
+            ejecutar(
+                Command::new("python3")
+                    .current_dir(&root)
+                    .args(["scripts/sal-elf.py", "target/sal/native/sal", "target/sal/native/sal-llc"]),
+            );
+        }
+    } else {
+        let v = version_fijada(&root);
+        let dir = preparar_version(&root, &v);
+        println!("sal: versión {v} ({})", dir.display());
+        procedencia = procedencia_fijada(&root);
         ejecutar(
-            Command::new("python3")
-                .current_dir(root)
-                .arg("scripts/sal-source.py"),
+            Command::new("bash")
+                .current_dir(&root)
+                .env("SOSO_SAL_SOURCE", dir.join("raiz"))
+                .arg("scripts/sal-sdk.sh"),
         );
+        sal_bin = dir.join("sal");
+        copiar_std_io(&dir.join("raiz/std/io"), &std_io);
+        let native = root.join("target/sal/native");
+        let _ = fs::remove_dir_all(&native);
+        fs::create_dir_all(&native).unwrap();
+        for n in ["sal", "sal-llc"] {
+            fs::copy(dir.join("native").join(n), native.join(n)).unwrap();
+        }
+        fs::copy(dir.join("origen.txt"), root.join("target/sal/sdk/origen.txt")).unwrap();
     }
+    compilar_apps(&root, &sal_bin, &rust_lld());
     ejecutar(
         Command::new("python3")
-            .current_dir(root)
+            .current_dir(&root)
             .args([
                 "scripts/sal-elf.py",
                 "target/sal/sal-contar",
@@ -314,12 +317,20 @@ fn instalar_guest(root: &Path, verificar_fuente: bool) {
                 "target/sal/runtime",
             ]),
     );
-    fs::copy(
-        root.join("config/sal-source.lock"),
-        root.join("target/sal/source.lock"),
-    )
-    .expect("procedencia Sal");
-    install(root);
+    fs::write(root.join("target/sal/version"), procedencia).expect("procedencia Sal");
+    install(&root);
+}
+
+/// `std/io` de Sal (`*.sal` y `Sal.toml`) para el compilador nativo del guest.
+fn copiar_std_io(src: &Path, dst: &Path) {
+    if let Ok(entries) = fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "sal") || path.file_name().is_some_and(|n| n == "Sal.toml") {
+                fs::copy(&path, dst.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
 }
 
 fn copiar(src: &Path, dst: &Path) -> bool {
@@ -340,17 +351,23 @@ fn quitar(path: &Path) -> bool {
     }
 }
 
-/// Las construcciones normales reutilizan un SDK preparado de forma explícita.
+/// Las construcciones normales reutilizan lo que dejó `cargo xtask sal-build`.
+/// Si se hizo con otra versión que la de `config/sal-version`, se niega; lo
+/// hecho en modo desarrollo (`SOSO_SAL_SOURCE`) se instala con un aviso.
 pub fn install(root: &Path) -> bool {
     let prepared = root.join("target/sal");
-    if !prepared.join("source.lock").is_file() {
+    let Ok(procedencia) = fs::read_to_string(prepared.join("version")) else {
         return false;
+    };
+    if procedencia.starts_with("fuente=") {
+        eprintln!("sal: aviso: la imagen lleva Sal de un checkout en desarrollo ({})", procedencia.trim());
+    } else {
+        assert_eq!(
+            procedencia,
+            procedencia_fijada(root),
+            "Sal preparado con otra versión que config/sal-version: ejecuta cargo xtask sal-build"
+        );
     }
-    assert_eq!(
-        fs::read(prepared.join("source.lock")).unwrap(),
-        fs::read(root.join("config/sal-source.lock")).unwrap(),
-        "SDK de Sal desactualizado: ejecuta cargo xtask sal-build"
-    );
     let mut changed = copiar(
         &prepared.join("sal-contar"),
         &root.join("rootfs/bin/sal-contar"),
@@ -392,10 +409,15 @@ pub fn install(root: &Path) -> bool {
             &root.join("rootfs/lib/sal").join(file),
         );
     }
-    changed |= copiar(
-        &prepared.join("source.lock"),
-        &root.join("rootfs/lib/sal/source.lock"),
-    );
+    // Procedencia en la imagen: la versión publicada (`origen.txt`, como el
+    // paquete `sal`), o la marca del modo desarrollo.
+    let origen = prepared.join("sdk/origen.txt");
+    if procedencia.starts_with("sal=") && origen.is_file() {
+        changed |= copiar(&origen, &root.join("rootfs/lib/sal/origen.txt"));
+    } else {
+        changed |= copiar(&prepared.join("version"), &root.join("rootfs/lib/sal/origen.txt"));
+    }
+    changed |= quitar(&root.join("rootfs/lib/sal/source.lock"));
     changed |= copiar(
         &root.join("user/sal/sal-contar.sal"),
         &root.join("rootfs/usr/share/sal/sal-contar.sal"),
@@ -420,7 +442,7 @@ pub fn install(root: &Path) -> bool {
         }
     }
     let share_std = root.join("rootfs/usr/share/sal/std/io");
-    let sal_std = root.join("../sal/std/io");
+    let sal_std = prepared.join("std/io");
     if sal_std.is_dir() {
         if let Ok(entries) = fs::read_dir(&sal_std) {
             for entry in entries.flatten() {
@@ -436,9 +458,7 @@ pub fn install(root: &Path) -> bool {
         &root.join("user/sal/std/io/tty.sal"),
         &share_std.join("tty.sal"),
     );
-    if fs::read(prepared.join("native/source.lock")).ok()
-        == fs::read(prepared.join("source.lock")).ok()
-    {
+    if prepared.join("native/sal").is_file() && prepared.join("native/sal-llc").is_file() {
         changed |= copiar(&prepared.join("native/sal"), &root.join("rootfs/bin/sal"));
         changed |= copiar(
             &prepared.join("native/sal-llc"),

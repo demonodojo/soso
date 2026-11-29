@@ -29,9 +29,10 @@ fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "run".into());
     match cmd.as_str() {
         "sal-build" => sal::build(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "sal-pack" => sal::pack(),
         "sal-paquete" => sal::paquete(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "sal-fetch" => sal::fetch(),
+        // Antes bajaba un toolchain empaquetado por pin; ahora sal-build ya
+        // usa la versión publicada de config/sal-version.
+        "sal-fetch" => sal::build(&[]),
         "test-sal" => sal::test(),
         "build" => {
             build_image();

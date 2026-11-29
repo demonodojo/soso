@@ -22,7 +22,8 @@ cp "$sal/runtime/sal_runtime.h" "$out/sal_runtime.h"
 (
     cd "$out"
     echo 'sal-soso-sdk=1'
-    git -C "$sal" rev-parse HEAD
+    # Versión publicada (cargo xtask sal-build): fuentes de la etiqueta, sin git.
+    if [ -f "$sal/ORIGEN-SAL" ]; then cat "$sal/ORIGEN-SAL"; else git -C "$sal" rev-parse HEAD; fi
     sha256sum runtime.o kernels.o libsal-soso.a link.ld sal_runtime.h
 ) > "$out/manifest.txt"
 printf 'SDK de Sal: %s\n' "$out"

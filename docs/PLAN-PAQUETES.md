@@ -158,7 +158,7 @@ soso-pkg borrar <nombre>
   pisar el SDK con el que se construye soso) y regenera el `indice.txt` de
   `<dir>`. Necesita la toolchain nativa de soso (docs/SELF-HOSTING.md).
 - La imagen de soso sigue llevando `/bin/sal` y `/lib/sal` de
-  `cargo xtask sal-build` (pin `config/sal-source.lock`); el paquete es para
+  `cargo xtask sal-build` (la versión de `config/sal-version`); el paquete es para
   actualizarlo sin una OTA.
 
 ## Verificación

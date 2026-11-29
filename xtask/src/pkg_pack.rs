@@ -337,12 +337,17 @@ fn construir_salvi(root: &Path) -> Result<Vec<u8>, String> {
     if !script.is_file() {
         return Err(format!("no hay {script:?}; clona salvi junto a soso"));
     }
-    let status = std::process::Command::new("sh")
-        .arg(&script)
-        .arg("soso")
-        .current_dir(&repo)
-        .env("SOSO", root)
-        .status()
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg(&script).arg("soso").current_dir(&repo).env("SOSO", root);
+    // El paquete se compila con la misma versión de Sal que el SDK de soso
+    // (`config/sal-version`, preparada por `cargo xtask sal-build`), no con
+    // la que haya en el entorno o en ../sal.
+    let v = crate::sal::version_fijada(root);
+    let dir_v = root.join("target/sal").join(format!("v{v}"));
+    if dir_v.join("listo").is_file() && std::env::var_os("SOSO_SAL_SOURCE").is_none() {
+        cmd.env("SAL", dir_v.join("sal")).env("SAL_STD", dir_v.join("raiz/std"));
+    }
+    let status = cmd.status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("build.sh de salvi falló (¿cargo xtask sal-build --cross-only?)".into());

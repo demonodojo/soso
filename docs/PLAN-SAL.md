@@ -8,10 +8,23 @@ freestanding para módulos del kernel ni autohospedaje del compilador escrito en
 
 Los cambios del compilador y del runtime C están en el repositorio hermano
 [Sal](https://github.com/demonodojo/sal), no en una copia dentro de soso.
-La revisión integrada es `7090ba44030bac0272cdb8ed112e328dcc8c96e7`.
-[`config/sal-source.lock`](../config/sal-source.lock) fija esa revisión (campo
-`base`) y el SHA-256 del contenido de `Cargo.toml`, `Cargo.lock`, `build.rs`,
-`src/` y `runtime/`. Se verifica antes y después del build.
+**soso se construye con una versión publicada de Sal**, no con el checkout en
+desarrollo: [`config/sal-version`](../config/sal-version) dice cuál
+(`sal=X.Y.Z`). `cargo xtask sal-build` la baja una vez a `target/sal/v<X.Y.Z>/`:
+
+- el compilador para Linux, de la release de GitHub (`sal-X.Y.Z-linux-x86_64`);
+- `runtime/` y `std/` de las fuentes de la etiqueta `vX.Y.Z`. Con ese
+  `runtime/` se arma el SDK de soso (`scripts/sal-sdk.sh`, que añade
+  `libsal-soso.a` y `link.ld` del propio soso), y el compilador lo busca en
+  `<directorio actual>/runtime` al compilar para Linux (pruebas de host);
+- el compilador nativo y `sal-llc` del paquete `sal` del catálogo de Sal
+  (`paquetes/sal/X.Y.Z/`, comprobado contra su manifiesto), para la imagen.
+
+El `runtime.o` que sale es el mismo, byte a byte, que el del paquete publicado.
+La imagen anota la versión en `/lib/sal/origen.txt`. Hasta el 2026-11-29 se
+usaba `../sal` con un pin (`config/sal-source.lock`): un cambio a medias en
+Sal rompía el WM (división por cero en `ttf_cache_celda`) sin que soso
+cambiara.
 
 **Escritorio (S0):** operadores Int (`% & | ^ << >>`), tipo `Bytes` y builtin
 `syscall`. `sal_os_syscall` vive en `runtime.o` (`sal_runtime.c` con `SAL_SOSO`,
@@ -61,25 +74,24 @@ cargo xtask sal-build               # añade compilador y backend nativos
 cargo xtask test-sal                # construye y prueba offline en QEMU
 ```
 
-`SOSO_SAL_SOURCE` permite elegir otro checkout de Sal; por defecto es `../sal`.
+Para usar otra versión de Sal se cambia `config/sal-version` y se vuelve a
+ejecutar `cargo xtask sal-build`; `install` se niega a meter en la imagen lo
+preparado con otra versión. `SOSO_SAL_SOURCE=<checkout>` es el modo
+desarrollo de Sal: compila ese checkout (y, sin `--cross-only`, el compilador
+nativo con LLVM 19) y la imagen lo anota como `fuente=…` con un aviso. No es el
+camino normal ni el de una release.
 `SOSO_RUST_VENDOR` elige la toolchain (por defecto `~/.cache/soso-rust-vendor`).
 `SAL_LLVM_CONFIG` elige LLVM 19 (por defecto `/usr/lib/llvm-19/bin/llvm-config`).
 `SAL_HOST_CC` permite elegir el Clang que construye el runtime C.
 Si `/tmp` tiene poca cuota, usa `TMPDIR="$PWD/target/sal/tmp"` tras crear ese
 directorio. No hacen falta privilegios ni cambios en discos físicos.
 
-Para incorporar una revisión nueva de Sal, revisar el diff y actualizar el
-pin explícitamente con `python3 scripts/sal-source.py --update`; después,
-reconstruir con `cargo xtask sal-build`. Los builds normales de soso empaquetan
-los artefactos preparados y comprueban el pin. No descargan ni recompilan Sal
-implícitamente. `--cross-only` no certifica un compilador nativo de otra revisión.
-
 Ejemplo de compilación cruzada con el SDK generado:
 
 ```sh
 SAL_SDK="$PWD/target/sal/sdk" \
 SAL_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
-../sal/target/release/sal build tests/sal/hello.sal --target soso -o target/sal/hello
+target/sal/v0.7.1/sal build tests/sal/hello.sal --target soso -o target/sal/hello
 ```
 
 `SAL_CC`, `SAL_LD` y `SAL_SDK` configuran las herramientas del compilador.
@@ -191,14 +203,16 @@ y `tests/sal/soso-lib.sal` (`--target soso`) salen con código 0. No se ha
 repetido `cargo xtask test-sal`: falta la toolchain Rust de soso para el
 compilador nativo, y `--cross-only` retira `/bin/sal` si el pin no coincide.
 
-## Toolchain de Sal como paquete (CI)
+## Sal en el CI y en el paquete `sal`
 
-El CI no tiene el checkout `../sal`, así que el compilador y el SDK viajan en
-una release del repo (`sal-toolchain-<id12>`, `id12` = 12 primeros hex del
-`sha256=` de `config/sal-source.lock`).
+El CI hace lo mismo que una máquina de desarrollo: `cargo xtask sal-build`
+baja la versión de `config/sal-version` (sólo necesita `curl` y Clang). Los
+antiguos `sal-pack` y `--toolchain` ya no existen; `sal-fetch` queda como
+alias de `sal-build`.
 
-- `cargo xtask sal-pack` (compila la revisión `base=` del lock en un worktree desechable; no toca el pin ni `../sal`) → `target/sal-toolchain-<id12>-x86_64-linux.tar.gz`
-  (`sal`, `sdk/`, `source.lock`); imprime el `gh release create` para publicarlo.
-- `cargo xtask sal-fetch` baja la release del pin y construye con ella
-  (`cargo xtask sal-build --toolchain <paquete|dir>`, sin `../sal`).
-- Si cambia `base=` en el lock, hay que volver a empaquetar y publicar.
+`cargo xtask sal-paquete --fuente <checkout de Sal> --out <dir>` sigue siendo
+la receta con la que el repositorio de Sal fabrica su paquete para soso: exige
+el checkout sin cambios sin commitear, compila con `scripts/sal-sdk.sh` y
+`scripts/sal-native.sh` en `target/sal-paquete/<versión>` (`SOSO_SAL_OUT`) y
+regenera el `indice.txt` de `<dir>`. Necesita la toolchain nativa de soso
+(docs/SELF-HOSTING.md).

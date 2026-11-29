@@ -9,12 +9,18 @@ REPO = pathlib.Path(__file__).resolve().parents[3]
 
 
 def sal_bin():
+    """(compilador, directorio de trabajo) o (None, None).
+
+    Por defecto, la versión publicada de `config/sal-version` que deja
+    `cargo xtask sal-build` en `target/sal/v<X.Y.Z>/`: el compilador busca su
+    runtime de C en `<directorio actual>/runtime`, así que se compila desde
+    `raiz/`, con las fuentes de la etiqueta. Con `SOSO_SAL_SOURCE` (modo
+    desarrollo de Sal) se usa ese checkout.
+    """
     import json
 
-    # Máquina de desarrollo: manda el checkout hermano ../sal (como siempre).
-    source = pathlib.Path(os.environ.get("SOSO_SAL_SOURCE", REPO.parent / "sal"))
-    manifest = source / "Cargo.toml"
-    if manifest.is_file():
+    if "SOSO_SAL_SOURCE" in os.environ:
+        manifest = pathlib.Path(os.environ["SOSO_SAL_SOURCE"]) / "Cargo.toml"
         meta = subprocess.run(
             ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(manifest)],
             cwd=REPO,
@@ -23,21 +29,19 @@ def sal_bin():
             check=True,
         )
         target = json.loads(meta.stdout)["target_directory"]
-        return pathlib.Path(target) / "release" / "sal"
-    # CI no tiene ese checkout: usa el toolchain empaquetado de la release del
-    # pin (`cargo xtask sal-fetch`) o el compilado localmente. Sólo vale si su
-    # source.lock es el del pin; un target/sal viejo no se cuela.
-    pin = REPO / "config/sal-source.lock"
-    if pin.is_file():
-        for lock_rel, rel in (
-            ("toolchain/source.lock", "toolchain/sal"),
-            ("source.lock", "native/sal"),
-        ):
-            cand = REPO / "target" / "sal" / rel
-            lock = REPO / "target" / "sal" / lock_rel
-            if cand.is_file() and lock.is_file() and lock.read_bytes() == pin.read_bytes():
-                return cand
-    return None
+        return pathlib.Path(target) / "release" / "sal", REPO
+    version = None
+    for linea in (REPO / "config/sal-version").read_text().splitlines():
+        if linea.strip().startswith("sal="):
+            version = linea.strip()[4:].strip()
+    if not version:
+        return None, None
+    dir_v = REPO / "target" / "sal" / f"v{version}"
+    if not (dir_v / "listo").is_file():
+        return None, None
+    return dir_v / "sal", dir_v / "raiz"
+
+
 SDK = REPO / "target" / "sal" / "sdk"
 OUT = REPO / "target" / "sal" / "escritorio-host"
 SKIP = {"bytes_type.sal", "str_type.sal"}
@@ -57,12 +61,12 @@ def comprobar_spawn_sin_fds_literales() -> int:
 def main() -> int:
     if comprobar_spawn_sin_fds_literales():
         return 1
-    SAL = sal_bin()
+    SAL, CWD = sal_bin()
     if SAL is None or not SAL.is_file() or not SDK.is_dir():
         # Sin toolchain no hay nada que compilar: se omite, no se finge un pase.
         print(
             "escritorio host: OMITIDO (falta el toolchain de Sal; "
-            "ejecuta cargo xtask sal-fetch o sal-build)",
+            "ejecuta cargo xtask sal-build)",
             file=sys.stderr,
         )
         return 0
@@ -74,8 +78,8 @@ def main() -> int:
             continue
         out = OUT / src.stem
         r = subprocess.run(
-            [str(SAL), "build", "--release", str(src), "-o", str(out)],
-            cwd=REPO,
+            [str(SAL), "build", "--release", str(src.resolve()), "-o", str(out.resolve())],
+            cwd=CWD,
             env=env,
             capture_output=True,
             text=True,
