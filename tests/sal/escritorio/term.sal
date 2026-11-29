@@ -36,4 +36,185 @@ fn main() -> Int ! alloc
                 if st.cols != 6
                     3
                 else
-                    0
+                    ajuste()
+
+# Mete `n` bytes consecutivos desde `b0` (p. ej. 97, 4 = «abcd»).
+fn meter(st: &mut Term, grid: Int, glen: Int, w: Int, h: Int, b0: Int, n: Int) -> Int ! alloc
+    i = 0
+    while i < n
+        _f = st.feed_byte(grid, glen, w, h, b0 + i)
+        i = i + 1
+    0
+
+# Una línea más larga que la terminal sigue en la de abajo (salto diferido).
+fn ajuste() -> Int ! alloc
+    w = 4
+    h = 3
+    st = Term.new(w, h)
+    grid_buf = term_capa(w, h)
+    grid = bytes_ptr(grid_buf)
+    glen = w * h * celda_bytes()
+    _l = st.limpiar_pantalla(grid, glen, w, h)
+    _e = meter(&mut st, grid, glen, w, h, 97, 6)
+    if term_leer_cp(grid, glen, w, 3, 0) != 100
+        20
+    elsif term_leer_cp(grid, glen, w, 0, 1) != 101
+        21
+    elsif term_leer_cp(grid, glen, w, 1, 1) != 102
+        22
+    else
+        # Llenar la fila justa y luego \r\n no deja una línea vacía.
+        _l2 = st.limpiar_pantalla(grid, glen, w, h)
+        _e2 = meter(&mut st, grid, glen, w, h, 119, 4)
+        _cr = meter(&mut st, grid, glen, w, h, 13, 1)
+        _lf = meter(&mut st, grid, glen, w, h, 10, 1)
+        _k = meter(&mut st, grid, glen, w, h, 107, 1)
+        if term_leer_cp(grid, glen, w, 0, 1) != 107
+            23
+        else
+            # Un cambio de color en la última columna no cancela el salto.
+            _l3 = st.limpiar_pantalla(grid, glen, w, h)
+            _e3 = meter(&mut st, grid, glen, w, h, 97, 4)
+            _esc = meter(&mut st, grid, glen, w, h, 27, 1)
+            _cor = meter(&mut st, grid, glen, w, h, 91, 1)
+            _cero = meter(&mut st, grid, glen, w, h, 48, 1)
+            _m = meter(&mut st, grid, glen, w, h, 109, 1)
+            _ee = meter(&mut st, grid, glen, w, h, 101, 1)
+            if term_leer_cp(grid, glen, w, 3, 0) != 100
+                24
+            elsif term_leer_cp(grid, glen, w, 0, 1) != 101
+                25
+            else
+                # Al final de la pantalla, desplaza.
+                _l4 = st.limpiar_pantalla(grid, glen, w, h)
+                _e4 = meter(&mut st, grid, glen, w, h, 97, 4)
+                _b4 = meter(&mut st, grid, glen, w, h, 98, 1)
+                _b5 = meter(&mut st, grid, glen, w, h, 98, 3)
+                _c4 = meter(&mut st, grid, glen, w, h, 99, 4)
+                _d1 = meter(&mut st, grid, glen, w, h, 100, 1)
+                if term_leer_cp(grid, glen, w, 0, 0) != 98
+                    26
+                elsif term_leer_cp(grid, glen, w, 0, 2) != 100
+                    27
+                else
+                    retroceso()
+
+# El eco `\b \b` de linea::Lector borra a través del salto de fila.
+fn bsb(st: &mut Term, grid: Int, glen: Int, w: Int, h: Int) -> Int ! alloc
+    _a = meter(st, grid, glen, w, h, 8, 1)
+    _b = meter(st, grid, glen, w, h, 32, 1)
+    meter(st, grid, glen, w, h, 8, 1)
+
+fn retroceso() -> Int ! alloc
+    w = 4
+    h = 3
+    st = Term.new(w, h)
+    grid_buf = term_capa(w, h)
+    grid = bytes_ptr(grid_buf)
+    glen = w * h * celda_bytes()
+    _l = st.limpiar_pantalla(grid, glen, w, h)
+    # «abcde»: «abcd» en la fila 0 y «e» en la 1.
+    _e = meter(&mut st, grid, glen, w, h, 97, 5)
+    _x1 = bsb(&mut st, grid, glen, w, h)
+    _x2 = bsb(&mut st, grid, glen, w, h)
+    if term_leer_cp(grid, glen, w, 0, 1) != 32
+        30
+    elsif term_leer_cp(grid, glen, w, 3, 0) != 32
+        31
+    elsif term_leer_cp(grid, glen, w, 2, 0) != 99
+        32
+    else
+        # Y se vuelve a escribir en su sitio.
+        _f = meter(&mut st, grid, glen, w, h, 120, 1)
+        if term_leer_cp(grid, glen, w, 3, 0) != 120
+            33
+        else
+            # Con el salto pendiente borra la última columna, no la anterior.
+            _l2 = st.limpiar_pantalla(grid, glen, w, h)
+            _e2 = meter(&mut st, grid, glen, w, h, 97, 4)
+            _x3 = bsb(&mut st, grid, glen, w, h)
+            if term_leer_cp(grid, glen, w, 3, 0) != 32
+                34
+            elsif term_leer_cp(grid, glen, w, 2, 0) != 99
+                35
+            else
+                reflujo()
+
+fn cur_col(st: &mut Term) -> Int
+    term_cursor_col(st.cursor)
+
+fn cur_fila(st: &mut Term) -> Int
+    term_cursor_row(st.cursor)
+
+# Redimensionar rehace las líneas partidas por el salto automático.
+fn reflujo() -> Int ! alloc
+    st = Term.new(4, 3)
+    g1 = term_capa(4, 3)
+    p1 = bytes_ptr(g1)
+    l1 = 4 * 3 * celda_bytes()
+    _e = meter(&mut st, p1, l1, 4, 3, 97, 6)
+    # «abcdef» en 4 columnas: «abcd» / «ef», cursor en (2,1).
+    g2 = st.redimensionar(p1, l1, 4, 3, 8, 3)
+    p2 = bytes_ptr(g2)
+    l2 = 8 * 3 * celda_bytes()
+    if term_leer_cp(p2, l2, 8, 4, 0) != 101
+        40
+    elsif term_leer_cp(p2, l2, 8, 0, 1) != 32
+        41
+    elsif cur_col(&mut st) != 6 || cur_fila(&mut st) != 0
+        42
+    else
+        # Más estrecha que el texto: «ab» sube al historial.
+        g3 = st.redimensionar(p2, l2, 8, 3, 2, 3)
+        p3 = bytes_ptr(g3)
+        l3 = 2 * 3 * celda_bytes()
+        if term_leer_cp(p3, l3, 2, 0, 0) != 99 || term_leer_cp(p3, l3, 2, 1, 1) != 102
+            43
+        elsif cur_col(&mut st) != 0 || cur_fila(&mut st) != 2
+            44
+        else
+            # Y al ensanchar vuelve del historial entera.
+            g4 = st.redimensionar(p3, l3, 2, 3, 8, 3)
+            p4 = bytes_ptr(g4)
+            l4 = 8 * 3 * celda_bytes()
+            if term_leer_cp(p4, l4, 8, 0, 0) != 97 || term_leer_cp(p4, l4, 8, 5, 0) != 102
+                45
+            elsif cur_col(&mut st) != 6 || cur_fila(&mut st) != 0
+                46
+            else
+                # Lo escrito después sigue en su sitio.
+                _x = meter(&mut st, p4, l4, 8, 3, 120, 1)
+                if term_leer_cp(p4, l4, 8, 6, 0) != 120
+                    47
+                else
+                    reflujo_saltos()
+
+# Un salto de línea explícito no se une al ensanchar, y el salto pendiente
+# de la última columna se convierte en la posición siguiente.
+fn reflujo_saltos() -> Int ! alloc
+    st = Term.new(4, 3)
+    g1 = term_capa(4, 3)
+    p1 = bytes_ptr(g1)
+    l1 = 4 * 3 * celda_bytes()
+    _a = meter(&mut st, p1, l1, 4, 3, 97, 2)
+    _cr = meter(&mut st, p1, l1, 4, 3, 13, 1)
+    _lf = meter(&mut st, p1, l1, 4, 3, 10, 1)
+    _b = meter(&mut st, p1, l1, 4, 3, 99, 4)
+    # «ab» / «cdef» con el salto pendiente en (3,1).
+    g2 = st.redimensionar(p1, l1, 4, 3, 8, 3)
+    p2 = bytes_ptr(g2)
+    l2 = 8 * 3 * celda_bytes()
+    if term_leer_cp(p2, l2, 8, 2, 0) != 32 || term_leer_cp(p2, l2, 8, 0, 1) != 99
+        50
+    elsif cur_col(&mut st) != 4 || cur_fila(&mut st) != 1 || st.wrap != 0
+        51
+    else
+        # Y al volver a 4 columnas el salto vuelve a quedar pendiente.
+        g3 = st.redimensionar(p2, l2, 8, 3, 4, 3)
+        p3 = bytes_ptr(g3)
+        l3 = 4 * 3 * celda_bytes()
+        _y = meter(&mut st, p3, l3, 4, 3, 121, 1)
+        if cur_fila(&mut st) != 2 || term_leer_cp(p3, l3, 4, 0, 2) != 121
+            52
+        else
+            0

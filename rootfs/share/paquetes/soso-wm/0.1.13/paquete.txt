@@ -1,0 +1,7 @@
+SOSOPKG v1
+nombre=soso-wm
+version=0.1.13
+abi=1
+destino=sistema
+f 146f037a7f0b87b2c3519540dea78be99d1bd14318d566ffda827b3041a5a0df 157928 bin/soso-mono
+f 616f22db2cbf497dca9f64f458143c86bd21ff65a10c9baf605f31820bcd97f2 879840 bin/soso-wm

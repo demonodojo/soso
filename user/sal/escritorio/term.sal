@@ -43,6 +43,17 @@ struct Term
     hist_head: Int
     # Última fila sucia cuando `dirty >= 0`: las sucias son `dirty..=dirty_hasta`.
     dirty_hasta: Int
+    # Salto de línea diferido (DECAWM de VT100/xterm): tras escribir en la
+    # última columna el cursor se queda en ella con `wrap = 1`, y es el
+    # siguiente carácter imprimible el que baja de línea. Así un texto que
+    # llena la fila justa no deja una línea vacía detrás, y `\r\n` tras él
+    # tampoco.
+    wrap: Int
+    # Un byte por fila de pantalla (`cont`) y por ranura del historial
+    # (`hist_cont`): 1 si la fila sigue a la anterior por un salto automático.
+    # Con eso `redimensionar` rehace las líneas lógicas al ancho nuevo.
+    cont: Bytes
+    hist_cont: Bytes
 
 init Term(cols: Int, rows: Int) ! alloc
     csi = list_new[Int]()
@@ -53,13 +64,14 @@ init Term(cols: Int, rows: Int) ! alloc
     hw = cols * celda_bytes()
     hist = bytes_new(term_hist_cap() * hw)
     Term(cols, rows, 0, col_default_fg(), col_default_bg(), 0, 0, 0, 0,
-         csi, utf8_inicio(), -1, hist, cols, term_hist_cap(), 0, 0)
+         csi, utf8_inicio(), -1, hist, cols, term_hist_cap(), 0, 0, 0,
+         bytes_ceros(max(rows, 1)), bytes_ceros(term_hist_cap()))
 
 method Term.csi_param(&self, i: Int) -> Int
     list_get(&self.csi, i)
 
 method Term.set_csi_param(&mut self, i: Int, v: Int) -> Int
-    list_set(&mut self.csi, i, v)
+    list_set(self.csi, i, v)
     0
 
 # `dirty`: -2 = nada, -1 = todo, >= 0 = filas `dirty..=dirty_hasta`.
@@ -80,17 +92,48 @@ fn term_capa(w: Int, h: Int) -> Bytes ! alloc
     b = bytes_new(w * h * celda_bytes())
     ptr = bytes_ptr(b)
     len = w * h * celda_bytes()
-    v = bytes_view_mem(ptr, len)
+    _f = term_filas_blanco(ptr, len, w, 0, h)
+    b
+
+# Rellena con celdas en blanco las filas `r0..r0+n`: la primera celda a mano y
+# el resto duplicando lo ya escrito con `bytes_copy` (memcpy).
+fn term_filas_blanco(ptr: Int, len: Int, w: Int, r0: Int, n: Int) -> Int ! alloc
+    if w > 0 && n > 0
+        v = bytes_view_mem(ptr, len)
+        base = term_idx(w, 0, r0)
+        _cp = bytes_set_u32(v, base, 32)
+        _fg = bytes_set_u8(v, base + 4, u8(col_default_fg()))
+        _bg = bytes_set_u8(v, base + 5, u8(col_default_bg()))
+        _at = bytes_set_u8(v, base + 6, 0)
+        _rs = bytes_set_u8(v, base + 7, 0)
+        hecho = celda_bytes()
+        total = w * n * celda_bytes()
+        while hecho < total
+            k = min(hecho, total - hecho)
+            bytes_copy(v, base + hecho, v, base, k)
+            hecho = hecho + k
+    0
+
+# `bytes_new` no pone la memoria a cero: los indicadores de continuación sí
+# lo necesitan, o se unen filas que nunca estuvieron juntas.
+fn bytes_ceros(n: Int) -> Bytes ! alloc
+    b = bytes_new(n)
     i = 0
-    while i < w * h
-        off = i * celda_bytes()
-        _cp = bytes_set_u32(v, off, 32)
-        _fg = bytes_set_u8(v, off + 4, u8(col_default_fg()))
-        _bg = bytes_set_u8(v, off + 5, u8(col_default_bg()))
-        _at = bytes_set_u8(v, off + 6, 0)
-        _rs = bytes_set_u8(v, off + 7, 0)
+    while i < n
+        _z = bytes_set_u8(b, i, 0)
         i = i + 1
     b
+
+method Term.cont_de(&self, row: Int) -> Int
+    if row >= 0 && row < bytes_len(self.cont)
+        bytes_get_u8(self.cont, row)
+    else
+        0
+
+method Term.fijar_cont(&mut self, row: Int, v: Int) -> Int
+    if row >= 0 && row < bytes_len(self.cont)
+        _s = bytes_set_u8(self.cont, row, u8(v))
+    0
 
 fn term_idx(w: Int, col: Int, row: Int) -> Int
     (row * w + col) * celda_bytes()
@@ -174,8 +217,10 @@ method Term.limpiar_pantalla(&mut self, ptr: Int, len: Int, w: Int, h: Int) -> I
             _t = term_escribir(ptr, len, w, col, row, 32, col_default_fg(), col_default_bg(), 0)
             col = col + 1
         _m = self.marcar_fila(row)
+        _c = self.fijar_cont(row, 0)
         row = row + 1
     self.cursor = 0
+    self.wrap = 0
     0
 
 fn term_fila_copiar(dst: Int, dlen: Int, dw: Int, drow: Int, src: Int, slen: Int, sw: Int, srow: Int, cols: Int) -> Int ! alloc
@@ -193,7 +238,9 @@ method Term.hist_push(&mut self, ptr: Int, len: Int, w: Int, row: Int) -> Int ! 
     hw = self.hist_w
     slot = mod_pos(self.hist_head, self.hist_cap)
     hlen = self.hist_cap * hw * celda_bytes()
-    _c = term_fila_copiar(bytes_ptr(self.hist), hlen, hw, slot, ptr, len, w, row, w)
+    _c = term_fila_copiar(bytes_ptr(self.hist), hlen, hw, slot, ptr, len, w, row, min(w, hw))
+    cv = self.cont_de(row)
+    _hc = bytes_set_u8(self.hist_cont, slot, u8(cv))
     self.hist_head = self.hist_head + 1
     0
 
@@ -203,7 +250,9 @@ method Term.scroll(&mut self, ptr: Int, len: Int, w: Int, h: Int) -> Int ! alloc
     while row < h
         _cp = term_fila_copiar(ptr, len, w, row - 1, ptr, len, w, row, w)
         _m = self.marcar_fila(row - 1)
+        _c = self.fijar_cont(row - 1, self.cont_de(row))
         row = row + 1
+    _c0 = self.fijar_cont(h - 1, 0)
     col = 0
     lr = h - 1
     while col < w
@@ -212,39 +261,151 @@ method Term.scroll(&mut self, ptr: Int, len: Int, w: Int, h: Int) -> Int ! alloc
     _ml = self.marcar_fila(lr)
     0
 
-method Term.redimensionar(&mut self, ptr: Int, len: Int, ow: Int, oh: Int, nw: Int, nh: Int) -> Bytes ! alloc
+# Dirección de la fila global `g` antes de redimensionar: primero las `nh`
+# ranuras usadas del historial (de la más vieja a la más nueva) y después las
+# filas de pantalla. Todas miden `w` celdas.
+method Term.fila_dir(&self, ptr: Int, w: Int, nh: Int, g: Int) -> Int
+    if g < nh
+        ini = 0
+        if self.hist_head > self.hist_cap
+            ini = mod_pos(self.hist_head, self.hist_cap)
+        slot = mod_pos(ini + g, self.hist_cap)
+        bytes_ptr(self.hist) + term_idx(w, 0, slot)
+    else
+        ptr + term_idx(w, 0, g - nh)
+
+method Term.cont_global(&self, nh: Int, g: Int) -> Int
+    if g < nh
+        ini = 0
+        if self.hist_head > self.hist_cap
+            ini = mod_pos(self.hist_head, self.hist_cap)
+        bytes_get_u8(self.hist_cont, mod_pos(ini + g, self.hist_cap))
+    else
+        self.cont_de(g - nh)
+
+# Celdas con contenido de una fila: hasta la última que no es un espacio en
+# blanco con los colores por defecto.
+fn term_fila_largo(dir: Int, w: Int) -> Int ! alloc
+    v = bytes_view_mem(dir, w * celda_bytes())
+    n = w
+    seguir = 1
+    while n > 0 && seguir != 0
+        o = (n - 1) * celda_bytes()
+        blanco = 0
+        if bytes_get_u32(v, o) == 32 && bytes_get_u8(v, o + 5) == col_default_bg() && bytes_get_u8(v, o + 6) == 0
+            blanco = 1
+        if blanco != 0
+            n = n - 1
+        else
+            seguir = 0
+    n
+
+# Cambia el tamaño rehaciendo las líneas: las filas unidas por un salto
+# automático (`cont`) son una sola línea lógica, que se vuelve a partir con el
+# ancho nuevo, también las del historial. Al estrechar, lo que no cabe arriba
+# pasa al historial; al ensanchar o crecer vuelve de él. El cursor sigue en el
+# mismo carácter. Las filas en blanco por debajo del cursor no se conservan.
+method Term.redimensionar(&mut self, ptr: Int, len: Int, ow: Int, oh: Int, nw0: Int, nh0: Int) -> Bytes ! alloc
+    nw = max(nw0, 1)
+    nh = max(nh0, 1)
+    cb = celda_bytes()
+    hn = 0
+    if self.hist_w == ow
+        hn = min(self.hist_head, self.hist_cap)
+    total = hn + oh
+    pos = self.cursor
+    cc = min(term_cursor_col(pos), max(ow - 1, 0))
+    cr = hn + min(term_cursor_row(pos), max(oh - 1, 0))
+    pend = self.wrap
+    # Última fila que se conserva: la del cursor o la última con algo debajo.
+    ultima = cr
+    g = total - 1
+    while g > cr
+        if term_fila_largo(self.fila_dir(ptr, ow, hn, g), ow) > 0
+            ultima = g
+            g = cr
+        else
+            g = g - 1
+    # Destino provisional: cota de filas = filas de origen × ceil(ow / nw) + 1.
+    por_fila = (ow + nw - 1) / nw
+    cap = (ultima + 1) * max(por_fila, 1) + 1
+    dst_b = term_capa(nw, cap)
+    dp = bytes_ptr(dst_b)
+    dlen = nw * cap * cb
+    dv = bytes_view_mem(dp, dlen)
+    dcont = bytes_ceros(cap)
+    ncr = 0
+    ncc = 0
+    nwrap = 0
+    dr = 0
+    r = 0
+    while r <= ultima && ow > 0
+        e = r
+        while e + 1 <= ultima && self.cont_global(hn, e + 1) != 0
+            e = e + 1
+        largo = (e - r) * ow + term_fila_largo(self.fila_dir(ptr, ow, hn, e), ow)
+        filas = max((largo + nw - 1) / nw, 1)
+        if cr >= r && cr <= e
+            off = (cr - r) * ow + cc + pend
+            if pend != 0 && off > 0 && mod_pos(off, nw) == 0
+                ncr = dr + off / nw - 1
+                ncc = nw - 1
+                nwrap = 1
+            else
+                ncr = dr + off / nw
+                ncc = mod_pos(off, nw)
+            filas = max(filas, ncr - dr + 1)
+        # Copia por tramos que no cruzan fila ni en el origen ni en el destino.
+        k = 0
+        while k < largo
+            so = mod_pos(k, ow)
+            do = mod_pos(k, nw)
+            tramo = min(min(ow - so, nw - do), largo - k)
+            sv = bytes_view_mem(self.fila_dir(ptr, ow, hn, r + k / ow), ow * cb)
+            bytes_copy(dv, term_idx(nw, do, dr + k / nw), sv, so * cb, tramo * cb)
+            k = k + tramo
+        j = 1
+        while j < filas
+            _c = bytes_set_u8(dcont, dr + j, 1)
+            j = j + 1
+        dr = dr + filas
+        r = e + 1
+    n = dr
+    ini = max(n - nh, 0)
+    if ncr < ini
+        ini = ncr
+    # Pantalla nueva.
     newb = term_capa(nw, nh)
     newp = bytes_ptr(newb)
-    nlen = nw * nh * celda_bytes()
-    mr = min(oh, nh)
-    mc = min(ow, nw)
-    row = 0
-    while row < mr
-        if mc > 0
-            _cp = term_fila_copiar(newp, nlen, nw, row, ptr, len, ow, row, mc)
-        row = row + 1
-    row = 0
-    while row < nh
-        col = 0
-        while col < nw
-            if row >= mr
-                _t = term_escribir(newp, nlen, nw, col, row, 32, col_default_fg(), col_default_bg(), 0)
-            if row < mr
-                if col >= mc
-                    _t2 = term_escribir(newp, nlen, nw, col, row, 32, col_default_fg(), col_default_bg(), 0)
-            col = col + 1
-        row = row + 1
+    nlen = nw * nh * cb
+    nv = bytes_view_mem(newp, nlen)
+    vis = min(n - ini, nh)
+    if vis > 0
+        bytes_copy(nv, 0, dv, term_idx(nw, 0, ini), vis * nw * cb)
+    self.cont = bytes_ceros(nh)
+    q = 0
+    while q < vis
+        _c = bytes_set_u8(self.cont, q, bytes_get_u8(dcont, ini + q))
+        q = q + 1
+    # Historial nuevo con el ancho nuevo: las filas por encima de la pantalla.
+    hcap = self.hist_cap
+    self.hist = bytes_new(hcap * nw * cb)
+    self.hist_cont = bytes_ceros(hcap)
+    hdesde = max(ini - hcap, 0)
+    hcuantas = ini - hdesde
+    if hcuantas > 0
+        hv = bytes_view_mem(bytes_ptr(self.hist), hcap * nw * cb)
+        bytes_copy(hv, 0, dv, term_idx(nw, 0, hdesde), hcuantas * nw * cb)
+        q = 0
+        while q < hcuantas
+            _c = bytes_set_u8(self.hist_cont, q, bytes_get_u8(dcont, hdesde + q))
+            q = q + 1
+    self.hist_head = hcuantas
+    self.hist_w = nw
     self.cols = nw
     self.rows = nh
-    self.hist_w = nw
-    pos = self.cursor
-    nc = min(term_cursor_col(pos), nw - 1)
-    nr = min(term_cursor_row(pos), nh - 1)
-    if nw <= 0
-        nc = 0
-    if nh <= 0
-        nr = 0
-    self.cursor = term_pack_cursor(nc, nr)
+    self.cursor = term_pack_cursor(ncc, ncr - ini)
+    self.wrap = nwrap
     self.dirty = -1
     newb
 
@@ -255,6 +416,7 @@ method Term.nueva_linea(&mut self, ptr: Int, len: Int, w: Int, h: Int, col: Int,
     if nr >= h
         nr = h - 1
     self.cursor = term_pack_cursor(0, nr)
+    _c = self.fijar_cont(nr, 0)
     0
 
 method Term.borrar_linea(&mut self, ptr: Int, len: Int, w: Int, h: Int, row: Int, mode: Int) -> Int ! alloc
@@ -329,6 +491,10 @@ method Term.csi_fin(&mut self, ptr: Int, len: Int, w: Int, h: Int, cmd: Int) -> 
         self.csi_n = 0
         self.mode = 0
         return 0
+    # Los colores (`m`) no mueven el cursor ni cancelan el salto pendiente:
+    # `ls` en color cierra cada nombre con `ESC [ 0 m`.
+    if cmd != 109
+        self.wrap = 0
     if cmd == 72
         if self.csi_n >= 2
             self.cursor = term_pack_cursor(self.csi_param(1) - 1, self.csi_param(0) - 1)
@@ -430,22 +596,53 @@ method Term.put_cp(&mut self, ptr: Int, len: Int, w: Int, h: Int, cp: Int) -> In
     if cp == 13
         self.cursor = term_pack_cursor(0, row)
     if cp == 8
-        nc = 0
-        if col > 0
-            nc = col - 1
-            _t = term_escribir(ptr, len, w, nc, row, 32, fg, bg, attr)
-            _m = self.marcar_fila(row)
-        self.cursor = term_pack_cursor(nc, row)
+        # Retroceso (borra, como el eco `\b \b` de linea::Lector). Con el
+        # salto pendiente el cursor ya está sobre el último carácter escrito;
+        # en la columna 0 sube al final de la fila anterior, para borrar una
+        # línea que ha pasado de fila.
+        nc = col
+        nr = row
+        borra = 1
+        if self.wrap == 0
+            if col > 0
+                nc = col - 1
+            elsif row > 0
+                nc = w - 1
+                nr = row - 1
+            else
+                borra = 0
+        if borra != 0
+            _t = term_escribir(ptr, len, w, nc, nr, 32, fg, bg, attr)
+            _m = self.marcar_fila(nr)
+        self.cursor = term_pack_cursor(nc, nr)
     if cp == 9
-        nc = col + 8 - mod_pos(col, 8)
+        nc = min(col + 8 - mod_pos(col, 8), w - 1)
         self.cursor = term_pack_cursor(nc, row)
-    if cp != 10
-        if cp != 13
-            if cp != 8
-                if cp != 9
-                    _t = term_escribir(ptr, len, w, col, row, cp, fg, bg, attr)
-                    _m = self.marcar_fila(row)
-                    self.cursor = term_pack_cursor(col + 1, row)
+    imprimible = 1
+    if cp == 10
+        imprimible = 0
+    if cp == 13
+        imprimible = 0
+    if cp == 8
+        imprimible = 0
+    if cp == 9
+        imprimible = 0
+    if imprimible == 0
+        self.wrap = 0
+    else
+        if self.wrap != 0
+            _n = self.nueva_linea(ptr, len, w, h, col, row)
+            self.wrap = 0
+            _c = self.fijar_cont(term_cursor_row(self.cursor), 1)
+            pos = self.cursor
+            col = term_cursor_col(pos)
+            row = term_cursor_row(pos)
+        _t = term_escribir(ptr, len, w, col, row, cp, fg, bg, attr)
+        _m = self.marcar_fila(row)
+        if col + 1 >= w
+            self.wrap = 1
+        else
+            self.cursor = term_pack_cursor(col + 1, row)
     0
 
 method Term.feed_byte(&mut self, ptr: Int, len: Int, w: Int, h: Int, byte: Int) -> Int ! alloc

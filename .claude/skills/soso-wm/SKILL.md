@@ -244,6 +244,16 @@ mientras haya un cliente atascado. Con un kernel sin el syscall vuelve al tick f
 muerte del shell se sigue sondeando con `kill_pid` en cada despertar; el PTY sin nadie
 vivo al otro lado cuenta como listo.
 
+**Salto de línea y redimensionado de la terminal** (`term.sal`). El salto es diferido,
+como en xterm: tras la última columna el cursor se queda en ella con `wrap = 1` y baja
+el siguiente carácter imprimible (los colores `ESC[…m` no lo cancelan; mover el cursor
+sí). El retroceso con el salto pendiente borra la última columna y, en la columna 0, sube
+a la fila anterior (el eco `\b \b` de `linea::Lector`). `cont`/`hist_cont` marcan
+las filas que siguen a la anterior por un salto automático; `redimensionar` rehace con
+ellas las líneas lógicas al ancho nuevo, historial incluido (lo que no cabe sube al
+historial y vuelve al ensanchar). **`bytes_new` no pone a cero**: esos indicadores se
+crean con `bytes_ceros`, o se unen filas al azar. Pruebas en `tests/sal/escritorio/term.sal`.
+
 **La rejilla de una terminal se recorre con su tamaño** (`st.tab.term_cols/term_rows`),
 nunca con `wm_term_cols(ww, gw)`. `ww`/`wh` se leen de la cabecera del grupo, y una
 terminal que entra en otro grupo (`wm_integrar`) conserva su rejilla hasta que
