@@ -352,7 +352,41 @@ fn sombra_anillo(ptr: Int, len: Int, ancho: Int, alto: Int, stride_px: Int, bpp:
     _d = rellenar_rect_alfa(ptr, len, ancho, alto, stride_px, bpp, fmt, wx1, wy0, ex1, wy1, rgb, alfa)
     0
 
-fn copiar_rect(dptr: Int, dlen: Int, dstride_px: Int, sptr: Int, slen: Int, sstride_px: Int, bpp: Int, fmt: Int, dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int) -> Int ! alloc
+# Copia un rectángulo recortándolo contra los dos búferes: con x/y negativas
+# o un ancho que pasa del `stride`, una fila sin recortar se escribe en la
+# fila siguiente (una ventana que sale por la derecha aparecía por la
+# izquierda) o fuera del búfer.
+fn copiar_rect(dptr: Int, dlen: Int, dstride_px: Int, sptr: Int, slen: Int, sstride_px: Int, bpp: Int, fmt: Int, dx0: Int, dy0: Int, sx0: Int, sy0: Int, w0: Int, h0: Int) -> Int ! alloc
+    dx = dx0
+    dy = dy0
+    sx = sx0
+    sy = sy0
+    w = w0
+    h = h0
+    # Origen o destino por la izquierda / por arriba.
+    if dx < 0
+        sx = sx - dx
+        w = w + dx
+        dx = 0
+    if sx < 0
+        dx = dx - sx
+        w = w + sx
+        sx = 0
+    if dy < 0
+        sy = sy - dy
+        h = h + dy
+        dy = 0
+    if sy < 0
+        dy = dy - sy
+        h = h + sy
+        sy = 0
+    # Por la derecha / por abajo, en los dos búferes.
+    w = min(w, dstride_px - dx)
+    w = min(w, sstride_px - sx)
+    if dstride_px > 0 && bpp > 0
+        h = min(h, dlen / (dstride_px * bpp) - dy)
+    if sstride_px > 0 && bpp > 0
+        h = min(h, slen / (sstride_px * bpp) - sy)
     if w <= 0
         0
     else
