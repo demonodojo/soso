@@ -68,6 +68,8 @@ pub enum KeyOutput {
     None,
     /// Secuencia CSI (`ESC [` + este byte). Flechas: `A` arriba, `B` abajo.
     Csi(u8),
+    /// Secuencia `ESC [ n ~` (VT220): 2 Insert, 3 Supr, 5 RePág, 6 AvPág.
+    CsiTilde(u8),
 }
 
 /// Estado del traductor (shift, altgr, ctrl, tecla muerta).
@@ -178,6 +180,14 @@ impl KeymapState {
             0x50 => return KeyOutput::Csi(b'B'),
             0x4B => return KeyOutput::Csi(b'D'),
             0x4D => return KeyOutput::Csi(b'C'),
+            // Inicio/Fin y el bloque de edición (también el mapeo HID). Antes no
+            // generaban nada: ni el navegador ni un editor podían usarlas.
+            0x47 => return KeyOutput::Csi(b'H'),
+            0x4F => return KeyOutput::Csi(b'F'),
+            0x52 => return KeyOutput::CsiTilde(2),
+            0x53 => return KeyOutput::CsiTilde(3),
+            0x49 => return KeyOutput::CsiTilde(5),
+            0x51 => return KeyOutput::CsiTilde(6),
             // Esc (también HID 0x29). Sin esto no generaba nada y un editor
             // modal como salvi no podía salir del modo inserción.
             0x01 => return KeyOutput::Byte(0x1b),
@@ -453,6 +463,16 @@ pub fn output_bytes(out: KeyOutput, buf: &mut [u8]) -> usize {
             buf[1] = b'[';
             buf[2] = b;
             3
+        }
+        KeyOutput::CsiTilde(n) => {
+            if buf.len() < 4 || n > 9 {
+                return 0;
+            }
+            buf[0] = 0x1b;
+            buf[1] = b'[';
+            buf[2] = b'0' + n;
+            buf[3] = b'~';
+            4
         }
         KeyOutput::Char(c) => {
             let mut tmp = [0u8; 4];

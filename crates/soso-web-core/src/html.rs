@@ -10,8 +10,12 @@ use crate::decode::decode_entities;
 
 pub const TEXT_ALIGN_LEFT: u8 = 0;
 pub const TEXT_ALIGN_CENTER: u8 = 1;
+pub const TEXT_ALIGN_RIGHT: u8 = 2;
 
-pub const DEFAULT_PAGE_BG: u32 = 0xFF_10_12_18;
+/// Fondo y texto por defecto: los de cualquier navegador. Las páginas reales se
+/// diseñan sobre blanco; con el fondo oscuro de antes, un `color: #333` era ilegible.
+pub const DEFAULT_PAGE_BG: u32 = 0xFF_FF_FF_FF;
+pub const DEFAULT_TEXT_COLOR: u32 = 0xFF_20_21_24;
 
 /// Enlace numerado para navegación por teclado.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +49,7 @@ impl Default for GfxStyle {
     fn default() -> Self {
         Self {
             font_size: 16.0,
-            color: 0xFF_C8_D0_B0,
+            color: DEFAULT_TEXT_COLOR,
             margin_top: 0.0,
             margin_bottom: 4.0,
             background_color: 0,
@@ -137,7 +141,6 @@ fn tag_default_style(tag: &str) -> GfxStyle {
             }
             "pre" => {
                 st.font_size = 14.0;
-                st.color = 0xFF_E0_E8_D0;
             }
             "li" => {
                 st.margin_bottom = 2.0;
@@ -180,6 +183,8 @@ pub struct GfxImage {
     pub alt: String,
     pub width: u32,
     pub height: u32,
+    /// Enlace que la contiene (`<a><img></a>`): la imagen es clicable.
+    pub link: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,12 +224,31 @@ pub struct GfxDocument {
     pub images: Vec<GfxImage>,
     pub forms: Vec<GfxForm>,
     pub form_fields: Vec<GfxFormField>,
+    /// URLs absolutas de los `<link rel="stylesheet">`, en orden de aparición.
+    pub stylesheet_urls: Vec<String>,
 }
+
+/// Máximo de hojas de estilo externas que se cargan por página.
+pub const MAX_EXTERNAL_CSS: usize = 8;
 
 const GFX_SKIP_TAGS: &[&str] = &["script", "head", "noscript", "template"];
 
 /// Parsea HTML en bloques con enlaces resueltos para layout en píxeles.
+///
+/// Sólo usa las hojas de estilo internas; para cargar también las de
+/// `<link rel="stylesheet">` usa [`parse_gfx_document_con_css`].
 pub fn parse_gfx_document(html: &str, base_url: &str) -> GfxDocument {
+    parse_gfx_document_con_css(html, base_url, &mut |_| None)
+}
+
+/// Como [`parse_gfx_document`], pidiendo a `cargar_css` el texto de cada hoja
+/// externa (URL absoluta). Todas las hojas se suman en orden de documento: antes
+/// cada `<style>` sustituía al anterior y sólo valía el último.
+pub fn parse_gfx_document_con_css(
+    html: &str,
+    base_url: &str,
+    cargar_css: &mut dyn FnMut(&str) -> Option<String>,
+) -> GfxDocument {
     let tokens = tokenize(html);
     let mut ctx = GfxCtx::new(base_url);
     let mut i = 0;
@@ -233,20 +257,32 @@ pub fn parse_gfx_document(html: &str, base_url: &str) -> GfxDocument {
             Token::Text(t) => ctx.push_text(t),
             Token::TagOpen { name, attrs, self_closing } => {
                 let tag = name.to_ascii_lowercase();
-                if GFX_SKIP_TAGS.contains(&tag.as_str()) {
-                    ctx.skip_depth += 1;
+                if tag == "link" {
+                    ctx.handle_link(attrs, cargar_css);
                 } else if tag == "style" {
                     ctx.in_style = true;
                     ctx.style_buf.clear();
                 } else if tag == "title" {
                     ctx.in_title = true;
                     ctx.title_buf.clear();
+                } else if tag == "head" {
+                    ctx.skip_depth += 1;
+                    ctx.in_head = true;
+                } else if GFX_SKIP_TAGS.contains(&tag.as_str()) {
+                    ctx.skip_depth += 1;
+                } else if tag == "body" && ctx.in_head {
+                    // `<body>` sin `</head>`: el head acaba aquí.
+                    ctx.skip_depth = ctx.skip_depth.saturating_sub(1);
+                    ctx.in_head = false;
+                    ctx.open_block(&tag, attrs);
                 } else if tag == "br" || *self_closing && tag == "br" {
                     ctx.push_inline_text("\n");
                 } else if tag == "a" {
                     ctx.in_anchor = true;
                     ctx.anchor_href = attr_value(attrs, "href");
                     ctx.anchor_text.clear();
+                    ctx.anchor_ws = ctx.ws_tras_ultimo;
+                    ctx.anchor_img = false;
                 } else if tag == "form" {
                     ctx.open_form(attrs);
                 } else if tag == "input" || *self_closing && tag == "input" {
@@ -259,27 +295,31 @@ pub fn parse_gfx_document(html: &str, base_url: &str) -> GfxDocument {
                     ctx.handle_button(attrs, "");
                 } else if tag == "img" || *self_closing && tag == "img" {
                     ctx.handle_img(attrs);
+                } else if tag == "hr" {
+                    // Elemento vacío: con o sin `/>` no debe quedar abierto.
+                    ctx.open_block("hr", attrs);
+                    ctx.close_block("hr");
                 } else if BLOCK_TAGS.contains(&tag.as_str()) || heading_tag(&tag) || tag == "body" {
                     ctx.open_block(&tag, attrs);
+                    if tag == "pre" {
+                        ctx.pre_depth += 1;
+                    }
                     if tag == "li" {
                         ctx.push_inline_text("• ");
                     }
                 }
-                if *self_closing && tag == "hr" {
-                    ctx.open_block("hr", attrs);
-                    ctx.push_inline_text("────────────────");
-                    ctx.close_block("hr");
-                }
             }
             Token::TagClose { name } => {
                 let tag = name.to_ascii_lowercase();
-                if GFX_SKIP_TAGS.contains(&tag.as_str()) && ctx.skip_depth > 0 {
+                if tag == "head" && ctx.in_head {
+                    ctx.skip_depth = ctx.skip_depth.saturating_sub(1);
+                    ctx.in_head = false;
+                } else if GFX_SKIP_TAGS.contains(&tag.as_str()) && ctx.skip_depth > 0 {
                     ctx.skip_depth -= 1;
                 } else if tag == "style" {
                     ctx.in_style = false;
-                    ctx.full_sheet = parse_stylesheet_full(&ctx.style_buf);
-                    ctx.css_rules = parse_stylesheet(&ctx.style_buf);
-                    ctx.style_buf.clear();
+                    let css = core::mem::take(&mut ctx.style_buf);
+                    ctx.add_css(&css);
                 } else if tag == "title" {
                     ctx.in_title = false;
                     let t = ctx.title_buf.trim().to_string();
@@ -294,6 +334,9 @@ pub fn parse_gfx_document(html: &str, base_url: &str) -> GfxDocument {
                 } else if tag == "a" {
                     ctx.close_anchor();
                 } else if BLOCK_TAGS.contains(&tag.as_str()) || heading_tag(&tag) || tag == "body" {
+                    if tag == "pre" {
+                        ctx.pre_depth = ctx.pre_depth.saturating_sub(1);
+                    }
                     ctx.close_block(&tag);
                 }
             }
@@ -320,6 +363,18 @@ struct GfxCtx<'a> {
     box_nodes: Vec<BoxNode>,
     box_stack: Vec<usize>,
     skip_depth: usize,
+    /// Hubo espacio en blanco tras el último texto (o antes del siguiente): sin
+    /// él, «<b>x</b>.» no debe dar «x .».
+    ws_tras_ultimo: bool,
+    /// Había espacio antes del `<a>` abierto.
+    anchor_ws: bool,
+    /// El `<a>` abierto contiene una imagen.
+    anchor_img: bool,
+    /// Lo siguiente que entre en `push_inline_text` se pega sin espacio.
+    pegar: bool,
+    in_head: bool,
+    pre_depth: usize,
+    stylesheet_urls: Vec<String>,
     in_style: bool,
     style_buf: String,
     in_title: bool,
@@ -338,8 +393,9 @@ struct GfxCtx<'a> {
 
 impl<'a> GfxCtx<'a> {
     fn new(base_url: &'a str) -> Self {
+        // Raíz = `<html>`; el `<body>` real cuelga de ella (ver `finish`).
         let body = BoxNode {
-            tag: String::from("body"),
+            tag: String::from("html"),
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
@@ -360,6 +416,13 @@ impl<'a> GfxCtx<'a> {
             box_nodes,
             box_stack: vec![0],
             skip_depth: 0,
+            ws_tras_ultimo: false,
+            anchor_ws: true,
+            anchor_img: false,
+            pegar: false,
+            in_head: false,
+            pre_depth: 0,
+            stylesheet_urls: Vec::new(),
             in_style: false,
             style_buf: String::new(),
             in_title: false,
@@ -377,34 +440,93 @@ impl<'a> GfxCtx<'a> {
         }
     }
 
+    fn add_css(&mut self, css: &str) {
+        let sheet = parse_stylesheet_full(css);
+        self.full_sheet.rules.extend(sheet.rules);
+        self.css_rules.extend(parse_stylesheet(css));
+    }
+
+    fn handle_link(
+        &mut self,
+        attrs: &[(String, String)],
+        cargar_css: &mut dyn FnMut(&str) -> Option<String>,
+    ) {
+        let rel = attr_value(attrs, "rel").unwrap_or_default().to_ascii_lowercase();
+        if !rel.split_whitespace().any(|r| r == "stylesheet") || rel.contains("alternate") {
+            return;
+        }
+        if let Some(media) = attr_value(attrs, "media") {
+            let m = media.to_ascii_lowercase();
+            if m.contains("print") && !m.contains("screen") && !m.contains("all") {
+                return;
+            }
+        }
+        let Some(href) = attr_value(attrs, "href").filter(|h| !h.trim().is_empty()) else {
+            return;
+        };
+        if self.stylesheet_urls.len() >= MAX_EXTERNAL_CSS {
+            return;
+        }
+        let url = resolve_url(self.base_url, &href);
+        self.stylesheet_urls.push(url.clone());
+        if let Some(css) = cargar_css(&url) {
+            self.add_css(&css);
+        }
+    }
+
     fn push_text(&mut self, raw: &str) {
         if self.in_style {
             self.style_buf.push_str(raw);
             return;
         }
         if self.in_textarea {
-            self.textarea_value.push_str(raw);
+            self.textarea_value.push_str(&decode_entities(raw));
+            return;
+        }
+        if self.in_title {
+            let t = collapse_ws(&decode_entities(raw));
+            if !t.is_empty() {
+                self.title_buf.push_str(&t);
+                self.title_buf.push(' ');
+            }
             return;
         }
         if self.skip_depth > 0 {
             return;
         }
         let text = decode_entities(raw);
+        if self.pre_depth > 0 && !self.in_anchor {
+            // `<pre>`: se conservan los saltos; cada línea va como texto aparte.
+            let mut first = true;
+            for line in text.trim_matches('\n').split('\n') {
+                if !first {
+                    self.push_inline_text("\n");
+                }
+                first = false;
+                let l = line.replace('\t', "    ");
+                if !l.trim().is_empty() {
+                    self.push_inline_text(&l);
+                }
+            }
+            return;
+        }
         let collapsed = collapse_ws(&text);
+        let hubo_ws = self.ws_tras_ultimo || text.starts_with(es_espacio);
         if collapsed.is_empty() {
+            self.ws_tras_ultimo = hubo_ws || !text.is_empty();
             return;
         }
-        if self.in_title {
-            self.title_buf.push_str(&collapsed);
-            self.title_buf.push(' ');
-            return;
-        }
+        self.ws_tras_ultimo = text.ends_with(es_espacio);
         if self.in_anchor {
+            if hubo_ws && !self.anchor_text.is_empty() {
+                self.anchor_text.push(' ');
+            }
             self.anchor_text.push_str(&collapsed);
-            self.anchor_text.push(' ');
             return;
         }
+        self.pegar = !hubo_ws;
         self.push_inline_text(&collapsed);
+        self.pegar = false;
     }
 
     fn push_inline_text(&mut self, text: &str) {
@@ -415,15 +537,15 @@ impl<'a> GfxCtx<'a> {
         if let Some(GfxInline::Text(last)) = block.inlines.last_mut() {
             if text == "\n" {
                 last.push('\n');
-                return;
+            } else {
+                if !self.pegar && !last.ends_with('\n') && !last.is_empty() {
+                    last.push(' ');
+                }
+                last.push_str(text);
             }
-            if !last.ends_with('\n') && !last.is_empty() {
-                last.push(' ');
-            }
-            last.push_str(text);
-            return;
+        } else {
+            block.inlines.push(GfxInline::Text(text.to_string()));
         }
-        block.inlines.push(GfxInline::Text(text.to_string()));
         self.box_push_text(text);
     }
 
@@ -431,18 +553,23 @@ impl<'a> GfxCtx<'a> {
         let Some(&idx) = self.box_stack.last() else {
             return;
         };
-        if text == "\n" {
-            return;
-        }
+        let pegar = self.pegar;
         let node = &mut self.box_nodes[idx];
         if let Some(BoxChild::Text(last)) = node.children.last_mut() {
-            if !last.ends_with('\n') && !last.is_empty() {
+            if !pegar && text != "\n" && !last.ends_with('\n') && !last.is_empty() {
                 last.push(' ');
             }
             last.push_str(text);
             return;
         }
-        node.children.push(BoxChild::Text(text.to_string()));
+        // Tras un enlace o una imagen, el espacio del original va delante para
+        // que el layout sepa si separar. Un `<br>` también corta la línea.
+        let mut t = String::new();
+        if !pegar && text != "\n" && !node.children.is_empty() {
+            t.push(' ');
+        }
+        t.push_str(text);
+        node.children.push(BoxChild::Text(t));
     }
 
     fn ensure_flow_block(&mut self) {
@@ -457,10 +584,52 @@ impl<'a> GfxCtx<'a> {
         }
     }
 
+    /// Etiqueta del bloque abierto más interno (sin contar la raíz).
+    fn top_tag(&self) -> Option<&str> {
+        if self.box_stack.len() <= 1 {
+            return None;
+        }
+        self.box_stack
+            .last()
+            .map(|&i| self.box_nodes[i].tag.as_str())
+    }
+
+    /// Cierres implícitos de HTML: un bloque cierra el `<p>` abierto, un `<li>`
+    /// cierra el `<li>` hermano, etc. Sin esto el árbol se iba anidando.
+    fn cierres_implicitos(&mut self, tag: &str) {
+        if self.top_tag() == Some("p") && tag != "body" {
+            self.close_block("p");
+        }
+        let hermanos: &[&str] = match tag {
+            "li" => &["li"],
+            "dt" | "dd" => &["dt", "dd"],
+            "tr" => &["tr", "td", "th"],
+            "td" | "th" => &["td", "th"],
+            _ => &[],
+        };
+        let limite: &[&str] = match tag {
+            "li" => &["ul", "ol"],
+            "dt" | "dd" => &["dl"],
+            "tr" | "td" | "th" => &["table"],
+            _ => &[],
+        };
+        while let Some(top) = self.top_tag() {
+            if limite.contains(&top) || !hermanos.contains(&top) {
+                break;
+            }
+            let t = top.to_string();
+            self.close_block(&t);
+            if tag != "tr" {
+                break;
+            }
+        }
+    }
+
     fn open_block(&mut self, tag: &str, attrs: &[(String, String)]) {
         if self.skip_depth > 0 {
             return;
         }
+        self.cierres_implicitos(tag);
         self.flush_current();
         let class = attr_value(attrs, "class").unwrap_or_default();
         let id = attr_value(attrs, "id").unwrap_or_default();
@@ -646,7 +815,11 @@ impl<'a> GfxCtx<'a> {
             alt,
             width,
             height,
+            link: self.in_anchor.then(|| self.links.len() + 1),
         });
+        if self.in_anchor {
+            self.anchor_img = true;
+        }
         self.ensure_flow_block();
         if let Some(block) = self.current.as_mut() {
             block.inlines.push(GfxInline::Image { idx });
@@ -668,9 +841,15 @@ impl<'a> GfxCtx<'a> {
             }
         }
         self.flush_current();
-        if self.box_stack.len() > 1 {
-            self.box_stack.pop();
-        }
+        // Se cierra hasta el bloque abierto con esa etiqueta; un cierre huérfano
+        // (`</p>` sin `<p>`) no desmonta el padre.
+        let Some(pos) = self.box_stack[1..]
+            .iter()
+            .rposition(|&i| self.box_nodes[i].tag == tag)
+        else {
+            return;
+        };
+        self.box_stack.truncate(pos + 1);
     }
 
     fn close_anchor(&mut self) {
@@ -681,7 +860,11 @@ impl<'a> GfxCtx<'a> {
             return;
         }
         if let Some(href) = self.anchor_href.take() {
-            let text = if self.anchor_text.trim().is_empty() {
+            // Un enlace que sólo es una imagen no lleva rótulo: la imagen es el enlace.
+            let solo_imagen = self.anchor_text.trim().is_empty() && self.anchor_img;
+            let text = if solo_imagen {
+                String::new()
+            } else if self.anchor_text.trim().is_empty() {
                 href.clone()
             } else {
                 self.anchor_text.trim().to_string()
@@ -697,8 +880,9 @@ impl<'a> GfxCtx<'a> {
             if let Some(block) = self.current.as_mut() {
                 block.inlines.push(GfxInline::Link { idx });
             }
-            if let Some(&bi) = self.box_stack.last() {
-                self.box_nodes[bi].children.push(BoxChild::Link { idx });
+            if let Some(&bi) = self.box_stack.last().filter(|_| !solo_imagen) {
+                let espacio = self.anchor_ws;
+                self.box_nodes[bi].children.push(BoxChild::Link { idx, espacio });
             }
         }
         self.in_anchor = false;
@@ -717,6 +901,10 @@ impl<'a> GfxCtx<'a> {
 
     fn finish(mut self) -> GfxDocument {
         self.flush_current();
+        // Sin `<body>` explícito, la raíz hace de body para que `body { … }` aplique.
+        if !self.box_nodes.iter().skip(1).any(|n| n.tag == "body") {
+            self.box_nodes[0].tag = String::from("body");
+        }
         let boxes = BoxDocument {
             page_title: self.page_title.clone(),
             page_background: self.page_background,
@@ -737,6 +925,7 @@ impl<'a> GfxCtx<'a> {
             images: self.images,
             forms: self.forms,
             form_fields: self.form_fields,
+            stylesheet_urls: self.stylesheet_urls,
         }
     }
 }
@@ -748,12 +937,27 @@ pub fn layout_gfx_document(
     pad_x: f32,
 ) -> crate::gfx_layout::LayoutResult {
     crate::css::cascade_document(&mut doc.boxes, &doc.stylesheet, viewport_w);
-    if doc.boxes.page_background == 0 {
-        if let Some(body) = doc.boxes.node(doc.boxes.root) {
-            if body.style.background_color != 0 {
-                doc.page_background = body.style.background_color;
+    // Fondo de la página: el de `<html>`/`<body>` según la cascada; si no hay, el
+    // que dejó el parser (atributo o estilo antiguo) o el blanco por defecto.
+    let root = doc.boxes.root;
+    let mut fondo = 0u32;
+    if let Some(r) = doc.boxes.node(root) {
+        fondo = r.style.background_color;
+        if fondo == 0 {
+            for c in &r.children {
+                if let BoxChild::Element(i) = c {
+                    if let Some(n) = doc.boxes.node(*i) {
+                        if n.tag == "body" && n.style.background_color != 0 {
+                            fondo = n.style.background_color;
+                        }
+                    }
+                }
             }
         }
+    }
+    if fondo != 0 {
+        doc.page_background = fondo;
+        doc.boxes.page_background = fondo;
     }
     crate::gfx_layout::layout_tree(&doc.boxes, viewport_w, pad_x)
 }
@@ -961,11 +1165,17 @@ impl ReflowCtx {
     }
 }
 
+/// Espacio en blanco HTML (sin el de no separación).
+pub fn es_espacio(c: char) -> bool {
+    c.is_whitespace() && c != '\u{a0}'
+}
+
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
     for ch in s.chars() {
-        if ch.is_whitespace() {
+        // `&nbsp;` no es espacio colapsable: se conserva (y no parte línea).
+        if ch.is_whitespace() && ch != '\u{a0}' {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
@@ -975,7 +1185,7 @@ fn collapse_ws(s: &str) -> String {
             prev_space = false;
         }
     }
-    out.trim().to_string()
+    out.trim_matches(es_espacio).to_string()
 }
 
 fn attr_value(attrs: &[(String, String)], key: &str) -> Option<String> {
@@ -985,23 +1195,83 @@ fn attr_value(attrs: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-/// Resuelve URL relativa contra la base.
+/// Resuelve URL relativa contra la base (RFC 3986, lo habitual).
 pub fn resolve_url(base: &str, href: &str) -> String {
     let href = href.trim();
-    if href.starts_with("https://") || href.starts_with("http://") {
-        return href.to_string();
+    if href.is_empty() {
+        return quitar_fragmento(base).to_string();
     }
-    if href.starts_with('#') || href.is_empty() {
+    if let Some(p) = href.find(':') {
+        let esquema = &href[..p];
+        if !esquema.is_empty()
+            && esquema
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+            && !esquema.chars().next().unwrap().is_ascii_digit()
+        {
+            return href.to_string();
+        }
+    }
+    let base = quitar_fragmento(base);
+    let (esquema, resto) = match base.find("://") {
+        Some(p) => (&base[..p + 3], &base[p + 3..]),
+        None => ("", base),
+    };
+    let fin_host = resto.find(['/', '?']).unwrap_or(resto.len());
+    let host = &resto[..fin_host];
+    let ruta_base = &resto[fin_host..];
+    if let Some(r) = href.strip_prefix("//") {
+        let esq = if esquema.is_empty() { "https://" } else { esquema };
+        return format!("{esq}{r}");
+    }
+    if href.starts_with('#') {
         return base.to_string();
     }
-    if href.starts_with('/') {
-        if let Some(host) = base.strip_prefix("https://").and_then(|r| r.split('/').next()) {
-            return format!("https://{host}{href}");
-        }
-        return href.to_string();
+    if href.starts_with('?') {
+        let sin_q = ruta_base.split('?').next().unwrap_or("");
+        return format!("{esquema}{host}{sin_q}{href}");
     }
-    let base_dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
-    format!("{base_dir}/{href}")
+    let (ruta_href, cola) = match href.find(['?', '#']) {
+        Some(p) => (&href[..p], &href[p..]),
+        None => (href, ""),
+    };
+    let cola = cola.split('#').next().unwrap_or("");
+    let ruta = if ruta_href.starts_with('/') {
+        ruta_href.to_string()
+    } else {
+        let dir = ruta_base.split('?').next().unwrap_or("");
+        let dir = match dir.rfind('/') {
+            Some(p) => &dir[..=p],
+            None => "/",
+        };
+        format!("{dir}{ruta_href}")
+    };
+    format!("{esquema}{host}{}{cola}", normalizar_puntos(&ruta))
+}
+
+fn quitar_fragmento(u: &str) -> &str {
+    u.split('#').next().unwrap_or(u)
+}
+
+/// Quita los segmentos `.` y `..` de una ruta absoluta.
+fn normalizar_puntos(ruta: &str) -> String {
+    let mut segs: Vec<&str> = Vec::new();
+    let termina_en_dir = ruta.ends_with('/') || ruta.ends_with("/.") || ruta.ends_with("/..");
+    for seg in ruta.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&segs.join("/"));
+    if termina_en_dir && !segs.is_empty() {
+        out.push('/');
+    }
+    out
 }
 
 enum Token {
@@ -1030,9 +1300,38 @@ fn tokenize(html: &str) -> Vec<Token> {
                     continue;
                 }
             }
+            if bytes[i..].starts_with(b"<!") || bytes[i..].starts_with(b"<?") {
+                // DOCTYPE, CDATA o instrucción: se salta hasta `>`.
+                if let Some(end) = html[i..].find('>') {
+                    i += end + 1;
+                    continue;
+                }
+            }
             if let Some((tok, consumed)) = parse_tag(&html[i..]) {
-                out.push(tok);
                 i += consumed;
+                // Texto crudo: dentro de <script> y <style> un `<` no abre etiqueta
+                // (`if (a<b)` creaba etiquetas falsas, a veces un `<a` que abría enlace).
+                let crudo = match &tok {
+                    Token::TagOpen { name, self_closing: false, .. } => {
+                        let n = name.to_ascii_lowercase();
+                        if matches!(n.as_str(), "script" | "style" | "textarea" | "title") {
+                            Some(n)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                out.push(tok);
+                if let Some(n) = crudo {
+                    let cierre = format!("</{n}");
+                    let resto = &html[i..];
+                    let fin = buscar_sin_mayusculas(resto, &cierre).unwrap_or(resto.len());
+                    if fin > 0 {
+                        out.push(Token::Text(resto[..fin].to_string()));
+                    }
+                    i += fin;
+                }
                 continue;
             }
         }
@@ -1047,6 +1346,15 @@ fn tokenize(html: &str) -> Vec<Token> {
         }
     }
     out
+}
+
+fn buscar_sin_mayusculas(hay: &str, aguja: &str) -> Option<usize> {
+    let h = hay.as_bytes();
+    let a = aguja.as_bytes();
+    if a.len() > h.len() {
+        return None;
+    }
+    (0..=h.len() - a.len()).find(|&i| h[i..i + a.len()].eq_ignore_ascii_case(a))
 }
 
 fn parse_tag(rest: &str) -> Option<(Token, usize)> {
@@ -1124,7 +1432,8 @@ fn parse_tag(rest: &str) -> Option<(Token, usize)> {
                 val = rest[vstart..i].to_string();
             }
         }
-        attrs.push((key, val));
+        // Los atributos llevan entidades como el texto (`href="?a=1&amp;b=2"`).
+        attrs.push((key, decode_entities(&val)));
     }
     let self_closing = bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>';
     if self_closing {
@@ -1171,10 +1480,72 @@ mod tests {
 
     #[test]
     fn resolve_url_relativa() {
+        assert_eq!(resolve_url("https://host/a/b", "../c"), "https://host/c");
+        assert_eq!(resolve_url("https://host/a/b", "c"), "https://host/a/c");
+        assert_eq!(resolve_url("https://host", "c"), "https://host/c");
+        assert_eq!(resolve_url("https://host/a/b?x=1", "?y=2"), "https://host/a/b?y=2");
+        assert_eq!(resolve_url("https://host/a/", "//cdn.org/s.css"), "https://cdn.org/s.css");
+        assert_eq!(resolve_url("http://host/a/", "/r"), "http://host/r");
+        assert_eq!(resolve_url("https://host/a#f", "#g"), "https://host/a");
+        assert_eq!(resolve_url("https://host/a", "mailto:x@y"), "mailto:x@y");
         assert_eq!(
-            resolve_url("https://host/a/b", "../c"),
-            "https://host/a/../c"
+            resolve_url("file:///var/p/e/web.html", "/etc/x.png"),
+            "file:///etc/x.png"
         );
+        assert_eq!(
+            resolve_url("file:///var/p/e/web.html", "img/x.png"),
+            "file:///var/p/e/img/x.png"
+        );
+    }
+
+    #[test]
+    fn gfx_varias_hojas_y_link() {
+        let html = r#"<html><head><title>T&iacute;tulo</title>
+<link rel="stylesheet" href="/a.css"><style>h1 { color: #ff0000; }</style></head>
+<body><style>p { color: #00ff00; }</style><h1>H</h1><p>P</p></body></html>"#;
+        let mut pedidas = Vec::new();
+        let doc = parse_gfx_document_con_css(html, "https://e.org/x/", &mut |u| {
+            pedidas.push(u.to_string());
+            Some(String::from("body { background-color: #0000ff; }"))
+        });
+        assert_eq!(pedidas, vec![String::from("https://e.org/a.css")]);
+        assert_eq!(doc.page_title.as_deref(), Some("Título"));
+        // Las tres hojas cuentan, no sólo la última.
+        assert_eq!(doc.stylesheet.rules.len(), 3);
+    }
+
+    #[test]
+    fn gfx_script_con_menor_que() {
+        let html = "<p>a</p><script>if (x<a) { y = '<a href=z>'; }</script><p>b</p>";
+        let doc = parse_gfx_document(html, "https://e.org/");
+        assert!(doc.links.is_empty());
+    }
+
+    #[test]
+    fn gfx_texto_consecutivo_en_arbol() {
+        // Antes sólo el primer trozo de texto de un bloque llegaba al árbol de cajas.
+        let doc = parse_gfx_document("<p>Hola <b>mundo</b> feliz</p>", "https://e.org/");
+        let mut todo = String::new();
+        for n in &doc.boxes.nodes {
+            for c in &n.children {
+                if let BoxChild::Text(t) = c {
+                    todo.push_str(t);
+                }
+            }
+        }
+        assert!(todo.contains("Hola") && todo.contains("mundo") && todo.contains("feliz"), "{todo}");
+    }
+
+    #[test]
+    fn gfx_li_sin_cierre_no_anida() {
+        let doc = parse_gfx_document("<ul><li>a<li>b<li>c</ul><p>x", "https://e.org/");
+        let ul = doc.boxes.nodes.iter().position(|n| n.tag == "ul").unwrap();
+        let hijos = doc.boxes.nodes[ul]
+            .children
+            .iter()
+            .filter(|c| matches!(c, BoxChild::Element(_)))
+            .count();
+        assert_eq!(hijos, 3);
     }
 
     #[test]

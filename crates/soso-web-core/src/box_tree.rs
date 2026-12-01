@@ -9,7 +9,8 @@ use crate::html::{GfxForm, GfxFormField, GfxImage, Link};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoxChild {
     Text(String),
-    Link { idx: usize },
+    /// Enlace; `espacio` = había espacio en blanco antes de `<a>` en el original.
+    Link { idx: usize, espacio: bool },
     Image { idx: usize },
     FormInput {
         form_idx: usize,

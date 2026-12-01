@@ -238,6 +238,8 @@ impl Lector {
                 self.esc = 2;
                 true
             }
+            // Parámetros (`ESC [ 5 ~`, `ESC [ 1 ; 5 C`): se comen hasta el byte final.
+            2 if c.is_ascii_digit() || c == b';' => true,
             2 => {
                 self.esc = 0;
                 match c {

@@ -27,6 +27,20 @@ pub enum Combinator {
     Sibling,
 }
 
+/// Selector compuesto (`a.b#c:link`): todo lo que va sin espacios.
+#[derive(Clone, Debug, Default)]
+pub struct Compound {
+    /// `None` = cualquier etiqueta (`*` o sin etiqueta).
+    pub tag: Option<String>,
+    pub classes: Vec<String>,
+    pub ids: Vec<String>,
+    pub link: bool,
+    /// Lleva algo que no sabemos evaluar (`:hover`, `[type=x]`, `::before`…): no
+    /// casa nunca. Antes se ignoraba ese trozo y `nav a:hover` pintaba el `nav`.
+    pub never: bool,
+}
+
+/// Compat: parte simple de un selector.
 #[derive(Clone, Debug)]
 pub enum SelectorPart {
     Tag(String),
@@ -37,14 +51,17 @@ pub enum SelectorPart {
 
 #[derive(Clone, Debug)]
 pub struct SelectorChain {
-    pub parts: Vec<(Combinator, SelectorPart)>,
+    /// Cada compuesto con el combinador que lo une al anterior.
+    pub parts: Vec<(Combinator, Compound)>,
     pub specificity: Specificity,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MediaQuery {
     pub min_width: Option<f32>,
     pub max_width: Option<f32>,
+    /// `@media print`, modo oscuro… nunca aplica en pantalla.
+    pub never: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -84,35 +101,24 @@ pub fn parse_stylesheet(css: &str) -> Vec<CssRule> {
             if sel.parts.len() != 1 {
                 continue;
             }
-            if sel.parts[0].0 != Combinator::Descendant {
+            let c = &sel.parts[0].1;
+            if c.never || c.link {
                 continue;
             }
+            let simple = match (&c.tag, c.classes.len(), c.ids.len()) {
+                (Some(t), 0, 0) => CssSelector::Tag(t.clone()),
+                (None, 1, 0) => CssSelector::Class(c.classes[0].clone()),
+                (None, 0, 1) => CssSelector::Id(c.ids[0].clone()),
+                _ => continue,
+            };
             let mut tmp = ComputedStyle::default();
             for (k, v, imp) in &rule.declarations {
                 tmp.apply_declaration(k, v, *imp);
             }
-            let st = gfx_from_computed(&tmp);
-            match &sel.parts[0].1 {
-                SelectorPart::Tag(t) => {
-                    legacy.push(CssRule {
-                        selector: CssSelector::Tag(t.clone()),
-                        style: st,
-                    });
-                }
-                SelectorPart::Class(c) => {
-                    legacy.push(CssRule {
-                        selector: CssSelector::Class(c.clone()),
-                        style: st,
-                    });
-                }
-                SelectorPart::Id(i) => {
-                    legacy.push(CssRule {
-                        selector: CssSelector::Id(i.clone()),
-                        style: st,
-                    });
-                }
-                _ => {}
-            }
+            legacy.push(CssRule {
+                selector: simple,
+                style: gfx_from_computed(&tmp),
+            });
         }
     }
     legacy
@@ -131,131 +137,238 @@ fn gfx_from_computed(c: &ComputedStyle) -> GfxStyle {
     }
 }
 
-pub fn parse_stylesheet_full(css: &str) -> Stylesheet {
-    let mut sheet = Stylesheet::default();
+/// Quita los comentarios `/* … */` (respetando cadenas).
+fn strip_comments(css: &str) -> String {
+    let b = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
     let mut i = 0;
+    let mut last = 0;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            out.push_str(&css[last..i]);
+            out.push(' ');
+            i = match css[i + 2..].find("*/") {
+                Some(e) => i + 2 + e + 2,
+                None => b.len(),
+            };
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    if last < b.len() {
+        out.push_str(&css[last..]);
+    }
+    out
+}
+
+pub fn parse_stylesheet_full(css: &str) -> Stylesheet {
+    let css = strip_comments(css);
+    let mut sheet = Stylesheet::default();
+    parse_rules_into(&css, None, &mut sheet.rules);
+    sheet
+}
+
+/// Parsea una lista de reglas (también el interior de `@media`/`@supports`).
+fn parse_rules_into(css: &str, media: Option<MediaQuery>, out: &mut Vec<StyleRule>) {
     let bytes = css.as_bytes();
+    let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
             i += 1;
         }
         if i >= bytes.len() {
             break;
         }
         if bytes[i] == b'@' {
-            if let Some((rules, next)) = parse_at_rule(css, i) {
-                sheet.rules.extend(rules);
-                i = next;
-            } else {
-                i = skip_to_next_block(css, i);
-            }
+            i = parse_at_rule(css, i, media.as_ref(), out);
             continue;
         }
-        if let Some((rule, next)) = parse_rule(css, i, None) {
-            sheet.rules.push(rule);
-            i = next;
-        } else {
-            break;
-        }
-    }
-    sheet
-}
-
-fn parse_at_rule(css: &str, start: usize) -> Option<(Vec<StyleRule>, usize)> {
-    let rest = &css[start..];
-    if rest.starts_with("@media") {
-        let open = rest.find('{')?;
-        let cond = rest[6..open].trim();
-        let media = parse_media(cond);
-        let mut depth = 1;
-        let mut i = start + open + 1;
-        let bytes = css.as_bytes();
-        let inner_start = i;
-        while i < bytes.len() && depth > 0 {
-            match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
+        if bytes[i] == b'}' {
+            // Llave suelta (CSS roto): se salta.
             i += 1;
+            continue;
         }
-        let inner = &css[inner_start..i - 1];
-        let mut rules = Vec::new();
-        let mut j = 0;
-        while j < inner.len() {
-            while j < inner.len() && inner.as_bytes()[j].is_ascii_whitespace() {
-                j += 1;
+        match parse_rule(css, i, media.clone()) {
+            (Some(rule), next) => {
+                out.push(rule);
+                i = next;
             }
-            if let Some((rule, next)) = parse_rule(inner, j, media.clone()) {
-                rules.push(rule);
-                j = next;
-            } else {
-                break;
-            }
+            // Un selector que no se entiende no tira el resto de la hoja.
+            (None, next) if next > i => i = next,
+            _ => break,
         }
-        return Some((rules, i));
     }
-    None
 }
 
-fn parse_media(cond: &str) -> Option<MediaQuery> {
-    let mut mq = MediaQuery {
-        min_width: None,
-        max_width: None,
+/// Devuelve dónde sigue el parseo tras la regla `@`.
+fn parse_at_rule(css: &str, start: usize, outer: Option<&MediaQuery>, out: &mut Vec<StyleRule>) -> usize {
+    let rest = &css[start..];
+    let semi = rest.find(';');
+    let open = rest.find('{');
+    // `@import url(x);`, `@charset "…";`, `@layer a, b;`: sin bloque.
+    if let Some(sc) = semi {
+        if open.is_none_or(|o| sc < o) {
+            return start + sc + 1;
+        }
+    }
+    let Some(open) = open else {
+        return css.len();
     };
-    for part in cond.split("and") {
-        let part = part.trim();
-        if let Some(v) = part.strip_prefix("(min-width:") {
-            if let Some(px) = v.trim().trim_end_matches(')').strip_suffix("px") {
-                mq.min_width = px.trim().parse().ok();
+    let close = matching_brace(css, start + open);
+    let inner = &css[start + open + 1..close.min(css.len())];
+    let next = (close + 1).min(css.len());
+    let name: String = rest[1..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "media" => {
+            let mut mq = parse_media(rest[6..open].trim());
+            if let Some(o) = outer {
+                mq.never |= o.never;
+                mq.min_width = mq.min_width.or(o.min_width);
+                mq.max_width = mq.max_width.or(o.max_width);
             }
-        } else if let Some(v) = part.strip_prefix("(max-width:") {
-            if let Some(px) = v.trim().trim_end_matches(')').strip_suffix("px") {
-                mq.max_width = px.trim().parse().ok();
-            }
+            parse_rules_into(inner, Some(mq), out);
         }
+        "supports" | "layer" | "container" | "document" | "-moz-document" | "scope" => {
+            parse_rules_into(inner, outer.cloned(), out);
+        }
+        _ => {} // @font-face, @keyframes, @page…
     }
-    if mq.min_width.is_some() || mq.max_width.is_some() {
-        Some(mq)
-    } else {
-        None
-    }
+    next
 }
 
-fn parse_rule(css: &str, start: usize, media: Option<MediaQuery>) -> Option<(StyleRule, usize)> {
+/// Índice de la `}` que cierra la `{` en `open`.
+fn matching_brace(css: &str, open: usize) -> usize {
+    let bytes = css.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn media_len(v: &str) -> Option<f32> {
+    let v = v.trim().trim_end_matches(')').trim();
+    if let Some(n) = v.strip_suffix("px") {
+        return n.trim().parse().ok();
+    }
+    if let Some(n) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+        return n.trim().parse::<f32>().ok().map(|x| x * 16.0);
+    }
+    v.parse().ok()
+}
+
+fn parse_media(cond: &str) -> MediaQuery {
+    let c = cond.to_ascii_lowercase();
+    let mut mq = MediaQuery::default();
+    // Lista con comas: basta con que aplique una; nos quedamos con la primera
+    // que no sea de impresión.
+    let rama = c
+        .split(',')
+        .map(str::trim)
+        .find(|r| !media_never(r))
+        .unwrap_or("print");
+    if media_never(rama) {
+        mq.never = true;
+        return mq;
+    }
+    for part in rama.split("and") {
+        let part = part.trim().trim_start_matches('(').trim();
+        let Some((k, v)) = part.split_once(':') else {
+            continue;
+        };
+        match k.trim() {
+            "min-width" => mq.min_width = media_len(v),
+            "max-width" => mq.max_width = media_len(v),
+            _ => {}
+        }
+    }
+    mq
+}
+
+fn media_never(r: &str) -> bool {
+    let r = r.trim();
+    (r.starts_with("print") || r.starts_with("only print") || r.starts_with("speech"))
+        || r.contains("prefers-color-scheme: dark")
+        || r.contains("prefers-color-scheme:dark")
+        || r.starts_with("not all")
+        || r.starts_with("not screen")
+}
+
+/// Devuelve la regla (si el selector se entiende) y dónde sigue el parseo.
+fn parse_rule(css: &str, start: usize, media: Option<MediaQuery>) -> (Option<StyleRule>, usize) {
     let bytes = css.as_bytes();
     let mut i = start;
     while i < bytes.len() && bytes[i] != b'{' {
         i += 1;
     }
     if i >= bytes.len() {
-        return None;
+        return (None, start);
     }
     let selector_text = css[start..i].trim();
-    i += 1;
-    let decl_start = i;
-    while i < bytes.len() && bytes[i] != b'}' {
-        i += 1;
-    }
-    let decls = css[decl_start..i].trim();
-    if i < bytes.len() {
-        i += 1;
-    }
-    let selectors = parse_selector_list(selector_text)?;
+    let close = matching_brace(css, i);
+    let decls = css[i + 1..close.min(css.len())].trim();
+    let next = (close + 1).min(css.len());
+    let Some(selectors) = parse_selector_list(selector_text) else {
+        return (None, next);
+    };
     let declarations = parse_declarations(decls);
-    Some((
-        StyleRule {
+    (
+        Some(StyleRule {
             selectors,
             declarations,
             media,
-        },
-        i,
-    ))
+        }),
+        next,
+    )
 }
 
 fn parse_selector_list(s: &str) -> Option<Vec<SelectorChain>> {
     let mut out = Vec::new();
-    for part in split_commas(s) {
+    for part in split_top_level(s, ',') {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -271,13 +384,28 @@ fn parse_selector_list(s: &str) -> Option<Vec<SelectorChain>> {
     }
 }
 
-fn split_commas(s: &str) -> Vec<&str> {
+/// Parte por `sep` fuera de paréntesis, corchetes y cadenas.
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
     let mut start = 0;
     for (i, c) in s.char_indices() {
-        if c == ',' {
-            out.push(&s[start..i]);
-            start = i + 1;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ if c == sep && depth <= 0 => {
+                out.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
         }
     }
     out.push(&s[start..]);
@@ -297,31 +425,15 @@ fn parse_selector_chain(s: &str) -> Option<SelectorChain> {
             ">" => comb = Combinator::Child,
             "+" => comb = Combinator::Adjacent,
             "~" => comb = Combinator::Sibling,
-            _ if tok.starts_with('#') => {
-                let id = tok[1..].to_string();
-                spec.ids += 1;
-                parts.push((comb, SelectorPart::Id(id)));
+            _ => {
+                let c = parse_compound(&tok, &mut spec);
+                parts.push((comb, c));
                 comb = Combinator::Descendant;
             }
-            _ if tok.starts_with('.') => {
-                let c = tok[1..].to_string();
-                spec.classes += 1;
-                parts.push((comb, SelectorPart::Class(c)));
-                comb = Combinator::Descendant;
-            }
-            _ if tok.starts_with(':') => {
-                if tok == ":link" {
-                    parts.push((comb, SelectorPart::PseudoLink));
-                }
-                comb = Combinator::Descendant;
-            }
-            _ if tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
-                spec.tags += 1;
-                parts.push((comb, SelectorPart::Tag(tok.to_ascii_lowercase())));
-                comb = Combinator::Descendant;
-            }
-            _ => {}
         }
+    }
+    if parts.is_empty() {
+        return None;
     }
     Some(SelectorChain {
         parts,
@@ -329,26 +441,151 @@ fn parse_selector_chain(s: &str) -> Option<SelectorChain> {
     })
 }
 
+fn es_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii()
+}
+
+/// Lee un identificador CSS (con escapes `\:`) desde `i`.
+fn leer_ident(ch: &[char], mut i: usize) -> (String, usize) {
+    let mut out = String::new();
+    while i < ch.len() {
+        if ch[i] == '\\' && i + 1 < ch.len() {
+            out.push(ch[i + 1]);
+            i += 2;
+        } else if es_ident(ch[i]) {
+            out.push(ch[i]);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (out, i)
+}
+
+fn parse_compound(tok: &str, spec: &mut Specificity) -> Compound {
+    let ch: Vec<char> = tok.chars().collect();
+    let mut c = Compound::default();
+    let mut i = 0;
+    if i < ch.len() && ch[i] == '*' {
+        i += 1;
+    } else if i < ch.len() && es_ident(ch[i]) {
+        let (t, ni) = leer_ident(&ch, i);
+        i = ni;
+        spec.tags += 1;
+        c.tag = Some(t.to_ascii_lowercase());
+    }
+    while i < ch.len() {
+        match ch[i] {
+            '.' => {
+                let (n, ni) = leer_ident(&ch, i + 1);
+                i = ni;
+                spec.classes += 1;
+                c.classes.push(n);
+            }
+            '#' => {
+                let (n, ni) = leer_ident(&ch, i + 1);
+                i = ni;
+                spec.ids += 1;
+                c.ids.push(n);
+            }
+            '[' => {
+                spec.classes += 1;
+                c.never = true;
+                while i < ch.len() && ch[i] != ']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            ':' => {
+                let dos = ch.get(i + 1) == Some(&':');
+                let (n, ni) = leer_ident(&ch, i + if dos { 2 } else { 1 });
+                i = ni;
+                if ch.get(i) == Some(&'(') {
+                    let mut d = 0;
+                    while i < ch.len() {
+                        if ch[i] == '(' {
+                            d += 1;
+                        } else if ch[i] == ')' {
+                            d -= 1;
+                            if d == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                let n = n.to_ascii_lowercase();
+                match (dos, n.as_str()) {
+                    (false, "link") | (false, "any-link") => {
+                        spec.classes += 1;
+                        c.link = true;
+                    }
+                    (false, "root") => {
+                        spec.classes += 1;
+                        c.tag = Some(String::from("html"));
+                    }
+                    // `:where()`/`:is()` sin evaluar: mejor no casar que casar mal.
+                    _ => {
+                        if dos {
+                            spec.tags += 1;
+                        } else {
+                            spec.classes += 1;
+                        }
+                        c.never = true;
+                    }
+                }
+            }
+            _ => {
+                c.never = true;
+                i += 1;
+            }
+        }
+    }
+    c
+}
+
 fn tokenize_selector(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut esc = false;
     for c in s.chars() {
+        if esc {
+            cur.push(c);
+            esc = false;
+            continue;
+        }
+        if c == '\\' {
+            cur.push(c);
+            esc = true;
+            continue;
+        }
+        if c == '(' || c == '[' {
+            depth += 1;
+        } else if c == ')' || c == ']' {
+            depth -= 1;
+        }
+        if depth > 0 {
+            cur.push(c);
+            continue;
+        }
         if c == '>' || c == '+' || c == '~' {
-            if !cur.is_empty() {
+            if !cur.trim().is_empty() {
                 out.push(cur.trim().to_string());
-                cur.clear();
             }
+            cur.clear();
             out.push(c.to_string());
-        } else if c.is_ascii_whitespace() {
-            if !cur.is_empty() {
+        } else if c.is_whitespace() {
+            if !cur.trim().is_empty() {
                 out.push(cur.trim().to_string());
-                cur.clear();
             }
+            cur.clear();
         } else {
             cur.push(c);
         }
     }
-    if !cur.is_empty() {
+    if !cur.trim().is_empty() {
         out.push(cur.trim().to_string());
     }
     out
@@ -356,7 +593,7 @@ fn tokenize_selector(s: &str) -> Vec<String> {
 
 fn parse_declarations(s: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
-    for part in s.split(';') {
+    for part in split_top_level(s, ';') {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -368,33 +605,20 @@ fn parse_declarations(s: &str) -> Vec<(String, String, bool)> {
         };
         let mut important = false;
         let mut val = v.to_string();
-        if val.to_ascii_lowercase().ends_with("!important") {
+        if let Some(p) = val.to_ascii_lowercase().rfind("!important") {
             important = true;
-            val = val[..val.len().saturating_sub(10)].trim().to_string();
+            val = val[..p].trim().to_string();
         }
-        out.push((k.trim().to_ascii_lowercase(), val, important));
+        let k = k.trim();
+        // Las propiedades personalizadas distinguen mayúsculas.
+        let k = if k.starts_with("--") {
+            k.to_string()
+        } else {
+            k.to_ascii_lowercase()
+        };
+        out.push((k, val, important));
     }
     out
-}
-
-fn skip_to_next_block(css: &str, start: usize) -> usize {
-    let mut depth = 0;
-    let bytes = css.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    css.len()
 }
 
 pub fn apply_stylesheet(
@@ -446,6 +670,11 @@ fn merge_sheet(base: GfxStyle, over: &GfxStyle) -> GfxStyle {
     s
 }
 
+/// Antepasado para casar selectores: (etiqueta, clases, id).
+pub type Ancestro = (String, String, String);
+
+/// Estilo calculado de un elemento: hoja de estilos en orden de cascada
+/// (importancia, especificidad, orden de aparición) sobre lo heredado del padre.
 pub fn cascade_node(
     tag: &str,
     class: &str,
@@ -453,64 +682,90 @@ pub fn cascade_node(
     inline_attr: Option<&str>,
     sheet: &Stylesheet,
     viewport_w: f32,
-    ancestors: &[(String, String, String)],
+    ancestors: &[Ancestro],
 ) -> ComputedStyle {
-    let mut style = ComputedStyle::for_tag(tag);
-    let mut winning: Vec<(Specificity, bool, String, String)> = Vec::new();
+    cascade_node_heredado(tag, class, id, inline_attr, sheet, viewport_w, ancestors, None)
+}
 
+#[allow(clippy::too_many_arguments)]
+pub fn cascade_node_heredado(
+    tag: &str,
+    class: &str,
+    id: &str,
+    inline_attr: Option<&str>,
+    sheet: &Stylesheet,
+    viewport_w: f32,
+    ancestors: &[Ancestro],
+    parent: Option<&ComputedStyle>,
+) -> ComputedStyle {
+    let mut style = match parent {
+        Some(p) => ComputedStyle::for_tag_heredado(tag, p),
+        None => ComputedStyle::for_tag(tag),
+    };
+    // (importante, en línea, especificidad, orden) → se aplica en orden creciente
+    // y la última gana. Antes se ordenaba al revés y ganaba la menos específica.
+    let mut winning: Vec<((bool, bool, (u32, u32, u32), usize), &str, &str)> = Vec::new();
+    let mut orden = 0usize;
     for rule in &sheet.rules {
         if let Some(ref mq) = rule.media {
-            if let Some(min) = mq.min_width {
-                if viewport_w < min {
-                    continue;
-                }
+            if mq.never {
+                continue;
             }
-            if let Some(max) = mq.max_width {
-                if viewport_w > max {
-                    continue;
-                }
+            if mq.min_width.is_some_and(|min| viewport_w < min) {
+                continue;
+            }
+            if mq.max_width.is_some_and(|max| viewport_w > max) {
+                continue;
             }
         }
+        // De los selectores de la regla que casan, cuenta el más específico.
+        let mut mejor: Option<(u32, u32, u32)> = None;
         for sel in &rule.selectors {
             if selector_matches(sel, tag, class, id, ancestors) {
-                for (k, v, imp) in &rule.declarations {
-                    let spec = sel.specificity.cmp_key();
-                    winning.push((
-                        Specificity {
-                            ids: spec.0,
-                            classes: spec.1,
-                            tags: spec.2,
-                        },
-                        *imp,
-                        k.clone(),
-                        v.clone(),
-                    ));
+                let k = sel.specificity.cmp_key();
+                if mejor.is_none_or(|m| k > m) {
+                    mejor = Some(k);
                 }
             }
         }
+        if let Some(spec) = mejor {
+            for (k, v, imp) in &rule.declarations {
+                orden += 1;
+                winning.push(((*imp, false, spec, orden), k.as_str(), v.as_str()));
+            }
+        }
     }
-
+    let inline_decls = inline_attr.map(parse_declarations).unwrap_or_default();
+    for (k, v, imp) in &inline_decls {
+        orden += 1;
+        winning.push(((*imp, true, (0, 0, 0), orden), k.as_str(), v.as_str()));
+    }
     winning.sort_by(|a, b| {
-        let sa = a.0.cmp_key();
-        let sb = b.0.cmp_key();
-        sa.cmp(&sb).then(a.1.cmp(&b.1))
+        let (ia, la, sa, oa) = a.0;
+        let (ib, lb, sb, ob) = b.0;
+        ia.cmp(&ib)
+            .then(la.cmp(&lb))
+            .then(sa.cmp(&sb))
+            .then(oa.cmp(&ob))
     });
 
-    let mut seen = alloc::vec::Vec::new();
-    for (_, imp, k, v) in winning {
-        if seen.contains(&(k.clone(), imp)) {
+    // Primero las propiedades personalizadas, que pueden usarse en cualquier otra.
+    for (_, k, v) in &winning {
+        if k.starts_with("--") {
+            style.set_var(k, v);
+        }
+    }
+    for (_, k, v) in &winning {
+        if k.starts_with("--") {
             continue;
         }
-        seen.push((k.clone(), imp));
-        style.apply_declaration(&k, &v, imp);
-    }
-
-    if let Some(inline) = inline_attr {
-        for (k, v, _imp) in parse_declarations(inline) {
-            style.apply_declaration(&k, &v, true);
+        if v.contains("var(") {
+            let r = style.resolve_vars(v);
+            style.apply_declaration(k, &r, false);
+        } else {
+            style.apply_declaration(k, v, false);
         }
     }
-
     style
 }
 
@@ -519,81 +774,111 @@ fn selector_matches(
     tag: &str,
     class: &str,
     id: &str,
-    ancestors: &[(String, String, String)],
+    ancestors: &[Ancestro],
 ) -> bool {
     if chain.parts.is_empty() {
         return false;
     }
-    let mut ctx: Vec<(String, String, String)> = Vec::new();
-    ctx.push((
-        tag.to_string(),
-        class.to_string(),
-        id.to_string(),
-    ));
+    // ctx[0] = el elemento; ctx[1] = su padre; …
+    let mut ctx: Vec<(&str, &str, &str)> = Vec::with_capacity(ancestors.len() + 1);
+    ctx.push((tag, class, id));
     for a in ancestors.iter().rev() {
-        ctx.push(a.clone());
+        ctx.push((a.0.as_str(), a.1.as_str(), a.2.as_str()));
     }
+    match_desde(chain, chain.parts.len() - 1, &ctx, 0)
+}
 
-    let mut part_idx = chain.parts.len();
-    let mut node_idx = 0usize;
-    part_idx -= 1;
-    loop {
-        let part = &chain.parts[part_idx].1;
-        if node_idx >= ctx.len() {
-            return false;
-        }
-        let (t, c, i) = &ctx[node_idx];
-        if !part_matches(part, t, c, i) {
-            return false;
-        }
-        if part_idx == 0 {
-            return true;
-        }
-        part_idx -= 1;
-        node_idx += 1;
-        if node_idx >= ctx.len() {
-            return false;
-        }
+/// ¿Casa `parts[..=pi]` con el elemento `ctx[ni]` como sujeto de `parts[pi]`?
+fn match_desde(chain: &SelectorChain, pi: usize, ctx: &[(&str, &str, &str)], ni: usize) -> bool {
+    let Some(&(t, c, i)) = ctx.get(ni) else {
+        return false;
+    };
+    let (comb, ref comp) = chain.parts[pi];
+    if !compound_matches(comp, t, c, i) {
+        return false;
+    }
+    if pi == 0 {
+        return true;
+    }
+    match comb {
+        Combinator::Child => match_desde(chain, pi - 1, ctx, ni + 1),
+        // Descendiente: cualquier antepasado, con vuelta atrás.
+        Combinator::Descendant => (ni + 1..ctx.len()).any(|k| match_desde(chain, pi - 1, ctx, k)),
+        // No guardamos hermanos: mejor no aplicar que aplicar mal.
+        Combinator::Adjacent | Combinator::Sibling => false,
     }
 }
 
-fn part_matches(part: &SelectorPart, tag: &str, class: &str, id: &str) -> bool {
-    match part {
-        SelectorPart::Tag(t) => t == tag,
-        SelectorPart::Class(c) => class.split_whitespace().any(|x| x == c.as_str()),
-        SelectorPart::Id(i) => id == i.as_str(),
-        SelectorPart::PseudoLink => tag == "a",
+fn compound_matches(c: &Compound, tag: &str, class: &str, id: &str) -> bool {
+    if c.never {
+        return false;
     }
+    if let Some(t) = &c.tag {
+        if t != tag {
+            return false;
+        }
+    }
+    if c.link && tag != "a" {
+        return false;
+    }
+    if !c.ids.iter().all(|i| i == id) {
+        return false;
+    }
+    c.classes
+        .iter()
+        .all(|want| class.split_whitespace().any(|x| x == want))
+}
+
+/// ¿Hay reglas cuyo sujeto pueda ser un enlace? Sólo entonces se calcula el
+/// color de enlace por nodo.
+fn hoja_tiene_reglas_de_enlace(sheet: &Stylesheet) -> bool {
+    sheet.rules.iter().any(|r| {
+        r.selectors.iter().any(|s| {
+            s.parts
+                .last()
+                .is_some_and(|(_, c)| !c.never && (c.link || c.tag.as_deref() == Some("a")))
+        })
+    })
 }
 
 pub fn cascade_document(doc: &mut crate::box_tree::BoxDocument, sheet: &Stylesheet, viewport_w: f32) {
+    struct Ctx<'a> {
+        sheet: &'a Stylesheet,
+        viewport_w: f32,
+        enlaces: bool,
+    }
     fn walk(
         nodes: &mut [crate::box_tree::BoxNode],
         idx: usize,
-        sheet: &Stylesheet,
-        viewport_w: f32,
-        ancestors: &mut Vec<(String, String, String)>,
+        cx: &Ctx,
+        ancestors: &mut Vec<Ancestro>,
+        parent: Option<&ComputedStyle>,
+        depth: usize,
     ) {
-        if idx >= nodes.len() {
+        if idx >= nodes.len() || depth > 256 {
             return;
         }
         let (tag, class, id, inline_css) = {
             let n = &nodes[idx];
-            (
-                n.tag.clone(),
-                n.class.clone(),
-                n.id.clone(),
-                n.inline_css.clone(),
-            )
+            (n.tag.clone(), n.class.clone(), n.id.clone(), n.inline_css.clone())
         };
         let inline = if inline_css.is_empty() {
             None
         } else {
             Some(inline_css.as_str())
         };
-        let style = cascade_node(&tag, &class, &id, inline, sheet, viewport_w, ancestors);
-        nodes[idx].style = style;
+        let mut style = cascade_node_heredado(
+            &tag, &class, &id, inline, cx.sheet, cx.viewport_w, ancestors, parent,
+        );
         ancestors.push((tag, class, id));
+        if cx.enlaces {
+            // Color de los `<a>` que cuelgan directamente de este nodo.
+            let a = cascade_node_heredado("a", "", "", None, cx.sheet, cx.viewport_w, ancestors, Some(&style));
+            if a.color != style.color {
+                style.link_color = a.color;
+            }
+        }
+        nodes[idx].style = style.clone();
         let children: Vec<usize> = nodes[idx]
             .children
             .iter()
@@ -603,13 +888,18 @@ pub fn cascade_document(doc: &mut crate::box_tree::BoxDocument, sheet: &Styleshe
             })
             .collect();
         for child in children {
-            walk(nodes, child, sheet, viewport_w, ancestors);
+            walk(nodes, child, cx, ancestors, Some(&style), depth + 1);
         }
         ancestors.pop();
     }
+    let cx = Ctx {
+        sheet,
+        viewport_w,
+        enlaces: hoja_tiene_reglas_de_enlace(sheet),
+    };
     let root = doc.root;
     let mut ancestors = Vec::new();
-    walk(&mut doc.nodes, root, sheet, viewport_w, &mut ancestors);
+    walk(&mut doc.nodes, root, &cx, &mut ancestors, None, 0);
 }
 
 #[cfg(test)]
@@ -645,6 +935,87 @@ mod tests {
         let ancestors = vec![(String::from("div"), String::new(), String::new())];
         let st = cascade_node("p", "", "", None, &sheet, 800.0, &ancestors);
         assert_eq!(st.color, 0xFF00_0000 | 0x0000ff);
+    }
+
+    fn estilo(html: &str, tag: &str, vw: f32) -> ComputedStyle {
+        let mut doc = crate::html::parse_gfx_document(html, "https://e.org/");
+        let _ = crate::html::layout_gfx_document(&mut doc, vw, 8.0);
+        doc.boxes.nodes.iter().rev().find(|n| n.tag == tag).unwrap().style.clone()
+    }
+
+    #[test]
+    fn gana_la_mas_especifica_y_la_ultima() {
+        let css = "<style>p { color: #111111; } .a { color: #222222; } p { color: #333333; }</style><p class=a>x</p>";
+        assert_eq!(estilo(css, "p", 800.0).color, 0xFF22_2222);
+        let css = "<style>p { color: #111111; } p { color: #333333; }</style><p>x</p>";
+        assert_eq!(estilo(css, "p", 800.0).color, 0xFF33_3333);
+        let css = "<style>p { color: #111111 !important; } #i { color: #333333; }</style><p id=i>x</p>";
+        assert_eq!(estilo(css, "p", 800.0).color, 0xFF11_1111);
+    }
+
+    #[test]
+    fn herencia_de_color_y_letra() {
+        let html = "<style>body { color: #123456; font-size: 20px; } h2 { font-size: 1.5em; }</style><body><div><p>x</p><h2>t</h2></div></body>";
+        let p = estilo(html, "p", 800.0);
+        assert_eq!(p.color, 0xFF12_3456);
+        assert_eq!(p.font_size, 20.0);
+        assert_eq!(estilo(html, "h2", 800.0).font_size, 30.0);
+    }
+
+    #[test]
+    fn descendiente_no_es_solo_padre() {
+        let html = "<style>.caja p { color: #ff0000; }</style><div class=caja><section><p>x</p></section></div>";
+        assert_eq!(estilo(html, "p", 800.0).color, 0xFFFF_0000);
+    }
+
+    #[test]
+    fn compuesto_y_pseudoclase_no_casan_mal() {
+        // `p.nota` sólo a <p class=nota>; `nav a:hover` nunca pinta el <nav>.
+        let html = "<style>p.nota { color: #ff0000; } div:hover { color: #00ff00; }</style><div><p>x</p></div>";
+        assert_eq!(estilo(html, "p", 800.0).color, crate::html::DEFAULT_TEXT_COLOR);
+        assert_eq!(estilo(html, "div", 800.0).color, crate::html::DEFAULT_TEXT_COLOR);
+        let html = "<style>p.nota { color: #ff0000; }</style><p class=\"x nota\">x</p>";
+        assert_eq!(estilo(html, "p", 800.0).color, 0xFFFF_0000);
+    }
+
+    #[test]
+    fn comentarios_import_y_selector_raro_no_rompen_la_hoja() {
+        let html = "<style>@import url(x.css); /* h1 { color: red } */ input[type=text]{color:#00ff00} p { color: #0000ff; }</style><p>x</p>";
+        assert_eq!(estilo(html, "p", 800.0).color, 0xFF00_00FF);
+    }
+
+    #[test]
+    fn variables_y_atajos() {
+        let html = "<style>:root { --fg: #abcdef; } body { --bg: #fafafa; } p { color: var(--fg); background: var(--bg) url(x.png) no-repeat; border: 2px solid rgb(10, 20, 30); }</style><body><p>x</p></body>";
+        let p = estilo(html, "p", 800.0);
+        assert_eq!(p.background_color, 0xFFFA_FAFA);
+        assert_eq!(p.border_width.top, 2.0);
+        assert_eq!(p.border_color, 0xFF0A_141E);
+        let html = "<style>body { --fg: #abcdef; } p { color: var(--fg); }</style><body><p>x</p></body>";
+        assert_eq!(estilo(html, "p", 800.0).color, 0xFFAB_CDEF);
+    }
+
+    #[test]
+    fn media_print_y_oscuro_no_aplican() {
+        let html = "<style>@media print { p { color: #ff0000; } } @media (prefers-color-scheme: dark) { p { color: #00ff00; } } @media screen and (min-width: 600px) { p { font-size: 30px; } }</style><p>x</p>";
+        let p = estilo(html, "p", 800.0);
+        assert_eq!(p.color, crate::html::DEFAULT_TEXT_COLOR);
+        assert_eq!(p.font_size, 30.0);
+    }
+
+    #[test]
+    fn color_de_enlace_desde_la_hoja() {
+        let html = "<style>a { color: #cc0000; }</style><p>ver <a href=x>esto</a></p>";
+        assert_eq!(estilo(html, "p", 800.0).link_color, 0xFFCC_0000);
+    }
+
+    #[test]
+    fn light_dark_toma_el_claro() {
+        let html = "<style>html{color-scheme:light dark;background:light-dark(#eee,#222)}</style><body><p>x</p></body>";
+        let mut doc = crate::html::parse_gfx_document(html, "https://e.org/");
+        let _ = crate::html::layout_gfx_document(&mut doc, 800.0, 8.0);
+        assert_eq!(doc.page_background, 0xFFEE_EEEE);
+        assert_eq!(crate::computed::parse_color("light-dark(rgb(1,2,3), #000)"), Some(0xFF01_0203));
     }
 
     #[test]

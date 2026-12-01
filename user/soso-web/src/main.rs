@@ -222,6 +222,12 @@ struct TabPage {
     content_h: f32,
     base_url: String,
     field_values: Vec<String>,
+    /// Documento parseado (con sus hojas externas ya cargadas): permite volver a
+    /// maquetar al redimensionar sin pedir otra vez la página.
+    gfx: soso_web_core::html::GfxDocument,
+    imgs: Vec<Option<soso_web::png::DecodedImage>>,
+    /// Ancho para el que se maquetó.
+    width: f32,
 }
 
 fn field_values_init(doc: &soso_web::gui::layout::Document) -> Vec<String> {
@@ -238,21 +244,13 @@ fn field_values_init(doc: &soso_web::gui::layout::Document) -> Vec<String> {
     v
 }
 
-fn empty_page(fb_w: f32) -> TabPage {
-    let (doc, boxes, content_h) =
-        soso_web::gui::layout::layout_page("", "about:blank", fb_w, &[]);
-    TabPage {
-        doc,
-        boxes,
-        content_h,
-        base_url: String::from("about:blank"),
-        field_values: Vec::new(),
-    }
-}
-
-fn build_tab_page_from_html(html: &str, base: &str, fb_w: f32) -> TabPage {
-    let imgs = fetch::load_decoded_images(html, base);
-    let (doc, boxes, content_h) = soso_web::gui::layout::layout_page(html, base, fb_w, &imgs);
+fn page_from_gfx(
+    gfx: soso_web_core::html::GfxDocument,
+    imgs: Vec<Option<soso_web::png::DecodedImage>>,
+    base: &str,
+    fb_w: f32,
+) -> TabPage {
+    let (doc, boxes, content_h) = soso_web::gui::layout::layout_gfx(gfx.clone(), fb_w, &imgs);
     let field_values = field_values_init(&doc);
     TabPage {
         doc,
@@ -260,7 +258,30 @@ fn build_tab_page_from_html(html: &str, base: &str, fb_w: f32) -> TabPage {
         content_h,
         base_url: base.to_string(),
         field_values,
+        gfx,
+        imgs,
+        width: fb_w,
     }
+}
+
+/// Vuelve a maquetar para otro ancho conservando lo escrito en los formularios.
+fn relayout(page: &mut TabPage, fb_w: f32) {
+    let (doc, boxes, content_h) = soso_web::gui::layout::layout_gfx(page.gfx.clone(), fb_w, &page.imgs);
+    page.doc = doc;
+    page.boxes = boxes;
+    page.content_h = content_h;
+    page.width = fb_w;
+}
+
+fn empty_page(fb_w: f32) -> TabPage {
+    let gfx = soso_web_core::html::parse_gfx_document("", "about:blank");
+    page_from_gfx(gfx, Vec::new(), "about:blank", fb_w)
+}
+
+fn build_tab_page_from_html(html: &str, base: &str, fb_w: f32) -> TabPage {
+    let gfx = fetch::parse_con_hojas(html, base);
+    let imgs = fetch::load_decoded_images(&gfx, base);
+    page_from_gfx(gfx, imgs, base, fb_w)
 }
 
 fn build_tab_page(spec: &str, fb_w: f32) -> Result<TabPage, fetch::FetchError> {
@@ -271,6 +292,37 @@ fn build_tab_page(spec: &str, fb_w: f32) -> Result<TabPage, fetch::FetchError> {
     Ok(build_tab_page_from_html(&page.html, &page.base, fb_w))
 }
 
+fn escapar_html(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '&' => o.push_str("&amp;"),
+            '"' => o.push_str("&quot;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// Página de error: antes el mensaje sustituía a la URL en la barra y no
+/// quedaba forma de corregirla sin borrarlo todo.
+fn error_page(url: &str, e: &fetch::FetchError, fb_w: f32) -> TabPage {
+    let html = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Error</title>\
+         <style>body {{ background: #ffffff; color: #202124; }} .c {{ max-width: 640px; margin: 40px auto; }} \
+         h1 {{ font-size: 24px; }} .u {{ color: #5f6368; }} .d {{ color: #c5221f; }}</style></head>\
+         <body><div class=\"c\"><h1>No se pudo abrir la página</h1>\
+         <p class=\"u\">{}</p><p class=\"d\">{} ({})</p>\
+         <p>Comprueba la dirección y la red, y pulsa Intro en la barra para reintentar.</p></div></body></html>",
+        escapar_html(url),
+        escapar_html(e.mensaje()),
+        escapar_html(&linea_err(e)),
+    );
+    build_tab_page_from_html(&html, "about:error", fb_w)
+}
+
 fn gfx_navigate(
     spec: &str,
     chrome_st: &mut soso_web::gui::chrome::Chrome,
@@ -279,23 +331,28 @@ fn gfx_navigate(
     record_hist: bool,
 ) -> TabPage {
     let norm = normaliza_url_grafico(spec);
-    match build_tab_page(&norm, fb_w) {
+    let res = build_tab_page(&norm, fb_w);
+    if record_hist {
+        chrome_st.active_tab_mut().navigate(norm.clone());
+    } else {
+        let t = chrome_st.active_tab_mut();
+        t.url_text = norm.clone();
+        t.error = None;
+    }
+    match res {
         Ok(p) => {
-            if record_hist {
-                chrome_st.active_tab_mut().navigate(norm.clone());
-            } else {
-                let t = chrome_st.active_tab_mut();
-                t.url_text = norm.clone();
-                t.error = None;
-            }
+            chrome_st.active_tab_mut().title = p.doc.page_title.clone();
             actualizar_titulo_wm(fb, &p.doc, norm.as_str());
             p
         }
         Err(e) => {
-            chrome_st
-                .active_tab_mut()
-                .set_error(format!("{} ({})", e.mensaje(), linea_err(&e)));
-            empty_page(fb_w)
+            let msg = format!("{} ({})", e.mensaje(), linea_err(&e));
+            let t = chrome_st.active_tab_mut();
+            t.set_error(msg);
+            t.title = Some(String::from("Error"));
+            let p = error_page(&norm, &e, fb_w);
+            actualizar_titulo_wm(fb, &p.doc, norm.as_str());
+            p
         }
     }
 }
@@ -307,23 +364,36 @@ enum ContentHit {
     Submit(usize),
 }
 
-fn content_hit(page: &TabPage, my: i32, scroll: f32) -> ContentHit {
+/// Caja de contenido bajo el puntero (mira x e y: en una línea hay varias).
+fn caja_en(page: &TabPage, mx: i32, my: i32, scroll: f32) -> Option<&soso_web::gui::layout::LayoutBox> {
     use soso_web::gui::layout::{Node, CHROME_HEIGHT};
     if (my as f32) < CHROME_HEIGHT {
-        return ContentHit::None;
+        return None;
     }
     let doc_y = my as f32 + scroll;
-    for lb in &page.boxes {
-        if doc_y >= lb.y && doc_y < lb.y + lb.h {
-            return match &page.doc.nodes[lb.node_idx] {
-                Node::Link { href, .. } => ContentHit::Link(href.clone()),
-                Node::FormInput { field_idx, .. } => ContentHit::Field(*field_idx),
-                Node::FormSubmit { form_idx, .. } => ContentHit::Submit(*form_idx),
-                _ => ContentHit::None,
-            };
-        }
+    let x = mx as f32;
+    // Lo pintado después queda encima: se busca de atrás adelante.
+    page.boxes.iter().rev().find(|lb| {
+        !matches!(page.doc.nodes[lb.node_idx], Node::Block { .. })
+            && doc_y >= lb.y
+            && doc_y < lb.y + lb.h
+            && x >= lb.x - 2.0
+            && x < lb.x + lb.w + 2.0
+    })
+}
+
+fn content_hit(page: &TabPage, mx: i32, my: i32, scroll: f32) -> ContentHit {
+    use soso_web::gui::layout::Node;
+    let Some(lb) = caja_en(page, mx, my, scroll) else {
+        return ContentHit::None;
+    };
+    match &page.doc.nodes[lb.node_idx] {
+        Node::Link { href, .. } => ContentHit::Link(href.clone()),
+        Node::Image { link: Some((_, href)), .. } => ContentHit::Link(href.clone()),
+        Node::FormInput { field_idx, .. } => ContentHit::Field(*field_idx),
+        Node::FormSubmit { form_idx, .. } => ContentHit::Submit(*form_idx),
+        _ => ContentHit::None,
     }
-    ContentHit::None
 }
 
 fn gfx_submit_form(
@@ -348,20 +418,17 @@ fn gfx_submit_form(
             Ok(resp) if resp.status == 200 => {
                 let p = build_tab_page_from_html(&resp.html, &resp.base, fb_w);
                 chrome_st.active_tab_mut().navigate(url.clone());
+                chrome_st.active_tab_mut().title = p.doc.page_title.clone();
                 actualizar_titulo_wm(fb, &p.doc, url.as_str());
                 p
             }
             Ok(resp) => {
-                chrome_st
-                    .active_tab_mut()
-                    .set_error(format!("HTTP {}", resp.status));
-                page.clone()
+                chrome_st.active_tab_mut().navigate(url.clone());
+                error_page(&url, &fetch::FetchError::Status(resp.status), fb_w)
             }
             Err(e) => {
-                chrome_st
-                    .active_tab_mut()
-                    .set_error(format!("{} ({})", e.mensaje(), linea_err(&e)));
-                page.clone()
+                chrome_st.active_tab_mut().navigate(url.clone());
+                error_page(&url, &e, fb_w)
             }
         }
     } else {
@@ -391,8 +458,8 @@ fn linea_err(e: &fetch::FetchError) -> String {
 }
 
 fn modo_grafico(a: Args) -> u8 {
-    use soso_web::gui::{chrome, fb, input, layout, render};
     use soso_web::gui::input::DecodedKey;
+    use soso_web::gui::{chrome, fb, input, layout, render};
 
     let initial_spec = match (&a.local, &a.url) {
         (Some(p), _) => format!("file://{p}"),
@@ -424,164 +491,193 @@ fn modo_grafico(a: Args) -> u8 {
         }
     };
     let mut chrome_st = chrome::Chrome::new(initial_spec.clone());
-    let fb_w = fb_dev.info.width as f32;
+    let mut fb_w = fb_dev.info.width as f32;
     let mut tab_cache: Vec<Option<TabPage>> = vec![None; chrome_st.tabs.len()];
     let mut page = gfx_navigate(&initial_spec, &mut chrome_st, fb_w, &fb_dev, false);
     tab_cache[0] = Some(page.clone());
     let mut input_st = input::InputState::default();
     let mut scroll = 0.0f32;
     let mut dirty = true;
+    let mut hover_prev: Option<usize> = None;
     let wm = fb_dev.es_wm();
-    let fb_h = fb_dev.info.height as f32;
-    let view_h = || fb_h - layout::CHROME_HEIGHT;
+
+    // Cambia a la página `nueva` en la pestaña activa (desde arriba).
+    macro_rules! ir_a {
+        ($nueva:expr) => {{
+            page = $nueva;
+            if tab_cache.len() < chrome_st.tabs.len() {
+                tab_cache.resize(chrome_st.tabs.len(), None);
+            }
+            tab_cache[chrome_st.active] = Some(page.clone());
+            scroll = 0.0;
+            dirty = true;
+        }};
+    }
 
     loop {
-        input_st.key = None;
         if wm {
             while input::poll_input_from_wm(&mut input_st, &mut fb_dev) {}
-            if input_st.layout_dirty {
-                chrome_st.active_tab_mut().scroll = scroll;
-                if tab_cache.len() < chrome_st.tabs.len() {
-                    tab_cache.resize(chrome_st.tabs.len(), None);
-                }
-                tab_cache[chrome_st.active] = Some(page.clone());
-                let spec = chrome_st.active_tab().url_text.clone();
-                page = gfx_navigate(&spec, &mut chrome_st, fb_w, &fb_dev, false);
-                tab_cache[chrome_st.active] = Some(page.clone());
-                scroll = chrome_st.active_tab().scroll;
-                let max_s = (page.content_h - view_h()).max(0.0);
-                scroll = scroll.min(max_s);
-                input_st.layout_dirty = false;
-                dirty = true;
-            }
         } else {
             input::poll_input(&mut input_st);
         }
-
-        if let Some(raw) = input_st.key {
-            if raw == 0x01 {
-                return 0;
+        if input_st.close_requested {
+            return 0;
+        }
+        let fb_h = fb_dev.info.height as f32;
+        let view_h = fb_h - layout::CHROME_HEIGHT;
+        if input_st.layout_dirty {
+            // Redimensionar o cambiar la escala: se maqueta otra vez lo que ya
+            // está cargado. Antes se volvía a pedir la página a la red.
+            fb_w = fb_dev.info.width as f32;
+            if (page.width - fb_w).abs() > 0.5 {
+                relayout(&mut page, fb_w);
             }
-            if let Some(dec) = input_st.decode_key(raw) {
-                if chrome_st.url_focus {
-                    match dec {
-                        DecodedKey::Enter => {
-                            let u = normaliza_url_grafico(chrome_st.active_tab().url_text.trim());
-                            chrome_st.url_focus = false;
-                            page = gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, true);
-                            tab_cache[chrome_st.active] = Some(page.clone());
-                            scroll = 0.0;
-                            dirty = true;
+            tab_cache[chrome_st.active] = Some(page.clone());
+            scroll = scroll.min((page.content_h - view_h).max(0.0));
+            input_st.layout_dirty = false;
+            dirty = true;
+        }
+        if input_st.repaint {
+            input_st.repaint = false;
+            dirty = true;
+        }
+        let max_s = (page.content_h - view_h).max(0.0);
+
+        for dec in input_st.decoded_keys() {
+            dirty = true;
+            if chrome_st.url_focus {
+                match dec {
+                    DecodedKey::Enter => {
+                        let texto = chrome_st.url_edit.trim().to_string();
+                        chrome_st.url_desenfocar();
+                        if !texto.is_empty() {
+                            ir_a!(gfx_navigate(&texto, &mut chrome_st, fb_w, &fb_dev, true));
                         }
-                        DecodedKey::Escape => chrome_st.url_focus = false,
-                        DecodedKey::Backspace => {
-                            chrome_st.active_tab_mut().url_text.pop();
-                            dirty = true;
-                        }
-                        DecodedKey::Char(c) => {
-                            chrome_st.active_tab_mut().url_text.push(c as char);
-                            dirty = true;
-                        }
-                        _ => {}
                     }
-                } else if let Some(field_idx) = chrome_st.field_focus {
-                    match dec {
-                        DecodedKey::Enter => {
-                            if let Some(form_idx) = page.doc.form_fields.iter().find(|f| f.field_idx == field_idx).map(|f| f.form_idx) {
-                                page = gfx_submit_form(&page, form_idx, &mut chrome_st, fb_w, &fb_dev);
-                                tab_cache[chrome_st.active] = Some(page.clone());
-                                scroll = 0.0;
-                                chrome_st.field_focus = None;
-                                dirty = true;
-                            }
+                    DecodedKey::Escape | DecodedKey::Tab => chrome_st.url_desenfocar(),
+                    DecodedKey::Backspace => chrome_st.url_borrar_atras(),
+                    DecodedKey::Delete => chrome_st.url_borrar_delante(),
+                    DecodedKey::Left => chrome_st.url_izquierda(),
+                    DecodedKey::Right => chrome_st.url_derecha(),
+                    DecodedKey::Home | DecodedKey::Ctrl('a') => {
+                        if dec == DecodedKey::Ctrl('a') && !chrome_st.url_sel_all {
+                            chrome_st.url_seleccionar_todo();
+                        } else {
+                            chrome_st.url_inicio();
                         }
-                        DecodedKey::Escape => chrome_st.field_focus = None,
-                        DecodedKey::Backspace => {
-                            if field_idx < page.field_values.len() {
-                                page.field_values[field_idx].pop();
-                                dirty = true;
-                            }
-                        }
-                        DecodedKey::Char(c) => {
-                            if field_idx >= page.field_values.len() {
-                                page.field_values.resize(field_idx + 1, String::new());
-                            }
-                            page.field_values[field_idx].push(c as char);
-                            dirty = true;
-                        }
-                        _ => {}
                     }
-                } else {
-                    match dec {
-                        DecodedKey::Char(b'q') | DecodedKey::Char(b'Q') => return 0,
-                        DecodedKey::Char(b'b') | DecodedKey::Char(b'B') => {
-                            if let Some(u) = chrome_st.active_tab_mut().go_back() {
-                                page = gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false);
-                                tab_cache[chrome_st.active] = Some(page.clone());
-                                scroll = 0.0;
-                                dirty = true;
-                            }
-                        }
-                        DecodedKey::Char(b'f') | DecodedKey::Char(b'F') => {
-                            if let Some(u) = chrome_st.active_tab_mut().go_forward() {
-                                page = gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false);
-                                tab_cache[chrome_st.active] = Some(page.clone());
-                                scroll = 0.0;
-                                dirty = true;
-                            }
-                        }
-                        DecodedKey::Up => {
-                            scroll = (scroll - 24.0).max(0.0);
-                            dirty = true;
-                        }
-                        DecodedKey::Down => {
-                            let max_s = (page.content_h - view_h()).max(0.0);
-                            scroll = (scroll + 24.0).min(max_s);
-                            dirty = true;
-                        }
-                        DecodedKey::Space => {
-                            let max_s = (page.content_h - view_h()).max(0.0);
-                            scroll = (scroll + view_h() * 0.85).min(max_s);
-                            dirty = true;
-                        }
-                        _ => {}
+                    DecodedKey::End | DecodedKey::Ctrl('e') => chrome_st.url_fin(),
+                    DecodedKey::Ctrl('u') => {
+                        chrome_st.url_edit.clear();
+                        chrome_st.url_poner_cursor(0);
                     }
+                    DecodedKey::Ctrl('w') => chrome_st.url_borrar_palabra(),
+                    DecodedKey::Space => chrome_st.url_insertar(' '),
+                    DecodedKey::Char(c) => chrome_st.url_insertar(c),
+                    _ => {}
+                }
+            } else if let Some(field_idx) = chrome_st.field_focus {
+                match dec {
+                    DecodedKey::Enter => {
+                        let form = page
+                            .doc
+                            .form_fields
+                            .iter()
+                            .find(|f| f.field_idx == field_idx)
+                            .map(|f| f.form_idx);
+                        chrome_st.field_focus = None;
+                        if let Some(form_idx) = form {
+                            ir_a!(gfx_submit_form(&page, form_idx, &mut chrome_st, fb_w, &fb_dev));
+                        }
+                    }
+                    DecodedKey::Escape | DecodedKey::Tab => chrome_st.field_focus = None,
+                    DecodedKey::Backspace => {
+                        if let Some(v) = page.field_values.get_mut(field_idx) {
+                            v.pop();
+                        }
+                    }
+                    DecodedKey::Ctrl('u') => {
+                        if let Some(v) = page.field_values.get_mut(field_idx) {
+                            v.clear();
+                        }
+                    }
+                    DecodedKey::Char(_) | DecodedKey::Space => {
+                        let c = if let DecodedKey::Char(c) = dec { c } else { ' ' };
+                        if field_idx >= page.field_values.len() {
+                            page.field_values.resize(field_idx + 1, String::new());
+                        }
+                        page.field_values[field_idx].push(c);
+                    }
+                    _ => {}
+                }
+            } else {
+                match dec {
+                    DecodedKey::Char('q') | DecodedKey::Char('Q') => return 0,
+                    DecodedKey::Ctrl('l') | DecodedKey::Char('/') => chrome_st.url_enfocar(),
+                    DecodedKey::Char('b') | DecodedKey::Char('B') | DecodedKey::Backspace => {
+                        if let Some(u) = chrome_st.active_tab_mut().go_back() {
+                            ir_a!(gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false));
+                        }
+                    }
+                    DecodedKey::Char('f') | DecodedKey::Char('F') => {
+                        if let Some(u) = chrome_st.active_tab_mut().go_forward() {
+                            ir_a!(gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false));
+                        }
+                    }
+                    DecodedKey::Char('r') | DecodedKey::Char('R') => {
+                        // Recargar conserva la posición.
+                        let u = chrome_st.active_tab().url_text.clone();
+                        page = gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false);
+                        tab_cache[chrome_st.active] = Some(page.clone());
+                        scroll = scroll.min((page.content_h - view_h).max(0.0));
+                    }
+                    DecodedKey::Up | DecodedKey::Char('k') => scroll = (scroll - 40.0).max(0.0),
+                    DecodedKey::Down | DecodedKey::Char('j') => scroll = (scroll + 40.0).min(max_s),
+                    DecodedKey::Space | DecodedKey::PageDown => {
+                        scroll = (scroll + view_h * 0.85).min(max_s)
+                    }
+                    DecodedKey::PageUp => scroll = (scroll - view_h * 0.85).max(0.0),
+                    DecodedKey::Home => scroll = 0.0,
+                    DecodedKey::End => scroll = max_s,
+                    _ => dirty = false,
                 }
             }
         }
 
-        let hover = hover_enlace(&page.doc, &page.boxes, input_st.mouse_y, scroll);
+        let hover = hover_enlace(&page, input_st.mouse_x, input_st.mouse_y, scroll);
+        if hover != hover_prev {
+            hover_prev = hover;
+            dirty = true;
+        }
 
         if input_st.click_left() {
+            dirty = true;
             let hit = chrome::hit_chrome(input_st.mouse_x, input_st.mouse_y, fb_w);
+            if hit != chrome::ChromeHit::UrlField {
+                chrome_st.url_desenfocar();
+            }
             match hit {
                 chrome::ChromeHit::NewTab => {
                     if chrome_st.new_tab() {
-                        if tab_cache.len() < chrome_st.tabs.len() {
-                            tab_cache.push(None);
-                        }
-                        page = gfx_navigate(
-                            &soso_web::rutas::demo_tab_url(),
-                            &mut chrome_st,
-                            fb_w,
-                            &fb_dev,
-                            false,
-                        );
-                        tab_cache[chrome_st.active] = Some(page.clone());
-                        scroll = 0.0;
-                        dirty = true;
+                        let u = soso_web::rutas::demo_tab_url();
+                        ir_a!(gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false));
+                        // Pestaña nueva: la barra lista para escribir.
+                        chrome_st.url_enfocar();
                     }
                 }
                 chrome::ChromeHit::CloseTab => {
                     chrome_st.active_tab_mut().scroll = scroll;
                     tab_cache[chrome_st.active] = Some(page.clone());
+                    let cerrada = chrome_st.active;
                     if chrome_st.close_active_tab() {
-                        tab_cache.remove(chrome_st.active);
+                        tab_cache.remove(cerrada);
                         page = tab_cache[chrome_st.active]
                             .clone()
                             .unwrap_or_else(|| empty_page(fb_w));
+                        if (page.width - fb_w).abs() > 0.5 {
+                            relayout(&mut page, fb_w);
+                        }
                         scroll = chrome_st.active_tab().scroll;
-                        dirty = true;
                     }
                 }
                 chrome::ChromeHit::Tab(i) => {
@@ -589,21 +685,26 @@ fn modo_grafico(a: Args) -> u8 {
                         chrome_st.active_tab_mut().scroll = scroll;
                         tab_cache[chrome_st.active] = Some(page.clone());
                         chrome_st.select_tab(i);
-                        page = tab_cache[i]
-                            .clone()
-                            .unwrap_or_else(|| {
+                        page = match tab_cache[i].clone() {
+                            Some(mut p) => {
+                                if (p.width - fb_w).abs() > 0.5 {
+                                    relayout(&mut p, fb_w);
+                                }
+                                p
+                            }
+                            None => {
                                 let u = chrome_st.active_tab().url_text.clone();
                                 gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false)
-                            });
+                            }
+                        };
+                        let t = page.doc.page_title.clone();
+                        actualizar_titulo_wm(&fb_dev, &page.doc, chrome_st.active_tab().url_text.as_str());
+                        chrome_st.active_tab_mut().title = t;
                         scroll = chrome_st.active_tab().scroll;
-                        dirty = true;
                     }
                 }
                 chrome::ChromeHit::BookmarkList => {
-                    page = gfx_navigate(bookmarks::SCHEME, &mut chrome_st, fb_w, &fb_dev, true);
-                    tab_cache[chrome_st.active] = Some(page.clone());
-                    scroll = 0.0;
-                    dirty = true;
+                    ir_a!(gfx_navigate(bookmarks::SCHEME, &mut chrome_st, fb_w, &fb_dev, true));
                 }
                 chrome::ChromeHit::BookmarkStar => {
                     let url = chrome_st.active_tab().url_text.clone();
@@ -613,69 +714,49 @@ fn modo_grafico(a: Args) -> u8 {
                         .clone()
                         .unwrap_or_else(|| url.clone());
                     let _ = bookmarks::toggle(&title, &url);
-                    dirty = true;
                 }
                 chrome::ChromeHit::Back => {
-                    chrome_st.url_focus = false;
                     chrome_st.field_focus = None;
                     if let Some(u) = chrome_st.active_tab_mut().go_back() {
-                        page = gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false);
-                        tab_cache[chrome_st.active] = Some(page.clone());
-                        scroll = 0.0;
-                        dirty = true;
+                        ir_a!(gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, false));
                     }
                 }
                 chrome::ChromeHit::UrlField => {
-                    chrome_st.url_focus = true;
-                    chrome_st.field_focus = None;
-                    chrome_st.active_tab_mut().error = None;
-                    dirty = true;
+                    if chrome_st.url_focus {
+                        // Ya enfocada: el clic coloca el cursor.
+                        let idx = renderer.url_indice_en(&chrome_st.url_edit, fb_w, input_st.mouse_x as f32);
+                        chrome_st.url_poner_cursor(idx);
+                    } else {
+                        chrome_st.url_enfocar();
+                    }
                 }
                 chrome::ChromeHit::Go => {
-                    chrome_st.url_focus = false;
                     chrome_st.field_focus = None;
-                    let u = normaliza_url_grafico(chrome_st.active_tab().url_text.trim());
-                    page = gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, true);
-                    tab_cache[chrome_st.active] = Some(page.clone());
-                    scroll = 0.0;
-                    dirty = true;
+                    let u = if chrome_st.url_edit.trim().is_empty() {
+                        chrome_st.active_tab().url_text.clone()
+                    } else {
+                        chrome_st.url_edit.trim().to_string()
+                    };
+                    ir_a!(gfx_navigate(&u, &mut chrome_st, fb_w, &fb_dev, true));
                 }
                 chrome::ChromeHit::None => {
-                    chrome_st.url_focus = false;
                     if input_st.mouse_y as f32 >= layout::CHROME_HEIGHT {
-                        match content_hit(&page, input_st.mouse_y, scroll) {
+                        match content_hit(&page, input_st.mouse_x, input_st.mouse_y, scroll) {
                             ContentHit::Link(href) => {
                                 chrome_st.field_focus = None;
-                                page = gfx_navigate(&href, &mut chrome_st, fb_w, &fb_dev, true);
-                                tab_cache[chrome_st.active] = Some(page.clone());
-                                scroll = 0.0;
-                                dirty = true;
+                                ir_a!(gfx_navigate(&href, &mut chrome_st, fb_w, &fb_dev, true));
                             }
-                            ContentHit::Field(idx) => {
-                                chrome_st.field_focus = Some(idx);
-                                dirty = true;
-                            }
+                            ContentHit::Field(idx) => chrome_st.field_focus = Some(idx),
                             ContentHit::Submit(form_idx) => {
-                                page = gfx_submit_form(
-                                    &page,
-                                    form_idx,
-                                    &mut chrome_st,
-                                    fb_w,
-                                    &fb_dev,
-                                );
-                                tab_cache[chrome_st.active] = Some(page.clone());
-                                scroll = 0.0;
                                 chrome_st.field_focus = None;
-                                dirty = true;
+                                ir_a!(gfx_submit_form(&page, form_idx, &mut chrome_st, fb_w, &fb_dev));
                             }
                             ContentHit::None => {
+                                chrome_st.field_focus = None;
                                 if scroll_en_barra(fb_w, input_st.mouse_x, input_st.mouse_y) {
-                                    let max_s = (page.content_h - view_h()).max(0.0);
-                                    let track = fb_dev.info.height as f32 - layout::CHROME_HEIGHT;
                                     let rel = (input_st.mouse_y as f32 - layout::CHROME_HEIGHT)
-                                        / track.max(1.0);
-                                    scroll = rel * max_s;
-                                    dirty = true;
+                                        / view_h.max(1.0);
+                                    scroll = (rel * max_s).clamp(0.0, max_s);
                                 }
                             }
                         }
@@ -709,18 +790,21 @@ fn modo_grafico(a: Args) -> u8 {
 }
 
 fn titulo_corto(spec: &str) -> &str {
-    if spec.len() > 16 {
-        &spec[..16]
-    } else {
-        spec
+    // Corte por caracteres: por bytes, una tilde en la posición 16 era un pánico.
+    match spec.char_indices().nth(32) {
+        Some((i, _)) => &spec[..i],
+        None => spec,
     }
 }
 
 fn normaliza_url_grafico(s: &str) -> String {
-    if s.starts_with("https://")
-        || s.starts_with("http://")
-        || s.starts_with("file://")
-        || s.starts_with("soso:")
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("file://")
+        || lower.starts_with("soso:")
+        || lower.starts_with("about:")
     {
         s.to_string()
     } else if s.starts_with('/') {
@@ -742,25 +826,13 @@ fn actualizar_titulo_wm(
     let _ = fb.enviar_titulo_wm(t);
 }
 
-fn hover_enlace(
-    doc: &soso_web::gui::layout::Document,
-    boxes: &[soso_web::gui::layout::LayoutBox],
-    my: i32,
-    scroll: f32,
-) -> Option<usize> {
-    use soso_web::gui::layout;
-    if (my as f32) < layout::CHROME_HEIGHT {
-        return None;
+fn hover_enlace(page: &TabPage, mx: i32, my: i32, scroll: f32) -> Option<usize> {
+    let lb = caja_en(page, mx, my, scroll)?;
+    match &page.doc.nodes[lb.node_idx] {
+        soso_web::gui::layout::Node::Link { idx, .. } => Some(*idx),
+        soso_web::gui::layout::Node::Image { link: Some((idx, _)), .. } => Some(*idx),
+        _ => None,
     }
-    let doc_y = my as f32 + scroll;
-    for lb in boxes {
-        if doc_y >= lb.y && doc_y < lb.y + lb.h {
-            if let soso_web::gui::layout::Node::Link { idx, .. } = &doc.nodes[lb.node_idx] {
-                return Some(*idx);
-            }
-        }
-    }
-    None
 }
 
 fn scroll_en_barra(fb_w: f32, mx: i32, my: i32) -> bool {

@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use soso_web_core::gfx_layout::LaidKind;
 use soso_web_core::html::{
-    layout_gfx_document, parse_gfx_document, GfxForm, GfxFormField, Link, TEXT_ALIGN_CENTER,
+    layout_gfx_document, parse_gfx_document, GfxDocument, GfxForm, GfxFormField, Link,
 };
 
 use crate::png::DecodedImage;
@@ -24,13 +24,26 @@ pub struct Style {
     pub padding: f32,
     pub text_align: u8,
     pub bold: bool,
-    pub border_width: f32,
+    pub italic: bool,
+    pub underline: bool,
+    pub border_top: f32,
+    pub border_right: f32,
+    pub border_bottom: f32,
+    pub border_left: f32,
     pub border_color: u32,
+    /// Color de enlace que pide la hoja de estilos (0 = el del navegador).
+    pub link_color: u32,
 }
 
 impl Style {
     pub fn parse_inline(s: &str) -> Self {
-        Self::from_gfx(&soso_web_core::html::GfxStyle::parse_inline(s))
+        let mut c = soso_web_core::computed::ComputedStyle::default();
+        for decl in s.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                c.apply_declaration(k, v, false);
+            }
+        }
+        Self::from_computed(&c)
     }
 
     pub fn from_computed(c: &soso_web_core::computed::ComputedStyle) -> Self {
@@ -43,23 +56,14 @@ impl Style {
             padding: c.padding.top,
             text_align: c.text_align,
             bold: c.bold,
-            border_width: c.border_width.top,
+            italic: c.italic,
+            underline: c.underline,
+            border_top: c.border_width.top,
+            border_right: c.border_width.right,
+            border_bottom: c.border_width.bottom,
+            border_left: c.border_width.left,
             border_color: c.border_color,
-        }
-    }
-
-    fn from_gfx(g: &soso_web_core::html::GfxStyle) -> Self {
-        Self {
-            font_size: g.font_size,
-            color: g.color,
-            margin_top: g.margin_top,
-            margin_bottom: g.margin_bottom,
-            background_color: g.background_color,
-            padding: g.padding,
-            text_align: g.text_align,
-            bold: g.bold,
-            border_width: 0.0,
-            border_color: 0,
+            link_color: c.link_color,
         }
     }
 }
@@ -78,6 +82,8 @@ pub enum Node {
         alt: String,
         display_w: f32,
         display_h: f32,
+        /// Enlace que la contiene: (índice, destino).
+        link: Option<(usize, String)>,
         style: Style,
     },
     FormInput {
@@ -91,6 +97,8 @@ pub enum Node {
         label: String,
         style: Style,
     },
+    /// Caja de bloque con fondo o borde (se pinta antes que su contenido).
+    Block { style: Style },
 }
 
 #[derive(Clone, Debug)]
@@ -104,82 +112,6 @@ pub struct Document {
     pub decoded_images: Vec<Option<DecodedImage>>,
 }
 
-pub fn layout_html(
-    html: &str,
-    base_url: &str,
-    content_width: f32,
-    decoded_images: &[Option<DecodedImage>],
-) -> Document {
-    let mut gfx = parse_gfx_document(html, base_url);
-    let viewport = content_width + 16.0 + SCROLLBAR_W;
-    let laid = layout_gfx_document(&mut gfx, viewport, 8.0);
-    let mut nodes = Vec::new();
-    for lb in &laid.boxes {
-        let style = Style::from_computed(&lb.style);
-        match &lb.kind {
-            LaidKind::Text { text, link_idx } => {
-                if let Some(idx) = link_idx {
-                    let href = gfx
-                        .links
-                        .iter()
-                        .find(|l| l.idx == *idx)
-                        .map(|l| l.href.clone())
-                        .unwrap_or_default();
-                    nodes.push(Node::Link {
-                        idx: *idx,
-                        text: text.clone(),
-                        href,
-                        style,
-                    });
-                } else {
-                    nodes.push(Node::Text {
-                        text: text.clone(),
-                        style,
-                    });
-                }
-            }
-            LaidKind::Image { idx, alt } => {
-                nodes.push(Node::Image {
-                    idx: *idx,
-                    alt: alt.clone(),
-                    display_w: lb.w,
-                    display_h: lb.h,
-                    style,
-                });
-            }
-            LaidKind::FormInput {
-                form_idx,
-                field_idx,
-                password,
-            } => {
-                nodes.push(Node::FormInput {
-                    form_idx: *form_idx,
-                    field_idx: *field_idx,
-                    password: *password,
-                    style,
-                });
-            }
-            LaidKind::FormSubmit { form_idx, label } => {
-                nodes.push(Node::FormSubmit {
-                    form_idx: *form_idx,
-                    label: label.clone(),
-                    style,
-                });
-            }
-            LaidKind::Block => {}
-        }
-    }
-    Document {
-        page_title: gfx.page_title,
-        page_background: gfx.page_background,
-        nodes,
-        links: gfx.links,
-        forms: gfx.forms,
-        form_fields: gfx.form_fields,
-        decoded_images: decoded_images.to_vec(),
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct LayoutBox {
     pub x: f32,
@@ -189,72 +121,38 @@ pub struct LayoutBox {
     pub node_idx: usize,
 }
 
-pub fn compute_layout(doc: &Document, width: f32) -> (Vec<LayoutBox>, f32) {
-    let mut gfx = parse_gfx_document("", "about:blank");
-    gfx.page_background = doc.page_background;
-    let viewport = width;
-    let laid = layout_gfx_document(&mut gfx, viewport, 8.0);
-    let _ = laid;
-    let mut boxes = Vec::new();
-    let mut y = CHROME_HEIGHT + 8.0;
-    let pad = 8.0;
-    let content_w = width - pad * 2.0 - SCROLLBAR_W;
-    for (i, node) in doc.nodes.iter().enumerate() {
-        let (style, box_w, box_h) = match node {
-            Node::Text { style, .. } | Node::Link { style, .. } => {
-                (style, content_w.max(40.0), style.font_size * 1.4 + style.padding * 2.0)
-            }
-            Node::Image {
-                display_w,
-                display_h,
-                style,
-                ..
-            } => (
-                style,
-                display_w.min(content_w),
-                *display_h + style.padding * 2.0,
-            ),
-            Node::FormInput { style, .. } => (style, content_w.min(420.0), 28.0 + style.padding * 2.0),
-            Node::FormSubmit { style, .. } => (style, 120.0, 28.0 + style.padding * 2.0),
-        };
-        y += style.margin_top;
-        let mut x = pad + style.padding;
-        let w = box_w;
-        let h = box_h;
-        if style.text_align == TEXT_ALIGN_CENTER {
-            x = pad + ((content_w - w) / 2.0).max(0.0);
-        }
-        boxes.push(LayoutBox {
-            x,
-            y,
-            w,
-            h,
-            node_idx: i,
-        });
-        y += h + style.margin_bottom;
-    }
-    (boxes, y + 8.0)
-}
-
-/// Layout unificado: documento + cajas en un solo paso.
+/// Layout unificado: documento + cajas en un solo paso (sin hojas externas).
 pub fn layout_page(
     html: &str,
     base_url: &str,
     fb_width: f32,
     decoded_images: &[Option<DecodedImage>],
 ) -> (Document, Vec<LayoutBox>, f32) {
-    let mut gfx = parse_gfx_document(html, base_url);
-    let laid = layout_gfx_document(&mut gfx, fb_width, 8.0);
+    layout_gfx(parse_gfx_document(html, base_url), fb_width, decoded_images)
+}
+
+/// Maqueta un documento ya parseado. Se guarda el `GfxDocument` de cada pestaña
+/// para volver a maquetar al cambiar el tamaño sin pedir otra vez la página.
+pub fn layout_gfx(
+    mut gfx: GfxDocument,
+    fb_width: f32,
+    decoded_images: &[Option<DecodedImage>],
+) -> (Document, Vec<LayoutBox>, f32) {
+    // El contenido no se mete bajo la barra de desplazamiento.
+    let laid = layout_gfx_document(&mut gfx, (fb_width - SCROLLBAR_W).max(120.0), 8.0);
     let content_top = CHROME_HEIGHT + 8.0;
     let mut nodes = Vec::new();
     let mut boxes = Vec::new();
     for lb in &laid.boxes {
-        if matches!(lb.kind, LaidKind::Block) {
-            continue;
-        }
         let style = Style::from_computed(&lb.style);
         let node_idx = nodes.len();
         match &lb.kind {
+            LaidKind::Block => {
+                if lb.h <= 0.0 {
+                    continue;
+                }
+                nodes.push(Node::Block { style });
+            }
             LaidKind::Text { text, link_idx } => {
                 if let Some(idx) = link_idx {
                     let href = gfx
@@ -267,22 +165,30 @@ pub fn layout_page(
                         idx: *idx,
                         text: text.clone(),
                         href,
-                        style: style.clone(),
+                        style,
                     });
                 } else {
                     nodes.push(Node::Text {
                         text: text.clone(),
-                        style: style.clone(),
+                        style,
                     });
                 }
             }
             LaidKind::Image { idx, alt } => {
+                let link = gfx
+                    .images
+                    .iter()
+                    .find(|i| i.idx == *idx)
+                    .and_then(|i| i.link)
+                    .and_then(|li| gfx.links.iter().find(|l| l.idx == li))
+                    .map(|l| (l.idx, l.href.clone()));
                 nodes.push(Node::Image {
                     idx: *idx,
                     alt: alt.clone(),
                     display_w: lb.w,
                     display_h: lb.h,
-                    style: style.clone(),
+                    link,
+                    style,
                 });
             }
             LaidKind::FormInput {
@@ -294,17 +200,16 @@ pub fn layout_page(
                     form_idx: *form_idx,
                     field_idx: *field_idx,
                     password: *password,
-                    style: style.clone(),
+                    style,
                 });
             }
             LaidKind::FormSubmit { form_idx, label } => {
                 nodes.push(Node::FormSubmit {
                     form_idx: *form_idx,
                     label: label.clone(),
-                    style: style.clone(),
+                    style,
                 });
             }
-            LaidKind::Block => {}
         }
         boxes.push(LayoutBox {
             x: lb.x,
@@ -325,10 +230,6 @@ pub fn layout_page(
         decoded_images: decoded_images.to_vec(),
     };
     (doc, boxes, laid.content_height + content_top)
-}
-
-pub fn content_width_for_fb(fb_width: f32) -> f32 {
-    fb_width - 16.0 - SCROLLBAR_W
 }
 
 #[cfg(test)]

@@ -572,7 +572,7 @@ pub fn https_get_full<T: TcpTransport>(
         transport,
         url,
         auth,
-        HttpReqKind::Full,
+        HttpReqKind::Web,
         &mut VecSink(&mut body),
         60_000,
     )?;
@@ -581,6 +581,23 @@ pub fn https_get_full<T: TcpTransport>(
         headers,
         body,
     })
+}
+
+/// User-Agent del navegador: con el formato habitual (`Mozilla/5.0 (compatible; …)`)
+/// porque hay servidores que responden 403 a una petición sin User-Agent.
+pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (compatible; soso-web/0.3; +https://github.com/demonodojo/soso)";
+
+/// GET de página para el navegador: como `build_get` más User-Agent y Accept.
+fn build_get_web(host: &str, path: &str, auth: Option<&str>) -> String {
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let _ = write!(req, "User-Agent: {WEB_USER_AGENT}\r\n");
+    req.push_str("Accept: text/html,application/xhtml+xml,text/css,image/png,*/*;q=0.8\r\n");
+    req.push_str("Accept-Encoding: identity\r\n");
+    if let Some(tok) = auth {
+        let _ = write!(req, "Authorization: Bearer {tok}\r\n");
+    }
+    req.push_str("\r\n");
+    req
 }
 
 fn build_get(host: &str, path: &str, auth: Option<&str>) -> String {
@@ -606,7 +623,7 @@ fn build_post_headers(
     if content_type == "application/json" {
         req.push_str("Accept: application/vnd.github+json\r\nUser-Agent: soso-notifybug\r\n");
     } else {
-        req.push_str("User-Agent: soso-web\r\n");
+        let _ = write!(req, "User-Agent: {WEB_USER_AGENT}\r\n");
     }
     if let Some(tok) = auth {
         let _ = write!(req, "Authorization: Bearer {tok}\r\n");
@@ -629,6 +646,8 @@ fn build_get_range(host: &str, path: &str, auth: Option<&str>, start: u64, end: 
 
 enum HttpReqKind {
     Full,
+    /// Como `Full`, con las cabeceras de un navegador (`https_get_full`).
+    Web,
     Range { start: u64, end: u64 },
 }
 
@@ -636,6 +655,7 @@ impl HttpReqKind {
     fn build(&self, host: &str, path: &str, auth: Option<&str>) -> String {
         match self {
             Self::Full => build_get(host, path, auth),
+            Self::Web => build_get_web(host, path, auth),
             Self::Range { start, end } => build_get_range(host, path, auth, *start, *end),
         }
     }
@@ -1133,10 +1153,19 @@ mod tests {
     }
 
     #[test]
+    fn build_get_web_lleva_user_agent() {
+        let req = build_get_web("ex.com", "/a", None);
+        assert!(req.starts_with("GET /a HTTP/1.1\r\nHost: ex.com\r\n"));
+        assert!(req.contains("User-Agent: Mozilla/5.0 (compatible; soso-web"));
+        assert!(req.contains("Accept: text/html"));
+        assert!(req.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
     fn build_post_headers_form() {
         let req = build_post_headers("ex.com", "/q", None, 9, "application/x-www-form-urlencoded");
         assert!(req.contains("Content-Type: application/x-www-form-urlencoded"));
-        assert!(req.contains("User-Agent: soso-web"));
+        assert!(req.contains("User-Agent: Mozilla/5.0 (compatible; soso-web"));
         assert!(!req.contains("notifybug"));
     }
 

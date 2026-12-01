@@ -87,7 +87,8 @@ pub fn list_html() -> String {
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Marcadores</title></head><body><h1>Marcadores</h1><ul>",
     );
     for (t, u) in read_all() {
-        let _ = write!(html, "<li><a href=\"{u}\">{t}</a></li>");
+        let esc = |x: &str| x.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+        let _ = write!(html, "<li><a href=\"{}\">{}</a></li>", esc(&u), esc(&t));
     }
     html.push_str("</ul></body></html>");
     html

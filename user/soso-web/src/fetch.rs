@@ -5,9 +5,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use libsoso::sys;
 use soso_http::{header_value, https_get_full, https_post_full_typed, HttpError};
-use soso_web_core::html::{parse_gfx_document, resolve_url, GfxForm, GfxFormField};
+use soso_web_core::html::{
+    parse_gfx_document_con_css, resolve_url, GfxDocument, GfxForm, GfxFormField,
+};
 
-use soso_web_core::decode::{bytes_to_text, maybe_decompress};
+use soso_web_core::decode::{
+    bytes_to_text, charset_from_content_type, dechunk, es_chunked, maybe_decompress,
+};
 use crate::bookmarks;
 use crate::net::Net;
 use alloc::vec;
@@ -39,6 +43,18 @@ impl FetchError {
     }
 }
 
+/// Cuerpo de la respuesta: sin la codificación por trozos y descomprimido.
+fn cuerpo(resp: &soso_http::FullResponse) -> Result<Vec<u8>, FetchError> {
+    let te = header_value(&resp.headers, "transfer-encoding");
+    let crudo = if es_chunked(te) {
+        dechunk(&resp.body)
+    } else {
+        resp.body.clone()
+    };
+    let enc = header_value(&resp.headers, "content-encoding");
+    maybe_decompress(&crudo, enc).map_err(|_| FetchError::Status(resp.status))
+}
+
 pub struct PageBody {
     pub html: String,
     pub base: String,
@@ -57,11 +73,9 @@ pub fn fetch_https(url: &str) -> Result<(String, String), FetchError> {
 pub fn fetch_https_ex(url: &str) -> Result<PageBody, FetchError> {
     crate::net::ensure_wall_clock();
     let resp = https_get_full(&Net, url, None).map_err(FetchError::Http)?;
-    let enc = header_value(&resp.headers, "content-encoding");
-    let body = maybe_decompress(&resp.body, enc).map_err(|_| FetchError::Status(resp.status))?;
-    let charset = header_value(&resp.headers, "content-type")
-        .and_then(|ct| ct.split("charset=").nth(1).map(|s| s.trim()));
-    let html = bytes_to_text(&body, charset);
+    let body = cuerpo(&resp)?;
+    let charset = header_value(&resp.headers, "content-type").and_then(charset_from_content_type);
+    let html = bytes_to_text(&body, charset.as_deref());
     Ok(PageBody {
         html,
         base: url.to_string(),
@@ -89,7 +103,8 @@ pub fn fetch_local(path: &str) -> Result<String, FetchError> {
         return Err(FetchError::Io(n));
     }
     buf.truncate(n as usize);
-    Ok(bytes_to_text(&buf, Some("utf-8")))
+    // Sin cabeceras: manda el `<meta charset>` y, si no hay, se detecta.
+    Ok(bytes_to_text(&buf, None))
 }
 
 pub fn fetch_bytes(spec: &str) -> Result<Vec<u8>, FetchError> {
@@ -99,8 +114,7 @@ pub fn fetch_bytes(spec: &str) -> Result<Vec<u8>, FetchError> {
         if resp.status != 200 {
             return Err(FetchError::Status(resp.status));
         }
-        let enc = header_value(&resp.headers, "content-encoding");
-        return maybe_decompress(&resp.body, enc).map_err(|_| FetchError::Status(resp.status));
+        return cuerpo(&resp);
     }
     let path = spec
         .strip_prefix("file://")
@@ -160,8 +174,21 @@ pub fn fetch_page_ex(spec: &str) -> Result<PageBody, FetchError> {
     fetch_https_ex(spec)
 }
 
-pub fn load_decoded_images(html: &str, base_url: &str) -> Vec<Option<DecodedImage>> {
-    let gfx = parse_gfx_document(html, base_url);
+/// Tamaño máximo de una hoja de estilos externa.
+const MAX_CSS_BYTES: usize = 512 * 1024;
+
+/// Parsea la página cargando también sus `<link rel="stylesheet">`.
+pub fn parse_con_hojas(html: &str, base_url: &str) -> GfxDocument {
+    parse_gfx_document_con_css(html, base_url, &mut |url| {
+        let bytes = fetch_bytes(url).ok()?;
+        if bytes.len() > MAX_CSS_BYTES {
+            return None;
+        }
+        Some(bytes_to_text(&bytes, Some("utf-8")))
+    })
+}
+
+pub fn load_decoded_images(gfx: &GfxDocument, base_url: &str) -> Vec<Option<DecodedImage>> {
     let mut out: Vec<Option<DecodedImage>> = Vec::new();
     let mut loaded = 0usize;
     for img in &gfx.images {
@@ -263,11 +290,9 @@ pub fn submit_form_post(url: &str, body: &str) -> Result<PageBody, FetchError> {
     crate::net::ensure_wall_clock();
     let resp = https_post_full_typed(&Net, url, None, body.as_bytes(), "application/x-www-form-urlencoded")
         .map_err(FetchError::Http)?;
-    let enc = header_value(&resp.headers, "content-encoding");
-    let raw = maybe_decompress(&resp.body, enc).map_err(|_| FetchError::Status(resp.status))?;
-    let charset = header_value(&resp.headers, "content-type")
-        .and_then(|ct| ct.split("charset=").nth(1).map(|s| s.trim()));
-    let html = bytes_to_text(&raw, charset);
+    let raw = cuerpo(&resp)?;
+    let charset = header_value(&resp.headers, "content-type").and_then(charset_from_content_type);
+    let html = bytes_to_text(&raw, charset.as_deref());
     Ok(PageBody {
         html,
         base: url.to_string(),

@@ -1,9 +1,15 @@
 <!DOCTYPE html>
 <html lang="es">
-<head><meta charset="utf-8"><title>Prueba soso-web</title></head>
+<head><meta charset="utf-8"><title>Prueba soso-web</title>
+<style>
+/* Primera hoja: colores base (se hereda a todo el documento). */
+body { background-color: #101218; color: #c8d0b0; }
+a { color: #8ab4f8; }
+</style>
+</head>
 <body>
 <style>
-body { background-color: #101218; }
+/* Segunda hoja: antes sólo valía la última. */
 h1 { color: #ffffff; font-size: 22px; }
 .nota { background-color: #282c38; padding: 8px; }
 .flex-row { display: flex; gap: 12px; margin-top: 8px; }
@@ -13,7 +19,7 @@ h1 { color: #ffffff; font-size: 22px; }
 </style>
 <h1>Página de prueba</h1>
 <p>Hola desde <strong>soso-web</strong>.</p>
-<p class="nota">Bloque con fondo CSS.</p>
+<p class="nota">Bloque con fondo CSS: acentos (canción, niño, ¿qué?) y entidades &laquo;&eacute;&raquo; &mdash; &copy;.</p>
 <div class="flex-row">
 <div class="col">Flex A</div>
 <div class="col">Flex B</div>
