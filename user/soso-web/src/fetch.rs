@@ -15,7 +15,8 @@ use soso_web_core::decode::{
 use crate::bookmarks;
 use crate::net::Net;
 use alloc::vec;
-use soso_web::png::{self, DecodedImage, MAX_IMAGES};
+use soso_web::png::{DecodedImage, MAX_IMAGES};
+use soso_web_core::imagen;
 
 pub enum FetchError {
     Http(HttpError),
@@ -129,10 +130,7 @@ pub fn fetch_bytes(spec: &str) -> Result<Vec<u8>, FetchError> {
         let _ = sys::close(fd);
         return Err(FetchError::Io(-soso_abi::EIO));
     }
-    let cap = st
-        .size
-        .min(png::MAX_FILE_BYTES as u64)
-        .min(512 * 1024) as usize;
+    let cap = st.size.min(imagen::MAX_FILE_BYTES as u64) as usize;
     let mut buf = vec![0u8; cap];
     let n = sys::read(fd, &mut buf);
     let _ = sys::close(fd);
@@ -202,10 +200,11 @@ pub fn load_decoded_images(gfx: &GfxDocument, base_url: &str) -> Vec<Option<Deco
         let decoded = fetch_bytes(&abs)
             .ok()
             .and_then(|b| {
-                if b.len() > png::MAX_FILE_BYTES {
+                // PNG, JPEG o GIF según los primeros bytes.
+                if b.len() > imagen::MAX_FILE_BYTES {
                     None
                 } else {
-                    png::decode_png(&b).ok()
+                    imagen::decodificar(&b).ok()
                 }
             });
         if decoded.is_some() {

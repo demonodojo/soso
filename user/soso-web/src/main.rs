@@ -226,8 +226,14 @@ struct TabPage {
     /// maquetar al redimensionar sin pedir otra vez la página.
     gfx: soso_web_core::html::GfxDocument,
     imgs: Vec<Option<soso_web::png::DecodedImage>>,
-    /// Ancho para el que se maquetó.
+    /// Ancho y zoom para los que se maquetó.
     width: f32,
+    zoom: f32,
+}
+
+/// ¿Hay que volver a maquetar la página para este ancho y el zoom actual?
+fn necesita_relayout(p: &TabPage, fb_w: f32) -> bool {
+    (p.width - fb_w).abs() > 0.5 || (p.zoom - soso_web::gui::layout::zoom()).abs() > 0.001
 }
 
 fn field_values_init(doc: &soso_web::gui::layout::Document) -> Vec<String> {
@@ -261,6 +267,7 @@ fn page_from_gfx(
         gfx,
         imgs,
         width: fb_w,
+        zoom: soso_web::gui::layout::zoom(),
     }
 }
 
@@ -271,6 +278,7 @@ fn relayout(page: &mut TabPage, fb_w: f32) {
     page.boxes = boxes;
     page.content_h = content_h;
     page.width = fb_w;
+    page.zoom = soso_web::gui::layout::zoom();
 }
 
 fn empty_page(fb_w: f32) -> TabPage {
@@ -279,8 +287,11 @@ fn empty_page(fb_w: f32) -> TabPage {
 }
 
 fn build_tab_page_from_html(html: &str, base: &str, fb_w: f32) -> TabPage {
-    let gfx = fetch::parse_con_hojas(html, base);
+    let mut gfx = fetch::parse_con_hojas(html, base);
     let imgs = fetch::load_decoded_images(&gfx, base);
+    soso_web_core::html::fijar_tamano_imagenes(&mut gfx, &|i| {
+        imgs.get(i).and_then(|o| o.as_ref()).map(|d| (d.w, d.h))
+    });
     page_from_gfx(gfx, imgs, base, fb_w)
 }
 
@@ -529,8 +540,12 @@ fn modo_grafico(a: Args) -> u8 {
             // Redimensionar o cambiar la escala: se maqueta otra vez lo que ya
             // está cargado. Antes se volvía a pedir la página a la red.
             fb_w = fb_dev.info.width as f32;
-            if (page.width - fb_w).abs() > 0.5 {
+            soso_web::gui::layout::set_zoom(input_st.ui_scale);
+            if necesita_relayout(&page, fb_w) {
+                // Mantiene a la vista la misma parte de la página.
+                let antes = page.content_h.max(1.0);
                 relayout(&mut page, fb_w);
+                scroll *= page.content_h / antes;
             }
             tab_cache[chrome_st.active] = Some(page.clone());
             scroll = scroll.min((page.content_h - view_h).max(0.0));
@@ -674,7 +689,7 @@ fn modo_grafico(a: Args) -> u8 {
                         page = tab_cache[chrome_st.active]
                             .clone()
                             .unwrap_or_else(|| empty_page(fb_w));
-                        if (page.width - fb_w).abs() > 0.5 {
+                        if necesita_relayout(&page, fb_w) {
                             relayout(&mut page, fb_w);
                         }
                         scroll = chrome_st.active_tab().scroll;
@@ -687,7 +702,7 @@ fn modo_grafico(a: Args) -> u8 {
                         chrome_st.select_tab(i);
                         page = match tab_cache[i].clone() {
                             Some(mut p) => {
-                                if (p.width - fb_w).abs() > 0.5 {
+                                if necesita_relayout(&p, fb_w) {
                                     relayout(&mut p, fb_w);
                                 }
                                 p

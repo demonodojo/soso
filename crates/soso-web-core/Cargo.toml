@@ -6,3 +6,6 @@ license = "GPL-2.0-only"
 
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# Sin `std` ni SIMD: soso-web es no_std y la detección de CPU necesita std.
+zune-jpeg = { version = "0.5", default-features = false }
+weezl = { version = "0.1", default-features = false, features = ["alloc"] }

@@ -18,6 +18,8 @@ use super::layout::{
 };
 
 pub const DEFAULT_FONT: &str = "/lib/fonts/DejaVuSans.ttf";
+/// Letra de ancho fijo (`<code>`, `<pre>`, `font-family: monospace`).
+pub const MONO_FONT: &str = "/lib/fonts/DejaVuSansMono.ttf";
 
 /// Ojo: `soso-wm --prueba-web` lee el píxel (10,10) de la ventana y espera el
 /// `shell`, la `tab_row` o el `btn` de uno de los dos temas (`prueba_web_color_chrome`).
@@ -129,29 +131,38 @@ impl TemaPagina {
 /// Fuente para medir texto desde el layout (que sólo admite un `fn`). Vive lo
 /// que el proceso: se carga una vez.
 static mut FUENTE_MEDIDA: Option<&'static Font> = None;
-/// Avance por carácter a 1 px; la métrica escala linealmente con el tamaño.
-static mut AVANCES: Option<BTreeMap<char, f32>> = None;
+static mut FUENTE_MEDIDA_MONO: Option<&'static Font> = None;
+/// Avance por carácter a 1 px (normal, mono); la métrica escala linealmente con el tamaño.
+static mut AVANCES: Option<BTreeMap<(char, bool), f32>> = None;
 
-fn medir_con_fuente(text: &str, size: f32, bold: bool) -> f32 {
+fn medir_con_fuente(text: &str, size: f32, bold: bool, mono: bool) -> f32 {
     // SAFETY: soso-web es de un solo hilo; se rellenan en `Renderer::open`.
-    let (Some(font), Some(cache)) = (unsafe { FUENTE_MEDIDA }, unsafe {
-        (*core::ptr::addr_of_mut!(AVANCES)).as_mut()
-    }) else {
+    let fuente = unsafe { if mono { FUENTE_MEDIDA_MONO.or(FUENTE_MEDIDA) } else { FUENTE_MEDIDA } };
+    let (Some(font), Some(cache)) = (fuente, unsafe { (*core::ptr::addr_of_mut!(AVANCES)).as_mut() }) else {
         return text.chars().count() as f32 * size * 0.55;
     };
     let mut w = 0.0f32;
     for ch in text.chars() {
         let a = *cache
-            .entry(ch)
+            .entry((ch, mono))
             .or_insert_with(|| font.metrics(ch, 64.0).advance_width / 64.0);
         w += a;
     }
     w * size + if bold { 1.0 } else { 0.0 }
 }
 
+/// Cómo se pinta un trozo de texto de la página.
+#[derive(Clone, Copy, Default)]
+pub struct Trazo {
+    pub mono: bool,
+    pub italic: bool,
+    pub bold: bool,
+}
+
 pub struct Renderer {
     font: Font,
-    cache: BTreeMap<(u32, u32), (Metrics, Vec<u8>)>,
+    mono: Option<Font>,
+    cache: BTreeMap<(u32, u32, bool), (Metrics, Vec<u8>)>,
 }
 
 impl Renderer {
@@ -166,15 +177,25 @@ impl Renderer {
             }
             soso_web_core::gfx_layout::set_medidor(medir_con_fuente);
         }
+        // Sin la mono se mide y pinta todo con la normal.
+        let mono_bytes = read_file(MONO_FONT);
+        let mono = mono_bytes
+            .clone()
+            .and_then(|b| Font::from_bytes(b, FontSettings::default()).ok());
+        if let Some(f) = mono_bytes.and_then(|b| Font::from_bytes(b, FontSettings::default()).ok()) {
+            // SAFETY: igual que `FUENTE_MEDIDA`.
+            unsafe { FUENTE_MEDIDA_MONO = Some(alloc::boxed::Box::leak(alloc::boxed::Box::new(f))) }
+        }
         Some(Self {
             font,
+            mono,
             cache: BTreeMap::new(),
         })
     }
 
     /// Ancho en píxeles de `text` a `size`.
     pub fn medir(&self, text: &str, size: f32) -> f32 {
-        medir_con_fuente(text, size, false)
+        medir_con_fuente(text, size, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -264,12 +285,14 @@ impl Renderer {
                     } else {
                         val
                     };
+                    // Los campos miden 28 px a zoom 1: la letra va con el zoom.
+                    let z = super::layout::zoom();
                     let (r, g, b) = tp.campo_texto;
-                    let tx = lb.x + 6.0;
-                    draw_text_ttf(self, fb, &show, tx, screen_y + 6.0, 14.0, r, g, b);
+                    let tx = lb.x + 6.0 * z;
+                    draw_text_ttf(self, fb, &show, tx, screen_y + 6.0 * z, 14.0 * z, r, g, b);
                     if focused {
-                        let cx = tx + self.medir(&show, 14.0) + 1.0;
-                        fill_rect(fb, cx, screen_y + 5.0, 1.0, lb.h - 10.0, r, g, b);
+                        let cx = tx + self.medir(&show, 14.0 * z) + 1.0;
+                        fill_rect(fb, cx, screen_y + 5.0 * z, 1.0, lb.h - 10.0 * z, r, g, b);
                     }
                 }
                 Node::FormSubmit { label, .. } => {
@@ -277,10 +300,11 @@ impl Renderer {
                     fill_rect(fb, lb.x, screen_y, lb.w, lb.h, r, g, b);
                     let (r, g, b) = tp.campo_borde;
                     marco(fb, lb.x, screen_y, lb.w, lb.h, r, g, b);
+                    let z = super::layout::zoom();
                     let (r, g, b) = tp.boton_texto;
-                    let tw = self.medir(label, 14.0);
+                    let tw = self.medir(label, 14.0 * z);
                     let tx = lb.x + ((lb.w - tw) / 2.0).max(4.0);
-                    draw_text_ttf(self, fb, label, tx, screen_y + 6.0, 14.0, r, g, b);
+                    draw_text_ttf(self, fb, label, tx, screen_y + 6.0 * z, 14.0 * z, r, g, b);
                 }
                 Node::Text { text, style } | Node::Link { text, style, .. } => {
                     let size = style.font_size.max(8.0);
@@ -290,17 +314,23 @@ impl Renderer {
                         Node::Link { .. } => tp.enlace,
                         _ => color_rgb(style.color),
                     };
+                    // Fondo de un elemento en línea (`<mark>`, `<code>` con fondo…).
+                    if style.background_color >> 24 != 0 {
+                        let (br, bg, bb) = color_rgb(style.background_color);
+                        fill_rect(fb, lb.x - 1.0, screen_y, lb.w + 2.0, lb.h, br, bg, bb);
+                    }
                     // La línea tiene la altura de `line-height`: el texto va centrado en ella.
                     let ty = screen_y + ((lb.h - size * 1.2) / 2.0).max(0.0);
-                    draw_text_ttf(self, fb, text, lb.x, ty, size, r, g, b);
-                    if style.bold {
-                        draw_text_ttf(self, fb, text, lb.x + 1.0, ty, size, r, g, b);
-                    }
+                    let trazo = Trazo { mono: style.mono, italic: style.italic, bold: style.bold };
+                    draw_text_trazo(self, fb, text, lb.x, ty, size, (r, g, b), trazo);
                     let subrayar = style.underline
                         || matches!(node, Node::Link { idx, .. } if hover_link == Some(*idx));
                     if subrayar {
                         let uy = ty + size * 1.05;
                         fill_rect(fb, lb.x, uy, lb.w, 1.0, r, g, b);
+                    }
+                    if style.tachado {
+                        fill_rect(fb, lb.x, ty + size * 0.62, lb.w, 1.0, r, g, b);
                     }
                 }
             }
@@ -456,13 +486,20 @@ impl Renderer {
     }
 
     fn lookup_glyph(&mut self, ch: char, size: f32) -> (Metrics, Vec<u8>) {
-        let key = (ch as u32, size.to_bits());
+        self.lookup_glyph_en(ch, size, false)
+    }
+
+    fn lookup_glyph_en(&mut self, ch: char, size: f32, mono: bool) -> (Metrics, Vec<u8>) {
+        let mono = mono && self.mono.is_some();
+        let key = (ch as u32, size.to_bits(), mono);
         if self.cache.len() > 4096 {
             self.cache.clear();
         }
-        self.cache
-            .entry(key)
-            .or_insert_with(|| self.font.rasterize(ch, size));
+        let font = match (&self.mono, mono) {
+            (Some(m), true) => m,
+            _ => &self.font,
+        };
+        self.cache.entry(key).or_insert_with(|| font.rasterize(ch, size));
         let (m, b) = self.cache.get(&key).unwrap();
         (*m, b.clone())
     }
@@ -609,12 +646,28 @@ fn draw_text_ttf(
     renderer: &mut Renderer,
     fb: &mut Framebuffer,
     text: &str,
-    mut x: f32,
+    x: f32,
     y: f32,
     size: f32,
     r: u8,
     g: u8,
     b: u8,
+) {
+    draw_text_trazo(renderer, fb, text, x, y, size, (r, g, b), Trazo::default());
+}
+
+/// Texto de la página: fuente normal o mono, cursiva inclinando cada fila del
+/// glifo (no hay DejaVu Oblique en el rootfs) y negrita repitiendo a +1 px.
+#[allow(clippy::too_many_arguments)]
+fn draw_text_trazo(
+    renderer: &mut Renderer,
+    fb: &mut Framebuffer,
+    text: &str,
+    mut x: f32,
+    y: f32,
+    size: f32,
+    (r, g, b): (u8, u8, u8),
+    trazo: Trazo,
 ) {
     // `y` es el borde superior de la caja de texto. En fontdue `ymin` es la
     // distancia del borde inferior del glifo a la línea base (positiva hacia
@@ -626,26 +679,29 @@ fn draw_text_ttf(
         .map(|m| m.ascent)
         .unwrap_or(size * 0.8);
     let baseline = y + ascent;
+    let pasadas = if trazo.bold { 2 } else { 1 };
     for ch in text.chars() {
-        let (metrics, bitmap) = renderer.lookup_glyph(ch, size);
+        let (metrics, bitmap) = renderer.lookup_glyph_en(ch, size, trazo.mono);
         let base_x = x + metrics.xmin as f32;
         let base_y = baseline - metrics.ymin as f32 - metrics.height as f32;
         let w = metrics.width;
         for row in 0..metrics.height {
+            let py = base_y as i32 + row as i32;
+            // Inclinación de ~12°: lo que está sobre la línea base va a la derecha.
+            let sesgo = if trazo.italic {
+                let v = (baseline - py as f32) * 0.21;
+                (if v >= 0.0 { v + 0.5 } else { v - 0.5 }) as i32
+            } else {
+                0
+            };
             for col in 0..w {
                 let alpha = bitmap[row * w + col];
                 if alpha == 0 {
                     continue;
                 }
-                put_px_alpha(
-                    fb,
-                    base_x as i32 + col as i32,
-                    base_y as i32 + row as i32,
-                    r,
-                    g,
-                    b,
-                    alpha,
-                );
+                for p in 0..pasadas {
+                    put_px_alpha(fb, base_x as i32 + col as i32 + sesgo + p, py, r, g, b, alpha);
+                }
             }
         }
         x += metrics.advance_width;

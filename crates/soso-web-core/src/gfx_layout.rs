@@ -15,7 +15,8 @@ pub const MAX_BOXES: usize = 4000;
 
 /// Mide el ancho en píxeles de un texto a un tamaño. El navegador instala uno
 /// que usa la fuente real; sin él se estima con un ancho medio por carácter.
-pub type Medidor = fn(&str, f32, bool) -> f32;
+/// Mide `texto` a `tamaño` px: (texto, tamaño, negrita, monoespaciada).
+pub type Medidor = fn(&str, f32, bool, bool) -> f32;
 
 static mut MEDIDOR: Option<Medidor> = None;
 
@@ -26,19 +27,26 @@ pub fn set_medidor(m: Medidor) {
 }
 
 pub fn medir(text: &str, size: f32, bold: bool) -> f32 {
+    medir_con(text, size, bold, false)
+}
+
+pub fn medir_con(text: &str, size: f32, bold: bool, mono: bool) -> f32 {
     // SAFETY: ver `set_medidor`.
     match unsafe { MEDIDOR } {
-        Some(m) => m(text, size, bold),
-        None => text.chars().count() as f32 * size * 0.55 + if bold { 1.0 } else { 0.0 },
+        Some(m) => m(text, size, bold, mono),
+        None => {
+            let k = if mono { 0.6 } else { 0.55 };
+            text.chars().count() as f32 * size * k + if bold { 1.0 } else { 0.0 }
+        }
     }
 }
 
 /// Ancho del espacio entre palabras: el de la fuente si hay medidor.
-fn ancho_espacio(size: f32, bold: bool) -> f32 {
+fn ancho_espacio(size: f32, bold: bool, mono: bool) -> f32 {
     // SAFETY: ver `set_medidor`.
     match unsafe { MEDIDOR } {
-        Some(m) => m(" ", size, bold).max(size * 0.2),
-        None => size * 0.28,
+        Some(m) => m(" ", size, bold, mono).max(size * 0.2),
+        None => size * if mono { 0.6 } else { 0.28 },
     }
 }
 
@@ -358,12 +366,12 @@ fn contenido_preferido(ctx: &LayoutCtx, idx: usize, max: f32) -> f32 {
                             mejor = mejor.max(linea);
                             linea = 0.0;
                         }
-                        linea += medir(l.trim(), st.font_size, st.bold) + st.font_size * 0.3;
+                        linea += medir_con(l.trim(), st.font_size, st.bold, st.mono) + st.font_size * 0.3;
                     }
                 }
                 BoxChild::Link { idx, .. } => {
                     if let Some(l) = ctx.doc.links.iter().find(|l| l.idx == *idx) {
-                        linea += medir(&l.text, st.font_size, st.bold) + st.font_size * 0.3;
+                        linea += medir_con(&l.text, st.font_size, st.bold, st.mono) + st.font_size * 0.3;
                     }
                 }
                 BoxChild::Image { idx } => {
@@ -373,12 +381,18 @@ fn contenido_preferido(ctx: &LayoutCtx, idx: usize, max: f32) -> f32 {
                 BoxChild::FormSubmit { label, .. } => linea += medir(label, 14.0, false) + 20.0,
                 BoxChild::Element(e) => {
                     let w = rec(ctx, *e, depth + 1);
-                    let inline = ctx
-                        .doc
-                        .node(*e)
-                        .is_some_and(|x| matches!(x.style.display, Display::Inline | Display::InlineBlock));
+                    // Las celdas de una fila van una al lado de otra.
+                    let inline = n.tag == "tr"
+                        || ctx
+                            .doc
+                            .node(*e)
+                            .is_some_and(|x| matches!(x.style.display, Display::Inline | Display::InlineBlock));
                     if inline {
                         linea += w;
+                        if n.tag == "tr" {
+                            // Separación y holgura por celda de `layout_table`.
+                            linea += 6.0;
+                        }
                     } else {
                         mejor = mejor.max(linea).max(w);
                         linea = 0.0;
@@ -407,11 +421,11 @@ fn contenido_minimo(ctx: &LayoutCtx, idx: usize) -> f32 {
         }
         let palabras = |t: &str| -> f32 {
             if st.pre {
-                return t.split('\n').map(|l| medir(l, st.font_size, st.bold)).fold(0.0, f32::max);
+                return t.split('\n').map(|l| medir_con(l, st.font_size, st.bold, st.mono)).fold(0.0, f32::max);
             }
             t.split(crate::html::es_espacio)
                 .filter(|w| !w.is_empty())
-                .map(|w| medir(w, st.font_size, st.bold))
+                .map(|w| medir_con(w, st.font_size, st.bold, st.mono))
                 .fold(0.0, f32::max)
         };
         // El texto y los enlaces seguidos se juntan: «[<a>tarball</a>]» es una
@@ -507,17 +521,32 @@ fn layout_grid(ctx: &mut LayoutCtx, node: &BoxNode, idx: usize, x: f32, y: f32, 
 /// columna es el que pide su contenido más largo; si no caben, se reparten en
 /// proporción. Antes cada celda iba en su propia línea.
 fn layout_table(ctx: &mut LayoutCtx, node: &BoxNode, idx: usize, x: f32, y: f32, w: f32) -> f32 {
-    let filas: Vec<Vec<usize>> = element_children(ctx, idx)
+    // (fila, celdas): la fila se guarda para pintar su fondo (`tr:nth-child(odd)`).
+    let filas: Vec<(usize, Vec<usize>)> = element_children(ctx, idx)
         .into_iter()
         .filter(|&r| ctx.doc.node(r).is_some_and(|n| n.tag == "tr" && n.style.display != Display::None))
         .map(|r| {
-            element_children(ctx, r)
+            let celdas = element_children(ctx, r)
                 .into_iter()
                 .filter(|&c| ctx.doc.node(c).is_some_and(|n| n.style.display != Display::None))
-                .collect()
+                .collect();
+            (r, celdas)
         })
         .collect();
-    let ncols = filas.iter().map(|f| f.len()).max().unwrap_or(0);
+    // `colspan`: cada celda ocupa `span` columnas seguidas.
+    let span = |ctx: &LayoutCtx, c: usize| -> usize {
+        ctx.doc
+            .node(c)
+            .and_then(|n| n.attrs.iter().find(|(k, _)| k == "colspan"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
+    };
+    let ncols = filas
+        .iter()
+        .map(|f| f.1.iter().map(|&c| span(ctx, c)).sum::<usize>())
+        .max()
+        .unwrap_or(0);
     if ncols == 0 {
         return layout_block(ctx, node, idx, x, y, w);
     }
@@ -530,12 +559,34 @@ fn layout_table(ctx: &mut LayoutCtx, node: &BoxNode, idx: usize, x: f32, y: f32,
     // Por columna: mínimo (palabra más ancha) y preferido (todo en una línea).
     let mut minimos = alloc::vec![0.0f32; ncols];
     let mut anchos = alloc::vec![0.0f32; ncols];
-    for f in &filas {
-        for (i, &c) in f.iter().enumerate() {
+    // Primero las celdas de una columna; luego las que abarcan varias reparten
+    // lo que les falte entre sus columnas.
+    let mut abarcan: Vec<(usize, usize, f32, f32)> = Vec::new();
+    for (_, f) in &filas {
+        let mut col = 0usize;
+        for &c in f {
+            let n = span(ctx, c);
             let pref = contenido_preferido(ctx, c, disponible) + 2.0;
             let min = (contenido_minimo(ctx, c) + 2.0).min(pref);
-            anchos[i] = anchos[i].max(pref);
-            minimos[i] = minimos[i].max(min);
+            if n == 1 {
+                anchos[col] = anchos[col].max(pref);
+                minimos[col] = minimos[col].max(min);
+            } else {
+                abarcan.push((col, n.min(ncols - col), pref, min));
+            }
+            col += n;
+        }
+    }
+    for (col, n, pref, min) in abarcan {
+        let tramo = col..col + n;
+        let hueco = sep * (n as f32 - 1.0);
+        let falta = pref - hueco - anchos[tramo.clone()].iter().sum::<f32>();
+        if falta > 0.0 {
+            anchos[tramo.clone()].iter_mut().for_each(|a| *a += falta / n as f32);
+        }
+        let falta = min - hueco - minimos[tramo.clone()].iter().sum::<f32>();
+        if falta > 0.0 {
+            minimos[tramo].iter_mut().for_each(|a| *a += falta / n as f32);
         }
     }
     let total: f32 = anchos.iter().sum();
@@ -566,13 +617,35 @@ fn layout_table(ctx: &mut LayoutCtx, node: &BoxNode, idx: usize, x: f32, y: f32,
         None
     };
     let mut cy = y + st.padding.top + bw.top;
-    for (fi, f) in filas.iter().enumerate() {
+    let ancho_filas = anchos.iter().sum::<f32>() + sep * (ncols as f32 - 1.0);
+    for (fi, (tr, f)) in filas.iter().enumerate() {
         let mut cx = cx0;
         let mut alto = 0.0f32;
-        for (i, &c) in f.iter().enumerate() {
-            let fin = layout_node(ctx, c, cx, cy, anchos[i], None);
+        // Fondo de la fila: caja de bloque bajo las celdas, con la altura de la fila.
+        let fondo_fila = match ctx.doc.node(*tr) {
+            Some(n) if n.style.background_color >> 24 != 0 => {
+                let mut fila = n.clone();
+                fila.style.border_width = Default::default();
+                let i = ctx.out.len();
+                push_block_shell(ctx, &fila, cx0, cy, ancho_filas, 0.0);
+                Some(i)
+            }
+            _ => None,
+        };
+        let mut col = 0usize;
+        for &c in f {
+            let n = span(ctx, c).min(ncols.saturating_sub(col)).max(1);
+            if col >= ncols {
+                break;
+            }
+            let cw = anchos[col..col + n].iter().sum::<f32>() + sep * (n as f32 - 1.0);
+            let fin = layout_node(ctx, c, cx, cy, cw, None);
             alto = alto.max(fin - cy);
-            cx += anchos[i] + sep;
+            cx += cw + sep;
+            col += n;
+        }
+        if let Some(b) = fondo_fila.and_then(|i| ctx.out.get_mut(i)) {
+            b.h = alto;
         }
         cy += alto;
         if fi + 1 < filas.len() {
@@ -677,7 +750,7 @@ impl Linea {
 
     fn colocar(&mut self, ctx: &mut LayoutCtx, w: f32, h: f32, style: ComputedStyle, kind: LaidKind) {
         let sep = if self.espacio && self.cur_x > 0.0 {
-            ancho_espacio(style.font_size, style.bold)
+            ancho_espacio(style.font_size, style.bold, style.mono)
         } else {
             0.0
         };
@@ -701,13 +774,13 @@ impl Linea {
                     self.cerrar(ctx, lh);
                 }
                 if !l.is_empty() {
-                    let w = medir(l, fs, style.bold);
+                    let w = medir_con(l, fs, style.bold, style.mono);
                     self.colocar(ctx, w, lh, style.clone(), LaidKind::Text { text: l.to_string(), link_idx: link });
                 }
             }
             return;
         }
-        let espacio_w = ancho_espacio(fs, style.bold);
+        let espacio_w = ancho_espacio(fs, style.bold, style.mono);
         for (k, parte) in text.split('\n').enumerate() {
             if k > 0 {
                 self.cerrar(ctx, lh);
@@ -724,7 +797,7 @@ impl Linea {
             let mut trozo = String::new();
             let mut trozo_w = 0.0f32;
             for word in parte.split(crate::html::es_espacio).filter(|w| !w.is_empty()) {
-                let ww = medir(word, fs, style.bold);
+                let ww = medir_con(word, fs, style.bold, style.mono);
                 // Separación que `colocar` pondrá delante del trozo.
                 let sep0 = if self.espacio && self.cur_x > 0.0 { espacio_w } else { 0.0 };
                 let fin = if trozo.is_empty() {
@@ -769,25 +842,70 @@ fn layout_flow_children(
     y: f32,
     w: f32,
 ) -> f32 {
-    let st = &node.style;
-    let mut linea = Linea::nueva(x, y, w, st.text_align, ctx.out.len());
+    let mut linea = Linea::nueva(x, y, w, node.style.text_align, ctx.out.len());
     let mut float_y_max = y;
-    // La viñeta de `<li>` va como texto: con `list-style: none` se quita.
-    let sin_vineta = node.tag == "li" && st.list_none;
+    // El fondo y el borde del bloque ya los pinta su caja: el texto suelto no
+    // los repite (los de un elemento en línea sí van con su texto).
+    let mut st = node.style.clone();
+    st.background_color = 0;
+    st.border_width = Default::default();
+    hijos_en_flujo(ctx, node, &st, &mut linea, &mut float_y_max);
+    linea.cerrar(ctx, 0.0);
+    linea.y.max(float_y_max)
+}
+
+/// Contenido de un elemento `display: inline` dentro de la línea del padre, con
+/// su propio estilo (negrita, color, fondo…).
+fn flujo_en_linea(ctx: &mut LayoutCtx, node: &BoxNode, linea: &mut Linea, float_y_max: &mut f32) {
+    if ctx.depth >= MAX_DEPTH {
+        return;
+    }
+    ctx.depth += 1;
+    let st = node.style.clone();
+    // Relleno horizontal del elemento en línea (`li { display: inline; padding: 0 1em }`).
+    if st.padding.left > 0.0 {
+        if linea.espacio && linea.cur_x > 0.0 {
+            linea.cur_x += ancho_espacio(st.font_size, st.bold, st.mono);
+            linea.espacio = false;
+        }
+        linea.cur_x += st.padding.left;
+    }
+    hijos_en_flujo(ctx, node, &st, linea, float_y_max);
+    if st.padding.right > 0.0 {
+        linea.cur_x += st.padding.right;
+    }
+    ctx.depth -= 1;
+}
+
+/// Coloca los hijos de `node` en la línea en curso. Lo comparten los bloques y
+/// los elementos en línea: un `<label>` con su `<input>` o un `<b>` con un
+/// enlace siguen la misma regla que el texto suelto, y un bloque dentro de un
+/// elemento en línea corta la línea como en un navegador.
+fn hijos_en_flujo(
+    ctx: &mut LayoutCtx,
+    node: &BoxNode,
+    st: &ComputedStyle,
+    linea: &mut Linea,
+    float_y_max: &mut f32,
+) {
+    // La viñeta de `<li>` va como texto: con `list-style: none` o `display:
+    // inline` (no es `list-item`) se quita.
+    let sin_vineta = node.tag == "li" && (st.list_none || st.display == Display::Inline);
+    let (x, w) = (linea.x0, linea.w);
     for (k, child) in node.children.iter().enumerate() {
-        if sin_vineta && k == 0 {
-            if let BoxChild::Text(t) = child {
+        match child {
+            BoxChild::Text(t) if sin_vineta && k == 0 => {
                 let resto = t.strip_prefix("• ").unwrap_or(t);
                 if !resto.is_empty() {
                     linea.texto(ctx, st, resto, None);
                 }
-                continue;
             }
-        }
-        match child {
+            BoxChild::Text(t) => linea.texto(ctx, st, t, None),
             BoxChild::Element(ci) => {
                 let ci = *ci;
-                let child_node = ctx.doc.node(ci).unwrap();
+                let Some(child_node) = ctx.doc.node(ci) else {
+                    continue;
+                };
                 if child_node.style.display == Display::None
                     || child_node.style.position == Position::Absolute
                     || child_node.style.position == Position::Fixed
@@ -795,21 +913,24 @@ fn layout_flow_children(
                     continue;
                 }
                 if es_en_linea(ctx, ci) {
-                    // Elemento en línea (span con clase…): su contenido sigue la línea.
                     let hijo = child_node.clone();
-                    flujo_en_linea(ctx, &hijo, &mut linea);
+                    flujo_en_linea(ctx, &hijo, linea, float_y_max);
                     continue;
                 }
                 linea.cerrar(ctx, 0.0);
                 if child_node.style.float != Float::None {
-                    let fw = box_w_for_node(child_node, w).min(w);
+                    // Un float sin ancho se ajusta a su contenido; con el ancho
+                    // entero un `float: right` acababa a la izquierda.
+                    let fw = resolve_length_opt(child_node.style.width, w, child_node.style.font_size)
+                        .unwrap_or_else(|| contenido_preferido(ctx, ci, w))
+                        .min(w);
                     let fx = if child_node.style.float == Float::Left {
                         x
                     } else {
                         x + w - fw
                     };
                     let fin = layout_node(ctx, ci, fx, linea.y, fw, None);
-                    float_y_max = float_y_max.max(fin);
+                    *float_y_max = float_y_max.max(fin);
                     // Sin flujo alrededor de floats: lo siguiente va debajo.
                     linea.y = fin;
                     linea.desde = ctx.out.len();
@@ -818,7 +939,6 @@ fn layout_flow_children(
                 linea.y = layout_node(ctx, ci, x, linea.y, w, None);
                 linea.desde = ctx.out.len();
             }
-            BoxChild::Text(t) => linea.texto(ctx, st, t, None),
             BoxChild::Link { idx: li, espacio } => {
                 if let Some(link) = ctx.doc.links.iter().find(|l| l.idx == *li) {
                     let text = link.text.clone();
@@ -862,57 +982,6 @@ fn layout_flow_children(
             }
         }
     }
-    linea.cerrar(ctx, 0.0);
-    linea.y.max(float_y_max)
-}
-
-/// Contenido de un elemento `display: inline` dentro de la línea del padre, con
-/// su propio estilo (color, negrita…).
-fn flujo_en_linea(ctx: &mut LayoutCtx, node: &BoxNode, linea: &mut Linea) {
-    if ctx.depth >= MAX_DEPTH {
-        return;
-    }
-    ctx.depth += 1;
-    let st = node.style.clone();
-    // Relleno horizontal del elemento en línea (`li { display: inline; padding: 0 1em }`).
-    if st.padding.left > 0.0 {
-        linea.cur_x += st.padding.left;
-    }
-    for (k, child) in node.children.iter().enumerate() {
-        match child {
-            // Un `<li>` en línea no es `list-item`: no lleva viñeta.
-            BoxChild::Text(t) if k == 0 && node.tag == "li" => {
-                let resto = t.strip_prefix("• ").unwrap_or(t);
-                if !resto.is_empty() {
-                    linea.texto(ctx, &st, resto, None);
-                }
-            }
-            BoxChild::Text(t) => linea.texto(ctx, &st, t, None),
-            BoxChild::Link { idx, espacio } => {
-                if let Some(l) = ctx.doc.links.iter().find(|l| l.idx == *idx) {
-                    let text = l.text.clone();
-                    linea.espacio = *espacio;
-                    linea.texto(ctx, &st, &text, Some(*idx));
-                }
-            }
-            BoxChild::Element(ci) => {
-                if let Some(n) = ctx.doc.node(*ci).cloned() {
-                    if n.style.display != Display::None {
-                        flujo_en_linea(ctx, &n, linea);
-                    }
-                }
-            }
-            BoxChild::Image { idx } => {
-                let (alt, dw, dh) = image_size(ctx, *idx, linea.w);
-                linea.colocar(ctx, dw, dh, st.clone(), LaidKind::Image { idx: *idx, alt });
-            }
-            _ => {}
-        }
-    }
-    if st.padding.right > 0.0 {
-        linea.cur_x += st.padding.right;
-    }
-    ctx.depth -= 1;
 }
 
 fn element_children(ctx: &LayoutCtx, idx: usize) -> Vec<usize> {
@@ -993,6 +1062,7 @@ mod tests {
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: ComputedStyle::default(),
             children: vec![BoxChild::Element(1)],
         });
@@ -1003,6 +1073,7 @@ mod tests {
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: flex_st,
             children: vec![BoxChild::Element(2), BoxChild::Element(3)],
         });
@@ -1012,6 +1083,7 @@ mod tests {
                 class: String::new(),
                 id: String::new(),
                 inline_css: String::new(),
+                attrs: Vec::new(),
                 style: ComputedStyle::default(),
                 children: vec![BoxChild::Text(format!("c{i}"))],
             });
@@ -1142,8 +1214,14 @@ a { color: var(--acento); }
     fn sin_espacio_inventado_ante_puntuacion() {
         let r = maquetar("<p>Hola desde <strong>soso-web</strong>. Ver <a href=x>esto</a>, y <b>a</b> <i>b</i></p>", 800.0);
         let t: Vec<String> = textos(&r).into_iter().map(|x| x.2).collect();
-        assert_eq!(t[0], "Hola desde soso-web. Ver", "{t:?}");
-        assert!(t.join("|").contains("|, y a b"), "{t:?}");
+        assert_eq!(t, ["Hola desde", "soso-web", ". Ver", "esto", ", y", "a", "b"]);
+        let caja = |s: &str| r.boxes.iter().find(|b| matches!(&b.kind, LaidKind::Text { text, .. } if text == s)).unwrap();
+        // La puntuación va pegada a lo anterior; entre palabras hay un espacio.
+        let fin = |s: &str| caja(s).x + caja(s).w;
+        assert!((caja(". Ver").x - fin("soso-web")).abs() < 0.5);
+        assert!((caja(", y").x - fin("esto")).abs() < 0.5);
+        assert!(caja("soso-web").x > fin("Hola desde") + 1.0);
+        assert!(caja("b").x > fin("a") + 1.0 && caja("a").x > fin(", y") + 1.0);
     }
 
     #[test]
@@ -1155,6 +1233,23 @@ a { color: var(--acento); }
         assert!((t[0].1 - t[1].1).abs() < 0.5 && (t[2].1 - t[3].1).abs() < 0.5, "{t:?}");
         assert!(t[1].0 > t[0].0 && (t[1].0 - t[3].0).abs() < 0.5, "{t:?}");
         assert!(t[2].1 > t[0].1);
+    }
+
+    #[test]
+    fn imagen_toma_su_tamano_real() {
+        let mut doc = crate::html::parse_gfx_document("<p><img src=a.jpg><img src=b.gif height=10></p>", "https://e.org/");
+        crate::html::fijar_tamano_imagenes(&mut doc, &|i| Some(if i == 1 { (96, 32) } else { (40, 20) }));
+        let r = crate::html::layout_gfx_document(&mut doc, 800.0, 8.0);
+        let imgs: Vec<_> = r.boxes.iter().filter(|b| matches!(b.kind, LaidKind::Image { .. })).map(|b| (b.w, b.h)).collect();
+        assert_eq!(imgs, [(96.0, 32.0), (20.0, 10.0)]);
+    }
+
+    #[test]
+    fn tabla_con_colspan() {
+        let r = maquetar("<table><tr><td colspan=2>Una etiqueta bastante larga</td></tr><tr><td>a</td><td>b</td></tr></table>", 800.0);
+        let t = textos(&r);
+        assert_eq!(t[0].2, "Una etiqueta bastante larga", "{t:?}");
+        assert!((t[1].1 - t[2].1).abs() < 0.5 && t[2].0 > t[1].0, "{t:?}");
     }
 
     #[test]
@@ -1184,6 +1279,52 @@ a { color: var(--acento); }
         let t = textos(&r);
         assert!(t.iter().all(|x| !x.2.contains("a.com")), "{t:?}");
         assert!(t.iter().any(|x| x.2 == "texto"), "{t:?}");
+    }
+
+    #[test]
+    fn negrita_y_cursiva_en_linea() {
+        let html = "<style>.r { color: #ff0000 }</style><p>Hola <b>mundo</b>. Es <em>muy</em> <span class=r>rojo</span> y <code>x()</code>.</p>";
+        let mut doc = crate::html::parse_gfx_document(html, "https://e.org/");
+        let r = crate::html::layout_gfx_document(&mut doc, 800.0, 8.0);
+        let cajas: Vec<_> = r
+            .boxes
+            .iter()
+            .filter_map(|b| match &b.kind {
+                LaidKind::Text { text, .. } => Some((text.as_str(), b)),
+                _ => None,
+            })
+            .collect();
+        let por = |t: &str| cajas.iter().find(|(x, _)| *x == t).map(|(_, b)| *b).unwrap_or_else(|| panic!("falta {t:?}: {:?}", cajas.iter().map(|c| c.0).collect::<Vec<_>>()));
+        assert!(!por("Hola").style.bold);
+        assert!(por("mundo").style.bold);
+        assert!(por("muy").style.italic && !por("muy").style.bold);
+        assert_eq!(por("rojo").style.color, 0xFFFF_0000);
+        assert!(por("x()").style.mono);
+        // Todo en la misma línea, con su espacio: «Hola mundo.»
+        let (hola, mundo, punto) = (por("Hola"), por("mundo"), por(". Es"));
+        assert!((hola.y - mundo.y).abs() < 0.5);
+        assert!(mundo.x > hola.x + hola.w + 1.0, "sin espacio entre Hola y mundo");
+        assert!((punto.x - (mundo.x + mundo.w)).abs() < 0.5, "el punto va pegado");
+    }
+
+    #[test]
+    fn label_conserva_su_campo() {
+        let html = "<form action=/q><label>Buscar: <input type=text name=q></label><input type=submit value=Ir></form>";
+        let mut doc = crate::html::parse_gfx_document(html, "https://e.org/");
+        let r = crate::html::layout_gfx_document(&mut doc, 800.0, 8.0);
+        assert!(r.boxes.iter().any(|b| matches!(b.kind, LaidKind::FormInput { .. })), "{:?}", r.boxes);
+        assert!(r.boxes.iter().any(|b| matches!(b.kind, LaidKind::FormSubmit { .. })));
+    }
+
+    #[test]
+    fn b_huerfano_no_cierra_el_bloque() {
+        let html = "<div class=a><p>uno</b> dos</p><p>tres <b>cuatro</div><p>cinco</p>";
+        let mut doc = crate::html::parse_gfx_document(html, "https://e.org/");
+        let r = crate::html::layout_gfx_document(&mut doc, 800.0, 8.0);
+        let t = textos(&r);
+        let cinco = t.iter().find(|x| x.2 == "cinco").expect("cinco");
+        assert!(!r.boxes.iter().any(|b| matches!(&b.kind, LaidKind::Text { text, .. } if text == "cinco") && b.style.bold), "{t:?}");
+        assert!(cinco.1 > t[0].1);
     }
 
     #[test]
@@ -1225,6 +1366,7 @@ a { color: var(--acento); }
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: ComputedStyle::default(),
             children: vec![BoxChild::Element(1)],
         });
@@ -1236,6 +1378,7 @@ a { color: var(--acento); }
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: grid_st,
             children: vec![BoxChild::Element(2), BoxChild::Element(3)],
         });
@@ -1245,6 +1388,7 @@ a { color: var(--acento); }
                 class: String::new(),
                 id: String::new(),
                 inline_css: String::new(),
+                attrs: Vec::new(),
                 style: ComputedStyle::default(),
                 children: vec![BoxChild::Text(String::from(t))],
             });
@@ -1280,6 +1424,7 @@ a { color: var(--acento); }
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: ComputedStyle::default(),
             children: vec![BoxChild::Element(1), BoxChild::Element(2)],
         });
@@ -1291,6 +1436,7 @@ a { color: var(--acento); }
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: fl,
             children: vec![BoxChild::Text(String::from("f"))],
         });
@@ -1299,6 +1445,7 @@ a { color: var(--acento); }
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: ComputedStyle::default(),
             children: vec![BoxChild::Text(String::from("after"))],
         });

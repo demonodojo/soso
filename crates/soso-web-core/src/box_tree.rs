@@ -29,6 +29,8 @@ pub struct BoxNode {
     pub class: String,
     pub id: String,
     pub inline_css: String,
+    /// Atributos del elemento, para los selectores `[attr=valor]`.
+    pub attrs: Vec<(String, String)>,
     pub style: ComputedStyle,
     pub children: Vec<BoxChild>,
 }

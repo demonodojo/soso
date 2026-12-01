@@ -154,12 +154,44 @@ pub struct ComputedStyle {
     pub link_color: u32,
     pub italic: bool,
     pub underline: bool,
+    /// `text-decoration: line-through` (`<s>`, `<del>`).
+    pub tachado: bool,
+    /// Letra de ancho fijo (`font-family: monospace`, `<code>`, `<pre>`).
+    pub mono: bool,
     /// `list-style: none` (heredable): los `<li>` sin viñeta.
     pub list_none: bool,
     /// Tamaño de letra del padre: base de `em` y `%` en `font-size`.
     pub parent_font_size: f32,
     /// Propiedades personalizadas (`--x: …`), heredadas.
     pub vars: Vec<(String, String)>,
+}
+
+/// Etiquetas que son `display: inline` y crean su propio nodo (su estilo se
+/// aplica al texto de dentro). `<a>` va aparte: es un enlace.
+pub fn es_etiqueta_en_linea(tag: &str) -> bool {
+    matches!(
+        tag,
+        "span" | "strong" | "b" | "em" | "i" | "u" | "s" | "strike" | "del" | "ins" | "code" | "kbd"
+            | "samp" | "tt" | "var" | "small" | "big" | "sub" | "sup" | "mark" | "abbr" | "acronym"
+            | "cite" | "q" | "dfn" | "time" | "label" | "font" | "bdi" | "bdo" | "data" | "nobr"
+    )
+}
+
+/// ¿La lista de `font-family` pide ancho fijo? Cuenta la primera familia que se
+/// reconoce, como haría un navegador con sólo dos fuentes.
+fn familia_mono(v: &str) -> bool {
+    for fam in v.split(',') {
+        let f = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        if f.contains("mono") || f.contains("courier") || f.contains("consolas") || f == "menlo" {
+            return true;
+        }
+        if f.contains("sans") || f.contains("serif") || f.contains("arial") || f.contains("helvetica")
+            || f == "system-ui" || f.contains("verdana") || f.contains("georgia") || f.contains("times")
+        {
+            return false;
+        }
+    }
+    false
 }
 
 impl Default for ComputedStyle {
@@ -204,6 +236,8 @@ impl Default for ComputedStyle {
             link_color: 0,
             italic: false,
             underline: false,
+            tachado: false,
+            mono: false,
             list_none: false,
             parent_font_size: 16.0,
             vars: Vec::new(),
@@ -228,6 +262,10 @@ impl ComputedStyle {
         s.text_align = parent.text_align;
         s.bold = parent.bold;
         s.italic = parent.italic;
+        // `text-decoration` no se hereda, pero se propaga a lo de dentro al pintar.
+        s.underline = parent.underline;
+        s.tachado = parent.tachado;
+        s.mono = parent.mono;
         s.line_height = parent.line_height;
         s.pre = parent.pre;
         s.link_color = parent.link_color;
@@ -249,8 +287,26 @@ impl ComputedStyle {
             s.bold = true;
         }
         match tag {
-            "span" | "a" | "strong" | "em" | "label" | "b" | "i" | "code" | "small" => {
-                s.display = Display::Inline
+            t if es_etiqueta_en_linea(t) || t == "a" => {
+                s.display = Display::Inline;
+                match t {
+                    "strong" | "b" => s.bold = true,
+                    "em" | "i" | "cite" | "var" | "dfn" => s.italic = true,
+                    "u" | "ins" => s.underline = true,
+                    "s" | "strike" | "del" => s.tachado = true,
+                    "code" | "kbd" | "samp" | "tt" => {
+                        s.mono = true;
+                        s.font_size = fs * 0.875;
+                    }
+                    "small" => s.font_size = fs * 0.83,
+                    "big" => s.font_size = fs * 1.2,
+                    "sub" | "sup" => s.font_size = fs * 0.75,
+                    "mark" => {
+                        s.background_color = 0xFF_FF_F0_8A;
+                        s.color = 0xFF_20_21_24;
+                    }
+                    _ => {}
+                }
             }
             "img" | "input" | "button" => s.display = Display::InlineBlock,
             "p" | "dl" => {
@@ -275,6 +331,7 @@ impl ComputedStyle {
                 s.margin.top = fs;
                 s.margin.bottom = fs;
                 s.pre = true;
+                s.mono = true;
             }
             "dt" => s.bold = true,
             "td" | "th" => {
@@ -290,6 +347,14 @@ impl ComputedStyle {
                 s.border_color = 0xFF_C0_C4_CC;
             }
             "center" => s.text_align = TEXT_ALIGN_CENTER,
+            "address" => s.italic = true,
+            "fieldset" => {
+                s.margin.top = 8.0;
+                s.margin.bottom = 8.0;
+                s.padding = Edges { top: 6.0, right: 10.0, bottom: 8.0, left: 10.0 };
+                s.border_width = Edges { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 };
+                s.border_color = 0xFF_C0_C4_CC;
+            }
             _ => {}
         }
         s
@@ -511,6 +576,10 @@ impl ComputedStyle {
                         _ => {}
                     }
                 }
+                // La familia va al final: «… 13px/1.4 "SF Mono", monospace».
+                if vl.contains(',') || vl.contains("mono") || vl.contains("courier") {
+                    self.mono = familia_mono(&vl);
+                }
             }
             "font-weight" => {
                 self.bold = match vl.as_str() {
@@ -520,7 +589,11 @@ impl ComputedStyle {
                 };
             }
             "font-style" => self.italic = vl == "italic" || vl == "oblique",
-            "text-decoration" | "text-decoration-line" => self.underline = vl.contains("underline"),
+            "text-decoration" | "text-decoration-line" => {
+                self.underline = vl.contains("underline");
+                self.tachado = vl.contains("line-through");
+            }
+            "font-family" => self.mono = familia_mono(&vl),
             "line-height" => {
                 if vl == "normal" {
                     self.line_height = 1.3;

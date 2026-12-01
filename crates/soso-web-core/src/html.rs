@@ -231,6 +231,39 @@ pub struct GfxDocument {
 /// Máximo de hojas de estilo externas que se cargan por página.
 pub const MAX_EXTERNAL_CSS: usize = 8;
 
+/// Completa el tamaño de las `<img>` sin `width`/`height` con el de la imagen
+/// ya decodificada (`tam(idx)` = ancho, alto), conservando la proporción si
+/// sólo traen uno. Sin esto toda imagen sin atributos salía de 64×64.
+pub fn fijar_tamano_imagenes(doc: &mut GfxDocument, tam: &dyn Fn(usize) -> Option<(u32, u32)>) {
+    let ajustar = |img: &mut GfxImage| {
+        let Some((w, h)) = tam(img.idx).filter(|&(w, h)| w > 0 && h > 0) else {
+            return;
+        };
+        match (img.width, img.height) {
+            (0, 0) => (img.width, img.height) = (w, h),
+            (0, ah) => img.width = ((ah as u64 * w as u64) / h as u64).max(1) as u32,
+            (aw, 0) => img.height = ((aw as u64 * h as u64) / w as u64).max(1) as u32,
+            _ => {}
+        }
+    };
+    doc.images.iter_mut().for_each(ajustar);
+    doc.boxes.images.iter_mut().for_each(ajustar);
+}
+
+/// Tope de nodos de elementos en línea (páginas enormes o maliciosas).
+const MAX_BOX_NODES: usize = 20_000;
+
+/// Atributos que pueden usar los selectores (`[type=text]`, `[lang|=es]`…).
+/// `style` no: ya va en `inline_css`.
+fn attrs_para_css(attrs: &[(String, String)]) -> Vec<(String, String)> {
+    attrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("style"))
+        .take(16)
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect()
+}
+
 const GFX_SKIP_TAGS: &[&str] = &["script", "head", "noscript", "template"];
 
 /// Parsea HTML en bloques con enlaces resueltos para layout en píxeles.
@@ -295,6 +328,8 @@ pub fn parse_gfx_document_con_css(
                     ctx.handle_button(attrs, "");
                 } else if tag == "img" || *self_closing && tag == "img" {
                     ctx.handle_img(attrs);
+                } else if crate::computed::es_etiqueta_en_linea(&tag) && !*self_closing {
+                    ctx.open_inline(&tag, attrs);
                 } else if tag == "hr" {
                     // Elemento vacío: con o sin `/>` no debe quedar abierto.
                     ctx.open_block("hr", attrs);
@@ -333,6 +368,8 @@ pub fn parse_gfx_document_con_css(
                     ctx.finish_textarea();
                 } else if tag == "a" {
                     ctx.close_anchor();
+                } else if crate::computed::es_etiqueta_en_linea(&tag) {
+                    ctx.close_inline(&tag);
                 } else if BLOCK_TAGS.contains(&tag.as_str()) || heading_tag(&tag) || tag == "body" {
                     if tag == "pre" {
                         ctx.pre_depth = ctx.pre_depth.saturating_sub(1);
@@ -370,6 +407,8 @@ struct GfxCtx<'a> {
     anchor_ws: bool,
     /// El `<a>` abierto contiene una imagen.
     anchor_img: bool,
+    /// Se acaba de abrir un elemento en línea y aún no tiene texto.
+    inline_recien_abierto: bool,
     /// Lo siguiente que entre en `push_inline_text` se pega sin espacio.
     pegar: bool,
     in_head: bool,
@@ -399,6 +438,7 @@ impl<'a> GfxCtx<'a> {
             class: String::new(),
             id: String::new(),
             inline_css: String::new(),
+            attrs: Vec::new(),
             style: crate::computed::ComputedStyle::default(),
             children: Vec::new(),
         };
@@ -419,6 +459,7 @@ impl<'a> GfxCtx<'a> {
             ws_tras_ultimo: false,
             anchor_ws: true,
             anchor_img: false,
+            inline_recien_abierto: false,
             pegar: false,
             in_head: false,
             pre_depth: 0,
@@ -563,9 +604,11 @@ impl<'a> GfxCtx<'a> {
             return;
         }
         // Tras un enlace o una imagen, el espacio del original va delante para
-        // que el layout sepa si separar. Un `<br>` también corta la línea.
+        // que el layout sepa si separar. Un `<br>` también corta la línea. Lo
+        // mismo con el primer texto de un elemento en línea («Hola <b>x</b>»).
+        let recien = core::mem::take(&mut self.inline_recien_abierto);
         let mut t = String::new();
-        if !pegar && text != "\n" && !node.children.is_empty() {
+        if !pegar && text != "\n" && (!node.children.is_empty() || recien) {
             t.push(' ');
         }
         t.push_str(text);
@@ -651,6 +694,7 @@ impl<'a> GfxCtx<'a> {
             class,
             id,
             inline_css,
+            attrs: attrs_para_css(attrs),
             style: crate::computed::ComputedStyle::default(),
             children: Vec::new(),
         });
@@ -660,6 +704,64 @@ impl<'a> GfxCtx<'a> {
                 .push(BoxChild::Element(idx));
         }
         self.box_stack.push(idx);
+    }
+
+    /// Elemento en línea (`<b>`, `<span class=…>`): nodo propio en el árbol de
+    /// cajas para que su estilo (negrita, color, CSS) llegue a su texto. No corta
+    /// el bloque del modo texto.
+    fn open_inline(&mut self, tag: &str, attrs: &[(String, String)]) {
+        if self.skip_depth > 0 || self.box_stack.is_empty() || self.box_nodes.len() >= MAX_BOX_NODES {
+            return;
+        }
+        let class = attr_value(attrs, "class").unwrap_or_default();
+        let id = attr_value(attrs, "id").unwrap_or_default();
+        let mut inline_css = attr_value(attrs, "style").unwrap_or_default();
+        // `<font color=…>` de las páginas viejas.
+        if tag == "font" {
+            if let Some(c) = attr_value(attrs, "color") {
+                inline_css = format!("color: {c}; {inline_css}");
+            }
+        }
+        let idx = self.box_nodes.len();
+        self.box_nodes.push(BoxNode {
+            tag: tag.to_string(),
+            class,
+            id,
+            inline_css,
+            attrs: attrs_para_css(attrs),
+            style: crate::computed::ComputedStyle::default(),
+            children: Vec::new(),
+        });
+        if let Some(&parent) = self.box_stack.last() {
+            self.box_nodes[parent].children.push(BoxChild::Element(idx));
+        }
+        self.box_stack.push(idx);
+        // El primer texto de dentro decide si hay espacio delante (`box_push_text`).
+        self.inline_recien_abierto = true;
+    }
+
+    /// Cierra el elemento en línea más cercano con esa etiqueta, sin cruzar un
+    /// bloque: un `</b>` huérfano no puede cerrar el `<p>` que lo contiene.
+    fn close_inline(&mut self, tag: &str) {
+        if self.skip_depth > 0 {
+            return;
+        }
+        let mut pos = None;
+        for (k, &i) in self.box_stack.iter().enumerate().rev() {
+            let t = self.box_nodes[i].tag.as_str();
+            if t == tag {
+                pos = Some(k);
+                break;
+            }
+            if !crate::computed::es_etiqueta_en_linea(t) {
+                break;
+            }
+        }
+        if let Some(p) = pos {
+            if p > 0 {
+                self.box_stack.truncate(p);
+            }
+        }
     }
 
     fn open_form(&mut self, attrs: &[(String, String)]) {
@@ -1002,6 +1104,8 @@ const BLOCK_TAGS: &[&str] = &[
     "p", "div", "section", "article", "header", "footer", "main", "nav",
     "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "dl", "dt", "dd",
     "blockquote", "figure", "figcaption", "hr", "pre", "table", "tr", "td", "th",
+    "aside", "address", "center", "details", "summary", "fieldset", "legend", "menu", "hgroup",
+    "search",
 ];
 
 /// Convierte HTML en texto con word-wrap y lista de enlaces.

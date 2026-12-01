@@ -35,9 +35,53 @@ pub struct Compound {
     pub classes: Vec<String>,
     pub ids: Vec<String>,
     pub link: bool,
-    /// Lleva algo que no sabemos evaluar (`:hover`, `[type=x]`, `::before`…): no
-    /// casa nunca. Antes se ignoraba ese trozo y `nav a:hover` pintaba el `nav`.
+    /// Lleva algo que no sabemos evaluar o que nunca se da en una página
+    /// quieta (`:hover`, `::before`…): no casa nunca. Antes se ignoraba ese
+    /// trozo y `nav a:hover` pintaba el `nav`.
     pub never: bool,
+    /// `[attr]`, `[attr=v]`, `[attr^=v]`…
+    pub attrs: Vec<AttrSel>,
+    /// `:nth-child()`, `:not()`, `:is()`, `:empty`…
+    pub pseudos: Vec<Pseudo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrOp {
+    /// `[attr]`
+    Existe,
+    /// `=`
+    Igual,
+    /// `~=` (una de las palabras)
+    Palabra,
+    /// `|=` (igual o seguido de `-`)
+    Guion,
+    /// `^=`
+    Empieza,
+    /// `$=`
+    Acaba,
+    /// `*=`
+    Contiene,
+}
+
+#[derive(Clone, Debug)]
+pub struct AttrSel {
+    pub name: String,
+    pub op: AttrOp,
+    pub value: String,
+    /// Bandera `i`: sin distinguir mayúsculas.
+    pub ci: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Pseudo {
+    /// `an+b` contando desde el principio o el final, entre todos los hermanos
+    /// o sólo los de la misma etiqueta.
+    Nth { a: i32, b: i32, desde_el_final: bool, de_tipo: bool },
+    /// `:not(lista)`
+    Not(Vec<Compound>),
+    /// `:is(lista)` / `:where(lista)` / `:matches(…)`
+    Is(Vec<Compound>),
+    Empty,
 }
 
 /// Compat: parte simple de un selector.
@@ -490,17 +534,31 @@ fn parse_compound(tok: &str, spec: &mut Specificity) -> Compound {
             }
             '[' => {
                 spec.classes += 1;
-                c.never = true;
-                while i < ch.len() && ch[i] != ']' {
+                let ini = i + 1;
+                let mut q: Option<char> = None;
+                while i < ch.len() {
+                    match (q, ch[i]) {
+                        (Some(x), y) if x == y => q = None,
+                        (None, '"' | '\'') => q = Some(ch[i]),
+                        (None, ']') => break,
+                        _ => {}
+                    }
                     i += 1;
                 }
+                let dentro: String = ch[ini..i.min(ch.len())].iter().collect();
                 i += 1;
+                match parse_attr_sel(&dentro) {
+                    Some(a) => c.attrs.push(a),
+                    None => c.never = true,
+                }
             }
             ':' => {
                 let dos = ch.get(i + 1) == Some(&':');
                 let (n, ni) = leer_ident(&ch, i + if dos { 2 } else { 1 });
                 i = ni;
+                let mut arg: Option<String> = None;
                 if ch.get(i) == Some(&'(') {
+                    let ini = i + 1;
                     let mut d = 0;
                     while i < ch.len() {
                         if ch[i] == '(' {
@@ -508,6 +566,7 @@ fn parse_compound(tok: &str, spec: &mut Specificity) -> Compound {
                         } else if ch[i] == ')' {
                             d -= 1;
                             if d == 0 {
+                                arg = Some(ch[ini..i].iter().collect());
                                 i += 1;
                                 break;
                             }
@@ -516,22 +575,74 @@ fn parse_compound(tok: &str, spec: &mut Specificity) -> Compound {
                     }
                 }
                 let n = n.to_ascii_lowercase();
-                match (dos, n.as_str()) {
-                    (false, "link") | (false, "any-link") => {
+                let arg = arg.as_deref().map(str::trim);
+                if dos {
+                    // Pseudoelementos (`::before`, `::marker`…): no son el elemento.
+                    spec.tags += 1;
+                    c.never = true;
+                    continue;
+                }
+                let nth = |a: i32, b: i32, fin: bool, tipo: bool| Pseudo::Nth { a, b, desde_el_final: fin, de_tipo: tipo };
+                match (n.as_str(), arg) {
+                    ("link" | "any-link", None) => {
                         spec.classes += 1;
                         c.link = true;
                     }
-                    (false, "root") => {
+                    ("root", None) => {
                         spec.classes += 1;
                         c.tag = Some(String::from("html"));
                     }
-                    // `:where()`/`:is()` sin evaluar: mejor no casar que casar mal.
-                    _ => {
-                        if dos {
-                            spec.tags += 1;
-                        } else {
-                            spec.classes += 1;
+                    ("first-child", None) => c.pseudos.push(nth(0, 1, false, false)),
+                    ("last-child", None) => c.pseudos.push(nth(0, 1, true, false)),
+                    ("only-child", None) => {
+                        c.pseudos.push(nth(0, 1, false, false));
+                        c.pseudos.push(nth(0, 1, true, false));
+                    }
+                    ("first-of-type", None) => c.pseudos.push(nth(0, 1, false, true)),
+                    ("last-of-type", None) => c.pseudos.push(nth(0, 1, true, true)),
+                    ("only-of-type", None) => {
+                        c.pseudos.push(nth(0, 1, false, true));
+                        c.pseudos.push(nth(0, 1, true, true));
+                    }
+                    ("empty", None) => c.pseudos.push(Pseudo::Empty),
+                    ("nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type", Some(a)) => {
+                        match parse_an_b(a) {
+                            Some((a, b)) => c.pseudos.push(nth(a, b, n.contains("last"), n.ends_with("of-type"))),
+                            None => c.never = true,
                         }
+                    }
+                    ("not" | "is" | "where" | "matches" | "any" | "-webkit-any", Some(a)) => {
+                        // Sólo listas de compuestos; con combinadores dentro no se evalúa.
+                        let mut lista = Vec::new();
+                        let mut mejor = Specificity::default();
+                        let mut ok = true;
+                        for parte in split_top_level(a, ',') {
+                            let toks = tokenize_selector(parte.trim());
+                            if toks.len() != 1 {
+                                ok = false;
+                                break;
+                            }
+                            let mut sp = Specificity::default();
+                            lista.push(parse_compound(&toks[0], &mut sp));
+                            if sp.cmp_key() > mejor.cmp_key() {
+                                mejor = sp;
+                            }
+                        }
+                        if !ok || lista.is_empty() {
+                            c.never = true;
+                        } else {
+                            if n != "where" {
+                                spec.ids += mejor.ids;
+                                spec.classes += mejor.classes;
+                                spec.tags += mejor.tags;
+                            }
+                            c.pseudos.push(if n == "not" { Pseudo::Not(lista) } else { Pseudo::Is(lista) });
+                        }
+                    }
+                    // Estados que en una página quieta no se dan (`:hover`, `:focus`,
+                    // `:checked`…) y lo que no sabemos evaluar: no casa.
+                    _ => {
+                        spec.classes += 1;
                         c.never = true;
                     }
                 }
@@ -543,6 +654,71 @@ fn parse_compound(tok: &str, spec: &mut Specificity) -> Compound {
         }
     }
     c
+}
+
+/// `an+b` de `:nth-child()`: `odd`, `even`, `3`, `2n+1`, `-n+3`, `n`.
+fn parse_an_b(s: &str) -> Option<(i32, i32)> {
+    let t: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    match t.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    // `of S` (selector dentro de nth-child) no se evalúa.
+    if t.contains("of") {
+        return None;
+    }
+    match t.split_once('n') {
+        None => t.parse().ok().map(|b| (0, b)),
+        Some((a, b)) => {
+            let a = match a {
+                "" | "+" => 1,
+                "-" => -1,
+                x => x.parse().ok()?,
+            };
+            let b = if b.is_empty() { 0 } else { b.parse().ok()? };
+            Some((a, b))
+        }
+    }
+}
+
+/// Contenido de `[...]`: `attr`, `attr=v`, `attr^="v" i`…
+fn parse_attr_sel(s: &str) -> Option<AttrSel> {
+    let s = s.trim();
+    let pos = s.find(['=', '~', '|', '^', '$', '*']);
+    let Some(p) = pos else {
+        let name = s.to_ascii_lowercase();
+        return (!name.is_empty()).then_some(AttrSel { name, op: AttrOp::Existe, value: String::new(), ci: false });
+    };
+    let name = s[..p].trim().to_ascii_lowercase();
+    let resto = &s[p..];
+    let (op, resto) = if let Some(r) = resto.strip_prefix('=') {
+        (AttrOp::Igual, r)
+    } else {
+        let op = match resto.as_bytes()[0] {
+            b'~' => AttrOp::Palabra,
+            b'|' => AttrOp::Guion,
+            b'^' => AttrOp::Empieza,
+            b'$' => AttrOp::Acaba,
+            b'*' => AttrOp::Contiene,
+            _ => return None,
+        };
+        (op, resto.get(1..)?.strip_prefix('=')?)
+    };
+    let resto = resto.trim();
+    let (value, flags) = if let Some(q) = resto.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let fin = resto[1..].find(q)? + 1;
+        (resto[1..fin].to_string(), resto[fin + 1..].trim())
+    } else {
+        match resto.split_once(char::is_whitespace) {
+            Some((v, f)) => (v.to_string(), f.trim()),
+            None => (resto.to_string(), ""),
+        }
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(AttrSel { name, op, value, ci: flags.eq_ignore_ascii_case("i") })
 }
 
 fn tokenize_selector(s: &str) -> Vec<String> {
@@ -673,6 +849,26 @@ fn merge_sheet(base: GfxStyle, over: &GfxStyle) -> GfxStyle {
 /// Antepasado para casar selectores: (etiqueta, clases, id).
 pub type Ancestro = (String, String, String);
 
+/// Lo que los selectores necesitan saber de un elemento. Se saca una vez del
+/// árbol entero antes de la cascada: con el padre y el hermano anterior se
+/// evalúan `>`, ` `, `+` y `~` sin volver a recorrer nada.
+#[derive(Clone, Debug, Default)]
+pub struct InfoNodo {
+    pub tag: String,
+    pub class: String,
+    pub id: String,
+    pub attrs: Vec<(String, String)>,
+    pub padre: Option<usize>,
+    pub anterior: Option<usize>,
+    /// Posición entre los elementos hermanos (desde 1; 0 = no se sabe).
+    pub pos: usize,
+    pub total: usize,
+    /// Igual, contando sólo los hermanos de la misma etiqueta.
+    pub pos_tipo: usize,
+    pub total_tipo: usize,
+    pub vacio: bool,
+}
+
 /// Estilo calculado de un elemento: hoja de estilos en orden de cascada
 /// (importancia, especificidad, orden de aparición) sobre lo heredado del padre.
 pub fn cascade_node(
@@ -687,6 +883,8 @@ pub fn cascade_node(
     cascade_node_heredado(tag, class, id, inline_attr, sheet, viewport_w, ancestors, None)
 }
 
+/// Como [`cascade_node`] con el estilo del padre. Sin hermanos: `+`, `~` y
+/// `:nth-child` no casan (para eso está [`cascade_document`]).
 #[allow(clippy::too_many_arguments)]
 pub fn cascade_node_heredado(
     tag: &str,
@@ -698,6 +896,36 @@ pub fn cascade_node_heredado(
     ancestors: &[Ancestro],
     parent: Option<&ComputedStyle>,
 ) -> ComputedStyle {
+    let mut infos: Vec<InfoNodo> = Vec::with_capacity(ancestors.len() + 1);
+    for (k, a) in ancestors.iter().enumerate() {
+        infos.push(InfoNodo {
+            tag: a.0.clone(),
+            class: a.1.clone(),
+            id: a.2.clone(),
+            padre: k.checked_sub(1),
+            ..Default::default()
+        });
+    }
+    infos.push(InfoNodo {
+        tag: tag.to_string(),
+        class: class.to_string(),
+        id: id.to_string(),
+        padre: ancestors.len().checked_sub(1),
+        ..Default::default()
+    });
+    let sujeto = infos.len() - 1;
+    cascada(&infos, sujeto, inline_attr, sheet, viewport_w, parent)
+}
+
+fn cascada(
+    infos: &[InfoNodo],
+    sujeto: usize,
+    inline_attr: Option<&str>,
+    sheet: &Stylesheet,
+    viewport_w: f32,
+    parent: Option<&ComputedStyle>,
+) -> ComputedStyle {
+    let tag = infos[sujeto].tag.as_str();
     let mut style = match parent {
         Some(p) => ComputedStyle::for_tag_heredado(tag, p),
         None => ComputedStyle::for_tag(tag),
@@ -721,7 +949,7 @@ pub fn cascade_node_heredado(
         // De los selectores de la regla que casan, cuenta el más específico.
         let mut mejor: Option<(u32, u32, u32)> = None;
         for sel in &rule.selectors {
-            if selector_matches(sel, tag, class, id, ancestors) {
+            if !sel.parts.is_empty() && match_desde(sel, sel.parts.len() - 1, infos, sujeto) {
                 let k = sel.specificity.cmp_key();
                 if mejor.is_none_or(|m| k > m) {
                     mejor = Some(k);
@@ -769,64 +997,115 @@ pub fn cascade_node_heredado(
     style
 }
 
-fn selector_matches(
-    chain: &SelectorChain,
-    tag: &str,
-    class: &str,
-    id: &str,
-    ancestors: &[Ancestro],
-) -> bool {
-    if chain.parts.is_empty() {
-        return false;
-    }
-    // ctx[0] = el elemento; ctx[1] = su padre; …
-    let mut ctx: Vec<(&str, &str, &str)> = Vec::with_capacity(ancestors.len() + 1);
-    ctx.push((tag, class, id));
-    for a in ancestors.iter().rev() {
-        ctx.push((a.0.as_str(), a.1.as_str(), a.2.as_str()));
-    }
-    match_desde(chain, chain.parts.len() - 1, &ctx, 0)
-}
-
-/// ¿Casa `parts[..=pi]` con el elemento `ctx[ni]` como sujeto de `parts[pi]`?
-fn match_desde(chain: &SelectorChain, pi: usize, ctx: &[(&str, &str, &str)], ni: usize) -> bool {
-    let Some(&(t, c, i)) = ctx.get(ni) else {
+/// ¿Casa `parts[..=pi]` con el elemento `infos[ni]` como sujeto de `parts[pi]`?
+fn match_desde(chain: &SelectorChain, pi: usize, infos: &[InfoNodo], ni: usize) -> bool {
+    let Some(nodo) = infos.get(ni) else {
         return false;
     };
     let (comb, ref comp) = chain.parts[pi];
-    if !compound_matches(comp, t, c, i) {
+    if !compound_matches(comp, nodo) {
         return false;
     }
     if pi == 0 {
         return true;
     }
     match comb {
-        Combinator::Child => match_desde(chain, pi - 1, ctx, ni + 1),
+        Combinator::Child => nodo.padre.is_some_and(|p| match_desde(chain, pi - 1, infos, p)),
         // Descendiente: cualquier antepasado, con vuelta atrás.
-        Combinator::Descendant => (ni + 1..ctx.len()).any(|k| match_desde(chain, pi - 1, ctx, k)),
-        // No guardamos hermanos: mejor no aplicar que aplicar mal.
-        Combinator::Adjacent | Combinator::Sibling => false,
+        Combinator::Descendant => {
+            let mut p = nodo.padre;
+            while let Some(k) = p {
+                if match_desde(chain, pi - 1, infos, k) {
+                    return true;
+                }
+                p = infos[k].padre;
+            }
+            false
+        }
+        Combinator::Adjacent => nodo.anterior.is_some_and(|a| match_desde(chain, pi - 1, infos, a)),
+        Combinator::Sibling => {
+            let mut a = nodo.anterior;
+            while let Some(k) = a {
+                if match_desde(chain, pi - 1, infos, k) {
+                    return true;
+                }
+                a = infos[k].anterior;
+            }
+            false
+        }
     }
 }
 
-fn compound_matches(c: &Compound, tag: &str, class: &str, id: &str) -> bool {
+fn compound_matches(c: &Compound, n: &InfoNodo) -> bool {
     if c.never {
         return false;
     }
     if let Some(t) = &c.tag {
-        if t != tag {
+        if *t != n.tag {
             return false;
         }
     }
-    if c.link && tag != "a" {
+    if c.link && n.tag != "a" {
         return false;
     }
-    if !c.ids.iter().all(|i| i == id) {
+    if !c.ids.iter().all(|i| *i == n.id) {
         return false;
     }
-    c.classes
+    if !c
+        .classes
         .iter()
-        .all(|want| class.split_whitespace().any(|x| x == want))
+        .all(|want| n.class.split_whitespace().any(|x| x == want))
+    {
+        return false;
+    }
+    c.attrs.iter().all(|a| attr_matches(a, n)) && c.pseudos.iter().all(|p| pseudo_matches(p, n))
+}
+
+fn attr_matches(a: &AttrSel, n: &InfoNodo) -> bool {
+    let valor = match a.name.as_str() {
+        "class" => Some(n.class.as_str()),
+        "id" if !n.id.is_empty() => Some(n.id.as_str()),
+        _ => n.attrs.iter().find(|(k, _)| *k == a.name).map(|(_, v)| v.as_str()),
+    };
+    let Some(v) = valor else {
+        return false;
+    };
+    let (v, w) = if a.ci {
+        (v.to_ascii_lowercase(), a.value.to_ascii_lowercase())
+    } else {
+        (v.to_string(), a.value.clone())
+    };
+    match a.op {
+        AttrOp::Existe => true,
+        AttrOp::Igual => v == w,
+        AttrOp::Palabra => !w.is_empty() && v.split_whitespace().any(|x| x == w),
+        AttrOp::Guion => v == w || v.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('-')),
+        AttrOp::Empieza => !w.is_empty() && v.starts_with(w.as_str()),
+        AttrOp::Acaba => !w.is_empty() && v.ends_with(w.as_str()),
+        AttrOp::Contiene => !w.is_empty() && v.contains(w.as_str()),
+    }
+}
+
+fn pseudo_matches(p: &Pseudo, n: &InfoNodo) -> bool {
+    match p {
+        Pseudo::Nth { a, b, desde_el_final, de_tipo } => {
+            let (pos, total) = if *de_tipo { (n.pos_tipo, n.total_tipo) } else { (n.pos, n.total) };
+            if pos == 0 {
+                return false;
+            }
+            let k = if *desde_el_final { total + 1 - pos } else { pos } as i32;
+            // ¿Hay un n ≥ 0 con a·n + b = k?
+            if *a == 0 {
+                k == *b
+            } else {
+                let d = k - b;
+                d % a == 0 && d / a >= 0
+            }
+        }
+        Pseudo::Not(lista) => !lista.iter().any(|c| compound_matches(c, n)),
+        Pseudo::Is(lista) => lista.iter().any(|c| compound_matches(c, n)),
+        Pseudo::Empty => n.vacio,
+    }
 }
 
 /// ¿Hay reglas cuyo sujeto pueda ser un enlace? Sólo entonces se calcula el
@@ -841,6 +1120,50 @@ fn hoja_tiene_reglas_de_enlace(sheet: &Stylesheet) -> bool {
     })
 }
 
+/// Instantánea del árbol para los selectores: padre, hermano anterior y
+/// posiciones de cada elemento.
+fn infos_del_documento(doc: &crate::box_tree::BoxDocument) -> Vec<InfoNodo> {
+    use crate::box_tree::BoxChild;
+    let mut infos: Vec<InfoNodo> = doc
+        .nodes
+        .iter()
+        .map(|n| InfoNodo {
+            tag: n.tag.clone(),
+            class: n.class.clone(),
+            id: n.id.clone(),
+            attrs: n.attrs.clone(),
+            vacio: n.children.iter().all(|c| matches!(c, BoxChild::Text(t) if t.is_empty())),
+            ..Default::default()
+        })
+        .collect();
+    for (pi, n) in doc.nodes.iter().enumerate() {
+        let hijos: Vec<usize> = n
+            .children
+            .iter()
+            .filter_map(|c| match c {
+                BoxChild::Element(i) if *i < infos.len() => Some(*i),
+                _ => None,
+            })
+            .collect();
+        let total = hijos.len();
+        let mut anterior = None;
+        for (k, &h) in hijos.iter().enumerate() {
+            let tag = infos[h].tag.clone();
+            let pos_tipo = hijos[..k].iter().filter(|&&x| infos[x].tag == tag).count() + 1;
+            let total_tipo = hijos.iter().filter(|&&x| infos[x].tag == tag).count();
+            let info = &mut infos[h];
+            info.padre = Some(pi);
+            info.anterior = anterior;
+            info.pos = k + 1;
+            info.total = total;
+            info.pos_tipo = pos_tipo;
+            info.total_tipo = total_tipo;
+            anterior = Some(h);
+        }
+    }
+    infos
+}
+
 pub fn cascade_document(doc: &mut crate::box_tree::BoxDocument, sheet: &Stylesheet, viewport_w: f32) {
     struct Ctx<'a> {
         sheet: &'a Stylesheet,
@@ -849,31 +1172,29 @@ pub fn cascade_document(doc: &mut crate::box_tree::BoxDocument, sheet: &Styleshe
     }
     fn walk(
         nodes: &mut [crate::box_tree::BoxNode],
+        infos: &mut Vec<InfoNodo>,
         idx: usize,
         cx: &Ctx,
-        ancestors: &mut Vec<Ancestro>,
         parent: Option<&ComputedStyle>,
         depth: usize,
     ) {
         if idx >= nodes.len() || depth > 256 {
             return;
         }
-        let (tag, class, id, inline_css) = {
-            let n = &nodes[idx];
-            (n.tag.clone(), n.class.clone(), n.id.clone(), n.inline_css.clone())
-        };
+        let inline_css = nodes[idx].inline_css.clone();
         let inline = if inline_css.is_empty() {
             None
         } else {
             Some(inline_css.as_str())
         };
-        let mut style = cascade_node_heredado(
-            &tag, &class, &id, inline, cx.sheet, cx.viewport_w, ancestors, parent,
-        );
-        ancestors.push((tag, class, id));
+        let mut style = cascada(infos, idx, inline, cx.sheet, cx.viewport_w, parent);
         if cx.enlaces {
-            // Color de los `<a>` que cuelgan directamente de este nodo.
-            let a = cascade_node_heredado("a", "", "", None, cx.sheet, cx.viewport_w, ancestors, Some(&style));
+            // Color de los `<a>` que cuelgan directamente de este nodo: un hijo
+            // `a` de mentira, sin hermanos.
+            infos.push(InfoNodo { tag: String::from("a"), padre: Some(idx), ..Default::default() });
+            let virtual_a = infos.len() - 1;
+            let a = cascada(infos, virtual_a, None, cx.sheet, cx.viewport_w, Some(&style));
+            infos.pop();
             if a.color != style.color {
                 style.link_color = a.color;
             }
@@ -888,18 +1209,17 @@ pub fn cascade_document(doc: &mut crate::box_tree::BoxDocument, sheet: &Styleshe
             })
             .collect();
         for child in children {
-            walk(nodes, child, cx, ancestors, Some(&style), depth + 1);
+            walk(nodes, infos, child, cx, Some(&style), depth + 1);
         }
-        ancestors.pop();
     }
     let cx = Ctx {
         sheet,
         viewport_w,
         enlaces: hoja_tiene_reglas_de_enlace(sheet),
     };
+    let mut infos = infos_del_documento(doc);
     let root = doc.root;
-    let mut ancestors = Vec::new();
-    walk(&mut doc.nodes, root, &cx, &mut ancestors, None, 0);
+    walk(&mut doc.nodes, &mut infos, root, &cx, None, 0);
 }
 
 #[cfg(test)]
@@ -1007,6 +1327,76 @@ mod tests {
     fn color_de_enlace_desde_la_hoja() {
         let html = "<style>a { color: #cc0000; }</style><p>ver <a href=x>esto</a></p>";
         assert_eq!(estilo(html, "p", 800.0).link_color, 0xFFCC_0000);
+    }
+
+    /// Estilo de cada elemento con esa etiqueta, en orden de documento.
+    fn estilos(html: &str, tag: &str) -> Vec<ComputedStyle> {
+        let mut doc = crate::html::parse_gfx_document(html, "https://e.org/");
+        let _ = crate::html::layout_gfx_document(&mut doc, 800.0, 8.0);
+        doc.boxes.nodes.iter().filter(|n| n.tag == tag).map(|n| n.style.clone()).collect()
+    }
+
+    #[test]
+    fn hermanos_y_posiciones() {
+        let css = "<style>
+            li + li { color: #010101 }
+            h2 ~ p { color: #020202 }
+            tr:nth-child(odd) { background-color: #030303 }
+            li:first-child { font-weight: bold }
+            li:last-child { font-style: italic }
+            p:nth-of-type(2) { text-decoration: underline }
+        </style>";
+        let html = alloc::format!("{css}<ul><li>a</li><li>b</li><li>c</li></ul><p>antes</p><h2>t</h2><p>uno</p><p>dos</p>\
+            <table><tr><td>1</td></tr><tr><td>2</td></tr><tr><td>3</td></tr></table>");
+        let li = estilos(&html, "li");
+        assert_ne!(li[0].color, 0xFF01_0101);
+        assert_eq!(li[1].color, 0xFF01_0101);
+        assert_eq!(li[2].color, 0xFF01_0101);
+        assert!(li[0].bold && !li[1].bold);
+        assert!(li[2].italic && !li[1].italic);
+        let p = estilos(&html, "p");
+        assert_ne!(p[0].color, 0xFF02_0202, "un p antes del h2 no es su hermano siguiente");
+        assert_eq!(p[1].color, 0xFF02_0202);
+        assert!(p[1].underline && !p[2].underline);
+        let tr = estilos(&html, "tr");
+        assert_eq!(tr.iter().map(|t| t.background_color).collect::<Vec<_>>(), [0xFF03_0303, 0, 0xFF03_0303]);
+    }
+
+    #[test]
+    fn atributos_not_e_is() {
+        let html = "<style>
+            input[type=text] { color: #010101 }
+            a[href^=\"https\"] { color: #020202 }
+            a[href$=\".pdf\" i] { color: #030303 }
+            div[lang|=es] { color: #040404 }
+            p:not(.x) { color: #050505 }
+            :is(h1, h2).t { color: #060606 }
+            p::before { color: #070707 }
+            span:empty { color: #080808 }
+        </style>
+        <div lang=es-ES><p class=x>a</p><p>b</p></div><h2 class=t>h</h2><h3 class=t>h3</h3><span></span><span>z</span>";
+        let p = estilos(html, "p");
+        assert_ne!(p[0].color, 0xFF05_0505);
+        assert_eq!(p[1].color, 0xFF05_0505);
+        assert_eq!(estilos(html, "div")[0].color, 0xFF04_0404);
+        assert_eq!(estilos(html, "h2")[0].color, 0xFF06_0606);
+        assert_ne!(estilos(html, "h3")[0].color, 0xFF06_0606);
+        let sp = estilos(html, "span");
+        assert_eq!(sp[0].color, 0xFF08_0808);
+        assert_ne!(sp[1].color, 0xFF08_0808);
+        // Especificidad de :not(.x) = una clase: gana a `p` suelto.
+        let html2 = "<style>p:not(.x) { color: #050505 } p { color: #090909 }</style><p>b</p>";
+        assert_eq!(estilos(html2, "p")[0].color, 0xFF05_0505);
+    }
+
+    #[test]
+    fn selectores_de_atributo_parseados() {
+        let a = parse_attr_sel("href$=\".PDF\" i").unwrap();
+        assert_eq!((a.name.as_str(), a.op, a.value.as_str(), a.ci), ("href", AttrOp::Acaba, ".PDF", true));
+        assert_eq!(parse_an_b("2n+1"), Some((2, 1)));
+        assert_eq!(parse_an_b("-n + 3"), Some((-1, 3)));
+        assert_eq!(parse_an_b("even"), Some((2, 0)));
+        assert_eq!(parse_an_b("4"), Some((0, 4)));
     }
 
     #[test]

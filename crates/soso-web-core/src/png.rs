@@ -6,7 +6,8 @@ use miniz_oxide::inflate::decompress_to_vec_zlib;
 
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_SIDE: u32 = 512;
-pub const MAX_IMAGES: usize = 8;
+/// Imágenes decodificadas por página (cada una ≤ `MAX_SIDE`², ≤ 1 MiB).
+pub const MAX_IMAGES: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct DecodedImage {

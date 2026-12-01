@@ -16,9 +16,14 @@ h1 { color: #ffffff; font-size: 22px; }
 .flex-row .col { background-color: #303848; padding: 6px; flex: 1; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .grid2 .cell { background-color: #384058; padding: 6px; }
+.rayas tr:nth-child(even) { background-color: #1c2230; }
+.rayas th { color: #ffffff; }
+input[type=text] { color: #ffffff; }
 </style>
 <h1>Página de prueba</h1>
 <p>Hola desde <strong>soso-web</strong>.</p>
+<p>Texto <b>negrita</b>, <i>cursiva</i>, <u>subrayado</u>, <s>tachado</s>, <code>codigo()</code> y <mark>marcado</mark>.</p>
+<table class="rayas"><tr><th>Selector</th><th>Estado</th></tr><tr><td>li + li</td><td>sí</td></tr><tr><td>:nth-child(odd)</td><td>sí</td></tr><tr><td>[type=text]</td><td>sí</td></tr></table>
 <p class="nota">Bloque con fondo CSS: acentos (canción, niño, ¿qué?) y entidades &laquo;&eacute;&raquo; &mdash; &copy;.</p>
 <div class="flex-row">
 <div class="col">Flex A</div>
@@ -28,7 +33,7 @@ h1 { color: #ffffff; font-size: 22px; }
 <div class="cell">Grid 1</div>
 <div class="cell">Grid 2</div>
 </div>
-<p><img src="/etc/web-prueba.png" alt="icono prueba" width="32" height="32"></p>
+<p><img src="/etc/web-prueba.png" alt="icono prueba" width="32" height="32"> <img src="/etc/web-prueba.jpg" alt="jpeg"> <img src="/etc/web-prueba.gif" alt="gif"></p>
 <p>Enlace: <a href="https://example.com/">Example</a></p>
 <form action="/etc/web-form-result.html" method="get">
 <label>Buscar: <input type="text" name="q" value="hola"></label>

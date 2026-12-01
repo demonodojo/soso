@@ -10,4 +10,5 @@ pub mod css;
 pub mod decode;
 pub mod gfx_layout;
 pub mod html;
+pub mod imagen;
 pub mod png;

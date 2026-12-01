@@ -14,6 +14,19 @@ pub const BAR_ROW_HEIGHT: f32 = 36.0;
 pub const CHROME_HEIGHT: f32 = TAB_ROW_HEIGHT + BAR_ROW_HEIGHT;
 pub const SCROLLBAR_W: f32 = 12.0;
 
+/// Zoom de la página (Ctrl +/− en el WM manda `ESCALA`). Guardado como bits
+/// de `f32`; soso-web es de un solo hilo, el atómico sólo evita `static mut`.
+static ZOOM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+pub fn zoom() -> f32 {
+    f32::from_bits(ZOOM.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_zoom(z: f32) {
+    let z = z.clamp(0.5, 3.0);
+    ZOOM.store(z.to_bits(), core::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Style {
     pub font_size: f32,
@@ -33,6 +46,8 @@ pub struct Style {
     pub border_color: u32,
     /// Color de enlace que pide la hoja de estilos (0 = el del navegador).
     pub link_color: u32,
+    pub mono: bool,
+    pub tachado: bool,
 }
 
 impl Style {
@@ -64,6 +79,8 @@ impl Style {
             border_left: c.border_width.left,
             border_color: c.border_color,
             link_color: c.link_color,
+            mono: c.mono,
+            tachado: c.tachado,
         }
     }
 }
@@ -138,8 +155,27 @@ pub fn layout_gfx(
     fb_width: f32,
     decoded_images: &[Option<DecodedImage>],
 ) -> (Document, Vec<LayoutBox>, f32) {
-    // El contenido no se mete bajo la barra de desplazamiento.
-    let laid = layout_gfx_document(&mut gfx, (fb_width - SCROLLBAR_W).max(120.0), 8.0);
+    // El contenido no se mete bajo la barra de desplazamiento. Con zoom se
+    // maqueta a un ancho menor (o mayor) y luego se amplía todo: las líneas se
+    // parten como en un navegador, no se recorta la página.
+    let z = zoom();
+    let mut laid = layout_gfx_document(&mut gfx, ((fb_width - SCROLLBAR_W) / z).max(120.0), 8.0);
+    if (z - 1.0).abs() > 0.001 {
+        for lb in laid.boxes.iter_mut() {
+            lb.x *= z;
+            lb.y *= z;
+            lb.w *= z;
+            lb.h *= z;
+            let st = &mut lb.style;
+            st.font_size *= z;
+            st.border_width.top *= z;
+            st.border_width.right *= z;
+            st.border_width.bottom *= z;
+            st.border_width.left *= z;
+            st.padding.top *= z;
+        }
+        laid.content_height *= z;
+    }
     let content_top = CHROME_HEIGHT + 8.0;
     let mut nodes = Vec::new();
     let mut boxes = Vec::new();
