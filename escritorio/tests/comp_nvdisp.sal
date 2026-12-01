@@ -1,5 +1,5 @@
-import "../../../user/sal/escritorio/comp_nvdisp_layout.sal"
-import "../../../user/sal/escritorio/comp_gpres_layout.sal"
+import "../src/comp_nvdisp_layout.sal"
+import "../src/comp_gpres_layout.sal"
 
 fn main() -> Int ! alloc
     if nvdisp_head_w() != 640

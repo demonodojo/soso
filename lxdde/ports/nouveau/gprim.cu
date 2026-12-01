@@ -2,7 +2,7 @@
 // FUENTE ÚNICA: la compila NVRTC (tools/gpu-prim/cubin.py) para el SASS del kernel de soso
 // y tools/gpu-prim/validar.py para validarlo en el host.
 // Un hilo por píxel recorre la lista en orden, así que el resultado es idéntico al backend
-// CPU de user/sal/escritorio/escena.sal (esc_cpu_ejecutar). Formato de primitiva: 16 palabras
+// CPU de escritorio/src/escena.sal (esc_cpu_ejecutar). Formato de primitiva: 16 palabras
 // de 32 bits; ver crates/soso-wm-proto/src/gprim.rs. Sin cabeceras de CUDA (NVRTC).
 
 #define K_SOLIDO 1
@@ -41,7 +41,7 @@ __device__ __forceinline__ void poner(unsigned* px, unsigned rgb, int alfa, int 
 
 __device__ __forceinline__ int iclamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-// Las funciones de cobertura copian las de user/sal/escritorio/superficie.sal (rr_isqrt,
+// Las funciones de cobertura copian las de escritorio/src/superficie.sal (rr_isqrt,
 // rr_esquina_cov, rr_cov16) y escena.sal (esc_dist_rrect4, esc_sombra_alfa) operación a
 // operación, en enteros: el resultado tiene que ser el mismo píxel a píxel.
 __device__ __forceinline__ long long rr_isqrt(long long v) {

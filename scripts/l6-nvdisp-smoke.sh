@@ -13,7 +13,7 @@ if ! grep -q 'nvdisp_scanout.c' "$root/lxdde/ports/nouveau/source.list"; then
 fi
 
 echo "== l6-nvdisp-smoke: Sal comp_scanout_policy =="
-python3 tests/sal/escritorio/probar_host.py comp_scanout_policy.sal
+python3 escritorio/tests/probar_host.py comp_scanout_policy.sal
 
 echo "== l6-nvdisp-smoke: regresión N7 scanout =="
 ./scripts/l6-scanout-regression.sh

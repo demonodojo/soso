@@ -1,5 +1,15 @@
 import "mate.sal"
 
+# Puerto TCP del WM en 127.0.0.1 (`soso_wm_proto::WM_PORT`).
+fn puerto_wm() -> Int
+    7430
+
+# Versión del protocolo que va en `HOLA` @4 (`soso_wm_proto::VERSION`). Sólo
+# sube con un cambio incompatible; añadir ops o campos que antes iban a 0 no la
+# cambia (ver escritorio/CONTRATO.md). El WM cierra un cliente de otra versión.
+fn proto_version() -> Int
+    1
+
 fn msg_len() -> Int
     32
 

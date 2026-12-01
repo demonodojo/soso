@@ -3,12 +3,12 @@ import "proto.sal"
 import "superficie.sal"
 
 fn demo_principal() -> Int ! io, alloc
-    sock = tcp_connect(7430, 5000)
+    sock = tcp_connect(puerto_wm(), 5000)
     if sock < 0
         1
     else
         m = msg_nuevo()
-        _h = msg_encode_hola(m, 1)
+        _h = msg_encode_hola(m, proto_version())
         _w1 = write_fd(sock, m, msg_len())
         m2 = msg_nuevo()
         _c = msg_encode_crear(m2, 320, 200, 0)

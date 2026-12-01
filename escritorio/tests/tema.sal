@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/tema.sal"
+import "../src/tema.sal"
 
 fn main() -> Int
     if tema_fondo_arriba(tema_oscuro()) == tema_fondo_arriba(tema_claro())

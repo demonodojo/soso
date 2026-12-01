@@ -201,12 +201,6 @@ pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
 fn compilar_apps(root: &Path, sal_bin: &Path, lld: &Path) {
     for (source_file, name) in [
         ("user/sal/sal-contar.sal", "sal-contar"),
-        ("user/sal/escritorio/soso-wm.sal", "soso-wm"),
-        ("user/sal/escritorio/soso-comp.sal", "soso-comp"),
-        ("user/sal/escritorio/gprim-prueba.sal", "gprim-prueba"),
-        ("user/sal/escritorio/demo-cliente.sal", "demo-cliente"),
-        ("user/sal/escritorio/soso-mono.sal", "soso-mono"),
-        ("user/sal/escritorio/soso-files.sal", "soso-files"),
         ("tests/sal/hello.sal", "hello"),
         ("tests/sal/runtime.sal", "runtime"),
     ] {
@@ -219,6 +213,18 @@ fn compilar_apps(root: &Path, sal_bin: &Path, lld: &Path) {
                 .arg(root.join("target/sal").join(name)),
         );
     }
+    // El escritorio tiene su propia receta (para poder vivir en otro
+    // repositorio): con el mismo compilador, SDK y enlazador.
+    ejecutar(
+        Command::new("sh")
+            .current_dir(root)
+            .env("SOSO", root)
+            .env("SAL", sal_bin)
+            .env("SAL_LD", lld)
+            .env("SAL_SDK", root.join("target/sal/sdk"))
+            .arg("escritorio/build.sh")
+            .arg(root.join("target/sal")),
+    );
 }
 
 /// `cargo xtask sal-build`: compila las aplicaciones Sal de soso y prepara el
@@ -433,7 +439,7 @@ pub fn install(root: &Path) -> bool {
         );
     }
     let share_esc = root.join("rootfs/usr/share/sal/escritorio");
-    if let Ok(entries) = fs::read_dir(root.join("user/sal/escritorio")) {
+    if let Ok(entries) = fs::read_dir(root.join("escritorio/src")) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "sal") {
@@ -477,7 +483,7 @@ pub fn test() {
     ejecutar(
         Command::new("python3")
             .current_dir(&root)
-            .arg("tests/sal/escritorio/probar_host.py"),
+            .arg("escritorio/tests/probar_host.py"),
     );
     super::build_image();
     super::build_user();

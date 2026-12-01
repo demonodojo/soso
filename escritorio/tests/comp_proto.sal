@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/comp_proto.sal"
+import "../src/comp_proto.sal"
 
 fn main() -> Int ! alloc
     m = msg_nuevo()

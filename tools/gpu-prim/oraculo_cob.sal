@@ -1,5 +1,5 @@
-import "../../user/sal/escritorio/soso.sal"
-import "../../user/sal/escritorio/gprim_prueba_escena.sal"
+import "../../escritorio/src/soso.sal"
+import "../../escritorio/src/gprim_prueba_escena.sal"
 
 # Variante de oraculo.sal con la fuente de cobertura de 8 bits en la rejilla.
 # Oráculo CPU de la escena de primitivas: escribe en stdout las N primitivas (64 B cada una)

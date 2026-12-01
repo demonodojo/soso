@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compara el rasterizador TTF de Sal (user/sal/escritorio/ttf.sal) con FreeType.
+"""Compara el rasterizador TTF de Sal (escritorio/src/ttf.sal) con FreeType.
 
 Compila tools/ttf-prueba/volcar.sal, lo ejecuta en modo celda (DejaVu Sans Mono a
 celdas de 8x16 y 12x24) y libre (DejaVu Sans a 13 y 20 px) y deja PNG en --out con la

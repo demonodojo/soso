@@ -1,5 +1,5 @@
-import "../../user/sal/escritorio/soso.sal"
-import "../../user/sal/escritorio/gprim_prueba_escena.sal"
+import "../../escritorio/src/soso.sal"
+import "../../escritorio/src/gprim_prueba_escena.sal"
 
 # Oráculo CPU de la escena de primitivas: escribe en stdout las N primitivas (64 B cada una)
 # y después el buffer de píxeles resultante (128 x 96, BGR, 4 B por píxel), la fuente y las celdas.

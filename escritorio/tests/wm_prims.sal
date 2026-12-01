@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/wm_prims.sal"
+import "../src/wm_prims.sal"
 
 # El fondo por PRIMS (GPRIM) tiene que dar los mismos píxeles que el fondo en CPU, y el
 # comando tiene que llevar lo que el compositor espera (tag, cuenta, flags, rectángulo).

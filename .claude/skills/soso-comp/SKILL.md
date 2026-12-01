@@ -38,7 +38,7 @@ escritorio en [`docs/PLAN-ESCRITORIO.md`](../../docs/PLAN-ESCRITORIO.md).
 
 1. Leer `comp_escena.sal` y el handler `GSCEN` en kernel antes de cambiar el wire format.
 2. Cualquier cambio de layout → actualizar **Sal layout + Rust crate + test Sal** en
-   `tests/sal/escritorio/comp_*.sal`.
+   `escritorio/tests/comp_*.sal`.
 3. Recorte/opacidad → `comp_gscen_clip.sal` / `comp_escena_commit` deben seguir verdes.
 4. Scanout / tamaño RT → `comp_scanout_policy.sal` y `gpu_scanout_effective` en `soso.sal`.
 5. Rebuild: `cargo xtask sal-build` (instala `soso-comp` en rootfs).
@@ -61,7 +61,7 @@ Longitudes y offsets: módulos `comp_*_layout.sal` y submódulos en `soso-wm-pro
 ## Pruebas
 
 ```bash
-python3 tests/sal/escritorio/probar_host.py comp_gscen.sal comp_gscen_clip.sal comp_scanout_policy.sal
+python3 escritorio/tests/probar_host.py comp_gscen.sal comp_gscen_clip.sal comp_scanout_policy.sal
 cargo test -p soso-wm-proto
 cargo xtask check
 ./scripts/l6-scanout-regression.sh   # política gop/nvdisp (F8)

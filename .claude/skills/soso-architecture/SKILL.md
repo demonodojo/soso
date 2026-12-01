@@ -241,10 +241,10 @@ Marcadores: `/etc/web-marcadores`, página `soso:bookmarks`. Prueba:
 `/etc/web-prueba.html`. Tests host: `cargo test -p soso-web-core`, `cargo test -p soso-http`; E2E:
 `soso-web: HTML local` y `soso-wm: soso-web gráfico` (`--prueba-web`).
 
-**Escritorio `soso-wm`** (`user/sal/escritorio/`, binario Sal en `/bin/soso-wm`):
+**Escritorio `soso-wm`** (`escritorio/src/`, binario Sal en `/bin/soso-wm`):
 WM en Sal (terminales PTY, clientes TCP `:7430`, SHM 32 B). Protocolo compartido con
 `crates/soso-wm-proto` y `libsoso::ventana` (incl. `Redimensionar` con shm en offset 20).
-Fuentes PSF2 Spleen en `/lib/fonts/`. Host: `tests/sal/escritorio/probar_host.py` vía
+Fuentes PSF2 Spleen en `/lib/fonts/`. Host: `escritorio/tests/probar_host.py` vía
 `cargo xtask check`. Guest: `soso-wm --prueba` / `--prueba-web` (líneas `… OK`).
 
 **Cargar un segundo modelo en el mismo proceso** destapó que `StagingWorker::spawned`

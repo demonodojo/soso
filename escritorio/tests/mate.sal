@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/mate.sal"
+import "../src/mate.sal"
 
 fn main() -> Int
     if mod_pos(10, 3) != 1

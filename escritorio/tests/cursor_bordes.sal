@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/wm.sal"
+import "../src/wm.sal"
 
 fn comprobar_cursor(x: Int, y: Int) -> Int ! alloc
     w = 32

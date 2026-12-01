@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/zoom.sal"
+import "../src/zoom.sal"
 
 fn main() -> Int
     z = zoom_tecla(61, 2)

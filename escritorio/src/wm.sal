@@ -3456,6 +3456,11 @@ fn wm_dispatch_msg(st: &mut Estado, i: Int, compos: Int, clen: Int, stride: Int,
     fd = st.tab.fd(i)
     op = msg_get_op(m)
     if op == op_hola()
+        if msg_get_u32(m, 4) != proto_version()
+            # Un cliente de otro protocolo leería basura de cada mensaje:
+            # mejor cortarlo y que se sepa por qué.
+            _lv = write_str_fd(3, d"soso-wm: cliente con otra versión del protocolo, lo desconecto\n")
+            return wm_cerrar_indice(st, i)
         if st.ss_pid >= 0
             if st.ss_slot < 0
                 peer = tcp_peer_pid(fd)

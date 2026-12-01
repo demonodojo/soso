@@ -1,5 +1,5 @@
 DejaVuSans.ttf and DejaVuSansMono.ttf are the DejaVu fonts (https://dejavu-fonts.github.io/),
-rasterized at runtime by the soso desktop (user/sal/escritorio/ttf.sal).
+rasterized at runtime by the soso desktop (escritorio/src/ttf.sal).
 
 Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.
 Bitstream Vera is a trademark of Bitstream, Inc.

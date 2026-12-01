@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/escena.sal"
+import "../src/escena.sal"
 
 # Compara dos buffers de w*h píxeles; devuelve 0 si son iguales.
 fn iguales(a: Int, b: Int, w: Int, h: Int) -> Int ! alloc

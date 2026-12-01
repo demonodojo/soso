@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/escena.sal"
+import "../src/escena.sal"
 
 # La sombra sigue las esquinas redondeadas y no pinta lo que tapa la ventana.
 fn main() -> Int ! alloc

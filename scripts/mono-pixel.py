@@ -8,7 +8,7 @@ cara se escribe a mano (CARA). Uso:
     python3 scripts/mono-pixel.py previa.png          # vista previa x8
     python3 scripts/mono-pixel.py previa.png --sal    # cuerpo de mono_datos
 
-El resultado va a `mono_datos` en user/sal/escritorio/mono.sal (la paleta,
+El resultado va a `mono_datos` en escritorio/src/mono.sal (la paleta,
 a `mono_color`).
 """
 import sys
@@ -216,7 +216,7 @@ def generar():
     return fr
 
 def sal(fr):
-    """Cuerpo de mono_datos para user/sal/escritorio/mono.sal."""
+    """Cuerpo de mono_datos para escritorio/src/mono.sal."""
     out = []
     for k, rows in enumerate(fr):
         kw = 'if' if k == 0 else ('elsif' if k < len(fr) - 1 else 'else')

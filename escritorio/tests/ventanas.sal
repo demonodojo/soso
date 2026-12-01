@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/ventanas.sal"
+import "../src/ventanas.sal"
 
 fn mosaico_ok_4(sw: Int, sh: Int, bar_h: Int, gh: Int) -> Int ! alloc
     ok = 0

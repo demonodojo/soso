@@ -22,7 +22,7 @@ pub fn run() {
         {
             let mut cmd = Command::new("python3");
             cmd.current_dir(&root)
-                .arg("tests/sal/escritorio/probar_host.py");
+                .arg("escritorio/tests/probar_host.py");
             cmd
         },
         &arte.join("escritorio-host.log"),

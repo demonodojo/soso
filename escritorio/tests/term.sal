@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/term.sal"
+import "../src/term.sal"
 
 fn main() -> Int ! alloc
     w = 4

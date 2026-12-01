@@ -1,5 +1,5 @@
-import "../../../user/sal/escritorio/comp_clip.sal"
-import "../../../user/sal/escritorio/comp_proto.sal"
+import "../src/comp_clip.sal"
+import "../src/comp_proto.sal"
 
 fn main() -> Int
     if comp_intersect_len(100, 200, 150, 250) != 50

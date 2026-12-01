@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/comp_scanout_policy.sal"
+import "../src/comp_scanout_policy.sal"
 
 fn main() -> Int
     if comp_scanout_auto_nvdisp(1, 1) != 1

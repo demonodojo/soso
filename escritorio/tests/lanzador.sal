@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/lanzador.sal"
+import "../src/lanzador.sal"
 
 fn botones_ok(gw: Int, gh: Int) -> Int ! alloc
     ok = 0

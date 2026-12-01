@@ -5,7 +5,7 @@ import "mono.sal"
 
 fn mono_cliente_crear(sock: Int, w: Int, h: Int, once: Int) -> Int ! io, alloc
     m = msg_nuevo()
-    _h = msg_encode_hola(m, 1)
+    _h = msg_encode_hola(m, proto_version())
     _w1 = write_fd(sock, m, msg_len())
     m2 = msg_nuevo()
     _t = msg_titulo_copiar(m2, 16, d"Mono")
@@ -198,7 +198,7 @@ fn main() -> Int ! io, alloc
     intento = 0
     while intento < 60
         if sock < 0
-            sock = tcp_connect(7430, 5000)
+            sock = tcp_connect(puerto_wm(), 5000)
         if sock >= 0
             intento = 60
         if sock < 0

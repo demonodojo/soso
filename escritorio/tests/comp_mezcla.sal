@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/comp_gscen_layout.sal"
+import "../src/comp_gscen_layout.sal"
 
 # Mismos vectores que `gscen::tests::mezcla_alfa` (crate soso-wm-proto): la mezcla
 # del kernel y la de la escena en CPU deben dar el mismo píxel.

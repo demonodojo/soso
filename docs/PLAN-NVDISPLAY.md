@@ -99,7 +99,7 @@ no bifurca la escena, solo el último paso de present.
 
 **Decisión N2:** comando aparte **`GNVD`** (25 B, mismo layout que `GPRES`, tag `GNVD\\0`).
 `GSCEN` solo lleva `FLAG_CLEAR_RT`; el router de scanout elige GOP vs NVDisplay en
-kernel. Layout Rust: `soso-wm-proto::gpres` + `nvdisp`; Sal: `comp_gpres_layout.sal`, `comp_nvdisp_layout.sal` (`tests/sal/escritorio/comp_nvdisp.sal`).
+kernel. Layout Rust: `soso-wm-proto::gpres` + `nvdisp`; Sal: `comp_gpres_layout.sal`, `comp_nvdisp_layout.sal` (`escritorio/tests/comp_nvdisp.sal`).
 
 ### Dueño del framebuffer de consola
 

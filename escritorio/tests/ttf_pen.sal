@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/ttf.sal"
+import "../src/ttf.sal"
 
 # El glifo cae en el píxel más cercano también a la izquierda del búfer: con
 # `/` (trunca hacia 0) un texto cortado por una región salía 1 px a la derecha.

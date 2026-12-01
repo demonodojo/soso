@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/mono.sal"
+import "../src/mono.sal"
 
 # Rasteriza el fotograma `f` a lado `s` y devuelve el píxel (sx, sy) del sprite.
 fn sprite_px(s: Int, f: Int, sx: Int, sy: Int) -> Int ! alloc

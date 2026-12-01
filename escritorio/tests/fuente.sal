@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/fuente.sal"
+import "../src/fuente.sal"
 
 fn main() -> Int ! alloc
     own = bytes_new(4096)

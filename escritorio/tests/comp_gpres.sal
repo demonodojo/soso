@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/comp_gpres_layout.sal"
+import "../src/comp_gpres_layout.sal"
 
 fn main() -> Int ! alloc
     if comp_gpres_len() != 25

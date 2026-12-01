@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/superficie.sal"
+import "../src/superficie.sal"
 
 # copiar_rect recorta: lo que sale por la derecha no aparece en la fila de
 # abajo (una ventana grande movida a la derecha salía por la izquierda).

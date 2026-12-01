@@ -3,7 +3,7 @@ name: soso-wm
 description: >-
   soso window manager (Sal `soso-wm`) — escritorio gráfico, PTYs, ventanas SHM,
   protocolo TCP :7430, `wm.sal`, terminales, lanzador, pruebas host/guest. Usar al
-  tocar `user/sal/escritorio/soso-wm.sal`, `wm.sal`, `ventanas.sal`, `proto.sal`,
+  tocar `escritorio/src/soso-wm.sal`, `wm.sal`, `ventanas.sal`, `proto.sal`,
   `libsoso::ventana`, clientes gráficos (`soso-web`, `demo-cliente`) o
   [PLAN-ESCRITORIO.md](../../docs/PLAN-ESCRITORIO.md). Compositor GPU: skill soso-comp.
 ---
@@ -19,11 +19,24 @@ Seguimiento de planes: [`../soso-architecture/references/planes.md`](../soso-arc
 Build/run general: skill **`soso-dev`**. Compositor GPU (`soso-comp`, puerto 7432):
 skill **`soso-comp`**.
 
+## Frontera con soso
+
+El escritorio (WM, compositor y apps Sal) vive en `escritorio/` con forma de repositorio propio:
+`src/`, `tests/`, `build.sh` y **[`escritorio/CONTRATO.md`](../../../escritorio/CONTRATO.md)**, que dice qué
+toma de soso y qué le da. Reglas:
+
+- **No importes nada de fuera de `escritorio/`** desde sus `.sal`: lo que necesite de soso va por
+  syscalls (`soso.sal`), comandos de GPU o ficheros del sistema, y se anota en el contrato.
+- Una constante que exista en los dos lados (op, offset, syscall, layout GPU) la vigila
+  `crates/soso-wm-proto/tests/contrato_escritorio.rs`: si añades una, añádela allí también.
+- `cargo xtask sal-build` compila el escritorio con `escritorio/build.sh`, que también funciona
+  fuera de soso con `SOSO=<checkout>`.
+
 ## Mapa de fuentes
 
 | Área | Ruta |
 |------|------|
-| Entrada WM | `user/sal/escritorio/soso-wm.sal` |
+| Entrada WM | `escritorio/src/soso-wm.sal` |
 | Bucle eventos | `wm.sal`, `ventanas.sal`, `tabla.sal` |
 | Terminal | `term.sal`, `superficie.sal`, `fuente.sal` |
 | Tema / escala | `tema.sal`, `fuentes.sal`, `zoom.sal` |
@@ -43,7 +56,9 @@ skill **`soso-comp`**.
   `VENTANA`, `TECLA`, `RATON`, `FOCO`, `REDIM`, `CERRAR_WM`, `FOTOGRAMA`, `TEMA` (23),
   `ESCALA` (24), `VISIBLE` (25: u32 @4 = 1 se ve / 0 oculto). `HOLA` lleva `app_id` @8 (1 web, 2 archivos). `VENTANA`: tema u32 @24, escala inicial @28.
 - Tras `CREAR`, el WM asigna SHM; el cliente pinta y notifica daño con `DANIO(x,y,w,h)`.
-- **Versión** en `HOLA` (offset 4): mantener alineado Sal/Rust tests.
+- **Versión** en `HOLA` (offset 4): `proto_version()` / `soso_wm_proto::VERSION` (hoy 1). Sólo sube con un
+  cambio incompatible; añadir ops o campos que iban a 0 no. El WM cierra a un cliente de otra versión.
+  Puerto: `puerto_wm()` / `WM_PORT`.
 
 Tests layout Rust: `cargo test -p soso-wm-proto`.
 
@@ -134,8 +149,10 @@ blit) es el del panel activo. Arrastre de pestañas: `wm_pest_arrastrar` / `wm_p
 
 ```bash
 cargo xtask sal-build          # soso-wm, demo-cliente, soso-files, soso-comp → rootfs/bin
-cargo xtask check              # incluye tests/sal/escritorio/probar_host.py
-python3 tests/sal/escritorio/probar_host.py   # un .sal o todos
+cargo xtask check              # incluye escritorio/tests/probar_host.py
+python3 escritorio/tests/probar_host.py   # pruebas de host (todas)
+escritorio/build.sh [DIR]                # binarios para soso (SOSO=<checkout de soso>)
+cargo test -p soso-wm-proto              # offsets + contrato con escritorio/
 cargo test -p soso-wm-proto
 cargo xtask test               # guest: init test + WM (SSH)
 ```
@@ -173,8 +190,8 @@ Ojo: los PNG se leen con la herramienta Read; GTK/Wayland no hace falta para nad
 ## Cambios habituales
 
 1. **Nueva ventana / cliente Sal:** extender `proto.sal` + `soso-wm-proto` + handler en
-   `wm.sal` o `soso-wm.sal`; añadir test host en `tests/sal/escritorio/` que importe
-   el módulo bajo `user/sal/escritorio/`.
+   `wm.sal` o `soso-wm.sal`; añadir test host en `escritorio/tests/` que importe
+   el módulo bajo `escritorio/src/`.
 2. **Layout mosaico / hit-test:** `ventanas.sal`, `wm.sal`; `--prueba-layout` debe seguir verde.
 3. **Cliente Rust:** preferir `libsoso::ventana` y el mismo layout de mensajes que `proto.sal`.
 4. **Compositor GPU:** no duplicar present en el WM; escena y scanout viven en **`soso-comp`**
@@ -252,7 +269,7 @@ a la fila anterior (el eco `\b \b` de `linea::Lector`). `cont`/`hist_cont` marca
 las filas que siguen a la anterior por un salto automático; `redimensionar` rehace con
 ellas las líneas lógicas al ancho nuevo, historial incluido (lo que no cabe sube al
 historial y vuelve al ensanchar). **`bytes_new` no pone a cero**: esos indicadores se
-crean con `bytes_ceros`, o se unen filas al azar. Pruebas en `tests/sal/escritorio/term.sal`.
+crean con `bytes_ceros`, o se unen filas al azar. Pruebas en `escritorio/tests/term.sal`.
 
 **La rejilla de una terminal se recorre con su tamaño** (`st.tab.term_cols/term_rows`),
 nunca con `wm_term_cols(ww, gw)`. `ww`/`wh` se leen de la cabecera del grupo, y una
@@ -341,7 +358,7 @@ las demás. No vuelvas a llamar a `bytes_fill_u32` por filas en rutas calientes.
 - Cursor en los bordes: `wm_pintar_cursor_buf` debe recortar ancho/alto como la
   captura y restauración del fondo. Dibujar el cursor completo en el extremo
   derecho/inferior cruza filas o termina en `bytes: out of bounds` y mata el WM.
-  Regresión host: `tests/sal/escritorio/cursor_bordes.sal`.
+  Regresión host: `escritorio/tests/cursor_bordes.sal`.
 - Para comprobar entrada desde fuera de QEMU, usar la tableta USB absoluta.
   PS/2 es relativo y no sincroniza la posición del cursor del host al entrar.
   QMP no sustituye comprobar salida/reentrada y pérdida/recuperación de foco
@@ -350,5 +367,5 @@ las demás. No vuelvas a llamar a `bytes_fill_u32` por filas en rutas calientes.
   los campos opcionales de `SpawnIo` (incluido `cwd_len`) y que el WM no integre
   un panel si `spawn_io_full` devuelve error. `term_capa` debe devolver el `Bytes`
   dueño, no sólo su puntero, y cada panel debe conservar ese dueño. Regresiones:
-  `tests/sal/escritorio/term.sal` más apertura, escritura y cambio entre dos PTY
+  `escritorio/tests/term.sal` más apertura, escritura y cambio entre dos PTY
   en QEMU; confirmar que el contenido inicial siga visible al volver al panel.

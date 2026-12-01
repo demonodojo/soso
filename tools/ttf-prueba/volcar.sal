@@ -1,5 +1,5 @@
-import "../../user/sal/escritorio/soso.sal"
-import "../../user/sal/escritorio/ttf.sal"
+import "../../escritorio/src/soso.sal"
+import "../../escritorio/src/ttf.sal"
 
 # Rasteriza con ttf.sal y vuelca el resultado a stdout como imagen gris en bruto:
 # u32 ancho, u32 alto y después ancho × alto bytes (un canal: el verde del píxel).

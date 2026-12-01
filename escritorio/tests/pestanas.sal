@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/ventanas.sal"
+import "../src/ventanas.sal"
 
 fn main() -> Int
     wx = 100

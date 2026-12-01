@@ -1,6 +1,6 @@
-import "../../../user/sal/escritorio/ttf.sal"
+import "../src/ttf.sal"
 
-# Rasterizador TrueType y su caché (se ejecuta desde la raíz del repo).
+# Rasterizador TrueType y su caché (se ejecuta desde la raíz de soso).
 fn main() -> Int ! io, alloc
     fm = ttf_cargar_fichero(d"rootfs/lib/fonts/DejaVuSansMono.ttf")
     fs = ttf_cargar_fichero(d"rootfs/lib/fonts/DejaVuSans.ttf")

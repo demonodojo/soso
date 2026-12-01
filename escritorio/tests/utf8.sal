@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/utf8.sal"
+import "../src/utf8.sal"
 
 fn main() -> Int ! alloc
     st = utf8_inicio()

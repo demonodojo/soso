@@ -497,7 +497,7 @@ fn files_bucle(sock: Int, st: Int, psf: Int, plen: Int, pix: Int, plen_pix: Int,
     0
 
 fn files_wm_conectar() -> Int ! io, alloc
-    tcp_connect(7430, 5000)
+    tcp_connect(puerto_wm(), 5000)
 
 fn main() -> Int ! io, alloc
     sock = files_wm_conectar()
@@ -505,7 +505,7 @@ fn main() -> Int ! io, alloc
         1
     else
         m = msg_nuevo()
-        _h = msg_encode_hola(m, 1)
+        _h = msg_encode_hola(m, proto_version())
         _w = write_fd(sock, m, msg_len())
         m2 = msg_nuevo()
         _c = msg_encode_crear(m2, 520, 400, 0)

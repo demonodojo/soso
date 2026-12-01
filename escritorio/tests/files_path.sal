@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/files_path.sal"
+import "../src/files_path.sal"
 
 fn main() -> Int ! alloc
     if path_is_root(&d"/x") != 0

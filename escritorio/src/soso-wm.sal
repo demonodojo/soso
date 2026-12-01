@@ -7,9 +7,6 @@ import "tabla.sal"
 import "wm.sal"
 import "mono.sal"
 
-fn puerto_wm() -> Int
-    7430
-
 fn compos_len(stride: Int, sh: Int, bpp: Int) -> Int
     stride * sh * bpp
 

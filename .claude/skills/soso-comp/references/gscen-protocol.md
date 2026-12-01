@@ -44,6 +44,6 @@ NVDisplay vía `GpuInfo._pad[3]` (`comp_scanout_policy.sal`). Detalle: skill **s
 | `comp_gscen_layout.sal` | Tamaño quads / buffer |
 | `comp_gscen_clip.sal` | Recorte commit |
 | `comp_scanout_policy.sal` | Política RT vs head |
-| `tests/sal/escritorio/comp_*.sal` | Importan `user/sal/escritorio/` |
+| `escritorio/tests/comp_*.sal` | Importan `escritorio/src/` |
 
 Rust: `cargo test -p soso-wm-proto` (`gscen`, `gfram`, `gpres`, `nvdisp`, `scanout`).

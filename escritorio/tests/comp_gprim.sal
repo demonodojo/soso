@@ -1,5 +1,5 @@
-import "../../../user/sal/escritorio/comp_gprim_layout.sal"
-import "../../../user/sal/escritorio/gprim_prueba_escena.sal"
+import "../src/comp_gprim_layout.sal"
+import "../src/gprim_prueba_escena.sal"
 
 fn main() -> Int ! alloc
     if comp_gprim_hdr_len() != 48

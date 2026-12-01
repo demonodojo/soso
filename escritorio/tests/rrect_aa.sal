@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/escena.sal"
+import "../src/escena.sal"
 
 # Esquinas suavizadas: fuera del arco, fondo; en el arco, mezcla; dentro, color pleno.
 fn main() -> Int ! alloc

@@ -1,5 +1,5 @@
-import "../../../user/sal/escritorio/comp_gfram_layout.sal"
-import "../../../user/sal/escritorio/comp_gscen_layout.sal"
+import "../src/comp_gfram_layout.sal"
+import "../src/comp_gscen_layout.sal"
 
 fn rgba_prueba() -> Int
     305419896

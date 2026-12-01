@@ -198,7 +198,7 @@ que las entradas del compilador/runtime son idénticas a las validadas entonces.
 Pin `7090ba4`, hash
 `2755f68df2e40db9feb79252fd1dd8976a54cba72bf8dd799de8e51345a72eaf`.
 `cargo xtask sal-build --cross-only` enlaza el escritorio, `sal-contar`,
-`hello` y `runtime` como ELF estáticos. `tests/sal/escritorio/probar_host.py`
+`hello` y `runtime` como ELF estáticos. `escritorio/tests/probar_host.py`
 y `tests/sal/soso-lib.sal` (`--target soso`) salen con código 0. No se ha
 repetido `cargo xtask test-sal`: falta la toolchain Rust de soso para el
 compilador nativo, y `--cross-only` retira `/bin/sal` si el pin no coincide.

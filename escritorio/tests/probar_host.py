@@ -1,11 +1,30 @@
 #!/usr/bin/env python3
-"""Pruebas host de user/sal/escritorio (linux, sin syscalls)."""
+"""Pruebas host del escritorio (linux, sin syscalls).
+
+Funcionan dentro de soso y desde un repositorio aparte: `SOSO` apunta al
+checkout de soso (por defecto el directorio padre de `escritorio/` si es soso, o
+`../soso`). De soso se toma el compilador de Sal de `config/sal-version`, el
+SDK (`cargo xtask sal-build`) y las fuentes de `rootfs/lib/fonts`, que las
+pruebas leen con rutas relativas a esa raíz.
+"""
 import os
 import pathlib
 import subprocess
 import sys
 
-REPO = pathlib.Path(__file__).resolve().parents[3]
+ESCRITORIO = pathlib.Path(__file__).resolve().parents[1]
+
+
+def raiz_soso() -> pathlib.Path:
+    if "SOSO" in os.environ:
+        return pathlib.Path(os.environ["SOSO"]).resolve()
+    padre = ESCRITORIO.parent
+    if (padre / "config" / "sal-version").is_file():
+        return padre
+    return (padre.parent / "soso").resolve()
+
+
+REPO = raiz_soso()
 
 
 def sal_bin():
@@ -43,14 +62,14 @@ def sal_bin():
 
 
 SDK = REPO / "target" / "sal" / "sdk"
-OUT = REPO / "target" / "sal" / "escritorio-host"
+OUT = ESCRITORIO / "target" / "host"
 SKIP = {"bytes_type.sal", "str_type.sal"}
 
 
 def comprobar_spawn_sin_fds_literales() -> int:
     """Un 0 en stdin/stdout/stderr de spawn_io_* le quita al WM su propio fd."""
     mal = 0
-    for f in sorted((REPO / "user/sal/escritorio").glob("*.sal")):
+    for f in sorted((ESCRITORIO / "src").glob("*.sal")):
         for n, linea in enumerate(f.read_text().splitlines(), 1):
             if "spawn_io" in linea and "0, 0, 0, fd_kernel_log()" in linea and "fn spawn_io" not in linea:
                 print(f"FALLO {f.name}:{n}: spawn con stdio 0,0,0 (usa fd_tty_heredado())", file=sys.stderr)
@@ -73,7 +92,7 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["SAL_SDK"] = str(SDK)
-    for src in sorted((REPO / "tests/sal/escritorio").glob("*.sal")):
+    for src in sorted((ESCRITORIO / "tests").glob("*.sal")):
         if src.name in SKIP:
             continue
         out = OUT / src.stem
@@ -87,7 +106,7 @@ def main() -> int:
         if r.returncode != 0:
             print(r.stderr or r.stdout, file=sys.stderr)
             return 1
-        run = subprocess.run([str(out)], capture_output=True)
+        run = subprocess.run([str(out)], cwd=REPO, capture_output=True)
         if run.returncode != 0:
             print(f"FALLO {src.name}: código {run.returncode}", file=sys.stderr)
             return 1

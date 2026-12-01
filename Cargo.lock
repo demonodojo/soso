@@ -1713,6 +1713,9 @@ dependencies = [
 [[package]]
 name = "soso-wm-proto"
 version = "0.1.0"
+dependencies = [
+ "soso-abi",
+]
 
 [[package]]
 name = "soso-wpa2"

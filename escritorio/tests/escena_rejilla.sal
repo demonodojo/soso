@@ -1,5 +1,5 @@
-import "../../../user/sal/escritorio/escena.sal"
-import "../../../user/sal/escritorio/fuente.sal"
+import "../src/escena.sal"
+import "../src/fuente.sal"
 
 # Fuente PSF2 sintética de 4 glifos 8x8 (flags 0: el índice es el código).
 fn psf_sintetica() -> Bytes ! alloc

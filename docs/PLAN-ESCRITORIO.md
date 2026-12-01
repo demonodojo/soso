@@ -4,14 +4,20 @@ Gestor de ventanas gráfico en Sal con terminales sobre PTY, clientes vía TCP
 `127.0.0.1:7430` y superficies en memoria compartida. Skills Cursor/Claude:
 **`soso-wm`** (WM) y **`soso-comp`** (compositor GPU `:7432`).
 
+## Frontera
+
+El escritorio vive en `escritorio/` (código, pruebas, `build.sh`) para poder separarlo en su
+propio repositorio. Qué toma de soso y qué le da, cómo se vigila y los pasos para separarlo:
+[`escritorio/CONTRATO.md`](../escritorio/CONTRATO.md).
+
 ## Fases
 
 | Fase | Estado | Contenido |
 |------|--------|-----------|
 | W1–W3 | Hecho | Dueño FB, entrada exclusiva, `SYS_FB_PRESENT_RECT`, PTY, SHM |
 | S0 | Hecho | Operadores Int, tipo `Bytes`, builtin `syscall` (repo `../sal`) |
-| S1 | Hecho | `user/sal/escritorio/`: `soso.sal`, superficie, utf8, fuente PSF2 |
-| S2 | Hecho (host) | `term.sal`: scroll, historial, redimensionado; `utf8.sal` estricto; Spleen PSF2 en `/lib/fonts/`; pruebas en `tests/sal/escritorio/` vía `cargo xtask check` |
+| S1 | Hecho | `escritorio/src/`: `soso.sal`, superficie, utf8, fuente PSF2 |
+| S2 | Hecho (host) | `term.sal`: scroll, historial, redimensionado; `utf8.sal` estricto; Spleen PSF2 en `/lib/fonts/`; pruebas en `escritorio/tests/` vía `cargo xtask check` |
 | S3 | Hecho (host) | Ventanas/mosaico sin empaquetado en API; `tabla.sal` acumulador 32 B; clics/arrastre en `wm.sal`; `proto.sal` + `cargo test -p soso-wm-proto` |
 | S4 | Hecho (build) | WM: ≤8 PTYs, barra, ratón, mosaico Alt+T, acumulador cliente, `--prueba` imprime `soso-wm: prueba OK`; guest: `cargo xtask test` |
 | W6 | Hecho | `crates/soso-wm-proto`, `libsoso::ventana`, `soso-web --grafico` (Danio bajo demanda en WM) |
@@ -41,6 +47,6 @@ Gestor de ventanas gráfico en Sal con terminales sobre PTY, clientes vía TCP
 
 ## Pruebas
 
-- Host: `cargo xtask check` o `python3 tests/sal/escritorio/probar_host.py` (terminal, utf8, ventanas, lanzador, files_path, files_dirent, proto, fuente)
+- Host: `cargo xtask check` o `python3 escritorio/tests/probar_host.py` (terminal, utf8, ventanas, lanzador, files_path, files_dirent, proto, fuente)
 - Guest: `init test` (pty + shm), `soso-wm --prueba` y `soso-wm --prueba-layout` en `cargo xtask test`
 - Visual opcional: `cargo xtask fb-shot`

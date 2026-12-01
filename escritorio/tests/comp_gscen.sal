@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/comp_gscen_layout.sal"
+import "../src/comp_gscen_layout.sal"
 
 fn main() -> Int ! alloc
     if comp_guprc_len() != 41

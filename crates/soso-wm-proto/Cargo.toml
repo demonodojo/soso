@@ -5,3 +5,6 @@ edition = "2021"
 description = "Protocolo binario cliente ↔ soso-wm (32 bytes LE)"
 
 [dependencies]
+
+[dev-dependencies]
+soso-abi = { path = "../soso-abi" }

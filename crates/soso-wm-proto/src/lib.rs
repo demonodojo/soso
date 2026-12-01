@@ -15,6 +15,17 @@ pub mod scanout;
 
 pub const MSG_LEN: usize = 32;
 
+/// Puerto TCP del WM en 127.0.0.1.
+pub const WM_PORT: u16 = 7430;
+
+/// Versión del protocolo cliente ↔ WM (`HOLA` @4). Sólo sube con un cambio
+/// incompatible: un campo que se mueve o cambia de significado, o un op que
+/// desaparece. Añadir ops, o campos en bytes que antes iban a 0, no la cambia:
+/// los dos lados ignoran los ops que no conocen y leen 0 como «lo de antes».
+/// El WM cierra la conexión de un cliente de otra versión.
+/// Ver `escritorio/CONTRATO.md`.
+pub const VERSION: u32 = 1;
+
 pub mod op {
     pub const HOLA: u32 = 1;
     pub const CREAR: u32 = 2;

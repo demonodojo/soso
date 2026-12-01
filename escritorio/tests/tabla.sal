@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/tabla.sal"
+import "../src/tabla.sal"
 
 fn nuevo(tab: &mut Tabla, i: Int, x: Int) -> Int ! alloc
     _t = tab.set_tipo(i, tab_tipo_term())

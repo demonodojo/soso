@@ -1,4 +1,4 @@
-import "../../../user/sal/escritorio/superficie.sal"
+import "../src/superficie.sal"
 
 # rellenar_rect (camino rápido) y pixel_leer tienen que coincidir en los dos formatos.
 fn ida_y_vuelta(fmt: Int) -> Int ! alloc
