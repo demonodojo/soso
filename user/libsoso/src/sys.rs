@@ -37,8 +37,18 @@ fn syscall1(nr: u64, a1: u64) -> i64 {
     syscall4(nr, a1, 0, 0, 0)
 }
 
+/// Termina **sólo el hilo que llama** (el idioma de los hilos de `thread`).
+/// Para acabar el programa, [`exit_group`].
 pub fn exit(code: u8) -> ! {
     syscall1(abi::SYS_EXIT, code as u64);
+    unreachable!()
+}
+
+/// Termina el programa entero: todos sus hilos y luego éste. Es la salida de
+/// `main`; con `exit` a secas los hilos sobrevivían al programa y, como
+/// comparten la tabla de descriptores, le retenían ficheros y sockets.
+pub fn exit_group(code: u8) -> ! {
+    syscall1(abi::SYS_EXIT_GROUP, code as u64);
     unreachable!()
 }
 

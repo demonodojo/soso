@@ -70,6 +70,54 @@ fn plazo_lectura() -> R {
     Ok(())
 }
 
+/// El servidor típico: acepta en un hilo y atiende cada conexión en otro.
+/// Exige que los hilos compartan la tabla de descriptores.
+fn hilo_por_conexion() -> R {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(e)?;
+    let dir = l.local_addr().map_err(e)?;
+    let servidor = std::thread::spawn(move || -> R {
+        for _ in 0..3 {
+            let (mut s, _) = l.accept().map_err(e)?;
+            std::thread::spawn(move || {
+                let mut b = [0u8; 16];
+                let n = s.read(&mut b).unwrap_or(0);
+                let _ = s.write_all(&b[..n].to_ascii_uppercase());
+            });
+        }
+        Ok(())
+    });
+    for palabra in ["uno", "dos", "tres"] {
+        let mut c = TcpStream::connect(dir).map_err(e)?;
+        c.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
+        c.write_all(palabra.as_bytes()).map_err(e)?;
+        let mut r = String::new();
+        c.read_to_string(&mut r).map_err(e)?;
+        if r != palabra.to_uppercase() {
+            return Err(format!("{palabra} → {r:?}"));
+        }
+    }
+    servidor.join().map_err(|_| "el hilo servidor hizo panic".to_string())?
+}
+
+/// Un hilo abre un fichero y otro escribe en él con el mismo descriptor.
+fn fichero_entre_hilos() -> R {
+    use std::fs::File;
+    let ruta = std::env::temp_dir().join("std-net-hilos.txt");
+    let f = File::create(&ruta).map_err(e)?;
+    std::thread::spawn(move || {
+        let mut f = f;
+        f.write_all(b"desde otro hilo").map_err(e)
+    })
+    .join()
+    .map_err(|_| "panic".to_string())??;
+    let leido = std::fs::read_to_string(&ruta).map_err(e)?;
+    let _ = std::fs::remove_file(&ruta);
+    if leido != "desde otro hilo" {
+        return Err(format!("leído {leido:?}"));
+    }
+    Ok(())
+}
+
 fn rechazada() -> R {
     // Un puerto sin listener: el loopback de soso contesta ECONNREFUSED.
     match TcpStream::connect("127.0.0.1:9") {
@@ -142,6 +190,8 @@ fn main() {
     let mut casos: Vec<(&str, Box<dyn Fn() -> R>)> = vec![
         ("loopback", Box::new(loopback)),
         ("plazo-lectura", Box::new(plazo_lectura)),
+        ("hilo-por-conexion", Box::new(hilo_por_conexion)),
+        ("fichero-entre-hilos", Box::new(fichero_entre_hilos)),
         ("rechazada", Box::new(rechazada)),
         ("puerto-ocupado", Box::new(puerto_ocupado)),
         ("nombres", Box::new(nombres)),

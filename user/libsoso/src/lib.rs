@@ -145,10 +145,11 @@ extern "C" fn _start() -> ! {
         "xor rbp, rbp",
         "call __soso_main",
         "mov rdi, rax",
+        // Volver de `main` acaba el programa entero, hilos incluidos.
         "mov rax, {nr_exit}",
         "syscall",
         "ud2",
-        nr_exit = const soso_abi::SYS_EXIT,
+        nr_exit = const soso_abi::SYS_EXIT_GROUP,
     )
 }
 

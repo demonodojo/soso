@@ -38,18 +38,19 @@ probarlo, cópialo a `rootfs/bin/` (no versionado) y arranca con
 | `std::net` TCP (IPv4) | Funciona: `connect[_timeout]`, `bind` (también puerto 0), `accept`, direcciones, plazos de lectura/escritura, `lookup_host` (DNS, una IPv4) |
 | `std::net` UDP, IPv6 | `Unsupported` |
 | `TcpStream::try_clone`, `peek`, `shutdown(Write)`, no bloqueante | `Unsupported` |
-| `set_permissions`, `set_times`, `readlink` | `Unsupported` |
+| `set_current_dir`, `temp_dir` (`$TMPDIR` o `/tmp`), `home_dir` | Funciona |
+| `current_exe`, `set_permissions`, `set_times`, `readlink` | `Unsupported` |
 | `mmap` de ficheros, termios (modo crudo) | No hay |
 
-Lo comprueba `pruebas/std-net` (8 casos en el guest, 2026-12-03): con
+Lo comprueba `pruebas/std-net` (10 casos en el guest, 2026-12-03; entre
+ellos un servidor con un hilo por conexión): con
 `std-net 10.0.2.2:PUERTO` hace además un GET a un servidor HTTP del host.
 
 ## Límites del kernel que hay que conocer
 
-- **Los descriptores son por hilo.** Un hilo nace con una copia de la tabla
-  del proceso y **sin** sus sockets; lo que se abre después no lo ve nadie más.
-  El servidor típico (`thread::spawn(move || atender(stream))`) no funciona
-  todavía: atiende las conexiones en el hilo que las aceptó.
+- **Los hilos comparten la tabla de descriptores** (desde 2026-12-03, como en
+  POSIX): un socket o fichero abierto en un hilo vale en los demás, y la tabla
+  se cierra cuando sale el último. Volver de `main` termina todos los hilos.
 - **8 conexiones TCP en todo el sistema** (`MAX_USER_TCP`), contando las del
   propio soso.
 - **Búfer TCP de 64 KiB.** En un solo hilo, escribir más de eso a una conexión

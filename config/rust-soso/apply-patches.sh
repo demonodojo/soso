@@ -1091,6 +1091,31 @@ path.write_text(text.replace(old, new, 1))
 PY
 fi
 
+# chdir, temp_dir y home_dir de soso (paths/soso.rs): los de `unsupported`
+# fallaban siempre o hacían panic. `current_exe` sigue sin soporte: el kernel
+# no guarda la ruta del ejecutable.
+if [[ -f "$PATHS_MOD" ]] && grep -q 'chdir, current_exe, home_dir, temp_dir,' "$PATHS_MOD"; then
+  python3 - "$PATHS_MOD" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+old = """            pub use super::soso::{
+                JoinPathsError, SplitPaths, getcwd, join_paths, split_paths,
+            };
+            pub use super::unsupported::{
+                chdir, current_exe, home_dir, temp_dir,
+            };"""
+new = """            pub use super::soso::{
+                JoinPathsError, SplitPaths, chdir, getcwd, home_dir, join_paths, split_paths,
+                temp_dir,
+            };
+            pub use super::unsupported::current_exe;"""
+if old not in text:
+    raise SystemExit("apply-patches: no encajo chdir/temp_dir/home_dir")
+path.write_text(text.replace(old, new, 1))
+PY
+fi
+
 # C-035: x86_64-unknown-soso es un target incorporado.
 SPEC_RS="$ROOT/config/rust-soso/compiler/rustc_target/src/spec/targets/x86_64_unknown_soso.rs"
 SPEC_DST="$RUST/compiler/rustc_target/src/spec/targets/x86_64_unknown_soso.rs"

@@ -1118,6 +1118,28 @@ pub fn drenar_fds_aplazados() {
 ///   Ctrl+Alt+Retroceso o el vigilante) con una sesión SSH viva colgaba la
 ///   máquina entera. Se cierra en [`drenar_fds_aplazados`], al principio de la
 ///   siguiente vuelta del planificador.
+/// Suelta la referencia de un hilo o proceso que muere a su tabla de
+/// descriptores. Sólo el **último** que la usa la cierra ([`close_all_fds`]):
+/// un hilo que termina no puede cerrarle los sockets ni las tuberías a sus
+/// hermanos. Los demás se quedan con una tabla vacía, que ya no retiene nada.
+pub fn soltar_fds(fds: &mut super::TablaFds) {
+    if fds.es_la_ultima() {
+        close_all_fds(fds);
+    } else {
+        *fds = super::TablaFds::nueva(Vec::new());
+    }
+}
+
+/// Como [`soltar_fds`], pero aplazando todos los cierres
+/// ([`aplazar_cierre_fds`]): para quien tiene el candado de la red cogido.
+pub fn soltar_fds_aplazando(fds: &mut super::TablaFds) {
+    if fds.es_la_ultima() {
+        aplazar_cierre_fds(fds);
+    } else {
+        *fds = super::TablaFds::nueva(Vec::new());
+    }
+}
+
 pub fn close_all_fds(fds: &mut Vec<Option<Fd>>) {
     for slot in fds.iter_mut() {
         if let Some(fd) = slot.take() {
@@ -3761,32 +3783,6 @@ fn clone_fd(f: &Fd) -> Fd {
     }
 }
 
-/// Tabla de fds de un hilo nuevo: una copia de la del proceso que lo crea.
-///
-/// Cada hilo es un `Process` con su propia tabla. Nacía con `[Tty, Tty, Tty,
-/// Log]`, así que un hilo de `rustc` imprimía `--print=...` en la consola
-/// aunque el padre tuviera la salida en una tubería, y no veía las tuberías de
-/// `Command::output`. Los contadores de las tuberías se suben porque el hilo
-/// cierra su copia al salir. Los sockets y las escrituras en streaming se
-/// dejan fuera: cerrarlos desde el hilo cerraría o volcaría los del padre.
-pub fn fds_para_hilo(origen: &[Option<Fd>]) -> Vec<Option<Fd>> {
-    origen
-        .iter()
-        .map(|f| match f {
-            None => None,
-            Some(Fd::Tcp { .. }) | Some(Fd::StreamWrite { .. }) => None,
-            Some(Fd::PipeRead(id)) => {
-                pipe::add_reader(*id);
-                Some(Fd::PipeRead(*id))
-            }
-            Some(Fd::PipeWrite(id)) => {
-                pipe::add_writer(*id);
-                Some(Fd::PipeWrite(*id))
-            }
-            Some(otro) => Some(clone_fd(otro)),
-        })
-        .collect()
-}
 
 /// La exclusión de escritores de la actualización, vista desde userspace.
 fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {

@@ -251,6 +251,57 @@ pub enum Fd {
     PtyMaster(u8),
 }
 
+/// Tabla de descriptores de un proceso, **compartida** por todos sus hilos.
+///
+/// Antes cada hilo nacía con una copia —sin sus sockets— y lo que abría uno no
+/// lo veía ningún otro: el servidor típico de `std::net` (aceptar en un hilo y
+/// atender en otro) recibía un descriptor que en su tabla no existía. Ahora es
+/// la misma tabla, como en POSIX, y se cierra cuando la suelta el último
+/// (ver [`syscall::soltar_fds`]).
+///
+/// No lleva candado propio: todos los `Process` viven en [`PROCS`] y sólo se
+/// llega a su tabla con ese candado cogido, así que el acceso ya es exclusivo y
+/// no aparece ningún orden de bloqueo nuevo. Regla: no tener a la vez una
+/// referencia a la tabla de dos hilos del mismo proceso.
+pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
+
+pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>);
+
+// SAFETY: sólo se accede con `PROCS` cogido (ver `TablaFds`).
+unsafe impl Send for TablaFdsDentro {}
+unsafe impl Sync for TablaFdsDentro {}
+
+impl TablaFds {
+    pub fn nueva(fds: Vec<Option<Fd>>) -> TablaFds {
+        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds))))
+    }
+
+    /// La misma tabla para un hilo nuevo del proceso.
+    pub fn compartir(&self) -> TablaFds {
+        TablaFds(self.0.clone())
+    }
+
+    /// ¿Nadie más (ningún otro hilo) usa esta tabla?
+    pub fn es_la_ultima(&self) -> bool {
+        alloc::sync::Arc::strong_count(&self.0) == 1
+    }
+}
+
+impl core::ops::Deref for TablaFds {
+    type Target = Vec<Option<Fd>>;
+    fn deref(&self) -> &Vec<Option<Fd>> {
+        // SAFETY: ver `TablaFds`.
+        unsafe { &*self.0.0.get() }
+    }
+}
+
+impl core::ops::DerefMut for TablaFds {
+    fn deref_mut(&mut self) -> &mut Vec<Option<Fd>> {
+        // SAFETY: ver `TablaFds`.
+        unsafe { &mut *self.0.0.get() }
+    }
+}
+
 pub struct Process {
     pub pid: u64,
     pub parent: u64,
@@ -260,7 +311,7 @@ pub struct Process {
     /// None solo en zombies (el espacio se libera al morir / al caer el
     /// último Arc si está compartido entre hilos).
     pub space: Option<AddrSpace>,
-    pub fds: Vec<Option<Fd>>,
+    pub fds: TablaFds,
     pub brk: u64,
     pub brk_min: u64,
     /// Consola a la que van fd 0/1/2 (Fd::Tty).
@@ -405,7 +456,7 @@ pub fn kill_console(console: Console) {
         .collect();
     for pid in pids {
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && p.state != State::Running) {
-            syscall::aplazar_cierre_fds(&mut p.fds);
+            syscall::soltar_fds_aplazando(&mut p.fds);
         }
         deliver_death(&mut procs, pid, 255, true);
     }
@@ -688,7 +739,7 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     // zombi con el extremo de escritura de una tubería impedía el EOF a quien
     // la leía (cargo esperando a un rustc que ya había salido) hasta que
     // alguien lo recogiera con `wait`.
-    syscall::close_all_fds(&mut procs[idx].fds);
+    syscall::soltar_fds(&mut procs[idx].fds);
     crate::drivers::fb::release_owner_if(pid);
     if procs[idx].is_thread {
         // Un hilo no se espera: se retira y suelta su referencia al espacio.
@@ -1403,7 +1454,7 @@ pub fn spawn_console_io_cwd(
     } else {
         (parent_pgid, parent_sid)
     };
-    let fds = stdio_fds.into_fds();
+    let fds = TablaFds::nueva(stdio_fds.into_fds());
     PROCS.lock().push(Process {
         pid,
         parent,
@@ -1496,7 +1547,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             // entrara en cualquier función del C de `ring`, y el hilo principal
             // no, lo que parece cualquier cosa menos un problema de TLS.
             p.tls_base,
-            syscall::fds_para_hilo(&p.fds),
+            p.fds.compartir(),
             p.senales.para_hilo(),
         ))
     })?;
@@ -1627,7 +1678,7 @@ pub fn exit_current(code: u8) -> ! {
         if is_thread {
             futex::forget_pid(pid);
             fcache::soltar_todos(pid);
-        syscall::close_all_fds(&mut procs[idx].fds);
+        syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
@@ -1647,7 +1698,7 @@ pub fn exit_current(code: u8) -> ! {
         // Los cerrojos mueren con su dueño: uno que sobrevive al proceso que
         // lo cogió no es un candado, es un bloqueo (N-004).
         fcache::soltar_todos(pid);
-        syscall::close_all_fds(&mut procs[idx].fds);
+        syscall::soltar_fds(&mut procs[idx].fds);
         let parent = procs[idx].parent;
         if despertar_padre(&mut procs, idx, soso_abi::WAIT_EXIT, code) {
             space = procs.remove(idx).space;
@@ -2688,7 +2739,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             let orphan = procs[idx].kill_orphan;
             let pid = procs[idx].pid;
             let parent = procs[idx].parent;
-            syscall::close_all_fds(&mut procs[idx].fds);
+            syscall::soltar_fds(&mut procs[idx].fds);
             crate::drivers::fb::release_owner_if(pid);
             procs[idx].kill_pending = false;
             procs[idx].kill_orphan = false;

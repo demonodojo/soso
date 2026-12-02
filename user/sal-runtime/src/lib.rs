@@ -43,7 +43,7 @@ fn fallo(s: &str) -> ! {
     let _ = sys::write_all(2, b"sal: ");
     let _ = sys::write_all(2, s.as_bytes());
     let _ = sys::write_all(2, b"\n");
-    sys::exit(1)
+    sys::exit_group(1)
 }
 unsafe fn copiar(bytes: &[u8]) -> *mut c_char {
     let p = sal_os_malloc(bytes.len() + 1);
@@ -249,7 +249,8 @@ pub extern "C" fn sal_os_getpid() -> c_int {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_os_exit(code: c_int) -> ! {
-    sys::exit(code as u8)
+    // `os.exit` acaba el programa, no sólo el hilo que lo pide.
+    sys::exit_group(code as u8)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sal_os_getenv(p: *const c_char) -> *mut c_char {

@@ -83,3 +83,28 @@ impl fmt::Display for JoinPathsError {
 }
 
 impl crate::error::Error for JoinPathsError {}
+
+/// `SYS_CHDIR(ptr, len)`. Antes venía de `unsupported`: `set_current_dir`
+/// fallaba siempre aunque el kernel sabe cambiar de directorio.
+pub fn chdir(p: &crate::path::Path) -> io::Result<()> {
+    let b = p.as_os_str().as_bytes();
+    let rc = unsafe {
+        soso_rt::syscall3(soso_rt::SYS_CHDIR, b.as_ptr().expose_provenance() as u64, b.len() as u64, 0)
+    };
+    if rc < 0 { Err(io::Error::from_raw_os_error((-rc) as i32)) } else { Ok(()) }
+}
+
+/// `$TMPDIR` o `/tmp`, que existe en el rootfs. La versión `unsupported`
+/// hacía panic («no filesystem on this platform») en cualquier programa que
+/// pidiera un temporal.
+pub fn temp_dir() -> PathBuf {
+    crate::env::var_os("TMPDIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// `$HOME` (el kernel lo pone a `/` en el entorno inicial).
+pub fn home_dir() -> Option<PathBuf> {
+    crate::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+}
