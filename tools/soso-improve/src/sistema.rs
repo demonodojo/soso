@@ -203,19 +203,32 @@ impl Procesos for Host {
 pub struct Temporal(pub PathBuf);
 
 impl Temporal {
+    /// Dos hilos del mismo proceso con el mismo prefijo pueden leer la misma
+    /// hora: el contador los separa, y `create_dir` (no `create_dir_all`)
+    /// garantiza que el directorio es nuevo y de nadie más. Compartirlo hacía
+    /// que un test ejecutara el binario que había compilado otro.
     pub fn nuevo(prefijo: &str) -> Resultado<Temporal> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CONTADOR: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir();
-        let unico = format!(
-            "{prefijo}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let ruta = base.join(unico);
-        traducir(std::fs::create_dir_all(&ruta), "crear temporal")?;
-        Ok(Temporal(ruta))
+        traducir(std::fs::create_dir_all(&base), "crear temporal")?;
+        loop {
+            let unico = format!(
+                "{prefijo}-{}-{}-{}",
+                std::process::id(),
+                CONTADOR.fetch_add(1, Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let ruta = base.join(unico);
+            match std::fs::create_dir(&ruta) {
+                Ok(()) => return Ok(Temporal(ruta)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::entorno(format!("crear temporal: {e}"))),
+            }
+        }
     }
 
     pub fn ruta(&self) -> String {
