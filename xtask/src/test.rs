@@ -2792,8 +2792,9 @@ exit
 
 /// Un paquete de sistema más viejo que lo que trae el propio sistema no pisa
 /// su fichero: ni al instalarlo, ni en las órdenes siguientes, ni al borrarlo
-/// (antes `borrar` reponía lo que había antes de instalar). La imagen trae
-/// `soso-ed` 0.1.1 en `/bin` y en su índice, y el paquete 0.1.0 a mano.
+/// (antes `borrar` reponía lo que había antes de instalar). La imagen trae en
+/// `/bin` un `soso-ed` posterior a 0.1.0 (el número cambia con cada versión de
+/// soso-ed: no se fija aquí) y el paquete 0.1.0 a mano.
 fn ssh_soso_pkg_sistema_mas_nuevo(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 ls /bin/soso-ed
@@ -2805,7 +2806,10 @@ ls /bin/soso-ed
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    if !texto.contains("el sistema ya trae soso-ed 0.1.1") {
+    let cede = texto
+        .lines()
+        .any(|l| l.contains("el sistema ya trae soso-ed ") && l.contains("se queda la del sistema"));
+    if !cede {
         return Err(format!("soso-pkg no cedió al sistema; stdout: {texto:?}"));
     }
     if !texto.lines().any(|l| l.trim() == "BORRA_ED") {
