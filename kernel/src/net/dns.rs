@@ -137,7 +137,7 @@ fn resolve_a(
         let handle = n.sockets.add(udp::Socket::new(rx, tx));
         let sock = n.sockets.get_mut::<udp::Socket>(handle);
         if sock.bind(49152).is_err() {
-            crate::println!("dns: bind puerto 49152 falló (host={host})");
+            crate::klogln!("dns: bind puerto 49152 falló (host={host})");
             n.sockets.remove(handle);
             return Err(ResolveFail::Timeout);
         }
@@ -150,9 +150,9 @@ fn resolve_a(
             let mut n = net.lock();
             let sock = n.sockets.get_mut::<udp::Socket>(handle);
             if sock.send_slice(&query, remote).is_err() {
-                crate::println!("dns: send falló hacia {server} host={host}");
+                crate::klogln!("dns: send falló hacia {server} host={host}");
             } else {
-                crate::println!("dns: consulta {server} host={host} id={id}");
+                crate::klogln!("dns: consulta {server} host={host} id={id}");
             }
         }
         let fin = min_instant(crate::net::now() + POR_SERVIDOR, deadline);
@@ -164,7 +164,7 @@ fn resolve_a(
             }
             let t = crate::net::now();
             if t >= fin {
-                crate::println!("dns: sin respuesta de {server} host={host} (plazo servidor)");
+                crate::klogln!("dns: sin respuesta de {server} host={host} (plazo servidor)");
                 break;
             }
             super::poll();
@@ -178,7 +178,7 @@ fn resolve_a(
                         let id_ok = dns_id(pkt) == Some(id);
                         let rcode = dns_rcode(pkt).unwrap_or(0xff);
                         let a_ok = id_ok && parse_a_record(pkt).is_ok();
-                        crate::println!(
+                        crate::klogln!(
                             "dns: resp {server} host={host} {nbytes}B id={} rcode={rcode} registro_a={}",
                             if id_ok { "ok" } else { "distinto" },
                             if a_ok { "ok" } else { "no" }
@@ -257,7 +257,7 @@ pub fn resolve_hostname(host: &str) -> Result<soso_abi::SockAddr, i64> {
 
     crate::mm::heap::comprobar_listas("tras resolve_a");
 
-    crate::println!(
+    crate::klogln!(
         "heap: liberando servidores DNS ptr={:p} len={} cap={}",
         lista.as_ptr(),
         lista.len(),
