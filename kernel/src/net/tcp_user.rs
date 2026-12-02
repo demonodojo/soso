@@ -27,7 +27,7 @@ static SIGUIENTE_EFIMERO: core::sync::atomic::AtomicU32 =
 /// No se ve con una conexión sola —por eso pasaba la fase `saliente`—: hace
 /// falta una **segunda** conexión al mismo host, que es exactamente lo que
 /// provoca cualquier redirección HTTP (2026-09-20).
-fn puerto_efimero() -> u16 {
+pub(super) fn puerto_efimero() -> u16 {
     let n = SIGUIENTE_EFIMERO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     PUERTO_EFIMERO_MIN + (n % PUERTOS_EFIMEROS) as u16
 }

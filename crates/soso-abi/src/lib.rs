@@ -163,6 +163,12 @@ pub const SYS_ESPERAR: u64 = 115;
 pub const SYS_BATERIA: u64 = 116;
 /// `modo` de `SYS_BATERIA`: devolver lo último sin cargar tablas ni esperar.
 pub const BATERIA_SIN_ESPERAR: u64 = 1;
+/// Direcciones de un socket TCP: `(fd, out: *mut [SockAddr; 2])` escribe
+/// `[local, remota]`. Un listener da la remota a ceros; una conexión loopback,
+/// `127.0.0.1` en los dos extremos. Es lo que necesitan `local_addr`,
+/// `peer_addr` y el `accept` de `std::net`. Syscall nuevo (no sube
+/// `ABI_VERSION`): un kernel viejo devuelve `-ENOSYS`.
+pub const SYS_TCP_ADDRS: u64 = 117;
 /// Entrada de `SYS_ESPERAR` que espera a la cola de entrada (teclado/ratón).
 pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
 /// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.
@@ -453,6 +459,8 @@ pub const SYS_FUTEX: u64 = 26;
 pub const SYS_NCPU: u64 = 27;
 pub const SYS_UPTIME_MS: u64 = 28;
 pub const SYS_TCP_CONNECT: u64 = 29;
+/// `listen(port)`: con `port == 0` el kernel elige un puerto efímero libre
+/// (consúltalo con [`SYS_TCP_ADDRS`]); un kernel anterior devuelve `-EINVAL`.
 pub const SYS_TCP_LISTEN: u64 = 30;
 pub const SYS_TCP_ACCEPT: u64 = 31;
 /// `read(fd, buf, len)` con límite de espera en ms (0 = bloqueante indefinido).

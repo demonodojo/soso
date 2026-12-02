@@ -395,6 +395,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_ISATTY => sys_isatty(a1),
         abi::SYS_ESPERAR => sys_esperar(f, a1, a2, a3),
         abi::SYS_BATERIA => sys_bateria(a1, a2),
+        abi::SYS_TCP_ADDRS => sys_tcp_addrs(a1, a2),
         abi::SYS_SIGACTION => sys_sigaction(a1, a2, a3, a4),
         abi::SYS_SIGRETURN => sys_sigreturn(f),
         abi::SYS_SIGPROCMASK => sys_sigprocmask(a1, a2),
@@ -2972,7 +2973,8 @@ fn sys_futex(
 }
 
 fn sys_tcp_listen(port: u64) -> Result<u64, i64> {
-    if port == 0 || port > u16::MAX as u64 {
+    // `port == 0` elige un efímero (`net::tcp_listen`).
+    if port > u16::MAX as u64 {
         return Err(-abi::EINVAL);
     }
     let slot = crate::net::tcp_listen(port as u16)?;
@@ -3560,6 +3562,27 @@ fn sys_tcp_peer_pid(fd: u64) -> Result<u64, i64> {
         _ => Err(-abi::EBADF),
     })?;
     crate::net::tcp_peer_pid(slot)
+}
+
+/// `SYS_TCP_ADDRS(fd, out)`: `[local, remota]` como dos `SockAddr`.
+fn sys_tcp_addrs(fd: u64, out: u64) -> Result<u64, i64> {
+    let slot = with_fd(fd, |f| match f {
+        Fd::Tcp { slot } => Ok(*slot),
+        _ => Err(-abi::EBADF),
+    })?;
+    let tam = 2 * core::mem::size_of::<abi::SockAddr>() as u64;
+    if !user_range_ok(out, tam, true) {
+        return Err(-abi::EFAULT);
+    }
+    // El candado de red se suelta dentro de `tcp_addrs`, antes de tocar
+    // `PROCS`: el orden contrario ya colgó la máquina (abrazo red/procesos).
+    let dirs = crate::net::tcp_addrs(slot)?;
+    let mut dst = user_slice_mut(out, tam)?;
+    dst.as_mut_slice().copy_from_slice(unsafe {
+        core::slice::from_raw_parts(dirs.as_ptr().cast::<u8>(), tam as usize)
+    });
+    dst.flush()?;
+    Ok(0)
 }
 
 fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {

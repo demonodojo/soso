@@ -19,7 +19,7 @@ use device::NicDev;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{dhcpv4, tcp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DhcpRepr, EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{DhcpRepr, EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 use soso_red_core::RedEstatica;
 use spin::{Mutex, Once};
 
@@ -946,6 +946,26 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
         user_tcp,
         ..
     } = &mut *n;
+    // `port == 0`: un efímero libre, como `bind(…:0)` en Unix. Se busca entre
+    // los listeners y las conexiones: el rango es el mismo de los `connect`.
+    let port = if port == 0 {
+        let mut elegido = None;
+        for _ in 0..1024 {
+            let p = tcp_user::puerto_efimero();
+            let ocupado = user_tcp
+                .entries
+                .iter()
+                .flatten()
+                .any(|e| e.port == p);
+            if !ocupado {
+                elegido = Some(p);
+                break;
+            }
+        }
+        elegido.ok_or(-soso_abi::EADDRINUSE)?
+    } else {
+        port
+    };
     if user_tcp.find_listener(port).is_some() {
         return Err(-soso_abi::EADDRINUSE);
     }
@@ -1024,9 +1044,66 @@ fn tcp_connect_loopback(port: u16) -> Result<usize, i64> {
             )
             .map_err(|_| -soso_abi::EMFILE)?
     };
+    // Direcciones del par para `SYS_TCP_ADDRS`: el cliente sale de un puerto
+    // efímero y el servidor es el del listener. El poll ignora las entradas
+    // loopback y `find_listener` sólo mira listeners, así que estos campos no
+    // cambian nada más.
+    let efimero = tcp_user::puerto_efimero();
+    let lo = |p: u16| IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), p);
+    if let Some(e) = n.user_tcp.entries[client_slot].as_mut() {
+        e.port = efimero;
+        e.remote = Some(lo(port));
+    }
+    if let Some(e) = n.user_tcp.entries[server_slot].as_mut() {
+        e.port = port;
+        e.remote = Some(lo(efimero));
+    }
     loopback::register_pending(listener_slot, server_slot);
     loopback::bind_client_pid(pair_id, crate::task::current_pid());
     Ok(client_slot)
+}
+
+/// `[local, remota]` de un slot TCP (`SYS_TCP_ADDRS`). Para los sockets de
+/// smoltcp manda lo que diga el socket (la IP local sólo se conoce una vez
+/// conectado); el listener sin conexión da la IP de la interfaz y su puerto.
+pub fn tcp_addrs(slot: usize) -> Result<[soso_abi::SockAddr; 2], i64> {
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let n = net.lock();
+    let e = n
+        .user_tcp
+        .entries
+        .get(slot)
+        .and_then(|e| e.as_ref())
+        .ok_or(-soso_abi::EBADF)?;
+    let abi = |ep: IpEndpoint| soso_abi::SockAddr {
+        addr: match ep.addr {
+            IpAddress::Ipv4(v4) => v4.octets(),
+        },
+        port: ep.port,
+        _pad: 0,
+    };
+    let cero = soso_abi::SockAddr { addr: [0; 4], port: 0, _pad: 0 };
+    if e.loopback {
+        let mut local = cero;
+        local.addr = [127, 0, 0, 1];
+        local.port = e.port;
+        return Ok([local, e.remote.map(abi).unwrap_or(cero)]);
+    }
+    let s = n.sockets.get::<tcp::Socket>(e.handle);
+    let ip_iface = n
+        .iface
+        .ip_addrs()
+        .iter()
+        .find_map(|c| match c.address() {
+            IpAddress::Ipv4(v4) => Some(v4.octets()),
+        })
+        .unwrap_or([0; 4]);
+    let local = match s.local_endpoint() {
+        Some(ep) => abi(ep),
+        None => soso_abi::SockAddr { addr: ip_iface, port: e.port, _pad: 0 },
+    };
+    let remota = s.remote_endpoint().or(e.remote).map(abi).unwrap_or(cero);
+    Ok([local, remota])
 }
 
 /// Apunta `pid` como servidor del par loopback del slot (lado servidor). La

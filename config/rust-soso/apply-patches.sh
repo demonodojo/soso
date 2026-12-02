@@ -167,6 +167,15 @@ grep -q 'target_os = "soso"' "$RUST/library/std/src/sys/io/mod.rs" || \
 grep -q 'target_os = "soso"' "$RUST/library/std/src/sys/io/mod.rs" || {
   echo "apply-patches: no pude añadir soso a is_terminal (sys/io/mod.rs)" >&2; exit 1; }
 
+# Red (std::net): sin rama propia cae en `unsupported` y `TcpStream::connect`
+# contesta «operation not supported» aunque el kernel tenga TCP. Implementación
+# en `sys/net/connection/soso.rs` (TCP IPv4, sin UDP).
+grep -q 'target_os = "soso"' "$RUST/library/std/src/sys/net/connection/mod.rs" || \
+  perl -i -0pe 's/(    target_os = "motor" => \{\n        mod motor;)/    target_os = "soso" => {\n        mod soso;\n        pub use soso::*;\n    }\n$1/s' \
+    "$RUST/library/std/src/sys/net/connection/mod.rs"
+grep -q 'target_os = "soso"' "$RUST/library/std/src/sys/net/connection/mod.rs" || {
+  echo "apply-patches: no pude añadir soso a std::net (sys/net/connection/mod.rs)" >&2; exit 1; }
+
 # Aleatoriedad: el `cfg_select` de `sys/random/mod.rs` tiene rama `_ => {}`, que
 # **no** define `fill_bytes` — así que no cubre a nadie, sólo evita el error del
 # `cfg_select` y deja el fallo más tarde y peor explicado.
