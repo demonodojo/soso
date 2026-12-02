@@ -396,6 +396,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_ESPERAR => sys_esperar(f, a1, a2, a3),
         abi::SYS_BATERIA => sys_bateria(a1, a2),
         abi::SYS_TCP_ADDRS => sys_tcp_addrs(a1, a2),
+        abi::SYS_DUP => sys_dup(a1),
         abi::SYS_SIGACTION => sys_sigaction(a1, a2, a3, a4),
         abi::SYS_SIGRETURN => sys_sigreturn(f),
         abi::SYS_SIGPROCMASK => sys_sigprocmask(a1, a2),
@@ -3700,6 +3701,24 @@ fn sys_clock_gettime(clock_id: u64, out: u64) -> Result<u64, i64> {
     })
 }
 
+/// `SYS_DUP(oldfd)`: una copia en el descriptor libre más bajo.
+fn sys_dup(oldfd: u64) -> Result<u64, i64> {
+    super::with_current(|p| {
+        let old = p
+            .fds
+            .get(oldfd as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or(-abi::EBADF)?;
+        // Hueco antes de copiar: `clone_fd` sube contadores (tuberías,
+        // sockets) que un `EMFILE` posterior dejaría colgando.
+        if p.fds.iter().all(|s| s.is_some()) && p.fds.len() >= MAX_FDS {
+            return Err(-abi::EMFILE);
+        }
+        let copia = clone_fd(old);
+        alloc_fd(p, copia)
+    })
+}
+
 fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     if newfd > 255 {
         return Err(-abi::EBADF);
@@ -3776,7 +3795,11 @@ fn clone_fd(f: &Fd) -> Fd {
             pipe::add_writer(*id);
             Fd::PipeWrite(*id)
         }
-        Fd::Tcp { slot } => Fd::Tcp { slot: *slot },
+        Fd::Tcp { slot } => {
+            // Sin esto, cerrar una copia cerraba la conexión de las dos.
+            crate::net::tcp_ref(*slot);
+            Fd::Tcp { slot: *slot }
+        }
         Fd::Tty => Fd::Tty,
         Fd::Log => Fd::Log,
         Fd::PtyMaster(s) => Fd::PtyMaster(*s),

@@ -1249,7 +1249,28 @@ pub fn tcp_try_write(
     tcp_user::try_write(&mut n.sockets, handle, role, space, buf, len)
 }
 
+/// Un descriptor más apunta a `slot` (`SYS_DUP`, `SYS_DUP2`). Sin candados.
+pub fn tcp_ref(slot: usize) {
+    if let Some(r) = tcp_user::REFERENCIAS.get(slot) {
+        r.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Cierra un descriptor TCP; el socket sólo se libera con el último.
 pub fn tcp_close(slot: usize) {
+    if let Some(r) = tcp_user::REFERENCIAS.get(slot) {
+        // Si ya estaba a 0 (no debería) se cierra igual: mejor que filtrarlo.
+        let antes = r
+            .fetch_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+                |n| Some(n.saturating_sub(1)),
+            )
+            .unwrap_or(0);
+        if antes > 1 {
+            return;
+        }
+    }
     if let Some(net) = NET.get() {
         let mut n = net.lock();
         let NetStack {

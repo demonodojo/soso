@@ -429,8 +429,13 @@ impl File {
         self.seek(SeekFrom::Current(0))
     }
 
+    /// `SYS_DUP`: la copia comparte posición con el original, como en Unix.
     pub fn duplicate(&self) -> io::Result<File> {
-        unsupported()
+        let r = unsafe { soso_rt::syscall1(soso_rt::SYS_DUP, self.fd) };
+        if r < 0 {
+            return Err(io::Error::from_raw_os_error((-r) as i32));
+        }
+        Ok(File { fd: r as u64 })
     }
 
     pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {

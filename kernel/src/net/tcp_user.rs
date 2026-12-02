@@ -7,7 +7,21 @@ use smoltcp::iface::{Interface, SocketHandle};
 use smoltcp::socket::tcp;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
-pub const MAX_USER_TCP: usize = 8;
+/// Entradas TCP de userspace en todo el sistema. Una conexión loopback ocupa
+/// **dos** (cliente y servidor): con 8 sólo cabían 4 conexiones locales. Cada
+/// entrada en uso reserva 2 × `TCP_BUF` del montón del kernel; las libres, nada.
+pub const MAX_USER_TCP: usize = 64;
+
+/// Descriptores que apuntan a cada slot (`dup`, `try_clone`). Va **fuera** del
+/// candado de la red: `dup2` corre con `PROCS` cogido y pedir aquí la red
+/// reabriría el abrazo mortal red/procesos. Se pone a 1 al ocupar el slot y
+/// `net::tcp_close` sólo libera el socket cuando baja a 0.
+pub static REFERENCIAS: [core::sync::atomic::AtomicU32; MAX_USER_TCP] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_USER_TCP];
+
+fn primera_referencia(slot: usize) {
+    REFERENCIAS[slot].store(1, core::sync::atomic::Ordering::Release);
+}
 const TCP_BUF: usize = 65536;
 
 /// Rango de puertos locales para conexiones salientes.
@@ -89,6 +103,7 @@ impl TcpTable {
             tcp::SocketBuffer::new(vec![0; TCP_BUF]),
             tcp::SocketBuffer::new(vec![0; TCP_BUF]),
         ));
+        primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
             handle,
             role,
@@ -118,6 +133,7 @@ impl TcpTable {
             tcp::SocketBuffer::new(vec![0; TCP_BUF]),
             tcp::SocketBuffer::new(vec![0; TCP_BUF]),
         ));
+        primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
             handle,
             role,
@@ -240,6 +256,7 @@ pub fn ceder_establecida(
         tcp::SocketBuffer::new(vec![0; TCP_BUF]),
     ));
 
+    primera_referencia(nuevo);
     table.entries[nuevo] = Some(UserTcp {
         handle,
         role: TcpRole::Connected,

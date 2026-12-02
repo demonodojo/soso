@@ -10,14 +10,14 @@
 //! | `lookup_host`               | `SYS_DNS_RESOLVE` (una IPv4)              |
 //!
 //! Lo que el kernel no tiene se contesta `Unsupported` en vez de fingir:
-//! UDP, IPv6, `peek`, `shutdown(Write)`, modo no bloqueante y `try_clone`
-//! (un `dup` de socket sin contador de referencias cerraría la conexión de los
-//! dos). El kernel admite pocas conexiones a la vez (`MAX_USER_TCP`).
+//! UDP, IPv6, `peek` y `shutdown(Write)`. `try_clone` usa `SYS_DUP`, que
+//! cuenta las copias de cada socket; el modo no bloqueante mira antes con
+//! `SYS_ESPERAR` (plazo 0) y escribe con `SYS_WRITE_TIMEOUT` (plazo 0).
 
 use crate::fmt;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, ToSocketAddrs};
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sys::unsupported;
 use crate::time::Duration;
 
@@ -72,6 +72,24 @@ fn direcciones(fd: u64) -> io::Result<[soso_rt::SockAddr; 2]> {
     Ok(out)
 }
 
+/// ¿Leer (o aceptar) en `fd` volvería sin dormir? `SYS_ESPERAR` con plazo 0
+/// sólo mira: listo = datos, fin de flujo o conexión pendiente.
+fn listo(fd: u64) -> io::Result<bool> {
+    let mut entrada = [fd as u32];
+    let r = res(unsafe {
+        soso_rt::syscall3(soso_rt::SYS_ESPERAR, entrada.as_mut_ptr().expose_provenance() as u64, 1, 0)
+    })?;
+    Ok(r > 0)
+}
+
+fn bloquearia() -> io::Error {
+    io::Error::from_raw_os_error(soso_rt::EAGAIN as i32)
+}
+
+fn dup(fd: u64) -> io::Result<u64> {
+    res(unsafe { soso_rt::syscall1(soso_rt::SYS_DUP, fd) })
+}
+
 fn cerrar(fd: u64) {
     let _ = unsafe { soso_rt::syscall1(soso_rt::SYS_CLOSE, fd) };
 }
@@ -84,11 +102,17 @@ pub struct TcpStream {
     fd: u64,
     lectura_ms: AtomicU64,
     escritura_ms: AtomicU64,
+    no_bloqueante: AtomicBool,
 }
 
 impl TcpStream {
     fn de_fd(fd: u64) -> TcpStream {
-        TcpStream { fd, lectura_ms: AtomicU64::new(0), escritura_ms: AtomicU64::new(0) }
+        TcpStream {
+            fd,
+            lectura_ms: AtomicU64::new(0),
+            escritura_ms: AtomicU64::new(0),
+            no_bloqueante: AtomicBool::new(false),
+        }
     }
 
     fn conectar(addr: &SocketAddr, plazo_ms: u64) -> io::Result<TcpStream> {
@@ -142,6 +166,9 @@ impl TcpStream {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.no_bloqueante.load(Ordering::Relaxed) && !buf.is_empty() && !listo(self.fd)? {
+            return Err(bloquearia());
+        }
         let ptr = buf.as_mut_ptr().expose_provenance() as u64;
         let len = buf.len() as u64;
         let ms = self.lectura_ms.load(Ordering::Relaxed);
@@ -170,6 +197,11 @@ impl TcpStream {
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
         let ptr = buf.as_ptr().expose_provenance() as u64;
         let len = buf.len() as u64;
+        // No bloqueante: plazo 0 = escribir lo que quepa o EAGAIN, sin dormir.
+        if self.no_bloqueante.load(Ordering::Relaxed) {
+            let r = unsafe { soso_rt::syscall4(soso_rt::SYS_WRITE_TIMEOUT, self.fd, ptr, len, 0) };
+            return res(r).map(|n| n as usize);
+        }
         let ms = self.escritura_ms.load(Ordering::Relaxed);
         if ms != 0 {
             let r = unsafe {
@@ -213,8 +245,17 @@ impl TcpStream {
         }
     }
 
+    /// `SYS_DUP`: el kernel cuenta las copias de un socket, así que cerrar una
+    /// no corta la conexión de las demás. Los plazos van por objeto (no por
+    /// socket como en Unix): la copia se lleva los que hubiera.
     pub fn duplicate(&self) -> io::Result<TcpStream> {
-        unsupported()
+        let fd = dup(self.fd)?;
+        Ok(TcpStream {
+            fd,
+            lectura_ms: AtomicU64::new(self.lectura_ms.load(Ordering::Relaxed)),
+            escritura_ms: AtomicU64::new(self.escritura_ms.load(Ordering::Relaxed)),
+            no_bloqueante: AtomicBool::new(self.no_bloqueante.load(Ordering::Relaxed)),
+        })
     }
 
     pub fn set_linger(&self, _: Option<Duration>) -> io::Result<()> {
@@ -255,8 +296,11 @@ impl TcpStream {
         Ok(None)
     }
 
+    /// Por objeto, no por socket como en Unix: una copia de `try_clone` se
+    /// lleva el modo que tuviera en ese momento.
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        if nonblocking { unsupported() } else { Ok(()) }
+        self.no_bloqueante.store(nonblocking, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -282,6 +326,7 @@ impl fmt::Debug for TcpStream {
 
 pub struct TcpListener {
     fd: u64,
+    no_bloqueante: AtomicBool,
     /// La IP pedida en `bind`: el kernel escucha en todas, pero `local_addr`
     /// tiene que devolver lo que se pidió (`127.0.0.1`, `0.0.0.0`…).
     ip: Ipv4Addr,
@@ -303,7 +348,7 @@ impl TcpListener {
                     return Err(e);
                 }
             };
-            Ok(TcpListener { fd, ip: *v4.ip(), puerto })
+            Ok(TcpListener { fd, no_bloqueante: AtomicBool::new(false), ip: *v4.ip(), puerto })
         })
     }
 
@@ -312,6 +357,9 @@ impl TcpListener {
     }
 
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        if self.no_bloqueante.load(Ordering::Relaxed) && !listo(self.fd)? {
+            return Err(bloquearia());
+        }
         let fd = res(unsafe { sc2(soso_rt::SYS_TCP_ACCEPT, self.fd, 0) })?;
         let s = TcpStream::de_fd(fd);
         let remota = s.peer_addr()?;
@@ -319,7 +367,12 @@ impl TcpListener {
     }
 
     pub fn duplicate(&self) -> io::Result<TcpListener> {
-        unsupported()
+        Ok(TcpListener {
+            fd: dup(self.fd)?,
+            no_bloqueante: AtomicBool::new(self.no_bloqueante.load(Ordering::Relaxed)),
+            ip: self.ip,
+            puerto: self.puerto,
+        })
     }
 
     pub fn set_ttl(&self, _: u32) -> io::Result<()> {
@@ -342,8 +395,11 @@ impl TcpListener {
         Ok(None)
     }
 
+    /// Por objeto, no por socket como en Unix: una copia de `try_clone` se
+    /// lleva el modo que tuviera en ese momento.
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        if nonblocking { unsupported() } else { Ok(()) }
+        self.no_bloqueante.store(nonblocking, Ordering::Relaxed);
+        Ok(())
     }
 }
 

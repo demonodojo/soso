@@ -169,6 +169,10 @@ pub const BATERIA_SIN_ESPERAR: u64 = 1;
 /// `peer_addr` y el `accept` de `std::net`. Syscall nuevo (no sube
 /// `ABI_VERSION`): un kernel viejo devuelve `-ENOSYS`.
 pub const SYS_TCP_ADDRS: u64 = 117;
+/// `dup(oldfd)`: copia el descriptor en el número libre más bajo y lo
+/// devuelve. Un socket TCP lleva cuenta de sus copias: cerrar una no corta la
+/// conexión de las demás. Syscall nuevo (no sube `ABI_VERSION`).
+pub const SYS_DUP: u64 = 118;
 /// Entrada de `SYS_ESPERAR` que espera a la cola de entrada (teclado/ratón).
 pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
 /// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.

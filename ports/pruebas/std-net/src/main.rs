@@ -118,6 +118,117 @@ fn fichero_entre_hilos() -> R {
     Ok(())
 }
 
+/// `try_clone`: cerrar la copia no corta la conexión, y lector y escritor
+/// pueden ir en hilos distintos sobre el mismo socket.
+fn copias() -> R {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(e)?;
+    let c = TcpStream::connect(l.local_addr().map_err(e)?).map_err(e)?;
+    let (s, _) = l.accept().map_err(e)?;
+    drop(s.try_clone().map_err(e)?);
+    let mut escritor = c.try_clone().map_err(e)?;
+    let hilo = std::thread::spawn(move || escritor.write_all(b"por la copia").map_err(e));
+    let mut s = s;
+    let mut b = [0u8; 12];
+    s.read_exact(&mut b).map_err(e)?;
+    hilo.join().map_err(|_| "panic".to_string())??;
+    if &b != b"por la copia" {
+        return Err(format!("leído {:?}", String::from_utf8_lossy(&b)));
+    }
+    // Cerrar el original deja viva la copia del fichero también.
+    let ruta = std::env::temp_dir().join("std-net-copia.txt");
+    let f = std::fs::File::create(&ruta).map_err(e)?;
+    let mut g = f.try_clone().map_err(e)?;
+    drop(f);
+    g.write_all(b"copia").map_err(e)?;
+    drop(g);
+    let leido = std::fs::read_to_string(&ruta).map_err(e)?;
+    let _ = std::fs::remove_file(&ruta);
+    if leido != "copia" {
+        return Err(format!("fichero por la copia: {leido:?}"));
+    }
+    Ok(())
+}
+
+/// Muchas conexiones a la vez: cada loopback ocupa dos entradas del kernel.
+fn muchas_conexiones() -> R {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(e)?;
+    let dir = l.local_addr().map_err(e)?;
+    let mut pares = Vec::new();
+    for i in 0..20u8 {
+        let mut c = TcpStream::connect(dir).map_err(|x| format!("conexión {i}: {x:?}"))?;
+        let (s, _) = l.accept().map_err(e)?;
+        c.write_all(&[i]).map_err(e)?;
+        pares.push((c, s));
+    }
+    for (i, (_, s)) in pares.iter_mut().enumerate() {
+        let mut b = [0u8; 1];
+        s.read_exact(&mut b).map_err(e)?;
+        if b[0] as usize != i {
+            return Err(format!("la conexión {i} trajo {}", b[0]));
+        }
+    }
+    Ok(())
+}
+
+fn no_bloqueante() -> R {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(e)?;
+    l.set_nonblocking(true).map_err(e)?;
+    match l.accept() {
+        Err(x) if x.kind() == ErrorKind::WouldBlock => {}
+        otro => return Err(format!("accept sin nadie: {otro:?}")),
+    }
+    let mut c = TcpStream::connect(l.local_addr().map_err(e)?).map_err(e)?;
+    let (mut s, _) = {
+        let t = Instant::now();
+        loop {
+            match l.accept() {
+                Ok(x) => break x,
+                Err(x) if x.kind() == ErrorKind::WouldBlock && t.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(x) => return Err(format!("accept con conexión pendiente: {x:?}")),
+            }
+        }
+    };
+    s.set_nonblocking(true).map_err(e)?;
+    let mut b = [0u8; 4];
+    match s.read(&mut b) {
+        Err(x) if x.kind() == ErrorKind::WouldBlock => {}
+        otro => return Err(format!("read sin datos: {otro:?}")),
+    }
+    c.write_all(b"ping").map_err(e)?;
+    let t = Instant::now();
+    let n = loop {
+        match s.read(&mut b) {
+            Ok(n) => break n,
+            Err(x) if x.kind() == ErrorKind::WouldBlock && t.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(x) => return Err(format!("read con datos: {x:?}")),
+        }
+    };
+    if &b[..n] != b"ping" {
+        return Err(format!("leído {:?}", &b[..n]));
+    }
+    // Escribir sin que nadie lea: tarde o temprano WouldBlock, nunca colgarse.
+    let trozo = [7u8; 4096];
+    let mut total = 0usize;
+    loop {
+        match s.write(&trozo) {
+            Ok(n) => total += n,
+            Err(x) if x.kind() == ErrorKind::WouldBlock => break,
+            Err(x) => return Err(format!("write tras {total} bytes: {x:?}")),
+        }
+        if total > 64 << 20 {
+            return Err("64 MiB sin WouldBlock".into());
+        }
+    }
+    if total == 0 {
+        return Err("WouldBlock sin haber escrito nada".into());
+    }
+    Ok(())
+}
+
 fn rechazada() -> R {
     // Un puerto sin listener: el loopback de soso contesta ECONNREFUSED.
     match TcpStream::connect("127.0.0.1:9") {
@@ -163,8 +274,6 @@ fn no_soportado() -> R {
     let c = TcpStream::connect(l.local_addr().map_err(e)?).map_err(e)?;
     for (que, r) in [
         ("udp", std::net::UdpSocket::bind("127.0.0.1:0").map(|_| ())),
-        ("try_clone", c.try_clone().map(|_| ())),
-        ("nonblocking", c.set_nonblocking(true)),
     ] {
         match r {
             Err(x) if x.kind() == ErrorKind::Unsupported => {}
@@ -192,6 +301,9 @@ fn main() {
         ("plazo-lectura", Box::new(plazo_lectura)),
         ("hilo-por-conexion", Box::new(hilo_por_conexion)),
         ("fichero-entre-hilos", Box::new(fichero_entre_hilos)),
+        ("copias", Box::new(copias)),
+        ("muchas-conexiones", Box::new(muchas_conexiones)),
+        ("no-bloqueante", Box::new(no_bloqueante)),
         ("rechazada", Box::new(rechazada)),
         ("puerto-ocupado", Box::new(puerto_ocupado)),
         ("nombres", Box::new(nombres)),

@@ -37,13 +37,15 @@ probarlo, cópialo a `rootfs/bin/` (no versionado) y arranca con
 | `IsTerminal` | Funciona (`SYS_ISATTY`) |
 | `std::net` TCP (IPv4) | Funciona: `connect[_timeout]`, `bind` (también puerto 0), `accept`, direcciones, plazos de lectura/escritura, `lookup_host` (DNS, una IPv4) |
 | `std::net` UDP, IPv6 | `Unsupported` |
-| `TcpStream::try_clone`, `peek`, `shutdown(Write)`, no bloqueante | `Unsupported` |
+| `try_clone` (sockets y ficheros), modo no bloqueante | Funciona (`SYS_DUP`; `SYS_ESPERAR` con plazo 0) |
+| `peek`, `shutdown(Write)` | `Unsupported` |
 | `set_current_dir`, `temp_dir` (`$TMPDIR` o `/tmp`), `home_dir` | Funciona |
 | `current_exe`, `set_permissions`, `set_times`, `readlink` | `Unsupported` |
 | `mmap` de ficheros, termios (modo crudo) | No hay |
 
-Lo comprueba `pruebas/std-net` (10 casos en el guest, 2026-12-03; entre
-ellos un servidor con un hilo por conexión): con
+Lo comprueba `pruebas/std-net` (13 casos en el guest, 2026-12-03: entre
+ellos un servidor con un hilo por conexión, 20 conexiones a la vez y modo no
+bloqueante): con
 `std-net 10.0.2.2:PUERTO` hace además un GET a un servidor HTTP del host.
 
 ## Límites del kernel que hay que conocer
@@ -51,8 +53,10 @@ ellos un servidor con un hilo por conexión): con
 - **Los hilos comparten la tabla de descriptores** (desde 2026-12-03, como en
   POSIX): un socket o fichero abierto en un hilo vale en los demás, y la tabla
   se cierra cuando sale el último. Volver de `main` termina todos los hilos.
-- **8 conexiones TCP en todo el sistema** (`MAX_USER_TCP`), contando las del
-  propio soso.
+- **64 entradas TCP en todo el sistema** (`MAX_USER_TCP`); una conexión
+  loopback gasta dos.
+- **No hay `poll` de escritura ni `epoll`**: `SYS_ESPERAR` sólo espera a «hay
+  algo que leer». `mio`/`tokio` necesitarían eso y un selector propio.
 - **Búfer TCP de 64 KiB.** En un solo hilo, escribir más de eso a una conexión
   loopback que nadie lee bloquea para siempre.
 
