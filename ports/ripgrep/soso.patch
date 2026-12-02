@@ -1,0 +1,21 @@
+diff --git a/crates/cli/src/lib.rs b/crates/cli/src/lib.rs
+index b27592d..902b665 100644
+--- a/crates/cli/src/lib.rs
++++ b/crates/cli/src/lib.rs
+@@ -240,7 +240,15 @@ pub fn is_readable_stdin() -> bool {
+         is_readable
+     }
+ 
+-    #[cfg(not(any(unix, windows)))]
++    // soso: la std sólo tiene `is_terminal` (vía `SYS_ISATTY`), no tipos de
++    // fichero para un descriptor. Si stdin no es la consola, es una tubería o
++    // un fichero redirigido: se puede leer.
++    #[cfg(target_os = "soso")]
++    fn imp() -> bool {
++        true
++    }
++
++    #[cfg(not(any(unix, windows, target_os = "soso")))]
+     fn imp() -> bool {
+         log::debug!("on non-{{Unix,Windows}}, assuming stdin is not readable");
+         false

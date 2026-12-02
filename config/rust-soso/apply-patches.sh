@@ -157,6 +157,16 @@ for m in args env; do
   }
 done
 
+# Terminal: sin rama propia cae en `unsupported`, que contesta siempre «no es
+# un terminal» aunque el kernel tenga `SYS_ISATTY`; los programas portados
+# (ripgrep) no veían nunca la consola. Implementación en
+# `sys/io/is_terminal/soso.rs`.
+grep -q 'target_os = "soso"' "$RUST/library/std/src/sys/io/mod.rs" || \
+  perl -i -0pe 's/(        target_os = "hermit" => \{\n            mod hermit;\n            pub use hermit::\*;\n        \})/        target_os = "soso" => {\n            mod soso;\n            pub use soso::*;\n        }\n$1/s' \
+    "$RUST/library/std/src/sys/io/mod.rs"
+grep -q 'target_os = "soso"' "$RUST/library/std/src/sys/io/mod.rs" || {
+  echo "apply-patches: no pude añadir soso a is_terminal (sys/io/mod.rs)" >&2; exit 1; }
+
 # Aleatoriedad: el `cfg_select` de `sys/random/mod.rs` tiene rama `_ => {}`, que
 # **no** define `fill_bytes` — así que no cubre a nadie, sólo evita el error del
 # `cfg_select` y deja el fallo más tarde y peor explicado.
