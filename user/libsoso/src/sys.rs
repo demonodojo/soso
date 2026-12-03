@@ -478,6 +478,29 @@ pub fn net_rafaga() -> Result<(u32, u32), i64> {
     Ok(((r as u64 >> 32) as u32, r as u32))
 }
 
+/// `shutdown(Write)` de un socket TCP: el otro extremo ve el fin de flujo y
+/// este puede seguir leyendo.
+pub fn tcp_shutdown(fd: u64) -> i64 {
+    syscall1(abi::SYS_TCP_SHUTDOWN, fd)
+}
+
+/// Contadores de la tarjeta de red (`NETCFG_CONTADORES`). Cada lectura pone a
+/// cero el hueco máximo de sondeo.
+pub fn net_contadores() -> Result<abi::NetContadores, i64> {
+    let mut c = abi::NetContadores::default();
+    let r = syscall4(
+        abi::SYS_NETCFG,
+        abi::NETCFG_CONTADORES,
+        &mut c as *mut abi::NetContadores as u64,
+        core::mem::size_of::<abi::NetContadores>() as u64,
+        0,
+    );
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(c)
+}
+
 /// `ip rafaga N` (0 = la del driver).
 pub fn net_fijar_rafaga(n: u64) -> i64 {
     syscall4(abi::SYS_NETCFG, abi::NETCFG_RAFAGA, n, 0, 0)

@@ -575,6 +575,11 @@ pub fn perdidas_rx() -> u64 {
     contadores().rxq_full_drop as u64
 }
 
+/// Mayor hueco entre sondeos del driver desde el arranque (ms).
+pub fn sondeo_max_ms() -> u64 {
+    SONDEO_GAP_MAX_MS.load(core::sync::atomic::Ordering::Relaxed) as u64
+}
+
 /// Lectura sin candado: son contadores de 32 bits que sólo crecen.
 pub fn contadores() -> LxIwlContadores {
     let mut c = LxIwlContadores::default();

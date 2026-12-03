@@ -989,6 +989,7 @@ pub(crate) fn build_user() -> bool {
         "dns",
         "tcpconn",
         "bajar",
+        "redmon",
         "halt",
         "reboot",
         "soso-llm",

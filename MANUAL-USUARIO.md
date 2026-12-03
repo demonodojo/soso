@@ -704,6 +704,46 @@ Normalmente no hace falta tocarla: cada driver declara la cola real de su tarjet
 
 `ip rafaga N` dura hasta el reinicio y desactiva ese ajuste automático; `ip rafaga auto` vuelve a la del driver y lo reactiva. Una ráfaga mayor que la cola real de la tarjeta puede perder paquetes: si `bajar` va peor o se corta, vuelve a `auto`. Cada cambio, y la ráfaga de la tarjeta al conectarse, queda en el registro del kernel (`net: …: ráfaga N → ventana TCP máx …`, `net: …: N tramas perdidas en recepción; ráfaga A → B`), también en `SOSOLOG.TXT` del USB live.
 
+#### Medir la red y ver qué pasa: `redmon` y `scripts/medir-red.sh`
+
+`bajar` también mide el otro sentido y, tras cada medida, dice lo que contó la tarjeta:
+
+```sh
+bajar --subir 192.168.1.20:8766 --mb 32     # manda 32 MiB a un puerto que los trague
+```
+
+```text
+bajar: 16777422 B en 994 ms → 16483 KB/s
+  tarjeta: rx 11656 tramas (media 1493 B), tx 981 tramas, perdidas 0, ráfaga 64
+  wifi: rx bien 11650, cola llena 0, malas 0, envío con cola llena 0, sondeo máx 12 ms
+```
+
+`redmon` saca una línea por segundo con lo que pasa por la tarjeta; se deja corriendo en una sesión SSH mientras otra baja algo (`bajar`, `soso-pkg`):
+
+```sh
+redmon            # hasta Ctrl-C
+redmon -n 60      # un minuto, y al final la media
+```
+
+```text
+    t  rx KB/s  tramas  tx KB/s  tramas  perd  hueco  ráfaga   wifi: ok  cola  malas  txllena
+    4    14263    9853       44     835     0 9427µs      45       9850     0      3        0
+```
+
+- **perd**: tramas que la tarjeta tiró por tener la cola llena. Si sube, la ráfaga es mayor que la cola (soso la rebaja solo).
+- **hueco**: el mayor tiempo que pasó sin atender la pila de red en ese segundo. Con decenas de milisegundos, las tramas esperan en la tarjeta aunque la red vaya bien: el cuello es soso, no la WiFi.
+- **wifi**: tramas buenas, tiradas con la cola de recepción llena, malas (truncadas, de otra red, sin cifrar) y envíos con la cola llena.
+
+Desde un PC de la misma red, `scripts/medir-red.sh` (en el repositorio de soso) lo hace todo: sirve un fichero por HTTP y recibe la subida en los puertos 8765 y 8766 de ese PC, abre dos sesiones SSH (una con `redmon`, otra con `bajar` en los dos sentidos) y guarda un informe en `target/medir-red/`:
+
+```sh
+scripts/medir-red.sh 192.168.1.50                  # IP de soso; usuario soso, puerto 22
+scripts/medir-red.sh 192.168.1.50 -i ~/.ssh/id_ed25519 -m 64 -t 180
+scripts/medir-red.sh --qemu                         # contra cargo xtask run
+```
+
+Si soso no llega a esos puertos, abre el cortafuegos del PC (`sudo ufw allow 8765:8766/tcp`).
+
 ### ps — listar procesos
 
 ```sh

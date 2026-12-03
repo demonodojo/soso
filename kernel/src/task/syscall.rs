@@ -2411,6 +2411,19 @@ fn sys_netcfg(op: u64, ptr: u64, len: u64) -> Result<u64, i64> {
             crate::net::fijar_rafaga(ptr as usize)?;
             Ok(0)
         }
+        abi::NETCFG_CONTADORES => {
+            let n = (len as usize).min(core::mem::size_of::<abi::NetContadores>());
+            if !user_range_ok(ptr, n as u64, true) {
+                return Err(-abi::EFAULT);
+            }
+            let c = crate::net::contadores();
+            let bytes = unsafe { core::slice::from_raw_parts((&c as *const abi::NetContadores).cast::<u8>(), n) };
+            super::with_current(|p| {
+                let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
+                space.write(ptr, bytes).ok_or(-abi::EFAULT)?;
+                Ok(0)
+            })
+        }
         _ => Err(-abi::EINVAL),
     }
 }

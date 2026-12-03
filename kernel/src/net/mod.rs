@@ -559,6 +559,59 @@ fn vigilar_perdidas(n: &mut NetStack) {
     rehacer_interfaz(n);
 }
 
+static SONDEOS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ULTIMO_SONDEO_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static HUECO_MAX_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Cuenta una vuelta de `poll` y el hueco desde la anterior: si la pila se
+/// sondea poco, las tramas esperan en la tarjeta aunque la red vaya bien.
+fn anotar_sondeo() {
+    use core::sync::atomic::Ordering::Relaxed;
+    SONDEOS.fetch_add(1, Relaxed);
+    let ahora = crate::arch::tsc::now_ns();
+    let antes = ULTIMO_SONDEO_NS.swap(ahora, Relaxed);
+    if antes != 0 {
+        HUECO_MAX_NS.fetch_max(ahora.saturating_sub(antes), Relaxed);
+    }
+}
+
+/// `NETCFG_CONTADORES`. Pone a cero el hueco máximo: cada lectura cuenta el
+/// suyo.
+pub fn contadores() -> soso_abi::NetContadores {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut c = soso_abi::NetContadores {
+        rx_tramas: device::RX_TRAMAS.load(Relaxed),
+        rx_bytes: device::RX_BYTES.load(Relaxed),
+        tx_tramas: device::TX_TRAMAS.load(Relaxed),
+        tx_bytes: device::TX_BYTES.load(Relaxed),
+        rx_perdidas: u64::MAX,
+        sondeos: SONDEOS.load(Relaxed),
+        hueco_sondeo_max_us: HUECO_MAX_NS.swap(0, Relaxed) / 1000,
+        ..Default::default()
+    };
+    if let Some(net) = NET.get() {
+        let n = net.lock();
+        c.rafaga = n.dev.rafaga_en_uso() as u32;
+        if let Some(p) = n.dev.perdidas_rx() {
+            c.rx_perdidas = p;
+        }
+        #[cfg(feature = "lxdde")]
+        if matches!(n.dev, NicDev::LxWifi(_)) {
+            c.es_wifi = 1;
+        }
+    }
+    #[cfg(feature = "lxdde-iwlwifi")]
+    if c.es_wifi != 0 {
+        let w = crate::lxdde::wifi::contadores();
+        c.wifi_rx_ok = w.rx_data_ok as u64;
+        c.wifi_rxq_llena = w.rxq_full_drop as u64;
+        c.wifi_rx_malas = (w.rx_trunc_drop + w.rx_vid_drop + w.rx_data_drop) as u64;
+        c.wifi_tx_cola_llena = w.tx_full_drop as u64;
+        c.wifi_sondeo_max_ms = crate::lxdde::wifi::sondeo_max_ms();
+    }
+    c
+}
+
 /// `(ráfaga del driver, ráfaga en uso)` de la tarjeta actual.
 pub fn rafaga() -> Result<(usize, usize), i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
@@ -1014,6 +1067,7 @@ pub fn poll() {
         return;
     };
     TRABAJO_PENDIENTE.store(false, core::sync::atomic::Ordering::Relaxed);
+    anotar_sondeo();
     let NetStack {
         iface,
         sockets,

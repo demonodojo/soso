@@ -550,6 +550,40 @@ pub const NETCFG_MEDIO_AUTO: u64 = 3;
 pub const NETCFG_RAFAGA_LEER: u64 = 4;
 /// Fija la ráfaga (`ptr` = N; 0 = la del driver) y rehace la interfaz.
 pub const NETCFG_RAFAGA: u64 = 5;
+/// `ptr` = `*mut NetContadores`, `len` = su tamaño: el kernel escribe como
+/// mucho `len` bytes, así que un programa viejo o nuevo no se sale del búfer.
+/// Lee y pone a cero los máximos (`hueco_sondeo_max_us`).
+pub const NETCFG_CONTADORES: u64 = 6;
+
+/// Respuesta de [`NETCFG_CONTADORES`]: lo que ha pasado por la tarjeta desde
+/// el arranque, para medir la red desde dentro (`redmon`, `bajar`).
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C)]
+pub struct NetContadores {
+    pub rx_tramas: u64,
+    pub rx_bytes: u64,
+    pub tx_tramas: u64,
+    pub tx_bytes: u64,
+    /// Tramas que la tarjeta tiró en recepción por cola llena; `u64::MAX` si
+    /// la tarjeta no lo cuenta.
+    pub rx_perdidas: u64,
+    /// Vueltas de `net::poll` con la pila disponible.
+    pub sondeos: u64,
+    /// Mayor hueco entre dos vueltas de `net::poll` desde la lectura anterior.
+    pub hueco_sondeo_max_us: u64,
+    /// Ráfaga en uso (ventana TCP = ráfaga × 1460 hasta 64 KiB).
+    pub rafaga: u32,
+    /// 1 si la tarjeta es el WiFi (los campos `wifi_*` valen).
+    pub es_wifi: u32,
+    pub wifi_rx_ok: u64,
+    /// Tramas descartadas por el driver WiFi: cola de recepción llena,
+    /// truncadas o malas, y cola de envío llena.
+    pub wifi_rxq_llena: u64,
+    pub wifi_rx_malas: u64,
+    pub wifi_tx_cola_llena: u64,
+    /// Mayor hueco entre sondeos del driver WiFi (ms) desde el arranque.
+    pub wifi_sondeo_max_ms: u64,
+}
 
 /// Cerrojo compartido: varios lectores a la vez, ningún escritor.
 pub const LOCK_SH: u64 = 1;

@@ -506,11 +506,23 @@ pub enum NicTx {
     LxWifi(LxWifiTx),
 }
 
+/// Tramas y bytes que han pasado por la tarjeta (`NETCFG_CONTADORES`).
+pub static RX_TRAMAS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static RX_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static TX_TRAMAS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static TX_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl RxToken for NicRx {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
+        use core::sync::atomic::Ordering::Relaxed;
+        let f = |b: &[u8]| {
+            RX_TRAMAS.fetch_add(1, Relaxed);
+            RX_BYTES.fetch_add(b.len() as u64, Relaxed);
+            f(b)
+        };
         match self {
             #[cfg(feature = "drv-virtio-net")]
             NicRx::Virtio(t) => t.consume(f),
@@ -531,6 +543,9 @@ impl TxToken for NicTx {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
+        use core::sync::atomic::Ordering::Relaxed;
+        TX_TRAMAS.fetch_add(1, Relaxed);
+        TX_BYTES.fetch_add(len as u64, Relaxed);
         match self {
             #[cfg(feature = "drv-virtio-net")]
             NicTx::Virtio(t) => t.consume(len, f),
