@@ -42,7 +42,7 @@ impl Device for SmolDev {
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
-        eth_caps()
+        virtio_caps()
     }
 }
 
@@ -398,7 +398,7 @@ impl Device for NicDev {
         match self {
             NicDev::Ninguno => eth_caps(),
             #[cfg(feature = "drv-virtio-net")]
-            NicDev::Virtio(_) => eth_caps(),
+            NicDev::Virtio(_) => virtio_caps(),
             #[cfg(feature = "drv-e1000e")]
             NicDev::E1000e(_) => e1000_caps(),
             #[cfg(feature = "drv-rtl8169")]
@@ -487,6 +487,20 @@ fn eth_caps() -> DeviceCapabilities {
     caps.checksum.icmpv4 = Checksum::Both;
     #[cfg(feature = "drv-virtio-net")]
     let _ = BUF_LEN;
+    caps
+}
+
+/// virtio-net: la ventana TCP que anunciamos cabe en la cola de recepción.
+///
+/// Con `eth_caps` (ráfaga de 1) smoltcp recortaba la ventana a **un segmento**
+/// (~2,9 KB con la escala), y el emisor mandaba uno, esperaba el ACK del
+/// siguiente `poll` y así: 80 KB/s de bajada en QEMU con KVM (2026-12-03,
+/// medido con `SOSO_QEMU_PCAP`). Si la ráfaga desbordara la cola, QEMU retiene
+/// los paquetes hasta que reponemos búferes: no se pierden.
+#[cfg(feature = "drv-virtio-net")]
+fn virtio_caps() -> DeviceCapabilities {
+    let mut caps = eth_caps();
+    caps.max_burst_size = Some(crate::drivers::virtio_net::QUEUE_SIZE);
     caps
 }
 

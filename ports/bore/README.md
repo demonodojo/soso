@@ -30,9 +30,11 @@ curl http://127.0.0.1:9100/hola.txt          # «hola desde el host»
 ```
 
 Tres peticiones en paralelo, bien; 8 MB por el túnel, idénticos (`cmp`), en
-92 s. La lentitud no es de bore ni de tokio: un GET bloqueante con la std de
-soso baja ese fichero a 79 KB/s y con tokio a 95 KB/s (`std-net --descarga`,
-`tokio-net --descarga`). Es la recepción TCP de soso.
+92 s. Esa lentitud no era de bore ni de tokio sino de la recepción TCP de soso
+en QEMU: virtio-net declaraba a smoltcp ráfagas de un paquete y la ventana
+anunciada quedaba en un segmento. Arreglado el mismo día: `std-net --descarga`
+pasó de 79 KB/s a 13 MB/s y `tokio-net --descarga` de 95 KB/s a 6,6 MB/s (el
+túnel no se ha vuelto a medir).
 
 ## Límites
 

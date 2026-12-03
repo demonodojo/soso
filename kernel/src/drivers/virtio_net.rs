@@ -15,7 +15,9 @@ use virtio_drivers::transport::DeviceType;
 use virtio_drivers::transport::pci::bus::{Cam, Command, DeviceFunction, MmioCam, PciRoot};
 use virtio_drivers::transport::pci::{PciTransport, virtio_device_type};
 
-pub const QUEUE_SIZE: usize = 16;
+/// Búferes por cola. También es la ráfaga que se declara a smoltcp (ver
+/// `virtio_caps`): con 16, la ventana TCP quedaba en ~23 KB.
+pub const QUEUE_SIZE: usize = 64;
 /// Buffer por paquete: MTU ethernet + cabecera virtio-net.
 pub const BUF_LEN: usize = 2048;
 

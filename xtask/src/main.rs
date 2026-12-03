@@ -2019,6 +2019,14 @@ pub(crate) fn apply_qemu_nic_with_ports(
             qemu.args(["-device", &format!("virtio-net-pci,netdev=net0,mac={mac}")]);
         }
     }
+    // `SOSO_QEMU_PCAP=fichero`: QEMU guarda todo lo que pasa por la NIC slirp
+    // en un pcap (`tcpdump -r`). Para diagnosticar red sin tocar el guest.
+    if let Ok(pcap) = std::env::var("SOSO_QEMU_PCAP")
+        && !qemu_nic().to_ascii_lowercase().starts_with("vfio:")
+    {
+        println!("xtask: capturando la red en {pcap}");
+        qemu.args(["-object", &format!("filter-dump,id=pcap0,netdev=net0,file={pcap}")]);
+    }
 }
 
 /// Controlador xHCI y dispositivos USB (storage live, teclado, passthrough, trazas).
