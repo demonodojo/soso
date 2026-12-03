@@ -439,7 +439,30 @@ fn http(destino: &str) -> R {
     Ok(())
 }
 
+/// `--descarga HOST:PUERTO RUTA`: GET y velocidad (para comparar con tokio).
+fn descarga(destino: &str, ruta: &str) {
+    let t = Instant::now();
+    let mut s = TcpStream::connect(destino).unwrap();
+    write!(s, "GET {ruta} HTTP/1.0\r\nHost: {destino}\r\n\r\n").unwrap();
+    let mut b = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = s.read(&mut b).unwrap();
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    let d = t.elapsed();
+    println!("descarga: {total} bytes en {d:?} ({:.0} KB/s)", total as f64 / 1024.0 / d.as_secs_f64());
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--descarga") {
+        descarga(&args[2], &args[3]);
+        return;
+    }
     let mut casos: Vec<(&str, Box<dyn Fn() -> R>)> = vec![
         ("loopback", Box::new(loopback)),
         ("plazo-lectura", Box::new(plazo_lectura)),

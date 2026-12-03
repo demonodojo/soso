@@ -76,3 +76,4 @@ hace además un GET a un servidor HTTP del host y habla con un eco UDP del host
 |---|---|---|---|
 | [ripgrep](ripgrep/) | 14.1.1 | 8 líneas (stdin) | Mismos resultados que en Linux |
 | [tokio](tokio/) | 1.54.1 (mio 1.2.5) | selector propio en mio; `socket2` fuera | `pruebas/tokio-net`: 5 de 5 en el guest |
+| [bore](bore/) | 0.6.0 | ninguno (con el tokio de arriba) | túnel TCP; probado como cliente contra un servidor en el host |

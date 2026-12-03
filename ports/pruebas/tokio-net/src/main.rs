@@ -146,25 +146,46 @@ async fn http(destino: String) -> R {
 /// reactor duerme en vez de girar.
 async fn reposo() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-    let (s, _) = l.accept().await.unwrap();
+    let mut c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+    let (mut s, _) = l.accept().await.unwrap();
     let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let espera = async {
-        let mut b = [0u8; 1];
-        tokio::select! {
-            _ = c.readable() => {}
-            _ = s.readable() => {}
-            _ = u.recv(&mut b) => {}
-            _ = l.accept() => {}
-            _ = tokio::time::sleep(Duration::from_secs(20)) => {}
-        }
+    let t = Instant::now();
+    let (mut b, mut b2, mut b3) = ([0u8; 1], [0u8; 1], [0u8; 1]);
+    // Lecturas de verdad: `readable()` puede volver sin nada (también en Linux).
+    let rama = tokio::select! {
+        r = c.read(&mut b) => format!("cliente leyó: {r:?}"),
+        r = s.read(&mut b2) => format!("servidor leyó: {r:?}"),
+        r = u.recv(&mut b3) => format!("udp: {r:?}"),
+        r = l.accept() => format!("accept: {:?}", r.map(|x| x.1)),
+        _ = tokio::time::sleep(Duration::from_secs(20)) => "plazo".to_string(),
     };
-    espera.await;
+    println!("reposo: {rama} tras {:?}", t.elapsed());
     println!("reposo: fin");
 }
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--descarga") {
+        let (destino, ruta) = (&args[2], &args[3]);
+        let t = Instant::now();
+        let mut s = TcpStream::connect(destino.as_str()).await.unwrap();
+        s.write_all(format!("GET {ruta} HTTP/1.0\r\nHost: {destino}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut b = vec![0u8; 64 * 1024];
+        let mut total = 0usize;
+        loop {
+            let n = s.read(&mut b).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        let d = t.elapsed();
+        println!("descarga: {total} bytes en {d:?} ({:.0} KB/s)", total as f64 / 1024.0 / d.as_secs_f64());
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--reposo") {
         reposo().await;
         return;

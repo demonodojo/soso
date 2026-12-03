@@ -31,8 +31,8 @@ ramas de descriptores de `net/`.
   selector `poll(2)` de mio: el interés que se notifica se desarma, y
   `IoSourceState::do_io` lo rearma cuando la operación devuelve `WouldBlock`.
   Sin esto, un socket siempre escribible despertaría al reactor en cada vuelta.
-  Medido: 2 vueltas de `select` en 20 s de reposo con cuatro sockets
-  registrados.
+  Medido: 7 vueltas de `select` en 20 s de reposo con cuatro sockets
+  esperando lecturas (`tokio-net --reposo`), y los hilos dormidos en `ps`.
 - Registrar desde otro hilo, o `Waker::wake`, despierta a quien espera con un
   byte por una tubería (como mucho uno hasta que se vacía).
 - `TcpStream::connect` **bloquea** hasta que la conexión se establece: soso no
