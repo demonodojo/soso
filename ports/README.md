@@ -35,16 +35,18 @@ probarlo, cópialo a `rootfs/bin/` (no versionado) y arranca con
 | Hilos, `Mutex`, canales (futex), `thread::sleep`, `yield_now` | Funciona |
 | `std::process` | Funciona (`SYS_SPAWN_IO`, tuberías) |
 | `IsTerminal` | Funciona (`SYS_ISATTY`) |
+| `std::os::soso::io` (`AsRawFd`, `FromRawFd`, `IntoRawFd` de los sockets) | Funciona |
 | `std::net` TCP (IPv4) | Funciona: `connect[_timeout]`, `bind` (también puerto 0), `accept`, direcciones, plazos de lectura/escritura, `lookup_host` (DNS, una IPv4) |
 | `std::net` UDP (IPv4) | Funciona: `bind` (también puerto 0), `send_to`/`recv_from`, `connect` + `send`/`recv`, plazo de lectura, no bloqueante, `try_clone`. Hacia la red, como mucho 1472 bytes por datagrama (no se fragmenta); en local, 65507 |
 | IPv6, multicast | `Unsupported` |
 | `try_clone` (sockets y ficheros), modo no bloqueante | Funciona (`SYS_DUP`; `SYS_ESPERAR` con plazo 0) |
-| `peek`, `shutdown(Write)` | `Unsupported` |
+| `shutdown(Write)` | Funciona (`SYS_TCP_SHUTDOWN`) |
+| `peek` | `Unsupported` |
 | `set_current_dir`, `temp_dir` (`$TMPDIR` o `/tmp`), `home_dir` | Funciona |
 | `current_exe`, `set_permissions`, `set_times`, `readlink` | `Unsupported` |
 | `mmap` de ficheros, termios (modo crudo) | No hay |
 
-Lo comprueba `pruebas/std-net` (16 casos en el guest, 2026-12-03: entre
+Lo comprueba `pruebas/std-net` (17 casos en el guest, 2026-12-03: entre
 ellos un servidor con un hilo por conexión, 20 conexiones a la vez, modo no
 bloqueante y UDP local). Con `std-net 10.0.2.2:PUERTO_HTTP 10.0.2.2:PUERTO_UDP`
 hace además un GET a un servidor HTTP del host y habla con un eco UDP del host
@@ -60,8 +62,11 @@ hace además un GET a un servidor HTTP del host y habla con un eco UDP del host
   kernel.
 - **64 entradas TCP en todo el sistema** (`MAX_USER_TCP`); una conexión
   loopback gasta dos.
-- **No hay `poll` de escritura ni `epoll`**: `SYS_ESPERAR` sólo espera a «hay
-  algo que leer». `mio`/`tokio` necesitarían eso y un selector propio.
+- **`SYS_ESPERAR` avisa por nivel** (lectura, o escritura con
+  `ESPERAR_ESCRITURA`), hasta 256 entradas. Para `mio`/`tokio`, ver
+  [tokio/](tokio/).
+- **`connect` no tiene modo no bloqueante**: espera a que la conexión se
+  establezca.
 - **Búfer TCP de 64 KiB.** En un solo hilo, escribir más de eso a una conexión
   loopback que nadie lee bloquea para siempre.
 
@@ -70,3 +75,4 @@ hace además un GET a un servidor HTTP del host y habla con un eco UDP del host
 | Programa | Versión | Parche | Notas |
 |---|---|---|---|
 | [ripgrep](ripgrep/) | 14.1.1 | 8 líneas (stdin) | Mismos resultados que en Linux |
+| [tokio](tokio/) | 1.54.1 (mio 1.2.5) | selector propio en mio; `socket2` fuera | `pruebas/tokio-net`: 5 de 5 en el guest |

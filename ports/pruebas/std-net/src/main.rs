@@ -229,6 +229,32 @@ fn no_bloqueante() -> R {
     Ok(())
 }
 
+/// `shutdown(Write)`: el servidor lee hasta el fin de flujo y aún puede
+/// contestar; el cliente sigue leyendo.
+fn medio_cierre() -> R {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(e)?;
+    let mut c = TcpStream::connect(l.local_addr().map_err(e)?).map_err(e)?;
+    let (mut s, _) = l.accept().map_err(e)?;
+    c.write_all(b"pregunta").map_err(e)?;
+    c.shutdown(std::net::Shutdown::Write).map_err(e)?;
+    if c.write(b"x").is_ok() {
+        return Err("escribir tras shutdown(Write) no falló".into());
+    }
+    let mut todo = Vec::new();
+    s.read_to_end(&mut todo).map_err(e)?;
+    if todo != b"pregunta" {
+        return Err(format!("el servidor leyó {todo:?}"));
+    }
+    s.write_all(b"respuesta").map_err(e)?;
+    drop(s);
+    let mut r = Vec::new();
+    c.read_to_end(&mut r).map_err(e)?;
+    if r != b"respuesta" {
+        return Err(format!("el cliente leyó {r:?}"));
+    }
+    Ok(())
+}
+
 fn rechazada() -> R {
     // Un puerto sin listener: el loopback de soso contesta ECONNREFUSED.
     match TcpStream::connect("127.0.0.1:9") {
@@ -422,6 +448,7 @@ fn main() {
         ("copias", Box::new(copias)),
         ("muchas-conexiones", Box::new(muchas_conexiones)),
         ("no-bloqueante", Box::new(no_bloqueante)),
+        ("medio-cierre", Box::new(medio_cierre)),
         ("rechazada", Box::new(rechazada)),
         ("puerto-ocupado", Box::new(puerto_ocupado)),
         ("nombres", Box::new(nombres)),

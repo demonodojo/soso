@@ -1,0 +1,264 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9f6a413..082978c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -978,7 +978,7 @@ default-features = false
+ [target.'cfg(any(not(target_family = "wasm"), target_os = "emscripten"))'.dev-dependencies.tempfile]
+ version = "3.1.0"
+ 
+-[target.'cfg(any(not(target_family = "wasm"), target_os = "emscripten", all(target_os = "wasi", not(target_env = "p1"))))'.dependencies.socket2]
++[target.'cfg(all(not(target_os = "soso"), any(not(target_family = "wasm"), target_os = "emscripten", all(target_os = "wasi", not(target_env = "p1")))))'.dependencies.socket2]
+ version = "0.6.3"
+ features = ["all"]
+ optional = true
+diff --git a/src/lib.rs b/src/lib.rs
+index 8e125a2..4e5808b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -11,6 +11,7 @@
+     unreachable_pub
+ )]
+ #![deny(unused_must_use, unsafe_op_in_unsafe_fn)]
++#![cfg_attr(target_os = "soso", feature(soso_io))]
+ #![doc(test(
+     no_crate_inject,
+     attr(deny(warnings, rust_2018_idioms), allow(dead_code, unused_variables))
+diff --git a/src/macros/cfg.rs b/src/macros/cfg.rs
+index 8c6ec4e..4009839 100644
+--- a/src/macros/cfg.rs
++++ b/src/macros/cfg.rs
+@@ -724,6 +724,25 @@ macro_rules! cfg_not_wasi {
+     }
+ }
+ 
++/// soso no tiene `socket2` ni `std::os::fd`: sin `TcpSocket`.
++macro_rules! cfg_not_wasip1_ni_soso {
++    ($($item:item)*) => {
++        $(
++            #[cfg(not(any(all(target_os = "wasi", target_env = "p1"), target_os = "soso")))]
++            $item
++        )*
++    }
++}
++
++macro_rules! cfg_not_wasi_ni_soso {
++    ($($item:item)*) => {
++        $(
++            #[cfg(not(any(target_os = "wasi", target_os = "soso")))]
++            $item
++        )*
++    }
++}
++
+ macro_rules! cfg_not_wasip1 {
+     ($($item:item)*) => {
+         $(
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+index 868a482..8cfa25a 100644
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -42,9 +42,10 @@ cfg_net! {
+     pub mod tcp;
+     pub use tcp::listener::TcpListener;
+     pub use tcp::stream::TcpStream;
+-    cfg_not_wasip1! {
++    cfg_not_wasip1_ni_soso! {
+         pub use tcp::socket::TcpSocket;
+-
++    }
++    cfg_not_wasip1! {
+         mod udp;
+         #[doc(inline)]
+         pub use udp::UdpSocket;
+diff --git a/src/net/tcp/listener.rs b/src/net/tcp/listener.rs
+index c7c788b..df43d1e 100644
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -297,6 +297,14 @@ impl TcpListener {
+                 .map(|io| io.into_raw_fd())
+                 .map(|raw_fd| unsafe { std::net::TcpListener::from_raw_fd(raw_fd) })
+         }
++        #[cfg(target_os = "soso")]
++        {
++            use std::os::soso::io::{FromRawFd, IntoRawFd};
++            self.io
++                .into_inner()
++                .map(|io| io.into_raw_fd())
++                .map(|raw_fd| unsafe { std::net::TcpListener::from_raw_fd(raw_fd) })
++        }
+     }
+ 
+     cfg_not_wasip1! {
+diff --git a/src/net/tcp/mod.rs b/src/net/tcp/mod.rs
+index 495638a..fc768a1 100644
+--- a/src/net/tcp/mod.rs
++++ b/src/net/tcp/mod.rs
+@@ -2,7 +2,7 @@
+ 
+ pub(crate) mod listener;
+ 
+-cfg_not_wasip1! {
++cfg_not_wasip1_ni_soso! {
+     pub(crate) mod socket;
+ }
+ 
+diff --git a/src/net/tcp/stream.rs b/src/net/tcp/stream.rs
+index b453d78..d22303f 100644
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -1,4 +1,4 @@
+-cfg_not_wasi! {
++cfg_not_wasi_ni_soso! {
+     use std::time::Duration;
+ }
+ 
+@@ -295,6 +295,14 @@ impl TcpStream {
+                 .map(|io| io.into_raw_fd())
+                 .map(|raw_fd| unsafe { std::net::TcpStream::from_raw_fd(raw_fd) })
+         }
++        #[cfg(target_os = "soso")]
++        {
++            use std::os::soso::io::{FromRawFd, IntoRawFd};
++            self.io
++                .into_inner()
++                .map(|io| io.into_raw_fd())
++                .map(|raw_fd| unsafe { std::net::TcpStream::from_raw_fd(raw_fd) })
++        }
+     }
+ 
+     /// Returns the local address that this stream is bound to.
+@@ -1269,7 +1277,7 @@ impl TcpStream {
+         socket2::SockRef::from(self).set_tcp_quickack(quickack)
+     }
+ 
+-    cfg_not_wasi! {
++    cfg_not_wasi_ni_soso! {
+         /// Reads the linger duration for this socket by getting the `SO_LINGER`
+         /// option.
+         ///
+diff --git a/src/net/udp.rs b/src/net/udp.rs
+index 32a0d98..bbf842b 100644
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -254,7 +254,16 @@ impl UdpSocket {
+     /// [`std::net::UdpSocket`]: std::net::UdpSocket
+     /// [`set_nonblocking`]: fn@std::net::UdpSocket::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::UdpSocket> {
+-        #[cfg(not(windows))]
++        #[cfg(target_os = "soso")]
++        {
++            use std::os::soso::io::{FromRawFd, IntoRawFd};
++            self.io
++                .into_inner()
++                .map(IntoRawFd::into_raw_fd)
++                .map(|raw_fd| unsafe { std::net::UdpSocket::from_raw_fd(raw_fd) })
++        }
++
++        #[cfg(not(any(windows, target_os = "soso")))]
+         {
+             use std::os::fd::{FromRawFd, IntoRawFd};
+             self.io
+@@ -273,6 +282,7 @@ impl UdpSocket {
+         }
+     }
+ 
++    #[cfg(not(target_os = "soso"))]
+     fn as_socket(&self) -> socket2::SockRef<'_> {
+         socket2::SockRef::from(self)
+     }
+@@ -1882,6 +1892,10 @@ impl UdpSocket {
+ 
+     #[inline]
+     fn peek_sender_inner(&self) -> io::Result<SocketAddr> {
++        // soso no tiene `peek`.
++        #[cfg(target_os = "soso")]
++        return Err(io::Error::new(io::ErrorKind::Unsupported, "soso: sin peek"));
++        #[cfg(not(target_os = "soso"))]
+         self.io.try_io(|| {
+             self.as_socket()
+                 .peek_sender()?
+@@ -2103,6 +2117,7 @@ impl UdpSocket {
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "soso",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2113,6 +2128,7 @@ impl UdpSocket {
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "soso",
+         ))))
+     )]
+     pub fn tos_v4(&self) -> io::Result<u32> {
+@@ -2133,6 +2149,7 @@ impl UdpSocket {
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "soso",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2143,6 +2160,7 @@ impl UdpSocket {
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "soso",
+         ))))
+     )]
+     pub fn tos(&self) -> io::Result<u32> {
+@@ -2167,6 +2185,7 @@ impl UdpSocket {
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "soso",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2177,6 +2196,7 @@ impl UdpSocket {
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "soso",
+         ))))
+     )]
+     pub fn set_tos_v4(&self, tos: u32) -> io::Result<()> {
+@@ -2197,6 +2217,7 @@ impl UdpSocket {
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "soso",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2207,6 +2228,7 @@ impl UdpSocket {
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "soso",
+         ))))
+     )]
+     pub fn set_tos(&self, tos: u32) -> io::Result<()> {
+@@ -2322,7 +2344,19 @@ impl fmt::Debug for UdpSocket {
+     }
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "soso")]
++mod sys {
++    use super::UdpSocket;
++    use std::os::soso::io::{AsRawFd, RawFd};
++
++    impl AsRawFd for UdpSocket {
++        fn as_raw_fd(&self) -> RawFd {
++            self.io.as_raw_fd()
++        }
++    }
++}
++
++#[cfg(not(any(windows, target_os = "soso")))]
+ mod sys {
+     use super::UdpSocket;
+     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};

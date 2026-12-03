@@ -11,7 +11,7 @@
 //! | `UdpSocket`                 | `SYS_UDP_BIND`, `SYS_UDP_SEND_TO`, `SYS_UDP_RECV_FROM` |
 //!
 //! Lo que el kernel no tiene se contesta `Unsupported` en vez de fingir:
-//! IPv6, multicast, `peek` y `shutdown(Write)`. `try_clone` usa `SYS_DUP`, que
+//! IPv6, multicast y `peek`. `try_clone` usa `SYS_DUP`, que
 //! cuenta las copias de cada socket; el modo no bloqueante mira antes con
 //! `SYS_ESPERAR` (plazo 0) y escribe con `SYS_WRITE_TIMEOUT` (plazo 0).
 
@@ -242,7 +242,9 @@ impl TcpStream {
             // Dejar de leer no necesita al kernel: lo que llegue se descarta
             // al cerrar.
             Shutdown::Read => Ok(()),
-            Shutdown::Write | Shutdown::Both => unsupported(),
+            Shutdown::Write | Shutdown::Both => {
+                res(unsafe { soso_rt::syscall1(soso_rt::SYS_TCP_SHUTDOWN, self.fd) }).map(|_| ())
+            }
         }
     }
 
@@ -707,4 +709,63 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
         )
     })?;
     Ok(LookupHost(Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)))))
+}
+
+// ---------------------------------------------------------------------------
+// Descriptores en bruto, para `std::os::soso::io` (lo usa el selector de mio).
+// ---------------------------------------------------------------------------
+
+impl TcpStream {
+    pub fn fd(&self) -> u64 {
+        self.fd
+    }
+
+    pub fn into_fd(self) -> u64 {
+        let fd = self.fd;
+        crate::mem::forget(self);
+        fd
+    }
+
+    pub fn from_fd(fd: u64) -> TcpStream {
+        TcpStream::de_fd(fd)
+    }
+}
+
+impl TcpListener {
+    pub fn fd(&self) -> u64 {
+        self.fd
+    }
+
+    pub fn into_fd(self) -> u64 {
+        let fd = self.fd;
+        crate::mem::forget(self);
+        fd
+    }
+
+    /// La dirección se pregunta al kernel; si no contesta, queda a ceros.
+    pub fn from_fd(fd: u64) -> TcpListener {
+        let local = direcciones(fd).map(|d| d[0]).unwrap_or_default();
+        TcpListener {
+            fd,
+            no_bloqueante: AtomicBool::new(false),
+            ip: Ipv4Addr::from(local.addr),
+            puerto: local.port,
+        }
+    }
+}
+
+impl UdpSocket {
+    pub fn fd(&self) -> u64 {
+        self.fd
+    }
+
+    pub fn into_fd(self) -> u64 {
+        let fd = self.fd;
+        crate::mem::forget(self);
+        fd
+    }
+
+    pub fn from_fd(fd: u64) -> UdpSocket {
+        UdpSocket::nuevo(fd)
+    }
 }

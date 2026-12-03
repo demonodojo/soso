@@ -1,0 +1,15 @@
+[package]
+name = "tokio-net"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }
+
+[workspace]
+
+# Copias parcheadas para soso: ports/tokio/preparar.sh las deja aquí.
+[patch.crates-io]
+mio = { path = "../../../target/ports/src/mio-1.2.5" }
+tokio = { path = "../../../target/ports/src/tokio-1.54.1" }

@@ -1,0 +1,741 @@
+diff --git a/src/io_source.rs b/src/io_source.rs
+index 3d5e7cf..f0079ed 100644
+--- a/src/io_source.rs
++++ b/src/io_source.rs
+@@ -7,6 +7,8 @@ use std::os::fd::AsRawFd;
+ use std::os::hermit::io::AsRawFd;
+ #[cfg(windows)]
+ use std::os::windows::io::AsRawSocket;
++#[cfg(target_os = "soso")]
++use std::os::soso::io::AsRawFd;
+ #[cfg(debug_assertions)]
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::{fmt, io};
+@@ -107,6 +109,7 @@ impl<T> DerefMut for IoSource<T> {
+ #[cfg(any(
+     unix,
+     target_os = "hermit",
++    target_os = "soso",
+     all(target_os = "wasi", not(target_env = "p1"))
+ ))]
+ impl<T> event::Source for IoSource<T>
+diff --git a/src/lib.rs b/src/lib.rs
+index 2d60ef9..2e47433 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
++#![cfg_attr(target_os = "soso", feature(soso_io, rustc_private))]
+ #![deny(
+     missing_docs,
+     missing_debug_implementations,
+diff --git a/src/net/tcp/listener.rs b/src/net/tcp/listener.rs
+index b09dfd5..cbe35ba 100644
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -5,6 +5,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawF
+ // can use `std::os::fd` and be merged with the above.
+ #[cfg(target_os = "hermit")]
+ use std::os::hermit::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
++#[cfg(target_os = "soso")]
++use std::os::soso::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+ #[cfg(windows)]
+ use std::os::windows::io::{
+     AsRawSocket, AsSocket, BorrowedSocket, FromRawSocket, IntoRawSocket, OwnedSocket, RawSocket,
+@@ -19,7 +21,7 @@ use crate::net::TcpStream;
+     all(target_os = "wasi", not(target_env = "p1"))
+ ))]
+ use crate::sys::tcp::set_reuseaddr;
+-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++#[cfg(not(any(all(target_os = "wasi", target_env = "p1"), target_os = "soso")))]
+ use crate::sys::tcp::{bind, listen, new_for_addr};
+ use crate::{event, sys, Interest, Registry, Token};
+ 
+@@ -63,7 +65,7 @@ impl TcpListener {
+     /// 2. Set the `SO_REUSEADDR` option on the socket on Unix.
+     /// 3. Bind the socket to the specified address.
+     /// 4. Calls `listen` on the socket to prepare it to receive new connections.
+-    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++    #[cfg(not(any(all(target_os = "wasi", target_env = "p1"), target_os = "soso")))]
+     pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+         let socket = new_for_addr(addr)?;
+         #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+@@ -95,6 +97,13 @@ impl TcpListener {
+         Ok(listener)
+     }
+ 
++    /// Convenience method to bind a new TCP listener to the specified address
++    /// to receive new connections. En soso liga y escucha la std.
++    #[cfg(target_os = "soso")]
++    pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
++        sys::tcp::bind(addr).map(TcpListener::from_std)
++    }
++
+     /// Creates a new `TcpListener` from a standard `net::TcpListener`.
+     ///
+     /// This function is intended to be used to wrap a TCP listener from the
+@@ -183,21 +192,21 @@ impl fmt::Debug for TcpListener {
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl IntoRawFd for TcpListener {
+     fn into_raw_fd(self) -> RawFd {
+         self.inner.into_inner().into_raw_fd()
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl AsRawFd for TcpListener {
+     fn as_raw_fd(&self) -> RawFd {
+         self.inner.as_raw_fd()
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl FromRawFd for TcpListener {
+     /// Converts a `RawFd` to a `TcpListener`.
+     ///
+@@ -297,7 +306,7 @@ impl From<TcpListener> for net::TcpListener {
+         // mio::net::TcpListener which ensures that we actually pass in a valid file
+         // descriptor/socket
+         unsafe {
+-            #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++            #[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+             {
+                 net::TcpListener::from_raw_fd(listener.into_raw_fd())
+             }
+diff --git a/src/net/tcp/stream.rs b/src/net/tcp/stream.rs
+index 7dcdc83..9ef8af6 100644
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -7,13 +7,15 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawF
+ // can use `std::os::fd` and be merged with the above.
+ #[cfg(target_os = "hermit")]
+ use std::os::hermit::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
++#[cfg(target_os = "soso")]
++use std::os::soso::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+ #[cfg(windows)]
+ use std::os::windows::io::{
+     AsRawSocket, AsSocket, BorrowedSocket, FromRawSocket, IntoRawSocket, OwnedSocket, RawSocket,
+ };
+ 
+ use crate::io_source::IoSource;
+-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++#[cfg(not(any(all(target_os = "wasi", target_env = "p1"), target_os = "soso")))]
+ use crate::sys::tcp::{connect, new_for_addr};
+ use crate::{event, Interest, Registry, Token};
+ 
+@@ -87,7 +89,7 @@ impl TcpStream {
+     /// entries in the routing cache.
+     ///
+     /// [write interest]: Interest::WRITABLE
+-    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++    #[cfg(not(any(all(target_os = "wasi", target_env = "p1"), target_os = "soso")))]
+     pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+         let socket = new_for_addr(addr)?;
+         #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+@@ -98,6 +100,15 @@ impl TcpStream {
+         Ok(stream)
+     }
+ 
++    /// Create a new TCP stream and issue a connect to the specified address.
++    ///
++    /// En soso **bloquea** hasta que la conexión se establece: el kernel no
++    /// tiene `connect` no bloqueante.
++    #[cfg(target_os = "soso")]
++    pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
++        crate::sys::tcp::connect(addr).map(TcpStream::from_std)
++    }
++
+     /// Creates a new `TcpStream` from a standard `net::TcpStream`.
+     ///
+     /// This function is intended to be used to wrap a TCP stream from the
+@@ -354,21 +365,21 @@ impl fmt::Debug for TcpStream {
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl IntoRawFd for TcpStream {
+     fn into_raw_fd(self) -> RawFd {
+         self.inner.into_inner().into_raw_fd()
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl AsRawFd for TcpStream {
+     fn as_raw_fd(&self) -> RawFd {
+         self.inner.as_raw_fd()
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl FromRawFd for TcpStream {
+     /// Converts a `RawFd` to a `TcpStream`.
+     ///
+@@ -468,7 +479,7 @@ impl From<TcpStream> for net::TcpStream {
+         // mio::net::TcpStream which ensures that we actually pass in a valid file
+         // descriptor/socket
+         unsafe {
+-            #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++            #[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+             {
+                 net::TcpStream::from_raw_fd(stream.into_raw_fd())
+             }
+diff --git a/src/net/udp.rs b/src/net/udp.rs
+index 69e9e18..7b7f820 100644
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -14,6 +14,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawF
+ // can use `std::os::fd` and be merged with the above.
+ #[cfg(target_os = "hermit")]
+ use std::os::hermit::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
++#[cfg(target_os = "soso")]
++use std::os::soso::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+ #[cfg(windows)]
+ use std::os::windows::io::{
+     AsRawSocket, AsSocket, BorrowedSocket, FromRawSocket, IntoRawSocket, OwnedSocket, RawSocket,
+@@ -653,21 +655,21 @@ impl fmt::Debug for UdpSocket {
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl IntoRawFd for UdpSocket {
+     fn into_raw_fd(self) -> RawFd {
+         self.inner.into_inner().into_raw_fd()
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl AsRawFd for UdpSocket {
+     fn as_raw_fd(&self) -> RawFd {
+         self.inner.as_raw_fd()
+     }
+ }
+ 
+-#[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++#[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+ impl FromRawFd for UdpSocket {
+     /// Converts a `RawFd` to a `UdpSocket`.
+     ///
+@@ -767,7 +769,7 @@ impl From<UdpSocket> for net::UdpSocket {
+         // mio::net::UdpSocket which ensures that we actually pass in a valid file
+         // descriptor/socket
+         unsafe {
+-            #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
++            #[cfg(any(unix, target_os = "hermit", target_os = "wasi", target_os = "soso"))]
+             {
+                 net::UdpSocket::from_raw_fd(socket.into_raw_fd())
+             }
+diff --git a/src/sys/mod.rs b/src/sys/mod.rs
+index de8e079..6d1d470 100644
+--- a/src/sys/mod.rs
++++ b/src/sys/mod.rs
+@@ -14,6 +14,7 @@
+ //! * `Waker`: see [`crate::Waker`].
+ 
+ cfg_os_poll! {
++    #[cfg_attr(target_os = "soso", allow(unused_macros))]
+     macro_rules! debug_detail {
+         (
+             $type: ident ($event_type: ty), $test: path,
+@@ -61,6 +62,12 @@ cfg_os_poll! {
+     pub use self::unix::*;
+ }
+ 
++#[cfg(target_os = "soso")]
++cfg_os_poll! {
++    mod soso;
++    pub(crate) use self::soso::*;
++}
++
+ #[cfg(windows)]
+ cfg_os_poll! {
+     mod windows;
+diff --git a/src/sys/soso.rs b/src/sys/soso.rs
+new file mode 100644
+index 0000000..f4f1163
+--- /dev/null
++++ b/src/sys/soso.rs
+@@ -0,0 +1,474 @@
++//! soso: selector sobre `SYS_ESPERAR`.
++//!
++//! El kernel dice si leer o escribir en un fd volvería sin dormir (por nivel,
++//! no por flanco). Mio promete flancos, y Tokio cuenta con ello: si se
++//! notificara por nivel, un socket siempre escribible despertaría al reactor
++//! en cada vuelta. Se emula como en el selector `poll(2)` de mio: el interés
++//! que se notifica se **desarma**, y `IoSourceState::do_io` lo vuelve a armar
++//! cuando la operación devuelve `WouldBlock`.
++//!
++//! Registrar desde otro hilo mientras uno está dentro de `select` se resuelve
++//! con una tubería: quien cambia algo escribe un byte (como mucho uno hasta
++//! que `select` la vacía), `select` despierta, rehace la lista y vuelve a
++//! esperar. El `Waker` usa la misma tubería.
++
++use std::collections::HashMap;
++use std::io;
++use std::os::soso::io::RawFd;
++use std::os::soso::soso_abi as abi;
++use std::sync::atomic::{AtomicBool, Ordering};
++#[cfg(debug_assertions)]
++use std::sync::atomic::AtomicUsize;
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
++
++use crate::{Interest, Token};
++
++fn res(r: i64) -> io::Result<u64> {
++    if r < 0 {
++        Err(io::Error::from_raw_os_error((-r) as i32))
++    } else {
++        Ok(r as u64)
++    }
++}
++
++#[cfg(debug_assertions)]
++static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
++
++/// Lo que se vigila de un fd. `armado` son los intereses que todavía no se
++/// han notificado desde el último rearme.
++struct Registro {
++    token: Token,
++    intereses: Interest,
++    leer: bool,
++    escribir: bool,
++}
++
++struct Estado {
++    #[cfg(debug_assertions)]
++    id: usize,
++    registros: Mutex<HashMap<RawFd, Registro>>,
++    /// Tubería de aviso: `[lectura, escritura]`.
++    tuberia: [RawFd; 2],
++    /// Ya hay un byte en la tubería sin leer.
++    avisado: AtomicBool,
++    /// `Waker::wake` pendiente.
++    despertar: Mutex<Option<Token>>,
++}
++
++impl Drop for Estado {
++    fn drop(&mut self) {
++        for fd in self.tuberia {
++            unsafe { abi::syscall1(abi::SYS_CLOSE, fd) };
++        }
++    }
++}
++
++pub(crate) struct Selector {
++    estado: Arc<Estado>,
++}
++
++impl Selector {
++    pub(crate) fn new() -> io::Result<Selector> {
++        let r = res(unsafe { abi::syscall0(abi::SYS_PIPE) })?;
++        Ok(Selector {
++            estado: Arc::new(Estado {
++                #[cfg(debug_assertions)]
++                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
++                registros: Mutex::new(HashMap::new()),
++                tuberia: [r & 0xffff_ffff, r >> 32],
++                avisado: AtomicBool::new(false),
++                despertar: Mutex::new(None),
++            }),
++        })
++    }
++
++    pub(crate) fn try_clone(&self) -> io::Result<Selector> {
++        Ok(Selector { estado: Arc::clone(&self.estado) })
++    }
++
++    #[cfg(debug_assertions)]
++    pub(crate) fn id(&self) -> usize {
++        self.estado.id
++    }
++
++    /// Despierta a quien esté en `select` para que rehaga la lista.
++    fn avisar(&self) {
++        if !self.estado.avisado.swap(true, Ordering::AcqRel) {
++            let b = [1u8];
++            unsafe {
++                abi::syscall3(
++                    abi::SYS_WRITE,
++                    self.estado.tuberia[1],
++                    b.as_ptr() as u64,
++                    1,
++                )
++            };
++        }
++    }
++
++    pub(crate) fn select(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
++        events.clear();
++        let fin = timeout.map(|t| Instant::now() + t);
++        loop {
++            // Entradas: la tubería y un fd (con o sin marca de escritura) por
++            // cada interés armado.
++            let mut lista: Vec<u32> = vec![self.estado.tuberia[0] as u32];
++            let mut de: Vec<(RawFd, bool)> = vec![(self.estado.tuberia[0], false)];
++            {
++                let regs = self.estado.registros.lock().unwrap();
++                for (&fd, r) in regs.iter() {
++                    if r.leer {
++                        lista.push(fd as u32);
++                        de.push((fd, false));
++                    }
++                    if r.escribir {
++                        lista.push(fd as u32 | abi::ESPERAR_ESCRITURA);
++                        de.push((fd, true));
++                    }
++                }
++            }
++            if lista.len() as u64 > abi::ESPERAR_MAX {
++                return Err(io::Error::new(
++                    io::ErrorKind::Other,
++                    "soso: demasiadas fuentes para SYS_ESPERAR",
++                ));
++            }
++            let plazo = match fin {
++                None => u64::MAX,
++                Some(fin) => {
++                    let quedan = fin.saturating_duration_since(Instant::now());
++                    // Redondeo hacia arriba: volver antes de tiempo sin nada
++                    // haría girar a quien espera un temporizador.
++                    let ms = quedan.as_micros().div_ceil(1000);
++                    ms.min(u64::MAX as u128 - 1) as u64
++                }
++            };
++            let n = res(unsafe {
++                abi::syscall3(
++                    abi::SYS_ESPERAR,
++                    lista.as_mut_ptr() as u64,
++                    lista.len() as u64,
++                    plazo,
++                )
++            })?;
++            if n == 0 {
++                return Ok(());
++            }
++            let mut avisados = false;
++            if lista[0] & abi::ESPERAR_LISTO != 0 {
++                avisados = true;
++                self.estado.avisado.store(false, Ordering::Release);
++                let mut b = [0u8; 64];
++                unsafe {
++                    abi::syscall3(
++                        abi::SYS_READ,
++                        self.estado.tuberia[0],
++                        b.as_mut_ptr() as u64,
++                        b.len() as u64,
++                    )
++                };
++                if let Some(token) = self.estado.despertar.lock().unwrap().take() {
++                    events.push(Event { token, leer: true, escribir: false });
++                }
++            }
++            {
++                let mut regs = self.estado.registros.lock().unwrap();
++                for (i, &(fd, escritura)) in de.iter().enumerate().skip(1) {
++                    if lista[i] & abi::ESPERAR_LISTO == 0 {
++                        continue;
++                    }
++                    // Pudo desregistrarse o desarmarse mientras se esperaba.
++                    let Some(r) = regs.get_mut(&fd) else { continue };
++                    let armado = if escritura { &mut r.escribir } else { &mut r.leer };
++                    if !*armado {
++                        continue;
++                    }
++                    *armado = false;
++                    match events.iter_mut().find(|e| e.token == r.token) {
++                        Some(e) => {
++                            e.leer |= !escritura;
++                            e.escribir |= escritura;
++                        }
++                        None => events.push(Event {
++                            token: r.token,
++                            leer: !escritura,
++                            escribir: escritura,
++                        }),
++                    }
++                }
++            }
++            if !events.is_empty() {
++                return Ok(());
++            }
++            // Sólo un aviso interno (registro nuevo, rearme): rehacer la lista
++            // y seguir esperando lo que quede de plazo.
++            if !avisados {
++                return Ok(());
++            }
++            if let Some(fin) = fin {
++                if Instant::now() >= fin {
++                    return Ok(());
++                }
++            }
++        }
++    }
++
++    pub(crate) fn register(&self, fd: RawFd, token: Token, intereses: Interest) -> io::Result<()> {
++        {
++            let mut regs = self.estado.registros.lock().unwrap();
++            if regs.contains_key(&fd) {
++                return Err(io::ErrorKind::AlreadyExists.into());
++            }
++            regs.insert(
++                fd,
++                Registro {
++                    token,
++                    intereses,
++                    leer: intereses.is_readable(),
++                    escribir: intereses.is_writable(),
++                },
++            );
++        }
++        self.avisar();
++        Ok(())
++    }
++
++    /// También es el rearme tras `WouldBlock`: vuelve a vigilar todo.
++    pub(crate) fn reregister(&self, fd: RawFd, token: Token, intereses: Interest) -> io::Result<()> {
++        {
++            let mut regs = self.estado.registros.lock().unwrap();
++            let r = regs.get_mut(&fd).ok_or(io::ErrorKind::NotFound)?;
++            let cambia = r.token != token
++                || r.intereses != intereses
++                || r.leer != intereses.is_readable()
++                || r.escribir != intereses.is_writable();
++            if !cambia {
++                return Ok(());
++            }
++            r.token = token;
++            r.intereses = intereses;
++            r.leer = intereses.is_readable();
++            r.escribir = intereses.is_writable();
++        }
++        self.avisar();
++        Ok(())
++    }
++
++    pub(crate) fn deregister(&self, fd: RawFd) -> io::Result<()> {
++        let quitado = self.estado.registros.lock().unwrap().remove(&fd);
++        if quitado.is_none() {
++            return Err(io::ErrorKind::NotFound.into());
++        }
++        self.avisar();
++        Ok(())
++    }
++
++    fn wake(&self, token: Token) -> io::Result<()> {
++        *self.estado.despertar.lock().unwrap() = Some(token);
++        self.avisar();
++        Ok(())
++    }
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct Event {
++    token: Token,
++    leer: bool,
++    escribir: bool,
++}
++
++pub(crate) type Events = Vec<Event>;
++
++pub(crate) mod event {
++    use std::fmt;
++
++    use super::Event;
++    use crate::Token;
++
++    pub(crate) fn token(event: &Event) -> Token {
++        event.token
++    }
++
++    pub(crate) fn is_readable(event: &Event) -> bool {
++        event.leer
++    }
++
++    pub(crate) fn is_writable(event: &Event) -> bool {
++        event.escribir
++    }
++
++    pub(crate) fn is_error(_: &Event) -> bool {
++        false
++    }
++
++    /// El kernel no distingue «cerrado» de «hay datos»: leer devolverá 0.
++    pub(crate) fn is_read_closed(_: &Event) -> bool {
++        false
++    }
++
++    pub(crate) fn is_write_closed(_: &Event) -> bool {
++        false
++    }
++
++    pub(crate) fn is_priority(_: &Event) -> bool {
++        false
++    }
++
++    pub(crate) fn is_aio(_: &Event) -> bool {
++        false
++    }
++
++    pub(crate) fn is_lio(_: &Event) -> bool {
++        false
++    }
++
++    pub(crate) fn debug_details(f: &mut fmt::Formatter<'_>, event: &Event) -> fmt::Result {
++        fmt::Debug::fmt(event, f)
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct Waker {
++    selector: Selector,
++    token: Token,
++}
++
++impl std::fmt::Debug for Selector {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Selector").field("tuberia", &self.estado.tuberia).finish()
++    }
++}
++
++impl Waker {
++    pub(crate) fn new(selector: &Selector, token: Token) -> io::Result<Waker> {
++        Ok(Waker { selector: selector.try_clone()?, token })
++    }
++
++    pub(crate) fn wake(&self) -> io::Result<()> {
++        self.selector.wake(self.token)
++    }
++}
++
++cfg_io_source! {
++    use crate::Registry;
++
++    struct Interno {
++        selector: Selector,
++        token: Token,
++        intereses: Interest,
++        fd: RawFd,
++    }
++
++    pub(crate) struct IoSourceState {
++        interno: Option<Box<Interno>>,
++    }
++
++    impl IoSourceState {
++        pub(crate) fn new() -> IoSourceState {
++            IoSourceState { interno: None }
++        }
++
++        pub(crate) fn do_io<T, F, R>(&self, f: F, io: &T) -> io::Result<R>
++        where
++            F: FnOnce(&T) -> io::Result<R>,
++        {
++            let r = f(io);
++            if let Err(e) = &r {
++                if e.kind() == io::ErrorKind::WouldBlock {
++                    if let Some(s) = &self.interno {
++                        s.selector.reregister(s.fd, s.token, s.intereses)?;
++                    }
++                }
++            }
++            r
++        }
++
++        pub(crate) fn register(
++            &mut self,
++            registry: &Registry,
++            token: Token,
++            intereses: Interest,
++            fd: RawFd,
++        ) -> io::Result<()> {
++            if self.interno.is_some() {
++                return Err(io::ErrorKind::AlreadyExists.into());
++            }
++            let selector = registry.selector().try_clone()?;
++            selector.register(fd, token, intereses)?;
++            self.interno = Some(Box::new(Interno { selector, token, intereses, fd }));
++            Ok(())
++        }
++
++        pub(crate) fn reregister(
++            &mut self,
++            registry: &Registry,
++            token: Token,
++            intereses: Interest,
++            fd: RawFd,
++        ) -> io::Result<()> {
++            let s = self.interno.as_mut().ok_or(io::ErrorKind::NotFound)?;
++            registry.selector().reregister(fd, token, intereses)?;
++            s.token = token;
++            s.intereses = intereses;
++            Ok(())
++        }
++
++        pub(crate) fn deregister(&mut self, registry: &Registry, fd: RawFd) -> io::Result<()> {
++            self.interno = None;
++            registry.selector().deregister(fd)
++        }
++    }
++
++    impl Drop for IoSourceState {
++        fn drop(&mut self) {
++            if let Some(s) = self.interno.take() {
++                let _ = s.selector.deregister(s.fd);
++            }
++        }
++    }
++}
++
++cfg_net! {
++    pub(crate) mod tcp {
++        use std::io;
++        use std::net::{self, SocketAddr};
++
++        pub(crate) fn accept(listener: &net::TcpListener) -> io::Result<(net::TcpStream, SocketAddr)> {
++            let (stream, addr) = listener.accept()?;
++            stream.set_nonblocking(true)?;
++            Ok((stream, addr))
++        }
++
++        /// Sin `listen` aparte: la std de soso liga y escucha a la vez.
++        pub(crate) fn bind(addr: SocketAddr) -> io::Result<net::TcpListener> {
++            let l = net::TcpListener::bind(addr)?;
++            l.set_nonblocking(true)?;
++            Ok(l)
++        }
++
++        /// **Bloquea** hasta que la conexión se establece (o vence el plazo
++        /// del kernel): soso no tiene `connect` no bloqueante. En 127.0.0.1
++        /// es inmediato.
++        pub(crate) fn connect(addr: SocketAddr) -> io::Result<net::TcpStream> {
++            let s = net::TcpStream::connect(addr)?;
++            s.set_nonblocking(true)?;
++            Ok(s)
++        }
++    }
++
++    pub(crate) mod udp {
++        use std::io;
++        use std::net::{self, SocketAddr};
++
++        pub fn bind(addr: SocketAddr) -> io::Result<net::UdpSocket> {
++            let s = net::UdpSocket::bind(addr)?;
++            s.set_nonblocking(true)?;
++            Ok(s)
++        }
++
++        pub(crate) fn only_v6(_: &net::UdpSocket) -> io::Result<bool> {
++            Ok(false)
++        }
++    }
++}

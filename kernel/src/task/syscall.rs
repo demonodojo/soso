@@ -398,6 +398,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_TCP_ADDRS => sys_tcp_addrs(a1, a2),
         abi::SYS_DUP => sys_dup(a1),
         abi::SYS_UDP_BIND => sys_udp_bind(a1),
+        abi::SYS_TCP_SHUTDOWN => sys_tcp_shutdown(a1),
         abi::SYS_UDP_SEND_TO => sys_udp_send_to(a1, a2, a3, a4),
         abi::SYS_UDP_RECV_FROM => sys_udp_recv_from(f, a1, a2, a3, a4),
         abi::SYS_SIGACTION => sys_sigaction(a1, a2, a3, a4),
@@ -3589,6 +3590,15 @@ fn sys_tcp_peer_pid(fd: u64) -> Result<u64, i64> {
         _ => Err(-abi::EBADF),
     })?;
     crate::net::tcp_peer_pid(slot)
+}
+
+/// `SYS_TCP_SHUTDOWN(fd)`.
+fn sys_tcp_shutdown(fd: u64) -> Result<u64, i64> {
+    let slot = with_fd(fd, |f| match f {
+        Fd::Tcp { slot } => Ok(*slot),
+        _ => Err(-abi::EBADF),
+    })?;
+    crate::net::tcp_shutdown_write(slot).map(|()| 0)
 }
 
 fn udp_slot(fd: u64) -> Result<usize, i64> {

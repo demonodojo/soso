@@ -1652,6 +1652,53 @@ pub fn ip_cmd(args: &[&str]) {
 /// volvería ya? Datos, fin de flujo o conexión pendiente. Un slot que no existe
 /// cuenta como listo; con el candado de red ocupado, como no listo (se vuelve a
 /// mirar en la pasada siguiente).
+/// `shutdown(Write)`: manda fin de flujo y deja seguir leyendo. En smoltcp es
+/// `close()` (FIN, la recepción sigue abierta); en loopback, la marca de fin.
+pub fn tcp_shutdown_write(slot: usize) -> Result<(), i64> {
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let mut n = net.lock();
+    let NetStack { sockets, user_tcp, .. } = &mut *n;
+    let e = user_tcp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+    if e.role != tcp_user::TcpRole::Connected || e.loop_listener {
+        return Err(-soso_abi::ENOTCONN);
+    }
+    if e.loopback {
+        if let Some(pair) = e.loop_pair {
+            loopback::fin_side(pair, e.loop_side);
+        }
+        return Ok(());
+    }
+    sockets.get_mut::<tcp::Socket>(e.handle).close();
+    Ok(())
+}
+
+/// ¿Escribir en `slot` volvería sin dormir? Conectando todavía, no: es lo que
+/// espera un `connect` no bloqueante. Cerrado o fallido, sí (daría error).
+pub fn tcp_escribible(slot: usize) -> bool {
+    let Some(net) = NET.get() else { return true };
+    let Some(n) = net.try_lock() else { return false };
+    let Some(entry) = n.user_tcp.entries.get(slot).and_then(|e| e.as_ref()) else {
+        return true;
+    };
+    if entry.closed {
+        return true;
+    }
+    if entry.loop_listener || entry.role == tcp_user::TcpRole::Listening {
+        return false;
+    }
+    if entry.loopback {
+        return match entry.loop_pair {
+            Some(pair) => loopback::escribible(pair, entry.loop_side),
+            None => true,
+        };
+    }
+    let s = n.sockets.get::<tcp::Socket>(entry.handle);
+    match s.state() {
+        tcp::State::SynSent | tcp::State::SynReceived => false,
+        _ => s.can_send() || !s.may_send(),
+    }
+}
+
 pub fn tcp_legible(slot: usize) -> bool {
     let Some(net) = NET.get() else { return true };
     let Some(n) = net.try_lock() else { return false };

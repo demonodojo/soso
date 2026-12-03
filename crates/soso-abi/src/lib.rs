@@ -188,6 +188,10 @@ pub const SYS_UDP_SEND_TO: u64 = 120;
 /// (`0` = no esperar, `EAGAIN`; `u64::MAX` = sin plazo; vencido = `EAGAIN`) y
 /// escribe el remitente en `io.origen`.
 pub const SYS_UDP_RECV_FROM: u64 = 121;
+/// `(fd)`: `shutdown(Write)` de un socket TCP conectado. El otro extremo lee
+/// lo pendiente y luego fin de flujo; este puede seguir leyendo. Escribir
+/// después da `EPIPE`. Syscall nuevo (no sube `ABI_VERSION`).
+pub const SYS_TCP_SHUTDOWN: u64 = 122;
 
 /// Entrada/salida de [`SYS_UDP_RECV_FROM`].
 #[derive(Clone, Copy, Default)]
@@ -202,8 +206,16 @@ pub struct UdpRecv {
 pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
 /// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.
 pub const ESPERAR_LISTO: u32 = 0x8000_0000;
-/// Máximo de entradas de `SYS_ESPERAR`.
-pub const ESPERAR_MAX: u64 = 64;
+/// Marca de entrada de `SYS_ESPERAR`: esperar a que **escribir** no se
+/// bloquee (hueco en el búfer, conexión establecida, o el otro extremo cerró y
+/// escribir daría error), en vez de a que haya algo que leer. Un kernel
+/// anterior la ve como un fd inexistente y la da por lista. Se pone junto al
+/// fd; para esperar las dos cosas, dos entradas.
+pub const ESPERAR_ESCRITURA: u32 = 0x4000_0000;
+/// Máximo de entradas de `SYS_ESPERAR`. Un selector como el de `mio` pone
+/// dos por socket (lectura y escritura): con 64 no cabían ni las 64 conexiones
+/// TCP del sistema.
+pub const ESPERAR_MAX: u64 = 256;
 /// Abre un pseudo-terminal: devuelve `(fd_maestro << 32) | ranura`.
 pub const SYS_PTY_OPEN: u64 = 98;
 /// Reserva memoria compartida (`len` alineado); devuelve `id`.

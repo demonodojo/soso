@@ -22,6 +22,10 @@ pub struct LoopPair {
     s2c_read: usize,
     closed_client: bool,
     closed_server: bool,
+    /// `shutdown(Write)`: ese lado no escribirá más, pero sigue leyendo. El
+    /// otro ve fin de flujo al vaciar; escribirle sigue valiendo.
+    fin_client: bool,
+    fin_server: bool,
     client_pid: u64,
     server_pid: u64,
 }
@@ -35,6 +39,8 @@ impl LoopPair {
             s2c_read: 0,
             closed_client: false,
             closed_server: false,
+            fin_client: false,
+            fin_server: false,
             client_pid: 0,
             server_pid: 0,
         }
@@ -181,8 +187,8 @@ pub fn try_write(
         return Err(-soso_abi::EBADF);
     };
     let closed = match side {
-        LoopSide::Client => pair.closed_server,
-        LoopSide::Server => pair.closed_client,
+        LoopSide::Client => pair.closed_server || pair.fin_client,
+        LoopSide::Server => pair.closed_client || pair.fin_server,
     };
     if closed {
         return Err(-soso_abi::EPIPE);
@@ -204,15 +210,26 @@ pub fn try_write(
     Ok(n as u64)
 }
 
-/// ¿El otro extremo ya llamó `close`?
+/// ¿El otro extremo ya no mandará más? (`close` o `shutdown(Write)`).
 pub fn peer_closed(pair_id: usize, side: LoopSide) -> bool {
     let st = LOOP.lock();
     let Some(pair) = st.pairs.get(pair_id).and_then(|p| p.as_ref()) else {
         return true;
     };
     match side {
-        LoopSide::Client => pair.closed_server,
-        LoopSide::Server => pair.closed_client,
+        LoopSide::Client => pair.closed_server || pair.fin_server,
+        LoopSide::Server => pair.closed_client || pair.fin_client,
+    }
+}
+
+/// `shutdown(Write)` de este lado.
+pub fn fin_side(pair_id: usize, side: LoopSide) {
+    let mut st = LOOP.lock();
+    if let Some(pair) = st.pairs.get_mut(pair_id).and_then(|p| p.as_mut()) {
+        match side {
+            LoopSide::Client => pair.fin_client = true,
+            LoopSide::Server => pair.fin_server = true,
+        }
     }
 }
 
@@ -225,8 +242,21 @@ pub fn legible(pair_id: usize, side: LoopSide) -> bool {
         return true;
     };
     match side {
-        LoopSide::Client => pair.s2c.len() > pair.s2c_read || pair.closed_server,
-        LoopSide::Server => pair.c2s.len() > pair.c2s_read || pair.closed_client,
+        LoopSide::Client => pair.s2c.len() > pair.s2c_read || pair.closed_server || pair.fin_server,
+        LoopSide::Server => pair.c2s.len() > pair.c2s_read || pair.closed_client || pair.fin_client,
+    }
+}
+
+/// ¿Escribir desde este lado volvería sin dormir? (hueco, o el otro cerró y
+/// daría `EPIPE`). Como `legible`, no espera al candado.
+pub fn escribible(pair_id: usize, side: LoopSide) -> bool {
+    let Some(st) = LOOP.try_lock() else { return false };
+    let Some(pair) = st.pairs.get(pair_id).and_then(|p| p.as_ref()) else {
+        return true;
+    };
+    match side {
+        LoopSide::Client => pair.closed_server || pair.fin_client || pair.c2s.len() < LOOPBACK_BUF,
+        LoopSide::Server => pair.closed_client || pair.fin_server || pair.s2c.len() < LOOPBACK_BUF,
     }
 }
 
