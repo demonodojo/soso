@@ -648,6 +648,30 @@ En la kernel-shell de emergencia (`soso>`) el comando es el mismo.
 
 Úsalo en placa para saber a qué IP conectar por SSH (`ssh -i target/soso_test_key soso@<ip>`).
 
+#### Red lenta: `bajar` e `ip rafaga`
+
+La última línea de `ip` dice cuánto puede mandar seguido el otro extremo:
+
+```text
+  ráfaga 64 → ventana TCP máx 65536 B
+```
+
+La **ráfaga** es cuántos paquetes caben en la cola de recepción de la tarjeta, y la ventana TCP que soso anuncia es ráfaga × 1460 B. Con ráfaga 1 la bajada no pasa de ~100 KB/s aunque la red sea rápida. Para medir:
+
+```sh
+bajar http://192.168.1.20:8000/grande.bin            # un GET y su velocidad
+bajar http://192.168.1.20:8000/grande.bin --veces 3  # varias veces
+```
+
+Sirve cualquier fichero de varios MB por **HTTP** (no HTTPS: mediría el cifrado), p. ej. `python3 -m http.server 8000` en otro equipo de la red. Si sale lento con ráfaga 1 o 2, `bajar` lo dice. Para probar otra ráfaga sin reiniciar:
+
+```sh
+ip rafaga 16      # deja mandar 16 paquetes seguidos (ventana ~23 KB)
+ip rafaga auto    # vuelve a la del driver
+```
+
+`ip rafaga` dura hasta el reinicio. Una ráfaga mayor que la cola real de la tarjeta puede perder paquetes: si `bajar` va peor o se corta, vuelve a `auto`. Cada cambio, y la ráfaga de la tarjeta al conectarse, queda en el registro del kernel (`net: …: ráfaga N → ventana TCP máx …`), también en `SOSOLOG.TXT` del USB live.
+
 ### ps — listar procesos
 
 ```sh

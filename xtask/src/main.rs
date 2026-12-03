@@ -987,6 +987,7 @@ pub(crate) fn build_user() -> bool {
         "ping",
         "dns",
         "tcpconn",
+        "bajar",
         "halt",
         "reboot",
         "soso-llm",

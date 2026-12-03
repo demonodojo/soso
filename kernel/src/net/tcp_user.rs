@@ -22,7 +22,7 @@ pub static REFERENCIAS: [core::sync::atomic::AtomicU32; MAX_USER_TCP] =
 fn primera_referencia(slot: usize) {
     REFERENCIAS[slot].store(1, core::sync::atomic::Ordering::Release);
 }
-const TCP_BUF: usize = 65536;
+pub const TCP_BUF: usize = 65536;
 
 /// Rango de puertos locales para conexiones salientes.
 const PUERTO_EFIMERO_MIN: u16 = 49152;

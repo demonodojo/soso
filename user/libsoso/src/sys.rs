@@ -462,6 +462,21 @@ pub fn net_medio_auto() -> i64 {
     syscall4(abi::SYS_NETCFG, abi::NETCFG_MEDIO_AUTO, 0, 0, 0)
 }
 
+/// Ráfaga de la tarjeta: `(del driver, en uso)`, 0 = sin límite. `Err` con un
+/// kernel anterior a 2026-12-03.
+pub fn net_rafaga() -> Result<(u32, u32), i64> {
+    let r = syscall4(abi::SYS_NETCFG, abi::NETCFG_RAFAGA_LEER, 0, 0, 0);
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(((r as u64 >> 32) as u32, r as u32))
+}
+
+/// `ip rafaga N` (0 = la del driver).
+pub fn net_fijar_rafaga(n: u64) -> i64 {
+    syscall4(abi::SYS_NETCFG, abi::NETCFG_RAFAGA, n, 0, 0)
+}
+
 /// ICMP Echo a `addr`. `timeout_ms == 0` → 1000 ms. Devuelve RTT en ms o -errno.
 pub fn ping(addr: [u8; 4], timeout_ms: u64) -> i64 {
     syscall4(

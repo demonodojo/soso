@@ -395,6 +395,46 @@ impl Device for NicDev {
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = self.caps_del_driver();
+        let forzada = RAFAGA_FORZADA.load(core::sync::atomic::Ordering::Relaxed);
+        if forzada != 0 {
+            caps.max_burst_size = Some(forzada);
+        }
+        caps
+    }
+}
+
+/// Ráfaga fijada con `ip rafaga N` (`SYS_NETCFG`/`NETCFG_RAFAGA`); 0 = la que
+/// declara el driver. smoltcp recorta la ventana TCP que anunciamos a
+/// ráfaga × MSS, así que esto decide cuánto puede tener el otro en vuelo.
+/// **Sólo se aplica al rehacer la `Interface`** (`net::rehacer_interfaz`):
+/// smoltcp copia las capacidades al crearla y no las vuelve a leer.
+pub static RAFAGA_FORZADA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl NicDev {
+    /// Nombre para el registro.
+    pub fn nombre(&self) -> &'static str {
+        match self {
+            NicDev::Ninguno => "ninguna",
+            #[cfg(feature = "drv-virtio-net")]
+            NicDev::Virtio(_) => "virtio-net",
+            #[cfg(feature = "drv-e1000e")]
+            NicDev::E1000e(_) => "e1000e",
+            #[cfg(feature = "drv-rtl8169")]
+            NicDev::Rtl8169(_) => "rtl8169",
+            #[cfg(feature = "lxdde")]
+            NicDev::LxE1000e(_) => "lx-e1000e",
+            #[cfg(feature = "lxdde")]
+            NicDev::LxWifi(_) => "lx-wifi",
+        }
+    }
+
+    /// Ráfaga que declara el driver (0 = sin límite).
+    pub fn rafaga_del_driver(&self) -> usize {
+        self.caps_del_driver().max_burst_size.unwrap_or(0)
+    }
+
+    fn caps_del_driver(&self) -> DeviceCapabilities {
         match self {
             NicDev::Ninguno => eth_caps(),
             #[cfg(feature = "drv-virtio-net")]

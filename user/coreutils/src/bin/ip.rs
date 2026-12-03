@@ -4,6 +4,9 @@
 //! - `ip estatica <a.b.c.d/p> [gw <ip>] [dns <ip>]`: dirección fija (se guarda en `/etc/red.conf`).
 //! - `ip dhcp`: vuelve a DHCP.
 //! - `ip medio auto`: suelta la preferencia por WiFi de `wifi connect`.
+//! - `ip rafaga N|auto`: cuántos paquetes seguidos se le dejan mandar al otro
+//!   extremo (la ventana TCP es ráfaga × 1460 B). Para diagnosticar una red
+//!   lenta: con ráfaga 1, la bajada no pasa de ~100 KB/s.
 
 #![no_std]
 #![no_main]
@@ -17,7 +20,8 @@ use libsoso::{abi, errno_str, println, sys};
 
 libsoso::entry!(main);
 
-const USO: &str = "uso: ip | ip estatica <a.b.c.d/p> [gw <ip>] [dns <ip>] | ip dhcp | ip medio auto";
+const USO: &str =
+    "uso: ip | ip estatica <a.b.c.d/p> [gw <ip>] [dns <ip>] | ip dhcp | ip medio auto | ip rafaga <N|auto>";
 
 fn main(args: &[String]) -> u8 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -29,6 +33,14 @@ fn main(args: &[String]) -> u8 {
         }
         ["dhcp"] => resultado(sys::net_dhcp()),
         ["medio", "auto"] => resultado(sys::net_medio_auto()),
+        ["rafaga", "auto"] => resultado(sys::net_fijar_rafaga(0)),
+        ["rafaga", n] => match n.parse::<u64>() {
+            Ok(n) if (1..=1024).contains(&n) => resultado(sys::net_fijar_rafaga(n)),
+            _ => {
+                println!("ip: la ráfaga va de 1 a 1024, o auto\n{USO}");
+                2
+            }
+        },
         _ => {
             println!("{USO}");
             2
@@ -124,5 +136,20 @@ fn mostrar() -> u8 {
     if det.flags & abi::NETDET_PREF_WIFI != 0 {
         println!("  medio: wifi elegido con wifi connect (`ip medio auto` lo suelta)");
     }
+    mostrar_rafaga();
     0
+}
+
+/// Ráfaga y ventana TCP. Un kernel anterior no la sabe dar: no se muestra.
+fn mostrar_rafaga() {
+    let Ok((driver, en_uso)) = sys::net_rafaga() else {
+        return;
+    };
+    let ventana = |r: u32| if r == 0 { 65536 } else { (r as usize * 1460).min(65536) };
+    let forzada = if en_uso != driver {
+        format!(" (forzada; el driver dice {driver}, `ip rafaga auto` la devuelve)")
+    } else {
+        String::new()
+    };
+    println!("  ráfaga {en_uso} → ventana TCP máx {} B{forzada}", ventana(en_uso));
 }

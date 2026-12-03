@@ -2403,6 +2403,14 @@ fn sys_netcfg(op: u64, ptr: u64, len: u64) -> Result<u64, i64> {
             crate::net::medio_auto()?;
             Ok(0)
         }
+        abi::NETCFG_RAFAGA_LEER => {
+            let (driver, en_uso) = crate::net::rafaga()?;
+            Ok(((driver as u64) << 32) | en_uso as u64)
+        }
+        abi::NETCFG_RAFAGA => {
+            crate::net::fijar_rafaga(ptr as usize)?;
+            Ok(0)
+        }
         _ => Err(-abi::EINVAL),
     }
 }

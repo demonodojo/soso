@@ -544,6 +544,12 @@ pub const NETCFG_ESTATICA: u64 = 1;
 pub const NETCFG_DHCP: u64 = 2;
 /// Suelta la preferencia por WiFi: el cable con enlace vuelve a mandar.
 pub const NETCFG_MEDIO_AUTO: u64 = 3;
+/// Lee la ráfaga de la tarjeta: devuelve `(del driver << 32) | en uso`
+/// (0 = sin límite). smoltcp recorta la ventana TCP que anunciamos a
+/// ráfaga × 1460 B. Op nueva (2026-12-03): un kernel anterior da `EINVAL`.
+pub const NETCFG_RAFAGA_LEER: u64 = 4;
+/// Fija la ráfaga (`ptr` = N; 0 = la del driver) y rehace la interfaz.
+pub const NETCFG_RAFAGA: u64 = 5;
 
 /// Cerrojo compartido: varios lectores a la vez, ningún escritor.
 pub const LOCK_SH: u64 = 1;

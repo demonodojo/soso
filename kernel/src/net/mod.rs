@@ -276,6 +276,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
     let mut config = Config::new(EthernetAddress(mac).into());
     config.random_seed = random_seed();
     let iface = Interface::new(config, &mut dev, now());
+    informar_rafaga(&dev);
 
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = Some(sockets.add(nuevo_socket_dhcp()));
@@ -435,7 +436,80 @@ fn cambiar_dispositivo(n: &mut NetStack, mac: [u8; 6], dev: NicDev, backend: Bac
     n.mac = mac;
     n.backend = backend;
     n.iface.set_hardware_addr(EthernetAddress(mac).into());
+    // La ráfaga (y con ella la ventana TCP) es de la tarjeta nueva, no de la
+    // que se montó al arrancar: sin esto, una pila montada sobre el WiFi
+    // (ráfaga 1) seguía anunciando un segmento después de pasar al cable.
+    rehacer_interfaz(n);
     NIC_REAL.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Segmento TCP sobre ethernet: 1514 − 14 − 20 − 20.
+const MSS_ETH: usize = 1460;
+
+/// Ventana TCP máxima que anunciaremos con esta ráfaga (0 = sin límite): la
+/// recorta smoltcp a ráfaga × MSS, y el búfer del socket a 64 KiB.
+fn ventana_max(rafaga: usize) -> usize {
+    let tope = tcp_user::TCP_BUF;
+    if rafaga == 0 { tope } else { (rafaga * MSS_ETH).min(tope) }
+}
+
+/// Deja en el registro (SOSOLOG en el USB) la ráfaga y la ventana de la
+/// tarjeta en uso: una ventana de pocos KB explica una red lenta (2026-12-03:
+/// 80 KB/s en QEMU con ráfaga 1).
+fn informar_rafaga(dev: &NicDev) {
+    let driver = dev.rafaga_del_driver();
+    let forzada = device::RAFAGA_FORZADA.load(core::sync::atomic::Ordering::Relaxed);
+    let efectiva = if forzada != 0 { forzada } else { driver };
+    let origen = if forzada != 0 { " (forzada con ip rafaga)" } else { "" };
+    klogln!(
+        "net: {}: ráfaga {efectiva}{origen} → ventana TCP máx {} B",
+        dev.nombre(),
+        ventana_max(efectiva)
+    );
+}
+
+/// Rehace la `Interface` de smoltcp con las capacidades actuales del
+/// dispositivo, conservando direcciones y rutas. Los sockets viven en el
+/// `SocketSet` y no se tocan; sólo se pierde la caché ARP.
+fn rehacer_interfaz(n: &mut NetStack) {
+    let mut config = Config::new(n.iface.hardware_addr());
+    config.random_seed = random_seed();
+    let mut nueva = Interface::new(config, &mut n.dev, now());
+    let addrs: Vec<IpCidr> = n.iface.ip_addrs().to_vec();
+    nueva.update_ip_addrs(|a| {
+        for c in addrs {
+            let _ = a.push(c);
+        }
+    });
+    let mut rutas = Vec::new();
+    n.iface.routes_mut().update(|v| rutas.extend(v.iter().copied()));
+    nueva.routes_mut().update(|v| {
+        for r in rutas {
+            let _ = v.push(r);
+        }
+    });
+    n.iface = nueva;
+    informar_rafaga(&n.dev);
+}
+
+/// `(ráfaga del driver, ráfaga en uso)` de la tarjeta actual.
+pub fn rafaga() -> Result<(usize, usize), i64> {
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let n = net.lock();
+    let driver = n.dev.rafaga_del_driver();
+    let forzada = device::RAFAGA_FORZADA.load(core::sync::atomic::Ordering::Relaxed);
+    Ok((driver, if forzada != 0 { forzada } else { driver }))
+}
+
+/// `ip rafaga N` (0 = la del driver). Rehace la interfaz para que valga ya.
+pub fn fijar_rafaga(rafaga: usize) -> Result<(), i64> {
+    if rafaga > 1024 {
+        return Err(-soso_abi::EINVAL);
+    }
+    device::RAFAGA_FORZADA.store(rafaga, core::sync::atomic::Ordering::Relaxed);
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    rehacer_interfaz(&mut net.lock());
+    Ok(())
 }
 
 /// Empieza (o reempieza) la búsqueda de lease. El socket DHCP vuelve a existir
