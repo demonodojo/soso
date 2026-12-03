@@ -747,6 +747,17 @@ pub fn handle_irq() {
     poll_hw(true);
 }
 
+/// Mete bytes en la entrada de la consola como si se hubieran tecleado: la
+/// respuesta del terminal a una consulta (`ESC [ 6 n`).
+pub fn inyectar(bytes: &[u8]) {
+    without_interrupts(|| {
+        let mut rx = RX.lock();
+        for &b in bytes {
+            rx.push(b);
+        }
+    });
+}
+
 pub fn read_byte() -> Option<u8> {
     without_interrupts(|| {
         let _poll = HW_POLL.lock();

@@ -10,6 +10,18 @@ fn celda_bytes() -> Int
 fn attr_inv() -> Int
     1
 
+fn attr_bold() -> Int
+    2
+
+fn attr_under() -> Int
+    4
+
+fn attr_dim() -> Int
+    8
+
+fn term_csi_max() -> Int
+    16
+
 fn col_default_fg() -> Int
     7
 
@@ -54,18 +66,42 @@ struct Term
     # Con eso `redimensionar` rehace las líneas lógicas al ancho nuevo.
     cont: Bytes
     hist_cont: Bytes
+    # CSI en curso: hubo dígitos en el parámetro actual, es privada (`?`) o
+    # lleva bytes intermedios (`CSI 0 SP q`, que no se ejecuta).
+    csi_hay: Int
+    privado: Int
+    csi_inter: Int
+    # Región de scroll (`CSI r`), filas inclusivas; `bot < 0` = hasta abajo.
+    top: Int
+    bot: Int
+    # Cursor y colores guardados por `ESC 7` / `CSI s` (`guardado < 0`: nada).
+    guardado: Int
+    g_fg: Int
+    g_bg: Int
+    g_attr: Int
+    # `CSI ? 25 l` esconde el cursor.
+    oculto: Int
+    # Respuesta a una consulta (`CSI 6n`) que el WM escribe en el PTY.
+    resp: Bytes
+    resp_n: Int
+    # Pantalla alternativa (`CSI ? 1049 h`): copia de la rejilla y cursor.
+    alt: Bytes
+    alt_activo: Int
+    alt_cursor: Int
 
 init Term(cols: Int, rows: Int) ! alloc
     csi = list_new[Int]()
     i = 0
-    while i < 8
+    while i < term_csi_max()
         _p = list_push(&mut csi, 0)
         i = i + 1
     hw = cols * celda_bytes()
     hist = bytes_new(term_hist_cap() * hw)
     Term(cols, rows, 0, col_default_fg(), col_default_bg(), 0, 0, 0, 0,
          csi, utf8_inicio(), -1, hist, cols, term_hist_cap(), 0, 0, 0,
-         bytes_ceros(max(rows, 1)), bytes_ceros(term_hist_cap()))
+         bytes_ceros(max(rows, 1)), bytes_ceros(term_hist_cap()),
+         0, 0, 0, 0, -1, -1, col_default_fg(), col_default_bg(), 0, 0,
+         bytes_new(32), 0, bytes_new(8), 0, 0)
 
 method Term.csi_param(&self, i: Int) -> Int
     list_get(&self.csi, i)
@@ -181,6 +217,56 @@ fn term_paleta_rgb(i: Int) -> Int
     else
         color_rgb(255, 255, 255)
 
+# Color `i` de la paleta de 256 de xterm: del 0 al 15 manda el tema; luego el
+# cubo 6×6×6 y 24 grises.
+fn term_nivel_cubo(n: Int) -> Int
+    if n == 0
+        0
+    else
+        55 + n * 40
+
+fn term_rgb(tema: Int, i: Int) -> Int
+    if i < 16
+        tema_term_rgb(tema, i)
+    elsif i < 232
+        n = i - 16
+        color_rgb(term_nivel_cubo(n / 36), term_nivel_cubo(mod_pos(n / 6, 6)), term_nivel_cubo(mod_pos(n, 6)))
+    else
+        g = 8 + 10 * (min(i, 255) - 232)
+        color_rgb(g, g, g)
+
+fn term_a_nivel(v: Int) -> Int
+    if v < 48
+        0
+    elsif v < 115
+        1
+    else
+        min((v - 35) / 40, 5)
+
+fn term_dist(a: Int, b: Int) -> Int
+    (a - b) * (a - b)
+
+# Índice de 256 más cercano a un color real (`38;2;r;g;b`): cubo o gris.
+fn term_rgb_a_256(r0: Int, g0: Int, b0: Int) -> Int
+    r = max(min(r0, 255), 0)
+    g = max(min(g0, 255), 0)
+    b = max(min(b0, 255), 0)
+    ri = term_a_nivel(r)
+    gi = term_a_nivel(g)
+    bi = term_a_nivel(b)
+    cubo = 16 + 36 * ri + 6 * gi + bi
+    dc = term_dist(r, term_nivel_cubo(ri)) + term_dist(g, term_nivel_cubo(gi)) + term_dist(b, term_nivel_cubo(bi))
+    media = (r + g + b) / 3
+    gi2 = 0
+    if media >= 8
+        gi2 = min((media - 8) / 10, 23)
+    gv = 8 + 10 * gi2
+    dg = term_dist(r, gv) + term_dist(g, gv) + term_dist(b, gv)
+    if dg < dc
+        232 + gi2
+    else
+        cubo
+
 fn term_escribir(ptr: Int, len: Int, w: Int, col: Int, row: Int, cp: Int, fg: Int, bg: Int, attr: Int) -> Int ! alloc
     if col >= 0
         if row >= 0
@@ -248,7 +334,7 @@ method Term.scroll(&mut self, ptr: Int, len: Int, w: Int, h: Int) -> Int ! alloc
     _h = self.hist_push(ptr, len, w, 0)
     row = 1
     while row < h
-        _cp = term_fila_copiar(ptr, len, w, row - 1, ptr, len, w, row, w)
+        _cp = term_fila_mover(ptr, len, w, row - 1, row)
         _m = self.marcar_fila(row - 1)
         _c = self.fijar_cont(row - 1, self.cont_de(row))
         row = row + 1
@@ -256,7 +342,7 @@ method Term.scroll(&mut self, ptr: Int, len: Int, w: Int, h: Int) -> Int ! alloc
     col = 0
     lr = h - 1
     while col < w
-        _t = term_escribir(ptr, len, w, col, lr, 32, col_default_fg(), col_default_bg(), 0)
+        _t = term_escribir(ptr, len, w, col, lr, 32, col_default_fg(), self.bg, 0)
         col = col + 1
     _ml = self.marcar_fila(lr)
     0
@@ -407,52 +493,123 @@ method Term.redimensionar(&mut self, ptr: Int, len: Int, ow: Int, oh: Int, nw0: 
     self.cursor = term_pack_cursor(ncc, ncr - ini)
     self.wrap = nwrap
     self.dirty = -1
+    # La región y la pantalla guardada eran del tamaño viejo.
+    self.top = 0
+    self.bot = -1
+    self.alt_activo = 0
     newb
 
 method Term.nueva_linea(&mut self, ptr: Int, len: Int, w: Int, h: Int, col: Int, row: Int) -> Int ! alloc
-    nr = row + 1
-    if nr >= h
-        _s = self.scroll(ptr, len, w, h)
-    if nr >= h
-        nr = h - 1
+    nr = self.bajar_fila(ptr, len, w, h, row)
     self.cursor = term_pack_cursor(0, nr)
     _c = self.fijar_cont(nr, 0)
     0
 
+# Región de scroll efectiva: `top` y `bot` inclusivos dentro de `0..h`.
+method Term.region_bot(&self, h: Int) -> Int
+    if self.bot < 0 || self.bot >= h
+        h - 1
+    else
+        self.bot
+
+method Term.region_top(&self, h: Int) -> Int
+    min(max(self.top, 0), self.region_bot(h))
+
+# Baja una fila desde `row` y devuelve la nueva. En la última fila de la
+# región la desplaza; si la región es la pantalla entera, la fila que sale
+# va al historial (salvo en la pantalla alternativa).
+method Term.bajar_fila(&mut self, ptr: Int, len: Int, w: Int, h: Int, row: Int) -> Int ! alloc
+    top = self.region_top(h)
+    bot = self.region_bot(h)
+    if row == bot
+        if top == 0 && bot == h - 1 && self.alt_activo == 0
+            _s = self.scroll(ptr, len, w, h)
+        else
+            _r = self.desplazar(ptr, len, w, top, bot, 1, 1)
+        row
+    elsif row + 1 < h
+        row + 1
+    else
+        row
+
+# Copia la fila `src` sobre `dst` entera (texto, colores y estilo).
+fn term_fila_mover(ptr: Int, len: Int, w: Int, dst: Int, src: Int) -> Int ! alloc
+    v = bytes_view_mem(ptr, len)
+    bytes_copy(v, term_idx(w, 0, dst), v, term_idx(w, 0, src), w * celda_bytes())
+    0
+
+# Desplaza las filas `top..=bot` `n` posiciones (hacia arriba si `arriba`) y
+# deja en blanco, con el fondo actual, las que entran.
+method Term.desplazar(&mut self, ptr: Int, len: Int, w: Int, top: Int, bot: Int, n0: Int, arriba: Int) -> Int ! alloc
+    if top <= bot
+        n = min(max(n0, 1), bot - top + 1)
+        if arriba != 0
+            r = top
+            while r + n <= bot
+                _m = term_fila_mover(ptr, len, w, r, r + n)
+                _c = self.fijar_cont(r, self.cont_de(r + n))
+                r = r + 1
+            while r <= bot
+                _b = self.borrar_celdas(ptr, len, w, r, 0, w)
+                _c = self.fijar_cont(r, 0)
+                r = r + 1
+        else
+            r = bot
+            while r - n >= top
+                _m = term_fila_mover(ptr, len, w, r, r - n)
+                _c = self.fijar_cont(r, self.cont_de(r - n))
+                r = r - 1
+            while r >= top
+                _b = self.borrar_celdas(ptr, len, w, r, 0, w)
+                _c = self.fijar_cont(r, 0)
+                r = r - 1
+        f = top
+        while f <= bot
+            _mf = self.marcar_fila(f)
+            f = f + 1
+    0
+
+# Borra las celdas `c0..c1` de `row` con el fondo actual (como xterm: una
+# barra de color se pinta con `ESC[44m ESC[K`).
+method Term.borrar_celdas(&mut self, ptr: Int, len: Int, w: Int, row: Int, c0: Int, c1: Int) -> Int ! alloc
+    c = max(c0, 0)
+    fin = min(c1, w)
+    while c < fin
+        _t = term_escribir(ptr, len, w, c, row, 32, col_default_fg(), self.bg, 0)
+        c = c + 1
+    _m = self.marcar_fila(row)
+    0
+
 method Term.borrar_linea(&mut self, ptr: Int, len: Int, w: Int, h: Int, row: Int, mode: Int) -> Int ! alloc
     if mode == 0
-        c = term_cursor_col(self.cursor)
-        while c < w
-            _t = term_escribir(ptr, len, w, c, row, 32, col_default_fg(), col_default_bg(), 0)
-            c = c + 1
-        _m = self.marcar_fila(row)
+        _b = self.borrar_celdas(ptr, len, w, row, term_cursor_col(self.cursor), w)
     if mode == 1
-        c = 0
-        while c < w
-            _t = term_escribir(ptr, len, w, c, row, 32, col_default_fg(), col_default_bg(), 0)
-            c = c + 1
-        _m = self.marcar_fila(row)
+        _b = self.borrar_celdas(ptr, len, w, row, 0, term_cursor_col(self.cursor) + 1)
     if mode >= 2
-        r = 0
-        while r < h
-            c = 0
-            while c < w
-                _t = term_escribir(ptr, len, w, c, r, 32, col_default_fg(), col_default_bg(), 0)
-                c = c + 1
-            _m = self.marcar_fila(r)
-            r = r + 1
+        if mode == 2 && row >= 0
+            _b = self.borrar_celdas(ptr, len, w, row, 0, w)
+        else
+            r = 0
+            while r < h
+                _b = self.borrar_celdas(ptr, len, w, r, 0, w)
+                r = r + 1
     0
 
 method Term.borrar_pantalla(&mut self, ptr: Int, len: Int, w: Int, h: Int, mode: Int) -> Int ! alloc
     if mode == 0
         r = term_cursor_row(self.cursor)
         _b = self.borrar_linea(ptr, len, w, h, r, 0)
+        f = r + 1
+        while f < h
+            _bf = self.borrar_celdas(ptr, len, w, f, 0, w)
+            f = f + 1
     if mode == 1
         r = term_cursor_row(self.cursor)
-        c = 0
-        while c <= r
-            _b = self.borrar_linea(ptr, len, w, h, c, 1)
-            c = c + 1
+        f = 0
+        while f < r
+            _bf = self.borrar_celdas(ptr, len, w, f, 0, w)
+            f = f + 1
+        _b = self.borrar_linea(ptr, len, w, h, r, 1)
     if mode >= 2
         _l = self.limpiar_pantalla(ptr, len, w, h)
     0
@@ -462,6 +619,16 @@ method Term.csi_color(&mut self, p: Int) -> Int
         self.fg = col_default_fg()
         self.bg = col_default_bg()
         self.attr = 0
+    if p == 1
+        self.attr = self.attr | attr_bold()
+    if p == 2
+        self.attr = self.attr | attr_dim()
+    if p == 4 || p == 21
+        self.attr = self.attr | attr_under()
+    if p == 22
+        self.attr = self.attr & (255 - attr_bold() - attr_dim())
+    if p == 24
+        self.attr = self.attr & (255 - attr_under())
     if p == 7
         self.attr = self.attr | attr_inv()
     if p == 27
@@ -484,104 +651,288 @@ method Term.csi_color(&mut self, p: Int) -> Int
             self.fg = p - 30
     0
 
+# Parámetro `i` de la CSI, o `def` si no se dio o vale 0.
+method Term.p(&self, i: Int, def: Int) -> Int
+    v = 0
+    if i < self.csi_n
+        v = self.csi_param(i)
+    if v == 0
+        def
+    else
+        v
+
+# Parámetro `i` tal cual (0 incluido), o -1 si no se dio.
+method Term.crudo(&self, i: Int) -> Int
+    if i < self.csi_n
+        self.csi_param(i)
+    else
+        -1
+
+method Term.cerrar_param(&mut self) -> Int
+    n = self.csi_n
+    if n < term_csi_max()
+        _p = self.set_csi_param(n, self.csi_cur)
+        self.csi_n = n + 1
+    self.csi_cur = 0
+    self.csi_hay = 0
+    0
+
+method Term.responder(&mut self, b: Int) -> Int
+    if self.resp_n < bytes_len(self.resp)
+        _s = bytes_set_u8(self.resp, self.resp_n, u8(b))
+        self.resp_n = self.resp_n + 1
+    0
+
+method Term.resp_byte(&self, i: Int) -> Int
+    bytes_get_u8(self.resp, i)
+
+method Term.responder_num(&mut self, v: Int) -> Int
+    if v >= 10
+        _a = self.responder_num(v / 10)
+    self.responder(48 + mod_pos(v, 10))
+
+method Term.guardar_cursor(&mut self) -> Int
+    self.guardado = self.cursor
+    self.g_fg = self.fg
+    self.g_bg = self.bg
+    self.g_attr = self.attr
+    0
+
+method Term.restaurar_cursor(&mut self, w: Int, h: Int) -> Int
+    if self.guardado >= 0
+        c = min(term_cursor_col(self.guardado), w - 1)
+        r = min(term_cursor_row(self.guardado), h - 1)
+        self.cursor = term_pack_cursor(c, r)
+        self.fg = self.g_fg
+        self.bg = self.g_bg
+        self.attr = self.g_attr
+    self.wrap = 0
+    0
+
+# `CSI ? 47/1047/1049 h|l`: entrar en la pantalla alternativa guarda la
+# rejilla y el cursor; salir los devuelve. Los programas de pantalla
+# completa ya no dejan su última imagen encima del shell.
+method Term.pantalla_alt(&mut self, ptr: Int, len: Int, w: Int, h: Int, activar: Int) -> Int ! alloc
+    if activar != 0
+        if self.alt_activo == 0
+            self.alt = bytes_new(len)
+            av = bytes_view_mem(ptr, len)
+            bytes_copy(self.alt, 0, av, 0, len)
+            self.alt_cursor = self.cursor
+            self.alt_activo = 1
+            _l = self.limpiar_pantalla(ptr, len, w, h)
+    else
+        if self.alt_activo != 0
+            self.alt_activo = 0
+            if bytes_len(self.alt) == len
+                av = bytes_view_mem(ptr, len)
+                bytes_copy(av, 0, self.alt, 0, len)
+                self.cursor = self.alt_cursor
+                self.dirty = -1
+    0
+
+# SGR (`CSI … m`), con 256 colores (`38;5;N`) y color real (`38;2;R;G;B`,
+# aproximado al más cercano de la paleta).
+method Term.sgr(&mut self) -> Int
+    n = self.csi_n
+    if n == 0
+        _r = self.csi_color(0)
+    i = 0
+    while i < n
+        v = self.csi_param(i)
+        if (v == 38 || v == 48) && i + 1 < n
+            modo = self.csi_param(i + 1)
+            c = -1
+            if modo == 5 && i + 2 < n
+                c = min(self.csi_param(i + 2), 255)
+                i = i + 3
+            elsif modo == 2 && i + 4 < n
+                c = term_rgb_a_256(self.csi_param(i + 2), self.csi_param(i + 3), self.csi_param(i + 4))
+                i = i + 5
+            else
+                i = i + 2
+            if c >= 0
+                if v == 38
+                    self.fg = c
+                else
+                    self.bg = c
+        else
+            _c = self.csi_color(v)
+            i = i + 1
+    0
+
 method Term.csi_fin(&mut self, ptr: Int, len: Int, w: Int, h: Int, cmd: Int) -> Int ! alloc
-    # Secuencia privada (`ESC [ ? …`: cursor visible, pantalla alternativa):
-    # se consume entera sin pintar nada.
-    if self.mode == 3
-        self.csi_n = 0
-        self.mode = 0
+    # Privadas (`ESC [ ? …`): cursor visible y pantalla alternativa.
+    if self.privado != 0
+        if cmd == 104 || cmd == 108
+            activar = 0
+            if cmd == 104
+                activar = 1
+            i = 0
+            while i < max(self.csi_n, 1)
+                v = self.crudo(i)
+                if v == 25
+                    self.oculto = 1 - activar
+                    _m = self.marcar_fila(term_cursor_row(self.cursor))
+                if v == 47 || v == 1047 || v == 1049
+                    _a = self.pantalla_alt(ptr, len, w, h, activar)
+                i = i + 1
         return 0
     # Los colores (`m`) no mueven el cursor ni cancelan el salto pendiente:
     # `ls` en color cierra cada nombre con `ESC [ 0 m`.
     if cmd != 109
         self.wrap = 0
-    if cmd == 72
-        if self.csi_n >= 2
-            self.cursor = term_pack_cursor(self.csi_param(1) - 1, self.csi_param(0) - 1)
-        if self.csi_n < 2
-            self.cursor = 0
-    if cmd == 102
-        if self.csi_n >= 2
-            self.cursor = term_pack_cursor(self.csi_param(1) - 1, self.csi_param(0) - 1)
-        if self.csi_n < 2
-            self.cursor = 0
+    pos = self.cursor
+    col = term_cursor_col(pos)
+    row = term_cursor_row(pos)
+    if cmd == 72 || cmd == 102
+        self.cursor = term_pack_cursor(min(self.p(1, 1) - 1, w - 1), min(self.p(0, 1) - 1, h - 1))
     if cmd == 74
-        m = 0
-        if self.csi_n >= 1
-            m = self.csi_param(0)
-        _b = self.borrar_pantalla(ptr, len, w, h, m)
+        _b = self.borrar_pantalla(ptr, len, w, h, max(self.crudo(0), 0))
     if cmd == 75
-        m = 0
-        if self.csi_n >= 1
-            m = self.csi_param(0)
-        r = term_cursor_row(self.cursor)
-        _b = self.borrar_linea(ptr, len, w, h, r, m)
+        _b = self.borrar_linea(ptr, len, w, h, row, max(self.crudo(0), 0))
     if cmd == 65
-        n = 1
-        if self.csi_n >= 1
-            n = self.csi_param(0)
-        pos = self.cursor
-        row = max(0, term_cursor_row(pos) - n)
-        self.cursor = term_pack_cursor(term_cursor_col(pos), row)
+        self.cursor = term_pack_cursor(col, max(0, row - self.p(0, 1)))
     if cmd == 66
-        n = 1
-        if self.csi_n >= 1
-            n = self.csi_param(0)
-        pos = self.cursor
-        row = min(h - 1, term_cursor_row(pos) + n)
-        self.cursor = term_pack_cursor(term_cursor_col(pos), row)
+        self.cursor = term_pack_cursor(col, min(h - 1, row + self.p(0, 1)))
     if cmd == 67
-        n = 1
-        if self.csi_n >= 1
-            n = self.csi_param(0)
-        pos = self.cursor
-        col = min(w - 1, term_cursor_col(pos) + n)
-        self.cursor = term_pack_cursor(col, term_cursor_row(pos))
+        self.cursor = term_pack_cursor(min(w - 1, col + self.p(0, 1)), row)
     if cmd == 68
-        n = 1
-        if self.csi_n >= 1
-            n = self.csi_param(0)
-        pos = self.cursor
-        col = max(0, term_cursor_col(pos) - n)
-        self.cursor = term_pack_cursor(col, term_cursor_row(pos))
+        self.cursor = term_pack_cursor(max(0, col - self.p(0, 1)), row)
+    # E / F: N líneas abajo / arriba, a la columna 0.
+    if cmd == 69
+        self.cursor = term_pack_cursor(0, min(h - 1, row + self.p(0, 1)))
+    if cmd == 70
+        self.cursor = term_pack_cursor(0, max(0, row - self.p(0, 1)))
+    # G: columna; d: fila.
+    if cmd == 71
+        self.cursor = term_pack_cursor(min(self.p(0, 1) - 1, w - 1), row)
+    if cmd == 100
+        self.cursor = term_pack_cursor(col, min(self.p(0, 1) - 1, h - 1))
+    # X: borra N caracteres; @ / P: inserta / borra N caracteres.
+    if cmd == 88
+        _b = self.borrar_celdas(ptr, len, w, row, col, col + self.p(0, 1))
+    if cmd == 64 || cmd == 80
+        n = min(self.p(0, 1), w - col)
+        v = bytes_view_mem(ptr, len)
+        cb = celda_bytes()
+        resto = w - col - n
+        if resto > 0
+            if cmd == 64
+                bytes_copy(v, term_idx(w, col + n, row), v, term_idx(w, col, row), resto * cb)
+            else
+                bytes_copy(v, term_idx(w, col, row), v, term_idx(w, col + n, row), resto * cb)
+        if cmd == 64
+            _b = self.borrar_celdas(ptr, len, w, row, col, col + n)
+        else
+            _b = self.borrar_celdas(ptr, len, w, row, w - n, w)
+    # L / M: inserta / borra N líneas en el cursor, dentro de la región.
+    if cmd == 76 || cmd == 77
+        top = self.region_top(h)
+        bot = self.region_bot(h)
+        if row >= top && row <= bot
+            arriba = 0
+            if cmd == 77
+                arriba = 1
+            _d = self.desplazar(ptr, len, w, row, bot, self.p(0, 1), arriba)
+            self.cursor = term_pack_cursor(0, row)
+    # S / T: desplaza la región N líneas arriba / abajo.
+    if cmd == 83 || cmd == 84
+        arriba = 0
+        if cmd == 83
+            arriba = 1
+        _d = self.desplazar(ptr, len, w, self.region_top(h), self.region_bot(h), self.p(0, 1), arriba)
+    # r: región de scroll; lleva el cursor al origen.
+    if cmd == 114
+        top = self.p(0, 1) - 1
+        bot = min(self.p(1, h) - 1, h - 1)
+        if top < bot
+            self.top = top
+            self.bot = bot
+            if bot == h - 1
+                self.bot = -1
+            self.cursor = 0
+    if cmd == 115
+        _g = self.guardar_cursor()
+    if cmd == 117
+        _r = self.restaurar_cursor(w, h)
+    # n: 6 = posición del cursor (`ESC [ fila ; col R`), 5 = estado.
+    if cmd == 110
+        if self.crudo(0) == 6
+            _a = self.responder(27)
+            _b = self.responder(91)
+            _f = self.responder_num(row + 1)
+            _s = self.responder(59)
+            _c = self.responder_num(col + 1)
+            _r = self.responder(82)
+        if self.crudo(0) == 5
+            _a = self.responder(27)
+            _b = self.responder(91)
+            _z = self.responder(48)
+            _n = self.responder(110)
+    # c: identidad (VT102, `ESC [ ? 6 c`).
+    if cmd == 99 && max(self.crudo(0), 0) == 0
+        _a = self.responder(27)
+        _b = self.responder(91)
+        _q = self.responder(63)
+        _s = self.responder(54)
+        _c = self.responder(99)
     if cmd == 109
-        i = 0
-        n = self.csi_n
-        if n == 0
-            _z = self.set_csi_param(0, 0)
-            n = 1
-        while i < n
-            _p = self.csi_color(self.csi_param(i))
-            i = i + 1
-    self.csi_n = 0
-    self.mode = 0
+        _m = self.sgr()
     0
 
 method Term.csi_byte(&mut self, ptr: Int, len: Int, w: Int, h: Int, b: Int) -> Int ! alloc
-    if b >= 48
-        if b <= 57
-            cur = self.csi_cur
-            if cur == 0
-                cur = b - 48
-            else
-                cur = cur * 10 + (b - 48)
-            self.csi_cur = cur
-        elsif b >= 60 && b <= 63
-            self.mode = 3
-        elsif b < 64
-            0
-        else
-            if b == 59
-                n = self.csi_n
-                _p = self.set_csi_param(n, self.csi_cur)
-                self.csi_n = n + 1
-                self.csi_cur = 0
-            else
-                n = self.csi_n
-                if self.csi_cur > 0
-                    _p = self.set_csi_param(n, self.csi_cur)
-                    self.csi_n = n + 1
-                _f = self.csi_fin(ptr, len, w, h, b)
+    if b >= 48 && b <= 57
+        self.csi_cur = min(self.csi_cur * 10 + (b - 48), 65535)
+        self.csi_hay = 1
+    elsif b == 59 || b == 58
+        _c = self.cerrar_param()
+    elsif b >= 60 && b <= 63
+        self.privado = 1
+    elsif b >= 32 && b <= 47
+        self.csi_inter = 1
+    elsif b == 27
+        self.mode = 1
+    elsif b >= 64 && b <= 126
+        if self.csi_hay != 0 || self.csi_n > 0
+            _c = self.cerrar_param()
+        self.mode = 0
+        if self.csi_inter == 0
+            _f = self.csi_fin(ptr, len, w, h, b)
+    0
+
+# `ESC x` sin `[`: 7/8 guardar y restaurar cursor, D bajar, E línea nueva,
+# M subir (con scroll hacia abajo en la primera fila de la región), c reinicio.
+method Term.esc_simple(&mut self, ptr: Int, len: Int, w: Int, h: Int, b: Int) -> Int ! alloc
+    pos = self.cursor
+    col = term_cursor_col(pos)
+    row = term_cursor_row(pos)
+    if b == 55
+        _g = self.guardar_cursor()
+    if b == 56
+        _r = self.restaurar_cursor(w, h)
+    if b == 68
+        self.wrap = 0
+        self.cursor = term_pack_cursor(col, self.bajar_fila(ptr, len, w, h, row))
+    if b == 69
+        _n = self.nueva_linea(ptr, len, w, h, col, row)
+        self.wrap = 0
+    if b == 77
+        self.wrap = 0
+        top = self.region_top(h)
+        if row == top
+            _d = self.desplazar(ptr, len, w, top, self.region_bot(h), 1, 0)
+        elsif row > 0
+            self.cursor = term_pack_cursor(col, row - 1)
+    if b == 99
+        self.fg = col_default_fg()
+        self.bg = col_default_bg()
+        self.attr = 0
+        self.top = 0
+        self.bot = -1
+        self.oculto = 0
+        self.guardado = -1
+        _l = self.limpiar_pantalla(ptr, len, w, h)
     0
 
 method Term.put_cp(&mut self, ptr: Int, len: Int, w: Int, h: Int, cp: Int) -> Int ! alloc
@@ -618,7 +969,12 @@ method Term.put_cp(&mut self, ptr: Int, len: Int, w: Int, h: Int, cp: Int) -> In
     if cp == 9
         nc = min(col + 8 - mod_pos(col, 8), w - 1)
         self.cursor = term_pack_cursor(nc, row)
+    if cp == 11 || cp == 12
+        _n = self.nueva_linea(ptr, len, w, h, col, row)
     imprimible = 1
+    # BEL, SO/SI y demás controles no se pintan.
+    if cp < 32
+        imprimible = 0
     if cp == 10
         imprimible = 0
     if cp == 13
@@ -674,12 +1030,39 @@ method Term.feed_byte(&mut self, ptr: Int, len: Int, w: Int, h: Int, byte: Int) 
                         _p = self.put_cp(ptr, len, w, h, cp)
                         self.utf8 = utf8_inicio()
     elsif self.mode == 1
+        # Tras ESC: `[` abre una CSI; `] P _ ^ X` una cadena (título de
+        # ventana, OSC…) que se traga hasta BEL o `ESC \`; `( ) # %…` llevan un
+        # byte más (juego de caracteres). Antes la cadena salía como texto.
         if byte == 91
             self.mode = 2
             self.csi_n = 0
             self.csi_cur = 0
+            self.csi_hay = 0
+            self.privado = 0
+            self.csi_inter = 0
+        elsif byte == 93 || byte == 80 || byte == 95 || byte == 94 || byte == 88
+            self.mode = 4
+        elsif byte == 40 || byte == 41 || byte == 42 || byte == 43 || byte == 35 || byte == 37 || byte == 32
+            self.mode = 6
+        elsif byte == 27
+            self.mode = 1
         else
             self.mode = 0
+            _e = self.esc_simple(ptr, len, w, h, byte)
+    elsif self.mode == 4
+        if byte == 7
+            self.mode = 0
+        elsif byte == 27
+            self.mode = 5
+    elsif self.mode == 5
+        # `ESC \` cierra la cadena; cualquier otra cosa también: mejor perder
+        # una secuencia que tragarse el resto de la salida.
+        if byte == 27
+            self.mode = 5
+        else
+            self.mode = 0
+    elsif self.mode == 6
+        self.mode = 0
     else
         _e = self.csi_byte(ptr, len, w, h, byte)
     0
@@ -713,15 +1096,24 @@ method Term.pintar(&mut self, grid: Int, glen: Int, cols: Int, rows: Int, psf: I
                 cp = term_leer_cp(grid, glen, cols, col, row)
                 fg = term_leer_fg(grid, glen, cols, col, row)
                 bg_i = term_leer_bg(grid, glen, cols, col, row)
-                if (term_leer_attr(grid, glen, cols, col, row) & attr_inv()) != 0
-                    t = fg
-                    fg = bg_i
-                    bg_i = t
-                rgb_fg = tema_term_rgb(tema, fg)
-                rgb_bg = tema_term_rgb(tema, bg_i)
+                at = term_leer_attr(grid, glen, cols, col, row)
+                # Negrita = color brillante, como los terminales de 16 colores.
+                if (at & attr_bold()) != 0 && fg < 8
+                    fg = fg + 8
+                rgb_fg = term_rgb(tema, fg)
+                rgb_bg = term_rgb(tema, bg_i)
+                if (at & attr_dim()) != 0
+                    rgb_fg = color_rgb(u8(u32_b2(rgb_fg)) / 2 + u8(u32_b2(rgb_bg)) / 2, u8(u32_b1(rgb_fg)) / 2 + u8(u32_b1(rgb_bg)) / 2, u8(u32_b0(rgb_fg)) / 2 + u8(u32_b0(rgb_bg)) / 2)
+                if (at & attr_inv()) != 0
+                    t = rgb_fg
+                    rgb_fg = rgb_bg
+                    rgb_bg = t
                 px = ox + col * gw
                 py = oy + row * gh
                 _f = fuente_dibujar(psf, psflen, compos, clen, stride, bpp, fmt, cp, rgb_fg, rgb_bg, px, py)
+                if (at & attr_under()) != 0
+                    gr = max(gh / 12, 1)
+                    _u = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, px, py + gh - gr, px + gw, py + gh, rgb_fg)
                 col = col + 1
                 if px + gw >= stride
                     col = cols
@@ -744,6 +1136,8 @@ method Term.pintar(&mut self, grid: Int, glen: Int, cols: Int, rows: Int, psf: I
         if cr >= dr
             if cr <= dh
                 pinta_c = 1
+    if self.oculto != 0
+        pinta_c = 0
     if pinta_c != 0
         cx = ox + cc * gw
         cy = oy + cr * gh

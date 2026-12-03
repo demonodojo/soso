@@ -4937,6 +4937,10 @@ fn wm_slot_atender_term(st: &mut Estado, i: Int, compos: Int, clen: Int, stride:
                     ch = bytes_get_u8(b, j)
                     _f = st.tab.term_feed_byte(i, grid, glen, cols, rows, ch)
                     j = j + 1
+                rn = st.tab.term_resp_n(i)
+                if rn > 0
+                    _wr = write_fd(fd, st.tab.term_resp_ptr(i), rn)
+                    _rv = st.tab.term_resp_vaciar(i)
                 pos = st.tab.term_cursor(i)
                 _a = st.tab.set_term_pos(i, pos)
                 # El cursor se mueve también sin escribir (CSI): su fila vieja

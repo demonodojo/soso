@@ -575,6 +575,36 @@ cat hola.txt /etc/motd    # varios ficheros seguidos
 echo hola mundo
 ```
 
+### printf — imprimir con formato y secuencias de escape
+
+```sh
+printf 'hola\n'                          # sin salto final salvo que lo pidas
+printf '%s tiene %s ficheros\n' /etc 12
+printf '\e[1;31mrojo en negrita\e[0m\n'   # \e = ESC: colores del terminal
+```
+
+Escapes: `\n \t \r \a \b \\ \e`, octal (`\033`) y hexadecimal (`\x1b`).
+Conversiones: `%s`, `%d`, `%c`, `%b` (argumento con escapes) y `%%`; anchura y
+banderas se ignoran. Si sobran argumentos, el formato se repite.
+
+### Colores y secuencias del terminal
+
+La consola de la pantalla y la terminal del escritorio entienden las
+secuencias de xterm que usan los programas habituales:
+
+- Colores: los 16 ANSI (`30–37`, `90–97` y sus fondos), los 256 de xterm
+  (`38;5;N`) y color real (`38;2;R;G;B`, que se aproxima al más cercano de los
+  256). Negrita (`1`, que aclara el color), tenue (`2`), subrayado (`4`) e
+  inverso (`7`).
+- Cursor: moverlo (`H A B C D E F G d`), guardarlo y recuperarlo (`ESC 7`/`ESC
+  8`, `CSI s`/`u`), esconderlo (`?25l`).
+- Edición: borrar pantalla y línea (`J K`, con el color de fondo actual),
+  borrar, insertar y quitar caracteres (`X @ P`) y líneas (`L M`), región de
+  scroll (`r`) y pantalla alternativa (`?1049h`).
+- Consultas: `ESC[6n` contesta con la posición del cursor.
+
+Los títulos de ventana (`ESC ] … BEL`) se ignoran en vez de salir como texto.
+
 ### mkdir — crear directorios
 
 ```sh
@@ -1233,6 +1263,13 @@ soso-pkg instalar /ruta/al/paquete   # directorio con paquete.txt (+ paquete.pac
 soso-pkg actualizar                  # todos los instalados con versión remota mayor
 soso-pkg borrar demo
 ```
+
+En una terminal, `soso-pkg` enseña lo que está haciendo en una sola línea que
+se va reescribiendo: el índice que consulta, lo bajado de cada paquete con
+porcentaje y velocidad, y los ficheros que lleva instalados. Al acabar cada
+descarga deja una línea con el tamaño, el tiempo y la velocidad media
+(`sal 0.7.1: 38,1 MB en 5,3 s (7,1 MB/s)`). Si la salida va a un fichero o una
+tubería, sólo salen esas líneas finales.
 
 Un manifiesto `SOSOPKG v2` puede declarar dependencias con restricciones SemVer,
 por ejemplo `dep=soso-pkg >=0.3.0`. Se admiten versiones exactas, `=`, `>`,

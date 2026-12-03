@@ -976,6 +976,7 @@ pub(crate) fn build_user() -> bool {
         "ls",
         "cat",
         "echo",
+        "printf",
         "mkdir",
         "rm",
         "hexdump",

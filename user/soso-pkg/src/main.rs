@@ -7,6 +7,9 @@ extern crate alloc;
 
 mod fs;
 mod net;
+mod progreso;
+
+use progreso::Linea;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -217,10 +220,16 @@ fn cargar_indice(origen: &Origen) -> Result<Vec<u8>, u8> {
                 1
             })
         }
-        Origen::Remoto(base) => net::https_get(&indice_url(base)).map_err(|e| {
-            println!("soso-pkg: índice de {} ({e})", origen.etiqueta());
-            1
-        }),
+        Origen::Remoto(base) => {
+            let mut linea = Linea::new();
+            let etiqueta = format!("índice de {}", origen.etiqueta());
+            let r = net::https_get_progreso(&indice_url(base), &etiqueta, 0, &mut linea);
+            linea.quitar();
+            r.map_err(|e| {
+                println!("soso-pkg: índice de {} ({e})", origen.etiqueta());
+                1
+            })
+        }
     }
 }
 
@@ -249,10 +258,24 @@ fn instalar_remoto(nombre: &str, forzar: bool, cat: &Catalogo, origenes: &[Orige
     if !planificar_paquete(nombre, None, cat, origenes, &mut pila, &mut plan) {
         return 1;
     }
+    if plan.len() > 1 {
+        let total: u64 = plan.iter().map(|p| p.entrada.pack_size).sum();
+        let lista: Vec<String> = plan
+            .iter()
+            .map(|p| format!("{} {}", p.entrada.nombre, p.entrada.version_raw))
+            .collect();
+        println!(
+            "soso-pkg: {} paquetes ({}): {}",
+            plan.len(),
+            progreso::tam(total),
+            lista.join(", ")
+        );
+    }
     for paquete in plan {
         let origen = &origenes[paquete.origen];
         let url_pack = url_paquete(&paquete.entrada, origen, "paquete.pack");
-        let pack = match cargar_artefacto_pack(&url_pack, origen, paquete.entrada.pack_size) {
+        let etiqueta = format!("{} {}", paquete.entrada.nombre, paquete.entrada.version_raw);
+        let pack = match cargar_artefacto_pack(&url_pack, origen, paquete.entrada.pack_size, &etiqueta) {
             Ok(b) => b,
             Err(c) => return c,
         };
@@ -350,7 +373,19 @@ fn cargar_manifiesto_indice(
     origen: &Origen,
 ) -> Result<(String, Manifest), u8> {
     let url = url_paquete(entrada, origen, "paquete.txt");
-    let bytes = cargar_artefacto(&url, origen)?;
+    let bytes = match origen {
+        Origen::Local(_) => cargar_artefacto(&url, origen)?,
+        Origen::Remoto(_) => {
+            let mut linea = Linea::new();
+            let etiqueta = format!("manifiesto de {} {}", entrada.nombre, entrada.version_raw);
+            let r = net::https_get_progreso(&url, &etiqueta, entrada.txt_size, &mut linea);
+            linea.quitar();
+            r.map_err(|e| {
+                println!("soso-pkg: manifiesto de {} ({e})", entrada.nombre);
+                1
+            })?
+        }
+    };
     if bytes.len() as u64 != entrada.txt_size
         || soso_update_core::hex_sha256(&bytes) != entrada.txt_hash
     {
@@ -403,7 +438,12 @@ fn cargar_artefacto(url: &str, origen: &Origen) -> Result<Vec<u8>, u8> {
     }
 }
 
-fn cargar_artefacto_pack(url: &str, origen: &Origen, esperado: u64) -> Result<Vec<u8>, u8> {
+fn cargar_artefacto_pack(
+    url: &str,
+    origen: &Origen,
+    esperado: u64,
+    etiqueta: &str,
+) -> Result<Vec<u8>, u8> {
     if esperado > MAX_PACK_SIZE {
         println!("soso-pkg: pack demasiado grande");
         return Err(1);
@@ -412,10 +452,20 @@ fn cargar_artefacto_pack(url: &str, origen: &Origen, esperado: u64) -> Result<Ve
     match origen {
         Origen::Local(_) => fs::read_bytes(url, max).ok_or(1),
         Origen::Remoto(_) => {
-            let b = net::https_get(url).map_err(|_| 1)?;
-            if b.len() as u64 != esperado && esperado > 0 {
-                // Si el índice no coincide, aceptar tamaño real verificado luego.
-            }
+            // El tamaño real se verifica después contra el manifiesto.
+            let mut linea = Linea::new();
+            let t0 = sys::uptime_ms();
+            let b = net::https_get_progreso(url, etiqueta, esperado, &mut linea).map_err(|e| {
+                println!("soso-pkg: no pude bajar {etiqueta} ({e})");
+                1
+            })?;
+            let ms = sys::uptime_ms() - t0;
+            linea.fin(&format!(
+                "  {etiqueta}: {} en {} ({})",
+                progreso::tam(b.len() as u64),
+                progreso::duracion(ms),
+                progreso::velocidad(b.len() as u64, ms)
+            ));
             Ok(b)
         }
     }
@@ -467,7 +517,11 @@ fn manifest_instalada(nombre: &str) -> Option<Manifest> {
 }
 
 fn aplicar_manifiesto(man: Manifest, man_text: &str, pack: &[u8], forzar: bool) -> u8 {
-    if let Err(e) = man.verify_pack(pack, ABI_VERSION) {
+    let mut linea = Linea::new();
+    linea.poner(&format!("  {} {}: comprobando…", man.nombre, man.version_raw));
+    let comprobado = man.verify_pack(pack, ABI_VERSION);
+    linea.quitar();
+    if let Err(e) = comprobado {
         println!("soso-pkg: {e}");
         return 1;
     }
@@ -506,7 +560,14 @@ fn aplicar_manifiesto(man: Manifest, man_text: &str, pack: &[u8], forzar: bool) 
         println!("soso-pkg: no pude escribir manifiesto");
         return 1;
     }
-    for f in &man.files {
+    let total = man.files.len();
+    for (i, f) in man.files.iter().enumerate() {
+        linea.poner(&format!(
+            "  {} {}: instalando {}/{total} ficheros",
+            man.nombre,
+            man.version_raw,
+            i + 1
+        ));
         let start = f.offset as usize;
         let end = start + f.size as usize;
         let slice = &pack[start..end];
@@ -515,10 +576,12 @@ fn aplicar_manifiesto(man: Manifest, man_text: &str, pack: &[u8], forzar: bool) 
             fs::mkdir_all(&dest[..p]);
         }
         if fs::write_bytes(&dest, slice).is_err() {
+            linea.quitar();
             println!("soso-pkg: no pude escribir {}", f.path);
             return 1;
         }
     }
+    linea.quitar();
     if man.destino_sistema {
         if preparar_respaldo_sistema(&man, &staging).is_err() {
             fs::borrar_arbol(&staging);
@@ -848,6 +911,7 @@ fn cmd_actualizar(nombre: Option<&str>, forzar: bool, origen_cli: &[String]) -> 
     };
     let instalados = paquetes_instalados();
     let mut rc = 0u8;
+    let mut actualizados = 0usize;
     for (n, man) in instalados {
         if nombre.is_some_and(|filtro| filtro != n) {
             continue;
@@ -862,8 +926,16 @@ fn cmd_actualizar(nombre: Option<&str>, forzar: bool, origen_cli: &[String]) -> 
         if decidir(&rem, Some(&man.version), forzar) != AccionInstalacion::Actualizar {
             continue;
         }
+        println!("soso-pkg: {n} {} → {}", man.version_raw, ent.version_raw);
+        actualizados += 1;
         if instalar_remoto(&n, forzar, &cat, &origenes) != 0 {
             rc = 1;
+        }
+    }
+    if actualizados == 0 {
+        match nombre {
+            Some(n) => println!("soso-pkg: {n} ya está en la última versión"),
+            None => println!("soso-pkg: todo está en la última versión"),
         }
     }
     rc

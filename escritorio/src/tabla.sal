@@ -912,3 +912,18 @@ method Tabla.term_redimensionar(&mut self, i: Int, ptr: Int, len: Int, ow: Int, 
 method Tabla.term_feed_byte(&mut self, i: Int, ptr: Int, len: Int, w: Int, h: Int, byte: Int) -> Int ! alloc
     p = list_get(&mut self.ps, i)
     p.term.feed_byte(ptr, len, w, h, byte)
+
+# Respuesta pendiente del terminal a una consulta (`CSI 6n`): el WM la
+# escribe en el PTY como si fuera teclado.
+method Tabla.term_resp_n(&mut self, i: Int) -> Int
+    p = list_get(&mut self.ps, i)
+    p.term.resp_n
+
+method Tabla.term_resp_ptr(&mut self, i: Int) -> Int
+    p = list_get(&mut self.ps, i)
+    bytes_ptr(p.term.resp)
+
+method Tabla.term_resp_vaciar(&mut self, i: Int) -> Int
+    p = list_get(&mut self.ps, i)
+    p.term.resp_n = 0
+    0

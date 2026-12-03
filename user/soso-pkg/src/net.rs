@@ -1,7 +1,10 @@
 //! HTTPS para índice y paquetes.
 
+use alloc::format;
 use alloc::vec::Vec;
 use libsoso::{logln, sys};
+
+use crate::progreso::{self, Linea};
 use soso_abi::SockAddr;
 use soso_http::TcpTransport;
 
@@ -83,4 +86,68 @@ pub fn https_get(url: &str) -> Result<Vec<u8>, &'static str> {
         return Err("HTTP != 200");
     }
     Ok(resp.body)
+}
+
+/// Va guardando el cuerpo y pintando cuánto lleva.
+struct Progreso<'a> {
+    buf: Vec<u8>,
+    linea: &'a mut Linea,
+    etiqueta: &'a str,
+    esperado: u64,
+    t0: i64,
+}
+
+impl soso_http::BodySink for Progreso<'_> {
+    fn write_body(&mut self, chunk: &[u8]) -> Result<(), soso_http::HttpError> {
+        self.buf.extend_from_slice(chunk);
+        let n = self.buf.len() as u64;
+        let ms = sys::uptime_ms() - self.t0;
+        let texto = if self.esperado > 0 {
+            format!(
+                "  {}: {} de {} ({} %) {}",
+                self.etiqueta,
+                progreso::tam(n),
+                progreso::tam(self.esperado),
+                n * 100 / self.esperado,
+                progreso::velocidad(n, ms)
+            )
+        } else {
+            format!("  {}: {} {}", self.etiqueta, progreso::tam(n), progreso::velocidad(n, ms))
+        };
+        self.linea.poner(&texto);
+        Ok(())
+    }
+}
+
+/// Como [`https_get`], pero enseñando en `linea` lo que lleva bajado de
+/// `esperado` bytes (0 = desconocido). Reserva la memoria de una vez: un
+/// paquete de 40 MB crecía a base de copias.
+pub fn https_get_progreso(
+    url: &str,
+    etiqueta: &str,
+    esperado: u64,
+    linea: &mut Linea,
+) -> Result<Vec<u8>, &'static str> {
+    ensure_wall_clock();
+    let mut sink = Progreso {
+        buf: Vec::with_capacity(esperado as usize),
+        linea,
+        etiqueta,
+        esperado,
+        t0: sys::uptime_ms(),
+    };
+    sink.linea.poner(&format!("  {etiqueta}: conectando…"));
+    let r = soso_http::https_download(&Net, url, None, &mut sink);
+    let (status, _) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            sink.linea.quitar();
+            return Err(map_http_err(e));
+        }
+    };
+    if status != 200 {
+        sink.linea.quitar();
+        return Err("HTTP != 200");
+    }
+    Ok(sink.buf)
 }

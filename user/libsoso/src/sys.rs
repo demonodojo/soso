@@ -398,6 +398,12 @@ pub fn uptime_ms() -> i64 {
     syscall1(abi::SYS_UPTIME_MS, 0)
 }
 
+/// Si `fd` es una terminal (la consola o un PTY): ahí se puede reescribir una
+/// línea de progreso con `\r`; en un fichero o una tubería, no.
+pub fn isatty(fd: u64) -> bool {
+    syscall1(abi::SYS_ISATTY, fd) > 0
+}
+
 pub fn meminfo(out: &mut abi::MemInfo) -> i64 {
     syscall4(
         abi::SYS_MEMINFO,

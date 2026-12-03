@@ -271,6 +271,18 @@ ellas las líneas lógicas al ancho nuevo, historial incluido (lo que no cabe su
 historial y vuelve al ensanchar). **`bytes_new` no pone a cero**: esos indicadores se
 crean con `bytes_ceros`, o se unen filas al azar. Pruebas en `escritorio/tests/term.sal`.
 
+**Secuencias de escape** (`term.sal`, igual que la consola del kernel en
+`kernel/src/drivers/fb.rs`): modos del parser 0 texto, 1 tras ESC, 2 CSI, 4 cadena
+(OSC/DCS, se traga hasta BEL o `ESC \`), 5 ESC dentro de cadena, 6 saltar un byte
+(`ESC ( B`). Hasta 16 parámetros (`term_csi_max`); `:` vale como `;`. Las celdas
+guardan fg/bg como índice de 256 (`term_rgb`: 0–15 del tema, luego cubo y grises; el
+color real se aproxima con `term_rgb_a_256`) y `attr` = inverso 1, negrita 2, subrayado
+4, tenue 8. Los borrados usan el fondo actual. La región de scroll (`top`/`bot`) sólo
+manda al historial si es la pantalla entera y no hay pantalla alternativa. Las
+respuestas (`CSI 6n`, `CSI c`) quedan en `resp`/`resp_n` y `wm.sal` las escribe en el
+PTY tras cada tanda. Probar a ojo con `scripts/wm-probe.py` y el paso `ssh:` para
+dejar un fichero con `printf '\e[…'` y luego `type:cat /tmp/t\n`.
+
 **La rejilla de una terminal se recorre con su tamaño** (`st.tab.term_cols/term_rows`),
 nunca con `wm_term_cols(ww, gw)`. `ww`/`wh` se leen de la cabecera del grupo, y una
 terminal que entra en otro grupo (`wm_integrar`) conserva su rejilla hasta que

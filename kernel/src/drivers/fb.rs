@@ -32,11 +32,20 @@ mod font12x12;
 
 const CELL_SPACE: u16 = b' ' as u16;
 
-/// Atributos de una celda: color del texto (bits 0–4), del fondo (bits 5–9)
-/// —índice de la paleta ANSI de 16, o `COLOR_DEF`— y vídeo inverso (bit 10).
-const COLOR_DEF: u16 = 16;
-const ATTR_DEF: u16 = COLOR_DEF | (COLOR_DEF << 5);
-const ATTR_INV: u16 = 1 << 10;
+/// Atributos de una celda: color del texto (bits 0–8) y del fondo (bits
+/// 9–17) —índice de la paleta de 256 de xterm, o `COLOR_DEF`— más vídeo
+/// inverso, negrita, tenue y subrayado. El color real (`38;2;r;g;b`) se
+/// aproxima al más cercano de la paleta.
+type Attr = u32;
+const COLOR_DEF: Attr = 256;
+const FG_MASK: Attr = 0x1ff;
+const BG_SHIFT: u32 = 9;
+const BG_MASK: Attr = 0x1ff << BG_SHIFT;
+const ATTR_DEF: Attr = COLOR_DEF | (COLOR_DEF << BG_SHIFT);
+const ATTR_INV: Attr = 1 << 18;
+const ATTR_BOLD: Attr = 1 << 19;
+const ATTR_UNDER: Attr = 1 << 20;
+const ATTR_DIM: Attr = 1 << 21;
 const NEGRO: (u8, u8, u8) = (0, 0, 0);
 
 /// Paleta ANSI (0–7 normales, 8–15 brillantes).
@@ -59,12 +68,63 @@ const PALETA: [(u8, u8, u8); 16] = [
     (0xff, 0xff, 0xff),
 ];
 
-/// Colores de texto y fondo de una celda, con el inverso aplicado.
-fn colores(attr: u16) -> ((u8, u8, u8), (u8, u8, u8)) {
-    let fi = (attr & 0x1f) as usize;
-    let bi = ((attr >> 5) & 0x1f) as usize;
-    let fg = PALETA.get(fi).copied().unwrap_or(FG);
-    let bg = PALETA.get(bi).copied().unwrap_or(NEGRO);
+/// Color `i` de la paleta de 256 de xterm: 16 ANSI, cubo 6×6×6 y 24 grises.
+fn paleta256(i: usize) -> (u8, u8, u8) {
+    const NIVEL: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match i {
+        0..=15 => PALETA[i],
+        16..=231 => {
+            let n = i - 16;
+            (NIVEL[n / 36], NIVEL[(n / 6) % 6], NIVEL[n % 6])
+        }
+        _ => {
+            let g = (8 + 10 * (i.min(255) - 232)) as u8;
+            (g, g, g)
+        }
+    }
+}
+
+/// Índice de la paleta de 256 más cercano a un color real: el mejor del cubo
+/// o de la rampa de grises.
+fn rgb_a_256(r: usize, g: usize, b: usize) -> Attr {
+    let nivel = |v: usize| -> usize {
+        if v < 48 {
+            0
+        } else if v < 115 {
+            1
+        } else {
+            ((v - 35) / 40).min(5)
+        }
+    };
+    let (ri, gi, bi) = (nivel(r), nivel(g), nivel(b));
+    let cubo = 16 + 36 * ri + 6 * gi + bi;
+    let media = (r + g + b) / 3;
+    let gris = if media < 8 { 232 } else { (232 + (media - 8) / 10).min(255) };
+    let dist = |i: usize| {
+        let (pr, pg, pb) = paleta256(i);
+        let d = |a: usize, b: u8| (a as isize - b as isize).pow(2) as usize;
+        d(r, pr) + d(g, pg) + d(b, pb)
+    };
+    (if dist(gris) < dist(cubo) { gris } else { cubo }) as Attr
+}
+
+/// Colores de texto y fondo de una celda, con negrita, tenue e inverso.
+fn colores(attr: Attr) -> ((u8, u8, u8), (u8, u8, u8)) {
+    let mut fi = (attr & FG_MASK) as usize;
+    let bi = ((attr & BG_MASK) >> BG_SHIFT) as usize;
+    // Negrita = color brillante, como los terminales de 16 colores.
+    if attr & ATTR_BOLD != 0 && fi < 8 {
+        fi += 8;
+    }
+    let mut fg = if fi == COLOR_DEF as usize {
+        if attr & ATTR_BOLD != 0 { (0xff, 0xff, 0xff) } else { FG }
+    } else {
+        paleta256(fi)
+    };
+    if attr & ATTR_DIM != 0 {
+        fg = (fg.0 / 2 + 16, fg.1 / 2 + 16, fg.2 / 2 + 16);
+    }
+    let bg = if bi == COLOR_DEF as usize { NEGRO } else { paleta256(bi) };
     if attr & ATTR_INV != 0 {
         (bg, fg)
     } else {
@@ -72,18 +132,34 @@ fn colores(attr: u16) -> ((u8, u8, u8), (u8, u8, u8)) {
     }
 }
 
-/// Intérprete de secuencias de escape: lo justo para un programa de pantalla
-/// completa (salvi): CSI `H f A B C D G d J K m` y los privados `?25` (cursor)
-/// y `?1049` (pantalla alternativa). Lo demás se consume sin pintar nada.
+/// Intérprete de secuencias de escape (subconjunto de xterm/VT100).
+///
+/// CSI: cursor (`H f A B C D E F G d`), borrado (`J K X`), insertar y borrar
+/// (`@ P L M`), scroll (`S T` y región con `r`), colores y estilo (`m`, con 256
+/// colores y color real), guardar cursor (`s u`) y consultas (`n`, `c`).
+/// Privados: `?25` (cursor) y `?47/1047/1049` (pantalla alternativa).
+/// ESC: `7 8` (guardar cursor), `D E M` (bajar, línea nueva, subir con
+/// scroll) y `c` (reinicio). OSC/DCS/APC/PM (`ESC ] … BEL`, títulos) y los
+/// juegos de caracteres (`ESC ( B`) se consumen sin pintar nada: antes salían
+/// como texto.
 #[derive(Clone, Copy)]
 struct Esc {
-    /// 0 = texto, 1 = tras ESC, 2 = dentro de CSI.
+    /// 0 = texto, 1 = tras ESC, 2 = CSI, 3 = cadena (OSC…), 4 = ESC dentro
+    /// de una cadena, 5 = saltar un byte (`ESC ( B`).
     modo: u8,
     privado: bool,
-    p: [u16; 8],
+    /// Hubo bytes intermedios (`CSI 0 SP q`): no se ejecuta.
+    intermedio: bool,
+    p: [u16; 16],
     n: usize,
     cur: u16,
     hay: bool,
+}
+
+/// Lo que pide una secuencia completa.
+enum Accion {
+    Csi(u8),
+    Esc(u8),
 }
 
 impl Esc {
@@ -91,7 +167,8 @@ impl Esc {
         Self {
             modo: 0,
             privado: false,
-            p: [0; 8],
+            intermedio: false,
+            p: [0; 16],
             n: 0,
             cur: 0,
             hay: false,
@@ -106,6 +183,11 @@ impl Esc {
         }
     }
 
+    /// Parámetro tal cual (0 incluido); `None` si no se dio.
+    fn crudo(&self, i: usize) -> Option<usize> {
+        (i < self.n).then(|| self.p[i] as usize)
+    }
+
     fn cerrar_param(&mut self) {
         if self.n < self.p.len() {
             self.p[self.n] = self.cur;
@@ -115,20 +197,47 @@ impl Esc {
         self.hay = false;
     }
 
-    /// Consume un byte. Devuelve el comando final de una CSI completa.
-    fn byte(&mut self, b: u8) -> Option<u8> {
+    /// Consume un byte. Devuelve la acción de una secuencia completa.
+    fn byte(&mut self, b: u8) -> Option<Accion> {
         match self.modo {
             0 => {
                 self.modo = 1;
                 None
             }
             1 => {
-                if b == b'[' {
-                    *self = Esc::new();
-                    self.modo = 2;
-                } else if b != 0x1b {
-                    self.modo = 0;
+                match b {
+                    b'[' => {
+                        *self = Esc::new();
+                        self.modo = 2;
+                    }
+                    b']' | b'P' | b'_' | b'^' | b'X' => self.modo = 3,
+                    b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => {
+                        self.modo = 5
+                    }
+                    0x1b => {}
+                    _ => {
+                        self.modo = 0;
+                        return Some(Accion::Esc(b));
+                    }
                 }
+                None
+            }
+            3 => {
+                match b {
+                    0x07 => self.modo = 0,
+                    0x1b => self.modo = 4,
+                    _ => {}
+                }
+                None
+            }
+            4 => {
+                // `ESC \` (ST) cierra la cadena; otra cosa también: mejor
+                // perder una secuencia que tragarse la pantalla entera.
+                self.modo = if b == 0x1b { 4 } else { 0 };
+                None
+            }
+            5 => {
+                self.modo = 0;
                 None
             }
             _ => match b {
@@ -137,12 +246,16 @@ impl Esc {
                     self.hay = true;
                     None
                 }
-                b';' => {
+                b';' | b':' => {
                     self.cerrar_param();
                     None
                 }
                 0x3c..=0x3f => {
                     self.privado = true;
+                    None
+                }
+                0x20..=0x2f => {
+                    self.intermedio = true;
                     None
                 }
                 0x1b => {
@@ -154,7 +267,11 @@ impl Esc {
                         self.cerrar_param();
                     }
                     self.modo = 0;
-                    Some(b)
+                    if self.intermedio {
+                        None
+                    } else {
+                        Some(Accion::Csi(b))
+                    }
                 }
                 _ => None,
             },
@@ -165,7 +282,7 @@ impl Esc {
 /// Pantalla guardada por `ESC [ ? 1049 h`.
 struct PantallaGuardada {
     text: Vec<[u16; COLS]>,
-    attrs: Vec<[u16; COLS]>,
+    attrs: Vec<[Attr; COLS]>,
     row: usize,
     col: usize,
 }
@@ -281,10 +398,20 @@ struct FbState {
     glyph_h: usize,
     text: Vec<[u16; COLS]>,
     /// Atributos de cada celda (`ATTR_*`), paralelos a `text`.
-    attrs: Vec<[u16; COLS]>,
+    attrs: Vec<[Attr; COLS]>,
     /// Atributos con que se escribe ahora (SGR).
-    attr: u16,
+    attr: Attr,
     esc: Esc,
+    /// Región de scroll (`CSI r`), filas inclusivas. `bot == usize::MAX` =
+    /// hasta la última fila.
+    scroll_top: usize,
+    scroll_bot: usize,
+    /// Cursor guardado por `ESC 7` / `CSI s`.
+    guardado: Option<(usize, usize, Attr)>,
+    /// Respuesta a una consulta (`CSI 6n`): se entrega como entrada de
+    /// teclado al soltar el candado.
+    respuesta: [u8; 32],
+    respuesta_len: usize,
     cursor_visible: bool,
     alt: Option<PantallaGuardada>,
     rowbuf: Vec<u8>,
@@ -607,6 +734,11 @@ pub fn init(buffer_start: u64, info: FrameBufferInfo) {
         attrs: alloc::vec![[ATTR_DEF; COLS]; ROWS],
         attr: ATTR_DEF,
         esc: Esc::new(),
+        scroll_top: 0,
+        scroll_bot: usize::MAX,
+        guardado: None,
+        respuesta: [0; 32],
+        respuesta_len: 0,
         cursor_visible: true,
         alt: None,
         rowbuf,
@@ -738,15 +870,30 @@ fn fill_rect(st: &mut FbState, x0: usize, y0: usize, w: usize, h: usize, r: u8, 
     flush_rect(st, x0, y0, w, h);
 }
 
+/// Alto en píxeles de la raya del subrayado.
+fn alto_subrayado(st: &FbState) -> usize {
+    (st.cell_h / 12).max(1)
+}
+
 fn paint_glyph(st: &mut FbState, row: usize, col: usize, cp: u16) {
-    if cp == CELL_SPACE || cp == 0 {
+    let attr = st.attrs[row][col];
+    let espacio = cp == CELL_SPACE || cp == 0;
+    if espacio && attr & ATTR_UNDER == 0 {
         return;
     }
     let x0 = col * st.cell_w;
     let y0 = row * st.cell_h;
     let bpp = st.info.bytes_per_pixel;
     let bpl = bytes_per_logical_line(st);
-    let (fg, _) = colores(st.attrs[row][col]);
+    let (fg, _) = colores(attr);
+    if attr & ATTR_UNDER != 0 {
+        let h = alto_subrayado(st);
+        let (cw, ch) = (st.cell_w, st.cell_h);
+        fill_rect(st, x0, y0 + ch - h, cw, h, fg.0, fg.1, fg.2);
+    }
+    if espacio {
+        return;
+    }
     let px = pack_pixel(st, fg.0, fg.1, fg.2);
     let native = glyph_native(st);
     unsafe {
@@ -802,11 +949,12 @@ fn clear_cell(st: &mut FbState, row: usize, col: usize) {
 }
 
 fn refresh_cell(st: &mut FbState, row: usize, col: usize) {
+    if row >= ROWS || col >= COLS {
+        return;
+    }
     clear_cell(st, row, col);
     let cp = st.text[row][col];
-    if cp != CELL_SPACE {
-        paint_glyph(st, row, col, cp);
-    }
+    paint_glyph(st, row, col, cp);
 }
 
 /// Rasteriza la fila `row` en el shadow. **No vuelca** al GOP: quien la llame
@@ -843,10 +991,24 @@ fn paint_row(st: &mut FbState, row: usize) {
                 }
             }
         }
+        let px = pack_pixel(st, fg.0, fg.1, fg.2);
+        if st.attrs[row][c] & ATTR_UNDER != 0 {
+            let uh = alto_subrayado(st);
+            let w = st.cell_w.min(st.log_w.saturating_sub(x0));
+            for y in st.cell_h.saturating_sub(uh)..st.cell_h.min(h) {
+                let mut off = y * bpl + x0 * bpp;
+                for _ in 0..w {
+                    if off + bpp > bytes {
+                        break;
+                    }
+                    buf[off..off + bpp].copy_from_slice(&px[..bpp]);
+                    off += bpp;
+                }
+            }
+        }
         if cp == CELL_SPACE || cp == 0 {
             continue;
         }
-        let px = pack_pixel(st, fg.0, fg.1, fg.2);
         let native = glyph_native(st);
         for gy in 0..st.glyph_h {
             let bits = glyph_row_cp(st, cp, gy);
@@ -890,7 +1052,7 @@ fn fila_vacia(st: &FbState, row: usize) -> bool {
     st.text[row]
         .iter()
         .zip(st.attrs[row].iter())
-        .all(|(&c, &a)| (c == CELL_SPACE || c == 0) && colores(a).1 == NEGRO)
+        .all(|(&c, &a)| (c == CELL_SPACE || c == 0) && colores(a).1 == NEGRO && a & ATTR_UNDER == 0)
 }
 
 /// Aplica al shadow un scroll de `scroll_lines` filas de texto y lo vuelca
@@ -972,6 +1134,17 @@ fn filas_salto(st: &FbState, rows: usize) -> usize {
 /// Baja el cursor una fila. Si se sale por abajo desplaza el texto y devuelve
 /// cuántas filas se movieron (0 si no hubo scroll).
 fn avanzar_fila(st: &mut FbState, rows: usize) -> usize {
+    let (top, bot) = region(st, rows);
+    if top != 0 || bot != rows - 1 {
+        // Con región de scroll (un editor, `less`): se desplaza sólo la
+        // región y se repinta ya; fuera de ella el cursor no hace scroll.
+        if st.row == bot {
+            desplazar_region(st, top, bot, 1, true);
+        } else if st.row + 1 < rows {
+            st.row += 1;
+        }
+        return 0;
+    }
     st.row += 1;
     if st.row < rows {
         return 0;
@@ -982,18 +1155,73 @@ fn avanzar_fila(st: &mut FbState, rows: usize) -> usize {
     n
 }
 
+/// Región de scroll efectiva `(top, bot)`, inclusiva y válida para `rows`.
+fn region(st: &FbState, rows: usize) -> (usize, usize) {
+    let bot = st.scroll_bot.min(rows - 1);
+    let top = st.scroll_top.min(bot);
+    (top, bot)
+}
+
+/// Atributo de las celdas que se borran: el fondo actual, como xterm (un
+/// programa que pinta una barra de color con `ESC[44m ESC[K` la ve entera).
+fn attr_borrado(st: &FbState) -> Attr {
+    (st.attr & BG_MASK) | COLOR_DEF
+}
+
+/// Desplaza las filas `top..=bot` `n` posiciones (hacia arriba si `arriba`),
+/// deja en blanco las que entran y repinta la banda.
+fn desplazar_region(st: &mut FbState, top: usize, bot: usize, n: usize, arriba: bool) {
+    if top > bot || bot >= ROWS {
+        return;
+    }
+    let alto = bot - top + 1;
+    let n = n.min(alto);
+    let blanco = attr_borrado(st);
+    if arriba {
+        for r in top..=bot - n {
+            st.text[r] = st.text[r + n];
+            st.attrs[r] = st.attrs[r + n];
+        }
+        for r in bot + 1 - n..=bot {
+            st.text[r] = [CELL_SPACE; COLS];
+            st.attrs[r] = [blanco; COLS];
+        }
+    } else {
+        for r in (top + n..=bot).rev() {
+            st.text[r] = st.text[r - n];
+            st.attrs[r] = st.attrs[r - n];
+        }
+        for r in top..top + n {
+            st.text[r] = [CELL_SPACE; COLS];
+            st.attrs[r] = [blanco; COLS];
+        }
+    }
+    repintar_filas(st, top, bot);
+}
+
+/// Rasteriza las filas `r0..=r1` y vuelca esa banda.
+fn repintar_filas(st: &mut FbState, r0: usize, r1: usize) {
+    for r in r0..=r1 {
+        paint_row(st, r);
+    }
+    let (w, ch) = (st.log_w, st.cell_h);
+    flush_rect(st, 0, r0 * ch, w, (r1 - r0 + 1) * ch);
+}
+
 fn erase_cursor(st: &mut FbState) {
-    refresh_cell(st, st.row, st.col);
+    let cols = max_cols(st);
+    refresh_cell(st, st.row, st.col.min(cols.saturating_sub(1)));
 }
 
 fn draw_cursor(st: &mut FbState) {
     if !st.cursor_visible {
         return;
     }
+    let cols = max_cols(st);
     let y0 = st.row * st.cell_h;
     let bar_h = (st.cell_h / 6).max(1);
     let bar_y = y0 + st.cell_h.saturating_sub(bar_h);
-    let x = st.col * st.cell_w;
+    let x = st.col.min(cols.saturating_sub(1)) * st.cell_w;
     if bar_y < st.log_h {
         fill_rect(st, x, bar_y, st.cell_w, bar_h, FG.0, FG.1, FG.2);
     }
@@ -1030,6 +1258,18 @@ fn draw_codepoint(st: &mut FbState, cp: u16, defer_paint: bool) -> usize {
         st.col = 0;
         return 0;
     }
+    if cp == b'\t' as u16 {
+        st.col = ((st.col / 8 + 1) * 8).min(cols - 1);
+        return 0;
+    }
+    if cp == 0x0b || cp == 0x0c {
+        st.col = 0;
+        return avanzar_fila(st, rows);
+    }
+    // El resto de controles (BEL, SO/SI…) no se pintan.
+    if cp < 0x20 {
+        return 0;
+    }
 
     if st.col >= cols {
         st.col = 0;
@@ -1043,11 +1283,11 @@ fn draw_codepoint(st: &mut FbState, cp: u16, defer_paint: bool) -> usize {
         clear_cell(st, row, col);
         paint_glyph(st, row, col, cp);
     }
+    // Ajuste diferido, como xterm: tras escribir en la última columna el
+    // cursor se queda ahí y la línea sólo salta con el carácter siguiente.
+    // Así un programa que pinta la línea entera y manda `\r\n` no deja una
+    // línea en blanco detrás, y uno que pinta la esquina no hace scroll.
     st.col += 1;
-    if st.col >= cols {
-        st.col = 0;
-        scrolled += avanzar_fila(st, rows);
-    }
     scrolled
 }
 
@@ -1057,12 +1297,14 @@ fn borrar_celdas(st: &mut FbState, row: usize, c0: usize, c1: usize) {
     if c0 >= c1 || row >= max_rows(st) {
         return;
     }
+    let blanco = attr_borrado(st);
     for c in c0..c1 {
         st.text[row][c] = CELL_SPACE;
-        st.attrs[row][c] = ATTR_DEF;
+        st.attrs[row][c] = blanco;
     }
+    let (_, bg) = colores(blanco);
     let (cw, ch) = (st.cell_w, st.cell_h);
-    fill_rect(st, c0 * cw, row * ch, (c1 - c0) * cw, ch, 0, 0, 0);
+    fill_rect(st, c0 * cw, row * ch, (c1 - c0) * cw, ch, bg.0, bg.1, bg.2);
 }
 
 fn borrar_todo(st: &mut FbState) {
@@ -1100,20 +1342,137 @@ fn volver_consola(st: &mut FbState) {
     flush_all(st);
 }
 
+/// Aplica la lista de parámetros SGR de `st.esc` (`CSI … m`).
+fn sgr_todo(st: &mut FbState) {
+    let e = st.esc;
+    if e.n == 0 {
+        st.attr = ATTR_DEF;
+        return;
+    }
+    let mut i = 0;
+    while i < e.n {
+        let p = e.p[i] as usize;
+        // 38/48: color extendido; `5;N` (256) o `2;R;G;B` (color real).
+        if p == 38 || p == 48 {
+            let color = match e.crudo(i + 1) {
+                Some(5) => {
+                    let c = e.crudo(i + 2).map(|v| v.min(255) as Attr);
+                    i += 3;
+                    c
+                }
+                Some(2) => {
+                    let (r, g, b) = (
+                        e.crudo(i + 2).unwrap_or(0).min(255),
+                        e.crudo(i + 3).unwrap_or(0).min(255),
+                        e.crudo(i + 4).unwrap_or(0).min(255),
+                    );
+                    i += 5;
+                    Some(rgb_a_256(r, g, b))
+                }
+                _ => {
+                    i += 1;
+                    None
+                }
+            };
+            if let Some(c) = color {
+                st.attr = if p == 38 {
+                    (st.attr & !FG_MASK) | c
+                } else {
+                    (st.attr & !BG_MASK) | (c << BG_SHIFT)
+                };
+            }
+            continue;
+        }
+        sgr(st, p);
+        i += 1;
+    }
+}
+
 fn sgr(st: &mut FbState, p: usize) {
     let a = st.attr;
     st.attr = match p {
         0 => ATTR_DEF,
+        1 => a | ATTR_BOLD,
+        2 => a | ATTR_DIM,
+        4 | 21 => a | ATTR_UNDER,
         7 => a | ATTR_INV,
+        22 => a & !(ATTR_BOLD | ATTR_DIM),
+        24 => a & !ATTR_UNDER,
         27 => a & !ATTR_INV,
-        30..=37 => (a & !0x1f) | (p - 30) as u16,
-        90..=97 => (a & !0x1f) | (p - 90 + 8) as u16,
-        39 => (a & !0x1f) | COLOR_DEF,
-        40..=47 => (a & !(0x1f << 5)) | (((p - 40) as u16) << 5),
-        100..=107 => (a & !(0x1f << 5)) | (((p - 100 + 8) as u16) << 5),
-        49 => (a & !(0x1f << 5)) | (COLOR_DEF << 5),
+        30..=37 => (a & !FG_MASK) | (p - 30) as Attr,
+        90..=97 => (a & !FG_MASK) | (p - 90 + 8) as Attr,
+        39 => (a & !FG_MASK) | COLOR_DEF,
+        40..=47 => (a & !BG_MASK) | (((p - 40) as Attr) << BG_SHIFT),
+        100..=107 => (a & !BG_MASK) | (((p - 100 + 8) as Attr) << BG_SHIFT),
+        49 => (a & !BG_MASK) | (COLOR_DEF << BG_SHIFT),
         _ => a,
     };
+}
+
+/// Deja una respuesta para el programa (se entrega como entrada).
+fn responder(st: &mut FbState, args: fmt::Arguments) {
+    struct Hueco<'a>(&'a mut [u8; 32], &'a mut usize);
+    impl Write for Hueco<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for &b in s.as_bytes() {
+                if *self.1 < self.0.len() {
+                    self.0[*self.1] = b;
+                    *self.1 += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let _ = Hueco(&mut st.respuesta, &mut st.respuesta_len).write_fmt(args);
+}
+
+/// Repinta una fila entera y la vuelca (tras insertar o borrar caracteres).
+fn repintar_fila(st: &mut FbState, row: usize) {
+    repintar_filas(st, row, row);
+}
+
+/// `ESC x` (sin `[`). Devuelve las filas de scroll pendientes de volcar.
+fn esc_simple(st: &mut FbState, b: u8) -> usize {
+    let rows = max_rows(st);
+    let cols = max_cols(st);
+    if rows == 0 || cols == 0 {
+        return 0;
+    }
+    match b {
+        b'7' => st.guardado = Some((st.row, st.col, st.attr)),
+        b'8' => {
+            if let Some((r, c, a)) = st.guardado {
+                st.row = r.min(rows - 1);
+                st.col = c.min(cols - 1);
+                st.attr = a;
+            }
+        }
+        b'D' => return avanzar_fila(st, rows),
+        b'E' => {
+            st.col = 0;
+            return avanzar_fila(st, rows);
+        }
+        b'M' => {
+            let (top, bot) = region(st, rows);
+            if st.row == top {
+                desplazar_region(st, top, bot, 1, false);
+            } else {
+                st.row = st.row.saturating_sub(1);
+            }
+        }
+        b'c' => {
+            st.attr = ATTR_DEF;
+            st.scroll_top = 0;
+            st.scroll_bot = usize::MAX;
+            st.guardado = None;
+            st.cursor_visible = true;
+            borrar_todo(st);
+            st.row = 0;
+            st.col = 0;
+        }
+        _ => {}
+    }
+    0
 }
 
 /// Ejecuta una CSI completa (`st.esc` tiene sus parámetros).
@@ -1167,7 +1526,7 @@ fn csi(st: &mut FbState, cmd: u8) {
         b'A' => st.row = st.row.saturating_sub(e.param(0, 1)),
         b'B' => st.row = (st.row + e.param(0, 1)).min(rows - 1),
         b'C' => st.col = (st.col + e.param(0, 1)).min(cols - 1),
-        b'D' => st.col = st.col.saturating_sub(e.param(0, 1)),
+        b'D' => st.col = st.col.min(cols - 1).saturating_sub(e.param(0, 1)),
         b'G' => st.col = (e.param(0, 1) - 1).min(cols - 1),
         b'd' => st.row = (e.param(0, 1) - 1).min(rows - 1),
         b'J' => match e.param(0, 0) {
@@ -1195,14 +1554,89 @@ fn csi(st: &mut FbState, cmd: u8) {
                 _ => borrar_celdas(st, r, 0, cols),
             }
         }
-        b'm' => {
-            if e.n == 0 {
-                sgr(st, 0);
-            }
-            for i in 0..e.n {
-                sgr(st, e.p[i] as usize);
+        b'm' => sgr_todo(st),
+        b'E' => {
+            st.row = (st.row + e.param(0, 1)).min(rows - 1);
+            st.col = 0;
+        }
+        b'F' => {
+            st.row = st.row.saturating_sub(e.param(0, 1));
+            st.col = 0;
+        }
+        b'r' => {
+            let top = e.param(0, 1) - 1;
+            let bot = (e.param(1, rows) - 1).min(rows - 1);
+            if top < bot {
+                st.scroll_top = top;
+                st.scroll_bot = if bot == rows - 1 { usize::MAX } else { bot };
+                st.row = 0;
+                st.col = 0;
             }
         }
+        b'S' | b'T' => {
+            let (top, bot) = region(st, rows);
+            desplazar_region(st, top, bot, e.param(0, 1), cmd == b'S');
+        }
+        b'L' | b'M' => {
+            let (top, bot) = region(st, rows);
+            if (top..=bot).contains(&st.row) {
+                let r = st.row;
+                desplazar_region(st, r, bot, e.param(0, 1), cmd == b'M');
+                st.col = 0;
+            }
+        }
+        b'@' | b'P' | b'X' => {
+            let (r, c) = (st.row, st.col.min(cols - 1));
+            let n = e.param(0, 1).min(cols - c);
+            let blanco = attr_borrado(st);
+            match cmd {
+                b'@' => {
+                    for i in (c + n..cols).rev() {
+                        st.text[r][i] = st.text[r][i - n];
+                        st.attrs[r][i] = st.attrs[r][i - n];
+                    }
+                    for i in c..c + n {
+                        st.text[r][i] = CELL_SPACE;
+                        st.attrs[r][i] = blanco;
+                    }
+                }
+                b'P' => {
+                    for i in c..cols - n {
+                        st.text[r][i] = st.text[r][i + n];
+                        st.attrs[r][i] = st.attrs[r][i + n];
+                    }
+                    for i in cols - n..cols {
+                        st.text[r][i] = CELL_SPACE;
+                        st.attrs[r][i] = blanco;
+                    }
+                }
+                _ => {
+                    for i in c..c + n {
+                        st.text[r][i] = CELL_SPACE;
+                        st.attrs[r][i] = blanco;
+                    }
+                }
+            }
+            repintar_fila(st, r);
+        }
+        b's' => st.guardado = Some((st.row, st.col, st.attr)),
+        b'u' => {
+            if let Some((r, c, a)) = st.guardado {
+                st.row = r.min(rows - 1);
+                st.col = c.min(cols - 1);
+                st.attr = a;
+            }
+        }
+        // Consultas: posición del cursor y estado; identidad (VT102).
+        b'n' => match e.param(0, 0) {
+            6 => {
+                let (r, c) = (st.row + 1, st.col.min(cols - 1) + 1);
+                responder(st, format_args!("\x1b[{r};{c}R"));
+            }
+            5 => responder(st, format_args!("\x1b[0n")),
+            _ => {}
+        },
+        b'c' if e.param(0, 0) == 0 => responder(st, format_args!("\x1b[?6c")),
         _ => {}
     }
 }
@@ -1226,7 +1660,7 @@ pub fn write_bytes(s: &[u8]) {
     for &b in s {
         if st.esc.modo != 0 || b == 0x1b {
             st.utf8.reset();
-            if let Some(cmd) = st.esc.byte(b) {
+            if let Some(accion) = st.esc.byte(b) {
                 // Una CSI puede mover el cursor a filas que el scroll
                 // pendiente aún no ha repintado: se vuelca antes.
                 if scroll_lines > 0 {
@@ -1234,7 +1668,16 @@ pub fn write_bytes(s: &[u8]) {
                     st.last_scroll_ns = crate::arch::tsc::now_ns();
                     scroll_lines = 0;
                 }
-                csi(st, cmd);
+                match accion {
+                    Accion::Csi(cmd) => csi(st, cmd),
+                    Accion::Esc(c) => {
+                        let n = esc_simple(st, c);
+                        if n > 0 {
+                            sync_rows_after_scroll(st, n);
+                            st.last_scroll_ns = crate::arch::tsc::now_ns();
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -1248,6 +1691,12 @@ pub fn write_bytes(s: &[u8]) {
         st.last_scroll_ns = crate::arch::tsc::now_ns();
     }
     draw_cursor(st);
+    let n = core::mem::take(&mut st.respuesta_len);
+    let respuesta = st.respuesta;
+    drop(guard);
+    if n > 0 {
+        super::kbd::inyectar(&respuesta[..n]);
+    }
 }
 
 #[allow(dead_code)]

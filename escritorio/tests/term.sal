@@ -217,4 +217,83 @@ fn reflujo_saltos() -> Int ! alloc
         if cur_fila(&mut st) != 2 || term_leer_cp(p3, l3, 4, 0, 2) != 121
             52
         else
-            0
+            secuencias()
+
+# Mete una cadena ASCII byte a byte.
+fn texto(st: &mut Term, grid: Int, glen: Int, w: Int, h: Int, t: String) -> Int ! alloc
+    i = 0
+    while i < str_len(t)
+        _f = st.feed_byte(grid, glen, w, h, str_char(t, i))
+        i = i + 1
+    0
+
+fn esc(st: &mut Term, grid: Int, glen: Int, w: Int, h: Int, t: String) -> Int ! alloc
+    _e = st.feed_byte(grid, glen, w, h, 27)
+    i = 0
+    while i < str_len(t)
+        _f = st.feed_byte(grid, glen, w, h, str_char(t, i))
+        i = i + 1
+    0
+
+# Secuencias de escape: título (OSC) sin pintar, 256 colores y color real,
+# muchos parámetros, borrar caracteres, región de scroll y consulta del cursor.
+fn secuencias() -> Int ! alloc
+    w = 10
+    h = 4
+    st = Term.new(w, h)
+    gb = term_capa(w, h)
+    g = bytes_ptr(gb)
+    l = w * h * celda_bytes()
+    _l = st.limpiar_pantalla(g, l, w, h)
+    _o = esc(&mut st, g, l, w, h, "]0;titulo")
+    _b = st.feed_byte(g, l, w, h, 7)
+    _a = texto(&mut st, g, l, w, h, "a")
+    if term_leer_cp(g, l, w, 0, 0) != 97 || cur_col(&mut st) != 1
+        60
+    else
+        _c = esc(&mut st, g, l, w, h, "[38;5;196;48;2;0;0;128;1;4m")
+        _x = texto(&mut st, g, l, w, h, "b")
+        if term_leer_fg(g, l, w, 1, 0) != 196
+            61
+        elsif term_leer_bg(g, l, w, 1, 0) != 18
+            62
+        elsif term_leer_attr(g, l, w, 1, 0) != attr_bold() + attr_under()
+            63
+        else
+            secuencias_edicion()
+
+fn secuencias_edicion() -> Int ! alloc
+    w = 10
+    h = 4
+    st = Term.new(w, h)
+    gb = term_capa(w, h)
+    g = bytes_ptr(gb)
+    l = w * h * celda_bytes()
+    _l = st.limpiar_pantalla(g, l, w, h)
+    # «abcdef», 3 a la izquierda, borrar 2: «abcf».
+    _t = texto(&mut st, g, l, w, h, "abcdef")
+    _d = esc(&mut st, g, l, w, h, "[3D")
+    _p = esc(&mut st, g, l, w, h, "[2P")
+    if term_leer_cp(g, l, w, 3, 0) != 102 || term_leer_cp(g, l, w, 4, 0) != 32
+        70
+    else
+        # Consulta del cursor: fila 1, columna 4.
+        _q = esc(&mut st, g, l, w, h, "[6n")
+        if st.resp_n != 6 || st.resp_byte(2) != 49 || st.resp_byte(4) != 52 || st.resp_byte(5) != 82
+            71
+        else
+            # Región 2–3: un salto en la fila 3 desplaza sólo la 2 y la 3.
+            _h = esc(&mut st, g, l, w, h, "[H")
+            _f = texto(&mut st, g, l, w, h, "1")
+            _r = esc(&mut st, g, l, w, h, "[2;3r")
+            _2 = esc(&mut st, g, l, w, h, "[2;1H")
+            _x = texto(&mut st, g, l, w, h, "2")
+            _3 = esc(&mut st, g, l, w, h, "[3;1H")
+            _y = texto(&mut st, g, l, w, h, "3")
+            _n = st.feed_byte(g, l, w, h, 10)
+            if term_leer_cp(g, l, w, 0, 0) != 49 || term_leer_cp(g, l, w, 0, 1) != 51 || term_leer_cp(g, l, w, 0, 2) != 32
+                72
+            elsif cur_fila(&mut st) != 2
+                73
+            else
+                0

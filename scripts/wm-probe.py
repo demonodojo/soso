@@ -19,6 +19,7 @@ Pasos (se ejecutan en orden):
     dclick:X,Y         doble clic rápido (<400 ms entre pulsaciones)
     down:X,Y / up      pulsa / suelta el izquierdo (arrastrar: down, move, up)
     wait:SEGUNDOS
+    ssh:ORDEN          ejecuta una orden de sosh por SSH (preparar ficheros)
     shot:nombre        captura a DIR/nombre.png
     pix:X,Y            imprime el color del píxel de la última captura
 
@@ -154,6 +155,12 @@ def main():
                 qmp.boton(False)
             elif k == "wait":
                 time.sleep(float(v))
+            elif k == "ssh":
+                r = subprocess.run(
+                    ["ssh", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                     "-o", "LogLevel=ERROR", "-i", str(ROOT / "target/soso_test_key"), "-p", "2222",
+                     "soso@localhost"], input=v + "\nexit\n", capture_output=True, text=True, timeout=120)
+                print(f"ssh: {v!r} → {r.stdout.strip()[-300:]}")
             elif k == "shot":
                 time.sleep(1.5)
                 ppm = out / (v + ".ppm")
