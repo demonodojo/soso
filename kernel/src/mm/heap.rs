@@ -344,10 +344,12 @@ pub fn audit(contexto: &str) {
     }
 }
 
+/// Va al registro (serie, SOSOLOG), no a la pantalla: se llama en cada
+/// consulta DNS y llenaba la consola de cualquier descarga.
 pub fn comprobar_listas(contexto: &str) {
-    crate::println!("heap: comprobando listas {contexto}");
+    crate::klogln!("heap: comprobando listas {contexto}");
     let sonda = Box::new(0x534f_534f_4845_4150u64);
-    crate::println!("heap: listas OK {contexto} sonda={:p}", sonda.as_ref());
+    crate::klogln!("heap: listas OK {contexto} sonda={:p}", sonda.as_ref());
 }
 
 /// Se enciende en el DNS y en el `connect` del HTTPS. Mientras está puesta,
@@ -496,7 +498,7 @@ pub fn init(
         let alias = crate::mm::phys_to_virt(pa).as_u64();
         BINS_PA.store(pa, Ordering::Relaxed);
         BINS_ALIAS.store(alias, Ordering::Relaxed);
-        crate::println!("heap: bins[0] va={TALC_BINS:#x} pa={pa:#x} alias={alias:#x}");
+        crate::klogln!("heap: bins[0] va={TALC_BINS:#x} pa={pa:#x} alias={alias:#x}");
         if alias % 8 == 0 && alias != TALC_BINS {
             crate::arch::hwbp::vigilar_escritura(2, alias);
         }
