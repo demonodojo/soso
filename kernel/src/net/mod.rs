@@ -436,6 +436,9 @@ fn cambiar_dispositivo(n: &mut NetStack, mac: [u8; 6], dev: NicDev, backend: Bac
     n.mac = mac;
     n.backend = backend;
     n.iface.set_hardware_addr(EthernetAddress(mac).into());
+    // Lo rebajado por pérdidas era de la tarjeta anterior.
+    device::RAFAGA_AJUSTADA.store(0, core::sync::atomic::Ordering::Relaxed);
+    PERDIDAS_VISTAS.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     // La ráfaga (y con ella la ventana TCP) es de la tarjeta nueva, no de la
     // que se montó al arrancar: sin esto, una pila montada sobre el WiFi
     // (ráfaga 1) seguía anunciando un segmento después de pasar al cable.
@@ -457,10 +460,15 @@ fn ventana_max(rafaga: usize) -> usize {
 /// tarjeta en uso: una ventana de pocos KB explica una red lenta (2026-12-03:
 /// 80 KB/s en QEMU con ráfaga 1).
 fn informar_rafaga(dev: &NicDev) {
-    let driver = dev.rafaga_del_driver();
-    let forzada = device::RAFAGA_FORZADA.load(core::sync::atomic::Ordering::Relaxed);
-    let efectiva = if forzada != 0 { forzada } else { driver };
-    let origen = if forzada != 0 { " (forzada con ip rafaga)" } else { "" };
+    use core::sync::atomic::Ordering::Relaxed;
+    let efectiva = dev.rafaga_en_uso();
+    let origen = if device::RAFAGA_FORZADA.load(Relaxed) != 0 {
+        " (forzada con ip rafaga)"
+    } else if device::RAFAGA_AJUSTADA.load(Relaxed) != 0 {
+        " (rebajada por pérdidas)"
+    } else {
+        ""
+    };
     klogln!(
         "net: {}: ráfaga {efectiva}{origen} → ventana TCP máx {} B",
         dev.nombre(),
@@ -492,13 +500,70 @@ fn rehacer_interfaz(n: &mut NetStack) {
     informar_rafaga(&n.dev);
 }
 
+/// Pérdidas de recepción de la tarjeta vistas en la última comprobación
+/// (`u64::MAX` = aún ninguna: la primera lectura sólo fija la base).
+static PERDIDAS_VISTAS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static ULTIMA_VIGILANCIA_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Pérdidas en un segundo a partir de las cuales se rebaja: una suelta es
+/// normal en WiFi, y rebajar por cada una llevaría la ráfaga a 1 con el
+/// tiempo — justo la red lenta que esto quiere evitar.
+const PERDIDAS_PARA_REBAJAR: u64 = 3;
+/// Sin pérdidas durante este tiempo, una ráfaga rebajada se vuelve a doblar.
+const SUBIR_TRAS_MS: u64 = 60_000;
+static ULTIMA_PERDIDA_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Red de seguridad de la ráfaga: si la tarjeta pierde tramas en recepción,
+/// el otro extremo manda más de lo que cabe en su cola; se parte la ráfaga
+/// por la mitad (y con ella la ventana TCP) y se anota. Tras un minuto sin
+/// pérdidas se dobla otra vez, hasta la del driver. Una vez por segundo. No
+/// toca una ráfaga fijada con `ip rafaga N`.
+fn vigilar_perdidas(n: &mut NetStack) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let ahora = pit::uptime_ms();
+    if ahora.saturating_sub(ULTIMA_VIGILANCIA_MS.load(Relaxed)) < 1000 {
+        return;
+    }
+    ULTIMA_VIGILANCIA_MS.store(ahora, Relaxed);
+    let Some(total) = n.dev.perdidas_rx() else { return };
+    let antes = PERDIDAS_VISTAS.swap(total, Relaxed);
+    if antes == u64::MAX {
+        return;
+    }
+    let forzada = device::RAFAGA_FORZADA.load(Relaxed) != 0;
+    let actual = n.dev.rafaga_en_uso();
+    let perdidas = total.saturating_sub(antes);
+    if perdidas == 0 {
+        let ajustada = device::RAFAGA_AJUSTADA.load(Relaxed);
+        if ajustada != 0 && !forzada && ahora.saturating_sub(ULTIMA_PERDIDA_MS.load(Relaxed)) >= SUBIR_TRAS_MS {
+            let driver = n.dev.rafaga_del_driver();
+            let nueva = ajustada * 2;
+            klogln!("net: {}: un minuto sin pérdidas; ráfaga {ajustada} → {}", n.dev.nombre(), nueva.min(driver));
+            device::RAFAGA_AJUSTADA.store(if nueva >= driver { 0 } else { nueva }, Relaxed);
+            ULTIMA_PERDIDA_MS.store(ahora, Relaxed);
+            rehacer_interfaz(n);
+        }
+        return;
+    }
+    ULTIMA_PERDIDA_MS.store(ahora, Relaxed);
+    if perdidas < PERDIDAS_PARA_REBAJAR || forzada || actual <= 1 {
+        klogln!("net: {}: {perdidas} tramas perdidas en recepción (ráfaga {actual})", n.dev.nombre());
+        return;
+    }
+    let nueva = (actual / 2).max(1);
+    klogln!(
+        "net: {}: {perdidas} tramas perdidas en recepción; ráfaga {actual} → {nueva}",
+        n.dev.nombre()
+    );
+    device::RAFAGA_AJUSTADA.store(nueva, Relaxed);
+    rehacer_interfaz(n);
+}
+
 /// `(ráfaga del driver, ráfaga en uso)` de la tarjeta actual.
 pub fn rafaga() -> Result<(usize, usize), i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let n = net.lock();
-    let driver = n.dev.rafaga_del_driver();
-    let forzada = device::RAFAGA_FORZADA.load(core::sync::atomic::Ordering::Relaxed);
-    Ok((driver, if forzada != 0 { forzada } else { driver }))
+    Ok((n.dev.rafaga_del_driver(), n.dev.rafaga_en_uso()))
 }
 
 /// `ip rafaga N` (0 = la del driver). Rehace la interfaz para que valga ya.
@@ -507,6 +572,8 @@ pub fn fijar_rafaga(rafaga: usize) -> Result<(), i64> {
         return Err(-soso_abi::EINVAL);
     }
     device::RAFAGA_FORZADA.store(rafaga, core::sync::atomic::Ordering::Relaxed);
+    // `auto` también olvida lo rebajado por pérdidas: vuelve a la del driver.
+    device::RAFAGA_AJUSTADA.store(0, core::sync::atomic::Ordering::Relaxed);
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     rehacer_interfaz(&mut net.lock());
     Ok(())
@@ -997,6 +1064,7 @@ pub fn poll() {
     iface.poll(now(), dev, sockets);
     // Después del último `poll`: lo que quedara por enviar ya salió.
     user_tcp.purgar_cerrados(sockets);
+    vigilar_perdidas(&mut n);
     if vigilar {
         crate::mm::heap::punto("poll-sale");
     }

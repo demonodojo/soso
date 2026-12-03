@@ -107,7 +107,8 @@ Del `SOSOLOG` recortado, extrae:
 - WiFi: `UCODE_ALIVE_NTFY`, `alive=`, scan (`count=`, `complete=`, `notif=`), assoc, DHCP
 - red ethernet: driver (`e1000e` / `rtl8169` / virtio), enlace, lease
 - ráfaga de la tarjeta en uso: `net: <nic>: ráfaga N → ventana TCP máx B`
-  (desde v0.3.57; una línea por arranque y por cambio de tarjeta o de `ip rafaga`)
+  (desde v0.3.57; una línea por arranque y por cambio de tarjeta o de `ip rafaga`;
+  desde v0.3.58 el WiFi declara 45 y la ráfaga se rebaja sola con pérdidas)
 - `lx: lxdde: stub trace:` (shim dummy que pisa builtins)
 - flush `fatlog` / uptime
 
@@ -135,6 +136,7 @@ Patrones frecuentes (skills `soso-dev` / `soso-gpu` / `soso-wifi` / `soso-live`)
 | `timeout ALIVE` / `alive=false` | gen2 RX restock; firmware/pnvm; **no** es «ALIVE degradado» |
 | `wifi: ninguna red` / `scan=fallo` | no interpretar como «no hay BSS» hasta validar TX/RX |
 | `net: no se encontró ningún virtio-net` en bucle | `try_attach` 1/s; no reenumerar PCI |
+| `net: …: N tramas perdidas en recepción; ráfaga A → B` repetido | la cola de la tarjeta es menor que su ráfaga declarada (`*_caps` en `kernel/src/net/device.rs`); bájala en el driver |
 | `net: lx-wifi: ráfaga 1 → ventana TCP máx 1460 B` y red lenta | ventana de un segmento: ~100 KB/s. En placa: `bajar http://…` con y sin `ip rafaga 16`; caps en `kernel/src/net/device.rs` |
 | `RED SIN DRIVER` | `registry.rs` IDs o port nuevo; `fit-drivers` |
 | panic / `#PF` / `#GP` / `#XM` | RIP: user `0x4xxxxx`, kernel `0x100000xxxxx` |

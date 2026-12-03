@@ -131,6 +131,10 @@ pub fn contadores() -> LxIwlContadores {
     LxIwlContadores::default()
 }
 
+pub fn perdidas_rx() -> u64 {
+    0
+}
+
 pub fn vigilar_contadores(_tx_err: u64) {}
 
 pub fn poll_lock_fallo() {}

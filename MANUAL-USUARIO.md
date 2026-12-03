@@ -670,7 +670,9 @@ ip rafaga 16      # deja mandar 16 paquetes seguidos (ventana ~23 KB)
 ip rafaga auto    # vuelve a la del driver
 ```
 
-`ip rafaga` dura hasta el reinicio. Una ráfaga mayor que la cola real de la tarjeta puede perder paquetes: si `bajar` va peor o se corta, vuelve a `auto`. Cada cambio, y la ráfaga de la tarjeta al conectarse, queda en el registro del kernel (`net: …: ráfaga N → ventana TCP máx …`), también en `SOSOLOG.TXT` del USB live.
+Normalmente no hace falta tocarla: cada driver declara la cola real de su tarjeta (virtio-net 64, WiFi Intel 45, e1000e y rtl8169 16), y si la tarjeta empieza a perder tramas en recepción (3 o más en un segundo, en el WiFi y el e1000e), soso parte la ráfaga por la mitad él solo; tras un minuto sin pérdidas la vuelve a doblar hasta la del driver. `ip` la marca entonces como distinta de la del driver.
+
+`ip rafaga N` dura hasta el reinicio y desactiva ese ajuste automático; `ip rafaga auto` vuelve a la del driver y lo reactiva. Una ráfaga mayor que la cola real de la tarjeta puede perder paquetes: si `bajar` va peor o se corta, vuelve a `auto`. Cada cambio, y la ráfaga de la tarjeta al conectarse, queda en el registro del kernel (`net: …: ráfaga N → ventana TCP máx …`, `net: …: N tramas perdidas en recepción; ráfaga A → B`), también en `SOSOLOG.TXT` del USB live.
 
 ### ps — listar procesos
 

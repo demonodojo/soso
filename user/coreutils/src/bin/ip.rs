@@ -147,7 +147,7 @@ fn mostrar_rafaga() {
     };
     let ventana = |r: u32| if r == 0 { 65536 } else { (r as usize * 1460).min(65536) };
     let forzada = if en_uso != driver {
-        format!(" (forzada; el driver dice {driver}, `ip rafaga auto` la devuelve)")
+        format!(" (el driver dice {driver}; `ip rafaga auto` la devuelve)")
     } else {
         String::new()
     };

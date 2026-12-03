@@ -224,6 +224,19 @@ pub fn link_up() -> bool {
         .unwrap_or(true)
 }
 
+/// Missed Packets Count: tramas que la tarjeta tiró por no tener descriptores
+/// de recepción libres. Se pone a cero al leerlo.
+const REG_MPC: u32 = 0x4010;
+static MPC_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Tramas perdidas por anillo de recepción lleno desde el arranque. `None` si
+/// el candado está ocupado (se mira en la vuelta siguiente).
+pub fn perdidas_rx() -> Option<u64> {
+    let nic = NIC.get()?.try_lock()?;
+    let nuevas = rr(nic.mmio, REG_MPC) as u64;
+    Some(MPC_TOTAL.fetch_add(nuevas, Ordering::Relaxed) + nuevas)
+}
+
 /// Sondeo periódico del enlace (I217/I219): `Some(true)` si pasó de DOWN a UP,
 /// `Some(false)` si pasó de UP a DOWN, `None` si no cambió.
 pub fn poll_link() -> Option<bool> {

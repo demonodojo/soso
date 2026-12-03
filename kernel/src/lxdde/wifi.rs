@@ -568,6 +568,13 @@ pub fn try_receive_eapol(buf: &mut [u8]) -> Option<usize> {
     (n > 0).then_some(n as usize)
 }
 
+/// Tramas IP recibidas que el driver tuvo que tirar porque smoltcp no las
+/// recogía a tiempo (`rxq_full_drop`). Señal para bajar la ráfaga
+/// (`net::vigilar_perdidas`).
+pub fn perdidas_rx() -> u64 {
+    contadores().rxq_full_drop as u64
+}
+
 /// Lectura sin candado: son contadores de 32 bits que sólo crecen.
 pub fn contadores() -> LxIwlContadores {
     let mut c = LxIwlContadores::default();

@@ -142,7 +142,7 @@ impl Device for LxWifiDev {
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
-        eth_caps()
+        wifi_caps()
     }
 }
 
@@ -396,13 +396,15 @@ impl Device for NicDev {
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = self.caps_del_driver();
-        let forzada = RAFAGA_FORZADA.load(core::sync::atomic::Ordering::Relaxed);
-        if forzada != 0 {
-            caps.max_burst_size = Some(forzada);
-        }
+        let r = self.rafaga_en_uso();
+        caps.max_burst_size = if r == 0 { None } else { Some(r) };
         caps
     }
 }
+
+/// Ráfaga rebajada sola por pérdidas de recepción (`net::vigilar_perdidas`);
+/// 0 = ninguna. Se olvida al cambiar de tarjeta y con `ip rafaga auto`.
+pub static RAFAGA_AJUSTADA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Ráfaga fijada con `ip rafaga N` (`SYS_NETCFG`/`NETCFG_RAFAGA`); 0 = la que
 /// declara el driver. smoltcp recorta la ventana TCP que anunciamos a
@@ -434,6 +436,33 @@ impl NicDev {
         self.caps_del_driver().max_burst_size.unwrap_or(0)
     }
 
+    /// La que manda: la de `ip rafaga`, si no la rebajada por pérdidas, si no
+    /// la del driver.
+    pub fn rafaga_en_uso(&self) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        let forzada = RAFAGA_FORZADA.load(Relaxed);
+        let ajustada = RAFAGA_AJUSTADA.load(Relaxed);
+        if forzada != 0 {
+            forzada
+        } else if ajustada != 0 {
+            ajustada
+        } else {
+            self.rafaga_del_driver()
+        }
+    }
+
+    /// Tramas perdidas en recepción desde el arranque, si la tarjeta lo sabe.
+    /// virtio-net no pierde (QEMU retiene); rtl8169 no tiene contador leído.
+    pub fn perdidas_rx(&self) -> Option<u64> {
+        match self {
+            #[cfg(feature = "drv-e1000e")]
+            NicDev::E1000e(_) => e1000e::perdidas_rx(),
+            #[cfg(feature = "lxdde")]
+            NicDev::LxWifi(_) => Some(crate::lxdde::wifi::perdidas_rx()),
+            _ => None,
+        }
+    }
+
     fn caps_del_driver(&self) -> DeviceCapabilities {
         match self {
             NicDev::Ninguno => eth_caps(),
@@ -446,7 +475,7 @@ impl NicDev {
             #[cfg(feature = "lxdde")]
             NicDev::LxE1000e(_) => e1000_caps(),
             #[cfg(feature = "lxdde")]
-            NicDev::LxWifi(_) => eth_caps(),
+            NicDev::LxWifi(_) => wifi_caps(),
         }
     }
 }
@@ -541,6 +570,21 @@ fn eth_caps() -> DeviceCapabilities {
 fn virtio_caps() -> DeviceCapabilities {
     let mut caps = eth_caps();
     caps.max_burst_size = Some(crate::drivers::virtio_net::QUEUE_SIZE);
+    caps
+}
+
+/// Ráfaga que llena la ventana del socket (64 KiB / 1460 B, por arriba).
+#[cfg(feature = "lxdde")]
+const RAFAGA_VENTANA_LLENA: usize = 45;
+
+/// WiFi iwlwifi: las tramas esperan en el anillo de recepción del firmware
+/// (`IWL_RX_QUEUE_SIZE` = 256 búferes, lxdde/ports/iwlwifi/iwl_internal.h)
+/// hasta que smoltcp las pide, así que caben las 45 de una ventana llena.
+/// Con `eth_caps` (ráfaga 1) la ventana era de un segmento: ~100 KB/s.
+#[cfg(feature = "lxdde")]
+fn wifi_caps() -> DeviceCapabilities {
+    let mut caps = eth_caps();
+    caps.max_burst_size = Some(RAFAGA_VENTANA_LLENA);
     caps
 }
 
