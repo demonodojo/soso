@@ -23,6 +23,7 @@ fn estado_texto(s: u8) -> &'static str {
         abi::PROC_STATE_ZOMBIE => "zombi",
         abi::PROC_STATE_STOPPED => "parado",
         abi::PROC_STATE_WAIT_EVENTOS => "eventos",
+        abi::PROC_STATE_WAIT_FLOCK => "flock",
         _ => "?",
     }
 }

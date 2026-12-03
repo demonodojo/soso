@@ -41,10 +41,15 @@ probarlo, cópialo a `rootfs/bin/` (no versionado) y arranca con
 | IPv6, multicast | `Unsupported` |
 | `try_clone` (sockets y ficheros), modo no bloqueante | Funciona (`SYS_DUP`; `SYS_ESPERAR` con plazo 0) |
 | `shutdown(Write)` | Funciona (`SYS_TCP_SHUTDOWN`) |
+| `File::lock`, `lock_shared`, `try_lock*`, `unlock` | Funciona (`SYS_FLOCK`): espera de verdad; el dueño es el **proceso** (en Linux, la descripción abierta: dos `open` del mismo proceso no se excluyen en soso); se suelta al cerrar el último descriptor del proceso sobre el fichero o al morir. Directorios, no |
 | `peek` | `Unsupported` |
 | `set_current_dir`, `temp_dir` (`$TMPDIR` o `/tmp`), `home_dir` | Funciona |
 | `current_exe`, `set_permissions`, `set_times`, `readlink` | `Unsupported` |
 | `mmap` de ficheros, termios (modo crudo) | No hay |
+
+`pruebas/std-flock` prueba los cerrojos con procesos hijos (7 casos, entre
+ellos la espera y un contador que suman 4 procesos: 160 de 160 con cerrojo,
+40 sin él con `--sin-cerrojo`).
 
 Lo comprueba `pruebas/std-net` (17 casos en el guest, 2026-12-03: entre
 ellos un servidor con un hilo por conexión, 20 conexiones a la vez, modo no

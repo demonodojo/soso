@@ -275,6 +275,7 @@ pub fn interrumpir_bloqueo(p: &mut Process) {
         | State::WaitingFutex { .. }
         | State::WaitingEventos { .. }
         | State::WaitingUdp { .. }
+        | State::WaitingFlock { .. }
         | State::WaitingChild { .. } => true,
         State::WaitingSocket {
             connect, result_fd, ..

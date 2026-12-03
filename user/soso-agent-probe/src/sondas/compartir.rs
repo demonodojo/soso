@@ -294,9 +294,9 @@ pub fn ejecutar() -> Vec<Caso> {
         );
     }
 
-    // 5. Exclusión mutua. No hay `flock` ni `fcntl`, así que lo único que
-    //    queda es `O_EXCL` — el mismo primitivo sobre el que T46 construyó las
-    //    referencias durables. Aquí se comprueba que de verdad excluye.
+    // 5. Exclusión mutua con `O_EXCL` — el primitivo sobre el que T46
+    //    construyó las referencias durables (antes de que hubiera `flock`).
+    //    Aquí se comprueba que de verdad excluye.
     let ruta4 = unir(DIR, "lock");
     let p1 = sys::open(&ruta4, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
     let p2 = sys::open(&ruta4, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);

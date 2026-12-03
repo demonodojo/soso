@@ -274,7 +274,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_GETDENTS => sys_getdents(a1, a2, a3),
         abi::SYS_MKDIR => sys_mkdir(a1, a2),
         abi::SYS_UNLINK => sys_unlink(a1, a2),
-        abi::SYS_FLOCK => sys_flock(a1, a2),
+        abi::SYS_FLOCK => sys_flock(f, a1, a2),
         abi::SYS_FTRUNCATE => sys_ftruncate(a1, a2),
         abi::SYS_EXIT_GROUP => super::exit_group(a1 as u8),
         abi::SYS_SPAWN => sys_spawn(a1, a2, a3, a4),
@@ -1130,6 +1130,9 @@ pub fn drenar_fds_aplazados() {
 /// hermanos. Los demás se quedan con una tabla vacía, que ya no retiene nada.
 pub fn soltar_fds(fds: &mut super::TablaFds) {
     if fds.es_la_ultima() {
+        // Los cerrojos de `flock` son del proceso: mueren con su último hilo.
+        // Uno que sobrevive a su dueño no es un candado, es un bloqueo.
+        super::cerrojo::soltar_todos(fds.id());
         close_all_fds(fds);
     } else {
         *fds = super::TablaFds::nueva(Vec::new());
@@ -1140,6 +1143,7 @@ pub fn soltar_fds(fds: &mut super::TablaFds) {
 /// ([`aplazar_cierre_fds`]): para quien tiene el candado de la red cogido.
 pub fn soltar_fds_aplazando(fds: &mut super::TablaFds) {
     if fds.es_la_ultima() {
+        super::cerrojo::soltar_todos(fds.id());
         aplazar_cierre_fds(fds);
     } else {
         *fds = super::TablaFds::nueva(Vec::new());
@@ -1702,10 +1706,20 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
 
 fn sys_close(fd: u64) -> Result<u64, i64> {
     let cerrado = super::with_current(|p| {
-        p.fds
+        let cerrado = p
+            .fds
             .get_mut(fd as usize)
             .and_then(|s| s.take())
-            .ok_or(-abi::EBADF)
+            .ok_or(-abi::EBADF)?;
+        // El cerrojo de `flock` se va con el último descriptor del proceso
+        // sobre ese fichero (en Linux, con el de la descripción abierta; sin
+        // `fork`, aquí son lo mismo salvo `dup`, que también lo comparte).
+        if let Some(ino) = inodo_de(&cerrado)
+            && !p.fds.iter().flatten().any(|d| inodo_de(d) == Some(ino))
+        {
+            super::cerrojo::soltar(ino, p.fds.id());
+        }
+        Ok::<_, i64>(cerrado)
     })?;
     drop_fd(cerrado)?;
     Ok(0)
@@ -2464,6 +2478,7 @@ fn proc_state_abi(s: super::State) -> u8 {
         State::WaitingFutex { .. } => PROC_STATE_WAIT_FUTEX,
         State::WaitingSocket { .. } | State::WaitingUdp { .. } => PROC_STATE_WAIT_SOCKET,
         State::WaitingEventos { .. } => abi::PROC_STATE_WAIT_EVENTOS,
+        State::WaitingFlock { .. } => abi::PROC_STATE_WAIT_FLOCK,
         State::Zombie(_) => PROC_STATE_ZOMBIE,
     }
 }
@@ -4021,39 +4036,47 @@ fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
-/// Cerrojo consultivo sobre un fichero abierto (N-004).
+/// Inodo de un descriptor de fichero, si ya lo tiene. Un `StreamWrite` de un
+/// fichero nuevo no lo tiene hasta su primer volcado; un directorio no se
+/// puede bloquear (`Fd::Dir` no guarda el suyo).
+fn inodo_de(f: &Fd) -> Option<u64> {
+    match f {
+        Fd::File { inode, .. } | Fd::LazyFile { inode, .. } | Fd::WriteBuf { inode, .. } => Some(*inode),
+        Fd::StreamWrite { inode, .. } => *inode,
+        _ => None,
+    }
+}
+
+/// `flock(fd, op)`: cerrojo consultivo sobre el fichero entero (ver
+/// [`super::cerrojo`]). Consultivo quiere decir que **no impide** leer ni
+/// escribir a quien no lo pide: coordina a los que colaboran.
 ///
-/// Consultivo quiere decir que **no impide** leer ni escribir a quien no lo
-/// pide: coordina a los que colaboran. Es lo que necesita una base de datos, y
-/// es lo único que tiene sentido sin cambiar todos los caminos de E/S.
-///
-/// Sólo sobre ficheros que están en la caché por inodo, que es donde vive lo
-/// compartido — sobre un `LazyFile` o un fichero en creación no hay nada que
-/// coordinar todavía, y se dice con `EINVAL` en vez de fingir que se tomó.
-fn sys_flock(fd: u64, op: u64) -> Result<u64, i64> {
-    let ino = with_fd(fd, |f| match f {
-        Fd::File { inode, .. } => Ok(*inode),
-        Fd::WriteBuf { inode, .. } => Ok(*inode),
-        _ => Err(-abi::EINVAL),
+/// Sin `LOCK_NB` espera (`State::WaitingFlock`) hasta tenerlo o hasta que una
+/// señal lo interrumpa (`EINTR`). Como en Linux, cambiar de modo no es
+/// atómico cuando hay que esperar: antes se suelta el que se tenía. Si no, dos
+/// lectores que suben a exclusivo a la vez se esperarían para siempre.
+fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
+    let (ino, dueno) = super::with_current(|p| {
+        let d = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
+        Ok::<_, i64>((inodo_de(d).ok_or(-abi::EINVAL)?, p.fds.id()))
     })?;
-    let pid = super::current_pid();
     let modo = op & !abi::LOCK_NB;
     if modo == abi::LOCK_UN {
-        super::fcache::desbloquear(ino, pid);
+        super::cerrojo::soltar(ino, dueno);
         return Ok(0);
     }
     if modo != abi::LOCK_SH && modo != abi::LOCK_EX {
         return Err(-abi::EINVAL);
     }
-    // Esperar no está implementado. Decirlo con `ENOSYS` es mejor que aceptar
-    // la petición y devolver al momento: quien pide un cerrojo bloqueante y
-    // recibe uno que no bloquea corre sin saberlo.
-    if op & abi::LOCK_NB == 0 {
-        return Err(-abi::ENOSYS);
+    let exclusivo = modo == abi::LOCK_EX;
+    if super::cerrojo::tomar(ino, dueno, exclusivo) {
+        return Ok(0);
     }
-    super::fcache::bloquear(ino, pid, modo == abi::LOCK_EX)
-        .map(|_| 0)
-        .map_err(|_| -abi::EAGAIN)
+    if op & abi::LOCK_NB != 0 {
+        return Err(-abi::EAGAIN);
+    }
+    super::cerrojo::soltar(ino, dueno);
+    super::block_current(ctx_from_frame(f), State::WaitingFlock { ino, dueno, exclusivo });
 }
 
 fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {

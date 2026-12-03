@@ -10,6 +10,7 @@
 
 pub mod addrspace;
 pub mod argv;
+pub mod cerrojo;
 pub mod elf;
 pub mod espera;
 pub mod fcache;
@@ -108,6 +109,9 @@ pub enum State {
     /// puntero de usuario donde se marcan las listas al despertar.
     /// `deadline_ms` = 0 sin plazo.
     WaitingEventos { lista: u64, deadline_ms: u64 },
+    /// `flock` sin `LOCK_NB` esperando a que otro dueño suelte `ino`; `dueno`
+    /// es el id de la tabla de descriptores (ver [`cerrojo`]).
+    WaitingFlock { ino: u64, dueno: u64, exclusivo: bool },
     Zombie(u8),
 }
 
@@ -291,6 +295,12 @@ impl TablaFds {
     /// La misma tabla para un hilo nuevo del proceso.
     pub fn compartir(&self) -> TablaFds {
         TablaFds(self.0.clone())
+    }
+
+    /// Identidad del proceso para lo que es suyo y no de un hilo (los
+    /// cerrojos de `flock`): la comparten todos sus hilos y sólo ellos.
+    pub fn id(&self) -> u64 {
+        alloc::sync::Arc::as_ptr(&self.0) as u64
     }
 
     /// ¿Nadie más (ningún otro hilo) usa esta tabla?
@@ -1690,8 +1700,7 @@ pub fn exit_current(code: u8) -> ! {
         crate::drivers::fb::release_owner_if(pid);
         if is_thread {
             futex::forget_pid(pid);
-            fcache::soltar_todos(pid);
-        syscall::soltar_fds(&mut procs[idx].fds);
+            syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
@@ -1708,9 +1717,7 @@ pub fn exit_current(code: u8) -> ! {
             schedule();
         }
         futex::forget_pid(pid);
-        // Los cerrojos mueren con su dueño: uno que sobrevive al proceso que
-        // lo cogió no es un candado, es un bloqueo (N-004).
-        fcache::soltar_todos(pid);
+        // Los cerrojos de `flock` los suelta `soltar_fds` con el último hilo.
         syscall::soltar_fds(&mut procs[idx].fds);
         let parent = procs[idx].parent;
         if despertar_padre(&mut procs, idx, soso_abi::WAIT_EXIT, code) {
@@ -2122,6 +2129,16 @@ extern "C" fn schedule_inner() -> ! {
             signal_one(&mut procs, pid, soso_abi::SIGPIPE as u8);
         }
         espera::despertar(&mut procs, now);
+        // `flock` esperando: se reintenta en cada vuelta. Quien suelta un
+        // cerrojo despierta a los cores dormidos (`cerrojo::avisar`).
+        for p in procs.iter_mut() {
+            if let State::WaitingFlock { ino, dueno, exclusivo } = p.state
+                && cerrojo::tomar(ino, dueno, exclusivo)
+            {
+                p.ctx.rax = 0;
+                p.state = State::Runnable;
+            }
+        }
         // Datagramas UDP esperados.
         for i in 0..procs.len() {
             let State::WaitingUdp { slot, buf, len, io, deadline_ms } = procs[i].state else {

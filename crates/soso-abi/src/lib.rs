@@ -553,9 +553,10 @@ pub const LOCK_EX: u64 = 2;
 pub const LOCK_UN: u64 = 8;
 /// Con `LOCK_SH` o `LOCK_EX`: no esperar; devolver `EAGAIN` si no se puede.
 ///
-/// **Hoy es obligatorio**, porque esperar no está implementado: sin él,
-/// `flock` devuelve `ENOSYS`. Prometer una espera que no existe sería peor que
-/// no tenerla.
+/// Sin él, `flock` espera a que el otro dueño lo suelte (desde 2026-12-03; los
+/// kernels anteriores contestaban `ENOSYS`). El dueño es el proceso, no el
+/// hilo, y el cerrojo se suelta también al cerrar el proceso su último
+/// descriptor sobre el fichero y al morir.
 pub const LOCK_NB: u64 = 4;
 
 // ---- señales ----
@@ -966,6 +967,8 @@ pub const PROC_STATE_ZOMBIE: u8 = 8;
 pub const PROC_STATE_STOPPED: u8 = 9;
 /// Bloqueado en `SYS_ESPERAR`.
 pub const PROC_STATE_WAIT_EVENTOS: u8 = 10;
+/// Esperando un cerrojo de fichero (`SYS_FLOCK` sin `LOCK_NB`).
+pub const PROC_STATE_WAIT_FLOCK: u8 = 11;
 
 pub const PROC_FLAG_THREAD: u8 = 1;
 

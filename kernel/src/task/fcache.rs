@@ -35,14 +35,6 @@ struct Entrada {
     /// Dónde republicarlo: `create_file` necesita padre y nombre, no el inodo.
     dir: u64,
     name: String,
-    /// Titulares del cerrojo consultivo (N-004), por pid.
-    ///
-    /// Va aquí porque aquí es donde vive lo **compartido**: un cerrojo sobre
-    /// un fichero que cada descriptor ve por su cuenta no significaría nada, y
-    /// por eso N-004 iba detrás de N-001 en el backlog.
-    titulares: Vec<u64>,
-    /// Si el cerrojo es exclusivo. Con `titulares` vacío no significa nada.
-    exclusivo: bool,
 }
 
 static CACHE: Mutex<BTreeMap<u64, Entrada>> = Mutex::new(BTreeMap::new());
@@ -75,8 +67,6 @@ pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) {
                     sucio: false,
                     dir,
                     name: String::from(name),
-                    titulares: Vec::new(),
-                    exclusivo: false,
                 },
             );
         }
@@ -175,53 +165,4 @@ pub fn cerrar(ino: u64) -> bool {
 /// Cuántos descriptores quedan sobre ese inodo. Para diagnóstico.
 pub fn refs(ino: u64) -> usize {
     CACHE.lock().get(&ino).map(|e| e.refs).unwrap_or(0)
-}
-
-/// Intenta tomar el cerrojo para `pid`. `Err(())` si lo tiene otro.
-///
-/// Reglas, que son las de `flock` y no las de `fcntl`: el cerrojo es del
-/// **fichero entero**, no de un rango, y es **consultivo** — no impide leer ni
-/// escribir a quien no lo pide. Tomarlo dos veces el mismo proceso cambia el
-/// modo en vez de fallar, que es lo que permite subir de compartido a
-/// exclusivo sin soltar por el camino.
-pub fn bloquear(ino: u64, pid: u64, exclusivo: bool) -> Result<(), ()> {
-    let mut c = CACHE.lock();
-    let Some(e) = c.get_mut(&ino) else {
-        return Err(());
-    };
-    let ajenos = e.titulares.iter().filter(|t| **t != pid).count();
-    if ajenos > 0 && (exclusivo || e.exclusivo) {
-        return Err(());
-    }
-    if !e.titulares.contains(&pid) {
-        e.titulares.push(pid);
-    }
-    // Con varios titulares no puede ser exclusivo; si sólo está este, manda lo
-    // que pida.
-    e.exclusivo = exclusivo && e.titulares.len() == 1;
-    Ok(())
-}
-
-/// Suelta el cerrojo de `pid` sobre `ino`.
-pub fn desbloquear(ino: u64, pid: u64) {
-    if let Some(e) = CACHE.lock().get_mut(&ino) {
-        e.titulares.retain(|t| *t != pid);
-        if e.titulares.is_empty() {
-            e.exclusivo = false;
-        }
-    }
-}
-
-/// Suelta **todos** los cerrojos de `pid`, en todos los ficheros.
-///
-/// Se llama al morir un proceso. Sin esto, un proceso que muere con el cerrojo
-/// cogido lo deja cogido para siempre mientras otro tenga el fichero abierto —
-/// y un candado que sobrevive a su dueño no es un candado, es un bloqueo.
-pub fn soltar_todos(pid: u64) {
-    for e in CACHE.lock().values_mut() {
-        e.titulares.retain(|t| *t != pid);
-        if e.titulares.is_empty() {
-            e.exclusivo = false;
-        }
-    }
 }

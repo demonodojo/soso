@@ -319,27 +319,57 @@ impl File {
         self.fsync()
     }
 
-    // C-102: cargo toma `flock` sobre `Cargo.lock`, `.package-cache` y el
-    // directorio de build. soso no tiene `flock`; con un solo usuario y sin
-    // otro cargo concurrente, el bloqueo consultivo se concede siempre.
+    /// `SYS_FLOCK`. El cerrojo es consultivo, del fichero entero y del
+    /// proceso (no del hilo); se suelta también al cerrar el último
+    /// descriptor del proceso sobre el fichero y al terminar.
+    fn flock(&self, op: u64) -> io::Result<()> {
+        map_syscall(unsafe { soso_rt::syscall3(soso_rt::SYS_FLOCK, self.fd, op, 0) }).map(|_| ())
+    }
+
+    /// Cerrojo con espera. Un kernel anterior a 2026-12-03 no sabe esperar y
+    /// contesta `ENOSYS`: entonces se reintenta sin espera cada 10 ms, que es
+    /// lo mismo visto desde fuera. (C-102: antes se concedía siempre sin
+    /// preguntar, y un `cargo` en el guest no se protegía de otro.)
+    fn flock_esperando(&self, modo: u64) -> io::Result<()> {
+        match self.flock(modo) {
+            Err(e) if e.raw_os_error() == Some(soso_rt::ENOSYS as i32) => loop {
+                match self.flock(modo | soso_rt::LOCK_NB) {
+                    Err(e) if e.raw_os_error() == Some(soso_rt::EAGAIN as i32) => {
+                        crate::thread::sleep(crate::time::Duration::from_millis(10))
+                    }
+                    r => return r,
+                }
+            },
+            r => r,
+        }
+    }
+
+    fn flock_sin_esperar(&self, modo: u64) -> Result<(), TryLockError> {
+        match self.flock(modo | soso_rt::LOCK_NB) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(soso_rt::EAGAIN as i32) => Err(TryLockError::WouldBlock),
+            Err(e) => Err(TryLockError::Error(e)),
+        }
+    }
+
     pub fn lock(&self) -> io::Result<()> {
-        Ok(())
+        self.flock_esperando(soso_rt::LOCK_EX)
     }
 
     pub fn lock_shared(&self) -> io::Result<()> {
-        Ok(())
+        self.flock_esperando(soso_rt::LOCK_SH)
     }
 
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        Ok(())
+        self.flock_sin_esperar(soso_rt::LOCK_EX)
     }
 
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
-        Ok(())
+        self.flock_sin_esperar(soso_rt::LOCK_SH)
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        Ok(())
+        self.flock(soso_rt::LOCK_UN)
     }
 
     pub fn truncate(&self, size: u64) -> io::Result<()> {

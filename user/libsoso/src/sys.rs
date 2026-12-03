@@ -998,8 +998,10 @@ pub fn set_tls(base: u64) -> i64 {
 
 /// Cerrojo consultivo sobre un fichero abierto (N-004).
 ///
-/// `op` es `LOCK_SH` o `LOCK_EX`, **siempre** con `LOCK_NB`: esperar no está
-/// implementado y sin esa bandera devuelve `ENOSYS`. `LOCK_UN` suelta.
+/// `op` es `LOCK_SH` o `LOCK_EX`; con `LOCK_NB` no espera y devuelve `EAGAIN`
+/// si está cogido (sin ella, los kernels anteriores a 2026-12-03 contestan
+/// `ENOSYS`). `LOCK_UN` suelta. El dueño es el proceso, no el hilo; se suelta
+/// también al cerrar su último descriptor sobre el fichero y al morir.
 ///
 /// Consultivo: no impide leer ni escribir a quien no lo pide. Coordina a los
 /// que colaboran, que es lo que necesita una base de datos.
