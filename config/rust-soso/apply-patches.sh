@@ -1946,7 +1946,8 @@ fi
 
 # C-105: `available_parallelism` de soso viene de `SYS_NCPU` (sys/thread/soso.rs).
 THREAD_MOD="$RUST/library/std/src/sys/thread/mod.rs"
-if ! grep -q 'soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism}' "$THREAD_MOD"; then
+# Sin la llave de cierre: el parche de `sleep` alarga la misma línea.
+if ! grep -q 'soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism' "$THREAD_MOD"; then
   python3 - "$THREAD_MOD" <<'PY'
 import sys
 from pathlib import Path
@@ -1961,6 +1962,25 @@ t = t.replace(b, "pub use unsupported::{current_os_id, set_name, sleep, yield_no
 path.write_text(t)
 PY
 fi
+
+# `thread::sleep` y `yield_now` de soso (sys/thread/soso.rs): venían de
+# `unsupported` y `sleep` hacía panic («can't sleep»).
+if ! grep -q 'pub use soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now}' "$THREAD_MOD"; then
+  python3 - "$THREAD_MOD" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+t = path.read_text()
+a = "pub use soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism};"
+b = "pub use unsupported::{current_os_id, set_name, sleep, yield_now};\n    }\n    _ =>"
+if a not in t or b not in t:
+    raise SystemExit("apply-patches: no encaja sys/thread/mod.rs (sleep)")
+t = t.replace(a, "pub use soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now};", 1)
+t = t.replace(b, "pub use unsupported::{current_os_id, set_name};\n    }\n    _ =>", 1)
+path.write_text(t)
+PY
+fi
+grep -q 'available_parallelism, sleep, yield_now}' "$THREAD_MOD" || { echo "apply-patches: falta sleep de soso" >&2; exit 1; }
 
 # C-111: `Command::env` llega al hijo. `spawn_soso` pasaba `envp_ptr: 0`, así que
 # los scripts de build (`build.rs`) no veían `OUT_DIR` ni los `CARGO_*`.

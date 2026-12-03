@@ -103,3 +103,23 @@ pub fn available_parallelism() -> io::Result<crate::num::NonZero<usize>> {
     let n = unsafe { soso_rt::syscall0(soso_rt::SYS_NCPU) };
     crate::num::NonZero::new(if n > 0 { n as usize } else { 1 }).ok_or(io::Error::UNKNOWN_THREAD_COUNT)
 }
+
+/// `SYS_SLEEP_MS`. Venía de `unsupported` y `thread::sleep` hacía panic
+/// («can't sleep»). Un plazo positivo menor de 1 ms duerme 1 ms: `sleep` no
+/// puede volver antes de tiempo.
+pub fn sleep(dur: crate::time::Duration) {
+    let mut ms = dur.as_millis();
+    if ms == 0 && !dur.is_zero() {
+        ms = 1;
+    }
+    while ms > 0 {
+        let tramo = ms.min(u32::MAX as u128) as u64;
+        unsafe { soso_rt::syscall1(soso_rt::SYS_SLEEP_MS, tramo) };
+        ms -= tramo as u128;
+    }
+}
+
+/// `SYS_SCHED_YIELD`.
+pub fn yield_now() {
+    unsafe { soso_rt::syscall0(soso_rt::SYS_SCHED_YIELD) };
+}

@@ -1,9 +1,9 @@
-//! Prueba de `std::net` en soso. Uso: `std-net [HOST:PUERTO_HTTP]`.
+//! Prueba de `std::net` en soso. Uso: `std-net [HOST:PUERTO_HTTP [HOST:PUERTO_ECO_UDP]]`.
 //! Cada caso imprime `ok <caso>` o `FALLO <caso>: <motivo>`; sale con 1 si
 //! alguno falla.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 type R = Result<(), String>;
@@ -273,12 +273,130 @@ fn no_soportado() -> R {
     let l = TcpListener::bind("127.0.0.1:0").map_err(e)?;
     let c = TcpStream::connect(l.local_addr().map_err(e)?).map_err(e)?;
     for (que, r) in [
-        ("udp", std::net::UdpSocket::bind("127.0.0.1:0").map(|_| ())),
+        ("peek", c.peek(&mut [0u8; 1]).map(|_| ())),
     ] {
         match r {
             Err(x) if x.kind() == ErrorKind::Unsupported => {}
             otro => return Err(format!("{que}: {otro:?}")),
         }
+    }
+    Ok(())
+}
+
+/// UDP local: ida y vuelta, remitente, truncado, plazos, `connect` con su
+/// filtro, copias entre hilos y `0.0.0.0` recibiendo de 127.0.0.1.
+fn udp_local() -> R {
+    let a = UdpSocket::bind("127.0.0.1:0").map_err(e)?;
+    let b = UdpSocket::bind("127.0.0.1:0").map_err(e)?;
+    let (da, db) = (a.local_addr().map_err(e)?, b.local_addr().map_err(e)?);
+    if da.port() == 0 || da.port() == db.port() || da.ip() != Ipv4Addr::LOCALHOST {
+        return Err(format!("direcciones {da} {db}"));
+    }
+    if UdpSocket::bind(da).map_err(|x| x.kind()).err() != Some(ErrorKind::AddrInUse) {
+        return Err("el mismo puerto dos veces".into());
+    }
+    a.send_to(b"uno", db).map_err(e)?;
+    let mut buf = [0u8; 64];
+    let (n, de) = b.recv_from(&mut buf).map_err(e)?;
+    if &buf[..n] != b"uno" || de != da {
+        return Err(format!("recibido {:?} de {de}", &buf[..n]));
+    }
+    // Un datagrama de 10 en un búfer de 4: llegan 4 y el resto se pierde.
+    a.send_to(b"0123456789", db).map_err(e)?;
+    a.send_to(b"siguiente", db).map_err(e)?;
+    let mut corto = [0u8; 4];
+    let (n, _) = b.recv_from(&mut corto).map_err(e)?;
+    let (m, _) = b.recv_from(&mut buf).map_err(e)?;
+    if &corto[..n] != b"0123" || &buf[..m] != b"siguiente" {
+        return Err(format!("truncado: {:?} / {:?}", &corto[..n], &buf[..m]));
+    }
+    // Plazo de lectura y no bloqueante, sin nada pendiente.
+    b.set_read_timeout(Some(Duration::from_millis(150))).map_err(e)?;
+    let t = Instant::now();
+    match b.recv_from(&mut buf) {
+        Err(x) if matches!(x.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+        otro => return Err(format!("recv con plazo: {otro:?}")),
+    }
+    if t.elapsed() < Duration::from_millis(100) || t.elapsed() > Duration::from_secs(3) {
+        return Err(format!("el plazo de 150 ms duró {:?}", t.elapsed()));
+    }
+    b.set_read_timeout(None).map_err(e)?;
+    b.set_nonblocking(true).map_err(e)?;
+    match b.recv_from(&mut buf) {
+        Err(x) if x.kind() == ErrorKind::WouldBlock => {}
+        otro => return Err(format!("recv no bloqueante: {otro:?}")),
+    }
+    b.set_nonblocking(false).map_err(e)?;
+    // connect: send/recv con el par, y lo de otros se descarta.
+    let otro = UdpSocket::bind("127.0.0.1:0").map_err(e)?;
+    b.connect(da).map_err(e)?;
+    if b.peer_addr().map_err(e)? != da {
+        return Err("peer_addr tras connect".into());
+    }
+    otro.send_to(b"intruso", db).map_err(e)?;
+    a.send_to(b"del par", db).map_err(e)?;
+    let n = b.recv(&mut buf).map_err(e)?;
+    if &buf[..n] != b"del par" {
+        return Err(format!("connect no filtró: {:?}", String::from_utf8_lossy(&buf[..n])));
+    }
+    b.send(b"respuesta").map_err(e)?;
+    let (n, de) = a.recv_from(&mut buf).map_err(e)?;
+    if &buf[..n] != b"respuesta" || de != db {
+        return Err(format!("send conectado: {:?} de {de}", &buf[..n]));
+    }
+    // Copia en otro hilo que espera sin plazo mientras este envía.
+    let copia = a.try_clone().map_err(e)?;
+    let hilo = std::thread::spawn(move || {
+        let mut b = [0u8; 16];
+        copia.recv_from(&mut b).map(|(n, _)| b[..n].to_vec())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    b.send(b"al hilo").map_err(e)?;
+    let v = hilo.join().map_err(|_| "panic".to_string())?.map_err(e)?;
+    if v != b"al hilo" {
+        return Err(format!("hilo recibió {v:?}"));
+    }
+    // 0.0.0.0 también recibe lo local.
+    let todas = UdpSocket::bind("0.0.0.0:0").map_err(e)?;
+    let puerto = todas.local_addr().map_err(e)?.port();
+    a.send_to(&[7u8; 9000], ("127.0.0.1", puerto)).map_err(e)?;
+    let mut grande = [0u8; 9000];
+    let (n, _) = todas.recv_from(&mut grande).map_err(e)?;
+    if n != 9000 || grande.iter().any(|&x| x != 7) {
+        return Err(format!("datagrama local de 9000: {n}"));
+    }
+    Ok(())
+}
+
+/// Eco UDP del host: ida y vuelta por la red de verdad.
+fn udp_eco(destino: &str) -> R {
+    let s = UdpSocket::bind("0.0.0.0:0").map_err(e)?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).map_err(e)?;
+    s.connect(destino).map_err(e)?;
+    for i in 0..5u8 {
+        let msg = [b'e', b'c', b'o', b'0' + i];
+        s.send(&msg).map_err(e)?;
+        let mut b = [0u8; 64];
+        let n = s.recv(&mut b).map_err(|x| format!("eco {i}: {x:?}"))?;
+        if b[..n] != msg {
+            return Err(format!("eco {i}: {:?}", &b[..n]));
+        }
+    }
+    Ok(())
+}
+
+/// Topes propios de soso: hacia la red no se fragmenta.
+fn udp_limites() -> R {
+    let s = UdpSocket::bind("0.0.0.0:0").map_err(e)?;
+    match s.send_to(&[0u8; 2000], "10.0.2.2:9") {
+        Err(x) if x.kind() == ErrorKind::InvalidInput => {}
+        otro => return Err(format!("2000 bytes a la red: {otro:?}")),
+    }
+    s.send_to(&[0u8; 1472], "10.0.2.2:9").map_err(e)?;
+    let local = UdpSocket::bind("127.0.0.1:0").map_err(e)?;
+    match local.send_to(b"x", "10.0.2.2:9") {
+        Err(x) if x.kind() == ErrorKind::NetworkUnreachable => {}
+        otro => return Err(format!("ligado a 127.0.0.1 hacia la red: {otro:?}")),
     }
     Ok(())
 }
@@ -308,13 +426,18 @@ fn main() {
         ("puerto-ocupado", Box::new(puerto_ocupado)),
         ("nombres", Box::new(nombres)),
         ("dns", Box::new(dns)),
+        ("udp-local", Box::new(udp_local)),
     ];
     // Lo que soso aún no tiene debe decir `Unsupported`, no fingir.
     if cfg!(target_os = "soso") {
         casos.push(("no-soportado", Box::new(no_soportado)));
+        casos.push(("udp-limites", Box::new(udp_limites)));
     }
     if let Some(d) = std::env::args().nth(1) {
         casos.push(("http", Box::new(move || http(&d))));
+    }
+    if let Some(d) = std::env::args().nth(2) {
+        casos.push(("udp-eco", Box::new(move || udp_eco(&d))));
     }
     let mut malos = 0;
     for (nombre, f) in &casos {

@@ -15,6 +15,7 @@ use super::{Console, Fd, Process, State};
 pub enum Fuente {
     Entrada,
     Tcp(usize),
+    Udp(usize),
     Tuberia(super::pipe::PipeId),
     Pty(u8),
     /// Fd cerrado o de un tipo que no se espera: cuenta como listo (como
@@ -28,6 +29,7 @@ pub fn resolver(p: &Process, entrada: u32) -> Fuente {
     }
     match p.fds.get(entrada as usize).and_then(|f| f.as_ref()) {
         Some(Fd::Tcp { slot }) => Fuente::Tcp(*slot),
+        Some(Fd::Udp { slot }) => Fuente::Udp(*slot),
         Some(Fd::PipeRead(id)) => Fuente::Tuberia(*id),
         Some(Fd::PtyMaster(slot)) => Fuente::Pty(*slot),
         _ => Fuente::Invalida,
@@ -45,6 +47,7 @@ pub fn lista(f: Fuente, procs: &[Process]) -> bool {
     match f {
         Fuente::Entrada => crate::drivers::input::hay_eventos(),
         Fuente::Tcp(slot) => crate::net::tcp_legible(slot),
+        Fuente::Udp(slot) => crate::net::udp_legible(slot),
         Fuente::Tuberia(id) => super::pipe::has_data(id) || super::pipe::write_closed(id),
         Fuente::Pty(slot) => super::pty::master_legible(slot) || pty_colgado(procs, slot),
         Fuente::Invalida => true,

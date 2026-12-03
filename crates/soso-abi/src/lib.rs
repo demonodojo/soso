@@ -173,6 +173,31 @@ pub const SYS_TCP_ADDRS: u64 = 117;
 /// devuelve. Un socket TCP lleva cuenta de sus copias: cerrar una no corta la
 /// conexión de las demás. Syscall nuevo (no sube `ABI_VERSION`).
 pub const SYS_DUP: u64 = 118;
+/// `(addr: *const SockAddr)` → fd de un socket UDP ligado a esa dirección.
+/// IP `0.0.0.0` o la de la interfaz = red y local; `127.x` = sólo local;
+/// puerto `0` = uno efímero libre. `SYS_TCP_ADDRS` da la local (la remota a
+/// ceros). Syscall nuevo (no sube `ABI_VERSION`).
+pub const SYS_UDP_BIND: u64 = 119;
+/// `(fd, buf, len, destino: *const SockAddr)` → bytes enviados. A `127.x` o a
+/// la IP propia se entrega sin pasar por la red; si nadie escucha, se pierde
+/// (es UDP). `EMSGSIZE` por encima de 1472 bytes hacia la red (no se
+/// fragmenta) o de 65507 en local; `EAGAIN` con la cola de envío llena.
+pub const SYS_UDP_SEND_TO: u64 = 120;
+/// `(fd, buf, len, io: *mut UdpRecv)` → bytes copiados de **un** datagrama (lo
+/// que no quepa en `buf` se pierde, como en `recvfrom`). Lee `io.plazo_ms`
+/// (`0` = no esperar, `EAGAIN`; `u64::MAX` = sin plazo; vencido = `EAGAIN`) y
+/// escribe el remitente en `io.origen`.
+pub const SYS_UDP_RECV_FROM: u64 = 121;
+
+/// Entrada/salida de [`SYS_UDP_RECV_FROM`].
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct UdpRecv {
+    /// Salida: quién mandó el datagrama.
+    pub origen: SockAddr,
+    /// Entrada: cuánto esperar, en ms.
+    pub plazo_ms: u64,
+}
 /// Entrada de `SYS_ESPERAR` que espera a la cola de entrada (teclado/ratón).
 pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
 /// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.
@@ -1036,6 +1061,12 @@ pub const ENOTSUP: i64 = 95;
 pub const ECONNREFUSED: i64 = 61;
 pub const EADDRINUSE: i64 = 98;
 pub const ENOTCONN: i64 = 107;
+/// Datagrama demasiado grande (UDP: 1472 bytes hacia la red, 65507 en local).
+pub const EMSGSIZE: i64 = 90;
+/// La dirección no es de esta máquina (`SYS_UDP_BIND`).
+pub const EADDRNOTAVAIL: i64 = 99;
+/// Sin ruta: un socket UDP ligado a 127.0.0.1 no envía a la red.
+pub const ENETUNREACH: i64 = 101;
 
 /// Dirección IPv4 + puerto para syscalls TCP.
 #[derive(Clone, Copy, Default)]

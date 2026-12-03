@@ -94,6 +94,16 @@ pub enum State {
         /// 0 = sin límite; si no, uptime_ms al que expira con -EAGAIN.
         deadline_ms: u64,
     },
+    /// `SYS_UDP_RECV_FROM` esperando un datagrama. `io` es el `UdpRecv` del
+    /// usuario, donde se escribe el remitente.
+    WaitingUdp {
+        slot: usize,
+        buf: u64,
+        len: u64,
+        io: u64,
+        /// 0 = sin límite; si no, uptime_ms al que vence con -EAGAIN.
+        deadline_ms: u64,
+    },
     /// `SYS_ESPERAR`: las fuentes van en `Process::espera`; `lista` es el
     /// puntero de usuario donde se marcan las listas al despertar.
     /// `deadline_ms` = 0 sin plazo.
@@ -245,6 +255,8 @@ pub enum Fd {
     PipeRead(pipe::PipeId),
     PipeWrite(pipe::PipeId),
     Tcp { slot: usize },
+    /// Socket UDP (`SYS_UDP_BIND`).
+    Udp { slot: usize },
     /// Canal de registro del kernel (fd 3 por defecto).
     Log,
     /// Maestro de pseudo-terminal (`SYS_PTY_OPEN`).
@@ -537,6 +549,7 @@ fn signal_one(procs: &mut Vec<Process>, pid: u64, sig: u8) -> bool {
                     procs[idx].state,
                     State::WaitingTty { .. }
                         | State::WaitingSocket { .. }
+                        | State::WaitingUdp { .. }
                         | State::WaitingPipe { .. }
                         | State::Sleeping(_)
                 );
@@ -2109,6 +2122,32 @@ extern "C" fn schedule_inner() -> ! {
             signal_one(&mut procs, pid, soso_abi::SIGPIPE as u8);
         }
         espera::despertar(&mut procs, now);
+        // Datagramas UDP esperados.
+        for i in 0..procs.len() {
+            let State::WaitingUdp { slot, buf, len, io, deadline_ms } = procs[i].state else {
+                continue;
+            };
+            if deadline_ms != 0 && now >= deadline_ms {
+                procs[i].ctx.rax = (-soso_abi::EAGAIN) as u64;
+                procs[i].state = State::Runnable;
+                continue;
+            }
+            let r = {
+                let espacio = procs[i].space.as_ref().unwrap();
+                crate::net::udp_try_recv(slot, espacio, buf, len, io, false)
+            };
+            match r {
+                Ok(None) => {}
+                Ok(Some(n)) => {
+                    procs[i].ctx.rax = n;
+                    procs[i].state = State::Runnable;
+                }
+                Err(e) => {
+                    procs[i].ctx.rax = e as u64;
+                    procs[i].state = State::Runnable;
+                }
+            }
+        }
         // Despertar operaciones TCP bloqueantes.
         for i in 0..procs.len() {
             if let State::WaitingSocket {

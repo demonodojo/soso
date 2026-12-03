@@ -32,27 +32,32 @@ probarlo, cópialo a `rootfs/bin/` (no versionado) y arranca con
 | Área | Estado |
 |---|---|
 | Ficheros, directorios, entorno, hora, aleatoriedad | Funciona |
-| Hilos, `Mutex`, canales (futex) | Funciona |
+| Hilos, `Mutex`, canales (futex), `thread::sleep`, `yield_now` | Funciona |
 | `std::process` | Funciona (`SYS_SPAWN_IO`, tuberías) |
 | `IsTerminal` | Funciona (`SYS_ISATTY`) |
 | `std::net` TCP (IPv4) | Funciona: `connect[_timeout]`, `bind` (también puerto 0), `accept`, direcciones, plazos de lectura/escritura, `lookup_host` (DNS, una IPv4) |
-| `std::net` UDP, IPv6 | `Unsupported` |
+| `std::net` UDP (IPv4) | Funciona: `bind` (también puerto 0), `send_to`/`recv_from`, `connect` + `send`/`recv`, plazo de lectura, no bloqueante, `try_clone`. Hacia la red, como mucho 1472 bytes por datagrama (no se fragmenta); en local, 65507 |
+| IPv6, multicast | `Unsupported` |
 | `try_clone` (sockets y ficheros), modo no bloqueante | Funciona (`SYS_DUP`; `SYS_ESPERAR` con plazo 0) |
 | `peek`, `shutdown(Write)` | `Unsupported` |
 | `set_current_dir`, `temp_dir` (`$TMPDIR` o `/tmp`), `home_dir` | Funciona |
 | `current_exe`, `set_permissions`, `set_times`, `readlink` | `Unsupported` |
 | `mmap` de ficheros, termios (modo crudo) | No hay |
 
-Lo comprueba `pruebas/std-net` (13 casos en el guest, 2026-12-03: entre
-ellos un servidor con un hilo por conexión, 20 conexiones a la vez y modo no
-bloqueante): con
-`std-net 10.0.2.2:PUERTO` hace además un GET a un servidor HTTP del host.
+Lo comprueba `pruebas/std-net` (16 casos en el guest, 2026-12-03: entre
+ellos un servidor con un hilo por conexión, 20 conexiones a la vez, modo no
+bloqueante y UDP local). Con `std-net 10.0.2.2:PUERTO_HTTP 10.0.2.2:PUERTO_UDP`
+hace además un GET a un servidor HTTP del host y habla con un eco UDP del host
+(cualquier eco vale, p. ej. un `recvfrom`/`sendto` en bucle de Python).
 
 ## Límites del kernel que hay que conocer
 
 - **Los hilos comparten la tabla de descriptores** (desde 2026-12-03, como en
   POSIX): un socket o fichero abierto en un hilo vale en los demás, y la tabla
   se cierra cuando sale el último. Volver de `main` termina todos los hilos.
+- **32 sockets UDP en todo el sistema** (`MAX_USER_UDP`); 64 datagramas en
+  cola por socket, y lo que no cabe se pierde. El puerto 49152 es del DNS del
+  kernel.
 - **64 entradas TCP en todo el sistema** (`MAX_USER_TCP`); una conexión
   loopback gasta dos.
 - **No hay `poll` de escritura ni `epoll`**: `SYS_ESPERAR` sólo espera a «hay

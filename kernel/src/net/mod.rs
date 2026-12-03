@@ -8,6 +8,7 @@ mod loopback;
 mod ping;
 pub mod ssh;
 mod tcp_user;
+mod udp_user;
 #[cfg(feature = "lxdde")]
 pub mod wifi_wpa;
 
@@ -81,6 +82,7 @@ struct NetStack {
     /// Dirección QEMU 10.0.2.x por timeout DHCP; no confundir con un lease real.
     respaldo: bool,
     user_tcp: tcp_user::TcpTable,
+    user_udp: udp_user::UdpTable,
 }
 
 static mut DHCP_RX_BUF: [u8; 1500] = [0u8; 1500];
@@ -324,6 +326,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
             dhcp_expires_at: None,
             respaldo: false,
             user_tcp: tcp_user::TcpTable::new(),
+            user_udp: udp_user::UdpTable::new(),
         })
     });
     // Sólo con enlace usable: una WiFi aún sin autorizar la recibirá en
@@ -1686,4 +1689,173 @@ pub fn tcp_listener_ready(slot: usize) -> bool {
         return true;
     }
     tcp_user::tiene_conexion(&n.sockets, entry.handle)
+}
+
+// ---- UDP de userspace ----
+
+fn ip_interfaz(n: &NetStack) -> [u8; 4] {
+    n.iface
+        .ip_addrs()
+        .iter()
+        .find_map(|c| match c.address() {
+            IpAddress::Ipv4(v4) => Some(v4.octets()),
+        })
+        .unwrap_or([0; 4])
+}
+
+/// `SYS_UDP_BIND`: ocupa un slot ligado a `local`.
+pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let mut n = net.lock();
+    let propia = ip_interfaz(&n);
+    if local.addr != [0; 4] && local.addr[0] != 127 && local.addr != propia {
+        return Err(-soso_abi::EADDRNOTAVAIL);
+    }
+    let NetStack { sockets, user_udp, .. } = &mut *n;
+    user_udp.bind(sockets, local.addr, local.port)
+}
+
+/// Un descriptor más apunta a `slot`. Sin candados.
+pub fn udp_ref(slot: usize) {
+    if let Some(r) = udp_user::REFERENCIAS.get(slot) {
+        r.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Cierra un descriptor UDP; el socket se libera con el último.
+pub fn udp_close(slot: usize) {
+    if let Some(r) = udp_user::REFERENCIAS.get(slot) {
+        let antes = r
+            .fetch_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+                |n| Some(n.saturating_sub(1)),
+            )
+            .unwrap_or(0);
+        if antes > 1 {
+            return;
+        }
+    }
+    if let Some(net) = NET.get() {
+        let mut n = net.lock();
+        let NetStack { sockets, user_udp, .. } = &mut *n;
+        user_udp.free(sockets, slot);
+    }
+}
+
+/// Dirección local de un socket UDP, tal como se ligó (`0.0.0.0` incluida).
+pub fn udp_local(slot: usize) -> Result<soso_abi::SockAddr, i64> {
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let n = net.lock();
+    let e = n.user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+    Ok(soso_abi::SockAddr { addr: e.ip, port: e.puerto, _pad: 0 })
+}
+
+/// `SYS_UDP_SEND_TO`. Corre en la syscall (sin `PROCS`): coge la red.
+pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Result<u64, i64> {
+    if destino.port == 0 {
+        return Err(-soso_abi::EINVAL);
+    }
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    {
+        let mut n = net.lock();
+        let propia = ip_interfaz(&n);
+        let NetStack { sockets, user_udp, .. } = &mut *n;
+        let e = user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+        let (handle, ip, puerto) = (e.handle, e.ip, e.puerto);
+        let local = destino.addr[0] == 127 || (destino.addr == propia && propia != [0; 4]);
+        if local {
+            if datos.len() > udp_user::MAX_LOCAL {
+                return Err(-soso_abi::EMSGSIZE);
+            }
+            // El remitente se ve con la IP por la que se le habló.
+            let origen_ip = if destino.addr[0] == 127 {
+                [127, 0, 0, 1]
+            } else if ip == [0; 4] {
+                propia
+            } else {
+                ip
+            };
+            let origen = soso_abi::SockAddr { addr: origen_ip, port: puerto, _pad: 0 };
+            user_udp.entregar(destino, origen, datos);
+            return Ok(datos.len() as u64);
+        }
+        let Some(h) = handle else { return Err(-soso_abi::ENETUNREACH) };
+        if datos.len() > udp_user::MAX_RED {
+            return Err(-soso_abi::EMSGSIZE);
+        }
+        let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(destino.addr)), destino.port);
+        match sockets.get_mut::<smoltcp::socket::udp::Socket>(h).send_slice(datos, ep) {
+            Ok(()) => {}
+            Err(smoltcp::socket::udp::SendError::BufferFull) => return Err(-soso_abi::EAGAIN),
+            Err(smoltcp::socket::udp::SendError::Unaddressable) => return Err(-soso_abi::ENETUNREACH),
+        }
+    }
+    // Que salga ya, no en la próxima vuelta de quien sondee la red.
+    poll();
+    Ok(datos.len() as u64)
+}
+
+/// Un datagrama para `slot`, copiado a `buf` en `space`. `Ok(None)` = nada
+/// todavía (o la red ocupada si `esperar_candado` es falso: el planificador
+/// pregunta con `PROCS` cogido y no puede dormir en la red).
+pub fn udp_try_recv(
+    slot: usize,
+    space: &crate::task::addrspace::AddrSpace,
+    buf: u64,
+    len: u64,
+    origen_out: u64,
+    esperar_candado: bool,
+) -> Result<Option<u64>, i64> {
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let mut n = if esperar_candado {
+        net.lock()
+    } else {
+        match net.try_lock() {
+            Some(n) => n,
+            None => return Ok(None),
+        }
+    };
+    let NetStack { sockets, user_udp, .. } = &mut *n;
+    let e = user_udp.entries.get_mut(slot).and_then(|e| e.as_mut()).ok_or(-soso_abi::EBADF)?;
+    let copiar = |datos: &[u8], origen: soso_abi::SockAddr| -> Result<Option<u64>, i64> {
+        let k = datos.len().min(len as usize);
+        crate::task::uaccess::copy_to_space(space, buf, &datos[..k])?;
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&origen as *const soso_abi::SockAddr).cast::<u8>(),
+                core::mem::size_of::<soso_abi::SockAddr>(),
+            )
+        };
+        crate::task::uaccess::copy_to_space(space, origen_out, bytes)?;
+        Ok(Some(k as u64))
+    };
+    if let Some((origen, datos)) = e.cola.pop_front() {
+        return copiar(&datos, origen);
+    }
+    let Some(h) = e.handle else { return Ok(None) };
+    let s = sockets.get_mut::<smoltcp::socket::udp::Socket>(h);
+    match s.recv() {
+        Ok((datos, meta)) => {
+            let origen = soso_abi::SockAddr {
+                addr: match meta.endpoint.addr {
+                    IpAddress::Ipv4(v4) => v4.octets(),
+                },
+                port: meta.endpoint.port,
+                _pad: 0,
+            };
+            copiar(datos, origen)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Para `SYS_ESPERAR` y el planificador: nunca bloquea en la red.
+pub fn udp_legible(slot: usize) -> bool {
+    let Some(net) = NET.get() else { return true };
+    let Some(n) = net.try_lock() else { return false };
+    match n.user_udp.entries.get(slot).and_then(|e| e.as_ref()) {
+        Some(e) => udp_user::legible(e, &n.sockets),
+        None => true,
+    }
 }

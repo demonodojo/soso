@@ -8,9 +8,10 @@
 //! | `local_addr`, `peer_addr`   | `SYS_TCP_ADDRS(fd, &[SockAddr; 2])`       |
 //! | lectura / escritura         | `SYS_READ[_TIMEOUT]`, `SYS_WRITE[_TIMEOUT]` |
 //! | `lookup_host`               | `SYS_DNS_RESOLVE` (una IPv4)              |
+//! | `UdpSocket`                 | `SYS_UDP_BIND`, `SYS_UDP_SEND_TO`, `SYS_UDP_RECV_FROM` |
 //!
 //! Lo que el kernel no tiene se contesta `Unsupported` en vez de fingir:
-//! UDP, IPv6, `peek` y `shutdown(Write)`. `try_clone` usa `SYS_DUP`, que
+//! IPv6, multicast, `peek` y `shutdown(Write)`. `try_clone` usa `SYS_DUP`, que
 //! cuenta las copias de cada socket; el modo no bloqueante mira antes con
 //! `SYS_ESPERAR` (plazo 0) y escribe con `SYS_WRITE_TIMEOUT` (plazo 0).
 
@@ -419,140 +420,260 @@ impl fmt::Debug for TcpListener {
 }
 
 // ---------------------------------------------------------------------------
-// UdpSocket: el kernel no tiene UDP para userspace.
+// UdpSocket: SYS_UDP_BIND / SYS_UDP_SEND_TO / SYS_UDP_RECV_FROM.
 // ---------------------------------------------------------------------------
 
-pub struct UdpSocket(!);
+/// Par de `connect` empaquetado: bit 48 = hay par, luego IPv4 y puerto. Va en
+/// un atómico porque `connect` toma `&self`.
+const HAY_PAR: u64 = 1 << 48;
+
+fn empaquetar(a: &soso_rt::SockAddr) -> u64 {
+    HAY_PAR | (u32::from_be_bytes(a.addr) as u64) << 16 | a.port as u64
+}
+
+fn desempaquetar(v: u64) -> Option<soso_rt::SockAddr> {
+    (v & HAY_PAR != 0).then(|| soso_rt::SockAddr {
+        addr: ((v >> 16) as u32).to_be_bytes(),
+        port: v as u16,
+        _pad: 0,
+    })
+}
+
+pub struct UdpSocket {
+    fd: u64,
+    lectura_ms: AtomicU64,
+    escritura_ms: AtomicU64,
+    no_bloqueante: AtomicBool,
+    par: AtomicU64,
+    difusion: AtomicBool,
+    ttl: AtomicU64,
+}
 
 impl UdpSocket {
-    pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<UdpSocket> {
-        unsupported()
+    fn nuevo(fd: u64) -> UdpSocket {
+        UdpSocket {
+            fd,
+            lectura_ms: AtomicU64::new(0),
+            escritura_ms: AtomicU64::new(0),
+            no_bloqueante: AtomicBool::new(false),
+            par: AtomicU64::new(0),
+            difusion: AtomicBool::new(false),
+            ttl: AtomicU64::new(64),
+        }
+    }
+
+    pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
+        super::each_addr(addr, |a| {
+            let local = a_abi(&a)?;
+            let fd = res(unsafe {
+                soso_rt::syscall1(soso_rt::SYS_UDP_BIND, (&raw const local).expose_provenance() as u64)
+            })?;
+            Ok(UdpSocket::nuevo(fd))
+        })
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.0
+        desempaquetar(self.par.load(Ordering::Relaxed))
+            .map(|a| de_abi(&a))
+            .ok_or(io::const_error!(io::ErrorKind::NotConnected, "socket UDP sin connect"))
     }
 
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        self.0
+        Ok(de_abi(&direcciones(self.fd)?[0]))
     }
 
-    pub fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.0
+    /// Un datagrama, con el plazo que toque: no bloqueante = 0, sin plazo =
+    /// `u64::MAX`. Conectado, descarta lo que no venga del par (como Unix).
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let ms = if self.no_bloqueante.load(Ordering::Relaxed) {
+            0
+        } else {
+            match self.lectura_ms.load(Ordering::Relaxed) {
+                0 => u64::MAX,
+                ms => ms,
+            }
+        };
+        let fin = (ms != 0 && ms != u64::MAX)
+            .then(|| crate::time::Instant::now() + Duration::from_millis(ms));
+        loop {
+            let plazo = match fin {
+                None => ms,
+                Some(fin) => {
+                    let quedan = fin.saturating_duration_since(crate::time::Instant::now());
+                    if quedan.is_zero() {
+                        return Err(bloquearia());
+                    }
+                    (quedan.as_millis() as u64).max(1)
+                }
+            };
+            let mut io = soso_rt::UdpRecv { origen: soso_rt::SockAddr::default(), plazo_ms: plazo };
+            let n = res(unsafe {
+                soso_rt::syscall4(
+                    soso_rt::SYS_UDP_RECV_FROM,
+                    self.fd,
+                    buf.as_mut_ptr().expose_provenance() as u64,
+                    buf.len() as u64,
+                    (&raw mut io).expose_provenance() as u64,
+                )
+            })?;
+            if let Some(par) = desempaquetar(self.par.load(Ordering::Relaxed)) {
+                if par.addr != io.origen.addr || par.port != io.origen.port {
+                    continue;
+                }
+            }
+            return Ok((n as usize, de_abi(&io.origen)));
+        }
     }
 
     pub fn peek_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.0
+        unsupported()
     }
 
-    pub fn send_to(&self, _: &[u8], _: &SocketAddr) -> io::Result<usize> {
-        self.0
+    pub fn send_to(&self, buf: &[u8], dst: &SocketAddr) -> io::Result<usize> {
+        let destino = a_abi(dst)?;
+        res(unsafe {
+            soso_rt::syscall4(
+                soso_rt::SYS_UDP_SEND_TO,
+                self.fd,
+                buf.as_ptr().expose_provenance() as u64,
+                buf.len() as u64,
+                (&raw const destino).expose_provenance() as u64,
+            )
+        })
+        .map(|n| n as usize)
     }
 
     pub fn duplicate(&self) -> io::Result<UdpSocket> {
-        self.0
+        let copia = UdpSocket::nuevo(dup(self.fd)?);
+        copia.lectura_ms.store(self.lectura_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        copia.escritura_ms.store(self.escritura_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        copia.no_bloqueante.store(self.no_bloqueante.load(Ordering::Relaxed), Ordering::Relaxed);
+        copia.par.store(self.par.load(Ordering::Relaxed), Ordering::Relaxed);
+        copia.difusion.store(self.difusion.load(Ordering::Relaxed), Ordering::Relaxed);
+        copia.ttl.store(self.ttl.load(Ordering::Relaxed), Ordering::Relaxed);
+        Ok(copia)
     }
 
-    pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.lectura_ms.store(a_ms(d)?, Ordering::Relaxed);
+        Ok(())
     }
 
-    pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
+    /// Se guarda pero no se usa: enviar nunca duerme (cola llena = `EAGAIN`).
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.escritura_ms.store(a_ms(d)?, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
-        self.0
+        Ok(de_ms(self.lectura_ms.load(Ordering::Relaxed)))
     }
 
     pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
-        self.0
+        Ok(de_ms(self.escritura_ms.load(Ordering::Relaxed)))
     }
 
-    pub fn set_broadcast(&self, _: bool) -> io::Result<()> {
-        self.0
+    pub fn set_broadcast(&self, b: bool) -> io::Result<()> {
+        self.difusion.store(b, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn broadcast(&self) -> io::Result<bool> {
-        self.0
+        Ok(self.difusion.load(Ordering::Relaxed))
     }
 
     pub fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
-        self.0
+        unsupported()
     }
 
     pub fn multicast_loop_v4(&self) -> io::Result<bool> {
-        self.0
+        unsupported()
     }
 
     pub fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
-        self.0
+        unsupported()
     }
 
     pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
-        self.0
+        unsupported()
     }
 
     pub fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
-        self.0
+        Err(sin_ipv6())
     }
 
     pub fn multicast_loop_v6(&self) -> io::Result<bool> {
-        self.0
+        Err(sin_ipv6())
     }
 
     pub fn join_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-        self.0
+        unsupported()
     }
 
     pub fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
-        self.0
+        Err(sin_ipv6())
     }
 
     pub fn leave_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-        self.0
+        unsupported()
     }
 
     pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
-        self.0
+        Err(sin_ipv6())
     }
 
-    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-        self.0
+    /// Se guarda pero no se aplica: smoltcp usa su TTL por defecto (64).
+    pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+        self.ttl.store(ttl as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn ttl(&self) -> io::Result<u32> {
-        self.0
+        Ok(self.ttl.load(Ordering::Relaxed) as u32)
     }
 
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        self.0
+        Ok(None)
     }
 
-    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
-        self.0
+    pub fn set_nonblocking(&self, b: bool) -> io::Result<()> {
+        self.no_bloqueante.store(b, Ordering::Relaxed);
+        Ok(())
     }
 
-    pub fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
-        self.0
+    pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.par.load(Ordering::Relaxed) & HAY_PAR == 0 {
+            return Err(io::const_error!(io::ErrorKind::NotConnected, "socket UDP sin connect"));
+        }
+        self.recv_from(buf).map(|(n, _)| n)
     }
 
     pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
-        self.0
+        unsupported()
     }
 
-    pub fn send(&self, _: &[u8]) -> io::Result<usize> {
-        self.0
+    pub fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        let par = self.peer_addr()?;
+        self.send_to(buf, &par)
     }
 
-    pub fn connect<A: ToSocketAddrs>(&self, _: A) -> io::Result<()> {
-        self.0
+    pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
+        super::each_addr(addr, |a| {
+            self.par.store(empaquetar(&a_abi(&a)?), Ordering::Relaxed);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        cerrar(self.fd);
     }
 }
 
 impl fmt::Debug for UdpSocket {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UdpSocket").field("fd", &self.fd).finish()
     }
 }
 

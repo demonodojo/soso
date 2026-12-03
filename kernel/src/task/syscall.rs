@@ -397,6 +397,9 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_BATERIA => sys_bateria(a1, a2),
         abi::SYS_TCP_ADDRS => sys_tcp_addrs(a1, a2),
         abi::SYS_DUP => sys_dup(a1),
+        abi::SYS_UDP_BIND => sys_udp_bind(a1),
+        abi::SYS_UDP_SEND_TO => sys_udp_send_to(a1, a2, a3, a4),
+        abi::SYS_UDP_RECV_FROM => sys_udp_recv_from(f, a1, a2, a3, a4),
         abi::SYS_SIGACTION => sys_sigaction(a1, a2, a3, a4),
         abi::SYS_SIGRETURN => sys_sigreturn(f),
         abi::SYS_SIGPROCMASK => sys_sigprocmask(a1, a2),
@@ -1052,6 +1055,7 @@ pub fn drop_fd(fd: Fd) -> Result<(), i64> {
         Fd::PipeRead(id) => pipe::close_reader(id),
         Fd::PipeWrite(id) => pipe::close_writer(id),
         Fd::Tcp { slot } => crate::net::tcp_close(slot),
+        Fd::Udp { slot } => crate::net::udp_close(slot),
         Fd::PtyMaster(slot) => super::pty::close_master(slot),
         _ => {}
     }
@@ -1146,7 +1150,7 @@ pub fn close_all_fds(fds: &mut Vec<Option<Fd>>) {
         if let Some(fd) = slot.take() {
             match fd {
                 Fd::PtyMaster(pty) => super::pty::cerrar_master_diferido(pty),
-                Fd::Tcp { .. } => aplazar_cierre(fd),
+                Fd::Tcp { .. } | Fd::Udp { .. } => aplazar_cierre(fd),
                 fd => {
                     let _ = drop_fd(fd);
                 }
@@ -2457,7 +2461,7 @@ fn proc_state_abi(s: super::State) -> u8 {
         State::WaitingTty { .. } => PROC_STATE_WAIT_TTY,
         State::WaitingPipe { .. } => PROC_STATE_WAIT_PIPE,
         State::WaitingFutex { .. } => PROC_STATE_WAIT_FUTEX,
-        State::WaitingSocket { .. } => PROC_STATE_WAIT_SOCKET,
+        State::WaitingSocket { .. } | State::WaitingUdp { .. } => PROC_STATE_WAIT_SOCKET,
         State::WaitingEventos { .. } => abi::PROC_STATE_WAIT_EVENTOS,
         State::Zombie(_) => PROC_STATE_ZOMBIE,
     }
@@ -3587,10 +3591,64 @@ fn sys_tcp_peer_pid(fd: u64) -> Result<u64, i64> {
     crate::net::tcp_peer_pid(slot)
 }
 
-/// `SYS_TCP_ADDRS(fd, out)`: `[local, remota]` como dos `SockAddr`.
+fn udp_slot(fd: u64) -> Result<usize, i64> {
+    with_fd(fd, |f| match f {
+        Fd::Udp { slot } => Ok(*slot),
+        _ => Err(-abi::EBADF),
+    })
+}
+
+fn leer_sockaddr(ptr: u64) -> Result<abi::SockAddr, i64> {
+    let b = user_slice(ptr, core::mem::size_of::<abi::SockAddr>() as u64)?;
+    Ok(unsafe { core::ptr::read_unaligned(b.as_ptr() as *const abi::SockAddr) })
+}
+
+/// `SYS_UDP_BIND(addr)` → fd.
+fn sys_udp_bind(addr: u64) -> Result<u64, i64> {
+    let local = leer_sockaddr(addr)?;
+    let slot = crate::net::udp_bind(local)?;
+    super::with_current(|p| alloc_fd(p, Fd::Udp { slot })).inspect_err(|_| crate::net::udp_close(slot))
+}
+
+/// `SYS_UDP_SEND_TO(fd, buf, len, destino)`.
+fn sys_udp_send_to(fd: u64, buf: u64, len: u64, destino: u64) -> Result<u64, i64> {
+    let slot = udp_slot(fd)?;
+    let destino = leer_sockaddr(destino)?;
+    if len > 65_536 {
+        return Err(-abi::EMSGSIZE);
+    }
+    let datos = user_slice(buf, len)?;
+    crate::net::udp_send_to(slot, &datos, destino)
+}
+
+/// `SYS_UDP_RECV_FROM(fd, buf, len, io)`: ver `abi::UdpRecv`.
+fn sys_udp_recv_from(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64, io: u64) -> Result<u64, i64> {
+    let slot = udp_slot(fd)?;
+    let tam = core::mem::size_of::<abi::UdpRecv>() as u64;
+    if !user_range_ok(io, tam, true) || !user_range_ok(buf, len, true) {
+        return Err(-abi::EFAULT);
+    }
+    let pedido = {
+        let b = user_slice(io, tam)?;
+        unsafe { core::ptr::read_unaligned(b.as_ptr() as *const abi::UdpRecv) }
+    };
+    let espacio = super::current_space().ok_or(-abi::EFAULT)?;
+    if let Some(n) = crate::net::udp_try_recv(slot, &espacio, buf, len, io, true)? {
+        return Ok(n);
+    }
+    if pedido.plazo_ms == 0 {
+        return Err(-abi::EAGAIN);
+    }
+    let deadline_ms = if pedido.plazo_ms == u64::MAX { 0 } else { socket_deadline(pedido.plazo_ms) };
+    super::block_current(ctx_from_frame(f), State::WaitingUdp { slot, buf, len, io, deadline_ms });
+}
+
+/// `SYS_TCP_ADDRS(fd, out)`: `[local, remota]` como dos `SockAddr`. Con un
+/// socket UDP, la local y la remota a ceros.
 fn sys_tcp_addrs(fd: u64, out: u64) -> Result<u64, i64> {
     let slot = with_fd(fd, |f| match f {
-        Fd::Tcp { slot } => Ok(*slot),
+        Fd::Tcp { slot } => Ok(Ok(*slot)),
+        Fd::Udp { slot } => Ok(Err(*slot)),
         _ => Err(-abi::EBADF),
     })?;
     let tam = 2 * core::mem::size_of::<abi::SockAddr>() as u64;
@@ -3599,7 +3657,10 @@ fn sys_tcp_addrs(fd: u64, out: u64) -> Result<u64, i64> {
     }
     // El candado de red se suelta dentro de `tcp_addrs`, antes de tocar
     // `PROCS`: el orden contrario ya colgó la máquina (abrazo red/procesos).
-    let dirs = crate::net::tcp_addrs(slot)?;
+    let dirs = match slot {
+        Ok(slot) => crate::net::tcp_addrs(slot)?,
+        Err(slot) => [crate::net::udp_local(slot)?, abi::SockAddr::default()],
+    };
     let mut dst = user_slice_mut(out, tam)?;
     dst.as_mut_slice().copy_from_slice(unsafe {
         core::slice::from_raw_parts(dirs.as_ptr().cast::<u8>(), tam as usize)
@@ -3799,6 +3860,10 @@ fn clone_fd(f: &Fd) -> Fd {
             // Sin esto, cerrar una copia cerraba la conexión de las dos.
             crate::net::tcp_ref(*slot);
             Fd::Tcp { slot: *slot }
+        }
+        Fd::Udp { slot } => {
+            crate::net::udp_ref(*slot);
+            Fd::Udp { slot: *slot }
         }
         Fd::Tty => Fd::Tty,
         Fd::Log => Fd::Log,
