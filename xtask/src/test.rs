@@ -849,6 +849,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 || ssh_dos_sesiones(key, port),
             );
         });
+        filter.if_step(sid, "ssh: exec de una orden", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "ssh: exec de una orden", || {
+                ssh_exec_ordenes(key, port)
+            });
+        });
         filter.if_step(sid, "ping ICMP a 10.0.2.2", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "ping ICMP a 10.0.2.2", || {
                 ssh_ping(key, port)
@@ -2179,6 +2184,92 @@ fn ssh_dos_sesiones(key: &Path, ssh_port: u16) -> Result<(), String> {
     }
     if texto_b.contains("FIN-A") {
         return Err(format!("sesión B mezcló salida de A: {texto_b:?}"));
+    }
+    Ok(())
+}
+
+/// `ssh soso 'orden'`: una orden por `exec`, sin pty y con stdin propio.
+/// Devuelve el código de salida y lo que salió por stdout, o error si no
+/// acabó en `limite` (el fallo típico de exec es colgarse sin EOF).
+fn ssh_exec(
+    key: &Path,
+    ssh_port: u16,
+    orden: &str,
+    entrada: &[u8],
+    limite: Duration,
+) -> Result<(i32, Vec<u8>), String> {
+    let mut hijo = Command::new("ssh")
+        .args(["-T", "-i"])
+        .arg(key)
+        .args(["-p", &ssh_port.to_string()])
+        .args([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=10",
+            "-o", "BatchMode=yes",
+            "soso@localhost",
+            orden,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ssh: {e}"))?;
+    let mut stdin = hijo.stdin.take().unwrap();
+    let datos = entrada.to_vec();
+    let escritor = std::thread::spawn(move || {
+        let _ = stdin.write_all(&datos);
+        // Al soltar `stdin` el cliente manda EOF por el canal.
+    });
+    let mut stdout = hijo.stdout.take().unwrap();
+    let lector = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = stdout.read_to_end(&mut v);
+        v
+    });
+    let t0 = Instant::now();
+    let estado = loop {
+        if let Some(st) = hijo.try_wait().map_err(|e| format!("ssh: {e}"))? {
+            break st;
+        }
+        if t0.elapsed() > limite {
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+            return Err(format!("`ssh soso '{orden}'` no acabó en {limite:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = escritor.join();
+    let salida = lector.join().map_err(|_| "lector de ssh paniqueó".to_string())?;
+    Ok((estado.code().unwrap_or(-1), salida))
+}
+
+fn ssh_exec_ordenes(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let limite = Duration::from_secs(60);
+    // Salida tal cual (sin \r) y código 0.
+    let (c, out) = ssh_exec(key, ssh_port, "echo hola; echo adios", b"", limite)?;
+    if c != 0 || out != b"hola\nadios\n" {
+        return Err(format!(
+            "echo: código {c}, salida {:?} (se esperaba 0 y \"hola\\nadios\\n\")",
+            String::from_utf8_lossy(&out)
+        ));
+    }
+    // El código de la orden llega al cliente (exit-status).
+    let (c, _) = ssh_exec(key, ssh_port, "exit 3", b"", limite)?;
+    if c != 3 {
+        return Err(format!("`exit 3` salió con {c}"));
+    }
+    // stdin binario hasta el EOF del cliente: ^D y \r son bytes, no teclas.
+    let entrada: Vec<u8> = b"uno\r\n\x04dos\x03\x1a\n".iter().copied().chain(0u8..=255).collect();
+    let (c, out) = ssh_exec(key, ssh_port, "cat", &entrada, limite)?;
+    if c != 0 || out != entrada {
+        return Err(format!(
+            "cat: código {c}, {} B de vuelta de {} (primeros: {:?})",
+            out.len(),
+            entrada.len(),
+            &out[..out.len().min(24)]
+        ));
     }
     Ok(())
 }

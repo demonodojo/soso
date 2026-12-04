@@ -12,7 +12,9 @@ incorpore, se borra la copia y se vuelve a crates.io.
 
 Copia de `sunset 0.5.0` (última publicada a 2026-07-28; no hay 0.6).
 
-**Un solo cambio**, en `src/channel.rs::handle_eof`: no se manda un
+### PARCHE soso: no espejar el EOF
+
+En `src/channel.rs::handle_eof`: no se manda un
 `ChannelEof` de vuelta al recibir el del par.
 
 El original hacía:
@@ -53,3 +55,12 @@ en `sunset` (KEX híbrido `mlkem768x25519-sha256` ya venía upstream; ML-DSA es
 el parche nuevo). Tests del vendor: desde `vendor/sunset-0.5.0`, `cargo test
 --features alloc,mlkem,mldsa` (tabla `[workspace]` vacía en su `Cargo.toml` para
 no heredar el workspace raíz).
+
+### PARCHE soso: `exit-status` desde el servidor (2026-12-04)
+
+sunset 0.5 sabe **recibir** `exit-status` (cliente) pero no mandarlo: la
+variante `Req::ExitStatus` estaba comentada. Se añade esa variante,
+`Channels::exit_status` y `Runner::exit_status(&ChanHandle, u32)` (sólo
+servidor; error `BadUsage` en un cliente). El `exec` del servidor SSH de soso
+lo manda antes de `channel_done`, así `ssh soso 'orden'` sale con el código de
+la orden y no con 255.

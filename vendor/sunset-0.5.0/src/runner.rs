@@ -727,6 +727,18 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
         self.conn.channels.wake_write(CS::is_client())
     }
 
+    /// PARCHE soso: manda `exit-status` por un canal de sesión. Sólo en el
+    /// servidor, antes de `channel_done`.
+    pub fn exit_status(&mut self, chan: &ChanHandle, status: u32) -> Result<()> {
+        if CS::is_client() {
+            return Err(error::BadUsage.build());
+        }
+        let mut s = self.traf_out.sender(&mut self.keys);
+        self.conn.channels.exit_status(chan.0, status, &mut s)?;
+        self.wake();
+        Ok(())
+    }
+
     /// Send a terminal window size change report.
     ///
     /// Only call on a client session with a pty

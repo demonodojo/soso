@@ -142,6 +142,15 @@ fn main(args: &[alloc::string::String]) -> u8 {
     let _ = senal::capturar(abi::SIGINT);
     let _ = senal::ignorar(abi::SIGTSTP);
     let _ = senal::ignorar(abi::SIGQUIT);
+    // `sosh -c 'orden'`: lo que lanza `ssh soso 'orden'`. Sin banner: la
+    // salida es la de la orden y nada más, y el código es el de la última.
+    if args.first().map(|a| a.as_str()) == Some("-c") {
+        let Some(texto) = args.get(1) else {
+            println!("sosh: -c necesita una orden");
+            return 2;
+        };
+        return ejecutar_texto(texto.as_bytes());
+    }
     println!("sosh — escribe 'help' para la ayuda");
     let t0 = sys::uptime_ms();
     prefault_imagen();
@@ -357,7 +366,11 @@ fn tokenize(line: &str) -> Result<Vec<Token>, &'static str> {
                                 if nc.is_whitespace()
                                     || nc == '|'
                                     || nc == '>'
-                                    || nc == '<' =>
+                                    || nc == '<'
+                                    // `echo hola; ls`: sin esto el `;` se
+                                    // quedaba pegado a la palabra y la línea
+                                    // entera era un solo `echo`.
+                                    || nc == ';' =>
                             {
                                 break
                             }
@@ -763,6 +776,12 @@ fn ejecutar_guion(path: &str) -> u8 {
             return 1;
         }
     };
+    ejecutar_texto(&data)
+}
+
+/// Ejecuta las líneas de un guion (o de `-c`) y devuelve el código de la
+/// última orden, o el de `exit`.
+fn ejecutar_texto(data: &[u8]) -> u8 {
     let mut ultimo = 0u8;
     let mut n = 1usize;
     for raw in data.split(|&b| b == b'\n') {

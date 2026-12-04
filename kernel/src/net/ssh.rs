@@ -12,6 +12,12 @@
 //! canal) y lo que llega por el canal va a la cola RX (que la shell lee
 //! por su fd 0).
 //!
+//! `exec` (`ssh soso 'orden'`) lanza `/bin/sosh -c 'orden'` del mismo modo.
+//! Sin pty el canal es un tubo y no un terminal (la ranura queda «cruda»):
+//! la salida va tal cual, sin `\r` antes de `\n`; ^C y ^D son bytes; el EOF
+//! del cliente es el fin de la entrada, y al acabar se manda `exit-status`
+//! con el código de la orden.
+//!
 //! Reglas de concurrencia: `poll()` solo corre desde `net::poll` (bajo el
 //! try_lock de NetStack) y nunca reentra. Las colas RX/TX las tocan además las
 //! syscalls del proceso, en ring 0 y con las interrupciones ABIERTAS (el `sti`
@@ -27,6 +33,8 @@
 use crate::arch::pit;
 use crate::task::{self, Console};
 use alloc::collections::VecDeque;
+use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use smoltcp::socket::tcp;
 use spin::{Mutex, Once};
 use x86_64::instructions::interrupts::without_interrupts;
@@ -72,18 +80,41 @@ static COLAS: [Colas; SSH_SESSIONS] = [
     },
 ];
 
+/// Ranura cuyo canal es un tubo (`exec` sin pty): ver el doc del módulo.
+static CRUDO: [AtomicBool; SSH_SESSIONS] = [const { AtomicBool::new(false) }; SSH_SESSIONS];
+/// El cliente cerró su entrada (EOF del canal). Sólo cuenta en ranura cruda;
+/// en una interactiva el fin de la entrada es ^D, como en un terminal.
+static RX_EOF: [AtomicBool; SSH_SESSIONS] = [const { AtomicBool::new(false) }; SSH_SESSIONS];
+
+pub fn crudo(slot: usize) -> bool {
+    CRUDO.get(slot).is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+pub fn rx_eof(slot: usize) -> bool {
+    RX_EOF.get(slot).is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+/// ¿Hay algo que leer? En ranura cruda, el EOF también despierta al lector
+/// (para que su `read` devuelva 0).
 pub fn rx_has_data(slot: usize) -> bool {
     without_interrupts(|| COLAS.get(slot).is_some_and(|c| !c.rx.lock().is_empty()))
+        || (crudo(slot) && rx_eof(slot))
 }
 pub fn rx_pop(slot: usize) -> Option<u8> {
     without_interrupts(|| COLAS.get(slot)?.rx.lock().pop_front())
 }
 /// Empujar stdout de la shell hacia el canal. La tty SSH es cruda: sin
-/// `\r` antes de `\n` el cursor no vuelve al inicio de línea.
+/// `\r` antes de `\n` el cursor no vuelve al inicio de línea. En una ranura
+/// cruda (`exec` sin pty) los bytes van tal cual: `ssh soso cat f > f` tiene
+/// que dar el mismo fichero.
 pub fn tx_push(slot: usize, data: &[u8]) {
     let Some(colas) = COLAS.get(slot) else {
         return;
     };
+    if crudo(slot) {
+        without_interrupts(|| colas.tx.lock().extend(data.iter().copied()));
+        return;
+    }
     without_interrupts(|| {
         let mut tx = colas.tx.lock();
         let mut prev = tx.back().copied();
@@ -101,6 +132,10 @@ fn colas_vaciar(slot: usize) {
     if let Some(colas) = COLAS.get(slot) {
         colas.rx.lock().clear();
         colas.tx.lock().clear();
+    }
+    if let (Some(c), Some(e)) = (CRUDO.get(slot), RX_EOF.get(slot)) {
+        c.store(false, Ordering::Release);
+        e.store(false, Ordering::Release);
     }
 }
 
@@ -242,6 +277,12 @@ pub struct SshSession {
     shell_pid: Option<u64>,
     /// La shell llegó a lanzarse (para cerrar el socket cuando muera).
     tuvo_shell: bool,
+    /// El cliente pidió pty: la sesión es un terminal, no un tubo.
+    pty: bool,
+    /// Lanzado por `exec`: al morir se manda `exit-status`.
+    es_exec: bool,
+    /// Código de salida de la orden de `exec`, pendiente de mandar.
+    salida: Option<u8>,
     /// `uptime_ms` de la muerte de la shell: falta vaciar TX antes de cerrar
     /// el canal, pero no indefinidamente (ver `GRACIA_TX_MS`).
     muerte_ms: Option<u64>,
@@ -263,6 +304,9 @@ impl SshSession {
             chan: None,
             shell_pid: None,
             tuvo_shell: false,
+            pty: false,
+            es_exec: false,
+            salida: None,
             muerte_ms: None,
             cierre_ms: None,
             netbuf: [0; 4096],
@@ -384,6 +428,12 @@ pub fn poll(slot: usize, socket: &mut tcp::Socket, escuchar: bool) {
 
 /// Cierra la shell y limpia el estado de la sesión.
 fn teardown(slot: usize, guard: &mut Option<SshSession>) {
+    if let Some(s) = guard.as_ref()
+        && s.es_exec
+        && let Some(pid) = s.shell_pid
+    {
+        task::olvidar_salida(pid);
+    }
     task::kill_console(Console::Ssh(slot as u8));
     colas_vaciar(slot);
     *guard = None;
@@ -417,6 +467,7 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
     loop {
         let mut mas = true;
         let mut abrir_shell = false;
+        let mut orden: Option<String> = None;
         {
             let ev = sess.runner.progress()?;
             match ev {
@@ -447,18 +498,29 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                 }
                 Event::Serv(ServEvent::SessionPty(p)) => {
                     p.succeed()?;
+                    sess.pty = true;
                 }
                 Event::Serv(ServEvent::SessionEnv(e)) => {
                     // Aceptar e ignorar las variables de entorno.
                     e.succeed()?;
                 }
                 Event::Serv(ServEvent::SessionShell(r)) => {
-                    r.succeed()?;
-                    abrir_shell = true;
+                    if sess.tuvo_shell {
+                        r.fail()?;
+                    } else {
+                        r.succeed()?;
+                        abrir_shell = true;
+                    }
                 }
                 Event::Serv(ServEvent::SessionExec(r)) => {
-                    // Sin exec: solo shell interactiva.
-                    r.fail()?;
+                    // Una orden por canal, como en OpenSSH.
+                    match r.command() {
+                        Ok(c) if !sess.tuvo_shell => {
+                            orden = Some(String::from(c));
+                            r.succeed()?;
+                        }
+                        _ => r.fail()?,
+                    }
                 }
                 Event::Serv(ServEvent::Defunct) => {
                     return Err(sunset::Error::ChannelEOF);
@@ -473,6 +535,9 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
         if abrir_shell {
             lanzar_shell(sess);
         }
+        if let Some(o) = orden {
+            lanzar_exec(sess, &o);
+        }
         if !mas {
             break;
         }
@@ -485,6 +550,12 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
     if let Some(pid) = sess.shell_pid
         && !task::exists(pid)
     {
+        if sess.es_exec {
+            // Muerto sin código (no debería pasar: todas las muertes pasan
+            // por `despertar_padre`): 255, como OpenSSH cuando no lo sabe.
+            sess.salida = Some(task::tomar_salida(pid).unwrap_or(255));
+            task::olvidar_salida(pid);
+        }
         sess.shell_pid = None;
         sess.muerte_ms = Some(pit::uptime_ms());
     }
@@ -496,8 +567,11 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
         let mut cbuf = [0u8; 1024];
         match sess.runner.read_channel(ch, ChanData::Normal, &mut cbuf) {
             Ok(n) if n > 0 => {
+                let tubo = crudo(slot);
                 for &b in &cbuf[..n] {
-                    if let Some(sig) = task::senal_de_tecla(b) {
+                    if tubo {
+                        colas.rx.lock().push_back(b);
+                    } else if let Some(sig) = task::senal_de_tecla(b) {
                         task::signal_console(console, sig as u8);
                     } else {
                         colas.rx.lock().push_back(b);
@@ -520,7 +594,11 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
             // Por eso los arneses (xtask/src/test.rs, scripts/l6-g1-vfio-test.sh)
             // mantienen stdin abierto con un FIFO y nunca cierran la entrada.
             // Arreglarlo de verdad exige parchear sunset.
-            Err(sunset::Error::ChannelEOF) => {}
+            Err(sunset::Error::ChannelEOF) => {
+                if let Some(e) = RX_EOF.get(slot) {
+                    e.store(true, Ordering::Release);
+                }
+            }
             Err(e) => return Err(e),
         }
         // Salida: de la cola TX al canal, mientras quepa.
@@ -560,6 +638,9 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
         && (tx_vacia(slot) || pit::uptime_ms().saturating_sub(t) >= GRACIA_TX_MS)
         && let Some(ch) = sess.chan.take()
     {
+        if let Some(code) = sess.salida.take() {
+            sess.runner.exit_status(&ch, code as u32)?;
+        }
         sess.runner.channel_done(ch)?;
     }
 
@@ -611,5 +692,47 @@ fn lanzar_shell(sess: &mut SshSession) {
             sess.tuvo_shell = true;
         }
         Err(e) => crate::println!("ssh[{slot}]: no pude lanzar sosh (errno {e})"),
+    }
+}
+
+/// `exec`: lanza `/bin/sosh -c ORDEN` atado al canal. Sin motd: la salida
+/// es la de la orden y nada más. Sin pty, la ranura queda cruda.
+fn lanzar_exec(sess: &mut SshSession, orden: &str) {
+    if sess.shell_pid.is_some() || sess.tuvo_shell {
+        return;
+    }
+    let slot = sess.slot as usize;
+    let console = Console::Ssh(sess.slot);
+    if !sess.pty
+        && let Some(c) = CRUDO.get(slot)
+    {
+        c.store(true, Ordering::Release);
+    }
+    let argv = [String::from("/bin/sosh"), String::from("-c"), String::from(orden)];
+    let stdio = [
+        soso_abi::FD_INHERIT_TTY,
+        soso_abi::FD_INHERIT_TTY,
+        soso_abi::FD_INHERIT_TTY,
+        soso_abi::FD_KERNEL_LOG,
+    ];
+    sess.es_exec = true;
+    sess.tuvo_shell = true;
+    match task::spawn_console_io("/bin/sosh", &argv, 0, console, stdio, "") {
+        Ok(pid) => {
+            task::vigilar_salida(pid);
+            // Entre el spawn y esta línea otro core podría ya correrlo, pero
+            // sosh tarda milisegundos en arrancar y aquí son nanosegundos; si
+            // aun así muriera antes, se mandaría 255.
+            task::session_leader(pid, console);
+            crate::klogln!("ssh[{slot}]: exec, /bin/sosh -c pid {pid}");
+            sess.shell_pid = Some(pid);
+        }
+        Err(e) => {
+            crate::klogln!("ssh[{slot}]: no pude lanzar sosh -c (errno {e})");
+            let msg = b"soso: no pude lanzar /bin/sosh\n";
+            tx_push(slot, msg);
+            sess.salida = Some(127);
+            sess.muerte_ms = Some(pit::uptime_ms());
+        }
     }
 }

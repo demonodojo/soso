@@ -675,8 +675,46 @@ pub(crate) fn evento_pedido(tipo: u8, flags: u64) -> bool {
 
 /// Despierta al padre del hijo `idx` si está en `wait`/`waitpid` y le vale
 /// este evento. `true` = despertado (el evento queda consumido).
+/// Códigos de salida de procesos sin padre que alguien del kernel quiere
+/// conocer (el `exec` de SSH, para mandar `exit-status`). Sin esto se pierden:
+/// un huérfano se borra al morir y nadie puede hacerle `wait`.
+///
+/// Candado: se toma con `PROCS` cogido (desde [`despertar_padre`]) o con las
+/// interrupciones cerradas; dentro no se pide ningún otro.
+static SALIDAS_VIGILADAS: spin::Mutex<alloc::collections::BTreeMap<u64, Option<u8>>> =
+    spin::Mutex::new(alloc::collections::BTreeMap::new());
+
+/// Empieza a guardar el código de salida de `pid` ([`tomar_salida`]).
+pub fn vigilar_salida(pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        SALIDAS_VIGILADAS.lock().insert(pid, None);
+    });
+}
+
+/// El código con que salió `pid`, si se vigilaba y ya murió. Lo consume.
+pub fn tomar_salida(pid: u64) -> Option<u8> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = SALIDAS_VIGILADAS.lock();
+        let code = (*m.get(&pid)?)?;
+        m.remove(&pid);
+        Some(code)
+    })
+}
+
+/// Deja de vigilar `pid` (la sesión se cerró antes de que muriera).
+pub fn olvidar_salida(pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        SALIDAS_VIGILADAS.lock().remove(&pid);
+    });
+}
+
 fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> bool {
     let (parent, hpid, hpgid) = (procs[idx].parent, procs[idx].pid, procs[idx].pgid);
+    if tipo == soso_abi::WAIT_EXIT
+        && let Some(v) = SALIDAS_VIGILADAS.lock().get_mut(&hpid)
+    {
+        *v = Some(code);
+    }
     if parent == 0 {
         return false;
     }
@@ -2396,6 +2434,29 @@ pub(crate) enum LecturaTty {
 }
 
 pub(crate) fn tty_tomar(console: Console, dst: &mut [u8]) -> LecturaTty {
+    // El `exec` de SSH sin pty es un tubo, no un terminal: 0x04 es un byte
+    // más y el fin de la entrada es el EOF del canal.
+    if let Console::Ssh(slot) = console
+        && crate::net::ssh::crudo(slot as usize)
+    {
+        let mut n = 0usize;
+        while n < dst.len() {
+            match console.read_byte() {
+                Some(b) => {
+                    dst[n] = b;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        return if n > 0 {
+            LecturaTty::Datos(n as u64)
+        } else if crate::net::ssh::rx_eof(slot as usize) {
+            LecturaTty::Eof
+        } else {
+            LecturaTty::Nada
+        };
+    }
     let mut n = 0usize;
     let mut eof = false;
     while n < dst.len() {

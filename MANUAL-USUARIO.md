@@ -166,6 +166,20 @@ que en la consola serie. Para **cerrar la sesión** usa `exit` o cierra la termi
 del cliente; el sistema admite **hasta 4 sesiones SSH a la vez**. Con `ssh -tt`, **Ctrl-C** durante
 un comando interrumpe ese comando (como en la consola serie), no cierra la sesión.
 
+**Una orden suelta**, sin abrir la shell, como en cualquier servidor SSH:
+
+```sh
+ssh -i target/soso_test_key -p 2222 soso@localhost 'ls /bin; uname'
+ssh -i target/soso_test_key -p 2222 soso@localhost cat /etc/motd > motd.txt
+printf 'a\nb\n' | ssh -i target/soso_test_key -p 2222 soso@localhost wc -l
+```
+
+La orden la ejecuta `sosh -c`, así que vale lo mismo que en la shell (`;`, `&&`,
+`|`, redirecciones). `ssh` sale con el código de la orden. Sin `-t` la salida
+llega tal cual —sirve para copiar ficheros con `cat` a un fichero local— y lo
+que mandes por la entrada estándar le llega a la orden hasta que el cliente la
+cierre. Con `-t` es un terminal: Ctrl-C interrumpe la orden.
+
 **Clave de acceso:** al construir la imagen, se inyecta una clave pública ed25519 en
 `/etc/authorized_key` del disco:
 
