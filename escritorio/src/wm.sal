@@ -223,14 +223,14 @@ init Estado(evt_buf: Int, msg_buf: Int) ! alloc
            msg_buf, evt_buf, Tabla.new(), -1, 0, 0, 0, -1, 0, 0, 0, 0, 0,
            0, 0, 0, 0, 1, 0, -1, 0, 0, Superficies.new(), tema_oscuro(), -1, -1,
            Fuentes.new(), 0, 0, -1, -1, 0,
-           bytes_ptr(bytes_new(wm_cursor_bak_len())), 0, 0, 0,
+           bytes_leak(bytes_new(wm_cursor_bak_len())), 0, 0, 0,
            -1, 0, 0, 0, esc_nueva(wm_escena_cap()), -1, -1, 0, 0, 0, 0,
-           bytes_ptr(bytes_new(prims_fondo_buf_len())), 0, 0, 0, 0,
-           bytes_ptr(bytes_new(tab_cap() * 4)),
-           0, bytes_ptr(bytes_new(wm_reg_max() * 32)), 0, 0, -1,
-           0, 0, 0, 0, 0, bytes_ptr(bytes_new(wm_geo_bytes())), 0,
-           bytes_ptr(bytes_new(wm_esp_bytes())), 65535, 1,
-           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_ptr(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_ptr(bytes_new(64)), -1, -100000, bytes_ptr(bytes_new(64)), 0)
+           bytes_leak(bytes_new(prims_fondo_buf_len())), 0, 0, 0, 0,
+           bytes_leak(bytes_new(tab_cap() * 4)),
+           0, bytes_leak(bytes_new(wm_reg_max() * 32)), 0, 0, -1,
+           0, 0, 0, 0, 0, bytes_leak(bytes_new(wm_geo_bytes())), 0,
+           bytes_leak(bytes_new(wm_esp_bytes())), 65535, 1,
+           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_leak(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_leak(bytes_new(64)), -1, -100000, bytes_leak(bytes_new(64)), 0)
 
 fn wm_escena_cap() -> Int
     160
@@ -652,7 +652,7 @@ fn wm_pintar_o_danar(st: &mut Estado, z: Int, x0: Int, y0: Int, x1: Int, y1: Int
 # Búfer auxiliar de al menos `n` bytes.
 fn wm_scr(st: &mut Estado, n: Int) -> Int ! alloc
     if n > st.scr_cap
-        st.scr_ptr = bytes_ptr(bytes_new(n))
+        st.scr_ptr = bytes_leak(bytes_new(n))
         st.scr_cap = n
     st.scr_ptr
 
@@ -1159,7 +1159,7 @@ fn wm_fondo_leer(st: &mut Estado, fd: Int, w: Int, h: Int, gen: Int) -> Int ! io
     n = w * h * 4 + h * 4
     if n > st.fondo_cap
         st.fondo_ok = 0
-        st.fondo_buf = bytes_ptr(bytes_new(n))
+        st.fondo_buf = bytes_leak(bytes_new(n))
         st.fondo_cap = n
     leido = wm_leer_todo(fd, st.fondo_buf, n)
     if leido == n

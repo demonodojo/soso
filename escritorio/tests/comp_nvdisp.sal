@@ -20,7 +20,7 @@ fn main() -> Int ! alloc
                         if nvdisp_clip_h(400, 50, 480) != 50
                             6
                         else
-                            buf = bytes_ptr(bytes_new(comp_gpres_len()))
+                            buf = bytes_leak(bytes_new(comp_gpres_len()))
                             _n = comp_gpres_patch_gnvd(buf, 3, nvdisp_head_w(), nvdisp_head_h(), nvdisp_head_pitch())
                             b = bytes_view_mem(buf, comp_gpres_len())
                             if bytes_get_u32(b, 13) != 640

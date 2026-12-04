@@ -170,10 +170,10 @@ fn main() -> Int ! io, alloc
                         1
                     else
                         # Fugas intencionales: estado del compositor (bucle infinito).
-                        st = bytes_ptr(bytes_new(comp_st_size()))
-                        tab = bytes_ptr(bytes_new(comp_surf_tab_bytes()))
-                        gbuf = bytes_ptr(bytes_new(comp_gscen_buf_len()))
-                        pbuf = bytes_ptr(bytes_new(comp_prims_max_len()))
+                        st = bytes_leak(bytes_new(comp_st_size()))
+                        tab = bytes_leak(bytes_new(comp_surf_tab_bytes()))
+                        gbuf = bytes_leak(bytes_new(comp_gscen_buf_len()))
+                        pbuf = bytes_leak(bytes_new(comp_prims_max_len()))
                         _z = comp_escena_init_tab(tab)
                         _gi = comp_gpu_try_init(st, clen, gw, gh, gpitch)
                         gpu_ok = comp_st_get(st, comp_st_gpu_ok())

@@ -61,7 +61,7 @@ fn op_visible() -> Int
 
 # Fuga intencional si el caller no conserva un `Bytes` dueño.
 fn msg_nuevo() -> Int ! alloc
-    bytes_ptr(bytes_new(msg_len()))
+    bytes_leak(bytes_new(msg_len()))
 
 fn msg_set_u32(ptr: Int, off: Int, v: Int) -> Int ! alloc
     b = bytes_view_mem(ptr, msg_len())

@@ -107,7 +107,7 @@ fn esc_o_flags() -> Int
 # Devuelve el puntero crudo; el `Bytes` dueño se fuga a propósito (vida = proceso).
 # Los callers del WM guardan el `Int` en estado opaco; no cambiar a `Bytes` aquí.
 fn esc_nueva(cap: Int) -> Int ! alloc
-    bytes_ptr(bytes_new(cap * esc_prim_bytes()))
+    bytes_leak(bytes_new(cap * esc_prim_bytes()))
 
 fn esc_get(e: Int, cap: Int, n: Int, off: Int) -> Int ! alloc
     b = bytes_view_mem(e, cap * esc_prim_bytes())

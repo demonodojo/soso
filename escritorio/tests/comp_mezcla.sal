@@ -23,8 +23,8 @@ fn igual(ptr: Int, o: Int, p0: Int, p1: Int, p2: Int, p3: Int) -> Int ! alloc
         1
 
 fn main() -> Int ! alloc
-    dst = bytes_ptr(bytes_new(12))
-    src = bytes_ptr(bytes_new(12))
+    dst = bytes_leak(bytes_new(12))
+    src = bytes_leak(bytes_new(12))
     _d0 = poner(dst, 0, 10, 20, 30, 0)
     _d1 = poner(dst, 4, 100, 100, 100, 255)
     _d2 = poner(dst, 8, 200, 0, 50, 255)

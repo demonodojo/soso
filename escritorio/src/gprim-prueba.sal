@@ -108,7 +108,7 @@ fn gprim_presentar(rt: Int, cmd: Int, n: Int, w: Int, h: Int, pitch: Int, e: Int
     r
 
 fn main() -> Int ! io, alloc
-    ginfo = bytes_ptr(bytes_new(gpu_info_size()))
+    ginfo = bytes_leak(bytes_new(gpu_info_size()))
     if gpu_info(ginfo) < 0
         _p = print_str(d"gprim-prueba: sin GPU\n")
         2

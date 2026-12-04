@@ -14,7 +14,7 @@ fn main() -> Int ! alloc
         n = 0
         n = esc_rrect(e, cap, n, -7, 4, 40, 44, esc_radios(6, 6, 0, 0), 12345, 255, 0, 0)
         n = esc_solido(e, cap, n, 1, 2, 3, 4, 99, 90)
-        buf = bytes_ptr(bytes_new(comp_gprim_buf_len()))
+        buf = bytes_leak(bytes_new(comp_gprim_buf_len()))
         m = comp_gprim_volcar(buf, 7, 640, 480, 2560, 1, 1, 5, 6, 7, 8, e, cap, n)
         b = bytes_view_mem(buf, comp_gprim_buf_len())
         if m != 2
@@ -52,7 +52,7 @@ fn main() -> Int ! alloc
             cel_own = gprim_prueba_celdas()
             cel = bytes_ptr(cel_own)
             tot = comp_gprim_total(gn, gprim_prueba_psf_len(), gprim_prueba_ncells())
-            gb = bytes_ptr(bytes_new(tot + 64))
+            gb = bytes_leak(bytes_new(tot + 64))
             _v = comp_gprim_volcar(gb, 1, 128, 96, 512, 2, 1, 0, 0, 128, 96, ge, gprim_prueba_cap(), gn)
             t2 = comp_gprim_blobs(gb, gn, psf, gprim_prueba_psf_len(), cel, gprim_prueba_ncells())
             v = bytes_view_mem(gb, tot)

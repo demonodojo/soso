@@ -296,7 +296,7 @@ fn input_event_button(evt_ptr: Int, evt_len: Int, i: Int) -> Int ! alloc
 
 # Fuga intencional: buffer opaco de syscall (vida = proceso / prueba).
 fn fb_info_nuevo() -> Int ! alloc
-    bytes_ptr(bytes_new(fb_info_size()))
+    bytes_leak(bytes_new(fb_info_size()))
 
 fn fb_info(out_ptr: Int) -> Int ! io, alloc
     syscall(sys_fb_info(), out_ptr, fb_info_size(), 0, 0, 0, 0)

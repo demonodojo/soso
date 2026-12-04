@@ -149,7 +149,7 @@ method Fuentes.cargar(&mut self, nivel: Int) -> Int ! io, alloc
                 -1
             else
                 # Fuga intencional: la tabla guarda el ptr hasta el fin del proceso.
-                ptr = bytes_ptr(bytes_new(n + 1))
+                ptr = bytes_leak(bytes_new(n + 1))
                 v = bytes_view_mem(ptr, n + 1)
                 str_bytes_copy(v, 0, s)
                 _t2 = self.set(nivel, ptr, n)

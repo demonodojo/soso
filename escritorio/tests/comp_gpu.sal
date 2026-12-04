@@ -11,7 +11,7 @@ fn main() -> Int ! alloc
         if comp_st_size() != 206
             2
         else
-            st = bytes_ptr(bytes_new(comp_st_size()))
+            st = bytes_leak(bytes_new(comp_st_size()))
             rgba = rgba_prueba()
             _p = comp_gpu_patch_gfram(st, 7, 9, 640, 480, 2560, rgba)
             cmd = st + comp_st_cmd_gfram()

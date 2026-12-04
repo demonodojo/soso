@@ -531,7 +531,7 @@ fn main() -> Int ! io, alloc
                     fmt = msg_get_u32(rep, 20)
                     tema = msg_get_u32(rep, 24)
                     nivel = msg_get_u32(rep, 28)
-                    st = bytes_ptr(bytes_new(st_size()))
+                    st = bytes_leak(bytes_new(st_size()))
                     _te = st_set_tema(st, tema)
                     _nv = st_set_nivel(st, nivel)
                     _gw0 = st_set_gw(st, fuente_gw(nivel))

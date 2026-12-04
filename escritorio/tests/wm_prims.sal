@@ -9,8 +9,8 @@ fn main() -> Int ! alloc
     len = w * h * 4
     arriba = color_rgb(30, 32, 48)
     abajo = color_rgb(44, 24, 60)
-    a = bytes_ptr(bytes_new(len))
-    b = bytes_ptr(bytes_new(len))
+    a = bytes_leak(bytes_new(len))
+    b = bytes_leak(bytes_new(len))
     _fa = rellenar_rect(a, len, w, h, w, 4, 0, 0, 0, w, h, color_rgb(1, 2, 3))
     _fb = rellenar_rect(b, len, w, h, w, 4, 0, 0, 0, w, h, color_rgb(1, 2, 3))
     _d = degradado_vertical(a, len, w, h, w, 4, 0, 0, bar, w, h, arriba, abajo)
@@ -26,7 +26,7 @@ fn main() -> Int ! alloc
                 malos = malos + 1
             x = x + 1
         y = y + 1
-    buf = bytes_ptr(bytes_new(prims_fondo_buf_len()))
+    buf = bytes_leak(bytes_new(prims_fondo_buf_len()))
     total = prims_fondo_comando(buf, 1, 4, 10, 30, 20, bar, w, h, arriba, abajo)
     v = bytes_view_mem(buf, prims_fondo_buf_len())
     if n != 1

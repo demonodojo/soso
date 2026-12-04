@@ -340,7 +340,7 @@ fn ttf_cargar_fichero(ruta: String) -> Int ! io, alloc
         0
     else
         # Fuga intencional: las cachés guardan el puntero.
-        ptr = bytes_ptr(bytes_new(n + 8))
+        ptr = bytes_leak(bytes_new(n + 8))
         v = bytes_view_mem(ptr, n + 8)
         bytes_set_i64(v, 0, n)
         str_bytes_copy(v, 8, s)
@@ -354,7 +354,7 @@ fn ttf_fichero_len(ptr: Int) -> Int ! alloc
 
 fn ttf_bloque(n: Int) -> Int ! alloc
     # Fuga intencional: vive lo que la caché.
-    p = bytes_ptr(bytes_new(n))
+    p = bytes_leak(bytes_new(n))
     b = bytes_view_mem(p, n)
     bytes_fill(b, 0, n, 0)
     p

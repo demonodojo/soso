@@ -10,7 +10,7 @@ fn main() -> Int ! alloc
             if comp_gscen_quad_len() != 36
                 6
             else
-                buf = bytes_ptr(bytes_new(comp_gscen_buf_len()))
+                buf = bytes_leak(bytes_new(comp_gscen_buf_len()))
                 _p = comp_guprc_patch(buf, 5, 4096, 2560, 4, 8, 12, 16)
                 b = bytes_view_mem(buf, comp_guprc_len())
                 if bytes_get_u8(b, 4) != 67

@@ -181,7 +181,7 @@ fn comp_escena_bind(st: Int, tab: Int, id: Int, sid: Int, w: Int, h: Int, stride
             if comp_surf_get(tab, slot, comp_surf_tcap()) >= clen
                 tex = old
             else
-                tex = bytes_ptr(bytes_new(clen))
+                tex = bytes_leak(bytes_new(clen))
                 _tc = comp_surf_set(tab, slot, comp_surf_tcap(), clen)
         else
             tex = gpu_alloc_vram(clen)
