@@ -971,6 +971,7 @@ fn lanzar_shell() -> u8 {
     }
     let _ = sys::mkdir("/tmp");
     let _ = sys::unlink("/tmp/sosh-ready");
+    lanzar_soso_tls();
     let mut pid = sys::spawn("/bin/sosh", "");
     if pid < 0 {
         println!("init: no puedo lanzar /bin/sosh (errno {pid})");
@@ -1027,6 +1028,21 @@ fn lanzar_shell() -> u8 {
             continue;
         }
         let _ = sys::sleep_ms(50);
+    }
+}
+
+/// El servicio TLS (`soso-tls`, 127.0.0.1:7443): conexiones TLS con
+/// intercambio de claves post-cuántico para cualquier programa. Si falta el
+/// binario o no arranca, se dice y se sigue: la shell no depende de él.
+fn lanzar_soso_tls() {
+    let r = sys::spawn_io_full(
+        "/bin/soso-tls",
+        &["/bin/soso-tls"],
+        &[],
+        [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG],
+    );
+    if r < 0 {
+        println!("init: no pude lanzar /bin/soso-tls ({r}); sin servicio TLS");
     }
 }
 

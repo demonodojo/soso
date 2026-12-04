@@ -22,6 +22,7 @@ use soso_abi::SockAddr;
 
 #[cfg(feature = "pq")]
 mod pq;
+pub mod tunel;
 
 /// Respuesta HTTP simplificada.
 pub struct Response {
@@ -105,24 +106,46 @@ pub enum HttpError {
 }
 
 fn client_config() -> Result<Arc<ClientConfig>, HttpError> {
+    client_config_con(false, &[])
+}
+
+/// Configuración del cliente TLS: el proveedor de siempre (con el grupo
+/// híbrido post-cuántico delante si está `pq`), las raíces de webpki y, además,
+/// las de `raices_extra` (certificados DER). Con `solo_pq` sólo se ofrece
+/// `X25519MLKEM768`: un servidor que no lo hable no completa el handshake.
+fn client_config_con(solo_pq: bool, raices_extra: &[Vec<u8>]) -> Result<Arc<ClientConfig>, HttpError> {
     let secs = wall_clock_secs().ok_or(HttpError::Clock)?;
     // Rechazar epoch claramente inválida (RTC sin inicializar o fija antigua).
     if secs < 1_000_000_000 {
         return Err(HttpError::Clock);
     }
-    let _anchor = UnixTime::since_unix_epoch(Duration::from_secs(secs));
     #[cfg(feature = "crypto-ring")]
     let base = rustls::crypto::ring::default_provider();
     #[cfg(all(feature = "crypto-rust", not(feature = "crypto-ring")))]
     let base = rustls_rustcrypto::provider();
     #[cfg(feature = "pq")]
-    let provider = pq::enhanced_provider(base);
+    #[allow(unused_mut)]
+    let mut provider = pq::enhanced_provider(base);
     #[cfg(not(feature = "pq"))]
-    let provider = base;
+    #[allow(unused_mut)]
+    let mut provider = base;
     #[cfg(not(any(feature = "crypto-ring", feature = "crypto-rust")))]
     compile_error!("soso-http: activa `crypto-ring` o `crypto-rust`");
+    if solo_pq {
+        #[cfg(feature = "pq")]
+        {
+            provider.kx_groups = alloc::vec![pq::X25519MLKEM768];
+        }
+        #[cfg(not(feature = "pq"))]
+        return Err(HttpError::Tls("compilado sin `pq`: no hay grupo post-cuántico".to_string()));
+    }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in raices_extra {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .map_err(|e| HttpError::Tls(alloc::format!("raíz extra rechazada: {e}")))?;
+    }
     Ok(Arc::new(
         ClientConfig::builder_with_details(Arc::new(provider), Arc::new(GuestTimeProvider))
             .with_safe_default_protocol_versions()

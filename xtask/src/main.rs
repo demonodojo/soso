@@ -1023,6 +1023,8 @@ pub(crate) fn build_user() -> bool {
         "soso-improve",
         "soso-agent-probe",
         "notifybug",
+        "soso-tls",
+        "tls",
     ] {
         let src = out.join(prog);
         let dst = bin.join(prog);

@@ -880,6 +880,54 @@ Pregunta a los DNS del DHCP (y a `8.8.8.8` si hace falta) y escribe la IPv4. Si 
 github.com → 140.82.121.4
 ```
 
+### tls — conexiones TLS con cifrado post-cuántico
+
+```sh
+tls www.cloudflare.com --pq
+tls 10.0.2.2:4433
+```
+
+Abre una conexión TLS con el servidor y la pega a la entrada y la salida
+estándar: lo que escribes sale cifrado y lo que contesta el servidor aparece en
+claro. Al acabar la entrada (`^D`, o el final de un fichero o de un `ssh`)
+sigue esperando la respuesta hasta que el servidor cierra. Antes de los datos,
+por la salida de error, dice qué se negoció:
+
+```text
+$ ssh soso 'tls www.cloudflare.com --pq' < peticion.txt
+tls: www.cloudflare.com: TLSv1_3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384
+HTTP/1.1 200 OK
+...
+```
+
+El intercambio de claves es **híbrido post-cuántico** (`X25519MLKEM768`:
+ML-KEM-768 junto con X25519) siempre que el servidor lo hable; si no, el
+servidor elige uno clásico (`X25519`) y la línea lo muestra. Con `--pq` sólo se
+ofrece el post-cuántico: un servidor que no lo hable da error en vez de una
+conexión clásica. `-q` calla la línea de la negociación. El puerto, si falta,
+es el 443. El certificado del servidor se comprueba siempre contra las
+autoridades habituales de la web (Mozilla); para añadir las tuyas (una CA
+interna, por ejemplo), ponlas en formato PEM en `/etc/tls/raices.pem`.
+
+Código de salida: 0 si todo fue bien, 1 si la conexión o el certificado
+fallaron (el motivo sale por la salida de error), 2 si la orden está mal
+escrita.
+
+**Desde cualquier programa.** `tls` es un cliente del servicio `soso-tls`, que
+init arranca al encender y escucha sólo en `127.0.0.1:7443`. Cualquier programa
+(Rust, Sal, C) puede usarlo sin llevar TLS propio:
+
+1. Conecta por TCP a `127.0.0.1:7443`.
+2. Manda una línea `HOST[:PUERTO]\n`, o `HOST[:PUERTO] pq\n` para exigir el
+   intercambio post-cuántico.
+3. Lee una línea: `OK VERSIÓN GRUPO SUITE` o `ERR MOTIVO`.
+4. Tras el `OK`, lo que escribas sale cifrado hacia el servidor y lo que leas
+   llega en claro. Cerrar sólo la escritura no corta la respuesta.
+
+Las conexiones que lleguen de otra máquina a ese puerto se cierran sin
+atenderlas. Cada conexión es un proceso `soso-tls --tunel` aparte; el registro
+(`log`) apunta con quién se habló y qué se negoció.
+
 ### notifybug — informar un fallo a GitHub
 
 En una **instalación en NVMe** los logs persistentes están en `/var/log/` (no en

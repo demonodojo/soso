@@ -1070,3 +1070,20 @@ pub fn getenv(key: &str, buf: &mut [u8]) -> i64 {
         buf.len() as u64,
     )
 }
+
+/// `SYS_ESPERAR`: duerme hasta que alguna entrada de `lista` esté lista o
+/// venza el plazo (`u64::MAX` = sin plazo). Cada entrada es un fd (con
+/// [`abi::ESPERAR_ESCRITURA`] para esperar a poder escribir) o
+/// [`abi::ESPERAR_ENTRADA`]. Al volver, las listas llevan
+/// [`abi::ESPERAR_LISTO`]; devuelve cuántas (`0` = venció el plazo).
+pub fn esperar(lista: &mut [u32], plazo_ms: u64) -> Result<u64, i64> {
+    let r = syscall4(abi::SYS_ESPERAR, lista.as_mut_ptr() as u64, lista.len() as u64, plazo_ms, 0);
+    if r < 0 { Err(r) } else { Ok(r as u64) }
+}
+
+/// Direcciones `[local, remota]` de un socket TCP (`SYS_TCP_ADDRS`).
+pub fn tcp_addrs(fd: u64) -> Result<[abi::SockAddr; 2], i64> {
+    let mut out = [abi::SockAddr { addr: [0; 4], port: 0, _pad: 0 }; 2];
+    let r = syscall4(abi::SYS_TCP_ADDRS, fd, out.as_mut_ptr() as u64, 0, 0);
+    if r < 0 { Err(r) } else { Ok(out) }
+}

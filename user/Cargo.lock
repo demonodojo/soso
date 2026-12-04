@@ -909,6 +909,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "soso-tls"
+version = "0.1.0"
+dependencies = [
+ "libsoso",
+ "soso-abi",
+ "soso-http",
+]
+
+[[package]]
 name = "soso-update"
 version = "0.1.0"
 dependencies = [

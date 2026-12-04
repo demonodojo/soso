@@ -854,6 +854,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_exec_ordenes(key, port)
             });
         });
+        filter.if_step(sid, "tls: servicio post-cuántico", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "tls: servicio post-cuántico", || {
+                ssh_tls_post_cuantico(key, port)
+            });
+        });
         filter.if_step(sid, "ping ICMP a 10.0.2.2", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "ping ICMP a 10.0.2.2", || {
                 ssh_ping(key, port)
@@ -2270,6 +2275,141 @@ fn ssh_exec_ordenes(key: &Path, ssh_port: u16) -> Result<(), String> {
             entrada.len(),
             &out[..out.len().min(24)]
         ));
+    }
+    Ok(())
+}
+
+/// Un `openssl s_server` del host que se mata al soltarlo.
+struct ServidorTls(Child);
+
+impl Drop for ServidorTls {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn puerto_libre() -> Result<u16, String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+    Ok(l.local_addr().map_err(|e| format!("{e}"))?.port())
+}
+
+fn openssl(dir: &Path, args: &[&str]) -> Result<(), String> {
+    let out = Command::new("openssl")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("openssl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "openssl {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// `openssl s_server -www` en `127.0.0.1:puerto` (el guest lo ve en
+/// 10.0.2.2) que sólo acepta los grupos de `grupos`.
+fn servidor_tls(dir: &Path, puerto: u16, grupos: &str) -> Result<ServidorTls, String> {
+    let hijo = Command::new("openssl")
+        .current_dir(dir)
+        .args(["s_server", "-quiet", "-www", "-tls1_3", "-cert", "srv.pem", "-key", "srv.key"])
+        .args(["-groups", grupos, "-accept"])
+        .arg(format!("127.0.0.1:{puerto}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("openssl s_server: {e}"))?;
+    let srv = ServidorTls(hijo);
+    let t0 = Instant::now();
+    while TcpStream::connect(("127.0.0.1", puerto)).is_err() {
+        if t0.elapsed() > Duration::from_secs(10) {
+            return Err(format!("openssl s_server no escucha en :{puerto}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(srv)
+}
+
+/// El servicio `soso-tls` y su cliente `tls` contra servidores TLS del host:
+/// uno que sólo habla `X25519MLKEM768` y otro sólo clásico (`X25519`). La CA
+/// de prueba entra en el guest por `/etc/tls/raices.pem`.
+fn ssh_tls_post_cuantico(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let limite = Duration::from_secs(90);
+    let dir = std::env::temp_dir().join(format!("soso-tls-prueba-{ssh_port}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // CA y certificado del servidor para la IP que ve el guest. Fechas fijas
+    // y holgadas: el reloj del guest puede ir unas horas desplazado.
+    let fechas = ["-not_before", "20260101000000Z", "-not_after", "20361231000000Z"];
+    let mut ca = vec!["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
+    ca.extend(["-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=soso prueba CA"]);
+    ca.extend(fechas);
+    openssl(&dir, &ca)?;
+    openssl(&dir, &["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        "-keyout", "srv.key", "-out", "srv.csr", "-subj", "/CN=10.0.2.2"])?;
+    fs::write(
+        dir.join("ext.cnf"),
+        "basicConstraints=CA:FALSE\nsubjectAltName=IP:10.0.2.2\nextendedKeyUsage=serverAuth\n",
+    )
+    .map_err(|e| format!("ext.cnf: {e}"))?;
+    let mut x = vec!["x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key"];
+    x.extend(["-CAcreateserial", "-out", "srv.pem", "-extfile", "ext.cnf"]);
+    x.extend(fechas);
+    openssl(&dir, &x)?;
+    let ca_pem = fs::read(dir.join("ca.pem")).map_err(|e| format!("ca.pem: {e}"))?;
+
+    let p_pq = puerto_libre()?;
+    let _srv_pq = servidor_tls(&dir, p_pq, "X25519MLKEM768")?;
+    let p_cl = puerto_libre()?;
+    let _srv_cl = servidor_tls(&dir, p_cl, "X25519")?;
+
+    let (c, out) = ssh_exec(key, ssh_port, "mkdir /etc/tls", b"", limite)?;
+    let _ = (c, out); // puede existir ya
+    let (c, out) = ssh_exec(key, ssh_port, "cat > /etc/tls/raices.pem", &ca_pem, limite)?;
+    if c != 0 {
+        return Err(format!("no pude instalar la CA: código {c}, {:?}", String::from_utf8_lossy(&out)));
+    }
+    let peticion = b"GET / HTTP/1.0\r\n\r\n";
+    let pide = |destino: String| -> Result<(i32, String), String> {
+        let (c, out) = ssh_exec(key, ssh_port, &format!("tls {destino}"), peticion, limite)?;
+        Ok((c, String::from_utf8_lossy(&out).into_owned()))
+    };
+    // Post-cuántico exigido contra un servidor que sólo habla ML-KEM.
+    let (c, t) = pide(format!("10.0.2.2:{p_pq} --pq"))?;
+    if c != 0 || !t.contains("X25519MLKEM768") || !t.contains("HTTP/1.0 200 ok") {
+        return Err(format!("tls --pq contra servidor ML-KEM: código {c}, salida {t:?}"));
+    }
+    // Sin `--pq`, el mismo cliente se entiende con uno clásico, y lo dice.
+    let (c, t) = pide(format!("10.0.2.2:{p_cl}"))?;
+    if c != 0 || !t.contains(" X25519 ") || !t.contains("HTTP/1.0 200 ok") {
+        return Err(format!("tls contra servidor clásico: código {c}, salida {t:?}"));
+    }
+    // Con `--pq` el clásico se rechaza: nada de caer a X25519 sin avisar.
+    let (c, t) = pide(format!("10.0.2.2:{p_cl} --pq"))?;
+    if c != 1 || !t.contains("tls: 10.0.2.2") || t.contains("200 ok") {
+        return Err(format!("tls --pq contra servidor clásico debía fallar: código {c}, salida {t:?}"));
+    }
+    // Un certificado que no encadena con ninguna raíz: rechazado.
+    let (c, t) = ssh_exec(key, ssh_port, "rm /etc/tls/raices.pem", b"", limite)
+        .and_then(|_| pide(format!("10.0.2.2:{p_pq}")))?;
+    if c != 1 || !t.contains("TLS") || t.contains("200 ok") {
+        return Err(format!("sin la CA el certificado debía rechazarse: código {c}, salida {t:?}"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+    // Contra Internet de verdad sólo si se pide: depende de la red del host.
+    if std::env::var("SOSO_TLS_INTERNET").is_ok_and(|v| v == "1") {
+        let orden = "tls www.cloudflare.com --pq";
+        let pet = b"HEAD / HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n";
+        let (c, out) = ssh_exec(key, ssh_port, orden, pet, limite)?;
+        let t = String::from_utf8_lossy(&out);
+        println!("      [tls] {orden}: código {c}\n{}", t.lines().take(3).collect::<Vec<_>>().join("\n"));
+        if c != 0 || !t.contains("X25519MLKEM768") || !t.contains("HTTP/1.1") {
+            return Err(format!("{orden}: código {c}, salida {t:?}"));
+        }
     }
     Ok(())
 }

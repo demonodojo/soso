@@ -1,0 +1,24 @@
+[package]
+name = "soso-tls"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+# `soso-tls`: el servicio (127.0.0.1:7443) que abre conexiones TLS con
+# intercambio post-cuántico para cualquier programa. `tls`: su cliente de
+# shell, que pega la entrada y la salida estándar a una de esas conexiones.
+[[bin]]
+name = "soso-tls"
+path = "src/main.rs"
+
+[[bin]]
+name = "tls"
+path = "src/bin/tls.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+soso-abi = { workspace = true }
+libsoso = { workspace = true }
+soso-http = { path = "../../crates/soso-http" }
