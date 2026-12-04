@@ -1152,7 +1152,9 @@ pub const CLOCK_REALTIME: u64 = 0;
 /// Reloj monótono desde el arranque.
 pub const CLOCK_MONOTONIC: u64 = 1;
 
-/// Valor de stdio en `SpawnIo` para usar la tty del proceso (fd 0/1/2).
+/// Valor de stdio en `SpawnIo` para usar la tty del proceso (fd 0/1/2). En
+/// `log_fd` (fd 3) deja el canal de registro por defecto, como
+/// [`FD_KERNEL_LOG`].
 pub const FD_INHERIT_TTY: u64 = u64::MAX;
 /// Como `FD_INHERIT_TTY`, pero ata esos fds a la consola serie, no a la del padre.
 /// Sirve para demonios (askd) lanzados desde una sesión SSH: un panic en stdout

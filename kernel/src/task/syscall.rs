@@ -847,7 +847,10 @@ fn fds_from_sentinels(stdio: [u64; 4]) -> Result<alloc::vec::Vec<Option<Fd>>, i6
             continue;
         }
         if abi::stdio_es_tty(spec) {
-            if slot == 3 {
+            // En fd 3, «heredar» es el canal de registro de siempre (como en
+            // Linux: lo que no se redirige se hereda). Serie o PTY ahí no
+            // significan nada.
+            if slot == 3 && spec != abi::FD_INHERIT_TTY {
                 return Err(-abi::EINVAL);
             }
             continue;
@@ -933,7 +936,9 @@ pub fn build_child_fds(stdio: [u64; 4]) -> Result<ChildStdio, i64> {
                 continue;
             }
             if abi::stdio_es_tty(spec) {
-                if slot == 3 {
+                // `-1` (`FD_INHERIT_TTY`) en fd 3 deja el canal de registro
+                // por defecto; antes daba EINVAL y en Linux funciona.
+                if slot == 3 && spec != abi::FD_INHERIT_TTY {
                     return Err(-abi::EINVAL);
                 }
                 continue;
