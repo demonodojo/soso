@@ -273,8 +273,13 @@ fn bucle_grafico(ejecutar: String) -> Int ! io, alloc
             st.escena_cpu = arg_flag(d"--escena-cpu")
             compos = wm_comp_ensure(&mut st, sw, sh, stride, sin_comp)
             if compos < 0
-                compos_own = bytes_new(plen)
-                compos = bytes_ptr(compos_own)
+                # Sin compositor (falta, o su escena no es del tamaño de la
+                # pantalla): se compone en RAM. Con `bytes_leak`: un `Bytes`
+                # creado dentro del `if` se suelta al cerrarlo, y `compos`
+                # quedaba apuntando a memoria ya devuelta (page fault en el
+                # primer `rellenar_rect`, sólo en placa: en QEMU el compositor
+                # siempre engancha).
+                compos = bytes_leak(bytes_new(plen))
             _bg = rellenar_rect(compos, plen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
             listener = tcp_listen(puerto_wm())
             if listener < 0
