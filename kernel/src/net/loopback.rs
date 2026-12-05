@@ -165,7 +165,9 @@ pub fn try_read(
         return Ok(0);
     }
     let avail = data.len() - *read_pos;
-    let n = (len as usize).min(avail).min(4096);
+    // Todo lo que pida y haya, de una vez: con 4 KiB por llamada cada lectura
+    // movía además el búfer entero en `compact`.
+    let n = (len as usize).min(avail);
     let slice = &data[*read_pos..*read_pos + n];
     if crate::task::uaccess::copy_to_space(space, buf, slice).is_err() {
         return Err(-soso_abi::EFAULT);
@@ -201,12 +203,13 @@ pub fn try_write(
         return Ok(0);
     }
     let room = LOOPBACK_BUF - dst.len();
-    let n = (len as usize).min(room).min(4096);
-    let mut tmp = [0u8; 4096];
-    if crate::task::uaccess::copy_from_space(space, buf, &mut tmp[..n]).is_err() {
+    let n = (len as usize).min(room);
+    let antes = dst.len();
+    dst.resize(antes + n, 0);
+    if crate::task::uaccess::copy_from_space(space, buf, &mut dst[antes..]).is_err() {
+        dst.truncate(antes);
         return Err(-soso_abi::EFAULT);
     }
-    dst.extend_from_slice(&tmp[..n]);
     Ok(n as u64)
 }
 

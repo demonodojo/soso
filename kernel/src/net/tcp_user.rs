@@ -9,7 +9,8 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
 /// Entradas TCP de userspace en todo el sistema. Una conexión loopback ocupa
 /// **dos** (cliente y servidor): con 8 sólo cabían 4 conexiones locales. Cada
-/// entrada en uso reserva 2 × `TCP_BUF` del montón del kernel; las libres, nada.
+/// entrada en uso reserva `TCP_BUF_RX + TCP_BUF_TX` del montón del kernel; las
+/// libres, nada.
 pub const MAX_USER_TCP: usize = 64;
 
 /// Descriptores que apuntan a cada slot (`dup`, `try_clone`). Va **fuera** del
@@ -22,7 +23,16 @@ pub static REFERENCIAS: [core::sync::atomic::AtomicU32; MAX_USER_TCP] =
 fn primera_referencia(slot: usize) {
     REFERENCIAS[slot].store(1, core::sync::atomic::Ordering::Release);
 }
-pub const TCP_BUF: usize = 65536;
+/// Búfer de recepción de una conexión TCP: es también la ventana que se anuncia
+/// (con escala, RFC 7323, si pasa de 64 KiB). Con 64 KiB y 30 ms de ida y vuelta
+/// —una descarga de GitHub o de Hugging Face— el techo eran ~2 MB/s, fuera cual
+/// fuera la línea; con 1 MiB son ~33 MB/s.
+pub const TCP_BUF_RX: usize = 1024 * 1024;
+/// Búfer de envío: lo que puede ir en vuelo sin confirmar al subir.
+pub const TCP_BUF_TX: usize = 256 * 1024;
+/// Los sockets de los slots loopback no llevan datos (van por `loopback.rs`):
+/// sólo hace falta que existan.
+const TCP_BUF_LOOPBACK: usize = 4096;
 
 /// Rango de puertos locales para conexiones salientes.
 const PUERTO_EFIMERO_MIN: u16 = 49152;
@@ -99,10 +109,7 @@ impl TcpTable {
     ) -> Result<usize, ()> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         crate::mm::heap::punto("tcp-buf");
-        let handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
-        ));
+        let handle = sockets.add(nuevo_socket());
         primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
             handle,
@@ -130,8 +137,8 @@ impl TcpTable {
     ) -> Result<usize, ()> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         let handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUF_LOOPBACK]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUF_LOOPBACK]),
         ));
         primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
@@ -251,10 +258,7 @@ pub fn ceder_establecida(
 
     // El socket de relevo se crea antes de tocar el listener: si no hubiera
     // sitio, el listener se queda exactamente como estaba.
-    let relevo = sockets.add(tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; TCP_BUF]),
-        tcp::SocketBuffer::new(vec![0; TCP_BUF]),
-    ));
+    let relevo = sockets.add(nuevo_socket());
 
     primera_referencia(nuevo);
     table.entries[nuevo] = Some(UserTcp {
@@ -369,14 +373,26 @@ pub fn try_read(
     if dst_len == 0 {
         return Ok(0);
     }
+    // Todo lo que quepa en una llamada, no 4 KiB: con 4 KiB una ventana de
+    // 64 KiB costaba 16 syscalls, cada una con el candado de la red.
     let mut tmp = [0u8; 4096];
-    let chunk = dst_len.min(tmp.len());
-    let n = s.recv_slice(&mut tmp[..chunk]).unwrap_or(0);
-    if n == 0 {
-        return Ok(0);
+    let mut hecho = 0usize;
+    while hecho < dst_len {
+        let chunk = (dst_len - hecho).min(tmp.len());
+        let n = s.recv_slice(&mut tmp[..chunk]).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = crate::task::uaccess::copy_to_space(space, buf + hecho as u64, &tmp[..n]) {
+            // Lo ya sacado del socket se ha copiado; si no hay nada, el error.
+            if hecho == 0 {
+                return Err(e);
+            }
+            break;
+        }
+        hecho += n;
     }
-    crate::task::uaccess::copy_to_space(space, buf, &tmp[..n])?;
-    Ok(n as u64)
+    Ok(hecho as u64)
 }
 
 pub fn try_write(
@@ -399,10 +415,33 @@ pub fn try_write(
         return Ok(0);
     }
     let mut tmp = [0u8; 4096];
-    let chunk = src_len.min(tmp.len());
-    crate::task::uaccess::copy_from_space(space, buf, &mut tmp[..chunk])?;
-    let n = s.send_slice(&tmp[..chunk]).unwrap_or(0);
-    Ok(n as u64)
+    let mut hecho = 0usize;
+    while hecho < src_len && s.can_send() {
+        let chunk = (src_len - hecho).min(tmp.len()).min(s.send_capacity() - s.send_queue());
+        if chunk == 0 {
+            break;
+        }
+        if let Err(e) = crate::task::uaccess::copy_from_space(space, buf + hecho as u64, &mut tmp[..chunk]) {
+            if hecho == 0 {
+                return Err(e);
+            }
+            break;
+        }
+        let n = s.send_slice(&tmp[..chunk]).unwrap_or(0);
+        hecho += n;
+        if n < chunk {
+            break;
+        }
+    }
+    Ok(hecho as u64)
+}
+
+/// Socket TCP para una conexión hacia fuera (o su listener).
+fn nuevo_socket() -> tcp::Socket<'static> {
+    tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; TCP_BUF_RX]),
+        tcp::SocketBuffer::new(vec![0; TCP_BUF_TX]),
+    )
 }
 
 pub fn poll_entry(

@@ -451,9 +451,13 @@ const MSS_ETH: usize = 1460;
 
 /// Ventana TCP máxima que anunciaremos con esta ráfaga (0 = sin límite): la
 /// recorta smoltcp a ráfaga × MSS, y el búfer del socket a 64 KiB.
+/// Ventana TCP máxima que se anuncia. smoltcp recorta a `ráfaga × MSS` el
+/// campo de 16 bits **ya escalado** (desplazado `log2(búfer) - 16`), así que el
+/// recorte, si muerde, se multiplica por la escala.
 fn ventana_max(rafaga: usize) -> usize {
-    let tope = tcp_user::TCP_BUF;
-    if rafaga == 0 { tope } else { (rafaga * MSS_ETH).min(tope) }
+    let tope = tcp_user::TCP_BUF_RX;
+    let escala = (tope.trailing_zeros() as usize).saturating_sub(16);
+    if rafaga == 0 { tope } else { ((rafaga * MSS_ETH).min(65535) << escala).min(tope) }
 }
 
 /// Deja en el registro (SOSOLOG en el USB) la ráfaga y la ventana de la

@@ -135,6 +135,18 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.soso-bateria]
 opt-level = 3
+# La pila TCP/IP: cada trama pasa por ella (checksums, reensamblado, copias).
+[profile.dev.package.smoltcp]
+opt-level = 3
 
 [profile.release]
 panic = "abort"
+
+# El kernel mismo, optimizado (sin quitar `debug-assertions`, comprobaciones de
+# desbordamiento ni información de depuración: sigue siendo el perfil `dev`).
+# Las imágenes de release y del USB salen de este perfil, y sin optimizar la red
+# daba 15 MB/s de bajada y 6 de subida en QEMU con virtio; así, 95 y 33
+# (2026-12-05). Lo mismo vale para el resto de syscalls, la copia entre espacios
+# de usuario y los drivers.
+[profile.dev.package.kernel]
+opt-level = 2

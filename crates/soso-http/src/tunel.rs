@@ -76,7 +76,7 @@ impl Tunel {
             cerrado_par: false,
         };
         let plazo = if op.plazo_ms == 0 { 30_000 } else { op.plazo_ms };
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16 * 1024];
         loop {
             let st = tun.conn.process_tls_records(&mut tun.entrante);
             let discard = st.discard;

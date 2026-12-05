@@ -588,7 +588,8 @@ fn virtio_caps() -> DeviceCapabilities {
     caps
 }
 
-/// Ráfaga que llena la ventana del socket (64 KiB / 1460 B, por arriba).
+/// 45 × 1460 B ya no cabe en el campo de ventana de 16 bits: con ella smoltcp
+/// no recorta y la ventana es el búfer entero (ver `e1000_caps`).
 #[cfg(feature = "lxdde")]
 const RAFAGA_VENTANA_LLENA: usize = 45;
 
@@ -603,9 +604,13 @@ fn wifi_caps() -> DeviceCapabilities {
     caps
 }
 
+/// e1000e y rtl8169 (anillos de 256 tramas) y el e1000e de Linux (256 por
+/// defecto). Ojo: smoltcp recorta a ráfaga × MSS el campo de ventana **ya
+/// escalado**; con ≥ 45 no recorta nada y la ventana es el búfer entero (1 MiB).
+/// Con 16 la ventana era de 23 KB: 0,8 MB/s a 30 ms de ida y vuelta.
 fn e1000_caps() -> DeviceCapabilities {
     let mut caps = eth_caps();
-    caps.max_burst_size = Some(16);
+    caps.max_burst_size = Some(64);
     caps
 }
 

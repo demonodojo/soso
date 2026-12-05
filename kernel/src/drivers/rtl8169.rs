@@ -139,7 +139,8 @@ const IRQ_MASK: u16 =
 const IRQ_MASK_8125: u32 = (IRQ_RX_OK | IRQ_RX_ERR | IRQ_TX_OK | IRQ_TX_ERR | IRQ_RX_OVERFLOW
     | IRQ_LINK_CHG) as u32;
 
-const RX_DESC: usize = 64;
+/// Ver `e1000e::RX_DESC`: la ventana de 1 MiB necesita un anillo más hondo.
+const RX_DESC: usize = 256;
 const TX_DESC: usize = 64;
 const BUF_LEN: usize = 2048;
 

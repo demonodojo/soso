@@ -215,7 +215,8 @@ impl<'a, T: TcpTransport> TlsSession<'a, T> {
     }
 
     fn read_more(&mut self, timeout_ms: u64) -> Result<(), HttpError> {
-        let mut buf = [0u8; 4096];
+        // Un registro TLS entero (16 KiB) por lectura, no 4 KiB.
+        let mut buf = [0u8; 16 * 1024];
         let n = self.transport.read_timeout(self.fd, &mut buf, timeout_ms);
         if n == -(soso_abi::EINTR as i64) {
             return Err(HttpError::Interrupted);
@@ -241,7 +242,8 @@ impl<'a, T: TcpTransport> TlsSession<'a, T> {
     /// `Ok(false)` = cierre TCP (fin de respuesta con `Connection: close`).
     /// Un plazo (`EAGAIN`) es error: no confundirlo con EOF.
     fn read_more_body(&mut self, timeout_ms: u64) -> Result<bool, HttpError> {
-        let mut buf = [0u8; 4096];
+        // Un registro TLS entero (16 KiB) por lectura, no 4 KiB.
+        let mut buf = [0u8; 16 * 1024];
         let n = self.transport.read_timeout(self.fd, &mut buf, timeout_ms);
         match classify_body_transport_read(n)? {
             Some(()) => {

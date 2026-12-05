@@ -145,7 +145,10 @@ fn mostrar_rafaga() {
     let Ok((driver, en_uso)) = sys::net_rafaga() else {
         return;
     };
-    let ventana = |r: u32| if r == 0 { 65536 } else { (r as usize * 1460).min(65536) };
+    // Como `ventana_max` del kernel: búfer de 1 MiB con escala 4; smoltcp
+    // recorta a ráfaga × MSS el campo ya escalado.
+    const BUF: usize = 1024 * 1024;
+    let ventana = |r: u32| if r == 0 { BUF } else { ((r as usize * 1460).min(65535) << 4).min(BUF) };
     let forzada = if en_uso != driver {
         format!(" (el driver dice {driver}; `ip rafaga auto` la devuelve)")
     } else {

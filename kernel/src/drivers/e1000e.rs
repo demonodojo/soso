@@ -83,7 +83,9 @@ const RX_DD: u8 = 1 << 0;
 const RX_EOP: u8 = 1 << 1;
 const TX_DD: u8 = 1 << 0;
 
-const RX_DESC: usize = 32;
+/// 256 tramas: con la ventana de 1 MiB (`tcp_user::TCP_BUF_RX`) una ráfaga del
+/// par en la LAN llega a cientos de segmentos seguidos; con 32 se perdían.
+const RX_DESC: usize = 256;
 const TX_DESC: usize = 32;
 const BUF_LEN: usize = 2048;
 
