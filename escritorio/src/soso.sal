@@ -432,9 +432,13 @@ fn tcp_listen(port: Int) -> Int ! io
 fn tcp_accept(fd: Int, ms: Int) -> Int ! io
     syscall(sys_tcp_accept(), fd, ms, 0, 0, 0, 0)
 
+# Con `bytes_leak`: devolvía el puntero de un `Bytes` local, que desde Sal 0.8
+# se suelta al volver. `tcp_connect` le pasaba al kernel una dirección ya
+# devuelta al asignador, y el WM dejó de engancharse con el compositor en placa
+# (se quedaba en CPU y, con el búfer de reserva también suelto, moría).
+# Son 8 bytes por conexión; los clientes conectan una vez.
 fn sockaddr_loopback(port: Int) -> Int ! alloc
-    sa = bytes_new(sockaddr_size())
-    sap = bytes_ptr(sa)
+    sap = bytes_leak(bytes_new(sockaddr_size()))
     b = bytes_view_mem(sap, sockaddr_size())
     bytes_set_u8(b, 0, 127)
     bytes_set_u8(b, 1, 0)
@@ -607,3 +611,26 @@ fn spawn_io_4(path: String, a1: String, a2: String, a3: String, stdin: Int, stdo
     bytes_set_i64(opts, spawnio_off_argv_count(), 4)
     bytes_set_i64(opts, spawnio_off_log_fd(), log_fd)
     syscall(sys_spawn_io(), bytes_ptr(opts), 0, 0, 0, 0, 0)
+
+# Escribe `n` en decimal por la salida estándar, sin salto de línea. Para trazas:
+# `str_from_int` no formatea (es una conversión opaca a handle de cadena), y
+# `print(n)` añade un salto de línea.
+fn print_dec(n: Int) -> Int ! io, alloc
+    b = bytes_new(24)
+    v = n
+    neg = 0
+    if v < 0
+        neg = 1
+        v = 0 - v
+    i = 24
+    hecho = 0
+    while hecho == 0
+        i = i - 1
+        _d = bytes_set_u8(b, i, 48 + v % 10)
+        v = v / 10
+        if v == 0
+            hecho = 1
+    if neg != 0
+        i = i - 1
+        _m = bytes_set_u8(b, i, 45)
+    write_fd(1, bytes_ptr(b) + i, 24 - i)
