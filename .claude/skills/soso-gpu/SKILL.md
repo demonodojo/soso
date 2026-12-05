@@ -224,6 +224,17 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    `&cp->matvec` incrustado: los offsets de los cuatro kernels coinciden por
    casualidad estructural, y el primer `.cu` que cambie de firma habría escrito sus
    parámetros en los de otro.
+15. **Los búferes de un proceso muerto no se liberaban y la tabla de 512 slots se
+   llenaba.** `G6_MAX_SLOTS` es fija y `SYS_GPU_FREE` sólo lo llama quien sale
+   ordenadamente. Cada `ask` sube cientos de tensores, así que tras uno o dos
+   procesos terminados `alloc` devolvía ENOMEM, el matvec de sonda caía a la CPU y
+   `ask` decía «probe matvec sin GPU» (y el compositor bajaba a CPU). Ahora
+   `AddrSpaceInner::drop` llama a `gpu::espacio_muerto(id)`: **no libera allí**
+   porque el `drop` puede correr con `PROCS` tomado y `alloc` toma `PROCS` (vía
+   `current_space_id`) con el candado de la GPU, o sea un abrazo mortal. Sólo
+   apunta el id en `MUERTOS`; `recoger_muertos` los libera al entrar en la
+   siguiente llamada a la GPU, con la línea de serie
+   `gpu: liberados N búferes (X MiB) de M proceso(s) terminado(s)`.
 
 Validado en `scripts/l6-g3-gsp-hostcheck.sh` (92 casos: encoding, rechazos,
 `row_bytes`, el amarre C↔Rust de la decodificación y las páginas de 2 MiB con su

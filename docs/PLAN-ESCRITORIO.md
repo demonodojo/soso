@@ -28,6 +28,7 @@ propio repositorio. Qué toma de soso y qué le da, cómo se vigila y los pasos 
 | W10 | Hecho | Tema oscuro/claro (`tema.sal`), barra y menú translúcidos, marcos redondeados, 5 fuentes Spleen (`fuentes.sal`); menú «Modo claro/oscuro» y **Alt+D**; **Ctrl+/-** escala app con foco, **Ctrl+Mayús+/-** escala WM; protocolo `op TEMA`/`op ESCALA`, offsets VENTANA 24/28 |
 | W11 | Hecho | Marcos redondeados, arrastre, redimensionado por bordes, maximizar/minimizar, doble clic, lista de ventanas en la barra, resaltado, Alt+F / Alt+N, `scripts/wm-probe.py` |
 | W12 | T0–T1 hechas | Pestañas, integrar/sacar ventanas, nueva pestaña de la misma app y escritorio sobre GPU: [`PLAN-PESTANAS.md`](PLAN-PESTANAS.md) |
+| W13 | Hecho | Barra: modo de composición **GPU**/**CPU** (gris) a la izquierda de la batería, repintado al enganchar o perder el compositor y al cambiar `comp_gpu_ok`; `--escena-cpu` declara `gpu_ok=1` y por eso muestra «GPU». Kernel: los búferes de GPU de un espacio de direcciones muerto se liberan en la siguiente llamada (antes llenaban la tabla de 512 slots y el compositor caía a CPU). Detalle de uso en [`MANUAL-USUARIO.md`](../MANUAL-USUARIO.md) |
 
 ## Atajos (`soso-wm`)
 
