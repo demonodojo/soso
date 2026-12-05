@@ -81,6 +81,35 @@ cargo xtask hw-matrix show
 
 GPU VFIO (sesión preparada): ver [`board.txt`](../board.txt) → enlace a notas históricas.
 
+## 7. Vigilancia remota
+
+`scripts/vigia-soso.py` sondea soso por SSH desde otro ordenador y redacta una
+incidencia por cada corte, reinicio o error crítico. Requiere el `exec` del
+servidor SSH (`ssh soso 'uname -a'` debe responder).
+
+```sh
+./scripts/vigia-soso.py                      # QEMU en localhost:2222, cada 10 s
+./scripts/vigia-soso.py --host 192.168.1.50 --port 22
+./scripts/vigia-soso.py --once               # una pasada (útil en un script)
+./scripts/vigia-soso.py --issue              # además abre la issue con gh
+```
+
+Qué detecta:
+
+| Situación | Cómo |
+|-----------|------|
+| Corte de red o caída | la sesión SSH falla o expira el *timeout* |
+| Reinicio | cambia el `boot_id` de la cabecera de `kernel.log` o baja el uptime |
+| `panic`, `EXCEPTION:` | cola de `/var/log/kernel.log` |
+| Corrupción de heap | `heap: HUECO ROTO`, `ESCRITURA EN bins`, `BLOQUE DESBORDADO` |
+| Crash de usuario | `crash de usuario:` en `aplicaciones.log` |
+| WiFi / memoria | `firmware caído`, `sin memoria` en rutas críticas |
+
+Salida en `target/vigia-<host>/`: `estado.json` (boot_id, líneas ya vistas y
+issues abiertas) e `incidencias/*.md` con contexto, evidencia y checklist. Cada
+línea se reporta una sola vez por arranque. Con `--issue`, la huella de la
+incidencia evita duplicados; el repositorio se toma de `origin` salvo `--repo`.
+
 ## Referencias
 
 - Usuario final: [`MANUAL-USUARIO.md`](../MANUAL-USUARIO.md)
