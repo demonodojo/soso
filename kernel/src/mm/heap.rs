@@ -197,10 +197,19 @@ fn ra_de_quien_reserva() -> u64 {
             out(reg) rsp,
             options(nostack, preserves_flags, readonly),
         );
+        // Sólo direcciones del texto del kernel (que es reubicable): antes era
+        // un rango fijo que no coincidía con la base real y `ra` salía
+        // siempre 0. `__ehdr_start` y `etext` los define el enlazador.
+        unsafe extern "C" {
+            static __ehdr_start: u8;
+            static etext: u8;
+        }
+        let ini = core::ptr::addr_of!(__ehdr_start) as u64;
+        let fin = core::ptr::addr_of!(etext) as u64;
         let mut vistos = 0u32;
         for i in 0..48 {
             let v = core::ptr::read_volatile(rsp.wrapping_add(i * 8) as *const u64);
-            if (0x1000_0000_0000..0x1000_0060_0000).contains(&v) {
+            if v > ini && v < fin {
                 vistos += 1;
                 if vistos == 3 {
                     return v;
@@ -220,7 +229,37 @@ fn anotar(ptr: usize, size: usize, ra: u64) {
     let mut t = TABLA.lock();
     let n = t.n;
     if n >= NOTAS_MAX {
+        // Quién tiene las reservas vivas: casi siempre es una fuga, y sin esto
+        // el pánico no dice de quién (2026-12-05: tras tres descargas de 32 MiB
+        // por loopback). `ra` se resuelve con `addr2line` sobre el ELF del
+        // kernel (base 0x10000000000).
+        let mut top: [(u64, usize, usize); 8] = [(0, 0, 0); 8];
+        for i in 0..n {
+            let ra = t.v[i].ra;
+            if top.iter().any(|e| e.0 == ra && e.1 > 0) {
+                continue;
+            }
+            let (mut cuenta, mut bytes) = (0usize, 0usize);
+            for nota in &t.v[i..n] {
+                if nota.ra == ra {
+                    cuenta += 1;
+                    bytes += nota.size;
+                }
+            }
+            let peor = (0..top.len()).min_by_key(|&k| top[k].1).unwrap_or(0);
+            if cuenta > top[peor].1 {
+                top[peor] = (ra, cuenta, bytes);
+            }
+        }
         drop(t);
+        top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        crate::println!(
+            "heap: referencia ra_de_quien_reserva={:#x} (réstala del símbolo del ELF)",
+            ra_de_quien_reserva as *const () as u64
+        );
+        for (ra, cuenta, bytes) in top.iter().filter(|e| e.1 > 0) {
+            crate::println!("heap: {cuenta} reservas vivas ({bytes} B) desde ra={ra:#x}");
+        }
         panic!("heap: tabla de centinelas llena ({NOTAS_MAX})");
     }
     t.v[n] = Nota { ptr, size, ra };

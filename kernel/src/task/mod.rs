@@ -1820,6 +1820,15 @@ pub fn panic_current(rip: u64, rsp: u64) -> ! {
 
 /// Bloquea el proceso actual con el contexto ya volcado en su `ctx`
 /// (rax se rellenará al despertar) y cede el control.
+///
+/// **No vuelve**: lo que siga vivo en la pila de quien llama no se suelta
+/// nunca. Un `Vec`, un `Box` o un `AddrSpace` (`current_space`, un `Arc`)
+/// tienen que soltarse con `drop` **antes** de llamar aquí. Hasta 2026-12-05
+/// `read`, `write`, `esperar`, `read_timeout`, `tcp_connect` y `udp_recv_from`
+/// perdían en cada espera su búfer y una referencia al espacio del proceso
+/// (que entonces no se liberaba al morir): unas 6700 reservas por cada
+/// descarga de 32 MiB por `soso-tls`, hasta llenar la tabla de centinelas
+/// del montón y tumbar el kernel.
 pub fn block_current(ctx: Context, state: State) -> ! {
     x86_64::instructions::interrupts::disable();
     with_current(|p| {

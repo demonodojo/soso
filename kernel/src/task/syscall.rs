@@ -1223,6 +1223,7 @@ fn sys_write_plazo(
         if pipe::no_readers(id) {
             return Err(epipe());
         }
+        drop(espacio);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingPipe {
@@ -1266,6 +1267,7 @@ fn sys_write_plazo(
         // a armarse (`soso-update aplicar` se queda en «conectado»). Cada
         // escritura que sí encola bytes vuelve y el llamante repite, así que
         // el plazo es de progreso, no de la transferencia entera.
+        drop(espacio);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingSocket {
@@ -1358,7 +1360,11 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
     // quien lee en bucle sigue. `cargo` lee la salida de `rustc` con `read_to_end`, que pide
     // todo el hueco de un `Vec` que ya pasa de 16 MiB, y daba EFAULT («bad address»).
     let len = len.min(MAX_SYSCALL_BUF);
-    let mut dst = user_slice_mut(buf, len)?;
+    // El búfer intermedio (`user_slice_mut`) sólo lo usan el PTY, la tty y los
+    // ficheros; pipe y socket copian directo al espacio del proceso. Antes se
+    // reservaba y se rellenaba con lo que hubiera en `buf` en **cada** lectura,
+    // también de un socket — y si la lectura dormía, se perdía (ver
+    // `block_current`).
     let pipe_id = with_fd(fd, |slot| {
         Ok(match slot {
             Fd::PipeRead(id) => Some(*id),
@@ -1375,6 +1381,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         if len == 0 {
             return Ok(0);
         }
+        let mut dst = user_slice_mut(buf, len)?;
         let n = super::pty::master_try_read(slot, dst.as_mut_slice());
         if n > 0 {
             dst.flush()?;
@@ -1386,6 +1393,9 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         if len == 0 {
             return Ok(0);
         }
+        if !user_range_ok(buf, len, true) {
+            return Err(-abi::EFAULT);
+        }
         let espacio = super::current_space().ok_or(-abi::EFAULT)?;
         let n = pipe::try_read(id, &espacio, buf, len);
         if n > 0 {
@@ -1394,6 +1404,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         if pipe::write_closed(id) {
             return Ok(0);
         }
+        drop(espacio);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingPipe {
@@ -1415,9 +1426,9 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         if len == 0 {
             return Ok(0);
         }
-        // Sin validar aquí: `dst` de arriba ya comprobó `buf`/`len` con permiso de
-        // escritura, que es lo que necesita este camino. En `sys_read_timeout` sí
-        // hace falta, porque allí no se pasa por `user_slice_mut`.
+        if !user_range_ok(buf, len, true) {
+            return Err(-abi::EFAULT);
+        }
         let espacio = super::current_space().ok_or(-abi::EFAULT)?;
         let n = crate::net::tcp_try_read(slot, &espacio, buf, len)?;
         if n > 0 {
@@ -1429,6 +1440,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         if crate::net::tcp_cerrado_seguro(slot) {
             return Ok(0);
         }
+        drop(espacio);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingSocket {
@@ -1446,6 +1458,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
     // ¿Es la tty? El caso bloqueante no puede resolverse dentro de with_fd
     // (block_current no retorna), así que se distingue antes.
     let es_tty = with_fd(fd, |f| Ok(matches!(f, Fd::Tty)))?;
+    let mut dst = user_slice_mut(buf, len)?;
     if es_tty {
         if len == 0 {
             return Ok(0);
@@ -1460,6 +1473,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
             super::LecturaTty::Nada => {}
         }
         // Sin datos: a dormir hasta que lleguen (el scheduler hace la copia).
+        drop(dst);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingTty {
@@ -3099,6 +3113,7 @@ fn sys_read_timeout(
         if pipe::write_closed(id) {
             return Ok(0);
         }
+        drop(espacio);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingPipe {
@@ -3129,6 +3144,7 @@ fn sys_read_timeout(
         if crate::net::tcp_cerrado_seguro(slot) {
             return Ok(0);
         }
+        drop(espacio);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingSocket {
@@ -3161,6 +3177,7 @@ fn sys_read_timeout(
             super::LecturaTty::Eof => return Ok(0),
             super::LecturaTty::Nada => {}
         }
+        drop(dst);
         super::block_current(
             ctx_from_frame(f),
             State::WaitingTty {
@@ -3197,6 +3214,7 @@ fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Resu
         return Ok(fd);
     }
     let plazo = socket_deadline(timeout_ms);
+    drop(addr);
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
@@ -3595,6 +3613,8 @@ fn sys_esperar(f: &mut SyscallFrame, lista: u64, n: u64, plazo_ms: u64) -> Resul
     } else {
         crate::arch::pit::uptime_ms().saturating_add(plazo_ms).max(1)
     };
+    drop(raw);
+    drop(marcada);
     super::block_current(ctx_from_frame(f), State::WaitingEventos { lista, deadline_ms });
 }
 
@@ -3691,6 +3711,7 @@ fn sys_udp_recv_from(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64, io: u64)
         return Err(-abi::EAGAIN);
     }
     let deadline_ms = if pedido.plazo_ms == u64::MAX { 0 } else { socket_deadline(pedido.plazo_ms) };
+    drop(espacio);
     super::block_current(ctx_from_frame(f), State::WaitingUdp { slot, buf, len, io, deadline_ms });
 }
 
