@@ -129,6 +129,13 @@ en mosaico ni sobre un destino de pestaña (`st.drop`).
 (1 cable / 2 WiFi; 0 sin enlace, 1 esperando DHCP, 2 conectado; 0 = sin adaptador, no se
 pinta). `icono_red_escena`: símbolo de red o barras de señal, con punto ámbar/rojo.
 
+**Indicador de composición (barra):** `wm_pintar_modo` pinta «GPU» o «CPU» a la
+izquierda de la batería según `wm_comp_gpu_mode` (`comp_fd >= 0` y `comp_gpu_ok`);
+en gris cuando es CPU. Todo cambio de modo (`wm_comp_attach_escena`, `wm_comp_bajar`,
+los `comp_gpu_ok = 0` de `wm_comp_ensure` y el informe de la GPU) llama a
+`wm_danar_barra`. Ojo: `--escena-cpu` dice `gpu_ok=1` al WM, así que en esa prueba
+sale «GPU» aunque el compositor componga en CPU.
+
 **Indicador de batería (junto al de red):** `wm_bat_sondear` cada 10 s llama a `SYS_BATERIA` (116)
 **en modo sin esperar** (`BATERIA_SIN_ESPERAR`): si el kernel aún no ha cargado las tablas ACPI da
 `-EAGAIN`, y la primera vez el WM lanza `/bin/bateria --iniciar` para que cargue otro proceso (bajo

@@ -111,6 +111,8 @@ struct AddrSpaceInner {
 
 impl Drop for AddrSpaceInner {
     fn drop(&mut self) {
+        // Sus búferes de GPU (se liberan en diferido: ver `gpu::espacio_muerto`).
+        crate::drivers::gpu::espacio_muerto(self.id);
         crate::vfs::soltar_inodo(*self.inodo_elf.get_mut());
         let shm_regions: Vec<MmapRegion> = self
             .mmap

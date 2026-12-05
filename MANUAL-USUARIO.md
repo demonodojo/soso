@@ -1091,6 +1091,10 @@ movimiento del ratón lo cierra y el escritorio vuelve intacto.
 - Accesos directos de un clic a **Terminal**, **Navegador** y **Archivos**.
 - Las ventanas abiertas, con el icono de su aplicación; la que tiene el foco va
   resaltada. Un clic restaura o minimiza.
+- El **modo de composición**, a la izquierda de la batería: **GPU** si la escena
+  la compone `soso-comp` en la GPU, y **CPU** (en gris) si compone el propio
+  gestor de ventanas, porque no hay compositor o porque no ha podido usar la GPU.
+  Cambia solo: la barra se repinta en cuanto el gestor pasa de un modo a otro.
 - La **batería**, en los portátiles: una pila con el nivel de carga y el
   porcentaje. El relleno se pone verde mientras carga y rojo por debajo del
   15 %; con el cargador enchufado sale un rayo. El detalle, con `bateria`.

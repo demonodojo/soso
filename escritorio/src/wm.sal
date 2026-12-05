@@ -3055,6 +3055,7 @@ fn wm_comp_escribir(st: &mut Estado, fd: Int, buf: Int, len: Int) -> Int ! io, a
             w
         elsif w > 0
             st.comp_gpu_ok = 0
+            _bm = wm_danar_barra(st)
             _b = wm_comp_bajar(st)
             w
         else
@@ -3083,6 +3084,7 @@ fn wm_comp_bajar(st: &mut Estado) -> Int ! io, alloc
     st.dy1 = 0
     if paso == 1
         st.comp_gpu_ok = 0
+        _bm = wm_danar_barra(st)
         st.prims = 2
         _lm = print_str(d"soso-wm: el compositor no presentó; sigo con CPU sobre él\n")
     if paso == 2
@@ -3090,6 +3092,7 @@ fn wm_comp_bajar(st: &mut Estado) -> Int ! io, alloc
         if fd >= 0
             _c = close_fd(fd)
         st.comp_fd = -1
+        _bm = wm_danar_barra(st)
         _lm2 = print_str(d"soso-wm: sin compositor; presento yo con el framebuffer\n")
     0
 
@@ -3222,6 +3225,7 @@ fn wm_comp_attach_escena(st: &mut Estado, fd: Int, buf: Int) -> Int ! io, alloc
     else
         st.comp_fd = fd
         st.comp_gpu_ok = gok
+        _bm = wm_danar_barra(st)
         _go = wm_geo_olvidar(st)
         st.cur_ok = 0
         ptr
@@ -3244,6 +3248,7 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
             if gi == 0
                 if st.comp_gpu_ok != 0
                     st.comp_gpu_ok = 0
+                    _bm = wm_danar_barra(st)
             _i0 = wm_comp_informe(st, ptr, ptr, 1, uptime_ms() - t0)
             ptr
         else
@@ -3272,6 +3277,7 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
                             if gi == 0
                                 if st.comp_gpu_ok != 0
                                     st.comp_gpu_ok = 0
+                                    _bm = wm_danar_barra(st)
                             res = ptr
                             done = 1
                         if ptr == -2
@@ -4022,6 +4028,8 @@ fn wm_reloj_texto(st: &mut Estado) -> String ! io, alloc
 
 fn wm_reloj_ancho(st: &mut Estado) -> Int ! io, alloc
     a = wm_gw_wm(st) * 18 + wm_gh_wm(st) + 16
+    # «GPU»/«CPU» y su separación.
+    a = a + wm_gw_wm(st) * 3 + 12
     if st.bat_est >= 0
         a = a + wm_gh_wm(st) * 2 + wm_gw_wm(st) * 5 + 12
     a
@@ -4037,11 +4045,37 @@ fn wm_pintar_reloj(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, st
         x = sw - wm_texto_ancho(st, &txt) - 2 * lanz_margen(wm_gw_wm(st))
         _t = wm_texto(st, compos, clen, stride, bpp, fmt, txt, x, ty + 2, wm_color_texto_barra(st), wm_barra_rgb_fila(st, ty + gh / 2, sh))
         xr = wm_pintar_red(st, compos, clen, sw, sh, stride, bpp, fmt, x - 14)
-        _b = wm_pintar_bat(st, compos, clen, sw, sh, stride, bpp, fmt, xr - 12)
+        xb = wm_pintar_bat(st, compos, clen, sw, sh, stride, bpp, fmt, xr - 12)
+        _m = wm_pintar_modo(st, compos, clen, sw, sh, stride, bpp, fmt, xb - 12)
     else
         xr2 = wm_pintar_red(st, compos, clen, sw, sh, stride, bpp, fmt, sw - 2 * lanz_margen(wm_gw_wm(st)))
-        _b2 = wm_pintar_bat(st, compos, clen, sw, sh, stride, bpp, fmt, xr2 - 12)
+        xb2 = wm_pintar_bat(st, compos, clen, sw, sh, stride, bpp, fmt, xr2 - 12)
+        _m2 = wm_pintar_modo(st, compos, clen, sw, sh, stride, bpp, fmt, xb2 - 12)
     0
+
+# ---- indicador de composición: «GPU» o «CPU» -----------------------------------
+# Dice quién compone la pantalla: el compositor en la GPU o el WM en la CPU (sin
+# compositor, o con uno que no ha podido usar la GPU).
+
+fn wm_modo_texto(st: &mut Estado) -> String ! alloc
+    if wm_comp_gpu_mode(st) != 0
+        d"GPU"
+    else
+        d"CPU"
+
+# Texto con su borde derecho en `x1`; devuelve su borde izquierdo.
+fn wm_pintar_modo(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int, x1: Int) -> Int ! io, alloc
+    txt = wm_modo_texto(st)
+    tw = wm_texto_ancho(st, &txt)
+    gh = wm_gh_wm(st)
+    ty = (wm_bar_h(st) - lanz_boton_alto(gh)) / 2
+    if ty < 1
+        ty = 1
+    col = wm_color_texto_barra(st)
+    if wm_comp_gpu_mode(st) == 0
+        col = tema_texto_tenue(wm_tema_id(st))
+    _t = wm_texto(st, compos, clen, stride, bpp, fmt, txt, x1 - tw, ty + 2, col, wm_barra_rgb_fila(st, ty + gh / 2, sh))
+    x1 - tw
 
 # ---- indicador de batería ----------------------------------------------------------
 
@@ -4087,7 +4121,7 @@ fn wm_bat_texto(st: &mut Estado) -> String ! alloc
 # Icono y porcentaje con su borde derecho en `x1`.
 fn wm_pintar_bat(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int, x1: Int) -> Int ! io, alloc
     if st.bat_est < 0
-        return 0
+        return x1 + 12
     gh = wm_gh_wm(st)
     s = max(8, gh - 4)
     y = (wm_bar_h(st) - s) / 2
@@ -4106,7 +4140,9 @@ fn wm_pintar_bat(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stri
     e = st.escena
     cap = wm_escena_cap()
     n = icono_bat_escena(e, cap, 0, st.bat_est, xt - bat_icono_ancho(s), y, s, wm_color_texto_barra(st), tema_texto_tenue(tema), bg)
-    esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
+    _x = esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
+    # Borde izquierdo, para lo que se pinte a su izquierda.
+    xt - bat_icono_ancho(s)
 
 # ---- indicador de red ----------------------------------------------------------
 

@@ -125,6 +125,68 @@ struct GpuState {
 
 static GPU: Once<Mutex<GpuState>> = Once::new();
 
+/// Espacios de direcciones que tienen o han tenido búferes de GPU. Candado hoja:
+/// dentro no se toma ningún otro.
+static DUENOS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Espacios ya muertos con búferes que nadie ha liberado. Candado hoja.
+static MUERTOS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Lo llama `AddrSpaceInner::drop` al desaparecer un espacio de direcciones.
+///
+/// Sin esto, un proceso que moría (o salía) dejaba todos sus búferes de GPU
+/// reservados para siempre: cada `ask` sube cientos de tensores y, tras uno o
+/// dos, la tabla de 512 entradas de G6 quedaba llena; todo `alloc` daba ENOMEM,
+/// el matvec de prueba caía a la CPU y `ask` decía «probe matvec sin GPU».
+///
+/// No libera aquí: el `drop` puede ocurrir con `PROCS` tomado, y `alloc` toma
+/// `PROCS` (vía `current_space_id`) con el candado de la GPU: liberar aquí sería
+/// un abrazo mortal. Sólo se apunta; lo recoge la siguiente llamada a la GPU.
+pub fn espacio_muerto(id: u64) {
+    let mut d = DUENOS.lock();
+    if let Some(i) = d.iter().position(|&x| x == id) {
+        d.swap_remove(i);
+        drop(d);
+        MUERTOS.lock().push(id);
+    }
+}
+
+/// Libera los búferes de los espacios ya muertos. Con el candado de la GPU.
+fn recoger_muertos(g: &mut GpuState) {
+    let muertos: Vec<u64> = core::mem::take(&mut *MUERTOS.lock());
+    if muertos.is_empty() {
+        return;
+    }
+    let mut n = 0usize;
+    let mut bytes = 0u64;
+    for h in 0..g.buffers.len() {
+        if !muertos.contains(&g.owners[h]) {
+            continue;
+        }
+        let Some(buf) = g.buffers[h].take() else {
+            continue;
+        };
+        let len = buf.len() as u64;
+        if let Some(va) = buf.device_va() {
+            #[cfg(feature = "lxdde")]
+            {
+                let _ = crate::lxdde::device_buf_free(va);
+            }
+            #[cfg(not(feature = "lxdde"))]
+            let _ = va;
+        }
+        g.vram_used = g.vram_used.saturating_sub(len);
+        n += 1;
+        bytes += len;
+    }
+    if n > 0 {
+        klogln!(
+            "gpu: liberados {n} búferes ({} MiB) de {} proceso(s) terminado(s)",
+            bytes >> 20,
+            muertos.len()
+        );
+    }
+}
+
 fn require_buffer_owner(g: &GpuState, handle: u64) -> Result<(), i64> {
     let h = handle as usize;
     let want = crate::task::current_space_id().ok_or(abi::EINVAL)?;
@@ -417,10 +479,13 @@ pub fn alloc(size: u64, domain: u64) -> Result<u64, i64> {
     if size == 0 {
         return Err(abi::EINVAL);
     }
+    // Antes del candado de la GPU: `current_space_id` toma `PROCS`.
+    let owner = crate::task::current_space_id().unwrap_or(0);
     let mut g = gpu().lock();
     if !g.present {
         return Err(abi::ENOSYS);
     }
+    recoger_muertos(&mut g);
     if g.vram_used + size > g.vram_total {
         return Err(abi::ENOMEM);
     }
@@ -451,10 +516,16 @@ pub fn alloc(size: u64, domain: u64) -> Result<u64, i64> {
     } else {
         GpuBuffer::heap(size as usize)
     };
-    let owner = crate::task::current_space_id().unwrap_or(0);
     g.buffers.push(Some(buf));
     g.owners.push(owner);
     g.vram_used += size;
+    drop(g);
+    if owner != 0 {
+        let mut d = DUENOS.lock();
+        if !d.contains(&owner) {
+            d.push(owner);
+        }
+    }
     Ok(handle)
 }
 
