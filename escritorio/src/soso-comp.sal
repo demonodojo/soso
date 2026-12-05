@@ -135,12 +135,26 @@ fn comp_servir_wm(wm_fd: Int, compos: Int, clen: Int, st: Int, tab: Int, gbuf: I
                                     seguir = 0
     0
 
+# La salida del compositor va a /var/log/kernel.log (el WM lo lanza así). Cada
+# paso del arranque deja una línea con el reloj, para ver en placa por qué el
+# WM no engancha: el WM sólo espera 5 s a que se escuche en el puerto.
+fn comp_traza(que: String, t0: Int) -> Int ! io, alloc
+    print("soso-comp: ")
+    print(que)
+    print(" (+")
+    _n = print_dec(uptime_ms() - t0)
+    print(" ms)\n")
+    0
+
 fn main() -> Int ! io, alloc
+    t0 = uptime_ms()
     info = fb_info_nuevo()
     if fb_info(info) < 0
+        _t = comp_traza("fb_info falló; salgo", t0)
         1
     else
         if fb_info_leer(info) == 0
+            _t = comp_traza("sin framebuffer; salgo", t0)
             1
         else
             _m = fb_set_mode(fb_mode_graficos())
@@ -158,15 +172,29 @@ fn main() -> Int ! io, alloc
             gh = comp_scanout_fb_h(sh, nvdisp_on)
             gpitch = comp_scanout_fb_pitch(sw, stride, nvdisp_on)
             clen = gpitch * gh * bpp
+            print("soso-comp: pantalla ")
+            _n = print_dec(sw)
+            print("x")
+            _n = print_dec(sh)
+            print(", escena ")
+            _n = print_dec(gw)
+            print("x")
+            _n = print_dec(gh)
+            print(" nvdisp=")
+            _n = print_dec(nvdisp_on)
+            print("\n")
             if clen <= 0
+                _t = comp_traza("escena vacía; salgo", t0)
                 1
             else
                 sid = shm_create(clen)
                 if sid < 0
+                    _t = comp_traza("shm_create falló; salgo", t0)
                     1
                 else
                     compos = shm_map(sid)
                     if compos < 0
+                        _t = comp_traza("shm_map falló; salgo", t0)
                         1
                     else
                         # Fugas intencionales: estado del compositor (bucle infinito).
@@ -175,8 +203,13 @@ fn main() -> Int ! io, alloc
                         gbuf = bytes_leak(bytes_new(comp_gscen_buf_len()))
                         pbuf = bytes_leak(bytes_new(comp_prims_max_len()))
                         _z = comp_escena_init_tab(tab)
+                        _t1 = comp_traza("iniciando la GPU", t0)
                         _gi = comp_gpu_try_init(st, clen, gw, gh, gpitch)
                         gpu_ok = comp_st_get(st, comp_st_gpu_ok())
+                        if gpu_ok != 0
+                            _t2 = comp_traza("GPU lista", t0)
+                        else
+                            _t3 = comp_traza("sin GPU; escena en CPU", t0)
                         # Tamaño del búfer también sin GPU: recorta los FRAME.
                         if comp_st_get(st, comp_st_fb_w()) <= 0
                             _sw = comp_st_set(st, comp_st_fb_w(), gw)
@@ -191,12 +224,15 @@ fn main() -> Int ! io, alloc
                                 gpu_ok = 1
                         listener = tcp_listen(comp_puerto())
                         if listener < 0
+                            _t4 = comp_traza("no pude escuchar en el puerto; salgo", t0)
                             1
                         else
+                            _t5 = comp_traza("escuchando", t0)
                             escena = st + comp_st_msg()
                             while 1 != 0
                                 wm = tcp_accept(listener, 60000)
                                 if wm >= 0
+                                    _t6 = comp_traza("WM conectado", t0)
                                     peer = tcp_peer_pid(wm)
                                     if peer >= 0
                                         _gr = shm_grant(sid, peer)

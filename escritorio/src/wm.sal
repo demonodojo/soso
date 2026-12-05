@@ -3139,6 +3139,9 @@ fn wm_comp_flush_scene(st: &mut Estado) -> Int ! io, alloc
 # es del tamaño de la pantalla (con NVDisplay es el de la cabeza, 640x480):
 # pintar encima la pantalla entera se salía de la memoria compartida y el WM
 # moría con un page fault en `memcpy` nada más arrancar, sólo en placa.
+# Engancha con el compositor. Devuelve el puntero de su escena o un motivo:
+# -1 nadie escucha todavía, -2 escena de otro tamaño que la pantalla, -3 no
+# mandó la escena entera en 2 s, -4 mandó otra cosa, -5 `shm_map` falló.
 fn wm_comp_attach(st: &mut Estado, sw: Int, sh: Int) -> Int ! io, alloc
     fd = tcp_connect(comp_puerto(), 200)
     if fd < 0
@@ -3149,17 +3152,56 @@ fn wm_comp_attach(st: &mut Estado, sw: Int, sh: Int) -> Int ! io, alloc
         n = read_timeout_fd(fd, buf, msg_len(), 2000)
         if n != msg_len()
             close_fd(fd)
-            -1
+            -3
         else
             if msg_get_op(buf) != op_comp_escena()
                 close_fd(fd)
-                -1
+                -4
             else
                 if wm_comp_tamano_ok(buf, sw, sh) == 0
+                    print("soso-wm: la escena del compositor es de ")
+                    _n = print_dec(msg_get_u32(buf, 8))
+                    print("x")
+                    _n = print_dec(msg_get_u32(buf, 12))
+                    print(" y la pantalla de ")
+                    _n = print_dec(sw)
+                    print("x")
+                    _n = print_dec(sh)
+                    print("\n")
                     close_fd(fd)
                     -2
                 else
                     wm_comp_attach_escena(st, fd, buf)
+
+# Una línea por arranque del WM: si enganchó, cuánto tardó y si hay GPU; si no,
+# el último motivo. Va a la consola, que acaba en /var/log/kernel.log.
+fn wm_comp_informe(st: &mut Estado, res: Int, ultimo: Int, intentos: Int, ms: Int) -> Int ! io, alloc
+    if res >= 0
+        print("soso-wm: compositor enganchado en ")
+        _n = print_dec(ms)
+        print(" ms (")
+        _n = print_dec(intentos)
+        print(" intentos, gpu=")
+        _n = print_dec(st.comp_gpu_ok)
+        print(")\n")
+    else
+        print("soso-wm: el compositor no enganchó en ")
+        _n = print_dec(ms)
+        print(" ms tras ")
+        _n = print_dec(intentos)
+        print(" intentos: ")
+        if ultimo == -1
+            print("nadie escucha en el puerto")
+        elsif ultimo == -2
+            print("la escena no es del tamaño de la pantalla")
+        elsif ultimo == -3
+            print("no mandó la escena entera en 2 s")
+        elsif ultimo == -4
+            print("mandó otro mensaje en vez de la escena")
+        else
+            print("shm_map de la escena falló")
+        print("; compongo en CPU\n")
+    0
 
 fn wm_comp_tamano_ok(buf: Int, sw: Int, sh: Int) -> Int ! io, alloc
     if msg_get_u32(buf, 8) != sw
@@ -3176,7 +3218,7 @@ fn wm_comp_attach_escena(st: &mut Estado, fd: Int, buf: Int) -> Int ! io, alloc
     ptr = shm_map(sid)
     if ptr < 0
         close_fd(fd)
-        -1
+        -5
     else
         st.comp_fd = fd
         st.comp_gpu_ok = gok
@@ -3194,6 +3236,7 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
     if sin_comp != 0
         -1
     else
+        t0 = uptime_ms()
         ptr = wm_comp_attach(st, sw, sh)
         if ptr >= 0
             fd = st.comp_fd
@@ -3201,14 +3244,17 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
             if gi == 0
                 if st.comp_gpu_ok != 0
                     st.comp_gpu_ok = 0
+            _i0 = wm_comp_informe(st, ptr, ptr, 1, uptime_ms() - t0)
             ptr
         else
             if ptr == -2
+                _i1 = wm_comp_informe(st, -1, ptr, 1, uptime_ms() - t0)
                 -1
             else
                 _sp = wm_comp_lanzar(st)
-                t0 = uptime_ms()
                 res = -1
+                ultimo = ptr
+                intentos = 1
                 done = 0
                 while done == 0
                     if uptime_ms() - t0 > 5000
@@ -3218,6 +3264,8 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
                         # que está arrancando y no llega a escuchar a tiempo.
                         sleep_ms(50)
                         ptr = wm_comp_attach(st, sw, sh)
+                        intentos = intentos + 1
+                        ultimo = ptr
                         if ptr >= 0
                             fd = st.comp_fd
                             gi = wm_comp_gpu_init(st, fd, sw, sh, stride)
@@ -3228,6 +3276,7 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
                             done = 1
                         if ptr == -2
                             done = 1
+                _i2 = wm_comp_informe(st, res, ultimo, intentos, uptime_ms() - t0)
                 res
 
 fn wm_comp_flush(st: &mut Estado, compos: Int, clen: Int) -> Int ! io, alloc
