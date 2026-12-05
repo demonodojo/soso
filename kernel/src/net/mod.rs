@@ -1194,9 +1194,10 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
         return tcp_connect_loopback(remote.port);
     }
     // La vigilancia del heap (soso-pf-red) sigue la red de verdad, no el
-    // loopback: una vez encendida no se apaga, y en un kernel `debug` bajo TCG
-    // sus auditorías en cada `net::poll` se comían el tick entero. Tras los
-    // connect a 127.0.0.1 de `init test`, ningún proceso volvía a avanzar.
+    // loopback: en un kernel `debug` bajo TCG sus auditorías en cada
+    // `net::poll` se comían el tick entero, y tras los connect a 127.0.0.1 de
+    // `init test` ningún proceso volvía a avanzar. Dura `VIGILAR_MS` desde el
+    // último DNS o connect.
     crate::mm::heap::vigilar();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();

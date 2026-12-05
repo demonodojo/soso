@@ -3,7 +3,7 @@
 
 use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use talc::{ClaimOnOom, Span, Talc, Talck};
 use x86_64::VirtAddr;
@@ -46,6 +46,16 @@ static TALC: Talck<Mutex<()>, ClaimOnOom> =
 /// esto antes que la etiqueta de talc, y el `malloc` siguiente lo dice con
 /// tamaño y dirección de retorno en vez de petar dentro del asignador.
 const CENTINELA_RUST: u64 = 0xA5A5_5A5A_A5A5_5A5A;
+/// Cola detrás de cada reserva: el centinela y, tras él, el índice de su nota
+/// en la tabla. Con el índice, `quitar` es O(1); antes buscaba el puntero
+/// recorriendo hasta 16384 notas en cada `free`.
+const COLA: usize = 16;
+/// Notas que `revisar` comprueba en cada reserva o liberación, rotando. Antes
+/// recorría la tabla entera cada vez: con miles de reservas vivas cada
+/// `malloc` costaba decenas de microsegundos y la red lo pagaba por trama. Un
+/// desbordamiento se sigue viendo, como mucho `NOTAS_MAX / REVISAR_TRAMO`
+/// operaciones más tarde, y el del bloque que se libera, en el acto.
+const REVISAR_TRAMO: usize = 64;
 /// Tope de reservas vivas anotadas. 4096 se llenaba al montar el catálogo
 /// del live (1056 shards: una `String` y un `Vec` por shard, encima de lo
 /// que el arranque ya tenía). Las notas ocupan `v[..n]`, sin huecos: subir
@@ -61,11 +71,14 @@ struct Nota {
 
 struct Tabla {
     n: usize,
+    /// Por dónde sigue `revisar`.
+    cursor: usize,
     v: [Nota; NOTAS_MAX],
 }
 
 static TABLA: Mutex<Tabla> = Mutex::new(Tabla {
     n: 0,
+    cursor: 0,
     v: [Nota {
         ptr: 0,
         size: 0,
@@ -221,7 +234,7 @@ fn ra_de_quien_reserva() -> u64 {
 }
 
 fn con_cola(layout: Layout) -> Option<Layout> {
-    let total = layout.size().checked_add(8)?;
+    let total = layout.size().checked_add(COLA)?;
     Layout::from_size_align(total, layout.align()).ok()
 }
 
@@ -264,17 +277,33 @@ fn anotar(ptr: usize, size: usize, ra: u64) {
     }
     t.v[n] = Nota { ptr, size, ra };
     t.n = n + 1;
+    escribir_indice(ptr, size, n);
 }
 
-fn quitar(ptr: usize) {
+fn escribir_indice(ptr: usize, size: usize, i: usize) {
+    unsafe { core::ptr::write_unaligned((ptr + size + 8) as *mut u64, i as u64) };
+}
+
+fn quitar(ptr: usize, size: usize) {
     let mut t = TABLA.lock();
     let n = t.n;
-    let Some(i) = t.v[..n].iter().position(|nota| nota.ptr == ptr) else {
-        return;
+    let guardado = unsafe { core::ptr::read_unaligned((ptr + size + 8) as *const u64) } as usize;
+    let i = if guardado < n && t.v[guardado].ptr == ptr {
+        guardado
+    } else {
+        // El índice no cuadra (lo pisó un desbordamiento que el centinela no
+        // vio): se busca como antes.
+        let Some(i) = t.v[..n].iter().position(|nota| nota.ptr == ptr) else {
+            return;
+        };
+        i
     };
     let last = n - 1;
     let moved = t.v[last];
     t.v[i] = moved;
+    if i != last {
+        escribir_indice(moved.ptr, moved.size, i);
+    }
     t.v[last] = Nota {
         ptr: 0,
         size: 0,
@@ -283,24 +312,38 @@ fn quitar(ptr: usize) {
     t.n = last;
 }
 
-/// Recorre las reservas vivas. Si un centinela cambió, el bloque de `size`
-/// bytes que empieza en `ptr` se escribió de más; `ra` es quien lo reservó.
+/// Comprueba `REVISAR_TRAMO` reservas vivas, rotando. Si un centinela
+/// cambió, el bloque de `size` bytes que empieza en `ptr` se escribió de más;
+/// `ra` es quien lo reservó.
 fn revisar() {
     if EN_REVISION.swap(true, Ordering::Relaxed) {
         return;
     }
     let roto = {
-        let t = TABLA.lock();
+        let mut t = TABLA.lock();
+        let n = t.n;
         let mut hallado = None;
-        for n in t.v[..t.n].iter() {
-            let visto = unsafe { core::ptr::read_unaligned((n.ptr + n.size) as *const u64) };
-            if visto != CENTINELA_RUST {
-                hallado = Some((*n, visto));
-                break;
+        if n > 0 {
+            let mut c = t.cursor % n;
+            for _ in 0..REVISAR_TRAMO.min(n) {
+                let nota = t.v[c];
+                let visto =
+                    unsafe { core::ptr::read_unaligned((nota.ptr + nota.size) as *const u64) };
+                if visto != CENTINELA_RUST {
+                    hallado = Some((nota, visto));
+                    break;
+                }
+                c = if c + 1 == n { 0 } else { c + 1 };
             }
+            t.cursor = c;
         }
         hallado
     };
+    desbordado(roto);
+    EN_REVISION.store(false, Ordering::Relaxed);
+}
+
+fn desbordado(roto: Option<(Nota, u64)>) {
     if let Some((n, visto)) = roto {
         crate::println!(
             "heap: BLOQUE DESBORDADO en {:#x} ({} B) ra={:#x} centinela={:#x}",
@@ -314,7 +357,6 @@ fn revisar() {
             n.size, n.ptr, n.ra
         );
     }
-    EN_REVISION.store(false, Ordering::Relaxed);
 }
 
 unsafe impl GlobalAlloc for ConCentinela {
@@ -346,9 +388,18 @@ unsafe impl GlobalAlloc for ConCentinela {
             let Some(grande) = con_cola(layout) else {
                 return;
             };
+            // El bloque que se suelta se comprueba siempre, entero: es cuando
+            // un desbordamiento suyo todavía tiene culpable.
+            let visto = unsafe {
+                core::ptr::read_unaligned(ptr.add(layout.size()) as *const u64)
+            };
+            if visto != CENTINELA_RUST {
+                let nota = Nota { ptr: ptr as usize, size: layout.size(), ra: 0 };
+                desbordado(Some((nota, visto)));
+            }
             let ra = ra_de_quien_reserva();
             registrar_free(ptr as usize, layout.size(), ra);
-            quitar(ptr as usize);
+            quitar(ptr as usize, layout.size());
             unsafe { TALC.dealloc(ptr, grande) };
         });
     }
@@ -391,18 +442,27 @@ pub fn comprobar_listas(contexto: &str) {
     crate::klogln!("heap: listas OK {contexto} sonda={:p}", sonda.as_ref());
 }
 
-/// Se enciende en el DNS y en el `connect` del HTTPS. Mientras está puesta,
-/// `net::poll` y la reserva del búfer TCP comprueban las listas libres.
-static VIGILAR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Hasta cuándo (ms de `uptime`) dura la vigilancia. Cada DNS y cada `connect`
+/// a la red de verdad la abre `VIGILAR_MS` más; mientras dura, `net::poll`, cada
+/// trama consumida y la reserva del búfer TCP recorren las listas libres de
+/// talc (soso-pf-red).
+///
+/// Antes era un interruptor que el primer DNS encendía para siempre: desde
+/// ahí cada trama pagaba un recorrido del montón entero, y la red de toda la
+/// sesión iba más lenta por una auditoría pensada para el arranque de un
+/// `soso-update comprobar`, que es donde cae el fallo.
+static VIGILAR_HASTA: AtomicU64 = AtomicU64::new(0);
+const VIGILAR_MS: u64 = 60_000;
 
 static ULTIMO_CTX: spin::Mutex<[u8; 24]> = spin::Mutex::new([0; 24]);
 
 pub fn vigilar() {
-    VIGILAR.store(true, core::sync::atomic::Ordering::Relaxed);
+    let hasta = crate::arch::pit::uptime_ms().saturating_add(VIGILAR_MS);
+    VIGILAR_HASTA.fetch_max(hasta, Ordering::Relaxed);
 }
 
 pub fn vigilando() -> bool {
-    VIGILAR.load(core::sync::atomic::Ordering::Relaxed)
+    crate::arch::pit::uptime_ms() < VIGILAR_HASTA.load(Ordering::Relaxed)
 }
 
 /// Reserva una sonda y la suelta. El nombre se guarda **después** de
