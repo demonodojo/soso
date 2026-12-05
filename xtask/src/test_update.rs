@@ -66,7 +66,7 @@ pub fn run(filtro: Option<&str>) {
     if quiere("aplicar") {
         match fase_aplicar(&ovmf_code, &vars, &live, &serial1, &key) {
             Ok(s) => {
-                marca("arranque 1: soso-update aplicar --local", true);
+                marca("arranque 1: soso-update aplicar --detalle --local", true);
                 println!("{}", sangrar(&s));
             }
             Err(e) => {
@@ -507,7 +507,7 @@ fn fase_cadena(
         ssh_guion_hasta(
             key,
             SSH_PORT,
-            "soso-update aplicar --local /var/actualiza-prueba --forzar
+            "soso-update aplicar --detalle --local /var/actualiza-prueba --forzar
 halt
 ",
             Duration::from_secs(300),
@@ -527,7 +527,7 @@ halt
         ssh_guion_hasta(
             key,
             SSH_PORT,
-            "soso-update aplicar --local /var/actualiza-c --forzar
+            "soso-update aplicar --detalle --local /var/actualiza-c --forzar
 soso-update estado
 halt
 ",
@@ -620,7 +620,7 @@ fn fase_corte_confirmacion(
         ssh_guion_hasta(
             key,
             SSH_PORT,
-            "soso-update aplicar --local /var/actualiza-prueba --forzar
+            "soso-update aplicar --detalle --local /var/actualiza-prueba --forzar
 halt
 ",
             Duration::from_secs(300),
@@ -730,7 +730,7 @@ fn fase_respaldo_roto(
         ssh_guion_hasta(
             key,
             SSH_PORT,
-            "soso-update aplicar --local /var/actualiza-rota --forzar
+            "soso-update aplicar --detalle --local /var/actualiza-rota --forzar
 halt
 ",
             Duration::from_secs(300),
@@ -801,7 +801,7 @@ fn fase_init_roto(
         ssh_guion_hasta(
             key,
             SSH_PORT,
-            "soso-update aplicar --local /var/actualiza-rota --forzar
+            "soso-update aplicar --detalle --local /var/actualiza-rota --forzar
 halt
 ",
             Duration::from_secs(300),
@@ -876,7 +876,7 @@ fn fase_aplicar(
         // Con la operación armada, las rutas que administra la release no se
         // tocan (U5) y el resto del disco sigue siendo tuyo. Y una segunda
         // instancia del cliente tiene que decirlo, no ponerse a armar encima.
-        "soso-update aplicar --local /var/actualiza-prueba --forzar\n         echo intruso > /bin/prueba-exclusion\n         echo mias > /var/prueba-exclusion\n         cat /var/prueba-exclusion\n         soso-update aplicar --local /var/actualiza-prueba --forzar\nsoso-update transicion\ninit log marca-u1-aplicar\nsosolog\nhalt\n",
+        "soso-update aplicar --detalle --local /var/actualiza-prueba --forzar\n         echo intruso > /bin/prueba-exclusion\n         echo mias > /var/prueba-exclusion\n         cat /var/prueba-exclusion\n         soso-update aplicar --detalle --local /var/actualiza-prueba --forzar\nsoso-update transicion\ninit log marca-u1-aplicar\nsosolog\nhalt\n",
         Duration::from_secs(420),
         "soso-update: listo",
     )?;
@@ -969,7 +969,7 @@ fn fase_comprobar_version(
         // se reaplica. Lo bajado y verificado en el arranque anterior sigue en
         // el área de preparación, así que tiene que reanudar en vez de pedirlo
         // otra vez — y eso cruza un reinicio, que es lo que exige el criterio.
-        "cat /etc/actualiza-marca.txt\ncat /var/log/aplicaciones.log\ngrep flujo /var/log/kernel.log\necho sucia > /etc/actualiza-marca.txt\nsoso-update aplicar --local /var/actualiza-prueba --forzar\nsoso-update estado\nhalt\n",
+        "cat /etc/actualiza-marca.txt\ncat /var/log/aplicaciones.log\ngrep flujo /var/log/kernel.log\necho sucia > /etc/actualiza-marca.txt\nsoso-update aplicar --detalle --local /var/actualiza-prueba --forzar\nsoso-update estado\nhalt\n",
         Duration::from_secs(300),
         &format!("rootfs: {ver}"),
     )?;
@@ -1063,7 +1063,7 @@ fn fase_vuelta_atras(
         ssh_guion_hasta(
             key,
             SSH_PORT,
-            "soso-update aplicar --local /var/actualiza-prueba --forzar
+            "soso-update aplicar --detalle --local /var/actualiza-prueba --forzar
 halt
 ",
             Duration::from_secs(180),
@@ -1434,7 +1434,7 @@ fn fase_https(
     let salida = match ssh_guion_hasta(
         key,
         SSH_PORT,
-        "soso-update comprobar --traza
+        "soso-update comprobar --detalle --traza
 echo FIN-COMPROBAR
 halt
 ",
@@ -1530,9 +1530,9 @@ fn fase_manifiesto_invalido(
         SSH_PORT,
         "cp /etc/actualiza-marca.txt /tmp/marca-antes\n\
          cp /var/actualiza-prueba/manifest-grande.txt /var/actualiza-prueba/manifest.txt\n\
-         soso-update comprobar --local /var/actualiza-prueba\n\
+         soso-update comprobar --detalle --local /var/actualiza-prueba\n\
          cp /var/actualiza-prueba/manifest-malo.txt /var/actualiza-prueba/manifest.txt\n\
-         soso-update aplicar --local /var/actualiza-prueba --forzar\n\
+         soso-update aplicar --detalle --local /var/actualiza-prueba --forzar\n\
          diff /tmp/marca-antes /etc/actualiza-marca.txt && echo marca-intacta\n\
          echo fin-manifiestos\nhalt\n",
         Duration::from_secs(180),

@@ -2995,7 +2995,7 @@ fn ssh_soso_pkg(key: &Path, ssh_port: u16) -> Result<(), String> {
 soso-pkg instalar /share/paquetes-prueba/v1
 pkg-demo && echo PKG_OK
 soso-pkg instalar /share/paquetes-prueba/v2 --forzar
-soso-pkg listar
+soso-pkg listar --origen /no/existe
 soso-pkg borrar demo && echo BORRADO_OK
 exit
 ";
@@ -3030,7 +3030,7 @@ fn ssh_soso_pkg_sistema_mas_nuevo(key: &Path, ssh_port: u16) -> Result<(), Strin
     let guion = "\
 ls /bin/soso-ed
 soso-pkg instalar /share/paquetes/soso-ed/0.1.0
-soso-pkg listar
+soso-pkg listar --origen /no/existe
 ls /bin/soso-ed
 soso-pkg borrar soso-ed && echo BORRA_ED
 ls /bin/soso-ed
@@ -3063,7 +3063,7 @@ exit
 fn ssh_soso_pkg_origenes(key: &Path, ssh_port: u16) -> Result<(), String> {
     let o = "--origen /no/existe --origen /share/paquetes-prueba/origen-a --origen /share/paquetes-prueba/origen-b";
     let guion = format!(
-        "soso-pkg buscar demo {o}\nsoso-pkg instalar demo {o}\nsoso-pkg listar\npkg-demo && echo MULTI_OK\nsoso-pkg borrar demo && echo BORRA_DEMO\nsoso-pkg borrar demo-base && echo BORRA_BASE\nexit\n"
+        "soso-pkg buscar demo {o}\nsoso-pkg instalar demo {o}\nsoso-pkg listar {o}\npkg-demo && echo MULTI_OK\nsoso-pkg borrar demo && echo BORRA_DEMO\nsoso-pkg borrar demo-base && echo BORRA_BASE\nexit\n"
     );
     let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(120))?;
     let marca = |m: &str| texto.lines().any(|l| l.trim() == m);
@@ -3071,12 +3071,20 @@ fn ssh_soso_pkg_origenes(key: &Path, ssh_port: u16) -> Result<(), String> {
         "sigo sin el origen /no/existe",
         "demo-base  1.0.0  (/share/paquetes-prueba/origen-a)",
         "demo  2.0.0  (/share/paquetes-prueba/origen-b)",
-        "demo  2.0.0  demo",
-        "demo-base  1.0.0  demo-base",
         "pkg-demo: ok",
     ] {
         if !texto.contains(esperado) {
             return Err(format!("falta {esperado:?}; stdout: {texto:?}"));
+        }
+    }
+    // `listar`: PAQUETE, INSTALADA y DISPONIBLE en columnas.
+    for (nombre, ver) in [("demo", "2.0.0"), ("demo-base", "1.0.0")] {
+        let fila = texto.lines().any(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            c.len() >= 3 && c[0] == nombre && c[1] == ver && c[2] == ver
+        });
+        if !fila {
+            return Err(format!("listar no da {nombre} {ver} instalada y disponible; stdout: {texto:?}"));
         }
     }
     for m in ["MULTI_OK", "BORRA_DEMO", "BORRA_BASE"] {
@@ -3089,7 +3097,7 @@ fn ssh_soso_pkg_origenes(key: &Path, ssh_port: u16) -> Result<(), String> {
 
 fn ssh_opencode_sal(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
-soso-pkg listar
+soso-pkg listar --origen /no/existe
 soso-pkg instalar /share/paquetes-prueba/opencode-sal --forzar
 opencode --version
 exit

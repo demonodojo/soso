@@ -66,7 +66,7 @@ fn main(args: &[String]) -> u8 {
         }
     }
     match cmd {
-        "listar" => cmd_listar(),
+        "listar" => cmd_listar(&origen),
         "buscar" => {
             let filtro = resto.first().copied();
             cmd_buscar(filtro, &origen)
@@ -94,7 +94,7 @@ fn main(args: &[String]) -> u8 {
 }
 
 fn uso() {
-    println!("soso-pkg listar");
+    println!("soso-pkg listar [--origen DIR]…   (instalados, con la versión disponible)");
     println!("soso-pkg buscar [texto] [--origen DIR]…");
     println!("soso-pkg instalar <nombre|DIR> [--forzar] [--origen DIR]…");
     println!("soso-pkg actualizar [nombre] [--forzar] [--origen DIR]…");
@@ -102,8 +102,13 @@ fn uso() {
     println!("soso-pkg borrar <nombre>");
 }
 
-fn cmd_listar() -> u8 {
+/// Los paquetes instalados, cada uno con la versión que tienes y la que hay
+/// publicada. Si no se puede consultar el catálogo (sin red), se listan igual
+/// y se dice que la columna «disponible» no se sabe.
+fn cmd_listar(origen_cli: &[String]) -> u8 {
     fs::mkdir_all("/var/paquetes");
+    let mut incompletos = Vec::new();
+    let mut sin_manifiesto = Vec::new();
     for n in fs::list_dir("/var/paquetes") {
         if n.starts_with('.') {
             // Tras una instalación buena el directorio queda vacío: sólo es
@@ -111,20 +116,72 @@ fn cmd_listar() -> u8 {
             if (n == ".staging" || n == ".viejo")
                 && !fs::list_dir(&format!("/var/paquetes/{n}")).is_empty()
             {
-                println!("  (incompleto: {n})");
+                incompletos.push(n);
             }
             continue;
         }
-        let man_path = format!("/var/paquetes/{n}/paquete.txt");
-        if let Some(bytes) = fs::read_bytes(&man_path, MAX_TXT) {
-            if let Ok(text) = core::str::from_utf8(&bytes) {
-                if let Ok(m) = Manifest::parse(text) {
-                    println!("{n}  {}  {}", m.version_raw, m.nombre);
-                    continue;
-                }
-            }
+        // `comandos` es el índice de órdenes que mantiene soso-pkg, no un
+        // paquete: salía como «comandos (sin manifiesto)».
+        if n == "comandos" {
+            continue;
         }
-        println!("{n}  (sin manifiesto)");
+        if manifest_instalada(&n).is_none() && fs::exists(&format!("/var/paquetes/{n}/")) {
+            sin_manifiesto.push(n);
+        }
+    }
+    let instalados = paquetes_instalados();
+    if instalados.is_empty() && sin_manifiesto.is_empty() {
+        println!("No hay paquetes instalados.");
+        println!("Para ver los que hay: soso-pkg buscar");
+        return 0;
+    }
+
+    let origenes = resolver_origenes(origen_cli);
+    println!("Consultando las versiones publicadas…");
+    let catalogo = cargar_catalogo(origenes).ok().map(|(c, _)| c);
+
+    let ancho = instalados
+        .iter()
+        .map(|(n, _)| n.chars().count())
+        .chain(sin_manifiesto.iter().map(|n| n.chars().count()))
+        .max()
+        .unwrap_or(0)
+        .max("PAQUETE".len());
+    println!("{:<ancho$}  {:<11}  {}", "PAQUETE", "INSTALADA", "DISPONIBLE");
+    let mut nuevas = Vec::new();
+    for (n, man) in &instalados {
+        let (disponible, nota) = match &catalogo {
+            None => (String::from("?"), ""),
+            Some(cat) => match cat.mejor(n) {
+                None => (String::from("—"), "  (no está en el catálogo)"),
+                Some((_, e)) => {
+                    let nueva = parse_version(&e.version_raw).is_some_and(|rem| {
+                        decidir(&rem, Some(&man.version), false) == AccionInstalacion::Actualizar
+                    });
+                    if nueva {
+                        nuevas.push(n.clone());
+                        (e.version_raw.clone(), "  ← hay versión nueva")
+                    } else {
+                        (e.version_raw.clone(), "")
+                    }
+                }
+            },
+        };
+        println!("{n:<ancho$}  {:<11}  {disponible}{nota}", man.version_raw);
+    }
+    for n in &sin_manifiesto {
+        println!("{n:<ancho$}  {:<11}  ?  (sin paquete.txt: instalación rota)", "?");
+    }
+    for n in &incompletos {
+        println!("(hay una instalación a medias en /var/paquetes/{n})");
+    }
+    match (&catalogo, nuevas.len()) {
+        (None, _) => println!(
+            "No pude consultar el catálogo: la columna DISPONIBLE no se sabe (¿hay red?)."
+        ),
+        (Some(_), 0) => println!("Todo está en la última versión."),
+        (Some(_), 1) => println!("Hay una versión nueva de {}: soso-pkg actualizar {}", nuevas[0], nuevas[0]),
+        (Some(_), k) => println!("Hay versiones nuevas de {k} paquetes: soso-pkg actualizar"),
     }
     0
 }
@@ -174,7 +231,7 @@ fn cargar_catalogo(origenes: Vec<Origen>) -> Result<(Catalogo, Vec<Origen>), u8>
     let mut vivos = Vec::new();
     for origen in origenes {
         let Ok(bytes) = cargar_indice(&origen) else {
-            println!("soso-pkg: sigo sin el origen {}", origen.etiqueta());
+            println!("soso-pkg: sigo sin el origen {} (no responde)", origen.etiqueta());
             continue;
         };
         let Ok(text) = core::str::from_utf8(&bytes) else {
@@ -201,13 +258,37 @@ fn cmd_buscar(filtro: Option<&str>, origen_cli: &[String]) -> u8 {
         Ok(x) => x,
         Err(c) => return c,
     };
-    for (o, e) in cat.buscar(filtro) {
+    let resultados = cat.buscar(filtro);
+    if resultados.is_empty() {
+        match filtro {
+            Some(f) => println!("No hay ningún paquete que contenga «{f}»."),
+            None => println!("El catálogo está vacío."),
+        }
+        return 0;
+    }
+    // Una línea por paquete, con su última versión: el índice trae todas las
+    // publicadas y salían decenas de líneas de `soso-pkg 0.4.x`.
+    let mut vistos: Vec<&str> = Vec::new();
+    for (_, e) in resultados {
+        if vistos.contains(&e.nombre.as_str()) {
+            continue;
+        }
+        vistos.push(e.nombre.as_str());
+        let Some((o, e)) = cat.mejor(&e.nombre) else {
+            continue;
+        };
+        // Qué tienes tú de ese paquete, en la misma línea.
+        let tuya = match version_instalada(&e.nombre) {
+            Some(v) => format!("  [instalada {}.{}.{}]", v.major, v.minor, v.patch),
+            None => String::new(),
+        };
         if origenes.len() > 1 {
-            println!("{}  {}  ({})", e.nombre, e.version_raw, origenes[o].etiqueta());
+            println!("{}  {}  ({}){tuya}", e.nombre, e.version_raw, origenes[o].etiqueta());
         } else {
-            println!("{}  {}", e.nombre, e.version_raw);
+            println!("{}  {}{tuya}", e.nombre, e.version_raw);
         }
     }
+    println!("Para instalar uno: soso-pkg instalar NOMBRE");
     0
 }
 
@@ -275,6 +356,11 @@ fn instalar_remoto(nombre: &str, forzar: bool, cat: &Catalogo, origenes: &[Orige
         let origen = &origenes[paquete.origen];
         let url_pack = url_paquete(&paquete.entrada, origen, "paquete.pack");
         let etiqueta = format!("{} {}", paquete.entrada.nombre, paquete.entrada.version_raw);
+        println!(
+            "Descargando {etiqueta} ({}) de {}…",
+            progreso::tam(paquete.entrada.pack_size),
+            origen.etiqueta()
+        );
         let pack = match cargar_artefacto_pack(&url_pack, origen, paquete.entrada.pack_size, &etiqueta) {
             Ok(b) => b,
             Err(c) => return c,
@@ -610,6 +696,14 @@ fn aplicar_manifiesto(man: Manifest, man_text: &str, pack: &[u8], forzar: bool) 
         return 1;
     }
     println!("soso-pkg: {} {} instalado", man.nombre, man.version_raw);
+    let ordenes: Vec<String> = man
+        .files
+        .iter()
+        .filter_map(|f| soso_pkg_core::rutas::nombre_bin(&f.path))
+        .collect();
+    if !ordenes.is_empty() {
+        println!("  órdenes: {}", ordenes.join(", "));
+    }
     0
 }
 
@@ -910,6 +1004,10 @@ fn cmd_actualizar(nombre: Option<&str>, forzar: bool, origen_cli: &[String]) -> 
         Err(c) => return c,
     };
     let instalados = paquetes_instalados();
+    match nombre {
+        Some(n) => println!("Buscando una versión nueva de {n}…"),
+        None => println!("Buscando versiones nuevas de {} paquetes instalados…", instalados.len()),
+    }
     let mut rc = 0u8;
     let mut actualizados = 0usize;
     for (n, man) in instalados {
@@ -926,7 +1024,7 @@ fn cmd_actualizar(nombre: Option<&str>, forzar: bool, origen_cli: &[String]) -> 
         if decidir(&rem, Some(&man.version), forzar) != AccionInstalacion::Actualizar {
             continue;
         }
-        println!("soso-pkg: {n} {} → {}", man.version_raw, ent.version_raw);
+        println!("Actualizando {n}: {} → {}", man.version_raw, ent.version_raw);
         actualizados += 1;
         if instalar_remoto(&n, forzar, &cat, &origenes) != 0 {
             rc = 1;

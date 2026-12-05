@@ -45,6 +45,13 @@ fn ensure_wall_clock() {
 }
 
 /// Enciende la traza byte a byte del transporte (`--traza`).
+/// ¿Se pidió `--traza`? Sin ella, de la red sólo se cuentan los fallos: los
+/// pasos que salen bien (DNS, «conectando», «conectado») eran ruido para quien
+/// actualiza, y ya se ven con `--traza` cuando hace falta depurar.
+fn traza() -> bool {
+    TRAZA_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn encender_traza() {
     TRAZA_BYTES.store(true, core::sync::atomic::Ordering::Relaxed);
 }
@@ -64,10 +71,11 @@ impl TcpTransport for Net {
     fn dns_resolve(&self, host: &str, out: &mut [u8; 4]) -> Result<(), i64> {
         let r = sys::dns_resolve(host, out);
         match r {
-            Ok(()) => logln!(
-                "  red: {host} → {}.{}.{}.{}",
-                out[0], out[1], out[2], out[3]
-            ),
+            Ok(()) => {
+                if traza() {
+                    logln!("  red: {host} → {}.{}.{}.{}", out[0], out[1], out[2], out[3]);
+                }
+            }
             Err(e) if e == -(abi::EINTR as i64) => {
                 logln!("  red: interrumpido resolviendo {host}");
             }
@@ -80,10 +88,12 @@ impl TcpTransport for Net {
     }
 
     fn tcp_connect(&self, addr: SockAddr, timeout_ms: u64) -> Result<u64, i64> {
-        logln!(
-            "  red: conectando a {}.{}.{}.{}:{}…",
-            addr.addr[0], addr.addr[1], addr.addr[2], addr.addr[3], addr.port
-        );
+        if traza() {
+            logln!(
+                "  red: conectando a {}.{}.{}.{}:{}…",
+                addr.addr[0], addr.addr[1], addr.addr[2], addr.addr[3], addr.port
+            );
+        }
         let fd = sys::tcp_connect(&addr, timeout_ms);
         if fd < 0 {
             let e = -fd;
@@ -96,7 +106,9 @@ impl TcpTransport for Net {
             logln!("  red: {msg} (errno {e})");
             Err(fd)
         } else {
-            logln!("  red: conectado (fd {fd})");
+            if traza() {
+                logln!("  red: conectado (fd {fd})");
+            }
             Ok(fd as u64)
         }
     }

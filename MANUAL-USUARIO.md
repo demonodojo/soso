@@ -1358,13 +1358,29 @@ sistema, y `soso-pkg borrar` tampoco repone la versión antigua. Con la misma
 versión, o si alguna no se puede leer, manda el paquete.
 
 ```sh
-soso-pkg listar
+soso-pkg listar                      # instalados: versión que tienes y la publicada
 soso-pkg buscar [texto]              # en todos los repositorios configurados
 soso-pkg instalar demo               # desde los repositorios configurados
 soso-pkg instalar /ruta/al/paquete   # directorio con paquete.txt (+ paquete.pack o ficheros sueltos)
 soso-pkg actualizar                  # todos los instalados con versión remota mayor
 soso-pkg borrar demo
 ```
+
+`listar` consulta los repositorios y pone en columnas la versión instalada y la
+disponible de cada paquete, marcando los que tienen versión nueva:
+
+```
+$ soso-pkg listar
+Consultando las versiones publicadas…
+PAQUETE   INSTALADA    DISPONIBLE
+sal       0.7.1        0.8.1  ← hay versión nueva
+salvi     0.3.0        0.3.0
+Hay una versión nueva de sal: soso-pkg actualizar sal
+```
+
+Sin red, la columna DISPONIBLE sale como `?` y lo instalado se lista igual.
+`buscar` da una línea por paquete con su última versión y, si lo tienes, la
+que está instalada (`[instalada 0.1.16]`).
 
 En una terminal, `soso-pkg` enseña lo que está haciendo en una sola línea que
 se va reescribiendo: el índice que consulta, lo bajado de cada paquete con
@@ -1464,7 +1480,9 @@ soso-update aplicar             # descarga e instala (rootfs + kernel)
 soso-update revertir            # vuelve a la versión anterior (reinicia después)
 ```
 
-Opciones útiles: `--forzar` (reinstala aunque la versión no suba), `--sin-kernel`
+Opciones útiles: `--detalle` (o `-v`: origen, builds, perfil y la lista de
+ficheros que cambian), `--traza` (cada paso de red, para diagnosticar una
+descarga que se para), `--forzar` (reinstala aunque la versión no suba), `--sin-kernel`
 (solo `/bin`, `/etc`, `/lib`), `--local /ruta` (artefactos locales, sin red),
 `--channel dev|stable|<etiqueta>`.
 
@@ -1605,13 +1623,19 @@ MB en vez del pack completo:
 
 ```
 $ soso-update comprobar
-remoto: 0.2.2 (a1b2c3d)
-local:  0.2.1
-hay actualización disponible
-  ~ bin/soso-update (1,3 MB)
-rootfs: 1,3 MB en 1 petición (pack completo: 12 MB)
-kernel: sin cambios
-descarga total: 1,3 MB
+Buscando actualizaciones en github.com/demonodojo/soso…
+Instalada:  soso 0.3.60 (4 dic 2026)
+Disponible: soso 0.3.62 (5 dic 2026)
+Comparando tu sistema con la versión publicada (2846 ficheros)…
+Hay una versión nueva.
+Hay que descargar 69,7 MB:
+  · el kernel (5,8 MB)
+  · 64 ficheros del sistema que han cambiado (63,9 MB)
+  (sólo lo que cambia: la versión entera ocupa 733,6 MB)
+Para instalarla: soso-update aplicar
+  Descarga ahora; la instalación se hace al reiniciar, y si el arranque
+  nuevo falla la máquina vuelve sola a 0.3.60.
+  Qué ficheros cambian: soso-update comprobar --detalle
 ```
 
 `comprobar` no descarga nada: solo trae el manifiesto y te dice el tamaño real

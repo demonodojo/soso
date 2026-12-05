@@ -197,7 +197,10 @@ fn cmd_comprobar(args: &[String]) -> u8 {
     // El origen **antes** de ir a por el manifiesto: DNS, TLS y descarga pueden
     // tardar, y si no se dice nada hasta el final no hay forma de distinguir
     // «trabajando» de «colgado» —ni de saber a qué servidor fue—.
-    println!("origen: {} [{}]", describe_origen(&opts.origen), opts.motivo);
+    println!("Buscando actualizaciones en {}…", origen_corto(&opts.origen));
+    if opts.detalle {
+        println!("  origen: {} [{}]", describe_origen(&opts.origen), opts.motivo);
+    }
     let man = match load_manifest(&opts) {
         Ok(m) => m,
         Err(e) => {
@@ -209,62 +212,130 @@ fn cmd_comprobar(args: &[String]) -> u8 {
         }
     };
     let release = read_release();
-    if let Some(c) = &man.compat {
-        println!("perfil: {} — abi {} fs {}", c.perfil, c.abi, c.fs);
-    }
-    println!("remoto: {} ({}, {})", man.version_raw, man.build, man.fecha);
     match &release {
-        Some(r) => println!("local:  {} ({}, {})", r.version, r.build, r.fecha),
-        None => println!("local:  ?"),
+        Some(r) => println!("Instalada:  soso {} ({})", r.version, fecha_humana(&r.fecha)),
+        None => println!("Instalada:  no sé cuál (falta /etc/soso-release)"),
+    }
+    println!("Disponible: soso {} ({})", man.version_raw, fecha_humana(&man.fecha));
+    if opts.detalle {
+        if let Some(r) = &release {
+            println!("  local:  {} ({}, {})", r.version, r.build, r.fecha);
+        }
+        println!("  remoto: {} ({}, {})", man.version_raw, man.build, man.fecha);
+        if let Some(c) = &man.compat {
+            println!("  perfil: {} — abi {} fs {}", c.perfil, c.abi, c.fs);
+        }
     }
     let pendientes = listar_pendientes(&man.files);
+    let kernel_nuevo = man.kernel_size > 0
+        && read_release().map(|r| r.kernel) != Some(man.kernel_hash.clone());
     let hay_trabajo = !pendientes.is_empty() || kernel_necesita_actualizar(&man);
-    match oferta_de(&man, release.as_ref(), hay_trabajo) {
-        Oferta::Nueva => println!("hay actualización disponible"),
-        Oferta::AlDia => println!("ya estás en la última versión"),
+    let oferta = oferta_de(&man, release.as_ref(), hay_trabajo);
+    match oferta {
+        Oferta::Nueva => println!("Hay una versión nueva."),
+        Oferta::AlDia => {
+            println!("Ya tienes la última versión; no hay nada que hacer.");
+            return 0;
+        }
         Oferta::Reparar => println!(
-            "misma versión y build, pero lo instalado no coincide con la release: `aplicar` lo repone"
+            "Es la misma versión, pero hay ficheros instalados que no coinciden con ella: «soso-update aplicar» los repone."
         ),
         Oferta::Republicada => println!(
-            "misma versión, republicada después de tu build: `aplicar` la instala"
+            "Es la misma versión, publicada de nuevo después de la tuya: «soso-update aplicar» la instala."
         ),
         Oferta::BuildDistinto => {
-            println!("misma versión, pero otro build sin fecha posterior a la tuya");
-            println!("  `aplicar` no lo instala sin --forzar (podría ser más viejo que el tuyo)");
+            println!("Es la misma versión con otro build, y no sé si es más nuevo que el tuyo.");
+            println!("  «soso-update aplicar» no la instala salvo con --forzar.");
         }
         Oferta::Antigua => {
-            println!("remoto es más antiguo que local");
-            println!("  `aplicar` no lo instala sin --forzar");
+            println!("La versión publicada es más antigua que la tuya.");
+            println!("  «soso-update aplicar» no la instala salvo con --forzar.");
         }
     }
-    for f in &pendientes {
-        println!("  ~ {} ({})", f.path, humano(f.size));
-    }
+
     let mut total = 0u64;
-    if pendientes.is_empty() {
-        println!("rootfs: sin cambios de fichero");
-    } else {
+    let mut partes: Vec<String> = Vec::new();
+    if kernel_nuevo {
+        total += man.kernel_size;
+        partes.push(format!("el kernel ({})", humano(man.kernel_size)));
+    }
+    if !pendientes.is_empty() {
         let spans = plan::plan_spans(&pendientes, plan::GAP_MAX, plan::SPAN_MAX);
         let bytes = plan::plan_bytes(&spans);
         total += bytes;
-        println!(
-            "rootfs: {} en {} {} (pack completo: {})",
-            humano(bytes),
-            spans.len(),
-            if spans.len() == 1 { "petición" } else { "peticiones" },
-            humano(man.pack_size)
-        );
+        partes.push(format!(
+            "{} {} del sistema que {} cambiado ({})",
+            pendientes.len(),
+            if pendientes.len() == 1 { "fichero" } else { "ficheros" },
+            if pendientes.len() == 1 { "ha" } else { "han" },
+            humano(bytes)
+        ));
     }
-    if man.kernel_size > 0 {
-        if read_release().map(|r| r.kernel) == Some(man.kernel_hash.clone()) {
-            println!("kernel: sin cambios");
-        } else {
-            total += man.kernel_size;
-            println!("kernel: {} (hash {})", humano(man.kernel_size), &man.kernel_hash[..16]);
+    if partes.is_empty() {
+        println!("No hace falta descargar nada.");
+    } else {
+        println!("Hay que descargar {}:", humano(total));
+        for p in &partes {
+            println!("  · {p}");
+        }
+        if !pendientes.is_empty() {
+            println!(
+                "  (sólo lo que cambia: la versión entera ocupa {})",
+                humano(man.pack_size)
+            );
         }
     }
-    println!("descarga total: {}", humano(total));
+    if opts.detalle {
+        for f in &pendientes {
+            println!("  ~ {} ({})", f.path, humano(f.size));
+        }
+        if kernel_nuevo {
+            println!("  kernel: hash {}", &man.kernel_hash[..16]);
+        }
+    }
+    if matches!(oferta, Oferta::Nueva | Oferta::Reparar | Oferta::Republicada) {
+        let vuelta = release.as_ref().map(|r| r.version.as_str()).unwrap_or("la versión de ahora");
+        println!("Para instalarla: soso-update aplicar");
+        println!("  Descarga ahora; la instalación se hace al reiniciar, y si el arranque");
+        println!("  nuevo falla la máquina vuelve sola a {vuelta}.");
+        if !opts.detalle && !pendientes.is_empty() {
+            println!("  Qué ficheros cambian: soso-update comprobar --detalle");
+        }
+    }
     0
+}
+
+/// Dónde se buscan las actualizaciones, en corto: `github.com/dueño/repo` en
+/// vez de la URL de descarga entera.
+fn origen_corto(o: &Origen) -> String {
+    match o {
+        Origen::Local(d) => format!("la carpeta {d}"),
+        Origen::Remoto(u) => {
+            let sin = u
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            match sin.find("/releases/") {
+                Some(i) => String::from(&sin[..i]),
+                None => String::from(sin),
+            }
+        }
+    }
+}
+
+/// `2026-12-05` → `5 dic 2026`. Lo que no tenga esa forma se deja como está.
+fn fecha_humana(f: &str) -> String {
+    const MESES: [&str; 12] = [
+        "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+    ];
+    let p: Vec<&str> = f.trim().split('-').collect();
+    if p.len() == 3 {
+        if let (Ok(a), Ok(m), Ok(d)) = (p[0].parse::<u32>(), p[1].parse::<usize>(), p[2].parse::<u32>()) {
+            if (1..=12).contains(&m) {
+                return format!("{d} {} {a}", MESES[m - 1]);
+            }
+        }
+    }
+    String::from(f.trim())
 }
 
 fn cmd_aplicar(args: &[String]) -> u8 {
@@ -475,8 +546,20 @@ fn cmd_aplicar(args: &[String]) -> u8 {
     // diario y el registro de arranque, y aplica el recuperador del kernel en
     // el siguiente arranque, antes de cargar firmware y antes de `/bin/init`.
     // Mientras tanto se puede seguir usando la versión de siempre.
-    for f in &cambian {
-        println!("  armado {} ({})", f.path, humano(f.size));
+    // La lista entera sólo con --detalle o si es corta: una versión nueva toca
+    // cientos de ficheros y no le dicen nada a quien actualiza.
+    const LISTA_CORTA: usize = 12;
+    if opts.detalle || cambian.len() <= LISTA_CORTA {
+        for f in &cambian {
+            println!("  armado {} ({})", f.path, humano(f.size));
+        }
+    } else {
+        let bytes: u64 = cambian.iter().map(|f| f.size).sum();
+        println!(
+            "  {} ficheros preparados ({}); la lista, con --detalle",
+            cambian.len(),
+            humano(bytes)
+        );
     }
     if let Err(e) = armar(&opts, &man, &etapa, &cambian, &punto) {
         println!("soso-update: {e}");
@@ -495,7 +578,8 @@ fn cmd_aplicar(args: &[String]) -> u8 {
         "soso-update: listo — reinicia para instalar soso {}",
         man.version_raw
     );
-    println!("  si el arranque nuevo falla, se vuelve solo a {}", punto.version);
+    println!("  Hasta entonces sigues con la versión de ahora; la nueva se instala al");
+    println!("  arrancar, y si ese arranque falla se vuelve solo a {}.", punto.version);
     0
 }
 
@@ -644,6 +728,9 @@ fn elegir_punto(mut puntos: Vec<Punto>) -> Option<Punto> {
 struct Opts {
     local: Option<String>,
     forzar: bool,
+    /// `--detalle`/`-v`: origen, perfil, builds y la lista de ficheros. Sin
+    /// esto, `comprobar` y `aplicar` cuentan lo que pasa en pocas líneas.
+    detalle: bool,
     sin_kernel: bool,
     channel: Option<String>,
     /// Origen resuelto **una sola vez** por comando: con `latest`, volver a
@@ -657,6 +744,7 @@ fn parse_opts(args: &[String]) -> Opts {
     let mut opts = Opts {
         local: None,
         forzar: false,
+        detalle: false,
         sin_kernel: false,
         channel: None,
         origen: Origen::Remoto(String::new()),
@@ -670,6 +758,7 @@ fn parse_opts(args: &[String]) -> Opts {
                 opts.local = args.get(i).cloned();
             }
             "--forzar" => opts.forzar = true,
+            "--detalle" | "-v" => opts.detalle = true,
             "--sin-kernel" => opts.sin_kernel = true,
             "--channel" => {
                 i += 1;
@@ -1001,7 +1090,7 @@ fn file_needs_update_contando(entry: &manifest::FileEntry, bytes_leidos: &mut u6
 fn listar_pendientes(files: &[manifest::FileEntry]) -> Vec<FileEntry> {
     let n = files.len();
     if n > 0 {
-        println!("comprobando {n} ficheros locales…");
+        println!("Comparando tu sistema con la versión publicada ({n} ficheros)…");
     }
     let mut pendientes = Vec::new();
     let mut bytes_leidos = 0u64;
@@ -1013,7 +1102,7 @@ fn listar_pendientes(files: &[manifest::FileEntry]) -> Vec<FileEntry> {
         let now = sys::uptime_ms();
         if n > 0 && now.saturating_sub(ultimo_prog) >= 3000 {
             println!(
-                "  … {}/{} ficheros, {} leídos",
+                "  … {} de {} ficheros revisados ({} leídos)",
                 i + 1,
                 n,
                 humano(bytes_leidos)
