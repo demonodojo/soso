@@ -3790,6 +3790,29 @@ fn ssh_sosh_subconjunto(key: &Path, ssh_port: u16) -> Result<(), String> {
             "echo a > /tmp/glob-sosh/uno.rs\n",
             "echo b > /tmp/glob-sosh/dos.rs\n",
             "echo c > /tmp/glob-sosh/tres.txt\n",
+            // `>` trunca: si el fichero ya existe, escribir algo más corto
+            // no puede dejar la cola vieja detrás. Es justo lo que deja
+            // `cat > f` cuando la shell abre con O_WRONLY sin O_TRUNC.
+            // El marcador va detrás de los primeros 21 bytes (lo que mide
+            // `corto-<tag>\n`): así sobrevive a la escritura corta y la
+            // comprobación distingue «truncó» de «conservó la cola».
+            "echo relleno-0123456789-abcdef-COLA-VIEJA-{tag} > /tmp/sosh-trunc.txt\n",
+            "echo corto-{tag} > /tmp/sosh-trunc.txt\n",
+            "cat /tmp/sosh-trunc.txt\n",
+            // `1>&2` vale para cualquier pareja 0–3: aquí stdout acaba donde
+            // stderr, que es el fichero. Con la duplicación a medias (sólo
+            // 0 y 1) la marca se quedaba en la pantalla y el fichero vacío.
+            "echo DUP-{tag} 1>&2 2>/tmp/sosh-dup.txt\n",
+            "cat /tmp/sosh-dup.txt\n",
+            // Los builtins escriben en el fd 1 del proceso: `help > f` tiene
+            // que mover ese fd y devolverlo, no imprimir en la consola.
+            "help > /tmp/sosh-help.txt\n",
+            "grep builtins /tmp/sosh-help.txt\n",
+            // `< f` en un paso intermedio del pipeline manda el fichero, no
+            // el tubo de la izquierda.
+            "echo tubo | cat < /etc/motd\n",
+            // `>` en un paso que no es el último no tiene destino: se dice.
+            "echo x > /tmp/sosh-ignorado.txt | cat\n",
             "grep -l a /tmp/glob-sosh/*.rs\n",
             "ls /tmp/glob-sosh/*.zzz\n",
             "echo $HOME\n",
@@ -3842,6 +3865,65 @@ fn ssh_sosh_subconjunto(key: &Path, ssh_port: u16) -> Result<(), String> {
         if !salida.contains(marca) {
             return Err(format!("«{etiqueta}» falló ({marca:?}); salida: {salida:?}"));
         }
+    }
+    // La salida de `cat /tmp/sosh-trunc.txt`, entre esa orden y la siguiente,
+    // debe llevar sólo lo último escrito. El eco de las órdenes tecleadas queda
+    // fuera del trozo, así que la cola vieja sólo puede venir del fichero.
+    let trunc_chunk = salida
+        .split("cat /tmp/sosh-trunc.txt")
+        .nth(1)
+        .and_then(|s| s.split("echo '# guion'").next())
+        .unwrap_or("");
+    if !trunc_chunk.contains(&format!("corto-{script_tag}")) {
+        return Err(format!(
+            "`>` no escribió lo nuevo; trozo: {trunc_chunk:?}; salida: {salida:?}"
+        ));
+    }
+    if trunc_chunk.contains("COLA-VIEJA") {
+        return Err(format!(
+            "`>` no truncó el fichero existente; trozo: {trunc_chunk:?}"
+        ));
+    }
+    // Lo que `cat` leyó de /tmp/sosh-dup.txt: sólo lleva la marca si `1>&2`
+    // siguió a stderr hasta el fichero (y no se quedó en la pantalla).
+    let dup_chunk = salida
+        .split("cat /tmp/sosh-dup.txt")
+        .nth(1)
+        .and_then(|s| s.split("grep -l a").next())
+        .unwrap_or("");
+    if !dup_chunk.contains(&format!("DUP-{script_tag}")) {
+        return Err(format!(
+            "`1>&2` no llevó stdout al fichero de stderr; trozo: {dup_chunk:?}; salida: {salida:?}"
+        ));
+    }
+    // Lo que `grep` encontró en /tmp/sosh-help.txt: la cabecera de la ayuda
+    // sólo está ahí si el builtin escribió en el fichero (y no en pantalla).
+    let help_chunk = salida
+        .split("grep builtins /tmp/sosh-help.txt")
+        .nth(1)
+        .and_then(|s| s.split("echo tubo").next())
+        .unwrap_or("");
+    if !help_chunk.contains("builtins: exit") {
+        return Err(format!(
+            "`help > f` no escribió el fichero; trozo: {help_chunk:?}"
+        ));
+    }
+    // La salida de `cat < /etc/motd` sólo lleva el motd si el `<` del paso
+    // intermedio sustituyó al tubo (con el tubo manda, saldría «tubo»).
+    let motd_chunk = salida
+        .split("echo tubo | cat < /etc/motd")
+        .nth(1)
+        .and_then(|s| s.split("echo x >").next())
+        .unwrap_or("");
+    if !motd_chunk.contains("bienvenido a soso") {
+        return Err(format!(
+            "`<` de un paso intermedio no leyó el fichero; trozo: {motd_chunk:?}"
+        ));
+    }
+    if !salida.contains("en un pipeline, `>` y `>>` van en el último comando") {
+        return Err(format!(
+            "`>` en un paso intermedio no se rechazó; salida: {salida:?}"
+        ));
     }
     // El eco de la consola repite la orden tecleada; si &&/|| cortan bien, el
     // marcador sólo aparece una vez (en la línea del prompt), no como salida.

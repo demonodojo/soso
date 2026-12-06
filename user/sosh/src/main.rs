@@ -12,9 +12,9 @@
 //! paso anterior.
 //!
 //! **Lo que no sabe hacer lo dice** ([N-010](../../../docs/self-improvement/native/N-010.md)):
-//! segundo plano (`&`), duplicar descriptores (`2>&1`), comodines (`*`) y
-//! variables (`$`) se **rechazan con un mensaje**. La salida de emergencia es
-//! entrecomillar.
+//! segundo plano (`&`) y variables (`$`) se **rechazan con un mensaje**, igual
+//! que `>` o `>>` en un paso del pipeline que no es el último (ahí la salida va
+//! al tubo). La salida de emergencia es entrecomillar.
 //!
 //! `ask` es el único que se resuelve **antes** de tokenizar: todo lo que va
 //! detrás es el texto de la pregunta, con sus comillas, sus tildes y sus `|` o
@@ -539,7 +539,15 @@ fn parse(tokens: &[Token]) -> Result<Vec<CmdSpec>, &'static str> {
                     if path.kind != TokenKind::Word {
                         return Err("falta fichero tras >");
                     }
-                    let spec = RedirSpec::Path(path.word.clone(), abi::O_WRONLY);
+                    // `>` crea o trunca, como promete el manual: sin
+                    // `O_CREAT` no se puede crear un fichero que no exista y
+                    // sin `O_TRUNC` el kernel conserva la cola del contenido
+                    // anterior (N-001), así que `cat > f` dejaba basura
+                    // detrás de lo escrito.
+                    let spec = RedirSpec::Path(
+                        path.word.clone(),
+                        abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                    );
                     match tok.fd {
                         1 => stdout = spec,
                         2 => stderr = spec,
@@ -554,8 +562,10 @@ fn parse(tokens: &[Token]) -> Result<Vec<CmdSpec>, &'static str> {
                     if path.kind != TokenKind::Word {
                         return Err("falta fichero tras >>");
                     }
-                    let spec =
-                        RedirSpec::Path(path.word.clone(), abi::O_WRONLY | abi::O_APPEND);
+                    let spec = RedirSpec::Path(
+                        path.word.clone(),
+                        abi::O_WRONLY | abi::O_CREAT | abi::O_APPEND,
+                    );
                     match tok.fd {
                         1 => stdout = spec,
                         2 => stderr = spec,
@@ -823,14 +833,50 @@ fn open_redir(spec: &RedirSpec) -> Result<u64, i64> {
 
 /// Resuelve un `N>&M` contra los descriptores ya montados.
 ///
-/// Se hace **después** de abrir todo, así que `2>&1 >f` y `>f 2>&1` dan lo
-/// mismo. En POSIX el orden manda; aquí no, y está declarado en `RedirSpec`.
-fn resolver_dup(spec: &RedirSpec, stdin: u64, stdout: u64, actual: u64) -> u64 {
+/// `montados` es la ranura de cada descriptor (0–3) **tal como está en este
+/// punto**: se resuelve el 3 primero, luego el 2 y por último el 1, así que
+/// `2>&3 3>f` y `1>&2 2>f` siguen el destino ya montado. Un encadenado que
+/// vuelva hacia atrás (`3>&2 2>&1`) no es fiel, y está declarado junto con el
+/// resto de la divergencia de orden en `RedirSpec`.
+fn resolver_dup(spec: &RedirSpec, montados: [u64; 4], actual: u64) -> u64 {
     match spec {
-        RedirSpec::Dup(0) => stdin,
-        RedirSpec::Dup(1) => stdout,
+        RedirSpec::Dup(n) => montados.get(*n as usize).copied().unwrap_or(actual),
         _ => actual,
     }
+}
+
+/// Abre una redirección y **anota** el descriptor si de verdad es un fichero.
+///
+/// Los centinelas (`FD_INHERIT_TTY`, `FD_CLOSED`, una duplicación) no son
+/// descriptores que haya que cerrar. Lo abre a medias un `spawn` que luego
+/// falla (`cmd-que-no-existe > f`) se queda en la tabla de la shell hasta el
+/// reinicio: con MAX_FDS=256, doscientos comandos mal escritos dejaban de
+/// poder redirigir.
+fn abrir_redir(spec: &RedirSpec, abiertos: &mut Vec<u64>) -> Result<u64, i64> {
+    let fd = open_redir(spec)?;
+    if matches!(spec, RedirSpec::Path(..)) {
+        abiertos.push(fd);
+    }
+    Ok(fd)
+}
+
+/// Informa del fallo y suelta los descriptores y tubos que la shell abrió
+/// para este pipeline (los que ya pasaron a un hijo dan `EBADF` y no importan).
+fn abortar_pipeline(
+    msg: &str,
+    ctx: Option<usize>,
+    abiertos: &mut Vec<u64>,
+    pipes: &[(u64, u64)],
+) -> u8 {
+    sosh_msg(ctx, msg);
+    for fd in abiertos.drain(..) {
+        let _ = sys::close(fd);
+    }
+    for &(lectura, escritura) in pipes {
+        let _ = sys::close(lectura);
+        let _ = sys::close(escritura);
+    }
+    1
 }
 
 fn resolver_ejecutable(prog: &str) -> String {
@@ -885,13 +931,29 @@ fn lookup_paquete(cmd: &str) -> Option<String> {
 
 fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
     let n = cmds.len();
+    // `> f` en un paso que no es el último no tiene a quién escribir: ha
+    // lanzado su salida al tubo. Antes se ignoraba en silencio y el fichero
+    // ni se creaba; se dice, como el resto de lo que sosh no hace (N-010).
+    for cmd in &cmds[..n.saturating_sub(1)] {
+        if matches!(cmd.stdout, RedirSpec::Path(..)) {
+            sosh_msg(
+                ctx,
+                &format!(
+                    "{}: en un pipeline, `>` y `>>` van en el último comando",
+                    cmd.prog
+                ),
+            );
+            return 1;
+        }
+    }
     let mut pipes = Vec::new();
+    let mut abiertos: Vec<u64> = Vec::new();
     for _ in 0..n.saturating_sub(1) {
         match sys::pipe() {
             Ok(pair) => pipes.push(pair),
             Err(e) => {
-                sosh_msg(ctx, &format!("pipe: {}", errno_str(e)));
-                return 1;
+                let msg = format!("pipe: {}", errno_str(e));
+                return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
             }
         }
     }
@@ -899,11 +961,24 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
     let mut pids = Vec::new();
     for (i, cmd) in cmds.iter().enumerate() {
         let stdin_fd = if i == 0 {
-            match open_redir(&cmd.stdin) {
+            match abrir_redir(&cmd.stdin, &mut abiertos) {
                 Ok(fd) => fd,
                 Err(e) => {
-                    sosh_msg(ctx, &format!("{}: {}", cmd.prog, errno_str(e)));
-                    return 1;
+                    let msg = format!("{}: {}", cmd.prog, errno_str(e));
+                    return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
+                }
+            }
+        } else if matches!(cmd.stdin, RedirSpec::Path(..)) {
+            // `< f` en un paso intermedio manda el fichero, no el tubo. Se
+            // cierra el extremo de lectura que ya no usa nadie para que el
+            // paso de la izquierda reciba SIGPIPE en vez de quedarse
+            // bloqueado escribiendo a un tubo sin lectores.
+            let _ = sys::close(pipes[i - 1].0);
+            match abrir_redir(&cmd.stdin, &mut abiertos) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let msg = format!("{}: {}", cmd.prog, errno_str(e));
+                    return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
                 }
             }
         } else {
@@ -911,11 +986,11 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         };
 
         let stdout_fd = if i + 1 == n {
-            match open_redir(&cmd.stdout) {
+            match abrir_redir(&cmd.stdout, &mut abiertos) {
                 Ok(fd) => fd,
                 Err(e) => {
-                    sosh_msg(ctx, &format!("{}: {}", cmd.prog, errno_str(e)));
-                    return 1;
+                    let msg = format!("{}: {}", cmd.prog, errno_str(e));
+                    return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
                 }
             }
         } else {
@@ -924,18 +999,18 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
 
         let path = resolver_ejecutable(&cmd.prog);
 
-        let stderr_fd = match open_redir(&cmd.stderr) {
+        let stderr_fd = match abrir_redir(&cmd.stderr, &mut abiertos) {
             Ok(fd) => fd,
             Err(e) => {
-                sosh_msg(ctx, &format!("{}: {}", cmd.prog, errno_str(e)));
-                return 1;
+                let msg = format!("{}: {}", cmd.prog, errno_str(e));
+                return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
             }
         };
-        let log_fd = match open_redir(&cmd.log) {
+        let log_fd = match abrir_redir(&cmd.log, &mut abiertos) {
             Ok(fd) => fd,
             Err(e) => {
-                sosh_msg(ctx, &format!("{}: {}", cmd.prog, errno_str(e)));
-                return 1;
+                let msg = format!("{}: {}", cmd.prog, errno_str(e));
+                return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
             }
         };
 
@@ -943,13 +1018,19 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         argv.push(path.as_str());
         argv.extend(cmd.args.iter().map(|a| a.as_str()));
         // `2>&1` y `3>&1`: el hijo recibe un array de descriptores, así que
-        // duplicar es pasar el mismo número dos veces.
-        let stderr_fd = resolver_dup(&cmd.stderr, stdin_fd, stdout_fd, stderr_fd);
-        let log_fd = resolver_dup(&cmd.log, stdin_fd, stdout_fd, log_fd);
+        // duplicar es pasar el mismo número dos veces. Se resuelve de dentro
+        // hacia fuera (3, 2, 1) para que lo duplicado sea el destino ya
+        // montado: `1>&2 2>f` manda stdout al fichero de stderr.
+        let mut montados = [stdin_fd, stdout_fd, stderr_fd, log_fd];
+        let log_fd = resolver_dup(&cmd.log, montados, log_fd);
+        montados[3] = log_fd;
+        let stderr_fd = resolver_dup(&cmd.stderr, montados, stderr_fd);
+        montados[2] = stderr_fd;
+        let stdout_fd = resolver_dup(&cmd.stdout, montados, stdout_fd);
         let pid = sys::spawn_io_full(&path, &argv, &[], [stdin_fd, stdout_fd, stderr_fd, log_fd]);
         if pid < 0 {
-            sosh_msg(ctx, &format!("{}: {}", cmd.prog, errno_str(pid)));
-            return 1;
+            let msg = format!("{}: {}", cmd.prog, errno_str(pid));
+            return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
         }
         pids.push(pid);
     }
@@ -1188,84 +1269,170 @@ fn enviar_informe_crash(programa: &str, pid: u64, code: u8) {
 }
 
 /// Un pipeline (sin operadores de cadena). `(Some, _)` = salir de la shell.
+/// ¿`cmd` lo resuelve la propia shell, sin `spawn`?
+fn es_builtin(cmd: &CmdSpec) -> bool {
+    match cmd.prog.as_str() {
+        // `exit 3` lleva argumento y sigue siendo la salida de la shell.
+        "exit" => true,
+        "help" | "sosolog" => cmd.args.is_empty(),
+        "cd" | "pwd" | "wifi" | "jobs" | "fg" | "bg" => true,
+        _ => false,
+    }
+}
+
+/// Descriptores de la propia shell que un builtin redirige, con una copia de
+/// los originales para devolverlos al salir (también si el builtin falla).
+struct RedirGuard {
+    /// (descriptor, copia del original)
+    guardados: Vec<(u64, u64)>,
+}
+
+impl RedirGuard {
+    fn guardar(&mut self, slot: u64) -> Result<(), i64> {
+        if self.guardados.iter().any(|(s, _)| *s == slot) {
+            return Ok(());
+        }
+        let copia = sys::dup(slot);
+        if copia < 0 {
+            return Err(copia);
+        }
+        self.guardados.push((slot, copia as u64));
+        Ok(())
+    }
+}
+
+impl Drop for RedirGuard {
+    fn drop(&mut self) {
+        for &(slot, copia) in self.guardados.iter().rev() {
+            let _ = sys::dup2(copia, slot);
+            let _ = sys::close(copia);
+        }
+    }
+}
+
+/// Aplica las redirecciones a los descriptores de la shell, para un builtin.
+///
+/// Un builtin no pasa por `spawn`: escribe con `println!` en el fd 1 del
+/// proceso. Sin esto, `help > f` imprimía en pantalla y no tocaba `f`, y
+/// `pwd > f` ni siquiera llegaba a `pwd` (no hay `/bin/pwd`).
+///
+/// Mismo orden que en un pipeline —primero lo que abre sitio (0, 3, 2, 1) y
+/// después las duplicaciones—, así que `1>&2 2>f` significa lo mismo por las
+/// dos rutas.
+fn aplicar_redirecciones(cmd: &CmdSpec) -> Result<RedirGuard, i64> {
+    let mut guard = RedirGuard {
+        guardados: Vec::new(),
+    };
+    for (slot, spec) in [
+        (0u64, &cmd.stdin),
+        (3, &cmd.log),
+        (2, &cmd.stderr),
+        (1, &cmd.stdout),
+    ] {
+        match spec {
+            RedirSpec::Tty | RedirSpec::Log | RedirSpec::Dup(_) => {}
+            RedirSpec::Closed => {
+                guard.guardar(slot)?;
+                let _ = sys::close(slot);
+            }
+            RedirSpec::Path(path, flags) => {
+                let fd = sys::open(path, *flags);
+                if fd < 0 {
+                    return Err(fd);
+                }
+                let r = guard.guardar(slot).and_then(|_| {
+                    let r = sys::dup2(fd as u64, slot);
+                    if r < 0 { Err(r) } else { Ok(()) }
+                });
+                let _ = sys::close(fd as u64);
+                r?;
+            }
+        }
+    }
+    for (slot, spec) in [(3u64, &cmd.log), (2, &cmd.stderr), (1, &cmd.stdout)] {
+        if let RedirSpec::Dup(destino) = spec {
+            guard.guardar(slot)?;
+            let r = sys::dup2(*destino, slot);
+            if r < 0 {
+                return Err(r);
+            }
+        }
+    }
+    Ok(guard)
+}
+
 fn ejecutar_pipeline_o_builtin(cmds: &[CmdSpec], ctx: Option<usize>) -> (Option<u8>, u8) {
-    let single_tty = cmds.len() == 1
-        && matches!(cmds[0].stdin, RedirSpec::Tty)
-        && matches!(cmds[0].stdout, RedirSpec::Tty);
-
-    if single_tty {
-        match cmds[0].prog.as_str() {
-            "exit" if cmds[0].args.is_empty() => return (Some(0), 0),
-            "help" if cmds[0].args.is_empty() => {
-                ayuda();
-                return (None, 0);
+    if cmds.len() == 1 && es_builtin(&cmds[0]) {
+        // Las redirecciones de un builtin movían antes a `spawn`: `help > f`
+        // imprimía en pantalla. Ahora se aplican al propio proceso y el
+        // guardia las deshace al volver.
+        let _guard = match aplicar_redirecciones(&cmds[0]) {
+            Ok(g) => g,
+            Err(e) => {
+                sosh_msg(ctx, &format!("{}: {}", cmds[0].prog, errno_str(e)));
+                return (None, 1);
             }
-            "cd" => {
-                let dir = cmds[0].args.first().map(|s| s.as_str()).unwrap_or("");
-                if dir.is_empty() {
-                    sosh_msg(ctx, "cd: falta directorio");
-                    return (None, 1);
-                }
-                let r = sys::chdir(dir);
-                if r < 0 {
-                    sosh_msg(ctx, &format!("cd: {}", errno_str(r)));
-                    return (None, 1);
-                }
-                return (None, 0);
-            }
-            "pwd" => {
-                let mut buf = [0u8; 256];
-                let r = sys::getcwd(&mut buf);
-                if r < 0 {
-                    sosh_msg(ctx, &format!("pwd: {}", errno_str(r)));
-                    return (None, 1);
-                }
-                let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                println!("{}", core::str::from_utf8(&buf[..n]).unwrap_or("?"));
-                return (None, 0);
-            }
-            "wifi" => {
-                ejecutar_wifi(&cmds[0].args.join(" "));
-                return (None, 0);
-            }
-            "sosolog" if cmds[0].args.is_empty() => {
-                ejecutar_sosolog();
-                return (None, 0);
-            }
-            "jobs" => return (None, builtin_jobs()),
-            "fg" | "bg" => {
-                let arg = cmds[0].args.first().map(|s| s.as_str()).unwrap_or("");
-                return (None, builtin_continuar(arg, cmds[0].prog == "fg", ctx));
-            }
-            _ => {}
-        }
-    }
-
-    if cmds.len() == 1 && cmds[0].args.is_empty() {
-        match cmds[0].prog.as_str() {
-            "exit" => return (Some(0), 0),
-            "help" => {
-                ayuda();
-                return (None, 0);
-            }
-            "sosolog" => {
-                ejecutar_sosolog();
-                return (None, 0);
-            }
-            _ => {}
-        }
-    }
-
-    if cmds.len() == 1 && cmds[0].prog == "exit" {
-        let code = if cmds[0].args.is_empty() {
-            0
-        } else {
-            cmds[0].args[0].parse().unwrap_or(0)
         };
-        return (Some(code), code);
+        return ejecutar_builtin(&cmds[0], ctx);
     }
-
     (None, ejecutar_pipeline(cmds, ctx))
+}
+
+/// Ejecuta un builtin ya con la redirección puesta (la pone quien llama).
+fn ejecutar_builtin(cmd: &CmdSpec, ctx: Option<usize>) -> (Option<u8>, u8) {
+    match cmd.prog.as_str() {
+        "exit" => {
+            let code = cmd
+                .args
+                .first()
+                .map(|a| a.parse().unwrap_or(0))
+                .unwrap_or(0);
+            (Some(code), code)
+        }
+        "help" => {
+            ayuda();
+            (None, 0)
+        }
+        "cd" => {
+            let dir = cmd.args.first().map(|s| s.as_str()).unwrap_or("");
+            if dir.is_empty() {
+                sosh_msg(ctx, "cd: falta directorio");
+                return (None, 1);
+            }
+            let r = sys::chdir(dir);
+            if r < 0 {
+                sosh_msg(ctx, &format!("cd: {}", errno_str(r)));
+                return (None, 1);
+            }
+            (None, 0)
+        }
+        "pwd" => {
+            let mut buf = [0u8; 256];
+            let r = sys::getcwd(&mut buf);
+            if r < 0 {
+                sosh_msg(ctx, &format!("pwd: {}", errno_str(r)));
+                return (None, 1);
+            }
+            let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            println!("{}", core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+            (None, 0)
+        }
+        "wifi" => {
+            ejecutar_wifi(&cmd.args.join(" "));
+            (None, 0)
+        }
+        "sosolog" => {
+            ejecutar_sosolog();
+            (None, 0)
+        }
+        "jobs" => (None, builtin_jobs()),
+        "fg" | "bg" => {
+            let arg = cmd.args.first().map(|s| s.as_str()).unwrap_or("");
+            (None, builtin_continuar(arg, cmd.prog == "fg", ctx))
+        }
+        // `es_builtin` ya lo filtró: si se añade uno allí, añadirlo aquí.
+        _ => (None, 1),
+    }
 }
 
 fn wifi_uso() {
@@ -1552,9 +1719,8 @@ fn ayuda() {
     println!("guion:    sosh /ruta  — una orden por línea; # comentario al inicio");
     println!("cadena:   cmd1 ; cmd2   cmd1 && cmd2   cmd1 || cmd2");
     println!("pipes:    cmd1 | cmd2 | cmd3");
-    println!("redirect: cmd > fichero, cmd >> fichero, cmd < fichero");
-    println!("no hay:   & (segundo plano), 2>&1 (redirige cada uno),");
-    println!("          * y $ (entrecomíllalos)");
+    println!("redirect: cmd > f, cmd >> f, cmd < f, cmd 2>&1, cmd 3>&-");
+    println!("no hay:   & (segundo plano), * y $ (entrecomíllalos)");
     println!("ojo:      ask no admite pipes ni redirecciones, justamente para");
     println!("          que `|` y `>` puedan formar parte de la pregunta");
 }

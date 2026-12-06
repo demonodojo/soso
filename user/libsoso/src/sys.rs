@@ -994,6 +994,14 @@ pub fn dup2(oldfd: u64, newfd: u64) -> i64 {
     syscall4(abi::SYS_DUP2, oldfd, newfd, 0, 0)
 }
 
+/// Copia `fd` en el descriptor libre más bajo (lo que `dup` de POSIX).
+///
+/// Lo usa quien tiene que cambiar temporalmente un descriptor estándar —sosh
+/// redirigiendo un builtin— y necesita devolverlo a su sitio después.
+pub fn dup(fd: u64) -> i64 {
+    syscall1(abi::SYS_DUP, fd)
+}
+
 pub fn fstat(fd: u64, out: &mut abi::Stat) -> i64 {
     syscall4(abi::SYS_FSTAT, fd, out as *mut abi::Stat as u64, 0, 0)
 }

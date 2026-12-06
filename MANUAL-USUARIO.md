@@ -381,10 +381,19 @@ $
 | `cmd > fichero` | Redirige stdout (fd 1) a `fichero` (lo crea o trunca) |
 | `cmd >> fichero` | Añade stdout al final de `fichero` |
 | `cmd 2> fichero` | Redirige stderr (fd 2) |
+| `cmd 2>&1` | Manda stderr al mismo sitio que stdout (también `1>&2`, `3>&1`, …) |
 | `cmd 3> fichero` | Redirige el canal de registro (fd 3); bytes crudos, sin sello del kernel |
 | `cmd 3>> fichero` | Añade registros al final |
 | `cmd 3>&-` | Desactiva el canal de registro (los `write(3)` fallan silenciosamente con `logln!`) |
 | `cmd < fichero` | Lee la entrada desde `fichero` |
+
+`N>&M` se resuelve **después** de abrir el resto, así que `cmd 2>&1 >f` y
+`cmd >f 2>&1` hacen lo mismo (en POSIX el orden de la línea manda).
+
+En un pipeline, `< fichero` vale en cualquier paso (manda el fichero, no el
+tubo) y `>`/`>>` sólo en el último: en un paso intermedio sosh lo dice en vez
+de dejarlo sin efecto. Los builtins también aceptan redirección: `help > f`
+vuelca la ayuda en el fichero y `pwd >> f` la añade.
 
 Ejemplos:
 
@@ -400,6 +409,8 @@ cat /etc/motd | hexdump
 ls | cat
 log | grep askd              # trazas de ask (stdin del pipe)
 cat < /etc/motd
+cat > /tmp/nota.txt         # escribe hasta Ctrl-D en la consola
+ls /no-existe 2>&1 | grep -i error
 servidor 3>/tmp/servidor.log    # registros en fichero crudo
 servidor 3>&-                   # sin registros
 log                             # ver el ring global de registros
@@ -2136,11 +2147,13 @@ de consola queda.
 - Usa rutas absolutas si dudas (`/etc/motd`).
 - Lista el contenido con `ls` o `ls /` para ver qué hay en el disco.
 
-### Redirección `> fichero` no crea el fichero
+### La redirección `> fichero` falla o el fichero está vacío
 
-- Comprueba que el directorio padre exista (`mkdir /tmp` si hace falta).
-- El fichero se escribe al terminar el comando hijo (p. ej. cuando `echo` sale).
-- Verifica con `cat fichero` o `ls`.
+- `>` **crea o trunca** el fichero antes de lanzar el comando; si no aparece,
+  comprueba que el directorio padre exista (`mkdir /tmp` si hace falta) y lee
+  el mensaje de sosh.
+- El contenido lo escribe el programa hijo: `echo` sin argumentos escribe solo
+  el salto de línea. Verifica con `cat fichero` o `ls`.
 
 ### Verificar el sistema de extremo a extremo
 

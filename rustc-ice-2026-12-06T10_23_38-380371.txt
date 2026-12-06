@@ -1,0 +1,31 @@
+thread 'main' panicked at src/tools/rustfmt/src/rustfmt_diff.rs:169:38:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+stack backtrace:
+   0:     0x7f89a3cc869b - <std[a44f72f7f8bba7db]::backtrace::Backtrace>::create
+   1:     0x7f89a3cc85e5 - <std[a44f72f7f8bba7db]::backtrace::Backtrace>::force_capture
+   2:     0x7f89a2ccadc5 - std[a44f72f7f8bba7db]::panicking::update_hook::<alloc[9b33a069951f16e7]::boxed::Box<rustc_driver_impl[c3dd190e38741b32]::install_ice_hook::{closure#1}>>::{closure#0}
+   3:     0x7f89a3cdbf22 - std[a44f72f7f8bba7db]::panicking::panic_with_hook
+   4:     0x7f89a3cbd852 - std[a44f72f7f8bba7db]::panicking::panic_handler::{closure#0}
+   5:     0x7f89a3cb4519 - std[a44f72f7f8bba7db]::sys::backtrace::__rust_end_short_backtrace::<std[a44f72f7f8bba7db]::panicking::panic_handler::{closure#0}, !>
+   6:     0x7f89a3cbf1bd - __rustc[cf10f67f57350715]::rust_begin_unwind
+   7:     0x7f89a0d346ac - core[51c2cb70fab6a97d]::panicking::panic_fmt
+   8:     0x7f89a04c9aa2 - core[51c2cb70fab6a97d]::result::unwrap_failed
+   9:     0x589da5885d36 - <rustfmt_nightly[d4adeda78e0cc3ba]::emitter::diff::DiffEmitter as rustfmt_nightly[d4adeda78e0cc3ba]::emitter::Emitter>::emit_formatted_file
+  10:     0x589da5721a03 - <scoped_tls[924443d1ffc14f13]::ScopedKey<rustc_span[7488b2d681576e97]::SessionGlobals>>::with::<<rustfmt_nightly[d4adeda78e0cc3ba]::Session<std[a44f72f7f8bba7db]::io::stdio::Stdout>>::format_input_inner::{closure#0}, core[51c2cb70fab6a97d]::result::Result<rustfmt_nightly[d4adeda78e0cc3ba]::FormatReport, rustfmt_nightly[d4adeda78e0cc3ba]::ErrorKind>>
+  11:     0x589da571b97f - rustfmt[aa5e02646d633ecc]::format_and_emit_report::<std[a44f72f7f8bba7db]::io::stdio::Stdout>
+  12:     0x589da5730989 - rustfmt[aa5e02646d633ecc]::execute
+  13:     0x589da572bbd8 - rustfmt[aa5e02646d633ecc]::main
+  14:     0x589da572a183 - std[a44f72f7f8bba7db]::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
+  15:     0x589da572a849 - std[a44f72f7f8bba7db]::rt::lang_start::<()>::{closure#0}
+  16:     0x7f89a5546d91 - std[a44f72f7f8bba7db]::rt::lang_start_internal
+  17:     0x589da573b308 - main
+  18:     0x7f899ee2a601 - __libc_start_call_main
+                               at ./csu/../sysdeps/nptl/libc_start_call_main.h:59:16
+  19:     0x7f899ee2a718 - __libc_start_main_impl
+                               at ./csu/../csu/libc-start.c:360:3
+  20:     0x589da56183a9 - <unknown>
+  21:                0x0 - <unknown>
+
+
+rustc version: 1.98.0-nightly (f46ec5218 2026-06-30)
+platform: x86_64-unknown-linux-gnu
