@@ -3808,6 +3808,10 @@ fn ssh_sosh_subconjunto(key: &Path, ssh_port: u16) -> Result<(), String> {
             // que mover ese fd y devolverlo, no imprimir en la consola.
             "help > /tmp/sosh-help.txt\n",
             "grep builtins /tmp/sosh-help.txt\n",
+            // Los diagnósticos de la propia shell salen por stderr: `2> f`
+            // los recoge igual que el error de un comando.
+            "cd /no-existe-soso-xyz-b 2>/tmp/sosh-err.txt\n",
+            "cat /tmp/sosh-err.txt\n",
             // `< f` en un paso intermedio del pipeline manda el fichero, no
             // el tubo de la izquierda.
             "echo tubo | cat < /etc/motd\n",
@@ -3906,6 +3910,18 @@ fn ssh_sosh_subconjunto(key: &Path, ssh_port: u16) -> Result<(), String> {
     if !help_chunk.contains("builtins: exit") {
         return Err(format!(
             "`help > f` no escribió el fichero; trozo: {help_chunk:?}"
+        ));
+    }
+    // El error de `cd` sólo llega al fichero si la shell lo escribe por el fd 2
+    // (por stdout, `2> f` no lo tocaría y `cat` saldría vacío).
+    let err_chunk = salida
+        .split("cat /tmp/sosh-err.txt")
+        .nth(1)
+        .and_then(|s| s.split("echo tubo").next())
+        .unwrap_or("");
+    if !err_chunk.contains("cd: no existe") {
+        return Err(format!(
+            "el mensaje de `cd` no fue a stderr (`2> f`); trozo: {err_chunk:?}; salida: {salida:?}"
         ));
     }
     // La salida de `cat < /etc/motd` sólo lleva el motd si el `<` del paso

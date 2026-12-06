@@ -395,6 +395,10 @@ tubo) y `>`/`>>` sólo en el último: en un paso intermedio sosh lo dice en vez
 de dejarlo sin efecto. Los builtins también aceptan redirección: `help > f`
 vuelca la ayuda en el fichero y `pwd >> f` la añade.
 
+Los mensajes de la propia shell (un `cd` que falla, un `&` rechazado, un error
+de sintaxis) salen por **stderr**, como los de cualquier comando:
+`cd /nope 2> errores.txt` los guarda en el fichero.
+
 Ejemplos:
 
 ```sh

@@ -16,6 +16,11 @@
 //! que `>` o `>>` en un paso del pipeline que no es el último (ahí la salida va
 //! al tubo). La salida de emergencia es entrecomillar.
 //!
+//! **Diagnósticos por stderr:** los mensajes de la propia shell (sintaxis,
+//! `cd` o `fg` que fallan, lo rechazado) van al fd 2, así que `cd /nope 2> f`
+//! los manda a `f` igual que el error de cualquier comando. La salida de los
+//! comandos sigue en el fd 1.
+//!
 //! `ask` es el único que se resuelve **antes** de tokenizar: todo lo que va
 //! detrás es el texto de la pregunta, con sus comillas, sus tildes y sus `|` o
 //! `>` si los lleva. Cualquier otro camino los interpretaría como pipe o
@@ -738,12 +743,19 @@ fn split_chain(tokens: &[Token]) -> Result<Vec<(ChainLink, Vec<Token>)>, &'stati
     Ok(out)
 }
 
+/// Mensaje de la propia shell, por **stderr** (fd 2).
+///
+/// Un diagnóstico no es salida del programa, y así las redirecciones lo
+/// alcanzan: con `cd /nope 2> f` el error va a `f` (antes salía por stdout y
+/// `2>` no lo tocaba). `println!` de libsoso escribe siempre en el fd 1, así
+/// que aquí se escribe a mano; no hay `eprintln!`.
 fn sosh_msg(ctx: Option<usize>, msg: &str) {
-    if let Some(n) = ctx {
-        println!("sosh: línea {n}: {msg}");
+    let linea = if let Some(n) = ctx {
+        format!("sosh: línea {n}: {msg}\n")
     } else {
-        println!("sosh: {msg}");
-    }
+        format!("sosh: {msg}\n")
+    };
+    let _ = sys::write_all(2, linea.as_bytes());
 }
 
 fn leer_fichero_script(path: &str) -> Result<Vec<u8>, i64> {
@@ -782,7 +794,7 @@ fn ejecutar_guion(path: &str) -> u8 {
     let data = match leer_fichero_script(path) {
         Ok(d) => d,
         Err(e) => {
-            println!("sosh: {}: {}", path, errno_str(e));
+            sosh_msg(None, &format!("{}: {}", path, errno_str(e)));
             return 1;
         }
     };
@@ -1720,6 +1732,9 @@ fn ayuda() {
     println!("cadena:   cmd1 ; cmd2   cmd1 && cmd2   cmd1 || cmd2");
     println!("pipes:    cmd1 | cmd2 | cmd3");
     println!("redirect: cmd > f, cmd >> f, cmd < f, cmd 2>&1, cmd 3>&-");
+    println!(
+        "errores:  los mensajes de sosh (y de cd, fg…) van por stderr, así que 2> f los recoge"
+    );
     println!("no hay:   & (segundo plano), * y $ (entrecomíllalos)");
     println!("ojo:      ask no admite pipes ni redirecciones, justamente para");
     println!("          que `|` y `>` puedan formar parte de la pregunta");
