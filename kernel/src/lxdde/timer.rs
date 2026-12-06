@@ -1,4 +1,4 @@
-//! Timers jiffies (HZ=100, alineado con PIT de soso).
+//! Timers jiffies (HZ = `pit::HZ`, 1 kHz, alineado con el reloj del sistema).
 
 use crate::arch::pit;
 use alloc::vec::Vec;

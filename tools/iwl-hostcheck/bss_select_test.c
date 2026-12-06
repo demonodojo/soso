@@ -406,6 +406,68 @@ static int check_seleccion(void)
     return 0;
 }
 
+/* Doble banda: el mismo SSID en 2,4 y 5 GHz. Con 10 dB de diferencia gana
+ * 2,4; con 5 dB gana 5 GHz (margen de band steering), aunque el de 2,4 tenga
+ * algo más de señal. */
+static int check_banda(void)
+{
+    struct iwl_ax211_priv iwl;
+    struct beacon b;
+    const uint8_t b24[6] = { 0x02, 0, 0, 0, 0, 0x50 };
+    const uint8_t b5[6] = { 0x02, 0, 0, 0, 0, 0x51 };
+
+    memset(&iwl, 0, sizeof(iwl));
+    iwl.alive = 1;
+    iwl.scan_active = 1;
+    g_iwl_target = &iwl;
+
+    iwl.last_rx_rssi = -45;
+    beacon_init(&b, b24, 0);
+    beacon_ssid(&b, "Doble");
+    beacon_ds(&b, 6);
+    iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
+
+    iwl.last_rx_rssi = -50;
+    beacon_init(&b, b5, 0);
+    beacon_ssid(&b, "Doble");
+    beacon_ht(&b, 36);
+    iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
+
+    if (iwl.scan_count != 2) {
+        fprintf(stderr, "banda: scan_count=%d (esperaba 2)\n", iwl.scan_count);
+        return -1;
+    }
+    if (iwl_mvm_pick_bss(&iwl, "Doble") != &iwl.scan[1]) {
+        fprintf(stderr, "con 5 dB de desventaja no se eligió el BSS de 5 GHz\n");
+        return -1;
+    }
+
+    /* El mismo SSID con el 5 GHz muy débil: gana el de 2,4. */
+    memset(&iwl, 0, sizeof(iwl));
+    iwl.alive = 1;
+    iwl.scan_active = 1;
+    g_iwl_target = &iwl;
+
+    iwl.last_rx_rssi = -45;
+    beacon_init(&b, b24, 0);
+    beacon_ssid(&b, "Doble");
+    beacon_ds(&b, 6);
+    iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
+
+    iwl.last_rx_rssi = -70;
+    beacon_init(&b, b5, 0);
+    beacon_ssid(&b, "Doble");
+    beacon_ht(&b, 36);
+    iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
+
+    if (iwl_mvm_pick_bss(&iwl, "Doble") != &iwl.scan[0]) {
+        fprintf(stderr, "con 25 dB de desventaja se eligió el BSS de 5 GHz\n");
+        return -1;
+    }
+    puts("OK: doble banda — 5 GHz con margen de 8 dB y 2,4 si el 5 está lejos");
+    return 0;
+}
+
 static int check_canal_ht(void)
 {
     struct beacon b;
@@ -508,6 +570,8 @@ int main(void)
     if (check_protegidas() != 0)
         return 1;
     if (check_seleccion() != 0)
+        return 1;
+    if (check_banda() != 0)
         return 1;
     if (check_canal_ht() != 0)
         return 1;

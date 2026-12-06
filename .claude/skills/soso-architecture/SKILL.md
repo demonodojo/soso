@@ -108,6 +108,10 @@ Docs operativos: [`docs/GUIA-OPERATIVA.md`](../../docs/GUIA-OPERATIVA.md),
 | Module | Role |
 |--------|------|
 | `arch/` | GDT/TSS, IDT (incl. NMI/#MC), PIC+PIT 100 Hz, paging; `irq` soft path (net/wifi/hid/hda) |
+
+El timer LAPIC de la BSP late a `pit::HZ_SERVICIO` (1 kHz) para sondear la red
+cada milisegundo; sólo uno de cada 10 latidos cuenta tick (`pit::ticks`),
+desaloja y descuenta rodaja, así que jiffies/alarmas siguen a 100 Hz.
 | `drivers/kbd.rs` | PS/2 + USB HID → cola tty; `poll_devices` también llama `hid_i2c::poll`; mapa **es** por defecto (`keymap.rs`), AltGr, teclas muertas |
 | `drivers/hid_i2c.rs` | Touchpad HID-over-I2C; atención por GSI o `amd_gpio` (GpioInt); sondeo de respaldo |
 | `drivers/amd_gpio.rs` | AMDI0030 mínimo: flanco en un pin → soft path `hid_i2c::poll` |

@@ -726,6 +726,25 @@ static int iwl_mvm_assoc(struct iwl_ax211_priv *iwl, const char *ssid, const uin
     return iwl_mvm_assoc_prepare(iwl, ssid, bssid);
 }
 
+/* Margen (dB) con el que un BSS de 5 GHz gana al mejor de 2,4 GHz del mismo
+ * SSID. En 2,4 la misma red suele llegar más fuerte (mejor difracción) aunque
+ * su canal esté saturado y su tasa máxima sea la mitad: exigir sólo «más
+ * señal» asociaba siempre a 2,4 GHz (Rutilo, canal 10, ~6 Mbit/s). 8 dB es el
+ * margen habitual de band steering: por debajo, la diferencia de MCS no
+ * compensa la atenuación extra del 5 GHz. */
+#define IWL_BSS_MARGEN_BANDA_DB 8
+
+/* ¿Este BSS es de 5 GHz? El canal sale del DS Params o, si no lo hay, del HT
+ * Operation (Linux cfg80211_get_ies_channel_number) y `band24` lo rellena
+ * `iwl_mvm_parse_bss`; el canal 0 con `band24=0` sólo aparece en BSS de
+ * pegado del firmware, que no compiten por SSID exacto. */
+static int bss_banda_5(const struct iwl_ax211_bss *b)
+{
+    if (b->channel)
+        return b->channel > 14u;
+    return !b->band24;
+}
+
 /* El BSS con ese SSID exacto y mejor señal. NULL si no está: conectarse «al
  * primero que haya» es asociarse a una red que nadie pidió (R7). */
 /* Tras recover o sin BSS en memoria, hay que volver a escanear antes de AUTH. */
@@ -744,7 +763,8 @@ static int iwl_mvm_ensure_scan_for_connect(struct iwl_ax211_priv *iwl)
 const struct iwl_ax211_bss *iwl_mvm_pick_bss(struct iwl_ax211_priv *iwl,
                                              const char *ssid)
 {
-    const struct iwl_ax211_bss *pick = 0;
+    const struct iwl_ax211_bss *mejor24 = 0;
+    const struct iwl_ax211_bss *mejor5 = 0;
     int i;
 
     if (!iwl || !ssid || !ssid[0]) {
@@ -756,13 +776,24 @@ const struct iwl_ax211_bss *iwl_mvm_pick_bss(struct iwl_ax211_priv *iwl,
         if (strncmp(b->ssid, ssid, IWL_AX211_SSID_MAX) != 0) {
             continue;
         }
-        /* Mismo SSID en varios BSS (repetidores, 2,4 y 5 GHz): el de más
-         * señal, no el primero que aparezca en el array. */
-        if (!pick || b->rssi > pick->rssi) {
-            pick = b;
+        /* Mismo SSID en varios BSS (repetidores, 2,4 y 5 GHz): el mejor de
+         * cada banda, no el primero que aparezca en el array. */
+        if (bss_banda_5(b)) {
+            if (!mejor5 || b->rssi > mejor5->rssi)
+                mejor5 = b;
+        } else if (!mejor24 || b->rssi > mejor24->rssi) {
+            mejor24 = b;
         }
     }
-    return pick;
+    /* Doble banda: 5 GHz si no pierde más de `IWL_BSS_MARGEN_BANDA_DB`.
+     * Si sólo hay una banda, esa; nunca se devuelve un BSS de otro SSID. */
+    if (mejor5 && (!mejor24 ||
+                   (int)mejor5->rssi + IWL_BSS_MARGEN_BANDA_DB >=
+                       (int)mejor24->rssi))
+        return mejor5;
+    if (mejor24)
+        return mejor24;
+    return mejor5;
 }
 
 int iwl_mvm_connect_open(struct iwl_ax211_priv *iwl, const char *ssid)
@@ -826,8 +857,10 @@ int iwl_mvm_connect_wpa2(struct iwl_ax211_priv *iwl, const char *ssid,
      * supplicant termine el 4-way e instale las claves. */
     iwl->authorized = 0;
     iwl->keys_installed = 0;
-    lx_printk("iwl_mvm: '%s' ofrece WPA2-PSK/CCMP en el canal %u; queda el "
-              "4-way EAPOL\n", ssid, pick->channel);
+    lx_printk("iwl_mvm: '%s' ofrece WPA2-PSK/CCMP en el canal %u (%s, %d dBm, "
+              "%d BSS del scan); queda el 4-way EAPOL\n",
+              ssid, pick->channel, bss_banda_5(pick) ? "5 GHz" : "2,4 GHz",
+              (int)pick->rssi, iwl->scan_count);
     return iwl_mvm_assoc(iwl, ssid, pick->bssid);
 }
 

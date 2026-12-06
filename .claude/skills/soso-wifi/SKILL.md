@@ -129,6 +129,11 @@ QEMU nic: `SOSO_QEMU_NIC=vfio:<BDF>` + `SOSO_LXDDE_MODE=iwlwifi`.
   BSSID. La carga va tras LLC/SNAP, no es la trama 802.3 entera.
   `IWL_TX_FLAGS_ENCRYPT_DIS` sólo mientras no haya claves: con la API nueva de
   TX el firmware pone cabecera CCMP, PN y el bit Protected.
+- **Doble banda: se prefiere 5 GHz.** `iwl_mvm_pick_bss` elige el mejor BSS
+de cada banda del SSID pedido y devuelve el de 5 GHz si no pierde más de
+`IWL_BSS_MARGEN_BANDA_DB` (8 dB) frente al de 2,4; con más desventaja se
+queda en 2,4. Antes ganaba siempre «más señal», que en la práctica era el
+2,4 (Rutilo canal 10, ~6 Mbit/s).
 - **Asociada ≠ autorizada.** `iwl_ax211_connected()` es la asociación;
   `iwl_ax211_authorized()` es lo que puede usar IP. `net::wifi_link_up()` y
   `WIFI_FLAG_AUTHORIZED` miran la segunda: con la primera, DHCP arrancaba antes

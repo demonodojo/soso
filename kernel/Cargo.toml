@@ -79,6 +79,9 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
     "socket-udp",
     "socket-dhcpv4",
     "socket-icmp",
+    # Sin esto (0.13 lo deja fuera con `default-features = false`) smoltcp
+    # recibe los echo request y no contesta: la placa no responde a ping.
+    "auto-icmp-echo-reply",
     "alloc",
 ] }
 talc = { version = "4", default-features = false, features = ["lock_api"] }

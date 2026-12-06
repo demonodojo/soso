@@ -34,8 +34,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator};
 
-/// Ticks de PIT (100 Hz) por rodaja de tiempo: 20 ms.
-const TIMESLICE_TICKS: u32 = 2;
+/// Ticks del sistema (`pit::HZ` = 1 kHz) por rodaja de tiempo: 20 ms.
+const TIMESLICE_TICKS: u32 = 20;
 pub const MAX_FDS: usize = 256;
 
 // ---- estado ----

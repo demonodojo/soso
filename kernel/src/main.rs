@@ -123,8 +123,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         None => klogln!("smp: sin RSDP del bootloader; monocore"),
     }
 
-    // Reloj fino, antes de que nadie mida o espere. El tick va a 100 Hz, así que
-    // sin esto la unidad más pequeña de tiempo del kernel son 10 ms: los bucles
+    // Reloj fino, antes de que nadie mida o espere. El tick va a 1 kHz, así que
+    // sin esto la unidad más pequeña de tiempo del kernel son 1 ms: los bucles
     // de espera de la GPU pagaban un tick entero por lanzamiento y el matvec
     // residente salía a 137 ms/capa (2026-08-02).
     println!("boot: tsc");
@@ -133,8 +133,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // no avanza no hay preempción ni `pit::tick` y Ctrl-C no corta un `ask`
     // en marcha. El timer LAPIC no pasa por IOAPIC (x2APIC sin remap).
     if arch::pit::ticks() == 0 {
-        arch::apic::timer_periodico(100);
-        klogln!("apic: timer BSP (IRQ0 mudo)");
+        // Este vector no sólo desaloja: también es el único punto donde se
+        // sondea la pila de red cuando llega a usuario. Va al mismo `HZ` que
+        // el PIT para que un paquete no espere más de 1 ms.
+        arch::apic::timer_periodico(arch::pit::HZ as u32);
+        klogln!("apic: timer BSP (IRQ0 mudo) a {} Hz", arch::pit::HZ);
     }
     arch::rtc::init();
 

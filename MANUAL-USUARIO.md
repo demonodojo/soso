@@ -883,6 +883,8 @@ ping: 10.0.2.2 seq=1 1 ms
 
 `-c N` limita el número de ecos (por defecto 4). `-W seg` es la espera por eco (por defecto 1). Si un destino no es IPv4, soso intenta resolverlo por DNS. En la kernel-shell de emergencia: `ping <ip|host> [n]`.
 
+En el otro sentido también: soso contesta a los `ping` que le llegan (la pila responde sola al echo request con la misma IPv4 que muestra `ip`), así que desde otro equipo de la LAN se puede comprobar el enlace con `ping 192.168.68.112`.
+
 ### dns — resolver un nombre
 
 ```sh

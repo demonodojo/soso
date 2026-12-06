@@ -125,7 +125,9 @@ unsafe extern "C" {
 
 /// Frecuencia del timer LAPIC de los APs: es su único mecanismo de
 /// preempción (no hay PIC/PIT por core), así que fija el timeslice real.
-const AP_TIMER_HZ: u32 = 100;
+/// Va al mismo `HZ` que el reloj del sistema: `TIMESLICE_TICKS` cuenta ticks
+/// de 1 ms en todos los cores.
+const AP_TIMER_HZ: u32 = crate::arch::pit::HZ as u32;
 
 /// Punto de entrada Rust de cada AP (pila propia, paginación del kernel).
 extern "C" fn ap_entry() -> ! {
