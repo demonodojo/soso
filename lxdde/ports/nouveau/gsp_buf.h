@@ -92,10 +92,15 @@ struct gsp_buf_slot {
     int in_use;
 };
 
-/* 512, no 64. Con los pesos cuantizados sin expandir cabe el modelo entero en la
+/* 1024, no 512. Con los pesos cuantizados sin expandir cabe el modelo entero en la
  * ventana, y TinyLlama son 154 tensores: 64 slots volvían a ser el techo, ahora en
- * el kernel y con la misma cara de «sin sitio». */
-#define G6_MAX_SLOTS 512u
+ * el kernel y con la misma cara de «sin sitio». 512 volvió a morder con un modelo
+ * de verdad: qwen27-iq3 tiene 851 tensores, así que la subida eager llenaba la
+ * tabla a los 512 (`G6 — sin entradas de slot (512)`, 339 tensores sin sitio), el
+ * matvec de sonda se quedaba sin slot y `ask` decía «GPU no calcula» cuando lo
+ * único que pasaba es que no cabía nada más. El techo que manda ahora es la
+ * ventana de VA (32 GiB) y el presupuesto de tablas, no esta tabla. */
+#define G6_MAX_SLOTS 1024u
 
 int gsp_buf_init(struct gsp_buf *b, struct gsp_vram *vram, struct gsp_vmm *vmm,
                  struct gsp_ce *ce, uint64_t scratch_va, void *scratch_cpu,

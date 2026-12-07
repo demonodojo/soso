@@ -394,6 +394,18 @@ pub(crate) fn preparar_sesion_echo(
         if full_vram {
             g.fijar_pesos_residentes();
         }
+        /* La sonda del silicio va ANTES de la subida eager.
+         *
+         * Detrás, un modelo con más tensores que entradas de slot (qwen27-iq3:
+         * 851 contra 512) deja la tabla del kernel llena, la sonda se queda sin
+         * slot y `ask` concluye «la GPU no calcula» — que manda a mirar el QMD
+         * cuando lo que pasó es que no cabía un tensor más. Delante, la sonda
+         * mide el silicio con la tabla vacía y, si luego la subida se queda sin
+         * sitio, se dice por su lado (`sin sitio`). */
+        if !g.probe_compute() {
+            let reason = g.last_fail().unwrap_or("probe matvec sin GPU");
+            traza(true, &format!("askd: sonda GPU antes de la subida — {reason}"));
+        }
         if eager_vram {
             let mut gpu_info = abi::GpuInfo::default();
             let (dma0, bounce0) = if sys::gpu_info(&mut gpu_info) == 0 {

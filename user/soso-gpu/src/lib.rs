@@ -680,6 +680,9 @@ impl SysGpu {
     }
 
     /// Matvec mínimo tras cargar pesos: comprueba que el silicio calcula (`on_gpu`).
+    ///
+    /// Conviene llamarla ANTES de la subida eager: detrás de ella, con la tabla de
+    /// slots llena, la sonda falla por falta de sitio y no por falta de GPU.
     pub fn probe_compute(&mut self) -> bool {
         const ROWS: usize = 64;
         const COLS: usize = 64;
@@ -697,12 +700,22 @@ impl SysGpu {
             dtype: DTYPE_F32,
             elems,
         };
+        let sin_sitio_antes = self.sin_sitio;
         let ok = self
             .matvec("_probe", &v, ROWS, COLS, &x, &mut y)
             .unwrap_or(false)
             && self.last_on_gpu();
         if !ok && self.last_fail.is_none() {
-            self.note_fail("probe matvec sin GPU");
+            /* «No calcula» y «no cabe» no son lo mismo, y confundirlos manda el
+             * diagnóstico al silicio cuando el problema es la tabla de slots del
+             * kernel: con 512 entradas y un modelo de 851 tensores, la subida
+             * eager la llena, el matvec de sonda se queda sin slot y este mensaje
+             * (`probe matvec sin GPU`) acusaba a la GPU de un atasco de VRAM. */
+            if self.sin_sitio > sin_sitio_antes {
+                self.note_fail("probe sin entradas de slot G6 (tabla de pesos llena)");
+            } else {
+                self.note_fail("probe matvec sin GPU");
+            }
         }
         ok
     }

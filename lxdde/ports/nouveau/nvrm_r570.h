@@ -762,7 +762,13 @@ typedef struct NVC0B5_ALLOCATION_PARAMETERS {
  * (`P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0)`). clc7c0.h no da nombre a
  * ningún valor del campo V. Con dato 1 la GA104 lo atrapa como GR_CLASS_ERROR:
  * 0x400100=0x00100000, 0x400704=0x00010298 (subcanal 1, método 0x298) y
- * 0x400708=1 (ROG, 2026-10-12). */
+ * 0x400708=1 (ROG, 2026-10-12).
+ *
+ * NO SE EMITE desde 2026-12-07: el arranque del 2026-12-05 vuelve a dar
+ * GR_CLASS_ERROR en el canal del QMD (part=233) con el dato 0, así que la prueba
+ * es quitarlo del todo. Es un hint de caché, no un requisito — el QMD se copia
+ * entero en cada lanzamiento. La constante se queda para volver a ponerlo si la
+ * prueba no era por aquí. */
 #define NVC7C0_INVALIDATE_SKED_CACHES        0x00000298u
 #define NVC7C0_INVALIDATE_SKED_CACHES_V_MESA 0x0u
 /* Huecos de Mesa (nvk_push_dispatch_state_init) para que un acceso local o

@@ -581,6 +581,12 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
               cp->matvec.sass_len, cp->matvec.regcount,
               cp->mv_mapped ? "listo" : "NO",
               cp->res_mapped ? "listo" : "NO");
+    /* Marca de la variante de encolado, para leer el resultado de la prueba en
+     * placa sin adivinar qué kernel había en el USB. */
+    if (cp->caps && cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
+        lx_printk("nouveau-lx: compute — encolado Ampere SIN INVALIDATE_SKED_CACHES "
+                  "(prueba de GR_CLASS_ERROR; las ventanas local/compartida sí)\n");
+    }
     return 0;
 }
 
@@ -1017,14 +1023,27 @@ int gsp_compute_encode_qmd(struct gsp_compute *cp, const GspQmdV05 *qmd,
      * QMD desde esa VA al SKED; no es una dependencia de otro QMD. Mesa
      * (nvk_CmdDispatchBase) usa PCAS_B solo hasta Turing y PCAS2 desde
      * Ampere. PCAS_B en la GA104 deja el SKED sin QMD y el PBDMA se queda
-     * en PBDMA_HANG_DURING_HTE. Ampere invalida el SKED y programa las ventanas
-     * local/compartida antes del PCAS. El QMD se queda en sysmem, como el
-     * búfer de subida de Mesa.
+     * en PBDMA_HANG_DURING_HTE. Ampere programa las ventanas local/compartida
+     * antes del PCAS. El QMD se queda en sysmem, como el búfer de subida de
+     * Mesa.
      *
      * No se manda SET_QMD_VERSION. La versión va en el blob (major 3, minor
      * 0). El método, con 0x03000300 y con 0x00030003, lo contestó la GA104
      * con GR_CLASS_ERROR (ROG, 2026-10-11) y a partir de ahí la inferencia
-     * cae a CPU. */
+     * cae a CPU.
+     *
+     * Tampoco se manda INVALIDATE_SKED_CACHES (0x298), y es el cambio de esta
+     * prueba de placa. Mesa lo emite antes del primer PCAS con dato 0, y aquí
+     * se emitió con 1 —que la GA104 contestó con GR_CLASS_ERROR: 0x400100 bit
+     * 20, 0x400704=0x00010298, subcanal 1, método 0x298 (ROG, 2026-10-12)— y
+     * luego con 0. En el arranque del 2026-12-05 el canal del QMD vuelve a dar
+     * GR_CLASS_ERROR (part=233) seguido de FIFO GEN EXCP /
+     * PBDMA_HANG_DURING_HTE, así que la duda es si a esta clase le sienta mal
+     * el método con cualquier dato. Es una invalidación de caché, no un
+     * requisito de corrección: el QMD se copia entero en cada lanzamiento, no
+     * hay descriptor viejo que invalidar. Si el error desaparece y el semáforo
+     * llega, el culpable era éste; si sigue, el siguiente sospechoso son las
+     * dos ventanas. */
     send_sig = NVC7C0_SEND_SIGNALING_PCAS2_B;
     sig_action = NVC7C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE;
     __asm__ __volatile__("mfence" ::: "memory");
@@ -1032,11 +1051,10 @@ int gsp_compute_encode_qmd(struct gsp_compute *cp, const GspQmdV05 *qmd,
     cp_pb_set_object(c, &pos, GSP_COMPUTE_SUBCHANNEL, set_object, cp->cls);
     cp_pb_immd(c, &pos, 0u, NVC86F_WFI, 0u);
     if (cp->caps && cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
-        /* Igual que nvk_cmd_buffer_begin_compute / nvk_push_dispatch_state_init:
-         * invalidar el SKED (dato 0, ver nvrm_r570.h) y apartar las ventanas
-         * local y compartida de la VA 0 antes del PCAS. */
-        cp_pb_immd(c, &pos, GSP_COMPUTE_SUBCHANNEL, NVC7C0_INVALIDATE_SKED_CACHES,
-                   NVC7C0_INVALIDATE_SKED_CACHES_V_MESA);
+        /* Como nvk_push_dispatch_state_init, pero SIN invalidar el SKED (ver
+         * arriba): hace falta apartar las ventanas local y compartida de la VA 0
+         * antes del PCAS, porque el SASS usa punteros genéricos que se convierten
+         * sumándoles la ventana. */
         cp_pb_method(c, &pos, GSP_COMPUTE_SUBCHANNEL,
                      NVC7C0_SET_SHADER_SHARED_MEMORY_WINDOW_A, 2);
         cp_pb_write(c, &pos, 0u);

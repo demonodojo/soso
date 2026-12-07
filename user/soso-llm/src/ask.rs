@@ -493,11 +493,26 @@ fn asegurar_modelo(
                             let reason = g
                                 .last_fail()
                                 .unwrap_or("probe matvec sin GPU");
-                            let msg = format!(
-                                "ask: GPU no calcula ({reason}); inferencia muy lenta en CPU\n"
-                            );
+                            /* «No cabe» no es «no calcula»: la sonda distingue el
+                             * atasco de la tabla de slots del fallo del QMD, y el
+                             * mensaje no debe acusar al silicio de lo primero. */
+                            let msg = if reason.starts_with("probe sin entradas") {
+                                format!(
+                                    "ask: GPU sin sitio para los pesos ({reason}); inferencia en CPU\n"
+                                )
+                            } else {
+                                format!(
+                                    "ask: GPU no calcula ({reason}); inferencia muy lenta en CPU\n"
+                                )
+                            };
                             socket_write_str(fd, &msg);
-                            g.disable_offload(reason);
+                            /* Sólo se corta el offload si el silicio no calcula.
+                             * Quedarse sin slot es capacidad, no avería: cortarlo
+                             * ahí apaga la GPU para el resto de la sesión por un
+                             * modelo que simplemente no cabe entero. */
+                            if !reason.starts_with("probe sin entradas") {
+                                g.disable_offload(reason);
+                            }
                         }
                     }
                 }

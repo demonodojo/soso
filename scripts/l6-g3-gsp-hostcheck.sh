@@ -158,9 +158,15 @@ if ! grep -q 'NVC7C0_SEND_SIGNALING_PCAS2_B' "$compute"; then
     echo "FALLO: el pushbuffer Ampere tiene que cerrar con SEND_SIGNALING_PCAS2_B" >&2
     exit 1
 fi
-if ! grep -q 'NVC7C0_INVALIDATE_SKED_CACHES' "$compute" ||
-   ! grep -q 'QMDV03_PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED' "$compute"; then
-    echo "FALLO: Ampere tiene que invalidar el SKED y rellenar PROGRAM_PREFETCH" >&2
+# Desde 2026-12-07 el pushbuffer Ampere NO emite INVALIDATE_SKED_CACHES: el
+# canal del QMD volvió a dar GR_CLASS_ERROR (part=233) con el dato 0, así que el
+# método está bajo sospecha y se prueba sin él. El prefetch del programa se queda.
+if grep -q 'NVC7C0_INVALIDATE_SKED_CACHES' "$compute"; then
+    echo "FALLO: el pushbuffer Ampere no debe invalidar el SKED (GR_CLASS_ERROR en la GA104)" >&2
+    exit 1
+fi
+if ! grep -q 'QMDV03_PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED' "$compute"; then
+    echo "FALLO: Ampere tiene que rellenar PROGRAM_PREFETCH" >&2
     exit 1
 fi
 if ! grep -q 'gv100_vmm_join' "$src/gsp_chan.c"; then
