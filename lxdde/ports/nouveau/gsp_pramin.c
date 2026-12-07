@@ -38,7 +38,18 @@ static unsigned pramin_offset_mask(void)
 
 static int pramin_set_window(uint64_t addr)
 {
-    uint32_t win = (uint32_t)(addr >> GSP_PRAMIN_WINDOW_SHIFT);
+    /* El registro se programa con la BASE de la ventana, alineada a su tamaño, y
+     * no con la dirección que se quiere leer. `nv50_instobj_rd32_slow` lo hace
+     * así: `base = addr & 0xffffff00000` (1 MiB) y `0x001700 ← base >> 16`; el
+     * dato sale en `0x700000 + (addr & 0xfffff)`. Son dos sumandos, y si el
+     * primero lleva ya los bits 19:16, el segundo los vuelve a sumar: para el
+     * bloque de instancia del canal de compute de la ROG, en 0x59f0000, se
+     * programaba 0x59f y se acababa leyendo 0x59f0000 + 0xf0000 = 0x5ae0000 —un
+     * MiB más arriba, VRAM que nadie ha tocado—. De ahí el «RAMFC USERD/GPFIFO
+     * inst=0x0» del volcado: el que leía mal era la ventana, no el canal, y el
+     * silicio tenía su RAMFC en 0x59f0000 (`0x409b00 = 0x800059f0`). */
+    uint64_t base = addr & ~pramin_align_mask();
+    uint32_t win = (uint32_t)(base >> GSP_PRAMIN_WINDOW_SHIFT);
     uint32_t rb;
     uint32_t reg = pramin_window_reg();
 
@@ -55,7 +66,7 @@ static int pramin_set_window(uint64_t addr)
                   "(registro incoherente)\n", win, rb);
         return -1;
     }
-    g_win_base = (uint64_t)win << GSP_PRAMIN_WINDOW_SHIFT;
+    g_win_base = base;
     return 0;
 }
 

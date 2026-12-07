@@ -358,6 +358,17 @@ static void chan_join_gr_pdb(struct gsp_chan *c)
                   "(0x%llx)\n", (unsigned long long)pdb);
         return;
     }
+    /* Si +0x2a0 tiene algo, es un join de RM que no coincide con el PDB; no se
+     * pisa. Esta función nació cuando el volcado leía el bloque de instancia con
+     * la ventana PRAMIN desalineada y veía 0 en todas partes (ver gsp_pramin.c),
+     * así que su premisa —«+0x200 tiene directorio y +0x2a0 no»— puede ser falsa:
+     * escribir aquí dentro es tocar el RAMFC que programó RM. */
+    if (slot != 0) {
+        lx_printk("nouveau-lx: canal GR — inst+0x2a0 ya apunta a 0x%llx y el PDB "
+                  "es 0x%llx: no se pisa un join ajeno\n",
+                  (unsigned long long)slot, (unsigned long long)pdb);
+        return;
+    }
     gsp_pramin_wr32(c->inst_addr + 0x21cu, 0);
     gsp_pramin_wr32(c->inst_addr + 0x2a0u, (uint32_t)pdb);
     gsp_pramin_wr32(c->inst_addr + 0x2a4u, (uint32_t)(pdb >> 32));
@@ -500,6 +511,25 @@ int gsp_chan_init(struct gsp_rm *rm, struct gsp_vmm *vmm, struct gsp_vram *vram,
         return -1;
     }
 
+    /* Lectura de vuelta del RAMFC que acaba de programar RM: la marca y la base
+     * del GPFIFO. Una línea por canal, y es lo primero que se mira cuando un
+     * canal se atasca. Con la ventana PRAMIN sin alinear esta misma lectura
+     * decía 0 en canales que estaban perfectamente programados (ver
+     * gsp_pramin.c), así que conviene verla también cuando todo va bien. */
+    if (gsp_pramin_alive()) {
+        uint64_t gf;
+        uint32_t marca;
+
+        marca = gsp_pramin_rd32(c->inst_addr + 0x010u);
+        gf = (uint64_t)gsp_pramin_rd32(c->inst_addr + 0x048u) |
+             ((uint64_t)(gsp_pramin_rd32(c->inst_addr + 0x04cu) & 0xffffu) << 32);
+        lx_printk("nouveau-lx: RAMFC de 0x%08x en 0x%llx: marca=%08x "
+                  "gpfifo=0x%llx (%s)\n", c->handle,
+                  (unsigned long long)c->inst_addr, marca,
+                  (unsigned long long)gf,
+                  (marca == 0x0000faceu && gf == c->gpfifo_va) ?
+                      "coincide" : "RM no dejó el RAMFC que esperamos");
+    }
 
     lx_printk("nouveau-lx: canal GPFIFO listo cls=0x%04x handle=0x%08x motor=%u "
               "gpfifo=0x%llx (VA) "
@@ -820,6 +850,7 @@ static void chan_dump_ramfc(struct gsp_chan *c, const char *why)
 {
     uint64_t userd_inst, gpfifo_inst;
     unsigned i;
+    uint32_t marca;
     int userd_ok, gpfifo_ok;
 
     if (!c->inst_addr) {
@@ -849,21 +880,47 @@ static void chan_dump_ramfc(struct gsp_chan *c, const char *why)
         lx_printk("nouveau-lx: canal (%s): RAMFC +0x%03x: %08x %08x %08x %08x\n",
                   why, i, a, b, d, e);
     }
+    /* ga100/gv100 RAMFC: la marca `0x0000face` va en +0x010 en Volta, Ampere y
+     * Blackwell (`gv100_chan_ramfc_write`, `ga100_chan_ramfc_write`); el GPFIFO
+     * en +0x048/+0x04c. Es lo primero que escribe RM, así que sirve de prueba de
+     * que la imagen leída es el RAMFC del canal y no otra parte de la VRAM: sin
+     * ella no se decodifica nada. (Con la ventana PRAMIN sin alinear se leía un
+     * MiB más arriba y todo salía a cero — eso ya está arreglado en gsp_pramin.) */
+    marca = gsp_pramin_rd32(c->inst_addr + 0x010u);
+    if (gsp_mmio_pri_error(marca) || marca != 0x0000faceu) {
+        lx_printk("nouveau-lx: canal (%s): RAMFC +0x010 = %08x, no la marca "
+                  "0xface — la imagen no es el RAMFC de RM; no se decodifica\n",
+                  why, marca);
+        return;
+    }
 
-    /* ga100/gv100 RAMFC: USERD en +0x008/+0x00c, GPFIFO en +0x048/+0x04c
-     * (`ga100_chan_ramfc_write`, `gv100_chan_ramfc_write`). */
     userd_inst = (uint64_t)gsp_pramin_rd32(c->inst_addr + 0x008u);
     userd_inst |= (uint64_t)gsp_pramin_rd32(c->inst_addr + 0x00cu) << 32;
     gpfifo_inst = (uint64_t)gsp_pramin_rd32(c->inst_addr + 0x048u);
     gpfifo_inst |= (uint64_t)((uint64_t)gsp_pramin_rd32(c->inst_addr + 0x04cu) &
                                 0xffffu) << 32;
 
+    /* El USERD en el RAMFC es de Volta: `gv100_chan_ramfc_write` lo escribe en
+     * +0x008/+0x00c. `ga100_chan_ramfc_write` (Ampere y Blackwell) **no**: ahí la
+     * instancia del USERD viaja en `NV_CHANNEL_ALLOC_PARAMS.userdMem` y la escribe
+     * el silicio, así que +0x008 se queda a cero por diseño y compararlo con
+     * `userd.phys` sólo puede dar NO_COINCIDE. Si hay un valor distinto de cero y
+     * de `userd.phys`, entonces sí es un desacuerdo de verdad. */
     userd_ok = userd_inst == c->userd.phys;
+    if (userd_ok) {
+        lx_printk("nouveau-lx: canal (%s): RAMFC USERD inst=0x%llx OK\n", why,
+                  (unsigned long long)userd_inst);
+    } else if (userd_inst == 0) {
+        lx_printk("nouveau-lx: canal (%s): RAMFC +0x008 a cero (esperado en "
+                  "ga100/Blackwell: el USERD va en userdMem=0x%llx, no en el "
+                  "RAMFC) — se comprueba por sus GPPut/GPGet\n", why,
+                  (unsigned long long)c->userd.phys);
+    } else {
+        lx_printk("nouveau-lx: canal (%s): RAMFC USERD inst=0x%llx enviado=0x%llx "
+                  "NO_COINCIDE\n", why, (unsigned long long)userd_inst,
+                  (unsigned long long)c->userd.phys);
+    }
     gpfifo_ok = gpfifo_inst == c->gpfifo_va;
-    lx_printk("nouveau-lx: canal (%s): RAMFC USERD inst=0x%llx enviado=0x%llx "
-              "(phys 0x%llx) %s\n", why, (unsigned long long)userd_inst,
-              (unsigned long long)c->userd.phys,
-              (unsigned long long)c->userd.phys, userd_ok ? "OK" : "NO_COINCIDE");
     lx_printk("nouveau-lx: canal (%s): RAMFC GPFIFO inst=0x%llx enviado=0x%llx "
               "entries=%u %s\n", why, (unsigned long long)gpfifo_inst,
               (unsigned long long)c->gpfifo_va, GSP_CHAN_GPFIFO_ENTRIES,

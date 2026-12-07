@@ -232,9 +232,16 @@ static const uint32_t fake_ptop[FAKE_PTOP_WORDS] = {
 #define FAKE_USERD_OFF_GPPUT 0x8cu
 static uint8_t fake_vram[0x400000];
 
+/* El silicio suma: el registro guarda la base de la ventana en unidades de
+ * 64 KiB y el dato sale en `base + (off < tamaño de ventana)`. Aquí estaba un OR,
+ * que reconstruye la dirección de origen aunque la ventana se programe con la
+ * dirección sin alinear — y por eso el modelo tapaba el error que sí tenía el
+ * motor: con la ventana puesta a `0x59f` (bloque de instancia en 0x59f0000) se
+ * leía 0x59f0000 + 0xf0000 = 0x5ae0000, un MiB más arriba. Sumar, como el
+ * hardware, hace que ese caso falle en el hostcheck. */
 static uint64_t fake_pramin_vaddr(unsigned win_off)
 {
-    return ((uint64_t)fake_pramin_win << 16) | (uint64_t)win_off;
+    return ((uint64_t)fake_pramin_win << 16) + (uint64_t)win_off;
 }
 
 static uint32_t fake_pramin_mmio_rd(unsigned win_off)
@@ -3607,6 +3614,22 @@ static int check_pramin_family(uint32_t boot0, uint16_t devid, const char *label
             printf("FALLO: PRAMIN %s cruce 1MiB (0xffffc=%08x 0x100000=%08x)\n",
                    label, gsp_pramin_rd32(0x000ffffcull),
                    gsp_pramin_rd32(0x00100000ull));
+            return -1;
+        }
+
+        /* Ventana con los bits 19:16 puestos: la misma forma que el bloque de
+         * instancia del canal de compute de la ROG (0x59f0000), el que salía a
+         * cero en el volcado del RAMFC, pero escalada a la VRAM falsa. La ventana
+         * tiene que programarse con la base alineada (0x10 → canal 1 MiB) para
+         * que la lectura caiga en 0x1f0000 y no en 0x1f0000 + 0xf0000. */
+        gsp_pramin_wr32(0x001f0000ull, 0xface0001u);
+        gsp_pramin_wr32(0x002e0000ull, 0x2e00c0deu);
+        if (gsp_pramin_rd32(0x001f0000ull) != 0xface0001u ||
+            gsp_pramin_rd32(0x002e0000ull) != 0x2e00c0deu) {
+            printf("FALLO: PRAMIN %s ventana sin alinear (0x1f0000=%08x "
+                   "0x2e0000=%08x)\n", label,
+                   gsp_pramin_rd32(0x001f0000ull),
+                   gsp_pramin_rd32(0x002e0000ull));
             return -1;
         }
     }
