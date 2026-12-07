@@ -55,20 +55,33 @@ int lx_printk(const char *fmt, ...)
     return r;
 }
 
+/* De 8 en 8 bytes (`rep movsq`/`rep stosq`) y el rabo byte a byte. Byte a byte
+ * era correcto pero, sobre memoria UC (la DMA coherente de soso, p. ej. el
+ * staging x/y del matvec), cada byte es una transacción sin caché de ~100 ns:
+ * copiar 20 KB de `x` costaba 2 ms por lanzamiento, y el `memset`+`memcpy` de
+ * los 70 KB de `y` de un 17408x5120, ~14 ms (ROG, `soso-gpu-prueba`, 0.3.77).
+ * MMIO no pasa por aquí: va por `memcpy_toio` (linux/io.h) o `gsp_pramin_*`. */
 void *memcpy(void *dst, const void *src, unsigned long n)
 {
-    unsigned char *d = (unsigned char *)dst;
-    const unsigned char *s = (const unsigned char *)src;
-    for (unsigned long i = 0; i < n; i++)
-        d[i] = s[i];
+    void *d = dst;
+    const void *s = src;
+    unsigned long q = n >> 3;
+    unsigned long r = n & 7ul;
+
+    __asm__ __volatile__("rep movsq" : "+D"(d), "+S"(s), "+c"(q) : : "memory");
+    __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(r) : : "memory");
     return dst;
 }
 
 void *memset(void *dst, int c, unsigned long n)
 {
-    unsigned char *d = (unsigned char *)dst;
-    for (unsigned long i = 0; i < n; i++)
-        d[i] = (unsigned char)c;
+    void *d = dst;
+    unsigned long v = (unsigned long)(unsigned char)c * 0x0101010101010101ul;
+    unsigned long q = n >> 3;
+    unsigned long r = n & 7ul;
+
+    __asm__ __volatile__("rep stosq" : "+D"(d), "+c"(q) : "a"(v) : "memory");
+    __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(r) : "a"(v) : "memory");
     return dst;
 }
 

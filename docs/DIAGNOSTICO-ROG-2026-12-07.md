@@ -120,3 +120,18 @@ f32/cuantizado, sus variantes en cola y matmul.
 
 La batería también destapó que `SYS_GPU_READ` sobre un búfer de VRAM era
 ENOSYS: ahora baja por el CE (`gsp_buf_download_at`).
+
+### Con 0.3.77 (x en VRAM): 18/18 OK, también el clear 3D
+
+| Forma | 0.3.75 | 0.3.77 |
+|---|---|---|
+| q4k 17408×5120 | 141 ms | 25 ms |
+| q80 17408×5120 | 201 ms | 26 ms |
+| q4k 5120×17408 | 214 ms | 19 ms |
+| q4k 5120×5120 | 34 ms | 10 ms |
+| 8×5120 (cualquiera) | 1,9 ms | 2,2 ms |
+
+`clear-3d` pinta los 4096 píxeles con los dos colores. Lo que queda: el coste
+sigue a los bytes de `x` (8×256 0,2 ms, 8×5120 2,2 ms ≈ 100 ns/byte). El staging
+`G6_RES` es memoria UC y `memcpy`/`memset` del shim iban **byte a byte**: una
+transacción sin caché por byte. 0.3.78: `rep movsq`/`rep stosq`.
