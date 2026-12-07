@@ -35,6 +35,18 @@ Docs fuente: `docs/L6-native-autonomy.md` (maestro), `docs/L6-G1-gate.md`,
 `docs/L6-G3-nvkm-scope.md`, `docs/L6-H-cuda-hybrid.md`, `PLAN-MODELOS-GRANDES.md`,
 `docs/PLAN-GRAFICOS-JUEGOS.md` (F8), `docs/PLAN-NVDISPLAY.md` (N0–N8).
 
+## Batería de placa: `soso-gpu-prueba` (empezar por aquí)
+
+Antes de leer logs a mano, en cualquier placa: `scripts/placa-gpu-prueba.sh [host]
+[-- --rapido|--sin-3d]`. Lanza `soso-gpu-prueba` (Sal, `user/sal/soso-gpu-prueba.sal`)
+por SSH y deja salida, log del kernel de esa ventana y resumen en
+`target/placa/gpu-<fecha>/`. Comprueba CE ida y vuelta, matvec f32/Q8_0/Q4_K
+**bit a bit** contra una referencia entera (8×256 … 17408×5120) con µs por
+lanzamiento y MB/s, y el clear 3D (el último: un 3D que cuelga GR se lleva el
+compute). Si un tiempo sigue a filas×cols y no a los bytes de W, el cuello es
+`x` (ver `x_vram_va` en `gsp_compute.h`). Diagnóstico de referencia:
+`docs/DIAGNOSTICO-ROG-2026-12-07.md`.
+
 ## Gates G1→G5
 
 | Gate | Entregable | Criterio GO | Estado |

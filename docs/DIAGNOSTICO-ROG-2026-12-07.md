@@ -98,3 +98,25 @@ sysmem: OK` y `… pesos en VRAM … OK`, y no `camino de GPU desactivado`. Desp
      `SET_CLEAR_SURFACE_CONTROL`=sólo CLEAR_RECT. El candidato principal es el
      viewport clip: sin él el clear queda recortado a nada.
   El hostcheck comprueba los floats y los métodos nuevos.
+
+## Por qué el compute iba tan lento (batería `soso-gpu-prueba`)
+
+`soso-gpu-prueba` (Sal, `user/sal/`) en la ROG con 0.3.75: todos los matvec
+salen **exactos**, pero el tiempo no sigue a los bytes de W sino a filas×cols:
+
+| Forma | f32 | q80 | q4k |
+|---|---|---|---|
+| 8×256 | 0,15 ms | 0,18 ms | 0,18 ms |
+| 8×5120 | 1,7 ms | 1,9 ms | 1,9 ms |
+| 4096×4096 | 9,7 ms (64 MB) | 8,7 ms (18 MB) | 8,7 ms (9 MB) |
+| 17408×5120 | — | 201 ms | 141 ms (350 MB/s) |
+
+`x` vivía en el staging `G6_RES`, en sysmem con PTE `VOL` (sin L2): cada CTA lo
+releía entero por PCIe. Un q4k 17408×5120 son 2176 CTAs × 20 KB = 43 MB de
+PCIe por matvec. 0.3.76: antes de lanzar, el CE copia `x` a un búfer de VRAM
+(`x_vram_va`, 128 KiB, reservado al primer lanzamiento; el kernel lo dice con
+`compute — x en VRAM sí`) y el kernel lo lee de ahí. Afecta a matvec residente
+f32/cuantizado, sus variantes en cola y matmul.
+
+La batería también destapó que `SYS_GPU_READ` sobre un búfer de VRAM era
+ENOSYS: ahora baja por el CE (`gsp_buf_download_at`).

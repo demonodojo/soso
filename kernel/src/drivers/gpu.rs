@@ -585,8 +585,12 @@ pub fn map_to_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
     if len > buf.len() as u64 {
         return Err(abi::EINVAL);
     }
-    if buf.device_va().is_some() {
-        return Err(abi::ENOSYS);
+    if let Some(va) = buf.device_va() {
+        // VRAM: se baja por el CE a un trozo del kernel y de ahí al proceso. La
+        // batería `soso-gpu-prueba` lo necesita para releer lo subido y el RT
+        // del clear 3D; antes era ENOSYS y no había forma de mirar la VRAM.
+        drop(g);
+        return bajar_de_vram(va, user_ptr, len as usize);
     }
     let n = len as usize;
     crate::task::with_current(|p| {
@@ -594,6 +598,30 @@ pub fn map_to_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
         space.write(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[..n]).ok_or(abi::EFAULT)?;
         Ok(0)
     })
+}
+
+#[cfg(feature = "lxdde")]
+fn bajar_de_vram(va: u64, user_ptr: u64, n: usize) -> Result<u64, i64> {
+    let mut tmp = alloc::vec![0u8; core::cmp::min(n, TROZO_SUBIDA)];
+    let mut off = 0usize;
+    while off < n {
+        let c = core::cmp::min(TROZO_SUBIDA, n - off);
+        crate::lxdde::device_buf_download_at(va, off as u64, &mut tmp[..c])
+            .map_err(|()| abi::EIO)?;
+        crate::task::with_current(|p| {
+            let space = p.space.as_ref().ok_or(abi::EFAULT)?;
+            space
+                .write(user_ptr + off as u64, &tmp[..c])
+                .ok_or(abi::EFAULT)
+        })?;
+        off += c;
+    }
+    Ok(0)
+}
+
+#[cfg(not(feature = "lxdde"))]
+fn bajar_de_vram(_va: u64, _user_ptr: u64, _n: usize) -> Result<u64, i64> {
+    Err(abi::ENOSYS)
 }
 
 /// Trozo del rebote entre el proceso y la VRAM. Múltiplo del rebote de 1 MiB de

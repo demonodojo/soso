@@ -52,6 +52,10 @@ pub fn device_buf_upload_at(_va: u64, _offset: u64, _data: &[u8]) -> Result<(), 
     Err(())
 }
 
+pub fn device_buf_download_at(_va: u64, _offset: u64, _out: &mut [u8]) -> Result<(), ()> {
+    Err(())
+}
+
 pub fn device_buf_upload_dma(
     _va: u64,
     _offset: u64,

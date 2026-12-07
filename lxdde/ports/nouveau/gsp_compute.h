@@ -153,6 +153,12 @@ struct gsp_compute {
     uint64_t mv_va;
     struct gsp_dma_buf res;    /* G6: x + y completos para matvec residente */
     uint64_t res_va;
+    /* Copia de `x` en VRAM (G6_RES_X_BYTES), o 0 si no hay. El staging `res`
+     * vive en sysmem con PTE VOL: sin caché en L2, cada CTA releía `x` entero
+     * por PCIe. En la ROG (0.3.75, `soso-gpu-prueba`) un q4k 17408x5120 tardaba
+     * 141 ms —350 MB/s efectivos en una 3080— y el tiempo seguía a filas×cols,
+     * no a los bytes de W. Antes de lanzar, el CE copia `x` aquí. */
+    uint64_t x_vram_va;
     int mapped;
     int mv_mapped;
     int res_mapped;

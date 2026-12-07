@@ -1071,6 +1071,33 @@ con `SOSO_ASR_DIR=target/whisper-tiny-model cargo xtask mkfs`.
 
 Para QEMU con micrófono emulado: `SOSO_QEMU_AUDIO=1 cargo xtask run`.
 
+### soso-gpu-prueba — batería de la GPU
+
+Comprueba que cada camino de la GPU calcula bien y mide cuánto tarda. Hay que
+pasarla en cada placa nueva y tras cada versión que toque el driver.
+
+```text
+soso-gpu-prueba             # todo (unos minutos)
+soso-gpu-prueba --rapido    # sin las matrices grandes
+soso-gpu-prueba --sin-3d    # sin el clear 3D
+```
+
+Comprueba:
+
+- la información del dispositivo;
+- la subida y la bajada por el CE;
+- los matvec f32, Q8_0 y Q4_K, desde 8×256 hasta las formas de un modelo
+  (17408×5120). El resultado se compara bit a bit con una referencia exacta;
+- el clear 3D. Va el último, porque si cuelga GR se lleva también el compute.
+
+Cada línea empieza por `PRUEBA <nombre> OK|FALLO|SALTA` o por `MEDIDA`, que da
+los µs por lanzamiento y los MB/s. El código de salida es el número de pruebas
+fallidas (100 si no hay GPU).
+
+Desde el PC de desarrollo, `scripts/placa-gpu-prueba.sh [host] [-- args]` la
+lanza por SSH. Guarda en `target/placa/gpu-<fecha>/` la salida, el log del
+kernel de esa ventana y un resumen.
+
 ### soso-gfx-demo — prueba del motor 3D (H1)
 
 Demostración de limpieza de pantalla con el motor 3D NVIDIA (`CLEAR_SURFACE` en VRAM)

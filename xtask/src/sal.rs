@@ -201,6 +201,7 @@ pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
 fn compilar_apps(root: &Path, sal_bin: &Path, lld: &Path) {
     for (source_file, name) in [
         ("user/sal/sal-contar.sal", "sal-contar"),
+        ("user/sal/soso-gpu-prueba.sal", "soso-gpu-prueba"),
         ("tests/sal/hello.sal", "hello"),
         ("tests/sal/runtime.sal", "runtime"),
     ] {
@@ -316,6 +317,7 @@ pub fn build(args: &[String]) {
                 "target/sal/soso-wm",
                 "target/sal/soso-comp",
                 "target/sal/gprim-prueba",
+                "target/sal/soso-gpu-prueba",
                 "target/sal/demo-cliente",
                 "target/sal/soso-mono",
                 "target/sal/soso-files",
@@ -389,6 +391,10 @@ pub fn install(root: &Path) -> bool {
     changed |= copiar(
         &prepared.join("gprim-prueba"),
         &root.join("rootfs/bin/gprim-prueba"),
+    );
+    changed |= copiar(
+        &prepared.join("soso-gpu-prueba"),
+        &root.join("rootfs/bin/soso-gpu-prueba"),
     );
     changed |= copiar(
         &prepared.join("demo-cliente"),

@@ -1457,6 +1457,15 @@ int lx_nouveau_buf_upload_at(uint64_t va, uint64_t offset, const void *src,
     return gsp_buf_upload_at(&g_buf, va, offset, src, size);
 }
 
+int lx_nouveau_buf_download_at(uint64_t va, uint64_t offset, void *dst,
+                               uint64_t size)
+{
+    if (!g_buf.ready || g_ce.stuck) {
+        return -1;
+    }
+    return gsp_buf_download_at(&g_buf, va, offset, dst, size);
+}
+
 int lx_nouveau_buf_upload_dma(uint64_t va, uint64_t offset, const uint64_t *phys,
                               unsigned npages, unsigned src_off, uint64_t size)
 {
@@ -1530,13 +1539,34 @@ static unsigned g_compute_fallos;
 static int g_compute_rendido;
 static int g_matvf_fail_logged;
 
+/* Copia de `x` en VRAM para los matvec (ver `x_vram_va` en gsp_compute.h). Se
+ * reserva una vez, al primer lanzamiento con el pool ya montado; si no hay
+ * sitio, los kernels siguen leyendo `x` del staging de sysmem. */
+static void compute_x_vram(void)
+{
+    static int intentado;
+
+    if (intentado || g_compute.x_vram_va || !g_buf.ready) {
+        return;
+    }
+    intentado = 1;
+    g_compute.x_vram_va = gsp_buf_alloc(&g_buf, G6_RES_X_BYTES);
+    lx_printk("nouveau-lx: compute — x en VRAM %s (VA 0x%llx, %u KiB)\n",
+              g_compute.x_vram_va ? "sí" : "NO: x se lee de sysmem por PCIe",
+              (unsigned long long)g_compute.x_vram_va, G6_RES_X_BYTES >> 10);
+}
+
 static int compute_usable(void)
 {
     if (g_compute_rendido || g_ce.stuck) {
         return 0;
     }
-    return g_ce_verified && g_compute.ready && g_ce.ready && g_chan.ready &&
-           g_chan_gr.ready && g_phase == GSP_RM_COMPUTE;
+    if (!(g_ce_verified && g_compute.ready && g_ce.ready && g_chan.ready &&
+          g_chan_gr.ready && g_phase == GSP_RM_COMPUTE)) {
+        return 0;
+    }
+    compute_x_vram();
+    return 1;
 }
 
 /* Contabilidad del cortacircuitos: `ok` = el dispositivo calculó de verdad. */

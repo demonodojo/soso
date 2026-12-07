@@ -97,6 +97,12 @@ unsafe extern "C" {
         src: *const c_void,
         size: u64,
     ) -> i32;
+    fn lx_nouveau_device_buf_download_at(
+        va: u64,
+        offset: u64,
+        dst: *mut c_void,
+        size: u64,
+    ) -> i32;
     fn lx_nouveau_device_buf_upload_dma(
         va: u64,
         offset: u64,
@@ -226,6 +232,18 @@ pub fn device_buf_upload_at(va: u64, offset: u64, data: &[u8]) -> Result<(), ()>
     }
     let rc = unsafe {
         lx_nouveau_device_buf_upload_at(va, offset, data.as_ptr().cast(), data.len() as u64)
+    };
+    if rc < 0 { Err(()) } else { Ok(()) }
+}
+
+/// Lee `out.len()` bytes de la VRAM desde `offset` (alineado a página),
+/// rebotando por el scratch de sysmem de la capa C.
+pub fn device_buf_download_at(va: u64, offset: u64, out: &mut [u8]) -> Result<(), ()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let rc = unsafe {
+        lx_nouveau_device_buf_download_at(va, offset, out.as_mut_ptr().cast(), out.len() as u64)
     };
     if rc < 0 { Err(()) } else { Ok(()) }
 }

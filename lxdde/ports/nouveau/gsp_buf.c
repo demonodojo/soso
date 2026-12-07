@@ -369,6 +369,58 @@ int gsp_buf_upload_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
     return 0;
 }
 
+int gsp_buf_download_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
+                        void *dst, uint64_t size)
+{
+    unsigned char *p;
+    uint64_t off, chunk;
+    struct gsp_buf_slot *s;
+
+    if (!b || !b->ready || !dst || size == 0) {
+        return -1;
+    }
+    s = slot_find_va(va);
+    if (!s) {
+        return -1;
+    }
+    if (offset > s->size || size > s->size - offset) {
+        return -1;
+    }
+    if (offset & (VRAM_PAGE - 1ull)) {
+        return -1;
+    }
+    va += offset;
+
+    p = (unsigned char *)dst;
+    for (off = 0; off < size; off += chunk) {
+        chunk = size - off;
+        if (chunk > b->scratch_bytes) {
+            chunk = b->scratch_bytes;
+        }
+        /* Mismo redondeo que la subida: múltiplo de página o rabo de una línea. */
+        if (chunk > VRAM_PAGE) {
+            chunk &= ~(VRAM_PAGE - 1ull);
+        }
+        /* Fuera del rebote las líneas sucias ANTES del CE (si no, su write-back
+         * pisaría lo que escriba) y otra vez DESPUÉS (clflush también invalida:
+         * sin eso la CPU leería lo que había en caché y no lo de la VRAM). */
+        lx_dma_flush_range(b->scratch_cpu, (unsigned long)chunk);
+        __asm__ __volatile__("mfence" ::: "memory");
+        if (gsp_ce_copy_sync(b->ce, b->scratch_va, va + off, (uint32_t)chunk,
+                             GSP_CE_WAIT_MS) != 0) {
+            if (!b->ce->stuck) {
+                lx_printk("nouveau-lx: G6 — bajada CE falló en offset %llu\n",
+                          (unsigned long long)off);
+            }
+            return -1;
+        }
+        lx_dma_flush_range(b->scratch_cpu, (unsigned long)chunk);
+        __asm__ __volatile__("mfence" ::: "memory");
+        memcpy(p + off, b->scratch_cpu, (unsigned long)chunk);
+    }
+    return 0;
+}
+
 int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
                        const uint64_t *phys, unsigned npages, unsigned src_off,
                        uint64_t size)

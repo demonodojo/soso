@@ -1,0 +1,594 @@
+# Batería de pruebas de la GPU de soso, para correr en cada placa nueva o tras cada
+# release que toque el driver. Comprueba que cada camino calcula BIEN y mide cuánto
+# tarda, para que un fallo o una lentitud se vean con nombre y no como «ask va lento».
+#
+#   soso-gpu-prueba             todas las pruebas
+#   soso-gpu-prueba --rapido    sin las matrices grandes (segundos, no minutos)
+#   soso-gpu-prueba --sin-3d    sin el clear 3D (un 3D que cuelga GR se lleva el compute)
+#
+# Cada línea empieza por `PRUEBA <nombre> OK|FALLO|SALTA` o `MEDIDA <nombre>`; el
+# guion `scripts/placa-gpu-prueba.sh` la lanza por SSH y junta el log del kernel.
+# Código de salida: número de pruebas fallidas (0 = todo bien); 100 = sin GPU.
+#
+# Sin floats: Sal sólo tiene f64 y en soso no hay libm. Todas las matrices llevan
+# enteros pequeños, así que el resultado exacto cabe en un f32 (< 2^24) y se compara
+# BIT a BIT con lo que calcula la referencia entera de aquí. Un kernel que lee la
+# fila de al lado, el sub-bloque equivocado o la escala mal da otro número, nunca
+# «casi el mismo».
+
+# ---------------------------------------------------------------- syscalls
+
+fn sys_gpu_info() -> Int
+    17
+
+fn sys_gpu_alloc() -> Int
+    18
+
+fn sys_gpu_map() -> Int
+    19
+
+fn sys_gpu_submit() -> Int
+    20
+
+fn sys_gpu_read() -> Int
+    33
+
+fn sys_gpu_free() -> Int
+    34
+
+fn sys_clock_gettime() -> Int
+    72
+
+fn gpu_alloc_ram(n: Int) -> Int ! io
+    syscall(sys_gpu_alloc(), n, 0, 0, 0, 0, 0)
+
+fn gpu_alloc_vram(n: Int) -> Int ! io
+    syscall(sys_gpu_alloc(), n, 1, 0, 0, 0, 0)
+
+fn gpu_map(h: Int, p: Int, n: Int) -> Int ! io
+    syscall(sys_gpu_map(), h, p, n, 0, 0, 0)
+
+fn gpu_read(h: Int, p: Int, n: Int) -> Int ! io
+    syscall(sys_gpu_read(), h, p, n, 0, 0, 0)
+
+fn gpu_free(h: Int) -> Int ! io
+    syscall(sys_gpu_free(), h, 0, 0, 0, 0, 0)
+
+fn gpu_submit(p: Int, n: Int) -> Int ! io
+    syscall(sys_gpu_submit(), p, n, 0, 0, 0, 0)
+
+# Bits de la respuesta de SYS_GPU_SUBMIT (soso-abi).
+fn bit_on_gpu() -> Int
+    1 << 32
+
+fn bit_computed() -> Int
+    1 << 33
+
+fn dtype_q80() -> Int
+    2
+
+fn dtype_q4k() -> Int
+    3
+
+# ---------------------------------------------------------------- utilidades
+
+# Reloj monótono del kernel (TSC), en ns. `uptime_ms` es el PIT y pierde tiempo
+# durante los sondeos: no vale para medir lanzamientos.
+fn ahora_ns(ts: Int) -> Int ! io, alloc
+    _r = syscall(sys_clock_gettime(), 1, ts, 0, 0, 0, 0)
+    b = bytes_view_mem(ts, 16)
+    bytes_get_i64(b, 0) * 1000000000 + bytes_get_i64(b, 8)
+
+fn out(s: String) -> Int ! io
+    print_str(s)
+
+fn arg(nombre: String) -> Int ! io, alloc
+    a = 1
+    r = 0
+    while a < argc()
+        if str_eq(argv(a), nombre) != 0
+            r = 1
+        a = a + 1
+    r
+
+fn hex(v: Int) -> String ! alloc
+    digitos = d"0123456789abcdef"
+    s = d""
+    i = 7
+    while i >= 0
+        n = (v >> (i * 4)) & 15
+        s = s + str_slice(digitos, n, n + 1)
+        i = i - 1
+    d"0x" + s
+
+# Bits IEEE-754 de un entero exacto en f32 (|v| < 2^24).
+fn f32_bits(v: Int) -> Int
+    if v == 0
+        0
+    else
+        s = 0
+        a = v
+        if v < 0
+            s = 1 << 31
+            a = 0 - v
+        p = 0
+        while (1 << (p + 1)) <= a
+            p = p + 1
+        s | ((127 + p) << 23) | ((a << (23 - p)) & 8388607)
+
+# Bloque de memoria propio del programa: no se suelta nunca (corre y sale).
+fn bloque(n: Int) -> Int ! alloc
+    bytes_leak(bytes_new(n))
+
+fn vista(p: Int, n: Int) -> Bytes ! alloc
+    bytes_view_mem(p, n)
+
+# Contadores globales de la batería: [pruebas, fallos].
+fn anotar(cont: Int, ok: Int) -> Int ! alloc
+    c = vista(cont, 16)
+    _a = bytes_set_i64(c, 0, bytes_get_i64(c, 0) + 1)
+    if ok == 0
+        _b = bytes_set_i64(c, 8, bytes_get_i64(c, 8) + 1)
+    ok
+
+fn informar(cont: Int, nombre: String, ok: Int, detalle: String) -> Int ! io, alloc
+    _a = anotar(cont, ok)
+    if ok != 0
+        out(d"PRUEBA " + nombre + d" OK " + detalle + d"\n")
+    else
+        out(d"PRUEBA " + nombre + d" FALLO " + detalle + d"\n")
+
+fn saltar(nombre: String, porque: String) -> Int ! io, alloc
+    out(d"PRUEBA " + nombre + d" SALTA " + porque + d"\n")
+
+fn forma(rows: Int, cols: Int) -> String ! alloc
+    int_to_str(rows) + d"x" + int_to_str(cols)
+
+# MB/s de `bytes` en `ns` (bytes por µs).
+fn mbs(bytes: Int, ns: Int) -> Int
+    if ns <= 0
+        0
+    else
+        bytes * 1000 / ns
+
+# ---------------------------------------------------------------- información
+
+fn info_cadena(info: Int, off: Int, n: Int) -> String ! alloc
+    b = vista(info, 104)
+    s = d""
+    i = 0
+    fin = 0
+    while i < n
+        c = bytes_get_u8(b, off + i)
+        if c == 0
+            fin = 1
+        if fin == 0
+            s = s + str_slice(d" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", c - 32, c - 31)
+        i = i + 1
+    s
+
+fn prueba_info(cont: Int, info: Int) -> Int ! io, alloc
+    b = vista(info, 104)
+    if syscall(sys_gpu_info(), info, 0, 0, 0, 0, 0) < 0
+        _f = informar(cont, d"info", 0, d"SYS_GPU_INFO falló")
+        0
+    else
+        presente = bytes_get_u8(b, 0)
+        compute = bytes_get_u8(b, 2)
+        vram_bufs = bytes_get_u8(b, 3)
+        gfx3d = bytes_get_u8(b, 4)
+        nombre = info_cadena(info, 24, 32)
+        fase = info_cadena(info, 56, 16)
+        _l = out(d"MEDIDA info nombre=«" + nombre + d"» fase=" + fase + d" presente=" + int_to_str(presente) + d" compute=" + int_to_str(compute) + d" vram_bufs=" + int_to_str(vram_bufs) + d" gfx3d=" + int_to_str(gfx3d) + d"\n")
+        _m = out(d"MEDIDA vram total=" + int_to_str(bytes_get_i64(b, 8) >> 20) + d"MiB libre=" + int_to_str(bytes_get_i64(b, 16) >> 20) + d"MiB pool_libre=" + int_to_str(bytes_get_i64(b, 88) >> 20) + d"MiB tablas_libres=" + int_to_str(bytes_get_u16(b, 96)) + d"\n")
+        _n = out(d"MEDIDA subidas dma=" + int_to_str(bytes_get_u32(b, 72)) + d" rebote=" + int_to_str(bytes_get_u32(b, 76)) + d" bytes_rebote=" + int_to_str(bytes_get_i64(b, 80)) + d"\n")
+        ok = 0
+        if presente != 0
+            if compute != 0
+                if vram_bufs != 0
+                    ok = 1
+        _i = informar(cont, d"info", ok, d"presente/compute/pool VRAM")
+        presente
+
+# ---------------------------------------------------------------- CE: subida y bajada
+
+fn prueba_ce(cont: Int, ts: Int, mib: Int) -> Int ! io, alloc
+    n = mib << 20
+    src = bloque(n)
+    dst = bloque(n)
+    vs = vista(src, n)
+    vd = vista(dst, n)
+    _f = bytes_fill_u32(vs, 0, n / 4, 0)
+    i = 0
+    while i < n / 4
+        _s = bytes_set_u32(vs, i * 4, (i * 2654435761) & 4294967295)
+        i = i + 1
+    h = gpu_alloc_vram(n)
+    nombre = d"ce-" + int_to_str(mib) + d"MiB"
+    if h < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram=" + int_to_str(h))
+    else
+        t0 = ahora_ns(ts)
+        rm = gpu_map(h, src, n)
+        t1 = ahora_ns(ts)
+        rr = gpu_read(h, dst, n)
+        t2 = ahora_ns(ts)
+        _l = gpu_free(h)
+        if rm < 0
+            informar(cont, nombre, 0, d"gpu_map=" + int_to_str(rm))
+        elsif rr < 0
+            informar(cont, nombre, 0, d"gpu_read=" + int_to_str(rr))
+        else
+            malos = 0
+            primero = 0 - 1
+            j = 0
+            while j < n / 4
+                if bytes_get_u32(vd, j * 4) != bytes_get_u32(vs, j * 4)
+                    if primero < 0
+                        primero = j
+                    malos = malos + 1
+                j = j + 1
+            _m = out(d"MEDIDA " + nombre + d" subida=" + int_to_str(mbs(n, t1 - t0)) + d"MB/s bajada=" + int_to_str(mbs(n, t2 - t1)) + d"MB/s\n")
+            if malos == 0
+                informar(cont, nombre, 1, d"ida y vuelta idéntica")
+            else
+                informar(cont, nombre, 0, int_to_str(malos) + d" palabras distintas, primera en " + int_to_str(primero))
+
+# ---------------------------------------------------------------- matrices
+#
+# Siete filas plantilla (fila r usa la r % 7): un kernel que confunde filas da otro
+# número. `x[c] = c % 3 + 1` en todas.
+
+fn x_val(c: Int) -> Int
+    (c % 3) + 1
+
+fn w_f32(t: Int, c: Int) -> Int
+    ((t * 3 + c * 7) % 5) - 2
+
+# Q8_0 de soso: escala f32 (4 B) + 32 int8 = 36 B por bloque.
+fn q80_val(t: Int, b: Int, l: Int) -> Int
+    ((t * 3 + b * 5 + l * 7) % 15) - 7
+
+# Q4_K: d=dmin=1.0 (f16 0x3c00); escalas y mínimos en 0..3 para que |w| <= 45 y
+# la suma de una fila de 17408 columnas siga siendo exacta en f32.
+fn q4k_sc(t: Int, b: Int, j: Int) -> Int
+    (t + b + j) % 4
+
+fn q4k_m(t: Int, b: Int, j: Int) -> Int
+    (t + 2 * b + j) % 4
+
+fn q4k_qbyte(t: Int, b: Int, i: Int) -> Int
+    ((t * 5 + b * 3 + i * 7) % 16) | (((t * 3 + b + i * 11) % 16) << 4)
+
+fn fila_bytes(dtype: Int, cols: Int) -> Int
+    if dtype == dtype_q4k()
+        (cols / 256) * 144
+    elsif dtype == dtype_q80()
+        (cols / 32) * 36
+    else
+        cols * 4
+
+# Escribe la fila plantilla `t` en `p` (fila_bytes bytes).
+fn plantilla(dtype: Int, t: Int, cols: Int, p: Int) -> Int ! alloc
+    v = vista(p, fila_bytes(dtype, cols))
+    if dtype == dtype_q4k()
+        b = 0
+        while b < cols / 256
+            o = b * 144
+            _d0 = bytes_set_u16(v, o, 15360)
+            _d1 = bytes_set_u16(v, o + 2, 15360)
+            j = 0
+            while j < 4
+                _s = bytes_set_u8(v, o + 4 + j, q4k_sc(t, b, j))
+                _m = bytes_set_u8(v, o + 8 + j, q4k_m(t, b, j))
+                _h = bytes_set_u8(v, o + 12 + j, q4k_sc(t, b, j + 4) | (q4k_m(t, b, j + 4) << 4))
+                j = j + 1
+            i = 0
+            while i < 128
+                _q = bytes_set_u8(v, o + 16 + i, q4k_qbyte(t, b, i))
+                i = i + 1
+            b = b + 1
+        0
+    elsif dtype == dtype_q80()
+        b = 0
+        while b < cols / 32
+            o = b * 36
+            _e = bytes_set_u32(v, o, 1065353216)
+            l = 0
+            while l < 32
+                _q = bytes_set_u8(v, o + 4 + l, q80_val(t, b, l) & 255)
+                l = l + 1
+            b = b + 1
+        0
+    else
+        c = 0
+        while c < cols
+            _w = bytes_set_u32(v, c * 4, f32_bits(w_f32(t, c)))
+            c = c + 1
+        0
+
+# Valor exacto de y para la fila plantilla `t`, con la decodificación de
+# `sosomodel::dequant` hecha a mano en enteros.
+fn esperado(dtype: Int, t: Int, cols: Int) -> Int
+    acc = 0
+    if dtype == dtype_q4k()
+        b = 0
+        while b < cols / 256
+            e = 0
+            while e < 256
+                j = e / 32
+                l = e % 32
+                qb = q4k_qbyte(t, b, (j / 2) * 32 + l)
+                q = qb & 15
+                if (j & 1) == 1
+                    q = qb >> 4
+                acc = acc + (q4k_sc(t, b, j) * q - q4k_m(t, b, j)) * x_val(b * 256 + e)
+                e = e + 1
+            b = b + 1
+    elsif dtype == dtype_q80()
+        b = 0
+        while b < cols / 32
+            l = 0
+            while l < 32
+                acc = acc + q80_val(t, b, l) * x_val(b * 32 + l)
+                l = l + 1
+            b = b + 1
+    else
+        c = 0
+        while c < cols
+            acc = acc + w_f32(t, c) * x_val(c)
+            c = c + 1
+    acc
+
+fn nombre_dtype(dtype: Int) -> String ! alloc
+    if dtype == dtype_q4k()
+        d"q4k"
+    elsif dtype == dtype_q80()
+        d"q80"
+    else
+        d"f32"
+
+# Un matvec de `rows`×`cols`: sube W (CE), x, lanza `reps` veces, lee y y compara.
+fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int) -> Int ! io, alloc
+    nombre = d"matvec-" + nombre_dtype(dtype) + d"-" + forma(rows, cols)
+    fb = fila_bytes(dtype, cols)
+    wbytes = rows * fb
+    plant = bloque(fb * 7)
+    t = 0
+    while t < 7
+        _p = plantilla(dtype, t, cols, plant + t * fb)
+        t = t + 1
+    w = bloque(wbytes)
+    vw = vista(w, wbytes)
+    vp = vista(plant, fb * 7)
+    r = 0
+    while r < rows
+        _c = bytes_copy(vw, r * fb, vp, (r % 7) * fb, fb)
+        r = r + 1
+    xs = bloque(cols * 4)
+    vx = vista(xs, cols * 4)
+    c = 0
+    while c < cols
+        _x = bytes_set_u32(vx, c * 4, f32_bits(x_val(c)))
+        c = c + 1
+    ys = bloque(rows * 4)
+    vy = vista(ys, rows * 4)
+    _y = bytes_fill_u32(vy, 0, rows, 2143289344)
+    wh = gpu_alloc_vram(wbytes)
+    xh = gpu_alloc_ram(cols * 4)
+    yh = gpu_alloc_ram(rows * 4)
+    if wh < 0
+        _a = gpu_free(xh)
+        _b = gpu_free(yh)
+        informar(cont, nombre, 0, d"gpu_alloc_vram(" + int_to_str(wbytes) + d")=" + int_to_str(wh))
+    elsif xh < 0
+        _a = gpu_free(wh)
+        _b = gpu_free(yh)
+        informar(cont, nombre, 0, d"gpu_alloc x=" + int_to_str(xh))
+    elsif yh < 0
+        _a = gpu_free(wh)
+        _b = gpu_free(xh)
+        informar(cont, nombre, 0, d"gpu_alloc y=" + int_to_str(yh))
+    else
+        t0 = ahora_ns(ts)
+        rw = gpu_map(wh, w, wbytes)
+        t1 = ahora_ns(ts)
+        rx = gpu_map(xh, xs, cols * 4)
+        ry = gpu_map(yh, ys, rows * 4)
+        cmd = bloque(40)
+        vc = vista(cmd, 40)
+        n = 37
+        if dtype == dtype_f32()
+            _m = str_bytes_copy(vc, 0, d"MATVF")
+        else
+            _m = str_bytes_copy(vc, 0, d"MATVQ")
+            _d = bytes_set_u8(vc, 37, dtype)
+            n = 38
+        _1 = bytes_set_i64(vc, 5, wh)
+        _2 = bytes_set_u32(vc, 13, rows)
+        _3 = bytes_set_u32(vc, 17, cols)
+        _4 = bytes_set_i64(vc, 21, xh)
+        _5 = bytes_set_i64(vc, 29, yh)
+        bits = 0
+        fallo_submit = 0
+        min_ns = 0
+        total_ns = 0
+        hechas = 0
+        k = 0
+        while k < reps
+            if fallo_submit == 0
+                a = ahora_ns(ts)
+                rc = gpu_submit(cmd, n)
+                dt = ahora_ns(ts) - a
+                if rc < 0
+                    fallo_submit = rc
+                elsif (rc & bit_computed()) == 0
+                    fallo_submit = 1
+                    bits = rc
+                else
+                    bits = rc
+                    total_ns = total_ns + dt
+                    hechas = hechas + 1
+                    if min_ns == 0
+                        min_ns = dt
+                    elsif dt < min_ns
+                        min_ns = dt
+            k = k + 1
+        rr = gpu_read(yh, ys, rows * 4)
+        _f1 = gpu_free(wh)
+        _f2 = gpu_free(xh)
+        _f3 = gpu_free(yh)
+        if rw < 0
+            informar(cont, nombre, 0, d"subida de W gpu_map=" + int_to_str(rw))
+        elsif rx < 0
+            informar(cont, nombre, 0, d"subida de x gpu_map=" + int_to_str(rx))
+        elsif ry < 0
+            informar(cont, nombre, 0, d"gpu_map y=" + int_to_str(ry))
+        elsif fallo_submit < 0
+            informar(cont, nombre, 0, d"gpu_submit=" + int_to_str(fallo_submit) + d" (mira el log del kernel)")
+        elsif fallo_submit == 1
+            informar(cont, nombre, 0, d"el dispositivo no calculó (COMPUTED=0: QMD sin señalizar o GPU desactivada)")
+        elsif rr < 0
+            informar(cont, nombre, 0, d"gpu_read y=" + int_to_str(rr))
+        else
+            esp_bits = bloque(7 * 8)
+            ve = vista(esp_bits, 56)
+            tt = 0
+            while tt < 7
+                _e = bytes_set_i64(ve, tt * 8, f32_bits(esperado(dtype, tt, cols)))
+                tt = tt + 1
+            malos = 0
+            primero = 0 - 1
+            r2 = 0
+            while r2 < rows
+                if bytes_get_u32(vy, r2 * 4) != bytes_get_i64(ve, (r2 % 7) * 8)
+                    if primero < 0
+                        primero = r2
+                    malos = malos + 1
+                r2 = r2 + 1
+            media = total_ns / hechas
+            donde = d"cpu"
+            if (bits & bit_on_gpu()) != 0
+                donde = d"gpu"
+            _m = out(d"MEDIDA " + nombre + d" en=" + donde + d" lanzamiento_us media=" + int_to_str(media / 1000) + d" min=" + int_to_str(min_ns / 1000) + d" reps=" + int_to_str(hechas) + d" W=" + int_to_str(wbytes >> 10) + d"KiB lectura_W=" + int_to_str(mbs(wbytes, min_ns)) + d"MB/s subida_W=" + int_to_str(mbs(wbytes, t1 - t0)) + d"MB/s\n")
+            if malos == 0
+                informar(cont, nombre, 1, d"y exacto en " + int_to_str(rows) + d" filas")
+            else
+                informar(cont, nombre, 0, int_to_str(malos) + d" filas mal; fila " + int_to_str(primero) + d" = " + hex(bytes_get_u32(vy, primero * 4)) + d" esperaba " + hex(bytes_get_i64(ve, (primero % 7) * 8)))
+
+fn dtype_f32() -> Int
+    1
+
+# ---------------------------------------------------------------- 3D
+
+fn clear_3d(ts: Int, rt: Int, lado: Int, rgba: Int) -> Int ! io, alloc
+    cmd = bloque(32)
+    vc = vista(cmd, 32)
+    _m = str_bytes_copy(vc, 0, d"GCLR3")
+    _1 = bytes_set_i64(vc, 5, rt)
+    _2 = bytes_set_u32(vc, 13, lado)
+    _3 = bytes_set_u32(vc, 17, lado)
+    _4 = bytes_set_u32(vc, 21, lado * 4)
+    _5 = bytes_set_u32(vc, 25, rgba)
+    gpu_submit(cmd, 29)
+
+fn contar_color(p: Int, n: Int, rgba: Int) -> Int ! alloc
+    v = vista(p, n * 4)
+    k = 0
+    i = 0
+    while i < n
+        if bytes_get_u32(v, i * 4) == rgba
+            k = k + 1
+        i = i + 1
+    k
+
+fn prueba_3d(cont: Int, ts: Int, info: Int) -> Int ! io, alloc
+    b = vista(info, 104)
+    if bytes_get_u8(b, 4) == 0
+        saltar(d"clear-3d", d"gfx3d=0 (sin motor 3D)")
+    else
+        lado = 64
+        n = lado * lado
+        buf = bloque(n * 4)
+        vb = vista(buf, n * 4)
+        _f = bytes_fill_u32(vb, 0, n, 16909060)
+        rt = gpu_alloc_vram(n * 4)
+        if rt < 0
+            informar(cont, d"clear-3d", 0, d"gpu_alloc_vram=" + int_to_str(rt))
+        else
+            _m = gpu_map(rt, buf, n * 4)
+            colores = bloque(16)
+            vcol = vista(colores, 16)
+            _c0 = bytes_set_u32(vcol, 0, 4278255360)
+            _c1 = bytes_set_u32(vcol, 4, 4278190335)
+            res = 1
+            detalle = d""
+            i = 0
+            while i < 2
+                color = bytes_get_u32(vcol, i * 4)
+                if res != 0
+                    a = ahora_ns(ts)
+                    rc = clear_3d(ts, rt, lado, color)
+                    dt = ahora_ns(ts) - a
+                    if rc < 0
+                        res = 0
+                        detalle = d"GCLR3=" + int_to_str(rc) + d" (-95 = 3D desactivado tras un fallo previo)"
+                    else
+                        _f2 = bytes_fill_u32(vb, 0, n, 0)
+                        _r = gpu_read(rt, buf, n * 4)
+                        k = contar_color(buf, n, color)
+                        _p = out(d"MEDIDA clear-3d color=" + hex(color) + d" us=" + int_to_str(dt / 1000) + d" pixeles_bien=" + int_to_str(k) + d"/" + int_to_str(n) + d" pixel0=" + hex(bytes_get_u32(vb, 0)) + d"\n")
+                        if k != n
+                            res = 0
+                            detalle = int_to_str(n - k) + d" píxeles sin el color; pixel0=" + hex(bytes_get_u32(vb, 0)) + d" esperaba " + hex(color)
+                i = i + 1
+            _l = gpu_free(rt)
+            if res != 0
+                detalle = d"dos colores, 64x64 entero"
+            informar(cont, d"clear-3d", res, detalle)
+
+# ---------------------------------------------------------------- main
+
+fn main() -> Int ! io, alloc
+    cont = bloque(16)
+    vc = vista(cont, 16)
+    _z = bytes_fill(vc, 0, 16, 0)
+    ts = bloque(16)
+    info = bloque(104)
+    rapido = arg(d"--rapido")
+    sin3d = arg(d"--sin-3d")
+    _h = out(d"soso-gpu-prueba: batería de la GPU\n")
+    presente = prueba_info(cont, info)
+    if presente == 0
+        _n = out(d"soso-gpu-prueba: no hay GPU\n")
+        100
+    else
+        _c1 = prueba_ce(cont, ts, 4)
+        if rapido == 0
+            _c2 = prueba_ce(cont, ts, 64)
+        # Coste fijo de un lanzamiento: matrices diminutas, muchas repeticiones.
+        _a1 = prueba_matvec(cont, ts, dtype_f32(), 64, 64, 50)
+        _a2 = prueba_matvec(cont, ts, dtype_q80(), 8, 256, 50)
+        _a3 = prueba_matvec(cont, ts, dtype_q4k(), 8, 256, 50)
+        # Las formas de un modelo de verdad (hidden 4096/5120, ffn 17408).
+        _b1 = prueba_matvec(cont, ts, dtype_f32(), 8, 5120, 20)
+        _b2 = prueba_matvec(cont, ts, dtype_q80(), 8, 5120, 20)
+        _b3 = prueba_matvec(cont, ts, dtype_q4k(), 8, 5120, 20)
+        if rapido == 0
+            _d1 = prueba_matvec(cont, ts, dtype_f32(), 4096, 4096, 10)
+            _d2 = prueba_matvec(cont, ts, dtype_q80(), 4096, 4096, 10)
+            _d3 = prueba_matvec(cont, ts, dtype_q4k(), 4096, 4096, 10)
+            _e2 = prueba_matvec(cont, ts, dtype_q80(), 5120, 5120, 10)
+            _e3 = prueba_matvec(cont, ts, dtype_q4k(), 5120, 5120, 10)
+            _f2 = prueba_matvec(cont, ts, dtype_q80(), 17408, 5120, 5)
+            _f3 = prueba_matvec(cont, ts, dtype_q4k(), 17408, 5120, 5)
+            _g3 = prueba_matvec(cont, ts, dtype_q4k(), 5120, 17408, 5)
+        # El 3D va el último: si su clear para GR, se lleva el compute del mismo canal.
+        if sin3d == 0
+            _t = prueba_3d(cont, ts, info)
+        else
+            _s = saltar(d"clear-3d", d"--sin-3d")
+        pruebas = bytes_get_i64(vc, 0)
+        fallos = bytes_get_i64(vc, 8)
+        _r = out(d"soso-gpu-prueba: " + int_to_str(pruebas) + d" pruebas, " + int_to_str(fallos) + d" fallos\n")
+        fallos

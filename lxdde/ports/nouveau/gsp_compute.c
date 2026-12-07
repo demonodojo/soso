@@ -99,6 +99,9 @@ static unsigned char *cp_res(struct gsp_compute *cp, unsigned off)
     return (unsigned char *)cp->res.va + off;
 }
 
+static uint64_t x_en_vram(struct gsp_compute *cp, struct gsp_ce *ce,
+                          unsigned long bytes);
+
 /* Comparación de cadenas sin libc: el port no enlaza strcmp. */
 static int str_igual(const char *a, const char *b)
 {
@@ -1378,7 +1381,7 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
     gx = (float *)cp_res(cp, G6_RES_X_OFF);
     gy = (float *)cp_res(cp, G6_RES_Y_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
-    x_va = cp->res_va + G6_RES_X_OFF;
+    x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     y_va = cp->res_va + G6_RES_Y_OFF;
     t0 = lx_ktime_get_ns();
 
@@ -1434,6 +1437,28 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
     (void)t1;
 
     return 0;
+}
+
+/* VA de `x` para el kernel: la copia en VRAM si la hay (ver `x_vram_va`), o el
+ * staging de sysmem si no. Copia páginas enteras: lo que sobra del staging tras
+ * `x` es basura que nadie lee, y así el CE sólo ve copias multilínea de página. */
+static uint64_t x_en_vram(struct gsp_compute *cp, struct gsp_ce *ce,
+                          unsigned long bytes)
+{
+    uint64_t src = cp->res_va + G6_RES_X_OFF;
+    unsigned long pag = (bytes + 4095ul) & ~4095ul;
+
+    if (!cp->x_vram_va || !ce || bytes == 0ul || pag > G6_RES_X_BYTES) {
+        return src;
+    }
+    /* El CE puede leer sin snoop: las líneas de `x` tienen que estar en RAM. */
+    lx_dma_flush_range(cp_res(cp, G6_RES_X_OFF), pag);
+    __asm__ __volatile__("mfence" ::: "memory");
+    if (gsp_ce_copy_sync(ce, cp->x_vram_va, src, (uint32_t)pag,
+                         GSP_CE_WAIT_MS) != 0) {
+        return src;  /* sigue siendo correcto, sólo lento */
+    }
+    return cp->x_vram_va;
 }
 
 /* Bytes que ocupa una fila de `cols` columnas en `dtype`. Devuelve 0 si el dtype no
@@ -1563,7 +1588,7 @@ int gsp_compute_matvec_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
     gx = (float *)cp_res(cp, G6_RES_X_OFF);
     gy = (float *)cp_res(cp, G6_RES_Y_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
-    x_va = cp->res_va + G6_RES_X_OFF;
+    x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     y_va = cp->res_va + G6_RES_Y_OFF;
 
     if (!g_q_diag_hecho && rows >= G6_ROWS_PER_CTA) {
@@ -1635,6 +1660,7 @@ int gsp_compute_matmul_resident(struct gsp_compute *cp, struct gsp_ce *ce,
 
         memcpy(gx, x + (unsigned long)batch0 * cols,
                (unsigned long)bn * cols * 4ul);
+        x_va = x_en_vram(cp, ce, (unsigned long)bn * cols * 4ul);
         memset(gy, 0, (unsigned long)bn * rows * 4ul);
         *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
         __asm__ __volatile__("mfence" ::: "memory");
@@ -1855,7 +1881,7 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
     }
     gx = (float *)cp_res(cp, G6_RES_X_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
-    x_va = cp->res_va + G6_RES_X_OFF;
+    x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     gsp_compute_set_mv_params(cp, &cp->matvec, w_va, x_va, y_va, rows, cols);
     grid = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
     if (gsp_compute_launch_enqueue(cp, &cp->matvec, grid, 1u, sem_slot,
@@ -1901,7 +1927,7 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
     }
     gx = (float *)cp_res(cp, G6_RES_X_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
-    x_va = cp->res_va + G6_RES_X_OFF;
+    x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
     grid = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
     if (gsp_compute_launch_enqueue(cp, k, grid, 1u, sem_slot, k->name) != 0) {

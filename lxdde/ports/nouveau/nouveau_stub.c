@@ -45,6 +45,8 @@ extern int lx_nouveau_buf_upload_dma(uint64_t va, uint64_t offset,
 extern int lx_nouveau_buf_download_dma(uint64_t src_va, uint64_t src_offset,
                                        const uint64_t *phys, unsigned npages,
                                        unsigned dst_off, uint64_t size);
+extern int lx_nouveau_buf_download_at(uint64_t va, uint64_t offset, void *dst,
+                                      uint64_t size);
 extern int lx_nouveau_buf_free(uint64_t va);
 extern uint64_t lx_nouveau_buf_vram_free(void);
 extern uint64_t lx_nouveau_buf_pool_free(void);
@@ -177,6 +179,12 @@ int lx_nouveau_device_buf_upload_at(uint64_t va, uint64_t offset, const void *sr
                                     uint64_t size)
 {
     return lx_nouveau_buf_upload_at(va, offset, src, size);
+}
+
+int lx_nouveau_device_buf_download_at(uint64_t va, uint64_t offset, void *dst,
+                                      uint64_t size)
+{
+    return lx_nouveau_buf_download_at(va, offset, dst, size);
 }
 
 int lx_nouveau_device_buf_upload_dma(uint64_t va, uint64_t offset,
