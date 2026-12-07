@@ -158,17 +158,17 @@ if ! grep -q 'NVC7C0_SEND_SIGNALING_PCAS2_B' "$compute"; then
     echo "FALLO: el pushbuffer Ampere tiene que cerrar con SEND_SIGNALING_PCAS2_B" >&2
     exit 1
 fi
-# Desde 2026-12-07 el pushbuffer Ampere NO emite INVALIDATE_SKED_CACHES ni las
-# ventanas de shader: el canal del QMD da GR_CLASS_ERROR (part=233) también sin el
-# SKED (0.3.67), así que el preámbulo de Ampere queda mínimo. El prefetch del
-# programa se queda.
+# El pushbuffer Ampere NO emite INVALIDATE_SKED_CACHES (GR_CLASS_ERROR en la
+# GA107, 0x400704=0x00010298) pero SÍ las ventanas de shader: sin ellas
+# matvec_q4k, que usa memoria compartida, cuelga con GR_EXCEPTION (ROG, 0.3.74,
+# 2026-12-07). El prefetch del programa se queda.
 if grep -q 'NVC7C0_INVALIDATE_SKED_CACHES' "$compute"; then
     echo "FALLO: el pushbuffer Ampere no debe invalidar el SKED (GR_CLASS_ERROR en la GA104)" >&2
     exit 1
 fi
-if grep -q 'NVC7C0_SET_SHADER_SHARED_MEMORY_WINDOW_A' "$compute" ||
-   grep -q 'NVC7C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A' "$compute"; then
-    echo "FALLO: el pushbuffer Ampere no debe programar ventanas de shader (prueba GR_CLASS_ERROR)" >&2
+if ! grep -q 'NVC7C0_SET_SHADER_SHARED_MEMORY_WINDOW_A' "$compute" ||
+   ! grep -q 'NVC7C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A' "$compute"; then
+    echo "FALLO: el pushbuffer Ampere tiene que programar las ventanas local/compartida (q4k usa memoria compartida)" >&2
     exit 1
 fi
 if ! grep -q 'QMDV03_PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED' "$compute"; then

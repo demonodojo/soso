@@ -584,8 +584,8 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
     /* Marca de la variante de encolado, para leer el resultado de la prueba en
      * placa sin adivinar qué kernel había en el USB. */
     if (cp->caps && cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
-        lx_printk("nouveau-lx: compute — encolado Ampere mínimo "
-                  "(SET_OBJECT+WFI+PCAS+PCAS2: sin SKED ni ventanas de shader)\n");
+        lx_printk("nouveau-lx: compute — encolado Ampere con ventanas local/compartida "
+                  "(sin INVALIDATE_SKED_CACHES)\n");
     }
     return 0;
 }
@@ -1048,16 +1048,35 @@ int gsp_compute_encode_qmd(struct gsp_compute *cp, const GspQmdV05 *qmd,
      * decodifica 0x400704 (mthd = & 0x3ffc, subc = bits 18:16).
      *
      * Así que quitar INVALIDATE_SKED_CACHES y las ventanas de shader en esa
-     * tanda se decidió sobre una prueba que no medía el compute. Siguen fuera
-     * porque el QMD de matvec no las necesita (es una invalidación de caché y
-     * el SASS no usa memoria local ni compartida), pero su exoneración está
-     * por hacer con la autoprueba 3D fuera del arranque. */
+     * tanda (f86cfc351) se decidió sobre una prueba que no medía el compute.
+     * Con 0.3.74, ya sin la autoprueba 3D, la placa lo midió (2026-12-07): el
+     * matvec f32 (sin memoria compartida) señaliza, pero el primer
+     * matvec_q4k —que sí usa `xs` en memoria compartida— cuelga con pesos a
+     * cero en sysmem y da GR_EXCEPTION part=233. Las ventanas vuelven: el SASS
+     * de q4k/q80/q4_0/iq/gemma_capa convierte punteros genéricos sumando la
+     * ventana compartida, y sin ella cae en la VA 0. INVALIDATE_SKED_CACHES
+     * sigue fuera: su GR_CLASS_ERROR de octubre sí era suyo (0x400704 =
+     * 0x00010298, subcanal 1). */
     send_sig = NVC7C0_SEND_SIGNALING_PCAS2_B;
     sig_action = NVC7C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE;
     __asm__ __volatile__("mfence" ::: "memory");
 
     cp_pb_set_object(c, &pos, GSP_COMPUTE_SUBCHANNEL, set_object, cp->cls);
     cp_pb_immd(c, &pos, 0u, NVC86F_WFI, 0u);
+    if (cp->caps && cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
+        /* Como nvk_push_dispatch_state_init, pero SIN invalidar el SKED (ver
+         * arriba): hay que apartar las ventanas local y compartida de la VA 0
+         * antes del PCAS, porque el SASS usa punteros genéricos que se
+         * convierten sumándoles la ventana (c[0x0][0x18], cbank_prepare). */
+        cp_pb_method(c, &pos, GSP_COMPUTE_SUBCHANNEL,
+                     NVC7C0_SET_SHADER_SHARED_MEMORY_WINDOW_A, 2);
+        cp_pb_write(c, &pos, 0u);
+        cp_pb_write(c, &pos, NVC7C0_SHADER_SHARED_WINDOW);
+        cp_pb_method(c, &pos, GSP_COMPUTE_SUBCHANNEL,
+                     NVC7C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A, 2);
+        cp_pb_write(c, &pos, 0u);
+        cp_pb_write(c, &pos, NVC7C0_SHADER_LOCAL_WINDOW);
+    }
     cp_pb_method(c, &pos, GSP_COMPUTE_SUBCHANNEL, send_pcas, 1);
     cp_pb_write(c, &pos, (uint32_t)(qmd_va >> 8));
     cp_pb_immd(c, &pos, GSP_COMPUTE_SUBCHANNEL, send_sig, sig_action);

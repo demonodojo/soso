@@ -57,3 +57,24 @@ apagaba la zeta (`SET_ZT_SELECT`) ni ponía `SET_CLEAR_RECT_*`, que
 2. Después, `soso-gfx-demo`: tiene que salir `3D clear verificado (H1 GO)`.
    Si sale el fallo, el 3D queda desactivado y el compute probablemente parado
    hasta reiniciar.
+
+## Prueba con 0.3.74 y cambio de 0.3.75
+
+Con 0.3.74 el arranque sale limpio (`3D listo sin autoprueba de arranque`, sin
+RC) y `ask di solo hola` ya no dice `probe matvec sin GPU`: el matvec f32 de la
+sonda **señaliza en la GPU** (las dos primeras entradas del canal se completan).
+
+Lo que cuelga ahora es el primer matvec cuantizado: `diag matvec_q4k 8x5120 —
+pesos en sysmem: CUELGA (kernel/QMD)`, con `rc: type=13 (GR_EXCEPTION)
+part=233` y `0x400704=0x80000000` (ningún método). Tras tres fallos el camino
+de GPU se desactiva y `ask` contesta por CPU.
+
+`matvec_q4k`/`q80`/`q4_0`/`iq`/`gemma_capa` usan memoria compartida (`xs`) y
+convierten punteros genéricos sumando la ventana compartida. `f86cfc351` había
+quitado `SET_SHADER_SHARED/LOCAL_MEMORY_WINDOW` del preámbulo Ampere creyendo
+que ningún SASS los necesitaba. **0.3.75 las vuelve a poner** (pushbuffer de
+48 B, el hostcheck lo exige); `INVALIDATE_SKED_CACHES` sigue fuera.
+
+Siguiente prueba: `ask di solo hola` tiene que dar `diag matvec_q4k … pesos en
+sysmem: OK` y `… pesos en VRAM … OK`, y no `camino de GPU desactivado`. Después,
+`soso-gfx-demo` (sigue sin probar el clear 3D corregido).
