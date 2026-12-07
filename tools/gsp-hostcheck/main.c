@@ -3150,6 +3150,16 @@ static int check_3d_encode(void)
             { GSP_3D_SET_ZT_SELECT, 0u, "ZT_SELECT" },
             { GSP_3D_SET_CLEAR_RECT_HORIZONTAL, 64u << 16, "CLEAR_RECT_HORIZONTAL" },
             { GSP_3D_SET_CLEAR_RECT_VERTICAL, 64u << 16, "CLEAR_RECT_VERTICAL" },
+            /* 0xff00ff00 en A8B8G8R8 = verde opaco: R=0, G=1.0, B=0, A=1.0, en float. */
+            { GSP_3D_SET_COLOR_CLEAR_VALUE(0), 0u, "COLOR_CLEAR_VALUE R (float)" },
+            { GSP_3D_SET_COLOR_CLEAR_VALUE(1), 0x3f800000u, "COLOR_CLEAR_VALUE G (float)" },
+            { GSP_3D_SET_COLOR_CLEAR_VALUE(2), 0u, "COLOR_CLEAR_VALUE B (float)" },
+            { GSP_3D_SET_COLOR_CLEAR_VALUE(3), 0x3f800000u, "COLOR_CLEAR_VALUE A (float)" },
+            { GSP_3D_SET_RENDER_ENABLE_OVERRIDE, GSP_3D_RENDER_ALWAYS, "RENDER_ENABLE_OVERRIDE" },
+            { GSP_3D_SET_VIEWPORT_CLIP_HORIZONTAL(0), 64u << 16, "VIEWPORT_CLIP_HORIZONTAL(0)" },
+            { GSP_3D_SET_VIEWPORT_CLIP_VERTICAL(0), 64u << 16, "VIEWPORT_CLIP_VERTICAL(0)" },
+            { GSP_3D_SET_CT_WRITE(0), 0x1111u, "CT_WRITE(0)" },
+            { GSP_3D_SET_CLEAR_SURFACE_CONTROL, 0x10u, "CLEAR_SURFACE_CONTROL (sólo CLEAR_RECT)" },
         };
         unsigned k;
 
@@ -3189,7 +3199,7 @@ static int check_3d_encode(void)
         }
     }
     printf("OK: pushbuffer 3D CLEAR_SURFACE (cls Blackwell 0x%04x, semáforo 0x%x, "
-           "pitch en WIDTH, sin zeta, CLEAR_RECT)\n",
+           "pitch en WIDTH, sin zeta, CLEAR_RECT, color en float, viewport/CT_WRITE)\n",
            BLACKWELL_3D_B, GSP_3D_REPORT_RELEASE_WRITES);
     return 0;
 }

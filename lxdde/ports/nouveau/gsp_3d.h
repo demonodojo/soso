@@ -24,13 +24,22 @@
 #define GSP_3D_SET_COLOR_TARGET_MEMORY(j)    (0x0814u + (unsigned)(j) * 64u)
 #define GSP_3D_SET_COLOR_TARGET_THIRD_DIM(j) (0x0818u + (unsigned)(j) * 64u)
 #define GSP_3D_SET_COLOR_TARGET_ARRAY_PITCH(j) (0x081cu + (unsigned)(j) * 64u)
+#define GSP_3D_SET_VIEWPORT_CLIP_HORIZONTAL(j) (0x0c00u + (unsigned)(j) * 16u) /* X0 15:0, W 31:16 */
+#define GSP_3D_SET_VIEWPORT_CLIP_VERTICAL(j) (0x0c04u + (unsigned)(j) * 16u) /* Y0 15:0, H 31:16 */
 #define GSP_3D_SET_CLEAR_RECT_HORIZONTAL     0x0d6cu /* XMIN 15:0, XMAX 31:16 */
 #define GSP_3D_SET_CLEAR_RECT_VERTICAL       0x0d70u /* YMIN 15:0, YMAX 31:16 */
 #define GSP_3D_SET_COLOR_CLEAR_VALUE(i)      (0x0d80u + (unsigned)(i) * 4u)
+#define GSP_3D_SET_WINDOW_OFFSET_X           0x0df8u
+#define GSP_3D_SET_WINDOW_OFFSET_Y           0x0dfcu
+#define GSP_3D_SET_SINGLE_CT_WRITE_CONTROL   0x0f90u /* ENABLE 0:0 */
 #define GSP_3D_SET_SURFACE_CLIP_HORIZONTAL   0x0ff4u
 #define GSP_3D_SET_SURFACE_CLIP_VERTICAL     0x0ff8u
 #define GSP_3D_SET_CT_SELECT                 0x121cu
 #define GSP_3D_SET_ZT_SELECT                 0x1538u /* TARGET_COUNT 0:0 */
+#define GSP_3D_SET_CLEAR_SURFACE_CONTROL     0x10f8u
+#define GSP_3D_SET_RENDER_ENABLE_OVERRIDE    0x1944u
+#define GSP_3D_SET_WINDOW_CLIP_ENABLE        0x194cu
+#define GSP_3D_SET_CT_WRITE(i)               (0x1a00u + (unsigned)(i) * 4u)
 #define GSP_3D_CLEAR_SURFACE                 0x19d0u
 #define GSP_3D_SET_REPORT_SEMAPHORE_A        0x1b00u
 #define GSP_3D_SET_REPORT_SEMAPHORE_B        0x1b04u
@@ -41,6 +50,11 @@
 #define GSP_3D_CT_MEM_LAYOUT_PITCH           (1u << 12)
 #define GSP_3D_CLEAR_RGBA                    (0x3cu) /* R+G+B+A enable */
 #define GSP_3D_CT_SELECT_ONE                 0x1u    /* count=1, target0=0 */
+/* SET_CLEAR_SURFACE_CONTROL: sólo USE_CLEAR_RECT (4:4); sin máscara de stencil,
+ * ni scissor 0 (8:8) ni viewport clip 0 (12:12). */
+#define GSP_3D_CLEAR_CONTROL_RECT_ONLY       (1u << 4)
+#define GSP_3D_RENDER_ALWAYS                 0x1u    /* OVERRIDE_MODE_ALWAYS_RENDER */
+#define GSP_3D_CT_WRITE_RGBA                 0x1111u /* R 0:0, G 4:4, B 8:8, A 12:12 */
 /* clc597.h NVC597_SET_REPORT_SEMAPHORE_D: bit 4 es RELEASE
  * (AFTER_ALL_PRECEEDING_WRITES_COMPLETE) y bits 15:12 son
  * PIPELINE_LOCATION. ALL es 0xF. Con la ubicación a cero el release

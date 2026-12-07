@@ -78,3 +78,23 @@ que ningún SASS los necesitaba. **0.3.75 las vuelve a poner** (pushbuffer de
 Siguiente prueba: `ask di solo hola` tiene que dar `diag matvec_q4k … pesos en
 sysmem: OK` y `… pesos en VRAM … OK`, y no `camino de GPU desactivado`. Después,
 `soso-gfx-demo` (sigue sin probar el clear 3D corregido).
+
+## Prueba con 0.3.75
+
+- **Compute: GO.** `diag matvec_q4k 8x5120 — pesos en sysmem: OK` y `… pesos en
+  VRAM (VA 0x8080000000): OK`, sin RC ni `camino de GPU desactivado`. Las
+  ventanas de shader eran lo que faltaba. Pero es lento: `4000 lanzamientos:
+  media 22488 us, max 260011 us, 1332 pasaron de 2000 us`; `ask` con
+  qwen27-iq3 no acaba 128 tokens en 500 s.
+- **3D: el clear ya no para GR** (el semáforo llega, sin RC), pero no escribe:
+  `3D autoprueba — pixel0=0x00017a02 esperaba 0xff00ff00` (basura de VRAM sin
+  tocar; con el color mal codificado habría salido 0). Dos fallos:
+  1. `SET_COLOR_CLEAR_VALUE` lleva un float por componente (Mesa, nvkms:
+     15/255 → `0x3d70f0f1`) y se mandaba el entero empaquetado.
+  2. Faltaba el estado que nvidia-3d/nvk fijan antes de un clear:
+     `SET_RENDER_ENABLE_OVERRIDE`=ALWAYS, `SET_WINDOW_CLIP_ENABLE`=0,
+     `SET_WINDOW_OFFSET`=0, `SET_VIEWPORT_CLIP(0)` al tamaño del destino,
+     `SET_SINGLE_CT_WRITE_CONTROL` + `SET_CT_WRITE(0)`=RGBA y
+     `SET_CLEAR_SURFACE_CONTROL`=sólo CLEAR_RECT. El candidato principal es el
+     viewport clip: sin él el clear queda recortado a nada.
+  El hostcheck comprueba los floats y los métodos nuevos.

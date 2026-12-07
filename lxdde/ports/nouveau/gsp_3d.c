@@ -50,6 +50,30 @@ typedef char gsp_3d_assert_zt_select[(GSP_3D_SET_ZT_SELECT == 0x1538u) ? 1 : -1]
 typedef char gsp_3d_assert_clear_rect[(GSP_3D_SET_CLEAR_RECT_HORIZONTAL == 0x0d6cu &&
                                        GSP_3D_SET_CLEAR_RECT_VERTICAL == 0x0d70u) ? 1 : -1];
 
+/* SET_COLOR_CLEAR_VALUE lleva un float IEEE por componente (Mesa
+ * `nvc0_clear`, nvkms `HsGetYuv420Black`: 15/255 → 0x3d70f0f1), no el color
+ * empaquetado. Byte UNORM → bits de v/255 sin pasar por la FPU. */
+static uint32_t unorm8_f32_bits(uint32_t v)
+{
+    uint64_t num = v & 0xffu;
+    const uint64_t den = 255u;
+    int e = 0;
+
+    if (num == 0u) {
+        return 0u;
+    }
+    if (num == den) {
+        return 0x3f800000u;
+    }
+    while (num < den) {
+        num <<= 1;
+        e--;
+    }
+    /* Redondeo al más cercano; si la mantisa desborda, la suma sube el exponente. */
+    return ((uint32_t)(127 + e) << 23) +
+           (uint32_t)((((num - den) << 23) + den / 2u) / den);
+}
+
 static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
                            uint64_t rt_va, uint32_t w, uint32_t h,
                            uint32_t pitch, uint32_t rgba, uint64_t sem_va,
@@ -117,6 +141,27 @@ static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_CT_SELECT, 1);
     td_pb_write(c, &pos, GSP_3D_CT_SELECT_ONE);
 
+    /* El estado que nvidia-3d (`nv3dInitChannel`) y nvk fijan antes de
+     * cualquier clear. Sin él el CLEAR_SURFACE de la ROG (0.3.75) señalizaba
+     * sin escribir un solo píxel: el contexto no promete viewport clip,
+     * máscara de escritura ni render enable útiles. */
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_RENDER_ENABLE_OVERRIDE, 1);
+    td_pb_write(c, &pos, GSP_3D_RENDER_ALWAYS);
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_WINDOW_CLIP_ENABLE, 1);
+    td_pb_write(c, &pos, 0u);
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_WINDOW_OFFSET_X, 2);
+    td_pb_write(c, &pos, 0u);
+    td_pb_write(c, &pos, 0u);
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_VIEWPORT_CLIP_HORIZONTAL(0), 2);
+    td_pb_write(c, &pos, (w & 0xffffu) << 16);
+    td_pb_write(c, &pos, (h & 0xffffu) << 16);
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_SINGLE_CT_WRITE_CONTROL, 1);
+    td_pb_write(c, &pos, 1u);
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_CT_WRITE(0), 1);
+    td_pb_write(c, &pos, GSP_3D_CT_WRITE_RGBA);
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_CLEAR_SURFACE_CONTROL, 1);
+    td_pb_write(c, &pos, GSP_3D_CLEAR_CONTROL_RECT_ONLY);
+
     /* El rectángulo de borrado, como `nv3dClearSurface` de NVIDIA: sin él el
      * clear depende de lo que el contexto traiga en CLEAR_RECT. */
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_CLEAR_RECT_HORIZONTAL, 2);
@@ -124,10 +169,11 @@ static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
     td_pb_write(c, &pos, (h & 0xffffu) << 16);
 
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_CLEAR_VALUE(0), 4);
-    td_pb_write(c, &pos, rgba);
-    td_pb_write(c, &pos, rgba);
-    td_pb_write(c, &pos, rgba);
-    td_pb_write(c, &pos, rgba);
+    /* A8B8G8R8: R en 7:0, G 15:8, B 23:16, A 31:24. */
+    td_pb_write(c, &pos, unorm8_f32_bits(rgba));
+    td_pb_write(c, &pos, unorm8_f32_bits(rgba >> 8));
+    td_pb_write(c, &pos, unorm8_f32_bits(rgba >> 16));
+    td_pb_write(c, &pos, unorm8_f32_bits(rgba >> 24));
 
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_REPORT_SEMAPHORE_A, 1);
     td_pb_write(c, &pos, (uint32_t)(sem_va >> 32));
