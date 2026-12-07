@@ -797,23 +797,14 @@ static int check_family_caps(void)
                 cp_amp.chan = &ch;
                 if (gsp_compute_encode_qmd(&cp_amp, (const GspQmdV05 *)&q2,
                                            &off, &len) != 0 ||
-                    len != 48u) {
-                    printf("FALLO: encode QMD Ampere len=%u (esperaba 48: "
-                           "SET_OBJECT+WFI+ventanas+PCAS+PCAS2, SIN invalidar "
-                           "el SKED)\n",
+                    len != 24u) {
+                    printf("FALLO: encode QMD Ampere len=%u (esperaba 24: "
+                           "SET_OBJECT+WFI+PCAS+PCAS2, sin SKED ni ventanas)\n",
                            len);
                     return -1;
                 }
                 {
                     const uint32_t *w = (const uint32_t *)(pb + off);
-                    uint32_t win_shared =
-                        (NVC56F_DMA_INCR_OPCODE_VALUE << 29) | (2u << 16) |
-                        (1u << 13) |
-                        ((NVC7C0_SET_SHADER_SHARED_MEMORY_WINDOW_A >> 2) & 0xfffu);
-                    uint32_t win_local =
-                        (NVC56F_DMA_INCR_OPCODE_VALUE << 29) | (2u << 16) |
-                        (1u << 13) |
-                        ((NVC7C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A >> 2) & 0xfffu);
                     uint32_t pcas_a =
                         (NVC56F_DMA_INCR_OPCODE_VALUE << 29) | (1u << 16) |
                         (1u << 13) | ((NVC7C0_SEND_PCAS_A >> 2) & 0xfffu);
@@ -824,25 +815,16 @@ static int check_family_caps(void)
                         (1u << 13) |
                         ((NVC7C0_SEND_SIGNALING_PCAS2_B >> 2) & 0xfffu);
 
-                    if (w[3] != win_shared ||
-                        w[4] != 0u || w[5] != NVC7C0_SHADER_SHARED_WINDOW ||
-                        w[6] != win_local || w[7] != 0u ||
-                        w[8] != NVC7C0_SHADER_LOCAL_WINDOW) {
-                        printf("FALLO: preámbulo Ampere de ventanas "
-                               "%08x %08x %08x %08x %08x %08x\n",
-                               w[3], w[4], w[5], w[6], w[7], w[8]);
-                        return -1;
-                    }
-                    if (w[9] != pcas_a) {
+                    if (w[3] != pcas_a) {
                         printf("FALLO: SEND_PCAS_A Ampere hdr=%08x "
-                               "(esperaba 0x%08x, sin SET_QMD_VERSION ni "
-                               "INVALIDATE_SKED_CACHES)\n",
-                               w[9], pcas_a);
+                               "(esperaba 0x%08x, sin SET_QMD_VERSION, sin SKED "
+                               "ni ventanas)\n",
+                               w[3], pcas_a);
                         return -1;
                     }
-                    if (w[11] != pcas2) {
+                    if (w[5] != pcas2) {
                         printf("FALLO: Ampere debe cerrar con SEND_SIGNALING_PCAS2_B "
-                               "(INVALIDATE_COPY_SCHEDULE), hdr=%08x\n", w[11]);
+                               "(INVALIDATE_COPY_SCHEDULE), hdr=%08x\n", w[5]);
                         return -1;
                     }
                 }
