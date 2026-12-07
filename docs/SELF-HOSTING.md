@@ -12,8 +12,40 @@ Tres caminos distintos (no mezclarlos):
 | `soso-forja local` | Planifica unidades por hash (`/var/forja-cache`); **no** compila. |
 | `soso-forja build-local` / `all-local` | Copia artefactos ya hechos en `/var/forja-out` y opcionalmente `soso-update`. |
 | `soso-forja sync\|build\|all --host IP` | Sube fuentes al servidor host (`soso-forja-server`); el build corre en un árbol aislado (`target/forja-work`). Un HTTP 4xx/5xx no se anuncia como éxito; un fallo de `aplicar` no hace `halt`. |
+| `soso-forja pull\|bucle --host IP` | Baja la release **ya construida en el host** a staging y, `bucle`, la arma y reinicia. |
 
 `soso-forja all --host 10.0.2.2 --token …` + revert del shim. Token: `SOSO_FORJA_TOKEN` (Bearer en POST y GET); obligatorio si `SOSO_FORJA_BIND` no es loopback (`127.0.0.1`/`::1`/`localhost`). Cliente: `--token`. `SOSO_FORJA_RELEASE=hola-std` compila solo ese binario y entrega el ELF como pack con `X-Forja-Build-Id`. Demo B3: `soso-forja write-hola --msg …` + `all --host 10.0.2.2 --token …` aplica `/bin/hola-std` sin halt (`cargo xtask test -- --guest sys --only forja`).
+
+### Bucle por red (sin USB ni imagen)
+
+Cuando el cambio está en el kernel y el host ya sabe compilarlo, el viaje no
+tiene por qué pasar por `cargo xtask mkfs` ni por flashear un USB:
+
+```bash
+# host
+cargo xtask lx-build && cargo xtask release      # deja target/release-soso/v<VER>/
+cd target/release-soso/v<VER> && python3 -m http.server 8000 --bind 0.0.0.0
+
+# placa (SSH)
+soso-forja pull  --host 192.168.68.119 --port 8000          # primera vez, con --pack
+soso-forja bucle --host 192.168.68.119 --port 8000          # cada vuelta
+```
+
+`pull` escribe `/manifest.txt` y `/kernel-x86_64` en `/var/actualiza-prueba` y,
+sólo la primera vez o con `--pack`, el `rootfs.pack`: son cientos de MB y en un
+bucle de kernel cambia como mucho una entrada pequeña. Por eso el cuerpo se
+vuelca a disco según llega —no se carga en un `Vec`— y `pull` avisa cada 8 MiB.
+
+`bucle` es `pull` + `soso-update aplicar --local --forzar` + reinicio. Tiene que
+**reiniciar**: `aplicar` sólo arma la pareja y la aplica el kernel en el arranque
+siguiente, así que un `halt` dejaría la placa apagada hasta que alguien pulsara
+el botón. `--forzar` es por el bucle mismo: sin cambio de día ni de versión,
+`decidir` no puede saber cuál de los dos builds es más nuevo. Lo que no cambia
+no se reescribe — los pendientes salen de comparar tamaños y sha256 con lo
+instalado, no de `--forzar`.
+
+El primer `soso-forja` con `pull` tiene que llegar por OTA normal (una release
+publicada), porque la placa no lo tiene todavía.
 
 ### El recibo: qué liga las fuentes con el artefacto
 

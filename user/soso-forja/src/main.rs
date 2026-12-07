@@ -119,6 +119,118 @@ fn auth_hdr(token: Option<&str>) -> String {
     }
 }
 
+/// GET cuyo cuerpo se vuelca a un fichero según llega.
+///
+/// `rootfs.pack` son cientos de MB: leerlo entero en un `Vec` antes de
+/// escribirlo (lo que hace `http_req`) pide el doble por la duplicación del
+/// vector y deja la sesión muda varios minutos. Aquí se escribe por trozos y se
+/// avisa cada 8 MiB, para que la orden no parezca colgada.
+fn http_get_a_fichero(
+    ip: [u8; 4],
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    dst: &str,
+) -> Result<u64, &'static str> {
+    let addr = sys::sock_addr(ip[0], ip[1], ip[2], ip[3], port);
+    let fd = sys::tcp_connect(&addr, 30_000);
+    if fd < 0 {
+        return Err("connect");
+    }
+    let auth = auth_hdr(token);
+    let req = format!("GET {path} HTTP/1.1\r\nHost: forja\r\n{auth}Connection: close\r\n\r\n");
+    if sys::write_all(fd as u64, req.as_bytes()).is_err() {
+        sys::close(fd as u64);
+        return Err("write");
+    }
+    // **O_APPEND y no O_TRUNC**, y borrando antes: es la única forma de que el
+    // fichero lo lleve `StreamWrite`, que vuelca a sosofs cada 256 KiB. Sin
+    // O_APPEND, un fichero nuevo entra en `fcache` (`WriteBuf`) y el kernel se
+    // queda con **todo** el contenido en el montón hasta 256 MiB —un umbral
+    // que está así porque el `.rmeta` de `core` necesita acceso aleatorio—.
+    // Con los 778 MB del `rootfs.pack` el `Vec` dobla de 173 a 346 MiB y el
+    // kernel muere con «memory allocation of 362807296 bytes failed» (QEMU,
+    // 2026-12-07). Borrar primero evita que O_APPEND añada a un pack viejo.
+    let _ = sys::unlink(dst);
+    let out = sys::open(dst, abi::O_WRONLY | abi::O_CREAT | abi::O_APPEND);
+    if out < 0 {
+        sys::close(fd as u64);
+        return Err("crear destino");
+    }
+    let mut hdr: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 16384];
+    let mut total = 0u64;
+    let mut avisado = 0u64;
+    let mut cuerpo = false;
+    let mut fallo: Option<&'static str> = None;
+    loop {
+        let n = sys::read(fd as u64, &mut buf);
+        if n < 0 {
+            fallo = Some("read");
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let trozo = &buf[..n as usize];
+        if !cuerpo {
+            // El separador puede caer entre dos lecturas, así que la cabecera
+            // se acumula aquí y no se busca en el trozo suelto.
+            if hdr.len() + trozo.len() > 64 * 1024 {
+                fallo = Some("cabecera");
+                break;
+            }
+            hdr.extend_from_slice(trozo);
+            let Some(sep) = hdr.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let Ok(headers) = core::str::from_utf8(&hdr[..sep]) else {
+                fallo = Some("parse");
+                break;
+            };
+            let status = headers
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if !(200..300).contains(&status) {
+                fallo = Some("http");
+                break;
+            }
+            cuerpo = true;
+            // `to_vec` para soltar el préstamo sobre `hdr` antes de seguir.
+            let resto = hdr[sep + 4..].to_vec();
+            if !resto.is_empty() {
+                if sys::write_all(out as u64, &resto).is_err() {
+                    fallo = Some("write");
+                    break;
+                }
+                total += resto.len() as u64;
+            }
+            continue;
+        }
+        if sys::write_all(out as u64, trozo).is_err() {
+            fallo = Some("write");
+            break;
+        }
+        total += trozo.len() as u64;
+        if total - avisado >= 8 * 1024 * 1024 {
+            println!("forja: {path}: {total} B");
+            avisado = total;
+        }
+    }
+    sys::close(fd as u64);
+    sys::close(out as u64);
+    if let Some(e) = fallo {
+        return Err(e);
+    }
+    if !cuerpo {
+        return Err("parse");
+    }
+    Ok(total)
+}
+
 fn http_req(
     ip: [u8; 4],
     port: u16,
@@ -523,6 +635,80 @@ fn cmd_build_local() -> u8 {
     0
 }
 
+/// Descarga los artefactos de una release del host a staging (bucle por red).
+///
+/// Es el relevo de `build-local` cuando el build ya se hizo en el host: no hace
+/// falta `/src/soso` ni `cargo xtask release && cargo xtask forja-out && cargo
+/// xtask mkfs` para cada prueba.
+///
+/// `rootfs.pack` sólo se pide si falta o con `--pack`: en un bucle que toca el
+/// kernel cambia —como mucho— una entrada pequeña, y son cientos de MB. Lo que
+/// llega se escribe en staging, así que un fichero cortado no se aplica: el
+/// manifiesto declara tamaño y sha256 de cada entrada.
+fn cmd_pull(ip: [u8; 4], port: u16, token: Option<&str>, pack: bool) -> u8 {
+    let _ = sys::mkdir(STAGING);
+    let manifest = match http_get(ip, port, "/manifest.txt", token) {
+        Ok(m) if !m.is_empty() => m,
+        _ => {
+            println!("forja: pull: el host no sirvió /manifest.txt");
+            return 1;
+        }
+    };
+    if escribir(&format!("{STAGING}/manifest.txt"), &manifest).is_err() {
+        println!("forja: pull: no pude escribir {STAGING}/manifest.txt");
+        return 1;
+    }
+    let mut version = "";
+    for linea in core::str::from_utf8(&manifest).unwrap_or("").lines() {
+        if let Some(v) = linea.strip_prefix("version=") {
+            version = v;
+            break;
+        }
+    }
+    println!(
+        "forja: pull: manifest.txt {} B (versión {version})",
+        manifest.len()
+    );
+
+    let kernel = format!("{STAGING}/kernel-x86_64");
+    match http_get_a_fichero(ip, port, "/kernel-x86_64", token, &kernel) {
+        Ok(n) if n > 0 => println!("forja: pull: kernel-x86_64 {n} B"),
+        Ok(_) => {
+            println!("forja: pull: /kernel-x86_64 llegó vacío");
+            return 1;
+        }
+        Err(e) => {
+            println!("forja: pull: /kernel-x86_64: {e}");
+            return 1;
+        }
+    }
+
+    let pack_dst = format!("{STAGING}/rootfs.pack");
+    let mut st = abi::Stat::default();
+    let hay_pack = sys::stat(&pack_dst, &mut st) >= 0 && st.size > 0;
+    if pack || !hay_pack {
+        let porque = if hay_pack { "pedido --pack" } else { "primera vez" };
+        println!("forja: pull: rootfs.pack ({porque})");
+        match http_get_a_fichero(ip, port, "/rootfs.pack", token, &pack_dst) {
+            Ok(n) if n > 0 => println!("forja: pull: rootfs.pack {n} B"),
+            Ok(_) => {
+                println!("forja: pull: /rootfs.pack llegó vacío");
+                return 1;
+            }
+            Err(e) => {
+                println!("forja: pull: /rootfs.pack: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!(
+            "forja: pull: rootfs.pack ya está en {STAGING} ({} B; --pack para recargarlo)",
+            st.size
+        );
+    }
+    0
+}
+
 /// Reescribe `hola-std` en el guest (sosh interpreta `>` y no sirve `echo ->`).
 fn cmd_write_hola(msg: &str) -> u8 {
     if msg.is_empty() || msg.len() > 80 || msg.bytes().any(|b| b < b' ' || b == b'"') {
@@ -573,20 +759,36 @@ fn cmd_apply_or_install() -> u8 {
     if pack_es_elf() {
         cmd_apply_bin()
     } else {
-        cmd_install()
+        cmd_install(false, false)
     }
 }
 
-fn cmd_install() -> u8 {
-    let pid = sys::spawn("/bin/soso-update", "aplicar --local /var/actualiza-prueba");
+/// Arma la pareja de staging y deja la máquina en el arranque siguiente.
+///
+/// `reiniciar` la usa el bucle por red (la actualización se aplica **al
+/// arrancar**, así que sin reinicio no hay nada que probar y una placa remota
+/// apagada no se puede volver a encender). `forzar` es para las vueltas de un
+/// bucle con la misma versión: el día no cambia y `decidir` no puede saber cuál
+/// de los dos builds es más nuevo.
+fn cmd_install(reiniciar: bool, forzar: bool) -> u8 {
+    let mut orden = String::from("aplicar --local /var/actualiza-prueba");
+    if forzar {
+        orden.push_str(" --forzar");
+    }
+    let pid = sys::spawn("/bin/soso-update", &orden);
     if pid < 0 {
         println!("forja: soso-update falló ({pid})");
         return 1;
     }
     match sys::wait() {
         Ok((_, 0)) => {
-            println!("forja: reiniciando…");
-            sys::halt();
+            if reiniciar {
+                println!("forja: armada; reiniciando");
+                sys::reboot();
+            } else {
+                println!("forja: reiniciando…");
+                sys::halt();
+            }
             0
         }
         Ok((_, code)) => {
@@ -617,9 +819,11 @@ fn main(args: &[String]) -> u8 {
     let mut cmd = "help";
     let mut msg = "hola-astra-B3-guest";
     let mut token: Option<&str> = None;
+    let mut pack = false;
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(tok) = it.next() {
         match tok {
+            "--pack" => pack = true,
             "--host" => {
                 if let Some(h) = it.next() {
                     if let Some(p) = parse_ip(h) {
@@ -650,8 +854,15 @@ fn main(args: &[String]) -> u8 {
         "sync" => cmd_sync(ip, port, token),
         "build" => cmd_build(ip, port, token),
         "build-local" => cmd_build_local(),
+        "pull" => cmd_pull(ip, port, token, pack),
+        "bucle" => {
+            if cmd_pull(ip, port, token, pack) != 0 {
+                return 1;
+            }
+            cmd_install(true, true)
+        }
         "apply" => cmd_apply_bin(),
-        "install" => cmd_install(),
+        "install" => cmd_install(false, false),
         "local" => cmd_local(),
         "all" => {
             if cmd_sync(ip, port, token) != 0 || cmd_build(ip, port, token) != 0 {
@@ -663,10 +874,10 @@ fn main(args: &[String]) -> u8 {
             if cmd_build_local() != 0 {
                 return 1;
             }
-            cmd_install()
+            cmd_install(false, false)
         }
         _ => {
-            println!("uso: soso-forja write-hola|sync|build|apply|build-local|install|all|all-local|local [--host IP] [--port N] [--msg TEXTO] [--token T]");
+            println!("uso: soso-forja write-hola|sync|build|apply|build-local|install|all|all-local|pull|bucle|local [--host IP] [--port N] [--pack] [--msg TEXTO] [--token T]");
             2
         }
     }
