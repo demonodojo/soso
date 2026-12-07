@@ -55,6 +55,8 @@ static int pramin_set_window(uint64_t addr)
 
     gsp_mmio_wr32(reg, win);
     rb = gsp_mmio_rd32(reg);
+    lx_printk("nouveau-lx: PRAMIN set window addr=0x%llx base=0x%llx win=0x%08x rb=0x%08x offmask=0x%llx\n",
+              (unsigned long long)addr, (unsigned long long)base, win, rb, (unsigned long long)pramin_align_mask());
     if (gsp_mmio_pri_error(rb)) {
         lx_printk("nouveau-lx: PRAMIN ventana 0x%08x → readback 0x%08x "
                   "(SCPM o registro muerto)\n", win, rb);
