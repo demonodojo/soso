@@ -641,10 +641,13 @@ fn cmd_build_local() -> u8 {
 /// falta `/src/soso` ni `cargo xtask release && cargo xtask forja-out && cargo
 /// xtask mkfs` para cada prueba.
 ///
-/// `rootfs.pack` sólo se pide si falta o con `--pack`: en un bucle que toca el
-/// kernel cambia —como mucho— una entrada pequeña, y son cientos de MB. Lo que
-/// llega se escribe en staging, así que un fichero cortado no se aplica: el
-/// manifiesto declara tamaño y sha256 de cada entrada.
+/// `rootfs.pack` sólo se pide si falta, si no mide lo que dice el manifiesto o
+/// con `--pack`: en un bucle que toca el kernel cambia —como mucho— una entrada
+/// pequeña, y son cientos de MB. Lo que llega se escribe en staging, así que un
+/// fichero cortado no se aplica: el manifiesto declara tamaño y sha256 de cada
+/// entrada. El tamaño se compara porque un pack de una prueba anterior sigue
+/// existiendo y mide otra cosa (472 MB de 0.3.67 en el ROG con la 0.3.68
+/// esperando 778 MB, 2026-12-07).
 fn cmd_pull(ip: [u8; 4], port: u16, token: Option<&str>, pack: bool) -> u8 {
     let _ = sys::mkdir(STAGING);
     let manifest = match http_get(ip, port, "/manifest.txt", token) {
@@ -658,8 +661,9 @@ fn cmd_pull(ip: [u8; 4], port: u16, token: Option<&str>, pack: bool) -> u8 {
         println!("forja: pull: no pude escribir {STAGING}/manifest.txt");
         return 1;
     }
+    let texto = core::str::from_utf8(&manifest).unwrap_or("");
     let mut version = "";
-    for linea in core::str::from_utf8(&manifest).unwrap_or("").lines() {
+    for linea in texto.lines() {
         if let Some(v) = linea.strip_prefix("version=") {
             version = v;
             break;
@@ -672,7 +676,13 @@ fn cmd_pull(ip: [u8; 4], port: u16, token: Option<&str>, pack: bool) -> u8 {
 
     let kernel = format!("{STAGING}/kernel-x86_64");
     match http_get_a_fichero(ip, port, "/kernel-x86_64", token, &kernel) {
-        Ok(n) if n > 0 => println!("forja: pull: kernel-x86_64 {n} B"),
+        Ok(n) if n > 0 => match tamano_en_manifiesto(texto, "kernel") {
+            Some(esperado) if esperado != n => {
+                println!("forja: pull: kernel-x86_64 llegó con {n} B y el manifiesto pide {esperado} B");
+                return 1;
+            }
+            _ => println!("forja: pull: kernel-x86_64 {n} B"),
+        },
         Ok(_) => {
             println!("forja: pull: /kernel-x86_64 llegó vacío");
             return 1;
@@ -684,13 +694,27 @@ fn cmd_pull(ip: [u8; 4], port: u16, token: Option<&str>, pack: bool) -> u8 {
     }
 
     let pack_dst = format!("{STAGING}/rootfs.pack");
+    let esperado = tamano_en_manifiesto(texto, "pack");
     let mut st = abi::Stat::default();
     let hay_pack = sys::stat(&pack_dst, &mut st) >= 0 && st.size > 0;
-    if pack || !hay_pack {
-        let porque = if hay_pack { "pedido --pack" } else { "primera vez" };
+    let al_dia = hay_pack && esperado.map_or(true, |n| n == st.size);
+    if pack || !al_dia {
+        let porque = if !hay_pack {
+            "primera vez"
+        } else if pack {
+            "pedido --pack"
+        } else {
+            "no mide lo que pide el manifiesto"
+        };
         println!("forja: pull: rootfs.pack ({porque})");
         match http_get_a_fichero(ip, port, "/rootfs.pack", token, &pack_dst) {
-            Ok(n) if n > 0 => println!("forja: pull: rootfs.pack {n} B"),
+            Ok(n) if n > 0 => match esperado {
+                Some(e) if e != n => {
+                    println!("forja: pull: rootfs.pack llegó con {n} B y el manifiesto pide {e} B; no se aplicará");
+                    return 1;
+                }
+                _ => println!("forja: pull: rootfs.pack {n} B"),
+            },
             Ok(_) => {
                 println!("forja: pull: /rootfs.pack llegó vacío");
                 return 1;
@@ -702,11 +726,35 @@ fn cmd_pull(ip: [u8; 4], port: u16, token: Option<&str>, pack: bool) -> u8 {
         }
     } else {
         println!(
-            "forja: pull: rootfs.pack ya está en {STAGING} ({} B; --pack para recargarlo)",
+            "forja: pull: rootfs.pack ya está en {STAGING} ({} B, coincide con el manifiesto; --pack para recargarlo)",
             st.size
         );
     }
     0
+}
+
+/// Tamaño que el manifiesto declara para `clave` (`pack`, `kernel`).
+///
+/// La línea es `<clave> <sha256> <tamaño>`. Es la única referencia fiable para
+/// saber si un artefacto ya descargado sirve: que el fichero exista no dice nada
+/// de su versión.
+fn tamano_en_manifiesto(manifest: &str, clave: &str) -> Option<u64> {
+    for linea in manifest.lines() {
+        let Some(resto) = linea.strip_prefix(clave) else {
+            continue;
+        };
+        if !resto.starts_with(' ') {
+            continue;
+        }
+        let mut campos = resto.split_whitespace();
+        let (Some(_sha), Some(tam)) = (campos.next(), campos.next()) else {
+            continue;
+        };
+        if let Ok(n) = tam.parse::<u64>() {
+            return Some(n);
+        }
+    }
+    None
 }
 
 /// Reescribe `hola-std` en el guest (sosh interpreta `>` y no sirve `echo ->`).
