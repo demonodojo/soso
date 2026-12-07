@@ -3121,7 +3121,57 @@ static int check_3d_encode(void)
             return -1;
         }
     }
-    printf("OK: pushbuffer 3D CLEAR_SURFACE (cls Blackwell 0x%04x, semáforo 0x%x)\n",
+    /* El arreglo de la ROG (2026-12-07): con layout PITCH, WIDTH es el pitch en
+     * bytes (256 para 64 px A8B8G8R8), no el ancho en píxeles; ARRAY_PITCH va a
+     * 0, la zeta apagada y el rectángulo de borrado puesto. Con WIDTH=64 la
+     * GA107 contestaba al CLEAR_SURFACE con DATA_ERROR y paraba GR. */
+    {
+        static const struct { unsigned mthd; uint32_t want; const char *name; } esp[] = {
+            { GSP_3D_SET_COLOR_TARGET_WIDTH(0), 256u, "COLOR_TARGET_WIDTH (pitch en bytes)" },
+            { GSP_3D_SET_COLOR_TARGET_ARRAY_PITCH(0), 0u, "COLOR_TARGET_ARRAY_PITCH" },
+            { GSP_3D_SET_ZT_SELECT, 0u, "ZT_SELECT" },
+            { GSP_3D_SET_CLEAR_RECT_HORIZONTAL, 64u << 16, "CLEAR_RECT_HORIZONTAL" },
+            { GSP_3D_SET_CLEAR_RECT_VERTICAL, 64u << 16, "CLEAR_RECT_VERTICAL" },
+        };
+        unsigned k;
+
+        for (k = 0; k < sizeof(esp) / sizeof(esp[0]); k++) {
+            unsigned i;
+            int visto = 0;
+
+            for (i = 0; i + 8 <= (unsigned)sizeof(pb) && !visto; i += 4) {
+                uint32_t hdr;
+                uint32_t cnt;
+                uint32_t j;
+
+                memcpy(&hdr, pb + i, 4);
+                if (hdr == 0u || (hdr >> 29) != 1u) {
+                    continue; /* sólo métodos INC con datos detrás */
+                }
+                cnt = (hdr >> 16) & 0x1fffu;
+                for (j = 0; j < cnt && i + 4 + 4 * j + 4 <= (unsigned)sizeof(pb); j++) {
+                    if ((((hdr & 0xfffu) + j) & 0xfffu) == ((esp[k].mthd >> 2) & 0xfffu)) {
+                        uint32_t d;
+
+                        memcpy(&d, pb + i + 4 + 4 * j, 4);
+                        if (d != esp[k].want) {
+                            printf("FALLO: clear 3D %s = 0x%x (esperaba 0x%x)\n",
+                                   esp[k].name, d, esp[k].want);
+                            return -1;
+                        }
+                        visto = 1;
+                    }
+                }
+            }
+            if (!visto) {
+                printf("FALLO: el clear 3D no programa %s (0x%04x)\n", esp[k].name,
+                       esp[k].mthd);
+                return -1;
+            }
+        }
+    }
+    printf("OK: pushbuffer 3D CLEAR_SURFACE (cls Blackwell 0x%04x, semáforo 0x%x, "
+           "pitch en WIDTH, sin zeta, CLEAR_RECT)\n",
            BLACKWELL_3D_B, GSP_3D_REPORT_RELEASE_WRITES);
     return 0;
 }

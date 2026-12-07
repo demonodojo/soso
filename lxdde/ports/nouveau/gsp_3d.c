@@ -46,6 +46,9 @@ static void td_pb_set_object(struct gsp_chan *c, unsigned *pos, unsigned subc,
 typedef char gsp_3d_assert_clear_surface
     [(GSP_3D_CLEAR_SURFACE == 0x19d0u) ? 1 : -1];
 typedef char gsp_3d_assert_set_ct[(GSP_3D_SET_CT_SELECT == 0x121cu) ? 1 : -1];
+typedef char gsp_3d_assert_zt_select[(GSP_3D_SET_ZT_SELECT == 0x1538u) ? 1 : -1];
+typedef char gsp_3d_assert_clear_rect[(GSP_3D_SET_CLEAR_RECT_HORIZONTAL == 0x0d6cu &&
+                                       GSP_3D_SET_CLEAR_RECT_VERTICAL == 0x0d70u) ? 1 : -1];
 
 static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
                            uint64_t rt_va, uint32_t w, uint32_t h,
@@ -77,8 +80,14 @@ static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
     td_pb_write(c, &pos, (uint32_t)(rt_va >> 32) & 0xffu);
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_TARGET_B(j), 1);
     td_pb_write(c, &pos, (uint32_t)rt_va);
+    /* Con el layout PITCH, WIDTH es el pitch **en bytes**, no el ancho en
+     * píxeles (Mesa `nvc0_validate_fb`: `PUSH_DATA(push, mt->level[0].pitch)`
+     * en la rama lineal). Con 64 aquí la fila de 64 píxeles × 4 B no cabía en
+     * su pitch y la GA107 rechazaba el CLEAR_SURFACE con DATA_ERROR (ROG,
+     * 2026-12-07: 0x400704=0x19d0 subc 0, 0x400110=0xf), que dejaba GR parado
+     * y con él el compute del mismo canal. */
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_TARGET_WIDTH(j), 1);
-    td_pb_write(c, &pos, w);
+    td_pb_write(c, &pos, pitch);
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_TARGET_HEIGHT(j), 1);
     td_pb_write(c, &pos, h);
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_TARGET_FORMAT(j), 1);
@@ -90,8 +99,15 @@ static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
 
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_TARGET_THIRD_DIM(j), 1);
     td_pb_write(c, &pos, 1u);
+    /* Una sola capa: sin pitch entre capas (Mesa pone 0 en la rama lineal). */
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_TARGET_ARRAY_PITCH(j), 1);
-    td_pb_write(c, &pos, pitch);
+    td_pb_write(c, &pos, 0u);
+
+    /* Sin zeta: el estado por defecto del contexto no promete que esté
+     * apagado, y nvidia-3d lo apaga antes de cualquier dibujo
+     * (`_nv3dInitChannel`: SET_ZT_SELECT con TARGET_COUNT 0). */
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_ZT_SELECT, 1);
+    td_pb_write(c, &pos, 0u);
 
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_SURFACE_CLIP_HORIZONTAL, 1);
     td_pb_write(c, &pos, w << 16);
@@ -100,6 +116,12 @@ static int encode_clear_pb(struct gsp_chan *c, uint32_t threed_cls,
 
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_CT_SELECT, 1);
     td_pb_write(c, &pos, GSP_3D_CT_SELECT_ONE);
+
+    /* El rectángulo de borrado, como `nv3dClearSurface` de NVIDIA: sin él el
+     * clear depende de lo que el contexto traiga en CLEAR_RECT. */
+    td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_CLEAR_RECT_HORIZONTAL, 2);
+    td_pb_write(c, &pos, (w & 0xffffu) << 16);
+    td_pb_write(c, &pos, (h & 0xffffu) << 16);
 
     td_pb_method(c, &pos, GSP_3D_SUBCHANNEL, GSP_3D_SET_COLOR_CLEAR_VALUE(0), 4);
     td_pb_write(c, &pos, rgba);

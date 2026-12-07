@@ -1073,13 +1073,19 @@ static int run_compute_stage(void)
         gsp_chan_fini(&g_chan_gr);
         return -1;
     }
+    /* El 3D se reserva pero su autoprueba NO se lanza en el arranque, por la
+     * misma razón que el QMD de abajo. El 3D comparte canal con el compute y
+     * un error de GR no se queda en el canal: para el motor. En la ROG
+     * (GA107, 2026-12-07) el CLEAR_SURFACE de la autoprueba dio DATA_ERROR
+     * (0x400704=0x19d0, subcanal 0) y dejó GR parado sin RC durante minutos;
+     * el primer matvec se quedaba detrás y llegaba un GR_CLASS_ERROR part=233
+     * que parecía del compute. Meses de cambios en el preámbulo de compute
+     * perseguían a ese fantasma. El 3D se prueba bajo demanda (`GCLR3`,
+     * `soso-gfx-demo`), después de que el compute haya dicho lo suyo. */
     if (gsp_3d_init(&g_vmm.rm, &g_chan_gr, &g_3d) == 0) {
         g_3d_ready = 1;
-        if (gsp_3d_h1_selftest() == 0) {
-            lx_printk("nouveau-lx: 3D clear verificado (H1 GO)\n");
-        } else {
-            lx_printk("nouveau-lx: 3D clear falló en autoprueba (compute sigue)\n");
-        }
+        lx_printk("nouveau-lx: 3D listo sin autoprueba de arranque (se prueba "
+                  "con GCLR3 / soso-gfx-demo)\n");
     } else {
         lx_printk("nouveau-lx: sin objeto 3D persistente (compute sigue)\n");
     }
@@ -1749,10 +1755,34 @@ int lx_nouveau_3d_ready(void)
     return threed_usable();
 }
 
+/* La autoprueba H1 corre con el primer clear que se pide, no en el arranque
+ * (ver `run_compute_stage`). Si falla, el 3D se apaga: otro CLEAR_SURFACE roto
+ * volvería a parar GR, y con él el compute del mismo canal. */
+static int g_3d_probado; /* 0 sin probar, 1 bien, -1 falló */
+
+static int threed_probar_una_vez(void)
+{
+    if (g_3d_probado == 0) {
+        if (gsp_3d_h1_selftest() == 0) {
+            g_3d_probado = 1;
+            lx_printk("nouveau-lx: 3D clear verificado (H1 GO)\n");
+        } else {
+            g_3d_probado = -1;
+            g_3d_ready = 0;
+            lx_printk("nouveau-lx: 3D clear falló en autoprueba — 3D desactivado "
+                      "(si GR quedó parado, el compute del mismo canal también)\n");
+        }
+    }
+    return g_3d_probado > 0 ? 0 : -1;
+}
+
 int lx_nouveau_3d_clear(uint64_t rt_va, unsigned width, unsigned height,
                         unsigned pitch, uint32_t rgba)
 {
     if (!threed_usable() || !rt_va || !width || !height || !pitch) {
+        return -1;
+    }
+    if (threed_probar_una_vez() != 0) {
         return -1;
     }
     if (gsp_3d_clear(&g_3d, rt_va, width, height, pitch, rgba) != 0) {

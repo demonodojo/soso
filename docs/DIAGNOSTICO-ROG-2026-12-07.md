@@ -1,0 +1,59 @@
+# Diagnóstico ROG 2026-12-07 — el GR_CLASS_ERROR era el clear 3D
+
+Placa: ROG con GA107 (`10de:249c`), soso 0.3.73 (`296ddf7fe`), arranque desde
+disco instalado. Compute `0xc7c0`, 3D `0xc797`, los dos sobre el canal
+`0xf1f00001` (chid 2).
+
+## Qué se vio
+
+- Al arrancar no se lanza compute, pero sí la autoprueba 3D:
+  `3D — semáforo no llegó a 1 en 5000 ms (vale 0)` y
+  `3D clear falló en autoprueba (compute sigue)`. El PBDMA leyó el pushbuffer
+  entero (`USERD GPGet=1`, `Get=Put=0x200282a0`) y no hubo RC.
+- `ask di solo hola` por SSH → `probe matvec sin GPU`. En el log:
+  `matvec-res — el QMD no señalizó en 2000 ms`, NOCAT `GR_STATUS` y
+  `GEN EXCP / PBDMA_HANG_DURING_HTE`, y luego
+  `rc: engn=1 chid=2 type=69 (GR_CLASS_ERROR) scope=1 part=233`.
+
+## Los registros del RC
+
+| Registro | Valor | Lectura |
+|---|---|---|
+| `0x400100` | `0x00100000` | bit 20: DATA_ERROR (`gf100_gr_intr`) |
+| `0x400704` | `0x000019d0` | método `0x19d0`, **subcanal 0** |
+| `0x400708` | `0x0000003c` | dato: R+G+B+A |
+| `0x400110` | `0x0000000f` | código del error (la tabla `nv50_data_error_names` no vale para Ampere) |
+
+`0x19d0` es `NVC797_CLEAR_SURFACE` (`clc797.h`, 570.144). El subcanal 0 es el
+objeto 3D; el compute va en el 1. **El error es del clear de la autoprueba 3D**,
+no del QMD. GR se quedó parado desde el arranque y el matvec, en el mismo
+canal, sólo destapó el RC.
+
+Consecuencia: los cambios del preámbulo de compute del 2026-12-05/07 (quitar
+`INVALIDATE_SKED_CACHES` y las ventanas de shader) se decidieron sobre pruebas
+que no medían el compute.
+
+## Causa probable del DATA_ERROR
+
+Con `SET_COLOR_TARGET_MEMORY` en layout PITCH, `SET_COLOR_TARGET_WIDTH` es el
+**pitch en bytes** (Mesa `nvc0_validate_fb`, rama lineal). `gsp_3d.c` ponía el
+ancho en píxeles (64 en vez de 256) y el pitch en `ARRAY_PITCH`. Además no
+apagaba la zeta (`SET_ZT_SELECT`) ni ponía `SET_CLEAR_RECT_*`, que
+`nvidia-3d` sí programa antes de un clear.
+
+## Cambios (0.3.74)
+
+1. La autoprueba 3D ya no corre en el arranque: se lanza con el primer clear
+   que se pida (`GCLR3`, `soso-gfx-demo`). Si falla, el 3D se desactiva.
+2. Clear 3D: `WIDTH` = pitch en bytes, `ARRAY_PITCH` = 0, `SET_ZT_SELECT` = 0
+   y `SET_CLEAR_RECT_HORIZONTAL/VERTICAL`. El hostcheck lo comprueba.
+3. Comentario de `gsp_compute.c` corregido.
+
+## Qué mirar en la siguiente prueba de placa
+
+1. Tras arrancar, `ask di solo hola`. Si el compute funciona, sale sin
+   `probe matvec sin GPU`; si no, el RC que llegue ya es del compute de
+   verdad: decodificar `0x400704` (mthd = `& 0x3ffc`, subc = bits 18:16).
+2. Después, `soso-gfx-demo`: tiene que salir `3D clear verificado (H1 GO)`.
+   Si sale el fallo, el 3D queda desactivado y el compute probablemente parado
+   hasta reiniciar.

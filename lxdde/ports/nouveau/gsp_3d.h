@@ -24,10 +24,13 @@
 #define GSP_3D_SET_COLOR_TARGET_MEMORY(j)    (0x0814u + (unsigned)(j) * 64u)
 #define GSP_3D_SET_COLOR_TARGET_THIRD_DIM(j) (0x0818u + (unsigned)(j) * 64u)
 #define GSP_3D_SET_COLOR_TARGET_ARRAY_PITCH(j) (0x081cu + (unsigned)(j) * 64u)
+#define GSP_3D_SET_CLEAR_RECT_HORIZONTAL     0x0d6cu /* XMIN 15:0, XMAX 31:16 */
+#define GSP_3D_SET_CLEAR_RECT_VERTICAL       0x0d70u /* YMIN 15:0, YMAX 31:16 */
 #define GSP_3D_SET_COLOR_CLEAR_VALUE(i)      (0x0d80u + (unsigned)(i) * 4u)
 #define GSP_3D_SET_SURFACE_CLIP_HORIZONTAL   0x0ff4u
 #define GSP_3D_SET_SURFACE_CLIP_VERTICAL     0x0ff8u
 #define GSP_3D_SET_CT_SELECT                 0x121cu
+#define GSP_3D_SET_ZT_SELECT                 0x1538u /* TARGET_COUNT 0:0 */
 #define GSP_3D_CLEAR_SURFACE                 0x19d0u
 #define GSP_3D_SET_REPORT_SEMAPHORE_A        0x1b00u
 #define GSP_3D_SET_REPORT_SEMAPHORE_B        0x1b04u

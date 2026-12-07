@@ -1036,22 +1036,22 @@ int gsp_compute_encode_qmd(struct gsp_compute *cp, const GspQmdV05 *qmd,
      * prueba de placa. Mesa lo emite antes del primer PCAS con dato 0, y aquí
      * se emitió con 1 —que la GA104 contestó con GR_CLASS_ERROR: 0x400100 bit
      * 20, 0x400704=0x00010298, subcanal 1, método 0x298 (ROG, 2026-10-12)— y
-     * luego con 0. En el arranque del 2026-12-05 el canal del QMD vuelve a dar
-     * GR_CLASS_ERROR (part=233) seguido de FIFO GEN EXCP /
-     * PBDMA_HANG_DURING_HTE, así que la duda era si a esta clase le sienta mal
-     * el método con cualquier dato. Es una invalidación de caché, no un
-     * requisito de corrección: el QMD se copia entero en cada lanzamiento, no
-     * hay descriptor viejo que invalidar. Quitarlo NO cambió nada en el
-     * arranque del 2026-12-07 con 0.3.67 (mismo part=233, mismo
-     * PBDMA_HANG_DURING_HTE), así que queda exonerado y sigue fuera.
+     * luego con 0.
      *
-     * Las ventanas de shader tampoco se mandan ya (segundo sospechoso, misma
-     * tanda): son los únicos métodos que quedaban en el preámbulo de Ampere y
-     * los emite Mesa para que un acceso local/compartido no caiga en la VA 0.
-     * Nuestro SASS de matvec no usa memoria compartida, así que sin ellas el
-     * preámbulo de Ampere queda igual que el de las demás familias. Si el
-     * GR_CLASS_ERROR sigue con esto, no está en el preámbulo: hay que mirar el
-     * QMD (formato v03_00) o el canal. */
+     * El GR_CLASS_ERROR part=233 de diciembre (2026-12-05, y el 2026-12-07
+     * con 0.3.67 y 0.3.73), seguido de FIFO GEN EXCP / PBDMA_HANG_DURING_HTE,
+     * NO era de este preámbulo ni de este QMD, aunque llegaba al primer
+     * matvec. Sus registros dicen 0x400704=0x000019d0: método 0x19d0
+     * (CLEAR_SURFACE) en el **subcanal 0**, el del objeto 3D. Era la
+     * autoprueba 3D del arranque, que comparte canal: su DATA_ERROR paraba GR
+     * y el QMD se quedaba detrás. Antes de achacar un RC de GR al compute,
+     * decodifica 0x400704 (mthd = & 0x3ffc, subc = bits 18:16).
+     *
+     * Así que quitar INVALIDATE_SKED_CACHES y las ventanas de shader en esa
+     * tanda se decidió sobre una prueba que no medía el compute. Siguen fuera
+     * porque el QMD de matvec no las necesita (es una invalidación de caché y
+     * el SASS no usa memoria local ni compartida), pero su exoneración está
+     * por hacer con la autoprueba 3D fuera del arranque. */
     send_sig = NVC7C0_SEND_SIGNALING_PCAS2_B;
     sig_action = NVC7C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE;
     __asm__ __volatile__("mfence" ::: "memory");
