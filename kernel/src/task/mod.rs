@@ -2729,6 +2729,7 @@ extern "C" fn timer_tick(f: &mut TrapFrame) -> u64 {
         }
     }
     crate::arch::pit::tick();
+    crate::drivers::kbd::repetir_tick();
     unsafe {
         crate::arch::interrupts::PICS
             .lock()
@@ -2759,6 +2760,7 @@ extern "C" fn ap_timer_tick(f: &mut TrapFrame) -> u64 {
     crate::arch::cpu_hardening::clac_en_entrada_isr();
     if crate::arch::percpu::cpu_index() == 0 {
         crate::arch::pit::tick();
+        crate::drivers::kbd::repetir_tick();
         if f.cs & 3 == 3 {
             crate::net::poll();
             #[cfg(feature = "lxdde")]

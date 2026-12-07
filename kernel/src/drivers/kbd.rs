@@ -585,15 +585,18 @@ fn handle_usb_event(evt: crate::drivers::usb_storage::UsbKbdEvent) {
             0xE6 => km.altgr_press(evt.pressed),
             _ => {}
         }
+        repeticion::modificadores(evt.modifiers);
         return;
     }
 
     if usb_cad(&evt) {
+        repeticion::parar();
         crate::task::note_framebuffer_cad();
         crate::task::kick_scheduler();
         return;
     }
 
+    repeticion::anotar(&evt);
     if !evt.pressed || evt.scancode == 0 {
         return;
     }
@@ -622,15 +625,18 @@ fn handle_usb_event_try(evt: crate::drivers::usb_storage::UsbKbdEvent) -> bool {
             0xE6 => km.altgr_press(evt.pressed),
             _ => {}
         }
+        repeticion::modificadores(evt.modifiers);
         return true;
     }
 
     if usb_cad(&evt) {
+        repeticion::parar();
         crate::task::note_framebuffer_cad();
         crate::task::kick_scheduler();
         return true;
     }
 
+    repeticion::anotar(&evt);
     if !evt.pressed || evt.scancode == 0 {
         return true;
     }
@@ -638,6 +644,113 @@ fn handle_usb_event_try(evt: crate::drivers::usb_storage::UsbKbdEvent) -> bool {
     let out = km.translate_scancode(evt.scancode, evt.shift, evt.altgr);
     enqueue_output_try(&mut km, out);
     true
+}
+
+/// Autorrepetición de los teclados USB.
+///
+/// Un teclado PS/2 repite solo: mientras la tecla sigue abajo reenvía el make
+/// code (typematic) y [`handle_scancode`] lo traduce otra vez. Uno USB no: el
+/// informe HID dice qué teclas están pulsadas y `xhci-nostd` sólo genera un
+/// evento cuando eso **cambia**, así que mantener una letra la escribía una
+/// vez. Como Linux (`input_repeat_key`), la repetición la hace el software:
+/// la última tecla pulsada se repite desde el tick del reloj hasta que llega
+/// su suelta u otra tecla.
+///
+/// Todo es atómico y el tick sólo usa `try_lock`: corre dentro de la IRQ del
+/// temporizador (ver `soso-candados-en-irq`).
+#[cfg(feature = "drv-usb")]
+mod repeticion {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    /// Espera antes de la primera repetición y periodo entre repeticiones,
+    /// los valores por defecto de GNOME (500 ms, ~30/s).
+    const RETARDO_MS: u64 = 500;
+    const PERIODO_MS: u64 = 33;
+
+    /// `usage | scancode << 8 | modificadores << 16`; 0 = nada que repetir.
+    static TECLA: AtomicU32 = AtomicU32::new(0);
+    static SIGUIENTE_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn empaquetar(usage: u8, sc: u8, mods: u8) -> u32 {
+        usage as u32 | (sc as u32) << 8 | (mods as u32) << 16
+    }
+
+    /// Bloq Mayús, Bloq Num y Bloq Despl alternan: repetirlas las apagaría y
+    /// encendería sin fin.
+    fn repetible(usage: u8) -> bool {
+        !matches!(usage, 0x39 | 0x47 | 0x53)
+    }
+
+    pub fn anotar(evt: &crate::drivers::usb_storage::UsbKbdEvent) {
+        if evt.pressed {
+            if evt.scancode == 0 || !repetible(evt.usage_id) {
+                return;
+            }
+            SIGUIENTE_MS.store(
+                crate::arch::pit::uptime_ms() + RETARDO_MS,
+                Ordering::Relaxed,
+            );
+            TECLA.store(
+                empaquetar(evt.usage_id, evt.scancode, evt.modifiers),
+                Ordering::Release,
+            );
+        } else {
+            let t = TECLA.load(Ordering::Acquire);
+            if t != 0 && (t & 0xFF) as u8 == evt.usage_id {
+                let _ = TECLA.compare_exchange(t, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Mayúsculas o AltGr cambian mientras se mantiene la tecla: lo que se
+    /// repite sigue al estado nuevo, como en Linux.
+    pub fn modificadores(mods: u8) {
+        let t = TECLA.load(Ordering::Acquire);
+        if t != 0 {
+            let _ = TECLA.compare_exchange(
+                t,
+                (t & 0xFFFF) | (mods as u32) << 16,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub fn parar() {
+        TECLA.store(0, Ordering::Release);
+    }
+
+    pub fn tick() {
+        let t = TECLA.load(Ordering::Acquire);
+        if t == 0 {
+            return;
+        }
+        let ahora = crate::arch::pit::uptime_ms();
+        if ahora < SIGUIENTE_MS.load(Ordering::Relaxed) {
+            return;
+        }
+        // Con el mapa ocupado se prueba en el tick siguiente.
+        let Some(mut km) = super::KM.try_lock() else {
+            return;
+        };
+        if TECLA.load(Ordering::Acquire) != t {
+            return;
+        }
+        use xhci_nostd::hid::{MOD_LEFT_SHIFT, MOD_RIGHT_ALT, MOD_RIGHT_SHIFT};
+        let sc = (t >> 8) as u8;
+        let mods = (t >> 16) as u8;
+        let shift = mods & (MOD_LEFT_SHIFT | MOD_RIGHT_SHIFT) != 0;
+        let altgr = mods & MOD_RIGHT_ALT != 0;
+        let out = km.translate_scancode(sc, shift, altgr);
+        super::enqueue_output_try(&mut km, out);
+        SIGUIENTE_MS.store(ahora + PERIODO_MS, Ordering::Relaxed);
+    }
+}
+
+/// Desde el tick del reloj: repite la tecla USB mantenida, si toca.
+pub fn repetir_tick() {
+    #[cfg(feature = "drv-usb")]
+    repeticion::tick();
 }
 
 /// La IRQ del xHCI ya sacó el informe. `false`: el candado no estaba libre

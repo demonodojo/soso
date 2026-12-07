@@ -356,10 +356,34 @@ $
 - **Directorio de trabajo (cwd):** cada shell tiene un cwd (inicialmente `/`).
   Las rutas sin `/` inicial son relativas al cwd (p. ej. `echo x > f.txt` en
   `/tmp` crea `/tmp/f.txt` tras `cd /tmp`).
-- No hay variables de entorno. **Flecha arriba** recupera el último comando para volver a ejecutarlo o editarlo; **flecha abajo** devuelve lo que se estaba escribiendo.
+- No hay variables de entorno.
 - Los comandos sin ruta se buscan en `/bin/`.
 - También puedes invocar un ELF por ruta absoluta (por ejemplo `/bin/init test`).
-- **Backspace** funciona para corregir la línea.
+
+### Editar la línea e histórico
+
+| Tecla | Qué hace |
+|---|---|
+| **←** / **→** (o Ctrl-B / Ctrl-F) | Mueven el cursor por la línea; lo que escribas se inserta donde esté |
+| **↑** / **↓** | Recorren el histórico; al bajar del todo vuelve lo que estabas escribiendo |
+| **Inicio** / **Fin** (o Ctrl-A / Ctrl-E) | Al principio o al final de la línea |
+| **Retroceso** / **Supr** | Borran el carácter antes del cursor / bajo el cursor |
+| Ctrl-U / Ctrl-K | Borran desde el cursor hasta el principio / hasta el final |
+| Ctrl-W | Borra la palabra anterior al cursor |
+| Ctrl-D | Con la línea vacía cierra la shell; si no, borra bajo el cursor |
+
+El histórico guarda las últimas 500 órdenes en `/var/sosh_historial` y lo
+comparten todas las sesiones (consola, SSH y terminales del escritorio): una
+orden escrita en una aparece con **↑** en las que se abran después. `history`
+lo lista numerado. Si `/var` no se puede escribir, el histórico dura lo que la
+sesión.
+
+Mantener pulsada una tecla la repite (tras medio segundo, unas 30 veces por
+segundo), también con teclado USB.
+
+Límite: el cursor no salta de fila. En una línea más larga que el ancho del
+terminal se puede escribir y borrar al final, pero moverse a la parte que quedó
+en la fila de arriba no se pinta bien.
 - **Ctrl-C** interrumpe el comando en primer plano (p. ej. un pipeline largo) y
   devuelve el prompt `$`; en la línea vacía muestra `^C` y sigue en sosh.
 - **Ctrl-Z** para el comando en primer plano y devuelve el prompt
@@ -539,6 +563,7 @@ El **código de salida** distingue las tres cosas:
 | `jobs` | Lista los trabajos parados con Ctrl-Z o corriendo detrás con `bg` |
 | `fg [n]` | Reanuda el trabajo `n` (por defecto el último) en primer plano |
 | `bg [n]` | Reanuda el trabajo `n` detrás; la shell sigue aceptando órdenes |
+| `history` | Lista el histórico de órdenes (ver [Editar la línea e histórico](#editar-la-línea-e-histórico)) |
 
 Ejemplos:
 

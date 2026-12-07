@@ -168,12 +168,14 @@ fn main(args: &[alloc::string::String]) -> u8 {
         return ejecutar_guion(path);
     }
     let mut lector = Lector::new().con_hook_ptt(hook_ptt);
+    cargar_historico(&mut lector);
     loop {
         recoger_trabajos();
         let _ = senal::tomar(abi::SIGINT);
         print!("{PROMPT}");
         match lector.siguiente() {
             Ok(Some(cmd)) => {
+                guardar_en_historico(&cmd);
                 if let Some(code) = ejecutar(&cmd, None).0 {
                     return code;
                 }
@@ -1286,7 +1288,7 @@ fn es_builtin(cmd: &CmdSpec) -> bool {
     match cmd.prog.as_str() {
         // `exit 3` lleva argumento y sigue siendo la salida de la shell.
         "exit" => true,
-        "help" | "sosolog" => cmd.args.is_empty(),
+        "help" | "sosolog" | "history" => cmd.args.is_empty(),
         "cd" | "pwd" | "wifi" | "jobs" | "fg" | "bg" => true,
         _ => false,
     }
@@ -1438,6 +1440,7 @@ fn ejecutar_builtin(cmd: &CmdSpec, ctx: Option<usize>) -> (Option<u8>, u8) {
             (None, 0)
         }
         "jobs" => (None, builtin_jobs()),
+        "history" => (None, builtin_history()),
         "fg" | "bg" => {
             let arg = cmd.args.first().map(|s| s.as_str()).unwrap_or("");
             (None, builtin_continuar(arg, cmd.prog == "fg", ctx))
@@ -1713,8 +1716,67 @@ fn ejecutar_sosolog() {
     }
 }
 
+/// Histórico de órdenes, compartido por todas las sesiones interactivas
+/// (consola, SSH, terminales del escritorio). Sólo se **añade** al final:
+/// dos sesiones a la vez no se pisan, y al arrancar se recorta si creció.
+const HISTORICO: &str = "/var/sosh_historial";
+/// Por encima de esto se reescribe con las últimas `MAX_HISTORICO` líneas.
+const HISTORICO_MAX_BYTES: usize = 64 * 1024;
+
+fn cargar_historico(lector: &mut Lector) {
+    let Ok(datos) = leer_fichero_script(HISTORICO) else {
+        return;
+    };
+    let lineas = libsoso::linea::lineas_de(&datos);
+    let desde = lineas.len().saturating_sub(libsoso::linea::MAX_HISTORICO);
+    for l in &lineas[desde..] {
+        lector.anadir_historico(l);
+    }
+    if datos.len() > HISTORICO_MAX_BYTES {
+        let mut nuevo = Vec::new();
+        for l in lector.historico() {
+            nuevo.extend_from_slice(l.as_bytes());
+            nuevo.push(b'\n');
+        }
+        let fd = sys::open(HISTORICO, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd >= 0 {
+            let _ = sys::write_all(fd as u64, &nuevo);
+            let _ = sys::close(fd as u64);
+        }
+    }
+}
+
+/// Mejor esfuerzo: si `/var` no se puede escribir, el histórico vive sólo en
+/// memoria y no se avisa (no es un fallo de la orden).
+fn guardar_en_historico(linea: &str) {
+    if linea.trim().is_empty() {
+        return;
+    }
+    let fd = sys::open(HISTORICO, abi::O_WRONLY | abi::O_CREAT | abi::O_APPEND);
+    if fd < 0 {
+        return;
+    }
+    let mut buf = Vec::with_capacity(linea.len() + 1);
+    buf.extend_from_slice(linea.as_bytes());
+    buf.push(b'\n');
+    let _ = sys::write_all(fd as u64, &buf);
+    let _ = sys::close(fd as u64);
+}
+
+fn builtin_history() -> u8 {
+    let datos = leer_fichero_script(HISTORICO).unwrap_or_default();
+    let lineas = libsoso::linea::lineas_de(&datos);
+    let desde = lineas.len().saturating_sub(libsoso::linea::MAX_HISTORICO);
+    for (i, l) in lineas[desde..].iter().enumerate() {
+        println!("{:5}  {}", desde + i + 1, l);
+    }
+    0
+}
+
 fn ayuda() {
-    println!("builtins: exit [código], help, cd, pwd, wifi, ask, voz, sosolog, jobs, fg, bg");
+    println!("builtins: exit [código], help, cd, pwd, wifi, ask, voz, sosolog, jobs, fg, bg, history");
+    println!("edición:  ←/→ mueven el cursor, ↑/↓ recorren el histórico, Inicio/Fin, Supr");
+    println!("          Ctrl-A/E inicio/fin, Ctrl-U/K borran hasta inicio/fin, Ctrl-W palabra");
     println!("Ctrl-Z:   para el trabajo en primer plano; `fg [n]` lo reanuda aquí, `bg [n]` detrás");
     println!("sosolog:  persistir el log ahora: /var/log/*.log y, en live, SOSOLOG.TXT");
     println!("wifi:     wifi scan | status | setup | connect <ssid> [psk]");
