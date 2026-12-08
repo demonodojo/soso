@@ -223,6 +223,10 @@ pub fn nvdisp_present(
     Err(())
 }
 
+pub fn submit_rt_fill(_rt_va: u64, _width: u32, _height: u32, _pitch: u32, _rgba: u32) -> Result<(), ()> {
+    Err(())
+}
+
 pub fn submit_3d_clear(
     _rt_va: u64,
     _width: u32,

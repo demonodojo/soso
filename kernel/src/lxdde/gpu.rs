@@ -144,6 +144,13 @@ unsafe extern "C" {
         pitch: u32,
         rgba: u32,
     ) -> i32;
+    fn lx_nouveau_gfx_rt_fill(
+        rt_va: u64,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        rgba: u32,
+    ) -> i32;
     fn lx_nouveau_gfx3d_blit_tex(
         rt_va: u64,
         rt_pitch: u32,
@@ -378,6 +385,18 @@ pub fn submit_3d_clear(
         Err(())
     } else {
         Ok(rc != 0)
+    }
+}
+
+/// Borra el render target del compositor con el CE (no con el motor 3D).
+pub fn submit_rt_fill(rt_va: u64, width: u32, height: u32, pitch: u32, rgba: u32) -> Result<(), ()> {
+    if rt_va == 0 || width == 0 || height == 0 || pitch == 0 {
+        return Err(());
+    }
+    if unsafe { lx_nouveau_gfx_rt_fill(rt_va, width, height, pitch, rgba) } < 0 {
+        Err(())
+    } else {
+        Ok(())
     }
 }
 

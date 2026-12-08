@@ -259,6 +259,13 @@ int lx_nouveau_gfx3d_clear(uint64_t rt_va, unsigned width, unsigned height,
     return lx_nouveau_3d_clear(rt_va, width, height, pitch, rgba);
 }
 
+int lx_nouveau_gfx_rt_fill(uint64_t rt_va, unsigned width, unsigned height,
+                           unsigned pitch, uint32_t rgba)
+{
+    extern int lx_nouveau_rt_fill(uint64_t, unsigned, unsigned, unsigned, uint32_t);
+    return lx_nouveau_rt_fill(rt_va, width, height, pitch, rgba);
+}
+
 int lx_nouveau_gfx3d_blit_tex(uint64_t rt_va, unsigned rt_pitch, unsigned dx,
                               unsigned dy, uint64_t tex_va, unsigned tex_pitch,
                               unsigned width, unsigned height)

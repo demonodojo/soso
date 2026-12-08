@@ -1902,6 +1902,29 @@ int lx_nouveau_3d_clear(uint64_t rt_va, unsigned width, unsigned height,
         return -1;
     }
     if (gsp_3d_clear(&g_3d, rt_va, width, height, pitch, rgba) != 0) {
+        /* Un CLEAR_SURFACE que no señaliza deja GR parado: repetirlo costaría
+         * 5 s por llamada. En la ROG (GA104, 0.3.84) pasaba con 1920x1080
+         * tras una autoprueba de 64x64 buena. */
+        g_3d_ready = 0;
+        g_3d_probado = -1;
+        lx_printk("nouveau-lx: 3D clear %ux%u sin señalizar — 3D desactivado\n",
+                  width, height);
+        return -1;
+    }
+    return 1;
+}
+
+/* Borrado del render target del compositor con el CE (REMAP + CONST_A), sin
+ * tocar el motor 3D. */
+int lx_nouveau_rt_fill(uint64_t rt_va, unsigned width, unsigned height,
+                       unsigned pitch, uint32_t rgba)
+{
+    if (!g_ce.ready || !g_ce_verified || !rt_va || !width || !height || !pitch ||
+        width > 0xffffu || height > 0xffffu || width * 4u > pitch) {
+        return -1;
+    }
+    if (gsp_ce_fill_sync(&g_ce, rt_va, pitch, width * 4u, height, rgba,
+                         GSP_CE_WAIT_MS) != 0) {
         return -1;
     }
     return 1;

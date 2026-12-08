@@ -538,6 +538,10 @@ pub fn submit_3d_clear(
     gpu::submit_3d_clear(rt_va, width, height, pitch, rgba)
 }
 
+pub fn submit_rt_fill(rt_va: u64, width: u32, height: u32, pitch: u32, rgba: u32) -> Result<(), ()> {
+    gpu::submit_rt_fill(rt_va, width, height, pitch, rgba)
+}
+
 pub fn submit_3d_blit_tex(
     rt_va: u64,
     rt_pitch: u32,

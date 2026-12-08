@@ -364,6 +364,116 @@ int gsp_ce_blit_sync(struct gsp_ce *ce, uint64_t dst_va, uint32_t dst_pitch,
     return gsp_ce_wait(ce, ms);
 }
 
+int gsp_ce_encode_fill(struct gsp_ce *ce, uint64_t dst_va, uint32_t dst_pitch,
+                       uint32_t line_bytes, uint32_t lines, uint32_t value,
+                       unsigned *pb_off, unsigned *pb_len)
+{
+    struct gsp_chan *c;
+    unsigned pos;
+    unsigned start;
+    uint32_t launch;
+    uint64_t sem_va;
+    int off;
+
+    if (!ce || !ce->ready || !ce->chan || !line_bytes || !lines || !dst_pitch ||
+        ce->stuck || (line_bytes & 3u) || line_bytes > dst_pitch) {
+        return -1;
+    }
+    c = ce->chan;
+
+    off = gsp_chan_pb_reserve(c, 192);
+    if (off < 0) {
+        if (gsp_chan_pb_rewind(c) != 0 ||
+            (off = gsp_chan_pb_reserve(c, 192)) < 0) {
+            ce_mark_stuck(ce, "pushbuffer lleno y sin rebobinar (relleno)");
+            return -1;
+        }
+    }
+    start = (unsigned)off;
+    pos = start;
+
+    pb_set_object(c, &pos, GSP_CE_SUBCHANNEL, ce->cls);
+
+    /* Un componente de 4 B que sale de CONST_A: el origen no se lee, pero se
+     * le da una dirección válida (la del destino) por si acaso. */
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_SET_REMAP_CONST_A, 1);
+    pb_write(c, &pos, value);
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_SET_REMAP_COMPONENTS, 1);
+    pb_write(c, &pos, NVC6B5_REMAP_DST_X_CONST_A | NVC6B5_REMAP_DST_Y_NO_WRITE |
+                          NVC6B5_REMAP_DST_Z_NO_WRITE | NVC6B5_REMAP_DST_W_NO_WRITE |
+                          NVC6B5_REMAP_COMPONENT_SIZE_FOUR | NVC6B5_REMAP_NUM_SRC_ONE |
+                          NVC6B5_REMAP_NUM_DST_ONE);
+
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_OFFSET_IN_UPPER, 1);
+    pb_write(c, &pos, (uint32_t)(dst_va >> 32));
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_OFFSET_IN_LOWER, 1);
+    pb_write(c, &pos, (uint32_t)dst_va);
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_PITCH_IN, 1);
+    pb_write(c, &pos, dst_pitch);
+
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_OFFSET_OUT_UPPER, 1);
+    pb_write(c, &pos, (uint32_t)(dst_va >> 32));
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_OFFSET_OUT_LOWER, 1);
+    pb_write(c, &pos, (uint32_t)dst_va);
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_PITCH_OUT, 1);
+    pb_write(c, &pos, dst_pitch);
+
+    /* Con REMAP, LINE_LENGTH_IN cuenta elementos (aquí 4 B), no bytes:
+     * nouveau pasa `length >> 3` con dos componentes de 4 B. */
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_LINE_LENGTH_IN, 1);
+    pb_write(c, &pos, line_bytes / 4u);
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_LINE_COUNT, 1);
+    pb_write(c, &pos, lines);
+
+    sem_va = c->notifier_va;
+    ce->pending = ++ce->seq;
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_SET_SEMAPHORE_A, 1);
+    pb_write(c, &pos, (uint32_t)(sem_va >> 32));
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_SET_SEMAPHORE_B, 1);
+    pb_write(c, &pos, (uint32_t)sem_va);
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_SET_SEMAPHORE_PAYLOAD, 1);
+    pb_write(c, &pos, ce->pending);
+
+    launch = NVC6B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED |
+             NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE |
+             NVC6B5_LAUNCH_DMA_SRC_TYPE_VIRTUAL |
+             NVC6B5_LAUNCH_DMA_DST_TYPE_VIRTUAL |
+             NVC6B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH |
+             NVC6B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH |
+             NVC6B5_LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD |
+             NVC6B5_LAUNCH_DMA_REMAP_ENABLE_TRUE;
+    if (lines > 1u) {
+        launch |= NVC6B5_LAUNCH_DMA_MULTI_LINE_ENABLE_TRUE;
+    }
+    pb_method(c, &pos, GSP_CE_SUBCHANNEL, NVC6B5_LAUNCH_DMA, 1);
+    pb_write(c, &pos, launch);
+
+    if (pb_off) {
+        *pb_off = start;
+    }
+    if (pb_len) {
+        *pb_len = pos - start;
+    }
+    return 0;
+}
+
+int gsp_ce_fill_sync(struct gsp_ce *ce, uint64_t dst_va, uint32_t dst_pitch,
+                     uint32_t line_bytes, uint32_t lines, uint32_t value,
+                     unsigned ms)
+{
+    unsigned pb_off = 0, pb_len = 0;
+
+    if (!ce || ce->stuck) {
+        return -1;
+    }
+    if (gsp_ce_encode_fill(ce, dst_va, dst_pitch, line_bytes, lines, value, &pb_off,
+                           &pb_len) != 0 ||
+        gsp_chan_submit(ce->chan, pb_off, pb_len) != 0) {
+        return -1;
+    }
+    return gsp_ce_wait(ce, ms);
+}
+
 int gsp_ce_selftest_encode_blit(struct gsp_chan *c, uint32_t ce_cls,
                                 uint64_t dst_va, uint32_t dst_pitch,
                                 uint64_t src_va, uint32_t src_pitch,

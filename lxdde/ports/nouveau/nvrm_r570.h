@@ -1143,6 +1143,17 @@ typedef struct NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS {
 #define NVC6B5_LINE_LENGTH_IN                  0x00000418u
 #define NVC6B5_LINE_COUNT                      0x0000041cu
 #define NVC6B5_LAUNCH_DMA                      0x00000300u
+/* Relleno con constante (nouveau_dmem.c `nvc0b5_migrate_clear`). */
+#define NVC6B5_SET_REMAP_CONST_A               0x00000700u
+#define NVC6B5_SET_REMAP_COMPONENTS            0x00000708u
+#define NVC6B5_REMAP_DST_X_CONST_A             (4u << 0)
+#define NVC6B5_REMAP_DST_Y_NO_WRITE            (6u << 4)
+#define NVC6B5_REMAP_DST_Z_NO_WRITE            (6u << 8)
+#define NVC6B5_REMAP_DST_W_NO_WRITE            (6u << 12)
+#define NVC6B5_REMAP_COMPONENT_SIZE_FOUR       (3u << 16)
+#define NVC6B5_REMAP_NUM_SRC_ONE               (0u << 20)
+#define NVC6B5_REMAP_NUM_DST_ONE               (0u << 24)
+#define NVC6B5_LAUNCH_DMA_REMAP_ENABLE_TRUE    (1u << 10)
 #define NVC6B5_SET_SEMAPHORE_A                 0x00000240u
 #define NVC6B5_SET_SEMAPHORE_B                 0x00000244u
 #define NVC6B5_SET_SEMAPHORE_PAYLOAD           0x00000248u

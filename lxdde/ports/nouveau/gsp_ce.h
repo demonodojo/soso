@@ -87,6 +87,16 @@ int gsp_ce_blit_sync(struct gsp_ce *ce, uint64_t dst_va, uint32_t dst_pitch,
                      uint64_t src_va, uint32_t src_pitch, uint32_t line_bytes,
                      uint32_t lines, unsigned ms);
 
+/* Relleno 2D con un valor de 32 bits (REMAP con CONST_A): `line_bytes` ×
+ * `lines` en `dst_va` con `dst_pitch`. Es el borrado del compositor: el
+ * CLEAR_SURFACE 3D de pantalla completa dejaba GR parado en la ROG. */
+int gsp_ce_encode_fill(struct gsp_ce *ce, uint64_t dst_va, uint32_t dst_pitch,
+                       uint32_t line_bytes, uint32_t lines, uint32_t value,
+                       unsigned *pb_off, unsigned *pb_len);
+int gsp_ce_fill_sync(struct gsp_ce *ce, uint64_t dst_va, uint32_t dst_pitch,
+                     uint32_t line_bytes, uint32_t lines, uint32_t value,
+                     unsigned ms);
+
 /* Hostcheck: codifica un blit pitched y comprueba cabecera SET_OBJECT. */
 int gsp_ce_selftest_encode_blit(struct gsp_chan *c, uint32_t ce_cls,
                                 uint64_t dst_va, uint32_t dst_pitch,

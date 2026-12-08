@@ -1616,8 +1616,10 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             if !crate::lxdde::gfx3d_ready() {
                 return Err(abi::ENOTSUP);
             }
+            // Con el CE: el CLEAR_SURFACE 3D de pantalla completa dejaba GR
+            // parado en la ROG y el escritorio esperaba 5 s por frame.
             if flags & 1 != 0 {
-                crate::lxdde::submit_3d_clear(rt_va, fb_w, fb_h, pitch, rgba)
+                crate::lxdde::submit_rt_fill(rt_va, fb_w, fb_h, pitch, rgba)
                     .map_err(|_| abi::EIO)?;
             }
             for ((tex_src, dx, dy, w, h, tex_pitch), (mezcla, tex_va, sx, sy)) in
@@ -1765,7 +1767,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                     .map_err(|_| abi::EIO)?;
             }
             if full_damage {
-                crate::lxdde::submit_3d_clear(rt_va, fb_w, fb_h, pitch, rgba)
+                crate::lxdde::submit_rt_fill(rt_va, fb_w, fb_h, pitch, rgba)
                     .map_err(|_| abi::EIO)?;
             }
             // La textura es una copia del frame entero (mismo pitch): el rectángulo

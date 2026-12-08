@@ -3455,6 +3455,50 @@ static int check_ce_blit_encode(void)
     }
     printf("OK: pushbuffer CE blit pitched (cls Blackwell 0x%04x)\n",
            BLACKWELL_DMA_COPY_B);
+
+    /* Relleno: CONST_A con el valor, un componente de 4 B, LINE_LENGTH en
+     * elementos y REMAP_ENABLE en el LAUNCH_DMA. */
+    {
+        struct gsp_ce ce;
+        unsigned off = 0, len = 0, i;
+        const uint32_t *w;
+        uint32_t cst = 0, comps = 0, linelen = 0, lines = 0, launch = 0;
+
+        memset(&ce, 0, sizeof(ce));
+        ce.ready = 1;
+        ce.cls = AMPERE_DMA_COPY_B;
+        ce.chan = &c;
+        c.pb_pos = 0;
+        if (gsp_ce_encode_fill(&ce, 0x8800000000ull, 7680u, 7680u, 1080u, 0xff202020u,
+                               &off, &len) != 0 ||
+            gsp_ce_encode_fill(&ce, 0x8800000000ull, 7680u, 7682u, 1u, 0, &off, &len) == 0) {
+            printf("FALLO: gsp_ce_encode_fill\n");
+            return -1;
+        }
+        c.pb_pos = 0;
+        (void)gsp_ce_encode_fill(&ce, 0x8800000000ull, 7680u, 7680u, 1080u, 0xff202020u,
+                                 &off, &len);
+        w = (const uint32_t *)(pb + off);
+        for (i = 0; i + 1 < len / 4u; i++) {
+            uint32_t m = (w[i] & 0x1fffu) << 2;
+
+            if (((w[i] >> 29) & 7u) != NVC56F_DMA_INCR_OPCODE_VALUE)
+                continue;
+            if (m == NVC6B5_SET_REMAP_CONST_A) cst = w[i + 1];
+            if (m == NVC6B5_SET_REMAP_COMPONENTS) comps = w[i + 1];
+            if (m == NVC6B5_LINE_LENGTH_IN) linelen = w[i + 1];
+            if (m == NVC6B5_LINE_COUNT) lines = w[i + 1];
+            if (m == NVC6B5_LAUNCH_DMA) launch = w[i + 1];
+        }
+        if (cst != 0xff202020u || comps != 0x00036664u || linelen != 1920u ||
+            lines != 1080u || !(launch & NVC6B5_LAUNCH_DMA_REMAP_ENABLE_TRUE) ||
+            !(launch & NVC6B5_LAUNCH_DMA_MULTI_LINE_ENABLE_TRUE)) {
+            printf("FALLO: relleno CE const=0x%x comps=0x%x len=%u lines=%u launch=0x%x\n",
+                   cst, comps, linelen, lines, launch);
+            return -1;
+        }
+        printf("OK: pushbuffer CE relleno (REMAP CONST_A, 1920 elementos x 1080)\n");
+    }
     return 0;
 }
 
