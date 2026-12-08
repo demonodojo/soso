@@ -396,6 +396,9 @@ static int build_assoc_req(struct iwl_ax211_priv *iwl, uint8_t *f,
 {
     const struct iwl_ax211_bss *bss = bss_by_bssid(iwl, bssid);
     uint8_t rates[8] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
+    /* Supported Rates sólo admite 8: en 2,4 GHz 24–54 Mbit/s van en Extended
+     * Supported Rates. Sin ellas el AP no pasaba de 18 Mbit/s con nosotros. */
+    uint8_t ext_rates[4] = { 0x30, 0x48, 0x60, 0x6c };
     uint8_t ofdm[8] = { 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c };
     uint8_t rsn[20];
     unsigned slen = ssid_len_of(ssid);
@@ -414,8 +417,10 @@ static int build_assoc_req(struct iwl_ax211_priv *iwl, uint8_t *f,
     pos = append_ie(f, pos, WLAN_EID_SSID, (const uint8_t *)ssid, slen);
     if (iwl->channel >= 36)
         pos = append_ie(f, pos, WLAN_EID_SUPP_RATES, ofdm, 8);
-    else
+    else {
         pos = append_ie(f, pos, WLAN_EID_SUPP_RATES, rates, 8);
+        pos = append_ie(f, pos, WLAN_EID_EXT_SUPP_RATES, ext_rates, 4);
+    }
     if (want_rsn) {
         unsigned n = rsn_ie_body(rsn, sizeof(rsn));
 

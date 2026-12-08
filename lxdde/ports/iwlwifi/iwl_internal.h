@@ -795,6 +795,7 @@ typedef char iwl_ax211_bss_size_check[sizeof(struct iwl_ax211_bss) == 46 ? 1 : -
 #define WLAN_EID_DS_PARAMS         3
 #define WLAN_EID_TIM               5
 #define WLAN_EID_SUPP_RATES        1
+#define WLAN_EID_EXT_SUPP_RATES    50
 #define WLAN_EID_HT_OPERATION       61
 #define WLAN_EID_RSN               48
 #define WLAN_CAPABILITY_ESS        1u

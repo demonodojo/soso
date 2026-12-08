@@ -267,6 +267,15 @@ queda en 2,4. Antes ganaba siempre «más señal», que en la práctica era el
   legacy además de LONG. Log RX: `(grp,id,seq,len)`.
 - Credenciales: ESP primero (`wificonf`), luego `/etc/wifi.conf`. El hueco ESP
   es 4 KiB pre-creado y contiguo (mismo patrón `espfat` que SOSOLOG).
+- **Velocidad: sin HT/VHT/HE la tasa es legacy.** La Association Request sólo
+  anuncia Supported Rates (+ Extended en 2,4 GHz desde 2026-12-08); no hay IE HT
+  ni block ack. En 2,4 GHz eso es ≤ 54 Mbit/s en un canal saturado: la ROG en
+  Rutilo canal 10 bajaba a ~650 KB/s (una trama de 1509 B cada ~2,1 ms = 6 Mbit/s,
+  sin pérdidas). `iwl_mvm_pick_bss` prefiere 5 GHz desde -70 dBm
+  (`IWL_BSS_5GHZ_BUENA_DBM`) además del margen de 8 dB. Medir: servir un fichero
+  por HTTP desde el host (`python3 -m http.server`) y `bajar http://IP:PUERTO/f
+  --veces 2` en la placa; separa red de TLS. El siguiente salto es anunciar HT
+  (y responder ADDBA para A-MPDU).
 
 Detalle de red/SSH/hwscan: skill **`soso-architecture`**. Empaquetado live:
 **`soso-live`**.

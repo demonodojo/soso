@@ -733,6 +733,11 @@ static int iwl_mvm_assoc(struct iwl_ax211_priv *iwl, const char *ssid, const uin
  * margen habitual de band steering: por debajo, la diferencia de MCS no
  * compensa la atenuación extra del 5 GHz. */
 #define IWL_BSS_MARGEN_BANDA_DB 8
+/* Y con esta señal o más el 5 GHz gana siempre: basta para 54 Mbit/s en OFDM
+ * (la sensibilidad del AX211 a 54M ronda -74 dBm), y en 2,4 GHz sin HT no se
+ * pasa de 18. En la ROG (2026-12-08) Rutilo llegaba a -53 dBm en 2,4 y a -62 en
+ * 5: el margen de 8 dB dejaba la placa en 2,4 a ~650 KB/s de bajada. */
+#define IWL_BSS_5GHZ_BUENA_DBM  (-70)
 
 /* ¿Este BSS es de 5 GHz? El canal sale del DS Params o, si no lo hay, del HT
  * Operation (Linux cfg80211_get_ies_channel_number) y `band24` lo rellena
@@ -788,6 +793,7 @@ const struct iwl_ax211_bss *iwl_mvm_pick_bss(struct iwl_ax211_priv *iwl,
     /* Doble banda: 5 GHz si no pierde más de `IWL_BSS_MARGEN_BANDA_DB`.
      * Si sólo hay una banda, esa; nunca se devuelve un BSS de otro SSID. */
     if (mejor5 && (!mejor24 ||
+                   (int)mejor5->rssi >= IWL_BSS_5GHZ_BUENA_DBM ||
                    (int)mejor5->rssi + IWL_BSS_MARGEN_BANDA_DB >=
                        (int)mejor24->rssi))
         return mejor5;

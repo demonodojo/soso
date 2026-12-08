@@ -406,9 +406,9 @@ static int check_seleccion(void)
     return 0;
 }
 
-/* Doble banda: el mismo SSID en 2,4 y 5 GHz. Con 10 dB de diferencia gana
- * 2,4; con 5 dB gana 5 GHz (margen de band steering), aunque el de 2,4 tenga
- * algo más de señal. */
+/* Doble banda: el mismo SSID en 2,4 y 5 GHz. Gana 5 GHz si pierde menos de 8 dB
+ * (margen de band steering) o si llega a -70 dBm o más, aunque el de 2,4 tenga
+ * más señal; con el 5 GHz lejos (-78 dBm), 2,4. */
 static int check_banda(void)
 {
     struct iwl_ax211_priv iwl;
@@ -442,6 +442,30 @@ static int check_banda(void)
         return -1;
     }
 
+    /* Rutilo en la ROG (2026-12-08): 2,4 a -53 dBm y 5 a -62. Fuera del margen,
+     * pero con señal de sobra para 54 Mbit/s: gana el de 5 GHz. */
+    memset(&iwl, 0, sizeof(iwl));
+    iwl.alive = 1;
+    iwl.scan_active = 1;
+    g_iwl_target = &iwl;
+
+    iwl.last_rx_rssi = -53;
+    beacon_init(&b, b24, 0);
+    beacon_ssid(&b, "Doble");
+    beacon_ds(&b, 10);
+    iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
+
+    iwl.last_rx_rssi = -62;
+    beacon_init(&b, b5, 0);
+    beacon_ssid(&b, "Doble");
+    beacon_ht(&b, 48);
+    iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
+
+    if (iwl_mvm_pick_bss(&iwl, "Doble") != &iwl.scan[1]) {
+        fprintf(stderr, "con 5 GHz a -62 dBm (2,4 a -53) no se eligió el BSS de 5 GHz\n");
+        return -1;
+    }
+
     /* El mismo SSID con el 5 GHz muy débil: gana el de 2,4. */
     memset(&iwl, 0, sizeof(iwl));
     iwl.alive = 1;
@@ -454,17 +478,17 @@ static int check_banda(void)
     beacon_ds(&b, 6);
     iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
 
-    iwl.last_rx_rssi = -70;
+    iwl.last_rx_rssi = -78;
     beacon_init(&b, b5, 0);
     beacon_ssid(&b, "Doble");
     beacon_ht(&b, 36);
     iwl_mvm_rx_scan_frame(&iwl, b.buf, (int)b.len);
 
     if (iwl_mvm_pick_bss(&iwl, "Doble") != &iwl.scan[0]) {
-        fprintf(stderr, "con 25 dB de desventaja se eligió el BSS de 5 GHz\n");
+        fprintf(stderr, "con 5 GHz a -78 dBm (33 dB menos) se eligió el BSS de 5 GHz\n");
         return -1;
     }
-    puts("OK: doble banda — 5 GHz con margen de 8 dB y 2,4 si el 5 está lejos");
+    puts("OK: doble banda — 5 GHz con margen de 8 dB o desde -70 dBm, y 2,4 si el 5 está lejos");
     return 0;
 }
 

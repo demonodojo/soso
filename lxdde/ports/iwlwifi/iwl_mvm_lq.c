@@ -106,7 +106,10 @@ static int iwl_mvm_send_tlc_config_ap(struct iwl_ax211_priv *iwl)
         cfg.chains |= IWL_TLC_MNG_CHAIN_A_MSK;
     if (ant & 2u)
         cfg.chains |= IWL_TLC_MNG_CHAIN_B_MSK;
-    cfg.non_ht_rates = iwl_cpu_to_le16(0x15fu);
+    /* Índices de tasa de Linux (rs-fw.c, `hw_value`): 0–3 CCK (1, 2, 5,5 y 11),
+     * 4–11 OFDM (6 … 54). Era 0x15f —1, 2, 5,5, 11, 6, 12 y 24—: sin 36–54 al
+     * enviar, y con CCK en 5 GHz, donde no existe. */
+    cfg.non_ht_rates = iwl_cpu_to_le16(iwl->channel >= 36 ? 0xff0u : 0xfffu);
     return iwl_trans_send_cmd_async(iwl, DATA_PATH_GROUP, TLC_MNG_CONFIG_CMD,
                                     &cfg, (uint16_t)sizeof(cfg));
 }
