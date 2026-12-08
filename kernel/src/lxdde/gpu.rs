@@ -97,6 +97,15 @@ unsafe extern "C" {
         src: *const c_void,
         size: u64,
     ) -> i32;
+    fn lx_nouveau_device_buf_download_rect(
+        va: u64,
+        offset: u64,
+        src_pitch: u32,
+        dst: *mut c_void,
+        dst_pitch: u32,
+        line_bytes: u32,
+        lines: u32,
+    ) -> i32;
     fn lx_nouveau_device_buf_upload_rect(
         va: u64,
         offset: u64,
@@ -248,6 +257,29 @@ pub fn device_buf_upload_at(va: u64, offset: u64, data: &[u8]) -> Result<(), ()>
     }
     let rc = unsafe {
         lx_nouveau_device_buf_upload_at(va, offset, data.as_ptr().cast(), data.len() as u64)
+    };
+    if rc < 0 { Err(()) } else { Ok(()) }
+}
+
+/// `lines` filas de `line_bytes` desde `va + offset` (con `src_pitch`) a la
+/// dirección del kernel `dst` con `dst_pitch`; el origen no tiene que estar
+/// alineado.
+///
+/// # Safety
+/// `dst` debe ser escribible en `(lines - 1) * dst_pitch + line_bytes` bytes.
+pub unsafe fn device_buf_download_rect(
+    va: u64,
+    offset: u64,
+    src_pitch: u32,
+    dst: *mut u8,
+    dst_pitch: u32,
+    line_bytes: u32,
+    lines: u32,
+) -> Result<(), ()> {
+    let rc = unsafe {
+        lx_nouveau_device_buf_download_rect(
+            va, offset, src_pitch, dst.cast(), dst_pitch, line_bytes, lines,
+        )
     };
     if rc < 0 { Err(()) } else { Ok(()) }
 }

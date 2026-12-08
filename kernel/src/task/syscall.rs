@@ -2941,7 +2941,30 @@ fn sys_gpu_read(gpu_handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
 #[cfg(feature = "drv-gpu-nvidia")]
 fn sys_gpu_submit(cmd_ptr: u64, cmd_len: u64) -> Result<u64, i64> {
     let cmd = user_slice(cmd_ptr, cmd_len)?;
-    crate::drivers::gpu::submit(&cmd).map_err(|e| -e)
+    let t0 = crate::arch::tsc::now_ns();
+    let r = crate::drivers::gpu::submit(&cmd);
+    gpu_submit_medir(&cmd, t0, &r);
+    r.map_err(|e| -e)
+}
+
+/// Comandos de la GPU lentos (> 20 ms) o fallidos: una línea con la etiqueta,
+/// las 40 primeras. Sin esto, «el escritorio va muy lento» no distingue la GPU
+/// de la espera entre el WM y el compositor, y un EIO del present no deja rastro.
+#[cfg(feature = "drv-gpu-nvidia")]
+fn gpu_submit_medir(cmd: &[u8], t0: u64, r: &Result<u64, i64>) {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LENTOS: AtomicU64 = AtomicU64::new(0);
+    let us = crate::arch::tsc::now_ns().saturating_sub(t0) / 1000;
+    if (us > 20_000 || r.is_err()) && LENTOS.fetch_add(1, Relaxed) < 40 {
+        let tag = cmd.get(..5).unwrap_or(b"?????");
+        crate::klogln!(
+            "gpu: {} tardó {} ms (pid {}, {:?})",
+            core::str::from_utf8(tag).unwrap_or("?"),
+            us / 1000,
+            crate::task::current_pid(),
+            r
+        );
+    }
 }
 
 fn sys_thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Result<u64, i64> {

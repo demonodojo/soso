@@ -181,6 +181,16 @@ int lx_nouveau_device_buf_upload_at(uint64_t va, uint64_t offset, const void *sr
     return lx_nouveau_buf_upload_at(va, offset, src, size);
 }
 
+int lx_nouveau_device_buf_download_rect(uint64_t va, uint64_t offset, unsigned src_pitch,
+                                        void *dst, unsigned dst_pitch,
+                                        unsigned line_bytes, unsigned lines)
+{
+    extern int lx_nouveau_buf_download_rect(uint64_t, uint64_t, unsigned, void *,
+                                            unsigned, unsigned, unsigned);
+    return lx_nouveau_buf_download_rect(va, offset, src_pitch, dst, dst_pitch,
+                                        line_bytes, lines);
+}
+
 int lx_nouveau_device_buf_upload_rect(uint64_t va, uint64_t offset, unsigned dst_pitch,
                                       const void *src, unsigned line_bytes,
                                       unsigned lines)

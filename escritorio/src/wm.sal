@@ -3014,15 +3014,22 @@ fn wm_comp_esperar(st: &mut Estado, fd: Int, op: Int, plazo: Int) -> Int ! io, a
     m = st.msg_buf
     r = -1
     vueltas = 0
+    t0 = uptime_ms()
+    ultimo = -1
+    leidos = 0
     while vueltas < 4
         n = read_timeout_fd(fd, m, msg_len(), plazo)
+        leidos = n
         if n != msg_len()
             vueltas = 4
         elsif msg_get_op(m) == op
             r = msg_get_u32(m, 4)
             vueltas = 4
         else
+            ultimo = msg_get_op(m)
             vueltas = vueltas + 1
+    if r <= 0
+        _l0 = print_str(d"soso-wm: esperaba op " + int_to_str(op) + d" del compositor: valor " + int_to_str(r) + d", leído " + int_to_str(leidos) + d", otra op " + int_to_str(ultimo) + d", " + int_to_str(uptime_ms() - t0) + d" ms\n")
     r
 
 # PRESENT_ACK: si el compositor no contesta a tiempo, el WM no se queda

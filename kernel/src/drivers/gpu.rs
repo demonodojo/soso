@@ -1049,17 +1049,32 @@ fn descargar_rt_rect_a_shadow(
     if rw == 0 || rh == 0 || pitch == 0 {
         return Err(abi::EINVAL);
     }
-    let row_bytes = (rw as u64).checked_mul(4).ok_or(abi::EINVAL)? as usize;
-    for row in 0..rh {
-        let y = dy + row;
-        let dx_bytes = (dx as u64).checked_mul(4).ok_or(abi::EINVAL)?;
-        let byte_off = (y as u64)
-            .checked_mul(pitch as u64)
-            .and_then(|p| p.checked_add(dx_bytes))
-            .ok_or(abi::EINVAL)?;
-        descargar_vram_a_shadow_at(rt_va, byte_off, shadow_virt + byte_off, row_bytes)?;
+    // Un blit 2D del CE por tramo y no una bajada DMA por fila: la DMA exige el
+    // origen alineado a página, y una fila de un present parcial está en
+    // `y*pitch + x*4` (casi nunca alineada). Así fallaba con EIO todo present
+    // que no fuera la pantalla entera y el WM daba al compositor por muerto.
+    let row_bytes = (rw as u64).checked_mul(4).ok_or(abi::EINVAL)?;
+    if row_bytes > pitch as u64 {
+        return Err(abi::EINVAL);
     }
-    Ok(())
+    let byte_off = (dy as u64)
+        .checked_mul(pitch as u64)
+        .and_then(|p| p.checked_add((dx as u64).checked_mul(4)?))
+        .ok_or(abi::EINVAL)?;
+    // SAFETY: el shadow del framebuffer cubre la pantalla con este mismo pitch
+    // y el rectángulo ya viene recortado a ella.
+    unsafe {
+        crate::lxdde::device_buf_download_rect(
+            rt_va,
+            byte_off,
+            pitch,
+            (shadow_virt + byte_off) as *mut u8,
+            pitch,
+            row_bytes as u32,
+            rh,
+        )
+    }
+    .map_err(|()| abi::EIO)
 }
 
 #[cfg(feature = "lxdde")]
@@ -1256,6 +1271,17 @@ fn soft_sqrtf(x: f32) -> f32 {
 /// El valor de vuelta de SAXPY/MATVF/MATVQ lleva `abi::GPU_SUBMIT_ON_GPU` (lo hizo
 /// el silicio) y `abi::GPU_SUBMIT_COMPUTED` (el resultado está en el búfer). Ver el
 /// comentario de esas constantes: son dos preguntas distintas.
+/// Qué comprobación de `GSCEN` rechazó el comando: con sólo EINVAL, «el
+/// compositor no presenta» no dice cuál de la docena de validaciones falla.
+fn gscen_inval(linea: u32) -> i64 {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 20 {
+        crate::klogln!("gpu: GSCEN rechazado en drivers/gpu.rs:{linea}");
+    }
+    abi::EINVAL
+}
+
 pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
     // Antes del candado y antes de `present`: encender el dispositivo de pruebas
     // es justo lo que se pide cuando NO hay ninguno.
@@ -1571,29 +1597,29 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         let rgba = u32::from_le_bytes(cmd[45..49].try_into().unwrap_or([0; 4]));
         let n = u16::from_le_bytes(cmd[49..51].try_into().unwrap_or([0; 2])) as usize;
         if n > 19 || fb_w == 0 || fb_h == 0 || pitch == 0 || pres_w == 0 || pres_h == 0 {
-            return Err(abi::EINVAL);
+            return Err(gscen_inval(line!()));
         }
         let need = GSCEN_HDR + n * GSCEN_QUAD;
         if cmd.len() < need {
-            return Err(abi::EINVAL);
+            return Err(gscen_inval(line!()));
         }
         let frame_bytes = (pitch as u64)
             .checked_mul(fb_h as u64)
-            .ok_or(abi::EINVAL)?;
+            .ok_or_else(|| gscen_inval(line!()))?;
         let rt_va = g
             .buffers
             .get(rt_h as usize)
             .and_then(|b| b.as_ref())
             .and_then(|b| b.device_va())
-            .ok_or(abi::EINVAL)?;
+            .ok_or_else(|| gscen_inval(line!()))?;
         let cap = g
             .buffers
             .get(rt_h as usize)
             .and_then(|b| b.as_ref())
             .map(|b| b.len() as u64)
-            .ok_or(abi::EINVAL)?;
+            .ok_or_else(|| gscen_inval(line!()))?;
         if frame_bytes > cap {
-            return Err(abi::EINVAL);
+            return Err(gscen_inval(line!()));
         }
         let mut quads = alloc::vec![];
         let mut mezclas = alloc::vec![];
@@ -1612,15 +1638,15 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 .get(tex_h as usize)
                 .and_then(|b| b.as_ref())
                 .and_then(|b| b.device_va())
-                .ok_or(abi::EINVAL)?;
+                .ok_or_else(|| gscen_inval(line!()))?;
             if w == 0 || h == 0 || tex_pitch == 0 {
-                return Err(abi::EINVAL);
+                return Err(gscen_inval(line!()));
             }
             let src_off = (sy as u64)
                 .checked_mul(tex_pitch as u64)
                 .and_then(|p| p.checked_add((sx as u64).checked_mul(4)?))
-                .ok_or(abi::EINVAL)?;
-            let tex_src = tex_va.checked_add(src_off).ok_or(abi::EINVAL)?;
+                .ok_or_else(|| gscen_inval(line!()))?;
+            let tex_src = tex_va.checked_add(src_off).ok_or_else(|| gscen_inval(line!()))?;
             // Mezcla con alfa (el puntero): sólo si el tramo de páginas que toca
             // cabe en los dos búferes; si no, se copia opaco como antes.
             let mezcla = if soso_wm_proto::gscen::quad_blend(flags, i) {

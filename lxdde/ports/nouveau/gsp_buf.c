@@ -421,6 +421,67 @@ int gsp_buf_upload_rect(struct gsp_buf *b, uint64_t va, uint64_t offset,
     return 0;
 }
 
+int gsp_buf_download_rect(struct gsp_buf *b, uint64_t va, uint64_t offset,
+                          uint32_t src_pitch, void *dst, uint32_t dst_pitch,
+                          uint32_t line_bytes, uint32_t lines)
+{
+    unsigned char *p = (unsigned char *)dst;
+    struct gsp_buf_slot *s;
+    uint64_t fin;
+    uint32_t hechas = 0;
+    uint32_t por_tramo;
+
+    if (!b || !b->ready || !b->ce || !dst || !line_bytes || !lines || !src_pitch ||
+        !dst_pitch || line_bytes > src_pitch || line_bytes > dst_pitch ||
+        line_bytes > b->scratch_bytes) {
+        return -1;
+    }
+    s = slot_find_va(va);
+    if (!s) {
+        return -1;
+    }
+    fin = offset + (uint64_t)(lines - 1u) * src_pitch + line_bytes;
+    if (offset > s->size || fin > s->size) {
+        lx_printk("nouveau-lx: G6 — bajada de rectángulo fuera del búfer (off=%llu fin=%llu de %llu)\n",
+                  (unsigned long long)offset, (unsigned long long)fin,
+                  (unsigned long long)s->size);
+        return -1;
+    }
+    por_tramo = (uint32_t)(b->scratch_bytes / line_bytes);
+    while (hechas < lines) {
+        uint32_t n = lines - hechas;
+        uint32_t i;
+        uint64_t bytes;
+
+        if (n > por_tramo) {
+            n = por_tramo;
+        }
+        bytes = (uint64_t)n * line_bytes;
+        /* Como en `gsp_buf_download_at`: fuera de caché antes del CE y otra
+         * vez después, para que la CPU lea lo que escribió la GPU. */
+        lx_dma_flush_range(b->scratch_cpu, (unsigned long)bytes);
+        __asm__ __volatile__("mfence" ::: "memory");
+        if (gsp_ce_blit_sync(b->ce, b->scratch_va, line_bytes,
+                             va + offset + (uint64_t)hechas * src_pitch, src_pitch,
+                             line_bytes, n, GSP_CE_WAIT_MS) != 0) {
+            if (!b->ce->stuck) {
+                lx_printk("nouveau-lx: G6 — bajada de rectángulo falló en la fila %u\n",
+                          hechas);
+            }
+            return -1;
+        }
+        lx_dma_flush_range(b->scratch_cpu, (unsigned long)bytes);
+        __asm__ __volatile__("mfence" ::: "memory");
+        for (i = 0; i < n; i++) {
+            memcpy(p + (uint64_t)(hechas + i) * dst_pitch,
+                   (const unsigned char *)b->scratch_cpu + (uint64_t)i * line_bytes,
+                   line_bytes);
+        }
+        hechas += n;
+    }
+    return 0;
+}
+
 int gsp_buf_download_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
                         void *dst, uint64_t size)
 {

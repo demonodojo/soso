@@ -276,6 +276,20 @@ pub fn device_buf_upload_at(va: u64, offset: u64, data: &[u8]) -> Result<(), ()>
     gpu::device_buf_upload_at(va, offset, data)
 }
 
+/// # Safety
+/// Ver `gpu::device_buf_download_rect`.
+pub unsafe fn device_buf_download_rect(
+    va: u64,
+    offset: u64,
+    src_pitch: u32,
+    dst: *mut u8,
+    dst_pitch: u32,
+    line_bytes: u32,
+    lines: u32,
+) -> Result<(), ()> {
+    unsafe { gpu::device_buf_download_rect(va, offset, src_pitch, dst, dst_pitch, line_bytes, lines) }
+}
+
 pub fn device_buf_upload_rect(
     va: u64,
     offset: u64,

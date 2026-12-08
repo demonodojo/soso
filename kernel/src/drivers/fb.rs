@@ -1939,9 +1939,20 @@ where
     let Some(st) = guard.as_mut() else {
         return Err(());
     };
+    // `fill` escribe en el shadow con el pitch lógico: el rectángulo tiene que
+    // caber entero, o escribiría fuera del Vec.
+    let bpl = bytes_per_logical_line(st);
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    if x + w > st.log_w || y + h > st.log_h {
+        return Err(());
+    }
+    let fin = (y + h - 1) * bpl + (x + w) * st.info.bytes_per_pixel;
+    if fin > st.shadow.len() {
+        return Err(());
+    }
     let ptr = st.shadow.as_mut_ptr();
     let virt = ptr as u64;
     let out = fill(ptr, virt)?;
-    flush_rect(st, x as usize, y as usize, w as usize, h as usize);
+    flush_rect(st, x, y, w, h);
     Ok(out)
 }

@@ -125,6 +125,14 @@ int gsp_buf_upload_rect(struct gsp_buf *b, uint64_t va, uint64_t offset,
                         uint32_t dst_pitch, const void *src, uint32_t line_bytes,
                         uint32_t lines);
 
+/* El inverso: `lines` filas de `line_bytes` desde `va + offset` (con
+ * `src_pitch`) a `dst` con `dst_pitch`, por un blit 2D del CE al rebote. El
+ * origen puede estar donde sea; `gsp_buf_download_at` y la bajada DMA lo exigen
+ * alineado a página, y una fila de un present parcial casi nunca lo está. */
+int gsp_buf_download_rect(struct gsp_buf *b, uint64_t va, uint64_t offset,
+                          uint32_t src_pitch, void *dst, uint32_t dst_pitch,
+                          uint32_t line_bytes, uint32_t lines);
+
 int gsp_buf_upload_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
                       const void *src, uint64_t size);
 

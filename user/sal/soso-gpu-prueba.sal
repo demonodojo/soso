@@ -1361,7 +1361,23 @@ fn prueba_pantalla(cont: Int, ts: Int) -> Int ! io, alloc
                         if str_len(d2) != 0
                             _i = informar(cont, nombre, 0, d"GSCEN borrado " + tam + d": " + d2)
                         else
-                            _j = informar(cont, nombre, 1, d"GFRAM y borrado GSCEN a " + tam + d" igual (" + int_to_str((t1 - t0) / 1000) + d" us, " + int_to_str((t3 - t2) / 1000) + d" us)")
+                            # Present parcial con el rectángulo desalineado, como el
+                            # del WM al mover el puntero: baja de la VRAM filas que no
+                            # empiezan en página. Antes daba EIO (sólo funcionaba la
+                            # pantalla entera) y el WM daba al compositor por muerto.
+                            # Pinta 100x50 píxeles cerca de la esquina de la pantalla.
+                            _p0 = bytes_set_u32(vg, 25, 13)
+                            _p1 = bytes_set_u32(vg, 29, 7)
+                            _p2 = bytes_set_u32(vg, 33, 100)
+                            _p3 = bytes_set_u32(vg, 37, 50)
+                            _p4 = bytes_set_u32(vg, 41, 0)
+                            t4 = ahora_ns(ts)
+                            r3 = gpu_submit(sc, largo)
+                            t5 = ahora_ns(ts)
+                            if r3 < 0
+                                _k = informar(cont, nombre, 0, d"present parcial 100x50 en (13,7)=" + int_to_str(r3))
+                            else
+                                _j = informar(cont, nombre, 1, d"GFRAM, borrado GSCEN a " + tam + d" y present parcial (" + int_to_str((t1 - t0) / 1000) + d" us, " + int_to_str((t3 - t2) / 1000) + d" us, " + int_to_str((t5 - t4) / 1000) + d" us)")
         if rt >= 0
             _f0 = gpu_free(rt)
         if tex >= 0

@@ -52,6 +52,20 @@ pub fn device_buf_upload_at(_va: u64, _offset: u64, _data: &[u8]) -> Result<(), 
     Err(())
 }
 
+/// # Safety
+/// Sin GPU no escribe nada.
+pub unsafe fn device_buf_download_rect(
+    _va: u64,
+    _offset: u64,
+    _src_pitch: u32,
+    _dst: *mut u8,
+    _dst_pitch: u32,
+    _line_bytes: u32,
+    _lines: u32,
+) -> Result<(), ()> {
+    Err(())
+}
+
 pub fn device_buf_upload_rect(
     _va: u64,
     _offset: u64,
