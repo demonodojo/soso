@@ -2563,6 +2563,38 @@ fn sys_pslist(out: u64, max: u64) -> Result<u64, i64> {
                 }
             }
         }
+        // Y dónde estaba cada core en su último tick: un proceso «corriendo»
+        // que gira en el kernel no aparece arriba y su `ctx` está viejo.
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            let ahora = crate::arch::pit::uptime_ms();
+            for i in 0..crate::arch::smp::MAX_CPUS {
+                let ms = super::MUESTRA_MS[i].load(Relaxed);
+                if ms == 0 {
+                    continue;
+                }
+                let cs = super::MUESTRA_CS[i].load(Relaxed);
+                crate::println!(
+                    "ps: cpu={} pid={} rip={:#x} {} hace {} ms",
+                    i,
+                    super::MUESTRA_PID[i].load(Relaxed),
+                    super::MUESTRA_RIP[i].load(Relaxed),
+                    if cs & 3 == 3 { "usuario" } else { "kernel" },
+                    ahora.saturating_sub(ms)
+                );
+            }
+            for p in procs.iter() {
+                if matches!(p.state, State::Running | State::Runnable) && p.space.is_some() {
+                    crate::println!(
+                        "ps: pid={} {:?} ctx.rip={:#x} rsp={:#x}",
+                        p.pid,
+                        p.state,
+                        p.ctx.rip,
+                        p.ctx.rsp
+                    );
+                }
+            }
+        }
         procs
             .iter()
             .take(cap)

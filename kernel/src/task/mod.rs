@@ -2709,9 +2709,35 @@ pub extern "C" fn ap_timer_isr() {
     )
 }
 
+/// Última muestra del timer en cada core: (pid, rip, cs, uptime_ms). La lee
+/// `ps` para decir dónde está un proceso que figura «corriendo»: su `ctx` sólo
+/// se guarda al desalojarlo, y uno que gira dentro del kernel no se desaloja
+/// nunca, así que el rip de `ctx` sería el de la última vez que salió.
+pub static MUESTRA_PID: [core::sync::atomic::AtomicU64; crate::arch::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+pub static MUESTRA_RIP: [core::sync::atomic::AtomicU64; crate::arch::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+pub static MUESTRA_CS: [core::sync::atomic::AtomicU64; crate::arch::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+pub static MUESTRA_MS: [core::sync::atomic::AtomicU64; crate::arch::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+
+fn muestrear(f: &TrapFrame) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let i = crate::arch::percpu::cpu_index();
+    if i >= crate::arch::smp::MAX_CPUS {
+        return;
+    }
+    MUESTRA_PID[i].store(crate::arch::percpu::current_pid(), Relaxed);
+    MUESTRA_RIP[i].store(f.rip, Relaxed);
+    MUESTRA_CS[i].store(f.cs, Relaxed);
+    MUESTRA_MS[i].store(crate::arch::pit::uptime_ms(), Relaxed);
+}
+
 /// Devuelve 1 si hay que replanificar (el contexto ya quedó guardado).
 extern "C" fn timer_tick(f: &mut TrapFrame) -> u64 {
     crate::arch::cpu_hardening::clac_en_entrada_isr();
+    muestrear(f);
     // ¿Quién llega con DF puesto? `f.rflags` es el valor **guardado** por la
     // CPU, así que el `cld` de la entrada no lo tapa. Se avisa una sola vez:
     // con DF=1 todo `rep movs` del kernel copiaría hacia atrás, y el destrozo
@@ -2758,6 +2784,7 @@ extern "C" fn timer_tick(f: &mut TrapFrame) -> u64 {
 /// la red y puede cortar un `ask` con Ctrl-C.
 extern "C" fn ap_timer_tick(f: &mut TrapFrame) -> u64 {
     crate::arch::cpu_hardening::clac_en_entrada_isr();
+    muestrear(f);
     if crate::arch::percpu::cpu_index() == 0 {
         crate::arch::pit::tick();
         crate::drivers::kbd::repetir_tick();
