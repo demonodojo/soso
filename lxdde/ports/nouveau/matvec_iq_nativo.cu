@@ -323,8 +323,7 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
                          ((unsigned)__float2int_rn(v.w * id) << 24);
             sh_st_u32(sh0 + (unsigned)(u * 32 + sub * 4), p);
             if (sub == 0) {
-                /* División y no `a * (1/127)`: con `a` = 127·2^k la escala sale exacta, y la batería de
-                 * la placa (soso-gpu-prueba) puede seguir exigiendo `y` bit a bit. */
+                /* La escala redondeada una sola vez (no `a * (1/127)`, que redondea dos). */
                 sh_st_f32(sh_d + 4u * (unsigned)u, a / 127.0f);
             }
         }

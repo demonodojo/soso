@@ -260,9 +260,11 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    (`GSP_IQ_SMEM(cols)`) y la rejilla (`q_grid`: 8 filas/CTA hasta 256 CTAs, luego
    hasta 32) las pone el driver por lanzamiento; el kernel reparte con
    `ceil(rows/gridDim.x)`. Q4_K/Q8_0 caen a `matvec_q4k`/`q80` si la familia no
-   carga, y `set_q_params` sólo escribe los parámetros 6–7 si `es_mmvq(k)`. La
-   batería exige `y` bit a bit poniendo un 127 en cada 32 de `x` (escala 1 exacta,
-   por eso el kernel divide `a / 127` en vez de multiplicar por 1/127). `matvec_iq.cu`
+   carga, y `set_q_params` sólo escribe los parámetros 6–7 si `es_mmvq(k)`. En la
+   batería (`soso-gpu-prueba`) los cuantizados no se comparan bit a bit: `y` tiene
+   que caer dentro de la cota del error de cuantizar `x` (Σ|w|·máx(unidad)/254 más
+   un margen de redondeo), y se informa del % de la cota usado; f32 sigue exacto.
+   `matvec_iq.cu`
    (hash fijado en `soso-llm-api/build.rs`) **no se toca**: es la referencia.
    `python3 tools/gpu-iq/cubin.py` (NVRTC, sin Docker) genera
    `sass_iq_sm86.c`, `sass_iq.h` e `iq_tab_nativo.c`. Sólo sm_86: el QMD v05 de

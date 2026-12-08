@@ -102,6 +102,34 @@ fn hex(v: Int) -> String ! alloc
     d"0x" + s
 
 # Bits IEEE-754 de un entero exacto en f32 (|v| < 2^24).
+# Valor de unos bits f32 (los de `y`); Inf/NaN los descarta quien llama mirando el
+# exponente.
+fn f32_valor(b: Int) -> Float
+    e = (b >> 23) & 255
+    m = b & 8388607
+    if e != 0
+        m = m | 8388608
+    else
+        e = 1
+    v = int_to_float(m)
+    k = e - 150
+    while k > 0
+        v = v * 2.0
+        k = k - 1
+    while k < 0
+        v = v * 0.5
+        k = k + 1
+    if ((b >> 31) & 1) == 1
+        0.0 - v
+    else
+        v
+
+fn f_abs(v: Float) -> Float
+    if v < 0.0
+        0.0 - v
+    else
+        v
+
 fn f32_bits(v: Int) -> Int
     if v == 0
         0
@@ -242,18 +270,30 @@ fn prueba_ce(cont: Int, ts: Int, mib: Int) -> Int ! io, alloc
 fn x_val(c: Int) -> Int
     (c % 3) + 1
 
-# Los cuantizados van por MMVQ (en Ampere): el kernel cuantiza `x` a int8 con una
-# escala por cada 32 valores (máximo / 127). Con un 127 al principio de cada 32 la
-# escala es 1 y la cuantización no pierde nada, así que `y` se sigue pudiendo exigir
-# bit a bit; y los kernels en f32 dan lo mismo con esta `x`.
-fn x_de(dtype: Int, c: Int) -> Int
-    if dtype == dtype_iq3xxs() || dtype == dtype_iq3s() || dtype == dtype_q4k() || dtype == dtype_q80()
-        if c % 32 == 0
-            127
-        else
-            x_val(c)
+# Máximo de |x| en la unidad de 32 de la columna `c`: es lo que fija la escala con la
+# que MMVQ cuantiza `x` (máximo / 127), y con ella el error de cada valor (≤ máx / 254).
+fn x_amax(c: Int) -> Int
+    u0 = c - c % 32
+    m = 0
+    i = 0
+    while i < 32
+        v = x_val(u0 + i)
+        if v < 0
+            v = 0 - v
+        if v > m
+            m = v
+        i = i + 1
+    m
+
+# Un sumando de `esperado`: modo 0 el producto exacto w·x; modo 1 |w|·máx de su unidad,
+# que sumado y dividido por 254 acota lo que puede mover y la cuantización de `x`.
+fn termino(modo: Int, w: Int, c: Int) -> Int
+    if modo == 0
+        w * x_val(c)
+    elsif w < 0
+        (0 - w) * x_amax(c)
     else
-        x_val(c)
+        w * x_amax(c)
 
 fn w_f32(t: Int, c: Int) -> Int
     ((t * 3 + c * 7) % 5) - 2
@@ -402,8 +442,9 @@ fn plantilla(dtype: Int, t: Int, cols: Int, p: Int) -> Int ! alloc
         0
 
 # Valor exacto de y para la fila plantilla `t`, con la decodificación de
-# `sosomodel::dequant` hecha a mano en enteros.
-fn esperado(dtype: Int, t: Int, cols: Int) -> Int
+# `sosomodel::dequant` hecha a mano en enteros (modo 0), o la suma de la cota de error
+# de cuantizar `x` (modo 1, ver `termino`).
+fn esperado(dtype: Int, t: Int, cols: Int, modo: Int) -> Int
     acc = 0
     if dtype == dtype_iq3xxs()
         b = 0
@@ -414,7 +455,7 @@ fn esperado(dtype: Int, t: Int, cols: Int) -> Int
                 l = (e % 32) / 8
                 j = e % 8
                 w = (1 + 2 * iq3xxs_s(t, b, ib)) * ksigno(iq3xxs_k(t, b, ib, l), j)
-                acc = acc + w * x_de(dtype, b * 256 + e)
+                acc = acc + termino(modo, w, b * 256 + e)
                 e = e + 1
             b = b + 1
     elsif dtype == dtype_iq3s()
@@ -428,7 +469,7 @@ fn esperado(dtype: Int, t: Int, cols: Int) -> Int
                 sg = 1
                 if ((iq3s_sg(t, b, ib, l) >> j) & 1) == 1
                     sg = 0 - 1
-                acc = acc + (1 + 2 * iq3s_esc(t, b, ib)) * sg * x_de(dtype, b * 256 + e)
+                acc = acc + termino(modo, (1 + 2 * iq3s_esc(t, b, ib)) * sg, b * 256 + e)
                 e = e + 1
             b = b + 1
     elsif dtype == dtype_q4k()
@@ -442,7 +483,7 @@ fn esperado(dtype: Int, t: Int, cols: Int) -> Int
                 q = qb & 15
                 if (j & 1) == 1
                     q = qb >> 4
-                acc = acc + (q4k_sc(t, b, j) * q - q4k_m(t, b, j)) * x_de(dtype, b * 256 + e)
+                acc = acc + termino(modo, q4k_sc(t, b, j) * q - q4k_m(t, b, j), b * 256 + e)
                 e = e + 1
             b = b + 1
     elsif dtype == dtype_q80()
@@ -450,13 +491,13 @@ fn esperado(dtype: Int, t: Int, cols: Int) -> Int
         while b < cols / 32
             l = 0
             while l < 32
-                acc = acc + q80_val(t, b, l) * x_de(dtype, b * 32 + l)
+                acc = acc + termino(modo, q80_val(t, b, l), b * 32 + l)
                 l = l + 1
             b = b + 1
     else
         c = 0
         while c < cols
-            acc = acc + w_f32(t, c) * x_val(c)
+            acc = acc + termino(modo, w_f32(t, c), c)
             c = c + 1
     acc
 
@@ -493,7 +534,7 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
     vx = vista(xs, cols * 4)
     c = 0
     while c < cols
-        _x = bytes_set_u32(vx, c * 4, f32_bits(x_de(dtype, c)))
+        _x = bytes_set_u32(vx, c * 4, f32_bits(x_val(c)))
         c = c + 1
     ys = bloque(rows * 4)
     vy = vista(ys, rows * 4)
@@ -575,17 +616,37 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
         elsif rr < 0
             informar(cont, nombre, 0, d"gpu_read y=" + int_to_str(rr))
         else
-            esp_bits = bloque(7 * 8)
-            ve = vista(esp_bits, 56)
+            # f32: y exacta, bit a bit. Cuantizados: en Ampere van por MMVQ, que cuantiza
+            # `x` a int8 y no puede dar el valor exacto; se exige quedar dentro de la cota
+            # de ese error (más un margen de redondeo de las sumas en f32). Los kernels en
+            # f32 de Q4_K/Q8_0 (Blackwell) dan error 0 y también la cumplen.
+            esp_bits = bloque(7 * 8 * 3)
+            ve = vista(esp_bits, 168)
             tt = 0
             while tt < 7
-                _e = bytes_set_i64(ve, tt * 8, f32_bits(esperado(dtype, tt, cols)))
+                _e = bytes_set_i64(ve, tt * 8, f32_bits(esperado(dtype, tt, cols, 0)))
+                _v = bytes_set_i64(ve, 56 + tt * 8, esperado(dtype, tt, cols, 0))
+                _c = bytes_set_i64(ve, 112 + tt * 8, esperado(dtype, tt, cols, 1))
                 tt = tt + 1
+            exacta = dtype == dtype_f32()
             malos = 0
             primero = 0 - 1
+            peor = 0.0
             r2 = 0
             while r2 < rows
-                if bytes_get_u32(vy, r2 * 4) != bytes_get_i64(ve, (r2 % 7) * 8)
+                yb = bytes_get_u32(vy, r2 * 4)
+                mal = 0
+                if exacta
+                    if yb != bytes_get_i64(ve, (r2 % 7) * 8)
+                        mal = 1
+                else
+                    cota = int_to_float(bytes_get_i64(ve, 112 + (r2 % 7) * 8)) * (1.0 / 254.0 + 0.0001)
+                    err = f_abs(f32_valor(yb) - int_to_float(bytes_get_i64(ve, 56 + (r2 % 7) * 8)))
+                    if ((yb >> 23) & 255) == 255 || err > cota
+                        mal = 1
+                    elsif cota > 0.0 && err / cota > peor
+                        peor = err / cota
+                if mal != 0
                     if primero < 0
                         primero = r2
                     malos = malos + 1
@@ -595,8 +656,10 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
             if (bits & bit_on_gpu()) != 0
                 donde = d"gpu"
             _m = out(d"MEDIDA " + nombre + d" en=" + donde + d" lanzamiento_us media=" + int_to_str(media / 1000) + d" min=" + int_to_str(min_ns / 1000) + d" reps=" + int_to_str(hechas) + d" W=" + int_to_str(wbytes >> 10) + d"KiB lectura_W=" + int_to_str(mbs(wbytes, min_ns)) + d"MB/s subida_W=" + int_to_str(mbs(wbytes, t1 - t0)) + d"MB/s\n")
-            if malos == 0
+            if malos == 0 && exacta
                 informar(cont, nombre, 1, d"y exacto en " + int_to_str(rows) + d" filas")
+            elsif malos == 0
+                informar(cont, nombre, 1, d"y dentro de la cota de cuantizar x en " + int_to_str(rows) + d" filas (peor fila al " + int_to_str(float_to_int(peor * 100.0)) + d"% de la cota)")
             else
                 informar(cont, nombre, 0, int_to_str(malos) + d" filas mal; fila " + int_to_str(primero) + d" = " + hex(bytes_get_u32(vy, primero * 4)) + d" esperaba " + hex(bytes_get_i64(ve, (primero % 7) * 8)))
 
