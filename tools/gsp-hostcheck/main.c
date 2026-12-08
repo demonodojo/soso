@@ -2784,17 +2784,54 @@ static int check_iq(void)
             free(data);
             return -1;
         }
-        /* Un lote encola varios matvec con un solo QMD/banco 0/x: el siguiente encolado
-         * espera al que está en vuelo (aquí ya señalizado) y lo da por cerrado. */
-        *(uint32_t *)(data + G4F_SEM_SLOT(3)) = G4F_SEM_PAYLOAD;
-        cp.en_vuelo = 4u;
-        if (esperar_en_vuelo(&cp) != 0 || cp.en_vuelo != 0u ||
-            esperar_en_vuelo(&cp) != 0) {
-            printf("FALLO: esperar_en_vuelo no espera ni cierra el lanzamiento en vuelo\n");
-            free(data);
-            return -1;
+        /* Un encolado escribe banco 0 (parámetros y nctaid) y QMD en la memoria de su
+         * slot, no en la compartida: un lote no puede pisar a otro en vuelo. */
+        {
+            unsigned char *lz = calloc(1, G4F_LANZ_SIZE);
+            unsigned char *cb3;
+            uint64_t cbva;
+            uint32_t antes = *(const uint32_t *)(data + G4F_CBANK_OFF + k->param_base +
+                                                 k->param_off[3]);
+
+            cp.lanz.va = lz;
+            cp.lanz_mapped = 1;
+            cp.area = 4u;
+            set_q_params(&cp, k, GSP_DTYPE_IQ3_S, 0x1000ull, 0x2000ull, 0x3000ull, 999u, 5120u);
+            gsp_compute_fill_qmd_grid(&cp, k, (GspQmdV05 *)&q2, 77u, 1u, 3u);
+            cp.area = 0u;
+            cb3 = lz + 3u * G4F_LANZ_STRIDE;
+            cbva = (qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_ADDR_UPPER0) << 32) |
+                   qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_ADDR_LOWER0);
+            if (cbva != G4F_LANZ_VA + 3u * G4F_LANZ_STRIDE ||
+                *(const uint32_t *)(cb3 + k->param_base + k->param_off[3]) != 999u ||
+                ((const uint32_t *)cb3)[0] != G4F_CTA_THREADS ||
+                ((const uint32_t *)cb3)[3] != 77u ||
+                *(const uint32_t *)(data + G4F_CBANK_OFF + k->param_base + k->param_off[3]) !=
+                    antes ||
+                ((const uint32_t *)(data + G4F_CBANK_OFF))[3] != 544u) {
+                printf("FALLO: un encolado no usa el banco 0 de su slot (o pisa el compartido)\n");
+                free(lz);
+                free(data);
+                return -1;
+            }
+            /* Esperar un slot lo saca de los en vuelo (y de los que usan memoria
+             * compartida) sin tocar los demás. */
+            *(uint32_t *)(data + G4F_SEM_SLOT(3)) = G4F_SEM_PAYLOAD;
+            cp.vuelo_mask = (1u << 3) | (1u << 5);
+            cp.compartido_mask = 1u << 3;
+            if (esperar_slots(&cp, 1u << 3) != 0 || cp.vuelo_mask != (1u << 5) ||
+                cp.compartido_mask != 0u) {
+                printf("FALLO: esperar_slots no cierra sólo el slot pedido\n");
+                free(lz);
+                free(data);
+                return -1;
+            }
+            cp.vuelo_mask = 0u;
+            cp.lanz.va = NULL;
+            cp.lanz_mapped = 0;
+            free(lz);
         }
-        printf("OK: un lote no pisa QMD/banco 0/x de un matvec aún en vuelo\n");
+        printf("OK: cada lanzamiento encolado tiene su banco 0 y su QMD\n");
         /* Q4_K y Q8_0 van por MMVQ cuando la familia está, y por su kernel en f32 si no;
          * set_q_params no puede escribir los parámetros 6 y 7 en un kernel que tiene 5. */
         if (q_kernel(&cp, GSP_DTYPE_Q4_K) != &cp.matvec_iq[iq_indice(GSP_DTYPE_Q4_K)] ||

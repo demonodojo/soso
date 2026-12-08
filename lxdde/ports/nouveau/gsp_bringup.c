@@ -1609,6 +1609,15 @@ static void compute_x_vram(void)
     lx_printk("nouveau-lx: compute — x en VRAM %s (VA 0x%llx, %u KiB)\n",
               g_compute.x_vram_va ? "sí" : "NO: x se lee de sysmem por PCIe",
               (unsigned long long)g_compute.x_vram_va, G6_RES_X_BYTES >> 10);
+    /* Una copia de `x` por slot de encolado (G4F_LANZ_VA): un lote no puede
+     * compartir la de arriba. 16 × 128 KiB = 2 MiB, una página grande. */
+    g_compute.x_vram_lotes = gsp_buf_alloc(&g_buf, G4F_SEM_COUNT * G6_RES_X_BYTES);
+    lx_printk("nouveau-lx: compute — memoria propia por lanzamiento encolado %s "
+              "(banco 0 + QMD %s, x en VRAM 0x%llx)\n",
+              g_compute.lanz_mapped && g_compute.x_vram_lotes ? "sí" :
+              "NO: un lote espera cada matvec",
+              g_compute.lanz_mapped ? "sí" : "no",
+              (unsigned long long)g_compute.x_vram_lotes);
 
     /* Tablas de los i-quants para `matvec_iq` (iq_tab_nativo.c). Sin ellas
      * `q_kernel` no ofrece esos tipos y van a CPU. */

@@ -117,6 +117,18 @@
 #define G6_RAP_VA         (GSP_VA_BASE + 0x30340000ull)
 #define G6_MAX_ROWS       (G6_RES_Y_BYTES / 4u)
 
+/* Memoria propia de cada lanzamiento encolado sin esperar, uno por semáforo: banco 0
+ * (parámetros, ntid y nctaid) y QMD en sysmem aquí, y su copia de `x` en VRAM
+ * (`x_vram_lotes`, G6_RES_X_BYTES por slot). Un lote (`BATCH` de gpu.rs) encola varios
+ * matvec antes de patear el doorbell; con una sola copia de todo esto la GPU corría N
+ * veces el último (`ask` basura en la ROG, 0.3.82). Los lanzamientos síncronos siguen
+ * usando `cp->data` (G4F_CBANK_OFF/G4F_QMD_OFF). */
+#define G4F_LANZ_VA       (GSP_VA_BASE + 0x30380000ull)
+#define G4F_LANZ_STRIDE   0x800u
+#define G4F_LANZ_CB_BYTES 0x400u    /* tope de `cbank_size` para ir por aquí */
+#define G4F_LANZ_QMD_OFF  0x400u    /* QMD v05 = 384 B; SEND_PCAS_A pide >>8 */
+#define G4F_LANZ_SIZE     (G4F_SEM_COUNT * G4F_LANZ_STRIDE)
+
 /* Lo que el cubin dice de un kernel, junto. Lo rellena `gsp_compute_init` desde
  * los símbolos generados; nadie lo escribe a mano. */
 struct gsp_kernel {
@@ -195,10 +207,19 @@ struct gsp_compute {
     struct gsp_dma_buf rap;    /* G6_RAP_VA: lo mismo en WB (ver G6_RAP_VA) */
     uint64_t rap_va;
     int rap_mapped;
-    /* Lanzamiento encolado sin esperar (slot + 1; 0 = ninguno). QMD, banco 0 y `x`
-     * son uno solo: el siguiente encolado espera a este antes de pisarlos (ver
-     * `esperar_en_vuelo`). */
-    unsigned en_vuelo;
+    /* G4F_LANZ_VA: banco 0 + QMD por slot (ver G4F_LANZ_VA). */
+    struct gsp_dma_buf lanz;
+    int lanz_mapped;
+    /* Dónde escriben banco 0 y QMD el lanzamiento que se está preparando: 0 =
+     * `cp->data` (los síncronos), s + 1 = el slot s de `lanz`. */
+    unsigned area;
+    /* Slots encolados y aún sin esperar, y de ellos los que usan memoria
+     * compartida (`cp->data`, el staging de `x` o `x_vram_va`): un encolado espera
+     * a su propio slot y a esos antes de escribir nada (`esperar_slots`). */
+    unsigned vuelo_mask;
+    unsigned compartido_mask;
+    /* G4F_SEM_COUNT copias de `x` en VRAM, una por slot (0 si no hay). */
+    uint64_t x_vram_lotes;
     /* Copia de `x` en VRAM (G6_RES_X_BYTES), o 0 si no hay. El staging `res`
      * vive en sysmem con PTE VOL: sin caché en L2, cada CTA releía `x` entero
      * por PCIe. En la ROG (0.3.75, `soso-gpu-prueba`) un q4k 17408x5120 tardaba

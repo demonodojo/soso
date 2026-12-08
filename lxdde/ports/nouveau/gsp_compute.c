@@ -90,6 +90,30 @@ static unsigned char *cp_data(struct gsp_compute *cp, unsigned off)
     return (unsigned char *)cp->data.va + off;
 }
 
+/* Banco 0 y QMD del lanzamiento que se está preparando: los de `cp->data` para los
+ * síncronos, los de su slot en G4F_LANZ_VA para un encolado (`cp->area`). */
+static unsigned char *cb_cpu(struct gsp_compute *cp)
+{
+    return cp->area ? (unsigned char *)cp->lanz.va + (cp->area - 1u) * G4F_LANZ_STRIDE
+                    : cp_data(cp, G4F_CBANK_OFF);
+}
+
+static uint64_t cb_gpu(struct gsp_compute *cp)
+{
+    return cp->area ? G4F_LANZ_VA + (uint64_t)(cp->area - 1u) * G4F_LANZ_STRIDE
+                    : cp->data_va + G4F_CBANK_OFF;
+}
+
+static unsigned char *qmd_cpu(struct gsp_compute *cp)
+{
+    return cp->area ? cb_cpu(cp) + G4F_LANZ_QMD_OFF : cp_data(cp, G4F_QMD_OFF);
+}
+
+static uint64_t qmd_gpu(struct gsp_compute *cp)
+{
+    return cp->area ? cb_gpu(cp) + G4F_LANZ_QMD_OFF : cp->data_va + G4F_QMD_OFF;
+}
+
 static unsigned char *cp_mv(struct gsp_compute *cp, unsigned off)
 {
     return (unsigned char *)cp->mv.va + off;
@@ -678,6 +702,16 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
     }
     lx_printk("nouveau-lx: compute — staging x/y de matvec en %s\n",
               cp->rap_mapped ? "WB (clflush)" : "UC");
+    /* Banco 0 + QMD por slot para los encolados (G4F_LANZ_VA). Sin ellos un lote
+     * espera cada lanzamiento antes de preparar el siguiente: correcto, más lento. */
+    if (gsp_dma_alloc(&cp->lanz, G4F_LANZ_SIZE, "compute lanzamientos") == 0) {
+        if (gsp_vmm_map(chan->vmm, G4F_LANZ_VA, cp->lanz.phys, G4F_LANZ_SIZE,
+                        GSP_VMM_SYSMEM) == 0) {
+            cp->lanz_mapped = 1;
+        } else {
+            gsp_dma_free(&cp->lanz);
+        }
+    }
 
     {
         uint32_t status = 0;
@@ -880,7 +914,7 @@ void gsp_compute_mark_sass_staged(struct gsp_compute *cp)
 static unsigned char *cbank_prepare(struct gsp_compute *cp,
                                     const struct gsp_kernel *k)
 {
-    unsigned char *cb = cp_data(cp, G4F_CBANK_OFF);
+    unsigned char *cb = cb_cpu(cp);
 
     memset(cb, 0, k->cbank_size);
     *(uint32_t *)(cb + 0x0) = G4F_CTA_THREADS;
@@ -973,7 +1007,7 @@ static void gsp_compute_fill_qmd_v02_grid(struct gsp_compute *cp,
      * absolutas SIN desplazar; sólo el tamaño del constant bank va en unidades
      * de 16 B. El QMD v01_07 que se escribía antes tiene otro mapa de bits. */
     uint64_t prog_va = k->sass_va;
-    uint64_t cb_va = cp->data_va + G4F_CBANK_OFF;
+    uint64_t cb_va = cb_gpu(cp);
     uint64_t sem_va = cp->data_va + G4F_SEM_SLOT(sem_slot);
     uint32_t cb_size = (k->cbank_size + 15u) & ~15u;
 
@@ -1091,7 +1125,7 @@ void gsp_compute_fill_qmd_grid(struct gsp_compute *cp, const struct gsp_kernel *
     /* nctaid en el banco 0 (ver `cbank_prepare`), junto a los parámetros que se
      * acaban de escribir para este mismo lanzamiento. */
     if (cp && cp->data.va) {
-        uint32_t *cb = (uint32_t *)cp_data(cp, G4F_CBANK_OFF);
+        uint32_t *cb = (uint32_t *)cb_cpu(cp);
 
         cb[3] = grid_x ? grid_x : 1u;
         cb[4] = grid_y ? grid_y : 1u;
@@ -1104,7 +1138,7 @@ void gsp_compute_fill_qmd_grid(struct gsp_compute *cp, const struct gsp_kernel *
     }
 
     uint64_t prog_shift = k->sass_va >> 4;
-    uint64_t cb_va = cp->data_va + G4F_CBANK_OFF;
+    uint64_t cb_va = cb_gpu(cp);
     uint64_t cb_shift = cb_va >> 6;
     uint64_t sem_va = cp->data_va + G4F_SEM_SLOT(sem_slot);
     /* SIZE_SHIFTED4 ⇒ redondeo a múltiplo de 16 B hacia arriba. */
@@ -1186,15 +1220,15 @@ int gsp_compute_encode_qmd(struct gsp_compute *cp, const GspQmdV05 *qmd,
     }
     pos = start;
 
-    qmd_va = cp->data_va + G4F_QMD_OFF;
+    qmd_va = qmd_gpu(cp);
     if (cp->caps && cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
         qmd_bytes = (unsigned)sizeof(GspQmdV02);
-        memcpy(cp_data(cp, G4F_QMD_OFF), qmd->words, qmd_bytes);
+        memcpy(qmd_cpu(cp), qmd->words, qmd_bytes);
         set_object = NVC7C0_SET_OBJECT;
         send_pcas = NVC7C0_SEND_PCAS_A;
     } else {
         qmd_bytes = (unsigned)sizeof(GspQmdV05);
-        memcpy(cp_data(cp, G4F_QMD_OFF), qmd->words, qmd_bytes);
+        memcpy(qmd_cpu(cp), qmd->words, qmd_bytes);
         set_object = NVCEC0_SET_OBJECT;
         send_pcas = NVCEC0_SEND_PCAS_A;
     }
@@ -1618,22 +1652,31 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
 /* VA de `x` para el kernel: la copia en VRAM si la hay (ver `x_vram_va`), o el
  * staging de sysmem si no. Copia páginas enteras: lo que sobra del staging tras
  * `x` es basura que nadie lee, y así el CE sólo ve copias multilínea de página. */
-static uint64_t x_en_vram(struct gsp_compute *cp, struct gsp_ce *ce,
-                          unsigned long bytes)
+/* Copia el staging de `x` a `dst` en VRAM con el CE (síncrono). 0 si no se pudo. */
+static uint64_t x_a_vram(struct gsp_compute *cp, struct gsp_ce *ce,
+                         unsigned long bytes, uint64_t dst)
 {
     uint64_t src = io_va(cp, G6_RES_X_OFF);
     unsigned long pag = (bytes + 4095ul) & ~4095ul;
 
     /* El CE o el kernel pueden leer sin snoop: las líneas de `x` tienen que estar en RAM. */
     io_publicar(cp, G6_RES_X_OFF, bytes);
-    if (!cp->x_vram_va || !ce || bytes == 0ul || pag > G6_RES_X_BYTES) {
-        return src;
+    if (!dst || !ce || bytes == 0ul || pag > G6_RES_X_BYTES) {
+        return 0;
     }
-    if (gsp_ce_copy_sync(ce, cp->x_vram_va, src, (uint32_t)pag,
-                         GSP_CE_WAIT_MS) != 0) {
-        return src;  /* sigue siendo correcto, sólo lento */
+    if (gsp_ce_copy_sync(ce, dst, src, (uint32_t)pag, GSP_CE_WAIT_MS) != 0) {
+        return 0;
     }
-    return cp->x_vram_va;
+    return dst;
+}
+
+static uint64_t x_en_vram(struct gsp_compute *cp, struct gsp_ce *ce,
+                          unsigned long bytes)
+{
+    uint64_t va = x_a_vram(cp, ce, bytes, cp->x_vram_va);
+
+    /* Sin copia en VRAM sigue siendo correcto leer el staging, sólo más lento. */
+    return va ? va : io_va(cp, G6_RES_X_OFF);
 }
 
 /* Bytes que ocupa una fila de `cols` columnas en `dtype`. Devuelve 0 si el dtype no
@@ -1726,7 +1769,7 @@ static void set_q_params(struct gsp_compute *cp, const struct gsp_kernel *k,
 {
     gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
     if (es_mmvq(cp, k)) {
-        unsigned char *p = cp_data(cp, G4F_CBANK_OFF) + k->param_base;
+        unsigned char *p = cb_cpu(cp) + k->param_base;
 
         *(uint64_t *)(p + k->param_off[5]) = q_row_bytes(dtype, cols);
         *(uint64_t *)(p + k->param_off[6]) = cp->iq_tab_va;
@@ -2101,27 +2144,63 @@ int gsp_compute_layernorm_rows(struct gsp_compute *cp, struct gsp_ce *ce,
     return 0;
 }
 
-/* El QMD (G4F_QMD_OFF), el banco 0 (parámetros y nctaid) y el staging de `x` son
- * uno por canal. Un lote (`BATCH` de gpu.rs) encola varios matvec sin tocar el
- * doorbell hasta el final: sin esto, cada encolado pisaba los de antes y la GPU
- * corría N veces el último —`ask` en placa daba texto basura (0.3.82) mientras la
- * batería, que lanza de uno en uno, salía bien. Aquí se patea el doorbell si el
- * lote lo retenía y se espera el lanzamiento anterior; el lote sigue ahorrando las
- * llamadas al sistema. */
-static int esperar_en_vuelo(struct gsp_compute *cp)
+/* Espera los slots de `mask` que sigan en vuelo. Un lote retiene el doorbell hasta
+ * el final (`BATCH` de gpu.rs): si hay que esperar dentro de él, se patea antes. */
+static int esperar_slots(struct gsp_compute *cp, unsigned mask)
 {
-    unsigned slot;
+    unsigned s;
+    int r = 0;
 
-    if (!cp->en_vuelo) {
+    mask &= cp->vuelo_mask;
+    if (!mask) {
         return 0;
     }
-    slot = cp->en_vuelo - 1u;
-    cp->en_vuelo = 0;
     if (cp->chan && cp->chan->batch_nodoorbell) {
         gsp_chan_batch_end(cp->chan);
         gsp_chan_batch_begin(cp->chan);
     }
-    return gsp_compute_wait_fence(cp, slot);
+    for (s = 0; s < G4F_SEM_COUNT; s++) {
+        if ((mask >> s) & 1u) {
+            r |= gsp_compute_wait_fence(cp, s);
+        }
+    }
+    return r;
+}
+
+/* Prepara la memoria del lanzamiento encolado en `sem_slot` y devuelve la VA de `x`
+ * que tiene que leer el kernel, o 0 si no se puede.
+ *
+ * Con memoria propia (banco 0 + QMD en G4F_LANZ_VA y `x` en `x_vram_lotes`) sólo
+ * espera a su propio slot si sigue en vuelo, y a los que usan la compartida, porque el
+ * staging de `x` en sysmem lo es: la copia del CE a la VRAM del slot es síncrona, así
+ * que en cuanto vuelve el staging queda libre. Sin ella (no hubo sitio, el banco no
+ * cabe en el hueco o el CE falló) espera a todo lo que hay en vuelo y usa la
+ * compartida, como un lanzamiento síncrono. Deja `cp->area` puesto: lo consume
+ * `gsp_compute_launch_enqueue`. */
+static uint64_t lanz_preparar(struct gsp_compute *cp, struct gsp_ce *ce,
+                              const struct gsp_kernel *k, unsigned sem_slot,
+                              const float *x, unsigned cols)
+{
+    unsigned long bytes = (unsigned long)cols * 4ul;
+    uint64_t x_va = 0;
+
+    cp->area = 0;
+    if (esperar_slots(cp, (1u << sem_slot) | cp->compartido_mask) != 0) {
+        return 0;
+    }
+    memcpy(io_cpu(cp, G6_RES_X_OFF), x, bytes);
+    if (cp->lanz_mapped && cp->x_vram_lotes && k->cbank_size <= G4F_LANZ_CB_BYTES) {
+        x_va = x_a_vram(cp, ce, bytes,
+                        cp->x_vram_lotes + (uint64_t)sem_slot * G6_RES_X_BYTES);
+    }
+    if (x_va) {
+        cp->area = sem_slot + 1u;
+        return x_va;
+    }
+    if (esperar_slots(cp, ~0u) != 0) {
+        return 0;
+    }
+    return x_en_vram(cp, ce, bytes);
 }
 
 int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *ce,
@@ -2131,8 +2210,8 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
                                         uint64_t scratch_va, void *scratch_cpu)
 {
     unsigned grid;
-    float *gx;
     uint64_t x_va;
+    int r;
 
     if (!cp || !cp->ready || !ce || !x || rows == 0u || cols == 0u ||
         w_va == 0 || y_va == 0 || sem_slot >= G4F_SEM_COUNT) {
@@ -2144,23 +2223,20 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
     if ((unsigned long)cols * 4ul > G6_RES_X_BYTES) {
         return -1;
     }
-    if (esperar_en_vuelo(cp) != 0) {
-        return -1;
-    }
     if (gsp_compute_stage_sass(cp, ce, &cp->matvec, scratch_va, scratch_cpu,
                                G4F_STAGE_CHUNK) != 0) {
         return -1;
     }
-    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
-    memcpy(gx, x, (unsigned long)cols * 4ul);
-    x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
-    gsp_compute_set_mv_params(cp, &cp->matvec, w_va, x_va, y_va, rows, cols);
-    grid = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
-    if (gsp_compute_launch_enqueue(cp, &cp->matvec, grid, 1u, sem_slot,
-                                   "matvec-res-enq") != 0) {
+    x_va = lanz_preparar(cp, ce, &cp->matvec, sem_slot, x, cols);
+    if (!x_va) {
         return -1;
     }
-    return 0;
+    gsp_compute_set_mv_params(cp, &cp->matvec, w_va, x_va, y_va, rows, cols);
+    grid = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
+    r = gsp_compute_launch_enqueue(cp, &cp->matvec, grid, 1u, sem_slot,
+                                   "matvec-res-enq");
+    cp->area = 0;
+    return r < 0 ? -1 : 0;
 }
 
 int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *ce,
@@ -2173,8 +2249,8 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
 {
     struct gsp_kernel *k;
     unsigned grid;
-    float *gx;
     uint64_t x_va;
+    int r;
 
     if (!cp || !cp->ready || !ce || !x || rows == 0u || cols == 0u ||
         w_va == 0 || y_va == 0 || sem_slot >= G4F_SEM_COUNT) {
@@ -2193,22 +2269,19 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
     if ((unsigned long)cols * 4ul > G6_RES_X_BYTES) {
         return -1;
     }
-    if (esperar_en_vuelo(cp) != 0) {
-        return -1;
-    }
     if (gsp_compute_stage_sass(cp, ce, k, scratch_va, scratch_cpu,
                                scratch_bytes) != 0) {
         return -1;
     }
-    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
-    memcpy(gx, x, (unsigned long)cols * 4ul);
-    x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
-    set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
-    grid = q_grid(cp, k, rows);
-    if (gsp_compute_launch_enqueue(cp, k, grid, 1u, sem_slot, k->name) != 0) {
+    x_va = lanz_preparar(cp, ce, k, sem_slot, x, cols);
+    if (!x_va) {
         return -1;
     }
-    return 0;
+    set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
+    grid = q_grid(cp, k, rows);
+    r = gsp_compute_launch_enqueue(cp, k, grid, 1u, sem_slot, k->name);
+    cp->area = 0;
+    return r < 0 ? -1 : 0;
 }
 
 int gsp_compute_launch_enqueue(struct gsp_compute *cp, const struct gsp_kernel *k,
@@ -2224,11 +2297,15 @@ int gsp_compute_launch_enqueue(struct gsp_compute *cp, const struct gsp_kernel *
     if (gsp_compute_launch_ready(cp, k, what) != 0) {
         return -1;
     }
+    if (esperar_slots(cp, 1u << sem_slot) != 0) {
+        return -1;
+    }
     *(uint32_t *)cp_data(cp, G4F_SEM_SLOT(sem_slot)) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
     gsp_compute_fill_qmd_grid(cp, k, &qmd, grid_x, grid_y, sem_slot);
     if (gsp_compute_encode_qmd(cp, &qmd, &pb_off, &pb_len) != 0) {
-        if (gsp_chan_pb_rewind(cp->chan) != 0 ||
+        /* Rebobinar con algo en vuelo pisaría métodos que la GPU aún no ha leído. */
+        if (esperar_slots(cp, ~0u) != 0 || gsp_chan_pb_rewind(cp->chan) != 0 ||
             gsp_compute_encode_qmd(cp, &qmd, &pb_off, &pb_len) != 0) {
             lx_printk("nouveau-lx: %s — pushbuffer lleno\n", what);
             return -1;
@@ -2237,8 +2314,24 @@ int gsp_compute_launch_enqueue(struct gsp_compute *cp, const struct gsp_kernel *
     if (gsp_chan_submit(cp->chan, pb_off, pb_len) != 0) {
         return -1;
     }
-    cp->en_vuelo = sem_slot + 1u;
+    cp->vuelo_mask |= 1u << sem_slot;
+    if (cp->area == 0u) {
+        cp->compartido_mask |= 1u << sem_slot;
+    }
     return (int)sem_slot;
+}
+
+/* Un slot ha señalizado. `ack_progress` da por consumido TODO el GPFIFO
+ * (gpget = gpput): sólo se puede decir cuando no queda nada en vuelo, o un rebobinado
+ * del pushbuffer pisaría métodos de otro lanzamiento aún sin leer. */
+static int fence_cerrada(struct gsp_compute *cp, unsigned sem_slot)
+{
+    cp->vuelo_mask &= ~(1u << sem_slot);
+    cp->compartido_mask &= ~(1u << sem_slot);
+    if (!cp->vuelo_mask) {
+        gsp_chan_ack_progress(cp->chan);
+    }
+    return 0;
 }
 
 int gsp_compute_wait_fence(struct gsp_compute *cp, unsigned sem_slot)
@@ -2256,16 +2349,14 @@ int gsp_compute_wait_fence(struct gsp_compute *cp, unsigned sem_slot)
         do {
             __asm__ __volatile__("mfence" ::: "memory");
             if (*sem == G4F_SEM_PAYLOAD) {
-                gsp_chan_ack_progress(cp->chan);
-                return 0;
+                return fence_cerrada(cp, sem_slot);
             }
         } while (lx_ktime_get_ns() < t_fin);
     }
     for (waited = 0; waited <= G4F_WAIT_MS; waited++) {
         __asm__ __volatile__("mfence" ::: "memory");
         if (*sem == G4F_SEM_PAYLOAD) {
-            gsp_chan_ack_progress(cp->chan);
-            return 0;
+            return fence_cerrada(cp, sem_slot);
         }
         lx_mdelay(1);
     }
@@ -2288,6 +2379,9 @@ void gsp_compute_fini(struct gsp_compute *cp)
     }
     if (cp->rap.va) {
         gsp_dma_free(&cp->rap);
+    }
+    if (cp->lanz.va) {
+        gsp_dma_free(&cp->lanz);
     }
     if (cp->data.va) {
         gsp_dma_free(&cp->data);
