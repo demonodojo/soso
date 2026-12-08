@@ -1167,6 +1167,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 || ssh_sosh_comillas(key, port),
             );
         });
+        filter.if_step(sid, "sosh: variables de entorno", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "sosh: variables de entorno", || {
+                ssh_sosh_entorno(key, port)
+            });
+        });
         filter.if_step(sid, "sosh: kill y trabajos", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "sosh: kill y trabajos", || {
                 ssh_sosh_kill(key, port)
@@ -4093,6 +4098,57 @@ fn ssh_sosh_comillas(key: &Path, ssh_port: u16) -> Result<(), String> {
     // Y una comilla sin cerrar se dice, no se adivina.
     if !texto.contains("sin cerrar") || !texto.contains("comilla doble sin cerrar") {
         return Err(format!("la comilla sin cerrar no se rechazó: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// `NOMBRE=valor cmd`, `export`, `unset` y `env`. Lo que importa es que llegue
+/// al **hijo**: un `sosh -c env` hijo lista el entorno que le dio el kernel.
+fn ssh_sosh_entorno(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = concat!(
+        "echo SEPARA-0\n",
+        "XT_SOLO=uno sosh -c env\n",
+        "echo SEPARA-1\n",
+        "env\n",
+        "echo SEPARA-2\n",
+        "export XT_SESION=dos\n",
+        "XT_SUELTA=tres\n",
+        "sosh -c env\n",
+        "echo SEPARA-3\n",
+        "unset XT_SESION\n",
+        "sosh -c env\n",
+        "echo FIN-ENTORNO\n"
+    );
+    let texto = ssh_guion_hasta(key, ssh_port, guion, Duration::from_secs(90), "FIN-ENTORNO")?;
+    let trozo = |a: &str, b: &str| -> String {
+        let i = texto.find(a).map(|i| i + a.len()).unwrap_or(0);
+        let j = texto[i..].find(b).map(|j| i + j).unwrap_or(texto.len());
+        texto[..j][i..].to_string()
+    };
+    // Líneas enteras `CLAVE=valor`: el eco de las órdenes (`export XT_SESION=dos`,
+    // `unset XT_SESION`) no debe contar.
+    let tiene = |s: &str, linea: &str| s.lines().any(|l| l.trim() == linea);
+    let tiene_clave = |s: &str, clave: &str| {
+        s.lines().any(|l| l.trim().starts_with(&format!("{clave}=")))
+    };
+    let hijo1 = trozo("SEPARA-0", "SEPARA-1");
+    let propio = trozo("SEPARA-1", "SEPARA-2");
+    let hijo2 = trozo("SEPARA-2", "SEPARA-3");
+    let hijo3 = trozo("SEPARA-3", "FIN-ENTORNO");
+    if !tiene(&hijo1, "XT_SOLO=uno") {
+        return Err(format!("el hijo no recibió la asignación de su línea: {texto:?}"));
+    }
+    if !tiene_clave(&hijo1, "PATH") {
+        return Err(format!("el hijo perdió el resto del entorno: {texto:?}"));
+    }
+    if tiene_clave(&propio, "XT_SOLO") {
+        return Err(format!("la asignación de una línea se quedó en la sesión: {texto:?}"));
+    }
+    if !tiene(&hijo2, "XT_SESION=dos") || !tiene(&hijo2, "XT_SUELTA=tres") {
+        return Err(format!("export o la asignación suelta no llegaron al hijo: {texto:?}"));
+    }
+    if tiene_clave(&hijo3, "XT_SESION") || !tiene(&hijo3, "XT_SUELTA=tres") {
+        return Err(format!("unset no quitó la variable (o quitó otra): {texto:?}"));
     }
     Ok(())
 }

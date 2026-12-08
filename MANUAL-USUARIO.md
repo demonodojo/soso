@@ -356,7 +356,11 @@ $
 - **Directorio de trabajo (cwd):** cada shell tiene un cwd (inicialmente `/`).
   Las rutas sin `/` inicial son relativas al cwd (p. ej. `echo x > f.txt` en
   `/tmp` crea `/tmp/f.txt` tras `cd /tmp`).
-- No hay variables de entorno.
+- **Variables de entorno:** `NOMBRE=valor cmd` la pone sólo para ese comando;
+  `export NOMBRE=valor` (o `NOMBRE=valor` sola en la línea) la deja en la sesión
+  y la heredan los comandos siguientes; `unset NOMBRE` la quita y `env` lista el
+  entorno. El servidor de `ask` toma el entorno al arrancar: uno que ya esté en
+  marcha no ve los cambios. sosh **no** expande `$NOMBRE` en los argumentos.
 - Los comandos sin ruta se buscan en `/bin/`.
 - También puedes invocar un ELF por ruta absoluta (por ejemplo `/bin/init test`).
 
@@ -471,7 +475,7 @@ mensaje que dice qué hacer en su lugar.
 | Si escribes | sosh responde |
 |---|---|
 | `cmd &` | no sé ejecutar en segundo plano; cada comando termina antes del siguiente |
-| `echo $HOME` | no expando variables; entrecomíllalo si es literal |
+| `echo $HOME` | no expando variables; entrecomíllalo si es literal (las variables se ponen con `NOMBRE=valor cmd` o `export`, y `env` las lista) |
 
 Antes algunos de estos caracteres se colaban como **argumentos del comando**,
 que es peor que un error.
@@ -564,6 +568,9 @@ El **código de salida** distingue las tres cosas:
 | `fg [n]` | Reanuda el trabajo `n` (por defecto el último) en primer plano |
 | `bg [n]` | Reanuda el trabajo `n` detrás; la shell sigue aceptando órdenes |
 | `history` | Lista el histórico de órdenes (ver [Editar la línea e histórico](#editar-la-línea-e-histórico)) |
+| `export NOMBRE=valor` | Pone una variable en el entorno de la sesión (sin argumentos, lo lista) |
+| `unset NOMBRE` | Quita una variable del entorno de la sesión |
+| `env` | Lista el entorno que heredan los comandos |
 
 Ejemplos:
 
@@ -2136,7 +2143,7 @@ soso es un sistema con alcance deliberadamente reducido en algunas áreas:
 | Área | Limitación |
 |---|---|
 | Usuarios | Monousuario; hasta 4 sesiones SSH simultáneas |
-| Shell | Sin variables ni historial; cwd, pipes y redirecciones |
+| Shell | Variables de entorno sin expansión de `$`; cwd, pipes, redirecciones e histórico |
 | Procesos | `spawn`, no `fork`; scheduler round-robin preemptivo |
 | Señales | Sin `SA_RESTART` (una espera interrumpida vuelve con `EINTR`) ni pila alternativa; los fallos de CPU no se entregan como SIGSEGV; un trabajo con `bg` que lea de la consola compite con la shell por la entrada |
 | Red | DHCP automático al arrancar o dirección fija (`/etc/red.conf`); fallback a `10.0.2.15` en QEMU; hasta 4 redes WiFi guardadas; sin IPv6 |

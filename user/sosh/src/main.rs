@@ -246,6 +246,9 @@ struct CmdSpec {
     stdout: RedirSpec,
     stderr: RedirSpec,
     log: RedirSpec,
+    /// `NOMBRE=valor` delante del comando: sólo para este hijo, encima del
+    /// entorno de la sesión.
+    env: Vec<String>,
 }
 
 /// Parte la línea en palabras y operadores, respetando comillas (T64).
@@ -489,6 +492,70 @@ fn tokenize(line: &str) -> Result<Vec<Token>, &'static str> {
     Ok(tokens)
 }
 
+/// `NOMBRE=…` con un nombre de variable válido (`[A-Za-z_][A-Za-z0-9_]*`).
+fn es_asignacion(w: &str) -> bool {
+    let Some((k, _)) = w.split_once('=') else {
+        return false;
+    };
+    let mut cs = k.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Entorno de la sesión (`CLAVE=valor`), el que heredan los hijos.
+///
+/// Arranca con el que el kernel dio a esta shell y lo cambian `export`,
+/// `unset` y una asignación suelta. Se pasa entero en cada `spawn`: con un
+/// entorno explícito el kernel ya no hereda el del padre, y el de la shell
+/// en el kernel no cambia nunca.
+static mut ENTORNO: Option<Vec<String>> = None;
+
+fn entorno() -> &'static mut Vec<String> {
+    #[allow(static_mut_refs)]
+    let e = unsafe { &mut ENTORNO };
+    e.get_or_insert_with(|| {
+        let mut buf = alloc::vec![0u8; 4096];
+        loop {
+            let n = sys::getenv("", &mut buf);
+            if n < 0 {
+                return Vec::new();
+            }
+            let n = n as usize;
+            if n <= buf.len() {
+                let texto = core::str::from_utf8(&buf[..n]).unwrap_or("");
+                return texto
+                    .lines()
+                    .filter(|l| l.contains('='))
+                    .map(String::from)
+                    .collect();
+            }
+            buf.resize(n, 0);
+        }
+    })
+}
+
+/// Pone `asignacion` (`CLAVE=valor`) en `env`, sustituyendo la clave si estaba.
+fn fijar_en(env: &mut Vec<String>, asignacion: &str) {
+    let clave = asignacion.split_once('=').map(|(k, _)| k).unwrap_or(asignacion);
+    env.retain(|l| l.split_once('=').map(|(k, _)| k) != Some(clave));
+    env.push(String::from(asignacion));
+}
+
+/// El entorno de un hijo: el de la sesión con las asignaciones de su línea.
+fn entorno_para(extra: &[String]) -> Vec<String> {
+    let mut env = entorno().clone();
+    for a in extra {
+        fijar_en(&mut env, a);
+    }
+    env
+}
+
+fn imprimir_entorno() {
+    for l in entorno().iter() {
+        println!("{l}");
+    }
+}
+
 fn parse(tokens: &[Token]) -> Result<Vec<CmdSpec>, &'static str> {
     let mut segments: Vec<Vec<&Token>> = Vec::new();
     segments.push(Vec::new());
@@ -603,8 +670,20 @@ fn parse(tokens: &[Token]) -> Result<Vec<CmdSpec>, &'static str> {
         if words.is_empty() {
             return Err("sin comando");
         }
-        let prog = words[0].to_string();
-        let args: Vec<String> = words[1..].iter().map(|w| String::from(*w)).collect();
+        // `NOMBRE=valor cmd`: las asignaciones del principio van al entorno de
+        // ese comando. Sin comando detrás (`NOMBRE=valor` solo) cambian el de
+        // la sesión, como un `export`.
+        let asignaciones = words.iter().take_while(|w| es_asignacion(w)).count();
+        let asignadas: Vec<String> = words[..asignaciones].iter().map(|w| String::from(*w)).collect();
+        let words = &words[asignaciones..];
+        let (prog, args, env) = match words.split_first() {
+            None => (String::from("export"), asignadas, Vec::new()),
+            Some((p, resto)) => (
+                p.to_string(),
+                resto.iter().map(|w| String::from(*w)).collect(),
+                asignadas,
+            ),
+        };
         cmds.push(CmdSpec {
             prog,
             args,
@@ -612,6 +691,7 @@ fn parse(tokens: &[Token]) -> Result<Vec<CmdSpec>, &'static str> {
             stdout,
             stderr,
             log,
+            env,
         });
     }
     Ok(cmds)
@@ -1041,7 +1121,9 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         let stderr_fd = resolver_dup(&cmd.stderr, montados, stderr_fd);
         montados[2] = stderr_fd;
         let stdout_fd = resolver_dup(&cmd.stdout, montados, stdout_fd);
-        let pid = sys::spawn_io_full(&path, &argv, &[], [stdin_fd, stdout_fd, stderr_fd, log_fd]);
+        let env = entorno_para(&cmd.env);
+        let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
+        let pid = sys::spawn_io_full(&path, &argv, &env, [stdin_fd, stdout_fd, stderr_fd, log_fd]);
         if pid < 0 {
             let msg = format!("{}: {}", cmd.prog, errno_str(pid));
             return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
@@ -1289,7 +1371,9 @@ fn es_builtin(cmd: &CmdSpec) -> bool {
         // `exit 3` lleva argumento y sigue siendo la salida de la shell.
         "exit" => true,
         "help" | "sosolog" | "history" => cmd.args.is_empty(),
-        "cd" | "pwd" | "wifi" | "jobs" | "fg" | "bg" => true,
+        "cd" | "pwd" | "wifi" | "jobs" | "fg" | "bg" | "export" | "unset" => true,
+        // `env` sin argumentos lista; con ellos sería el programa externo.
+        "env" => cmd.args.is_empty(),
         _ => false,
     }
 }
@@ -1437,6 +1521,34 @@ fn ejecutar_builtin(cmd: &CmdSpec, ctx: Option<usize>) -> (Option<u8>, u8) {
         }
         "sosolog" => {
             ejecutar_sosolog();
+            (None, 0)
+        }
+        "export" => {
+            if cmd.args.is_empty() {
+                imprimir_entorno();
+                return (None, 0);
+            }
+            let mut code = 0;
+            for a in &cmd.args {
+                if es_asignacion(a) {
+                    fijar_en(entorno(), a);
+                } else if !a.contains('=') && es_asignacion(&format!("{a}=")) {
+                    // `export NOMBRE`: ya está exportado todo lo que hay.
+                } else {
+                    sosh_msg(ctx, &format!("export: nombre no válido: {a}"));
+                    code = 1;
+                }
+            }
+            (None, code)
+        }
+        "unset" => {
+            for a in &cmd.args {
+                entorno().retain(|l| l.split_once('=').map(|(k, _)| k) != Some(a.as_str()));
+            }
+            (None, 0)
+        }
+        "env" => {
+            imprimir_entorno();
             (None, 0)
         }
         "jobs" => (None, builtin_jobs()),
@@ -1774,7 +1886,8 @@ fn builtin_history() -> u8 {
 }
 
 fn ayuda() {
-    println!("builtins: exit [código], help, cd, pwd, wifi, ask, voz, sosolog, jobs, fg, bg, history");
+    println!("builtins: exit [código], help, cd, pwd, wifi, ask, voz, sosolog, jobs, fg, bg, history,");
+    println!("          export, unset, env");
     println!("edición:  ←/→ mueven el cursor, ↑/↓ recorren el histórico, Inicio/Fin, Supr");
     println!("          Ctrl-A/E inicio/fin, Ctrl-U/K borran hasta inicio/fin, Ctrl-W palabra");
     println!("Ctrl-Z:   para el trabajo en primer plano; `fg [n]` lo reanuda aquí, `bg [n]` detrás");
@@ -1793,6 +1906,9 @@ fn ayuda() {
     println!("guion:    sosh /ruta  — una orden por línea; # comentario al inicio");
     println!("cadena:   cmd1 ; cmd2   cmd1 && cmd2   cmd1 || cmd2");
     println!("pipes:    cmd1 | cmd2 | cmd3");
+    println!("entorno:  NOMBRE=valor cmd  — sólo para ese comando");
+    println!("          export NOMBRE=valor (o NOMBRE=valor solo), unset NOMBRE, env");
+    println!("          el servidor de ask lo hereda al arrancar; uno en marcha no cambia");
     println!("redirect: cmd > f, cmd >> f, cmd < f, cmd 2>&1, cmd 3>&-");
     println!(
         "errores:  los mensajes de sosh (y de cd, fg…) van por stderr, así que 2> f los recoge"
@@ -1833,9 +1949,14 @@ fn parse_sock_addr(s: &str) -> Option<abi::SockAddr> {
 /// `spawn_io` ya pone `FD_KERNEL_LOG`): acaba en `log` y
 /// `/var/log/aplicaciones.log`, no en el socket ni en `SOSOLOG.TXT`.
 fn spawn_askd() -> Result<u64, i64> {
-    let rc = sys::spawn_io(
+    // Con el entorno de la sesión: `export SOSO_…` llega al modelo la próxima
+    // vez que se arranque el servidor (uno ya en marcha conserva el suyo).
+    let env = entorno_para(&[]);
+    let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
+    let rc = sys::spawn_io_ex(
         ASKD,
-        "askd",
+        &[ASKD, "askd"],
+        &env,
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
