@@ -288,7 +288,14 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    sysmem es común pero el CE lo copia síncrono. `vuelo_mask`/`compartido_mask`:
    un encolado sólo espera a su slot y a los que usan memoria compartida.
    `ack_progress` (gpget = gpput) sólo con nada en vuelo, y antes de rebobinar el
-   pushbuffer se espera todo. Y la batería es Sal: **`cargo xtask release` no
+   pushbuffer se espera todo. `BATCH` además pedía 38 B por entrada y son 33: la
+   última de cada lote no se ejecutaba nunca (`y` del token anterior, sin error).
+   La batería tiene `lote-matvec` (5 matvec distintos en un lote) y las pruebas del
+   escritorio: `escritorio-gprim`/`-gscen` (con GUPRC y un quad con alfa)/`-gfram`
+   leen el RT con `FLAG_NO_PRESENT` (bit 1 en GPRIM, GSCEN y GFRAM de 65 B), y
+   `placa-gpu-prueba.sh` corre detrás `gprim-prueba` (`escritorio-escena`). Así
+   salió que `GFRAM` con daño parcial copiaba desde el origen de la textura y no
+   desde (dx, dy). Y la batería es Sal: **`cargo xtask release` no
    recompilaba Sal sin `sal-build`**; ahora `sal::install` lo rehace si un `.sal`
    de `user/sal` es más nuevo que su binario.
 17. **El driver sólo carga `.text` (y ahora el banco 2).** Todo lo que NVRTC no

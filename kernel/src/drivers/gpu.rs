@@ -1220,7 +1220,10 @@ fn soft_sqrtf(x: f32) -> f32 {
 /// - `b"GFRAM"` — compositor (61 B): rt, tex, src_ptr, fb_w, fb_h, pitch, dx, dy,
 ///   rw, rh, rgba — sube sólo el rectángulo sucio, clear completo sólo si rw×rh
 ///   cubre el framebuffer entero; blit y present parciales en caso contrario.
-///   Layout legacy de 53 B (src_len + w/h de pantalla) sigue siendo aceptado.
+///   Layout legacy de 53 B (src_len + w/h de pantalla) sigue siendo aceptado, y
+///   uno de 65 B con `u32 flags` (`gfram::FLAG_NO_PRESENT`). `GSCEN` y `GPRIM` también
+///   aceptan `FLAG_NO_PRESENT` (bit 1): la batería de la GPU pinta y lee sin tocar la
+///   pantalla del WM.
 /// - `b"SOFTG"` / `b"SOFTX"` — enciende/apaga el dispositivo software de pruebas
 ///
 /// El valor de vuelta de SAXPY/MATVF/MATVQ lleva `abi::GPU_SUBMIT_ON_GPU` (lo hizo
@@ -1627,6 +1630,9 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                         .map_err(|_| abi::EIO)?;
                 }
             }
+            if flags & soso_wm_proto::gscen::FLAG_NO_PRESENT != 0 {
+                return Ok(submit_bits(true));
+            }
             let full_pres =
                 pres_x == 0 && pres_y == 0 && pres_w == fb_w && pres_h == fb_h;
             return present_compositor_scanout(
@@ -1650,6 +1656,11 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         let rt_h = u64::from_le_bytes(cmd[5..13].try_into().unwrap_or([0; 8]));
         let tex_h = u64::from_le_bytes(cmd[13..21].try_into().unwrap_or([0; 8]));
         let src_ptr = u64::from_le_bytes(cmd[21..29].try_into().unwrap_or([0; 8]));
+        let gfram_flags = if cmd.len() >= soso_wm_proto::gfram::LEN_FLAGS {
+            u32::from_le_bytes(cmd[61..65].try_into().unwrap_or([0; 4]))
+        } else {
+            0
+        };
         let (fb_w, fb_h, pitch, dx, dy, rw, rh, rgba, legacy_src_len) =
             if cmd.len() >= 61 {
                 let fb_w = u32::from_le_bytes(cmd[29..33].try_into().unwrap_or([0; 4]));
@@ -1737,6 +1748,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 rgba,
                 frame_bytes,
                 legacy_src_len,
+                gfram_flags,
             );
             return Err(abi::ENOSYS);
         }
@@ -1756,8 +1768,16 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 crate::lxdde::submit_3d_clear(rt_va, fb_w, fb_h, pitch, rgba)
                     .map_err(|_| abi::EIO)?;
             }
-            crate::lxdde::submit_3d_blit_tex(rt_va, pitch, dx, dy, tex_va, pitch, rw, rh)
+            // La textura es una copia del frame entero (mismo pitch): el rectángulo
+            // sucio está en (dx, dy) también en ella. Hasta 2026-12-08 se copiaba
+            // desde su origen y un daño parcial ponía la esquina de arriba a la
+            // izquierda del frame en su sitio (lo destapó la batería de la GPU).
+            let tex_rect = tex_va + dy as u64 * pitch as u64 + dx as u64 * 4;
+            crate::lxdde::submit_3d_blit_tex(rt_va, pitch, dx, dy, tex_rect, pitch, rw, rh)
                 .map_err(|_| abi::EIO)?;
+            if gfram_flags & soso_wm_proto::gfram::FLAG_NO_PRESENT != 0 {
+                return Ok(submit_bits(true));
+            }
             return present_compositor_scanout(
                 rt_va,
                 pitch,
@@ -2031,8 +2051,13 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         if !soft {
             nvidia_compute::batch_begin();
         }
+        // Cada entrada: u8 fmt + u64 w + u32 rows + u32 cols + u64 x + u64 y = 33 B
+        // (`soso-gpu`, `matvec_batch`). Hasta 2026-12-08 se pedían 38 y la última
+        // entrada de todos los lotes se saltaba sin error: su `y` se quedaba con lo
+        // del token anterior (lo destapó el lote de la batería de la GPU).
+        const BATCH_ENTRADA: usize = 33;
         for _ in 0..n {
-            if off + 38 > cmd.len() {
+            if off + BATCH_ENTRADA > cmd.len() {
                 break;
             }
             let fmt = cmd[off];

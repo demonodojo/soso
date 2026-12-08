@@ -6,6 +6,9 @@ pub const HEADER_LEN: usize = 53;
 pub const LEN: usize = HEADER_LEN + MAX_QUADS * QUAD_BYTES;
 
 pub const FLAG_CLEAR_RT: u32 = 1;
+/// Pinta el RT y no presenta: lo usa la batería de la GPU (`soso-gpu-prueba`), que
+/// lee el RT de vuelta y no puede tocar la pantalla del WM. Mismo bit que en `GPRIM`.
+pub const FLAG_NO_PRESENT: u32 = 2;
 /// Bit `FLAG_BLEND_BASE + i` de `flags`: el quad `i` se **mezcla** con alfa (byte 3
 /// del píxel, sin premultiplicar) sobre lo que ya hay en el RT en vez de copiarse.
 /// Un kernel que no lo conoce lo ignora y copia el quad opaco, como antes.
@@ -135,6 +138,8 @@ mod tests {
     fn bits_de_mezcla_no_pisan_el_borrado() {
         assert_eq!(flag_blend(0), 1 << 8);
         assert_eq!(flag_blend(MAX_QUADS - 1) & FLAG_CLEAR_RT, 0);
+        assert_eq!(flag_blend(0) & FLAG_NO_PRESENT, 0);
+        assert_eq!(FLAG_NO_PRESENT, crate::gprim::FLAG_NO_PRESENT);
         assert!(quad_blend(FLAG_CLEAR_RT | flag_blend(3), 3));
         assert!(!quad_blend(FLAG_CLEAR_RT | flag_blend(3), 2));
         assert!(!quad_blend(u32::MAX, MAX_QUADS));

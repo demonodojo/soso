@@ -1,6 +1,10 @@
 //! Layout de `GFRAM` en `SYS_GPU_SUBMIT` (kernel `gpu.rs`).
 
 pub const LEN: usize = 61;
+/// Con `u32 flags` detrás (byte 61): el kernel acepta las dos longitudes.
+pub const LEN_FLAGS: usize = 65;
+/// Sube y pinta el RT sin presentar (la batería de la GPU lee el RT de vuelta).
+pub const FLAG_NO_PRESENT: u32 = 2;
 
 pub fn encode(
     rt_h: u64,

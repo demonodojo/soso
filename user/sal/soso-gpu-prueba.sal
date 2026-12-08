@@ -747,6 +747,520 @@ fn prueba_3d(cont: Int, ts: Int, info: Int) -> Int ! io, alloc
                 detalle = d"dos colores, 64x64 entero"
             informar(cont, d"clear-3d", res, detalle)
 
+# ---------------------------------------------------------------- lote (BATCH)
+
+# ¿Vale `yb` (bits f32) para la fila plantilla `t`? f32 exacto; cuantizados dentro de
+# la cota de cuantizar `x` (ver `prueba_matvec`).
+fn y_bien(dtype: Int, t: Int, cols: Int, yb: Int) -> Int ! alloc
+    e0 = esperado(dtype, t, cols, 0)
+    if dtype == dtype_f32()
+        if yb == f32_bits(e0)
+            1
+        else
+            0
+    elsif ((yb >> 23) & 255) == 255
+        0
+    else
+        err = f_abs(f32_valor(yb) - int_to_float(e0))
+        cota = int_to_float(esperado(dtype, t, cols, 1)) * (1.0 / 254.0 + 0.0001)
+        if err > cota
+            0
+        else
+            1
+
+# Byte de formato de una entrada de `BATCH` (soso-gpu `fmt_batch_byte`): f32 es 0.
+fn fmt_lote(dtype: Int) -> Int
+    if dtype == dtype_f32()
+        0
+    else
+        dtype
+
+# Varios matvec distintos en un solo `BATCH`, que es como los manda `ask` (soso-gpu
+# `matvec_batch`): el kernel los encola sin patear el doorbell hasta el final. Cada
+# entrada tiene su W, su tipo y su número de filas; `y` empieza en NaN. Caza lo que la
+# batería de uno en uno no ve: un lote que comparte QMD/banco 0/x (0.3.82: la GPU corría
+# N veces el último) o que se salta la última entrada (el kernel pedía 38 B por entrada
+# y son 33).
+fn prueba_lote(cont: Int, ts: Int, info: Int) -> Int ! io, alloc
+    nombre = d"lote-matvec"
+    cols = 256
+    n = 5
+    tab = bloque(n * 8 * 4)
+    vt = vista(tab, n * 8 * 4)
+    iq = bytes_get_u8(vista(info, 104), 98) & 1
+    # [dtype, filas, desplazamiento de plantilla]
+    _t0 = bytes_set_i64(vt, 0, dtype_q4k())
+    _r0 = bytes_set_i64(vt, 8, 64)
+    _t1 = bytes_set_i64(vt, 32, dtype_q80())
+    _r1 = bytes_set_i64(vt, 40, 40)
+    _t2 = bytes_set_i64(vt, 64, dtype_f32())
+    _r2 = bytes_set_i64(vt, 72, 24)
+    _t3 = bytes_set_i64(vt, 96, dtype_q4k())
+    _r3 = bytes_set_i64(vt, 104, 72)
+    if iq != 0
+        _t4 = bytes_set_i64(vt, 128, dtype_iq3xxs())
+    else
+        _t4b = bytes_set_i64(vt, 128, dtype_q80())
+    _r4 = bytes_set_i64(vt, 136, 32)
+    xs = bloque(cols * 4)
+    vx = vista(xs, cols * 4)
+    c = 0
+    while c < cols
+        _x = bytes_set_u32(vx, c * 4, f32_bits(x_val(c)))
+        c = c + 1
+    xh = gpu_alloc_ram(cols * 4)
+    fallo = d""
+    if xh < 0
+        fallo = d"gpu_alloc x=" + int_to_str(xh)
+    else
+        _mx = gpu_map(xh, xs, cols * 4)
+    e = 0
+    while e < n
+        dt = bytes_get_i64(vt, e * 32)
+        rows = bytes_get_i64(vt, e * 32 + 8)
+        fb = fila_bytes(dt, cols)
+        w = bloque(rows * fb)
+        r = 0
+        while r < rows
+            _p = plantilla(dt, (r + e) % 7, cols, w + r * fb)
+            r = r + 1
+        wh = gpu_alloc_vram(rows * fb)
+        yh = gpu_alloc_vram(rows * 4)
+        ys = bloque(rows * 4)
+        _y = bytes_fill_u32(vista(ys, rows * 4), 0, rows, 2143289344)
+        if wh < 0
+            fallo = d"gpu_alloc_vram W=" + int_to_str(wh)
+        elsif yh < 0
+            fallo = d"gpu_alloc_vram y=" + int_to_str(yh)
+        else
+            _mw = gpu_map(wh, w, rows * fb)
+            _my = gpu_map(yh, ys, rows * 4)
+        _w = bytes_set_i64(vt, e * 32 + 16, wh)
+        _h = bytes_set_i64(vt, e * 32 + 24, yh)
+        e = e + 1
+    largo = 7 + n * 33
+    cmd = bloque(largo + 8)
+    vc = vista(cmd, largo + 8)
+    _m = str_bytes_copy(vc, 0, d"BATCH")
+    _n0 = bytes_set_u8(vc, 5, n)
+    _n1 = bytes_set_u8(vc, 6, 0)
+    e = 0
+    while e < n
+        o = 7 + e * 33
+        _f = bytes_set_u8(vc, o, fmt_lote(bytes_get_i64(vt, e * 32)))
+        _1 = bytes_set_i64(vc, o + 1, bytes_get_i64(vt, e * 32 + 16))
+        _2 = bytes_set_u32(vc, o + 9, bytes_get_i64(vt, e * 32 + 8))
+        _3 = bytes_set_u32(vc, o + 13, cols)
+        _4 = bytes_set_i64(vc, o + 17, xh)
+        _5 = bytes_set_i64(vc, o + 25, bytes_get_i64(vt, e * 32 + 24))
+        e = e + 1
+    if str_len(fallo) == 0
+        a = ahora_ns(ts)
+        rc = gpu_submit(cmd, largo)
+        dt_ns = ahora_ns(ts) - a
+        if rc < 0
+            fallo = d"gpu_submit BATCH=" + int_to_str(rc)
+        elsif (rc & bit_on_gpu()) == 0
+            fallo = d"BATCH sin ON_GPU (lo hizo la CPU o nadie)"
+        else
+            _md = out(d"MEDIDA lote-matvec entradas=" + int_to_str(n) + d" us=" + int_to_str(dt_ns / 1000) + d"\n")
+            e = 0
+            while e < n
+                if str_len(fallo) == 0
+                    dt = bytes_get_i64(vt, e * 32)
+                    rows = bytes_get_i64(vt, e * 32 + 8)
+                    ys = bloque(rows * 4)
+                    vy = vista(ys, rows * 4)
+                    _rd = gpu_read(bytes_get_i64(vt, e * 32 + 24), ys, rows * 4)
+                    malos = 0
+                    primero = 0 - 1
+                    r = 0
+                    while r < rows
+                        if y_bien(dt, (r + e) % 7, cols, bytes_get_u32(vy, r * 4)) == 0
+                            if primero < 0
+                                primero = r
+                            malos = malos + 1
+                        r = r + 1
+                    if malos > 0
+                        fallo = d"entrada " + int_to_str(e) + d" (" + nombre_dtype(dt) + d" " + forma(rows, cols) + d"): " + int_to_str(malos) + d" filas mal; fila " + int_to_str(primero) + d" = " + hex(bytes_get_u32(vy, primero * 4)) + d" esperaba " + hex(f32_bits(esperado(dt, (primero + e) % 7, cols, 0)))
+                e = e + 1
+    e = 0
+    while e < n
+        _fw = gpu_free(bytes_get_i64(vt, e * 32 + 16))
+        _fy = gpu_free(bytes_get_i64(vt, e * 32 + 24))
+        e = e + 1
+    _fx = gpu_free(xh)
+    if str_len(fallo) == 0
+        tipos = d""
+        e = 0
+        while e < n
+            tipos = tipos + d" " + nombre_dtype(bytes_get_i64(vt, e * 32))
+            e = e + 1
+        informar(cont, nombre, 1, int_to_str(n) + d" matvec distintos en un lote:" + tipos)
+    else
+        informar(cont, nombre, 0, fallo)
+
+# ---------------------------------------------------------------- escritorio (soso-wm)
+
+# Lo que pinta el escritorio va por el compositor (`soso-comp`), que manda a la GPU:
+# GPRIM (primitivas del WM: el fondo), GUPRC + GSCEN (superficies como quads, con alfa
+# para el puntero) y GFRAM (frame entero con daño parcial). Aquí cada uno pinta un RT
+# de 64x64 con `FLAG_NO_PRESENT` —la pantalla es del WM— y se lee de vuelta.
+
+fn esc_lado() -> Int
+    64
+
+fn opaco() -> Int
+    4278190080
+
+# Píxel 0xffRRGGBB de un `rgb` con fmt 1 (BGR en memoria: `pixel_u32_le` del escritorio).
+fn px_rgb(rgb: Int) -> Int
+    opaco() | rgb
+
+# RT de VRAM relleno de un valor conocido: si la GPU no escribe, la comparación lo ve.
+fn rt_nuevo(lado: Int) -> Int ! io, alloc
+    len = lado * lado * 4
+    rt = gpu_alloc_vram(len)
+    if rt >= 0
+        b = bloque(len)
+        _f = bytes_fill_u32(vista(b, len), 0, lado * lado, 16909060)
+        _m = gpu_map(rt, b, len)
+    rt
+
+# Lee el RT y lo compara con `esp`; "" si es igual, si no el detalle.
+fn rt_comparar(rt: Int, esp: Int, lado: Int) -> String ! io, alloc
+    n = lado * lado
+    leido = bloque(n * 4)
+    vl = vista(leido, n * 4)
+    ve = vista(esp, n * 4)
+    _z = bytes_fill_u32(vl, 0, n, 0)
+    rr = gpu_read(rt, leido, n * 4)
+    if rr < 0
+        d"gpu_read=" + int_to_str(rr)
+    else
+        malos = 0
+        primero = 0 - 1
+        i = 0
+        while i < n
+            if bytes_get_u32(vl, i * 4) != bytes_get_u32(ve, i * 4)
+                if primero < 0
+                    primero = i
+                malos = malos + 1
+            i = i + 1
+        if malos == 0
+            d""
+        else
+            int_to_str(malos) + d" píxeles distintos; primero (" + int_to_str(primero % lado) + d"," + int_to_str(primero / lado) + d") = " + hex(bytes_get_u32(vl, primero * 4)) + d" esperaba " + hex(bytes_get_u32(ve, primero * 4))
+
+fn mayor(a: Int, b: Int) -> Int
+    if a > b
+        a
+    else
+        b
+
+fn menor(a: Int, b: Int) -> Int
+    if a < b
+        a
+    else
+        b
+
+# Rellena el rectángulo [x0,x1)x[y0,y1) de `esp` (recortado al lado) con `v`.
+fn esp_rect(esp: Int, lado: Int, x0: Int, y0: Int, x1: Int, y1: Int, v: Int) -> Int ! alloc
+    ve = vista(esp, lado * lado * 4)
+    y = mayor(0, y0)
+    while y < menor(lado, y1)
+        x = mayor(0, x0)
+        while x < menor(lado, x1)
+            _s = bytes_set_u32(ve, (y * lado + x) * 4, v)
+            x = x + 1
+        y = y + 1
+    0
+
+# u32 en complemento a dos (coordenadas negativas de las primitivas).
+fn u32c(v: Int) -> Int
+    if v < 0
+        v + 4294967296
+    else
+        v
+
+fn gprim_solido(cmd: Int, k: Int, x0: Int, y0: Int, x1: Int, y1: Int, rgb: Int) -> Int ! alloc
+    vc = vista(cmd, 48 + (k + 1) * 64)
+    o = 48 + k * 64
+    _k = bytes_set_u32(vc, o, 1)
+    _a = bytes_set_u32(vc, o + 4, u32c(x0))
+    _b = bytes_set_u32(vc, o + 8, u32c(y0))
+    _c = bytes_set_u32(vc, o + 12, u32c(x1))
+    _d = bytes_set_u32(vc, o + 16, u32c(y1))
+    _e = bytes_set_u32(vc, o + 20, rgb)
+    bytes_set_u32(vc, o + 28, 255)
+
+# GPRIM: el WM pinta el fondo con primitivas en la GPU (wm_prims.sal). Tres rectángulos
+# sólidos, uno saliéndose por la izquierda y por abajo (coordenadas negativas).
+fn prueba_gprim(cont: Int) -> Int ! io, alloc
+    nombre = d"escritorio-gprim"
+    lado = esc_lado()
+    rt = rt_nuevo(lado)
+    if rt < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram=" + int_to_str(rt))
+    else
+        largo = 48 + 3 * 64 + 8
+        cmd = bloque(largo)
+        vc = vista(cmd, largo)
+        _z = bytes_fill(vc, 0, largo, 0)
+        _m = str_bytes_copy(vc, 0, d"GPRIM")
+        _1 = bytes_set_i64(vc, 5, rt)
+        _2 = bytes_set_u32(vc, 13, lado)
+        _3 = bytes_set_u32(vc, 17, lado)
+        _4 = bytes_set_u32(vc, 21, lado * 4)
+        _5 = bytes_set_u32(vc, 25, 2)
+        _6 = bytes_set_u8(vc, 29, 3)
+        _7 = bytes_set_u8(vc, 31, 1)
+        _8 = bytes_set_u32(vc, 40, lado)
+        _9 = bytes_set_u32(vc, 44, lado)
+        _p0 = gprim_solido(cmd, 0, 0, 0, lado, lado, 2109504)
+        _p1 = gprim_solido(cmd, 1, 10, 12, 30, 40, 16744448)
+        _p2 = gprim_solido(cmd, 2, 0 - 8, 50, 20, 80, 65280)
+        esp = bloque(lado * lado * 4)
+        _e0 = esp_rect(esp, lado, 0, 0, lado, lado, px_rgb(2109504))
+        _e1 = esp_rect(esp, lado, 10, 12, 30, 40, px_rgb(16744448))
+        _e2 = esp_rect(esp, lado, 0 - 8, 50, 20, 80, px_rgb(65280))
+        rc = gpu_submit(cmd, largo)
+        if rc == 0 - 95
+            _l = gpu_free(rt)
+            saltar(nombre, d"GPRIM=-95: sin kernel gprim, el WM pinta el fondo en CPU")
+        elsif rc < 0
+            _l = gpu_free(rt)
+            informar(cont, nombre, 0, d"GPRIM=" + int_to_str(rc))
+        else
+            d = rt_comparar(rt, esp, lado)
+            _l = gpu_free(rt)
+            if str_len(d) == 0
+                informar(cont, nombre, 1, d"3 primitivas (una recortada), 64x64 igual")
+            else
+                informar(cont, nombre, 0, d)
+
+# Textura de prueba: cada píxel distinto, opaco.
+fn patron(x: Int, y: Int, sal: Int) -> Int
+    opaco() | (x << 16) | (y << 8) | ((x * 3 + y * 5 + sal) & 255)
+
+fn llenar_patron(p: Int, lado: Int, sal: Int) -> Int ! alloc
+    v = vista(p, lado * lado * 4)
+    y = 0
+    while y < lado
+        x = 0
+        while x < lado
+            _s = bytes_set_u32(v, (y * lado + x) * 4, patron(x, y, sal))
+            x = x + 1
+        y = y + 1
+    0
+
+# Mezcla de un byte como `gscen::mezclar_fila` (alfa sin premultiplicar).
+fn mezcla_c(s: Int, d: Int, a: Int) -> Int
+    (s * a + d * (255 - a) + 127) / 255
+
+fn mezcla_px(s: Int, d: Int) -> Int
+    a = (s >> 24) & 255
+    if a == 0
+        d
+    elsif a == 255
+        opaco() | (s & 16777215)
+    else
+        r0 = mezcla_c(s & 255, d & 255, a)
+        r1 = mezcla_c((s >> 8) & 255, (d >> 8) & 255, a)
+        r2 = mezcla_c((s >> 16) & 255, (d >> 16) & 255, a)
+        opaco() | (r2 << 16) | (r1 << 8) | r0
+
+fn gscen_quad(cmd: Int, k: Int, tex: Int, dx: Int, dy: Int, w: Int, h: Int, tp: Int, sx: Int, sy: Int) -> Int ! alloc
+    vc = vista(cmd, 53 + (k + 1) * 36)
+    o = 53 + k * 36
+    _t = bytes_set_i64(vc, o, tex)
+    _a = bytes_set_u32(vc, o + 8, dx)
+    _b = bytes_set_u32(vc, o + 12, dy)
+    _c = bytes_set_u32(vc, o + 16, w)
+    _d = bytes_set_u32(vc, o + 20, h)
+    _e = bytes_set_u32(vc, o + 24, tp)
+    _f = bytes_set_u32(vc, o + 28, sx)
+    bytes_set_u32(vc, o + 32, sy)
+
+# GUPRC + GSCEN: así compone `soso-comp` las ventanas (comp_escena.sal). La textura se
+# sube con GUPRC; borrado del RT, dos quads opacos (uno con origen sx,sy ≠ 0) y uno
+# mezclado con alfa (el puntero).
+fn prueba_gscen(cont: Int) -> Int ! io, alloc
+    nombre = d"escritorio-gscen"
+    lado = esc_lado()
+    len = lado * lado * 4
+    pitch = lado * 4
+    rt = rt_nuevo(lado)
+    tex = gpu_alloc_vram(len)
+    tex2 = gpu_alloc_vram(len)
+    if rt < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram rt=" + int_to_str(rt))
+    elsif tex < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram tex=" + int_to_str(tex))
+    elsif tex2 < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram tex2=" + int_to_str(tex2))
+    else
+        src = bloque(len)
+        _p = llenar_patron(src, lado, 0)
+        gup = bloque(48)
+        vg = vista(gup, 48)
+        _g0 = str_bytes_copy(vg, 0, d"GUPRC")
+        _g1 = bytes_set_i64(vg, 5, tex)
+        _g2 = bytes_set_i64(vg, 13, src)
+        _g3 = bytes_set_u32(vg, 21, pitch)
+        _g4 = bytes_set_u32(vg, 25, 0)
+        _g5 = bytes_set_u32(vg, 29, 0)
+        _g6 = bytes_set_u32(vg, 33, lado)
+        _g7 = bytes_set_u32(vg, 37, lado)
+        rg = gpu_submit(gup, 41)
+        alfa = bloque(len)
+        _a = bytes_fill_u32(vista(alfa, len), 0, lado * lado, 2160099392)
+        _m2 = gpu_map(tex2, alfa, len)
+        largo = 53 + 3 * 36
+        cmd = bloque(largo)
+        vc = vista(cmd, largo)
+        _z = bytes_fill(vc, 0, largo, 0)
+        _m = str_bytes_copy(vc, 0, d"GSCEN")
+        _1 = bytes_set_i64(vc, 5, rt)
+        _2 = bytes_set_u32(vc, 13, lado)
+        _3 = bytes_set_u32(vc, 17, lado)
+        _4 = bytes_set_u32(vc, 21, pitch)
+        _5 = bytes_set_u32(vc, 33, lado)
+        _6 = bytes_set_u32(vc, 37, lado)
+        # Borrar el RT (1) + no presentar (2) + el quad 2 mezclado (bit 8 + 2).
+        _7 = bytes_set_u32(vc, 41, 1 | 2 | (1 << 10))
+        _8 = bytes_set_u32(vc, 45, 4279312947)
+        _9 = bytes_set_u8(vc, 49, 3)
+        _q0 = gscen_quad(cmd, 0, tex, 8, 8, 16, 16, pitch, 0, 0)
+        _q1 = gscen_quad(cmd, 1, tex, 40, 30, 10, 12, pitch, 4, 2)
+        _q2 = gscen_quad(cmd, 2, tex2, 20, 20, 12, 12, pitch, 0, 0)
+        esp = bloque(len)
+        ve = vista(esp, len)
+        _e = bytes_fill_u32(ve, 0, lado * lado, 4279312947)
+        j = 0
+        while j < 16
+            i = 0
+            while i < 16
+                _s0 = bytes_set_u32(ve, ((8 + j) * lado + 8 + i) * 4, patron(i, j, 0))
+                i = i + 1
+            j = j + 1
+        j = 0
+        while j < 12
+            i = 0
+            while i < 10
+                _s1 = bytes_set_u32(ve, ((30 + j) * lado + 40 + i) * 4, patron(4 + i, 2 + j, 0))
+                i = i + 1
+            j = j + 1
+        j = 0
+        while j < 12
+            i = 0
+            while i < 12
+                o = ((20 + j) * lado + 20 + i) * 4
+                _s2 = bytes_set_u32(ve, o, mezcla_px(2160099392, bytes_get_u32(ve, o)))
+                i = i + 1
+            j = j + 1
+        if rg < 0
+            informar(cont, nombre, 0, d"GUPRC=" + int_to_str(rg))
+        else
+            rc = gpu_submit(cmd, largo)
+            if rc < 0
+                informar(cont, nombre, 0, d"GSCEN=" + int_to_str(rc))
+            else
+                d = rt_comparar(rt, esp, lado)
+                if str_len(d) == 0
+                    informar(cont, nombre, 1, d"GUPRC + borrado + 2 quads opacos + 1 con alfa, 64x64 igual")
+                else
+                    informar(cont, nombre, 0, d)
+    if rt >= 0
+        _f0 = gpu_free(rt)
+    if tex >= 0
+        _f1 = gpu_free(tex)
+    if tex2 >= 0
+        _f2 = gpu_free(tex2)
+    0
+
+fn gfram_cmd(cmd: Int, rt: Int, tex: Int, src: Int, lado: Int, dx: Int, dy: Int, rw: Int, rh: Int) -> Int ! io, alloc
+    vc = vista(cmd, 72)
+    _z = bytes_fill(vc, 0, 72, 0)
+    _m = str_bytes_copy(vc, 0, d"GFRAM")
+    _1 = bytes_set_i64(vc, 5, rt)
+    _2 = bytes_set_i64(vc, 13, tex)
+    _3 = bytes_set_i64(vc, 21, src)
+    _4 = bytes_set_u32(vc, 29, lado)
+    _5 = bytes_set_u32(vc, 33, lado)
+    _6 = bytes_set_u32(vc, 37, lado * 4)
+    _7 = bytes_set_u32(vc, 41, dx)
+    _8 = bytes_set_u32(vc, 45, dy)
+    _9 = bytes_set_u32(vc, 49, rw)
+    _a = bytes_set_u32(vc, 53, rh)
+    _b = bytes_set_u32(vc, 57, opaco())
+    # FLAG_NO_PRESENT (gfram::LEN_FLAGS = 65).
+    _c = bytes_set_u32(vc, 61, 2)
+    gpu_submit(cmd, 65)
+
+# GFRAM: el camino de `soso-comp` para un frame del WM con daño (comp_gpu.sal). Primero
+# el frame entero; luego cambia todo el origen pero sólo se declara sucio un rectángulo:
+# el RT tiene que cambiar ahí y sólo ahí.
+fn prueba_gfram(cont: Int) -> Int ! io, alloc
+    nombre = d"escritorio-gfram"
+    lado = esc_lado()
+    len = lado * lado * 4
+    rt = rt_nuevo(lado)
+    tex = gpu_alloc_vram(len)
+    if rt < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram rt=" + int_to_str(rt))
+    elsif tex < 0
+        informar(cont, nombre, 0, d"gpu_alloc_vram tex=" + int_to_str(tex))
+    else
+        src = bloque(len)
+        cmd = bloque(72)
+        _p = llenar_patron(src, lado, 17)
+        esp = bloque(len)
+        _c = llenar_patron(esp, lado, 17)
+        r1 = gfram_cmd(cmd, rt, tex, src, lado, 0, 0, lado, lado)
+        if r1 < 0
+            informar(cont, nombre, 0, d"GFRAM entero=" + int_to_str(r1))
+        else
+            d1 = rt_comparar(rt, esp, lado)
+            if str_len(d1) != 0
+                informar(cont, nombre, 0, d"frame entero: " + d1)
+            else
+                _q = llenar_patron(src, lado, 99)
+                ve = vista(esp, len)
+                vs = vista(src, len)
+                j = 0
+                while j < 15
+                    i = 0
+                    while i < 30
+                        o = ((20 + j) * lado + 10 + i) * 4
+                        _s = bytes_set_u32(ve, o, bytes_get_u32(vs, o))
+                        i = i + 1
+                    j = j + 1
+                r2 = gfram_cmd(cmd, rt, tex, src, lado, 10, 20, 30, 15)
+                if r2 < 0
+                    informar(cont, nombre, 0, d"GFRAM parcial=" + int_to_str(r2))
+                else
+                    d2 = rt_comparar(rt, esp, lado)
+                    if str_len(d2) == 0
+                        informar(cont, nombre, 1, d"frame entero + daño parcial (10,20 30x15), 64x64 igual")
+                    else
+                        informar(cont, nombre, 0, d"daño parcial: " + d2)
+    if rt >= 0
+        _f0 = gpu_free(rt)
+    if tex >= 0
+        _f1 = gpu_free(tex)
+    0
+
+fn prueba_escritorio(cont: Int, info: Int) -> Int ! io, alloc
+    if bytes_get_u8(vista(info, 104), 4) == 0
+        _a = saltar(d"escritorio-gprim", d"gfx3d=0: el compositor pinta en CPU")
+        _b = saltar(d"escritorio-gscen", d"gfx3d=0: el compositor pinta en CPU")
+        saltar(d"escritorio-gfram", d"gfx3d=0: el compositor pinta en CPU")
+    else
+        _g = prueba_gprim(cont)
+        _s = prueba_gscen(cont)
+        prueba_gfram(cont)
+
 # ---------------------------------------------------------------- main
 
 fn main() -> Int ! io, alloc
@@ -791,11 +1305,15 @@ fn main() -> Int ! io, alloc
             _j1 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 5120, 4096, 10)
             _j2 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 17408, 5120, 5)
             _j3 = prueba_iq(cont, ts, info, dtype_iq3s(), 17408, 5120, 5)
+        _l = prueba_lote(cont, ts, info)
         # El 3D va el último: si su clear para GR, se lleva el compute del mismo canal.
+        # Detrás, lo que manda el escritorio (GSCEN y GFRAM también borran con el 3D).
         if sin3d == 0
             _t = prueba_3d(cont, ts, info)
+            _w = prueba_escritorio(cont, info)
         else
             _s = saltar(d"clear-3d", d"--sin-3d")
+            _s2 = saltar(d"escritorio", d"--sin-3d")
         pruebas = bytes_get_i64(vc, 0)
         fallos = bytes_get_i64(vc, 8)
         _r = out(d"soso-gpu-prueba: " + int_to_str(pruebas) + d" pruebas, " + int_to_str(fallos) + d" fallos\n")
