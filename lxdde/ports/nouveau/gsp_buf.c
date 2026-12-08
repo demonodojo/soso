@@ -107,17 +107,22 @@ coalesce:
     }
 }
 
-static uint64_t va_hole_take(uint64_t need, uint64_t align, uint64_t va_next)
+/* Un hueco de [lo, hi) donde quepan `need` bytes alineados. Antes había un
+ * suelo en `va_next` —la marca más alta repartida— y todo hueco liberado queda
+ * por debajo de ella por definición: ninguno se reutilizaba, y el segundo
+ * modelo de un mismo arranque se encontraba la ventana agotada aunque el
+ * primero lo hubiera liberado todo. `lo`/`hi` separan la banda de pesos (PTE
+ * de 2 MiB) de la de tensores pequeños (PTE de 4 KiB), que no se mezclan. */
+static uint64_t va_hole_take(uint64_t need, uint64_t align, uint64_t lo, uint64_t hi)
 {
     unsigned i, best = G6_MAX_SLOTS;
     uint64_t best_waste = ~0ull;
-    uint64_t floor = align_up(va_next, align);
 
     for (i = 0; i < g_va_hole_nr; i++) {
         uint64_t at = align_up(g_va_holes[i].va, align);
         uint64_t waste;
 
-        if (at < floor) {
+        if (at < lo || at >= hi || need > hi - at) {
             continue;
         }
         if (at >= g_va_holes[i].va + g_va_holes[i].size ||
@@ -254,7 +259,7 @@ uint64_t gsp_buf_alloc(struct gsp_buf *b, uint64_t size)
     }
 
     if (big) {
-        va = va_hole_take(need, G6_BIG_MIN, b->va_next);
+        va = va_hole_take(need, G6_BIG_MIN, G6_VA_BASE, G6_WEIGHT_VA_LIMIT);
         if (!va) {
             va = align_up(b->va_next, G6_BIG_MIN);
         }
@@ -264,7 +269,10 @@ uint64_t gsp_buf_alloc(struct gsp_buf *b, uint64_t size)
             return 0;
         }
     } else {
-        va = align_up(b->va_small_next, VRAM_PAGE);
+        va = va_hole_take(need, VRAM_PAGE, G6_SMALL_VA_BASE, G6_VA_LIMIT);
+        if (!va) {
+            va = align_up(b->va_small_next, VRAM_PAGE);
+        }
         if (va >= G6_VA_LIMIT || need > G6_VA_LIMIT - va) {
             lx_printk("nouveau-lx: G6 — ventana de VA agotada (tensores pequeños)\n");
             gsp_vram_return(b->vram, phys, need);
@@ -287,7 +295,7 @@ uint64_t gsp_buf_alloc(struct gsp_buf *b, uint64_t size)
         if (va + need > b->va_next) {
             b->va_next = va + need;
         }
-    } else {
+    } else if (va + need > b->va_small_next) {
         b->va_small_next = va + need;
     }
 

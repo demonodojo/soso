@@ -5357,6 +5357,10 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
                 return -1;
             }
             printf("OK: DMA troceado — 96 KiB desde +64 en 3 copias CE (scratch 32 KiB)\n");
+            /* Se suelta: las pruebas de abajo vuelven a poner la marca de la banda
+             * pequeña en su base, y con VA reutilizable un búfer vivo allí acabaría
+             * compartiendo VA con otro. */
+            gsp_buf_free(&buf, va_grande);
             gsp_dma_free(&origen_grande);
         }
 
@@ -5390,6 +5394,9 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
             for (m = 0; m < sizeof(marks) / sizeof(marks[0]); m++) {
                 uint64_t wide;
 
+                /* Sin huecos de vueltas anteriores: se reutilizarían (bien) y
+                 * la reserva no subiría a la marca que se quiere probar. */
+                gsp_buf_purge_va_below(&buf, ~0ull);
                 buf.va_next = marks[m];
                 wide = gsp_buf_alloc(&buf, G6_BIG_MIN);
                 if (!wide || wide < marks[m] || wide < old_limit) {
@@ -5463,6 +5470,47 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
             }
             gsp_buf_free(&buf, a1);
             printf("OK: G6 alloc/liberación mantiene used y reutiliza VA\n");
+        }
+
+        /* Con la marca alta pegada al límite, lo liberado se vuelve a dar: si
+         * no, el segundo modelo de un arranque encontraba la ventana agotada
+         * («ventana de VA agotada (pesos grandes)», ROG 0.3.84). Las dos bandas,
+         * y cada una sólo con sus huecos. */
+        {
+            uint64_t g0, g1, p0, p1;
+
+            gsp_buf_purge_va_below(&buf, ~0ull);
+            buf.va_next = G6_WEIGHT_VA_LIMIT - 2u * G6_BIG_MIN;
+            buf.va_small_next = G6_VA_LIMIT - 2u * 4096u;
+            g0 = gsp_buf_alloc(&buf, 2u * G6_BIG_MIN);
+            p0 = gsp_buf_alloc(&buf, 2u * 4096u);
+            if (!g0 || !p0) {
+                printf("FALLO: G6 reserva junto al límite (g=0x%llx p=0x%llx)\n",
+                       (unsigned long long)g0, (unsigned long long)p0);
+                return -1;
+            }
+            gsp_buf_free(&buf, g0);
+            gsp_buf_free(&buf, p0);
+            g1 = gsp_buf_alloc(&buf, 2u * G6_BIG_MIN);
+            p1 = gsp_buf_alloc(&buf, 2u * 4096u);
+            if (g1 != g0 || p1 != p0) {
+                printf("FALLO: G6 no reutiliza lo liberado con la ventana llena "
+                       "(grande 0x%llx→0x%llx, pequeño 0x%llx→0x%llx)\n",
+                       (unsigned long long)g0, (unsigned long long)g1,
+                       (unsigned long long)p0, (unsigned long long)p1);
+                return -1;
+            }
+            if (gsp_vmm_translate(&v, g1, &phys_leida, &pte) != 0 || phys_leida == 0 ||
+                gsp_vmm_translate(&v, p1, &phys_leida, &pte) != 0 || phys_leida == 0) {
+                printf("FALLO: G6 VA reutilizada no traduce\n");
+                return -1;
+            }
+            gsp_buf_free(&buf, g1);
+            gsp_buf_free(&buf, p1);
+            gsp_buf_purge_va_below(&buf, ~0ull);
+            buf.va_next = G6_VA_BASE;
+            buf.va_small_next = G6_SMALL_VA_BASE;
+            printf("OK: G6 reutiliza VA liberada con la ventana llena (pesos y pequeños)\n");
         }
 
         /* Muchas reservas distintas: free-list física no pierde bloques. */
