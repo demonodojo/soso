@@ -168,7 +168,7 @@ if toca driver; then
         problemas="$problemas; pool VRAM=no"
     fi
     if [ "$ampere" -eq 1 ]; then
-        grep -q 'matvec_iq (i-quants, Q5_K) disponible' "$k" \
+        grep -Eq 'matvec_iq( MMVQ)? \(.*\) disponible' "$k" \
             || problemas="$problemas; matvec_iq no disponible"
         grep -q 'tablas de i-quants en VRAM sí' "$k" \
             || problemas="$problemas; tablas de i-quants no subidas (se suben con el primer cómputo: corre antes la batería)"

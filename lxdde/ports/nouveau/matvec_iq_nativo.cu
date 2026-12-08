@@ -29,8 +29,9 @@
  *    tipo, con el tipo como constante de compilación (IQN_DTYPE).
  *
  * Lanzamiento: 256 hilos = 8 warps. Cada CTA hace las filas [blockIdx.x·rpc, +rpc) con
- * rpc = ceil(rows / gridDim.x): el driver elige la rejilla (gsp_compute.c, `iq_grid`), y el kernel vale para
- * cualquiera. Un warp por fila; los lanes se reparten las unidades de 32 columnas.
+ * rpc = ceil(rows / gridDim.x): el driver elige la rejilla (gsp_compute.c, `q_grid`), y el kernel vale para
+ * cualquiera. `gridDim` sale del banco 0 (c[0x0][0xc]): el driver nativo tiene que escribirlo
+ * (`gsp_compute_fill_qmd_grid`); en 0.3.81 no lo hacía y este kernel no calculaba ninguna fila. Un warp por fila; los lanes se reparten las unidades de 32 columnas.
  */
 
 /* Desplazamientos de cada tabla en el búfer `tab`. Los u64 primero, para que queden alineados a 8. */

@@ -872,11 +872,11 @@ void gsp_compute_mark_sass_staged(struct gsp_compute *cp)
 }
 
 /* El prólogo del banco 0 (todo lo anterior a `param_base`) lo rellena el driver
- * de CUDA con su propio ABI, que no está documentado. De ahí solo escribimos
- * ntid: el kernel compilado usa blockDim.x, que en Volta y posteriores se lee de
- * c[0x0][0x0]. Es la única suposición que queda en esta ruta; si el readback sale
- * mal, empieza por aquí (y la salida limpia es recompilar el .cu sin blockDim,
- * con el tamaño de bloque constante). */
+ * de CUDA con su propio ABI, que no está documentado. De ahí escribimos ntid
+ * (blockDim, c[0x0][0x0..0x8]) aquí, y nctaid (gridDim, c[0x0][0xc..0x14]) en
+ * `gsp_compute_fill_qmd_grid`, que es donde se conoce la rejilla. Sin nctaid,
+ * `gridDim.x` vale 0: el MMVQ de 0.3.81 repartía filas con ceil(rows/gridDim.x)
+ * y en la ROG no hacía ninguna, `y = 0` en todos los cuantizados sin un error. */
 static unsigned char *cbank_prepare(struct gsp_compute *cp,
                                     const struct gsp_kernel *k)
 {
@@ -1088,6 +1088,15 @@ void gsp_compute_fill_qmd_grid(struct gsp_compute *cp, const struct gsp_kernel *
                                GspQmdV05 *qmd, unsigned grid_x, unsigned grid_y,
                                unsigned sem_slot)
 {
+    /* nctaid en el banco 0 (ver `cbank_prepare`), junto a los parámetros que se
+     * acaban de escribir para este mismo lanzamiento. */
+    if (cp && cp->data.va) {
+        uint32_t *cb = (uint32_t *)cp_data(cp, G4F_CBANK_OFF);
+
+        cb[3] = grid_x ? grid_x : 1u;
+        cb[4] = grid_y ? grid_y : 1u;
+        cb[5] = 1u;
+    }
     if (cp && cp->caps && cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
         gsp_compute_fill_qmd_v02_grid(cp, k, (GspQmdV02 *)qmd, grid_x, grid_y,
                                       sem_slot);

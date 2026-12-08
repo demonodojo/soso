@@ -273,6 +273,12 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    parámetro. Capacidad hacia userspace: `GpuInfo::quant_caps & GPU_QUANT_IQ`
    (`lx_nouveau_iq_ready`); sin el bit, `soso-gpu` no sube esos tensores y el
    planificador (`vram_bytes_for_entry`) ya los cuenta en crudo, no como f32.
+    **`gridDim` lo escribe el driver**: `nctaid` en `c[0x0][0xc..0x14]`, desde
+   `gsp_compute_fill_qmd_grid` (`ntid` lo pone `cbank_prepare`). En 0.3.81 faltaba y
+   el MMVQ, que reparte filas con `gridDim.x`, dio `y = 0` en todos los cuantizados
+   de la ROG sin un solo error (y `ask` basura); en el host no se ve porque allí el
+   banco 0 lo rellena CUDA. Cualquier otro registro especial que lea un kernel nuevo
+   (`%nctaid`, `%nsmid`, …) hay que comprobarlo contra `cbank_prepare`.
 17. **El driver sólo carga `.text` (y ahora el banco 2).** Todo lo que NVRTC no
    pueda resolver dentro del código sale en secciones que nadie sube y el kernel
    lee basura sin error: `__device__` globales, cualquier `__shared__` (estático

@@ -2766,6 +2766,14 @@ static int check_iq(void)
         /* MMVQ: la memoria compartida sigue a `cols` (x en int8 + una escala por 32) y
          * llega al QMD; la rejilla junta filas por CTA a partir de 256 CTAs. */
         gsp_compute_fill_qmd_grid(&cp, k, (GspQmdV05 *)&q2, q_grid(&cp, k, 17408u), 1u, 0u);
+        /* El kernel reparte filas con gridDim.x: nctaid tiene que estar en c[0x0][0xc]. */
+        if (((const uint32_t *)(data + G4F_CBANK_OFF))[3] != 544u ||
+            ((const uint32_t *)(data + G4F_CBANK_OFF))[4] != 1u ||
+            ((const uint32_t *)(data + G4F_CBANK_OFF))[5] != 1u) {
+            printf("FALLO: nctaid (gridDim) no está en el banco 0 — matvec_iq no haría ninguna fila\n");
+            free(data);
+            return -1;
+        }
         if (k->shared_size != 5120u + 160u * 4u ||
             qmd_get_bits(q2.words, QMDV03_SHARED_MEMORY_SIZE) != ((5120u + 640u + 0xffu) & ~0xffu) ||
             q_grid(&cp, k, 17408u) != 544u || q_grid(&cp, k, 5120u) != 256u ||
