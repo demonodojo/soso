@@ -77,8 +77,25 @@ fase() {
 toca() {
     [ -z "$solo" ] || [ "$solo" = "$1" ]
 }
+# Nunca `cat` de un log entero: por SSH una salida de cientos de KiB llega cortada (en
+# múltiplos de 4096, distinta en cada lectura; 0.3.79) y faltan justo las líneas del
+# final. Se cuenta con `wc -l` y se trae sólo lo que casa con `rg -n`.
 lineas_log() {
-    ssh_ "cat /var/log/$1" | wc -l
+    ssh_ "wc -l /var/log/$1" | awk '/\/var\/log/ {print $1; exit}'
+}
+# log_rg FICHERO PATRÓN [DESDE]: líneas de /var/log/FICHERO que casan con PATRÓN (regex
+# de rg, sin comillas dobles) y cuyo número es mayor que DESDE. Si el log ha rotado
+# (tiene menos líneas que DESDE), todo lo que case.
+log_rg() {
+    local desde=${3:-0} total
+    total=$(lineas_log "$1")
+    [ "${total:-0}" -lt "$desde" ] && desde=0
+    ssh_ "rg -n \"$2\" /var/log/$1" \
+        | awk -v d="$desde" -F: '/^[0-9]+:/ && $1 + 0 > d {sub(/^[0-9]+:/, ""); print}'
+}
+# Número de la línea donde empieza este arranque en kernel.log (0 si ya rotó).
+inicio_arranque() {
+    ssh_ 'rg -n "logfs: /var/log activo" /var/log/kernel.log' | awk -F: '/^[0-9]+:/ {n = $1} END {print n + 0}'
 }
 
 if ! ssh_ 'echo vivo' | grep -q vivo; then
@@ -88,12 +105,13 @@ fi
 version=$(ssh_ 'soso-update estado' | sed -n 's/^kernel: //p')
 nota "placa-gpu-suite: $host, kernel ${version:-?}, $(date '+%F %T')"
 
-# Log del kernel de ESTE arranque: desde la última línea `gpu: NVIDIA detectada`.
-ssh_ 'cat /var/log/kernel.log' > "$dir/kernel-completo.txt"
-inicio=$(grep -n 'gpu: NVIDIA detectada' "$dir/kernel-completo.txt" | tail -1 | cut -d: -f1)
+# Log del kernel de ESTE arranque: desde la última `logfs: /var/log activo` (las líneas
+# del compute, `matvec_iq` incluida, salen ANTES de `gpu: NVIDIA detectada`).
+inicio=$(inicio_arranque)
+log_rg kernel.log 'gpu: NVIDIA detectada' "$((inicio - 1))" > "$dir/kernel-gpu.txt"
 # `chipset Some(N)`: NV_PMC_BOOT_0 entero; la arquitectura es (N & 0x1ff00000) >> 20, como nouveau (GA10x = 0x170..0x17f,
 # GB20x = 0x1b0..). 0xb74000a1 → 0x174, la RTX 3080 Laptop de la ROG.
-chipset=$(grep 'gpu: NVIDIA detectada' "$dir/kernel-completo.txt" | tail -1 | sed -n 's/.*chipset Some(\([0-9]*\)).*/\1/p')
+chipset=$(tail -1 "$dir/kernel-gpu.txt" | sed -n 's/.*chipset Some(\([0-9]*\)).*/\1/p')
 ampere=0
 arch="?"
 if [ -n "$chipset" ]; then
@@ -114,6 +132,12 @@ if toca bateria; then
     total=$(grep -E '^soso-gpu-prueba: .* pruebas' "$dir/bateria.txt" | tail -1)
     iq_ok=$(grep -cE '^PRUEBA matvec-iq3(xxs|s)-.* OK' "$dir/bateria.txt")
     iq_salta=$(grep -cE '^PRUEBA matvec-iq3(xxs|s)-.* SALTA' "$dir/bateria.txt")
+    # Baterías anteriores a 0.3.80 no imprimen `quant_caps`: se deduce de las pruebas IQ
+    # (sólo corren con el bit puesto; sin él salen SALTA).
+    if [ -z "$quant_caps" ] && [ $((iq_ok + iq_salta)) -gt 0 ]; then
+        if [ "$iq_salta" -eq 0 ]; then quant_caps=1; else quant_caps=0; fi
+        nota "  (quant_caps deducido de las pruebas IQ: $quant_caps)"
+    fi
     grep -E '^MEDIDA matvec-' "$dir/bateria.txt" \
         | sed -E 's/^MEDIDA (matvec-[^ ]*) en=([a-z]*) lanzamiento_us media=([0-9]*) min=([0-9]*).*/  \1 en=\2 media=\3us min=\4us/' \
         >> "$resumen"
@@ -133,13 +157,13 @@ fi
 
 # ------------------------------------------------------------------ driver
 if toca driver; then
-    ssh_ 'cat /var/log/kernel.log' > "$dir/kernel-completo.txt"
-    inicio=$(grep -n 'gpu: NVIDIA detectada' "$dir/kernel-completo.txt" | tail -1 | cut -d: -f1)
-    tail -n +"${inicio:-1}" "$dir/kernel-completo.txt" > "$dir/kernel-arranque.txt"
+    inicio=$(inicio_arranque)
+    log_rg kernel.log 'gpu: NVIDIA detectada|nouveau-lx: compute|nouveau-lx: diag|RC_TRIGGERED|rc: engn|no señalizó|offload GPU desactivado' \
+        "$((inicio - 1))" > "$dir/kernel-arranque.txt"
     k="$dir/kernel-arranque.txt"
     problemas=""
-    if [ -z "$inicio" ]; then
-        problemas="$problemas; no hay línea «gpu: NVIDIA detectada» en kernel.log"
+    if ! grep -q 'gpu: NVIDIA detectada' "$k"; then
+        problemas="$problemas; no hay línea «gpu: NVIDIA detectada» en este arranque (¿kernel.log rotado?)"
     elif ! grep -q 'pool VRAM=sí' "$k"; then
         problemas="$problemas; pool VRAM=no"
     fi
@@ -167,7 +191,8 @@ fi
 if toca ps; then
     antes=$(lineas_log kernel.log)
     ssh_ 'ps' > "$dir/ps.txt"
-    ssh_ 'cat /var/log/kernel.log' | tail -n +"$((antes + 1))" > "$dir/ps-kernel.txt"
+    sleep 3  # logfs vuelca cada 2 s
+    log_rg kernel.log 'ps: ' "$antes" > "$dir/ps-kernel.txt"
     cores=$(grep -c 'ps: cpu=' "$dir/ps-kernel.txt")
     if [ "$cores" -eq 0 ]; then
         fase ps FALLO "ninguna línea «ps: cpu=» en kernel.log (¿kernel anterior a 0.3.79?)"
@@ -208,7 +233,8 @@ if toca ask && [ "$sin_ask" -eq 0 ]; then
             ssh_ 'ps' > "$dir/ask-cuelgue-ps1.txt"
             sleep 10
             ssh_ 'ps' > "$dir/ask-cuelgue-ps2.txt"
-            ssh_ 'cat /var/log/kernel.log' | tail -n +"$((k1 + 1))" > "$dir/ask-cuelgue-kernel.txt"
+            sleep 3
+            log_rg kernel.log 'ps: |nouveau-lx|gpu:' "$k1" > "$dir/ask-cuelgue-kernel.txt"
             break
         fi
         if [ $((ahora - t0)) -ge "$plazo_ask" ]; then
@@ -219,8 +245,10 @@ if toca ask && [ "$sin_ask" -eq 0 ]; then
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     t1=$(date +%s)
-    ssh_ 'cat /var/log/aplicaciones.log' | tail -n +"$((apps0 + 1))" > "$dir/ask-aplicaciones.txt"
-    ssh_ 'cat /var/log/kernel.log' | tail -n +"$((kern0 + 1))" > "$dir/ask-kernel.txt"
+    sleep 3
+    log_rg aplicaciones.log 'soso-llm: (plan|  |capa|backend|dispositivo|generado|subida eager|offload)|askd: (prefill token|conexión|cargando|inferencia|primera capa|generando|VRAM)|ask: ' \
+        "$apps0" > "$dir/ask-aplicaciones.txt"
+    log_rg kernel.log 'nouveau-lx|gpu:|ps: ' "$kern0" > "$dir/ask-kernel.txt"
     a="$dir/ask-aplicaciones.txt"
 
     grep -E 'plan de carga|VRAM — modelo|ejecución — CPU|subida eager|generando —|dispositivo «|generado \(|inferencia falló|offload GPU desactivado|GPU (sin sitio|no calcula)' "$a" \
