@@ -1717,6 +1717,14 @@ pub fn exit_current(code: u8) -> ! {
     x86_64::instructions::interrupts::disable();
     addrspace::activate_kernel();
     let space;
+    // Fuera de las colas de futex ANTES de coger `PROCS`. El orden de candados del
+    // futex es WAITERS → PROCS (`wait_or_resume`, `wake`); pedir WAITERS con PROCS
+    // cogido lo invertía, y un hilo que salía mientras otro hacía un futex en otra
+    // CPU dejaba a las dos girando con las interrupciones apagadas y al resto de la
+    // máquina —red incluida— detrás de PROCS: un cuelgue sin pánico ni traza
+    // (ROG 0.3.79 con `ask`; en QEMU con -smp 16). Es seguro hacerlo aquí: sólo el
+    // propio proceso se apunta en esas colas, y está saliendo.
+    futex::forget_pid(current_pid());
     {
         let mut procs = PROCS.lock();
         let pid = current_pid();
@@ -1737,7 +1745,6 @@ pub fn exit_current(code: u8) -> ! {
         // el teclado en exclusiva para un proceso muerto, sin salida posible.
         crate::drivers::fb::release_owner_if(pid);
         if is_thread {
-            futex::forget_pid(pid);
             syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
             crate::arch::percpu::set_current_pid(0);
@@ -1754,7 +1761,6 @@ pub fn exit_current(code: u8) -> ! {
             drop(space);
             schedule();
         }
-        futex::forget_pid(pid);
         // Los cerrojos de `flock` los suelta `soltar_fds` con el último hilo.
         syscall::soltar_fds(&mut procs[idx].fds);
         let parent = procs[idx].parent;
