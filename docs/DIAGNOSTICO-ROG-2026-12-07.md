@@ -148,7 +148,7 @@ y sólo 18 de 64 capas iban a la GPU; el resto, y todo el prefill (token a token
 hace un matvec por token sobre la matriz ya residente. También arregla que la VA del
 clear 3D pisara el SASS de `matvec_q80`.
 
-Qué mirar en placa:
+Qué mirar en placa (todo lo comprueba `scripts/placa-gpu-suite.sh`):
 
 - Arranque: `matvec_iq (i-quants, Q5_K) disponible` y `tablas de i-quants en VRAM sí`;
   el primer uso de cada tipo deja `diag matvec_iqNN … OK`.

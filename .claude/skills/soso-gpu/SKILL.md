@@ -276,6 +276,12 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    `+0x100000`; el hostcheck comprueba que los slots IQ (`G13_SASS_VA` +
    6×`0x4000`) no la solapan.
 
+**Suite de placa:** `scripts/placa-gpu-suite.sh [HOST]` (fases `bateria`, `driver`,
+`ps`, `ask`; `--solo F`, `--rapido`, `--sin-ask`, `--min-toks X`). Resumen y logs en
+`target/placa/suite-<fecha>/`; el código de salida es el número de fases en FALLO. En
+Ampere exige `quant_caps` con IQ y las pruebas IQ exactas; `ask` lleva un vigilante que,
+si no hay progreso en `--quieto` s, saca `ps` dos veces antes de cortar.
+
 Validado en `scripts/l6-g3-gsp-hostcheck.sh` (92 casos: encoding, rechazos,
 `row_bytes`, el amarre C↔Rust de la decodificación y las páginas de 2 MiB con su
 exclusión mutua), **no en silicio**: hace falta

@@ -179,7 +179,7 @@ fn prueba_info(cont: Int, info: Int) -> Int ! io, alloc
         gfx3d = bytes_get_u8(b, 4)
         nombre = info_cadena(info, 24, 32)
         fase = info_cadena(info, 56, 16)
-        _l = out(d"MEDIDA info nombre=«" + nombre + d"» fase=" + fase + d" presente=" + int_to_str(presente) + d" compute=" + int_to_str(compute) + d" vram_bufs=" + int_to_str(vram_bufs) + d" gfx3d=" + int_to_str(gfx3d) + d"\n")
+        _l = out(d"MEDIDA info nombre=«" + nombre + d"» fase=" + fase + d" presente=" + int_to_str(presente) + d" compute=" + int_to_str(compute) + d" vram_bufs=" + int_to_str(vram_bufs) + d" gfx3d=" + int_to_str(gfx3d) + d" quant_caps=" + int_to_str(bytes_get_u8(b, 98)) + d"\n")
         _m = out(d"MEDIDA vram total=" + int_to_str(bytes_get_i64(b, 8) >> 20) + d"MiB libre=" + int_to_str(bytes_get_i64(b, 16) >> 20) + d"MiB pool_libre=" + int_to_str(bytes_get_i64(b, 88) >> 20) + d"MiB tablas_libres=" + int_to_str(bytes_get_u16(b, 96)) + d"\n")
         _n = out(d"MEDIDA subidas dma=" + int_to_str(bytes_get_u32(b, 72)) + d" rebote=" + int_to_str(bytes_get_u32(b, 76)) + d" bytes_rebote=" + int_to_str(bytes_get_i64(b, 80)) + d"\n")
         ok = 0
