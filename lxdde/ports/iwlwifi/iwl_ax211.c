@@ -460,7 +460,7 @@ int iwl_ax211_can_tx(void)
 
 void iwl_ax211_deliver_rx(const uint8_t *data, int len)
 {
-    /* La trama ya está en `rx_pend`. Esta función existe para los bancos de
+    /* La trama ya está en `rxq`. Esta función existe para los bancos de
      * host, que la sustituyen y cuentan la entrega. */
     (void)data;
     (void)len;

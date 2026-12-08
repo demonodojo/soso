@@ -378,7 +378,8 @@ reiniciar:
     iwl->rx_rb_stop = 0;
     iwl->rx_rb_off = 0;
     iwl->rx_rb_n = 0;
-    iwl->rx_pend_len = 0;
+    iwl->rxq_head = 0;
+    iwl->rxq_tail = 0;
     /* Linux rxsq_restock: anillo casi lleno; WPTR alineado a 8 (write & ~7). */
     iwl->rx_write = (uint16_t)(IWL_8000_RX_N - 1u);
     return 0;

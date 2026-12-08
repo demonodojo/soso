@@ -118,6 +118,8 @@ static void inject_mlme_rx(struct iwl_ax211_priv *iwl, const void *payload,
     if (!payload || pay_len <= off)
         return;
     hdr = (const uint8_t *)payload + off;
+    if (hdr[0] == (uint8_t)IEEE80211_STYPE_ACTION)
+        return;
     memset(rx, 0, sizeof(rx));
     memcpy(rx + 4, hdr + 10, 6);
     memcpy(rx + 10, hdr + 16, 6);
@@ -1312,6 +1314,173 @@ static int test_link_down(void)
     return 0;
 }
 
+extern unsigned long long iwl_test_now_ns;
+
+static void back_action(uint8_t *f, const uint8_t *sta, const uint8_t *ap, uint8_t act,
+                        uint16_t params, uint16_t ssn)
+{
+    memset(f, 0, 40);
+    f[0] = (uint8_t)IEEE80211_STYPE_ACTION;
+    memcpy(f + 4, sta, 6);
+    memcpy(f + 10, ap, 6);
+    memcpy(f + 16, ap, 6);
+    f[24] = WLAN_CATEGORY_BACK;
+    f[25] = act;
+    if (act == WLAN_ACTION_ADDBA_REQ) {
+        f[26] = 9;                      /* token */
+        f[27] = (uint8_t)(params & 0xff);
+        f[28] = (uint8_t)(params >> 8);
+        f[31] = (uint8_t)((ssn << 4) & 0xff);
+        f[32] = (uint8_t)((ssn << 4) >> 8);
+    } else {
+        f[26] = (uint8_t)(params & 0xff);
+        f[27] = (uint8_t)(params >> 8);
+    }
+}
+
+/* ADDBA Response que salió en g_tx[k]: status y params. */
+static int addba_resp(int k, uint16_t *status, uint16_t *params)
+{
+    const uint8_t *h = g_tx[k].payload + sizeof(struct iwl_tx_cmd_gen2);
+
+    if (k >= g_tx_n || h[24] != WLAN_CATEGORY_BACK || h[25] != WLAN_ACTION_ADDBA_RESP ||
+        h[26] != 9)
+        return -1;
+    *status = (uint16_t)(h[27] | (h[28] << 8));
+    *params = (uint16_t)(h[29] | (h[30] << 8));
+    return 0;
+}
+
+static int test_block_ack(void)
+{
+    static const uint8_t sta[6] = {0x84, 0x1b, 0x77, 0xe1, 0x20, 0x71};
+    static const uint8_t ap[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    struct iwl_ax211_priv *iwl = calloc(1, sizeof(*iwl));
+    const struct iwl_mvm_add_sta_cmd *cmd;
+    uint8_t f[40];
+    uint8_t resp[4] = { ADD_STA_SUCCESS, 0x80 | 2, 0, 0 };
+    uint16_t status;
+    uint16_t params;
+    const uint16_t pedido = (uint16_t)((1u << 1) | (0u << 2) | (64u << 6));
+
+    memcpy(iwl->mac, sta, 6);
+    memcpy(iwl->bssid, ap, 6);
+    iwl->associated = 1;
+    iwl->ht = 1;
+    iwl->mgmt_txq_ready = 1;
+    iwl->mgmt_txq_id = g_mock_mgmt_qid;
+    g_sent_n = 0;
+    g_tx_n = 0;
+    iwl_test_now_ns = 5000000000ull;
+
+    /* ADDBA: alta asíncrona en el firmware y, todavía, ninguna respuesta. */
+    back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ, pedido, 200);
+    iwl_mvm_rx_mlme_frame(iwl, f, 33);
+    iwl_mvm_ba_poll(iwl);
+    cmd = (const struct iwl_mvm_add_sta_cmd *)g_sent[0].payload;
+    if (g_sent_n != 1 || g_sent[0].id != ADD_STA || cmd->add_modify != STA_MODE_MODIFY ||
+        cmd->modify_mask != STA_MODIFY_ADD_BA_TID || cmd->add_immediate_ba_tid != 0 ||
+        cmd->add_immediate_ba_ssn != 200 || cmd->rx_ba_window != 64) {
+        fprintf(stderr, "BA: ADD_STA de alta mal formado (n=%d)\n", g_sent_n);
+        return 1;
+    }
+    iwl_mvm_ba_poll(iwl);
+    if (g_tx_n != 0 || iwl->ba_cmd_state != IWL_BA_CMD_WAIT) {
+        fprintf(stderr, "BA: se contestó al AP antes de que el firmware confirmara\n");
+        return 1;
+    }
+    /* El firmware confirma con BAID 2: ADDBA Response de éxito. */
+    iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, resp, 4);
+    iwl_mvm_ba_poll(iwl);
+    if (addba_resp(0, &status, &params) != 0 || status != 0 || params != pedido ||
+        !iwl->ba_rx[0].active || iwl->ba_rx[0].baid != 2 || iwl->ba_rx[0].head_sn != 200 ||
+        iwl_mvm_ba_by_baid(iwl, 2) != &iwl->ba_rx[0]) {
+        fprintf(stderr, "BA: tras confirmar, respuesta o sesión mal (status=%u)\n", status);
+        return 1;
+    }
+
+    /* DELBA del AP (iniciador): baja en el firmware y hueco libre. */
+    back_action(f, sta, ap, WLAN_ACTION_DELBA, (uint16_t)(1u << 11), 0);
+    iwl_mvm_rx_mlme_frame(iwl, f, 28);
+    iwl_mvm_ba_poll(iwl);
+    cmd = (const struct iwl_mvm_add_sta_cmd *)g_sent[1].payload;
+    if (g_sent_n != 2 || cmd->modify_mask != STA_MODIFY_REMOVE_BA_TID ||
+        iwl->ba_rx[0].used || iwl->ba_cmd_skip != 1) {
+        fprintf(stderr, "BA: DELBA no dio de baja la sesión\n");
+        return 1;
+    }
+
+    /* Nueva petición: la respuesta de la baja se descuenta; el firmware dice no. */
+    back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ, pedido, 300);
+    iwl_mvm_rx_mlme_frame(iwl, f, 33);
+    iwl_mvm_ba_poll(iwl);
+    iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, resp, 4);  /* la de la baja */
+    resp[0] = 0x4;
+    resp[1] = 0;
+    iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, resp, 4);
+    iwl_mvm_ba_poll(iwl);
+    if (addba_resp(1, &status, &params) != 0 || status != WLAN_STATUS_REQUEST_DECLINED ||
+        iwl->ba_rx[0].used || iwl->ba_rx[1].used) {
+        fprintf(stderr, "BA: un no del firmware no se trasladó al AP\n");
+        return 1;
+    }
+
+    /* Sin respuesta: a 1 s se rechaza y se da de baja por si acaso. */
+    back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ, pedido, 400);
+    iwl_mvm_rx_mlme_frame(iwl, f, 33);
+    iwl_mvm_ba_poll(iwl);
+    iwl_test_now_ns += 1500000000ull;
+    iwl_mvm_ba_poll(iwl);
+    if (addba_resp(2, &status, &params) != 0 || status != WLAN_STATUS_REQUEST_DECLINED ||
+        iwl->ba_cmd_skip != 2 || iwl->ba_cmd_state != IWL_BA_CMD_NONE) {
+        fprintf(stderr, "BA: sin respuesta del firmware no se rechazó (skip=%u)\n",
+                iwl->ba_cmd_skip);
+        return 1;
+    }
+
+    /* Firmware con MLO: RX_BAID_ALLOCATION_CONFIG_CMD y el BAID en la respuesta. */
+    iwl_mvm_ba_reset(iwl);
+    iwl->fw_capa[IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT / 32u] |=
+        1u << (IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT % 32u);
+    g_sent_n = 0;
+    back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ, pedido, 600);
+    iwl_mvm_rx_mlme_frame(iwl, f, 33);
+    iwl_mvm_ba_poll(iwl);
+    {
+        const uint8_t *c = g_sent[0].payload;
+        uint8_t baid[4] = { 4, 0, 0, 0 };
+
+        if (g_sent_n != 1 || g_sent[0].group != DATA_PATH_GROUP ||
+            g_sent[0].id != RX_BAID_ALLOCATION_CONFIG_CMD || g_sent[0].len != 16 ||
+            c[0] != IWL_RX_BAID_ACTION_ADD || c[4] != 1 || c[8] != 0 ||
+            (c[12] | (c[13] << 8)) != 600 || (c[14] | (c[15] << 8)) != 64) {
+            fprintf(stderr, "BA: RX_BAID_ALLOCATION_CONFIG_CMD mal formado\n");
+            return 1;
+        }
+        iwl_mvm_ba_cmd_resp(iwl, DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD, baid, 4);
+        iwl_mvm_ba_poll(iwl);
+        if (!iwl->ba_rx[0].active || iwl->ba_rx[0].baid != 4) {
+            fprintf(stderr, "BA: con MLO la sesión no quedó activa\n");
+            return 1;
+        }
+    }
+    iwl->fw_capa[IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT / 32u] = 0;
+    g_tx_n = 3;
+
+    /* Sin HT no hay Block Ack. */
+    iwl_mvm_ba_reset(iwl);
+    iwl->ht = 0;
+    back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ, pedido, 500);
+    iwl_mvm_rx_mlme_frame(iwl, f, 33);
+    iwl_mvm_ba_poll(iwl);
+    if (addba_resp(3, &status, &params) != 0 || status != WLAN_STATUS_REQUEST_DECLINED) {
+        fprintf(stderr, "BA: sin HT se aceptó\n");
+        return 1;
+    }
+    free(iwl);
+    return 0;
+}
+
 int main(void)
 {
     if (sizeof(struct iwl_mvm_add_sta_cmd) != 48) {
@@ -1377,5 +1546,9 @@ int main(void)
     if (test_link_down() != 0)
         return 1;
     puts("OK: DEAUTH/DISASSOC del AP y >16 beacons perdidos tiran el enlace; lo ajeno no");
+
+    if (test_block_ack() != 0)
+        return 1;
+    puts("OK: Block Ack — ADDBA sólo se contesta tras el BAID del firmware; no, sin respuesta y DELBA");
     return 0;
 }

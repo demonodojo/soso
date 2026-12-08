@@ -464,8 +464,7 @@ void iwl_mvm_ht_select(struct iwl_ax211_priv *iwl, const struct iwl_ax211_bss *b
     iwl->tx_seq_tid0 = 0;
     iwl->ba_req_pend = 0;
     iwl->ba_del_pend = 0;
-    iwl->ba_tids = 0;
-    iwl->ba_seen = 0;
+    iwl_mvm_ba_reset(iwl);
     iwl->rx_seq_valid = 0;
     if (iwl->ht)
         lx_printk("iwl_mvm: 802.11n: HT 20 MHz, el AP recibe MCS 0-%u%s; QoS (WMM)\n",
@@ -880,39 +879,131 @@ int iwl_mvm_install_gtk(struct iwl_ax211_priv *iwl, const uint8_t key[16], int k
 
 /* --- Block Ack de recepción ---------------------------------------------
  *
- * Linux sta.c `iwl_mvm_fw_baid_op_sta` + mac80211 agg-rx.c. El ADD_STA va
- * asíncrono: uno síncrono esperaría su respuesta en el anillo de RX, y con
- * `rx_pend` ocupado el drenaje se para en el siguiente MPDU de datos sin
- * llegar a ella (`iwl_trans_rx_rb`). La confirmación es el primer MPDU que
- * llega con ese BAID (`ba_seen`).
- *
- * Sin buffer de reordenación: el hardware entrega las MPDU en el orden en que
- * las recibe, se tiran las de SN viejo y los reintentos duplicados, y TCP
- * reordena lo que llegue cambiado de sitio tras una retransmisión. */
-static int iwl_mvm_ba_sta_modify(struct iwl_ax211_priv *iwl, int start, uint8_t tid,
-                                 uint16_t ssn, uint16_t win)
-{
-    struct iwl_mvm_add_sta_cmd cmd;
+ * Linux sta.c `iwl_mvm_sta_rx_agg` + mac80211 agg-rx.c, en tres tiempos:
+ *   1. el ADDBA Request se apunta en el RX (`iwl_mvm_rx_back_action`);
+ *   2. `iwl_mvm_ba_poll` abre la sesión en el firmware con un comando
+ *      ASÍNCRONO (ADD_STA MODIFY o RX_BAID_ALLOCATION_CONFIG_CMD): uno
+ *      síncrono esperaría su respuesta en el anillo de RX, que puede estar
+ *      parado por la cola llena (`iwl_trans_rx_rb`);
+ *   3. la respuesta llega por el RX (`iwl_mvm_ba_cmd_resp`) y, con el BAID en
+ *      la mano, sale el ADDBA Response. Sin BAID, o sin respuesta en
+ *      IWL_BA_CMD_TIMEOUT_NS, se rechaza (status 37).
+ * Mientras una alta espera no se manda ninguna baja: las respuestas llegan en
+ * orden y `ba_cmd_skip` sólo descuenta las bajas mandadas antes del alta. */
 
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.add_modify = STA_MODE_MODIFY;
-    cmd.sta_id = iwl->ap_sta_id;
-    cmd.mac_id_n_color = iwl_cpu_to_le32(FW_CMD_ID_AND_COLOR(iwl->scan_mac_id, 0));
-    if (start) {
-        cmd.add_immediate_ba_tid = tid;
-        cmd.add_immediate_ba_ssn = iwl_cpu_to_le16(ssn);
-        cmd.rx_ba_window = iwl_cpu_to_le16(win);
-        cmd.modify_mask = (uint8_t)STA_MODIFY_ADD_BA_TID;
-    } else {
-        cmd.remove_immediate_ba_tid = tid;
-        cmd.modify_mask = (uint8_t)STA_MODIFY_REMOVE_BA_TID;
-    }
-    return iwl_trans_send_cmd_async(iwl, LEGACY_GROUP, ADD_STA, &cmd,
-                                    (uint16_t)iwl_mvm_add_sta_cmd_size(iwl));
+#define IWL_BA_CMD_TIMEOUT_NS (1000ull * 1000000ull)
+
+static int ba_fw_uses_baid_cmd(struct iwl_ax211_priv *iwl)
+{
+    return iwl_fw_has_capa(iwl, IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT);
 }
 
-static void iwl_mvm_send_addba_resp(struct iwl_ax211_priv *iwl, uint16_t status,
-                                    uint16_t params, uint16_t timeout)
+struct iwl_rx_baid_cfg_cmd {
+    uint32_t action;
+    union {
+        struct {
+            uint32_t sta_id_mask;
+            uint8_t tid;
+            uint8_t reserved[3];
+            uint16_t ssn;
+            uint16_t win_size;
+        } __attribute__((packed)) alloc;
+        struct {
+            uint32_t baid;
+        } __attribute__((packed)) remove_v1;
+        struct {
+            uint32_t sta_id_mask;
+            uint32_t tid;
+        } __attribute__((packed)) remove;
+    };
+} __attribute__((packed));
+
+static int iwl_mvm_ba_fw_op(struct iwl_ax211_priv *iwl, int start, uint8_t tid,
+                            uint16_t ssn, uint16_t win, uint8_t baid)
+{
+    if (ba_fw_uses_baid_cmd(iwl)) {
+        struct iwl_rx_baid_cfg_cmd cmd;
+
+        memset(&cmd, 0, sizeof(cmd));
+        if (start) {
+            cmd.action = iwl_cpu_to_le32(IWL_RX_BAID_ACTION_ADD);
+            cmd.alloc.sta_id_mask = iwl_cpu_to_le32(1u << iwl->ap_sta_id);
+            cmd.alloc.tid = tid;
+            cmd.alloc.ssn = iwl_cpu_to_le16(ssn);
+            cmd.alloc.win_size = iwl_cpu_to_le16(win);
+        } else {
+            cmd.action = iwl_cpu_to_le32(IWL_RX_BAID_ACTION_REMOVE);
+            if (iwl_fw_cmd_ver(iwl, DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD) <= 1) {
+                cmd.remove_v1.baid = iwl_cpu_to_le32(baid);
+            } else {
+                cmd.remove.sta_id_mask = iwl_cpu_to_le32(1u << iwl->ap_sta_id);
+                cmd.remove.tid = iwl_cpu_to_le32(tid);
+            }
+        }
+        return iwl_trans_send_cmd_async(iwl, DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD,
+                                        &cmd, (uint16_t)sizeof(cmd));
+    }
+    {
+        struct iwl_mvm_add_sta_cmd cmd;
+
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.add_modify = STA_MODE_MODIFY;
+        cmd.sta_id = iwl->ap_sta_id;
+        cmd.mac_id_n_color = iwl_cpu_to_le32(FW_CMD_ID_AND_COLOR(iwl->scan_mac_id, 0));
+        if (start) {
+            cmd.add_immediate_ba_tid = tid;
+            cmd.add_immediate_ba_ssn = iwl_cpu_to_le16(ssn);
+            cmd.rx_ba_window = iwl_cpu_to_le16(win);
+            cmd.modify_mask = (uint8_t)STA_MODIFY_ADD_BA_TID;
+        } else {
+            cmd.remove_immediate_ba_tid = tid;
+            cmd.modify_mask = (uint8_t)STA_MODIFY_REMOVE_BA_TID;
+        }
+        return iwl_trans_send_cmd_async(iwl, LEGACY_GROUP, ADD_STA, &cmd,
+                                        (uint16_t)iwl_mvm_add_sta_cmd_size(iwl));
+    }
+}
+
+/* Baja de una sesión: lo guardado sale en orden y el firmware la olvida. */
+static void iwl_mvm_ba_close(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b)
+{
+    if (!b->used)
+        return;
+    if (b->active) {
+        iwl_mvm_reorder_flush(iwl, b, iwl_trans_deliver_eth);
+        if (iwl_mvm_ba_fw_op(iwl, 0, b->tid, 0, 0, b->baid) == 0)
+            iwl->ba_cmd_skip++;
+    }
+    b->used = 0;
+    b->active = 0;
+}
+
+void iwl_mvm_ba_reset(struct iwl_ax211_priv *iwl)
+{
+    unsigned i;
+
+    for (i = 0; i < IWL_BA_RX_MAX; i++) {
+        iwl->ba_rx[i].used = 0;
+        iwl->ba_rx[i].active = 0;
+        iwl->ba_rx[i].num_stored = 0;
+    }
+    iwl->ba_cmd_state = IWL_BA_CMD_NONE;
+    iwl->ba_cmd_skip = 0;
+}
+
+static struct iwl_ba_rx *ba_by_tid(struct iwl_ax211_priv *iwl, uint8_t tid)
+{
+    unsigned i;
+
+    for (i = 0; i < IWL_BA_RX_MAX; i++) {
+        if (iwl->ba_rx[i].used && iwl->ba_rx[i].tid == tid)
+            return &iwl->ba_rx[i];
+    }
+    return 0;
+}
+
+static void iwl_mvm_send_addba_resp(struct iwl_ax211_priv *iwl, uint8_t token,
+                                    uint16_t status, uint16_t params, uint16_t timeout)
 {
     uint8_t f[40];
 
@@ -922,7 +1013,7 @@ static void iwl_mvm_send_addba_resp(struct iwl_ax211_priv *iwl, uint16_t status,
     iwl->tx_seq_ctrl = (uint16_t)(iwl->tx_seq_ctrl + 0x10u);
     f[24] = WLAN_CATEGORY_BACK;
     f[25] = WLAN_ACTION_ADDBA_RESP;
-    f[26] = iwl->ba_req_token;
+    f[26] = token;
     f[27] = (uint8_t)(status & 0xffu);
     f[28] = (uint8_t)(status >> 8);
     f[29] = (uint8_t)(params & 0xffu);
@@ -933,6 +1024,27 @@ static void iwl_mvm_send_addba_resp(struct iwl_ax211_priv *iwl, uint16_t status,
         lx_printk("iwl_mvm: ADDBA Response no salió\n");
 }
 
+/* Ventana: la pedida (0 = la máxima), como mucho 64 y potencia de dos para que
+ * `sn % win` no se pise al dar la vuelta el SN de 12 bits. */
+static uint16_t ba_win_de(uint16_t pedida)
+{
+    uint16_t w = IWL_BA_WIN_HT;
+
+    if (pedida == 0 || pedida > IWL_BA_WIN_HT)
+        pedida = IWL_BA_WIN_HT;
+    while (w > pedida)
+        w >>= 1;
+    return w;
+}
+
+static void iwl_mvm_ba_decline(struct iwl_ax211_priv *iwl, uint8_t token, uint8_t tid,
+                               uint16_t params, uint16_t timeout, const char *why)
+{
+    iwl->ba_declined++;
+    iwl_mvm_send_addba_resp(iwl, token, WLAN_STATUS_REQUEST_DECLINED, params, timeout);
+    lx_printk("iwl_mvm: Block Ack RX TID %u rechazado (%s)\n", (unsigned)tid, why);
+}
+
 void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl)
 {
     if (!iwl)
@@ -940,26 +1052,71 @@ void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl)
     if (!iwl->associated) {
         iwl->ba_req_pend = 0;
         iwl->ba_del_pend = 0;
+        iwl_mvm_ba_reset(iwl);
         return;
     }
-    if (iwl->ba_del_pend) {
-        uint8_t tid = iwl->ba_del_tid;
 
-        iwl->ba_del_pend = 0;
-        if (tid < 8 && (iwl->ba_tids & (1u << tid))) {
-            (void)iwl_mvm_ba_sta_modify(iwl, 0, tid, 0, 0);
-            iwl->ba_tids &= (uint8_t)~(1u << tid);
-            iwl->ba_seen &= (uint8_t)~(1u << tid);
-            lx_printk("iwl_mvm: Block Ack RX TID %u cerrado por el AP\n", (unsigned)tid);
+    /* 3. El firmware contestó al alta: ahora sí, ADDBA Response. */
+    if (iwl->ba_cmd_state != IWL_BA_CMD_NONE) {
+        struct iwl_ba_rx *b = &iwl->ba_rx[iwl->ba_cmd_slot];
+        int vencido = iwl->ba_cmd_state == IWL_BA_CMD_WAIT &&
+                      lx_ktime_get_ns() - iwl->ba_cmd_ns > IWL_BA_CMD_TIMEOUT_NS;
+
+        if (iwl->ba_cmd_state == IWL_BA_CMD_DONE && iwl->ba_cmd_baid >= 0) {
+            uint16_t params = (uint16_t)((1u << 1) | ((unsigned)b->tid << 2) |
+                                         ((unsigned)b->win << 6));
+
+            b->baid = (uint8_t)iwl->ba_cmd_baid;
+            b->active = 1;
+            iwl->ba_sessions++;
+            iwl->ba_cmd_state = IWL_BA_CMD_NONE;
+            iwl_mvm_send_addba_resp(iwl, iwl->ba_cmd_token, 0, params, iwl->ba_cmd_timeout);
+            lx_printk("iwl_mvm: Block Ack RX TID %u activo (BAID %u, ventana %u, ssn %u)\n",
+                      (unsigned)b->tid, (unsigned)b->baid, (unsigned)b->win,
+                      (unsigned)b->ssn);
+        } else if (iwl->ba_cmd_state == IWL_BA_CMD_DONE || vencido) {
+            uint16_t params = (uint16_t)((1u << 1) | ((unsigned)b->tid << 2) |
+                                         ((unsigned)b->win << 6));
+
+            /* Sin respuesta el firmware pudo abrirla igualmente: con ADD_STA
+             * se puede cerrar por TID; con el comando v1 haría falta el BAID,
+             * que no llegó, y se deja (sin sesión aquí, sus MPDU pasan tal
+             * cual). La respuesta tardía se descuenta como una baja. */
+            if (vencido) {
+                iwl->ba_cmd_skip++;
+                if (!ba_fw_uses_baid_cmd(iwl) &&
+                    iwl_mvm_ba_fw_op(iwl, 0, b->tid, 0, 0, 0) == 0)
+                    iwl->ba_cmd_skip++;
+            }
+            b->used = 0;
+            iwl->ba_cmd_state = IWL_BA_CMD_NONE;
+            iwl_mvm_ba_decline(iwl, iwl->ba_cmd_token, b->tid, params, iwl->ba_cmd_timeout,
+                               vencido ? "el firmware no contestó" : "el firmware no dio BAID");
+        } else {
+            return; /* esperando: ni bajas ni altas nuevas */
         }
     }
+
+    if (iwl->ba_del_pend) {
+        struct iwl_ba_rx *b = iwl->ba_del_tid < 8 ? ba_by_tid(iwl, iwl->ba_del_tid) : 0;
+
+        iwl->ba_del_pend = 0;
+        if (b) {
+            iwl_mvm_ba_close(iwl, b);
+            lx_printk("iwl_mvm: Block Ack RX TID %u cerrado por el AP\n",
+                      (unsigned)iwl->ba_del_tid);
+        }
+    }
+
+    /* 2. ADDBA Request nuevo: alta en el firmware, respuesta al AP luego. */
     if (iwl->ba_req_pend) {
         uint16_t req = iwl->ba_req_params;
         uint8_t tid = (uint8_t)((req >> 2) & 0xfu);
-        uint16_t req_win = (uint16_t)(req >> 6);
-        uint16_t status = WLAN_STATUS_REQUEST_DECLINED;
-        uint16_t win = 0;
+        uint8_t token = iwl->ba_req_token;
+        uint16_t timeout = iwl->ba_req_timeout;
+        struct iwl_ba_rx *b = 0;
         const char *why = 0;
+        unsigned i;
 
         iwl->ba_req_pend = 0;
         if (!iwl->ht)
@@ -968,37 +1125,38 @@ void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl)
             why = "TID fuera de rango";
         else if (!(req & (1u << 1)))
             why = "política diferida";
-        else if (iwl_fw_has_capa(iwl, IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT))
-            why = "el firmware pide RX_BAID_ALLOCATION_CONFIG";
         if (!why) {
-            if (iwl->ba_tids & (1u << tid)) {
-                (void)iwl_mvm_ba_sta_modify(iwl, 0, tid, 0, 0);
-                iwl->ba_tids &= (uint8_t)~(1u << tid);
+            /* Un ADDBA para un TID con sesión la sustituye (mac80211 hace lo
+             * mismo: baja y alta). */
+            b = ba_by_tid(iwl, tid);
+            if (b)
+                iwl_mvm_ba_close(iwl, b);
+            b = 0;
+            for (i = 0; i < IWL_BA_RX_MAX; i++) {
+                if (!iwl->ba_rx[i].used) {
+                    b = &iwl->ba_rx[i];
+                    break;
+                }
             }
-            win = (req_win == 0 || req_win > IWL_BA_WIN_HT) ? IWL_BA_WIN_HT : req_win;
-            if (iwl_mvm_ba_sta_modify(iwl, 1, tid, iwl->ba_req_ssn, win) == 0) {
-                status = 0;
-                iwl->ba_tids |= (uint8_t)(1u << tid);
-                iwl->ba_seen &= (uint8_t)~(1u << tid);
-                iwl->ba_win[tid] = (uint8_t)win;
-                iwl->ba_sessions++;
+            if (!b)
+                why = "sin hueco para otra sesión";
+        }
+        if (!why) {
+            iwl_mvm_reorder_init(b, tid, iwl->ba_req_ssn, ba_win_de((uint16_t)(req >> 6)));
+            if (iwl_mvm_ba_fw_op(iwl, 1, tid, b->ssn, b->win, 0) != 0) {
+                why = "el comando no salió";
             } else {
-                why = "ADD_STA no salió";
+                b->used = 1;
+                b->active = 0;
+                iwl->ba_cmd_slot = (uint8_t)(b - iwl->ba_rx);
+                iwl->ba_cmd_token = token;
+                iwl->ba_cmd_timeout = timeout;
+                iwl->ba_cmd_ns = lx_ktime_get_ns();
+                iwl->ba_cmd_baid = -1;
+                iwl->ba_cmd_state = IWL_BA_CMD_WAIT;
             }
         }
-        if (status == 0) {
-            /* A-MSDU dentro de A-MPDU no (bit 0 = 0), política inmediata. */
-            uint16_t params = (uint16_t)((1u << 1) | ((unsigned)tid << 2) |
-                                         ((unsigned)win << 6));
-
-            iwl_mvm_send_addba_resp(iwl, 0, params, iwl->ba_req_timeout);
-            lx_printk("iwl_mvm: Block Ack RX TID %u aceptado (ventana %u, ssn %u)\n",
-                      (unsigned)tid, (unsigned)win, (unsigned)iwl->ba_req_ssn);
-        } else {
-            iwl->ba_declined++;
-            iwl_mvm_send_addba_resp(iwl, status, req, iwl->ba_req_timeout);
-            lx_printk("iwl_mvm: Block Ack RX TID %u rechazado (%s)\n",
-                      (unsigned)tid, why ? why : "?");
-        }
+        if (why)
+            iwl_mvm_ba_decline(iwl, token, tid, req, timeout, why);
     }
 }

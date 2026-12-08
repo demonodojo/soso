@@ -1364,6 +1364,14 @@ typedef char iwl_rx_mpdu_v3_channel_off[
 #define IWL_RX_MPDU_REORDER_BAID_SHIFT 24
 #define IWL_RX_MPDU_REORDER_BA_OLD_SN  0x80000000u
 #define IWL_RX_REORDER_DATA_INVALID_BAID 0x7fu
+/* fw/api/commands.h y datapath.h: liberación de tramas del buffer de
+ * reordenación y alta/baja de BAID en firmware con MLO. */
+#define BAR_FRAME_RELEASE              0xc2
+#define FRAME_RELEASE                  0xc3
+#define RX_BAID_ALLOCATION_CONFIG_CMD  0x16
+#define IWL_RX_BAID_ACTION_ADD         0u
+#define IWL_RX_BAID_ACTION_REMOVE      2u
+#define IWL_MAX_BAID                   32u
 
 /* fw/api/rx.h — TSF del descriptor no es válido; usar cuerpo 802.11 @24. */
 #define IWL_RX_MPDU_PHY_TSF_OVERLOAD   (1u << 8)
@@ -2218,7 +2226,34 @@ int iwl_rx_crypto_ok(uint32_t status);
 void iwl_mvm_ht_cap_ie(struct iwl_ax211_priv *iwl, uint8_t *ht);
 void iwl_mvm_ht_select(struct iwl_ax211_priv *iwl, const struct iwl_ax211_bss *bss);
 void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl);
+void iwl_mvm_ba_reset(struct iwl_ax211_priv *iwl);
 int iwl_mvm_rx_is_dup(struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen);
+
+/* Block Ack de RX: buffer de reordenación (iwl_mvm_data.c). Las tramas que
+ * salen del buffer se entregan con `deliver`, en orden de SN. */
+struct iwl_ba_rx;
+typedef void (*iwl_rx_deliver_fn)(struct iwl_ax211_priv *iwl, const uint8_t *eth, int len);
+#define IWL_REORDER_PASS 0   /* entregar ya, delante de nada */
+#define IWL_REORDER_HELD 1   /* guardada; sale cuando NSSN la pase */
+#define IWL_REORDER_DROP 2   /* SN anterior a la ventana o ya guardada */
+#define IWL_REORDER_TIMEOUT_NS (100ull * 1000000ull)
+#define IWL_RX_MPDU_REORDER_NSSN_MASK 0x00000fffu
+#define IWL_RX_MPDU_REORDER_SN_MASK   0x00fff000u
+#define IWL_RX_MPDU_REORDER_SN_SHIFT  12
+void iwl_mvm_reorder_init(struct iwl_ba_rx *b, uint8_t tid, uint16_t ssn, uint16_t win);
+int iwl_mvm_reorder_rx(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b, uint16_t sn,
+                       uint16_t nssn, int old_sn, const uint8_t *eth, int len,
+                       uint64_t now_ns, iwl_rx_deliver_fn deliver);
+void iwl_mvm_reorder_release(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b,
+                             uint16_t nssn, iwl_rx_deliver_fn deliver);
+void iwl_mvm_reorder_flush(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b,
+                           iwl_rx_deliver_fn deliver);
+void iwl_mvm_reorder_timeout(struct iwl_ax211_priv *iwl, uint64_t now_ns,
+                             iwl_rx_deliver_fn deliver);
+struct iwl_ba_rx *iwl_mvm_ba_by_baid(struct iwl_ax211_priv *iwl, uint8_t baid);
+void iwl_mvm_ba_cmd_resp(struct iwl_ax211_priv *iwl, uint8_t group, uint8_t cmd,
+                         const uint8_t *data, int len);
+void iwl_trans_deliver_eth(struct iwl_ax211_priv *iwl, const uint8_t *eth, int len);
 int iwl_mvm_rx_to_eth_pad(const struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen,
                           uint32_t status, int pad, uint8_t *out, int outmax);
 int iwl_mvm_rx_to_eth(const struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen,

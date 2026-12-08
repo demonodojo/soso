@@ -197,6 +197,201 @@ int iwl_mvm_rx_is_dup(struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen
     return 0;
 }
 
+/* --- Block Ack: buffer de reordenación ----------------------------------
+ *
+ * Linux mvm/rxmq.c `iwl_mvm_reorder` y `iwl_mvm_release_frames`, con una sola
+ * cola de RX. El firmware ya hizo el scoreboard (y contestó al AP); aquí sólo
+ * se devuelven al orden de SN las MPDU que llegaron cambiadas por una
+ * retransmisión. NSSN (del descriptor, de FRAME_RELEASE o de un BAR) dice hasta
+ * dónde ya no va a llegar nada más: lo guardado por debajo sale.
+ */
+
+#define SN_MASK 0x0fffu
+
+static int sn_less(uint16_t a, uint16_t b)
+{
+    return ((uint16_t)(a - b) & SN_MASK) > 2048u;
+}
+
+/* a < b y a no más de `size` por detrás (Linux `iwl_mvm_is_sn_less`). */
+static int sn_less_win(uint16_t a, uint16_t b, uint16_t size)
+{
+    return sn_less(a, b) && !sn_less(a, (uint16_t)((b - size) & SN_MASK));
+}
+
+static uint16_t sn_add(uint16_t a, unsigned n)
+{
+    return (uint16_t)((a + n) & SN_MASK);
+}
+
+void iwl_mvm_reorder_init(struct iwl_ba_rx *b, uint8_t tid, uint16_t ssn, uint16_t win)
+{
+    b->tid = tid;
+    b->ssn = (uint16_t)(ssn & SN_MASK);
+    b->head_sn = b->ssn;
+    b->win = win;
+    b->valid = 0;
+    b->num_stored = 0;
+    memset(b->len, 0, sizeof(b->len));
+}
+
+struct iwl_ba_rx *iwl_mvm_ba_by_baid(struct iwl_ax211_priv *iwl, uint8_t baid)
+{
+    unsigned i;
+
+    for (i = 0; i < IWL_BA_RX_MAX; i++) {
+        struct iwl_ba_rx *b = &iwl->ba_rx[i];
+
+        if (b->used && b->active && b->baid == baid)
+            return b;
+    }
+    return 0;
+}
+
+/* Entrega lo guardado con SN < nssn y deja la cabeza en nssn. Como mucho una
+ * ventana: todo lo guardado vive en [head, head + win). */
+void iwl_mvm_reorder_release(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b,
+                             uint16_t nssn, iwl_rx_deliver_fn deliver)
+{
+    uint16_t ssn = b->head_sn;
+    unsigned k;
+
+    nssn = (uint16_t)(nssn & SN_MASK);
+    /* NSSN detrás de la cabeza: ya se soltó por tiempo. */
+    if (!b->win || !sn_less(ssn, nssn))
+        return;
+    for (k = 0; k < b->win && ssn != nssn; k++) {
+        unsigned i = ssn % b->win;
+
+        if (b->len[i]) {
+            deliver(iwl, b->frame[i], b->len[i]);
+            b->len[i] = 0;
+            b->num_stored--;
+        }
+        ssn = sn_add(ssn, 1);
+    }
+    b->head_sn = nssn;
+}
+
+/* Fin de sesión: sale todo lo guardado, en orden. */
+void iwl_mvm_reorder_flush(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b,
+                           iwl_rx_deliver_fn deliver)
+{
+    if (b->num_stored)
+        iwl_mvm_reorder_release(iwl, b, sn_add(b->head_sn, b->win), deliver);
+    b->num_stored = 0;
+}
+
+int iwl_mvm_reorder_rx(struct iwl_ax211_priv *iwl, struct iwl_ba_rx *b, uint16_t sn,
+                       uint16_t nssn, int old_sn, const uint8_t *eth, int len,
+                       uint64_t now_ns, iwl_rx_deliver_fn deliver)
+{
+    uint16_t win = b->win;
+    unsigned i;
+
+    sn = (uint16_t)(sn & SN_MASK);
+    nssn = (uint16_t)(nssn & SN_MASK);
+    if (!b->valid) {
+        if (old_sn)
+            return IWL_REORDER_PASS;
+        b->valid = 1;
+    }
+    /* NSSN o SN más allá de la ventana: lo que quede detrás ya no espera. */
+    if (!sn_less_win(nssn, sn_add(b->head_sn, win), win) ||
+        !sn_less(sn, sn_add(b->head_sn, win)))
+        iwl_mvm_reorder_release(iwl, b, sn_less(sn, nssn) ? sn : nssn, deliver);
+    if (sn_less(sn, b->head_sn))
+        return IWL_REORDER_DROP;
+    if (!b->num_stored && sn_less(sn, nssn)) {
+        if (sn_less_win(b->head_sn, nssn, win))
+            b->head_sn = nssn;
+        return IWL_REORDER_PASS;
+    }
+    if (!b->num_stored && sn == b->head_sn) {
+        b->head_sn = sn_add(b->head_sn, 1);
+        return IWL_REORDER_PASS;
+    }
+    i = sn % win;
+    if (b->len[i] || len <= 0 || len > (int)IWL_MAX_ETH_FRAME)
+        return IWL_REORDER_DROP;
+    memcpy(b->frame[i], eth, (size_t)len);
+    b->len[i] = (uint16_t)len;
+    b->stored_ns[i] = now_ns;
+    b->num_stored++;
+    iwl_mvm_reorder_release(iwl, b, nssn, deliver);
+    return IWL_REORDER_HELD;
+}
+
+/* Un hueco que no se rellena (el AP dio la MPDU por perdida y el firmware no
+ * avisó): lo guardado más de IWL_REORDER_TIMEOUT_NS sale saltándoselo, hasta
+ * la primera trama guardada que aún no ha caducado. */
+void iwl_mvm_reorder_timeout(struct iwl_ax211_priv *iwl, uint64_t now_ns,
+                             iwl_rx_deliver_fn deliver)
+{
+    unsigned s;
+
+    for (s = 0; s < IWL_BA_RX_MAX; s++) {
+        struct iwl_ba_rx *b = &iwl->ba_rx[s];
+        uint16_t ssn;
+        uint16_t hasta;
+        unsigned k;
+        int vencida = 0;
+
+        if (!b->used || !b->active || !b->num_stored || !b->win)
+            continue;
+        ssn = b->head_sn;
+        hasta = ssn;
+        for (k = 0; k < b->win; k++) {
+            unsigned i = ssn % b->win;
+
+            if (b->len[i]) {
+                if (now_ns - b->stored_ns[i] < IWL_REORDER_TIMEOUT_NS)
+                    break;
+                vencida = 1;
+                hasta = sn_add(ssn, 1);
+            }
+            ssn = sn_add(ssn, 1);
+        }
+        if (vencida) {
+            iwl->ba_timeout_rel++;
+            iwl_mvm_reorder_release(iwl, b, hasta, deliver);
+        }
+    }
+}
+
+/* Respuesta (asíncrona) al alta de BAID: ADD_STA con `IWL_ADD_STA_BAID_VALID`
+ * o, en firmware con MLO, RX_BAID_ALLOCATION_CONFIG_CMD con el BAID. Se
+ * apunta y la recoge `iwl_mvm_ba_poll`. */
+void iwl_mvm_ba_cmd_resp(struct iwl_ax211_priv *iwl, uint8_t group, uint8_t cmd,
+                         const uint8_t *data, int len)
+{
+    uint32_t v;
+    int16_t baid = -1;
+
+    if (!((group == LEGACY_GROUP && cmd == ADD_STA) ||
+          (group == DATA_PATH_GROUP && cmd == RX_BAID_ALLOCATION_CONFIG_CMD)))
+        return;
+    if (iwl->ba_cmd_skip) {
+        iwl->ba_cmd_skip--;
+        return;
+    }
+    if (iwl->ba_cmd_state != IWL_BA_CMD_WAIT)
+        return;
+    if (data && len >= 4) {
+        v = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+            ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+        if (group == LEGACY_GROUP) {
+            if ((v & IWL_ADD_STA_STATUS_MASK) == ADD_STA_SUCCESS &&
+                (v & IWL_ADD_STA_BAID_VALID_MASK))
+                baid = (int16_t)((v & IWL_ADD_STA_BAID_MASK) >> IWL_ADD_STA_BAID_SHIFT);
+        } else if (v < IWL_MAX_BAID) {
+            baid = (int16_t)v;
+        }
+    }
+    iwl->ba_cmd_baid = baid;
+    iwl->ba_cmd_state = IWL_BA_CMD_DONE;
+}
+
 /* --- Pérdida de enlace ------------------------------------------------- */
 
 static const char *link_lost_name(uint8_t cause)

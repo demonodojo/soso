@@ -24,6 +24,33 @@ struct iwl_ax211_tfd {
 
 struct lx_pci_dev;
 
+/* Cola de tramas Ethernet ya listas para la pila IP. Con Block Ack un solo
+ * MPDU puede liberar la ventana entera del buffer de reordenación, así que no
+ * basta una trama aparcada: el drenaje deja de consumir MPDU cuando quedan
+ * menos de `IWL_RXQ_RESERVA` huecos, que es lo más que pueden soltar de golpe
+ * las sesiones abiertas (lo que guardan más la trama que llega). */
+#define IWL_RXQ_N        256u
+#define IWL_BA_RX_MAX    2u
+#define IWL_RXQ_RESERVA  (IWL_BA_RX_MAX * IWL_BA_WIN_HT + 2u)
+
+/* Una sesión de Block Ack de RX y su buffer de reordenación (Linux
+ * `iwl_mvm_baid_data` + `iwl_mvm_reorder_buffer`, una sola cola RX). Las
+ * tramas se guardan ya convertidas a Ethernet, en el hueco `sn % win`. */
+struct iwl_ba_rx {
+    uint8_t used;        /* hueco con sesión (pedida o activa) */
+    uint8_t active;      /* el firmware devolvió BAID y se contestó al AP */
+    uint8_t valid;       /* ya llegó la primera MPDU de la sesión */
+    uint8_t tid;
+    uint8_t baid;
+    uint16_t win;
+    uint16_t ssn;
+    uint16_t head_sn;
+    uint16_t num_stored;
+    uint16_t len[IWL_BA_WIN_HT];
+    uint64_t stored_ns[IWL_BA_WIN_HT];
+    uint8_t frame[IWL_BA_WIN_HT][IWL_MAX_ETH_FRAME];
+};
+
 struct iwl_ax211_priv {
     struct lx_pci_dev *pdev;
     volatile uint32_t *mmio;
@@ -270,13 +297,16 @@ struct iwl_ax211_priv {
     int8_t last_rx_rssi;
     uint8_t last_rx_band24;
 
-    /* Una trama IP esperando a `iwl_mvm_rx_8023`. smoltcp pide en bucle hasta
-     * que no queda ninguna: si el drenaje vaciara el anillo en una cola, lo
-     * que no cupiera se tiraría antes de que el bucle lo viera. */
-    uint8_t rx_pend[IWL_MAX_ETH_FRAME];
-    int rx_pend_len;
-    /* RB a medio leer. Con una trama ya en `rx_pend`, el siguiente MPDU no se
-     * consume: el anillo no se recicla y el firmware sigue teniendo sitio. */
+    /* Tramas IP esperando a `iwl_mvm_rx_8023` (ver `IWL_RXQ_N`). smoltcp pide
+     * en bucle hasta que no queda ninguna. `rxq_head`/`rxq_tail` cuentan sin
+     * módulo; el hueco es `% IWL_RXQ_N`. */
+    uint16_t rxq_len[IWL_RXQ_N];
+    uint8_t rxq[IWL_RXQ_N][IWL_MAX_ETH_FRAME];
+    unsigned rxq_head;
+    unsigned rxq_tail;
+    /* RB a medio leer. Con la cola sin sitio para lo que pueda soltar un MPDU,
+     * el siguiente no se consume: el anillo no se recicla y el firmware sigue
+     * teniendo sitio. */
     uint8_t rx_hold;
     uint8_t rx_rb_stop;
     unsigned rx_rb_off;
@@ -318,19 +348,29 @@ struct iwl_ax211_priv {
     uint16_t ba_req_ssn;
     uint8_t ba_del_pend;
     uint8_t ba_del_tid;
-    uint8_t ba_tids;
-    uint8_t ba_win[8];
+    struct iwl_ba_rx ba_rx[IWL_BA_RX_MAX];
+    /* Comando de alta de BAID en vuelo (asíncrono). La respuesta la recoge
+     * `iwl_mvm_ba_cmd_resp` desde el RX y el ADDBA Response sale después, desde
+     * `iwl_mvm_ba_poll`: al AP no se le dice que sí hasta que el firmware lo
+     * ha confirmado. `ba_cmd_skip`: respuestas de bajas anteriores que llegan
+     * antes (el firmware contesta en orden). */
+    uint8_t ba_cmd_state;
+    uint8_t ba_cmd_slot;
+    uint8_t ba_cmd_skip;
+    int16_t ba_cmd_baid;
+    uint64_t ba_cmd_ns;
+    /* Lo que hay que repetir en el ADDBA Response de la petición en curso. */
+    uint8_t ba_cmd_token;
+    uint16_t ba_cmd_timeout;
     uint32_t ba_sessions;
-    /* Primer MPDU con BAID válido de cada sesión: confirma que el ADD_STA
-     * (asíncrono) la abrió. Bit por TID. */
-    uint8_t ba_seen;
     uint32_t ba_declined;
+    uint32_t ba_timeout_rel;
     /* Duplicados (Linux `iwl_mvm_is_dup`): último seq_ctrl por TID, 8 = no QoS;
      * bit i de `rx_seq_valid` = hay uno guardado. */
     uint16_t rx_last_seq[9];
     uint16_t rx_seq_valid;
     uint32_t rx_dup_drop;
-    uint32_t rx_oldsn_drop;
+    uint32_t rx_oldsn_drop;   /* tiradas por el buffer de reordenación */
     /* IP que no cupo en `rx_pend` (no debería: el drenaje para antes) y EAPOL
      * descartado con su cola llena. */
     uint32_t rxq_full_drop;
@@ -348,6 +388,15 @@ struct iwl_ax211_priv {
 };
 
 extern struct iwl_ax211_priv g_iwl;
+
+#define IWL_BA_CMD_NONE  0
+#define IWL_BA_CMD_WAIT  1
+#define IWL_BA_CMD_DONE  2
+
+static inline unsigned iwl_rxq_count(const struct iwl_ax211_priv *iwl)
+{
+    return iwl->rxq_head - iwl->rxq_tail;
+}
 
 /* `link_lost_cause`. El kernel los traduce a texto en `wifi.rs`. */
 #define IWL_LINK_LOST_NONE      0

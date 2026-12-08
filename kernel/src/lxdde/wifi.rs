@@ -85,6 +85,7 @@ pub struct LxIwlContadores {
     pub ba_declined: u32,
     pub rx_dup_drop: u32,
     pub rx_oldsn_drop: u32,
+    pub ba_timeout_rel: u32,
 }
 
 impl LxIwlContadores {
@@ -275,7 +276,7 @@ pub fn vigilar_contadores(tx_err: u64) {
     crate::klogln!(
         "wifi: pérdidas tx_cola_llena={} tx_err={tx_err} rxq_llena={} eapolq_llena={} \
          rx_truncado={} rx_vid={} rx_datos_mal={} hcmd_lleno={} (rx_ok={} rb_multi={} caídas={} \
-         sondeo_max={sondeo_max} ms; block_ack={}/{} rechazadas, rx_dup={} rx_sn_viejo={})",
+         sondeo_max={sondeo_max} ms; block_ack={}/{} rechazadas, rx_dup={} reorden_tiradas={} reorden_huecos={})",
         c.tx_full_drop,
         c.rxq_full_drop,
         c.eapolq_full_drop,
@@ -289,7 +290,8 @@ pub fn vigilar_contadores(tx_err: u64) {
         c.ba_sessions,
         c.ba_declined,
         c.rx_dup_drop,
-        c.rx_oldsn_drop
+        c.rx_oldsn_drop,
+        c.ba_timeout_rel
     );
 }
 

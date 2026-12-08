@@ -328,8 +328,9 @@ static void test_rb_varios_paquetes(int gen3)
     }
 }
 
-/* Con el enlace autorizado solo se aparca una trama IP. La siguiente se queda
- * en el RB, sin reciclarlo, hasta que la pila recoge la primera. */
+/* Con el enlace autorizado, cuando la cola no tiene sitio para lo que pueda
+ * soltar un MPDU (`IWL_RXQ_RESERVA`), el siguiente se queda en el RB, sin
+ * reciclarlo, hasta que la pila recoge tramas. */
 static void test_una_trama_ip(void)
 {
     struct iwl_ax211_priv iwl;
@@ -351,6 +352,8 @@ static void test_una_trama_ip(void)
     iwl.authorized = 1;
     g_data_rx = 0;
     wr = iwl.rx_write;
+    /* Justo en el umbral: cabe una más y la siguiente ya no. */
+    iwl.rxq_head = IWL_RXQ_N - IWL_RXQ_RESERVA;
 
     memset(rb, 0, sizeof(rb));
     flen = iwl_test_data_mpdu(frame, 0x0800, STA_MAC, AP_MAC, PEER_MAC, 0, c1, 4);
@@ -363,12 +366,12 @@ static void test_una_trama_ip(void)
     post_completion(&iwl, 1, rb, sizeof(rb));
 
     drain_rx_gen2(&iwl);
-    check(g_data_rx == 1 && iwl.rx_pend_len > 14 && iwl.rx_hold == 1 &&
-              iwl.rx_read == 0 && iwl.rx_write == wr &&
+    check(g_data_rx == 1 && iwl_rxq_count(&iwl) == IWL_RXQ_N - IWL_RXQ_RESERVA + 1 &&
+              iwl.rx_hold == 1 && iwl.rx_read == 0 && iwl.rx_write == wr &&
               memcmp(g_last_data + 14, c1, 4) == 0,
-          "AX200: con una IP pendiente no se consume la siguiente ni se recicla el RB");
+          "AX200: con la cola sin reserva no se consume la siguiente ni se recicla el RB");
 
-    iwl.rx_pend_len = 0;
+    iwl.rxq_tail += 1;
     drain_rx_gen2(&iwl);
     check(g_data_rx == 2 && iwl.rx_hold == 0 && iwl.rx_read == 1 &&
               iwl.rx_multi_rb == 1 && memcmp(g_last_data + 14, c2, 4) == 0,
@@ -712,16 +715,133 @@ static void test_80211n(void)
     handle_gen2_rx(&iwl, pkt, n);
     check(g_data_rx == 2, "reintento de un seq nuevo: se entrega");
 
-    /* Block Ack: SN viejo fuera; el primero con BAID confirma la sesión. */
-    iwl.ba_tids = 1;
-    flen = qos_mpdu(frame, 0x0030, 0, 1, carga, 6);
-    n = qos_pkt(pkt, frame, flen, 1, (3u << 24) | IWL_RX_MPDU_REORDER_BA_OLD_SN);
-    handle_gen2_rx(&iwl, pkt, n);
-    check(g_data_rx == 2 && iwl.rx_oldsn_drop == 1, "Block Ack: SN viejo se descarta");
-    flen = qos_mpdu(frame, 0x0040, 0, 1, carga, 6);
-    n = qos_pkt(pkt, frame, flen, 1, 3u << 24);
-    handle_gen2_rx(&iwl, pkt, n);
-    check(g_data_rx == 3 && (iwl.ba_seen & 1u), "Block Ack: BAID válido marca la sesión");
+}
+
+extern unsigned long long iwl_test_now_ns;
+
+/* Primer byte de carga de la trama `k` de la cola (k = 0 la más antigua). */
+static int rxq_byte(const struct iwl_ax211_priv *iwl, unsigned k)
+{
+    if (k >= iwl_rxq_count(iwl))
+        return -1;
+    return iwl->rxq[(iwl->rxq_tail + k) % IWL_RXQ_N][14];
+}
+
+static void ba_mpdu(struct iwl_ax211_priv *iwl, uint16_t sn, uint16_t nssn, int old)
+{
+    uint8_t frame[256];
+    uint8_t pkt[512];
+    uint8_t carga[6] = { 0, 1, 2, 3, 4, 5 };
+    unsigned flen;
+    unsigned n;
+
+    carga[0] = (uint8_t)sn;
+    /* seq_ctrl distinto por trama para que no salte el detector de duplicados */
+    flen = qos_mpdu(frame, (uint16_t)(sn << 4), 0, 1, carga, 6);
+    n = qos_pkt(pkt, frame, flen, 1,
+                (3u << 24) | ((uint32_t)sn << 12) | nssn |
+                    (old ? IWL_RX_MPDU_REORDER_BA_OLD_SN : 0));
+    handle_gen2_rx(iwl, pkt, n);
+}
+
+static void test_reorden(void)
+{
+    struct iwl_ax211_priv *iwl = calloc(1, sizeof(*iwl));
+    struct iwl_ba_rx *b;
+    uint8_t notif[16];
+    uint8_t resp[4];
+
+    priv_init(iwl, 0);
+    iwl->associated = 1;
+    iwl->authorized = 1;
+    iwl->keys_installed = 1;
+    b = &iwl->ba_rx[0];
+    iwl_mvm_reorder_init(b, 0, 100, 64);
+    b->used = 1;
+    b->active = 1;
+    b->baid = 3;
+    iwl_test_now_ns = 1000000000ull;
+
+    ba_mpdu(iwl, 100, 101, 0);
+    check(iwl_rxq_count(iwl) == 1 && rxq_byte(iwl, 0) == 100,
+          "reorden: SN en la cabeza sale directo");
+    ba_mpdu(iwl, 102, 101, 0);
+    ba_mpdu(iwl, 103, 101, 0);
+    check(iwl_rxq_count(iwl) == 1 && b->num_stored == 2,
+          "reorden: con el 101 sin llegar, 102 y 103 se guardan");
+    ba_mpdu(iwl, 101, 104, 0);
+    check(iwl_rxq_count(iwl) == 4 && rxq_byte(iwl, 1) == 101 && rxq_byte(iwl, 2) == 102 &&
+              rxq_byte(iwl, 3) == 103 && b->num_stored == 0 && b->head_sn == 104,
+          "reorden: al llegar el 101 salen 101, 102, 103 en orden");
+    ba_mpdu(iwl, 102, 104, 0);
+    check(iwl_rxq_count(iwl) == 4 && iwl->rx_oldsn_drop == 1,
+          "reorden: una retransmisión ya entregada se tira");
+
+    /* Hueco que nunca se rellena: sale por tiempo. */
+    ba_mpdu(iwl, 105, 104, 0);
+    check(iwl_rxq_count(iwl) == 4 && b->num_stored == 1, "reorden: 105 espera al 104");
+    iwl_test_now_ns += 50ull * 1000000ull;
+    iwl_mvm_reorder_timeout(iwl, iwl_test_now_ns, iwl_trans_deliver_eth);
+    check(iwl_rxq_count(iwl) == 4, "reorden: a los 50 ms todavía espera");
+    iwl_test_now_ns += 60ull * 1000000ull;
+    iwl_mvm_reorder_timeout(iwl, iwl_test_now_ns, iwl_trans_deliver_eth);
+    check(iwl_rxq_count(iwl) == 5 && rxq_byte(iwl, 4) == 105 && b->head_sn == 106 &&
+              iwl->ba_timeout_rel == 1,
+          "reorden: pasados 100 ms se salta el hueco");
+
+    /* FRAME_RELEASE del firmware. */
+    ba_mpdu(iwl, 108, 106, 0);
+    memset(notif, 0, sizeof(notif));
+    notif[0] = 4 + 4;
+    notif[4] = FRAME_RELEASE;
+    notif[5] = LEGACY_GROUP;
+    notif[8] = 3;      /* baid */
+    notif[10] = 109;   /* nssn */
+    handle_gen2_rx(iwl, notif, 12);
+    check(iwl_rxq_count(iwl) == 6 && rxq_byte(iwl, 5) == 108 && b->head_sn == 109,
+          "reorden: FRAME_RELEASE suelta hasta su NSSN");
+
+    /* Vuelta del SN de 12 bits. */
+    iwl_mvm_reorder_init(b, 0, 4094, 64);
+    iwl->rxq_tail = iwl->rxq_head;
+    ba_mpdu(iwl, 4094, 4094, 0);
+    ba_mpdu(iwl, 0, 4095, 0);
+    ba_mpdu(iwl, 4095, 1, 0);
+    check(iwl_rxq_count(iwl) == 3 && rxq_byte(iwl, 0) == (4094 & 0xff) &&
+              rxq_byte(iwl, 1) == (4095 & 0xff) && rxq_byte(iwl, 2) == 0 && b->head_sn == 1,
+          "reorden: el SN da la vuelta a 0 sin desordenar");
+
+    /* BAID desconocido: pasa tal cual, sin buffer. */
+    b->active = 0;
+    iwl->rxq_tail = iwl->rxq_head;
+    ba_mpdu(iwl, 50, 40, 0);
+    check(iwl_rxq_count(iwl) == 1, "reorden: sin sesión activa la MPDU pasa directa");
+
+    /* Respuesta asíncrona del alta: ADD_STA con BAID válido, fallo y bajas. */
+    iwl->ba_cmd_state = IWL_BA_CMD_WAIT;
+    iwl->ba_cmd_skip = 1;
+    resp[0] = ADD_STA_SUCCESS;
+    resp[1] = 0x80 | 5;
+    resp[2] = 0;
+    resp[3] = 0;
+    iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, resp, 4);
+    check(iwl->ba_cmd_state == IWL_BA_CMD_WAIT && iwl->ba_cmd_skip == 0,
+          "BA: la respuesta de una baja anterior se descuenta");
+    iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, resp, 4);
+    check(iwl->ba_cmd_state == IWL_BA_CMD_DONE && iwl->ba_cmd_baid == 5,
+          "BA: ADD_STA con BAID válido da el BAID");
+    iwl->ba_cmd_state = IWL_BA_CMD_WAIT;
+    resp[0] = 0x4;
+    resp[1] = 0;
+    iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, resp, 4);
+    check(iwl->ba_cmd_state == IWL_BA_CMD_DONE && iwl->ba_cmd_baid < 0,
+          "BA: IMMEDIATE_BA_FAILURE es un no");
+    iwl->ba_cmd_state = IWL_BA_CMD_WAIT;
+    resp[0] = 7;
+    iwl_mvm_ba_cmd_resp(iwl, DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD, resp, 4);
+    check(iwl->ba_cmd_state == IWL_BA_CMD_DONE && iwl->ba_cmd_baid == 7,
+          "BA: RX_BAID_ALLOCATION_CONFIG_CMD devuelve el BAID");
+    free(iwl);
 }
 
 static void test_closed_rb_wrap(void)
@@ -777,6 +897,7 @@ int main(void)
     test_tx_ring();
     test_tx_eapol_cmd();
     test_80211n();
+    test_reorden();
     puts(fails ? "contratos de formato: FALLOS" :
                  "contratos de formato y conversión OK (no acredita hardware)");
     return fails ? 1 : 0;

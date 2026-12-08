@@ -164,12 +164,14 @@ struct lx_iwl_counters {
     uint32_t link_lost;
     uint32_t link_lost_cause;
     uint32_t link_lost_reason;
-    /* 802.11n: sesiones de Block Ack aceptadas/rechazadas y MPDU tiradas por
-     * duplicadas o por SN viejo. */
+    /* 802.11n: sesiones de Block Ack aceptadas/rechazadas, MPDU tiradas por
+     * duplicadas o por el buffer de reordenación (SN ya entregado o repetido) y
+     * huecos saltados por tiempo. */
     uint32_t ba_sessions;
     uint32_t ba_declined;
     uint32_t rx_dup_drop;
     uint32_t rx_oldsn_drop;
+    uint32_t ba_timeout_rel;
 };
 
 void lx_iwlwifi_counters(struct lx_iwl_counters *out)
@@ -194,6 +196,7 @@ void lx_iwlwifi_counters(struct lx_iwl_counters *out)
     out->ba_declined = iwl->ba_declined;
     out->rx_dup_drop = iwl->rx_dup_drop;
     out->rx_oldsn_drop = iwl->rx_oldsn_drop;
+    out->ba_timeout_rel = iwl->ba_timeout_rel;
 }
 
 /* Antes de reintentar una conexión: el intento anterior pudo dejar MAC, STA

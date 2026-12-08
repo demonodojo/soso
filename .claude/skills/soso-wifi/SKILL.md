@@ -278,14 +278,23 @@ queda en 2,4. Antes ganaba siempre «más señal», que en la práctica era el
   del TLC salvo EAPOL. RX: relleno `MFLG2_PAD` tras cabecera+IV, duplicados
   por Retry+seq (`iwl_mvm_rx_is_dup`).
   **Block Ack de RX (A-MPDU):** el ADDBA Request se apunta en el RX y lo
-  atiende `iwl_mvm_ba_poll` desde `iwl_ax211_poll`. El ADD_STA (MODIFY
-  `ADD_BA_TID`) va **asíncrono**: uno síncrono se colgaría, porque con
-  `rx_pend` lleno el drenaje se para en el siguiente MPDU (`iwl_trans_rx_rb`) y
-  la respuesta queda detrás. La confirmación es el log
-  `Block Ack RX TID n activo (BAID b)` en el primer MPDU con ese BAID. No hay
-  buffer de reordenación: se tiran `BA_OLD_SN` y duplicados, y TCP reordena.
-  Con `CAPA_BAID_ML_SUPPORT` (firmware MLO) se rechaza el ADDBA (status 37).
-  Contadores en la línea `wifi: pérdidas … block_ack=…`. Prefiere 5 GHz desde
+  atiende `iwl_mvm_ba_poll` desde `iwl_ax211_poll`. El alta en el firmware va
+  **asíncrona** (ADD_STA MODIFY `ADD_BA_TID`, o `RX_BAID_ALLOCATION_CONFIG_CMD`
+  con `CAPA_BAID_ML_SUPPORT`): una síncrona se colgaría, porque con la cola de
+  RX sin sitio el drenaje se para en el siguiente MPDU (`iwl_trans_rx_rb`) y la
+  respuesta queda detrás. La respuesta la recoge `iwl_mvm_ba_cmd_resp` desde el
+  RX y **sólo entonces** sale el ADDBA Response (éxito con BAID; si no, o sin
+  respuesta en 1 s, status 37). Mientras un alta espera no se mandan bajas:
+  `ba_cmd_skip` descuenta las respuestas de bajas anteriores. Log:
+  `Block Ack RX TID n activo (BAID b, ventana w, ssn s)`.
+  **Reordenación** (`iwl_mvm_reorder_*` en `iwl_mvm_data.c`, Linux
+  `iwl_mvm_reorder`): tramas Ethernet guardadas en `sn % win` (ventana potencia
+  de 2, ≤ 64), salen en orden hasta el NSSN del descriptor, de `FRAME_RELEASE`
+  / `BAR_FRAME_RELEASE` o de un BAR; un hueco se salta a los 100 ms. Hasta 2
+  sesiones. La entrega ya no es una trama aparcada (`rx_pend`) sino `rxq` de
+  256; el drenaje deja de consumir MPDU si quedan menos de `IWL_RXQ_RESERVA`
+  (2 ventanas + 2) huecos. `g_iwl` ocupa ~600 KB de BSS por esto.
+  Contadores en la línea `wifi: pérdidas … block_ack=… reorden_tiradas=… reorden_huecos=…`. Prefiere 5 GHz desde
   -70 dBm (`IWL_BSS_5GHZ_BUENA_DBM`) además del margen de 8 dB. Medir: servir
   un fichero por HTTP desde el host (`python3 -m http.server`) y
   `bajar http://IP:PUERTO/f --veces 2` en la placa; separa red de TLS.

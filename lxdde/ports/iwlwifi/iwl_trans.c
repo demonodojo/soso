@@ -662,7 +662,8 @@ reiniciar:
     iwl->rx_rb_stop = 0;
     iwl->rx_rb_off = 0;
     iwl->rx_rb_n = 0;
-    iwl->rx_pend_len = 0;
+    iwl->rxq_head = 0;
+    iwl->rxq_tail = 0;
     iwl->cmd_write = 0;
     iwl->cmd_read = 0;
     return 0;
@@ -720,10 +721,10 @@ static void parse_rx_phy(struct iwl_ax211_priv *iwl, const uint8_t *data, int le
         apply_rx_rssi(iwl, a, b);
 }
 
-/* Reparte una trama Ethernet. EAPOL va a su cola. IP se queda en `rx_pend`
- * (una sola) para que smoltcp la recoja; si ya había una, no se tira: el
- * llamador no debería llegar aquí. */
-static void deliver_eth(struct iwl_ax211_priv *iwl, const uint8_t *eth, int len)
+/* Reparte una trama Ethernet. EAPOL va a su cola. IP entra en `rxq` para que
+ * smoltcp la recoja; con la cola llena se cuenta y se tira (no debería: el
+ * drenaje deja de consumir MPDU antes, ver `IWL_RXQ_RESERVA`). */
+void iwl_trans_deliver_eth(struct iwl_ax211_priv *iwl, const uint8_t *eth, int len)
 {
     uint16_t ethertype;
 
@@ -743,15 +744,22 @@ static void deliver_eth(struct iwl_ax211_priv *iwl, const uint8_t *eth, int len)
      * y el EAPOL del 4-way se quedaría detrás. */
     if (!iwl->authorized)
         return;
-    if (iwl->rx_pend_len > 0) {
+    if (iwl_rxq_count(iwl) >= IWL_RXQ_N) {
         iwl->rxq_full_drop++;
         return;
     }
-    if (len > (int)sizeof(iwl->rx_pend))
-        len = (int)sizeof(iwl->rx_pend);
-    memcpy(iwl->rx_pend, eth, (size_t)len);
-    iwl->rx_pend_len = len;
+    if (len > (int)IWL_MAX_ETH_FRAME)
+        len = (int)IWL_MAX_ETH_FRAME;
+    {
+        unsigned i = iwl->rxq_head % IWL_RXQ_N;
+
+        memcpy(iwl->rxq[i], eth, (size_t)len);
+        iwl->rxq_len[i] = (uint16_t)len;
+        iwl->rxq_head++;
+    }
 }
+
+#define deliver_eth iwl_trans_deliver_eth
 
 static void parse_rx_mpdu(struct iwl_ax211_priv *iwl, const uint8_t *data, int len)
 {
@@ -823,33 +831,41 @@ static void parse_rx_mpdu(struct iwl_ax211_priv *iwl, const uint8_t *data, int l
                            ((uint32_t)data[18] << 16) | ((uint32_t)data[19] << 24);
         uint32_t baid = (reorder & IWL_RX_MPDU_REORDER_BAID_MASK) >>
                         IWL_RX_MPDU_REORDER_BAID_SHIFT;
+        uint16_t fc = flen >= 2 ? (uint16_t)(frame[0] | ((uint16_t)frame[1] << 8)) : 0;
+        struct iwl_ba_rx *ba = 0;
         int n;
 
-        if (iwl->ba_tids && baid != IWL_RX_REORDER_DATA_INVALID_BAID && flen >= 26) {
-            uint16_t fc = (uint16_t)frame[0] | ((uint16_t)frame[1] << 8);
-
-            /* Sesión de Block Ack: lo de SN anterior a la ventana ya se
-             * entregó o se dio por perdido (rxmq.c `iwl_mvm_reorder`). */
-            if (reorder & IWL_RX_MPDU_REORDER_BA_OLD_SN) {
-                iwl->rx_oldsn_drop++;
-                return;
-            }
-            if ((fc & 0x008cu) == 0x0088u) {
-                unsigned tid = frame[iwl_80211_hdrlen(fc) - 2 -
-                                     ((fc & 0x8000u) ? 4 : 0)] & 7u;
-
-                if ((iwl->ba_tids & (1u << tid)) && !(iwl->ba_seen & (1u << tid))) {
-                    iwl->ba_seen |= (uint8_t)(1u << tid);
-                    lx_printk("iwl_mvm: Block Ack RX TID %u activo (BAID %u)\n",
-                              tid, (unsigned)baid);
-                }
-            }
+        if (baid != IWL_RX_REORDER_DATA_INVALID_BAID)
+            ba = iwl_mvm_ba_by_baid(iwl, (uint8_t)baid);
+        /* BlockAckReq: el AP da por perdido lo anterior a su SSN. */
+        if (ba && (fc & 0x00fcu) == 0x0084u) {
+            iwl_mvm_reorder_release(iwl, ba, (uint16_t)(reorder & IWL_RX_MPDU_REORDER_NSSN_MASK),
+                                    deliver_eth);
+            return;
         }
         if (iwl_mvm_rx_is_dup(iwl, frame, flen)) {
             iwl->rx_dup_drop++;
             return;
         }
         n = iwl_mvm_rx_to_eth_pad(iwl, frame, flen, status, pad, eth, (int)sizeof(eth));
+        /* QoS Data unicast del TID de la sesión, sin A-MSDU (no se acepta en el
+         * ADDBA): pasa por el buffer de reordenación (rxmq.c `iwl_mvm_reorder`). */
+        if (n > 0 && ba && (fc & 0x008cu) == 0x0088u && !(frame[4] & 1u) &&
+            !(data[3] & IWL_RX_MPDU_MFLG2_AMSDU) &&
+            (frame[iwl_80211_hdrlen(fc) - 2 - ((fc & 0x8000u) ? 4 : 0)] & 0x0fu) == ba->tid) {
+            int r = iwl_mvm_reorder_rx(iwl, ba,
+                                       (uint16_t)((reorder & IWL_RX_MPDU_REORDER_SN_MASK) >>
+                                                  IWL_RX_MPDU_REORDER_SN_SHIFT),
+                                       (uint16_t)(reorder & IWL_RX_MPDU_REORDER_NSSN_MASK),
+                                       (reorder & IWL_RX_MPDU_REORDER_BA_OLD_SN) != 0,
+                                       eth, n, lx_ktime_get_ns(), deliver_eth);
+
+            if (r == IWL_REORDER_PASS)
+                deliver_eth(iwl, eth, n);
+            else if (r == IWL_REORDER_DROP)
+                iwl->rx_oldsn_drop++;
+            return;
+        }
 
         if (n > 0)
             deliver_eth(iwl, eth, n);
@@ -1207,7 +1223,7 @@ int iwl_trans_check_health(struct iwl_ax211_priv *iwl, uint64_t now_ms)
               (unsigned)iwl->data_txq_read, (unsigned)iwl->data_txq_write,
               (unsigned)inta, rb_hw, (unsigned)iwl->rx_read,
               (unsigned)iwl->rx_write, (unsigned)iwl->rx_hold,
-              (unsigned)iwl->rx_rb_stop, iwl->rx_pend_len);
+              (unsigned)iwl->rx_rb_stop, (int)iwl_rxq_count(iwl));
     iwl->txq_wd_since_ms = 0;
     return IWL_LINK_LOST_TXQ_STUCK;
 
@@ -1220,7 +1236,7 @@ rx_stuck_check:
                   (unsigned)(now_ms - iwl->rx_last_progress_ms), rb_hw,
                   (unsigned)iwl->rx_read, (unsigned)iwl->rx_write,
                   (unsigned)iwl->rx_hold, (unsigned)iwl->rx_rb_stop,
-                  iwl->rx_pend_len);
+                  (int)iwl_rxq_count(iwl));
         iwl->rx_last_progress_ms = now_ms;
         return IWL_LINK_LOST_RX_STUCK;
     }
@@ -1460,6 +1476,31 @@ static void handle_gen2_rx(struct iwl_ax211_priv *iwl, const uint8_t *buf, unsig
         return;
     }
 
+    /* Linux rxmq.c `iwl_mvm_rx_frame_release`/`_bar_frame_release`: el
+     * firmware dice hasta qué SN ya no esperar en una sesión de Block Ack. */
+    if (group == LEGACY_GROUP && cmd == FRAME_RELEASE) {
+        if (pay >= 4) {
+            struct iwl_ba_rx *ba = iwl_mvm_ba_by_baid(iwl, data[0]);
+
+            if (ba)
+                iwl_mvm_reorder_release(iwl, ba,
+                                        (uint16_t)((data[2] | ((uint16_t)data[3] << 8)) & 0xfffu),
+                                        deliver_eth);
+        }
+        return;
+    }
+    if (group == LEGACY_GROUP && cmd == BAR_FRAME_RELEASE) {
+        if (pay >= 8) {
+            uint32_t ba_info = (uint32_t)data[4] | ((uint32_t)data[5] << 8) |
+                               ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 24);
+            struct iwl_ba_rx *ba = iwl_mvm_ba_by_baid(iwl, (uint8_t)((ba_info >> 24) & 0x3fu));
+
+            if (ba && (data[0] & 0x0fu) == ba->tid)
+                iwl_mvm_reorder_release(iwl, ba, (uint16_t)(ba_info & 0xfffu), deliver_eth);
+        }
+        return;
+    }
+
     owner = rx_owner_slot(iwl, group, cmd, seq);
     if (owner < 0 && iwl->cmd_pending) {
         lx_printk("iwl_rx: sin emparejar (esperando grp=%u id=0x%02x seq=0x%04x)\n",
@@ -1471,6 +1512,9 @@ static void handle_gen2_rx(struct iwl_ax211_priv *iwl, const uint8_t *buf, unsig
          * al comando sincrónico; pero su slot solo se libera aquí. */
         if (iwl->cmd_slot_state[owner] != IWL_SLOT_ASYNC) {
             rx_complete_sync(iwl, group, cmd, data, pay);
+        } else {
+            /* El alta de BAID va asíncrona; su respuesta trae el BAID. */
+            iwl_mvm_ba_cmd_resp(iwl, group, cmd, data, pay);
         }
         cmd_slot_done(iwl, (unsigned)owner);
     }
@@ -2001,6 +2045,8 @@ void iwl_trans_poll(struct iwl_ax211_priv *iwl)
         drain_rx_gen2(iwl);
     poll_hcmd_first_tb(iwl);
     (void)iwl_read32(iwl, CSR_INT);
+    if (iwl->ba_rx[0].num_stored || iwl->ba_rx[1].num_stored)
+        iwl_mvm_reorder_timeout(iwl, lx_ktime_get_ns(), deliver_eth);
 }
 
 /* Top-half MSI: ack de CSR_INT sin drenar RX. Si el transporte está
@@ -2086,7 +2132,8 @@ void iwl_trans_rx_packet(struct iwl_ax211_priv *iwl, const uint8_t *buf, unsigne
     handle_gen2_rx(iwl, tmp, len);
 }
 
-/* MPDU con el enlace ya autorizado: puede ser IP, y solo cabe una en rx_pend. */
+/* MPDU con el enlace ya autorizado: puede ser IP, o soltar hasta una ventana
+ * de Block Ack por sesión; sólo se consume si caben (`IWL_RXQ_RESERVA`). */
 static int avail_is_mpdu(const uint8_t *p, unsigned avail)
 {
     uint8_t cmd;
@@ -2127,7 +2174,8 @@ void iwl_trans_rx_rb(struct iwl_ax211_priv *iwl, const uint8_t *rb, unsigned siz
         next = offset + ((len + FH_RSCSR_FRAME_ALIGN - 1u) & ~(FH_RSCSR_FRAME_ALIGN - 1u));
         if (len < 8u || next > size)
             break;
-        if (iwl->rx_pend_len > 0 && iwl->authorized && avail_is_mpdu(p, size - offset)) {
+        if (iwl_rxq_count(iwl) > IWL_RXQ_N - IWL_RXQ_RESERVA && iwl->authorized &&
+            avail_is_mpdu(p, size - offset)) {
             iwl->rx_rb_off = offset;
             iwl->rx_rb_stop = 1;
             return;

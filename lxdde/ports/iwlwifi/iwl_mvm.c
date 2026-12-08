@@ -883,13 +883,15 @@ int iwl_mvm_connect_wpa2(struct iwl_ax211_priv *iwl, const char *ssid,
 int iwl_mvm_rx_8023(struct iwl_ax211_priv *iwl, uint8_t *buf, int buflen)
 {
     int len;
+    unsigned i;
 
-    if (!buf || buflen <= 0 || iwl->rx_pend_len <= 0)
+    if (!buf || buflen <= 0 || iwl_rxq_count(iwl) == 0)
         return 0;
-    len = iwl->rx_pend_len;
+    i = iwl->rxq_tail % IWL_RXQ_N;
+    len = iwl->rxq_len[i];
     if (len > buflen)
         len = buflen;
-    memcpy(buf, iwl->rx_pend, (size_t)len);
-    iwl->rx_pend_len = 0;
+    memcpy(buf, iwl->rxq[i], (size_t)len);
+    iwl->rxq_tail++;
     return len;
 }
