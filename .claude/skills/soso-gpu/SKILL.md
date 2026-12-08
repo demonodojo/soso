@@ -250,10 +250,21 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
 
 ### i-quants en el driver nativo (2026-12-08, Ampere)
 
-16. **`matvec_iq<id>` (Q5_K, IQ2_XS/S, IQ3_XXS/S, IQ4_XS) sobre el GSP.** Fuente
-   `lxdde/ports/nouveau/matvec_iq_nativo.cu`; la decodificación se pega desde
-   `matvec_iq.cu` (hash fijado en `soso-llm-api/build.rs`: **no tocarlo**) con
-   `python3 tools/gpu-iq/cubin.py` (NVRTC, sin Docker), que genera
+16. **`matvec_iq<id>` (Q4_K, Q5_K, Q8_0, IQ2_XS/S, IQ3_XXS/S, IQ4_XS) sobre el GSP:
+   MMVQ, como llama.cpp.** Fuente `lxdde/ports/nouveau/matvec_iq_nativo.cu`: cada
+   CTA cuantiza `x` a int8 (escala por 32) en compartida y los pesos van a int8 y
+   `dp4a`. Contra la decodificación en f32 hay ~0,5 % RMS de ruido (como la CPU con
+   Q8_K); **`python3 tools/gpu-iq/validar.py`** lo compara en la GPU del host
+   contra `matvec_iq.cu`/`matvec_q4k.cu`/`matvec_q80.cu` (exacto contra la misma `x`
+   cuantizada) y mide: ×1,3–×10 sobre los kernels en f32. La compartida
+   (`GSP_IQ_SMEM(cols)`) y la rejilla (`q_grid`: 8 filas/CTA hasta 256 CTAs, luego
+   hasta 32) las pone el driver por lanzamiento; el kernel reparte con
+   `ceil(rows/gridDim.x)`. Q4_K/Q8_0 caen a `matvec_q4k`/`q80` si la familia no
+   carga, y `set_q_params` sólo escribe los parámetros 6–7 si `es_mmvq(k)`. La
+   batería exige `y` bit a bit poniendo un 127 en cada 32 de `x` (escala 1 exacta,
+   por eso el kernel divide `a / 127` en vez de multiplicar por 1/127). `matvec_iq.cu`
+   (hash fijado en `soso-llm-api/build.rs`) **no se toca**: es la referencia.
+   `python3 tools/gpu-iq/cubin.py` (NVRTC, sin Docker) genera
    `sass_iq_sm86.c`, `sass_iq.h` e `iq_tab_nativo.c`. Sólo sm_86: el QMD v05 de
    Blackwell no programa memoria compartida. Tablas (15 512 B) en un búfer de VRAM
    (`g_compute.iq_tab_va`, lo sube `compute_x_vram`) que el kernel recibe como 7.º

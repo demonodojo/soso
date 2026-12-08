@@ -1,20 +1,36 @@
 /* matvec de i-quants y Q5_K para el driver nativo (GSP): y = W·x, W en VRAM tal como viene en el shard.
  *
- * La decodificación NO se escribe aquí: tools/gpu-iq/cubin.py copia de matvec_iq.cu (el kernel del camino
- * CUDA, ya validado contra la CPU) el trozo entre `#define IQ_GGML_Q5_K` y el kernel `iq_matvec`, y lo pega
- * en el marcador de abajo. Así hay una sola decodificación de GPU, y matvec_iq.cu no cambia (su hash está
- * fijado en crates/soso-llm-api/build.rs).
+ * Es el esquema MMVQ de llama.cpp (mmvq.cu), adaptado a cómo carga kernels el driver nativo:
+ *  - `x` se cuantiza a int8 con una escala por cada 32 valores (como block_q8_1), una vez por CTA, en
+ *    memoria compartida. llama.cpp lo hace con un kernel aparte; aquí cada lanzamiento cuesta mucho más que
+ *    releer `x` de L2, y por eso cada CTA cubre muchas filas (ver `rpc`).
+ *  - Los pesos se decodifican a enteros de 8 bits con signo (las rejillas de los i-quants caben: sus valores
+ *    son < 64) y el producto va por `dp4a`: cuatro productos y la suma en una instrucción, y ni una
+ *    conversión entero→float por elemento. Con la versión en f32 (un I2F y un FMA por peso) el kernel no
+ *    llegaba ni de lejos al ancho de banda de la memoria: a 3 bits por peso hay mucho que decodificar por
+ *    cada byte leído.
+ *  - La escala del bloque de pesos y la de `x` se multiplican una vez por unidad de 32.
  *
- * Dos diferencias con `iq_matvec`, las dos por cómo carga kernels el driver nativo:
- *  - Las tablas (rejillas, signos) no pueden ser `__device__` globales: el driver sube sólo el `.text` del
- *    cubin, sin reubicar datos. Llegan en un búfer de VRAM (`tab`, montado por gsp_bringup.c con el mismo
- *    orden que IQN_OFF_*), y los nombres de las tablas son macros sobre un puntero en memoria compartida.
- *  - `x` va a memoria compartida estática (el QMD no lleva tamaño dinámico) si cabe; si no, se lee de
- *    global, que ya está en VRAM (ver `x_vram_va` en gsp_compute.h).
+ * Tipos (IQN_DTYPE): los ids de GGML 13 Q5_K, 17 IQ2_XS, 18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS y
+ * 12 Q4_K, con el bloque de GGML tal cual; y 8, que es el Q8_0 **de soso** (escala f32 + 32 int8 = 36 B,
+ * no la f16 de GGML), donde van también los Q6_K, que gguf2som recuantiza a Q8_0.
  *
- * Lanzamiento: 256 hilos = 8 warps = 8 filas por CTA (G6_ROWS_PER_CTA), grid = ceil(rows / 8).
- * Un cubin por tipo (`IQN_DTYPE` = identificador de GGML: 13 Q5_K, 17 IQ2_XS, 18 IQ3_XXS, 21 IQ3_S,
- * 22 IQ2_S, 23 IQ4_XS); el driver los llama `matvec_iq<id>`.
+ * El resultado no es idéntico al de la decodificación en f32 de matvec_iq.cu: `x` pierde precisión al pasar a
+ * 8 bits (lo mismo que en la CPU, que multiplica contra Q8_K, y que en llama.cpp). tools/gpu-iq/validar.py
+ * compara los dos kernels en la GPU del host y mide la diferencia.
+ *
+ * Restricciones del driver nativo, que sube sólo el `.text` del cubin (y el banco 2):
+ *  - Las tablas (rejillas, signos) no pueden ser `__device__` globales: llegan en un búfer de VRAM (`tab`,
+ *    montado por gsp_bringup.c en el orden de IQN_OFF_*).
+ *  - Nada de variables `__shared__`: NVRTC dejaría su dirección en `.nv.constant2` para que la reubique el
+ *    cargador de CUDA. La memoria compartida se usa con direcciones absolutas en PTX en línea, desde
+ *    IQN_SH0. Su tamaño lo pone el driver en el QMD según `cols` (IQN_SMEM): el cubin dice 0.
+ *  - Sin `switch` sobre el tipo en registro (sería una tabla de saltos en `.nv.constant2`): un cubin por
+ *    tipo, con el tipo como constante de compilación (IQN_DTYPE).
+ *
+ * Lanzamiento: 256 hilos = 8 warps. Cada CTA hace las filas [blockIdx.x·rpc, +rpc) con
+ * rpc = ceil(rows / gridDim.x): el driver elige la rejilla (gsp_compute.c, `iq_grid`), y el kernel vale para
+ * cualquiera. Un warp por fila; los lanes se reparten las unidades de 32 columnas.
  */
 
 /* Desplazamientos de cada tabla en el búfer `tab`. Los u64 primero, para que queden alineados a 8. */
@@ -27,93 +43,322 @@
 #define IQN_OFF_KVALUES      15496  /* i8[16]    */
 #define IQN_TAB_BYTES        15512
 
-/* Memoria compartida sin símbolos: [0, 8) el puntero a las tablas y desde 8 `x`, con direcciones absolutas
- * de la ventana compartida en PTX en línea. Cualquier variable `__shared__` —estática o `extern`— hace que
- * NVRTC deje su dirección en `.nv.constant2` para que la reubique el cargador de CUDA, y el driver nativo
- * sólo sube el `.text`. El tamaño (IQN_SHARED_BYTES) lo pone el driver en el QMD: el cubin dice 0. */
-__device__ __forceinline__ const unsigned char *iqn_tab_ld(void)
+/* Memoria compartida: `cols` bytes de x en int8 y luego una escala f32 por unidad de 32. gsp_compute.c
+ * repite la cuenta (IQN_SMEM). */
+#define IQN_SMEM(cols) ((cols) + ((cols) / 32) * 4)
+
+#ifndef IQN_DTYPE
+#error "compila con -DIQN_DTYPE=<id GGML> (tools/gpu-iq/cubin.py)"
+#endif
+
+#ifdef IQN_HOST
+/* Banco de pruebas en la GPU del host (tools/gpu-iq/validar.py): allí sí hay cargador de CUDA, y la memoria
+ * compartida dinámica no empieza necesariamente en 0. */
+extern __shared__ unsigned char iqn_dyn[];
+__device__ __forceinline__ unsigned iqn_sh0(void)
 {
-    unsigned long long p;
-    asm volatile("ld.shared.u64 %0, [%1];" : "=l"(p) : "r"(0u) : "memory");
-    return (const unsigned char *)p;
+    unsigned long long a;
+    asm("cvta.to.shared.u64 %0, %1;" : "=l"(a) : "l"((unsigned long long)iqn_dyn));
+    return (unsigned)a;
+}
+#else
+__device__ __forceinline__ unsigned iqn_sh0(void)
+{
+    return 0u;
+}
+#endif
+
+__device__ __forceinline__ void sh_st_u32(unsigned a, unsigned v)
+{
+    asm volatile("st.shared.u32 [%0], %1;" :: "r"(a), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ void iqn_sh_st(unsigned a, float v)
+__device__ __forceinline__ void sh_st_f32(unsigned a, float v)
 {
     asm volatile("st.shared.f32 [%0], %1;" :: "r"(a), "f"(v) : "memory");
 }
 
-__device__ __forceinline__ float iqn_sh_ld(unsigned a)
+__device__ __forceinline__ float sh_ld_f32(unsigned a)
 {
     float v;
     asm volatile("ld.shared.f32 %0, [%1];" : "=f"(v) : "r"(a) : "memory");
     return v;
 }
 
-#define iqn_tab (iqn_tab_ld())
-#define IQ2XS_GRID_D   ((const unsigned long long *)(iqn_tab + IQN_OFF_IQ2XS_GRID))
-#define IQ2S_GRID_D    ((const unsigned long long *)(iqn_tab + IQN_OFF_IQ2S_GRID))
-#define IQ3XXS_GRID_D  ((const unsigned int *)(iqn_tab + IQN_OFF_IQ3XXS_GRID))
-#define IQ3S_GRID_D    ((const unsigned int *)(iqn_tab + IQN_OFF_IQ3S_GRID))
-#define KSIGNS_IQ2XS_D ((const unsigned char *)(iqn_tab + IQN_OFF_KSIGNS))
-#define KMASK_IQ2XS_D  ((const unsigned char *)(iqn_tab + IQN_OFF_KMASK))
-#define KVALUES_IQ4NL_D ((const signed char *)(iqn_tab + IQN_OFF_KVALUES))
+/* Los 32 int8 de `x` de una unidad, como 8 palabras de 4. */
+__device__ __forceinline__ void sh_ld_x32(unsigned a, int *v)
+{
+    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(a) : "memory");
+    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v[4]), "=r"(v[5]), "=r"(v[6]), "=r"(v[7]) : "r"(a + 16u) : "memory");
+}
 
-/*@IQ_UNIDAD@*/
+__device__ __forceinline__ int dp4a(int a, int b, int c)
+{
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
 
-/* `x` en shared con relleno de 33 floats por unidad de 32 (sin conflictos de banco), hasta 4096 columnas. */
-#define IQN_X_SHARED_COLS 4096
-#define IQN_SHARED_BYTES (8 + (IQN_X_SHARED_COLS / 32) * 33 * 4)  /* 16904; gsp_compute.c lo repite */
+/* Los bloques de i-quants miden 98, 110, 82 o 74 bytes: sólo hay alineación de 2. */
+__device__ __forceinline__ unsigned ld16(const unsigned char *p)
+{
+    return *(const unsigned short *)p;
+}
 
-#ifndef IQN_DTYPE
-#error "compila con -DIQN_DTYPE=<id GGML> (tools/gpu-iq/cubin.py)"
+__device__ __forceinline__ unsigned ld32a2(const unsigned char *p)
+{
+    return ld16(p) | (ld16(p + 2) << 16);
+}
+
+__device__ __forceinline__ float f16(unsigned h)
+{
+    float v;
+    unsigned short s = (unsigned short)h;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(v) : "h"(s));
+    return v;
+}
+
+/* 4 bits de signo → 4 bytes 0x00/0xff. Los cuatro sumandos de la multiplicación no se solapan: sin
+ * acarreos. */
+__device__ __forceinline__ unsigned mascara4(unsigned s)
+{
+    return (((s & 0xfu) * 0x00204081u) & 0x01010101u) * 0xffu;
+}
+
+/* Rejilla (4 bytes sin signo, < 128) con los signos aplicados, como 4 int8. */
+__device__ __forceinline__ int con_signo(unsigned g, unsigned s4)
+{
+    unsigned m = mascara4(s4);
+    return (int)__vsub4(g ^ m, m);
+}
+
+/* Producto entero de la unidad `u` (32 pesos) de una fila con los 32 int8 de `x`, ya con la escala del bloque
+ * de pesos (no la de `x`). `w` apunta al inicio de la fila. */
+__device__ __forceinline__ float unidad(const unsigned char *w, int u, const int *xv, const unsigned char *tab,
+                                        const unsigned *kv)
+{
+    int sb = u >> 3;
+    int ib = u & 7;
+#if IQN_DTYPE == 18 /* IQ3_XXS: d, qs[64], 8 × u32 (signos 4×7 bits, escala 4 bits) */
+    const unsigned char *b = w + (long)sb * 98;
+    const unsigned *grid = (const unsigned *)(tab + IQN_OFF_IQ3XXS_GRID);
+    const unsigned char *ksig = tab + IQN_OFF_KSIGNS;
+    unsigned aux = ld32a2(b + 66 + 4 * ib);
+    int s = 0;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        unsigned q = ld16(b + 2 + 8 * ib + 2 * l);
+        unsigned sg = ksig[(aux >> (7 * l)) & 127u];
+        s = dp4a(con_signo(grid[q & 0xffu], sg), xv[2 * l], s);
+        s = dp4a(con_signo(grid[q >> 8], sg >> 4), xv[2 * l + 1], s);
+    }
+    return f16(ld16(b)) * (0.5f + (float)(aux >> 28)) * 0.5f * (float)s;
+#elif IQN_DTYPE == 21 /* IQ3_S: d, qs[64], qh[8], signos[32], escalas[4] */
+    const unsigned char *b = w + (long)sb * 110;
+    const unsigned *grid = (const unsigned *)(tab + IQN_OFF_IQ3S_GRID);
+    unsigned qh = b[66 + ib];
+    unsigned sgn = ld32a2(b + 74 + 4 * ib);
+    int s = 0;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        unsigned q = ld16(b + 2 + 8 * ib + 2 * l);
+        unsigned i1 = (q & 0xffu) | ((qh << (8 - 2 * l)) & 256u);
+        unsigned i2 = (q >> 8) | ((qh << (7 - 2 * l)) & 256u);
+        unsigned sg = sgn >> (8 * l);
+        s = dp4a(con_signo(grid[i1], sg), xv[2 * l], s);
+        s = dp4a(con_signo(grid[i2], sg >> 4), xv[2 * l + 1], s);
+    }
+    unsigned sc = (b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xfu;
+    return f16(ld16(b)) * (float)(1 + 2 * (int)sc) * (float)s;
+#elif IQN_DTYPE == 22 /* IQ2_S: d, qs[32] índices + qs[32] signos, qh[8], escalas[8] */
+    const unsigned char *b = w + (long)sb * 82;
+    const unsigned long long *grid = (const unsigned long long *)(tab + IQN_OFF_IQ2S_GRID);
+    unsigned qh = b[66 + ib];
+    unsigned qi = ld32a2(b + 2 + 4 * ib);
+    unsigned sgn = ld32a2(b + 34 + 4 * ib);
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        unsigned idx = ((qi >> (8 * l)) & 0xffu) | ((qh << (8 - 2 * l)) & 0x300u);
+        unsigned long long g = grid[idx];
+        unsigned sg = sgn >> (8 * l);
+        int t = dp4a(con_signo((unsigned)g, sg), xv[2 * l], 0);
+        t = dp4a(con_signo((unsigned)(g >> 32), sg >> 4), xv[2 * l + 1], t);
+        if (l < 2) {
+            s0 += t;
+        } else {
+            s1 += t;
+        }
+    }
+    unsigned sc = b[74 + ib];
+    return f16(ld16(b)) * 0.25f * ((0.5f + (float)(sc & 0xfu)) * (float)s0 + (0.5f + (float)(sc >> 4)) * (float)s1);
+#elif IQN_DTYPE == 17 /* IQ2_XS: d, u16 qs[32] (9 bits de rejilla + 7 de signos), escalas[8] */
+    const unsigned char *b = w + (long)sb * 74;
+    const unsigned long long *grid = (const unsigned long long *)(tab + IQN_OFF_IQ2XS_GRID);
+    const unsigned char *ksig = tab + IQN_OFF_KSIGNS;
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        unsigned q = ld16(b + 2 + 2 * (4 * ib + l));
+        unsigned long long g = grid[q & 511u];
+        unsigned sg = ksig[q >> 9];
+        int t = dp4a(con_signo((unsigned)g, sg), xv[2 * l], 0);
+        t = dp4a(con_signo((unsigned)(g >> 32), sg >> 4), xv[2 * l + 1], t);
+        if (l < 2) {
+            s0 += t;
+        } else {
+            s1 += t;
+        }
+    }
+    unsigned sc = b[66 + ib];
+    return f16(ld16(b)) * 0.25f * ((0.5f + (float)(sc & 0xfu)) * (float)s0 + (0.5f + (float)(sc >> 4)) * (float)s1);
+#elif IQN_DTYPE == 23 /* IQ4_XS: d, scales_h u16, scales_l[4], qs[128]; bloques de 136 B, alineados a 8 */
+    const unsigned char *b = w + (long)sb * 136;
+    unsigned sh = ld16(b + 2);
+    int ls = (int)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xfu) | (((sh >> (2 * ib)) & 3u) << 4));
+    const unsigned *qs = (const unsigned *)(b + 8 + 16 * ib);
+    int s = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned q = qs[j];
+        /* Búsqueda de 4 nibbles a la vez en la tabla de 16 int8 (kv[0..3]), como get_int_from_table_16. */
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            unsigned v = (q >> (4 * h)) & 0x0f0f0f0fu;
+            unsigned t = v & 0x07070707u;
+            t = (t | (t >> 4)) & 0x00ff00ffu;
+            unsigned sel = (t & 0xffu) | ((t >> 8) & 0xff00u);
+            unsigned lo = __byte_perm(kv[0], kv[1], sel);
+            unsigned hi = __byte_perm(kv[2], kv[3], sel);
+            unsigned m = ((v >> 3) & 0x01010101u) * 0xffu;
+            s = dp4a((int)((lo & ~m) | (hi & m)), xv[4 * h + j], s);
+        }
+    }
+    return f16(ld16(b)) * (float)(ls - 32) * (float)s;
+#elif IQN_DTYPE == 12 /* Q4_K: d, dmin, escalas[12], qs[128]; bloques de 144 B, alineados a 16 */
+    const unsigned char *b = w + (long)sb * 144;
+    const unsigned char *q6 = b + 4;
+    unsigned sc, mn;
+    if (ib < 4) {
+        sc = q6[ib] & 63u;
+        mn = q6[ib + 4] & 63u;
+    } else {
+        sc = (q6[ib + 4] & 0xfu) | ((q6[ib - 4] >> 6) << 4);
+        mn = (q6[ib + 4] >> 4) | ((q6[ib] >> 6) << 4);
+    }
+    const unsigned *qs = (const unsigned *)(b + 16 + 32 * (ib >> 1));
+    int alto = 4 * (ib & 1);
+    int s = 0, sx = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        s = dp4a((int)((qs[j] >> alto) & 0x0f0f0f0fu), xv[j], s);
+        sx = dp4a(0x01010101, xv[j], sx);
+    }
+    (void)sb;
+    return f16(ld16(b)) * (float)sc * (float)s - f16(ld16(b + 2)) * (float)mn * (float)sx;
+#elif IQN_DTYPE == 8 /* Q8_0 de soso: escala f32 + 32 int8 por unidad (36 B, alineados a 4) */
+    const unsigned char *b = w + (long)u * 36;
+    const int *qs = (const int *)(b + 4);
+    int s = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        s = dp4a(qs[j], xv[j], s);
+    }
+    (void)sb;
+    (void)ib;
+    return *(const float *)b * (float)s;
+#elif IQN_DTYPE == 13 /* Q5_K: d, dmin, escalas[12], qh[32], qs[128]; bloques de 176 B, alineados a 16 */
+    const unsigned char *b = w + (long)sb * 176;
+    const unsigned char *q6 = b + 4;
+    unsigned sc, mn;
+    if (ib < 4) {
+        sc = q6[ib] & 63u;
+        mn = q6[ib + 4] & 63u;
+    } else {
+        sc = (q6[ib + 4] & 0xfu) | ((q6[ib - 4] >> 6) << 4);
+        mn = (q6[ib + 4] >> 4) | ((q6[ib] >> 6) << 4);
+    }
+    const unsigned *qh = (const unsigned *)(b + 16);
+    const unsigned *qs = (const unsigned *)(b + 48 + 32 * (ib >> 1));
+    int alto = 4 * (ib & 1);
+    int s = 0, sx = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        unsigned q = ((qs[j] >> alto) & 0x0f0f0f0fu) | (((qh[j] >> ib) & 0x01010101u) << 4);
+        s = dp4a((int)q, xv[j], s);
+        sx = dp4a(0x01010101, xv[j], sx);
+    }
+    return f16(ld16(b)) * (float)sc * (float)s - f16(ld16(b + 2)) * (float)mn * (float)sx;
+#else
+#error "IQN_DTYPE sin kernel"
 #endif
+}
 
-/* Un cubin por tipo, con el tipo como constante de compilación: con el `dtype` en registro NVRTC compila
- * el `switch` de `iq_unidad` a una tabla de saltos en `.nv.constant2`, y el driver sólo sube el `.text`.
- * Ni una cadena de `if` lo evita: LLVM funde los bucles en uno y vuelve a poner el `switch` dentro. */
 extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, float *y, int rows, int cols,
                                      long row_bytes, const unsigned char *tab)
 {
-    int en_shared = cols <= IQN_X_SHARED_COLS;
+    const unsigned sh0 = iqn_sh0();
+    const unsigned sh_d = sh0 + (unsigned)cols;
+    const int units = cols >> 5;
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
 
-    if (threadIdx.x == 0) {
-        asm volatile("st.shared.u64 [%0], %1;" :: "r"(0u), "l"((unsigned long long)tab) : "memory");
-    }
-    if (en_shared) {
-        for (int i = (int)threadIdx.x; i < cols; i += (int)blockDim.x) {
-            iqn_sh_st(8u + 4u * (unsigned)((i >> 5) * 33 + (i & 31)), x[i]);
+    /* x → int8 con una escala por unidad: 8 lanes por unidad, 4 valores cada uno. `units` es múltiplo de 8
+     * (cols lo es de 256), así que los cuatro grupos de un warp entran o salen del bucle juntos y los
+     * `shfl` tienen a todos los lanes. */
+    {
+        const int sub = lane & 7;
+        for (int u = warp * 4 + (lane >> 3); u < units; u += 32) {
+            float4 v = ((const float4 *)x)[u * 8 + sub];
+            float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+            float id = a > 0.0f ? 127.0f / a : 0.0f;
+            unsigned p = ((unsigned)__float2int_rn(v.x * id) & 0xffu) |
+                         (((unsigned)__float2int_rn(v.y * id) & 0xffu) << 8) |
+                         (((unsigned)__float2int_rn(v.z * id) & 0xffu) << 16) |
+                         ((unsigned)__float2int_rn(v.w * id) << 24);
+            sh_st_u32(sh0 + (unsigned)(u * 32 + sub * 4), p);
+            if (sub == 0) {
+                /* División y no `a * (1/127)`: con `a` = 127·2^k la escala sale exacta, y la batería de
+                 * la placa (soso-gpu-prueba) puede seguir exigiendo `y` bit a bit. */
+                sh_st_f32(sh_d + 4u * (unsigned)u, a / 127.0f);
+            }
         }
     }
     __syncthreads();
-    int warp = (int)threadIdx.x >> 5;
-    int lane = (int)threadIdx.x & 31;
-    int row = (int)blockIdx.x * 8 + warp;
-    if (row >= rows) {
-        return;
+
+    unsigned kv[4] = {0u, 0u, 0u, 0u};
+#if IQN_DTYPE == 23
+    {
+        const unsigned *t = (const unsigned *)(tab + IQN_OFF_KVALUES);
+        kv[0] = t[0];
+        kv[1] = t[1];
+        kv[2] = t[2];
+        kv[3] = t[3];
     }
-    const unsigned char *wr = w + (long)row * row_bytes;
-    int units = cols >> 5;
-    float acc = 0.0f;
-    /* Los 32 valores de `x` de cada unidad pasan por registros (`xr`): `iq_unidad` quiere un puntero, y
-     * a la memoria compartida sólo se llega con direcciones absolutas (ver `iqn_sh_ld`). */
-    for (int u = lane; u < units; u += 32) {
-        float xr[32];
-        if (en_shared) {
-#pragma unroll
-            for (int j = 0; j < 32; j++) {
-                xr[j] = iqn_sh_ld(8u + 4u * (unsigned)(u * 33 + j));
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 32; j++) {
-                xr[j] = x[(long)u * 32 + j];
-            }
+#endif
+
+    const int rpc = (rows + (int)gridDim.x - 1) / (int)gridDim.x;
+    const int r0 = (int)blockIdx.x * rpc;
+    const int r1 = min(r0 + rpc, rows);
+    for (int row = r0 + warp; row < r1; row += 8) {
+        const unsigned char *wr = w + (long)row * row_bytes;
+        float acc = 0.0f;
+        for (int u = lane; u < units; u += 32) {
+            int xv[8];
+            sh_ld_x32(sh0 + 32u * (unsigned)u, xv);
+            acc += sh_ld_f32(sh_d + 4u * (unsigned)u) * unidad(wr, u, xv, tab, kv);
         }
-        acc += iq_unidad(IQN_DTYPE, wr, u, xr);
-    }
-    acc = iq_warp_sum(acc);
-    if (lane == 0) {
-        y[row] = acc;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, o);
+        }
+        if (lane == 0) {
+            y[row] = acc;
+        }
     }
 }

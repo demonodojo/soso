@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Kernel nativo `matvec_iq` (i-quants y Q5_K) para el driver GSP: fuente, SASS y tablas.
 
-1. Monta el fuente: lxdde/ports/nouveau/matvec_iq_nativo.cu con el marcador `/*@IQ_UNIDAD@*/`
-   sustituido por la decodificación de matvec_iq.cu (desde `#define IQ_GGML_Q5_K` hasta el kernel
-   `iq_matvec`, sin incluirlo). matvec_iq.cu no se toca: su hash está fijado en soso-llm-api.
+1. Lee lxdde/ports/nouveau/matvec_iq_nativo.cu (MMVQ: x en int8 y dp4a). Su decodificación es propia; la
+   del camino CUDA (matvec_iq.cu, en f32) es la referencia contra la que lo compara tools/gpu-iq/validar.py.
 2. Lo compila con NVRTC a un cubin por tipo para sm_86 y rechaza el cubin si trae datos globales,
    bancos de constantes aparte del 0 y el 2, o reubicaciones: el driver sube el `.text` y el banco 2,
    y cualquier otra cosa saldría como lecturas de direcciones que no existen.
@@ -26,7 +25,8 @@ TABLAS = [("IQ2XS_GRID", "u64", 512), ("IQ2S_GRID", "u64", 1024), ("IQ3XXS_GRID"
           ("KVALUES_IQ4NL", "i8", 16)]
 TAM = {"u8": 1, "i8": 1, "u32": 4, "u64": 8}
 # Un cubin por tipo (identificador de GGML): ver el comentario de `matvec_iq` en matvec_iq_nativo.cu.
-DTYPES = [18, 21, 22, 17, 23, 13]
+# 12 = Q4_K y 8 = el Q8_0 de soso (escala f32): ver matvec_iq_nativo.cu.
+DTYPES = [18, 21, 22, 17, 23, 13, 12, 8]
 
 
 def nvrtc():
@@ -54,18 +54,15 @@ def version(lib):
 
 
 def fuente():
-    iq = (NOUV / "matvec_iq.cu").read_text()
-    ini = iq.index("#define IQ_GGML_Q5_K")
-    fin = iq.index("/* y[r] = W[r]·x.")
-    nat = (NOUV / "matvec_iq_nativo.cu").read_text()
-    assert "/*@IQ_UNIDAD@*/" in nat
-    return nat.replace("/*@IQ_UNIDAD@*/", "/* --- copiado de matvec_iq.cu por tools/gpu-iq/cubin.py --- */\n" + iq[ini:fin])
+    return (NOUV / "matvec_iq_nativo.cu").read_text()
 
 
-def cubin(lib, arch, texto, dtype):
+def compilar(lib, arch, texto, dtype, extra=(), ptx=False):
+    """cubin (o PTX, para la GPU del host) del kernel para un tipo."""
     prog = ctypes.c_void_p()
     assert lib.nvrtcCreateProgram(ctypes.byref(prog), texto.encode(), b"matvec_iq_nativo.cu", 0, None, None) == 0
     opts = [f"--gpu-architecture={arch}".encode(), b"-default-device", b"--std=c++14", f"-DIQN_DTYPE={dtype}".encode()]
+    opts += [e.encode() for e in extra]
     arr = (ctypes.c_char_p * len(opts))(*opts)
     r = lib.nvrtcCompileProgram(prog, len(opts), arr)
     n = ctypes.c_size_t()
@@ -76,6 +73,11 @@ def cubin(lib, arch, texto, dtype):
         sys.stderr.write(log.value.decode())
     if r != 0:
         sys.exit(f"nvrtcCompileProgram {arch} falló ({r})")
+    if ptx:
+        lib.nvrtcGetPTXSize(prog, ctypes.byref(n))
+        buf = ctypes.create_string_buffer(n.value)
+        assert lib.nvrtcGetPTX(prog, buf) == 0
+        return buf.raw
     lib.nvrtcGetCUBINSize(prog, ctypes.byref(n))
     buf = ctypes.create_string_buffer(n.value)
     assert lib.nvrtcGetCUBIN(prog, buf) == 0
@@ -110,7 +112,11 @@ def comprobar(arch, data):
         sys.exit(f"{arch}: el cubin trae secciones que el driver no carga: {malas}")
 
 
-def tablas_c():
+def cubin(lib, arch, texto, dtype):
+    return compilar(lib, arch, texto, dtype)
+
+
+def tablas_blob():
     src = (REPO / "crates/sosomodel/src/iq_tablas.rs").read_text()
     blob = bytearray()
     for nombre, ty, n in TABLAS:
@@ -121,6 +127,11 @@ def tablas_c():
         for v in vals:
             blob += (v & ((1 << (8 * TAM[ty])) - 1)).to_bytes(TAM[ty], "little")
     assert len(blob) == 15512, len(blob)
+    return bytes(blob)
+
+
+def tablas_c():
+    blob = tablas_blob()
     filas = [" ".join(f"0x{b:02x}," for b in blob[i:i + 16]) for i in range(0, len(blob), 16)]
     (NOUV / "iq_tab_nativo.c").write_text(
         "/* Generado por tools/gpu-iq/cubin.py desde crates/sosomodel/src/iq_tablas.rs — NO EDITAR.\n"
@@ -162,4 +173,5 @@ def main():
     print(f"OK: juegos {hechos}, tablas iq_tab_nativo.c")
 
 
-main()
+if __name__ == "__main__":
+    main()

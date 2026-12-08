@@ -2763,17 +2763,42 @@ static int check_iq(void)
             free(data);
             return -1;
         }
-        /* Sin tablas en VRAM, los i-quants no se ofrecen. */
+        /* MMVQ: la memoria compartida sigue a `cols` (x en int8 + una escala por 32) y
+         * llega al QMD; la rejilla junta filas por CTA a partir de 256 CTAs. */
+        gsp_compute_fill_qmd_grid(&cp, k, (GspQmdV05 *)&q2, q_grid(&cp, k, 17408u), 1u, 0u);
+        if (k->shared_size != 5120u + 160u * 4u ||
+            qmd_get_bits(q2.words, QMDV03_SHARED_MEMORY_SIZE) != ((5120u + 640u + 0xffu) & ~0xffu) ||
+            q_grid(&cp, k, 17408u) != 544u || q_grid(&cp, k, 5120u) != 256u ||
+            q_grid(&cp, k, 1024u) != 128u || q_grid(&cp, k, 3u) != 1u ||
+            q_grid(&cp, &cp.matvec_q4k, 17408u) != 2176u) {
+            printf("FALLO: matvec_iq — shared %u (esperaba %u) o rejilla mal elegida\n",
+                   k->shared_size, 5120u + 640u);
+            free(data);
+            return -1;
+        }
+        /* Q4_K y Q8_0 van por MMVQ cuando la familia está, y por su kernel en f32 si no;
+         * set_q_params no puede escribir los parámetros 6 y 7 en un kernel que tiene 5. */
+        if (q_kernel(&cp, GSP_DTYPE_Q4_K) != &cp.matvec_iq[iq_indice(GSP_DTYPE_Q4_K)] ||
+            q_kernel(&cp, GSP_DTYPE_Q8_0) != &cp.matvec_iq[iq_indice(GSP_DTYPE_Q8_0)] ||
+            es_mmvq(&cp, &cp.matvec_q4k) || es_mmvq(&cp, &cp.matvec_q80)) {
+            printf("FALLO: Q4_K/Q8_0 no van por matvec_iq con la familia cargada\n");
+            free(data);
+            return -1;
+        }
+        /* Sin tablas en VRAM, los i-quants no se ofrecen y Q4_K/Q8_0 vuelven a f32. */
         cp.iq_tab_va = 0;
-        if (q_kernel(&cp, GSP_DTYPE_IQ3_S) != NULL) {
-            printf("FALLO: q_kernel ofrece i-quants sin tablas en VRAM\n");
+        if (q_kernel(&cp, GSP_DTYPE_IQ3_S) != NULL ||
+            q_kernel(&cp, GSP_DTYPE_Q4_K) != &cp.matvec_q4k ||
+            q_kernel(&cp, GSP_DTYPE_Q8_0) != &cp.matvec_q80) {
+            printf("FALLO: q_kernel sin tablas en VRAM (i-quants ofrecidos o Q4_K/Q8_0 sin f32)\n");
             free(data);
             return -1;
         }
         free(data);
     }
-    printf("OK: matvec_iq — 6 tipos en sm_86 (%u con banco 2), tablas, row_bytes, QMD con "
-           "banco 2 y parámetros\n", con_c2);
+    printf("OK: matvec_iq — %u tipos en sm_86 (%u con banco 2), tablas, row_bytes, QMD con "
+           "banco 2, parámetros, shared por columnas, rejilla y Q4_K/Q8_0 por MMVQ\n",
+           GSP_IQ_NTIPOS, con_c2);
     return 0;
 }
 

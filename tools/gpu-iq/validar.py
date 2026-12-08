@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Banco del kernel nativo `matvec_iq` (MMVQ, matvec_iq_nativo.cu) en la GPU del host.
+
+Para cada tipo, con pesos aleatorios (bytes al azar y escalas f16 razonables) y `x` gaussiana:
+  1. Compila el kernel nativo con -DIQN_HOST (la memoria compartida dinámica del cargador de CUDA no
+     empieza en 0) y la referencia `iq_matvec` de matvec_iq.cu (decodificación en f32, la del camino CUDA,
+     validada contra la CPU).
+  2. Compara: el nativo cuantiza `x` a int8 (escala por 32 valores), así que contra la `x` original no es
+     exacto. La comprobación de verdad es contra la referencia alimentada con esa misma `x` ya cuantizada
+     (`x8`): ahí sólo cambia el orden de las sumas, criterio RMS(error)/RMS(y) < 1e-4. Contra la `x`
+     original se informa del ruido de cuantizar (≈0,5 % RMS con `x` gaussiana; se exige < 1 %).
+  3. Mide los dos en varias formas de matriz, el nativo con la rejilla que elige el driver (`rejilla`,
+     igual que `iq_grid` en gsp_compute.c) y con otras filas por CTA para comparar.
+
+Uso: python3 tools/gpu-iq/validar.py [--rapido]      (GPU NVIDIA en el host, libcuda y libnvrtc de pip)
+La GPU del host no es la de la placa: las cifras sirven para comparar kernels, no para predecir tok/s.
+"""
+import ctypes, pathlib, re, sys
+
+import numpy as np
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools/gpu-iq"))
+import cubin  # noqa: E402
+
+NOUV = REPO / "lxdde/ports/nouveau"
+# id GGML → (nombre, bytes por bloque de 256, desplazamientos de los f16 de escala)
+TIPOS = {18: ("IQ3_XXS", 98, (0,)), 21: ("IQ3_S", 110, (0,)), 22: ("IQ2_S", 82, (0,)),
+         17: ("IQ2_XS", 74, (0,)), 23: ("IQ4_XS", 136, (0,)), 13: ("Q5_K", 176, (0, 2)),
+         12: ("Q4_K", 144, (0, 2)), 8: ("Q8_0", 288, ())}
+# Q4_K y Q8_0 (el de soso: escala f32 + 32 int8) no están en iq_matvec: su referencia es su kernel en f32.
+REF_PROPIA = {12: ("matvec_q4k.cu", b"matvec_q4k"), 8: ("matvec_q80.cu", b"matvec_q80")}
+FORMAS = [(5120, 5120), (17408, 5120), (5120, 17408), (1024, 5120)]
+
+cu = ctypes.CDLL("libcuda.so.1")
+
+
+def ok(r, que):
+    if r != 0:
+        sys.exit(f"{que}: error CUDA {r}")
+
+
+def iniciar():
+    ok(cu.cuInit(0), "cuInit")
+    dev = ctypes.c_int()
+    ok(cu.cuDeviceGet(ctypes.byref(dev), 0), "cuDeviceGet")
+    nombre = ctypes.create_string_buffer(128)
+    cu.cuDeviceGetName(nombre, 128, dev)
+    sms = ctypes.c_int()
+    cu.cuDeviceGetAttribute(ctypes.byref(sms), 16, dev)  # MULTIPROCESSOR_COUNT
+    ctx = ctypes.c_void_p()
+    ok(cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev), "cuCtxCreate")
+    return nombre.value.decode(), sms.value
+
+
+def modulo(ptx, fn_nombre, dinamica=True):
+    mod = ctypes.c_void_p()
+    ok(cu.cuModuleLoadData(ctypes.byref(mod), ptx + b"\0"), "cuModuleLoadData")
+    fn = ctypes.c_void_p()
+    ok(cu.cuModuleGetFunction(ctypes.byref(fn), mod, fn_nombre), "cuModuleGetFunction")
+    if dinamica:
+        ok(cu.cuFuncSetAttribute(fn, 8, 96 * 1024), "MAX_DYNAMIC_SHARED_SIZE")
+    return fn
+
+
+def subir(arr):
+    b = np.ascontiguousarray(arr).tobytes()
+    d = ctypes.c_uint64()
+    ok(cu.cuMemAlloc_v2(ctypes.byref(d), max(len(b), 16)), "cuMemAlloc")
+    ok(cu.cuMemcpyHtoD_v2(d, b, len(b)), "HtoD")
+    return d
+
+
+def bajar(d, n):
+    out = np.empty(n, dtype=np.float32)
+    ok(cu.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), d, n * 4), "DtoH")
+    return out
+
+
+def lanzar(fn, grid, smem, args):
+    keep = []
+    for tipo, v in args:
+        keep.append(tipo(v.value if isinstance(v, ctypes.c_uint64) else v))
+    ptrs = (ctypes.c_void_p * len(keep))(*[ctypes.cast(ctypes.byref(k), ctypes.c_void_p) for k in keep])
+    ok(cu.cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, smem, None, ptrs, None), "cuLaunchKernel")
+
+
+def cronometrar(f, veces):
+    e0, e1 = ctypes.c_void_p(), ctypes.c_void_p()
+    cu.cuEventCreate(ctypes.byref(e0), 0)
+    cu.cuEventCreate(ctypes.byref(e1), 0)
+    f()
+    ok(cu.cuCtxSynchronize(), "sync")
+    cu.cuEventRecord(e0, None)
+    for _ in range(veces):
+        f()
+    cu.cuEventRecord(e1, None)
+    ok(cu.cuEventSynchronize(e1), "sync evento")
+    ms = ctypes.c_float()
+    cu.cuEventElapsedTime(ctypes.byref(ms), e0, e1)
+    return ms.value / veces
+
+
+def pesos(rng, dtype, rows, cols):
+    _, blk, f16s = TIPOS[dtype]
+    nb = rows * cols // 256
+    w = rng.integers(0, 256, size=(nb, blk), dtype=np.uint8)
+    for off in f16s:
+        d = rng.uniform(0.002, 0.01, size=nb).astype(np.float16)
+        w[:, off:off + 2] = d.view(np.uint8).reshape(nb, 2)
+    if dtype == 8:  # 8 bloques Q8_0 de 36 B con su escala f32
+        w = w.reshape(nb * 8, 36)
+        w[:, 0:4] = rng.uniform(0.002, 0.01, size=nb * 8).astype(np.float32).view(np.uint8).reshape(-1, 4)
+    return w
+
+
+def rejilla(rows):
+    """Lo mismo que `iq_grid` en gsp_compute.c: 8 filas por CTA hasta 256 CTAs, y a partir de ahí más filas
+    por CTA (hasta 32) en vez de más CTAs, porque cada CTA cuantiza `x` entera."""
+    return max((rows + 31) // 32, min((rows + 7) // 8, 256))
+
+
+def x8(x):
+    """`x` cuantizada como la cuantiza el kernel (f32, redondeo al par), y vuelta a f32."""
+    u = x.reshape(-1, 32)
+    a = np.abs(u).max(axis=1, keepdims=True).astype(np.float32)
+    ide = np.where(a > 0, np.float32(127.0) / np.where(a > 0, a, 1), 0).astype(np.float32)
+    q = np.rint((u * ide).astype(np.float32))
+    return (q * (a / np.float32(127.0)).astype(np.float32)).astype(np.float32).reshape(-1)
+
+
+def rel(a, b):
+    rms = float(np.sqrt(np.mean(b.astype(np.float64) ** 2)))
+    return float(np.sqrt(np.mean((a.astype(np.float64) - b) ** 2))) / rms if rms else float("inf")
+
+
+def fuente_c(nombre):
+    txt = (NOUV / nombre).read_text()
+    return re.sub(r'#include "([^"]+)"', lambda m: (NOUV / m.group(1)).read_text(), txt)
+
+
+def fuente_ref():
+    txt = (NOUV / "matvec_iq.cu").read_text()
+    return txt.replace('#include "iq_tablas.cuh"', (NOUV / "iq_tablas.cuh").read_text())
+
+
+def main():
+    rapido = "--rapido" in sys.argv
+    nombre, sms = iniciar()
+    lib, _ = cubin.nvrtc()
+    print(f"GPU del host: {nombre} ({sms} SM)")
+    ref_fn = modulo(cubin.compilar(lib, "compute_86", fuente_ref(), 0, ptx=True), b"iq_matvec")
+    tab = subir(np.frombuffer(cubin.tablas_blob(), dtype=np.uint8))
+    nat_src = cubin.fuente()
+    rng = np.random.default_rng(7)
+    fallos = 0
+    formas = FORMAS[:1] if rapido else FORMAS
+    refs = {d: modulo(cubin.compilar(lib, "compute_86", fuente_c(f), 0, ptx=True), n, False)
+            for d, (f, n) in REF_PROPIA.items()}
+    for dtype, (tnombre, blk, _) in TIPOS.items():
+        fn = modulo(cubin.compilar(lib, "compute_86", nat_src, dtype, extra=("-DIQN_HOST",), ptx=True),
+                    b"matvec_iq")
+        for rows, cols in formas:
+            w = pesos(rng, dtype, rows, cols)
+            x = rng.standard_normal(cols).astype(np.float32)
+            dw, dx, dx8 = subir(w), subir(x), subir(x8(x))
+            dy_ref, dy = subir(np.zeros(rows, np.float32)), subir(np.zeros(rows, np.float32))
+            rb = cols // 256 * blk
+            ref_args = [(ctypes.c_uint64, dw), (ctypes.c_uint64, dx), (ctypes.c_uint64, dy_ref),
+                        (ctypes.c_int, rows), (ctypes.c_int, cols), (ctypes.c_int, dtype), (ctypes.c_long, rb)]
+            ref_smem = (cols // 32) * 33 * 4
+            if dtype in refs:
+                del ref_args[5:]
+                ref_smem = 0
+
+            def ref():
+                lanzar(refs.get(dtype, ref_fn), (rows + 7) // 8, ref_smem, ref_args)
+
+            def nat(grid):
+                lanzar(fn, grid, cols + cols // 32 * 4,
+                       [(ctypes.c_uint64, dw), (ctypes.c_uint64, dx), (ctypes.c_uint64, dy),
+                        (ctypes.c_int, rows), (ctypes.c_int, cols), (ctypes.c_long, rb), (ctypes.c_uint64, tab)])
+
+            ref()
+            yr = bajar(dy_ref, rows)
+            ref_args[1] = (ctypes.c_uint64, dx8)
+            ref()
+            yr8 = bajar(dy_ref, rows)
+            ref_args[1] = (ctypes.c_uint64, dx)
+            g0 = rejilla(rows)
+            grids = sorted({g0} | {(rows + r - 1) // r for r in (8, 16, 32, 64)})
+            yn = None
+            for g in grids:  # el resultado no puede depender de la rejilla
+                nat(g)
+                y = bajar(dy, rows)
+                e = rel(y, yr8)
+                if yn is None or e > rel(yn, yr8):
+                    yn = y
+            exacto, ruido = rel(yn, yr8), rel(yn, yr)
+            bien = bool(np.isfinite(yn).all()) and exacto < 1e-4 and ruido < 0.01
+            fallos += not bien
+            mb = rows * rb / 1e6
+            t_ref = cronometrar(ref, 20)
+            tiempos = {g: cronometrar(lambda g=g: nat(g), 20) for g in grids}
+            print(f"{tnombre:8} {rows:5}x{cols:<5} {'OK ' if bien else 'MAL'} vs x8 {exacto:.1e} ruido {ruido:.4f}  "
+                  f"ref {t_ref * 1e3:6.1f} µs ({mb / t_ref:4.0f} GB/s)  nativo {tiempos[g0] * 1e3:6.1f} µs "
+                  f"({mb / tiempos[g0]:4.0f} GB/s) ×{t_ref / tiempos[g0]:.1f}  [filas/CTA "
+                  + " ".join(f"{(rows + g - 1) // g}:{t * 1e3:.0f}" for g, t in sorted(tiempos.items(), reverse=True))
+                  + "]")
+            for d in (dw, dx, dx8, dy_ref, dy):
+                cu.cuMemFree_v2(d)
+    print("OK" if not fallos else f"FALLOS: {fallos}")
+    sys.exit(1 if fallos else 0)
+
+
+main()
