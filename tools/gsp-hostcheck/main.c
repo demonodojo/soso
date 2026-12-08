@@ -2379,6 +2379,14 @@ static int check_qmd_v02_fields(const struct gsp_compute *cp,
         printf("FALLO: QMD v03_00 invalidate instruction/shader constant cache\n");
         return -1;
     }
+    /* Sin las de datos, el primer matvec tras subir pesos con el CE leía caché vieja. */
+    if (qmd_get_bits(w, QMDV03_INVALIDATE_TEXTURE_DATA_CACHE) != 1 ||
+        qmd_get_bits(w, QMDV03_INVALIDATE_SHADER_DATA_CACHE) != 1 ||
+        qmd_get_bits(w, QMDV03_INVALIDATE_TEXTURE_HEADER_CACHE) != 1 ||
+        qmd_get_bits(w, QMDV03_INVALIDATE_TEXTURE_SAMPLER_CACHE) != 1) {
+        printf("FALLO: QMD v03_00 sin invalidar las cachés de datos del SM\n");
+        return -1;
+    }
     /* Dirección del programa: VA absoluta, sin >>4 ni offset relativo
      * (palabras 48/49 = bits 1536/1568). */
     prog = qmd_get_bits(w, QMDV03_PROGRAM_ADDRESS_UPPER);

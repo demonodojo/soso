@@ -1284,6 +1284,12 @@ typedef char gsp_qmd_v05_size_check[sizeof(GspQmdV05) == GSP_QMD_INLINE_WORDS * 
 #define QMDV03_CTA_RASTER_DEPTH                    448u, 463u
 #define QMDV03_QMD_GROUP_ID                        128u, 133u
 #define QMDV03_SM_GLOBAL_CACHING_ENABLE            134u, 134u
+/* clc6c0qmd.h (open-gpu-doc). 184 es el bit alto de CIRCULAR_QUEUE_SIZE y 185
+ * DEMOTE_L2_EVICT_LAST: ponerlos rompía matvec pequeños en placa. */
+#define QMDV03_INVALIDATE_TEXTURE_HEADER_CACHE     186u, 186u
+#define QMDV03_INVALIDATE_TEXTURE_SAMPLER_CACHE    187u, 187u
+#define QMDV03_INVALIDATE_TEXTURE_DATA_CACHE       188u, 188u
+#define QMDV03_INVALIDATE_SHADER_DATA_CACHE        189u, 189u
 #define QMDV03_INVALIDATE_INSTRUCTION_CACHE        190u, 190u
 #define QMDV03_INVALIDATE_SHADER_CONSTANT_CACHE    191u, 191u
 #define QMDV03_API_VISIBLE_CALL_LIMIT              378u, 378u

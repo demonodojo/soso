@@ -1023,6 +1023,17 @@ static void gsp_compute_fill_qmd_v02_grid(struct gsp_compute *cp,
     qmd_set_bits(qmd->words, QMDV03_SM_GLOBAL_CACHING_ENABLE, 1u);
     qmd_set_bits(qmd->words, QMDV03_INVALIDATE_INSTRUCTION_CACHE,
                  NVC6C0_QMDV03_00_INVALIDATE_INSTRUCTION_CACHE_TRUE);
+    /* Las cachés de datos del SM (L1/textura) no ven lo que escriben el CE ni los
+     * kernels anteriores. Sin invalidarlas, attn_output (iq3s 5120x6144) lanzado
+     * justo después de attn_v (iq3xxs) leía datos viejos y daba error relativo
+     * 1–17; repetido al instante salía bien. `ask` con qwen27-iq3 escribía texto
+     * incoherente (ROG, 2026-12-08). Mesa/nvk y nvc0 las ponen todas. Las
+     * posiciones son las de clc6c0qmd.h: 184/185 son otra cosa y romperlas
+     * estropeaba los matvec pequeños. */
+    qmd_set_bits(qmd->words, QMDV03_INVALIDATE_TEXTURE_HEADER_CACHE, 1u);
+    qmd_set_bits(qmd->words, QMDV03_INVALIDATE_TEXTURE_SAMPLER_CACHE, 1u);
+    qmd_set_bits(qmd->words, QMDV03_INVALIDATE_TEXTURE_DATA_CACHE, 1u);
+    qmd_set_bits(qmd->words, QMDV03_INVALIDATE_SHADER_DATA_CACHE, 1u);
     qmd_set_bits(qmd->words, QMDV03_INVALIDATE_SHADER_CONSTANT_CACHE,
                  NVC6C0_QMDV03_00_INVALIDATE_SHADER_CONSTANT_CACHE_TRUE);
 

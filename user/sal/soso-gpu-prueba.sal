@@ -574,6 +574,18 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
         _3 = bytes_set_u32(vc, 17, cols)
         _4 = bytes_set_i64(vc, 21, xh)
         _5 = bytes_set_i64(vc, 29, yh)
+        esp_bits = bloque(7 * 8 * 3)
+        ve = vista(esp_bits, 168)
+        tt = 0
+        while tt < 7
+            _e = bytes_set_i64(ve, tt * 8, f32_bits(esperado(dtype, tt, cols, 0)))
+            _v = bytes_set_i64(ve, 56 + tt * 8, esperado(dtype, tt, cols, 0))
+            _c = bytes_set_i64(ve, 112 + tt * 8, esperado(dtype, tt, cols, 1))
+            tt = tt + 1
+        # El primer lanzamiento se comprueba aparte: sin invalidar las cachés de datos
+        # del SM en el QMD, el primero tras otro kernel leía datos viejos y las vueltas
+        # siguientes ya salían bien (`ask` incoherente, 2026-12-08).
+        malos_1a = 0
         bits = 0
         fallo_submit = 0
         min_ns = 0
@@ -594,6 +606,9 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
                     bits = rc
                     total_ns = total_ns + dt
                     hechas = hechas + 1
+                    if k == 0
+                        if gpu_read(yh, ys, rows * 4) >= 0
+                            malos_1a = filas_mal(dtype, rows, cols, ys, esp_bits)
                     if min_ns == 0
                         min_ns = dt
                     elsif dt < min_ns
@@ -620,14 +635,6 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
             # `x` a int8 y no puede dar el valor exacto; se exige quedar dentro de la cota
             # de ese error (más un margen de redondeo de las sumas en f32). Los kernels en
             # f32 de Q4_K/Q8_0 (Blackwell) dan error 0 y también la cumplen.
-            esp_bits = bloque(7 * 8 * 3)
-            ve = vista(esp_bits, 168)
-            tt = 0
-            while tt < 7
-                _e = bytes_set_i64(ve, tt * 8, f32_bits(esperado(dtype, tt, cols, 0)))
-                _v = bytes_set_i64(ve, 56 + tt * 8, esperado(dtype, tt, cols, 0))
-                _c = bytes_set_i64(ve, 112 + tt * 8, esperado(dtype, tt, cols, 1))
-                tt = tt + 1
             exacta = dtype == dtype_f32()
             malos = 0
             primero = 0 - 1
@@ -661,12 +668,35 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
             if (bits & bit_on_gpu()) != 0
                 donde = d"gpu"
             _m = out(d"MEDIDA " + nombre + d" en=" + donde + d" lanzamiento_us media=" + int_to_str(media / 1000) + d" min=" + int_to_str(min_ns / 1000) + d" reps=" + int_to_str(hechas) + d" W=" + int_to_str(wbytes >> 10) + d"KiB lectura_W=" + int_to_str(mbs(wbytes, min_ns)) + d"MB/s subida_W=" + int_to_str(mbs(wbytes, t1 - t0)) + d"MB/s\n")
-            if malos == 0 && exacta
+            if malos_1a > 0
+                informar(cont, nombre, 0, int_to_str(malos_1a) + d" filas mal en el primer lanzamiento (en el último, " + int_to_str(malos) + d")")
+            elsif malos == 0 && exacta
                 informar(cont, nombre, 1, d"y exacto en " + int_to_str(rows) + d" filas")
             elsif malos == 0
                 informar(cont, nombre, 1, d"y dentro de la cota de cuantizar x en " + int_to_str(rows) + d" filas (peor fila al " + int_to_str(float_to_int(peor * 100.0)) + d"% de la cota)")
             else
                 informar(cont, nombre, 0, int_to_str(malos) + d" filas mal; fila " + int_to_str(primero) + d" = " + hex(bytes_get_u32(vy, primero * 4)) + d" esperaba " + hex(bytes_get_i64(ve, (primero % 7) * 8)))
+
+# Filas de `vy` fuera de lo esperado (mismo criterio que `prueba_matvec`).
+fn filas_mal(dtype: Int, rows: Int, cols: Int, ys: Int, esp: Int) -> Int ! alloc
+    vy = vista(ys, rows * 4)
+    ve = vista(esp, 168)
+    malos = 0
+    r = 0
+    while r < rows
+        yb = bytes_get_u32(vy, r * 4)
+        if dtype == dtype_f32()
+            if yb != bytes_get_i64(ve, (r % 7) * 8)
+                malos = malos + 1
+        else
+            cota = int_to_float(bytes_get_i64(ve, 112 + (r % 7) * 8)) * (1.0 / 254.0 + 0.0001)
+            err = f_abs(f32_valor(yb) - int_to_float(bytes_get_i64(ve, 56 + (r % 7) * 8)))
+            if ((yb >> 23) & 255) == 255
+                malos = malos + 1
+            elsif err > cota
+                malos = malos + 1
+        r = r + 1
+    malos
 
 fn dtype_f32() -> Int
     1
@@ -1428,6 +1458,9 @@ fn main() -> Int ! io, alloc
         _i2 = prueba_iq(cont, ts, info, dtype_iq3s(), 8, 256, 50)
         _i3 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 8, 5120, 20)
         _i4 = prueba_iq(cont, ts, info, dtype_iq3s(), 8, 5120, 20)
+        # 6144 columnas: la entrada de attn_output de Qwen3.6 27B (24 cabezas x 256).
+        # `ask` daba texto incoherente y esa matriz era la única que no cuadraba.
+        _i5 = prueba_iq(cont, ts, info, dtype_iq3s(), 8, 6144, 20)
         if rapido == 0
             _d1 = prueba_matvec(cont, ts, dtype_f32(), 4096, 4096, 10)
             _d2 = prueba_matvec(cont, ts, dtype_q80(), 4096, 4096, 10)
@@ -1440,6 +1473,11 @@ fn main() -> Int ! io, alloc
             _j1 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 5120, 4096, 10)
             _j2 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 17408, 5120, 5)
             _j3 = prueba_iq(cont, ts, info, dtype_iq3s(), 17408, 5120, 5)
+            _j4 = prueba_iq(cont, ts, info, dtype_iq3s(), 5120, 6144, 5)
+            _j5 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 1024, 5120, 10)
+            # El orden de una capa de atención de Qwen3.6: attn_v (iq3xxs) y luego
+            # attn_output (iq3s, 6144 columnas). Así fallaba el primer lanzamiento.
+            _j6 = prueba_iq(cont, ts, info, dtype_iq3s(), 5120, 6144, 5)
         _l = prueba_lote(cont, ts, info)
         # Lo que manda el escritorio (GSCEN/GFRAM borran con el CE desde 0.3.85), y
         # el 3D el último: si su clear para GR, se lleva el compute del mismo canal.
