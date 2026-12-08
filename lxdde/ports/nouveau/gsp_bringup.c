@@ -1939,12 +1939,23 @@ int lx_nouveau_3d_clear(uint64_t rt_va, unsigned width, unsigned height,
 int lx_nouveau_rt_fill(uint64_t rt_va, unsigned width, unsigned height,
                        unsigned pitch, uint32_t rgba)
 {
+    static int avisos;
+
     if (!g_ce.ready || !g_ce_verified || !rt_va || !width || !height || !pitch ||
         width > 0xffffu || height > 0xffffu || width * 4u > pitch) {
+        if (avisos++ < 8) {
+            lx_printk("nouveau-lx: relleno CE rechazado (ce=%d verif=%d stuck=%d rt=0x%llx %ux%u pitch=%u)\n",
+                      g_ce.ready, g_ce_verified, g_ce.stuck,
+                      (unsigned long long)rt_va, width, height, pitch);
+        }
         return -1;
     }
     if (gsp_ce_fill_sync(&g_ce, rt_va, pitch, width * 4u, height, rgba,
                          GSP_CE_WAIT_MS) != 0) {
+        if (avisos++ < 8) {
+            lx_printk("nouveau-lx: relleno CE falló (stuck=%d rt=0x%llx %ux%u pitch=%u)\n",
+                      g_ce.stuck, (unsigned long long)rt_va, width, height, pitch);
+        }
         return -1;
     }
     return 1;

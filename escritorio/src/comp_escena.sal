@@ -379,7 +379,9 @@ fn comp_gscen_cpu(gbuf: Int, compos: Int, clen: Int) -> Int ! io, alloc
     b = bytes_view_mem(gbuf, comp_gscen_buf_len())
     fb_w = bytes_get_u32(b, 13)
     fb_h = bytes_get_u32(b, 17)
-    pitch = bytes_get_u32(b, 21)
+    # La cabecera lleva el pitch en bytes, como la del kernel; estas funciones
+    # cuentan en píxeles (igual que `tp`, abajo).
+    pitch = bytes_get_u32(b, 21) / 4
     px = bytes_get_u32(b, 25)
     py = bytes_get_u32(b, 29)
     pw = bytes_get_u32(b, 33)

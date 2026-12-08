@@ -170,8 +170,12 @@ fn main() -> Int ! io, alloc
                 nvdisp_on = comp_scanout_rt_nvdisp(gpu_scanout_effective(ginfo))
             gw = comp_scanout_fb_w(sw, nvdisp_on)
             gh = comp_scanout_fb_h(sh, nvdisp_on)
-            gpitch = comp_scanout_fb_pitch(sw, stride, nvdisp_on)
-            clen = gpitch * gh * bpp
+            # `gpitch` en BYTES, que es lo que esperan GSCEN/GFRAM/GPRIM en el
+            # kernel; `fb_info` da el stride en píxeles. Con el stride crudo el
+            # kernel recibía 1920 por 7680, rechazaba el relleno (EIO) y el WM
+            # acababa en CPU tras un minuto de reintentos.
+            gpitch = comp_scanout_fb_pitch(sw, stride * bpp, nvdisp_on)
+            clen = gpitch * gh
             print("soso-comp: pantalla ")
             _n = print_dec(sw)
             print("x")

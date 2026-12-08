@@ -624,7 +624,7 @@ fn bajar_de_vram(va: u64, user_ptr: u64, n: usize) -> Result<u64, i64> {
     while off < n {
         let c = core::cmp::min(TROZO_SUBIDA, n - off);
         crate::lxdde::device_buf_download_at(va, off as u64, &mut tmp[..c])
-            .map_err(|()| abi::EIO)?;
+            .map_err(|()| gpu_eio(line!()))?;
         crate::task::with_current(|p| {
             let space = p.space.as_ref().ok_or(abi::EFAULT)?;
             space
@@ -684,7 +684,7 @@ fn subir_por_trozos_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result
             Ok(0)
         })?;
         crate::lxdde::device_buf_upload_at(va, dev_off + off as u64, &tmp[..c])
-            .map_err(|_| abi::EIO)?;
+            .map_err(|_| gpu_eio(line!()))?;
         off += c;
     }
     Ok(0)
@@ -863,7 +863,7 @@ fn descargar_vram_a_shadow_at(
         }
         let mut phys = alloc::vec![0u64; paginas as usize];
         for (i, slot) in phys.iter_mut().enumerate() {
-            *slot = crate::mm::virt_to_phys(page_base + (i as u64) * 4096).ok_or(abi::EIO)?;
+            *slot = crate::mm::virt_to_phys(page_base + (i as u64) * 4096).ok_or_else(|| gpu_eio(line!()))?;
         }
         crate::lxdde::device_buf_download_dma(
             rt_va,
@@ -872,7 +872,7 @@ fn descargar_vram_a_shadow_at(
             dst_off,
             c as u64,
         )
-        .map_err(|_| abi::EIO)?;
+        .map_err(|_| gpu_eio(line!()))?;
         off += c;
     }
     Ok(())
@@ -926,7 +926,7 @@ fn upload_compositor_rect_from_user(
             &tmp[..(n as u64 * row_bytes) as usize],
             row_bytes as u32,
         )
-        .map_err(|_| abi::EIO)?;
+        .map_err(|_| gpu_eio(line!()))?;
         row += n;
     }
     Ok(())
@@ -1033,7 +1033,7 @@ fn mezclar_quad_cpu(
             mezclar_fila(&mut dst[ro..ro + fila], &src[to..to + fila]);
         }
     }
-    crate::lxdde::device_buf_upload_at(rt_va, r0, rt.bytes()).map_err(|_| abi::EIO)
+    crate::lxdde::device_buf_upload_at(rt_va, r0, rt.bytes()).map_err(|_| gpu_eio(line!()))
 }
 
 #[cfg(feature = "lxdde")]
@@ -1074,7 +1074,7 @@ fn descargar_rt_rect_a_shadow(
             rh,
         )
     }
-    .map_err(|()| abi::EIO)
+    .map_err(|()| gpu_eio(line!()))
 }
 
 #[cfg(feature = "lxdde")]
@@ -1096,7 +1096,7 @@ fn present_compositor_scanout(
                     Ok(())
                 })
                 .map(|()| submit_bits(true))
-                .map_err(|_| abi::EIO);
+                .map_err(|_| gpu_eio(line!()));
             }
             return crate::drivers::fb::present_shadow_rect_after(
                 pres_x,
@@ -1112,7 +1112,7 @@ fn present_compositor_scanout(
                 },
             )
             .map(|()| submit_bits(true))
-            .map_err(|_| abi::EIO);
+            .map_err(|_| gpu_eio(line!()));
         }
         super::scanout::ScanoutBackend::Nvdisp => {
             if !crate::lxdde::nvdisp_ready() {
@@ -1121,7 +1121,7 @@ fn present_compositor_scanout(
             crate::lxdde::nvdisp_present(
                 rt_va, pitch, pres_x, pres_y, pres_w, pres_h, full_pres,
             )
-            .map_err(|_| abi::EIO)?;
+            .map_err(|_| gpu_eio(line!()))?;
             Ok(submit_bits(true))
         }
     }
@@ -1273,6 +1273,16 @@ fn soft_sqrtf(x: f32) -> f32 {
 /// comentario de esas constantes: son dos preguntas distintas.
 /// Qué comprobación de `GSCEN` rechazó el comando: con sólo EINVAL, «el
 /// compositor no presenta» no dice cuál de la docena de validaciones falla.
+fn gpu_eio(linea: u32) -> i64 {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 20 {
+        crate::klogln!("gpu: EIO en drivers/gpu.rs:{linea}");
+    }
+    abi::EIO
+}
+
+/// Qué comprobación de `GSCEN` rechazó el comando.
 fn gscen_inval(linea: u32) -> i64 {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static N: AtomicU32 = AtomicU32::new(0);
@@ -1332,7 +1342,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             if let Some(va) = rt_va {
                 return crate::lxdde::submit_3d_clear(va, w, h, pitch, rgba)
                     .map(|on_gpu| submit_bits(on_gpu))
-                    .map_err(|_| abi::EIO);
+                    .map_err(|_| gpu_eio(line!()));
             }
         }
         return Err(abi::EINVAL);
@@ -1367,7 +1377,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             if let (Some(rt), Some(tex)) = (rt_va, tex_va) {
                 return crate::lxdde::submit_3d_blit_tex(rt, rt_pitch, dx, dy, tex, tex_pitch, w, h)
                     .map(|on_gpu| submit_bits(on_gpu))
-                    .map_err(|_| abi::EIO);
+                    .map_err(|_| gpu_eio(line!()));
             }
         }
         return Err(abi::EINVAL);
@@ -1405,7 +1415,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 Ok(())
             })
             .map(|()| submit_bits(true))
-            .map_err(|_| abi::EIO);
+            .map_err(|_| gpu_eio(line!()));
         }
         #[cfg(not(feature = "lxdde"))]
         {
@@ -1446,7 +1456,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 return Err(abi::ENOTSUP);
             }
             crate::lxdde::nvdisp_present(rt_va, pitch, 0, 0, w, h, true)
-                .map_err(|_| abi::EIO)?;
+                .map_err(|_| gpu_eio(line!()))?;
             return Ok(submit_bits(true));
         }
         #[cfg(not(feature = "lxdde"))]
@@ -1479,7 +1489,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 return Err(abi::ENOTSUP);
             }
             upload_compositor_rect_from_user(tex_va, src_ptr, pitch, dx, dy, rw, rh)
-                .map_err(|_| abi::EIO)?;
+                .map_err(|_| gpu_eio(line!()))?;
             return Ok(submit_bits(true));
         }
         #[cfg(not(feature = "lxdde"))]
@@ -1673,7 +1683,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             // parado en la ROG y el escritorio esperaba 5 s por frame.
             if flags & 1 != 0 {
                 crate::lxdde::submit_rt_fill(rt_va, fb_w, fb_h, pitch, rgba)
-                    .map_err(|_| abi::EIO)?;
+                    .map_err(|_| gpu_eio(line!()))?;
             }
             for ((tex_src, dx, dy, w, h, tex_pitch), (mezcla, tex_va, sx, sy)) in
                 quads.into_iter().zip(mezclas)
@@ -1682,7 +1692,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                     mezclar_quad_cpu(rt_va, pitch, dx, dy, tex_va, tex_pitch, sx, sy, w, h)?;
                 } else {
                     crate::lxdde::submit_3d_blit_tex(rt_va, pitch, dx, dy, tex_src, tex_pitch, w, h)
-                        .map_err(|_| abi::EIO)?;
+                        .map_err(|_| gpu_eio(line!()))?;
                 }
             }
             if flags & soso_wm_proto::gscen::FLAG_NO_PRESENT != 0 {
@@ -1814,14 +1824,14 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
                 return Err(abi::ENOTSUP);
             }
             if let Some(src_len) = legacy_src_len {
-                upload_from_user(tex_h, src_ptr, src_len).map_err(|_| abi::EIO)?;
+                upload_from_user(tex_h, src_ptr, src_len).map_err(|_| gpu_eio(line!()))?;
             } else {
                 upload_compositor_rect_from_user(tex_va, src_ptr, pitch, dx, dy, rw, rh)
-                    .map_err(|_| abi::EIO)?;
+                    .map_err(|_| gpu_eio(line!()))?;
             }
             if full_damage {
                 crate::lxdde::submit_rt_fill(rt_va, fb_w, fb_h, pitch, rgba)
-                    .map_err(|_| abi::EIO)?;
+                    .map_err(|_| gpu_eio(line!()))?;
             }
             // La textura es una copia del frame entero (mismo pitch): el rectángulo
             // sucio está en (dx, dy) también en ella. Hasta 2026-12-08 se copiaba
@@ -1829,7 +1839,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             // izquierda del frame en su sitio (lo destapó la batería de la GPU).
             let tex_rect = tex_va + dy as u64 * pitch as u64 + dx as u64 * 4;
             crate::lxdde::submit_3d_blit_tex(rt_va, pitch, dx, dy, tex_rect, pitch, rw, rh)
-                .map_err(|_| abi::EIO)?;
+                .map_err(|_| gpu_eio(line!()))?;
             if gfram_flags & soso_wm_proto::gfram::FLAG_NO_PRESENT != 0 {
                 return Ok(submit_bits(true));
             }
@@ -1859,7 +1869,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             }
             false
         } else {
-            nvidia_compute::submit_saxpy(a, &x, &mut y).map_err(|_| abi::EIO)?
+            nvidia_compute::submit_saxpy(a, &x, &mut y).map_err(|_| gpu_eio(line!()))?
         };
         write_f32_buffer(&mut gpu().lock(), y_h, &y)?;
         return Ok(submit_bits(on_gpu) | y[0].to_bits() as u64);
@@ -1902,7 +1912,7 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         } else {
             let w = f32_view(&g, w_h, rows * cols)?;
             nvidia_compute::submit_matvec_f32(w, rows, cols, &x, &mut y)
-                .map_err(|_| abi::EIO)?
+                .map_err(|_| gpu_eio(line!()))?
         };
         drop(g);
         write_f32_buffer(&mut gpu().lock(), y_h, &y)?;
