@@ -1024,6 +1024,32 @@ static void iwl_mvm_send_addba_resp(struct iwl_ax211_priv *iwl, uint8_t token,
         lx_printk("iwl_mvm: ADDBA Response no salió\n");
 }
 
+/* DELBA como receptor (initiator = 0): el AP deja de agregar ese TID. */
+static void iwl_mvm_send_delba(struct iwl_ax211_priv *iwl, uint8_t tid)
+{
+    uint8_t f[40];
+    uint16_t params = (uint16_t)((unsigned)tid << 12);
+
+    fill_mgmt_hdr(f, IEEE80211_STYPE_ACTION, iwl->mac, iwl->bssid);
+    f[22] = (uint8_t)(iwl->tx_seq_ctrl & 0xffu);
+    f[23] = (uint8_t)(iwl->tx_seq_ctrl >> 8);
+    iwl->tx_seq_ctrl = (uint16_t)(iwl->tx_seq_ctrl + 0x10u);
+    f[24] = WLAN_CATEGORY_BACK;
+    f[25] = WLAN_ACTION_DELBA;
+    f[26] = (uint8_t)(params & 0xffu);
+    f[27] = (uint8_t)(params >> 8);
+    f[28] = 37; /* END_BA */
+    f[29] = 0;
+    if (iwl_mvm_tx_mgmt(iwl, f, 30) != 0)
+        lx_printk("iwl_mvm: DELBA no salió\n");
+}
+
+/* Best effort (TID 0 y 3) es donde van las descargas: siempre tiene sitio. */
+static int ba_tid_prioritario(uint8_t tid)
+{
+    return tid == 0 || tid == 3;
+}
+
 /* Ventana: la pedida (0 = la máxima), como mucho 64 y potencia de dos para que
  * `sn % win` no se pise al dar la vuelta el SN de 12 bits. */
 static uint16_t ba_win_de(uint16_t pedida)
@@ -1136,6 +1162,25 @@ void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl)
                 if (!iwl->ba_rx[i].used) {
                     b = &iwl->ba_rx[i];
                     break;
+                }
+            }
+            /* Sin hueco: en la ROG el AP abre antes las de TID 5 y 6 (poco
+             * tráfico) y la de TID 0, la de las descargas, se quedaba fuera.
+             * Una petición best effort echa a una sesión que no lo sea. */
+            if (!b && ba_tid_prioritario(tid)) {
+                for (i = 0; i < IWL_BA_RX_MAX; i++) {
+                    struct iwl_ba_rx *v = &iwl->ba_rx[i];
+
+                    if (v->used && v->active && !ba_tid_prioritario(v->tid)) {
+                        uint8_t vtid = v->tid;
+
+                        iwl_mvm_ba_close(iwl, v);
+                        iwl_mvm_send_delba(iwl, vtid);
+                        lx_printk("iwl_mvm: Block Ack RX TID %u cerrado para dar sitio al TID %u\n",
+                                  (unsigned)vtid, (unsigned)tid);
+                        b = v;
+                        break;
+                    }
                 }
             }
             if (!b)

@@ -30,7 +30,7 @@ struct tx_rec {
     uint8_t payload[256];
 };
 
-static struct tx_rec g_tx[4];
+static struct tx_rec g_tx[8];
 static int g_tx_n;
 static const uint16_t g_mock_mgmt_qid = 5u;
 static const uint16_t g_mock_data_qid = 6u;
@@ -1465,6 +1465,47 @@ static int test_block_ack(void)
         }
     }
     iwl->fw_capa[IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT / 32u] = 0;
+    g_tx_n = 3;
+
+    /* Huecos llenos con TID 6 y 5: el TID 0 echa a uno (DELBA) y el 4 no. */
+    iwl_mvm_ba_reset(iwl);
+    {
+        static const uint8_t tids[3] = { 6, 5, 0 };
+        uint8_t ok[4] = { ADD_STA_SUCCESS, 0x80, 0, 0 };
+        const uint8_t *h;
+        int k;
+
+        g_tx_n = 0;
+        for (k = 0; k < 3; k++) {
+            back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ,
+                        (uint16_t)((1u << 1) | ((unsigned)tids[k] << 2) | (64u << 6)), 10);
+            iwl_mvm_rx_mlme_frame(iwl, f, 33);
+            iwl_mvm_ba_poll(iwl);
+            if (k == 2)
+                iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, ok, 4); /* la baja */
+            ok[1] = (uint8_t)(0x80 | k);
+            iwl_mvm_ba_cmd_resp(iwl, LEGACY_GROUP, ADD_STA, ok, 4);
+            iwl_mvm_ba_poll(iwl);
+        }
+        /* g_tx: resp 6, resp 5, DELBA 6, resp 0 */
+        h = g_tx[2].payload + sizeof(struct iwl_tx_cmd_gen2);
+        if (g_tx_n != 4 || h[24] != WLAN_CATEGORY_BACK || h[25] != WLAN_ACTION_DELBA ||
+            (h[27] >> 4) != 6 || addba_resp(3, &status, &params) != 0 || status != 0 ||
+            !iwl->ba_rx[0].active || iwl->ba_rx[0].tid != 0 || iwl->ba_rx[1].tid != 5) {
+            fprintf(stderr, "BA: el TID 0 no desalojó al 6 (n=%d)\n", g_tx_n);
+            return 1;
+        }
+        back_action(f, sta, ap, WLAN_ACTION_ADDBA_REQ,
+                    (uint16_t)((1u << 1) | (4u << 2) | (64u << 6)), 10);
+        iwl_mvm_rx_mlme_frame(iwl, f, 33);
+        iwl_mvm_ba_poll(iwl);
+        if (addba_resp(4, &status, &params) != 0 || status != WLAN_STATUS_REQUEST_DECLINED ||
+            iwl->ba_rx[1].tid != 5) {
+            fprintf(stderr, "BA: un TID no best effort desalojó a otro\n");
+            return 1;
+        }
+    }
+    iwl_mvm_ba_reset(iwl);
     g_tx_n = 3;
 
     /* Sin HT no hay Block Ack. */
