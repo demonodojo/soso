@@ -201,6 +201,10 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(2).collect();
             release::run(&args);
         }
+        "placa-kernel" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            release::placa_kernel(&args);
+        }
         "forja-out" => {
             forja_out();
         }
@@ -220,7 +224,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-update | test-resize | check | memcheck | release | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }

@@ -4,7 +4,7 @@
 #
 #   soso-gpu-prueba             todas las pruebas
 #   soso-gpu-prueba --rapido    sin las matrices grandes (segundos, no minutos)
-#   soso-gpu-prueba --sin-3d    sin el clear 3D (un 3D que cuelga GR se lleva el compute)
+#   soso-gpu-prueba --sin-3d    sin el clear 3D (GCLR3; un 3D que cuelga GR se lleva el compute)
 #
 # Cada línea empieza por `PRUEBA <nombre> OK|FALLO|SALTA` o `MEDIDA <nombre>`; el
 # guion `scripts/placa-gpu-prueba.sh` la lanza por SSH y junta el log del kernel.
@@ -1251,15 +1251,134 @@ fn prueba_gfram(cont: Int) -> Int ! io, alloc
         _f1 = gpu_free(tex)
     0
 
-fn prueba_escritorio(cont: Int, info: Int) -> Int ! io, alloc
+# Lee `n` píxeles del RT y los compara con `esp` (`ancho` para dar la posición).
+fn rt_comparar_n(rt: Int, esp: Int, ancho: Int, n: Int) -> String ! io, alloc
+    leido = bloque(n * 4)
+    vl = vista(leido, n * 4)
+    ve = vista(esp, n * 4)
+    _z = bytes_fill_u32(vl, 0, n, 0)
+    rr = gpu_read(rt, leido, n * 4)
+    if rr < 0
+        d"gpu_read=" + int_to_str(rr)
+    else
+        malos = 0
+        primero = 0 - 1
+        i = 0
+        while i < n
+            if bytes_get_u32(vl, i * 4) != bytes_get_u32(ve, i * 4)
+                if primero < 0
+                    primero = i
+                malos = malos + 1
+            i = i + 1
+        if malos == 0
+            d""
+        else
+            int_to_str(malos) + d" píxeles distintos; primero (" + int_to_str(primero % ancho) + d"," + int_to_str(primero / ancho) + d") = " + hex(bytes_get_u32(vl, primero * 4)) + d" esperaba " + hex(bytes_get_u32(ve, primero * 4))
+
+# Lo mismo que manda `soso-comp` con la pantalla de verdad: el clear 3D de 64x64 pasaba
+# en la ROG y el de 1920x1080 colgaba GR (0.3.84). GFRAM de frame entero (borra el RT y
+# copia la textura) y GSCEN con borrado y sin quads, al tamaño del framebuffer.
+fn prueba_pantalla(cont: Int, ts: Int) -> Int ! io, alloc
+    nombre = d"escritorio-pantalla"
+    fbi = bloque(32)
+    vf = vista(fbi, 32)
+    _z = bytes_fill(vf, 0, 32, 0)
+    rf = syscall(62, fbi, 0, 0, 0, 0, 0)
+    w = bytes_get_u32(vf, 4)
+    h = bytes_get_u32(vf, 8)
+    if rf < 0
+        saltar(nombre, d"fb_info=" + int_to_str(rf))
+    elsif w == 0
+        saltar(nombre, d"sin framebuffer")
+    else
+        n = w * h
+        len = n * 4
+        pitch = w * 4
+        tam = int_to_str(w) + d"x" + int_to_str(h)
+        rt = gpu_alloc_vram(len)
+        tex = gpu_alloc_vram(len)
+        if rt < 0
+            _a = informar(cont, nombre, 0, d"gpu_alloc_vram rt=" + int_to_str(rt))
+        elsif tex < 0
+            _b = informar(cont, nombre, 0, d"gpu_alloc_vram tex=" + int_to_str(tex))
+        else
+            src = bloque(len)
+            vs = vista(src, len)
+            _f = bytes_fill_u32(vs, 0, n, 4279312947)
+            # Marcas en las cuatro esquinas: un clear o un blit que no llegue al final
+            # del RT se ve aquí.
+            _m0 = bytes_set_u32(vs, 0, 4294901760)
+            _m1 = bytes_set_u32(vs, (w - 1) * 4, 4278255360)
+            _m2 = bytes_set_u32(vs, (n - w) * 4, 4278190335)
+            _m3 = bytes_set_u32(vs, (n - 1) * 4, 4294967295)
+            cmd = bloque(72)
+            vc = vista(cmd, 72)
+            _c0 = bytes_fill(vc, 0, 72, 0)
+            _c1 = str_bytes_copy(vc, 0, d"GFRAM")
+            _c2 = bytes_set_i64(vc, 5, rt)
+            _c3 = bytes_set_i64(vc, 13, tex)
+            _c4 = bytes_set_i64(vc, 21, src)
+            _c5 = bytes_set_u32(vc, 29, w)
+            _c6 = bytes_set_u32(vc, 33, h)
+            _c7 = bytes_set_u32(vc, 37, pitch)
+            _c8 = bytes_set_u32(vc, 49, w)
+            _c9 = bytes_set_u32(vc, 53, h)
+            _ca = bytes_set_u32(vc, 57, opaco())
+            _cb = bytes_set_u32(vc, 61, 2)
+            t0 = ahora_ns(ts)
+            r1 = gpu_submit(cmd, 65)
+            t1 = ahora_ns(ts)
+            if r1 < 0
+                _d = informar(cont, nombre, 0, d"GFRAM " + tam + d"=" + int_to_str(r1) + d" en " + int_to_str((t1 - t0) / 1000000) + d" ms")
+            else
+                d1 = rt_comparar_n(rt, src, w, n)
+                if str_len(d1) != 0
+                    _e = informar(cont, nombre, 0, d"GFRAM " + tam + d": " + d1)
+                else
+                    largo = 53
+                    sc = bloque(largo)
+                    vg = vista(sc, largo)
+                    _g0 = bytes_fill(vg, 0, largo, 0)
+                    _g1 = str_bytes_copy(vg, 0, d"GSCEN")
+                    _g2 = bytes_set_i64(vg, 5, rt)
+                    _g3 = bytes_set_u32(vg, 13, w)
+                    _g4 = bytes_set_u32(vg, 17, h)
+                    _g5 = bytes_set_u32(vg, 21, pitch)
+                    _g6 = bytes_set_u32(vg, 33, w)
+                    _g7 = bytes_set_u32(vg, 37, h)
+                    _g8 = bytes_set_u32(vg, 41, 1 | 2)
+                    _g9 = bytes_set_u32(vg, 45, 4280295456)
+                    _ga = bytes_set_u8(vg, 49, 0)
+                    t2 = ahora_ns(ts)
+                    r2 = gpu_submit(sc, largo)
+                    t3 = ahora_ns(ts)
+                    if r2 < 0
+                        _h = informar(cont, nombre, 0, d"GSCEN borrado " + tam + d"=" + int_to_str(r2) + d" en " + int_to_str((t3 - t2) / 1000000) + d" ms")
+                    else
+                        esp = bloque(len)
+                        _x = bytes_fill_u32(vista(esp, len), 0, n, 4280295456)
+                        d2 = rt_comparar_n(rt, esp, w, n)
+                        if str_len(d2) != 0
+                            _i = informar(cont, nombre, 0, d"GSCEN borrado " + tam + d": " + d2)
+                        else
+                            _j = informar(cont, nombre, 1, d"GFRAM y borrado GSCEN a " + tam + d" igual (" + int_to_str((t1 - t0) / 1000) + d" us, " + int_to_str((t3 - t2) / 1000) + d" us)")
+        if rt >= 0
+            _f0 = gpu_free(rt)
+        if tex >= 0
+            _f1 = gpu_free(tex)
+        0
+
+fn prueba_escritorio(cont: Int, ts: Int, info: Int) -> Int ! io, alloc
     if bytes_get_u8(vista(info, 104), 4) == 0
         _a = saltar(d"escritorio-gprim", d"gfx3d=0: el compositor pinta en CPU")
         _b = saltar(d"escritorio-gscen", d"gfx3d=0: el compositor pinta en CPU")
-        saltar(d"escritorio-gfram", d"gfx3d=0: el compositor pinta en CPU")
+        _c = saltar(d"escritorio-gfram", d"gfx3d=0: el compositor pinta en CPU")
+        saltar(d"escritorio-pantalla", d"gfx3d=0: el compositor pinta en CPU")
     else
         _g = prueba_gprim(cont)
         _s = prueba_gscen(cont)
-        prueba_gfram(cont)
+        _f = prueba_gfram(cont)
+        prueba_pantalla(cont, ts)
 
 # ---------------------------------------------------------------- main
 
@@ -1306,14 +1425,13 @@ fn main() -> Int ! io, alloc
             _j2 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 17408, 5120, 5)
             _j3 = prueba_iq(cont, ts, info, dtype_iq3s(), 17408, 5120, 5)
         _l = prueba_lote(cont, ts, info)
-        # El 3D va el último: si su clear para GR, se lleva el compute del mismo canal.
-        # Detrás, lo que manda el escritorio (GSCEN y GFRAM también borran con el 3D).
+        # Lo que manda el escritorio (GSCEN/GFRAM borran con el CE desde 0.3.85), y
+        # el 3D el último: si su clear para GR, se lleva el compute del mismo canal.
+        _w = prueba_escritorio(cont, ts, info)
         if sin3d == 0
             _t = prueba_3d(cont, ts, info)
-            _w = prueba_escritorio(cont, info)
         else
             _s = saltar(d"clear-3d", d"--sin-3d")
-            _s2 = saltar(d"escritorio", d"--sin-3d")
         pruebas = bytes_get_i64(vc, 0)
         fallos = bytes_get_i64(vc, 8)
         _r = out(d"soso-gpu-prueba: " + int_to_str(pruebas) + d" pruebas, " + int_to_str(fallos) + d" fallos\n")

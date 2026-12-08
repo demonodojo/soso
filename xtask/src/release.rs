@@ -551,3 +551,66 @@ mod tests {
         assert_eq!(ruta_porcelain(""), None);
     }
 }
+
+/// `cargo xtask placa-kernel [--base MANIFEST]`: un kernel de prueba para una
+/// placa ya instalada, sin publicar release.
+///
+/// Compila el kernel con el perfil de la release y escribe en
+/// `target/placa-kernel/` ese kernel y el manifiesto de la versión instalada
+/// (`--base`, por defecto `target/release-soso/v<VERSION>/manifest.txt`) con la
+/// línea `kernel` cambiada. Como los ficheros del rootfs son los de la placa,
+/// `soso-update aplicar --local` no necesita el `rootfs.pack` (793 MB): sólo
+/// lee del pack los tramos de ficheros que cambian, y no cambia ninguno. Lo
+/// demás —transacción, vuelta atrás si no arranca— es el camino de siempre.
+/// `scripts/placa-kernel.sh` lo sube por SSH y lo aplica.
+pub fn placa_kernel(args: &[String]) {
+    let root = crate::project_root();
+    let ver = version::read_version(&root);
+    let mut base = root.join(format!("target/release-soso/v{ver}/manifest.txt"));
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--base" && i + 1 < args.len() {
+            base = std::path::PathBuf::from(&args[i + 1]);
+            i += 1;
+        }
+        i += 1;
+    }
+    let base_text = std::fs::read_to_string(&base).unwrap_or_else(|e| {
+        eprintln!(
+            "placa-kernel: no puedo leer {} ({e}); bájalo con `gh release download v<VERSIÓN> -p manifest.txt`",
+            base.display()
+        );
+        exit(1);
+    });
+    let mut man = Manifest::parse(&base_text).unwrap_or_else(|e| {
+        eprintln!("placa-kernel: manifiesto base ilegible: {e}");
+        exit(1);
+    });
+
+    let (profile, _) = live_profile();
+    let _ = crate::build_image_with_profile(&profile, true);
+
+    let out_dir = root.join("target/placa-kernel");
+    std::fs::create_dir_all(&out_dir).expect("placa-kernel dir");
+    let kernel_dst = out_dir.join("kernel-x86_64");
+    std::fs::copy(root.join("target/kernel/x86_64-soso/debug/kernel"), &kernel_dst)
+        .expect("copiar kernel");
+    strip_kernel(&kernel_dst);
+    let kernel_bytes = std::fs::read(&kernel_dst).expect("leer kernel");
+
+    // El build distingue la prueba de la release en `soso-update estado`, y
+    // así la siguiente release de verdad se ofrece como nueva.
+    man.build = format!("{}-k", version::git_build(&root));
+    man.kernel_hash = hex_sha256(&kernel_bytes);
+    man.kernel_size = kernel_bytes.len() as u64;
+    let text = man.format();
+    if let Err(e) = Manifest::parse(&text).map_err(|e| e.to_string()).and_then(|m| {
+        m.validate().map_err(|e| e.to_string())
+    }) {
+        eprintln!("placa-kernel: el cliente no aceptaría el manifiesto: {e}");
+        exit(1);
+    }
+    std::fs::write(out_dir.join("manifest.txt"), &text).expect("manifest.txt");
+    println!("placa-kernel: {} sobre la base {}", out_dir.display(), base.display());
+    println!("  kernel-x86_64 ({} B, build {})", kernel_bytes.len(), man.build);
+}
