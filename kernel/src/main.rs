@@ -212,6 +212,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let modes = lxdde_modes();
         if !modes.is_off() {
             lxdde::init(modes);
+            // La línea del arranque sale antes de la GPU y no puede saber si hay
+            // head de NVDisplay; ésta es la que vale para el escritorio.
+            drivers::scanout::boot_log();
         }
         // Sin la feature de GPU (perfil Steam Deck: lxdde sólo para el WiFi) no existe el
         // módulo `nvidia_probe`.

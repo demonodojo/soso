@@ -84,9 +84,15 @@ sin copia CE→shadow cuando el backend efectivo es NVDisplay. Tile daño: `gsp_
 
 | Build / runtime | Efecto |
 |-----------------|--------|
-| `SOSO_SCANOUT=auto` (default) | NVDisplay si `nvdisp_ready()`; si no, GOP |
+| `SOSO_SCANOUT=auto` (default) | GOP si lo hay; NVDisplay sólo sin GOP (el head no tiene canal disp/SOR: no se ve) |
 | `SOSO_SCANOUT=gop` | Fuerza F1; `GNVD` → ENOTSUP |
 | `SOSO_SCANOUT=nvdisp` | Fuerza HDMI; falla si no hay head |
+
+**Gotcha (2026-12-08, ROG):** `auto` elegía NVDisplay en cuanto `nvdisp_ready()`
+(timings de head0 aceptados por el PRI), y soso-comp sacaba una escena de 640x480
+que soso-wm rechaza contra la pantalla de 1920x1080: `compongo en CPU`. La línea
+`scanout:` del arranque sale **antes** de lxdde y decía `effective=gop`; ahora se
+repite tras la GPU. Síntoma: `soso-comp: … escena 640x480 nvdisp=1` en kernel.log.
 
 `GpuInfo._pad`: `[0]` gfx3d, `[1]` scanout_nvdisp, `[2]` scanout_gop, `[3]` backend efectivo
 (`GPU_SCANOUT_EFFECTIVE_*` en `soso-abi`). Arranque: línea `scanout: policy=…`.

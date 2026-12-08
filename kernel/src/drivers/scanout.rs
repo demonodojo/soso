@@ -60,11 +60,19 @@ pub fn effective_backend() -> Result<ScanoutBackend, i64> {
                 Err(abi::ENOTSUP)
             }
         }
+        // `nvdisp_ready()` sólo dice que el PRI aceptó los timings de head0 y que
+        // hay un patrón en VRAM: falta el canal de display y el SOR entrenado, o
+        // sea que nada sale por ningún conector. Elegirlo con GOP presente dejaba
+        // al compositor con una escena de 640x480 que el WM rechaza (pantalla de
+        // 1920x1080 en la ROG) y el escritorio entero componía en CPU; y de haber
+        // enganchado, habría presentado en un head que no se ve. Mientras no
+        // exista el canal, GOP manda y NVDisplay queda para `SOSO_SCANOUT=nvdisp`
+        // o para una máquina sin GOP.
         ScanoutPolicy::Auto => {
-            if nvdisp_capable() {
-                Ok(ScanoutBackend::Nvdisp)
-            } else if gop_capable() {
+            if gop_capable() {
                 Ok(ScanoutBackend::Gop)
+            } else if nvdisp_capable() {
+                Ok(ScanoutBackend::Nvdisp)
             } else {
                 Err(abi::ENOSYS)
             }
@@ -99,12 +107,10 @@ pub fn boot_log() {
         Ok(ScanoutBackend::Nvdisp) => "nvdisp",
         Err(_) => "none",
     };
-    let mode_s = if nvdisp_capable() {
-        "nvdisp_head=640x480@60"
-    } else if gop_capable() {
-        "gop_console"
-    } else {
-        "-"
+    let mode_s = match effective_backend() {
+        Ok(ScanoutBackend::Nvdisp) => "nvdisp_head=640x480@60",
+        Ok(ScanoutBackend::Gop) => "gop_console",
+        Err(_) => "-",
     };
     crate::klogln!(
         "scanout: policy={pol_s} gop={} nvdisp={} effective={backend} mode={mode_s}",
