@@ -296,6 +296,41 @@ struct iwl_ax211_priv {
     /* Próximo seq_ctrl de datos no QoS (mac80211 `sdata->sequence_number`):
      * el TX CMD gen2/gen3 no pide al firmware que lo ponga. */
     uint16_t tx_seq_ctrl;
+    /* 802.11n de esta asociación, decidido con el beacon de la BSS elegida
+     * (`iwl_mvm_assoc_prepare`). `qos`: WMM, los datos salen como QoS Data
+     * TID 0. `ht`: HT Capabilities en la Assoc Request y TLC en modo HT. */
+    uint8_t qos;
+    uint8_t ht;
+    /* seq_ctrl de QoS Data TID 0: espacio de secuencia propio por TID. */
+    uint16_t tx_seq_tid0;
+    uint8_t ht_mcs[2];
+    uint8_t ht_cap;
+    /* TLC/LQ aceptado: los datos dejan la tasa fija (CMD_RATE) y la elige el
+     * firmware. EAPOL sigue a tasa mínima, como mac80211 (USE_MINRATE). */
+    uint8_t tlc_ok;
+    /* Block Ack de recepción (A-MPDU del AP). La petición llega en el RX y se
+     * atiende en `iwl_mvm_ba_poll`, fuera del drenaje: hace falta un ADD_STA
+     * síncrono antes de contestar. */
+    uint8_t ba_req_pend;
+    uint8_t ba_req_token;
+    uint16_t ba_req_params;
+    uint16_t ba_req_timeout;
+    uint16_t ba_req_ssn;
+    uint8_t ba_del_pend;
+    uint8_t ba_del_tid;
+    uint8_t ba_tids;
+    uint8_t ba_win[8];
+    uint32_t ba_sessions;
+    /* Primer MPDU con BAID válido de cada sesión: confirma que el ADD_STA
+     * (asíncrono) la abrió. Bit por TID. */
+    uint8_t ba_seen;
+    uint32_t ba_declined;
+    /* Duplicados (Linux `iwl_mvm_is_dup`): último seq_ctrl por TID, 8 = no QoS;
+     * bit i de `rx_seq_valid` = hay uno guardado. */
+    uint16_t rx_last_seq[9];
+    uint16_t rx_seq_valid;
+    uint32_t rx_dup_drop;
+    uint32_t rx_oldsn_drop;
     /* IP que no cupo en `rx_pend` (no debería: el drenaje para antes) y EAPOL
      * descartado con su cola llena. */
     uint32_t rxq_full_drop;

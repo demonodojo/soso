@@ -581,6 +581,149 @@ static void test_tx_eapol_cmd(void)
     }
 }
 
+/* --- 802.11n: QoS Data, relleno, duplicados y Block Ack ---------------- */
+
+/* MPDU QoS Data FromDS protegida, con el relleno de 2 B que el firmware mete
+ * tras cabecera+IV cuando la cabecera mide 26 B. */
+static unsigned qos_mpdu(uint8_t *f, uint16_t seq, int retry, int pad,
+                         const uint8_t *carga, unsigned n)
+{
+    unsigned off = 26;
+
+    memset(f, 0, 26);
+    f[0] = 0x88;
+    f[1] = 0x42 | (retry ? 0x08 : 0);
+    memcpy(f + 4, STA_MAC, 6);
+    memcpy(f + 10, AP_MAC, 6);
+    memcpy(f + 16, PEER_MAC, 6);
+    f[22] = (uint8_t)(seq & 0xff);
+    f[23] = (uint8_t)(seq >> 8);
+    memset(f + off, 0, 8);
+    off += 8;
+    if (pad) {
+        f[off++] = 0xee;
+        f[off++] = 0xee;
+    }
+    memcpy(f + off, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8);
+    off += 8;
+    memcpy(f + off, carga, n);
+    return off + n;
+}
+
+static unsigned qos_pkt(uint8_t *pkt, const uint8_t *f, unsigned flen, int pad,
+                        uint32_t reorder)
+{
+    uint32_t ok = IWL_RX_MPDU_STATUS_SEC_CCM | IWL_RX_MPDU_STATUS_DECRYPTED |
+                  IWL_RX_MPDU_STATUS_MIC_OK;
+    unsigned n = iwl_test_rx_packet(pkt, 0, f, flen, ok);
+
+    if (pad)
+        pkt[8 + 3] |= IWL_RX_MPDU_MFLG2_PAD;
+    memcpy(pkt + 8 + 16, &reorder, 4);
+    return n;
+}
+
+static void test_80211n(void)
+{
+    struct iwl_ax211_priv iwl;
+    uint8_t eth[128];
+    uint8_t out[IWL_MAX_ETH_FRAME + 32];
+    uint8_t frame[256];
+    uint8_t pkt[512];
+    const uint8_t carga[6] = { 9, 8, 7, 6, 5, 4 };
+    const uint32_t sin_ba = (uint32_t)IWL_RX_REORDER_DATA_INVALID_BAID << 24;
+    unsigned flen;
+    unsigned n;
+    unsigned i;
+
+    /* TX: QoS Data TID 0 con cabecera de 26 B. */
+    priv_init(&iwl, 0);
+    iwl.qos = 1;
+    memcpy(eth, PEER_MAC, 6);
+    memcpy(eth + 6, STA_MAC, 6);
+    eth[12] = 0x08;
+    eth[13] = 0x00;
+    for (i = 14; i < sizeof(eth); i++)
+        eth[i] = (uint8_t)i;
+    n = (unsigned)iwl_mvm_eth_to_80211(&iwl, eth, 60, out, (int)sizeof(out));
+    check(n == 60 + 20 && out[0] == 0x88 && out[1] == 0x01 &&
+              out[24] == 0 && out[25] == 0 && out[26] == 0xaa && out[33] == 0x00,
+          "QoS: QoS Data TID 0, cabecera de 26 B y SNAP detrás");
+
+    /* TX CMD: relleno de 2 B, bit PAD, tasa del TLC salvo EAPOL. */
+    iwl.alive = 1;
+    iwl.associated = 1;
+    iwl.tlc_ok = 1;
+    iwl.data_txq_ready = 1;
+    iwl.data_txq_id = 6;
+    check(iwl_mvm_tx_8023(&iwl, eth, 100) == 0 && iwl_mvm_tx_8023(&iwl, eth, 100) == 0,
+          "QoS: dos tramas IP aceptadas");
+    {
+        const struct iwl_tx_cmd_gen2 *cmd =
+            (const struct iwl_tx_cmd_gen2 *)((const uint8_t *)iwl.data_body_cpu +
+                                             sizeof(struct iwl_cmd_header));
+        const uint8_t *h = (const uint8_t *)cmd + sizeof(*cmd);
+        const uint8_t *h2 = h + IWL_MGMT_TX_SLOT_SIZE;
+
+        check(cmd->offload_assist == (uint16_t)((13u << TX_CMD_OFFLD_MH_SIZE) |
+                                                (1u << TX_CMD_OFFLD_PAD)),
+              "QoS: offload_assist MH_SIZE=13 y PAD");
+        check(cmd->len == 100 + 20, "QoS: len sin el relleno");
+        check(h[26] == 0 && h[27] == 0 && h[28] == 0xaa && h[29] == 0xaa,
+              "QoS: 2 B de relleno entre la cabecera y el SNAP");
+        check((cmd->flags & IWL_TX_FLAGS_CMD_RATE) == 0,
+              "con TLC, los datos IP no fijan la tasa");
+        check(h[22] == 0x00 && h2[22] == 0x10 && iwl.tx_seq_ctrl == 0,
+              "QoS: seq_ctrl propio del TID 0");
+    }
+    eth[12] = 0x88;
+    eth[13] = 0x8e;
+    check(iwl_mvm_tx_8023(&iwl, eth, 100) == 0, "QoS: EAPOL aceptado");
+    {
+        const struct iwl_tx_cmd_gen2 *cmd =
+            (const struct iwl_tx_cmd_gen2 *)((const uint8_t *)iwl.data_body_cpu +
+                                             2u * IWL_MGMT_TX_SLOT_SIZE +
+                                             sizeof(struct iwl_cmd_header));
+
+        check((cmd->flags & IWL_TX_FLAGS_CMD_RATE) != 0,
+              "EAPOL sigue a tasa fija aunque haya TLC");
+    }
+
+    /* RX: relleno tras cabecera+IV. */
+    priv_init(&iwl, 0);
+    iwl.associated = 1;
+    iwl.keys_installed = 1;
+    g_data_rx = 0;
+    flen = qos_mpdu(frame, 0x0010, 0, 1, carga, 6);
+    n = qos_pkt(pkt, frame, flen, 1, sin_ba);
+    handle_gen2_rx(&iwl, pkt, n);
+    check(g_data_rx == 1 && g_last_data_len == 14 + 6 &&
+              g_last_data[12] == 0x08 && g_last_data[13] == 0x00 &&
+              memcmp(g_last_data + 14, carga, 6) == 0,
+          "RX QoS con MFLG2_PAD: se saltan los 2 B de relleno");
+
+    /* Duplicados: el reintento del mismo seq se tira; otro seq no. */
+    flen = qos_mpdu(frame, 0x0010, 1, 1, carga, 6);
+    n = qos_pkt(pkt, frame, flen, 1, sin_ba);
+    handle_gen2_rx(&iwl, pkt, n);
+    check(g_data_rx == 1 && iwl.rx_dup_drop == 1, "reintento con el mismo seq: duplicado");
+    flen = qos_mpdu(frame, 0x0020, 1, 1, carga, 6);
+    n = qos_pkt(pkt, frame, flen, 1, sin_ba);
+    handle_gen2_rx(&iwl, pkt, n);
+    check(g_data_rx == 2, "reintento de un seq nuevo: se entrega");
+
+    /* Block Ack: SN viejo fuera; el primero con BAID confirma la sesión. */
+    iwl.ba_tids = 1;
+    flen = qos_mpdu(frame, 0x0030, 0, 1, carga, 6);
+    n = qos_pkt(pkt, frame, flen, 1, (3u << 24) | IWL_RX_MPDU_REORDER_BA_OLD_SN);
+    handle_gen2_rx(&iwl, pkt, n);
+    check(g_data_rx == 2 && iwl.rx_oldsn_drop == 1, "Block Ack: SN viejo se descarta");
+    flen = qos_mpdu(frame, 0x0040, 0, 1, carga, 6);
+    n = qos_pkt(pkt, frame, flen, 1, 3u << 24);
+    handle_gen2_rx(&iwl, pkt, n);
+    check(g_data_rx == 3 && (iwl.ba_seen & 1u), "Block Ack: BAID válido marca la sesión");
+}
+
 static void test_closed_rb_wrap(void)
 {
     struct iwl_ax211_priv iwl;
@@ -633,6 +776,7 @@ int main(void)
     test_tx_conversion();
     test_tx_ring();
     test_tx_eapol_cmd();
+    test_80211n();
     puts(fails ? "contratos de formato: FALLOS" :
                  "contratos de formato y conversión OK (no acredita hardware)");
     return fails ? 1 : 0;

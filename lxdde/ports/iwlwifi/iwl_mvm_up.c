@@ -204,6 +204,13 @@ int iwl_mvm_mld_link_beacon_timing(struct iwl_ax211_priv *iwl)
     cmd.mac_id = iwl_cpu_to_le32((uint32_t)iwl->scan_mac_id);
     cmd.phy_id = iwl_cpu_to_le32(0);
     cmd.modify_mask = iwl_cpu_to_le32(LINK_CONTEXT_MODIFY_BEACON_TIMING);
+    /* Linux `iwl_mvm_set_fw_qos_params`: con WMM, EDCA; con HT, TGN. */
+    if (iwl->qos) {
+        cmd.modify_mask |= iwl_cpu_to_le32(LINK_CONTEXT_MODIFY_QOS_PARAMS);
+        iwl_mvm_mac_qos_defaults(cmd.ac);
+        cmd.qos_flags = iwl_cpu_to_le32(MAC_QOS_FLG_UPDATE_EDCA |
+                                        (iwl->ht ? MAC_QOS_FLG_TGN : 0u));
+    }
     cmd.bi = iwl_cpu_to_le32(bi);
     cmd.dtim_interval = iwl_cpu_to_le32(bi * (uint32_t)iwl->dtim_period);
     memcpy(cmd.local_link_addr, iwl->mac, 6);

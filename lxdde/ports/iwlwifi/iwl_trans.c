@@ -818,7 +818,38 @@ static void parse_rx_mpdu(struct iwl_ax211_priv *iwl, const uint8_t *data, int l
      * que ni EAPOL ni IP salían nunca del driver. */
     if (iwl->associated) {
         uint8_t eth[IWL_MAX_ETH_FRAME];
-        int n = iwl_mvm_rx_to_eth(iwl, frame, flen, status, eth, (int)sizeof(eth));
+        int pad = (data[3] & IWL_RX_MPDU_MFLG2_PAD) ? 2 : 0;
+        uint32_t reorder = (uint32_t)data[16] | ((uint32_t)data[17] << 8) |
+                           ((uint32_t)data[18] << 16) | ((uint32_t)data[19] << 24);
+        uint32_t baid = (reorder & IWL_RX_MPDU_REORDER_BAID_MASK) >>
+                        IWL_RX_MPDU_REORDER_BAID_SHIFT;
+        int n;
+
+        if (iwl->ba_tids && baid != IWL_RX_REORDER_DATA_INVALID_BAID && flen >= 26) {
+            uint16_t fc = (uint16_t)frame[0] | ((uint16_t)frame[1] << 8);
+
+            /* Sesión de Block Ack: lo de SN anterior a la ventana ya se
+             * entregó o se dio por perdido (rxmq.c `iwl_mvm_reorder`). */
+            if (reorder & IWL_RX_MPDU_REORDER_BA_OLD_SN) {
+                iwl->rx_oldsn_drop++;
+                return;
+            }
+            if ((fc & 0x008cu) == 0x0088u) {
+                unsigned tid = frame[iwl_80211_hdrlen(fc) - 2 -
+                                     ((fc & 0x8000u) ? 4 : 0)] & 7u;
+
+                if ((iwl->ba_tids & (1u << tid)) && !(iwl->ba_seen & (1u << tid))) {
+                    iwl->ba_seen |= (uint8_t)(1u << tid);
+                    lx_printk("iwl_mvm: Block Ack RX TID %u activo (BAID %u)\n",
+                              tid, (unsigned)baid);
+                }
+            }
+        }
+        if (iwl_mvm_rx_is_dup(iwl, frame, flen)) {
+            iwl->rx_dup_drop++;
+            return;
+        }
+        n = iwl_mvm_rx_to_eth_pad(iwl, frame, flen, status, pad, eth, (int)sizeof(eth));
 
         if (n > 0)
             deliver_eth(iwl, eth, n);

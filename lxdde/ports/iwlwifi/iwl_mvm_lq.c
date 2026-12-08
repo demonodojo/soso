@@ -13,6 +13,7 @@ extern void *memset(void *dst, int c, unsigned long n);
 
 #define IWL_TLC_MNG_CH_WIDTH_20MHZ     0
 #define IWL_TLC_MNG_MODE_CCK             0
+#define IWL_TLC_MNG_MODE_HT              1
 #define IWL_TLC_MNG_CHAIN_A_MSK          (1u << 0)
 #define IWL_TLC_MNG_CHAIN_B_MSK          (1u << 1)
 #define IWL_TLC_NSS_MAX                  2
@@ -110,6 +111,17 @@ static int iwl_mvm_send_tlc_config_ap(struct iwl_ax211_priv *iwl)
      * 4–11 OFDM (6 … 54). Era 0x15f —1, 2, 5,5, 11, 6, 12 y 24—: sin 36–54 al
      * enviar, y con CCK en 5 GHz, donde no existe. */
     cfg.non_ht_rates = iwl_cpu_to_le16(iwl->channel >= 36 ? 0xff0u : 0xfffu);
+    /* rs-fw.c `rs_fw_set_supp_rates`: en HT, los MCS que el AP dice recibir
+     * por flujo (rx_mask[0] y [1]); el segundo sólo con dos cadenas de TX.
+     * SGI si el AP lo anuncia (`rs_fw_sgi_cw_support`). */
+    if (iwl->ht) {
+        cfg.mode = IWL_TLC_MNG_MODE_HT;
+        cfg.ht_rates[0][0] = iwl_cpu_to_le16(iwl->ht_mcs[0]);
+        if ((ant & 3u) == 3u)
+            cfg.ht_rates[1][0] = iwl_cpu_to_le16(iwl->ht_mcs[1]);
+        if (iwl->ht_cap & IWL_HT_CAP_SGI_20)
+            cfg.sgi_ch_width_supp = (uint8_t)(1u << IWL_TLC_MNG_CH_WIDTH_20MHZ);
+    }
     return iwl_trans_send_cmd_async(iwl, DATA_PATH_GROUP, TLC_MNG_CONFIG_CMD,
                                     &cfg, (uint16_t)sizeof(cfg));
 }
@@ -123,15 +135,18 @@ int iwl_mvm_rate_init_ap_sta(struct iwl_ax211_priv *iwl)
         return -1;
     if (iwl_fw_has_capa(iwl, IWL_UCODE_TLV_CAPA_TLC_OFFLOAD)) {
         ret = iwl_mvm_send_tlc_config_ap(iwl);
-        if (ret == 0)
-            lx_printk("iwl_mvm: TLC_MNG_CONFIG AP sta_id=%u async (20 MHz legacy)\n",
-                      (unsigned)iwl->ap_sta_id);
-        else
+        if (ret == 0) {
+            iwl->tlc_ok = 1;
+            lx_printk("iwl_mvm: TLC_MNG_CONFIG AP sta_id=%u async (20 MHz %s)\n",
+                      (unsigned)iwl->ap_sta_id, iwl->ht ? "HT" : "legacy");
+        } else
             lx_printk("iwl_mvm: rates por TLC offload; LQ_CMD omitido\n");
         return ret;
     }
     iwl_mvm_fill_lq_ap(iwl, &lq);
     ret = iwl_mvm_send_lq_cmd(iwl, &lq);
+    if (ret == 0)
+        iwl->tlc_ok = 1;
     if (ret == 0)
         lx_printk("iwl_mvm: LQ_CMD AP sta_id=%u async (6 Mbps legacy)\n",
                   (unsigned)lq.sta_id);

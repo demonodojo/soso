@@ -504,6 +504,16 @@ int iwl_mvm_parse_bss(const uint8_t *frame, int len, struct iwl_ax211_bss *out)
             /* Linux cfg80211_get_ies_channel_number: DS manda; si no, HT. */
             if (!out->channel)
                 out->channel = body[0];
+        } else if (id == WLAN_EID_HT_CAPABILITY && elen >= 26) {
+            /* cap_info(2) ampdu(1) mcs.rx_mask[10]… */
+            out->ht_cap = body[0];
+            out->ht_mcs[0] = body[3];
+            out->ht_mcs[1] = body[4];
+        } else if (id == WLAN_EID_VENDOR_SPECIFIC && elen >= 5 &&
+                   body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
+                   body[3] == 2 && body[4] <= 1) {
+            /* WMM Information (subtipo 0) o Parameter (1). */
+            out->wmm = 1u;
         } else if (id == WLAN_EID_RSN && elen >= 8) {
             /* version(2) group cipher(4) pairwise count(2) … */
             uint16_t ver = (uint16_t)body[0] | ((uint16_t)body[1] << 8);

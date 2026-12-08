@@ -27,7 +27,10 @@ int iwl_mvm_tx_8023(struct iwl_ax211_priv *iwl, const uint8_t *buf, int len)
     uint16_t pay;
     uint16_t txq_id;
     int flen;
-    uint16_t offload_assist = (uint16_t)((24u / 2u) << TX_CMD_OFFLD_MH_SIZE);
+    unsigned hdrlen = iwl->qos ? 26u : 24u;
+    unsigned pad;
+    uint16_t offload_assist = (uint16_t)((hdrlen / 2u) << TX_CMD_OFFLD_MH_SIZE);
+    int eapol = len >= 14 && buf[12] == 0x88 && buf[13] == 0x8e;
 
     if (!iwl->associated || !buf || len <= 0)
         return -1;
@@ -49,11 +52,24 @@ int iwl_mvm_tx_8023(struct iwl_ax211_priv *iwl, const uint8_t *buf, int len)
         return -1;
     /* Con seq 0 fijo el AP descarta como duplicada cada reintento de una
      * trama nueva (mac80211 tx.c: `sequence_number += 0x10`). */
-    frame[22] = (uint8_t)(iwl->tx_seq_ctrl & 0xffu);
-    frame[23] = (uint8_t)(iwl->tx_seq_ctrl >> 8);
+    {
+        uint16_t *seq = iwl->qos ? &iwl->tx_seq_tid0 : &iwl->tx_seq_ctrl;
+
+        frame[22] = (uint8_t)(*seq & 0xffu);
+        frame[23] = (uint8_t)(*seq >> 8);
+    }
 
     if (!iwl->keys_installed)
         flags |= IWL_TX_FLAGS_ENCRYPT_DIS;
+    /* Con TLC/LQ en el firmware, los datos van a la tasa que elija él; la tasa
+     * fija de 6 Mbit/s queda para EAPOL (mac80211 USE_MINRATE). */
+    if (iwl->tlc_ok && !eapol)
+        flags &= ~IWL_TX_FLAGS_CMD_RATE;
+    /* tx.c `iwl_mvm_tx_csum`: cabecera de 26 B → 2 B de relleno detrás y el
+     * bit PAD; `len` sigue siendo el de la trama sin relleno. */
+    pad = (hdrlen % 4u) ? 2u : 0u;
+    if (pad)
+        offload_assist |= (uint16_t)(1u << TX_CMD_OFFLD_PAD);
 
     rate = iwl_mvm_tx_rate_n_flags(iwl);
 
@@ -75,12 +91,16 @@ int iwl_mvm_tx_8023(struct iwl_ax211_priv *iwl, const uint8_t *buf, int len)
         cmd->flags = iwl_cpu_to_le32(flags);
         cmd->rate_n_flags = iwl_cpu_to_le32(rate);
     }
-    if (hdr_off + (unsigned)flen > sizeof(txbuf))
+    if (hdr_off + (unsigned)flen + pad > sizeof(txbuf))
         return -1;
-    memcpy(txbuf + hdr_off, frame, (unsigned)flen);
-    pay = (uint16_t)(hdr_off + (unsigned)flen);
+    memcpy(txbuf + hdr_off, frame, hdrlen);
+    memcpy(txbuf + hdr_off + hdrlen + pad, frame + hdrlen, (unsigned)flen - hdrlen);
+    pay = (uint16_t)(hdr_off + (unsigned)flen + pad);
     if (iwl_trans_tx(iwl, txq_id, txbuf, pay) != 0)
         return -1;
-    iwl->tx_seq_ctrl = (uint16_t)(iwl->tx_seq_ctrl + 0x10u);
+    if (iwl->qos)
+        iwl->tx_seq_tid0 = (uint16_t)(iwl->tx_seq_tid0 + 0x10u);
+    else
+        iwl->tx_seq_ctrl = (uint16_t)(iwl->tx_seq_ctrl + 0x10u);
     return 0;
 }

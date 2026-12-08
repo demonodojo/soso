@@ -23,6 +23,11 @@ pub struct LxWifiBss {
     /// Cifrado por pares y de grupo CCMP-128.
     pub ccmp: u8,
     pub band24: u8,
+    /// MCS que recibe el AP (HT Capabilities, rx_mask[0] y [1]); 0 sin HT.
+    pub ht_mcs: [u8; 2],
+    pub ht_cap: u8,
+    /// WMM anunciado (QoS): sin él la asociación no es HT.
+    pub wmm: u8,
 }
 
 unsafe extern "C" {
@@ -76,6 +81,10 @@ pub struct LxIwlContadores {
     pub link_lost: u32,
     pub link_lost_cause: u32,
     pub link_lost_reason: u32,
+    pub ba_sessions: u32,
+    pub ba_declined: u32,
+    pub rx_dup_drop: u32,
+    pub rx_oldsn_drop: u32,
 }
 
 impl LxIwlContadores {
@@ -266,7 +275,7 @@ pub fn vigilar_contadores(tx_err: u64) {
     crate::klogln!(
         "wifi: pérdidas tx_cola_llena={} tx_err={tx_err} rxq_llena={} eapolq_llena={} \
          rx_truncado={} rx_vid={} rx_datos_mal={} hcmd_lleno={} (rx_ok={} rb_multi={} caídas={} \
-         sondeo_max={sondeo_max} ms)",
+         sondeo_max={sondeo_max} ms; block_ack={}/{} rechazadas, rx_dup={} rx_sn_viejo={})",
         c.tx_full_drop,
         c.rxq_full_drop,
         c.eapolq_full_drop,
@@ -276,13 +285,17 @@ pub fn vigilar_contadores(tx_err: u64) {
         c.cmd_backpressure,
         c.rx_data_ok,
         c.rx_multi_rb,
-        c.link_lost
+        c.link_lost,
+        c.ba_sessions,
+        c.ba_declined,
+        c.rx_dup_drop,
+        c.rx_oldsn_drop
     );
 }
 
 /// Mismo tamaño que `struct iwl_ax211_bss`, que se copia con memcpy sobre este
 /// array. El driver tiene el assert simétrico.
-const _: () = assert!(core::mem::size_of::<LxWifiBss>() == 46);
+const _: () = assert!(core::mem::size_of::<LxWifiBss>() == 50);
 
 static mut WIFI_REGISTERED: bool = false;
 
@@ -471,6 +484,9 @@ pub fn scan_results() -> alloc::vec::Vec<(alloc::string::String, i8, u8, bool)> 
         akm_psk: 0,
         ccmp: 0,
         band24: 0,
+        ht_mcs: [0; 2],
+        ht_cap: 0,
+        wmm: 0,
     }; MAX_SCAN];
     let mut count = 0i32;
     let rc = {

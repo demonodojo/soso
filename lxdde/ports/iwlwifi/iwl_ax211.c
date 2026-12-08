@@ -285,6 +285,7 @@ const char *iwl_ax211_phase(void)
 void iwl_ax211_poll(void)
 {
     iwl_trans_poll(&g_iwl);
+    iwl_mvm_ba_poll(&g_iwl);
 }
 
 /* Firmware caído o cola de datos atascada: se da el enlace por perdido igual

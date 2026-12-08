@@ -115,6 +115,26 @@ int iwl_mvm_rx_to_eth(const struct iwl_ax211_priv *iwl, const uint8_t *frame, in
     return -1;
 }
 
+int iwl_mvm_rx_to_eth_pad(const struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen,
+                          uint32_t rx_status, int pad, uint8_t *out, int out_cap)
+{
+    (void)pad;
+    return iwl_mvm_rx_to_eth(iwl, frame, flen, rx_status, out, out_cap);
+}
+
+int iwl_mvm_rx_is_dup(struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen)
+{
+    (void)iwl;
+    (void)frame;
+    (void)flen;
+    return 0;
+}
+
+int iwl_80211_hdrlen(uint16_t fc)
+{
+    return (fc & 0x0080u) ? 26 : 24;
+}
+
 void iwl_mvm_rx_missed_beacons(struct iwl_ax211_priv *iwl, const uint8_t *data, int len)
 {
     (void)iwl;

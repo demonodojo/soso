@@ -93,6 +93,31 @@ static void parse_tim_ie(struct iwl_ax211_priv *iwl, const uint8_t *frame, int l
     }
 }
 
+/* Acciones de Block Ack del AP. Sólo se apuntan: contestar necesita un
+ * comando al firmware y aquí se está dentro del drenaje de RX. */
+static void iwl_mvm_rx_back_action(struct iwl_ax211_priv *iwl, const uint8_t *f, int len)
+{
+    if (!iwl->associated || len < 26 || f[24] != WLAN_CATEGORY_BACK)
+        return;
+    if (f[25] == WLAN_ACTION_ADDBA_REQ && len >= 33) {
+        /* token(1) params(2) timeout(2) ssc(2) */
+        iwl->ba_req_token = f[26];
+        iwl->ba_req_params = (uint16_t)(f[27] | ((uint16_t)f[28] << 8));
+        iwl->ba_req_timeout = (uint16_t)(f[29] | ((uint16_t)f[30] << 8));
+        iwl->ba_req_ssn = (uint16_t)((f[31] | ((uint16_t)f[32] << 8)) >> 4);
+        iwl->ba_req_pend = 1;
+    } else if (f[25] == WLAN_ACTION_DELBA && len >= 28) {
+        uint16_t params = (uint16_t)(f[26] | ((uint16_t)f[27] << 8));
+
+        /* Bit 11 = iniciador: el AP cierra la sesión en la que él transmite,
+         * o sea la nuestra de recepción. */
+        if (params & (1u << 11)) {
+            iwl->ba_del_tid = (uint8_t)(params >> 12);
+            iwl->ba_del_pend = 1;
+        }
+    }
+}
+
 static int mlme_frame_for_us(struct iwl_ax211_priv *iwl, const uint8_t *frame,
                              int len, uint16_t stype)
 {
@@ -137,6 +162,10 @@ void iwl_mvm_rx_mlme_frame(struct iwl_ax211_priv *iwl, const uint8_t *frame, int
     }
     if (!mlme_frame_for_us(iwl, frame, len, stype))
         return;
+    if (stype == IEEE80211_STYPE_ACTION) {
+        iwl_mvm_rx_back_action(iwl, frame, len);
+        return;
+    }
     if (stype == IEEE80211_STYPE_BEACON) {
         parse_tim_ie(iwl, frame, len);
         return;
@@ -204,6 +233,11 @@ static int iwl_mvm_mac_context_assoc_legacy(struct iwl_ax211_priv *iwl,
     cmd.cck_rates = 0x0fu;
     cmd.ofdm_rates = 0xffu;
     iwl_mvm_mac_qos_defaults(cmd.ac);
+    /* Linux mac-ctxt.c `iwl_mvm_mac_ctxt_cmd_common`: EDCA con QoS y TGN con HT. */
+    if (iwl->qos)
+        cmd.qos_flags |= iwl_cpu_to_le32(MAC_QOS_FLG_UPDATE_EDCA);
+    if (iwl->ht)
+        cmd.qos_flags |= iwl_cpu_to_le32(MAC_QOS_FLG_TGN);
     cmd.filter_flags = IWL_MAC_FILTER_ACCEPT_GRP;
     /* Linux mac-ctxt.c:680–690: is_assoc=1 solo con assoc y dtim_period. */
     if (is_assoc && iwl->dtim_period) {
@@ -253,6 +287,9 @@ static int iwl_mvm_add_sta_ap(struct iwl_ax211_priv *iwl, const uint8_t *bssid)
     uint32_t flags_msk = STA_FLG_FAT_EN_MSK | STA_FLG_MIMO_EN_MSK;
     unsigned pay_len = iwl_mvm_add_sta_cmd_size(iwl);
 
+    /* Linux `iwl_mvm_get_sta_flags`: MIMO2 si el AP recibe dos flujos. */
+    if (iwl->ht && iwl->ht_mcs[1] && (iwl_mvm_valid_tx_ant(iwl) & 3u) == 3u)
+        flags = STA_FLG_FAT_EN_20MHZ | STA_FLG_MIMO_EN_MIMO2;
     memset(&sta, 0, sizeof(sta));
     sta.add_modify = 0;
     sta.sta_id = IWL_MVM_AP_STA_ID;
@@ -391,6 +428,56 @@ static unsigned rsn_ie_body(uint8_t *rsn, unsigned max)
     return n;
 }
 
+/* Cuerpo del HT Capabilities (26 B) que anuncia esta estación. Lo que Linux
+ * pone para la familia 22000/AX200 (iwl-nvm-parse `iwl_init_ht_hw_capab`), en
+ * 20 MHz: LDPC, SM PS desactivado, SGI 20, RX STBC de un flujo, A-MSDU 3839,
+ * A-MPDU 64 KiB con densidad 4 µs y MCS 0–7 por cadena RX (0–15 con dos). */
+void iwl_mvm_ht_cap_ie(struct iwl_ax211_priv *iwl, uint8_t *ht)
+{
+    uint16_t cap = IWL_HT_CAP_LDPC | IWL_HT_CAP_SMPS_OFF | IWL_HT_CAP_SGI_20 |
+                   IWL_HT_CAP_RX_STBC1;
+    uint8_t rx_ant = iwl_mvm_valid_rx_ant(iwl);
+
+    memset(ht, 0, 26);
+    ht[0] = (uint8_t)(cap & 0xffu);
+    ht[1] = (uint8_t)(cap >> 8);
+    ht[2] = (uint8_t)(3u | (5u << 2));          /* 64K, MPDU_DENSITY_4 */
+    ht[3] = 0xff;                                /* rx_mask[0]: MCS 0–7 */
+    ht[4] = ((rx_ant & 3u) == 3u) ? 0xff : 0x00; /* rx_mask[1]: MCS 8–15 */
+    ht[15] = 0x01;                               /* tx_params: TX MCS = RX */
+}
+
+/* 802.11n sí o no para esta asociación. HT exige QoS: sin WMM en el beacon el
+ * AP no nos trataría como estación HT aunque anunciáramos HT Capabilities. */
+#ifndef IWL_HT_ENABLE
+#define IWL_HT_ENABLE 1
+#endif
+
+void iwl_mvm_ht_select(struct iwl_ax211_priv *iwl, const struct iwl_ax211_bss *bss)
+{
+    iwl->qos = (bss && bss->wmm) ? 1u : 0u;
+    iwl->ht = (IWL_HT_ENABLE && iwl->qos && bss->ht_mcs[0]) ? 1u : 0u;
+    iwl->ht_mcs[0] = iwl->ht ? bss->ht_mcs[0] : 0u;
+    iwl->ht_mcs[1] = iwl->ht ? bss->ht_mcs[1] : 0u;
+    iwl->ht_cap = iwl->ht ? bss->ht_cap : 0u;
+    iwl->tlc_ok = 0;
+    iwl->tx_seq_tid0 = 0;
+    iwl->ba_req_pend = 0;
+    iwl->ba_del_pend = 0;
+    iwl->ba_tids = 0;
+    iwl->ba_seen = 0;
+    iwl->rx_seq_valid = 0;
+    if (iwl->ht)
+        lx_printk("iwl_mvm: 802.11n: HT 20 MHz, el AP recibe MCS 0-%u%s; QoS (WMM)\n",
+                  iwl->ht_mcs[1] ? 15u : 7u,
+                  (iwl->ht_cap & IWL_HT_CAP_SGI_20) ? ", SGI" : "");
+    else
+        lx_printk("iwl_mvm: sin 802.11n (%s)\n",
+                  !bss ? "BSS fuera del scan" :
+                  !bss->wmm ? "el AP no anuncia WMM" :
+                  !bss->ht_mcs[0] ? "el AP no anuncia HT" : "desactivado");
+}
+
 static int build_assoc_req(struct iwl_ax211_priv *iwl, uint8_t *f,
                            const char *ssid, const uint8_t *bssid)
 {
@@ -425,6 +512,19 @@ static int build_assoc_req(struct iwl_ax211_priv *iwl, uint8_t *f,
         unsigned n = rsn_ie_body(rsn, sizeof(rsn));
 
         pos = append_ie(f, pos, WLAN_EID_RSN, rsn, n);
+    }
+    if (iwl->ht) {
+        uint8_t ht[26];
+
+        iwl_mvm_ht_cap_ie(iwl, ht);
+        pos = append_ie(f, pos, WLAN_EID_HT_CAPABILITY, ht, sizeof(ht));
+    }
+    if (iwl->qos) {
+        /* WMM Information Element: OUI 00-50-F2, tipo 2, subtipo 0, versión 1,
+         * QoS Info 0 (sin U-APSD). */
+        static const uint8_t wmm[7] = { 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00 };
+
+        pos = append_ie(f, pos, WLAN_EID_VENDOR_SPECIFIC, wmm, sizeof(wmm));
     }
     return pos;
 }
@@ -636,6 +736,7 @@ int iwl_mvm_assoc_prepare(struct iwl_ax211_priv *iwl, const char *ssid,
     iwl->ssid[IWL_AX211_SSID_MAX] = '\0';
     memcpy(iwl->bssid, bssid, 6);
     iwl->ap_sta_id = IWL_MVM_AP_STA_ID;
+    iwl_mvm_ht_select(iwl, bss_by_bssid(iwl, bssid));
 
     {
         uint8_t new_band = assoc_phy_band(iwl->channel);
@@ -775,4 +876,129 @@ int iwl_mvm_install_gtk(struct iwl_ax211_priv *iwl, const uint8_t key[16], int k
                         const uint8_t rsc[8])
 {
     return iwl_mvm_send_sta_key(iwl, key, key_idx, 1, rsc);
+}
+
+/* --- Block Ack de recepción ---------------------------------------------
+ *
+ * Linux sta.c `iwl_mvm_fw_baid_op_sta` + mac80211 agg-rx.c. El ADD_STA va
+ * asíncrono: uno síncrono esperaría su respuesta en el anillo de RX, y con
+ * `rx_pend` ocupado el drenaje se para en el siguiente MPDU de datos sin
+ * llegar a ella (`iwl_trans_rx_rb`). La confirmación es el primer MPDU que
+ * llega con ese BAID (`ba_seen`).
+ *
+ * Sin buffer de reordenación: el hardware entrega las MPDU en el orden en que
+ * las recibe, se tiran las de SN viejo y los reintentos duplicados, y TCP
+ * reordena lo que llegue cambiado de sitio tras una retransmisión. */
+static int iwl_mvm_ba_sta_modify(struct iwl_ax211_priv *iwl, int start, uint8_t tid,
+                                 uint16_t ssn, uint16_t win)
+{
+    struct iwl_mvm_add_sta_cmd cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.add_modify = STA_MODE_MODIFY;
+    cmd.sta_id = iwl->ap_sta_id;
+    cmd.mac_id_n_color = iwl_cpu_to_le32(FW_CMD_ID_AND_COLOR(iwl->scan_mac_id, 0));
+    if (start) {
+        cmd.add_immediate_ba_tid = tid;
+        cmd.add_immediate_ba_ssn = iwl_cpu_to_le16(ssn);
+        cmd.rx_ba_window = iwl_cpu_to_le16(win);
+        cmd.modify_mask = (uint8_t)STA_MODIFY_ADD_BA_TID;
+    } else {
+        cmd.remove_immediate_ba_tid = tid;
+        cmd.modify_mask = (uint8_t)STA_MODIFY_REMOVE_BA_TID;
+    }
+    return iwl_trans_send_cmd_async(iwl, LEGACY_GROUP, ADD_STA, &cmd,
+                                    (uint16_t)iwl_mvm_add_sta_cmd_size(iwl));
+}
+
+static void iwl_mvm_send_addba_resp(struct iwl_ax211_priv *iwl, uint16_t status,
+                                    uint16_t params, uint16_t timeout)
+{
+    uint8_t f[40];
+
+    fill_mgmt_hdr(f, IEEE80211_STYPE_ACTION, iwl->mac, iwl->bssid);
+    f[22] = (uint8_t)(iwl->tx_seq_ctrl & 0xffu);
+    f[23] = (uint8_t)(iwl->tx_seq_ctrl >> 8);
+    iwl->tx_seq_ctrl = (uint16_t)(iwl->tx_seq_ctrl + 0x10u);
+    f[24] = WLAN_CATEGORY_BACK;
+    f[25] = WLAN_ACTION_ADDBA_RESP;
+    f[26] = iwl->ba_req_token;
+    f[27] = (uint8_t)(status & 0xffu);
+    f[28] = (uint8_t)(status >> 8);
+    f[29] = (uint8_t)(params & 0xffu);
+    f[30] = (uint8_t)(params >> 8);
+    f[31] = (uint8_t)(timeout & 0xffu);
+    f[32] = (uint8_t)(timeout >> 8);
+    if (iwl_mvm_tx_mgmt(iwl, f, 33) != 0)
+        lx_printk("iwl_mvm: ADDBA Response no salió\n");
+}
+
+void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl)
+{
+    if (!iwl)
+        return;
+    if (!iwl->associated) {
+        iwl->ba_req_pend = 0;
+        iwl->ba_del_pend = 0;
+        return;
+    }
+    if (iwl->ba_del_pend) {
+        uint8_t tid = iwl->ba_del_tid;
+
+        iwl->ba_del_pend = 0;
+        if (tid < 8 && (iwl->ba_tids & (1u << tid))) {
+            (void)iwl_mvm_ba_sta_modify(iwl, 0, tid, 0, 0);
+            iwl->ba_tids &= (uint8_t)~(1u << tid);
+            iwl->ba_seen &= (uint8_t)~(1u << tid);
+            lx_printk("iwl_mvm: Block Ack RX TID %u cerrado por el AP\n", (unsigned)tid);
+        }
+    }
+    if (iwl->ba_req_pend) {
+        uint16_t req = iwl->ba_req_params;
+        uint8_t tid = (uint8_t)((req >> 2) & 0xfu);
+        uint16_t req_win = (uint16_t)(req >> 6);
+        uint16_t status = WLAN_STATUS_REQUEST_DECLINED;
+        uint16_t win = 0;
+        const char *why = 0;
+
+        iwl->ba_req_pend = 0;
+        if (!iwl->ht)
+            why = "sin HT";
+        else if (tid >= 8)
+            why = "TID fuera de rango";
+        else if (!(req & (1u << 1)))
+            why = "política diferida";
+        else if (iwl_fw_has_capa(iwl, IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT))
+            why = "el firmware pide RX_BAID_ALLOCATION_CONFIG";
+        if (!why) {
+            if (iwl->ba_tids & (1u << tid)) {
+                (void)iwl_mvm_ba_sta_modify(iwl, 0, tid, 0, 0);
+                iwl->ba_tids &= (uint8_t)~(1u << tid);
+            }
+            win = (req_win == 0 || req_win > IWL_BA_WIN_HT) ? IWL_BA_WIN_HT : req_win;
+            if (iwl_mvm_ba_sta_modify(iwl, 1, tid, iwl->ba_req_ssn, win) == 0) {
+                status = 0;
+                iwl->ba_tids |= (uint8_t)(1u << tid);
+                iwl->ba_seen &= (uint8_t)~(1u << tid);
+                iwl->ba_win[tid] = (uint8_t)win;
+                iwl->ba_sessions++;
+            } else {
+                why = "ADD_STA no salió";
+            }
+        }
+        if (status == 0) {
+            /* A-MSDU dentro de A-MPDU no (bit 0 = 0), política inmediata. */
+            uint16_t params = (uint16_t)((1u << 1) | ((unsigned)tid << 2) |
+                                         ((unsigned)win << 6));
+
+            iwl_mvm_send_addba_resp(iwl, 0, params, iwl->ba_req_timeout);
+            lx_printk("iwl_mvm: Block Ack RX TID %u aceptado (ventana %u, ssn %u)\n",
+                      (unsigned)tid, (unsigned)win, (unsigned)iwl->ba_req_ssn);
+        } else {
+            iwl->ba_declined++;
+            iwl_mvm_send_addba_resp(iwl, status, req, iwl->ba_req_timeout);
+            lx_printk("iwl_mvm: Block Ack RX TID %u rechazado (%s)\n",
+                      (unsigned)tid, why ? why : "?");
+        }
+    }
 }

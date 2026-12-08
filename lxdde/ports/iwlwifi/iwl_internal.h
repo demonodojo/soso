@@ -174,6 +174,8 @@ typedef char iwl_rx_completion_rbid_off[
 
 /* Linux fw/api/tx.h — tamaño cabecera MAC en palabras dentro de offload_assist. */
 #define TX_CMD_OFFLD_MH_SIZE          8
+/* fw/api/tx.h: 2 B de relleno insertados tras una cabecera MAC de 26 B. */
+#define TX_CMD_OFFLD_PAD              13
 #define IWL_SCD_QUEUE_ADD             0
 /* Linux iwl-trans.h: IWL_MAX_TID_COUNT=8 es el índice lógico mgmt en MVM.
  * En SCD v3 el payload lleva IWL_MGMT_TID=15 (iwl_mvm_tvqm_enable_txq convierte
@@ -504,6 +506,8 @@ static inline uint16_t iwl_cpu_to_le16(uint16_t v)
 #define IWL_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT   39
 #define IWL_UCODE_TLV_CAPA_CDB_SUPPORT           40
 #define IWL_UCODE_TLV_CAPA_TLC_OFFLOAD           43
+/* BAID por RX_BAID_ALLOCATION_CONFIG_CMD en vez de ADD_STA (MLO). */
+#define IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT       63
 #define IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD      54
 #define IWL_UCODE_TLV_CAPA_MLD_API_SUPPORT       110
 #define IWL_FW_CAPA_SETS                         4
@@ -518,6 +522,7 @@ static inline uint16_t iwl_cpu_to_le16(uint16_t v)
 
 #define LINK_CONTEXT_MODIFY_ACTIVE               (1u << 0)
 #define LINK_CONTEXT_MODIFY_RATES_INFO           (1u << 1)
+#define LINK_CONTEXT_MODIFY_QOS_PARAMS           (1u << 3)
 #define LINK_CONTEXT_MODIFY_BEACON_TIMING        (1u << 4)
 #define IWL_UCODE_TLV_HW_TYPE                    58
 #define IWL_UCODE_TLV_PNVM_VERSION               62
@@ -736,6 +741,18 @@ struct iwl_tx_cmd_gen3 {
 #define STA_FLG_FAT_EN_MSK         (3u << 26)
 #define STA_FLG_MIMO_EN_SISO       (0u << 28)
 #define STA_FLG_MIMO_EN_MSK        (3u << 28)
+#define STA_FLG_MIMO_EN_MIMO2      (1u << 28)
+/* fw/api/sta.h: ADD_STA en modo MODIFY y sesiones de Block Ack de RX. */
+#define STA_MODE_MODIFY            1u
+#define STA_MODIFY_ADD_BA_TID      (1u << 3)
+#define STA_MODIFY_REMOVE_BA_TID   (1u << 4)
+#define ADD_STA_IMMEDIATE_BA_FAILURE 0x4
+#define IWL_ADD_STA_BAID_VALID_MASK 0x8000u
+#define IWL_ADD_STA_BAID_MASK      0x7f00u
+#define IWL_ADD_STA_BAID_SHIFT     8
+/* fw/api/mac.h */
+#define MAC_QOS_FLG_UPDATE_EDCA    (1u << 0)
+#define MAC_QOS_FLG_TGN            (1u << 1)
 
 /* Linux fw/api/sta.h ADD_STA_CMD_API_S_VER_10 (48 B). */
 struct iwl_mvm_add_sta_cmd {
@@ -784,11 +801,17 @@ struct iwl_ax211_bss {
     /* Cifrado por pares y de grupo = CCMP-128 (00-0F-AC:4). */
     uint8_t ccmp;
     uint8_t band24;
+    /* HT Capabilities (id 45) del AP: MCS 0–7 y 8–15 que puede recibir
+     * (rx_mask[0] y [1]) y el byte bajo de HT Capability Info. Sin IE HT, 0. */
+    uint8_t ht_mcs[2];
+    uint8_t ht_cap;
+    /* WMM (vendor 00-50-F2 tipo 2): sin QoS no hay HT (802.11n exige QoS). */
+    uint8_t wmm;
 };
 
 /* El espejo en Rust se copia con memcpy: si esto cambia de tamaño hay que
  * cambiar `LxWifiBss` a la vez, y así el compilador lo recuerda. */
-typedef char iwl_ax211_bss_size_check[sizeof(struct iwl_ax211_bss) == 46 ? 1 : -1];
+typedef char iwl_ax211_bss_size_check[sizeof(struct iwl_ax211_bss) == 50 ? 1 : -1];
 
 /* Elementos y bits de 802.11 que hacen falta para clasificar un BSS. */
 #define WLAN_EID_SSID              0
@@ -797,6 +820,13 @@ typedef char iwl_ax211_bss_size_check[sizeof(struct iwl_ax211_bss) == 46 ? 1 : -
 #define WLAN_EID_SUPP_RATES        1
 #define WLAN_EID_EXT_SUPP_RATES    50
 #define WLAN_EID_HT_OPERATION       61
+#define WLAN_EID_HT_CAPABILITY      45
+#define WLAN_EID_VENDOR_SPECIFIC    221
+/* HT Capability Info (byte bajo). */
+#define IWL_HT_CAP_LDPC     0x0001u
+#define IWL_HT_CAP_SMPS_OFF 0x000cu
+#define IWL_HT_CAP_SGI_20   0x0020u
+#define IWL_HT_CAP_RX_STBC1 0x0100u
 #define WLAN_EID_RSN               48
 #define WLAN_CAPABILITY_ESS        1u
 #define WLAN_CAPABILITY_PRIVACY    (1u << 4)
@@ -807,6 +837,15 @@ typedef char iwl_ax211_bss_size_check[sizeof(struct iwl_ax211_bss) == 46 ? 1 : -
 #define IEEE80211_STYPE_AUTH       0x00b0u
 #define IEEE80211_STYPE_DISASSOC   0x00a0u
 #define IEEE80211_STYPE_DEAUTH     0x00c0u
+#define IEEE80211_STYPE_ACTION     0x00d0u
+/* Acción de Block Ack (802.11-2020 9.6.5). */
+#define WLAN_CATEGORY_BACK         3u
+#define WLAN_ACTION_ADDBA_REQ      0u
+#define WLAN_ACTION_ADDBA_RESP     1u
+#define WLAN_ACTION_DELBA          2u
+#define WLAN_STATUS_REQUEST_DECLINED 37u
+/* Ventana de reordenación máxima en HT (IEEE80211_MAX_AMPDU_BUF_HT). */
+#define IWL_BA_WIN_HT              64u
 #define IEEE80211_FC_STYPE_MASK    0x00fcu
 
 /* Linux ieee80211_ht_operation: el primer byte es primary_chan. */
@@ -1318,6 +1357,13 @@ typedef char iwl_rx_mpdu_v3_channel_off[
 #define IWL_RX_MPDU_STATUS_SEC_NONE    0x0000u
 #define IWL_RX_MPDU_STATUS_SEC_CCM     0x0200u
 #define IWL_RX_MPDU_STATUS_DECRYPTED   (1u << 11)
+/* fw/api/rx.h: mac_flags2 (byte 3 del descriptor) y reorder_data (offset 16). */
+#define IWL_RX_MPDU_MFLG2_PAD          0x20u
+#define IWL_RX_MPDU_MFLG2_AMSDU        0x40u
+#define IWL_RX_MPDU_REORDER_BAID_MASK  0x7f000000u
+#define IWL_RX_MPDU_REORDER_BAID_SHIFT 24
+#define IWL_RX_MPDU_REORDER_BA_OLD_SN  0x80000000u
+#define IWL_RX_REORDER_DATA_INVALID_BAID 0x7fu
 
 /* fw/api/rx.h — TSF del descriptor no es válido; usar cuerpo 802.11 @24. */
 #define IWL_RX_MPDU_PHY_TSF_OVERLOAD   (1u << 8)
@@ -2169,6 +2215,12 @@ int iwl_mvm_install_gtk(struct iwl_ax211_priv *iwl, const uint8_t key[16], int k
 int iwl_mvm_rsn_ie(const struct iwl_ax211_priv *iwl, uint8_t *out, int max);
 int iwl_80211_hdrlen(uint16_t fc);
 int iwl_rx_crypto_ok(uint32_t status);
+void iwl_mvm_ht_cap_ie(struct iwl_ax211_priv *iwl, uint8_t *ht);
+void iwl_mvm_ht_select(struct iwl_ax211_priv *iwl, const struct iwl_ax211_bss *bss);
+void iwl_mvm_ba_poll(struct iwl_ax211_priv *iwl);
+int iwl_mvm_rx_is_dup(struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen);
+int iwl_mvm_rx_to_eth_pad(const struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen,
+                          uint32_t status, int pad, uint8_t *out, int outmax);
 int iwl_mvm_rx_to_eth(const struct iwl_ax211_priv *iwl, const uint8_t *frame, int flen,
                       uint32_t status, uint8_t *out, int outmax);
 void iwl_mvm_link_down(struct iwl_ax211_priv *iwl, uint8_t cause, uint16_t reason);

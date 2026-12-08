@@ -267,15 +267,29 @@ queda en 2,4. Antes ganaba siempre «más señal», que en la práctica era el
   legacy además de LONG. Log RX: `(grp,id,seq,len)`.
 - Credenciales: ESP primero (`wificonf`), luego `/etc/wifi.conf`. El hueco ESP
   es 4 KiB pre-creado y contiguo (mismo patrón `espfat` que SOSOLOG).
-- **Velocidad: sin HT/VHT/HE la tasa es legacy.** La Association Request sólo
-  anuncia Supported Rates (+ Extended en 2,4 GHz desde 2026-12-08); no hay IE HT
-  ni block ack. En 2,4 GHz eso es ≤ 54 Mbit/s en un canal saturado: la ROG en
-  Rutilo canal 10 bajaba a ~650 KB/s (una trama de 1509 B cada ~2,1 ms = 6 Mbit/s,
-  sin pérdidas). `iwl_mvm_pick_bss` prefiere 5 GHz desde -70 dBm
-  (`IWL_BSS_5GHZ_BUENA_DBM`) además del margen de 8 dB. Medir: servir un fichero
-  por HTTP desde el host (`python3 -m http.server`) y `bajar http://IP:PUERTO/f
-  --veces 2` en la placa; separa red de TLS. El siguiente salto es anunciar HT
-  (y responder ADDBA para A-MPDU).
+- **802.11n (desde 2026-12-08).** Antes la asociación era legacy: sin HT ni WMM,
+  datos no QoS a 6 Mbit/s fijos (CMD_RATE) y, en 2,4 GHz, sólo 1–18 Mbit/s
+  anunciados; la ROG bajaba a ~650 KB/s (Rutilo canal 10: una trama de 1509 B
+  cada ~2,1 ms, sin pérdidas). Ahora, si el beacon trae HT Capabilities **y**
+  WMM (`iwl_mvm_ht_select`; sin WMM no hay HT): HT Cap (20 MHz, LDPC, SGI20,
+  MCS 0–15 con dos cadenas) + WMM en la Assoc Request, `MAC_QOS_FLG_TGN`,
+  STA MIMO2, TLC en modo HT, datos como **QoS Data TID 0** (cabecera de 26 B:
+  2 B de relleno detrás y bit `TX_CMD_OFFLD_PAD`; `seq` propio del TID) y tasa
+  del TLC salvo EAPOL. RX: relleno `MFLG2_PAD` tras cabecera+IV, duplicados
+  por Retry+seq (`iwl_mvm_rx_is_dup`).
+  **Block Ack de RX (A-MPDU):** el ADDBA Request se apunta en el RX y lo
+  atiende `iwl_mvm_ba_poll` desde `iwl_ax211_poll`. El ADD_STA (MODIFY
+  `ADD_BA_TID`) va **asíncrono**: uno síncrono se colgaría, porque con
+  `rx_pend` lleno el drenaje se para en el siguiente MPDU (`iwl_trans_rx_rb`) y
+  la respuesta queda detrás. La confirmación es el log
+  `Block Ack RX TID n activo (BAID b)` en el primer MPDU con ese BAID. No hay
+  buffer de reordenación: se tiran `BA_OLD_SN` y duplicados, y TCP reordena.
+  Con `CAPA_BAID_ML_SUPPORT` (firmware MLO) se rechaza el ADDBA (status 37).
+  Contadores en la línea `wifi: pérdidas … block_ack=…`. Prefiere 5 GHz desde
+  -70 dBm (`IWL_BSS_5GHZ_BUENA_DBM`) además del margen de 8 dB. Medir: servir
+  un fichero por HTTP desde el host (`python3 -m http.server`) y
+  `bajar http://IP:PUERTO/f --veces 2` en la placa; separa red de TLS.
+  Para bisecar: `IWL_HT_ENABLE` a 0 en `iwl_mvm_assoc.c` (vuelve a legacy).
 
 Detalle de red/SSH/hwscan: skill **`soso-architecture`**. Empaquetado live:
 **`soso-live`**.

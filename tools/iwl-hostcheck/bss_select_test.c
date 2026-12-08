@@ -492,6 +492,40 @@ static int check_banda(void)
     return 0;
 }
 
+/* HT Capabilities y WMM del beacon: sin los dos no se asocia en HT. */
+static int check_ht_wmm(void)
+{
+    struct beacon b;
+    struct iwl_ax211_bss bss;
+    const uint8_t bssid[6] = { 0x02, 0, 0, 0, 0, 0x60 };
+    uint8_t ht[26];
+    const uint8_t wmm_param[7] = { 0x00, 0x50, 0xf2, 0x02, 0x01, 0x01, 0x80 };
+    const uint8_t otro_vendor[7] = { 0x00, 0x50, 0xf2, 0x04, 0x10, 0x4a, 0x00 };
+
+    memset(ht, 0, sizeof(ht));
+    ht[0] = 0x6f;
+    ht[3] = 0xff;
+    ht[4] = 0xff;
+    beacon_init(&b, bssid, 0);
+    beacon_ssid(&b, "Ene");
+    beacon_ds(&b, 6);
+    beacon_ie(&b, 221, otro_vendor, sizeof(otro_vendor));
+    if (iwl_mvm_parse_bss(b.buf, (int)b.len, &bss) <= 0 || bss.wmm || bss.ht_mcs[0]) {
+        fprintf(stderr, "un vendor WPS no es WMM, y sin IE 45 no hay HT\n");
+        return -1;
+    }
+    beacon_ie(&b, 45, ht, sizeof(ht));
+    beacon_ie(&b, 221, wmm_param, sizeof(wmm_param));
+    if (iwl_mvm_parse_bss(b.buf, (int)b.len, &bss) <= 0 || !bss.wmm ||
+        bss.ht_mcs[0] != 0xff || bss.ht_mcs[1] != 0xff || bss.ht_cap != 0x6f) {
+        fprintf(stderr, "HT/WMM: wmm=%u mcs=%02x/%02x cap=%02x\n", bss.wmm,
+                bss.ht_mcs[0], bss.ht_mcs[1], bss.ht_cap);
+        return -1;
+    }
+    puts("OK: HT Capabilities (MCS por flujo, SGI) y WMM leídos del beacon");
+    return 0;
+}
+
 static int check_canal_ht(void)
 {
     struct beacon b;
@@ -596,6 +630,8 @@ int main(void)
     if (check_seleccion() != 0)
         return 1;
     if (check_banda() != 0)
+        return 1;
+    if (check_ht_wmm() != 0)
         return 1;
     if (check_canal_ht() != 0)
         return 1;
