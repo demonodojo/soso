@@ -117,6 +117,14 @@ int gsp_buf_upload(struct gsp_buf *b, uint64_t va, const void *src, uint64_t siz
  * un temporal de su heap antes de llamar aquí (44 MiB por subida en TinyLlama),
  * porque esta función sólo aceptaba la VA base del slot. `offset` ha de ser
  * múltiplo de página, como `size` salvo el rabo final. */
+/* Rectángulo: `lines` filas de `line_bytes` empaquetadas en `src` van a
+ * `va + offset` con `dst_pitch`, por el rebote y con un blit 2D del CE por
+ * tramo. El destino puede estar donde sea (una fila de ventana casi nunca
+ * empieza en página); `gsp_buf_upload_at` lo exige alineado. */
+int gsp_buf_upload_rect(struct gsp_buf *b, uint64_t va, uint64_t offset,
+                        uint32_t dst_pitch, const void *src, uint32_t line_bytes,
+                        uint32_t lines);
+
 int gsp_buf_upload_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
                       const void *src, uint64_t size);
 

@@ -97,6 +97,14 @@ unsafe extern "C" {
         src: *const c_void,
         size: u64,
     ) -> i32;
+    fn lx_nouveau_device_buf_upload_rect(
+        va: u64,
+        offset: u64,
+        dst_pitch: u32,
+        src: *const c_void,
+        line_bytes: u32,
+        lines: u32,
+    ) -> i32;
     fn lx_nouveau_device_buf_download_at(
         va: u64,
         offset: u64,
@@ -240,6 +248,25 @@ pub fn device_buf_upload_at(va: u64, offset: u64, data: &[u8]) -> Result<(), ()>
     }
     let rc = unsafe {
         lx_nouveau_device_buf_upload_at(va, offset, data.as_ptr().cast(), data.len() as u64)
+    };
+    if rc < 0 { Err(()) } else { Ok(()) }
+}
+
+/// Filas empaquetadas de `line_bytes` a `va + offset` con `dst_pitch` (blit 2D
+/// del CE; el destino no tiene que estar alineado).
+pub fn device_buf_upload_rect(
+    va: u64,
+    offset: u64,
+    dst_pitch: u32,
+    data: &[u8],
+    line_bytes: u32,
+) -> Result<(), ()> {
+    if data.is_empty() || line_bytes == 0 || data.len() % line_bytes as usize != 0 {
+        return Err(());
+    }
+    let lines = (data.len() / line_bytes as usize) as u32;
+    let rc = unsafe {
+        lx_nouveau_device_buf_upload_rect(va, offset, dst_pitch, data.as_ptr().cast(), line_bytes, lines)
     };
     if rc < 0 { Err(()) } else { Ok(()) }
 }

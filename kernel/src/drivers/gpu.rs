@@ -891,16 +891,43 @@ fn upload_compositor_rect_from_user(
     if rw == 0 || rh == 0 || pitch == 0 {
         return Err(abi::EINVAL);
     }
+    // Fila a fila por `subir_por_trozos_at` exigía destino alineado a página
+    // (casi ninguna fila lo está: «offset de subida sin alinear», EIO en la ROG
+    // con 0.3.84) y costaba una copia con espera por fila. Ahora las filas se
+    // empaquetan aquí y un blit 2D del CE las coloca, un lote por tramo.
     let row_bytes = (rw as u64).checked_mul(4).ok_or(abi::EINVAL)?;
-    for row in 0..rh {
-        let y = dy + row;
-        let dx_bytes = (dx as u64).checked_mul(4).ok_or(abi::EINVAL)?;
-        let byte_off = (y as u64)
+    if row_bytes > pitch as u64 {
+        return Err(abi::EINVAL);
+    }
+    let dx_bytes = (dx as u64).checked_mul(4).ok_or(abi::EINVAL)?;
+    let filas_por_lote = core::cmp::max(1, (TROZO_SUBIDA as u64 / row_bytes) as u32);
+    let mut tmp = alloc::vec![0u8; (row_bytes * filas_por_lote.min(rh) as u64) as usize];
+    let mut row = 0u32;
+    while row < rh {
+        let n = core::cmp::min(filas_por_lote, rh - row);
+        let primera = (dy as u64 + row as u64)
             .checked_mul(pitch as u64)
             .and_then(|p| p.checked_add(dx_bytes))
             .ok_or(abi::EINVAL)?;
-        subir_por_trozos_at(tex_va, byte_off, src_ptr + byte_off, row_bytes as usize)
-            .map_err(|_| abi::EIO)?;
+        crate::task::with_current(|p| -> Result<(), i64> {
+            let space = p.space.as_ref().ok_or(abi::EFAULT)?;
+            for k in 0..n as u64 {
+                let o = (k * row_bytes) as usize;
+                space
+                    .read(src_ptr + primera + k * pitch as u64, &mut tmp[o..o + row_bytes as usize])
+                    .ok_or(abi::EFAULT)?;
+            }
+            Ok(())
+        })?;
+        crate::lxdde::device_buf_upload_rect(
+            tex_va,
+            primera,
+            pitch,
+            &tmp[..(n as u64 * row_bytes) as usize],
+            row_bytes as u32,
+        )
+        .map_err(|_| abi::EIO)?;
+        row += n;
     }
     Ok(())
 }

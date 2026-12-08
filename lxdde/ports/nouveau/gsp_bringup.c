@@ -1512,6 +1512,15 @@ int lx_nouveau_buf_upload_at(uint64_t va, uint64_t offset, const void *src,
     return gsp_buf_upload_at(&g_buf, va, offset, src, size);
 }
 
+int lx_nouveau_buf_upload_rect(uint64_t va, uint64_t offset, unsigned dst_pitch,
+                               const void *src, unsigned line_bytes, unsigned lines)
+{
+    if (!g_buf.ready || g_ce.stuck) {
+        return -1;
+    }
+    return gsp_buf_upload_rect(&g_buf, va, offset, dst_pitch, src, line_bytes, lines);
+}
+
 int lx_nouveau_buf_download_at(uint64_t va, uint64_t offset, void *dst,
                                uint64_t size)
 {

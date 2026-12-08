@@ -276,6 +276,16 @@ pub fn device_buf_upload_at(va: u64, offset: u64, data: &[u8]) -> Result<(), ()>
     gpu::device_buf_upload_at(va, offset, data)
 }
 
+pub fn device_buf_upload_rect(
+    va: u64,
+    offset: u64,
+    dst_pitch: u32,
+    data: &[u8],
+    line_bytes: u32,
+) -> Result<(), ()> {
+    gpu::device_buf_upload_rect(va, offset, dst_pitch, data, line_bytes)
+}
+
 pub fn device_buf_download_at(va: u64, offset: u64, out: &mut [u8]) -> Result<(), ()> {
     gpu::device_buf_download_at(va, offset, out)
 }

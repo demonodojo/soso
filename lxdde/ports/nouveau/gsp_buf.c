@@ -369,6 +369,58 @@ int gsp_buf_upload_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
     return 0;
 }
 
+int gsp_buf_upload_rect(struct gsp_buf *b, uint64_t va, uint64_t offset,
+                        uint32_t dst_pitch, const void *src, uint32_t line_bytes,
+                        uint32_t lines)
+{
+    const unsigned char *p = (const unsigned char *)src;
+    struct gsp_buf_slot *s;
+    uint64_t fin;
+    uint32_t hechas = 0;
+    uint32_t por_tramo;
+
+    if (!b || !b->ready || !b->ce || !src || !line_bytes || !lines || !dst_pitch ||
+        line_bytes > dst_pitch || line_bytes > b->scratch_bytes) {
+        return -1;
+    }
+    s = slot_find_va(va);
+    if (!s) {
+        return -1;
+    }
+    fin = offset + (uint64_t)(lines - 1u) * dst_pitch + line_bytes;
+    if (offset > s->size || fin > s->size) {
+        lx_printk("nouveau-lx: G6 — rectángulo fuera del búfer (off=%llu fin=%llu de %llu)\n",
+                  (unsigned long long)offset, (unsigned long long)fin,
+                  (unsigned long long)s->size);
+        return -1;
+    }
+    por_tramo = (uint32_t)(b->scratch_bytes / line_bytes);
+    while (hechas < lines) {
+        uint32_t n = lines - hechas;
+        uint64_t bytes;
+
+        if (n > por_tramo) {
+            n = por_tramo;
+        }
+        bytes = (uint64_t)n * line_bytes;
+        memcpy(b->scratch_cpu, p + (uint64_t)hechas * line_bytes, (unsigned long)bytes);
+        /* Rebote cacheado: ver `gsp_buf_upload_at`. */
+        lx_dma_flush_range(b->scratch_cpu, (unsigned long)bytes);
+        __asm__ __volatile__("mfence" ::: "memory");
+        if (gsp_ce_blit_sync(b->ce, va + offset + (uint64_t)hechas * dst_pitch, dst_pitch,
+                             b->scratch_va, line_bytes, line_bytes, n,
+                             GSP_CE_WAIT_MS) != 0) {
+            if (!b->ce->stuck) {
+                lx_printk("nouveau-lx: G6 — subida de rectángulo falló en la fila %u\n",
+                          hechas);
+            }
+            return -1;
+        }
+        hechas += n;
+    }
+    return 0;
+}
+
 int gsp_buf_download_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
                         void *dst, uint64_t size)
 {
