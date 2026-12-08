@@ -1035,6 +1035,55 @@ static int gsp_3d_h1_selftest(void)
     return 0;
 }
 
+/* P-state que dice RM (`NV2080_CTRL_PERF_PSTATES_*` es una máscara 1 << n). */
+static int pstate_actual(void)
+{
+    uint32_t p = 0, st = 0;
+    unsigned n;
+
+    if (gsp_rm_control(&g_rm_obj, g_rm_obj.subdevice, 0x20802068u /* PERF_GET_CURRENT_PSTATE */,
+                       &p, sizeof(p), &st) != 0 || p == 0) {
+        return -1;
+    }
+    for (n = 0; n < 32 && !(p & (1u << n)); n++) {
+    }
+    return (int)n;
+}
+
+/* Que la GPU suba a su P-state máximo y no vuelva a bajar.
+ *
+ * Sin esto RM la deja en reposo (P8 en la 3080 Laptop): la memoria a una fracción de
+ * su reloj, y todo matvec —hasta el f32, el más sencillo— a ~14 GB/s de los ~400 de
+ * la tarjeta (batería de 0.3.79). CUDA lo pide al crear el contexto con
+ * `NV2080_CTRL_CMD_PERF_BOOST` (flags CUDA | BOOST_TO_MAX); en la arquitectura con GSP
+ * el RM del host lo traduce a `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` sobre el
+ * subdevice **interno** (kern_perf_boost.c), que es lo que hacemos aquí, porque aquí
+ * no hay RM del host. `flags` es un NvBool en ese struct: 0x12 cabe. */
+static void run_perf_stage(void)
+{
+    struct {
+        uint8_t flags;
+        uint8_t pad[3];
+        uint32_t duration;
+    } boost = { 0x12u /* CUDA_YES | BOOST_TO_MAX */, { 0, 0, 0 }, 0xffffffffu /* hasta que se borre */ };
+    struct gsp_rm interno;
+    uint32_t st = 0;
+    int antes, despues, ok;
+
+    if (!g_static.ready || !g_static.internal_client || !g_static.internal_subdevice) {
+        lx_printk("nouveau-lx: rendimiento — sin cliente interno de RM, la GPU sigue en su P-state\n");
+        return;
+    }
+    antes = pstate_actual();
+    interno = g_rm_obj;
+    interno.client = g_static.internal_client;
+    ok = gsp_rm_control(&interno, g_static.internal_subdevice, 0x20800a9au /* INTERNAL_PERF_BOOST_SET_2X */,
+                        &boost, sizeof(boost), &st) == 0;
+    despues = pstate_actual();
+    lx_printk("nouveau-lx: rendimiento — boost al máximo %s (status 0x%x), P-state P%d → P%d\n",
+              ok ? "pedido" : "RECHAZADO", st, antes, despues);
+}
+
 static int run_compute_stage(void)
 {
     /* Golden ctx antes del GR0 de usuario: r535_gr_oneinit. Best-effort. */
@@ -1141,6 +1190,7 @@ static int run_gsp_rm_chain(void)
             (void)nvdisp_head_bringup();
             if (run_chan_ce_stage() == 0) {
                 (void)run_compute_stage();
+                run_perf_stage();
             }
         }
     }

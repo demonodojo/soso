@@ -100,6 +100,49 @@ static unsigned char *cp_res(struct gsp_compute *cp, unsigned off)
     return (unsigned char *)cp->res.va + off;
 }
 
+void lx_dma_flush_range(const void *ptr, unsigned long len);
+
+/* Staging de x/y de los matvec calientes: el WB (G6_RAP_VA) si se pudo montar, si no
+ * G6_RES (UC). Mismos desplazamientos en los dos. */
+static unsigned char *io_cpu(struct gsp_compute *cp, unsigned off)
+{
+    return cp->rap_mapped ? (unsigned char *)cp->rap.va + off : cp_res(cp, off);
+}
+
+static uint64_t io_va(struct gsp_compute *cp, unsigned off)
+{
+    return (cp->rap_mapped ? cp->rap_va : cp->res_va) + off;
+}
+
+/* Lo que la CPU escribió en el staging, a RAM antes de que lo lea la GPU (o el CE). */
+static void io_publicar(struct gsp_compute *cp, unsigned off, unsigned long n)
+{
+    if (cp->rap_mapped && n) {
+        lx_dma_flush_range(io_cpu(cp, off), n);
+    }
+    __asm__ __volatile__("mfence" ::: "memory");
+}
+
+/* `y` a cero y publicada: una línea sucia que se escribiera en RAM después de que la
+ * GPU escriba `y` la pisaría. */
+static void io_y_limpia(struct gsp_compute *cp, unsigned long n)
+{
+    memset(io_cpu(cp, G6_RES_Y_OFF), 0, n);
+    io_publicar(cp, G6_RES_Y_OFF, n);
+}
+
+/* Copia `y` de vuelta tras el semáforo. Primero invalida: la CPU puede haber precargado
+ * líneas de `y` mientras la GPU escribía, y con escrituras no-snoop serían viejas. */
+static void io_y_leer(struct gsp_compute *cp, float *dst, unsigned long n)
+{
+    __asm__ __volatile__("mfence" ::: "memory");
+    if (cp->rap_mapped && n) {
+        lx_dma_flush_range(io_cpu(cp, G6_RES_Y_OFF), n);
+        __asm__ __volatile__("mfence" ::: "memory");
+    }
+    memcpy(dst, io_cpu(cp, G6_RES_Y_OFF), n);
+}
+
 static uint64_t x_en_vram(struct gsp_compute *cp, struct gsp_ce *ce,
                           unsigned long bytes);
 
@@ -619,6 +662,17 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
     } else {
         cp->res_mapped = 1;
     }
+    cp->rap_va = G6_RAP_VA;
+    if (cp->res_mapped && gsp_dma_alloc_wb(&cp->rap, G6_RES_SIZE, "compute x/y WB") == 0) {
+        if (gsp_vmm_map(chan->vmm, cp->rap_va, cp->rap.phys, G6_RES_SIZE,
+                        GSP_VMM_SYSMEM) == 0) {
+            cp->rap_mapped = 1;
+        } else {
+            gsp_dma_free(&cp->rap);
+        }
+    }
+    lx_printk("nouveau-lx: compute — staging x/y de matvec en %s\n",
+              cp->rap_mapped ? "WB (clflush)" : "UC");
 
     {
         uint32_t status = 0;
@@ -1487,18 +1541,19 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         return -1;
     }
 
-    gx = (float *)cp_res(cp, G6_RES_X_OFF);
-    gy = (float *)cp_res(cp, G6_RES_Y_OFF);
+    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
+    gy = (float *)io_cpu(cp, G6_RES_Y_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
     x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
-    y_va = cp->res_va + G6_RES_Y_OFF;
+    y_va = io_va(cp, G6_RES_Y_OFF);
+    (void)gy;
     t0 = lx_ktime_get_ns();
 
     if (rows <= G6_MAX_ROWS) {
         if ((unsigned long)rows * 4ul > G6_RES_Y_BYTES) {
             return -1;
         }
-        memset(gy, 0, (unsigned long)rows * 4ul);
+        io_y_limpia(cp, (unsigned long)rows * 4ul);
         *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
         __asm__ __volatile__("mfence" ::: "memory");
 
@@ -1507,8 +1562,7 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         if (launch_wait(cp, &cp->matvec, grid, "matvec-res") != 0) {
             return -1;
         }
-        __asm__ __volatile__("mfence" ::: "memory");
-        memcpy(y, gy, (unsigned long)rows * 4ul);
+        io_y_leer(cp, y, (unsigned long)rows * 4ul);
     } else {
         unsigned row0, qmds = 0;
 
@@ -1519,7 +1573,7 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
             if ((unsigned long)n * 4ul > G6_RES_Y_BYTES) {
                 return -1;
             }
-            memset(gy, 0, (unsigned long)n * 4ul);
+            io_y_limpia(cp, (unsigned long)n * 4ul);
             *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
             __asm__ __volatile__("mfence" ::: "memory");
 
@@ -1531,8 +1585,7 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
                           "(filas %u..%u de %u)\n", row0, row0 + n, rows);
                 return -1;
             }
-            __asm__ __volatile__("mfence" ::: "memory");
-            memcpy(y + row0, gy, (unsigned long)n * 4ul);
+            io_y_leer(cp, y + row0, (unsigned long)n * 4ul);
             qmds++;
         }
         t1 = lx_ktime_get_ns();
@@ -1554,15 +1607,14 @@ int gsp_compute_matvec_resident(struct gsp_compute *cp, struct gsp_ce *ce,
 static uint64_t x_en_vram(struct gsp_compute *cp, struct gsp_ce *ce,
                           unsigned long bytes)
 {
-    uint64_t src = cp->res_va + G6_RES_X_OFF;
+    uint64_t src = io_va(cp, G6_RES_X_OFF);
     unsigned long pag = (bytes + 4095ul) & ~4095ul;
 
+    /* El CE o el kernel pueden leer sin snoop: las líneas de `x` tienen que estar en RAM. */
+    io_publicar(cp, G6_RES_X_OFF, bytes);
     if (!cp->x_vram_va || !ce || bytes == 0ul || pag > G6_RES_X_BYTES) {
         return src;
     }
-    /* El CE puede leer sin snoop: las líneas de `x` tienen que estar en RAM. */
-    lx_dma_flush_range(cp_res(cp, G6_RES_X_OFF), pag);
-    __asm__ __volatile__("mfence" ::: "memory");
     if (gsp_ce_copy_sync(ce, cp->x_vram_va, src, (uint32_t)pag,
                          GSP_CE_WAIT_MS) != 0) {
         return src;  /* sigue siendo correcto, sólo lento */
@@ -1658,7 +1710,7 @@ static int q_diag(struct gsp_compute *cp, struct gsp_kernel *k, uint64_t w_va,
         return 0;
     }
     memset(cp_mv(cp, G5_MV_W_OFF), 0, rb * rows);
-    memset(cp_res(cp, G6_RES_Y_OFF), 0, (unsigned long)rows * 4ul);
+    io_y_limpia(cp, (unsigned long)rows * 4ul);
     *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
     set_q_params(cp, k, dtype, cp->mv_va + G5_MV_W_OFF, x_va, y_va, rows, cols);
@@ -1669,7 +1721,7 @@ static int q_diag(struct gsp_compute *cp, struct gsp_kernel *k, uint64_t w_va,
     }
     lx_printk("nouveau-lx: diag %s %ux%u — pesos en sysmem: OK\n", k->name, rows, cols);
 
-    memset(cp_res(cp, G6_RES_Y_OFF), 0, (unsigned long)rows * 4ul);
+    io_y_limpia(cp, (unsigned long)rows * 4ul);
     *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
     set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
@@ -1723,11 +1775,12 @@ int gsp_compute_matvec_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         return -1;
     }
 
-    gx = (float *)cp_res(cp, G6_RES_X_OFF);
-    gy = (float *)cp_res(cp, G6_RES_Y_OFF);
+    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
+    gy = (float *)io_cpu(cp, G6_RES_Y_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
     x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
-    y_va = cp->res_va + G6_RES_Y_OFF;
+    y_va = io_va(cp, G6_RES_Y_OFF);
+    (void)gy;
 
     if (rows >= G6_ROWS_PER_CTA) {
         int iq = iq_indice(dtype);
@@ -1745,7 +1798,7 @@ int gsp_compute_matvec_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         }
     }
 
-    memset(gy, 0, (unsigned long)rows * 4ul);
+    io_y_limpia(cp, (unsigned long)rows * 4ul);
     *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
 
@@ -1756,8 +1809,7 @@ int gsp_compute_matvec_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         return -1;
     }
 
-    __asm__ __volatile__("mfence" ::: "memory");
-    memcpy(y, gy, (unsigned long)rows * 4ul);
+    io_y_leer(cp, y, (unsigned long)rows * 4ul);
 
     return 0;
 }
@@ -1797,10 +1849,11 @@ int gsp_compute_matmul_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         return -1;
     }
 
-    gx = (float *)cp_res(cp, G6_RES_X_OFF);
-    gy = (float *)cp_res(cp, G6_RES_Y_OFF);
-    x_va = cp->res_va + G6_RES_X_OFF;
-    y_va = cp->res_va + G6_RES_Y_OFF;
+    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
+    gy = (float *)io_cpu(cp, G6_RES_Y_OFF);
+    x_va = io_va(cp, G6_RES_X_OFF);
+    y_va = io_va(cp, G6_RES_Y_OFF);
+    (void)gy;
 
     for (batch0 = 0u; batch0 < n; batch0 += max_n) {
         unsigned bn = (n - batch0) < max_n ? (n - batch0) : max_n;
@@ -1808,7 +1861,7 @@ int gsp_compute_matmul_resident(struct gsp_compute *cp, struct gsp_ce *ce,
         memcpy(gx, x + (unsigned long)batch0 * cols,
                (unsigned long)bn * cols * 4ul);
         x_va = x_en_vram(cp, ce, (unsigned long)bn * cols * 4ul);
-        memset(gy, 0, (unsigned long)bn * rows * 4ul);
+        io_y_limpia(cp, (unsigned long)bn * rows * 4ul);
         *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
         __asm__ __volatile__("mfence" ::: "memory");
 
@@ -1820,9 +1873,7 @@ int gsp_compute_matmul_resident(struct gsp_compute *cp, struct gsp_ce *ce,
                             "matmul-res") != 0) {
             return -1;
         }
-        __asm__ __volatile__("mfence" ::: "memory");
-        memcpy(y + (unsigned long)batch0 * rows, gy,
-               (unsigned long)bn * rows * 4ul);
+        io_y_leer(cp, y + (unsigned long)batch0 * rows, (unsigned long)bn * rows * 4ul);
     }
     return 0;
 }
@@ -2026,7 +2077,7 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
                                G4F_STAGE_CHUNK) != 0) {
         return -1;
     }
-    gx = (float *)cp_res(cp, G6_RES_X_OFF);
+    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
     x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     gsp_compute_set_mv_params(cp, &cp->matvec, w_va, x_va, y_va, rows, cols);
@@ -2072,7 +2123,7 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
                                scratch_bytes) != 0) {
         return -1;
     }
-    gx = (float *)cp_res(cp, G6_RES_X_OFF);
+    gx = (float *)io_cpu(cp, G6_RES_X_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
     x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
@@ -2156,6 +2207,9 @@ void gsp_compute_fini(struct gsp_compute *cp)
     }
     if (cp->res.va) {
         gsp_dma_free(&cp->res);
+    }
+    if (cp->rap.va) {
+        gsp_dma_free(&cp->rap);
     }
     if (cp->data.va) {
         gsp_dma_free(&cp->data);

@@ -104,6 +104,13 @@
 #define G6_RES_X_BYTES    0x20000u   /* 128 KiB → G5_MAX_COLS columnas */
 #define G6_RES_Y_OFF      0x20000u
 #define G6_RES_Y_BYTES    0x20000u   /* 128 KiB → 32768 filas */
+/* Copia de G6_RES (mismo reparto x/y) mapeada **WB** en la CPU, para los matvec que van
+ * en cada token. G6_RES es UC: cada palabra de `x` que se escribe y de `y` que se lee es
+ * una transacción PCIe, y en la ROG eso era ~0,4 ms por matvec sólo en `x` de 5120
+ * columnas, más la lectura de `y`. Con WB hay que vaciar (`clflush`) lo que escribe la
+ * CPU antes de lanzar e invalidar `y` antes de leerla: la GPU puede no fisgar la caché
+ * (ver `lx_dma_flush_range`). Sólo la usan `io_*` de gsp_compute.c. */
+#define G6_RAP_VA         (GSP_VA_BASE + 0x30340000ull)
 #define G6_MAX_ROWS       (G6_RES_Y_BYTES / 4u)
 
 /* Lo que el cubin dice de un kernel, junto. Lo rellena `gsp_compute_init` desde
@@ -181,6 +188,9 @@ struct gsp_compute {
     uint64_t mv_va;
     struct gsp_dma_buf res;    /* G6: x + y completos para matvec residente */
     uint64_t res_va;
+    struct gsp_dma_buf rap;    /* G6_RAP_VA: lo mismo en WB (ver G6_RAP_VA) */
+    uint64_t rap_va;
+    int rap_mapped;
     /* Copia de `x` en VRAM (G6_RES_X_BYTES), o 0 si no hay. El staging `res`
      * vive en sysmem con PTE VOL: sin caché en L2, cada CTA releía `x` entero
      * por PCIe. En la ROG (0.3.75, `soso-gpu-prueba`) un q4k 17408x5120 tardaba
