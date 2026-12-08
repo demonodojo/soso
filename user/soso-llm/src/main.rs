@@ -1191,6 +1191,7 @@ pub(crate) fn generar_tokens(
             if fd_out.is_none() {
                 println!();
             }
+            soso_gpu::gpu_comparar_resumen();
             let n = tokens.len();
             let tok_s = n as f64 * 1000.0 / elapsed_ms as f64;
             let resumen = format!(

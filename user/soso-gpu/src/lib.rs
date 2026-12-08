@@ -60,6 +60,215 @@ impl Scratch {
     };
 }
 
+/// `SOSO_GPU_COMPARAR=1`: cada resultado que da la GPU se repite en CPU
+/// (`matvec_view`) y se compara. Una línea por discrepancia (las 40 primeras) y
+/// un resumen cada 500 operaciones. Es para la placa: «`ask` da texto
+/// incoherente» no dice qué tensor ni qué kernel, y la batería sólo prueba
+/// tamaños pequeños con pesos sintéticos.
+mod comparar {
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+    use soso_llm_core::layer::{matvec_view, TensorView};
+
+    static ESTADO: AtomicU8 = AtomicU8::new(0); // 0 = sin mirar, 1 = no, 2 = sí
+    static OPS: AtomicU64 = AtomicU64::new(0);
+    static MALAS: AtomicU64 = AtomicU64::new(0);
+    static AVISOS: AtomicU32 = AtomicU32::new(0);
+    /// Peor error relativo visto, en millonésimas.
+    static PEOR: AtomicU64 = AtomicU64::new(0);
+
+    /// Error relativo por encima del cual se avisa. MMVQ cuantiza `x` a int8: el
+    /// error normal de un i-quant o un Q4_K ronda el 1 %; f32 debería dar ~0.
+    const COTA: f64 = 0.05;
+
+    pub fn activo() -> bool {
+        match ESTADO.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let mut buf = [0u8; 8];
+                let n = libsoso::sys::getenv("SOSO_GPU_COMPARAR", &mut buf);
+                let si = n > 0 && buf[0] != b'0';
+                ESTADO.store(if si { 2 } else { 1 }, Relaxed);
+                if si {
+                    libsoso::println!("gpu-cmp: comparando cada resultado de la GPU con la CPU (cota {COTA})");
+                }
+                si
+            }
+        }
+    }
+
+    /// Relee los pesos de la VRAM (`handle`) y los compara byte a byte con los del
+    /// modelo: separa «el kernel calcula mal» de «lo que hay en la VRAM no es el
+    /// tensor». Una vez por discrepancia avisada.
+    pub fn pesos(key: &str, handle: u64, view: &TensorView<'_>) {
+        let n = view.bytes.len();
+        let mut leido = alloc::vec![0u8; n];
+        let rc = libsoso::sys::gpu_read(handle, leido.as_mut_ptr() as u64, n as u64);
+        if rc < 0 {
+            libsoso::println!("gpu-cmp:   {key}: no pude releer los pesos de la VRAM (rc={rc})");
+            return;
+        }
+        let mut distintos = 0usize;
+        let mut primero = usize::MAX;
+        let mut ultimo = 0usize;
+        for (i, (a, b)) in leido.iter().zip(view.bytes.iter()).enumerate() {
+            if a != b {
+                distintos += 1;
+                if primero == usize::MAX {
+                    primero = i;
+                }
+                ultimo = i;
+            }
+        }
+        if distintos == 0 {
+            libsoso::println!("gpu-cmp:   {key}: los {n} bytes de la VRAM son los del modelo (el fallo es del cálculo)");
+        } else {
+            libsoso::println!(
+                "gpu-cmp:   {key}: {distintos} de {n} bytes distintos en la VRAM, del {primero} al {ultimo} (puntero del modelo %4096 = {})",
+                view.bytes.as_ptr() as usize % 4096
+            );
+        }
+    }
+
+    /// La operación comparada anterior: la que corrió en la GPU justo antes.
+    static mut ULTIMA: alloc::string::String = alloc::string::String::new();
+
+    /// `true` si la discrepancia se avisó (para que quien llama relea los pesos).
+    pub fn una(que: &str, key: &str, view: &TensorView<'_>, rows: usize, cols: usize, x: &[f32], gpu: &[f32]) -> bool {
+        let mut cpu = alloc::vec![0.0f32; rows];
+        if matvec_view(view, rows, cols, x, &mut cpu).is_err() {
+            return false;
+        }
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        let mut fila_peor = 0usize;
+        let mut dif_peor = 0.0f64;
+        let mut no_finitos = 0usize;
+        for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            if !g.is_finite() {
+                no_finitos += 1;
+                continue;
+            }
+            let d = (g as f64 - c as f64).abs();
+            num += d * d;
+            den += (c as f64) * (c as f64);
+            if d > dif_peor {
+                dif_peor = d;
+                fila_peor = i;
+            }
+        }
+        let rel = if den > 0.0 { libm_sqrt(num / den) } else { libm_sqrt(num) };
+        let n = OPS.fetch_add(1, Relaxed) + 1;
+        PEOR.fetch_max((rel * 1e6) as u64, Relaxed);
+        let mut avisada = false;
+        if rel > COTA || no_finitos > 0 {
+            MALAS.fetch_add(1, Relaxed);
+            if AVISOS.fetch_add(1, Relaxed) < 40 {
+                avisada = true;
+                emular_fila(key, view, cols, fila_peor, x);
+                libsoso::println!(
+                    "gpu-cmp: MAL {que} {key} dtype={} {rows}x{cols}: error rel {:.4}, no finitos {no_finitos}, peor fila {fila_peor} gpu={} cpu={}",
+                    view.dtype,
+                    rel,
+                    gpu[fila_peor],
+                    cpu[fila_peor]
+                );
+                #[allow(static_mut_refs)]
+                let antes = unsafe { ULTIMA.clone() };
+                libsoso::println!("gpu-cmp:   justo antes: {antes}");
+            }
+        }
+        #[allow(static_mut_refs)]
+        unsafe {
+            ULTIMA = alloc::format!("{que} {key} dtype={} {rows}x{cols} (error rel {rel:.4})", view.dtype);
+        }
+        if n % 500 == 0 {
+            resumen();
+        }
+        avisada
+    }
+
+    /// La fila peor, calculada en CPU como lo hace el kernel MMVQ: `x` a int8 con
+    /// una escala por cada 32 valores (`a/127`) y los pesos descuantizados. Si da
+    /// lo mismo que la GPU, el fallo es del algoritmo con estos datos; si da lo
+    /// mismo que la CPU, es el hardware/lanzamiento. Y cómo es `x`.
+    fn emular_fila(key: &str, view: &TensorView<'_>, cols: usize, fila: usize, x: &[f32]) {
+        let Some(rb) = sosomodel::dequant::row_bytes(view.dtype, cols) else {
+            return;
+        };
+        let Some(bytes) = view.bytes.get(fila * rb..(fila + 1) * rb) else {
+            return;
+        };
+        let mut w = alloc::vec![0.0f32; cols];
+        if sosomodel::dequant::dequant_iq_range(view.dtype, bytes, 0, &mut w).is_err() {
+            return;
+        }
+        let (mut exacto, mut emulado) = (0.0f64, 0.0f64);
+        let (mut xmax, mut xsum2) = (0.0f32, 0.0f64);
+        let mut unidad_peor = (0usize, 0.0f32);
+        for u in 0..cols / 32 {
+            let xs = &x[u * 32..u * 32 + 32];
+            let ws = &w[u * 32..u * 32 + 32];
+            let a = xs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            if a > unidad_peor.1 {
+                unidad_peor = (u, a);
+            }
+            xmax = xmax.max(a);
+            let id = if a > 0.0 { 127.0 / a } else { 0.0 };
+            let mut s = 0.0f64;
+            for j in 0..32 {
+                exacto += ws[j] as f64 * xs[j] as f64;
+                xsum2 += xs[j] as f64 * xs[j] as f64;
+                let q = libm_round(xs[j] * id);
+                s += q as f64 * ws[j] as f64;
+            }
+            emulado += s * (a / 127.0) as f64;
+        }
+        let rms = libm_sqrt(xsum2 / cols as f64);
+        libsoso::println!(
+            "gpu-cmp:   {key} fila {fila}: exacto {:.4}, emulando MMVQ {:.4}; x máx {:.3e} (unidad {}), rms {:.3e}",
+            exacto,
+            emulado,
+            xmax,
+            unidad_peor.0,
+            rms
+        );
+    }
+
+    fn libm_round(v: f32) -> f32 {
+        if v >= 0.0 {
+            (v + 0.5) as i32 as f32
+        } else {
+            (v - 0.5) as i32 as f32
+        }
+    }
+
+    pub fn resumen() {
+        if ESTADO.load(Relaxed) != 2 {
+            return;
+        }
+        libsoso::println!(
+            "gpu-cmp: {} operaciones comparadas, {} por encima de la cota, peor error rel {:.4}",
+            OPS.load(Relaxed),
+            MALAS.load(Relaxed),
+            PEOR.load(Relaxed) as f64 / 1e6
+        );
+    }
+
+    fn libm_sqrt(v: f64) -> f64 {
+        // no_std: Newton basta para un diagnóstico.
+        if v <= 0.0 {
+            return 0.0;
+        }
+        let mut r = if v > 1.0 { v } else { 1.0 };
+        for _ in 0..60 {
+            r = 0.5 * (r + v / r);
+        }
+        r
+    }
+}
+
+pub use comparar::resumen as gpu_comparar_resumen;
+
 pub struct SysGpu {
     vram_free: u64,
     /// Nombre que dio el kernel. Se guarda para poder decir de qué dispositivo se
@@ -869,6 +1078,9 @@ impl GpuDispatch for SysGpu {
             self.kill_offload("gpu_read resultado");
             return Ok(false);
         }
+        if comparar::activo() && comparar::una("matvec", key, view, rows, cols, x, out) {
+            comparar::pesos(key, w_handle, view);
+        }
         let ns = libsoso::ciclos().wrapping_sub(t0) as u64 * 3 / 10;
         self.note_launch(
             ns,
@@ -962,6 +1174,19 @@ impl GpuDispatch for SysGpu {
             self.kill_offload("gpu_read matmul");
             return Ok(false);
         }
+        if comparar::activo() {
+            for t in 0..n {
+                let _ = comparar::una(
+                    "matmul",
+                    key,
+                    view,
+                    rows,
+                    cols,
+                    &x[t * cols..(t + 1) * cols],
+                    &out[t * rows..(t + 1) * rows],
+                );
+            }
+        }
         let ns = libsoso::ciclos().wrapping_sub(t0) as u64 * 3 / 10;
         self.note_launch(
             ns,
@@ -1054,6 +1279,13 @@ impl GpuDispatch for SysGpu {
             if read_f32_into(prep[i].y_h, op.out).is_err() {
                 self.kill_offload("gpu_read matvec batch");
                 return Ok(false);
+            }
+        }
+        if comparar::activo() && bits & abi::GPU_SUBMIT_ON_GPU != 0 {
+            for (i, op) in ops.iter().enumerate() {
+                if comparar::una("lote", op.key, op.view, op.rows, op.cols, op.x, op.out) {
+                    comparar::pesos(op.key, prep[i].w, op.view);
+                }
             }
         }
         let y_bytes_total: u64 = prep.iter().map(|p| p.rows as u64 * 4).sum();
