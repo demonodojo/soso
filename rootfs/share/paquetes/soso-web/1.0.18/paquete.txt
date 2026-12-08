@@ -1,0 +1,7 @@
+SOSOPKG v1
+nombre=soso-web
+version=1.0.18
+abi=1
+f 1d8fb6cc9b7add7fc4606a0bc54240876247469a3782cc80146b4dcb63ab496d 2234680 bin/soso-web
+f fcbd1b5544cd124857d5aa8b036035f29ec301b935e665e70e263710fafead8b 1915 share/ejemplo/web-prueba.html
+f ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280 759720 share/fonts/DejaVuSans.ttf
