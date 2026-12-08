@@ -203,6 +203,10 @@ pub fn gfx3d_ready() -> bool {
     false
 }
 
+pub fn matvec_iq_ready() -> bool {
+    false
+}
+
 pub fn nvdisp_ready() -> bool {
     false
 }

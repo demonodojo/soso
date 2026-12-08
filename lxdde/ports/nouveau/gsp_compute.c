@@ -2,6 +2,7 @@
 #include "gsp_compute.h"
 #include "sass_sets.h"
 #include "sass_gprim.h"
+#include "sass_iq.h"
 /* Constantes de bloque de los formatos cuantizados, compartidas con los .cu. */
 #include "q4k_decode.h"
 
@@ -269,6 +270,34 @@ int gsp_compute_launch_ready(const struct gsp_compute *cp,
  * el único sitio donde se cruzan lo que declara el cubin y lo que el port cree
  * que hay: el setter escribe N parámetros a pelo y el cubin puede decir otra
  * cosa desde que alguien toque el .cu. */
+/* Tipos de `matvec_iq`, en el orden de `matvec_iq[]` (y de DTYPES en tools/gpu-iq/cubin.py):
+ * dtype de soso, nombre del kernel y bytes de un bloque de 256 elementos. El id de GGML va en
+ * el nombre; el kernel lo lleva compilado dentro. */
+static const struct {
+    unsigned dtype;
+    const char *nombre;
+    unsigned bloque;
+} gsp_iq_tipos[GSP_IQ_NTIPOS] = {
+    { GSP_DTYPE_IQ3_XXS, "matvec_iq18", 98u },
+    { GSP_DTYPE_IQ3_S,   "matvec_iq21", 110u },
+    { GSP_DTYPE_IQ2_S,   "matvec_iq22", 82u },
+    { GSP_DTYPE_IQ2_XS,  "matvec_iq17", 74u },
+    { GSP_DTYPE_IQ4_XS,  "matvec_iq23", 136u },
+    { GSP_DTYPE_Q5_K,    "matvec_iq13", 176u },
+};
+
+static int iq_indice(unsigned dtype)
+{
+    unsigned i;
+
+    for (i = 0; i < GSP_IQ_NTIPOS; i++) {
+        if (gsp_iq_tipos[i].dtype == dtype) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 static int kernel_check(const struct gsp_kernel *k, unsigned want_params)
 {
     if (k->sass_len < 16u || (k->sass_len % 16u) != 0u) {
@@ -484,6 +513,56 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
                   cp->gprim_ok ? "disponible" : "NO disponible en este juego de SASS");
     }
 
+    /* matvec_iq (opcional): i-quants y Q5_K. Sólo con QMD de Ampere, que es el que
+     * programa memoria compartida; sin él esos tipos se quedan en CPU. */
+    {
+        static const struct gsp_sass_set *const isets[] = GSP_SASS_IQ_SETS;
+        const struct gsp_sass_set *is = GSP_SASS_IQ_COUNT
+            ? gsp_sass_pick(isets, GSP_SASS_IQ_COUNT, cp->family) : 0;
+        unsigned i, cargados = 0;
+
+        cp->iq_ok = 0;
+        if (is && str_igual(is->arch, cp->sass->arch) && cp->caps &&
+            cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
+            for (i = 0; i < GSP_IQ_NTIPOS; i++) {
+                const struct gsp_sass_variant *v =
+                    gsp_sass_variant_of(is, gsp_iq_tipos[i].nombre);
+                struct gsp_kernel *k = &cp->matvec_iq[i];
+                uint64_t c2_off;
+
+                if (!v) {
+                    break;
+                }
+                memset(k, 0, sizeof(*k));
+                k->name = v->name;
+                k->arch = is->arch;
+                k->sass = v->sass;
+                k->sass_len = v->sass_len;
+                k->regcount = v->regcount;
+                k->param_base = v->param_base;
+                k->param_size = v->param_size;
+                k->cbank_size = v->cbank_size;
+                k->param_off = v->param_off;
+                k->param_count = v->param_count;
+                k->shared_size = GSP_IQ_SHARED_BYTES;
+                k->barrier_count = v->barrier_count;
+                k->sass_va = G13_SASS_VA + (uint64_t)i * G13_IQ_SLOT;
+                k->cbank2 = v->cbank2;
+                k->cbank2_len = v->cbank2_len;
+                c2_off = ((uint64_t)v->sass_len + 255u) & ~255ull;
+                k->cbank2_va = k->cbank2_len ? k->sass_va + c2_off : 0;
+                if (kernel_check(k, 7u) != 0 ||
+                    c2_off + ((k->cbank2_len + 255u) & ~255u) > G13_IQ_SLOT) {
+                    break;
+                }
+                cargados++;
+            }
+            cp->iq_ok = cargados == GSP_IQ_NTIPOS;
+        }
+        lx_printk("nouveau-lx: compute — matvec_iq (i-quants, Q5_K) %s\n",
+                  cp->iq_ok ? "disponible" : "NO disponible (esos tipos van a CPU)");
+    }
+
     /* Cada blob tiene que caber en el hueco que va hasta la VA del siguiente. */
     {
         const struct gsp_kernel *ks[7] = { &cp->saxpy, &cp->matvec, &cp->matvec_q4k,
@@ -631,6 +710,20 @@ static int stage_sass_kernel(struct gsp_ce *ce, struct gsp_kernel *k,
                                  GSP_CE_WAIT_MS) != 0) {
                 return -1;
             }
+        }
+    }
+    /* Banco 2 detrás del código (ver `cbank2_va`): mismo camino, otro origen. */
+    if (k->cbank2_len) {
+        struct gsp_kernel c2;
+
+        memset(&c2, 0, sizeof(c2));
+        c2.name = k->name;
+        c2.sass = k->cbank2;
+        c2.sass_len = k->cbank2_len;
+        c2.sass_va = k->cbank2_va;
+        if (!k->cbank2_va || stage_sass_kernel(ce, &c2, scratch_va, scratch_cpu,
+                                               scratch_bytes) != 0) {
+            return -1;
         }
     }
     k->staged = 1;
@@ -902,6 +995,22 @@ static void gsp_compute_fill_qmd_v02_grid(struct gsp_compute *cp,
                  (uint32_t)((cb_va >> 32) & 0x1ffffu));
     qmd_set_bits(qmd->words, QMDV03_CONSTANT_BUFFER_SIZE_SHIFTED4_0,
                  cb_size >> 4);
+    /* Banco 2: constantes de 64 bits del compilador (`matvec_iq21`). Mismo
+     * formato que el 0, cada banco 64 bits más allá (clc6c0qmd.h, (i)*64). */
+    if (k->cbank2_len && k->cbank2_va) {
+        uint64_t c2 = k->cbank2_va;
+
+        qmd_set_bits(qmd->words, QMDV03_CONSTANT_BUFFER_VALID2,
+                     NVC6C0_QMDV03_00_CONSTANT_BUFFER_VALID_TRUE);
+        qmd_set_bits(qmd->words, QMDV03_CONSTANT_BUFFER_INVALIDATE2,
+                     NVC6C0_QMDV03_00_CONSTANT_BUFFER_INVALIDATE_TRUE);
+        qmd_set_bits(qmd->words, QMDV03_CONSTANT_BUFFER_ADDR_LOWER2,
+                     (uint32_t)(c2 & 0xffffffffu));
+        qmd_set_bits(qmd->words, QMDV03_CONSTANT_BUFFER_ADDR_UPPER2,
+                     (uint32_t)((c2 >> 32) & 0x1ffffu));
+        qmd_set_bits(qmd->words, QMDV03_CONSTANT_BUFFER_SIZE_SHIFTED4_2,
+                     ((k->cbank2_len + 15u) & ~15u) >> 4);
+    }
 
     qmd_set_bits(qmd->words, QMDV03_RELEASE0_ENABLE,
                  NVC6C0_QMDV03_00_RELEASE0_ENABLE_TRUE);
@@ -1478,8 +1587,16 @@ static unsigned long q_row_bytes(unsigned dtype, unsigned cols)
         elems = Q80_BLOCK_ELEMS;
         bytes = Q80_BLOCK_BYTES;
         break;
-    default:
-        return 0ul;
+    default: {
+        int i = iq_indice(dtype);
+
+        if (i < 0) {
+            return 0ul;
+        }
+        elems = 256u;
+        bytes = gsp_iq_tipos[i].bloque;
+        break;
+    }
     }
     if (cols == 0u || (cols % elems) != 0u) {
         return 0ul;
@@ -1494,8 +1611,27 @@ static struct gsp_kernel *q_kernel(struct gsp_compute *cp, unsigned dtype)
         return &cp->matvec_q4k;
     case GSP_DTYPE_Q8_0:
         return &cp->matvec_q80;
-    default:
-        return NULL;
+    default: {
+        int i = iq_indice(dtype);
+
+        return (i >= 0 && cp->iq_ok && cp->iq_tab_va) ? &cp->matvec_iq[i] : NULL;
+    }
+    }
+}
+
+/* Parámetros de un matvec cuantizado. Los de `matvec_iq` son los cinco de siempre
+ * más `row_bytes` (long) y el puntero a las tablas. */
+static void set_q_params(struct gsp_compute *cp, const struct gsp_kernel *k,
+                         unsigned dtype, uint64_t w_va, uint64_t x_va,
+                         uint64_t y_va, unsigned rows, unsigned cols)
+{
+    gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
+    if (iq_indice(dtype) >= 0) {
+        unsigned char *p = cp_data(cp, G4F_CBANK_OFF) + k->param_base;
+
+        *(uint64_t *)(p + k->param_off[5]) = q_row_bytes(dtype, cols);
+        *(uint64_t *)(p + k->param_off[6]) = cp->iq_tab_va;
+        __asm__ __volatile__("mfence" ::: "memory");
     }
 }
 
@@ -1507,6 +1643,8 @@ static struct gsp_kernel *q_kernel(struct gsp_compute *cp, unsigned dtype)
  * si sólo cuelga el segundo, el mapeo. Un bloque a cero decodifica a 0 en los dos
  * formatos, así que el primero no lee nada que no sea nuestro. */
 static int g_q_diag_hecho;
+/* Lo mismo, una vez por kernel de `matvec_iq`: son seis binarios distintos. */
+static unsigned g_iq_diag_hecho;
 
 static int q_diag(struct gsp_compute *cp, struct gsp_kernel *k, uint64_t w_va,
                   unsigned dtype, unsigned cols, uint64_t x_va, uint64_t y_va)
@@ -1523,7 +1661,7 @@ static int q_diag(struct gsp_compute *cp, struct gsp_kernel *k, uint64_t w_va,
     memset(cp_res(cp, G6_RES_Y_OFF), 0, (unsigned long)rows * 4ul);
     *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
-    gsp_compute_set_mv_params(cp, k, cp->mv_va + G5_MV_W_OFF, x_va, y_va, rows, cols);
+    set_q_params(cp, k, dtype, cp->mv_va + G5_MV_W_OFF, x_va, y_va, rows, cols);
     if (launch_wait(cp, k, 1u, "diag-q pesos en sysmem") != 0) {
         lx_printk("nouveau-lx: diag %s %ux%u — pesos en sysmem: CUELGA (kernel/QMD)\n",
                   k->name, rows, cols);
@@ -1534,7 +1672,7 @@ static int q_diag(struct gsp_compute *cp, struct gsp_kernel *k, uint64_t w_va,
     memset(cp_res(cp, G6_RES_Y_OFF), 0, (unsigned long)rows * 4ul);
     *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
-    gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
+    set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
     if (launch_wait(cp, k, 1u, "diag-q pesos en VRAM") != 0) {
         lx_printk("nouveau-lx: diag %s %ux%u — pesos en VRAM (VA 0x%llx): CUELGA "
                   "(mapeo)\n", k->name, rows, cols, (unsigned long long)w_va);
@@ -1591,10 +1729,19 @@ int gsp_compute_matvec_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
     x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
     y_va = cp->res_va + G6_RES_Y_OFF;
 
-    if (!g_q_diag_hecho && rows >= G6_ROWS_PER_CTA) {
-        g_q_diag_hecho = 1;
-        if (q_diag(cp, k, w_va, dtype, cols, x_va, y_va) != 0) {
-            return -1;
+    if (rows >= G6_ROWS_PER_CTA) {
+        int iq = iq_indice(dtype);
+        int toca = iq >= 0 ? !(g_iq_diag_hecho & (1u << iq)) : !g_q_diag_hecho;
+
+        if (toca) {
+            if (iq >= 0) {
+                g_iq_diag_hecho |= 1u << iq;
+            } else {
+                g_q_diag_hecho = 1;
+            }
+            if (q_diag(cp, k, w_va, dtype, cols, x_va, y_va) != 0) {
+                return -1;
+            }
         }
     }
 
@@ -1602,7 +1749,7 @@ int gsp_compute_matvec_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
     *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
     __asm__ __volatile__("mfence" ::: "memory");
 
-    gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
+    set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
 
     grid = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
     if (launch_wait(cp, k, grid, k->name) != 0) {
@@ -1928,7 +2075,7 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
     gx = (float *)cp_res(cp, G6_RES_X_OFF);
     memcpy(gx, x, (unsigned long)cols * 4ul);
     x_va = x_en_vram(cp, ce, (unsigned long)cols * 4ul);
-    gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
+    set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
     grid = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
     if (gsp_compute_launch_enqueue(cp, k, grid, 1u, sem_slot, k->name) != 0) {
         return -1;

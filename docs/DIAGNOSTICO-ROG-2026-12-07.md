@@ -135,3 +135,25 @@ ENOSYS: ahora baja por el CE (`gsp_buf_download_at`).
 sigue a los bytes de `x` (8×256 0,2 ms, 8×5120 2,2 ms ≈ 100 ns/byte). El staging
 `G6_RES` es memoria UC y `memcpy`/`memset` del shim iban **byte a byte**: una
 transacción sin caché por byte. 0.3.78: `rep movsq`/`rep stosq`.
+
+## `ask` lento: los i-quants no iban a la GPU (0.3.79)
+
+Con 0.3.78 y `qwen27-iq3`, `ask` iba a ~1,3 tok/s: el camino nativo sólo ofrecía
+F32/Q8_0/Q4_K/MXFP4, el planificador contaba los IQ como f32 («modelo 90210 MiB»)
+y sólo 18 de 64 capas iban a la GPU; el resto, y todo el prefill (token a token,
+~0,75 s cada uno), en CPU.
+
+0.3.79 añade `matvec_iq<id>` al driver nativo (Ampere), lo anuncia en
+`GpuInfo::quant_caps`, sube los tensores IQ en crudo y el prefill de esos tensores
+hace un matvec por token sobre la matriz ya residente. También arregla que la VA del
+clear 3D pisara el SASS de `matvec_q80`.
+
+Qué mirar en placa:
+
+- Arranque: `matvec_iq (i-quants, Q5_K) disponible` y `tablas de i-quants en VRAM sí`;
+  el primer uso de cada tipo deja `diag matvec_iqNN … OK`.
+- `soso-gpu-prueba`: las pruebas `matvec-iq3xxs-*` y `matvec-iq3s-*` (exactas, con
+  referencia entera) en vez de `SALTA`.
+- `/var/log/aplicaciones.log`: `capa N/64 … on_gpu=1` y los tok/s de `askd`.
+- Si `ask` se cuelga: `ssh soso ps` y las líneas `ps: cpu=` en `/var/log/kernel.log`.
+

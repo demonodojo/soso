@@ -260,8 +260,54 @@ fn q4k_m(t: Int, b: Int, j: Int) -> Int
 fn q4k_qbyte(t: Int, b: Int, i: Int) -> Int
     ((t * 5 + b * 3 + i * 7) % 16) | (((t * 3 + b + i * 11) % 16) << 4)
 
+# IQ3_XXS (98 B por 256): d=1.0, índices de rejilla a 0 (IQ3XXS_GRID[0] = 4 en los
+# cuatro bytes) y, por unidad de 32, un `aux` con la escala `s` (0..3) y cuatro índices
+# de signos de 7 bits. Peso = d·(0.5+s)·0.5·4·signo = (1+2s)·signo: entero impar.
+fn iq3xxs_s(t: Int, b: Int, ib: Int) -> Int
+    (t + b + ib) % 4
+
+fn iq3xxs_k(t: Int, b: Int, ib: Int, l: Int) -> Int
+    (t * 5 + b * 3 + ib * 7 + l * 11) % 128
+
+# KSIGNS_IQ2XS[k]: los 7 bits de k y, en el 8.º, la paridad (nº impar de unos).
+fn paridad7(k: Int) -> Int
+    p = 0
+    i = 0
+    while i < 7
+        p = p ^ ((k >> i) & 1)
+        i = i + 1
+    p
+
+fn ksigno(k: Int, j: Int) -> Int
+    bit = (k >> j) & 1
+    if j == 7
+        bit = paridad7(k)
+    if bit == 1
+        0 - 1
+    else
+        1
+
+# IQ3_S (110 B por 256): d=1.0, índices a 0 (IQ3S_GRID[0] = 1 en los cuatro bytes),
+# escala de 4 bits por unidad y un byte de signos por cada 8 elementos (sin paridad).
+# Peso = d·(1+2·esc)·1·signo. Es el kernel que usa el banco 2 de constantes.
+fn iq3s_esc(t: Int, b: Int, ib: Int) -> Int
+    (t + 2 * b + ib) % 4
+
+fn iq3s_sg(t: Int, b: Int, ib: Int, l: Int) -> Int
+    (t * 7 + b * 5 + ib * 3 + l * 13) % 256
+
+fn dtype_iq3xxs() -> Int
+    10
+
+fn dtype_iq3s() -> Int
+    11
+
 fn fila_bytes(dtype: Int, cols: Int) -> Int
-    if dtype == dtype_q4k()
+    if dtype == dtype_iq3xxs()
+        (cols / 256) * 98
+    elsif dtype == dtype_iq3s()
+        (cols / 256) * 110
+    elsif dtype == dtype_q4k()
         (cols / 256) * 144
     elsif dtype == dtype_q80()
         (cols / 32) * 36
@@ -271,7 +317,42 @@ fn fila_bytes(dtype: Int, cols: Int) -> Int
 # Escribe la fila plantilla `t` en `p` (fila_bytes bytes).
 fn plantilla(dtype: Int, t: Int, cols: Int, p: Int) -> Int ! alloc
     v = vista(p, fila_bytes(dtype, cols))
-    if dtype == dtype_q4k()
+    _z = bytes_fill(v, 0, fila_bytes(dtype, cols), 0)
+    if dtype == dtype_iq3xxs()
+        b = 0
+        while b < cols / 256
+            o = b * 98
+            _d = bytes_set_u16(v, o, 15360)
+            ib = 0
+            while ib < 8
+                aux = iq3xxs_s(t, b, ib) << 28
+                l = 0
+                while l < 4
+                    aux = aux | (iq3xxs_k(t, b, ib, l) << (7 * l))
+                    l = l + 1
+                _a = bytes_set_u32(v, o + 66 + 4 * ib, aux)
+                ib = ib + 1
+            b = b + 1
+        0
+    elsif dtype == dtype_iq3s()
+        b = 0
+        while b < cols / 256
+            o = b * 110
+            _d = bytes_set_u16(v, o, 15360)
+            ib = 0
+            while ib < 8
+                l = 0
+                while l < 4
+                    _s = bytes_set_u8(v, o + 74 + ib * 4 + l, iq3s_sg(t, b, ib, l))
+                    l = l + 1
+                ib = ib + 1
+            k = 0
+            while k < 4
+                _e = bytes_set_u8(v, o + 106 + k, iq3s_esc(t, b, 2 * k) | (iq3s_esc(t, b, 2 * k + 1) << 4))
+                k = k + 1
+            b = b + 1
+        0
+    elsif dtype == dtype_q4k()
         b = 0
         while b < cols / 256
             o = b * 144
@@ -311,7 +392,33 @@ fn plantilla(dtype: Int, t: Int, cols: Int, p: Int) -> Int ! alloc
 # `sosomodel::dequant` hecha a mano en enteros.
 fn esperado(dtype: Int, t: Int, cols: Int) -> Int
     acc = 0
-    if dtype == dtype_q4k()
+    if dtype == dtype_iq3xxs()
+        b = 0
+        while b < cols / 256
+            e = 0
+            while e < 256
+                ib = e / 32
+                l = (e % 32) / 8
+                j = e % 8
+                w = (1 + 2 * iq3xxs_s(t, b, ib)) * ksigno(iq3xxs_k(t, b, ib, l), j)
+                acc = acc + w * x_val(b * 256 + e)
+                e = e + 1
+            b = b + 1
+    elsif dtype == dtype_iq3s()
+        b = 0
+        while b < cols / 256
+            e = 0
+            while e < 256
+                ib = e / 32
+                l = (e % 32) / 8
+                j = e % 8
+                sg = 1
+                if ((iq3s_sg(t, b, ib, l) >> j) & 1) == 1
+                    sg = 0 - 1
+                acc = acc + (1 + 2 * iq3s_esc(t, b, ib)) * sg * x_val(b * 256 + e)
+                e = e + 1
+            b = b + 1
+    elsif dtype == dtype_q4k()
         b = 0
         while b < cols / 256
             e = 0
@@ -341,7 +448,11 @@ fn esperado(dtype: Int, t: Int, cols: Int) -> Int
     acc
 
 fn nombre_dtype(dtype: Int) -> String ! alloc
-    if dtype == dtype_q4k()
+    if dtype == dtype_iq3xxs()
+        d"iq3xxs"
+    elsif dtype == dtype_iq3s()
+        d"iq3s"
+    elsif dtype == dtype_q4k()
         d"q4k"
     elsif dtype == dtype_q80()
         d"q80"
@@ -479,6 +590,14 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
 fn dtype_f32() -> Int
     1
 
+# i-quants: sólo si el kernel anuncia `GPU_QUANT_IQ` en `GpuInfo::quant_caps` (byte
+# 98). Sin él, `MATVQ` contesta COMPUTED=0 a propósito y no es un fallo.
+fn prueba_iq(cont: Int, ts: Int, info: Int, dtype: Int, rows: Int, cols: Int, reps: Int) -> Int ! io, alloc
+    if (bytes_get_u8(vista(info, 104), 98) & 1) == 0
+        saltar(d"matvec-" + nombre_dtype(dtype) + d"-" + forma(rows, cols), d"quant_caps sin GPU_QUANT_IQ")
+    else
+        prueba_matvec(cont, ts, dtype, rows, cols, reps)
+
 # ---------------------------------------------------------------- 3D
 
 fn clear_3d(ts: Int, rt: Int, lado: Int, rgba: Int) -> Int ! io, alloc
@@ -574,6 +693,12 @@ fn main() -> Int ! io, alloc
         _b1 = prueba_matvec(cont, ts, dtype_f32(), 8, 5120, 20)
         _b2 = prueba_matvec(cont, ts, dtype_q80(), 8, 5120, 20)
         _b3 = prueba_matvec(cont, ts, dtype_q4k(), 8, 5120, 20)
+        # i-quants: x en memoria compartida (cols <= 4096) y desde VRAM (5120); IQ3_S
+        # además usa el banco 2 de constantes.
+        _i1 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 8, 256, 50)
+        _i2 = prueba_iq(cont, ts, info, dtype_iq3s(), 8, 256, 50)
+        _i3 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 8, 5120, 20)
+        _i4 = prueba_iq(cont, ts, info, dtype_iq3s(), 8, 5120, 20)
         if rapido == 0
             _d1 = prueba_matvec(cont, ts, dtype_f32(), 4096, 4096, 10)
             _d2 = prueba_matvec(cont, ts, dtype_q80(), 4096, 4096, 10)
@@ -583,6 +708,9 @@ fn main() -> Int ! io, alloc
             _f2 = prueba_matvec(cont, ts, dtype_q80(), 17408, 5120, 5)
             _f3 = prueba_matvec(cont, ts, dtype_q4k(), 17408, 5120, 5)
             _g3 = prueba_matvec(cont, ts, dtype_q4k(), 5120, 17408, 5)
+            _j1 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 5120, 4096, 10)
+            _j2 = prueba_iq(cont, ts, info, dtype_iq3xxs(), 17408, 5120, 5)
+            _j3 = prueba_iq(cont, ts, info, dtype_iq3s(), 17408, 5120, 5)
         # El 3D va el último: si su clear para GR, se lleva el compute del mismo canal.
         if sin3d == 0
             _t = prueba_3d(cont, ts, info)

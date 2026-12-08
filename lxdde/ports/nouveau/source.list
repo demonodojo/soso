@@ -27,6 +27,8 @@ lxdde/ports/nouveau/sass_sm120.c
 # Kernel de la escena 2D (GPRIM), generado por tools/gpu-prim/cubin.py.
 lxdde/ports/nouveau/sass_gprim_sm86.c
 lxdde/ports/nouveau/sass_gprim_sm120.c
+lxdde/ports/nouveau/sass_iq_sm86.c
+lxdde/ports/nouveau/iq_tab_nativo.c
 lxdde/ports/nouveau/gsp_fini.c
 lxdde/ports/nouveau/gsp_mmio.c
 lxdde/ports/nouveau/gsp_pramin.c

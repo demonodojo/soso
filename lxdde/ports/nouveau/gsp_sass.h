@@ -32,6 +32,11 @@ struct gsp_sass_variant {
     unsigned param_count;
     unsigned shared_size;   /* tamaño de .nv.shared.<kernel> (0 si no hay) */
     unsigned barrier_count; /* sh_flags[26:20] de .text.<kernel> */
+    /* Contenido de `.nv.constant2.<kernel>` (NULL/0 si no hay): constantes que el
+     * compilador no codifica como inmediato (enteros de 64 bits). El driver las
+     * sube a VRAM y las enlaza como banco 2 en el QMD. */
+    const unsigned char *cbank2;
+    unsigned cbank2_len;
 };
 
 /* Todos los kernels compilados para una misma arquitectura. */

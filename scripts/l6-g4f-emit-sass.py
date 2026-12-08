@@ -110,6 +110,10 @@ def lee_cubin(path):
         if a == EIATTR_PARAM_CBANK
     )
     cbank = secs[f".nv.constant0.{kernel}"][1]
+    # Banco 2: constantes que el compilador no codifica como inmediato. Sólo
+    # datos: un cubin con reubicaciones aquí no se puede cargar sin enlazador.
+    c2 = secs.get(f".nv.constant2.{kernel}")
+    cbank2 = data[c2[0]:c2[0] + c2[1]] if c2 and c2[1] else b""
     shared = secs.get(f".nv.shared.{kernel}", (0, 0, 0))[1]
     params = sorted(
         (struct.unpack_from("<H", v, 4)[0], struct.unpack_from("<H", v, 6)[0])
@@ -128,6 +132,7 @@ def lee_cubin(path):
         "param_off": [off for _, off in params],
         "shared_size": shared,
         "barrier_count": barreras,
+        "cbank2": cbank2,
     }
 
 
@@ -162,6 +167,8 @@ def main():
             f"static const unsigned {prefijo}_param_off_{tag}[] = {{ "
             + ", ".join(str(o) for o in k["param_off"])
             + " };\n"
+            + (f"static const unsigned char {prefijo}_cbank2_{tag}[] = {{\n{bytes_c(k['cbank2'])}\n}};\n"
+               if k["cbank2"] else "")
         )
         entradas.append(
             f"    {{\n"
@@ -176,7 +183,10 @@ def main():
             f"        .param_count = {len(k['param_off'])},\n"
             f"        .shared_size = {k['shared_size']},\n"
             f"        .barrier_count = {k['barrier_count']},\n"
-            f"    }},\n"
+            + (f"        .cbank2 = {prefijo}_cbank2_{tag},\n"
+               f"        .cbank2_len = (unsigned)sizeof({prefijo}_cbank2_{tag}),\n"
+               if k["cbank2"] else "")
+            + f"    }},\n"
         )
         manifiesto.append({
             "kernel": name,
@@ -190,6 +200,7 @@ def main():
             "param_off": k["param_off"],
             "shared_size": k["shared_size"],
             "barrier_count": k["barrier_count"],
+            "cbank2_len": len(k["cbank2"]),
         })
 
     with open(salida, "w", encoding="utf-8") as f:

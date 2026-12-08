@@ -25,6 +25,23 @@
 #define G11_SASS_VA   (GSP_VA_BASE + 0x50000ull)     /* VRAM: blob SASS de layernorm_rows */
 #define G12_SASS_VA   (GSP_VA_BASE + 0x60000ull)     /* VRAM: blob SASS de gprim (escena 2D) */
 #define G_SASS_SLOT   0x10000ull                     /* hueco de los kernels cuantizados */
+/* VRAM: los seis `matvec_iq<id>` (i-quants y Q5_K), uno cada G13_IQ_SLOT, con su
+ * banco 2 detrás del código. Acaba en +0x88000, dentro del bloque de 2 MiB. */
+#define G13_SASS_VA   (GSP_VA_BASE + 0x70000ull)
+#define G13_IQ_SLOT   0x4000ull
+#define GSP_IQ_NTIPOS 6u
+/* Dtypes de soso (sosomodel::layout) que lleva `matvec_iq`. Aquí y no en
+ * q4k_decode.h, que tiene el hash fijado en crates/soso-llm-api/build.rs. */
+#define GSP_DTYPE_Q5_K    7u
+#define GSP_DTYPE_IQ2_XS  8u
+#define GSP_DTYPE_IQ2_S   9u
+#define GSP_DTYPE_IQ3_XXS 10u
+#define GSP_DTYPE_IQ3_S   11u
+#define GSP_DTYPE_IQ4_XS  12u
+/* Memoria compartida de `matvec_iq`: 8 B del puntero a las tablas + `x` de hasta
+ * 4096 columnas con relleno 33/32 (IQN_SHARED_BYTES en matvec_iq_nativo.cu). El
+ * cubin declara 0 porque el kernel no usa símbolos `__shared__`. */
+#define GSP_IQ_SHARED_BYTES (8u + (4096u / 32u) * 33u * 4u)
 /* QMD v05 (384 B) dentro de `cp->data`; SEND_PCAS_A exige alineación >>8. */
 #define G4F_QMD_OFF   0x1000u
 
@@ -107,6 +124,10 @@ struct gsp_kernel {
     unsigned shared_size;   /* bytes de memoria compartida estática */
     unsigned barrier_count;
     uint64_t sass_va;       /* dónde se stagea en VRAM */
+    /* Banco 2 (`.nv.constant2`): se stagea en `cbank2_va` y el QMD lo enlaza. */
+    const unsigned char *cbank2;
+    unsigned cbank2_len;
+    uint64_t cbank2_va;
     /* Ya está en VRAM: no volver a copiarlo.
      *
      * `gsp_compute_stage_sass` se llamaba en CADA lanzamiento, así que cada
@@ -147,6 +168,13 @@ struct gsp_compute {
      * trae el kernel, `gprim_ok` queda a 0 y el resto del compute sigue igual. */
     struct gsp_kernel gprim;
     int gprim_ok;
+    /* Matvec de i-quants y Q5_K residentes tal cual (sass_iq.h), uno por tipo en el
+     * orden de `gsp_iq_tipos` (gsp_compute.c). `iq_ok` = cargados; además hace
+     * falta `iq_tab_va`, las tablas en VRAM, que sube gsp_bringup.c. Sin las dos
+     * cosas esos tipos no se ofrecen y el modelo los multiplica en CPU. */
+    struct gsp_kernel matvec_iq[GSP_IQ_NTIPOS];
+    int iq_ok;
+    uint64_t iq_tab_va;
     struct gsp_dma_buf data;   /* cbank0 + x + y + semáforo, en sysmem */
     uint64_t data_va;
     struct gsp_dma_buf mv;     /* G5: tanda de filas + x + y, en sysmem */

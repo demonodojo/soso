@@ -505,6 +505,7 @@ static int gsp_vram_blit_pitch(uint64_t dst_va, uint32_t dst_pitch, uint64_t src
 #include "gsp_sass.h"
 #include "sass_sets.h"
 #include "sass_gprim.h"
+#include "sass_iq.h"
 #include "gsp_compute_body.inc"
 #include "gsp_3d_body.inc"
 #include "gsp_fini_body.inc"
@@ -2621,6 +2622,158 @@ static int check_mvq_layout(void)
     }
     printf("OK: row_bytes de Q4_K/Q8_0 para las tallas reales, y rechazo de cols "
            "que no son bloque entero (fila de 5632 = 3168 B vs 22528 en f32)\n");
+    return 0;
+}
+
+/* matvec_iq (i-quants y Q5_K en el driver nativo): un cubin por tipo, con las tablas
+ * en un búfer de VRAM y, en IQ3_S, un banco 2 que el QMD tiene que enlazar. Todo lo
+ * que aquí falle en silicio sale como un vector creíble o como un fallo de MMU sin
+ * pista, así que se comprueba lo que se puede sin GPU. */
+static int check_iq(void)
+{
+    static const struct gsp_sass_set *const isets[] = GSP_SASS_IQ_SETS;
+    const struct gsp_sass_set *is = gsp_sass_pick(isets, GSP_SASS_IQ_COUNT, GSP_FAM_AMPERE);
+    unsigned i, con_c2 = 0;
+
+    if (!is || !str_igual(is->arch, "sm_86")) {
+        printf("FALLO: sin juego sm_86 de matvec_iq\n");
+        return -1;
+    }
+    for (i = 0; i < GSP_IQ_NTIPOS; i++) {
+        const struct gsp_sass_variant *v = gsp_sass_variant_of(is, gsp_iq_tipos[i].nombre);
+        uint64_t c2_off;
+
+        if (!v) {
+            printf("FALLO: falta %s en el juego iq\n", gsp_iq_tipos[i].nombre);
+            return -1;
+        }
+        if (v->param_count != 7u || v->param_off[5] % 8u || v->param_off[6] % 8u ||
+            v->shared_size != 0u || v->barrier_count != 1u) {
+            printf("FALLO: %s — %u params, shared %u, barreras %u (esperaba 7, 0, 1)\n",
+                   v->name, v->param_count, v->shared_size, v->barrier_count);
+            return -1;
+        }
+        c2_off = ((uint64_t)v->sass_len + 255u) & ~255ull;
+        if (c2_off + ((v->cbank2_len + 255u) & ~255u) > G13_IQ_SLOT) {
+            printf("FALLO: %s (%u B + banco 2 de %u) no cabe en su hueco\n", v->name,
+                   v->sass_len, v->cbank2_len);
+            return -1;
+        }
+        con_c2 += v->cbank2_len ? 1u : 0u;
+    }
+    if (G13_SASS_VA + GSP_IQ_NTIPOS * G13_IQ_SLOT > GSP_VA_BASE + 0x100000ull) {
+        printf("FALLO: los huecos de matvec_iq invaden la autoprueba 3D\n");
+        return -1;
+    }
+    /* Tablas: mismo orden que IQN_OFF_* de matvec_iq_nativo.cu, valores de ggml. */
+    if (*(const uint32_t *)(gsp_iq_tab + 12288) != 0x04040404u ||
+        *(const uint32_t *)(gsp_iq_tab + 12292) != 0x04040414u ||
+        gsp_iq_tab[15488] != 0x01u || gsp_iq_tab[15495] != 0x80u ||
+        (signed char)gsp_iq_tab[15496] != -127 || (signed char)gsp_iq_tab[15511] != 113) {
+        printf("FALLO: tablas de i-quants fuera de sitio en gsp_iq_tab\n");
+        return -1;
+    }
+    /* Filas: superbloques de 256 con el tamaño de bloque de GGML. */
+    if (q_row_bytes(GSP_DTYPE_IQ3_XXS, 5120u) != 20ul * 98ul ||
+        q_row_bytes(GSP_DTYPE_IQ3_S, 17408u) != 68ul * 110ul ||
+        q_row_bytes(GSP_DTYPE_IQ4_XS, 256u) != 136ul ||
+        q_row_bytes(GSP_DTYPE_Q5_K, 512u) != 352ul ||
+        q_row_bytes(GSP_DTYPE_IQ3_XXS, 5000u) != 0ul ||
+        q_row_bytes(6u /* Q3_K, sin kernel */, 256u) != 0ul) {
+        printf("FALLO: row_bytes de los i-quants\n");
+        return -1;
+    }
+    /* QMD y parámetros, sobre un compute de Ampere montado a mano. */
+    {
+        struct gsp_compute cp;
+        GspQmdV02 q2;
+        unsigned char *data = calloc(1, G4F_DATA_SIZE);
+        const struct gsp_kernel *k;
+        const unsigned char *p;
+        int j = iq_indice(GSP_DTYPE_IQ3_S);
+        uint64_t c2;
+
+        memset(&cp, 0, sizeof(cp));
+        cp.ready = 1;
+        cp.data_va = G4F_DATA_VA;
+        cp.data.va = data;
+        cp.family = GSP_FAM_AMPERE;
+        cp.caps = gsp_family_caps_of(GSP_FAM_AMPERE);
+        cp.iq_tab_va = 0x8877665544000ull;
+        for (i = 0; i < GSP_IQ_NTIPOS; i++) {
+            const struct gsp_sass_variant *v = gsp_sass_variant_of(is, gsp_iq_tipos[i].nombre);
+            struct gsp_kernel *kk = &cp.matvec_iq[i];
+
+            kk->name = v->name;
+            kk->sass = v->sass;
+            kk->sass_len = v->sass_len;
+            kk->regcount = v->regcount;
+            kk->param_base = v->param_base;
+            kk->param_size = v->param_size;
+            kk->cbank_size = v->cbank_size;
+            kk->param_off = v->param_off;
+            kk->param_count = v->param_count;
+            kk->shared_size = GSP_IQ_SHARED_BYTES;
+            kk->barrier_count = v->barrier_count;
+            kk->sass_va = G13_SASS_VA + (uint64_t)i * G13_IQ_SLOT;
+            kk->cbank2 = v->cbank2;
+            kk->cbank2_len = v->cbank2_len;
+            kk->cbank2_va = v->cbank2_len
+                ? kk->sass_va + (((uint64_t)v->sass_len + 255u) & ~255ull) : 0;
+        }
+        cp.iq_ok = 1;
+        k = q_kernel(&cp, GSP_DTYPE_IQ3_S);
+        if (j < 0 || k != &cp.matvec_iq[j] || !k->cbank2_len) {
+            printf("FALLO: q_kernel(IQ3_S) no da matvec_iq21 con banco 2\n");
+            free(data);
+            return -1;
+        }
+        gsp_compute_fill_qmd_grid(&cp, k, (GspQmdV05 *)&q2, 2176u, 1u, 0u);
+        c2 = (qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_ADDR_UPPER2) << 32) |
+             qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_ADDR_LOWER2);
+        if (qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_VALID2) != 1u ||
+            c2 != k->cbank2_va || (q2.words[36] != (uint32_t)k->cbank2_va) ||
+            qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_SIZE_SHIFTED4_2) !=
+                ((k->cbank2_len + 15u) & ~15u) >> 4 ||
+            qmd_get_bits(q2.words, QMDV03_SHARED_MEMORY_SIZE) !=
+                ((GSP_IQ_SHARED_BYTES + 0xffu) & ~0xffu) ||
+            qmd_get_bits(q2.words, QMDV03_BARRIER_COUNT) != 1u) {
+            printf("FALLO: QMD de %s — banco 2 en 0x%llx (esperaba 0x%llx), shared o barreras\n",
+                   k->name, (unsigned long long)c2, (unsigned long long)k->cbank2_va);
+            free(data);
+            return -1;
+        }
+        /* Un kernel sin banco 2 no lo enlaza. */
+        gsp_compute_fill_qmd_grid(&cp, &cp.matvec_iq[iq_indice(GSP_DTYPE_IQ3_XXS)],
+                                  (GspQmdV05 *)&q2, 4u, 1u, 0u);
+        if (cp.matvec_iq[iq_indice(GSP_DTYPE_IQ3_XXS)].cbank2_len == 0u &&
+            qmd_get_bits(q2.words, QMDV03_CONSTANT_BUFFER_VALID2) != 0u) {
+            printf("FALLO: banco 2 enlazado en un kernel que no lo tiene\n");
+            free(data);
+            return -1;
+        }
+        set_q_params(&cp, k, GSP_DTYPE_IQ3_S, 0x1000ull, 0x2000ull, 0x3000ull, 17408u, 5120u);
+        p = data + G4F_CBANK_OFF + k->param_base;
+        if (*(const uint64_t *)(p + k->param_off[0]) != 0x1000ull ||
+            *(const uint32_t *)(p + k->param_off[3]) != 17408u ||
+            *(const uint32_t *)(p + k->param_off[4]) != 5120u ||
+            *(const uint64_t *)(p + k->param_off[5]) != 20ul * 110ul ||
+            *(const uint64_t *)(p + k->param_off[6]) != cp.iq_tab_va) {
+            printf("FALLO: parámetros de %s (row_bytes/tablas) mal colocados\n", k->name);
+            free(data);
+            return -1;
+        }
+        /* Sin tablas en VRAM, los i-quants no se ofrecen. */
+        cp.iq_tab_va = 0;
+        if (q_kernel(&cp, GSP_DTYPE_IQ3_S) != NULL) {
+            printf("FALLO: q_kernel ofrece i-quants sin tablas en VRAM\n");
+            free(data);
+            return -1;
+        }
+        free(data);
+    }
+    printf("OK: matvec_iq — 6 tipos en sm_86 (%u con banco 2), tablas, row_bytes, QMD con "
+           "banco 2 y parámetros\n", con_c2);
     return 0;
 }
 
@@ -5467,6 +5620,8 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         if (check_mvq_params(&cp) != 0)
             return -1;
         if (check_mvq_layout() != 0)
+            return -1;
+        if (check_iq() != 0)
             return -1;
         if (check_q4k_decode() != 0)
             return -1;

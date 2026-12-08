@@ -877,8 +877,16 @@ pub struct GpuInfo {
     pub vram_pool_free: u64,
     /// Tablas VMM libres (antes del margen de bring-up en G6).
     pub g6_pt_free: u16,
-    pub _pad_budget: [u8; 6],
+    /// Formatos cuantizados que `MATVQ` ejecuta en el dispositivo, aparte de
+    /// Q4_K/Q8_0/MXFP4 (`GPU_QUANT_*`). Sin el bit, `MATVQ` con esos tipos
+    /// contesta «hazlo tú» y userspace no debe subirlos. Sale de `_pad_budget`:
+    /// el layout no cambia.
+    pub quant_caps: u8,
+    pub _pad_budget: [u8; 5],
 }
+
+/// `GpuInfo::quant_caps`: i-quants (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) y Q5_K.
+pub const GPU_QUANT_IQ: u8 = 1;
 
 /// Umbral: ficheros mayores se abren en modo lazy (sin cargar todo).
 pub const LAZY_FILE_THRESHOLD: u64 = 64 * 1024;

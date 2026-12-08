@@ -1299,6 +1299,12 @@ typedef char gsp_qmd_v05_size_check[sizeof(GspQmdV05) == GSP_QMD_INLINE_WORDS * 
 #define QMDV03_CONSTANT_BUFFER_ADDR_UPPER0        1056u, 1072u
 #define QMDV03_CONSTANT_BUFFER_INVALIDATE0        1074u, 1074u
 #define QMDV03_CONSTANT_BUFFER_SIZE_SHIFTED4_0    1075u, 1087u
+/* Banco 2: VALID(i) = 640+i, el resto 64 bits por banco (clc6c0qmd.h). */
+#define QMDV03_CONSTANT_BUFFER_VALID2              642u, 642u
+#define QMDV03_CONSTANT_BUFFER_ADDR_LOWER2        1152u, 1183u
+#define QMDV03_CONSTANT_BUFFER_ADDR_UPPER2        1184u, 1200u
+#define QMDV03_CONSTANT_BUFFER_INVALIDATE2        1202u, 1202u
+#define QMDV03_CONSTANT_BUFFER_SIZE_SHIFTED4_2    1203u, 1215u
 #define QMDV03_PROGRAM_ADDRESS_LOWER              1536u, 1567u
 #define QMDV03_PROGRAM_ADDRESS_UPPER              1568u, 1584u
 /* Prefetch del programa (clc6c0qmd.h). El tipo 0 es PREFETCH_LAUNCH: con la

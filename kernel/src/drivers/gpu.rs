@@ -434,8 +434,25 @@ pub fn info() -> GpuInfo {
         bounce_bytes: BYTES_REBOTE.load(Ordering::Relaxed),
         vram_pool_free: vram_pool_free_bytes(&g),
         g6_pt_free: g6_pt_free(&g) as u16,
-        _pad_budget: [0; 6],
+        quant_caps: quant_caps(&g),
+        _pad_budget: [0; 5],
     }
+}
+
+/// `GPU_QUANT_IQ`: el de software descuantiza cualquier tipo de `sosomodel::dequant`;
+/// la NVIDIA, sólo con el kernel `matvec_iq` y sus tablas ya en VRAM.
+fn quant_caps(g: &GpuState) -> u8 {
+    if !g.present || !g.compute {
+        return 0;
+    }
+    if g.vendor == GPU_VENDOR_SOFT {
+        return abi::GPU_QUANT_IQ;
+    }
+    #[cfg(feature = "lxdde")]
+    if g.vendor == GPU_VENDOR_NVIDIA && crate::lxdde::matvec_iq_ready() {
+        return abi::GPU_QUANT_IQ;
+    }
+    0
 }
 
 fn vram_pool_free_bytes(g: &GpuState) -> u64 {

@@ -248,6 +248,34 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    siguiente llamada a la GPU, con la línea de serie
    `gpu: liberados N búferes (X MiB) de M proceso(s) terminado(s)`.
 
+### i-quants en el driver nativo (2026-12-08, Ampere)
+
+16. **`matvec_iq<id>` (Q5_K, IQ2_XS/S, IQ3_XXS/S, IQ4_XS) sobre el GSP.** Fuente
+   `lxdde/ports/nouveau/matvec_iq_nativo.cu`; la decodificación se pega desde
+   `matvec_iq.cu` (hash fijado en `soso-llm-api/build.rs`: **no tocarlo**) con
+   `python3 tools/gpu-iq/cubin.py` (NVRTC, sin Docker), que genera
+   `sass_iq_sm86.c`, `sass_iq.h` e `iq_tab_nativo.c`. Sólo sm_86: el QMD v05 de
+   Blackwell no programa memoria compartida. Tablas (15 512 B) en un búfer de VRAM
+   (`g_compute.iq_tab_va`, lo sube `compute_x_vram`) que el kernel recibe como 7.º
+   parámetro. Capacidad hacia userspace: `GpuInfo::quant_caps & GPU_QUANT_IQ`
+   (`lx_nouveau_iq_ready`); sin el bit, `soso-gpu` no sube esos tensores y el
+   planificador (`vram_bytes_for_entry`) ya los cuenta en crudo, no como f32.
+17. **El driver sólo carga `.text` (y ahora el banco 2).** Todo lo que NVRTC no
+   pueda resolver dentro del código sale en secciones que nadie sube y el kernel
+   lee basura sin error: `__device__` globales, cualquier `__shared__` (estático
+   o `extern` → dirección en `.nv.constant2`), tablas de saltos de un `switch`
+   (un cubin por dtype con `-DIQN_DTYPE`; una cadena de `if` no basta, LLVM la
+   refunde) y constantes de 64 bits (iq21). La compartida se usa con PTX en línea y
+   direcciones absolutas **en registro** (`"r"(0u)`: un inmediato sólo vale para
+   `.local`). `.nv.constant2` sí se soporta: `l6-g4f-emit-sass.py` la extrae a
+   `cbank2` y el QMD v03 la enlaza como banco 2 (`QMDV03_CONSTANT_BUFFER_*2`).
+   `cubin.py` rechaza el cubin si trae otra cosa.
+18. **La VA de prueba del clear 3D pisaba el SASS de `matvec_q80`.**
+   `G3D_H1_TEST_VA` era `GSP_VA_BASE+0x20000` = `G8_SASS_VA`; el SASS se sube una
+   vez, así que tras la autoprueba 3D el q80 ejecutaba píxeles. Movida a
+   `+0x100000`; el hostcheck comprueba que los slots IQ (`G13_SASS_VA` +
+   6×`0x4000`) no la solapan.
+
 Validado en `scripts/l6-g3-gsp-hostcheck.sh` (92 casos: encoding, rechazos,
 `row_bytes`, el amarre C↔Rust de la decodificación y las páginas de 2 MiB con su
 exclusión mutua), **no en silicio**: hace falta

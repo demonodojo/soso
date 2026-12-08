@@ -126,6 +126,7 @@ unsafe extern "C" {
     fn lx_nouveau_set_boot0(boot0: u32, device_id: u32);
     fn lx_nouveau_gsp_fini() -> i32;
     fn lx_nouveau_gfx3d_ready() -> i32;
+    fn lx_nouveau_matvec_iq_ready() -> i32;
     fn lx_nouveau_nvdisp_ready() -> i32;
     fn lx_nouveau_nvdisp_present(
         rt_va: u64,
@@ -320,6 +321,11 @@ pub fn gsp_fini() -> bool {
 
 pub fn gfx3d_ready() -> bool {
     unsafe { lx_nouveau_gfx3d_ready() != 0 }
+}
+
+/// `MATVQ` con i-quants y Q5_K se ejecuta en la GPU (kernel `matvec_iq` + tablas en VRAM).
+pub fn matvec_iq_ready() -> bool {
+    unsafe { lx_nouveau_matvec_iq_ready() != 0 }
 }
 
 pub fn nvdisp_ready() -> bool {

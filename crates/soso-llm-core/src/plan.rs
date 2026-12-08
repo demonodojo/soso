@@ -1498,6 +1498,8 @@ fn vram_bytes_for_entry(e: &sosomodel::index::TensorEntry) -> u64 {
             e.byte_len
         }
         sosomodel::layout::DTYPE_F32 => e.byte_len,
+        // i-quants y Q5_K: o van en crudo (`matvec_iq`) o no van; nunca se expanden a f32.
+        d if crate::gpu::dtype_iq_gpu(d) && sosomodel::dequant::row_bytes(d, cols).is_some() => e.byte_len,
         _ => (e.elems() as u64).saturating_mul(4),
     }
 }

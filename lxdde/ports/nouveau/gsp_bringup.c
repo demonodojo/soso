@@ -17,6 +17,7 @@
 #include "gsp_ce.h"
 #include "gsp_vram_copy.h"
 #include "gsp_compute.h"
+#include "sass_iq.h"
 #include "gsp_3d.h"
 #include "gsp_grctx.h"
 #include "gsp_top.h"
@@ -999,7 +1000,11 @@ static int ce_rebind_copy2(void)
     return ce_rebind_engine(NV2080_ENGINE_TYPE_COPY2);
 }
 
-#define G3D_H1_TEST_VA  (G4D_VA_BASE + 0x20000ull)
+/* Fuera de los huecos de SASS (+0x1000 … +0x88000, gsp_compute.h). Estuvo en
+ * +0x20000, que es G8_SASS_VA: el clear verde de 64×64 pisaba el código de
+ * `matvec_q80`, que se sube una sola vez (`staged`), y todo matvec Q8_0 posterior
+ * en ese arranque ejecutaba píxeles. */
+#define G3D_H1_TEST_VA  (G4D_VA_BASE + 0x100000ull)
 #define G3D_H1_SIZE     64u
 
 static int gsp_3d_h1_selftest(void)
@@ -1554,6 +1559,21 @@ static void compute_x_vram(void)
     lx_printk("nouveau-lx: compute — x en VRAM %s (VA 0x%llx, %u KiB)\n",
               g_compute.x_vram_va ? "sí" : "NO: x se lee de sysmem por PCIe",
               (unsigned long long)g_compute.x_vram_va, G6_RES_X_BYTES >> 10);
+
+    /* Tablas de los i-quants para `matvec_iq` (iq_tab_nativo.c). Sin ellas
+     * `q_kernel` no ofrece esos tipos y van a CPU. */
+    if (g_compute.iq_ok) {
+        uint64_t va = gsp_buf_alloc(&g_buf, GSP_IQ_TAB_BYTES);
+
+        if (va && gsp_buf_upload(&g_buf, va, gsp_iq_tab, GSP_IQ_TAB_BYTES) == 0) {
+            g_compute.iq_tab_va = va;
+        } else if (va) {
+            gsp_buf_free(&g_buf, va);
+        }
+        lx_printk("nouveau-lx: compute — tablas de i-quants en VRAM %s (VA 0x%llx)\n",
+                  g_compute.iq_tab_va ? "sí" : "NO: i-quants a CPU",
+                  (unsigned long long)g_compute.iq_tab_va);
+    }
 }
 
 static int compute_usable(void)
@@ -1783,6 +1803,13 @@ static int threed_usable(void)
 int lx_nouveau_3d_ready(void)
 {
     return threed_usable();
+}
+
+/* ¿`MATVQ` con i-quants y Q5_K va a la GPU? Hace falta el kernel (`iq_ok`) y las
+ * tablas en VRAM, que se suben en `compute_usable` con el pool ya montado. */
+int lx_nouveau_iq_ready(void)
+{
+    return compute_usable() && g_compute.iq_ok && g_compute.iq_tab_va != 0;
 }
 
 /* La autoprueba H1 corre con el primer clear que se pide, no en el arranque

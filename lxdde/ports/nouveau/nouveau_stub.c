@@ -227,6 +227,12 @@ int lx_nouveau_gfx3d_ready(void)
     return lx_nouveau_3d_ready();
 }
 
+int lx_nouveau_matvec_iq_ready(void)
+{
+    extern int lx_nouveau_iq_ready(void);
+    return lx_nouveau_iq_ready();
+}
+
 int lx_nouveau_nvdisp_ready(void)
 {
     extern int nvdisp_ready(void);

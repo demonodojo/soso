@@ -507,6 +507,10 @@ pub fn gfx3d_ready() -> bool {
     gpu::gfx3d_ready()
 }
 
+pub fn matvec_iq_ready() -> bool {
+    gpu::matvec_iq_ready()
+}
+
 /// F8 NVDisplay: head + modo listos (N4+).
 pub fn nvdisp_ready() -> bool {
     gpu::nvdisp_ready()

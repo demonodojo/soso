@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use libsoso::sys;
 use soso_abi as abi;
-use soso_llm_core::gpu::{dtype_ofrecible, GpuDispatch, GpuStats, MatvecOp};
+use soso_llm_core::gpu::{dtype_iq_gpu, dtype_ofrecible, GpuDispatch, GpuStats, MatvecOp};
 use soso_llm_core::layer::TensorView;
 use soso_llm_core::quant::{dequant_mxfp4, dequant_q4_k, dequant_q8_0};
 use soso_llm_core::gemm::matvec_f32;
@@ -43,6 +43,8 @@ enum Formato {
     F32,
     Q4K,
     Q80,
+    /// i-quants y Q5_K en crudo (`matvec_iq` del driver), con su dtype de soso.
+    Iq(u8),
 }
 
 /// Búfer de trabajo del que sí hace falta saber cuánto se reservó.
@@ -111,6 +113,9 @@ pub struct SysGpu {
     cost_model: CostModel,
     gpu_stats: GpuStats,
     last_ns: u64,
+    /// `GPU_QUANT_IQ`: el dispositivo multiplica i-quants y Q5_K sin expandir. Sin
+    /// él no se ofrecen: expandirlos a f32 ocuparía 8–10 veces su tamaño en VRAM.
+    iq: bool,
 }
 
 impl SysGpu {
@@ -167,6 +172,7 @@ impl SysGpu {
             cost_model: CostModel::default(),
             gpu_stats: GpuStats::default(),
             last_ns: 0,
+            iq: info.quant_caps & abi::GPU_QUANT_IQ != 0,
         })
     }
 
@@ -287,7 +293,7 @@ impl SysGpu {
             return false;
         }
         let (rows, cols) = tensor_mat_dims(shape);
-        if rows == 0 || cols == 0 || !dtype_ofrecible(view.dtype) {
+        if rows == 0 || cols == 0 || !self.dtype_soportado(view.dtype) {
             return false;
         }
         self.resident_weights(key, view, rows * cols, cols)
@@ -467,6 +473,9 @@ impl SysGpu {
             DTYPE_Q8_0 if row_bytes(DTYPE_Q8_0, cols).is_some() => {
                 (Formato::Q80, view.bytes.len() as u64)
             }
+            d if self.iq && dtype_iq_gpu(d) && row_bytes(d, cols).is_some() => {
+                (Formato::Iq(d), view.bytes.len() as u64)
+            }
             _ => (Formato::F32, (elems * 4) as u64),
         };
 
@@ -522,7 +531,7 @@ impl SysGpu {
         let subido = match fmt {
             // Los bytes del shard tal cual: el kernel los pasa al CE, que los lee
             // del propio page cache. Cero copias de CPU.
-            Formato::Q4K | Formato::Q80 => write_bytes(handle, view.bytes),
+            Formato::Q4K | Formato::Q80 | Formato::Iq(_) => write_bytes(handle, view.bytes),
             Formato::F32 => match view.dtype {
                 DTYPE_F32 => view.f32().ok_or(()).and_then(|w| write_f32(handle, w)),
                 DTYPE_Q8_0 | DTYPE_Q4_K | DTYPE_MXFP4 => {
@@ -583,13 +592,9 @@ impl SysGpu {
                 cmd[0..5].copy_from_slice(b"MATVF");
                 37
             }
-            Formato::Q4K | Formato::Q80 => {
+            Formato::Q4K | Formato::Q80 | Formato::Iq(_) => {
                 cmd[0..5].copy_from_slice(b"MATVQ");
-                cmd[37] = if fmt == Formato::Q4K {
-                    DTYPE_Q4_K
-                } else {
-                    DTYPE_Q8_0
-                };
+                cmd[37] = Self::fmt_batch_byte(fmt);
                 38
             }
         };
@@ -649,6 +654,7 @@ impl SysGpu {
             Formato::F32 => 0,
             Formato::Q4K => DTYPE_Q4_K,
             Formato::Q80 => DTYPE_Q8_0,
+            Formato::Iq(d) => d,
         }
     }
 
@@ -774,6 +780,10 @@ impl GpuDispatch for SysGpu {
         !self.offload_dead
     }
 
+    fn dtype_soportado(&self, dtype: u8) -> bool {
+        dtype_ofrecible(dtype) || (self.iq && dtype_iq_gpu(dtype))
+    }
+
     fn stats(&self) -> GpuStats {
         self.gpu_stats
     }
@@ -889,6 +899,18 @@ impl GpuDispatch for SysGpu {
         let Ok((w_handle, fmt)) = self.resident_weights(key, view, rows * cols, cols) else {
             return Ok(false);
         };
+        if let Formato::Iq(_) = fmt {
+            // No hay matmul de i-quants: un matvec por token sobre la matriz ya
+            // residente. La CPU con estos tipos va a ~0,8 s por token en un 27B
+            // (ROG, 0.3.78); Q4_K/Q8_0 siguen yendo al matmul por bloques de CPU.
+            for t in 0..n {
+                let (xt, ot) = (&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                if !self.matvec(key, view, rows, cols, xt, ot)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         if fmt != Formato::F32 {
             return Ok(false);
         }
