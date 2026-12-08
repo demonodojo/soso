@@ -195,6 +195,10 @@ struct gsp_compute {
     struct gsp_dma_buf rap;    /* G6_RAP_VA: lo mismo en WB (ver G6_RAP_VA) */
     uint64_t rap_va;
     int rap_mapped;
+    /* Lanzamiento encolado sin esperar (slot + 1; 0 = ninguno). QMD, banco 0 y `x`
+     * son uno solo: el siguiente encolado espera a este antes de pisarlos (ver
+     * `esperar_en_vuelo`). */
+    unsigned en_vuelo;
     /* Copia de `x` en VRAM (G6_RES_X_BYTES), o 0 si no hay. El staging `res`
      * vive en sysmem con PTE VOL: sin caché en L2, cada CTA releía `x` entero
      * por PCIe. En la ROG (0.3.75, `soso-gpu-prueba`) un q4k 17408x5120 tardaba

@@ -364,6 +364,25 @@ fn quitar(path: &Path) -> bool {
 /// hecho en modo desarrollo (`SOSO_SAL_SOURCE`) se instala con un aviso.
 pub fn install(root: &Path) -> bool {
     let prepared = root.join("target/sal");
+    // Las construcciones normales no recompilan Sal: un `.sal` cambiado después del
+    // último `sal-build` se quedaba fuera de la imagen sin aviso (la 0.3.81 y la 0.3.82
+    // salieron con la batería de la GPU vieja, que pedía y bit a bit). Si alguna fuente
+    // es más nueva que su binario, se rehace todo `sal-build` (que vuelve a llamar aquí).
+    if prepared.join("version").is_file() {
+        let fecha = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        for (fuente, nombre) in [
+            ("user/sal/sal-contar.sal", "sal-contar"),
+            ("user/sal/soso-gpu-prueba.sal", "soso-gpu-prueba"),
+        ] {
+            if let (Some(f), b) = (fecha(&root.join(fuente)), fecha(&prepared.join(nombre))) {
+                if b.is_none_or(|b| f > b) {
+                    println!("sal: {fuente} es más nuevo que target/sal/{nombre}: rehago sal-build");
+                    build(&[]);
+                    return true;
+                }
+            }
+        }
+    }
     let Ok(procedencia) = fs::read_to_string(prepared.join("version")) else {
         return false;
     };

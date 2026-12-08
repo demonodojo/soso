@@ -642,10 +642,15 @@ fn prueba_matvec(cont: Int, ts: Int, dtype: Int, rows: Int, cols: Int, reps: Int
                 else
                     cota = int_to_float(bytes_get_i64(ve, 112 + (r2 % 7) * 8)) * (1.0 / 254.0 + 0.0001)
                     err = f_abs(f32_valor(yb) - int_to_float(bytes_get_i64(ve, 56 + (r2 % 7) * 8)))
-                    if ((yb >> 23) & 255) == 255 || err > cota
+                    # `&&`/`||` de Sal sólo aceptan Bool o Int: las comparaciones de
+                    # Float van en `if` sueltos.
+                    if ((yb >> 23) & 255) == 255
                         mal = 1
-                    elsif cota > 0.0 && err / cota > peor
-                        peor = err / cota
+                    elsif err > cota
+                        mal = 1
+                    elsif cota > 0.0
+                        if err / cota > peor
+                            peor = err / cota
                 if mal != 0
                     if primero < 0
                         primero = r2

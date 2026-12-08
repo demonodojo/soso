@@ -2784,6 +2784,17 @@ static int check_iq(void)
             free(data);
             return -1;
         }
+        /* Un lote encola varios matvec con un solo QMD/banco 0/x: el siguiente encolado
+         * espera al que está en vuelo (aquí ya señalizado) y lo da por cerrado. */
+        *(uint32_t *)(data + G4F_SEM_SLOT(3)) = G4F_SEM_PAYLOAD;
+        cp.en_vuelo = 4u;
+        if (esperar_en_vuelo(&cp) != 0 || cp.en_vuelo != 0u ||
+            esperar_en_vuelo(&cp) != 0) {
+            printf("FALLO: esperar_en_vuelo no espera ni cierra el lanzamiento en vuelo\n");
+            free(data);
+            return -1;
+        }
+        printf("OK: un lote no pisa QMD/banco 0/x de un matvec aún en vuelo\n");
         /* Q4_K y Q8_0 van por MMVQ cuando la familia está, y por su kernel en f32 si no;
          * set_q_params no puede escribir los parámetros 6 y 7 en un kernel que tiene 5. */
         if (q_kernel(&cp, GSP_DTYPE_Q4_K) != &cp.matvec_iq[iq_indice(GSP_DTYPE_Q4_K)] ||

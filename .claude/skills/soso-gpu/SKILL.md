@@ -279,6 +279,15 @@ Build con lxdde: `SOSO_LXDDE=1 SOSO_LXDDE_MODE=nouveau cargo xtask build`
    de la ROG sin un solo error (y `ask` basura); en el host no se ve porque allí el
    banco 0 lo rellena CUDA. Cualquier otro registro especial que lea un kernel nuevo
    (`%nctaid`, `%nsmid`, …) hay que comprobarlo contra `cbank_prepare`.
+    **Un lote (`BATCH`) comparte QMD, banco 0 y `x`.** `G4F_QMD_OFF`, el banco 0
+   y el staging de `x` (`G6_RES_X_OFF`/`x_vram_va`) son uno por canal, y `BATCH` en
+   `gpu.rs` encola N matvec sin doorbell hasta el final: hasta la 0.3.82 la GPU corría
+   N veces el último y `ask` daba basura con la batería en verde (lanza de uno en
+   uno). `esperar_en_vuelo` (en los `*_resident_enqueue`) patea el doorbell y espera
+   el anterior antes de pisar nada. Para solapar de verdad haría falta QMD/banco/x por
+   slot. Y la batería es Sal: **`cargo xtask release` no recompila Sal si no se
+   ejecuta `sal-build`**; ahora `sal::install` lo rehace si un `.sal` de
+   `user/sal` es más nuevo que su binario.
 17. **El driver sólo carga `.text` (y ahora el banco 2).** Todo lo que NVRTC no
    pueda resolver dentro del código sale en secciones que nadie sube y el kernel
    lee basura sin error: `__device__` globales, cualquier `__shared__` (estático

@@ -2101,6 +2101,29 @@ int gsp_compute_layernorm_rows(struct gsp_compute *cp, struct gsp_ce *ce,
     return 0;
 }
 
+/* El QMD (G4F_QMD_OFF), el banco 0 (parámetros y nctaid) y el staging de `x` son
+ * uno por canal. Un lote (`BATCH` de gpu.rs) encola varios matvec sin tocar el
+ * doorbell hasta el final: sin esto, cada encolado pisaba los de antes y la GPU
+ * corría N veces el último —`ask` en placa daba texto basura (0.3.82) mientras la
+ * batería, que lanza de uno en uno, salía bien. Aquí se patea el doorbell si el
+ * lote lo retenía y se espera el lanzamiento anterior; el lote sigue ahorrando las
+ * llamadas al sistema. */
+static int esperar_en_vuelo(struct gsp_compute *cp)
+{
+    unsigned slot;
+
+    if (!cp->en_vuelo) {
+        return 0;
+    }
+    slot = cp->en_vuelo - 1u;
+    cp->en_vuelo = 0;
+    if (cp->chan && cp->chan->batch_nodoorbell) {
+        gsp_chan_batch_end(cp->chan);
+        gsp_chan_batch_begin(cp->chan);
+    }
+    return gsp_compute_wait_fence(cp, slot);
+}
+
 int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *ce,
                                         uint64_t w_va, unsigned rows, unsigned cols,
                                         const float *x, uint64_t y_va,
@@ -2119,6 +2142,9 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
         return -1;
     }
     if ((unsigned long)cols * 4ul > G6_RES_X_BYTES) {
+        return -1;
+    }
+    if (esperar_en_vuelo(cp) != 0) {
         return -1;
     }
     if (gsp_compute_stage_sass(cp, ce, &cp->matvec, scratch_va, scratch_cpu,
@@ -2167,6 +2193,9 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
     if ((unsigned long)cols * 4ul > G6_RES_X_BYTES) {
         return -1;
     }
+    if (esperar_en_vuelo(cp) != 0) {
+        return -1;
+    }
     if (gsp_compute_stage_sass(cp, ce, k, scratch_va, scratch_cpu,
                                scratch_bytes) != 0) {
         return -1;
@@ -2208,6 +2237,7 @@ int gsp_compute_launch_enqueue(struct gsp_compute *cp, const struct gsp_kernel *
     if (gsp_chan_submit(cp->chan, pb_off, pb_len) != 0) {
         return -1;
     }
+    cp->en_vuelo = sem_slot + 1u;
     return (int)sem_slot;
 }
 
