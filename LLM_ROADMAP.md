@@ -14,21 +14,20 @@ apunta la cifra en el [registro de mediciones](#registro-de-mediciones).
 
 ## Dónde estamos
 
-| Métrica (ROG, qwen27-iq3) | soso hoy | llama.cpp | Techo físico |
+La referencia de llama.cpp se mide en la GPU del host, no en la ROG: es el
+mismo GGUF (`Qwen3.6-27B-UD-IQ3_XXS`) y la imagen `server-cuda` con `-fa 1`.
+El host es una RTX 5070 Ti portátil (sm_120, 672 GB/s nominales); la ROG, una
+RTX 3080 portátil (448 GB/s). Para el decode, que va limitado por memoria, se
+compara el **porcentaje del ancho de banda** de cada GPU, no los tok/s a secas.
+En el prefill el host tiene algo más de cálculo, así que su ventaja es una cota
+superior del hueco.
+
+| Métrica | soso (ROG) | llama.cpp (host) | Comparación |
 |---|---|---|---|
-| Decode | **20,6 tok/s** (48,5 ms/token: GPU 42,6 + host ~6) | sin medir en la ROG (R0) | ~37 tok/s (11,8 GB a 448 GB/s ≈ 26 ms) |
-| Prefill | **~270 tok/s** (64 tokens en ~237 ms; el 92 % son los matmul) | sin medir en la ROG (R0) | limitado por cómputo |
-| Prompt de 433 tokens + 16 generados | **2,97 s** | sin medir | — |
-
-**llama.cpp en la GPU del host** (R1: RTX 5070 Ti portátil, sm_120, 672 GB/s
-nominales, el mismo GGUF `Qwen3.6-27B-UD-IQ3_XXS`, imagen `server-cuda` con `-fa 1`):
-decode **31,8 tok/s**; prefill **570 tok/s** con lotes de 64 (pp64), **703 tok/s**
-con pp512 en lotes de 64 y **980 tok/s** con pp128 en lotes de 128.
-
-No es la misma GPU. Escalada por ancho de banda (448/672), el decode de llama.cpp
-rondaría los 21 tok/s en la ROG, o sea, el nuestro. Escalada por cálculo, el
-prefill rondaría los 500–700 tok/s, unas 2–2,5 veces el nuestro. Sólo R0 lo
-confirma.
+| Decode | **20,6 tok/s**: 243 GB/s, el 54 % del pico (sólo la GPU: 42,6 ms/token, el 62 %) | **31,8 tok/s**: 381 GB/s, el 57 % del pico | prácticamente empatados; el techo de la ROG son ~37 tok/s |
+| Prefill, lotes de 64 tokens | **~270 tok/s** (237 ms por bloque; el 92 % son los matmul) | **570 tok/s** (pp64); **703** con pp512 en lotes de 64 | ~2× |
+| Prefill, lotes de 128 | — (el bloque es de 64: P4) | **980 tok/s** (pp128) | ~3,5× |
+| Prompt de 433 tokens + 16 generados | **2,97 s** | — | — |
 
 ## Cómo medir
 
@@ -73,8 +72,8 @@ Las ganancias son estimaciones hasta que se miden. Estados: `pendiente`,
 
 | Id | Tarea | Por qué | Cierre | Estado |
 |---|---|---|---|---|
-| R0 | Medir llama.cpp con el mismo GGUF en la ROG (Linux + `ghcr.io/ggml-org/llama.cpp:server-cuda`, `llama-bench -p 512 -n 128`) | Sin esta cifra no sabemos cuánto hueco queda | pp512 y tg128 en el registro | pendiente |
-| R1 | llama.cpp en el host (5070 Ti) con el mismo GGUF | Segunda referencia, sin depender de la placa | cifras en el registro | hecho (llama.cpp; soso CUDA del host sin medir) |
+| R0 | Medir llama.cpp con el mismo GGUF en la ROG | Sustituida por R1, normalizando por el pico de cada GPU | — | descartado |
+| R1 | llama.cpp en el host (5070 Ti) con el mismo GGUF | La referencia (ver «Dónde estamos») | cifras en el registro | hecho (llama.cpp; soso CUDA del host sin medir) |
 
 ### D — Decode
 
