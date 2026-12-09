@@ -278,6 +278,11 @@ struct gsp_compute {
     unsigned compartido_mask;
     /* G4F_SEM_COUNT copias de `x` en VRAM, una por slot (0 si no hay). */
     uint64_t x_vram_lotes;
+    /* Copia en VRAM de las áreas de lanzamiento del grafo (banco 0 + QMD de cada uno,
+     * G4F_GRAFO_PB_OFF bytes). Se escriben en la sysmem de siempre y el CE las copia
+     * aquí al cerrar: así el front-end lee cada QMD, y cada SM su banco 0 (el QMD
+     * invalida la caché de constantes), de VRAM y no por PCIe. 0 = se leen de sysmem. */
+    uint64_t grafo_vram_va;
     /* Copia de `x` en VRAM (G6_RES_X_BYTES), o 0 si no hay. El staging `res`
      * vive en sysmem con PTE VOL: sin caché en L2, cada CTA releía `x` entero
      * por PCIe. En la ROG (0.3.75, `soso-gpu-prueba`) un q4k 17408x5120 tardaba
@@ -470,7 +475,9 @@ int gsp_compute_grafo_empezar(struct gsp_compute *cp, struct gsp_ce *ce, uint64_
                               void *scratch_cpu);
 int gsp_compute_grafo_kernel(struct gsp_compute *cp, unsigned kid, unsigned gx, unsigned gy,
                              const uint64_t *params, unsigned np);
-int gsp_compute_grafo_matvec(struct gsp_compute *cp, unsigned dtype, uint64_t w_va,
+/* `xq`: `x` ya cuantizada a int8 (int8[cols] y una escala f32 por cada 32 detrás,
+ * escrita por el kernel que la produce); sólo con los `matvec_iq` (MMVQ). */
+int gsp_compute_grafo_matvec(struct gsp_compute *cp, unsigned dtype, int xq, uint64_t w_va,
                              uint64_t x_va, uint64_t y_va, unsigned rows, unsigned cols);
 int gsp_compute_grafo_cerrar(struct gsp_compute *cp);
 int gsp_compute_grafo_lanzar(struct gsp_compute *cp, unsigned in_bytes, unsigned out_off,

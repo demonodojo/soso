@@ -89,11 +89,25 @@ struct Grafo {
     actual: Vec<u8>,
     n: usize,
     total: usize,
+    /// Sólo para medir (`SOSO_DEC_OMITIR`): 1 deja fuera los matvec, 2 los demás kernels, 3 cambia cada
+    /// lanzamiento por uno que no hace nada (el coste fijo de lanzar). El resultado no vale; el tiempo por
+    /// token dice cuánto se lleva cada parte.
+    omitir: u8,
 }
 
 impl Grafo {
     fn nuevo() -> Self {
-        Grafo { cmds: Vec::new(), actual: Vec::new(), n: 0, total: 0 }
+        let omitir = {
+            let mut buf = [0u8; 8];
+            let n = sys::getenv("SOSO_DEC_OMITIR", &mut buf);
+            match &buf[..(n.max(0) as usize).min(8)] {
+                b"mv" => 1,
+                b"otros" => 2,
+                b"vacio" => 3,
+                _ => 0,
+            }
+        };
+        Grafo { cmds: Vec::new(), actual: Vec::new(), n: 0, total: 0, omitir }
     }
 
     fn op(&mut self, tipo: u8, id: u8, gx: usize, gy: usize, ps: &[P]) {
@@ -130,11 +144,28 @@ impl Grafo {
     }
 
     fn kernel(&mut self, id: u8, gx: usize, gy: usize, ps: &[P]) {
+        if self.omitir == 2 && id != K_COPIAR {
+            return;
+        }
+        if self.omitir == 3 && id != K_COPIAR {
+            return self.op(0, K_ADD, 1, 1, &[ps[0], ps[0], i(0)]);
+        }
         self.op(0, id, gx, gy, ps);
     }
 
-    fn matvec(&mut self, dtype: u8, w: u64, x: P, y: P, rows: usize, cols: usize) {
-        self.op(1, dtype, 1, 1, &[P::B(w, 0), x, y, i(rows), i(cols)]);
+    /// `xq`: la misma `x` ya cuantizada por el kernel que la produjo (int8[cols] y una escala f32 por cada
+    /// 32): el matvec se ahorra cuantizarla en cada CTA. Sólo para pesos cuantizados (dtype ≠ 0).
+    fn matvec(&mut self, dtype: u8, w: u64, x: P, xq: Option<P>, y: P, rows: usize, cols: usize) {
+        if self.omitir == 1 {
+            return;
+        }
+        if self.omitir == 3 {
+            return self.op(0, K_ADD, 1, 1, &[y, y, i(0)]);
+        }
+        match xq {
+            Some(q) if dtype != 0 => self.op(2, dtype, 1, 1, &[P::B(w, 0), q, y, i(rows), i(cols)]),
+            _ => self.op(1, dtype, 1, 1, &[P::B(w, 0), x, y, i(rows), i(cols)]),
+        }
     }
 }
 
@@ -379,6 +410,10 @@ impl SysGpu {
         let s_pml = sitio(kvh_max.max(1) * max_split * 16 * 2);
         let s_g1 = sitio(ffn_max);
         let s_u1 = sitio(ffn_max);
+        // `x` cuantizada del siguiente matvec (la escriben rmsnorm, gdn_salida, attn_combine y swiglu): un sitio
+        // para todas, porque el grafo va en serie y cada una se gasta antes de que llegue la siguiente.
+        let xq_max = h.max(v_max).max(att_max).max(ffn_max);
+        let s_xq = sitio((xq_max + xq_max / 32 * 4).div_ceil(4));
         drop(sitio);
         let scratch_bytes = o;
 
@@ -422,24 +457,40 @@ impl SysGpu {
         // El grafo.
         let s = |off: usize| P::B(b_s, off);
         let k = |off: usize| P::B(b_cst, off);
+        // Los productores cuantizan de 32 en 32 (un warp): todas las `x` de los matvec tienen que serlo.
+        // `SOSO_DEC_XQ=0` vuelve a cuantizar en cada matvec, para comparar.
+        let sin_xq = {
+            let mut buf = [0u8; 8];
+            let n = sys::getenv("SOSO_DEC_XQ", &mut buf);
+            n > 0 && buf[0] == b'0'
+        };
+        let xq_ok = !sin_xq && h % 32 == 0 && plan.capas.iter().all(|c| c.moe.ffn % 32 == 0);
+        let xq = if xq_ok { Some(s(s_xq)) } else { None };
+        let q = || if xq_ok { s(s_xq) } else { i(0) };
         let mut gr = Grafo::nuevo();
-        let rms = |gr: &mut Grafo, x: P, w: P, y: P| gr.kernel(K_RMSNORM, 1, 1, &[x, w, y, i(h), f(eps)]);
-        let add = |gr: &mut Grafo| gr.kernel(K_ADD, h.div_ceil(256), 1, &[s(s_hid), s(s_y), i(h)]);
+        let rms = |gr: &mut Grafo, x: P, w: P, y: P| gr.kernel(K_RMSNORM, 1, 1, &[x, w, y, i(h), f(eps), q(), i(0)]);
+        // hid += y (el residuo) y la norma de hid en el mismo lanzamiento.
+        let add_rms = |gr: &mut Grafo, w: P| gr.kernel(K_RMSNORM, 1, 1, &[s(s_hid), w, s(s_xn), i(h), f(eps), q(), s(s_y)]);
         gr.kernel(K_COPIAR, h.div_ceil(256), 1, &[s(s_hid), P::Io(0), i(h)]);
         let mut kv_io = off_kv;
         for (ci, c) in plan.capas.iter().enumerate() {
             let w = &pesos[ci];
             let oc = &offs[ci];
             let cn = &capas[ci];
-            rms(&mut gr, s(s_hid), k(oc.attn), s(s_xn));
+            // La suma del residuo de la FFN anterior va en la norma de entrada de ésta.
+            if ci == 0 {
+                rms(&mut gr, s(s_hid), k(oc.attn), s(s_xn));
+            } else {
+                add_rms(&mut gr, k(oc.attn));
+            }
             if let Some(g) = &c.gdn {
                 let (n_k, n_v, d) = (g.n_k, g.n_v, g.d);
                 let qkv = (2 * n_k + n_v) * d;
                 // mats: qkv, z, ssm_out · gate, up, down · beta, alpha
-                gr.matvec(w[0].1, w[0].0, s(s_xn), s(s_qkv), qkv, h);
-                gr.matvec(w[1].1, w[1].0, s(s_xn), s(s_z), n_v * d, h);
-                gr.matvec(w[6].1, w[6].0, s(s_xn), s(s_braw), n_v, h);
-                gr.matvec(w[7].1, w[7].0, s(s_xn), s(s_araw), n_v, h);
+                gr.matvec(w[0].1, w[0].0, s(s_xn), xq, s(s_qkv), qkv, h);
+                gr.matvec(w[1].1, w[1].0, s(s_xn), xq, s(s_z), n_v * d, h);
+                gr.matvec(w[6].1, w[6].0, s(s_xn), xq, s(s_braw), n_v, h);
+                gr.matvec(w[7].1, w[7].0, s(s_xn), xq, s(s_araw), n_v, h);
                 gr.kernel(K_GDN_CONV, qkv.div_ceil(256), 1, &[P::B(cn.conv, 0), s(s_qkv), k(oc.c), s(s_up), i(qkv), i(g.kernel)]);
                 gr.kernel(
                     K_GDN_PREP,
@@ -448,17 +499,17 @@ impl SysGpu {
                     &[s(s_up), s(s_araw), s(s_braw), k(oc.a), k(oc.b), i(n_k), i(n_v), i(d), f(eps)],
                 );
                 gr.kernel(K_GDN_PASO, n_v.div_ceil(256 / d), 1, &[P::B(cn.est, 0), s(s_up), s(s_o), i(n_k), i(n_v), i(d)]);
-                gr.kernel(K_GDN_SALIDA, n_v, 1, &[s(s_o), s(s_z), k(oc.d), i(d), f(eps)]);
-                gr.matvec(w[2].1, w[2].0, s(s_o), s(s_y), h, n_v * d);
+                gr.kernel(K_GDN_SALIDA, n_v, 1, &[s(s_o), s(s_z), k(oc.d), i(d), f(eps), q(), i(n_v * d)]);
+                gr.matvec(w[2].1, w[2].0, s(s_o), xq, s(s_y), h, n_v * d);
             } else {
                 let a = c.gated.as_ref().unwrap();
                 let (heads, kvh, hd) = (a.heads, a.kv_heads, a.hd);
                 let kd = kvh * hd;
                 let group = heads / kvh;
                 // mats: q, k, v, salida · gate, up, down
-                gr.matvec(w[0].1, w[0].0, s(s_xn), s(s_qkv), 2 * heads * hd, h);
-                gr.matvec(w[1].1, w[1].0, s(s_xn), s(s_kk), kd, h);
-                gr.matvec(w[2].1, w[2].0, s(s_xn), s(s_vv), kd, h);
+                gr.matvec(w[0].1, w[0].0, s(s_xn), xq, s(s_qkv), 2 * heads * hd, h);
+                gr.matvec(w[1].1, w[1].0, s(s_xn), xq, s(s_kk), kd, h);
+                gr.matvec(w[2].1, w[2].0, s(s_xn), xq, s(s_vv), kd, h);
                 gr.kernel(
                     K_ATTN_PREP,
                     heads + kvh,
@@ -508,23 +559,34 @@ impl SysGpu {
                     K_ATTN_COMBINE,
                     heads,
                     1,
-                    &[s(s_po), s(s_pml), s(s_gate), s(s_att), P::Io(off_dyn), i(kvh), i(group), i(hd), i(CHUNK), i(max_split)],
+                    &[
+                        s(s_po),
+                        s(s_pml),
+                        s(s_gate),
+                        s(s_att),
+                        P::Io(off_dyn),
+                        i(kvh),
+                        i(group),
+                        i(hd),
+                        i(CHUNK),
+                        i(max_split),
+                        q(),
+                        i(heads * hd),
+                    ],
                 );
-                gr.matvec(w[3].1, w[3].0, s(s_att), s(s_y), h, heads * hd);
+                gr.matvec(w[3].1, w[3].0, s(s_att), xq, s(s_y), h, heads * hd);
             }
-            add(&mut gr);
             // FFN densa
             let nm = c.mats.len();
             let ffn = c.moe.ffn;
-            rms(&mut gr, s(s_hid), k(oc.ffn), s(s_xn));
-            gr.matvec(w[nm].1, w[nm].0, s(s_xn), s(s_g1), ffn, h);
-            gr.matvec(w[nm + 1].1, w[nm + 1].0, s(s_xn), s(s_u1), ffn, h);
-            gr.kernel(K_SWIGLU, ffn.div_ceil(256), 1, &[s(s_u1), s(s_g1), i(ffn)]);
-            gr.matvec(w[nm + 2].1, w[nm + 2].0, s(s_u1), s(s_y), h, ffn);
-            add(&mut gr);
+            add_rms(&mut gr, k(oc.ffn));
+            gr.matvec(w[nm].1, w[nm].0, s(s_xn), xq, s(s_g1), ffn, h);
+            gr.matvec(w[nm + 1].1, w[nm + 1].0, s(s_xn), xq, s(s_u1), ffn, h);
+            gr.kernel(K_SWIGLU, ffn.div_ceil(256), 1, &[s(s_u1), s(s_g1), i(ffn), q()]);
+            gr.matvec(w[nm + 2].1, w[nm + 2].0, s(s_u1), xq, s(s_y), h, ffn);
         }
-        rms(&mut gr, s(s_hid), k(off_final), s(s_xn));
-        gr.matvec(lm.1, lm.0, s(s_xn), P::Io(off_logits), plan.vocab, h);
+        add_rms(&mut gr, k(off_final));
+        gr.matvec(lm.1, lm.0, s(s_xn), xq, P::Io(off_logits), plan.vocab, h);
         gr.cerrar_cmd();
         if gr.total > 1536 {
             return Err("demasiados lanzamientos para el grafo");

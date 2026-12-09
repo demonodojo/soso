@@ -129,6 +129,15 @@ def x8(x):
     return (q * (a / np.float32(127.0)).astype(np.float32)).astype(np.float32).reshape(-1)
 
 
+def x8_bytes(x):
+    """`x` cuantizada en el formato de `matvec_iq` con ntok = 0: int8[cols] y una escala f32 por cada 32."""
+    u = x.reshape(-1, 32).astype(np.float32)
+    a = np.abs(u).max(axis=1).astype(np.float32)
+    ide = np.where(a > 0, np.float32(127.0) / np.where(a > 0, a, 1), 0).astype(np.float32)
+    q = np.rint((u * ide[:, None]).astype(np.float32)).astype(np.int8)
+    return np.concatenate([q.view(np.uint8).reshape(-1), (a / np.float32(127.0)).astype(np.float32).view(np.uint8)])
+
+
 def max_tok(cols):
     """Lo mismo que `iq_max_tok` en gsp_compute.c: tantos vectores como quepan en 96 KiB de memoria
     compartida, hasta 8 (los acumuladores del kernel)."""
@@ -205,6 +214,22 @@ def main():
                     yn = y
             exacto, ruido = rel(yn, yr8), rel(yn, yr)
             bien = bool(np.isfinite(yn).all()) and exacto < 1e-4 and ruido < 0.01
+            # ntok = 0 (el grafo): `x` ya cuantizada en memoria global, un warp por fila. Suma en el mismo orden que
+            # con ntok = 1, así que tiene que dar exactamente lo mismo.
+            dxq = subir(x8_bytes(x))
+            dyq = subir(np.zeros(rows, np.float32))
+            lanzar(fn, (rows + 7) // 8, 0,
+                   [(ctypes.c_uint64, dw), (ctypes.c_uint64, dxq), (ctypes.c_uint64, dyq), (ctypes.c_int, rows),
+                    (ctypes.c_int, cols), (ctypes.c_long, rb), (ctypes.c_uint64, tab), (ctypes.c_int, 0)])
+            nat(g0)
+            igual_q = bool(np.array_equal(bajar(dyq, rows), bajar(dy, rows)))
+            t_q = cronometrar(lambda: lanzar(fn, (rows + 7) // 8, 0,
+                                             [(ctypes.c_uint64, dw), (ctypes.c_uint64, dxq), (ctypes.c_uint64, dyq),
+                                              (ctypes.c_int, rows), (ctypes.c_int, cols), (ctypes.c_long, rb),
+                                              (ctypes.c_uint64, tab), (ctypes.c_int, 0)]), 20)
+            cu.cuMemFree_v2(dxq)
+            cu.cuMemFree_v2(dyq)
+            bien = bien and igual_q
             # Varios vectores por lanzamiento (el matmul del prefill): cada `y` contra la referencia con su
             # propia `x` cuantizada; y el tiempo por vector frente a un matvec.
             nt = max_tok(cols)
@@ -235,6 +260,8 @@ def main():
                   f"({mb / tiempos[g0]:4.0f} GB/s) ×{t_ref / tiempos[g0]:.1f}  [filas/CTA "
                   + " ".join(f"{(rows + g - 1) // g}:{t * 1e3:.0f}" for g, t in sorted(tiempos.items(), reverse=True))
                   + "]")
+            print(f"{'':8} {'':11} x ya cuantizada {'idéntico' if igual_q else 'DISTINTO'}  {t_q * 1e3:6.1f} µs "
+                  f"({mb / t_q:4.0f} GB/s)")
             print(f"{'':8} {'':11} ntok={nt} {'OK ' if bien_t else 'MAL'} peor {peor_t:.1e}  "
                   f"{t_nt * 1e3:6.1f} µs = {t_nt * 1e3 / nt:5.1f} µs por vector (matvec {tiempos[g0] * 1e3:.1f})")
             for d in (dw, dx, dx8, dy_ref, dy):

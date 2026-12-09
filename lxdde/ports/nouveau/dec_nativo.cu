@@ -45,18 +45,45 @@ __device__ __forceinline__ float dec_bsum256(float v, float *red)
     return r;
 }
 
-/* y = x · 1/sqrt(mean(x²) + eps) · w (gemm.rs::rmsnorm). Un bloque. */
-extern "C" __global__ void dn_rmsnorm(const float *x, const float *w, float *y, int n, float eps)
+/* `x` de un matvec, ya cuantizada para `matvec_iq` con ntok = 0 (matvec_iq_nativo.cu): int8[n] y detrás una escala f32 por cada 32. La
+ * cuenta es la que hace ese kernel cuando cuantiza él (escala max|v|/127, redondeo al par), así que el resultado no cambia; lo que cambia es
+ * que se hace una vez y no en cada CTA del matvec. Cada lane de un warp entero trae uno de 32 valores seguidos: `i` es su índice
+ * (i % 32 == lane). `q` nulo: nada. */
+__device__ __forceinline__ void dn_cuant32(float v, signed char *q, int n, int i)
+{
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    }
+    float id = a > 0.0f ? 127.0f / a : 0.0f;
+    q[i] = (signed char)__float2int_rn(v * id);
+    if ((i & 31) == 0) {
+        ((float *)(q + n))[i >> 5] = a / 127.0f;
+    }
+}
+
+/* y = x · 1/sqrt(mean(x²) + eps) · w (gemm.rs::rmsnorm). Un bloque. Con `q`, también cuantizada (n múltiplo de 32). Con `a`, antes
+ * x += a (la suma del residuo que va siempre justo delante: un lanzamiento menos). */
+extern "C" __global__ void dn_rmsnorm(float *x, const float *w, float *y, int n, float eps, signed char *q, const float *a)
 {
     __shared__ float red[8];
     float ss = 0.0f;
     for (int i = (int)threadIdx.x; i < n; i += 256) {
-        ss += x[i] * x[i];
+        float v = x[i];
+        if (a) {
+            v += a[i];
+            x[i] = v;
+        }
+        ss += v * v;
     }
     ss = dec_bsum256(ss, red);
     float sc = 1.0f / sqrtf(ss / (float)n + eps);
     for (int i = (int)threadIdx.x; i < n; i += 256) {
-        y[i] = x[i] * sc * w[i];
+        float v = x[i] * sc * w[i];
+        y[i] = v;
+        if (q) {
+            dn_cuant32(v, q, n, i);
+        }
     }
 }
 
@@ -78,13 +105,17 @@ extern "C" __global__ void dn_copiar(float *dst, const float *src, int n)
     }
 }
 
-/* up = silu(gate) · up (gemm.rs::swiglu_inplace) */
-extern "C" __global__ void dn_swiglu(float *up, const float *gate, int n)
+/* up = silu(gate) · up (gemm.rs::swiglu_inplace); con `q`, también cuantizada (n múltiplo de 32). */
+extern "C" __global__ void dn_swiglu(float *up, const float *gate, int n, signed char *q)
 {
     int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
     if (i < n) {
         float g = gate[i];
-        up[i] = (g / (1.0f + expf(-g))) * up[i];
+        float v = (g / (1.0f + expf(-g))) * up[i];
+        up[i] = v;
+        if (q) {
+            dn_cuant32(v, q, n, i);
+        }
     }
 }
 
@@ -140,8 +171,9 @@ extern "C" __global__ void dn_gdn_prep(float *up, const float *alpha, const floa
     }
 }
 
-/* Tras `gdn_paso`: norma RMS por cabeza con `nw` (d) y puerta silu(z). grid = n_v. */
-extern "C" __global__ void dn_gdn_salida(float *o, const float *z, const float *nw, int d, float eps)
+/* Tras `gdn_paso`: norma RMS por cabeza con `nw` (d) y puerta silu(z). grid = n_v. Con `q`, la salida (n = n_v·d) también cuantizada
+ * (d múltiplo de 32). */
+extern "C" __global__ void dn_gdn_salida(float *o, const float *z, const float *nw, int d, float eps, signed char *q, int n)
 {
     __shared__ float red[8];
     int h = (int)blockIdx.x;
@@ -151,7 +183,11 @@ extern "C" __global__ void dn_gdn_salida(float *o, const float *z, const float *
     float sc = 1.0f / sqrtf(ss / (float)d + eps);
     if (tid < d) {
         float g = z[(long)h * d + tid];
-        o[(long)h * d + tid] = v * sc * nw[tid] * (g / (1.0f + expf(-g)));
+        float r = v * sc * nw[tid] * (g / (1.0f + expf(-g)));
+        o[(long)h * d + tid] = r;
+        if (q) {
+            dn_cuant32(r, q, n, h * d + tid);
+        }
     }
 }
 
@@ -321,8 +357,9 @@ extern "C" __global__ void dn_attn_split(const float *q, const unsigned short *K
     }
 }
 
+/* Con `q`, la salida (n = heads·hd) también cuantizada (hd múltiplo de 32). */
 extern "C" __global__ void dn_attn_combine(const float *po, const float *pml, const float *gate, float *att, const int *dyn, int kv_heads, int group,
-                                            int hd, int chunk, int max_split)
+                                            int hd, int chunk, int max_split, signed char *q, int n)
 {
     int head = (int)blockIdx.x;
     int tid = (int)threadIdx.x;
@@ -350,6 +387,10 @@ extern "C" __global__ void dn_attn_combine(const float *po, const float *pml, co
     }
     if (tid < hd) {
         float g = gate[(long)head * hd + tid];
-        att[(long)head * hd + tid] = (L > 0.0f ? o / L : 0.0f) * (1.0f / (1.0f + expf(-g)));
+        float r = (L > 0.0f ? o / L : 0.0f) * (1.0f / (1.0f + expf(-g)));
+        att[(long)head * hd + tid] = r;
+        if (q) {
+            dn_cuant32(r, q, n, head * hd + tid);
+        }
     }
 }

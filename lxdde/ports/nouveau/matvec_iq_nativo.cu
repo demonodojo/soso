@@ -310,12 +310,63 @@ __device__ __forceinline__ float producto(const int *wq, const float *f, const i
 /* Tope de vectores por lanzamiento: los acumuladores van en registros. El driver lo repite (IQN_MAX_TOK). */
 #define IQN_MAX_TOK 8
 
+/* ntok = 0: `x` llega ya cuantizada, en el formato de `IQN_SMEM` pero en memoria global (int8[cols] y detrás
+ * una escala f32 por unidad de 32), escrita por el kernel que la produce (los del grafo, dec_nativo.cu). Es lo
+ * que hace llama.cpp (quantize_q8_1 una vez, y los mmvq leen de ahí): sin ella cada CTA cuantiza `x` entera
+ * antes de leer un solo peso, y con `cols` grande (ffn_down) eso se come un tercio del tiempo. Un warp por
+ * fila, sin memoria compartida: rejilla = ceil(rows / 8). */
+__device__ __forceinline__ void matvec_xq(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x,
+                                          float *y, int rows, int cols, long row_bytes,
+                                          const unsigned char *__restrict__ tab)
+{
+    const int units = cols >> 5;
+    const int4 *xq = (const int4 *)x;
+    const float *xd = (const float *)(x + cols);
+    const int lane = (int)threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
+    if (row >= rows) {
+        return;
+    }
+    unsigned kv[4] = {0u, 0u, 0u, 0u};
+#if IQN_DTYPE == 23
+    {
+        const unsigned *t = (const unsigned *)(tab + IQN_OFF_KVALUES);
+        kv[0] = t[0];
+        kv[1] = t[1];
+        kv[2] = t[2];
+        kv[3] = t[3];
+    }
+#endif
+    const unsigned char *wr = w + (long)row * row_bytes;
+    float acc = 0.0f;
+    for (int u = lane; u < units; u += 32) {
+        int wq[8];
+        float f[3];
+        decodificar(wr, u, tab, kv, wq, f);
+        int4 a = __ldg(xq + 2 * u);
+        int4 b = __ldg(xq + 2 * u + 1);
+        int xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        acc += __ldg(xd + u) * producto(wq, f, xv);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, o);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
 /* y[t·rows + r] = W[r]·x[t·cols ..] para t < ntok (ntok = 1 es el matvec de siempre). Memoria compartida:
  * los `ntok` vectores en int8 seguidos (cols bytes cada uno) y luego una escala f32 por unidad de 32 de
  * cada vector: IQN_SMEM(cols) · ntok. */
 extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, float *y, int rows, int cols,
                                      long row_bytes, const unsigned char *tab, int ntok)
 {
+    if (ntok == 0) {
+        matvec_xq(w, (const unsigned char *)x, y, rows, cols, row_bytes, tab);
+        return;
+    }
     const unsigned sh0 = iqn_sh0();
     const int units = cols >> 5;
     const unsigned sh_d = sh0 + (unsigned)(cols * ntok);

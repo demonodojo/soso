@@ -2960,9 +2960,10 @@ static int check_grafo(void)
     cp.grafo_n = 0;
     cp.grafo_pb = 0;
     cp.grafo_cerrado = 0;
-    /* rmsnorm(x=0x1000, w=0x2000, y=0x3000, n=5120, eps=1e-6) y gdn_paso. */
+    /* rmsnorm(x=0x1000, w=0x2000, y=0x3000, n=5120, eps=1e-6, q=0x4000, a=0) y gdn_paso. */
     prm[0] = 0x1000; prm[1] = 0x2000; prm[2] = 0x3000; prm[3] = 5120; prm[4] = 0x358637bdu;
-    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0 + 0u, 1u, 1u, prm, 5u) != 0) {
+    prm[5] = 0x4000; prm[6] = 0;
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0 + 0u, 1u, 1u, prm, 7u) != 0) {
         printf("FALLO: grafo — no admite dn_rmsnorm\n");
         goto fin;
     }
@@ -2987,6 +2988,7 @@ static int check_grafo(void)
             *(const uint64_t *)(cb + k->param_off[2]) != 0x3000 ||
             *(const uint32_t *)(cb + k->param_off[3]) != 5120u ||
             *(const uint32_t *)(cb + k->param_off[4]) != 0x358637bdu ||
+            *(const uint64_t *)(cb + k->param_off[5]) != 0x4000 ||
             *(const uint32_t *)(grafo + 0) != G4F_CTA_THREADS ||
             *(const uint64_t *)(cb1 + cp.gdn.param_off[0]) != 0x7000000 ||
             *(const uint32_t *)(cb1 + cp.gdn.param_off[5]) != 128u ||
@@ -3025,12 +3027,41 @@ static int check_grafo(void)
                cp.grafo_pb);
         goto fin;
     }
-    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0, 1u, 1u, prm, 5u) == 0) {
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0, 1u, 1u, prm, 7u) == 0) {
         printf("FALLO: grafo — admite lanzamientos ya cerrado\n");
         goto fin;
     }
+    cp.grafo_n = 0;
+    cp.grafo_pb = 0;
+    cp.grafo_cerrado = 0;
+    cp.grafo_ult_k = 0;
+    prm[0] = 0x1000; prm[1] = 0x2000; prm[2] = 0x3000; prm[3] = 5120; prm[4] = 0x358637bdu;
+    prm[5] = 0x4000; prm[6] = 0;
+    /* Con copia en VRAM: se escribe en la misma sysmem, pero el banco 0 del QMD y el
+     * PCAS apuntan a la VRAM (la copia la hace el CE al cerrar). */
+    cp.grafo_n = 0;
+    cp.grafo_pb = 0;
+    cp.grafo_cerrado = 0;
+    cp.grafo_ult_k = 0;
+    cp.grafo_vram_va = 0x7f00000000ull;
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0, 1u, 1u, prm, 7u) != 0) {
+        printf("FALLO: grafo en VRAM — no admite el lanzamiento\n");
+        goto fin;
+    }
+    q = (const GspQmdV02 *)(grafo + 0x400);
+    if (qmd_get_bits(q->words, QMDV03_CONSTANT_BUFFER_ADDR_LOWER0) != (uint32_t)cp.grafo_vram_va ||
+        qmd_get_bits(q->words, QMDV03_CONSTANT_BUFFER_ADDR_UPPER0) !=
+            (uint32_t)(cp.grafo_vram_va >> 32) ||
+        pb[10] != (uint32_t)((cp.grafo_vram_va + 0x400) >> 8) ||
+        *(const uint64_t *)(grafo + cp.dec[0].param_base + cp.dec[0].param_off[0]) != 0x1000) {
+        printf("FALLO: grafo en VRAM — el QMD o el PCAS no apuntan a la copia de VRAM, o el "
+               "banco 0 no se escribió en sysmem\n");
+        goto fin;
+    }
+    cp.grafo_vram_va = 0;
     printf("OK: grafo de decode — %u kernels sin solaparse, banco 0 y QMD por área, "
-           "parámetros de 4/8 B, sólo el último señaliza, pushbuffer de 12 palabras\n",
+           "parámetros de 4/8 B, sólo el último señaliza, pushbuffer de 12 palabras, "
+           "QMD y banco 0 en la copia de VRAM\n",
            GSP_DEC_NK);
     r = 0;
 fin:

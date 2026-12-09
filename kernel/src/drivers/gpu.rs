@@ -2593,9 +2593,10 @@ fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> R
                         _ => return Err(abi::EINVAL),
                     };
                 }
-                let r = if tipo == 1 {
+                let r = if tipo == 1 || tipo == 2 {
                     // matvec: w, x, y, filas, columnas — que la matriz, `x` e `y` quepan en lo que apuntan.
-                    if np != 5 {
+                    // Tipo 2: `x` ya cuantizada (int8[cols] y una escala f32 por cada 32), sólo cuantizados.
+                    if np != 5 || (tipo == 2 && id == 0) {
                         return Err(abi::EINVAL);
                     }
                     let (filas, cols) = (p[3] as usize, p[4] as usize);
@@ -2604,10 +2605,12 @@ fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> R
                     } else {
                         sosomodel::dequant::row_bytes(id as u8, cols).ok_or(abi::EINVAL)?
                     };
-                    if filas.checked_mul(rb).ok_or(abi::EINVAL)? > cap[0] || cols * 4 > cap[1] || filas * 4 > cap[2] {
+                    let x_bytes = if tipo == 2 { cols + cols / 32 * 4 } else { cols * 4 };
+                    if filas.checked_mul(rb).ok_or(abi::EINVAL)? > cap[0] || x_bytes > cap[1] || filas * 4 > cap[2] {
                         return Err(abi::EINVAL);
                     }
-                    nvidia_compute::grafo(2, id, 0, 0, &p[..5], &mut nada)
+                    let a = if tipo == 2 { id | 0x100 } else { id };
+                    nvidia_compute::grafo(2, a, 0, 0, &p[..5], &mut nada)
                 } else if tipo == 0 {
                     nvidia_compute::grafo(1, id, gx, gy, &p[..np], &mut nada)
                 } else {

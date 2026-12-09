@@ -7,21 +7,23 @@
       "kernel": "dn_rmsnorm",
       "simbolo": "dn_rmsnorm",
       "arch": "sm_86",
-      "bytes": 9472,
-      "regcount": 39,
+      "bytes": 18176,
+      "regcount": 40,
       "param_base": 352,
-      "param_size": 32,
-      "cbank_size": 384,
+      "param_size": 48,
+      "cbank_size": 400,
       "param_off": [
         0,
         8,
         16,
         24,
-        28
+        28,
+        32,
+        40
       ],
       "shared_size": 32,
       "barrier_count": 1,
-      "cbank2_len": 8
+      "cbank2_len": 16
     },
     {
       "kernel": "dn_add",
@@ -63,15 +65,16 @@
       "kernel": "dn_swiglu",
       "simbolo": "dn_swiglu",
       "arch": "sm_86",
-      "bytes": 2432,
-      "regcount": 16,
+      "bytes": 3584,
+      "regcount": 17,
       "param_base": 352,
-      "param_size": 20,
-      "cbank_size": 372,
+      "param_size": 32,
+      "cbank_size": 384,
       "param_off": [
         0,
         8,
-        16
+        16,
+        24
       ],
       "shared_size": 0,
       "barrier_count": 0,
@@ -126,17 +129,19 @@
       "kernel": "dn_gdn_salida",
       "simbolo": "dn_gdn_salida",
       "arch": "sm_86",
-      "bytes": 4992,
-      "regcount": 24,
+      "bytes": 6016,
+      "regcount": 26,
       "param_base": 352,
-      "param_size": 32,
-      "cbank_size": 384,
+      "param_size": 44,
+      "cbank_size": 396,
       "param_off": [
         0,
         8,
         16,
         24,
-        28
+        28,
+        32,
+        40
       ],
       "shared_size": 32,
       "barrier_count": 1,
@@ -206,11 +211,11 @@
       "kernel": "dn_attn_combine",
       "simbolo": "dn_attn_combine",
       "arch": "sm_86",
-      "bytes": 10496,
+      "bytes": 11648,
       "regcount": 32,
       "param_base": 352,
-      "param_size": 60,
-      "cbank_size": 412,
+      "param_size": 76,
+      "cbank_size": 428,
       "param_off": [
         0,
         8,
@@ -221,7 +226,9 @@
         44,
         48,
         52,
-        56
+        56,
+        64,
+        72
       ],
       "shared_size": 0,
       "barrier_count": 0,

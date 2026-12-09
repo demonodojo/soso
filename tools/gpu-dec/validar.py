@@ -27,6 +27,21 @@ def lanzar(fn, grid, args, gy=1):
 P, I, Fl = ctypes.c_uint64, ctypes.c_int, ctypes.c_float
 
 
+def cuant(y):
+    """`y` cuantizada como `dn_cuant32` (y como `matvec_iq` cuando cuantiza él): int8 y una escala f32 por cada 32."""
+    u = y.reshape(-1, 32).astype(F)
+    a = np.abs(u).max(axis=1).astype(F)
+    ide = np.where(a > 0, F(127.0) / np.where(a > 0, a, F(1)), F(0)).astype(F)
+    q = np.rint((u * ide[:, None]).astype(F)).astype(np.int8)
+    return np.concatenate([q.view(np.uint8).reshape(-1), (a / F(127.0)).astype(F).view(np.uint8)])
+
+
+def bajar_bytes(d, n):
+    out = np.empty(n, dtype=np.uint8)
+    V.ok(V.cu.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), d, n), "DtoH")
+    return out
+
+
 def rel(a, b):
     return float(np.abs(a - b).max() / max(np.abs(b).max(), 1e-30))
 
@@ -48,15 +63,37 @@ def main():
         if not bien:
             malos.append(que)
 
+    def xq(n):
+        return V.subir(np.zeros(n + n // 32 * 4, np.uint8))
+
+    def comprobar_q(que, dq, y):
+        """La `x` cuantizada que deja el productor tiene que ser, byte a byte, la de su salida f32."""
+        got, ref = bajar_bytes(dq, y.size + y.size // 32 * 4), cuant(y)
+        bien = np.array_equal(got, ref)
+        print(f"{que} cuantizada: {'idéntica' if bien else f'{int((got != ref).sum())} bytes distintos'} {'OK' if bien else 'MAL'}")
+        if not bien:
+            malos.append(que + " (cuantizada)")
+
     eps = F(1e-6)
     # rmsnorm (h = 5120, un bloque)
     h = 5120
     x = rng.standard_normal(h).astype(F)
     w = rng.standard_normal(h).astype(F)
     dx, dw, dy = V.subir(x), V.subir(w), V.subir(np.zeros(h, F))
-    lanzar(fn("dn_rmsnorm"), 1, [(P, dx), (P, dw), (P, dy), (I, h), (Fl, eps)])
+    dq = xq(h)
+    lanzar(fn("dn_rmsnorm"), 1, [(P, dx), (P, dw), (P, dy), (I, h), (Fl, eps), (P, dq), (P, 0)])
     ref = x * F(1.0 / np.sqrt(np.mean(x.astype(np.float64) ** 2) + eps)) * w
     comprobar("dn_rmsnorm 5120", V.bajar(dy, h), ref)
+    comprobar_q("dn_rmsnorm", dq, V.bajar(dy, h))
+    comprobar("dn_rmsnorm deja x intacta sin residuo", V.bajar(dx, h), x, 0)
+    # con el residuo: x += r y la norma de la suma
+    r = rng.standard_normal(h).astype(F)
+    dx2, dr = V.subir(x), V.subir(r)
+    lanzar(fn("dn_rmsnorm"), 1, [(P, dx2), (P, dw), (P, dy), (I, h), (Fl, eps), (P, dq), (P, dr)])
+    xs = (x + r).astype(F)
+    comprobar("dn_rmsnorm con residuo: x += r", V.bajar(dx2, h), xs, 0)
+    comprobar("dn_rmsnorm con residuo", V.bajar(dy, h), xs * F(1.0 / np.sqrt(np.mean(xs.astype(np.float64) ** 2) + eps)) * w)
+    comprobar_q("dn_rmsnorm con residuo", dq, V.bajar(dy, h))
     # add, swiglu
     b = rng.standard_normal(h).astype(F)
     db = V.subir(b)
@@ -64,8 +101,10 @@ def main():
     comprobar("dn_add", V.bajar(dx, h), x + b, 0)
     up, g = rng.standard_normal(17408).astype(F), rng.standard_normal(17408).astype(F)
     du, dg = V.subir(up), V.subir(g)
-    lanzar(fn("dn_swiglu"), 17408 // 256, [(P, du), (P, dg), (I, 17408)])
+    dq = xq(17408)
+    lanzar(fn("dn_swiglu"), 17408 // 256, [(P, du), (P, dg), (I, 17408), (P, dq)])
     comprobar("dn_swiglu", V.bajar(du, 17408), (g / (1 + np.exp(-g))) * up)
+    comprobar_q("dn_swiglu", dq, V.bajar(du, 17408))
     # conv causal de un paso + SiLU (ker 4, qkv_dim 10240), dos pasos para ver el desplazamiento del estado
     n_k, n_v, d, ker = 16, 48, 128, 4
     qkv = 2 * n_k * d + n_v * d
@@ -107,10 +146,12 @@ def main():
     # salida: rmsnorm por cabeza y puerta silu(z)
     o, z, nw = rng.standard_normal(n_v * d).astype(F), rng.standard_normal(n_v * d).astype(F), rng.standard_normal(d).astype(F)
     do = V.subir(o)
-    lanzar(fn("dn_gdn_salida"), n_v, [(P, do), (P, V.subir(z)), (P, V.subir(nw)), (I, d), (Fl, eps)])
+    dq = xq(n_v * d)
+    lanzar(fn("dn_gdn_salida"), n_v, [(P, do), (P, V.subir(z)), (P, V.subir(nw)), (I, d), (Fl, eps), (P, dq), (I, n_v * d)])
     oo = o.reshape(n_v, d).astype(np.float64)
     ref = oo / np.sqrt((oo ** 2).mean(1, keepdims=True) + eps) * nw * (z.reshape(n_v, d) / (1 + np.exp(-z.reshape(n_v, d))))
     comprobar("dn_gdn_salida", V.bajar(do, n_v * d).reshape(n_v, d), ref.astype(F))
+    comprobar_q("dn_gdn_salida", dq, V.bajar(do, n_v * d))
     # atención: prep + split + combine contra una atención de referencia (Qwen3.6 27B: 24 cabezas, 4 KV, hd 256, rope 64)
     heads, kvh, hd, rope_n, theta = 24, 4, 256, 64, F(1e7)
     group, chunk, max_split = heads // kvh, 1024, 8
@@ -131,8 +172,9 @@ def main():
     ns = (pos + 1 + chunk - 1) // chunk
     lanzar(fn("dn_attn_split"), kvh, [(P, dq), (P, dK), (P, dV), (P, po), (P, pml), (P, dyn), (I, heads), (I, kvh), (I, hd), (I, group),
                                       (I, chunk), (I, max_split)], gy=ns)
+    dq_att = xq(heads * hd)
     lanzar(fn("dn_attn_combine"), heads, [(P, po), (P, pml), (P, dgate), (P, att), (P, dyn), (I, kvh), (I, group), (I, hd), (I, chunk),
-                                          (I, max_split)])
+                                          (I, max_split), (P, dq_att), (I, heads * hd)])
 
     def norm_rope(v, w):
         v = v.astype(np.float64)
@@ -158,6 +200,7 @@ def main():
         p /= p.sum()
         ref[hq * hd:(hq + 1) * hd] = (p @ Vr[:, kh * hd:(kh + 1) * hd]) / (1 + np.exp(-gt))
     comprobar("dn_attn (prep+split+combine) 1501 posiciones", V.bajar(att, heads * hd), ref.astype(F), 3e-3)
+    comprobar_q("dn_attn_combine", dq_att, V.bajar(att, heads * hd))
     kgot = V.bajar(dK, (pos + 1) * kv_dim // 2).view(np.uint16).view(np.float16).reshape(pos + 1, kv_dim)
     comprobar("dn_attn_prep fila K nueva", kgot[pos].astype(F), Kr[pos].astype(F), 2e-3)
     print("OK" if not malos else f"FALLOS: {malos}")

@@ -1829,6 +1829,19 @@ int lx_nouveau_submit_grafo(unsigned op, unsigned a, unsigned b, unsigned c,
     }
     switch (op) {
     case 0:
+        /* Las áreas de lanzamiento del grafo en VRAM, una vez por arranque; sin sitio,
+         * la GPU las lee de sysmem como antes. */
+        {
+            static int intentado;
+
+            if (!intentado) {
+                intentado = 1;
+                g_compute.grafo_vram_va = gsp_buf_alloc(&g_buf, G4F_GRAFO_PB_OFF);
+                lx_printk("nouveau-lx: compute — QMD y bancos 0 del grafo en VRAM %s (VA 0x%llx)\n",
+                          g_compute.grafo_vram_va ? "sí" : "NO: se leen de sysmem",
+                          (unsigned long long)g_compute.grafo_vram_va);
+            }
+        }
         r = gsp_compute_grafo_empezar(&g_compute, &g_ce, G4D_SCRATCH_VA, g_scratch.va);
         break;
     case 1:
@@ -1838,7 +1851,9 @@ int lx_nouveau_submit_grafo(unsigned op, unsigned a, unsigned b, unsigned c,
         if (np != 5u || !params || params[3] > 0xffffffffull || params[4] > 0xffffffffull) {
             return -1;
         }
-        r = gsp_compute_grafo_matvec(&g_compute, a, params[0], params[1], params[2],
+        /* `a`: dtype en los bits 0..7; el bit 8 dice que `x` llega ya cuantizada. */
+        r = gsp_compute_grafo_matvec(&g_compute, a & 0xffu, (a >> 8) & 1u, params[0],
+                                     params[1], params[2],
                                      (unsigned)params[3], (unsigned)params[4]);
         break;
     case 3:
