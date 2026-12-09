@@ -130,7 +130,16 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>, i64> {
 }
 
 
+fn reloj_ns() -> u64 {
+    let mut ts = abi::Timespec::default();
+    sys::clock_gettime(abi::CLOCK_MONOTONIC, &mut ts);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 fn main(args: &[String]) -> u8 {
+    if soso_gpu::gpu_perfil_activo() {
+        soso_llm_core::layer::perfil_activar(Some(reloj_ns));
+    }
     // `ask` se resuelve sobre el string CRUDO, antes de trocear: todo lo que
     // va detrás es la pregunta, con sus comillas, sus tildes y sus `|` o `>`.
     // Es la única forma de que el texto llegue tal como se escribió, y por eso
@@ -1192,6 +1201,16 @@ pub(crate) fn generar_tokens(
                 println!();
             }
             soso_gpu::gpu_comparar_resumen();
+            soso_gpu::gpu_perfil_resumen();
+            if soso_gpu::gpu_perfil_activo() {
+                let f = soso_llm_core::layer::perfil_fases_ns();
+                let mut linea = String::from("soso-llm: fases (ms) —");
+                for (i, ns) in f.iter().enumerate() {
+                    linea.push_str(&format!(" {} {}", soso_llm_core::layer::NOMBRES_FASES[i], ns / 1_000_000));
+                }
+                linea.push_str(&format!(" | suma {}", f.iter().sum::<u64>() / 1_000_000));
+                println!("{linea}");
+            }
             let n = tokens.len();
             let tok_s = n as f64 * 1000.0 / elapsed_ms as f64;
             let resumen = format!(

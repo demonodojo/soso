@@ -269,6 +269,121 @@ mod comparar {
 
 pub use comparar::resumen as gpu_comparar_resumen;
 
+/// `SOSO_GPU_PERFIL=1`: tiempo de cada matvec por forma (dtype, filas, columnas),
+/// partido en sus etapas: buscar los pesos residentes, subir `x`, la syscall de
+/// lanzamiento (copia de `x` a VRAM + kernel + espera) y bajar `y`. Tabla al final.
+mod perfil {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    static ESTADO: AtomicU8 = AtomicU8::new(0);
+    const MAX: usize = 64;
+    /// (dtype, filas, columnas, llamadas, ciclos de cada etapa ×4)
+    static mut TABLA: [(u8, u32, u32, u64, [u64; 4]); MAX] = [(0, 0, 0, 0, [0; 4]); MAX];
+    static mut USADAS: usize = 0;
+
+    pub fn activo() -> bool {
+        match ESTADO.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let mut buf = [0u8; 8];
+                let n = libsoso::sys::getenv("SOSO_GPU_PERFIL", &mut buf);
+                let si = n > 0 && buf[0] != b'0';
+                ESTADO.store(if si { 2 } else { 1 }, Relaxed);
+                si
+            }
+        }
+    }
+
+    /// `marcas`: ciclos al empezar y al acabar cada etapa (5 marcas, 4 etapas).
+    #[allow(static_mut_refs)]
+    pub fn anotar(dtype: u8, rows: usize, cols: usize, marcas: [u64; 5]) {
+        unsafe {
+            let n = USADAS;
+            let i = match TABLA[..n].iter().position(|e| e.0 == dtype && e.1 == rows as u32 && e.2 == cols as u32) {
+                Some(i) => i,
+                None if n < MAX => {
+                    TABLA[n] = (dtype, rows as u32, cols as u32, 0, [0; 4]);
+                    USADAS = n + 1;
+                    n
+                }
+                None => return,
+            };
+            let e = &mut TABLA[i];
+            e.3 += 1;
+            for k in 0..4 {
+                e.4[k] += marcas[k + 1].wrapping_sub(marcas[k]);
+            }
+        }
+    }
+
+    /// Lo que no fue a la GPU: (nombre sin «Lnn.», dtype, filas, columnas, motivo, veces).
+    static mut RECHAZOS: alloc::vec::Vec<(alloc::string::String, u8, usize, usize, &'static str, u64)> = alloc::vec::Vec::new();
+
+    #[allow(static_mut_refs)]
+    pub fn rechazo(key: &str, dtype: u8, rows: usize, cols: usize, motivo: &'static str) {
+        if !activo() {
+            return;
+        }
+        let base = match key.find('.') {
+            Some(i) if key.starts_with('L') => &key[i + 1..],
+            _ => key,
+        };
+        unsafe {
+            if let Some(e) = RECHAZOS.iter_mut().find(|e| e.0 == base && e.1 == dtype && e.2 == rows && e.3 == cols && e.4 == motivo) {
+                e.5 += 1;
+            } else {
+                RECHAZOS.push((alloc::string::String::from(base), dtype, rows, cols, motivo, 1));
+            }
+        }
+    }
+
+    #[allow(static_mut_refs)]
+    pub fn resumen() {
+        if !activo() {
+            return;
+        }
+        unsafe {
+            for (k, d, r, c, m, n) in RECHAZOS.iter() {
+                libsoso::println!("gpu-perfil: a CPU {k} dtype={d} {r}×{c}: {m} ({n} veces)");
+            }
+        }
+        // ciclos → µs con la misma cuenta que `note_launch` (ns = ciclos·3/10).
+        let us = |c: u64| c * 3 / 10 / 1000;
+        unsafe {
+            let mut total = [0u64; 4];
+            libsoso::println!("gpu-perfil: dtype filas×cols llamadas | µs/llamada: pesos subir_x lanzar bajar_y | total ms | GB/s de pesos");
+            for e in TABLA[..USADAS].iter() {
+                let (d, r, c, n, s) = *e;
+                let tot: u64 = s.iter().sum();
+                for k in 0..4 {
+                    total[k] += s[k];
+                }
+                let bytes = sosomodel::dequant::row_bytes(d, c as usize).unwrap_or(c as usize * 4) as u64 * r as u64;
+                let gbs = if s[2] > 0 { bytes * n * 1000 / (us(s[2]).max(1) * 1_000_000) } else { 0 };
+                libsoso::println!(
+                    "gpu-perfil: {d:>2} {r}×{c} {n} | {} {} {} {} | {} ms | {gbs}",
+                    us(s[0]) / n.max(1),
+                    us(s[1]) / n.max(1),
+                    us(s[2]) / n.max(1),
+                    us(s[3]) / n.max(1),
+                    us(tot) / 1000
+                );
+            }
+            libsoso::println!(
+                "gpu-perfil: total ms — pesos {} subir_x {} lanzar {} bajar_y {}",
+                us(total[0]) / 1000,
+                us(total[1]) / 1000,
+                us(total[2]) / 1000,
+                us(total[3]) / 1000
+            );
+        }
+    }
+}
+
+pub use perfil::resumen as gpu_perfil_resumen;
+pub use perfil::activo as gpu_perfil_activo;
+
 pub struct SysGpu {
     vram_free: u64,
     /// Nombre que dio el kernel. Se guarda para poder decir de qué dispositivo se
@@ -990,7 +1105,11 @@ impl GpuDispatch for SysGpu {
     }
 
     fn dtype_soportado(&self, dtype: u8) -> bool {
-        dtype_ofrecible(dtype) || (self.iq && dtype_iq_gpu(dtype))
+        let si = dtype_ofrecible(dtype) || (self.iq && dtype_iq_gpu(dtype));
+        if !si {
+            perfil::rechazo("?", dtype, 0, 0, "dtype sin kernel");
+        }
+        si
     }
 
     fn stats(&self) -> GpuStats {
@@ -1017,11 +1136,13 @@ impl GpuDispatch for SysGpu {
             self.note_fail("dimensiones matvec");
             return Ok(false);
         }
+        let mut marcas = [libsoso::ciclos(); 5];
         // Que no quepa NO es un error: devolver Err aquí abortaría la inferencia
         // entera en vez de calcular esa capa en CPU, que es lo que hay que hacer
         // con un modelo más grande que la VRAM. Subida CE fallida sí corta offload
         // (`kill_offload` dentro de `resident_weights`).
         let Ok((w_handle, fmt)) = self.resident_weights(key, view, rows * cols, cols) else {
+            perfil::rechazo(key, view.dtype, rows, cols, "sin pesos residentes");
             return Ok(false);
         };
         let x_bytes = (cols * 4) as u64;
@@ -1047,11 +1168,13 @@ impl GpuDispatch for SysGpu {
             return Ok(false);
         };
 
+        marcas[1] = libsoso::ciclos();
         if write_f32(x_handle, x).is_err() {
             self.kill_offload("gpu_map vector x");
             return Ok(false);
         }
         let t0 = libsoso::ciclos();
+        marcas[2] = t0;
         let bits = match Self::submit_matv(
             fmt,
             w_handle,
@@ -1067,16 +1190,22 @@ impl GpuDispatch for SysGpu {
             }
         };
         self.calls += 1;
+        marcas[3] = libsoso::ciclos();
         self.on_gpu = bits & abi::GPU_SUBMIT_ON_GPU != 0;
         if bits & abi::GPU_SUBMIT_COMPUTED == 0 {
             // El dispositivo no calculó nada: que lo haga la CPU de quien llama.
             // Si el canal está muerto el kernel ya habrá contado fallos; aquí no
             // cortamos aún — un COMPUTED=0 puntual (soft) no es CE stuck.
+            perfil::rechazo(key, view.dtype, rows, cols, "el kernel no calculó");
             return Ok(false);
         }
         if read_f32_into(y_handle, out).is_err() {
             self.kill_offload("gpu_read resultado");
             return Ok(false);
+        }
+        if perfil::activo() {
+            marcas[4] = libsoso::ciclos();
+            perfil::anotar(view.dtype, rows, cols, marcas);
         }
         if comparar::activo() && comparar::una("matvec", key, view, rows, cols, x, out) {
             comparar::pesos(key, w_handle, view);
@@ -1109,6 +1238,7 @@ impl GpuDispatch for SysGpu {
             return Ok(false);
         }
         let Ok((w_handle, fmt)) = self.resident_weights(key, view, rows * cols, cols) else {
+            perfil::rechazo(key, view.dtype, rows, cols, "sin pesos residentes (matmul)");
             return Ok(false);
         };
         if let Formato::Iq(_) = fmt {
@@ -1124,6 +1254,7 @@ impl GpuDispatch for SysGpu {
             return Ok(true);
         }
         if fmt != Formato::F32 {
+            perfil::rechazo(key, view.dtype, rows, cols, "matmul de ese formato");
             return Ok(false);
         }
         let x_bytes = (cols * n * 4) as u64;
