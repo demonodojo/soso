@@ -1643,8 +1643,15 @@ fn dequant_q5_0_block(blk: &[u8], out: &mut [f32]) {
 }
 
 /// ¿Conservar los Q6_K (reordenados) en vez de pasarlos a Q8_0 (`GGUF2SOM_Q6K=1`)?
+#[cfg(feature = "std")]
 fn q6k_nativo() -> bool {
     std::env::var("GGUF2SOM_Q6K").is_ok_and(|v| v == "1")
+}
+
+/// Sin `std` (`soso-hf` en el guest) no hay entorno que leer: se convierte a Q8_0, como siempre.
+#[cfg(not(feature = "std"))]
+fn q6k_nativo() -> bool {
+    false
 }
 
 use soso_llm_core::f16::f16_to_f32;
