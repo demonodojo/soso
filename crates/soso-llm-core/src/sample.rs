@@ -75,9 +75,32 @@ impl Sampler {
             self.probs.push(p);
             sum += p;
         }
-        // índices ordenados por probabilidad descendente
-        self.idx.clear();
-        self.idx.extend(0..n as u32);
+        // Índices ordenados por probabilidad descendente, pero sólo los candidatos: los de probabilidad ≥ `umbral`
+        // (relativa a la del máximo, que es 1). Todo lo que queda fuera es menos probable que cualquier candidato,
+        // así que el prefijo ordenado es el mismo que ordenando el vocabulario entero; si los candidatos no llegan
+        // a la masa del núcleo (o a `top_k`), se baja el umbral. Ordenar los 248 320 logits de Qwen3.6 en cada
+        // token costaba ~10 ms, una sexta parte del token con el decode en la GPU.
+        let limite = if self.top_k > 0 && self.top_k < n { self.top_k } else { n };
+        let mut umbral = 1e-4f32;
+        loop {
+            self.idx.clear();
+            if umbral > 0.0 {
+                self.idx.extend((0..n as u32).filter(|&i| self.probs[i as usize] >= umbral));
+            } else {
+                self.idx.extend(0..n as u32);
+            }
+            let basta = if limite < n {
+                self.idx.len() >= limite
+            } else {
+                let m: f32 = self.idx.iter().map(|&i| self.probs[i as usize]).sum();
+                // Con holgura: la suma en otro orden redondea distinto.
+                m >= self.top_p * sum * 1.0001
+            };
+            if basta || umbral == 0.0 {
+                break;
+            }
+            umbral = if umbral < 1e-20 { 0.0 } else { umbral * 1e-4 };
+        }
         let probs = &self.probs;
         self.idx.sort_unstable_by(|&a, &b| {
             probs[b as usize]
@@ -85,8 +108,8 @@ impl Sampler {
                 .unwrap_or(core::cmp::Ordering::Equal)
         });
         // top-k: sólo los `top_k` más probables; el núcleo se calcula sobre su masa
-        let limite = if self.top_k > 0 && self.top_k < n { self.top_k } else { n };
-        if limite < n {
+        let limite = limite.min(self.idx.len());
+        if self.top_k > 0 && self.top_k < n {
             sum = self.idx[..limite].iter().map(|&i| self.probs[i as usize]).sum();
         }
         // núcleo: el prefijo más corto que acumula top_p de la masa
@@ -228,6 +251,64 @@ impl Sampler {
 #[cfg(test)]
 #[cfg(feature = "std")]
 mod tests {
+
+    /// La de antes: ordena el vocabulario entero. `sample` sólo ordena candidatos y tiene que elegir lo mismo.
+    fn muestra_ordenando_todo(s: &mut Sampler, logits: &[f32]) -> u32 {
+        let n = logits.len();
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let probs: alloc::vec::Vec<f32> = logits.iter().map(|&l| libm::expf((l - max) / s.temp)).collect();
+        let mut sum: f32 = probs.iter().sum();
+        let mut idx: alloc::vec::Vec<u32> = (0..n as u32).collect();
+        idx.sort_by(|&a, &b| probs[b as usize].partial_cmp(&probs[a as usize]).unwrap().then(a.cmp(&b)));
+        let limite = if s.top_k > 0 && s.top_k < n { s.top_k } else { n };
+        if limite < n {
+            sum = idx[..limite].iter().map(|&i| probs[i as usize]).sum();
+        }
+        let cutoff = s.top_p * sum;
+        let (mut mass, mut k) = (0.0f32, 0);
+        for &i in &idx[..limite] {
+            mass += probs[i as usize];
+            k += 1;
+            if mass >= cutoff {
+                break;
+            }
+        }
+        let mut r = s.next_f32() * mass;
+        for &i in &idx[..k] {
+            r -= probs[i as usize];
+            if r <= 0.0 {
+                return i;
+            }
+        }
+        idx[k - 1]
+    }
+
+    #[test]
+    fn ordenar_solo_candidatos_elige_lo_mismo() {
+        let mut semilla = 12345u64;
+        let mut azar = || {
+            semilla ^= semilla << 13;
+            semilla ^= semilla >> 7;
+            semilla ^= semilla << 17;
+            (semilla >> 40) as f32 / (1u64 << 24) as f32
+        };
+        // Picudas (un modelo seguro de sí), planas (todo el vocabulario cuenta) y con top-k.
+        for caso in 0..60 {
+            let n = 5000 + caso * 37;
+            let escala = [30.0f32, 4.0, 0.05][caso % 3];
+            let logits: alloc::vec::Vec<f32> = (0..n).map(|_| azar() * escala).collect();
+            let (temp, top_p) = [(0.7f32, 0.9f32), (1.0, 0.95), (0.3, 0.5), (1.2, 1.0)][caso % 4];
+            let mut a = Sampler::new(temp, top_p, 7 + caso as u64);
+            let mut b = Sampler::new(temp, top_p, 7 + caso as u64);
+            if caso % 5 == 0 {
+                a.top_k = 40;
+                b.top_k = 40;
+            }
+            for _ in 0..5 {
+                assert_eq!(a.sample(&logits), muestra_ordenando_todo(&mut b, &logits), "caso {caso}");
+            }
+        }
+    }
     use super::*;
 
     #[test]
