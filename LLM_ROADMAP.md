@@ -121,3 +121,4 @@ Una línea por medición. Pon siempre la fecha, el commit, la máquina y el coma
 | 2026-12-09 | efe113b74 | ROG | `ask`, prefill de 340 tokens | 1,5 s (antes 14,4 s); decode ~21 tok/s |
 | 2026-12-09 | 324328289+ | ROG | reparto del prefill, `SOSO_PF_OMITIR`, 435 tokens | por bloque de 64: todo 237 ms; sin matmul 20 ms; sin GDN 216; sin atención 220; sin normas/swiglu 217; sin nada 0,7 |
 | 2026-12-09 | — | host 5070 Ti | llama.cpp `server-cuda`, mismo GGUF, `-fa 1` | tg128 31,8 tok/s; pp64 570; pp512 (ub 64) 703; pp128 (ub 128) 980 |
+| 2026-12-09 | P3 (sin commit) | host 5070 Ti | `tools/gpu-iq/validar.py`, MMQ con T=256 | `dp4a`: ~32 TOPS; `mma.sync` int8 con pasos de 256 columnas: ~45; con pasos de 128: ~48–52 (IQ2_XS/Q4_K/Q5_K, 38–43). Sin el cálculo, 165 de 291 µs; sólo cargas, 66 |

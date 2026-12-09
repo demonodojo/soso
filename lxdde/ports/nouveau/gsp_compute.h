@@ -39,7 +39,7 @@
  * detrás de la autoprueba 3D (+0x100000, 16 KiB). Acaba en +0x150000. */
 #define G16_SASS_VA   (GSP_VA_BASE + 0x110000ull)
 /* Memoria compartida de `matmul_iq` (MMQ_SMEM en matvec_iq_nativo.cu). */
-#define GSP_MMQ_SMEM  (64u * 8u * 32u + 64u * 8u * 16u + 64u * (8u * 32u + 16u) + 64u * (8u * 8u + 8u))
+#define GSP_MMQ_SMEM  (64u * (4u * 32u + 16u) + 64u * 4u * 16u + 64u * (4u * 32u + 16u) + 64u * (4u * 8u + 8u))
 #define GSP_DEC_NK    16u
 /* Ids de kernel de un grafo (`gsp_compute_grafo_kernel`): 0 = gdn_paso, 1.. = los de
  * dec_nativo.cu en el orden de tools/gpu-dec/cubin.py (KERNELS). */

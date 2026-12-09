@@ -457,25 +457,30 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
  * El matvec de varios vectores de arriba decodifica cada unidad de pesos una vez y la multiplica por hasta 8
  * vectores leídos de memoria compartida: por cada dp4a hay casi una carga, y con 8 tokens ya va limitado por
  * cálculo (en la ROG, 17408×5120 con 216 tokens tardaba 17 ms: 2 TFLOPS). Aquí cada CTA hace un mosaico de
- * 64 filas × 64 tokens, y cada hilo 4 filas × 4 tokens: por cada unidad de 32 columnas, 16 cargas de memoria
- * compartida dan para 128 dp4a.
+ * 64 filas × 64 tokens con los tensor cores, como el MMQ de llama.cpp: una unidad de 32 columnas es justo la K de
+ * `mma.sync.m16n8k32` (int8 × int8 → int32), y la suma entera de la unidad se escala después con el factor de
+ * la fila y el del token. IQ2_S/IQ2_XS llevan dos escalas por unidad (una por cada 16 columnas): ahí son dos
+ * `m16n8k16`. La versión anterior hacía lo mismo con dp4a y no pasaba de ~32 TOPS en el host.
  *
  * `x` llega ya cuantizada, como en `matvec_xq`, pero con `ntok` vectores seguidos: el del token t empieza en
  * t·(cols + cols/8) (int8[cols] y una escala f32 por cada 32). Así la escriben los kernels del grafo de
  * prefill (dec_nativo.cu). `y[t·rows + r]`.
  *
  * Rejilla: (ceil(rows/64), ceil(ntok/64)), 256 hilos. Memoria compartida (MMQ_SMEM bytes, la pone el driver):
- *   WQ  64 filas × 8 unidades × 32 B        pesos de un paso de K (256 columnas) ya decodificados a int8
- *   WF  64 × 8 × float4                     sus factores (f[0], f[1], f[2])
- *   XQ  64 tokens × (8 × 32 B + 16)         x del paso; el relleno de 16 B evita conflictos de banco
- *   XF  64 tokens × (8 × float2 + 8 B)      escala de x y escala × Σx (para el mínimo de Q4_K/Q5_K)
- * Cada hilo lleva las filas ty, ty+16, ty+32, ty+48 y los tokens tx, tx+16, tx+32, tx+48 (ty = tid/16,
- * tx = tid%16): en cada grupo de 8 lanes las cargas de pesos son de la misma dirección (difusión) y las de
- * `x` caen en bancos distintos. */
+ *   WQ  64 filas × (4 unidades × 32 B + 16)  pesos de un paso de K (128 columnas) ya decodificados a int8
+ *   WF  64 × 4 × float4                     sus factores (f[0], f[1], f[2])
+ *   XQ  64 tokens × (4 × 32 B + 16)         x del paso
+ *   XF  64 tokens × (4 × float2 + 8 B)      escala de x y escala × Σx (para el mínimo de Q4_K/Q5_K)
+ * Pasos de 128 columnas y no de 256: con ~25 KB caben 3 CTAs por SM y la decodificación de uno se solapa con
+ * el cálculo de otro (en el host, ~10–15 % más rápido que con 256).
+ * Los 16 B de relleno de WQ y XQ hacen que las 8 filas (o tokens) de un fragmento caigan en bancos distintos.
+ * Cada warp lleva 32 filas × 16 tokens: 2 × 2 fragmentos de 16 × 8 (warp w: filas (w&1)·32, tokens (w>>1)·16).
+ * Con el fragmento C de m16n8, el lane l tiene las filas g y g+8 (g = l/4) y los tokens 2·(l%4) y +1. */
 #define MMQ_F 64
-#define MMQ_U 8
+#define MMQ_U 4
 #define MMQ_WQ 0u
-#define MMQ_WF (MMQ_WQ + MMQ_F * MMQ_U * 32u)
+#define MMQ_WQ_PASO (MMQ_U * 32u + 16u)
+#define MMQ_WF (MMQ_WQ + MMQ_F * MMQ_WQ_PASO)
 #define MMQ_XQ (MMQ_WF + MMQ_F * MMQ_U * 16u)
 #define MMQ_XQ_PASO (MMQ_U * 32u + 16u)
 #define MMQ_XF (MMQ_XQ + MMQ_F * MMQ_XQ_PASO)
@@ -506,6 +511,31 @@ __device__ __forceinline__ float2 sh_ld_v2f(unsigned a)
     return v;
 }
 
+__device__ __forceinline__ unsigned sh_ld_u32(unsigned a)
+{
+    unsigned v;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a) : "memory");
+    return v;
+}
+
+/* D = A·B con A de 16 × 32 int8 (fila) y B de 32 × 8 int8 (columna), sin acumulador de entrada. */
+__device__ __forceinline__ void mma_k32(int *d, const unsigned *a, const unsigned *b)
+{
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%10, %10, %10, %10};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
+}
+
+/* Lo mismo con K = 16. */
+__device__ __forceinline__ void mma_k16(int *d, unsigned a0, unsigned a1, unsigned b0)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, "
+                 "{%7, %7, %7, %7};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+}
+
 /* Entero a float sin I2F (que va a un cuarto de ritmo): exacto para |s| < 2^22, y una suma de 32 productos
  * int8 × int8 no pasa de 32·127·127 < 2^19. */
 __device__ __forceinline__ float i2f(int s)
@@ -518,8 +548,12 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
 {
     const unsigned sh0 = iqn_sh0();
     const int tid = (int)threadIdx.x;
-    const int ty = tid >> 4;
-    const int tx = tid & 15;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int q4 = lane & 3;
+    const int wr = (warp & 1) * 32;
+    const int wt = (warp >> 1) * 16;
     const int r0 = (int)blockIdx.x * MMQ_F;
     const int t0 = (int)blockIdx.y * MMQ_F;
     const long xs = (long)cols + (cols >> 3);
@@ -536,40 +570,44 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
     }
 #endif
 
-    float acc[4][4];
+    /* acc[mt][nt][e]: fila wr + 16·mt + g + 8·(e/2), token wt + 8·nt + 2·q4 + (e%2). */
+    float acc[2][2][4];
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 2; i++) {
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            acc[i][j] = 0.0f;
+        for (int j = 0; j < 2; j++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                acc[i][j][e] = 0.0f;
+            }
         }
     }
 
     for (int p = 0; p < pasos; p++) {
-        /* Pesos: 64 filas × 8 unidades, dos por hilo. */
+        /* Pesos: 64 filas × MMQ_U unidades, MMQ_U/4 por hilo. */
 #pragma unroll
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < MMQ_U / 4; k++) {
             const int it = tid + 256 * k;
-            const int fila = it >> 3;
-            const int u = it & 7;
+            const int fila = it / MMQ_U;
+            const int u = it % MMQ_U;
             const int r = r0 + fila;
             int wq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             float fw[3] = {0.0f, 0.0f, 0.0f};
             if (r < rows) {
                 decodificar(w + (long)r * row_bytes, p * MMQ_U + u, tab, kv, wq, fw);
             }
-            const unsigned a = sh0 + MMQ_WQ + (unsigned)(fila * MMQ_U + u) * 32u;
+            const unsigned a = sh0 + MMQ_WQ + (unsigned)fila * MMQ_WQ_PASO + (unsigned)u * 32u;
             sh_st_v4(a, (unsigned)wq[0], (unsigned)wq[1], (unsigned)wq[2], (unsigned)wq[3]);
             sh_st_v4(a + 16u, (unsigned)wq[4], (unsigned)wq[5], (unsigned)wq[6], (unsigned)wq[7]);
             sh_st_v4(sh0 + MMQ_WF + (unsigned)(fila * MMQ_U + u) * 16u, __float_as_uint(fw[0]),
                      __float_as_uint(fw[1]), __float_as_uint(fw[2]), 0u);
         }
-        /* x: 64 tokens × 8 unidades, dos por hilo. */
+        /* x: 64 tokens × MMQ_U unidades, MMQ_U/4 por hilo. */
 #pragma unroll
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < MMQ_U / 4; k++) {
             const int it = tid + 256 * k;
-            const int tok = it >> 3;
-            const int u = it & 7;
+            const int tok = it / MMQ_U;
+            const int u = it % MMQ_U;
             const int t = t0 + tok;
             int4 a = make_int4(0, 0, 0, 0), b = make_int4(0, 0, 0, 0);
             float d = 0.0f;
@@ -601,43 +639,59 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
         }
         __syncthreads();
 
-#pragma unroll 2
-        for (int u = 0; u < MMQ_U; u++) {
-            int xv[4][8];
-            float2 xf[4];
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const unsigned tok = (unsigned)(tx + 16 * j);
-                sh_ld_x32(sh0 + MMQ_XQ + tok * MMQ_XQ_PASO + (unsigned)u * 32u, xv[j]);
-                xf[j] = sh_ld_v2f(sh0 + MMQ_XF + tok * MMQ_XF_PASO + (unsigned)u * 8u);
+        for (int u = 0; u < MMQ_U; u++) {
+            /* Fragmentos B (x) de los dos grupos de 8 tokens y sus escalas. */
+            unsigned bx[2][2];
+            float2 xf[2][2];
+#pragma unroll
+            for (int nt = 0; nt < 2; nt++) {
+                const unsigned tok = (unsigned)(wt + 8 * nt + g);
+                const unsigned base = sh0 + MMQ_XQ + tok * MMQ_XQ_PASO + (unsigned)u * 32u + 4u * (unsigned)q4;
+                bx[nt][0] = sh_ld_u32(base);
+                bx[nt][1] = sh_ld_u32(base + 16u);
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const unsigned tk = (unsigned)(wt + 8 * nt + 2 * q4 + e);
+                    xf[nt][e] = sh_ld_v2f(sh0 + MMQ_XF + tk * MMQ_XF_PASO + (unsigned)u * 8u);
+                }
             }
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const unsigned fila = (unsigned)(ty + 16 * i);
-                int wv[8];
-                sh_ld_x32(sh0 + MMQ_WQ + (fila * MMQ_U + (unsigned)u) * 32u, wv);
-                const float4 fw = sh_ld_v4f(sh0 + MMQ_WF + (fila * MMQ_U + (unsigned)u) * 16u);
+            for (int mt = 0; mt < 2; mt++) {
+                unsigned aw[4];
+                float4 fw[2];
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
+                for (int h = 0; h < 2; h++) {
+                    const unsigned fila = (unsigned)(wr + 16 * mt + g + 8 * h);
+                    const unsigned base = sh0 + MMQ_WQ + fila * MMQ_WQ_PASO + (unsigned)u * 32u + 4u * (unsigned)q4;
+                    aw[h] = sh_ld_u32(base);
+                    aw[2 + h] = sh_ld_u32(base + 16u);
+                    fw[h] = sh_ld_v4f(sh0 + MMQ_WF + (fila * MMQ_U + (unsigned)u) * 16u);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; nt++) {
 #if IQN_DTYPE == 17 || IQN_DTYPE == 22
-                    int s0 = 0, s1 = 0;
+                    int s0[4], s1[4];
+                    mma_k16(s0, aw[0], aw[1], bx[nt][0]);
+                    mma_k16(s1, aw[2], aw[3], bx[nt][1]);
 #pragma unroll
-                    for (int l = 0; l < 4; l++) {
-                        s0 = dp4a(wv[l], xv[j][l], s0);
-                        s1 = dp4a(wv[4 + l], xv[j][4 + l], s1);
+                    for (int e = 0; e < 4; e++) {
+                        const float4 f = fw[e >> 1];
+                        acc[mt][nt][e] += xf[nt][e & 1].x * (f.x * i2f(s0[e]) + f.y * i2f(s1[e]));
                     }
-                    acc[i][j] += xf[j].x * (fw.x * i2f(s0) + fw.y * i2f(s1));
 #else
-                    int s = 0;
+                    int sv[4];
+                    mma_k32(sv, aw, bx[nt]);
 #pragma unroll
-                    for (int l = 0; l < 8; l++) {
-                        s = dp4a(wv[l], xv[j][l], s);
-                    }
+                    for (int e = 0; e < 4; e++) {
+                        const float4 f = fw[e >> 1];
+                        const float2 xe = xf[nt][e & 1];
 #if IQN_DTYPE == 12 || IQN_DTYPE == 13
-                    acc[i][j] += xf[j].x * fw.x * i2f(s) - fw.z * xf[j].y;
+                        acc[mt][nt][e] += xe.x * f.x * i2f(sv[e]) - f.z * xe.y;
 #else
-                    acc[i][j] += xf[j].x * fw.x * i2f(s);
+                        acc[mt][nt][e] += xe.x * f.x * i2f(sv[e]);
 #endif
+                    }
 #endif
                 }
             }
@@ -646,13 +700,16 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
     }
 
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const int r = r0 + ty + 16 * i;
+    for (int mt = 0; mt < 2; mt++) {
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const int t = t0 + tx + 16 * j;
-            if (r < rows && t < ntok) {
-                y[(long)t * rows + r] = acc[i][j];
+        for (int nt = 0; nt < 2; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = r0 + wr + 16 * mt + g + 8 * (e >> 1);
+                const int t = t0 + wt + 8 * nt + 2 * q4 + (e & 1);
+                if (r < rows && t < ntok) {
+                    y[(long)t * rows + r] = acc[mt][nt][e];
+                }
             }
         }
     }

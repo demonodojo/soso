@@ -15,7 +15,7 @@ Para cada tipo, con pesos aleatorios (bytes al azar y escalas f16 razonables) y 
 Uso: python3 tools/gpu-iq/validar.py [--rapido]      (GPU NVIDIA en el host, libcuda y libnvrtc de pip)
 La GPU del host no es la de la placa: las cifras sirven para comparar kernels, no para predecir tok/s.
 """
-import ctypes, pathlib, re, sys
+import ctypes, os, pathlib, re, sys
 
 import numpy as np
 
@@ -31,7 +31,8 @@ TIPOS = {18: ("IQ3_XXS", 98, (0,)), 21: ("IQ3_S", 110, (0,)), 22: ("IQ2_S", 82, 
 # Q4_K y Q8_0 (el de soso: escala f32 + 32 int8) no están en iq_matvec: su referencia es su kernel en f32.
 REF_PROPIA = {12: ("matvec_q4k.cu", b"matvec_q4k"), 8: ("matvec_q80.cu", b"matvec_q80")}
 # Memoria compartida de matmul_iq (MMQ_SMEM en matvec_iq_nativo.cu).
-MMQ_SMEM = 64 * 8 * 32 + 64 * 8 * 16 + 64 * (8 * 32 + 16) + 64 * (8 * 8 + 8)
+MMQ_U = 4
+MMQ_SMEM = 64 * (MMQ_U * 32 + 16) + 64 * MMQ_U * 16 + 64 * (MMQ_U * 32 + 16) + 64 * (MMQ_U * 8 + 8)
 FORMAS = [(5120, 5120), (17408, 5120), (5120, 17408), (1024, 5120)]
 
 cu = ctypes.CDLL("libcuda.so.1")
@@ -176,7 +177,7 @@ def main():
     refs = {d: modulo(cubin.compilar(lib, "compute_86", fuente_c(f), 0, ptx=True), n, False)
             for d, (f, n) in REF_PROPIA.items()}
     for dtype, (tnombre, blk, _) in TIPOS.items():
-        ptx_nat = cubin.compilar(lib, "compute_86", nat_src, dtype, extra=("-DIQN_HOST",), ptx=True)
+        ptx_nat = cubin.compilar(lib, "compute_86", nat_src, dtype, extra=("-DIQN_HOST",) + tuple(os.environ.get("IQN_EXTRA", "").split()), ptx=True)
         fn = modulo(ptx_nat, b"matvec_iq")
         fn_mm = modulo(ptx_nat, b"matmul_iq")
         for rows, cols in formas:
