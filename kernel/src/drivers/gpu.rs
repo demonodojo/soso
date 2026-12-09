@@ -1238,6 +1238,9 @@ fn soft_sqrtf(x: f32) -> f32 {
     g
 }
 
+/// Filas por lanzamiento de MATVQ: el staging de `y` del driver (G6_RES_Y_BYTES / 4).
+const MATVQ_MAX_FILAS: usize = 32768;
+
 /// Comandos GPU (userspace):
 /// - `b"SAXPY"` + f32 a + u64 x_handle + u64 y_handle + u32 n
 /// - `b"MATVF"` + u64 w_handle + u32 rows + u32 cols + u64 x_handle + u64 y_handle
@@ -1971,13 +1974,28 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             }
             false
         } else if let Some(va) = w_va {
-            match nvidia_compute::submit_matvec_q_resident(va, dtype, rows, cols, &x, &mut y) {
-                Ok(true) => true,
-                _ => {
-                    drop(g);
-                    return Ok(0);
+            // El driver baja `y` por un staging de MATVQ_MAX_FILAS filas: una cabeza de
+            // logits (248 320 filas en Qwen3.6) se lanza por tramos sobre la misma
+            // matriz residente. Sin esto se calculaba en CPU en cada token (~54 ms).
+            let mut todo = true;
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let r1 = (r0 + MATVQ_MAX_FILAS).min(rows);
+                let off = (r0 * row_bytes) as u64;
+                match nvidia_compute::submit_matvec_q_resident(va + off, dtype, r1 - r0, cols, &x, &mut y[r0..r1]) {
+                    Ok(true) => {}
+                    _ => {
+                        todo = false;
+                        break;
+                    }
                 }
+                r0 = r1;
             }
+            if !todo {
+                drop(g);
+                return Ok(0);
+            }
+            true
         } else {
             // Asimétrico con MATVF a propósito: sin `device_va` la matriz está en
             // el heap del kernel, y descuantizarla con el bucle escalar de aquí es
