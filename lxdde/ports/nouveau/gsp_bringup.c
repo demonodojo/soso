@@ -1766,6 +1766,34 @@ int lx_nouveau_submit_matvec_q_resident(uint64_t w_va, unsigned dtype,
     return -1;
 }
 
+/* Varios matvec con la misma `x` (decode). `w_va`, `dtypes` y `rows` son `n`
+ * entradas; `y` recibe las salidas seguidas. -1 = «hazlo tú». */
+int lx_nouveau_submit_matvec_multi(const uint64_t *w_va, const unsigned *dtypes,
+                                   const unsigned *rows, unsigned n, unsigned cols,
+                                   const float *x, float *y)
+{
+    struct gsp_mv_op ops[G4F_SEM_COUNT];
+    unsigned i;
+
+    if (!w_va || !dtypes || !rows || !x || !y || n == 0 || n > G4F_SEM_COUNT || cols == 0) {
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        ops[i].w_va = w_va[i];
+        ops[i].dtype = dtypes[i];
+        ops[i].rows = rows[i];
+    }
+    if (compute_usable() && g_compute.res_mapped && g_buf.ready) {
+        int ok = gsp_compute_matvec_multi(&g_compute, &g_ce, ops, n, cols, x, y,
+                                          G4D_SCRATCH_VA, g_scratch.va, 4096u) == 0;
+        compute_resultado(ok);
+        if (ok) {
+            return 1;
+        }
+    }
+    return -1;
+}
+
 /* Matmul cuantizado de varios vectores (prefill). Como el matvec: -1 = «hazlo tú». */
 int lx_nouveau_submit_matmul_q_resident(uint64_t w_va, unsigned dtype, unsigned rows,
                                         unsigned cols, unsigned n, const float *x,

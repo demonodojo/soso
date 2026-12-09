@@ -165,6 +165,30 @@ pub fn submit_matvec_q_resident(
 }
 
 #[cfg_attr(not(feature = "lxdde"), allow(unused_variables))]
+pub fn submit_matvec_multi(
+    w_va: &[u64],
+    dtypes: &[u32],
+    rows: &[u32],
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<bool, ()> {
+    let mut st = COMPUTE.lock();
+    let Some(s) = st.as_mut() else {
+        return Err(());
+    };
+    #[cfg(feature = "lxdde")]
+    {
+        if let Ok(on_gpu) = crate::lxdde::submit_matvec_multi(w_va, dtypes, rows, cols, x, y) {
+            s.gpu_path = on_gpu;
+            s.channel_ready = crate::lxdde::gsp_ready();
+            return Ok(on_gpu);
+        }
+    }
+    Err(())
+}
+
+#[cfg_attr(not(feature = "lxdde"), allow(unused_variables))]
 pub fn submit_matmul_q_resident(
     w_va: u64,
     dtype: u8,

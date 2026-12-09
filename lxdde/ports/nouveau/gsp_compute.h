@@ -418,6 +418,17 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
  * van seguidos por vector. Lee y decodifica W una vez por cada tanda de
  * `gsp_compute_iq_max_tok` vectores. 0 si lo calculó la GPU. */
 unsigned gsp_compute_iq_max_tok(unsigned rows, unsigned cols);
+/* Varios matvec residentes con la misma `x`, una espera (ver gsp_compute.c). `y`
+ * recibe las salidas seguidas. dtype 0 = matriz f32. */
+struct gsp_mv_op {
+    uint64_t w_va;
+    unsigned dtype;
+    unsigned rows;
+};
+int gsp_compute_matvec_multi(struct gsp_compute *cp, struct gsp_ce *ce,
+                             const struct gsp_mv_op *ops, unsigned n, unsigned cols,
+                             const float *x, float *y, uint64_t scratch_va,
+                             void *scratch_cpu, unsigned scratch_bytes);
 int gsp_compute_matmul_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
                                   uint64_t w_va, unsigned dtype, unsigned rows,
                                   unsigned cols, unsigned n, const float *x, float *y,

@@ -1248,6 +1248,8 @@ const MATVQ_MAX_FILAS: usize = 32768;
 ///   (`sosomodel::layout::DTYPE_Q4_K`/`Q8_0`/`MXFP4`) y se multiplica sin
 ///   expandirla. Es lo que permite subir los bytes del shard tal cual: 8× menos
 ///   tráfico y 8× menos VRAM que el plano f32.
+/// - `b"MATVN"` + u16 n + u32 cols + u64 x + n × (u8 dtype + u64 w + u32 rows + u64 y) —
+///   varios matvec con la misma `x` y una espera; dtype 0 = f32. Todo o nada.
 /// - `b"MATMQ"` + u64 w + u32 rows + u32 cols + u32 n + u64 x + u64 y + u8 dtype —
 ///   `n` vectores (x e y seguidos por vector) contra la matriz cuantizada: el prefill.
 /// - `b"GFINI"` — apaga GSP-RM y deja la tarjeta sin DMA (irreversible)
@@ -2008,6 +2010,102 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         };
         drop(g);
         write_f32_buffer(&mut gpu().lock(), y_h, &y)?;
+        return Ok(submit_bits(on_gpu));
+    }
+    if cmd.len() >= 5 && &cmd[..5] == b"MATVN" && cmd.len() >= 19 {
+        // Varios matvec con la misma `x`, una sola espera (decode). Todo o nada: si
+        // una entrada no puede ir, COMPUTED=0 y userspace las hace una a una. Un
+        // `y` a medias aquí sería un vector creíble del token anterior.
+        let n = u16::from_le_bytes(cmd[5..7].try_into().unwrap_or([0; 2])) as usize;
+        let cols = u32::from_le_bytes(cmd[7..11].try_into().unwrap_or([0; 4])) as usize;
+        let x_h = u64::from_le_bytes(cmd[11..19].try_into().unwrap_or([0; 8]));
+        const ENTRADA: usize = 21;
+        if n == 0 || n > 16 || cmd.len() < 19 + n * ENTRADA {
+            return Err(abi::EINVAL);
+        }
+        let x = read_f32_vec(&g, x_h, cols)?;
+        let mut w_vas = alloc::vec::Vec::with_capacity(n);
+        let mut dtypes = alloc::vec::Vec::with_capacity(n);
+        let mut filas = alloc::vec::Vec::with_capacity(n);
+        let mut ys = alloc::vec::Vec::with_capacity(n);
+        let mut whs = alloc::vec::Vec::with_capacity(n);
+        for i in 0..n {
+            let o = 19 + i * ENTRADA;
+            let dtype = cmd[o];
+            let w_h = u64::from_le_bytes(cmd[o + 1..o + 9].try_into().unwrap_or([0; 8]));
+            let rows = u32::from_le_bytes(cmd[o + 9..o + 13].try_into().unwrap_or([0; 4])) as usize;
+            let y_h = u64::from_le_bytes(cmd[o + 13..o + 21].try_into().unwrap_or([0; 8]));
+            let row_bytes = if dtype == 0 {
+                cols.checked_mul(4).ok_or(abi::EINVAL)?
+            } else {
+                let Some(rb) = sosomodel::dequant::row_bytes(dtype, cols) else {
+                    return Ok(0);
+                };
+                rb
+            };
+            let total = rows.checked_mul(row_bytes).ok_or(abi::EINVAL)?;
+            let buf = g.buffers.get(w_h as usize).and_then(|b| b.as_ref()).ok_or(abi::EINVAL)?;
+            if total > buf.len() {
+                return Err(abi::EINVAL);
+            }
+            // Que el `y` exista y quepa, antes de lanzar nada.
+            let _ = f32_view(&g, y_h, rows)?;
+            w_vas.push(buf.device_va());
+            dtypes.push(dtype as u32);
+            filas.push(rows as u32);
+            ys.push(y_h);
+            whs.push((w_h, row_bytes));
+        }
+        let total: usize = filas.iter().map(|&r| r as usize).sum();
+        let mut y = alloc::vec![0f32; total];
+        let on_gpu = if soft {
+            let mut scratch = alloc::vec![0f32; cols];
+            let mut off = 0usize;
+            for i in 0..n {
+                let (w_h, row_bytes) = whs[i];
+                let rows = filas[i] as usize;
+                let w = g
+                    .buffers
+                    .get(w_h as usize)
+                    .and_then(|b| b.as_ref())
+                    .and_then(|b| b.bytes())
+                    .ok_or(abi::EINVAL)?;
+                for r in 0..rows {
+                    let fila = &w[r * row_bytes..(r + 1) * row_bytes];
+                    y[off + r] = if dtypes[i] == 0 {
+                        fila.chunks_exact(4)
+                            .zip(x.iter())
+                            .map(|(b, xv)| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * xv)
+                            .sum()
+                    } else {
+                        sosomodel::dequant::matvec_row(dtypes[i] as u8, fila, cols, &x, &mut scratch)
+                            .ok_or(abi::EINVAL)?
+                    };
+                }
+                off += rows;
+            }
+            false
+        } else if w_vas.iter().all(|v| v.is_some()) {
+            let vas: alloc::vec::Vec<u64> = w_vas.iter().map(|v| v.unwrap_or(0)).collect();
+            match nvidia_compute::submit_matvec_multi(&vas, &dtypes, &filas, cols, &x, &mut y) {
+                Ok(true) => true,
+                _ => {
+                    drop(g);
+                    return Ok(0);
+                }
+            }
+        } else {
+            drop(g);
+            return Ok(0);
+        };
+        drop(g);
+        let mut gg = gpu().lock();
+        let mut off = 0usize;
+        for i in 0..n {
+            let rows = filas[i] as usize;
+            write_f32_buffer(&mut gg, ys[i], &y[off..off + rows])?;
+            off += rows;
+        }
         return Ok(submit_bits(on_gpu));
     }
     if cmd.len() >= 5 && &cmd[..5] == b"MATMQ" && cmd.len() >= 42 {

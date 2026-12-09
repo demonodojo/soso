@@ -836,6 +836,155 @@ fn prueba_matmul_q(cont: Int, ts: Int, info: Int, dtype: Int, rows: Int, cols: I
                 else
                     informar(cont, nombre, 0, int_to_str(malos) + d" valores mal; el primero, vector " + int_to_str(primero / rows) + d" fila " + int_to_str(primero % rows) + d" = " + hex(bytes_get_u32(vy, primero * 4)))
 
+# Una matriz de plantillas en VRAM, ya subida: el handle, o negativo.
+fn w_subida(dtype: Int, rows: Int, cols: Int) -> Int ! io, alloc
+    fb = fila_bytes(dtype, cols)
+    wbytes = rows * fb
+    plant = bloque(fb * 7)
+    t = 0
+    while t < 7
+        _p = plantilla(dtype, t, cols, plant + t * fb)
+        t = t + 1
+    w = bloque(wbytes)
+    vw = vista(w, wbytes)
+    vp = vista(plant, fb * 7)
+    r = 0
+    while r < rows
+        _c = bytes_copy(vw, r * fb, vp, (r % 7) * fb, fb)
+        r = r + 1
+    wh = gpu_alloc_vram(wbytes)
+    if wh >= 0
+        rw = gpu_map(wh, w, wbytes)
+        if rw < 0
+            _f = gpu_free(wh)
+            wh = rw
+    wh
+
+# Lo esperado de una entrada, como lo guarda `prueba_matvec` (bits, valor, cota).
+fn esp_de(dtype: Int, cols: Int) -> Int ! alloc
+    e = bloque(168)
+    ve = vista(e, 168)
+    tt = 0
+    while tt < 7
+        _e = bytes_set_i64(ve, tt * 8, f32_bits(esperado(dtype, tt, cols, 0)))
+        _v = bytes_set_i64(ve, 56 + tt * 8, esperado(dtype, tt, cols, 0))
+        _c = bytes_set_i64(ve, 112 + tt * 8, esperado(dtype, tt, cols, 1))
+        tt = tt + 1
+    e
+
+# Varios matvec con la misma `x` y una espera (`MATVN`, el decode): cuatro matrices de
+# tipos distintos, una f32 de 48 filas como alpha/beta. Cada `y` contra lo suyo: un
+# driver que confunda el desplazamiento de las salidas da el `y` de otra.
+fn prueba_varios(cont: Int, ts: Int, info: Int) -> Int ! io, alloc
+    nombre = d"varios-iq3xxs+iq3s+q4k+f32-x5120"
+    if (bytes_get_u8(vista(info, 104), 98) & 1) == 0
+        saltar(nombre, d"quant_caps sin GPU_QUANT_IQ")
+    else
+        cols = 5120
+        tipos = bloque(32)
+        vt = vista(tipos, 32)
+        _1 = bytes_set_i64(vt, 0, dtype_iq3xxs())
+        _2 = bytes_set_i64(vt, 8, dtype_iq3s())
+        _3 = bytes_set_i64(vt, 16, dtype_q4k())
+        _4 = bytes_set_i64(vt, 24, dtype_f32())
+        filas = bloque(32)
+        vf = vista(filas, 32)
+        _5 = bytes_set_i64(vf, 0, 1024)
+        _6 = bytes_set_i64(vf, 8, 6144)
+        _7 = bytes_set_i64(vf, 16, 2048)
+        _8 = bytes_set_i64(vf, 24, 48)
+        hs = bloque(64)
+        vh = vista(hs, 64)
+        xs = bloque(cols * 4)
+        vx = vista(xs, cols * 4)
+        c = 0
+        while c < cols
+            _x = bytes_set_u32(vx, c * 4, f32_bits(x_val(c)))
+            c = c + 1
+        xh = gpu_alloc_ram(cols * 4)
+        rx = gpu_map(xh, xs, cols * 4)
+        mal_alloc = 0
+        i = 0
+        while i < 4
+            d = bytes_get_i64(vt, i * 8)
+            r = bytes_get_i64(vf, i * 8)
+            wh = w_subida(d, r, cols)
+            yh = gpu_alloc_ram(r * 4)
+            if wh < 0 || yh < 0
+                mal_alloc = 1
+            _w = bytes_set_i64(vh, i * 16, wh)
+            _y = bytes_set_i64(vh, i * 16 + 8, yh)
+            i = i + 1
+        cmd = bloque(128)
+        vc = vista(cmd, 128)
+        _m = str_bytes_copy(vc, 0, d"MATVN")
+        _a = bytes_set_u8(vc, 5, 4)
+        _b = bytes_set_u8(vc, 6, 0)
+        _c = bytes_set_u32(vc, 7, cols)
+        _d = bytes_set_i64(vc, 11, xh)
+        i = 0
+        while i < 4
+            o = 19 + i * 21
+            d = bytes_get_i64(vt, i * 8)
+            if d == dtype_f32()
+                _e = bytes_set_u8(vc, o, 0)
+            else
+                _e = bytes_set_u8(vc, o, d)
+            _f = bytes_set_i64(vc, o + 1, bytes_get_i64(vh, i * 16))
+            _g = bytes_set_u32(vc, o + 9, bytes_get_i64(vf, i * 8))
+            _h = bytes_set_i64(vc, o + 13, bytes_get_i64(vh, i * 16 + 8))
+            i = i + 1
+        rc = 0 - 1
+        min_ns = 0
+        if mal_alloc == 0 && rx >= 0
+            k = 0
+            while k < 5
+                a = ahora_ns(ts)
+                rc = gpu_submit(cmd, 19 + 4 * 21)
+                dt = ahora_ns(ts) - a
+                if min_ns == 0 || dt < min_ns
+                    min_ns = dt
+                k = k + 1
+        malos = 0
+        detalle = d""
+        if mal_alloc != 0 || rx < 0
+            malos = 1
+            detalle = d"gpu_alloc/map falló"
+        elsif rc < 0
+            malos = 1
+            detalle = d"gpu_submit=" + int_to_str(rc) + d" (¿kernel sin MATVN?)"
+        elsif (rc & bit_computed()) == 0
+            malos = 1
+            detalle = d"el dispositivo no calculó (COMPUTED=0)"
+        else
+            i = 0
+            while i < 4
+                d = bytes_get_i64(vt, i * 8)
+                r = bytes_get_i64(vf, i * 8)
+                ys = bloque(r * 4)
+                rr = gpu_read(bytes_get_i64(vh, i * 16 + 8), ys, r * 4)
+                m = 1
+                if rr >= 0
+                    m = filas_mal(d, r, cols, ys, esp_de(d, cols))
+                if m > 0
+                    malos = malos + 1
+                    detalle = detalle + nombre_dtype(d) + d": " + int_to_str(m) + d" filas mal; "
+                i = i + 1
+        i = 0
+        while i < 4
+            _f1 = gpu_free(bytes_get_i64(vh, i * 16))
+            _f2 = gpu_free(bytes_get_i64(vh, i * 16 + 8))
+            i = i + 1
+        _f3 = gpu_free(xh)
+        if malos == 0
+            donde = d"cpu"
+            if (rc & bit_on_gpu()) != 0
+                donde = d"gpu"
+            _o = out(d"MEDIDA " + nombre + d" en=" + donde + d" lanzamiento_us min=" + int_to_str(min_ns / 1000) + d"\n")
+            informar(cont, nombre, 1, d"las cuatro salidas dentro de la cota")
+        else
+            informar(cont, nombre, 0, detalle)
+
 # ---------------------------------------------------------------- 3D
 
 fn clear_3d(ts: Int, rt: Int, lado: Int, rgba: Int) -> Int ! io, alloc
@@ -1610,6 +1759,7 @@ fn main() -> Int ! io, alloc
             _k1 = prueba_matmul_q(cont, ts, info, dtype_iq3xxs(), 1024, 5120, 13, 3)
             _k2 = prueba_matmul_q(cont, ts, info, dtype_iq3s(), 5120, 17408, 12, 3)
             _k3 = prueba_matmul_q(cont, ts, info, dtype_q4k(), 17408, 5120, 8, 3)
+            _k4 = prueba_varios(cont, ts, info)
         _l = prueba_lote(cont, ts, info)
         # Lo que manda el escritorio (GSCEN/GFRAM borran con el CE desde 0.3.85), y
         # el 3D el último: si su clear para GR, se lleva el compute del mismo canal.

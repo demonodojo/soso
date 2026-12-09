@@ -635,12 +635,14 @@ pub fn forward_gdn_attn<S: TensorSource>(
     let name_beta = format!("{prefix}.ssm_beta");
     let name_alpha = format!("{prefix}.ssm_alpha");
     let name_out = format!("{prefix}.ssm_out");
+    let mut tp = crate::layer::perfil_ahora();
     let mut lote = crate::layer::Lote::nuevo();
     lote.anadir(layer, &name_qkv, source.tensor_view(&name_qkv)?, qkv_dim, h, hidden, &mut s.q[..qkv_dim])?;
     lote.anadir(layer, &name_z, source.tensor_view(&name_z)?, v_dim, h, hidden, &mut s.gate[..v_dim])?;
     lote.anadir(layer, &name_beta, source.tensor_view(&name_beta)?, n_v, h, hidden, &mut s.router[..n_v])?;
     lote.anadir(layer, &name_alpha, source.tensor_view(&name_alpha)?, n_v, h, hidden, &mut s.moe_acc[..n_v])?;
     lote.ejecutar(par, gpu, use_gpu)?;
+    crate::layer::perfil_marca(&mut tp, crate::layer::FASE_DEC_LOTE);
 
     let mut dt = [0.0f32; 256];
     let mut a = [0.0f32; 256];
@@ -709,6 +711,7 @@ pub fn forward_gdn_attn<S: TensorSource>(
         s.up[i] *= scale;
     }
 
+    crate::layer::perfil_marca(&mut tp, crate::layer::FASE_DEC_CONV);
     let t_attn0 = tick(clock_ms);
     source.load_f32(&format!("{prefix}.ssm_norm"), &mut s.norm_w[..d])?;
     // Las cabezas son independientes (estado, salida y puerta propios; q/k/v de solo lectura): se reparten entre hilos.
@@ -745,6 +748,7 @@ pub fn forward_gdn_attn<S: TensorSource>(
         });
     }
     let t_attn1 = tick(clock_ms);
+    crate::layer::perfil_marca(&mut tp, crate::layer::FASE_DEC_RECURRENCIA);
 
     matvec_step(
         use_gpu,
@@ -760,6 +764,7 @@ pub fn forward_gdn_attn<S: TensorSource>(
         layer,
     )?;
     add_f32(&s.residual, &s.q[..h], hidden);
+    crate::layer::perfil_marca(&mut tp, crate::layer::FASE_DEC_SALIDA);
     let t_mv1 = tick(clock_ms);
     Ok((
         t_attn0.saturating_sub(t_mv0).saturating_add(t_mv1.saturating_sub(t_attn1)),

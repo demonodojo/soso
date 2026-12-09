@@ -47,6 +47,9 @@ enum Formato {
     Iq(u8),
 }
 
+/// Tope de filas de un MATVN: el `y` de todas va seguido en 1 MiB del driver.
+const MATVN_MAX_FILAS: usize = 262144;
+
 /// Búfer de trabajo del que sí hace falta saber cuánto se reservó.
 struct Scratch {
     handle: u64,
@@ -430,6 +433,8 @@ pub struct SysGpu {
     /// El kernel no sabe `MATMQ` (uno anterior a él): el prefill cuantizado vuelve a
     /// un matvec por token sin volver a preguntar.
     sin_matmq: bool,
+    /// Lo mismo con `MATVN` (varios matvec de una `x`): el lote va uno a uno.
+    sin_matvn: bool,
     /// Ciclos gastados en descuantizar y en `gpu_map`, por separado.
     ///
     /// En ciclos y no en milisegundos porque el reloj de `SYS_UPTIME_MS` es el PIT
@@ -506,6 +511,7 @@ impl SysGpu {
             last_fail: None,
             offload_dead: false,
             sin_matmq: false,
+            sin_matvn: false,
             ciclos_dequant: 0,
             ciclos_map: 0,
             evictions: 0,
@@ -990,6 +996,82 @@ impl SysGpu {
         Ok(rc as u64)
     }
 
+    /// `MATVN` con `ops[idx]`, que comparten `x`. `Ok(false)`: no lo hizo la GPU (el
+    /// llamante los hace uno a uno).
+    fn matvec_varios(&mut self, ops: &mut [MatvecOp<'_>], idx: &[usize]) -> Result<bool, ()> {
+        let cols = ops[idx[0]].cols;
+        let mut cmd = Vec::with_capacity(19 + idx.len() * 21);
+        let mut ys = Vec::with_capacity(idx.len());
+        let mut marcas = [0u64; 5];
+        marcas[0] = libsoso::ciclos();
+        let mut entradas = Vec::with_capacity(idx.len());
+        for (k, &i) in idx.iter().enumerate() {
+            let op = &ops[i];
+            if op.view.elems != op.rows * op.cols || op.out.len() != op.rows || op.x.len() != cols {
+                return Ok(false);
+            }
+            let Ok((w, fmt)) = self.resident_weights(op.key, op.view, op.rows * op.cols, op.cols) else {
+                return Ok(false);
+            };
+            let Ok(y_h) = self.ensure_y_buf(k, (op.rows * 4) as u64) else {
+                return Ok(false);
+            };
+            entradas.push((Self::fmt_batch_byte(fmt), w, op.rows as u32, y_h));
+            ys.push(y_h);
+        }
+        marcas[1] = libsoso::ciclos();
+        let Ok(x_h) =
+            Self::ensure_scratch(&mut self.x, (cols * 4) as u64, &mut self.vram_free, &mut self.last_fail, false)
+        else {
+            return Ok(false);
+        };
+        if write_f32(x_h, ops[idx[0]].x).is_err() {
+            self.kill_offload("gpu_map matvec-varios x");
+            return Ok(false);
+        }
+        cmd.extend_from_slice(b"MATVN");
+        cmd.extend_from_slice(&(idx.len() as u16).to_le_bytes());
+        cmd.extend_from_slice(&(cols as u32).to_le_bytes());
+        cmd.extend_from_slice(&x_h.to_le_bytes());
+        for (d, w, r, y) in &entradas {
+            cmd.push(*d);
+            cmd.extend_from_slice(&w.to_le_bytes());
+            cmd.extend_from_slice(&r.to_le_bytes());
+            cmd.extend_from_slice(&y.to_le_bytes());
+        }
+        marcas[2] = libsoso::ciclos();
+        let Ok(bits) = Self::submit_batch(&cmd) else {
+            // Un kernel anterior a MATVN lo rechaza: no es el canal.
+            self.sin_matvn = true;
+            return Ok(false);
+        };
+        marcas[3] = libsoso::ciclos();
+        self.calls += 1;
+        self.on_gpu = bits & abi::GPU_SUBMIT_ON_GPU != 0;
+        if bits & abi::GPU_SUBMIT_COMPUTED == 0 {
+            perfil::rechazo(ops[idx[0]].key, 0, cols, idx.len(), "matvec-varios no calculado");
+            return Ok(false);
+        }
+        for (k, &i) in idx.iter().enumerate() {
+            if read_f32_into(ys[k], ops[i].out).is_err() {
+                self.kill_offload("gpu_read matvec-varios");
+                return Ok(false);
+            }
+        }
+        if perfil::activo() {
+            marcas[4] = libsoso::ciclos();
+            let filas: usize = idx.iter().map(|&i| ops[i].rows).sum();
+            perfil::anotar_n(0x7f, filas, cols, idx.len().max(2), marcas);
+        }
+        if comparar::activo() {
+            for &i in idx {
+                let op = &ops[i];
+                let _ = comparar::una("varios", op.key, op.view, op.rows, op.cols, op.x, op.out);
+            }
+        }
+        Ok(true)
+    }
+
     /// `MATMQ`. `Ok(None)`: el kernel no conoce el comando. `Ok(Some(false))`: no lo
     /// calculó la GPU (otro camino). `Err` sólo con el canal roto.
     #[allow(clippy::too_many_arguments)]
@@ -1443,6 +1525,49 @@ impl GpuDispatch for SysGpu {
             (rows as u64).saturating_mul(cols as u64).saturating_mul(n as u64),
         );
         Ok(true)
+    }
+
+    fn matvec_lote(&mut self, ops: &mut [MatvecOp<'_>], hecho: &mut [bool]) -> Result<(), ()> {
+        // Los que comparten `x` van juntos (MATVN: una copia de `x` y una espera); el
+        // resto, y todo si el kernel no sabe MATVN, uno a uno.
+        if !self.offload_dead && !self.sin_matvn && ops.len() > 1 {
+            let mut usado = alloc::vec![false; ops.len()];
+            for i in 0..ops.len() {
+                if usado[i] || !self.dtype_soportado(ops[i].view.dtype) {
+                    continue;
+                }
+                let mut grupo = alloc::vec![i];
+                let mut filas = ops[i].rows;
+                usado[i] = true;
+                for j in i + 1..ops.len() {
+                    if !usado[j]
+                        && ops[j].cols == ops[i].cols
+                        && core::ptr::eq(ops[j].x.as_ptr(), ops[i].x.as_ptr())
+                        && grupo.len() < 16
+                        && filas + ops[j].rows <= MATVN_MAX_FILAS
+                        && self.dtype_soportado(ops[j].view.dtype)
+                    {
+                        usado[j] = true;
+                        filas += ops[j].rows;
+                        grupo.push(j);
+                    }
+                }
+                if grupo.len() > 1 && self.matvec_varios(ops, &grupo)? {
+                    for &k in &grupo {
+                        hecho[k] = true;
+                    }
+                }
+                if self.sin_matvn {
+                    break;
+                }
+            }
+        }
+        for (i, op) in ops.iter_mut().enumerate() {
+            if !hecho[i] && self.dtype_soportado(op.view.dtype) && self.matvec(op.key, op.view, op.rows, op.cols, op.x, op.out)? {
+                hecho[i] = true;
+            }
+        }
+        Ok(())
     }
 
     fn matvec_batch(&mut self, ops: &mut [MatvecOp<'_>]) -> Result<bool, ()> {

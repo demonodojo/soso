@@ -1567,6 +1567,7 @@ impl Runtime {
         ledger: Option<&mut GenerationLedger>,
         cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
     ) -> Result<bool, ()> {
+        let _fase = crate::layer::MarcaFase::nueva(crate::layer::FASE_DEC_CAPAS);
         let local_end = cluster
             .as_ref()
             .map(|c| c.local_end)
@@ -1988,6 +1989,7 @@ impl Runtime {
         parallel: Option<&dyn RowParallel>,
         gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>,
     ) -> Result<&[f32], ()> {
+        let _fase = crate::layer::MarcaFase::nueva(crate::layer::FASE_DEC_LOGITS);
         if self.decode_gpu.logits_listos {
             self.decode_gpu.logits_listos = false;
             return Ok(&self.logits_buf);

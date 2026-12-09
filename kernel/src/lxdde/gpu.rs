@@ -28,6 +28,15 @@ unsafe extern "C" {
         x: *const f32,
         y: *mut f32,
     ) -> i32;
+    fn lx_nouveau_compute_matvec_multi(
+        w_va: *const u64,
+        dtypes: *const u32,
+        rows: *const u32,
+        n: u32,
+        cols: u32,
+        x: *const f32,
+        y: *mut f32,
+    ) -> i32;
     fn lx_nouveau_compute_matmul_q_resident(
         w_va: u64,
         dtype: u32,
@@ -572,6 +581,35 @@ pub fn submit_matvec_q_resident(
             w_va,
             dtype as u32,
             rows as u32,
+            cols as u32,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        )
+    };
+    if rc < 0 { Err(()) } else { Ok(rc > 0) }
+}
+
+/// Varios matvec residentes con la misma `x` y una sola espera. `dtypes[i]` = 0 es
+/// f32; `y` recibe las salidas seguidas (`rows[0]`, `rows[1]`…).
+pub fn submit_matvec_multi(
+    w_va: &[u64],
+    dtypes: &[u32],
+    rows: &[u32],
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<bool, ()> {
+    let n = w_va.len();
+    let total: usize = rows.iter().map(|&r| r as usize).sum();
+    if n == 0 || dtypes.len() != n || rows.len() != n || x.len() != cols || y.len() != total {
+        return Err(());
+    }
+    let rc = unsafe {
+        lx_nouveau_compute_matvec_multi(
+            w_va.as_ptr(),
+            dtypes.as_ptr(),
+            rows.as_ptr(),
+            n as u32,
             cols as u32,
             x.as_ptr(),
             y.as_mut_ptr(),

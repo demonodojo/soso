@@ -750,9 +750,33 @@ pub const FASE_SWIGLU: usize = 4;
 pub const FASE_FFN_DOWN: usize = 5;
 pub const FASE_OTROS: usize = 6;
 pub const FASE_ROPE_KV: usize = 7;
-pub const N_FASES: usize = 8;
-pub const NOMBRES_FASES: [&str; N_FASES] =
-    ["qkv", "atención", "o-proj", "ffn up+gate", "swiglu", "ffn down", "otros", "rope+kv"];
+/// Decode (un token): la capa GDN por partes, todas las capas, y la cabeza de logits.
+pub const FASE_DEC_LOTE: usize = 8;
+pub const FASE_DEC_CONV: usize = 9;
+pub const FASE_DEC_RECURRENCIA: usize = 10;
+pub const FASE_DEC_SALIDA: usize = 11;
+pub const FASE_DEC_CAPAS: usize = 12;
+pub const FASE_DEC_LOGITS: usize = 13;
+pub const N_FASES: usize = 14;
+pub const NOMBRES_FASES: [&str; N_FASES] = [
+    "qkv", "atención", "o-proj", "ffn up+gate", "swiglu", "ffn down", "otros", "rope+kv",
+    "dec:gdn-lote", "dec:gdn-conv", "dec:gdn-recurrencia", "dec:gdn-salida", "dec:capas", "dec:logits",
+];
+
+/// Suma a una fase el tiempo hasta que se suelta (para funciones con varios `return`).
+pub(crate) struct MarcaFase(u64, usize);
+
+impl MarcaFase {
+    pub(crate) fn nueva(fase: usize) -> Self {
+        MarcaFase(perfil_ahora(), fase)
+    }
+}
+
+impl Drop for MarcaFase {
+    fn drop(&mut self) {
+        perfil_marca(&mut self.0, self.1);
+    }
+}
 
 static PERFIL_RELOJ_NS: AtomicUsize = AtomicUsize::new(0);
 static PERFIL_FASES_NS: [AtomicU64; N_FASES] = [const { AtomicU64::new(0) }; N_FASES];

@@ -2311,6 +2311,89 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
     return r < 0 ? -1 : 0;
 }
 
+/* Varios matvec residentes con la MISMA `x` (decode: qkv/gate/alpha/beta de una capa
+ * GDN, q/k/v de una de atención, up+gate de la FFN): `x` entra en VRAM una vez, los
+ * lanzamientos se encolan seguidos (cada uno con su banco 0 y QMD, G4F_LANZ_VA) y se
+ * espera una sola vez. Cada matvec suelto eran ~25 µs de copia de `x` y preparación
+ * más su ida y vuelta: alpha y beta (48 filas) costaban 49 µs cada una para nada.
+ * `y` va seguida (op 0, op 1…) en el staging WB del matmul. dtype 0 = f32. */
+int gsp_compute_matvec_multi(struct gsp_compute *cp, struct gsp_ce *ce,
+                             const struct gsp_mv_op *ops, unsigned n, unsigned cols,
+                             const float *x, float *y, uint64_t scratch_va,
+                             void *scratch_cpu, unsigned scratch_bytes)
+{
+    unsigned i;
+    unsigned long total = 0ul, off;
+    uint64_t x_va;
+    unsigned char *ys;
+    int r = 0;
+
+    if (!cp || !cp->ready || !ce || !ops || !x || !y || n == 0u || n > G4F_SEM_COUNT ||
+        cols == 0u || cols > G5_MAX_COLS || !cp->res_mapped || !cp->lanz_mapped ||
+        !cp->mms_mapped || !cp->x_vram_va) {
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        struct gsp_kernel *k = ops[i].dtype ? q_kernel(cp, ops[i].dtype) : &cp->matvec;
+
+        if (!k || k->sass_len == 0u || ops[i].w_va == 0 || ops[i].rows == 0u ||
+            ops[i].rows > G6_MAX_ROWS || k->cbank_size > G4F_LANZ_CB_BYTES ||
+            (ops[i].dtype && q_row_bytes(ops[i].dtype, cols) == 0ul)) {
+            return -1;
+        }
+        if (gsp_compute_stage_sass(cp, ce, k, scratch_va, scratch_cpu,
+                                   ops[i].dtype ? scratch_bytes : G4F_STAGE_CHUNK) != 0) {
+            return -1;
+        }
+        total += (unsigned long)ops[i].rows * 4ul;
+    }
+    if (total > G6_MM_Y_BYTES) {
+        return -1;
+    }
+    /* `x_vram_va`, el staging y la memoria compartida: nada en vuelo. */
+    if (esperar_slots(cp, ~0u) != 0) {
+        return -1;
+    }
+    memcpy(io_cpu(cp, G6_RES_X_OFF), x, (unsigned long)cols * 4ul);
+    x_va = x_a_vram(cp, ce, (unsigned long)cols * 4ul, cp->x_vram_va);
+    if (!x_va) {
+        return -1;
+    }
+    ys = (unsigned char *)cp->mms.va + G6_MMS_Y_OFF;
+    gsp_chan_batch_begin(cp->chan);
+    for (i = 0, off = 0ul; i < n && r == 0; i++) {
+        uint64_t y_va = G6_MMS_VA + G6_MMS_Y_OFF + off;
+
+        cp->area = i + 1u;
+        if (ops[i].dtype) {
+            struct gsp_kernel *k = q_kernel(cp, ops[i].dtype);
+
+            set_q_params(cp, k, ops[i].dtype, ops[i].w_va, x_va, y_va, ops[i].rows, cols);
+            r = gsp_compute_launch_enqueue(cp, k, q_grid(cp, k, ops[i].rows), 1u, i,
+                                           "matvec-varios") < 0 ? -1 : 0;
+        } else {
+            gsp_compute_set_mv_params(cp, &cp->matvec, ops[i].w_va, x_va, y_va,
+                                      ops[i].rows, cols);
+            r = gsp_compute_launch_enqueue(cp, &cp->matvec,
+                                           (ops[i].rows + G6_ROWS_PER_CTA - 1u) /
+                                               G6_ROWS_PER_CTA,
+                                           1u, i, "matvec-varios") < 0 ? -1 : 0;
+        }
+        cp->area = 0;
+        off += (unsigned long)ops[i].rows * 4ul;
+    }
+    gsp_chan_batch_end(cp->chan);
+    if (esperar_slots(cp, ~0u) != 0 || r != 0) {
+        return -1;
+    }
+    /* El kernel escribió `y` sin fisgar la caché de la CPU. */
+    __asm__ __volatile__("mfence" ::: "memory");
+    lx_dma_flush_range(ys, total);
+    __asm__ __volatile__("mfence" ::: "memory");
+    memcpy(y, ys, total);
+    return 0;
+}
+
 /* Vectores por lanzamiento del matmul MMVQ: los que caben en la memoria compartida
  * (GSP_IQ_SMEM_MAX) y en el `y` de VRAM, hasta GSP_IQ_MAX_TOK (los acumuladores del
  * kernel). 0 si ni uno cabe. */
