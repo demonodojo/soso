@@ -2534,7 +2534,7 @@ pub fn wait_fence(sem_slot: u64) -> Result<u64, i64> {
 /// Los comandos del grafo de decode (ver la lista de comandos de `submit`). El dispositivo software no
 /// tiene grafo: ENOTSUP, y userspace sigue con el decode capa a capa.
 fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> Result<u64, i64> {
-    const IO_MAX: usize = 0x2c0000;
+    const IO_MAX: usize = 0x4c0000;
     if soft || g.vendor != GPU_VENDOR_NVIDIA {
         return Err(abi::ENOTSUP);
     }

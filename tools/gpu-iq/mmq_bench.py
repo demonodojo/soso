@@ -3,7 +3,7 @@
 
     python3 tools/gpu-iq/mmq_bench.py [dtype ...] [--t 64] [--modelo] [--ab OTRO.cu]
 
-Por defecto los tipos que pesan en qwen27-iq3 (IQ3_XXS, Q8_0, Q4_K, IQ3_S, IQ4_XS) con T = 64, que es lo que
+Por defecto los tipos que pesan en qwen27-iq3 (IQ3_XXS, Q8_0, Q4_K, IQ3_S, IQ4_XS) con T = 128, que es lo que
 lanza el grafo de prefill de la placa. `IQN_EXTRA="-DALGO=1"` pasa definiciones al compilar, como en validar.py.
 La corrección la juzga validar.py; esto sólo mide.
 
@@ -22,7 +22,7 @@ import cubin  # noqa: E402
 import validar as v  # noqa: E402
 
 # Tokens por CTA del kernel (MMQ_FT; IQN_EXTRA="-DMMQ_FT=128" lo cambia) y su memoria compartida.
-FT = int(next((e.split("=")[1] for e in os.environ.get("IQN_EXTRA", "").split() if e.startswith("-DMMQ_FT=")), 64))
+FT = int(next((e.split("=")[1] for e in os.environ.get("IQN_EXTRA", "").split() if e.startswith("-DMMQ_FT=")), 128))
 SMEM = 64 * (4 * 32 + 16) + 64 * 4 * 16 + FT * (4 * 32 + 16) + FT * (4 * 8 + 8) + 2048
 FORMAS = [(17408, 5120), (5120, 17408), (10240, 5120), (5120, 6144)]
 GGUF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../target/hf-cache/unsloth/Qwen3.6-27B-GGUF/"
@@ -98,7 +98,7 @@ def medir(fn, dtype, rows, cols, T, tab, rng, fn_b=None, smem_b=None):
 
 def main():
     args = [a for a in sys.argv[1:]]
-    T = 64
+    T = 128
     if "--t" in args:
         i = args.index("--t")
         T = int(args[i + 1])

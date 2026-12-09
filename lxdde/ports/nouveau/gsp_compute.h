@@ -43,7 +43,9 @@
 #define G17_SASS_VA   (GSP_VA_BASE + 0x160000ull)
 #define GSP_IQ_EN_G13 8u
 /* Memoria compartida de `matmul_iq` (MMQ_SMEM en matvec_iq_nativo.cu). */
-#define GSP_MMQ_SMEM  (64u * (4u * 32u + 16u) + 64u * 4u * 16u + 64u * (4u * 32u + 16u) + 64u * (4u * 8u + 8u) + 2048u)
+/* Tokens por CTA de matmul_iq (MMQ_FT del .cu). */
+#define GSP_MMQ_FT    128u
+#define GSP_MMQ_SMEM  (64u * (4u * 32u + 16u) + 64u * 4u * 16u + GSP_MMQ_FT * (4u * 32u + 16u) + GSP_MMQ_FT * (4u * 8u + 8u) + 2048u)
 #define GSP_DEC_NK    16u
 /* Ids de kernel de un grafo (`gsp_compute_grafo_kernel`): 0 = gdn_paso, 1.. = los de
  * dec_nativo.cu en el orden de tools/gpu-dec/cubin.py (KERNELS). */
@@ -54,7 +56,7 @@
  * y se reenvía cada token con una sola entrada de GPFIFO y una sola espera. En el
  * hueco libre entre G6_MMS y G6_SRC. */
 #define G4F_GRAFO_VA      (GSP_VA_BASE + 0x30800000ull)
-#define G4F_GRAFO_SIZE    0x600000u
+#define G4F_GRAFO_SIZE    0x800000u                 /* hasta G6_SRC_VA; la E/S (4,75 MiB) lleva 128 embeddings f32 y los logits */
 #define G4F_GRAFO_MAX     1536u                     /* lanzamientos (G4F_LANZ_STRIDE c/u) */
 #define G4F_GRAFO_PB_OFF  0x300000u
 #define G4F_GRAFO_PB_SIZE 0x40000u

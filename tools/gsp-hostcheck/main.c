@@ -3114,7 +3114,7 @@ static int check_grafo(void)
             *(const int32_t *)(cb + k->param_off[7]) != 100 ||
             qmd_get_bits(q->words, QMDV03_PROGRAM_ADDRESS_LOWER) != (uint32_t)k->sass_va ||
             qmd_get_bits(q->words, QMDV03_CTA_RASTER_WIDTH) != 272u ||
-            qmd_get_bits(q->words, QMDV03_CTA_RASTER_HEIGHT) != 2u ||
+            qmd_get_bits(q->words, QMDV03_CTA_RASTER_HEIGHT) != (100u + GSP_MMQ_FT - 1u) / GSP_MMQ_FT ||
             qmd_get_bits(q->words, QMDV03_SHARED_MEMORY_SIZE) != ((GSP_MMQ_SMEM + 0xffu) & ~0xffu)) {
             printf("FALLO: grafo — MMQ con parámetros, rejilla (%u×%u) o memoria compartida mal\n",
                    (unsigned)qmd_get_bits(q->words, QMDV03_CTA_RASTER_WIDTH),

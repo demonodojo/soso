@@ -34,8 +34,8 @@ const K_ATTN_PF: u8 = 14;
 const K_ULTIMA: u8 = 15;
 const K_MV_B: u8 = 16;
 
-/// Tokens por lanzamiento del grafo de prefill (el mosaico de `matmul_iq` es de 64).
-pub(crate) const PF_T: usize = 64;
+/// Tokens por lanzamiento del grafo de prefill (el mosaico de `matmul_iq` es de 128 tokens: GSP_MMQ_FT).
+pub(crate) const PF_T: usize = 128;
 /// Dtypes de soso que lleva `matmul_iq` (los de `matvec_iq`).
 const MMQ_DTYPES: [u8; 9] = [2, 3, 7, 8, 9, 10, 11, 12, 13];
 
@@ -43,7 +43,7 @@ const MMQ_DTYPES: [u8; 9] = [2, 3, 7, 8, 9, 10, 11, 12, 13];
 /// consultas por grupo).
 const CHUNK: usize = 256;
 /// Ventana de E/S del grafo (G4F_GRAFO_IO_SIZE).
-const IO_MAX: usize = 0x2c0000;
+const IO_MAX: usize = 0x4c0000;
 /// Operaciones por `GRAFA` (el comando se copia entero al kernel).
 const OPS_POR_CMD: usize = 48;
 

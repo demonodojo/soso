@@ -144,8 +144,10 @@ __device__ __forceinline__ unsigned ksig7(unsigned i)
 /* Rejilla (4 bytes sin signo, < 128) con los signos aplicados, como 4 int8. */
 __device__ __forceinline__ int con_signo(unsigned g, unsigned s4)
 {
-    unsigned m = mascara4(s4);
-    return (int)__vsub4(g ^ m, m);
+    /* (g ^ m) − m byte a byte, sin `__vsub4` (que sm_86 emula con varias instrucciones): con m = 0xff el byte pasa a
+     * 255 − g y se le suma 1; como los bytes de todas las rejillas están en 1..127, la suma no acarrea al siguiente. */
+    unsigned b = ((s4 & 0xfu) * 0x00204081u) & 0x01010101u;
+    return (int)((g ^ (b * 0xffu)) + b);
 }
 
 /* Pesos de la unidad `u` (32) de una fila, decodificados a 8 palabras de 4 int8 (`wq`, en el orden de las 8
@@ -485,6 +487,108 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
     }
 }
 
+/* Los pesos de una unidad en dos tiempos para `matmul_iq`: los bytes en bruto (se piden a memoria global un paso antes
+ * de usarlos, y su latencia se esconde tras los mma del paso en curso) y luego la misma decodificación que
+ * `decodificar`. Sólo donde gana: en el host, sobre la mezcla de qwen27 a T=64, IQ3_XXS −5…−23 %, IQ3_S −6…−22 %,
+ * Q8_0 −5 %; con Q4_K, IQ4_XS e IQ2 perdía un 3–9 % (más registros vivos durante los mma) y siguen como antes. */
+#if IQN_DTYPE == 18 /* IQ3_XXS */
+struct Crudo {
+    unsigned d, q[4], aux;
+};
+
+__device__ __forceinline__ void cargar_c(const unsigned char *w, int u, Crudo &c)
+{
+    const unsigned char *b = w + (long)(u >> 3) * 98;
+    const int ib = u & 7;
+    c.d = ld16(b);
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        c.q[l] = ld16(b + 2 + 8 * ib + 2 * l);
+    }
+    c.aux = ld32a2(b + 66 + 4 * ib);
+}
+
+__device__ __forceinline__ void decodificar_c(const Crudo &c, const unsigned char *tab, unsigned gsh, const unsigned *kv,
+                                              int *wq, float *f)
+{
+    (void)tab;
+    (void)kv;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        unsigned sg = ksig7((c.aux >> (7 * l)) & 127u);
+        wq[2 * l] = con_signo(sh_ld_u32(gsh + 4u * (c.q[l] & 0xffu)), sg);
+        wq[2 * l + 1] = con_signo(sh_ld_u32(gsh + 4u * (c.q[l] >> 8)), sg >> 4);
+    }
+    f[0] = f[1] = f16(c.d) * (0.5f + (float)(c.aux >> 28)) * 0.5f;
+    f[2] = 0.0f;
+}
+#elif IQN_DTYPE == 21 /* IQ3_S */
+struct Crudo {
+    unsigned d, q[4], qh, sgn, sc;
+};
+
+__device__ __forceinline__ void cargar_c(const unsigned char *w, int u, Crudo &c)
+{
+    const unsigned char *b = w + (long)(u >> 3) * 110;
+    const int ib = u & 7;
+    c.d = ld16(b);
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        c.q[l] = ld16(b + 2 + 8 * ib + 2 * l);
+    }
+    c.qh = b[66 + ib];
+    c.sgn = ld32a2(b + 74 + 4 * ib);
+    c.sc = (b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xfu;
+}
+
+__device__ __forceinline__ void decodificar_c(const Crudo &c, const unsigned char *tab, unsigned gsh, const unsigned *kv,
+                                              int *wq, float *f)
+{
+    (void)tab;
+    (void)kv;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        unsigned i1 = (c.q[l] & 0xffu) | ((c.qh << (8 - 2 * l)) & 256u);
+        unsigned i2 = (c.q[l] >> 8) | ((c.qh << (7 - 2 * l)) & 256u);
+        unsigned sg = c.sgn >> (8 * l);
+        wq[2 * l] = con_signo(sh_ld_u32(gsh + 4u * i1), sg);
+        wq[2 * l + 1] = con_signo(sh_ld_u32(gsh + 4u * i2), sg >> 4);
+    }
+    f[0] = f[1] = f16(c.d) * (float)(1 + 2 * (int)c.sc);
+    f[2] = 0.0f;
+}
+#elif IQN_DTYPE == 8 /* Q8_0 de soso */
+struct Crudo {
+    float d;
+    int q[8];
+};
+
+__device__ __forceinline__ void cargar_c(const unsigned char *w, int u, Crudo &c)
+{
+    const unsigned char *b = w + (long)u * 36;
+    c.d = *(const float *)b;
+    const int *qs = (const int *)(b + 4);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        c.q[j] = qs[j];
+    }
+}
+
+__device__ __forceinline__ void decodificar_c(const Crudo &c, const unsigned char *tab, unsigned gsh, const unsigned *kv,
+                                              int *wq, float *f)
+{
+    (void)tab;
+    (void)gsh;
+    (void)kv;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        wq[j] = c.q[j];
+    }
+    f[0] = f[1] = c.d;
+    f[2] = 0.0f;
+}
+#endif
+
 /* ---------------------------------------------------------------------------------------------------------
  * matmul_iq: Y = W·Xᵀ para muchos tokens a la vez (el prefill), al estilo MMQ de llama.cpp (mmq.cuh).
  *
@@ -516,11 +620,12 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
 #define MMQ_EXP 0
 #endif
 #define MMQ_F 64
-/* Tokens por CTA: 64 (lo que carga el driver: GSP_MMQ_SMEM y la rejilla de decode.rs) o 128, sólo para medir en el host.
- * Con 128 cada unidad decodificada sirve al doble de tokens, pero en el host ganaba ~7 % (y Q4_K perdía): no compensa
- * pasar el grafo de prefill a 128 tokens sólo por esto. */
+/* Tokens por CTA: 128, lo que carga el driver (GSP_MMQ_FT y GSP_MMQ_SMEM de gsp_compute.h; el grafo de prefill de decode.rs
+ * lanza PF_T = 128 tokens). Cada unidad decodificada sirve al doble de tokens que con 64: con el bloque de 128 y la carga
+ * adelantada de los pesos, en el host el matmul de qwen27 por token baja un ~29 % respecto a 64 sin ella.
+ * IQN_EXTRA="-DMMQ_FT=64" sólo para medir. */
 #ifndef MMQ_FT
-#define MMQ_FT 64
+#define MMQ_FT 128
 #endif
 /* Fragmentos de 8 tokens por warp (8 warps: 2 en filas × 4 en tokens). */
 #define MMQ_NT (MMQ_FT / 32)
@@ -646,7 +751,78 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
     }
 #endif
 
+#if (IQN_DTYPE == 18 || IQN_DTYPE == 21 || IQN_DTYPE == 8) && MMQ_U == 4 && MMQ_EXP == 0
+#define MMQ_PREF 1
+#else
+#define MMQ_PREF 0
+#endif
+#if MMQ_PREF
+    /* Lo que este hilo lee de memoria global en cada paso (una unidad de pesos y MMQ_NX de x, de los tokens
+     * pf_fila + 64·k), pedido un paso antes. */
+#define MMQ_NX (MMQ_FT * MMQ_U / 256)
+    const int pf_fila = tid / MMQ_U;
+    const int pf_u = tid % MMQ_U;
+    const bool pf_w = r0 + pf_fila < rows;
+    const unsigned char *pf_wf = w + (long)(r0 + pf_fila) * row_bytes;
+    Crudo cw;
+    int4 ca[MMQ_NX], cb[MMQ_NX];
+    float cd[MMQ_NX];
+    if (pf_w) {
+        cargar_c(pf_wf, pf_u, cw);
+    }
+#pragma unroll
+    for (int k = 0; k < MMQ_NX; k++) {
+        ca[k] = cb[k] = make_int4(0, 0, 0, 0);
+        cd[k] = 0.0f;
+        if (t0 + pf_fila + 64 * k < ntok) {
+            const unsigned char *xt = x + (long)(t0 + pf_fila + 64 * k) * xs;
+            ca[k] = __ldg((const int4 *)(xt + pf_u * 32));
+            cb[k] = __ldg((const int4 *)(xt + pf_u * 32 + 16));
+            cd[k] = __ldg((const float *)(xt + cols) + pf_u);
+        }
+    }
+#endif
+
     for (int p = 0; p < pasos; p++) {
+#if MMQ_PREF
+        {
+            int wq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float fw[3] = {0.0f, 0.0f, 0.0f};
+            if (pf_w) {
+                decodificar_c(cw, tab, gsh, kv, wq, fw);
+            }
+            const unsigned a = sh0 + MMQ_WQ + (unsigned)pf_fila * MMQ_WQ_PASO + (unsigned)pf_u * 32u;
+            sh_st_v4(a, (unsigned)wq[0], (unsigned)wq[1], (unsigned)wq[2], (unsigned)wq[3]);
+            sh_st_v4(a + 16u, (unsigned)wq[4], (unsigned)wq[5], (unsigned)wq[6], (unsigned)wq[7]);
+            sh_st_v4(sh0 + MMQ_WF + (unsigned)(pf_fila * MMQ_U + pf_u) * 16u, __float_as_uint(fw[0]),
+                     __float_as_uint(fw[1]), __float_as_uint(fw[2]), 0u);
+#pragma unroll
+            for (int k = 0; k < MMQ_NX; k++) {
+                const unsigned tok = (unsigned)(pf_fila + 64 * k);
+                const unsigned q = sh0 + MMQ_XQ + tok * MMQ_XQ_PASO + (unsigned)pf_u * 32u;
+                sh_st_v4(q, (unsigned)ca[k].x, (unsigned)ca[k].y, (unsigned)ca[k].z, (unsigned)ca[k].w);
+                sh_st_v4(q + 16u, (unsigned)cb[k].x, (unsigned)cb[k].y, (unsigned)cb[k].z, (unsigned)cb[k].w);
+                /* Sin Σx: los tipos con mínimo (Q4_K, Q5_K) no van por aquí. */
+                sh_st_v2f(sh0 + MMQ_XF + tok * MMQ_XF_PASO + (unsigned)pf_u * 8u, cd[k], 0.0f);
+            }
+        }
+        __syncthreads();
+        if (p + 1 < pasos) {
+            const int ug = (p + 1) * MMQ_U + pf_u;
+            if (pf_w) {
+                cargar_c(pf_wf, ug, cw);
+            }
+#pragma unroll
+            for (int k = 0; k < MMQ_NX; k++) {
+                if (t0 + pf_fila + 64 * k < ntok) {
+                    const unsigned char *xt = x + (long)(t0 + pf_fila + 64 * k) * xs;
+                    ca[k] = __ldg((const int4 *)(xt + ug * 32));
+                    cb[k] = __ldg((const int4 *)(xt + ug * 32 + 16));
+                    cd[k] = __ldg((const float *)(xt + cols) + ug);
+                }
+            }
+        }
+#else
         /* Pesos: 64 filas × MMQ_U unidades, MMQ_U/4 por hilo. */
 #pragma unroll
         for (int k = 0; k < MMQ_U / 4; k++) {
@@ -705,6 +881,7 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
             sh_st_v2f(sh0 + MMQ_XF + (unsigned)tok * MMQ_XF_PASO + (unsigned)u * 8u, d, dsx);
         }
         __syncthreads();
+#endif
 
 #pragma unroll
         for (int u = 0; u < MMQ_U; u++) {

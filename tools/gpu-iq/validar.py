@@ -74,7 +74,9 @@ def dequant_q6k(w, rows, cols):
     return y.reshape(rows, cols)
 # Memoria compartida de matmul_iq (MMQ_SMEM en matvec_iq_nativo.cu).
 MMQ_U = 4
-MMQ_SMEM = 64 * (MMQ_U * 32 + 16) + 64 * MMQ_U * 16 + 64 * (MMQ_U * 32 + 16) + 64 * (MMQ_U * 8 + 8) + 2048
+# Tokens por CTA (MMQ_FT; IQN_EXTRA="-DMMQ_FT=128" lo cambia).
+MMQ_FT = int(next((e.split("=")[1] for e in os.environ.get("IQN_EXTRA", "").split() if e.startswith("-DMMQ_FT=")), 128))
+MMQ_SMEM = 64 * (MMQ_U * 32 + 16) + 64 * MMQ_U * 16 + MMQ_FT * (MMQ_U * 32 + 16) + MMQ_FT * (MMQ_U * 8 + 8) + 2048
 FORMAS = [(5120, 5120), (17408, 5120), (5120, 17408), (1024, 5120)]
 
 cu = ctypes.CDLL("libcuda.so.1")
@@ -319,7 +321,7 @@ def main():
             dyt = subir(np.full(T * rows, np.nan, np.float32))
             args_mm = [(ctypes.c_uint64, dw), (ctypes.c_uint64, dxt8), (ctypes.c_uint64, dyt), (ctypes.c_int, rows),
                        (ctypes.c_int, cols), (ctypes.c_long, rb), (ctypes.c_uint64, tab), (ctypes.c_int, T)]
-            grid_mm = ((rows + 63) // 64, (T + 63) // 64)
+            grid_mm = ((rows + 63) // 64, (T + MMQ_FT - 1) // MMQ_FT)
             lanzar(fn_mm, grid_mm, MMQ_SMEM, args_mm)
             ym = bajar(dyt, T * rows)
             peor_m = 0.0
@@ -336,7 +338,7 @@ def main():
             dyt2 = subir(np.zeros(T2 * rows, np.float32))
             args_mm2 = list(args_mm)
             args_mm2[1], args_mm2[2], args_mm2[7] = (ctypes.c_uint64, dxt2), (ctypes.c_uint64, dyt2), (ctypes.c_int, T2)
-            t_mm = cronometrar(lambda: lanzar(fn_mm, ((rows + 63) // 64, T2 // 64), MMQ_SMEM, args_mm2), 10)
+            t_mm = cronometrar(lambda: lanzar(fn_mm, ((rows + 63) // 64, T2 // MMQ_FT), MMQ_SMEM, args_mm2), 10)
             for d in (dxt8, dyt, dxt2, dyt2):
                 cu.cuMemFree_v2(d)
             bien = bien and bien_m

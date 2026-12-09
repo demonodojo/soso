@@ -2501,7 +2501,7 @@ int gsp_compute_grafo_mmq(struct gsp_compute *cp, unsigned dtype, uint64_t w_va,
     *(uint64_t *)(p + k->param_off[6]) = cp->iq_tab_va;
     *(int32_t *)(p + k->param_off[7]) = (int32_t)ntok;
     k->shared_size = GSP_MMQ_SMEM;
-    r = grafo_anadir(cp, k, (rows + 63u) / 64u, (ntok + 63u) / 64u);
+    r = grafo_anadir(cp, k, (rows + 63u) / 64u, (ntok + GSP_MMQ_FT - 1u) / GSP_MMQ_FT);
     cp->ext_cb_cpu = 0;
     return r;
 }
