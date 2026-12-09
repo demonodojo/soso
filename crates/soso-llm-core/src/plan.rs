@@ -298,11 +298,19 @@ pub struct ResourcePlanner {
 /// Tronco que se pinnea en VRAM por capa (atención + router + FFN denso).
 /// Los expertos enrutados van en un pool aparte: no se reserva uno por capa
 /// (Mixtral usa 2 de 8; pinnear los 8 desperdicia la tarjeta).
-const TRUNK_GPU_PROJ: [&str; 8] = [
+/// Las proyecciones del tronco que pueden ir a la GPU. Las de Gated DeltaNet (Qwen3.5/3.6) también: sin
+/// `ssm_out` en la lista, con el modelo «sin caber entero», las 48 salidas de las capas GDN del 27B se
+/// calculaban en CPU en cada token (ROG, 2026-12-09).
+const TRUNK_GPU_PROJ: [&str; 13] = [
     "attn_q",
     "attn_k",
     "attn_v",
     "attn_output",
+    "attn_qkv",
+    "attn_gate",
+    "ssm_alpha",
+    "ssm_beta",
+    "ssm_out",
     "ffn_gate_inp",
     "ffn_gate",
     "ffn_up",
@@ -1488,7 +1496,9 @@ fn avg_nonzero(v: &[f64]) -> f64 {
 }
 
 /// Bytes que ocupará el tensor en VRAM: Q4_K/Q8_0 en crudo si `cols` es bloque;
-/// si no, el plano f32 del fallback de subida.
+/// si no, el plano f32 del fallback de subida. Un dtype sin camino de GPU (Q3_K,
+/// Q4_0…) no se sube nunca: cuenta 0. Contarlo como f32 hacía que los 4,9 GB de
+/// la tabla de embeddings Q3_K del Qwen3.6 27B dejaran el modelo «sin caber».
 fn vram_bytes_for_entry(e: &sosomodel::index::TensorEntry) -> u64 {
     let cols = e.shape.get(1).copied().unwrap_or(0) as usize;
     match e.dtype {
@@ -1500,7 +1510,8 @@ fn vram_bytes_for_entry(e: &sosomodel::index::TensorEntry) -> u64 {
         sosomodel::layout::DTYPE_F32 => e.byte_len,
         // i-quants y Q5_K: o van en crudo (`matvec_iq`) o no van; nunca se expanden a f32.
         d if crate::gpu::dtype_iq_gpu(d) && sosomodel::dequant::row_bytes(d, cols).is_some() => e.byte_len,
-        _ => (e.elems() as u64).saturating_mul(4),
+        d if crate::gpu::dtype_ofrecible(d) => (e.elems() as u64).saturating_mul(4),
+        _ => 0,
     }
 }
 
