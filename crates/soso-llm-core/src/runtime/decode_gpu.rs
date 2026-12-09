@@ -255,6 +255,159 @@ impl Runtime {
         }
     }
 
+    /// Abre la sesión de decode si no lo está: sube el estado GDN y el KV que le falten al dispositivo.
+    fn abrir_sesion_dec(&mut self, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) -> bool {
+        if self.decode_gpu.sesion {
+            return true;
+        }
+        // El estado GDN bueno puede estar en la GPU del decode capa a capa (`gdn_paso_residente`): primero a la CPU.
+        if self.traer_gdn(gpu, true).is_err() {
+            return false;
+        }
+        let pos = self.pos;
+        let Some(g) = gpu.as_deref_mut() else {
+            return false;
+        };
+        let mut estados = self.estados_dec(pos);
+        if g.decode_subir_estado(&mut estados, pos).is_err() {
+            return false;
+        }
+        self.decode_gpu.sesion = true;
+        true
+    }
+
+    /// Con la sesión de decode abierta, el estado GDN del host está atrasado: lo baja sin cerrarla (para una instantánea).
+    pub(crate) fn leer_estado_dec(&mut self, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) -> Result<(), ()> {
+        if !self.decode_gpu.sesion {
+            return Ok(());
+        }
+        let Some(g) = gpu.as_deref_mut() else {
+            return Err(());
+        };
+        let mut estados = self.estados_dec(0);
+        g.decode_leer_estado(&mut estados)
+    }
+
+    /// Las filas K/V `desde..self.pos` que el prefill del dispositivo escribió en su caché, al host (que sigue siendo la fuente de verdad
+    /// del KV fuera de la sesión).
+    fn traer_kv_dec(&mut self, desde: usize, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) -> Result<(), ()> {
+        let hasta = self.pos;
+        if hasta <= desde {
+            return Ok(());
+        }
+        let g = gpu.as_deref_mut().ok_or(())?;
+        let mut filas = core::mem::take(&mut self.decode_gpu.kv_rows);
+        let r = g.decode_kv_leer(desde, hasta, &mut filas);
+        if r.is_ok() {
+            let n = hasta - desde;
+            let mut off = 0usize;
+            for (kv, &kd) in self.kv.iter_mut().zip(self.decode_gpu.kv_dims.iter()) {
+                if kd == 0 {
+                    continue;
+                }
+                kv.k_f16.extend_from_slice(&filas[off..off + n * kd]);
+                kv.v_f16.extend_from_slice(&filas[off + n * kd..off + 2 * n * kd]);
+                for _ in 0..n {
+                    kv.mass.push(0.0);
+                }
+                kv.gpu_kv_filas = hasta;
+                off += 2 * n * kd;
+            }
+        }
+        self.decode_gpu.kv_rows = filas;
+        r
+    }
+
+    /// Prefill de `prompt` en el grafo de prefill del dispositivo, de `decode_prefill_max()` tokens en `decode_prefill_max()` tokens, con
+    /// la sesión de decode abierta (el estado se queda en la GPU para el decode que sigue). Devuelve cuántos tokens hizo: los que falten los
+    /// hace quien llama por el camino de siempre (0 = no aplica). Al acabar, el KV nuevo ya está en el host y, si hizo todos, los logits
+    /// del último en `logits_buf` (`logits_listos`). `Err` = falló a medias y no hay estado bueno en ningún sitio.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_gpu_nativo(
+        &mut self,
+        source: &mut impl TensorSource,
+        prompt: &[u32],
+        gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>,
+        ledger: &mut crate::generation::GenerationLedger,
+        observer: &mut dyn crate::generation::GenerationObserver,
+        cancel_slot: &mut Option<&mut crate::generation::GenCancel>,
+        hash_context: Option<&[u32]>,
+    ) -> Result<usize, ()> {
+        let total = prompt.len();
+        if total < 2 || !self.decode_gpu_posible(gpu) {
+            return Ok(0);
+        }
+        self.decode_gpu_preparar(source, gpu);
+        let tmax = gpu.as_deref().map_or(0, |g| g.decode_prefill_max());
+        if self.decode_gpu.preparado != Some(true) || tmax == 0 || self.pos + total >= self.manifest.max_seq as usize {
+            return Ok(0);
+        }
+        if !self.abrir_sesion_dec(gpu) {
+            return Ok(0);
+        }
+        let h = self.manifest.hidden_dim as usize;
+        let mut desde = self.pos;
+        let mut hechos = 0usize;
+        let mut embeds = vec![0.0f32; tmax * h];
+        let mut fallo = false;
+        'bloques: while hechos < total {
+            let n = (total - hechos).min(tmax);
+            for d in 1..=n {
+                let at = crate::generation::GenCheckpoint::PrefillToken { done: hechos + d, total };
+                if let Some(g) = cancel_slot.as_mut() {
+                    if g.checkpoint(observer, ledger, at) {
+                        break 'bloques;
+                    }
+                } else {
+                    let _ = observer.cancel_at(at);
+                }
+            }
+            for (j, &tok) in prompt[hechos..hechos + n].iter().enumerate() {
+                self.embed_token(tok, source)?;
+                embeds[j * h..(j + 1) * h].copy_from_slice(&self.hidden);
+            }
+            let Some(g) = gpu.as_deref_mut() else {
+                break;
+            };
+            match g.decode_prefill(&embeds[..n * h], n, self.pos, &mut self.logits_buf) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(()) => {
+                    fallo = true;
+                    break;
+                }
+            }
+            self.pos += n;
+            self.tokens_en_bloque += n as u64;
+            hechos += n;
+            // Instantánea intermedia (cada `INTERVALO_INSTANTANEAS_GDN`): necesita el KV y el estado en el host.
+            if self.pos >= self.proxima_marca_gdn && hash_context.is_some() && self.hay_gdn() {
+                if self.traer_kv_dec(desde, gpu).is_err() {
+                    fallo = true;
+                    break;
+                }
+                desde = self.pos;
+                self.instantanea_intermedia_gdn(hash_context, gpu);
+            }
+        }
+        if fallo {
+            // Se lanzó y no salió: el estado del dispositivo no vale y el del host está atrasado. Quien llama no puede seguir.
+            self.decode_gpu_descartar();
+            return Err(());
+        }
+        if self.traer_kv_dec(desde, gpu).is_err() {
+            self.decode_gpu_descartar();
+            return Err(());
+        }
+        if hechos == total {
+            self.decode_gpu.logits_listos = true;
+        } else {
+            // Lo que falta lo hace el camino de siempre, con el estado del host: que lo tenga.
+            self.decode_gpu_cerrar(gpu);
+        }
+        Ok(hechos)
+    }
+
     /// Un token de decode en la GPU: embedding en `self.hidden` → logits en `logits_buf`. `Ok(false)` = no se pudo (la CPU lo hace; la
     /// sesión queda cerrada).
     pub fn forward_token_gpu(
@@ -273,19 +426,8 @@ impl Runtime {
             self.decode_gpu_cerrar(gpu);
             return Ok(false);
         }
-        if !self.decode_gpu.sesion {
-            // El estado GDN bueno puede estar en la GPU del decode capa a capa (`gdn_paso_residente`): primero a la CPU.
-            if self.traer_gdn(gpu, true).is_err() {
-                return Ok(false);
-            }
-            let Some(g) = gpu.as_deref_mut() else {
-                return Ok(false);
-            };
-            let mut estados = self.estados_dec(pos);
-            if g.decode_subir_estado(&mut estados, pos).is_err() {
-                return Ok(false);
-            }
-            self.decode_gpu.sesion = true;
+        if !self.abrir_sesion_dec(gpu) {
+            return Ok(false);
         }
         let g = match gpu.as_deref_mut() {
             Some(g) => g,

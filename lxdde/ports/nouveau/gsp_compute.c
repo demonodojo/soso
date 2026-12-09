@@ -452,6 +452,8 @@ static void cargar_dec(struct gsp_compute *cp)
     static const char *const nombres[GSP_DEC_NK] = {
         "dn_rmsnorm", "dn_add", "dn_copiar", "dn_swiglu", "dn_gdn_conv", "dn_gdn_prep",
         "dn_gdn_salida", "dn_attn_prep", "dn_attn_split", "dn_attn_combine",
+        /* prefill por bloques */
+        "dn_gdn_conv_b", "dn_gdn_paso_b", "dn_attn_prep_b", "dn_attn_pf", "dn_ultima", "dn_mv_b",
     };
     const struct gsp_sass_set *es =
         gsp_sass_pick(esets, GSP_SASS_DEC_COUNT, cp->family);
@@ -751,6 +753,25 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
             }
             cp->iq_ok = cargados == GSP_IQ_NTIPOS;
         }
+        cp->mmq_ok = 0;
+        if (cp->iq_ok) {
+            for (i = 0, cargados = 0; i < GSP_IQ_NTIPOS; i++) {
+                char nombre[16] = "matmul_iq";
+                const char *id = gsp_iq_tipos[i].nombre + 9; /* tras "matvec_iq" */
+                unsigned j = 9;
+
+                while (*id && j + 1u < sizeof(nombre)) {
+                    nombre[j++] = *id++;
+                }
+                nombre[j] = 0;
+                cargados += cargar_iq(&cp->matmul_iq[i], is, nombre,
+                                      G16_SASS_VA + (uint64_t)i * G13_IQ_SLOT, G13_IQ_SLOT,
+                                      GSP_MMQ_SMEM) == 0;
+            }
+            cp->mmq_ok = cargados == GSP_IQ_NTIPOS;
+        }
+        lx_printk("nouveau-lx: compute — matmul_iq MMQ (prefill por bloques) %s\n",
+                  cp->mmq_ok ? "disponible" : "NO disponible");
         lx_printk("nouveau-lx: compute — matvec_iq MMVQ (i-quants, Q4_K, Q5_K, Q8_0) %s\n",
                   cp->iq_ok ? "disponible"
                             : "NO disponible (i-quants y Q5_K a CPU; Q4_K y Q8_0 por su kernel en f32)");
@@ -2445,6 +2466,41 @@ int gsp_compute_grafo_matvec(struct gsp_compute *cp, unsigned dtype, int xq, uin
         gx = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
     }
     r = grafo_anadir(cp, k, gx, 1u);
+    cp->ext_cb_cpu = 0;
+    return r;
+}
+
+int gsp_compute_grafo_mmq(struct gsp_compute *cp, unsigned dtype, uint64_t w_va,
+                          uint64_t x_va, uint64_t y_va, unsigned rows, unsigned cols,
+                          unsigned ntok)
+{
+    struct gsp_kernel *k;
+    unsigned char *p;
+    int i = iq_indice(dtype);
+    int r;
+
+    if (!cp || !cp->grafo_mapped || cp->grafo_cerrado || cp->grafo_n >= G4F_GRAFO_MAX ||
+        !w_va || !x_va || !y_va || rows == 0u || cols == 0u || cols % 256u != 0u ||
+        ntok == 0u || i < 0 || !cp->mmq_ok || !cp->iq_tab_va) {
+        return -1;
+    }
+    k = &cp->matmul_iq[i];
+    if (k->sass_len == 0u || k->cbank_size > G4F_LANZ_CB_BYTES ||
+        q_row_bytes(dtype, cols) == 0ul) {
+        return -1;
+    }
+    if (!k->staged && gsp_compute_stage_sass(cp, g_grafo_ce, k, g_grafo_scratch_va,
+                                             g_grafo_scratch_cpu, G4F_STAGE_CHUNK) != 0) {
+        return -1;
+    }
+    grafo_area(cp, cp->grafo_n);
+    gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
+    p = cb_cpu(cp) + k->param_base;
+    *(uint64_t *)(p + k->param_off[5]) = q_row_bytes(dtype, cols);
+    *(uint64_t *)(p + k->param_off[6]) = cp->iq_tab_va;
+    *(int32_t *)(p + k->param_off[7]) = (int32_t)ntok;
+    k->shared_size = GSP_MMQ_SMEM;
+    r = grafo_anadir(cp, k, (rows + 63u) / 64u, (ntok + 63u) / 64u);
     cp->ext_cb_cpu = 0;
     return r;
 }

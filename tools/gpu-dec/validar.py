@@ -203,6 +203,150 @@ def main():
     comprobar_q("dn_attn_combine", dq_att, V.bajar(att, heads * hd))
     kgot = V.bajar(dK, (pos + 1) * kv_dim // 2).view(np.uint16).view(np.float16).reshape(pos + 1, kv_dim)
     comprobar("dn_attn_prep fila K nueva", kgot[pos].astype(F), Kr[pos].astype(F), 2e-3)
+    # ---- prefill por bloques: T tokens por lanzamiento ----
+    T = 5
+    off = lambda d, b: ctypes.c_uint64(d.value + b)  # noqa: E731
+    # rmsnorm con residuo, un token por blockIdx.y: igual bit a bit que T lanzamientos de un token
+    xs_ = rng.standard_normal(T * h).astype(F)
+    rs_ = rng.standard_normal(T * h).astype(F)
+    dxb, drb, dyb, dqb = V.subir(xs_), V.subir(rs_), V.subir(np.zeros(T * h, F)), xq(T * h)
+    lanzar(fn("dn_rmsnorm"), 1, [(P, dxb), (P, dw), (P, dyb), (I, h), (Fl, eps), (P, dqb), (P, drb)], gy=T)
+    dx1, dy1, dq1 = V.subir(xs_), V.subir(np.zeros(T * h, F)), xq(T * h)
+    qb = h + h // 8
+    for t in range(T):
+        lanzar(fn("dn_rmsnorm"), 1, [(P, off(dx1, t * h * 4)), (P, dw), (P, off(dy1, t * h * 4)), (I, h), (Fl, eps),
+                                     (P, off(dq1, t * qb)), (P, off(drb, t * h * 4))])
+    comprobar("bloque dn_rmsnorm = token a token", V.bajar(dyb, T * h), V.bajar(dy1, T * h), 0)
+    comprobar("bloque dn_rmsnorm residuo", V.bajar(dxb, T * h), V.bajar(dx1, T * h), 0)
+    bien = np.array_equal(bajar_bytes(dqb, T * qb), bajar_bytes(dq1, T * qb))
+    print(f"bloque dn_rmsnorm cuantizada por token {'OK' if bien else 'MAL'}")
+    malos += [] if bien else ["bloque rmsnorm q"]
+    # swiglu por bloques
+    ffn = 17408
+    upb, gb = rng.standard_normal(T * ffn).astype(F), rng.standard_normal(T * ffn).astype(F)
+    dub, dgb, dqs = V.subir(upb), V.subir(gb), xq(T * ffn)
+    lanzar(fn("dn_swiglu"), ffn // 256, [(P, dub), (P, dgb), (I, ffn), (P, dqs)], gy=T)
+    yb = V.bajar(dub, T * ffn)
+    comprobar("bloque dn_swiglu", yb, (gb / (1 + np.exp(-gb))) * upb)
+    got = bajar_bytes(dqs, T * (ffn + ffn // 8))
+    bien = all(np.array_equal(got[t * (ffn + ffn // 8):(t + 1) * (ffn + ffn // 8)], cuant(yb[t * ffn:(t + 1) * ffn])) for t in range(T))
+    print(f"bloque dn_swiglu cuantizada por token {'OK' if bien else 'MAL'}")
+    malos += [] if bien else ["bloque swiglu q"]
+    # conv por bloques contra T pasos de dn_gdn_conv
+    dynb = V.subir(np.array([100, 100 + T, T, 0], np.int32))
+    up_paso = qkv + 2 * n_v
+    xin = rng.standard_normal(T * qkv).astype(F)
+    cs0 = rng.standard_normal((ker - 1, qkv)).astype(F)
+    dcsb, dcs1 = V.subir(cs0), V.subir(cs0)
+    dupb, dup1 = V.subir(np.zeros(T * up_paso, F)), V.subir(np.zeros(T * up_paso, F))
+    dxinb = V.subir(xin)
+    lanzar(fn("dn_gdn_conv_b"), (qkv + 255) // 256, [(P, dcsb), (P, dxinb), (P, dcw), (P, dupb), (I, qkv), (I, ker), (P, dynb), (I, up_paso)])
+    for t in range(T):
+        lanzar(fn("dn_gdn_conv"), (qkv + 255) // 256, [(P, dcs1), (P, off(dxinb, t * qkv * 4)), (P, dcw), (P, off(dup1, t * up_paso * 4)),
+                                                       (I, qkv), (I, ker)])
+    a_, b_ = V.bajar(dupb, T * up_paso).reshape(T, up_paso)[:, :qkv], V.bajar(dup1, T * up_paso).reshape(T, up_paso)[:, :qkv]
+    comprobar("bloque dn_gdn_conv_b = token a token", a_, b_, 1e-6)
+    comprobar("bloque dn_gdn_conv_b estado", V.bajar(dcsb, (ker - 1) * qkv), V.bajar(dcs1, (ker - 1) * qkv), 0)
+    # prep por bloques = token a token
+    upb = rng.standard_normal(T * up_paso).astype(F)
+    alb, brb = rng.standard_normal(T * n_v).astype(F), rng.standard_normal(T * n_v).astype(F)
+    dupb, dup1, dalb, dbrb, ddt, da = V.subir(upb), V.subir(upb), V.subir(alb), V.subir(brb), V.subir(dt), V.subir(a)
+    lanzar(fn("dn_gdn_prep"), 2 * n_k + 1, [(P, dupb), (P, dalb), (P, dbrb), (P, ddt), (P, da), (I, n_k), (I, n_v), (I, d), (Fl, eps)], gy=T)
+    for t in range(T):
+        lanzar(fn("dn_gdn_prep"), 2 * n_k + 1, [(P, off(dup1, t * up_paso * 4)), (P, off(dalb, t * n_v * 4)), (P, off(dbrb, t * n_v * 4)),
+                                                (P, ddt), (P, da), (I, n_k), (I, n_v), (I, d), (Fl, eps)])
+    comprobar("bloque dn_gdn_prep = token a token", V.bajar(dupb, T * up_paso), V.bajar(dup1, T * up_paso), 0)
+    # recurrencia por bloques contra T pasos de gdn_paso (gdn_paso.cu): bit a bit
+    paso_fn = V.modulo(cubin.compilar(lib, "compute_86", (REPO / "lxdde/ports/nouveau/gdn_paso.cu").read_text(), 0, ptx=True), b"gdn_paso", False)
+    ent = V.bajar(dupb, T * up_paso)  # q/k normalizadas, decay/beta: una entrada realista
+    est0 = (rng.standard_normal(n_v * d * d) * 0.1).astype(F)
+    deb, de1, dentb = V.subir(est0), V.subir(est0), V.subir(ent)
+    dsb, ds1 = V.subir(np.zeros(T * n_v * d, F)), V.subir(np.zeros(T * n_v * d, F))
+    lanzar(fn("dn_gdn_paso_b"), n_v, [(P, deb), (P, dentb), (P, dsb), (I, n_k), (I, n_v), (P, dynb), (I, up_paso)])
+    for t in range(T):
+        lanzar(paso_fn, n_v // 2, [(P, de1), (P, off(dentb, t * up_paso * 4)), (P, off(ds1, t * n_v * d * 4)), (I, n_k), (I, n_v), (I, d)])
+    comprobar("bloque dn_gdn_paso_b = gdn_paso token a token", V.bajar(dsb, T * n_v * d), V.bajar(ds1, T * n_v * d), 0)
+    comprobar("bloque dn_gdn_paso_b estado", V.bajar(deb, n_v * d * d), V.bajar(de1, n_v * d * d), 0)
+    # salida por bloques = token a token
+    ob, zb = rng.standard_normal(T * n_v * d).astype(F), rng.standard_normal(T * n_v * d).astype(F)
+    dob, do1, dzb = V.subir(ob), V.subir(ob), V.subir(zb)
+    nvd = n_v * d
+    dqob, dqo1 = xq(T * nvd), xq(T * nvd)
+    dnw = V.subir(nw)
+    lanzar(fn("dn_gdn_salida"), n_v, [(P, dob), (P, dzb), (P, dnw), (I, d), (Fl, eps), (P, dqob), (I, nvd)], gy=T)
+    for t in range(T):
+        lanzar(fn("dn_gdn_salida"), n_v, [(P, off(do1, t * nvd * 4)), (P, off(dzb, t * nvd * 4)), (P, dnw), (I, d), (Fl, eps),
+                                          (P, off(dqo1, t * (nvd + nvd // 8))), (I, nvd)])
+    comprobar("bloque dn_gdn_salida = token a token", V.bajar(dob, T * nvd), V.bajar(do1, T * nvd), 0)
+    bien = np.array_equal(bajar_bytes(dqob, T * (nvd + nvd // 8)), bajar_bytes(dqo1, T * (nvd + nvd // 8)))
+    print(f"bloque dn_gdn_salida cuantizada {'OK' if bien else 'MAL'}")
+    malos += [] if bien else ["bloque gdn_salida q"]
+    # atención causal del bloque: T2 tokens nuevos tras pos0 posiciones de caché (uno incompleto de 16 filas)
+    T2, pos0 = 7, 300
+    Kc = np.zeros((pos0 + T2 + 5, kv_dim), np.float16)
+    Vc = np.zeros((pos0 + T2 + 5, kv_dim), np.float16)
+    Kc[:pos0] = (rng.standard_normal((pos0, kv_dim)) * 0.5).astype(np.float16)
+    Vc[:pos0] = rng.standard_normal((pos0, kv_dim)).astype(np.float16)
+    qfb = rng.standard_normal(T2 * heads * 2 * hd).astype(F)
+    kkb, vvb = rng.standard_normal(T2 * kv_dim).astype(F), rng.standard_normal(T2 * kv_dim).astype(F)
+    dKb, dVb = V.subir(Kc.view(np.uint16)), V.subir(Vc.view(np.uint16))
+    dqq, dgg, datt = (V.subir(np.zeros(T2 * heads * hd, F)) for _ in range(3))
+    dynp = V.subir(np.array([pos0, pos0 + T2, T2, 0], np.int32))
+    Tg = 8  # rejilla para 8 tokens: el último bloque sobra y tiene que no hacer nada
+    lanzar(fn("dn_attn_prep_b"), heads + kvh,
+           [(P, V.subir(qfb)), (P, V.subir(qnw)), (P, V.subir(knw)), (P, V.subir(kkb)), (P, V.subir(vvb)), (P, dqq), (P, dgg), (P, dKb), (P, dVb),
+            (P, dynp), (I, heads), (I, kvh), (I, hd), (I, rope_n), (Fl, theta), (Fl, eps)], gy=Tg)
+    dq8 = xq(T2 * heads * hd)
+    lanzar(fn("dn_attn_pf"), kvh, [(P, dqq), (P, dKb), (P, dVb), (P, dgg), (P, datt), (P, dynp), (I, heads), (I, kvh), (I, hd), (I, group),
+                                   (P, dq8), (I, heads * hd)], gy=(group * Tg + 15) // 16)
+
+    def norm_rope_p(v, w, p_):
+        v = v.astype(np.float64)
+        v = v / np.sqrt((v ** 2).mean() + eps) * w
+        out = v.copy()
+        for i in range(rope_n // 2):
+            ang = p_ * float(theta) ** (-2.0 * i / rope_n)
+            c, s_ = np.cos(ang), np.sin(ang)
+            out[2 * i], out[2 * i + 1] = v[2 * i] * c - v[2 * i + 1] * s_, v[2 * i] * s_ + v[2 * i + 1] * c
+        return out
+    Kr = Kc.astype(np.float64)
+    Vr = Vc.astype(np.float64)
+    for t in range(T2):
+        for kh in range(kvh):
+            Kr[pos0 + t, kh * hd:(kh + 1) * hd] = norm_rope_p(kkb[t * kv_dim + kh * hd:t * kv_dim + (kh + 1) * hd], knw, pos0 + t).astype(np.float16)
+            Vr[pos0 + t, kh * hd:(kh + 1) * hd] = vvb[t * kv_dim + kh * hd:t * kv_dim + (kh + 1) * hd].astype(np.float16)
+    ref = np.zeros(T2 * heads * hd)
+    for t in range(T2):
+        for hq in range(heads):
+            base = t * heads * 2 * hd + hq * 2 * hd
+            q = norm_rope_p(qfb[base:base + hd], qnw, pos0 + t)
+            gt = qfb[base + hd:base + 2 * hd].astype(np.float64)
+            kh = hq // group
+            sc = Kr[:pos0 + t + 1, kh * hd:(kh + 1) * hd] @ q / np.sqrt(hd)
+            pp = np.exp(sc - sc.max())
+            pp /= pp.sum()
+            ref[(t * heads + hq) * hd:(t * heads + hq + 1) * hd] = (pp @ Vr[:pos0 + t + 1, kh * hd:(kh + 1) * hd]) / (1 + np.exp(-gt))
+    attb = V.bajar(datt, T2 * heads * hd)
+    comprobar(f"bloque dn_attn_prep_b + dn_attn_pf ({T2} tokens tras {pos0})", attb, ref.astype(F), 3e-3)
+    got = bajar_bytes(dq8, T2 * (heads * hd + heads * hd // 8))
+    nq = heads * hd + heads * hd // 8
+    bien = all(np.array_equal(got[t * nq:(t + 1) * nq], cuant(attb[t * heads * hd:(t + 1) * heads * hd])) for t in range(T2))
+    print(f"bloque dn_attn_pf cuantizada {'OK' if bien else 'MAL'}")
+    malos += [] if bien else ["bloque attn_pf q"]
+    kgot = bajar_bytes(dKb, Kc.size * 2).view(np.float16).reshape(Kc.shape)
+    comprobar("bloque dn_attn_prep_b filas K nuevas", kgot[pos0:pos0 + T2].astype(F), Kr[pos0:pos0 + T2].astype(F), 2e-3)
+    comprobar("bloque dn_attn_prep_b no escribe de más", kgot[pos0 + T2:].astype(F), np.zeros_like(kgot[pos0 + T2:], F), 0)
+    # última fila
+    src_ = rng.standard_normal(T2 * h).astype(F)
+    dult = V.subir(np.zeros(h, F))
+    lanzar(fn("dn_ultima"), h // 256, [(P, dult), (P, V.subir(src_)), (P, dynp), (I, h)])
+    comprobar("dn_ultima", V.bajar(dult, h), src_[(T2 - 1) * h:], 0)
+    # f32 por bloques (ssm_alpha/ssm_beta)
+    wf = rng.standard_normal((48, h)).astype(F)
+    xb = rng.standard_normal((T2, h)).astype(F)
+    dyf = V.subir(np.zeros(T2 * 48, F))
+    lanzar(fn("dn_mv_b"), 48, [(P, V.subir(wf)), (P, V.subir(xb)), (P, dyf), (I, 48), (I, h)], gy=T2)
+    comprobar("dn_mv_b", V.bajar(dyf, T2 * 48).reshape(T2, 48), (xb.astype(np.float64) @ wf.T.astype(np.float64)).astype(F), 1e-5)
     print("OK" if not malos else f"FALLOS: {malos}")
     sys.exit(1 if malos else 0)
 

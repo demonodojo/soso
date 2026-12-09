@@ -3059,6 +3059,74 @@ static int check_grafo(void)
         goto fin;
     }
     cp.grafo_vram_va = 0;
+    /* MMQ del prefill (`matmul_iq`): se carga detrás de la autoprueba 3D sin salirse del
+     * bloque de 2 MiB, y en el grafo lleva ntok, su memoria compartida y la rejilla 2D. */
+    {
+        static const struct gsp_sass_set *const isets[] = GSP_SASS_IQ_SETS;
+        const struct gsp_sass_set *is = gsp_sass_pick(isets, GSP_SASS_IQ_COUNT, GSP_FAM_AMPERE);
+        int j = iq_indice(GSP_DTYPE_IQ3_XXS);
+        const struct gsp_kernel *k;
+        const unsigned char *cb;
+
+        for (i = 0; is && i < GSP_IQ_NTIPOS; i++) {
+            char nombre[16];
+
+            snprintf(nombre, sizeof(nombre), "matmul_iq%s", gsp_iq_tipos[i].nombre + 9);
+            if (cargar_iq(&cp.matmul_iq[i], is, nombre, G16_SASS_VA + (uint64_t)i * G13_IQ_SLOT,
+                          G13_IQ_SLOT, GSP_MMQ_SMEM) != 0 ||
+                cp.matmul_iq[i].sass_va + G13_IQ_SLOT > GSP_VA_BASE + 0x200000ull ||
+                cp.matmul_iq[i].sass_va < GSP_VA_BASE + 0x104000ull) {
+                printf("FALLO: grafo — %s no carga o se sale de su hueco\n", nombre);
+                goto fin;
+            }
+            cp.matmul_iq[i].staged = 1;
+        }
+        cp.mmq_ok = 1;
+        cp.iq_tab_va = 0x8877665544000ull;
+        cp.grafo_n = 0;
+        cp.grafo_pb = 0;
+        cp.grafo_cerrado = 0;
+        cp.grafo_ult_k = 0;
+        if (gsp_compute_grafo_mmq(&cp, GSP_DTYPE_IQ3_XXS, 0x1000, 0x2000, 0x3000, 17408u, 5100u,
+                                  100u) == 0 ||
+            gsp_compute_grafo_mmq(&cp, 99u, 0x1000, 0x2000, 0x3000, 17408u, 5120u, 100u) == 0 ||
+            gsp_compute_grafo_mmq(&cp, GSP_DTYPE_IQ3_XXS, 0x1000, 0x2000, 0x3000, 17408u, 5120u,
+                                  0u) == 0) {
+            printf("FALLO: grafo — MMQ admite columnas no múltiplo de 256, un tipo sin kernel o 0 tokens\n");
+            goto fin;
+        }
+        if (gsp_compute_grafo_mmq(&cp, GSP_DTYPE_IQ3_XXS, 0x1000, 0x2000, 0x3000, 17408u, 5120u,
+                                  100u) != 0) {
+            printf("FALLO: grafo — MMQ no admite un 17408×5120 de 100 tokens\n");
+            goto fin;
+        }
+        k = &cp.matmul_iq[j];
+        cb = grafo + k->param_base;
+        q = (const GspQmdV02 *)(grafo + 0x400);
+        if (*(const uint64_t *)(cb + k->param_off[0]) != 0x1000 ||
+            *(const uint64_t *)(cb + k->param_off[1]) != 0x2000 ||
+            *(const uint32_t *)(cb + k->param_off[3]) != 17408u ||
+            *(const uint64_t *)(cb + k->param_off[5]) != 20ul * 98ul ||
+            *(const uint64_t *)(cb + k->param_off[6]) != cp.iq_tab_va ||
+            *(const int32_t *)(cb + k->param_off[7]) != 100 ||
+            qmd_get_bits(q->words, QMDV03_PROGRAM_ADDRESS_LOWER) != (uint32_t)k->sass_va ||
+            qmd_get_bits(q->words, QMDV03_CTA_RASTER_WIDTH) != 272u ||
+            qmd_get_bits(q->words, QMDV03_CTA_RASTER_HEIGHT) != 2u ||
+            qmd_get_bits(q->words, QMDV03_SHARED_MEMORY_SIZE) != ((GSP_MMQ_SMEM + 0xffu) & ~0xffu)) {
+            printf("FALLO: grafo — MMQ con parámetros, rejilla (%u×%u) o memoria compartida mal\n",
+                   (unsigned)qmd_get_bits(q->words, QMDV03_CTA_RASTER_WIDTH),
+                   (unsigned)qmd_get_bits(q->words, QMDV03_CTA_RASTER_HEIGHT));
+            goto fin;
+        }
+        cp.mmq_ok = 0;
+        if (gsp_compute_grafo_mmq(&cp, GSP_DTYPE_IQ3_XXS, 0x1000, 0x2000, 0x3000, 17408u, 5120u,
+                                  100u) == 0) {
+            printf("FALLO: grafo — MMQ sin los kernels cargados\n");
+            goto fin;
+        }
+    }
+    printf("OK: grafo de prefill — %u matmul_iq (MMQ) detrás de la autoprueba 3D, ntok, "
+           "rejilla 2D y memoria compartida en el QMD\n", GSP_IQ_NTIPOS);
     printf("OK: grafo de decode — %u kernels sin solaparse, banco 0 y QMD por área, "
            "parámetros de 4/8 B, sólo el último señaliza, pushbuffer de 12 palabras, "
            "QMD y banco 0 en la copia de VRAM\n",

@@ -1848,6 +1848,14 @@ int lx_nouveau_submit_grafo(unsigned op, unsigned a, unsigned b, unsigned c,
         r = gsp_compute_grafo_kernel(&g_compute, a, b, c, params, np);
         break;
     case 2:
+        if (np == 6u && params && params[3] <= 0xffffffffull && params[4] <= 0xffffffffull &&
+            params[5] <= 0xffffffffull && (a >> 8) == 2u) {
+            /* MMQ: `x` cuantizada de `params[5]` tokens. */
+            r = gsp_compute_grafo_mmq(&g_compute, a & 0xffu, params[0], params[1], params[2],
+                                      (unsigned)params[3], (unsigned)params[4],
+                                      (unsigned)params[5]);
+            break;
+        }
         if (np != 5u || !params || params[3] > 0xffffffffull || params[4] > 0xffffffffull) {
             return -1;
         }

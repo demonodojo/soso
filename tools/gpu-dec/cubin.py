@@ -13,7 +13,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "cuda-nvrtc
 REPO = pathlib.Path(__file__).resolve().parents[2]
 SRC = REPO / "lxdde/ports/nouveau/dec_nativo.cu"
 KERNELS = ["dn_rmsnorm", "dn_add", "dn_copiar", "dn_swiglu", "dn_gdn_conv", "dn_gdn_prep", "dn_gdn_salida", "dn_attn_prep",
-           "dn_attn_split", "dn_attn_combine"]
+           "dn_attn_split", "dn_attn_combine",
+           # prefill por bloques
+           "dn_gdn_conv_b", "dn_gdn_paso_b", "dn_attn_prep_b", "dn_attn_pf", "dn_ultima", "dn_mv_b"]
 ARCHS = [("sm_86", "dec_sm86", "GSP_FAM_AMPERE"), ("sm_120", "dec_sm120", "GSP_FAM_BLACKWELL")]
 
 

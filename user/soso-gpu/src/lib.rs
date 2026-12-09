@@ -1364,6 +1364,22 @@ impl GpuDispatch for SysGpu {
         self.dec_bajar_estado(capas)
     }
 
+    fn decode_leer_estado(&mut self, capas: &mut [soso_llm_core::gpu::EstadoCapaDec<'_>]) -> Result<(), ()> {
+        self.dec_leer_estado(capas, false)
+    }
+
+    fn decode_prefill_max(&self) -> usize {
+        self.dec_prefill_max()
+    }
+
+    fn decode_prefill(&mut self, embeds: &[f32], n: usize, pos: usize, logits: &mut [f32]) -> Result<bool, ()> {
+        self.dec_prefill(embeds, n, pos, logits)
+    }
+
+    fn decode_kv_leer(&mut self, desde: usize, hasta: usize, out: &mut Vec<u16>) -> Result<(), ()> {
+        self.dec_kv_leer(desde, hasta, out)
+    }
+
     fn gdn_paso_residente(
         &mut self,
         id: u64,

@@ -35,7 +35,12 @@
  * hasta la autoprueba 3D (+0x100000). */
 #define G15_SASS_VA   (GSP_VA_BASE + 0xC0000ull)
 #define G15_SASS_FIN  (GSP_VA_BASE + 0x100000ull)
-#define GSP_DEC_NK    10u
+/* VRAM: los ocho `matmul_iq<id>` (MMQ por mosaicos del prefill), uno cada G13_IQ_SLOT,
+ * detrás de la autoprueba 3D (+0x100000, 16 KiB). Acaba en +0x150000. */
+#define G16_SASS_VA   (GSP_VA_BASE + 0x110000ull)
+/* Memoria compartida de `matmul_iq` (MMQ_SMEM en matvec_iq_nativo.cu). */
+#define GSP_MMQ_SMEM  (64u * 8u * 32u + 64u * 8u * 16u + 64u * (8u * 32u + 16u) + 64u * (8u * 8u + 8u))
+#define GSP_DEC_NK    16u
 /* Ids de kernel de un grafo (`gsp_compute_grafo_kernel`): 0 = gdn_paso, 1.. = los de
  * dec_nativo.cu en el orden de tools/gpu-dec/cubin.py (KERNELS). */
 #define GSP_GK_GDN_PASO 0u
@@ -255,6 +260,10 @@ struct gsp_compute {
      * cosas esos tipos no se ofrecen y el modelo los multiplica en CPU. */
     struct gsp_kernel matvec_iq[GSP_IQ_NTIPOS];
     int iq_ok;
+    /* `matmul_iq` (MMQ, prefill por bloques del grafo), mismo orden; `mmq_ok` si están
+     * todos. Sin ellos el grafo de prefill se declina. */
+    struct gsp_kernel matmul_iq[GSP_IQ_NTIPOS];
+    int mmq_ok;
     uint64_t iq_tab_va;
     struct gsp_dma_buf data;   /* cbank0 + x + y + semáforo, en sysmem */
     uint64_t data_va;
@@ -479,6 +488,11 @@ int gsp_compute_grafo_kernel(struct gsp_compute *cp, unsigned kid, unsigned gx, 
  * escrita por el kernel que la produce); sólo con los `matvec_iq` (MMVQ). */
 int gsp_compute_grafo_matvec(struct gsp_compute *cp, unsigned dtype, int xq, uint64_t w_va,
                              uint64_t x_va, uint64_t y_va, unsigned rows, unsigned cols);
+/* Matmul MMQ de `ntok` vectores ya cuantizados (x: ntok × (int8[cols] + f32[cols/32]),
+ * y: ntok × rows f32) en el grafo. Sólo tipos de `matvec_iq`. */
+int gsp_compute_grafo_mmq(struct gsp_compute *cp, unsigned dtype, uint64_t w_va,
+                          uint64_t x_va, uint64_t y_va, unsigned rows, unsigned cols,
+                          unsigned ntok);
 int gsp_compute_grafo_cerrar(struct gsp_compute *cp);
 int gsp_compute_grafo_lanzar(struct gsp_compute *cp, unsigned in_bytes, unsigned out_off,
                              unsigned out_bytes);

@@ -26,6 +26,18 @@ const K_GDN_SALIDA: u8 = 7;
 const K_ATTN_PREP: u8 = 8;
 const K_ATTN_SPLIT: u8 = 9;
 const K_ATTN_COMBINE: u8 = 10;
+// Prefill por bloques.
+const K_GDN_CONV_B: u8 = 11;
+const K_GDN_PASO_B: u8 = 12;
+const K_ATTN_PREP_B: u8 = 13;
+const K_ATTN_PF: u8 = 14;
+const K_ULTIMA: u8 = 15;
+const K_MV_B: u8 = 16;
+
+/// Tokens por lanzamiento del grafo de prefill (el mosaico de `matmul_iq` es de 64).
+pub(crate) const PF_T: usize = 64;
+/// Dtypes de soso que lleva `matmul_iq` (los de `matvec_iq`).
+const MMQ_DTYPES: [u8; 8] = [2, 3, 7, 8, 9, 10, 11, 12];
 
 /// Posiciones por trozo de la atención partida, y tope de trozos (`AP_*` del kernel admite hasta 16
 /// consultas por grupo).
@@ -65,8 +77,19 @@ struct CapaN {
     n_conv: usize,
 }
 
+/// El grafo de prefill: `PF_T` tokens por `GRAFL` sobre los mismos pesos, estados y KV que el de decode. El driver tiene un grafo
+/// cada vez: se manda el que toque (`DecNativo::cargado`), y reenviarlo son unos milisegundos.
+struct PfNativo {
+    cmds: Vec<Vec<u8>>,
+    off_dyn: usize,
+    off_logits: usize,
+}
+
 pub(crate) struct DecNativo {
     capas: Vec<CapaN>,
+    pf: Option<PfNativo>,
+    /// Qué grafo tiene el driver: 0 = el de decode, 1 = el de prefill.
+    cargado: u8,
     /// Búferes propios (no los pesos, que son de `resident`).
     propios: Vec<u64>,
     cap: usize,
@@ -167,6 +190,16 @@ impl Grafo {
             _ => self.op(1, dtype, 1, 1, &[P::B(w, 0), x, y, i(rows), i(cols)]),
         }
     }
+}
+
+/// Desplazamientos de las constantes de una capa en el búfer de constantes.
+struct OffC {
+    attn: usize,
+    ffn: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
 }
 
 fn al(n: usize) -> usize {
@@ -340,14 +373,6 @@ impl SysGpu {
             }
             o
         };
-        struct OffC {
-            attn: usize,
-            ffn: usize,
-            a: usize,
-            b: usize,
-            c: usize,
-            d: usize,
-        }
         let mut offs = Vec::with_capacity(plan.capas.len());
         for c in &plan.capas {
             let attn = poner(&c.norma_attn);
@@ -591,10 +616,23 @@ impl SysGpu {
         if gr.total > 1536 {
             return Err("demasiados lanzamientos para el grafo");
         }
+        // El de prefill antes que el de decode: se manda para que el driver lo valide, y luego se deja cargado el de decode.
+        let pf = match self.pf_construir(plan, &pesos, &offs, &capas, b_cst, lm, off_final) {
+            Ok(pf) => {
+                libsoso::println!("[decode GPU] grafo de prefill: {} tokens por lanzamiento", PF_T);
+                Some(pf)
+            }
+            Err(motivo) => {
+                libsoso::println!("[decode GPU] sin grafo de prefill: {motivo}");
+                None
+            }
+        };
         enviar(&gr.cmds).map_err(|_| "el driver rechazó el grafo")?;
         let propios = self.dec_parcial.take().unwrap_or_default();
         Ok(DecNativo {
             capas,
+            pf,
+            cargado: 0,
             propios,
             cap,
             h,
@@ -608,6 +646,313 @@ impl SysGpu {
             salida: Vec::new(),
             sesion: false,
         })
+    }
+
+    /// El grafo de prefill (`PF_T` tokens por lanzamiento). Usa los pesos, constantes, estados GDN y KV del de decode; sus intermedios van
+    /// en un búfer propio. Se manda una vez aquí para que el driver lo valide (y se deja el de decode cargado después).
+    #[allow(clippy::too_many_arguments)]
+    fn pf_construir(
+        &mut self,
+        plan: &DecodePlan,
+        pesos: &[Vec<(u64, u8)>],
+        offs: &[OffC],
+        capas: &[CapaN],
+        b_cst: u64,
+        lm: (u64, u8),
+        off_final: usize,
+    ) -> Result<PfNativo, &'static str> {
+        let t = PF_T;
+        let h = plan.h;
+        let eps = plan.eps;
+        {
+            let mut buf = [0u8; 8];
+            let n = sys::getenv("SOSO_PREFILL_GPU", &mut buf);
+            if n > 0 && buf[0] == b'0' {
+                return Err("SOSO_PREFILL_GPU=0");
+            }
+        }
+        if h % 256 != 0 {
+            return Err("hidden no es múltiplo de 256");
+        }
+        // Formas y tamaños máximos de los intermedios (por token).
+        let (mut qkv_max, mut v_max, mut nv_max, mut ffn_max, mut att_max, mut kv_max) = (0, 0, 0, 0, 0, 0);
+        for c in &plan.capas {
+            ffn_max = ffn_max.max(c.moe.ffn);
+            if c.moe.ffn % 256 != 0 {
+                return Err("ffn no es múltiplo de 256");
+            }
+            if let Some(g) = &c.gdn {
+                if g.kernel > 4 || g.kernel < 1 || (g.n_v * g.d) % 256 != 0 {
+                    return Err("GDN con forma no soportada");
+                }
+                qkv_max = qkv_max.max((2 * g.n_k + g.n_v) * g.d + 2 * g.n_v);
+                v_max = v_max.max(g.n_v * g.d);
+                nv_max = nv_max.max(g.n_v);
+            } else if let Some(a) = &c.gated {
+                if (a.heads * a.hd) % 256 != 0 {
+                    return Err("atención con forma no soportada");
+                }
+                qkv_max = qkv_max.max(2 * a.heads * a.hd);
+                att_max = att_max.max(a.heads * a.hd);
+                kv_max = kv_max.max(a.kv_heads * a.hd);
+            }
+        }
+        // Cada matriz por MMQ (cuantizada) o por `dn_mv_b` (f32).
+        for w in pesos.iter().flatten() {
+            if w.1 != 0 && !MMQ_DTYPES.contains(&w.1) {
+                return Err("un peso de un tipo sin matmul_iq");
+            }
+        }
+        let mut o = 0usize;
+        let mut sitio = |n_f32: usize| -> usize {
+            let r = o;
+            o += al(n_f32 * 4);
+            r
+        };
+        let s_hid = sitio(t * h);
+        let s_xn = sitio(t * h);
+        let s_y = sitio(t * h);
+        let s_qkv = sitio(t * qkv_max);
+        let s_z = sitio(t * v_max.max(att_max));
+        let s_braw = sitio(t * nv_max.max(1));
+        let s_araw = sitio(t * nv_max.max(1));
+        let s_up = sitio(t * qkv_max);
+        let s_o = sitio(t * v_max.max(att_max));
+        let s_kk = sitio(t * kv_max.max(1));
+        let s_vv = sitio(t * kv_max.max(1));
+        let s_q = sitio(t * att_max.max(1));
+        let s_gate = sitio(t * att_max.max(1));
+        let s_att = sitio(t * att_max.max(1));
+        let s_g1 = sitio(t * ffn_max);
+        let s_u1 = sitio(t * ffn_max);
+        let xq_max = h.max(v_max).max(att_max).max(ffn_max);
+        let s_xq = sitio(t * (xq_max + xq_max / 8).div_ceil(4));
+        let fila_q = (h + h / 8) / 4; // la `x` cuantizada de un token de `h`, en f32
+        let s_ult = sitio(fila_q.max(h));
+        drop(sitio);
+        // Ventana de E/S: T embeddings · dyn · logits del último token.
+        let off_dyn = al(t * h * 4);
+        let off_logits = al(off_dyn + 256);
+        if off_logits + plan.vocab * 4 > IO_MAX {
+            return Err("los logits no caben en la ventana de E/S");
+        }
+        let mut p = self.dec_parcial.take().unwrap_or_default();
+        let b_s = self.vram_propio(&mut p, o);
+        self.dec_parcial = Some(p);
+        let b_s = b_s.map_err(|_| "sin VRAM para los intermedios del prefill")?;
+
+        let s = |off: usize| P::B(b_s, off);
+        let k = |off: usize| P::B(b_cst, off);
+        let dyn_ = P::Io(off_dyn);
+        let mut gr = Grafo::nuevo();
+        gr.omitir = 0;
+        // `x` en f32 (para los pesos f32) y la misma cuantizada (para MMQ): y = W·x de los T tokens.
+        let mm = |gr: &mut Grafo, w: (u64, u8), x: P, y: P, rows: usize, cols: usize| {
+            if w.1 == 0 {
+                gr.op(0, K_MV_B, rows, t, &[P::B(w.0, 0), x, y, i(rows), i(cols)]);
+            } else {
+                gr.op(3, w.1, 1, 1, &[P::B(w.0, 0), s(s_xq), y, i(rows), i(cols), i(t)]);
+            }
+        };
+        let rms = |gr: &mut Grafo, w: P, a: P| gr.op(0, K_RMSNORM, 1, t, &[s(s_hid), w, s(s_xn), i(h), f(eps), s(s_xq), a]);
+        gr.op(0, K_COPIAR, (t * h).div_ceil(256), 1, &[s(s_hid), P::Io(0), i(t * h)]);
+        for (ci, c) in plan.capas.iter().enumerate() {
+            let w = &pesos[ci];
+            let oc = &offs[ci];
+            let cn = &capas[ci];
+            rms(&mut gr, k(oc.attn), if ci == 0 { i(0) } else { s(s_y) });
+            if let Some(g) = &c.gdn {
+                let (n_k, n_v, d) = (g.n_k, g.n_v, g.d);
+                let qkv = (2 * n_k + n_v) * d;
+                let up_paso = qkv + 2 * n_v;
+                mm(&mut gr, w[0], s(s_xn), s(s_qkv), qkv, h);
+                mm(&mut gr, w[1], s(s_xn), s(s_z), n_v * d, h);
+                mm(&mut gr, w[6], s(s_xn), s(s_braw), n_v, h);
+                mm(&mut gr, w[7], s(s_xn), s(s_araw), n_v, h);
+                gr.op(
+                    0,
+                    K_GDN_CONV_B,
+                    qkv.div_ceil(256),
+                    1,
+                    &[P::B(cn.conv, 0), s(s_qkv), k(oc.c), s(s_up), i(qkv), i(g.kernel), dyn_, i(up_paso)],
+                );
+                gr.op(
+                    0,
+                    K_GDN_PREP,
+                    2 * n_k + 1,
+                    t,
+                    &[s(s_up), s(s_araw), s(s_braw), k(oc.a), k(oc.b), i(n_k), i(n_v), i(d), f(eps)],
+                );
+                gr.op(0, K_GDN_PASO_B, n_v, 1, &[P::B(cn.est, 0), s(s_up), s(s_o), i(n_k), i(n_v), dyn_, i(up_paso)]);
+                gr.op(0, K_GDN_SALIDA, n_v, t, &[s(s_o), s(s_z), k(oc.d), i(d), f(eps), s(s_xq), i(n_v * d)]);
+                mm(&mut gr, w[2], s(s_o), s(s_y), h, n_v * d);
+            } else {
+                let a = c.gated.as_ref().unwrap();
+                let (heads, kvh, hd) = (a.heads, a.kv_heads, a.hd);
+                let kd = kvh * hd;
+                let group = heads / kvh;
+                mm(&mut gr, w[0], s(s_xn), s(s_qkv), 2 * heads * hd, h);
+                mm(&mut gr, w[1], s(s_xn), s(s_kk), kd, h);
+                mm(&mut gr, w[2], s(s_xn), s(s_vv), kd, h);
+                gr.op(
+                    0,
+                    K_ATTN_PREP_B,
+                    heads + kvh,
+                    t,
+                    &[
+                        s(s_qkv),
+                        k(oc.a),
+                        k(oc.b),
+                        s(s_kk),
+                        s(s_vv),
+                        s(s_q),
+                        s(s_gate),
+                        P::B(cn.kc, 0),
+                        P::B(cn.vc, 0),
+                        dyn_,
+                        i(heads),
+                        i(kvh),
+                        i(hd),
+                        i(a.rope_n),
+                        f(a.theta),
+                        f(eps),
+                    ],
+                );
+                gr.op(
+                    0,
+                    K_ATTN_PF,
+                    kvh,
+                    (group * t).div_ceil(16),
+                    &[s(s_q), P::B(cn.kc, 0), P::B(cn.vc, 0), s(s_gate), s(s_att), dyn_, i(heads), i(kvh), i(hd), i(group), s(s_xq), i(heads * hd)],
+                );
+                mm(&mut gr, w[3], s(s_att), s(s_y), h, heads * hd);
+            }
+            let nm = c.mats.len();
+            let ffn = c.moe.ffn;
+            rms(&mut gr, k(oc.ffn), s(s_y));
+            mm(&mut gr, w[nm], s(s_xn), s(s_g1), ffn, h);
+            mm(&mut gr, w[nm + 1], s(s_xn), s(s_u1), ffn, h);
+            gr.op(0, K_SWIGLU, ffn.div_ceil(256), t, &[s(s_u1), s(s_g1), i(ffn), s(s_xq)]);
+            mm(&mut gr, w[nm + 2], s(s_u1), s(s_y), h, ffn);
+        }
+        // Norma final de los T tokens y lm_head sólo del último de verdad.
+        rms(&mut gr, k(off_final), s(s_y));
+        if lm.1 != 0 {
+            gr.op(0, K_ULTIMA, fila_q.div_ceil(256), 1, &[s(s_ult), s(s_xq), dyn_, i(fila_q)]);
+            gr.op(2, lm.1, 1, 1, &[P::B(lm.0, 0), s(s_ult), P::Io(off_logits), i(plan.vocab), i(h)]);
+        } else {
+            gr.op(0, K_ULTIMA, h.div_ceil(256), 1, &[s(s_ult), s(s_xn), dyn_, i(h)]);
+            gr.op(1, 0, 1, 1, &[P::B(lm.0, 0), s(s_ult), P::Io(off_logits), i(plan.vocab), i(h)]);
+        }
+        gr.cerrar_cmd();
+        if gr.total > 1536 {
+            return Err("demasiados lanzamientos para el grafo de prefill");
+        }
+        if enviar(&gr.cmds).is_err() {
+            return Err("el driver rechazó el grafo de prefill (¿kernel o driver sin MMQ?)");
+        }
+        Ok(PfNativo { cmds: gr.cmds, off_dyn, off_logits })
+    }
+
+    /// Prefill de `n ≤ PF_T` tokens (sus filas de embedding seguidas en `embeds`) en las posiciones `pos..pos + n`, con la sesión de
+    /// decode abierta: avanza los estados GDN y escribe el KV en la VRAM, y deja en `logits` los del último. `Ok(false)` = no se hizo
+    /// (no hay grafo de prefill o el driver lo rechazó antes de lanzar: nada ha cambiado); `Err` = se lanzó y falló (no hay estado bueno).
+    pub(crate) fn dec_prefill(&mut self, embeds: &[f32], n: usize, pos: usize, logits: &mut [f32]) -> Result<bool, ()> {
+        let Some(d) = self.dec.as_mut() else {
+            return Ok(false);
+        };
+        let Some(pf) = d.pf.as_ref() else {
+            return Ok(false);
+        };
+        if !d.sesion || n == 0 || n > PF_T || pos + n > d.cap || embeds.len() != n * d.h || logits.len() < d.vocab {
+            return Ok(false);
+        }
+        let mut marcas = [0u64; 5];
+        marcas[0] = libsoso::ciclos();
+        if d.cargado != 1 {
+            if enviar(&pf.cmds).is_err() {
+                // Sin grafo de prefill a partir de aquí; el de decode, de vuelta (el driver vació el suyo al empezar este).
+                d.pf = None;
+                d.cargado = 0;
+                if enviar(&d.cmds).is_err() {
+                    return Err(());
+                }
+                return Ok(false);
+            }
+            d.cargado = 1;
+        }
+        let n_in = pf.off_dyn + 16;
+        let out_len = d.vocab * 4;
+        d.salida.resize(out_len, 0);
+        let e = &mut d.entrada;
+        e.clear();
+        e.extend_from_slice(b"GRAFL");
+        e.extend_from_slice(&(n_in as u32).to_le_bytes());
+        e.extend_from_slice(&(d.salida.as_mut_ptr() as u64).to_le_bytes());
+        e.extend_from_slice(&(pf.off_logits as u32).to_le_bytes());
+        e.extend_from_slice(&(out_len as u32).to_le_bytes());
+        e.extend_from_slice(unsafe { core::slice::from_raw_parts(embeds.as_ptr().cast::<u8>(), embeds.len() * 4) });
+        // Las filas que sobran, a cero (se calculan y no se usan: mejor números que lo que hubiera en la ventana).
+        e.resize(25 + pf.off_dyn, 0);
+        for v in [pos as i32, (pos + n) as i32, n as i32, 0] {
+            e.extend_from_slice(&v.to_le_bytes());
+        }
+        marcas[1] = libsoso::ciclos();
+        let mut rc = sys::gpu_submit(&d.entrada);
+        if rc == -(abi::EINVAL as i64) {
+            // Otro proceso pisó el grafo: se vuelve a mandar y se reintenta.
+            if enviar(&pf.cmds).is_err() {
+                d.cargado = 0;
+                return Ok(false);
+            }
+            rc = sys::gpu_submit(&d.entrada);
+        }
+        marcas[3] = libsoso::ciclos();
+        if rc < 0 {
+            d.cargado = 0;
+            return Err(());
+        }
+        for (j, dst) in logits[..d.vocab].iter_mut().enumerate() {
+            let b = &d.salida[4 * j..4 * j + 4];
+            *dst = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        self.calls += 1;
+        self.on_gpu = true;
+        if perfil::activo() {
+            marcas[2] = marcas[1];
+            marcas[4] = libsoso::ciclos();
+            perfil::anotar_n(0x7e, n, d.h, n, marcas);
+        }
+        Ok(true)
+    }
+
+    /// Las filas K/V `desde..hasta` de las capas de atención, de la caché de la VRAM, en orden de capa y `[k..., v...]` (f16) cada una.
+    pub(crate) fn dec_kv_leer(&mut self, desde: usize, hasta: usize, out: &mut Vec<u16>) -> Result<(), ()> {
+        let Some(d) = self.dec.as_ref() else {
+            return Err(());
+        };
+        if hasta > d.cap || desde > hasta {
+            return Err(());
+        }
+        out.clear();
+        for c in d.capas.iter().filter(|c| c.kd > 0) {
+            for b in [c.kc, c.vc] {
+                let n = (hasta - desde) * c.kd;
+                let at = out.len();
+                out.resize(at + n, 0);
+                if n > 0
+                    && sys::gpu_read_at(b, out[at..].as_mut_ptr() as u64, (n * 2) as u64, (desde * c.kd * 2) as u64) < 0
+                {
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ¿Hay grafo de prefill? Tokens por lanzamiento (0 = no).
+    pub(crate) fn dec_prefill_max(&self) -> usize {
+        self.dec.as_ref().and_then(|d| d.pf.as_ref()).map_or(0, |_| PF_T)
     }
 
     pub(crate) fn dec_subir_estado(&mut self, estados: &mut [EstadoCapaDec<'_>], pos: usize) -> Result<(), ()> {
@@ -679,6 +1024,13 @@ impl SysGpu {
             e.extend_from_slice(&v.to_le_bytes());
         }
         marcas[1] = libsoso::ciclos();
+        if d.cargado != 0 {
+            // El driver tiene el grafo de prefill: el de decode, de vuelta.
+            d.cargado = 0;
+            if enviar(&d.cmds).is_err() {
+                return Ok(false);
+            }
+        }
         let mut rc = sys::gpu_submit(&d.entrada);
         if rc == -(abi::EINVAL as i64) {
             // Otro proceso pisó el grafo (sólo hay uno en el sistema): se vuelve a mandar y se reintenta.
@@ -715,11 +1067,19 @@ impl SysGpu {
     }
 
     pub(crate) fn dec_bajar_estado(&mut self, estados: &mut [EstadoCapaDec<'_>]) -> Result<(), ()> {
+        self.dec_leer_estado(estados, true)
+    }
+
+    /// Baja el estado GDN al host; con `cerrar`, además se acaba la sesión (sin él la GPU sigue con el suyo, que es el mismo).
+    pub(crate) fn dec_leer_estado(&mut self, estados: &mut [EstadoCapaDec<'_>], cerrar: bool) -> Result<(), ()> {
         let Some(d) = self.dec.as_mut() else {
             return Ok(());
         };
-        if !core::mem::take(&mut d.sesion) {
+        if !d.sesion {
             return Ok(());
+        }
+        if cerrar {
+            d.sesion = false;
         }
         if estados.len() != d.capas.len() {
             return Err(());

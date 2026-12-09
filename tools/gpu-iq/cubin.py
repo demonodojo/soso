@@ -152,12 +152,17 @@ def main():
             continue
         out = REPO / "target/iq-sass" / arch
         out.mkdir(parents=True, exist_ok=True)
+        # Dos kernels por tipo, cada uno en su cubin (el emisor lee el único `.text`): el matvec (MMVQ) y el matmul
+        # por mosaicos del prefill (MMQ). El otro se compila como función `__device__` sin usar, que desaparece.
         for dt in DTYPES:
-            data = cubin(lib, arch, texto, dt)
-            comprobar(f"{arch}/{dt}", data)
-            (out / f"matvec_iq{dt}.cubin").write_bytes(data)
+            for k, otro in (("matvec_iq", "matmul_iq"), ("matmul_iq", "matvec_iq")):
+                solo = texto.replace(f'extern "C" __global__ void {otro}(', f'static __device__ void {otro}(')
+                data = cubin(lib, arch, solo, dt)
+                comprobar(f"{arch}/{k}{dt}", data)
+                (out / f"{k}{dt}.cubin").write_bytes(data)
         subprocess.run([sys.executable, str(REPO / "scripts/l6-g4f-emit-sass.py"), str(out), arch, tag, fam,
-                        str(NOUV / f"sass_{tag}.c")] + [f"matvec_iq{dt}:matvec_iq{dt}" for dt in DTYPES], check=True)
+                        str(NOUV / f"sass_{tag}.c")] + [f"matvec_iq{dt}:matvec_iq{dt}" for dt in DTYPES]
+                       + [f"matmul_iq{dt}:matmul_iq{dt}" for dt in DTYPES], check=True)
         hechos.append(tag)
     with open(NOUV / "sass_iq.h", "w") as f:
         f.write("/* Generado por tools/gpu-iq/cubin.py — NO EDITAR.\n"

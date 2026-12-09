@@ -609,7 +609,7 @@ pub fn buffer_len(handle: u64) -> Result<u64, i64> {
         .ok_or(abi::EINVAL)
 }
 
-pub fn map_to_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
+pub fn map_to_user(handle: u64, user_ptr: u64, len: u64, off: u64) -> Result<u64, i64> {
     let g = gpu().lock();
     require_buffer_owner(&g, handle)?;
     let buf = g
@@ -621,7 +621,7 @@ pub fn map_to_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
     // llamante, y contestarle con los bytes que había dejaba al userspace con
     // media matriz y ninguna pista: el `min()` de antes convertía un handle
     // equivocado o un búfer que se quedó pequeño en un resultado creíble.
-    if len > buf.len() as u64 {
+    if off.checked_add(len).is_none_or(|fin| fin > buf.len() as u64) {
         return Err(abi::EINVAL);
     }
     if let Some(va) = buf.device_va() {
@@ -629,37 +629,45 @@ pub fn map_to_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
         // batería `soso-gpu-prueba` lo necesita para releer lo subido y el RT
         // del clear 3D; antes era ENOSYS y no había forma de mirar la VRAM.
         drop(g);
-        return bajar_de_vram(va, user_ptr, len as usize);
+        return bajar_de_vram(va, off, user_ptr, len as usize);
     }
-    let n = len as usize;
+    let (o, n) = (off as usize, len as usize);
     crate::task::with_current(|p| {
         let space = p.space.as_ref().ok_or(abi::EFAULT)?;
-        space.write(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[..n]).ok_or(abi::EFAULT)?;
+        space.write(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[o..o + n]).ok_or(abi::EFAULT)?;
         Ok(0)
     })
 }
 
 #[cfg(feature = "lxdde")]
-fn bajar_de_vram(va: u64, user_ptr: u64, n: usize) -> Result<u64, i64> {
-    let mut tmp = alloc::vec![0u8; core::cmp::min(n, TROZO_SUBIDA)];
-    let mut off = 0usize;
-    while off < n {
-        let c = core::cmp::min(TROZO_SUBIDA, n - off);
-        crate::lxdde::device_buf_download_at(va, off as u64, &mut tmp[..c])
+fn bajar_de_vram(va: u64, desde: u64, user_ptr: u64, n: usize) -> Result<u64, i64> {
+    // El driver baja desde la VA base del búfer y con el desplazamiento alineado a
+    // página: se empieza en la página de `desde` y se descarta lo que sobra.
+    let inicio = desde & !4095;
+    let mut salto = (desde - inicio) as usize;
+    let total = salto + n;
+    let mut tmp = alloc::vec![0u8; core::cmp::min(total, TROZO_SUBIDA)];
+    let (mut off, mut hecho) = (0usize, 0usize);
+    while off < total {
+        let c = core::cmp::min(TROZO_SUBIDA, total - off);
+        crate::lxdde::device_buf_download_at(va, inicio + off as u64, &mut tmp[..c])
             .map_err(|()| gpu_eio(line!()))?;
+        let util = &tmp[salto..c];
         crate::task::with_current(|p| {
             let space = p.space.as_ref().ok_or(abi::EFAULT)?;
             space
-                .write(user_ptr + off as u64, &tmp[..c])
+                .write(user_ptr + hecho as u64, util)
                 .ok_or(abi::EFAULT)
         })?;
+        hecho += util.len();
+        salto = 0;
         off += c;
     }
     Ok(0)
 }
 
 #[cfg(not(feature = "lxdde"))]
-fn bajar_de_vram(_va: u64, _user_ptr: u64, _n: usize) -> Result<u64, i64> {
+fn bajar_de_vram(_va: u64, _desde: u64, _user_ptr: u64, _n: usize) -> Result<u64, i64> {
     Err(abi::ENOSYS)
 }
 
@@ -1279,7 +1287,9 @@ const MATVQ_MAX_FILAS: usize = 32768;
 ///   kernels del decode.
 /// - `b"GRAFA"` + u16 n + n × (u8 tipo + u8 id + u8 np + u8 0 + u32 gx + u32 gy + np × (u8 etiqueta + u64
 ///   valor + u32 desplazamiento)) — añade lanzamientos. Tipo 0 = kernel (`id` = `GSP_GK_*`), 1 = matvec
-///   (`id` = dtype de soso, 0 = f32; parámetros w, x, y, filas, columnas). Etiqueta 0 = inmediato, 1 =
+///   (`id` = dtype de soso, 0 = f32; parámetros w, x, y, filas, columnas), 2 = matvec con `x` ya
+///   cuantizada (int8[cols] + f32[cols/32]), 3 = matmul MMQ del prefill (w, x cuantizada de `ntok`
+///   tokens seguidos, y = ntok × filas, filas, columnas, ntok). Etiqueta 0 = inmediato, 1 =
 ///   búfer (VA + desplazamiento), 2 = ventana de E/S del grafo (+ desplazamiento).
 /// - `b"GRAFC"` — cierra el grafo (el último lanzamiento señaliza).
 /// - `b"GRAFL"` + u32 n_in + u64 out_ptr + u32 out_off + u32 out_len + n_in bytes — copia la entrada
@@ -2611,6 +2621,19 @@ fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> R
                     }
                     let a = if tipo == 2 { id | 0x100 } else { id };
                     nvidia_compute::grafo(2, a, 0, 0, &p[..5], &mut nada)
+                } else if tipo == 3 {
+                    // matmul MMQ (prefill): w, x cuantizada de `ntok` tokens, y, filas, columnas, ntok.
+                    if np != 6 || id == 0 {
+                        return Err(abi::EINVAL);
+                    }
+                    let (filas, cols, ntok) = (p[3] as usize, p[4] as usize, p[5] as usize);
+                    let rb = sosomodel::dequant::row_bytes(id as u8, cols).ok_or(abi::EINVAL)?;
+                    let x_bytes = ntok.checked_mul(cols + cols / 32 * 4).ok_or(abi::EINVAL)?;
+                    let y_bytes = ntok.checked_mul(filas).and_then(|v| v.checked_mul(4)).ok_or(abi::EINVAL)?;
+                    if ntok == 0 || filas.checked_mul(rb).ok_or(abi::EINVAL)? > cap[0] || x_bytes > cap[1] || y_bytes > cap[2] {
+                        return Err(abi::EINVAL);
+                    }
+                    nvidia_compute::grafo(2, id | 0x200, 0, 0, &p[..6], &mut nada)
                 } else if tipo == 0 {
                     nvidia_compute::grafo(1, id, gx, gy, &p[..np], &mut nada)
                 } else {

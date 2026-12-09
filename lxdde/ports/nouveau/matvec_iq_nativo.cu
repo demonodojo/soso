@@ -450,3 +450,210 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
         }
     }
 }
+
+/* ---------------------------------------------------------------------------------------------------------
+ * matmul_iq: Y = W·Xᵀ para muchos tokens a la vez (el prefill), al estilo MMQ de llama.cpp (mmq.cuh).
+ *
+ * El matvec de varios vectores de arriba decodifica cada unidad de pesos una vez y la multiplica por hasta 8
+ * vectores leídos de memoria compartida: por cada dp4a hay casi una carga, y con 8 tokens ya va limitado por
+ * cálculo (en la ROG, 17408×5120 con 216 tokens tardaba 17 ms: 2 TFLOPS). Aquí cada CTA hace un mosaico de
+ * 64 filas × 64 tokens, y cada hilo 4 filas × 4 tokens: por cada unidad de 32 columnas, 16 cargas de memoria
+ * compartida dan para 128 dp4a.
+ *
+ * `x` llega ya cuantizada, como en `matvec_xq`, pero con `ntok` vectores seguidos: el del token t empieza en
+ * t·(cols + cols/8) (int8[cols] y una escala f32 por cada 32). Así la escriben los kernels del grafo de
+ * prefill (dec_nativo.cu). `y[t·rows + r]`.
+ *
+ * Rejilla: (ceil(rows/64), ceil(ntok/64)), 256 hilos. Memoria compartida (MMQ_SMEM bytes, la pone el driver):
+ *   WQ  64 filas × 8 unidades × 32 B        pesos de un paso de K (256 columnas) ya decodificados a int8
+ *   WF  64 × 8 × float4                     sus factores (f[0], f[1], f[2])
+ *   XQ  64 tokens × (8 × 32 B + 16)         x del paso; el relleno de 16 B evita conflictos de banco
+ *   XF  64 tokens × (8 × float2 + 8 B)      escala de x y escala × Σx (para el mínimo de Q4_K/Q5_K)
+ * Cada hilo lleva las filas ty, ty+16, ty+32, ty+48 y los tokens tx, tx+16, tx+32, tx+48 (ty = tid/16,
+ * tx = tid%16): en cada grupo de 8 lanes las cargas de pesos son de la misma dirección (difusión) y las de
+ * `x` caen en bancos distintos. */
+#define MMQ_F 64
+#define MMQ_U 8
+#define MMQ_WQ 0u
+#define MMQ_WF (MMQ_WQ + MMQ_F * MMQ_U * 32u)
+#define MMQ_XQ (MMQ_WF + MMQ_F * MMQ_U * 16u)
+#define MMQ_XQ_PASO (MMQ_U * 32u + 16u)
+#define MMQ_XF (MMQ_XQ + MMQ_F * MMQ_XQ_PASO)
+#define MMQ_XF_PASO (MMQ_U * 8u + 8u)
+#define MMQ_SMEM (MMQ_XF + MMQ_F * MMQ_XF_PASO)
+
+__device__ __forceinline__ void sh_st_v4(unsigned a, unsigned x, unsigned y, unsigned z, unsigned w)
+{
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" :: "r"(a), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
+}
+
+__device__ __forceinline__ void sh_st_v2f(unsigned a, float x, float y)
+{
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};" :: "r"(a), "f"(x), "f"(y) : "memory");
+}
+
+__device__ __forceinline__ float4 sh_ld_v4f(unsigned a)
+{
+    float4 v;
+    asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(a) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ float2 sh_ld_v2f(unsigned a)
+{
+    float2 v;
+    asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a) : "memory");
+    return v;
+}
+
+/* Entero a float sin I2F (que va a un cuarto de ritmo): exacto para |s| < 2^22, y una suma de 32 productos
+ * int8 × int8 no pasa de 32·127·127 < 2^19. */
+__device__ __forceinline__ float i2f(int s)
+{
+    return __int_as_float(s + 0x4B400000) - 12582912.0f;
+}
+
+extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char *x, float *y, int rows, int cols,
+                                     long row_bytes, const unsigned char *tab, int ntok)
+{
+    const unsigned sh0 = iqn_sh0();
+    const int tid = (int)threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int r0 = (int)blockIdx.x * MMQ_F;
+    const int t0 = (int)blockIdx.y * MMQ_F;
+    const long xs = (long)cols + (cols >> 3);
+    const int pasos = cols / (32 * MMQ_U);
+
+    unsigned kv[4] = {0u, 0u, 0u, 0u};
+#if IQN_DTYPE == 23
+    {
+        const unsigned *t = (const unsigned *)(tab + IQN_OFF_KVALUES);
+        kv[0] = t[0];
+        kv[1] = t[1];
+        kv[2] = t[2];
+        kv[3] = t[3];
+    }
+#endif
+
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            acc[i][j] = 0.0f;
+        }
+    }
+
+    for (int p = 0; p < pasos; p++) {
+        /* Pesos: 64 filas × 8 unidades, dos por hilo. */
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int it = tid + 256 * k;
+            const int fila = it >> 3;
+            const int u = it & 7;
+            const int r = r0 + fila;
+            int wq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float fw[3] = {0.0f, 0.0f, 0.0f};
+            if (r < rows) {
+                decodificar(w + (long)r * row_bytes, p * MMQ_U + u, tab, kv, wq, fw);
+            }
+            const unsigned a = sh0 + MMQ_WQ + (unsigned)(fila * MMQ_U + u) * 32u;
+            sh_st_v4(a, (unsigned)wq[0], (unsigned)wq[1], (unsigned)wq[2], (unsigned)wq[3]);
+            sh_st_v4(a + 16u, (unsigned)wq[4], (unsigned)wq[5], (unsigned)wq[6], (unsigned)wq[7]);
+            sh_st_v4(sh0 + MMQ_WF + (unsigned)(fila * MMQ_U + u) * 16u, __float_as_uint(fw[0]),
+                     __float_as_uint(fw[1]), __float_as_uint(fw[2]), 0u);
+        }
+        /* x: 64 tokens × 8 unidades, dos por hilo. */
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int it = tid + 256 * k;
+            const int tok = it >> 3;
+            const int u = it & 7;
+            const int t = t0 + tok;
+            int4 a = make_int4(0, 0, 0, 0), b = make_int4(0, 0, 0, 0);
+            float d = 0.0f;
+            if (t < ntok) {
+                const unsigned char *xt = x + (long)t * xs;
+                const int ug = p * MMQ_U + u;
+                a = __ldg((const int4 *)(xt + ug * 32));
+                b = __ldg((const int4 *)(xt + ug * 32 + 16));
+                d = __ldg((const float *)(xt + cols) + ug);
+            }
+            float dsx = 0.0f;
+#if IQN_DTYPE == 12 || IQN_DTYPE == 13
+            {
+                int sx = dp4a(0x01010101, a.x, 0);
+                sx = dp4a(0x01010101, a.y, sx);
+                sx = dp4a(0x01010101, a.z, sx);
+                sx = dp4a(0x01010101, a.w, sx);
+                sx = dp4a(0x01010101, b.x, sx);
+                sx = dp4a(0x01010101, b.y, sx);
+                sx = dp4a(0x01010101, b.z, sx);
+                sx = dp4a(0x01010101, b.w, sx);
+                dsx = d * (float)sx;
+            }
+#endif
+            const unsigned q = sh0 + MMQ_XQ + (unsigned)tok * MMQ_XQ_PASO + (unsigned)u * 32u;
+            sh_st_v4(q, (unsigned)a.x, (unsigned)a.y, (unsigned)a.z, (unsigned)a.w);
+            sh_st_v4(q + 16u, (unsigned)b.x, (unsigned)b.y, (unsigned)b.z, (unsigned)b.w);
+            sh_st_v2f(sh0 + MMQ_XF + (unsigned)tok * MMQ_XF_PASO + (unsigned)u * 8u, d, dsx);
+        }
+        __syncthreads();
+
+#pragma unroll 2
+        for (int u = 0; u < MMQ_U; u++) {
+            int xv[4][8];
+            float2 xf[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const unsigned tok = (unsigned)(tx + 16 * j);
+                sh_ld_x32(sh0 + MMQ_XQ + tok * MMQ_XQ_PASO + (unsigned)u * 32u, xv[j]);
+                xf[j] = sh_ld_v2f(sh0 + MMQ_XF + tok * MMQ_XF_PASO + (unsigned)u * 8u);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const unsigned fila = (unsigned)(ty + 16 * i);
+                int wv[8];
+                sh_ld_x32(sh0 + MMQ_WQ + (fila * MMQ_U + (unsigned)u) * 32u, wv);
+                const float4 fw = sh_ld_v4f(sh0 + MMQ_WF + (fila * MMQ_U + (unsigned)u) * 16u);
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+#if IQN_DTYPE == 17 || IQN_DTYPE == 22
+                    int s0 = 0, s1 = 0;
+#pragma unroll
+                    for (int l = 0; l < 4; l++) {
+                        s0 = dp4a(wv[l], xv[j][l], s0);
+                        s1 = dp4a(wv[4 + l], xv[j][4 + l], s1);
+                    }
+                    acc[i][j] += xf[j].x * (fw.x * i2f(s0) + fw.y * i2f(s1));
+#else
+                    int s = 0;
+#pragma unroll
+                    for (int l = 0; l < 8; l++) {
+                        s = dp4a(wv[l], xv[j][l], s);
+                    }
+#if IQN_DTYPE == 12 || IQN_DTYPE == 13
+                    acc[i][j] += xf[j].x * fw.x * i2f(s) - fw.z * xf[j].y;
+#else
+                    acc[i][j] += xf[j].x * fw.x * i2f(s);
+#endif
+#endif
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int r = r0 + ty + 16 * i;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int t = t0 + tx + 16 * j;
+            if (r < rows && t < ntok) {
+                y[(long)t * rows + r] = acc[i][j];
+            }
+        }
+    }
+}

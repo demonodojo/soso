@@ -347,6 +347,11 @@ pub fn gpu_read(handle: u64, ptr: u64, len: u64) -> i64 {
     syscall4(abi::SYS_GPU_READ, handle, ptr, len, 0)
 }
 
+/// Como [`gpu_read`], desde `off` bytes dentro del búfer.
+pub fn gpu_read_at(handle: u64, ptr: u64, len: u64, off: u64) -> i64 {
+    syscall4(abi::SYS_GPU_READ, handle, ptr, len, off)
+}
+
 /// Libera un búfer del dispositivo. Devuelve sus bytes, que vuelven a la VRAM
 /// contable: sin esto, cachear pesos en el dispositivo es una fuga garantizada.
 pub fn gpu_free(handle: u64) -> i64 {

@@ -795,7 +795,9 @@ pub const GPU_ALLOC_VRAM: u64 = 1;
 ///   límite de `len` es el tamaño del búfer: estas dos son transferencias
 ///   masivas y NO comparten el techo de 16 MiB de un búfer de syscall normal
 ///   (lo compartían, y un tensor de 44 MiB daba EFAULT).
-/// - `SYS_GPU_READ`   → **0**. Igual.
+/// - `SYS_GPU_READ`   → **0**. Igual. El cuarto argumento es el desplazamiento
+///   dentro del búfer (0 = desde el principio, lo que pasaban los binarios de
+///   antes, cuando se ignoraba).
 /// - `SYS_GPU_FREE`   → bytes devueltos a la cuenta de VRAM (los usa el llamante
 ///   para su contabilidad de residentes; ese sí es un número con dueño).
 /// - `SYS_GPU_SUBMIT` → bits `GPU_SUBMIT_*`.

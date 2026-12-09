@@ -731,6 +731,30 @@ pub trait GpuDispatch {
         Ok(())
     }
 
+    /// Baja el estado de las capas GDN al host **sin** terminar la sesión (para una instantánea).
+    fn decode_leer_estado(&mut self, capas: &mut [EstadoCapaDec<'_>]) -> Result<(), ()> {
+        let _ = capas;
+        Err(())
+    }
+
+    /// Tokens por llamada de [`Self::decode_prefill`] (0 = no hay prefill en el dispositivo).
+    fn decode_prefill_max(&self) -> usize {
+        0
+    }
+
+    /// Prefill de `n` tokens (sus filas de embedding seguidas) en `pos..pos + n` con la sesión de decode abierta: estados GDN y KV
+    /// avanzan en el dispositivo y quedan en `logits` los del último. `Ok(false)` = no se hizo y nada cambió; `Err` = falló a medias.
+    fn decode_prefill(&mut self, embeds: &[f32], n: usize, pos: usize, logits: &mut [f32]) -> Result<bool, ()> {
+        let _ = (embeds, n, pos, logits);
+        Ok(false)
+    }
+
+    /// Filas K/V `desde..hasta` de la caché del dispositivo: por capa de atención y en orden, `[k..., v...]` en f16.
+    fn decode_kv_leer(&mut self, desde: usize, hasta: usize, out: &mut alloc::vec::Vec<u16>) -> Result<(), ()> {
+        let _ = (desde, hasta, out);
+        Err(())
+    }
+
     /// Varios matvec de **un** vector con una sola espera al final. `hecho[i]` queda a `true` para los que el
     /// despacho ha calculado en `ops[i].out`; los demás los hace quien llama. Por defecto, uno a uno.
     fn matvec_lote(&mut self, ops: &mut [MatvecOp<'_>], hecho: &mut [bool]) -> Result<(), ()> {

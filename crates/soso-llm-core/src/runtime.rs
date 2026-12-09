@@ -760,7 +760,7 @@ impl Runtime {
         if !self.hay_gdn() || self.pos != prompt.len() {
             return;
         }
-        if self.traer_gdn(gpu, false).is_err() {
+        if self.traer_gdn(gpu, false).is_err() || self.leer_estado_dec(gpu).is_err() {
             return;
         }
         let capas: Vec<(usize, Vec<f32>, Vec<f32>)> = self
@@ -1447,7 +1447,15 @@ impl Runtime {
         } else {
             let _ = observer.cancel_at(GenCheckpoint::BeforePrefill);
         }
-        let mut i = 0usize;
+        // El prompt entero en el grafo de prefill del dispositivo, si lo hay (sesión de decode abierta: el decode sigue en la GPU).
+        let mut i = if cluster.is_none() {
+            self.prefill_gpu_nativo(source, prompt, gpu, ledger, observer, cancel_slot, hash_context)?
+        } else {
+            0
+        };
+        if cancel_slot.as_ref().is_some_and(|g| g.stopped) {
+            return Ok(());
+        }
         while i < total {
             let bloque = self.bloque_prefill(gpu);
             // Prefill por bloques (T82): ~4× más rápido que token a token y con el

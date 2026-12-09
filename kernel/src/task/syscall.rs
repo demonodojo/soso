@@ -314,7 +314,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         #[cfg(not(feature = "drv-gpu-nvidia"))]
         abi::SYS_GPU_MAP => Err(-abi::ENOSYS),
         #[cfg(feature = "drv-gpu-nvidia")]
-        abi::SYS_GPU_READ => sys_gpu_read(a1, a2, a3),
+        abi::SYS_GPU_READ => sys_gpu_read(a1, a2, a3, a4),
         #[cfg(not(feature = "drv-gpu-nvidia"))]
         abi::SYS_GPU_READ => Err(-abi::ENOSYS),
         #[cfg(feature = "drv-gpu-nvidia")]
@@ -2927,15 +2927,16 @@ fn cabe_en_buffer(handle: u64, len: u64) -> Result<(), i64> {
 }
 
 #[cfg(feature = "drv-gpu-nvidia")]
-fn sys_gpu_read(gpu_handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64> {
+fn sys_gpu_read(gpu_handle: u64, user_ptr: u64, len: u64, off: u64) -> Result<u64, i64> {
     // `true`: aquí el kernel ESCRIBE en el búfer del proceso. Con `false` se
     // aceptaba un destino de sólo lectura y `AddrSpace::write` lo escribía igual
     // por el alias físico, saltándose la protección de la página.
-    cabe_en_buffer(gpu_handle, len)?;
+    // `off`: desde dónde del búfer (los binarios de antes pasan 0).
+    cabe_en_buffer(gpu_handle, off.checked_add(len).ok_or(-abi::EINVAL)?)?;
     if !user_range_ok_bulk(user_ptr, len, true) {
         return Err(-abi::EFAULT);
     }
-    crate::drivers::gpu::map_to_user(gpu_handle, user_ptr, len).map_err(|e| -e)
+    crate::drivers::gpu::map_to_user(gpu_handle, user_ptr, len, off).map_err(|e| -e)
 }
 
 #[cfg(feature = "drv-gpu-nvidia")]

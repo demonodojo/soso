@@ -30,6 +30,8 @@ TIPOS = {18: ("IQ3_XXS", 98, (0,)), 21: ("IQ3_S", 110, (0,)), 22: ("IQ2_S", 82, 
          12: ("Q4_K", 144, (0, 2)), 8: ("Q8_0", 288, ())}
 # Q4_K y Q8_0 (el de soso: escala f32 + 32 int8) no están en iq_matvec: su referencia es su kernel en f32.
 REF_PROPIA = {12: ("matvec_q4k.cu", b"matvec_q4k"), 8: ("matvec_q80.cu", b"matvec_q80")}
+# Memoria compartida de matmul_iq (MMQ_SMEM en matvec_iq_nativo.cu).
+MMQ_SMEM = 64 * 8 * 32 + 64 * 8 * 16 + 64 * (8 * 32 + 16) + 64 * (8 * 8 + 8)
 FORMAS = [(5120, 5120), (17408, 5120), (5120, 17408), (1024, 5120)]
 
 cu = ctypes.CDLL("libcuda.so.1")
@@ -82,7 +84,8 @@ def lanzar(fn, grid, smem, args):
     for tipo, v in args:
         keep.append(tipo(v.value if isinstance(v, ctypes.c_uint64) else v))
     ptrs = (ctypes.c_void_p * len(keep))(*[ctypes.cast(ctypes.byref(k), ctypes.c_void_p) for k in keep])
-    ok(cu.cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, smem, None, ptrs, None), "cuLaunchKernel")
+    gx, gy = grid if isinstance(grid, tuple) else (grid, 1)
+    ok(cu.cuLaunchKernel(fn, gx, gy, 1, 256, 1, 1, smem, None, ptrs, None), "cuLaunchKernel")
 
 
 def cronometrar(f, veces):
@@ -173,8 +176,9 @@ def main():
     refs = {d: modulo(cubin.compilar(lib, "compute_86", fuente_c(f), 0, ptx=True), n, False)
             for d, (f, n) in REF_PROPIA.items()}
     for dtype, (tnombre, blk, _) in TIPOS.items():
-        fn = modulo(cubin.compilar(lib, "compute_86", nat_src, dtype, extra=("-DIQN_HOST",), ptx=True),
-                    b"matvec_iq")
+        ptx_nat = cubin.compilar(lib, "compute_86", nat_src, dtype, extra=("-DIQN_HOST",), ptx=True)
+        fn = modulo(ptx_nat, b"matvec_iq")
+        fn_mm = modulo(ptx_nat, b"matmul_iq")
         for rows, cols in formas:
             w = pesos(rng, dtype, rows, cols)
             x = rng.standard_normal(cols).astype(np.float32)
@@ -251,6 +255,35 @@ def main():
             cu.cuMemFree_v2(dxs)
             cu.cuMemFree_v2(dys)
             bien = bien and bien_t
+            # MMQ (matmul_iq, el prefill del grafo): `x` ya cuantizada para T tokens seguidos; T no múltiplo de 64
+            # para probar el mosaico incompleto. Cada token contra la referencia con su `x` cuantizada.
+            T = 100
+            xt = rng.standard_normal(T * cols).astype(np.float32)
+            dxt8 = subir(np.concatenate([x8_bytes(xt[t * cols:(t + 1) * cols]) for t in range(T)]))
+            dyt = subir(np.full(T * rows, np.nan, np.float32))
+            args_mm = [(ctypes.c_uint64, dw), (ctypes.c_uint64, dxt8), (ctypes.c_uint64, dyt), (ctypes.c_int, rows),
+                       (ctypes.c_int, cols), (ctypes.c_long, rb), (ctypes.c_uint64, tab), (ctypes.c_int, T)]
+            grid_mm = ((rows + 63) // 64, (T + 63) // 64)
+            lanzar(fn_mm, grid_mm, MMQ_SMEM, args_mm)
+            ym = bajar(dyt, T * rows)
+            peor_m = 0.0
+            for tk in list(range(0, T, 7)) + [T - 1]:
+                dxk = subir(x8(xt[tk * cols:(tk + 1) * cols]))
+                ref_args[1] = (ctypes.c_uint64, dxk)
+                ref()
+                peor_m = max(peor_m, rel(ym[tk * rows:(tk + 1) * rows], bajar(dy_ref, rows)))
+                cu.cuMemFree_v2(dxk)
+            ref_args[1] = (ctypes.c_uint64, dx)
+            bien_m = bool(np.isfinite(ym).all()) and peor_m < 1e-4
+            T2 = 256
+            dxt2 = subir(np.concatenate([x8_bytes(rng.standard_normal(cols).astype(np.float32)) for _ in range(T2)]))
+            dyt2 = subir(np.zeros(T2 * rows, np.float32))
+            args_mm2 = list(args_mm)
+            args_mm2[1], args_mm2[2], args_mm2[7] = (ctypes.c_uint64, dxt2), (ctypes.c_uint64, dyt2), (ctypes.c_int, T2)
+            t_mm = cronometrar(lambda: lanzar(fn_mm, ((rows + 63) // 64, T2 // 64), MMQ_SMEM, args_mm2), 10)
+            for d in (dxt8, dyt, dxt2, dyt2):
+                cu.cuMemFree_v2(d)
+            bien = bien and bien_m
             fallos += not bien
             mb = rows * rb / 1e6
             t_ref = cronometrar(ref, 20)
@@ -264,6 +297,8 @@ def main():
                   f"({mb / t_q:4.0f} GB/s)")
             print(f"{'':8} {'':11} ntok={nt} {'OK ' if bien_t else 'MAL'} peor {peor_t:.1e}  "
                   f"{t_nt * 1e3:6.1f} µs = {t_nt * 1e3 / nt:5.1f} µs por vector (matvec {tiempos[g0] * 1e3:.1f})")
+            print(f"{'':8} {'':11} MMQ T={T} {'OK ' if bien_m else 'MAL'} peor {peor_m:.1e}  T={T2}: {t_mm * 1e3:7.1f} µs = "
+                  f"{t_mm * 1e3 / T2:5.2f} µs por token ({2 * rows * cols * T2 / t_mm / 1e9:5.1f} TOPS)")
             for d in (dw, dx, dx8, dy_ref, dy):
                 cu.cuMemFree_v2(d)
     print("OK" if not fallos else f"FALLOS: {fallos}")
