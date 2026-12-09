@@ -840,11 +840,11 @@ pub fn dtype_ofrecible(dtype: u8) -> bool {
     matches!(dtype, DTYPE_F32 | DTYPE_Q8_0 | DTYPE_Q4_K | DTYPE_MXFP4)
 }
 
-/// i-quants y Q5_K: los multiplica en crudo el kernel `matvec_iq` del driver nativo, si el
-/// dispositivo lo anuncia (`GpuInfo::quant_caps`). Q3_K no tiene kernel.
+/// i-quants, Q5_K y el Q6_K reordenado: los multiplica en crudo el kernel `matvec_iq` del driver nativo, si el
+/// dispositivo lo anuncia (`GpuInfo::quant_caps`; el Q6_K con su propio bit). Q3_K no tiene kernel.
 pub fn dtype_iq_gpu(dtype: u8) -> bool {
-    use sosomodel::layout::{DTYPE_IQ2_S, DTYPE_IQ2_XS, DTYPE_IQ3_S, DTYPE_IQ3_XXS, DTYPE_IQ4_XS, DTYPE_Q5_K};
-    matches!(dtype, DTYPE_Q5_K | DTYPE_IQ2_XS | DTYPE_IQ2_S | DTYPE_IQ3_XXS | DTYPE_IQ3_S | DTYPE_IQ4_XS)
+    use sosomodel::layout::{DTYPE_IQ2_S, DTYPE_IQ2_XS, DTYPE_IQ3_S, DTYPE_IQ3_XXS, DTYPE_IQ4_XS, DTYPE_Q5_K, DTYPE_Q6_K};
+    matches!(dtype, DTYPE_Q5_K | DTYPE_IQ2_XS | DTYPE_IQ2_S | DTYPE_IQ3_XXS | DTYPE_IQ3_S | DTYPE_IQ4_XS | DTYPE_Q6_K)
 }
 
 /// Intenta el offload; `true` si el resultado ya está en `out`.

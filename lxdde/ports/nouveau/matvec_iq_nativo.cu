@@ -12,7 +12,7 @@
  *  - La escala del bloque de pesos y la de `x` se multiplican una vez por unidad de 32.
  *
  * Tipos (IQN_DTYPE): los ids de GGML 13 Q5_K, 17 IQ2_XS, 18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS y
- * 12 Q4_K, con el bloque de GGML tal cual; y 8, que es el Q8_0 **de soso** (escala f32 + 32 int8 = 36 B,
+ * 12 Q4_K, con el bloque de GGML tal cual; 14, que es el Q6_K **reordenado** de soso (216 B, no los 210 de GGML); y 8, que es el Q8_0 **de soso** (escala f32 + 32 int8 = 36 B,
  * no la f16 de GGML), donde van también los Q6_K, que gguf2som recuantiza a Q8_0.
  *
  * El resultado no es idéntico al de la decodificación en f32 de matvec_iq.cu: `x` pierde precisión al pasar a
@@ -280,6 +280,25 @@ __device__ __forceinline__ void decodificar(const unsigned char *w, int u, const
     }
     f[0] = f[1] = f16(ld16(b)) * (float)sc;
     f[2] = f16(ld16(b + 2)) * (float)mn;
+#elif IQN_DTYPE == 14 /* Q6_K reordenado de soso (sosomodel::iq::reordenar_q6_k): bloques de 216 B, alineados a 8 */
+    /* Los 24 bytes de la unidad, seguidos en 24·ib: lo[16] (valor i en el nibble bajo de lo[i] y valor i+16 en el alto)
+     * y hi[8] (los dos bits altos del valor 4k+b en el byte 4·(k&1)+b, bits 2·(k>>1)). Luego las 16 escalas i8 (dos por
+     * unidad: una por cada 16 valores) y d. Los valores van de 0 a 63 y se les resta 32. */
+    const unsigned char *b = w + (long)sb * 216;
+    const unsigned long long *o = (const unsigned long long *)(b + 24 * ib);
+    const unsigned long long l0 = __ldg(o), l1 = __ldg(o + 1), h = __ldg(o + 2);
+    const unsigned lo[4] = {(unsigned)l0, (unsigned)(l0 >> 32), (unsigned)l1, (unsigned)(l1 >> 32)};
+    const unsigned hi[2] = {(unsigned)h, (unsigned)(h >> 32)};
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        unsigned v = (k < 4 ? lo[k] : lo[k - 4] >> 4) & 0x0f0f0f0fu;
+        v |= ((hi[k & 1] >> (2 * (k >> 1))) & 0x03030303u) << 4;
+        wq[k] = (int)__vsub4(v, 0x20202020u);
+    }
+    const unsigned sc = ld16(b + 192 + 2 * ib);
+    const float d = f16(ld16(b + 208));
+    f[0] = d * (float)(signed char)(sc & 0xffu);
+    f[1] = d * (float)(signed char)(sc >> 8);
 #else
 #error "IQN_DTYPE sin kernel"
 #endif
@@ -459,8 +478,8 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
  * cálculo (en la ROG, 17408×5120 con 216 tokens tardaba 17 ms: 2 TFLOPS). Aquí cada CTA hace un mosaico de
  * 64 filas × 64 tokens con los tensor cores, como el MMQ de llama.cpp: una unidad de 32 columnas es justo la K de
  * `mma.sync.m16n8k32` (int8 × int8 → int32), y la suma entera de la unidad se escala después con el factor de
- * la fila y el del token. IQ2_S/IQ2_XS llevan dos escalas por unidad (una por cada 16 columnas): ahí son dos
- * `m16n8k16`. La versión anterior hacía lo mismo con dp4a y no pasaba de ~32 TOPS en el host.
+ * la fila y el del token. IQ2_S/IQ2_XS y Q6_K llevan dos escalas por unidad (una por cada 16 columnas): ahí son
+ * dos `m16n8k16`. La versión anterior hacía lo mismo con dp4a y no pasaba de ~32 TOPS en el host.
  *
  * `x` llega ya cuantizada, como en `matvec_xq`, pero con `ntok` vectores seguidos: el del token t empieza en
  * t·(cols + cols/8) (int8[cols] y una escala f32 por cada 32). Así la escriben los kernels del grafo de
@@ -670,7 +689,7 @@ extern "C" __global__ void matmul_iq(const unsigned char *w, const unsigned char
                 }
 #pragma unroll
                 for (int nt = 0; nt < 2; nt++) {
-#if IQN_DTYPE == 17 || IQN_DTYPE == 22
+#if IQN_DTYPE == 17 || IQN_DTYPE == 22 || IQN_DTYPE == 14
                     int s0[4], s1[4];
                     mma_k16(s0, aw[0], aw[1], bx[nt][0]);
                     mma_k16(s1, aw[2], aw[3], bx[nt][1]);

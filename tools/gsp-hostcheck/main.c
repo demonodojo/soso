@@ -2693,8 +2693,10 @@ static int check_iq(void)
         }
         con_c2 += v->cbank2_len ? 1u : 0u;
     }
-    if (G13_SASS_VA + GSP_IQ_NTIPOS * G13_IQ_SLOT > GSP_VA_BASE + 0x100000ull) {
-        printf("FALLO: los huecos de matvec_iq invaden la autoprueba 3D\n");
+    if (GSP_IQ_VA(GSP_IQ_EN_G13 - 1u) + G13_IQ_SLOT > G14_SASS_VA ||
+        G16_SASS_VA + GSP_IQ_NTIPOS * G13_IQ_SLOT > G17_SASS_VA ||
+        GSP_IQ_VA(GSP_IQ_NTIPOS - 1u) + G13_IQ_SLOT > GSP_VA_BASE + 0x200000ull) {
+        printf("FALLO: los huecos de matvec_iq/matmul_iq se pisan o salen del bloque de 2 MiB\n");
         return -1;
     }
     /* Tablas: mismo orden que IQN_OFF_* de matvec_iq_nativo.cu, valores de ggml. */
@@ -2710,6 +2712,7 @@ static int check_iq(void)
         q_row_bytes(GSP_DTYPE_IQ3_S, 17408u) != 68ul * 110ul ||
         q_row_bytes(GSP_DTYPE_IQ4_XS, 256u) != 136ul ||
         q_row_bytes(GSP_DTYPE_Q5_K, 512u) != 352ul ||
+        q_row_bytes(GSP_DTYPE_Q6_K, 6144u) != 24ul * 216ul ||
         q_row_bytes(GSP_DTYPE_IQ3_XXS, 5000u) != 0ul ||
         q_row_bytes(6u /* Q3_K, sin kernel */, 256u) != 0ul) {
         printf("FALLO: row_bytes de los i-quants\n");
@@ -2747,7 +2750,7 @@ static int check_iq(void)
             kk->param_count = v->param_count;
             kk->shared_size = GSP_IQ_SHARED_BYTES;
             kk->barrier_count = v->barrier_count;
-            kk->sass_va = G13_SASS_VA + (uint64_t)i * G13_IQ_SLOT;
+            kk->sass_va = GSP_IQ_VA(i);
             kk->cbank2 = v->cbank2;
             kk->cbank2_len = v->cbank2_len;
             kk->cbank2_va = v->cbank2_len

@@ -1,5 +1,5 @@
 //! Dequantización de los formatos GGML que faltaban para correr los GGUF de Unsloth tal cual (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) y los K-quants
-//! Q3_K y Q5_K. Portada línea a línea de `ggml-quants.c` (llama.cpp, MIT) conservando el **orden de las operaciones en coma flotante**, para que el
+//! Q3_K, Q5_K y Q6_K. Portada línea a línea de `ggml-quants.c` (llama.cpp, MIT) conservando el **orden de las operaciones en coma flotante**, para que el
 //! resultado coincida bit a bit con libggml (ver `tests/iq_oraculo.rs` y `tools/iq-oraculo`).
 //!
 //! Cada función descuantiza **un** super-bloque de 256 elementos: `bloque` tiene exactamente `*_BYTES` bytes y `y` 256 posiciones.
@@ -17,10 +17,17 @@ pub const IQ2_S_BYTES: usize = 82;
 pub const IQ3_XXS_BYTES: usize = 98;
 pub const IQ3_S_BYTES: usize = 110;
 pub const IQ4_XS_BYTES: usize = 136;
+pub const Q6_K_BYTES: usize = 210;
+/// Q6_K reordenado de soso (ver [`reordenar_q6_k`]): 216 bytes, alineado a 8.
+pub const Q6_KS_BYTES: usize = 216;
 
 /// Identificadores de tipo de GGML (los que lleva cada tensor en un GGUF).
 pub const GGML_Q3_K: u32 = 11;
 pub const GGML_Q5_K: u32 = 13;
+pub const GGML_Q6_K: u32 = 14;
+/// No es un tipo de GGML: el Q6_K reordenado de soso. Va en este módulo para que lo traten igual que al resto (tamaños,
+/// descuantización por bloques, índice).
+pub const GGML_Q6_KS: u32 = 1014;
 pub const GGML_IQ2_XS: u32 = 17;
 pub const GGML_IQ3_XXS: u32 = 18;
 pub const GGML_IQ3_S: u32 = 21;
@@ -37,6 +44,8 @@ pub fn bytes_de_bloque(ggml: u32) -> Option<usize> {
         GGML_IQ3_XXS => IQ3_XXS_BYTES,
         GGML_IQ3_S => IQ3_S_BYTES,
         GGML_IQ4_XS => IQ4_XS_BYTES,
+        GGML_Q6_K => Q6_K_BYTES,
+        GGML_Q6_KS => Q6_KS_BYTES,
         _ => return None,
     })
 }
@@ -51,6 +60,8 @@ pub fn dequant_bloque(ggml: u32, bloque: &[u8], y: &mut [f32]) -> bool {
         GGML_IQ3_XXS => dequant_iq3_xxs(bloque, y),
         GGML_IQ3_S => dequant_iq3_s(bloque, y),
         GGML_IQ4_XS => dequant_iq4_xs(bloque, y),
+        GGML_Q6_K => dequant_q6_k(bloque, y),
+        GGML_Q6_KS => dequant_q6_ks(bloque, y),
         _ => return false,
     }
     true
@@ -63,6 +74,89 @@ fn semi(b: &[u8], i: usize) -> f32 {
 #[inline]
 fn signo(signs: u8, j: usize) -> f32 {
     if signs & KMASK_IQ2XS[j] != 0 { -1.0 } else { 1.0 }
+}
+
+/// `block_q6_K`: ql(128) + qh(64) + scales(16, i8) + d(2) — `dequantize_row_q6_K`. El valor es
+/// `d · scale · (q − 32)` con `q` de seis bits: nibble de `ql` y dos bits de `qh`.
+pub fn dequant_q6_k(b: &[u8], y: &mut [f32]) {
+    debug_assert!(b.len() >= Q6_K_BYTES && y.len() >= QK_K);
+    let d = semi(b, 208);
+    for n in 0..2 {
+        let ql = &b[n * 64..];
+        let qh = &b[128 + n * 32..];
+        let sc = &b[192 + n * 8..];
+        let y = &mut y[n * 128..];
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32;
+            let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+            let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+            y[l] = d * (sc[is] as i8) as f32 * q1 as f32;
+            y[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
+            y[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
+            y[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
+        }
+    }
+}
+
+/// Los 256 valores de seis bits (0..63, sin restar 32) de un bloque Q6_K de GGML, en el orden de los elementos.
+fn q6_k_valores(b: &[u8]) -> [u8; QK_K] {
+    let mut q = [0u8; QK_K];
+    for n in 0..2 {
+        let ql = &b[n * 64..];
+        let qh = &b[128 + n * 32..];
+        for l in 0..32 {
+            q[n * 128 + l] = (ql[l] & 0x0F) | ((qh[l] & 3) << 4);
+            q[n * 128 + l + 32] = (ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4);
+            q[n * 128 + l + 64] = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+            q[n * 128 + l + 96] = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+        }
+    }
+    q
+}
+
+/// Q6_K de GGML → Q6_K reordenado de soso, sin perder nada. En el de GGML los 32 valores de una unidad (lo que lleva una
+/// escala doble) están repartidos: los 4 bits bajos comparten byte con otra unidad y los 2 altos con otras tres, y una GPU
+/// que reparte las unidades entre hilos lee ~80 bytes para quedarse con 24. Aquí cada unidad `u` tiene sus 24 bytes
+/// seguidos en `24·u`, y el bloque mide 216 bytes (alineado a 8):
+/// - `lo[i]` (16 B) = valor `i` en el nibble bajo y valor `i + 16` en el alto;
+/// - `hi` (8 B): los dos bits altos del valor `4k + b` en el byte `4·(k & 1) + b`, bits `2·(k >> 1)`;
+/// - `[192..208)` las 16 escalas i8 y `[208..210)` `d`, igual que en GGML (la escala `2u + l/16` es la del valor `l` de
+///   la unidad `u`); `[210..216)` a cero.
+pub fn reordenar_q6_k(ggml: &[u8], soso: &mut [u8]) {
+    debug_assert!(ggml.len() >= Q6_K_BYTES && soso.len() >= Q6_KS_BYTES);
+    let q = q6_k_valores(ggml);
+    soso[..Q6_KS_BYTES].fill(0);
+    for u in 0..8 {
+        let v = &q[32 * u..32 * u + 32];
+        let o = &mut soso[24 * u..24 * u + 24];
+        for i in 0..16 {
+            o[i] = (v[i] & 15) | ((v[i + 16] & 15) << 4);
+        }
+        for (idx, &x) in v.iter().enumerate() {
+            let (k, b) = (idx / 4, idx % 4);
+            o[16 + 4 * (k & 1) + b] |= ((x >> 4) & 3) << (2 * (k >> 1));
+        }
+    }
+    soso[192..210].copy_from_slice(&ggml[192..210]);
+}
+
+/// Descuantiza un bloque del Q6_K reordenado de soso ([`reordenar_q6_k`]). Da exactamente lo mismo que
+/// [`dequant_q6_k`] sobre el bloque de GGML del que salió.
+pub fn dequant_q6_ks(b: &[u8], y: &mut [f32]) {
+    debug_assert!(b.len() >= Q6_KS_BYTES && y.len() >= QK_K);
+    let d = semi(b, 208);
+    for u in 0..8 {
+        let o = &b[24 * u..];
+        for l in 0..32 {
+            let nib = if l < 16 { o[l] & 15 } else { o[l - 16] >> 4 };
+            let (k, bb) = (l / 4, l % 4);
+            let alto = (o[16 + 4 * (k & 1) + bb] >> (2 * (k >> 1))) & 3;
+            let q = (nib | (alto << 4)) as i32 - 32;
+            y[32 * u + l] = d * (b[192 + 2 * u + l / 16] as i8) as f32 * q as f32;
+        }
+    }
 }
 
 /// `block_iq4_xs`: d(2) + scales_h(2) + scales_l(4) + qs(128).
@@ -270,5 +364,34 @@ pub fn dequant_q5_k(b: &[u8], y: &mut [f32]) {
         is += 2;
         u1 <<= 2;
         u2 = u2.wrapping_shl(2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn q6_k_reordenado_da_lo_mismo_que_el_de_ggml() {
+        // Generador congruencial: bloques con todos los bits posibles, escalas con signo y `d` normal.
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut azar = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u8
+        };
+        for _ in 0..200 {
+            let mut g = [0u8; Q6_K_BYTES];
+            for b in g.iter_mut() {
+                *b = azar();
+            }
+            g[208..210].copy_from_slice(&0x2a00u16.to_le_bytes()); // d = 0,046875
+            let mut s = [0u8; Q6_KS_BYTES];
+            reordenar_q6_k(&g, &mut s);
+            let (mut a, mut b) = ([0f32; QK_K], [0f32; QK_K]);
+            dequant_q6_k(&g, &mut a);
+            dequant_q6_ks(&s, &mut b);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            assert_eq!(&s[210..], &[0u8; 6]);
+        }
     }
 }

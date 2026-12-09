@@ -35,9 +35,13 @@
  * hasta la autoprueba 3D (+0x100000). */
 #define G15_SASS_VA   (GSP_VA_BASE + 0xC0000ull)
 #define G15_SASS_FIN  (GSP_VA_BASE + 0x100000ull)
-/* VRAM: los ocho `matmul_iq<id>` (MMQ por mosaicos del prefill), uno cada G13_IQ_SLOT,
- * detrás de la autoprueba 3D (+0x100000, 16 KiB). Acaba en +0x150000. */
+/* VRAM: los nueve `matmul_iq<id>` (MMQ por mosaicos del prefill), uno cada G13_IQ_SLOT,
+ * detrás de la autoprueba 3D (+0x100000, 16 KiB). Acaba en +0x158000. */
 #define G16_SASS_VA   (GSP_VA_BASE + 0x110000ull)
+/* VRAM: los `matvec_iq<id>` que no caben en G13 (del noveno en adelante: Q6_K), uno cada
+ * G13_IQ_SLOT, detrás de los `matmul_iq` y dentro del bloque de 2 MiB. */
+#define G17_SASS_VA   (GSP_VA_BASE + 0x160000ull)
+#define GSP_IQ_EN_G13 8u
 /* Memoria compartida de `matmul_iq` (MMQ_SMEM en matvec_iq_nativo.cu). */
 #define GSP_MMQ_SMEM  (64u * (4u * 32u + 16u) + 64u * 4u * 16u + 64u * (4u * 32u + 16u) + 64u * (4u * 8u + 8u))
 #define GSP_DEC_NK    16u
@@ -57,7 +61,10 @@
 #define G4F_GRAFO_IO_OFF  0x340000u
 #define G4F_GRAFO_IO_SIZE (G4F_GRAFO_SIZE - G4F_GRAFO_IO_OFF)
 #define G13_IQ_SLOT   0x8000ull   /* el MMVQ de varios vectores pasa de 16 KiB */
-#define GSP_IQ_NTIPOS 8u
+#define GSP_IQ_NTIPOS 9u
+/* VA del `matvec_iq` del tipo i (orden de `gsp_iq_tipos`). */
+#define GSP_IQ_VA(i) ((i) < GSP_IQ_EN_G13 ? G13_SASS_VA + (uint64_t)(i) * G13_IQ_SLOT \
+                                          : G17_SASS_VA + (uint64_t)((i) - GSP_IQ_EN_G13) * G13_IQ_SLOT)
 /* Dtypes de soso (sosomodel::layout) que lleva `matvec_iq`. Aquí y no en
  * q4k_decode.h, que tiene el hash fijado en crates/soso-llm-api/build.rs. */
 #define GSP_DTYPE_Q5_K    7u
@@ -66,6 +73,7 @@
 #define GSP_DTYPE_IQ3_XXS 10u
 #define GSP_DTYPE_IQ3_S   11u
 #define GSP_DTYPE_IQ4_XS  12u
+#define GSP_DTYPE_Q6_K    13u   /* el reordenado de soso: bloques de 216 B */
 /* Memoria compartida de `matvec_iq` para `cols` columnas: `x` en int8 y una escala
  * f32 por cada 32 (IQN_SMEM en matvec_iq_nativo.cu). Se programa en el QMD en cada
  * lanzamiento (`set_q_params`); el cubin declara 0 porque el kernel no usa símbolos

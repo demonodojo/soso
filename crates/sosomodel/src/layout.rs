@@ -19,6 +19,9 @@ pub const DTYPE_IQ2_S: u8 = 9;
 pub const DTYPE_IQ3_XXS: u8 = 10;
 pub const DTYPE_IQ3_S: u8 = 11;
 pub const DTYPE_IQ4_XS: u8 = 12;
+/// Q6_K **reordenado** de soso (`iq::reordenar_q6_k`, 216 B por bloque de 256): `gguf2som` sólo lo hace con `GGUF2SOM_Q6K=1`;
+/// si no, pasa los Q6_K de GGML a Q8_0.
+pub const DTYPE_Q6_K: u8 = 13;
 
 /// dtype sosomodel de un tipo GGML de `iq.rs`.
 pub fn dtype_de_ggml_iq(ggml: u32) -> Option<u8> {
@@ -30,6 +33,7 @@ pub fn dtype_de_ggml_iq(ggml: u32) -> Option<u8> {
         crate::iq::GGML_IQ3_XXS => DTYPE_IQ3_XXS,
         crate::iq::GGML_IQ3_S => DTYPE_IQ3_S,
         crate::iq::GGML_IQ4_XS => DTYPE_IQ4_XS,
+        crate::iq::GGML_Q6_KS => DTYPE_Q6_K,
         _ => return None,
     })
 }
@@ -44,6 +48,7 @@ pub fn ggml_de_dtype_iq(dtype: u8) -> Option<u32> {
         DTYPE_IQ3_XXS => crate::iq::GGML_IQ3_XXS,
         DTYPE_IQ3_S => crate::iq::GGML_IQ3_S,
         DTYPE_IQ4_XS => crate::iq::GGML_IQ4_XS,
+        DTYPE_Q6_K => crate::iq::GGML_Q6_KS,
         _ => return None,
     })
 }

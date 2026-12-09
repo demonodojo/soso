@@ -81,7 +81,7 @@ Las ganancias son estimaciones hasta que se miden. Estados: `pendiente`,
 |---|---|---|---|---|
 | D3 | Host por token (~6 ms): muestrear en la GPU y bajar sólo los candidatos en vez de 1 MB de logits; revisar la impresión y las syscalls | hasta ~5 ms/token (≈ +2–3 tok/s) | desglose antes y después; tok/s | pendiente |
 | D4 | Eficiencia del matvec: ~36 ms frente a ~26 ideales (~74 % del pico; el MMVQ de llama.cpp ronda el 80–90 %). Primero, marcas de tiempo por lanzamiento dentro del grafo | 4–6 ms/token | perfil por lanzamiento; tok/s | pendiente |
-| D5 | Q6_K nativo: `gguf2som` convierte Q6_K a Q8_0 (9 frente a 6,6 bits/peso; `ssm_out` lee 1,7 GB por token donde llama.cpp lee ~1,24). Kernel Q6_K y reconvertir el modelo | ~1 ms/token | GB/token y tok/s | pendiente |
+| D5 | Q6_K nativo: `gguf2som` convierte Q6_K a Q8_0 (9 frente a 6,6 bits/peso; `ssm_out` lee 1,7 GB por token donde llama.cpp lee ~1,24). Hecho como `DTYPE_Q6_K`, un Q6_K **reordenado** (216 B por bloque, 6,75 bits/peso): con el de GGML cada hilo leía ~80 B para quedarse con 24 y salía más lento que el Q8_0. Se activa al convertir con `GGUF2SOM_Q6K=1`; el camino CUDA del host no lo lee | host: ssm_out −0,46 GB de VRAM; matvec −5 % frente a Q8_0 (lo frena releer `x`: D4) | reconvertir qwen27 y medir en la ROG | en curso |
 | D6 | Fusiones: gate+up+SwiGLU en un solo kernel; rmsnorm con su multiplicación | <1 ms/token (lanzar ya sólo cuesta ~1,4 ms) | tok/s | pendiente |
 | D7 | Quitar el WFI entre matvecs independientes | 0 o peor | — | descartado |
 | D8 | Matvec con ≤ 42 registros para tener 6 CTAs/SM | 1 ms **peor** en GA104 | — | descartado |
@@ -122,3 +122,4 @@ Una línea por medición. Pon siempre la fecha, el commit, la máquina y el coma
 | 2026-12-09 | 324328289+ | ROG | reparto del prefill, `SOSO_PF_OMITIR`, 435 tokens | por bloque de 64: todo 237 ms; sin matmul 20 ms; sin GDN 216; sin atención 220; sin normas/swiglu 217; sin nada 0,7 |
 | 2026-12-09 | — | host 5070 Ti | llama.cpp `server-cuda`, mismo GGUF, `-fa 1` | tg128 31,8 tok/s; pp64 570; pp512 (ub 64) 703; pp128 (ub 128) 980 |
 | 2026-12-09 | P3 (sin commit) | host 5070 Ti | `tools/gpu-iq/validar.py`, MMQ con T=256 | `dp4a`: ~32 TOPS; `mma.sync` int8 con pasos de 256 columnas: ~45; con pasos de 128: ~48–52 (IQ2_XS/Q4_K/Q5_K, 38–43). Sin el cálculo, 165 de 291 µs; sólo cargas, 66 |
+| 2026-12-09 | D5 (sin commit) | host 5070 Ti | `validar.py`, Q6_K reordenado frente a Q8_0, matvec con `x` cuantizada | 17408×5120: 148 frente a 157 µs; 5120×17408: 153 frente a 159; MMQ 44–55 TOPS; correcto frente a numpy (≤4,4e-7). Con el Q6_K de GGML tal cual, 175–187 µs (peor que Q8_0) |

@@ -889,6 +889,9 @@ pub struct GpuInfo {
 
 /// `GpuInfo::quant_caps`: i-quants (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) y Q5_K.
 pub const GPU_QUANT_IQ: u8 = 1;
+/// `GpuInfo::quant_caps`: además, el Q6_K reordenado de soso (`sosomodel::layout::DTYPE_Q6_K`). Bit aparte porque llegó
+/// después: un kernel anterior anuncia `GPU_QUANT_IQ` y no lo sabe multiplicar.
+pub const GPU_QUANT_Q6K: u8 = 2;
 
 /// Umbral: ficheros mayores se abren en modo lazy (sin cargar todo).
 pub const LAZY_FILE_THRESHOLD: u64 = 64 * 1024;

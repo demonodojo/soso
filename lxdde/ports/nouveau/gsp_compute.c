@@ -363,6 +363,8 @@ static const struct {
      * la familia MMVQ no carga. `bloque` no se usa para ellos: q_row_bytes los conoce. */
     { GSP_DTYPE_Q4_K,    "matvec_iq12", 144u },
     { GSP_DTYPE_Q8_0,    "matvec_iq8",  288u },
+    /* Q6_K reordenado de soso (sosomodel::iq::reordenar_q6_k), no el de GGML. */
+    { GSP_DTYPE_Q6_K,    "matvec_iq14", 216u },
 };
 
 static int iq_indice(unsigned dtype)
@@ -748,8 +750,7 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
             cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
             for (i = 0; i < GSP_IQ_NTIPOS; i++) {
                 cargados += cargar_iq(&cp->matvec_iq[i], is, gsp_iq_tipos[i].nombre,
-                                      G13_SASS_VA + (uint64_t)i * G13_IQ_SLOT, G13_IQ_SLOT,
-                                      GSP_IQ_SHARED_BYTES) == 0;
+                                      GSP_IQ_VA(i), G13_IQ_SLOT, GSP_IQ_SHARED_BYTES) == 0;
             }
             cp->iq_ok = cargados == GSP_IQ_NTIPOS;
         }
@@ -772,7 +773,7 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
         }
         lx_printk("nouveau-lx: compute — matmul_iq MMQ (prefill por bloques) %s\n",
                   cp->mmq_ok ? "disponible" : "NO disponible");
-        lx_printk("nouveau-lx: compute — matvec_iq MMVQ (i-quants, Q4_K, Q5_K, Q8_0) %s\n",
+        lx_printk("nouveau-lx: compute — matvec_iq MMVQ (i-quants, Q4_K, Q5_K, Q6_K, Q8_0) %s\n",
                   cp->iq_ok ? "disponible"
                             : "NO disponible (i-quants y Q5_K a CPU; Q4_K y Q8_0 por su kernel en f32)");
     }

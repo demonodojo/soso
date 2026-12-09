@@ -475,9 +475,16 @@ pub struct SysGpu {
     /// `GPU_QUANT_IQ`: el dispositivo multiplica i-quants y Q5_K sin expandir. Sin
     /// él no se ofrecen: expandirlos a f32 ocuparía 8–10 veces su tamaño en VRAM.
     iq: bool,
+    /// El dispositivo multiplica además el Q6_K reordenado (`GPU_QUANT_Q6K`).
+    q6k: bool,
 }
 
 impl SysGpu {
+    /// ¿Multiplica el dispositivo este dtype en crudo (i-quants, Q5_K y, si lo anuncia, el Q6_K reordenado)?
+    fn iq_en_gpu(&self, dtype: u8) -> bool {
+        self.iq && dtype_iq_gpu(dtype) && (dtype != sosomodel::layout::DTYPE_Q6_K || self.q6k)
+    }
+
     /// Relee el presupuesto G6 del kernel (min pool, VA, tablas).
     fn sync_vram_budget(&mut self) {
         let mut info = abi::GpuInfo::default();
@@ -548,6 +555,7 @@ impl SysGpu {
             gpu_stats: GpuStats::default(),
             last_ns: 0,
             iq: info.quant_caps & abi::GPU_QUANT_IQ != 0,
+            q6k: info.quant_caps & abi::GPU_QUANT_Q6K != 0,
         })
     }
 
@@ -848,7 +856,7 @@ impl SysGpu {
             DTYPE_Q8_0 if row_bytes(DTYPE_Q8_0, cols).is_some() => {
                 (Formato::Q80, view.bytes.len() as u64)
             }
-            d if self.iq && dtype_iq_gpu(d) && row_bytes(d, cols).is_some() => {
+            d if self.iq_en_gpu(d) && row_bytes(d, cols).is_some() => {
                 (Formato::Iq(d), view.bytes.len() as u64)
             }
             _ => (Formato::F32, (elems * 4) as u64),
@@ -1480,7 +1488,7 @@ impl GpuDispatch for SysGpu {
     }
 
     fn dtype_soportado(&self, dtype: u8) -> bool {
-        let si = dtype_ofrecible(dtype) || (self.iq && dtype_iq_gpu(dtype));
+        let si = dtype_ofrecible(dtype) || self.iq_en_gpu(dtype);
         if !si {
             perfil::rechazo("?", dtype, 0, 0, "dtype sin kernel");
         }

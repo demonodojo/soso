@@ -188,6 +188,29 @@
       "cbank2_len": 0
     },
     {
+      "kernel": "matvec_iq14",
+      "simbolo": "matvec_iq",
+      "arch": "sm_86",
+      "bytes": 19840,
+      "regcount": 59,
+      "param_base": 352,
+      "param_size": 52,
+      "cbank_size": 404,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        28,
+        32,
+        40,
+        48
+      ],
+      "shared_size": 0,
+      "barrier_count": 1,
+      "cbank2_len": 0
+    },
+    {
       "kernel": "matmul_iq18",
       "simbolo": "matmul_iq",
       "arch": "sm_86",
@@ -370,6 +393,29 @@
       "shared_size": 0,
       "barrier_count": 1,
       "cbank2_len": 0
+    },
+    {
+      "kernel": "matmul_iq14",
+      "simbolo": "matmul_iq",
+      "arch": "sm_86",
+      "bytes": 13824,
+      "regcount": 76,
+      "param_base": 352,
+      "param_size": 52,
+      "cbank_size": 404,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        28,
+        32,
+        40,
+        48
+      ],
+      "shared_size": 0,
+      "barrier_count": 1,
+      "cbank2_len": 16
     }
   ]
 }

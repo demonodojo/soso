@@ -26,7 +26,7 @@ TABLAS = [("IQ2XS_GRID", "u64", 512), ("IQ2S_GRID", "u64", 1024), ("IQ3XXS_GRID"
 TAM = {"u8": 1, "i8": 1, "u32": 4, "u64": 8}
 # Un cubin por tipo (identificador de GGML): ver el comentario de `matvec_iq` en matvec_iq_nativo.cu.
 # 12 = Q4_K y 8 = el Q8_0 de soso (escala f32): ver matvec_iq_nativo.cu.
-DTYPES = [18, 21, 22, 17, 23, 13, 12, 8]
+DTYPES = [18, 21, 22, 17, 23, 13, 12, 8, 14]
 
 
 def nvrtc():

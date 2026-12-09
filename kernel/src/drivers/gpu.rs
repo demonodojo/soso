@@ -465,11 +465,12 @@ fn quant_caps(g: &GpuState) -> u8 {
         return 0;
     }
     if g.vendor == GPU_VENDOR_SOFT {
-        return abi::GPU_QUANT_IQ;
+        return abi::GPU_QUANT_IQ | abi::GPU_QUANT_Q6K;
     }
+    // El juego de `matvec_iq` sólo carga entero (`iq_ok`), y el Q6_K va en él.
     #[cfg(feature = "lxdde")]
     if g.vendor == GPU_VENDOR_NVIDIA && crate::lxdde::matvec_iq_ready() {
-        return abi::GPU_QUANT_IQ;
+        return abi::GPU_QUANT_IQ | abi::GPU_QUANT_Q6K;
     }
     0
 }

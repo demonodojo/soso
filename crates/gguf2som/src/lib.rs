@@ -1590,18 +1590,25 @@ fn read_tensor<R: Read + Seek>(
             Ok((quantize_q8_0(&f), DTYPE_Q8_0))
         }
         GGML_Q6_K => {
-            // sin soporte nativo Q6_K: descuantizar y re-cuantizar a Q8_0
-            // (más precisión que el original; típico en output.weight de
-            // los Q4_K_M)
+            // Por defecto se pasa a Q8_0 (más precisión que el original; típico en output.weight de los Q4_K_M), que lee cualquier
+            // backend. Con `GGUF2SOM_Q6K=1` se queda en Q6_K, reordenado para la GPU (`sosomodel::iq::reordenar_q6_k`): 6,75 bits
+            // por peso en vez de 9, pero sólo lo leen el driver nativo de soso y la CPU (el camino CUDA del host no).
             if elems % 256 != 0 {
                 return Err(format!("tensor Q6_K con {elems} elems (no múltiplo de 256)"));
             }
             let blocks = elems / 256;
             let mut raw = vec![0u8; blocks * Q6_K_BLOCK_BYTES];
             file.read_exact(&mut raw)?;
+            if q6k_nativo() {
+                let mut out = vec![0u8; blocks * sosomodel::iq::Q6_KS_BYTES];
+                for (blk, o) in raw.chunks_exact(Q6_K_BLOCK_BYTES).zip(out.chunks_exact_mut(sosomodel::iq::Q6_KS_BYTES)) {
+                    sosomodel::iq::reordenar_q6_k(blk, o);
+                }
+                return Ok((out, sosomodel::layout::DTYPE_Q6_K));
+            }
             let mut f = vec![0.0f32; elems];
             for (b, blk) in raw.chunks_exact(Q6_K_BLOCK_BYTES).enumerate() {
-                dequant_q6_k_block(blk, &mut f[b * 256..(b + 1) * 256]);
+                sosomodel::iq::dequant_q6_k(blk, &mut f[b * 256..(b + 1) * 256]);
             }
             Ok((quantize_q8_0(&f), DTYPE_Q8_0))
         }
@@ -1635,29 +1642,9 @@ fn dequant_q5_0_block(blk: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Descuantiza un bloque GGML Q6_K (256 elementos) — `dequantize_row_q6_K`.
-fn dequant_q6_k_block(blk: &[u8], out: &mut [f32]) {
-    let ql = &blk[0..128];
-    let qh = &blk[128..192];
-    let sc = &blk[192..208];
-    let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
-    for n in 0..2 {
-        let ql = &ql[n * 64..];
-        let qh = &qh[n * 32..];
-        let sc = &sc[n * 8..];
-        let y = &mut out[n * 128..];
-        for l in 0..32 {
-            let is = l / 16;
-            let q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32;
-            let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
-            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
-            let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
-            y[l] = d * (sc[is] as i8) as f32 * q1 as f32;
-            y[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
-            y[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
-            y[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
-        }
-    }
+/// ¿Conservar los Q6_K (reordenados) en vez de pasarlos a Q8_0 (`GGUF2SOM_Q6K=1`)?
+fn q6k_nativo() -> bool {
+    std::env::var("GGUF2SOM_Q6K").is_ok_and(|v| v == "1")
 }
 
 use soso_llm_core::f16::f16_to_f32;

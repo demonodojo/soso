@@ -27,9 +27,51 @@ NOUV = REPO / "lxdde/ports/nouveau"
 # id GGML → (nombre, bytes por bloque de 256, desplazamientos de los f16 de escala)
 TIPOS = {18: ("IQ3_XXS", 98, (0,)), 21: ("IQ3_S", 110, (0,)), 22: ("IQ2_S", 82, (0,)),
          17: ("IQ2_XS", 74, (0,)), 23: ("IQ4_XS", 136, (0,)), 13: ("Q5_K", 176, (0, 2)),
-         12: ("Q4_K", 144, (0, 2)), 8: ("Q8_0", 288, ())}
+         12: ("Q4_K", 144, (0, 2)), 8: ("Q8_0", 288, ()), 14: ("Q6_K", 216, ())}
 # Q4_K y Q8_0 (el de soso: escala f32 + 32 int8) no están en iq_matvec: su referencia es su kernel en f32.
 REF_PROPIA = {12: ("matvec_q4k.cu", b"matvec_q4k"), 8: ("matvec_q80.cu", b"matvec_q80")}
+# Q6_K no tiene kernel de referencia en CUDA: los pesos se generan como bloques de GGML (210 B), se descuantizan en numpy
+# (dequantize_row_q6_K) y se multiplican en la CPU; al kernel le llega el mismo bloque reordenado (reordenar_q6k, 216 B).
+REF_NUMPY = {14}
+
+
+def reordenar_q6k(g):
+    """sosomodel::iq::reordenar_q6_k para todos los bloques: (nb, 210) de GGML → (nb, 216) de soso."""
+    nb = g.shape[0]
+    ql, qh = g[:, 0:128].astype(np.uint8), g[:, 128:192].astype(np.uint8)
+    q = np.empty((nb, 256), np.uint8)
+    for n in range(2):
+        a, b, h = ql[:, 64 * n:64 * n + 32], ql[:, 64 * n + 32:64 * n + 64], qh[:, 32 * n:32 * n + 32]
+        q[:, 128 * n:128 * n + 32] = (a & 15) | ((h & 3) << 4)
+        q[:, 128 * n + 32:128 * n + 64] = (b & 15) | (((h >> 2) & 3) << 4)
+        q[:, 128 * n + 64:128 * n + 96] = (a >> 4) | (((h >> 4) & 3) << 4)
+        q[:, 128 * n + 96:128 * n + 128] = (b >> 4) | (((h >> 6) & 3) << 4)
+    s = np.zeros((nb, 216), np.uint8)
+    for u in range(8):
+        v = q[:, 32 * u:32 * u + 32]
+        s[:, 24 * u:24 * u + 16] = (v[:, :16] & 15) | ((v[:, 16:] & 15) << 4)
+        for idx in range(32):
+            k, b = idx // 4, idx % 4
+            s[:, 24 * u + 16 + 4 * (k & 1) + b] |= ((v[:, idx] >> 4) & 3) << (2 * (k >> 1))
+    s[:, 192:210] = g[:, 192:210]
+    return s
+
+
+def dequant_q6k(w, rows, cols):
+    """`dequantize_row_q6_K`: w son bloques de 210 B → matriz rows × cols en f32."""
+    nb = w.shape[0]
+    ql, qh = w[:, 0:128].astype(np.int32), w[:, 128:192].astype(np.int32)
+    sc = w[:, 192:208].view(np.int8).astype(np.float32)
+    d = w[:, 208:210].copy().view(np.float16).astype(np.float32).reshape(nb)
+    y = np.empty((nb, 256), np.float32)
+    for n in range(2):
+        a, b, h = ql[:, 64 * n:64 * n + 32], ql[:, 64 * n + 32:64 * n + 64], qh[:, 32 * n:32 * n + 32]
+        qs = [(a & 15) | ((h & 3) << 4), (b & 15) | (((h >> 2) & 3) << 4),
+              (a >> 4) | (((h >> 4) & 3) << 4), (b >> 4) | (((h >> 6) & 3) << 4)]
+        for k, q in enumerate(qs):
+            s = np.repeat(sc[:, 8 * n + 2 * k:8 * n + 2 * k + 2], 16, axis=1)
+            y[:, 128 * n + 32 * k:128 * n + 32 * k + 32] = d[:, None] * s * (q - 32).astype(np.float32)
+    return y.reshape(rows, cols)
 # Memoria compartida de matmul_iq (MMQ_SMEM en matvec_iq_nativo.cu).
 MMQ_U = 4
 MMQ_SMEM = 64 * (MMQ_U * 32 + 16) + 64 * MMQ_U * 16 + 64 * (MMQ_U * 32 + 16) + 64 * (MMQ_U * 8 + 8)
@@ -112,6 +154,10 @@ def pesos(rng, dtype, rows, cols):
     for off in f16s:
         d = rng.uniform(0.002, 0.01, size=nb).astype(np.float16)
         w[:, off:off + 2] = d.view(np.uint8).reshape(nb, 2)
+    if dtype == 14:  # bloques de GGML con su d f16 en 208: los reordena quien llama (reordenar_q6k)
+        w = rng.integers(0, 256, size=(nb, 210), dtype=np.uint8)
+        w[:, 208:210] = rng.uniform(0.002, 0.01, size=nb).astype(np.float16).view(np.uint8).reshape(nb, 2)
+        return w
     if dtype == 8:  # 8 bloques Q8_0 de 36 B con su escala f32
         w = w.reshape(nb * 8, 36)
         w[:, 0:4] = rng.uniform(0.002, 0.01, size=nb * 8).astype(np.float32).view(np.uint8).reshape(-1, 4)
@@ -182,6 +228,9 @@ def main():
         fn_mm = modulo(ptx_nat, b"matmul_iq")
         for rows, cols in formas:
             w = pesos(rng, dtype, rows, cols)
+            wf = dequant_q6k(w, rows, cols) if dtype in REF_NUMPY else None
+            if dtype == 14:
+                w = reordenar_q6k(w)
             x = rng.standard_normal(cols).astype(np.float32)
             dw, dx, dx8 = subir(w), subir(x), subir(x8(x))
             dy_ref, dy = subir(np.zeros(rows, np.float32)), subir(np.zeros(rows, np.float32))
@@ -194,6 +243,12 @@ def main():
                 ref_smem = 0
 
             def ref():
+                if wf is not None:
+                    xh = np.empty(cols, np.float32)
+                    ok(cu.cuMemcpyDtoH_v2(xh.ctypes.data_as(ctypes.c_void_p), ref_args[1][1], cols * 4), "bajar x")
+                    yh = (wf.astype(np.float64) @ xh.astype(np.float64)).astype(np.float32)
+                    ok(cu.cuMemcpyHtoD_v2(dy_ref, yh.tobytes(), rows * 4), "subir y")
+                    return
                 lanzar(refs.get(dtype, ref_fn), (rows + 7) // 8, ref_smem, ref_args)
 
             def nat(grid, ntok=1, xs=None, ys=None):

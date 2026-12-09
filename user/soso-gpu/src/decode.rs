@@ -37,7 +37,7 @@ const K_MV_B: u8 = 16;
 /// Tokens por lanzamiento del grafo de prefill (el mosaico de `matmul_iq` es de 64).
 pub(crate) const PF_T: usize = 64;
 /// Dtypes de soso que lleva `matmul_iq` (los de `matvec_iq`).
-const MMQ_DTYPES: [u8; 8] = [2, 3, 7, 8, 9, 10, 11, 12];
+const MMQ_DTYPES: [u8; 9] = [2, 3, 7, 8, 9, 10, 11, 12, 13];
 
 /// Posiciones por trozo de la atención partida, y tope de trozos (`AP_*` del kernel admite hasta 16
 /// consultas por grupo).
