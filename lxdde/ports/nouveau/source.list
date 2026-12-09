@@ -28,6 +28,9 @@ lxdde/ports/nouveau/sass_sm120.c
 lxdde/ports/nouveau/sass_gprim_sm86.c
 lxdde/ports/nouveau/sass_gprim_sm120.c
 lxdde/ports/nouveau/sass_iq_sm86.c
+# Recurrencia GDN del decode (gdn_paso), generado por tools/gpu-gdn/cubin.py.
+lxdde/ports/nouveau/sass_gdn_sm86.c
+lxdde/ports/nouveau/sass_gdn_sm120.c
 lxdde/ports/nouveau/iq_tab_nativo.c
 lxdde/ports/nouveau/gsp_fini.c
 lxdde/ports/nouveau/gsp_mmio.c

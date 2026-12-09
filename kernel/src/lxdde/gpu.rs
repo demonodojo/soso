@@ -37,6 +37,14 @@ unsafe extern "C" {
         x: *const f32,
         y: *mut f32,
     ) -> i32;
+    fn lx_nouveau_compute_gdn_paso(
+        estado_va: u64,
+        entrada: *const f32,
+        n_k: u32,
+        n_v: u32,
+        d: u32,
+        salida: *mut f32,
+    ) -> i32;
     fn lx_nouveau_compute_matmul_q_resident(
         w_va: u64,
         dtype: u32,
@@ -614,6 +622,18 @@ pub fn submit_matvec_multi(
             x.as_ptr(),
             y.as_mut_ptr(),
         )
+    };
+    if rc < 0 { Err(()) } else { Ok(rc > 0) }
+}
+
+/// Un paso de la recurrencia GDN con el estado (`n_v·d·d` f32) residente en `estado_va`.
+/// `entrada`: q·k (`n_k·d` cada uno) · v (`n_v·d`) · decay · beta (`n_v`); `salida`: `n_v·d`.
+pub fn submit_gdn_paso(estado_va: u64, entrada: &[f32], n_k: usize, n_v: usize, d: usize, salida: &mut [f32]) -> Result<bool, ()> {
+    if estado_va == 0 || entrada.len() != (2 * n_k + n_v) * d + 2 * n_v || salida.len() != n_v * d {
+        return Err(());
+    }
+    let rc = unsafe {
+        lx_nouveau_compute_gdn_paso(estado_va, entrada.as_ptr(), n_k as u32, n_v as u32, d as u32, salida.as_mut_ptr())
     };
     if rc < 0 { Err(()) } else { Ok(rc > 0) }
 }

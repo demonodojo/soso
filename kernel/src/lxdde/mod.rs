@@ -443,6 +443,10 @@ pub fn submit_matvec_q_resident(
     gpu::submit_matvec_q_resident(w_va, dtype, rows, cols, x, y)
 }
 
+pub fn submit_gdn_paso(estado_va: u64, entrada: &[f32], n_k: usize, n_v: usize, d: usize, salida: &mut [f32]) -> Result<bool, ()> {
+    gpu::submit_gdn_paso(estado_va, entrada, n_k, n_v, d, salida)
+}
+
 pub fn submit_matvec_multi(
     w_va: &[u64],
     dtypes: &[u32],

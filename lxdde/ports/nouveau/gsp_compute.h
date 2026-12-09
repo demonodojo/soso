@@ -29,6 +29,8 @@
  * G13_IQ_SLOT, con su banco 2 detrás del código. Acaba en +0xB0000, dentro del
  * bloque de 2 MiB y antes de la autoprueba 3D (+0x100000). */
 #define G13_SASS_VA   (GSP_VA_BASE + 0x70000ull)
+/* VRAM: `gdn_paso` (recurrencia GDN del decode), justo detrás de los `matvec_iq`. */
+#define G14_SASS_VA   (GSP_VA_BASE + 0xB0000ull)
 #define G13_IQ_SLOT   0x8000ull   /* el MMVQ de varios vectores pasa de 16 KiB */
 #define GSP_IQ_NTIPOS 8u
 /* Dtypes de soso (sosomodel::layout) que lleva `matvec_iq`. Aquí y no en
@@ -207,6 +209,9 @@ struct gsp_compute {
      * trae el kernel, `gprim_ok` queda a 0 y el resto del compute sigue igual. */
     struct gsp_kernel gprim;
     int gprim_ok;
+    /* `gdn_paso` (opcional): sin él la recurrencia GDN del decode sigue en CPU. */
+    struct gsp_kernel gdn;
+    int gdn_ok;
     /* Matvec de i-quants y Q5_K residentes tal cual (sass_iq.h), uno por tipo en el
      * orden de `gsp_iq_tipos` (gsp_compute.c). `iq_ok` = cargados; además hace
      * falta `iq_tab_va`, las tablas en VRAM, que sube gsp_bringup.c. Sin las dos
@@ -418,6 +423,12 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
  * van seguidos por vector. Lee y decodifica W una vez por cada tanda de
  * `gsp_compute_iq_max_tok` vectores. 0 si lo calculó la GPU. */
 unsigned gsp_compute_iq_max_tok(unsigned rows, unsigned cols);
+/* Un paso de la recurrencia GDN con el estado (n_v·d·d f32) residente en `estado_va`.
+ * `entrada`: q·k (n_k·d cada uno) · v (n_v·d) · decay (n_v) · beta (n_v); `salida`:
+ * n_v·d. Ver gdn_paso.cu. 0 si lo calculó la GPU. */
+int gsp_compute_gdn_paso(struct gsp_compute *cp, struct gsp_ce *ce, uint64_t estado_va,
+                         const float *entrada, unsigned n_k, unsigned n_v, unsigned d,
+                         float *salida, uint64_t scratch_va, void *scratch_cpu);
 /* Varios matvec residentes con la misma `x`, una espera (ver gsp_compute.c). `y`
  * recibe las salidas seguidas. dtype 0 = matriz f32. */
 struct gsp_mv_op {

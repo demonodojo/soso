@@ -1794,6 +1794,25 @@ int lx_nouveau_submit_matvec_multi(const uint64_t *w_va, const unsigned *dtypes,
     return -1;
 }
 
+/* Un paso de la recurrencia GDN con el estado residente en `estado_va` (búfer del pool).
+ * Como el matvec: -1 = «hazlo tú». */
+int lx_nouveau_submit_gdn_paso(uint64_t estado_va, const float *entrada, unsigned n_k,
+                               unsigned n_v, unsigned d, float *salida)
+{
+    if (!entrada || !salida || estado_va == 0 || n_k == 0 || n_v == 0 || d == 0) {
+        return -1;
+    }
+    if (compute_usable() && g_compute.res_mapped && g_buf.ready) {
+        int ok = gsp_compute_gdn_paso(&g_compute, &g_ce, estado_va, entrada, n_k, n_v, d,
+                                      salida, G4D_SCRATCH_VA, g_scratch.va) == 0;
+        compute_resultado(ok);
+        if (ok) {
+            return 1;
+        }
+    }
+    return -1;
+}
+
 /* Matmul cuantizado de varios vectores (prefill). Como el matvec: -1 = «hazlo tú». */
 int lx_nouveau_submit_matmul_q_resident(uint64_t w_va, unsigned dtype, unsigned rows,
                                         unsigned cols, unsigned n, const float *x,

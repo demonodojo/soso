@@ -985,6 +985,156 @@ fn prueba_varios(cont: Int, ts: Int, info: Int) -> Int ! io, alloc
         else
             informar(cont, nombre, 0, detalle)
 
+# ---------------------------------------------------------------- GDN
+
+# Valor de la entrada de `gdn_paso` en la posición `i` del paso `paso`: q y k en {0, 1}, v entero
+# pequeño, decay = beta = 1. Con enteros así toda la cuenta en f32 es exacta y la referencia en
+# enteros tiene que coincidir BIT A BIT con la GPU (que redondea como la CPU).
+fn gdn_ent(i: Int, paso: Int, nk: Int, nv: Int, d: Int) -> Int
+    if i < 2 * nk * d
+        ((i * (paso + 3) + i / d) % 3) % 2
+    elsif i < (2 * nk + nv) * d
+        ((i + paso * 5) % 7) - 3
+    else
+        1
+
+fn gdn_est0(i: Int) -> Int
+    ((i * 7 + (i / 128) * 3) % 5) - 2
+
+# GDNPS: dos pasos seguidos con el estado en VRAM; el segundo parte del que dejó el primero, así
+# que una escritura del estado mal hecha sale en la salida del segundo y en el estado final.
+fn prueba_gdn(cont: Int, ts: Int) -> Int ! io, alloc
+    nombre = d"gdn-paso-2pasos-nk2-nv4-d128"
+    nk = 2
+    nv = 4
+    d = 128
+    ne = nv * d * d
+    ni = (2 * nk + nv) * d + 2 * nv
+    no = nv * d
+    sref = bloque(ne * 8)
+    vs = vista(sref, ne * 8)
+    sg = bloque(ne * 4)
+    vg = vista(sg, ne * 4)
+    i = 0
+    while i < ne
+        _a = bytes_set_i64(vs, i * 8, gdn_est0(i))
+        _b = bytes_set_u32(vg, i * 4, f32_bits(gdn_est0(i)))
+        i = i + 1
+    eh = gpu_alloc_vram(ne * 4)
+    xh = gpu_alloc_ram(ni * 4)
+    yh = gpu_alloc_ram(no * 4)
+    if eh < 0 || xh < 0 || yh < 0
+        saltar(nombre, d"gpu_alloc falló (¿sin pool de VRAM?)")
+    else
+        rm = gpu_map(eh, sg, ne * 4)
+        ent = bloque(ni * 4)
+        ve = vista(ent, ni * 4)
+        sal = bloque(no * 4)
+        vo = vista(sal, no * 4)
+        dl = bloque(d * 8)
+        vd = vista(dl, d * 8)
+        cmd = bloque(48)
+        vc = vista(cmd, 48)
+        _m = str_bytes_copy(vc, 0, d"GDNPS")
+        _1 = bytes_set_i64(vc, 5, eh)
+        _2 = bytes_set_u32(vc, 13, nk)
+        _3 = bytes_set_u32(vc, 17, nv)
+        _4 = bytes_set_u32(vc, 21, d)
+        _5 = bytes_set_i64(vc, 25, xh)
+        _6 = bytes_set_i64(vc, 33, yh)
+        malos = 0
+        detalle = d""
+        rc = 0
+        min_ns = 0
+        if rm < 0
+            malos = 1
+            detalle = d"gpu_map del estado falló"
+        paso = 0
+        while paso < 2 && malos == 0
+            i = 0
+            while i < ni
+                _e = bytes_set_u32(ve, i * 4, f32_bits(gdn_ent(i, paso, nk, nv, d)))
+                i = i + 1
+            rx = gpu_map(xh, ent, ni * 4)
+            a = ahora_ns(ts)
+            rc = gpu_submit(cmd, 41)
+            dt = ahora_ns(ts) - a
+            if min_ns == 0 || dt < min_ns
+                min_ns = dt
+            if rx < 0 || rc < 0
+                malos = 1
+                detalle = d"gpu_submit=" + int_to_str(rc) + d" (¿kernel sin GDNPS?)"
+            elsif (rc & bit_computed()) == 0
+                malos = 1
+                detalle = d"el dispositivo no calculó (COMPUTED=0)"
+            else
+                ry = gpu_read(yh, sal, no * 4)
+                mal_o = 0
+                vh = 0
+                while vh < nv
+                    kh = vh % nk
+                    j = 0
+                    while j < d
+                        _z = bytes_set_i64(vd, j * 8, 0)
+                        j = j + 1
+                    i = 0
+                    while i < d
+                        ki = gdn_ent(nk * d + kh * d + i, paso, nk, nv, d)
+                        if ki != 0
+                            j = 0
+                            while j < d
+                                sv = bytes_get_i64(vs, ((vh * d + i) * d + j) * 8)
+                                _s = bytes_set_i64(vd, j * 8, bytes_get_i64(vd, j * 8) + sv * ki)
+                                j = j + 1
+                        i = i + 1
+                    j = 0
+                    while j < d
+                        vj = gdn_ent(2 * nk * d + vh * d + j, paso, nk, nv, d)
+                        _t = bytes_set_i64(vd, j * 8, vj - bytes_get_i64(vd, j * 8))
+                        j = j + 1
+                    j = 0
+                    while j < d
+                        o = 0
+                        i = 0
+                        while i < d
+                            ki = gdn_ent(nk * d + kh * d + i, paso, nk, nv, d)
+                            qi = gdn_ent(kh * d + i, paso, nk, nv, d)
+                            pos = ((vh * d + i) * d + j) * 8
+                            ns = bytes_get_i64(vs, pos) + ki * bytes_get_i64(vd, j * 8)
+                            _u = bytes_set_i64(vs, pos, ns)
+                            o = o + ns * qi
+                            i = i + 1
+                        if ry < 0 || bytes_get_u32(vo, (vh * d + j) * 4) != f32_bits(o)
+                            mal_o = mal_o + 1
+                        j = j + 1
+                    vh = vh + 1
+                if mal_o > 0
+                    malos = malos + 1
+                    detalle = detalle + d"paso " + int_to_str(paso) + d": " + int_to_str(mal_o) + d" salidas distintas; "
+            paso = paso + 1
+        if malos == 0
+            rs = gpu_read(eh, sg, ne * 4)
+            mal_s = 0
+            i = 0
+            while i < ne
+                if rs < 0 || bytes_get_u32(vg, i * 4) != f32_bits(bytes_get_i64(vs, i * 8))
+                    mal_s = mal_s + 1
+                i = i + 1
+            if mal_s > 0
+                malos = 1
+                detalle = int_to_str(mal_s) + d" valores del estado final distintos"
+        _f1 = gpu_free(eh)
+        _f2 = gpu_free(xh)
+        _f3 = gpu_free(yh)
+        if malos == 0
+            donde = d"cpu"
+            if (rc & bit_on_gpu()) != 0
+                donde = d"gpu"
+            _o = out(d"MEDIDA " + nombre + d" en=" + donde + d" lanzamiento_us min=" + int_to_str(min_ns / 1000) + d"\n")
+            informar(cont, nombre, 1, d"salidas y estado idénticos a la referencia")
+        else
+            informar(cont, nombre, 0, detalle)
+
 # ---------------------------------------------------------------- 3D
 
 fn clear_3d(ts: Int, rt: Int, lado: Int, rgba: Int) -> Int ! io, alloc
@@ -1760,6 +1910,7 @@ fn main() -> Int ! io, alloc
             _k2 = prueba_matmul_q(cont, ts, info, dtype_iq3s(), 5120, 17408, 12, 3)
             _k3 = prueba_matmul_q(cont, ts, info, dtype_q4k(), 17408, 5120, 8, 3)
             _k4 = prueba_varios(cont, ts, info)
+            _k5 = prueba_gdn(cont, ts)
         _l = prueba_lote(cont, ts, info)
         # Lo que manda el escritorio (GSCEN/GFRAM borran con el CE desde 0.3.85), y
         # el 3D el último: si su clear para GR, se lleva el compute del mismo canal.

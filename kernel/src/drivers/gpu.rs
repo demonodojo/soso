@@ -1250,6 +1250,9 @@ const MATVQ_MAX_FILAS: usize = 32768;
 ///   tráfico y 8× menos VRAM que el plano f32.
 /// - `b"MATVN"` + u16 n + u32 cols + u64 x + n × (u8 dtype + u64 w + u32 rows + u64 y) —
 ///   varios matvec con la misma `x` y una espera; dtype 0 = f32. Todo o nada.
+/// - `b"GDNPS"` + u64 estado + u32 n_k + u32 n_v + u32 d + u64 entrada + u64 salida — un
+///   paso de la recurrencia GDN (gdn_paso.cu) con el estado `n_v·d·d` f32 residente en
+///   `estado`; `entrada` = q·k·v·decay·beta, `salida` = `n_v·d`.
 /// - `b"MATMQ"` + u64 w + u32 rows + u32 cols + u32 n + u64 x + u64 y + u8 dtype —
 ///   `n` vectores (x e y seguidos por vector) contra la matriz cuantizada: el prefill.
 /// - `b"GFINI"` — apaga GSP-RM y deja la tarjeta sin DMA (irreversible)
@@ -2010,6 +2013,83 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         };
         drop(g);
         write_f32_buffer(&mut gpu().lock(), y_h, &y)?;
+        return Ok(submit_bits(on_gpu));
+    }
+    if cmd.len() >= 5 && &cmd[..5] == b"GDNPS" && cmd.len() >= 41 {
+        // Un paso de la recurrencia GDN con el estado residente. El estado no viaja:
+        // vive en `estado` entre tokens y sólo lo leen o escriben este comando,
+        // `gpu_map` y `gpu_read`.
+        let est_h = u64::from_le_bytes(cmd[5..13].try_into().unwrap_or([0; 8]));
+        let n_k = u32::from_le_bytes(cmd[13..17].try_into().unwrap_or([0; 4])) as usize;
+        let n_v = u32::from_le_bytes(cmd[17..21].try_into().unwrap_or([0; 4])) as usize;
+        let d = u32::from_le_bytes(cmd[21..25].try_into().unwrap_or([0; 4])) as usize;
+        let ent_h = u64::from_le_bytes(cmd[25..33].try_into().unwrap_or([0; 8]));
+        let sal_h = u64::from_le_bytes(cmd[33..41].try_into().unwrap_or([0; 8]));
+        if n_k == 0 || n_v == 0 || d == 0 || n_v % n_k != 0 || d > 256 || n_v > 4096 {
+            return Err(abi::EINVAL);
+        }
+        let n_est = n_v * d * d;
+        let n_ent = (2 * n_k + n_v) * d + 2 * n_v;
+        require_buffer_owner(&g, est_h)?;
+        let buf = g.buffers.get(est_h as usize).and_then(|b| b.as_ref()).ok_or(abi::EINVAL)?;
+        if n_est * 4 > buf.len() {
+            return Err(abi::EINVAL);
+        }
+        let est_va = buf.device_va();
+        let ent = read_f32_vec(&g, ent_h, n_ent)?;
+        let _ = f32_view(&g, sal_h, n_v * d)?;
+        let mut sal = alloc::vec![0f32; n_v * d];
+        let on_gpu = if soft {
+            // La misma cuenta que `gdn_step` de soso-llm-core, en el mismo orden:
+            // el dispositivo software da el resultado de la CPU bit a bit.
+            let mut s = read_f32_vec(&g, est_h, n_est)?;
+            let qk = n_k * d;
+            for vh in 0..n_v {
+                let kh = vh % n_k;
+                let q = &ent[kh * d..(kh + 1) * d];
+                let k = &ent[qk + kh * d..qk + (kh + 1) * d];
+                let v = &ent[2 * qk + vh * d..2 * qk + (vh + 1) * d];
+                let gg = ent[2 * qk + n_v * d + vh];
+                let beta = ent[2 * qk + n_v * d + n_v + vh];
+                let st = &mut s[vh * d * d..(vh + 1) * d * d];
+                let o = &mut sal[vh * d..(vh + 1) * d];
+                let mut delta = alloc::vec![0f32; d];
+                for i in 0..d {
+                    let ki = k[i];
+                    let fila = &st[i * d..(i + 1) * d];
+                    for j in 0..d {
+                        delta[j] += fila[j] * ki;
+                    }
+                }
+                for j in 0..d {
+                    delta[j] = (v[j] - gg * delta[j]) * beta;
+                }
+                o.fill(0.0);
+                for i in 0..d {
+                    let ki = k[i];
+                    let qi = q[i];
+                    let fila = &mut st[i * d..(i + 1) * d];
+                    for j in 0..d {
+                        let ns = gg * fila[j] + ki * delta[j];
+                        fila[j] = ns;
+                        o[j] += ns * qi;
+                    }
+                }
+            }
+            drop(g);
+            write_f32_buffer(&mut gpu().lock(), est_h, &s)?;
+            false
+        } else if let Some(va) = est_va {
+            drop(g);
+            match nvidia_compute::submit_gdn_paso(va, &ent, n_k, n_v, d, &mut sal) {
+                Ok(true) => true,
+                _ => return Ok(0),
+            }
+        } else {
+            drop(g);
+            return Ok(0);
+        };
+        write_f32_buffer(&mut gpu().lock(), sal_h, &sal)?;
         return Ok(submit_bits(on_gpu));
     }
     if cmd.len() >= 5 && &cmd[..5] == b"MATVN" && cmd.len() >= 19 {

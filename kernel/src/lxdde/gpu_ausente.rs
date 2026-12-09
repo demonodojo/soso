@@ -132,6 +132,10 @@ pub fn submit_matvec_resident(
     Err(())
 }
 
+pub fn submit_gdn_paso(_estado_va: u64, _entrada: &[f32], _n_k: usize, _n_v: usize, _d: usize, _salida: &mut [f32]) -> Result<bool, ()> {
+    Err(())
+}
+
 pub fn submit_matvec_multi(
     _w_va: &[u64],
     _dtypes: &[u32],

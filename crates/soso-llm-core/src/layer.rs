@@ -1468,6 +1468,8 @@ impl<'a> LayerExecutor<'a> {
         gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>,
         use_gpu: bool,
     ) -> Result<(), ()> {
+        // El bloque escribe el estado GDN en la CPU: si el decode lo dejó en la GPU, se trae antes.
+        crate::gpu::gdn_a_cpu(kv, gpu)?;
         if crate::bloque35::soporta(self, layer, kv) {
             return crate::bloque35::forward_layer_block_q35(self, layer, pos0, n, hs, bs, s, kv, source, gpu, use_gpu);
         }

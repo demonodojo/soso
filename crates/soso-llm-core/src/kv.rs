@@ -52,6 +52,28 @@ pub struct LayerKv {
     /// Filas del principio de este KV que el despacho de GPU ya tiene espejadas y siguen siendo válidas (atención del prefill por bloques):
     /// recortar, reiniciar o expulsar filas la baja; el despacho sube lo que falte y la sube.
     pub gpu_kv_filas: usize,
+    /// Copia del estado GDN en la GPU (decode con la recurrencia residente).
+    pub gdn_gpu: GdnGpu,
+}
+
+/// Dónde está la versión buena de `gdn_s`. Con `activo` la tiene el despacho de GPU, bajo `id`, y la de la CPU
+/// puede estar atrasada: quien lea o escriba `gdn_s` la trae antes (`Runtime::traer_gdn`). Al acabar cada
+/// generación vuelve a la CPU, así que fuera de una generación `gdn_s` siempre es la buena.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GdnGpu {
+    pub id: u64,
+    pub activo: bool,
+}
+
+impl GdnGpu {
+    /// Un identificador que no comparte ningún otro estado de este proceso (el despacho guarda un búfer por id).
+    pub fn asegurar_id(&mut self) -> u64 {
+        static SIGUIENTE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        if self.id == 0 {
+            self.id = SIGUIENTE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.id
+    }
 }
 
 impl LayerKv {
@@ -83,6 +105,7 @@ impl LayerKv {
                 en_gpu: false,
                 gpu_pos: 0,
                 gpu_kv_filas: 0,
+                gdn_gpu: GdnGpu::default(),
             },
             KvDtype::I8 => Self {
                 dtype,
@@ -101,13 +124,14 @@ impl LayerKv {
                 en_gpu: false,
                 gpu_pos: 0,
                 gpu_kv_filas: 0,
+                gdn_gpu: GdnGpu::default(),
             },
             KvDtype::F4 => Self {
                 dtype, mla_latent: false, k_f16: Vec::new(), v_f16: Vec::new(),
                 k_i8: Vec::new(), v_i8: Vec::new(), k_f4: Vec::new(), v_f4: Vec::new(),
                 fp4_error: false, fp4_dim: 0, k_scale: Vec::new(), v_scale: Vec::new(),
                 mass: Vec::with_capacity(tokens), gdn_s: Vec::new(), gdn_conv: Vec::new(),
-                dropped: 0, en_gpu: false, gpu_pos: 0, gpu_kv_filas: 0,
+                dropped: 0, en_gpu: false, gpu_pos: 0, gpu_kv_filas: 0, gdn_gpu: GdnGpu::default(),
             },
         }
     }
@@ -139,6 +163,7 @@ impl LayerKv {
         self.mass.clear();
         self.gdn_s.fill(0.0);
         self.gdn_conv.fill(0.0);
+        self.gdn_gpu.activo = false;
         self.dropped = 0;
         self.en_gpu = false;
         self.gpu_pos = 0;
@@ -213,6 +238,7 @@ impl LayerKv {
         if self.gdn_s.len() != s_len {
             self.gdn_s.clear();
             self.gdn_s.resize(s_len, 0.0);
+            self.gdn_gpu.activo = false;
         }
         if self.gdn_conv.len() != conv_len {
             self.gdn_conv.clear();

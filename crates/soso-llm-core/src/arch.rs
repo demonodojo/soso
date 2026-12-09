@@ -714,6 +714,22 @@ pub fn forward_gdn_attn<S: TensorSource>(
     crate::layer::perfil_marca(&mut tp, crate::layer::FASE_DEC_CONV);
     let t_attn0 = tick(clock_ms);
     source.load_f32(&format!("{prefix}.ssm_norm"), &mut s.norm_w[..d])?;
+    // La recurrencia con el estado residente en la GPU, si el despacho sabe: el estado (n_v·d·d f32, 3 MiB por
+    // capa en Qwen3.6 27B) deja de cruzar la RAM en cada token. Da lo mismo que `gdn_step` bit a bit.
+    let mut en_gpu = false;
+    if use_gpu {
+        if let Some(g) = gpu.as_deref_mut() {
+            let mut entrada = alloc::vec::Vec::with_capacity(qkv_dim + 2 * n_v);
+            entrada.extend_from_slice(&s.up[..qkv_dim]);
+            entrada.extend_from_slice(&s.moe_acc[..n_v]);
+            entrada.extend_from_slice(&s.router[..n_v]);
+            let id = kv.gdn_gpu.asegurar_id();
+            en_gpu = g.gdn_paso_residente(id, &mut kv.gdn_gpu.activo, &kv.gdn_s, &entrada, n_k, n_v, d, &mut s.attn_out[..v_dim])?;
+        }
+    }
+    if !en_gpu {
+        crate::gpu::gdn_a_cpu(kv, gpu)?;
+    }
     // Las cabezas son independientes (estado, salida y puerta propios; q/k/v de solo lectura): se reparten entre hilos.
     {
         let up = s.up.as_ptr() as usize;
@@ -723,7 +739,7 @@ pub fn forward_gdn_attn<S: TensorSource>(
         let normw = s.norm_w.as_ptr() as usize;
         let out = s.attn_out.as_mut_ptr() as usize;
         let state = kv.gdn_s.as_mut_ptr() as usize;
-        par.for_rows(n_v, &move |h0, h1| {
+        let cabezas = move |h0: usize, h1: usize| {
             for vh in h0..h1 {
                 let kh = vh % n_k; // ggml_repeat: las cabezas q/k se repiten en mosaico, no entrelazadas
                 // SAFETY: cada `vh` toca sólo su porción de `out`, `state` y lee el resto; `for_rows` espera a todos.
@@ -739,13 +755,22 @@ pub fn forward_gdn_attn<S: TensorSource>(
                     )
                 };
                 let (g, b) = unsafe { (*(decay as *const f32).add(vh), *(beta as *const f32).add(vh)) };
-                gdn_step(st, qh, khs, vv, g, b, o);
+                if !en_gpu {
+                    gdn_step(st, qh, khs, vv, g, b, o);
+                }
                 rmsnorm(o, nw, eps);
                 for i in 0..d {
                     o[i] *= silu(gt[i]);
                 }
             }
-        });
+        };
+        // Con la recurrencia hecha en la GPU sólo quedan norma y puerta (n_v·d elementos): despertar a los hilos
+        // cuesta más que hacerlas (~170 µs por capa en la ROG).
+        if en_gpu {
+            cabezas(0, n_v);
+        } else {
+            par.for_rows(n_v, &cabezas);
+        }
     }
     let t_attn1 = tick(clock_ms);
     crate::layer::perfil_marca(&mut tp, crate::layer::FASE_DEC_RECURRENCIA);

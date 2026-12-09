@@ -435,6 +435,12 @@ pub struct SysGpu {
     sin_matmq: bool,
     /// Lo mismo con `MATVN` (varios matvec de una `x`): el lote va uno a uno.
     sin_matvn: bool,
+    /// Estados GDN residentes: (id del estado, handle, bytes). Ver `gdn_paso_residente`.
+    gdn: Vec<(u64, u64, u64)>,
+    /// Búferes de estados ya soltados (fin de generación), para el siguiente: (handle, bytes).
+    gdn_libres: Vec<(u64, u64)>,
+    /// `GDNPS` no está (kernel viejo, sin `gdn_paso`) o `SOSO_GDN_GPU=0`: la recurrencia va en CPU.
+    sin_gdn: bool,
     /// Ciclos gastados en descuantizar y en `gpu_map`, por separado.
     ///
     /// En ciclos y no en milisegundos porque el reloj de `SYS_UPTIME_MS` es el PIT
@@ -512,6 +518,13 @@ impl SysGpu {
             offload_dead: false,
             sin_matmq: false,
             sin_matvn: false,
+            gdn: Vec::new(),
+            gdn_libres: Vec::new(),
+            sin_gdn: {
+                let mut buf = [0u8; 8];
+                let n = sys::getenv("SOSO_GDN_GPU", &mut buf);
+                n > 0 && buf[0] == b'0'
+            },
             ciclos_dequant: 0,
             ciclos_map: 0,
             evictions: 0,
@@ -996,6 +1009,29 @@ impl SysGpu {
         Ok(rc as u64)
     }
 
+    /// Búfer de VRAM del estado GDN `id`: el suyo, uno soltado del mismo tamaño o uno nuevo. `None` si no
+    /// cabe (la recurrencia se queda en CPU; los pesos mandan).
+    fn gdn_buf(&mut self, id: u64, bytes: u64) -> Option<u64> {
+        if let Some(&(_, h, b)) = self.gdn.iter().find(|e| e.0 == id) {
+            return (b >= bytes).then_some(h);
+        }
+        let h = if let Some(i) = self.gdn_libres.iter().position(|e| e.1 >= bytes) {
+            self.gdn_libres.swap_remove(i).0
+        } else {
+            if bytes > self.vram_free {
+                return None;
+            }
+            let h = sys::gpu_alloc_vram(bytes);
+            if h < 0 {
+                return None;
+            }
+            self.vram_free = self.vram_free.saturating_sub(bytes);
+            h as u64
+        };
+        self.gdn.push((id, h, bytes));
+        Some(h)
+    }
+
     /// `MATVN` con `ops[idx]`, que comparten `x`. `Ok(false)`: no lo hizo la GPU (el
     /// llamante los hace uno a uno).
     fn matvec_varios(&mut self, ops: &mut [MatvecOp<'_>], idx: &[usize]) -> Result<bool, ()> {
@@ -1282,6 +1318,101 @@ fn tensor_mat_dims(shape: &[u32]) -> (usize, usize) {
 }
 
 impl GpuDispatch for SysGpu {
+    fn gdn_paso_residente(
+        &mut self,
+        id: u64,
+        activo: &mut bool,
+        estado: &[f32],
+        entrada: &[f32],
+        n_k: usize,
+        n_v: usize,
+        d: usize,
+        salida: &mut [f32],
+    ) -> Result<bool, ()> {
+        if self.sin_gdn
+            || self.offload_dead
+            || estado.len() != n_v * d * d
+            || entrada.len() != (2 * n_k + n_v) * d + 2 * n_v
+            || salida.len() != n_v * d
+        {
+            return Ok(false);
+        }
+        let mut marcas = [0u64; 5];
+        marcas[0] = libsoso::ciclos();
+        let Some(est_h) = self.gdn_buf(id, (estado.len() * 4) as u64) else {
+            return Ok(false);
+        };
+        if !*activo {
+            // Primer paso tras traerlo a la CPU (o de la secuencia): la versión buena sube.
+            if write_f32(est_h, estado).is_err() {
+                return Ok(false);
+            }
+            *activo = true;
+        }
+        marcas[1] = libsoso::ciclos();
+        let Ok(x_h) =
+            Self::ensure_scratch(&mut self.x, (entrada.len() * 4) as u64, &mut self.vram_free, &mut self.last_fail, false)
+        else {
+            return Ok(false);
+        };
+        let Ok(y_h) = self.ensure_y_buf(0, (salida.len() * 4) as u64) else {
+            return Ok(false);
+        };
+        if write_f32(x_h, entrada).is_err() {
+            return Ok(false);
+        }
+        let mut cmd = Vec::with_capacity(41);
+        cmd.extend_from_slice(b"GDNPS");
+        cmd.extend_from_slice(&est_h.to_le_bytes());
+        cmd.extend_from_slice(&(n_k as u32).to_le_bytes());
+        cmd.extend_from_slice(&(n_v as u32).to_le_bytes());
+        cmd.extend_from_slice(&(d as u32).to_le_bytes());
+        cmd.extend_from_slice(&x_h.to_le_bytes());
+        cmd.extend_from_slice(&y_h.to_le_bytes());
+        marcas[2] = libsoso::ciclos();
+        let Ok(bits) = Self::submit_batch(&cmd) else {
+            // Un kernel sin GDNPS lo rechaza: no es el canal, y el estado no se ha tocado.
+            self.sin_gdn = true;
+            return Ok(false);
+        };
+        marcas[3] = libsoso::ciclos();
+        self.calls += 1;
+        self.on_gpu = bits & abi::GPU_SUBMIT_ON_GPU != 0;
+        if bits & abi::GPU_SUBMIT_COMPUTED == 0 {
+            // Sin `gdn_paso` en este juego de SASS (o sin VA del estado): no se lanzó nada.
+            perfil::rechazo("gdn_paso", 0, n_v, d, "recurrencia GDN no calculada");
+            self.sin_gdn = true;
+            return Ok(false);
+        }
+        if read_f32_into(y_h, salida).is_err() {
+            // El estado ya avanzó en la GPU y la salida se ha perdido: no hay forma de seguir bien.
+            self.kill_offload("gpu_read gdn_paso");
+            return Err(());
+        }
+        if perfil::activo() {
+            marcas[4] = libsoso::ciclos();
+            perfil::anotar(0x7e, n_v * d, d, marcas);
+        }
+        Ok(true)
+    }
+
+    fn gdn_traer(&mut self, id: u64, estado: &mut [f32]) -> Result<(), ()> {
+        let Some(&(_, h, b)) = self.gdn.iter().find(|e| e.0 == id) else {
+            return Err(());
+        };
+        if (estado.len() * 4) as u64 > b {
+            return Err(());
+        }
+        read_f32_into(h, estado)
+    }
+
+    fn gdn_soltar(&mut self, id: u64) {
+        if let Some(i) = self.gdn.iter().position(|e| e.0 == id) {
+            let (_, h, b) = self.gdn.swap_remove(i);
+            self.gdn_libres.push((h, b));
+        }
+    }
+
     fn available(&self) -> bool {
         !self.offload_dead
     }

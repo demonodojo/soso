@@ -815,3 +815,122 @@ fn gdn_kv_bytes_no_crece_con_secuencia() {
     // Solo la capa gated (1 kv head × 8 dim × K y V × f16).
     assert_eq!(bpt, 8 * 2 * 2);
 }
+
+/// Despacho de mentira que guarda los estados GDN de su lado, como la VRAM: si alguien leyera o escribiera
+/// `gdn_s` sin traerlo antes (instantáneas, prefill por bloques, reutilización de prefijo), el texto cambiaría.
+#[derive(Default)]
+struct GdnResidente {
+    estados: std::collections::HashMap<u64, Vec<f32>>,
+    pasos: usize,
+    subidas: usize,
+    traidas: usize,
+}
+
+impl soso_llm_core::gpu::GpuDispatch for GdnResidente {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn matvec(
+        &mut self,
+        _key: &str,
+        _view: &soso_llm_core::layer::TensorView<'_>,
+        _rows: usize,
+        _cols: usize,
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Result<bool, ()> {
+        Ok(false)
+    }
+
+    fn gdn_paso_residente(
+        &mut self,
+        id: u64,
+        activo: &mut bool,
+        estado: &[f32],
+        ent: &[f32],
+        n_k: usize,
+        n_v: usize,
+        d: usize,
+        sal: &mut [f32],
+    ) -> Result<bool, ()> {
+        if !*activo {
+            self.estados.insert(id, estado.to_vec());
+            self.subidas += 1;
+            *activo = true;
+        }
+        let s = self.estados.get_mut(&id).ok_or(())?;
+        // gdn_step, en el mismo orden (gdn_paso.cu y el dispositivo software del kernel hacen igual).
+        let qk = n_k * d;
+        for vh in 0..n_v {
+            let kh = vh % n_k;
+            let (q, k, v) = (&ent[kh * d..][..d], &ent[qk + kh * d..][..d], &ent[2 * qk + vh * d..][..d]);
+            let (g, beta) = (ent[2 * qk + n_v * d + vh], ent[2 * qk + n_v * d + n_v + vh]);
+            let st = &mut s[vh * d * d..][..d * d];
+            let o = &mut sal[vh * d..][..d];
+            let mut delta = vec![0f32; d];
+            for i in 0..d {
+                for j in 0..d {
+                    delta[j] += st[i * d + j] * k[i];
+                }
+            }
+            for j in 0..d {
+                delta[j] = (v[j] - g * delta[j]) * beta;
+            }
+            o.fill(0.0);
+            for i in 0..d {
+                for j in 0..d {
+                    let ns = g * st[i * d + j] + k[i] * delta[j];
+                    st[i * d + j] = ns;
+                    o[j] += ns * q[i];
+                }
+            }
+        }
+        self.pasos += 1;
+        Ok(true)
+    }
+
+    fn gdn_traer(&mut self, id: u64, estado: &mut [f32]) -> Result<(), ()> {
+        estado.copy_from_slice(self.estados.get(&id).ok_or(())?);
+        self.traidas += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn gdn_residente_da_el_mismo_texto_que_la_cpu() {
+    use soso_llm_core::gpu::GpuDispatch;
+    let (mut manifest, index, mut src_cpu) = build_tiny_qwen38();
+    let (_, index2, mut src_gpu) = build_tiny_qwen38();
+    // Hace falta sitio para tres rondas encadenadas y para que salten las instantáneas intermedias.
+    manifest.max_seq = 256;
+    let mut cpu = Runtime::new(manifest.clone(), index, 0, 0);
+    let mut gpu = Runtime::new(manifest.clone(), index2, 0, 0);
+    let mut dev = GdnResidente::default();
+    let prompt: Vec<u32> = (1..40).map(|i| (i * 7 % 13) as u32 + 1).collect();
+    let mut previo: Vec<u32> = Vec::new();
+    for ronda in 0..5 {
+        // Ronda 0: un solo token, sin bloque: el prefill va por el decode, el estado acaba en la GPU y la
+        // instantánea del prompt tiene que traerlo. Las demás continúan la anterior y reutilizan el prefijo
+        // desde una instantánea GDN; la 2 empieza de cero con un prompt largo (prefill por bloques).
+        let p: Vec<u32> = match ronda {
+            0 => vec![5],
+            2 => prompt.clone(),
+            _ => previo.iter().copied().chain([3, 5]).collect(),
+        };
+        let a = cpu
+            .generate_stream_par(&mut src_cpu, &p, 12, None, &mut soso_llm_core::sample::Sampler::greedy(), |_| {}, None, &mut None, &mut |_, _| {})
+            .unwrap();
+        let mut d: Option<&mut dyn GpuDispatch> = Some(&mut dev);
+        let b = gpu
+            .generate_stream_par(&mut src_gpu, &p, 12, None, &mut soso_llm_core::sample::Sampler::greedy(), |_| {}, None, &mut d, &mut |_, _| {})
+            .unwrap();
+        assert_eq!(a, b, "ronda {ronda}");
+        // Fuera de la generación, el estado bueno es el de la CPU y es el mismo bit a bit.
+        assert!(!gpu.kv[0].gdn_gpu.activo);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&cpu.kv[0].gdn_s), bits(&gpu.kv[0].gdn_s), "ronda {ronda}");
+        previo = a;
+    }
+    assert!(dev.pasos > 0 && dev.subidas > 0 && dev.traidas > 0, "pasos={} subidas={} traidas={}", dev.pasos, dev.subidas, dev.traidas);
+}

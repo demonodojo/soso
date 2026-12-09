@@ -17,6 +17,9 @@ extern int lx_nouveau_submit_matvec_q_resident(uint64_t w_va, unsigned dtype,
 extern int lx_nouveau_submit_matvec_multi(const uint64_t *w_va, const unsigned *dtypes,
                                           const unsigned *rows, unsigned n, unsigned cols,
                                           const float *x, float *y);
+extern int lx_nouveau_submit_gdn_paso(uint64_t estado_va, const float *entrada,
+                                      unsigned n_k, unsigned n_v, unsigned d,
+                                      float *salida);
 extern int lx_nouveau_submit_matmul_q_resident(uint64_t w_va, unsigned dtype,
                                                unsigned rows, unsigned cols,
                                                unsigned n, const float *x, float *y);
@@ -134,6 +137,12 @@ int lx_nouveau_compute_matvec_multi(const uint64_t *w_va, const unsigned *dtypes
                                     const float *x, float *y)
 {
     return lx_nouveau_submit_matvec_multi(w_va, dtypes, rows, n, cols, x, y);
+}
+
+int lx_nouveau_compute_gdn_paso(uint64_t estado_va, const float *entrada, unsigned n_k,
+                                unsigned n_v, unsigned d, float *salida)
+{
+    return lx_nouveau_submit_gdn_paso(estado_va, entrada, n_k, n_v, d, salida);
 }
 
 int lx_nouveau_compute_matmul_q_resident(uint64_t w_va, unsigned dtype,

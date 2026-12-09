@@ -1,0 +1,28 @@
+{
+  "arch": "sm_120",
+  "tag": "gdn_sm120",
+  "familia": "GSP_FAM_BLACKWELL",
+  "kernels": [
+    {
+      "kernel": "gdn_paso",
+      "simbolo": "gdn_paso",
+      "arch": "sm_120",
+      "bytes": 8576,
+      "regcount": 40,
+      "param_base": 896,
+      "param_size": 36,
+      "cbank_size": 932,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        28,
+        32
+      ],
+      "shared_size": 0,
+      "barrier_count": 0,
+      "cbank2_len": 0
+    }
+  ]
+}

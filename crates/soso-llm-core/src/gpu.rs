@@ -599,6 +599,40 @@ pub trait GpuDispatch {
         Ok(false)
     }
 
+    /// Un paso de la recurrencia GDN del decode con el estado residente en el dispositivo, bajo `id`
+    /// (`GdnGpu::asegurar_id`). Si `*activo` es falso, sube antes `estado` (la versión de la CPU) y lo pone a
+    /// cierto; desde entonces la buena es la del dispositivo hasta que `gdn_traer` la devuelva. `entrada`: q·k
+    /// (`n_k·d` cada uno, ya con conv, SiLU, normas y escala) · v (`n_v·d`) · decay · beta (`n_v`); `salida`
+    /// (`n_v·d`): la recurrencia sin norma ni puerta. Ha de dar lo mismo que `gdn_step` bit a bit.
+    /// `Ok(false)` = no lo hizo y no ha tocado nada (hazlo en CPU, trayendo antes el estado si `*activo`).
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_paso_residente(
+        &mut self,
+        id: u64,
+        activo: &mut bool,
+        estado: &[f32],
+        entrada: &[f32],
+        n_k: usize,
+        n_v: usize,
+        d: usize,
+        salida: &mut [f32],
+    ) -> Result<bool, ()> {
+        let _ = (id, activo, estado, entrada, n_k, n_v, d, salida);
+        Ok(false)
+    }
+
+    /// Copia en `estado` la versión del dispositivo del estado `id`. `Err` si no puede: entonces no hay estado
+    /// bueno en ninguna parte y la generación tiene que fallar.
+    fn gdn_traer(&mut self, id: u64, estado: &mut [f32]) -> Result<(), ()> {
+        let _ = (id, estado);
+        Err(())
+    }
+
+    /// Ya no hace falta el búfer del estado `id` (fin de la generación): puede reutilizarse para otro.
+    fn gdn_soltar(&mut self, id: u64) {
+        let _ = id;
+    }
+
     /// Hidden residente del prefill de una capa: sube `hs` (`n × h`) al dispositivo y lo deja allí como residual (si el dispositivo ya lo tiene vigente de la capa anterior, no sube nada). Mientras dura (hasta `res_fin`),
     /// `gdn_capa`, `atencion_capa`, `router_topk`, `moe_compartido` y `expertos_bloque` aceptan `xs` y `salida`/`suma` **vacíos**: leen la
     /// entrada normalizada que dejó `res_norma` y dejan su salida en el dispositivo, sin pasarlas por el bus. `Ok(false)` = no disponible.
@@ -738,6 +772,18 @@ pub trait GpuDispatch {
 
 /// Sin GPU: siempre CPU.
 pub struct NoGpu;
+
+/// Trae a la CPU el estado GDN de `kv` si la versión buena la tiene la GPU, y se la queda la CPU (quien llama va
+/// a escribir `gdn_s`). `Err` si está en la GPU y no hay forma de traerlo.
+pub(crate) fn gdn_a_cpu(kv: &mut crate::kv::LayerKv, gpu: &mut Option<&mut dyn GpuDispatch>) -> Result<(), ()> {
+    if !kv.gdn_gpu.activo {
+        return Ok(());
+    }
+    let g = gpu.as_deref_mut().ok_or(())?;
+    g.gdn_traer(kv.gdn_gpu.id, &mut kv.gdn_s)?;
+    kv.gdn_gpu.activo = false;
+    Ok(())
+}
 
 impl GpuDispatch for NoGpu {
     fn available(&self) -> bool {

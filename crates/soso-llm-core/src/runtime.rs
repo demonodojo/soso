@@ -698,15 +698,46 @@ impl Runtime {
         }
     }
 
+    /// Trae a la CPU los estados GDN cuya versión buena tiene la GPU (decode con la recurrencia residente).
+    /// Con `soltar`, además la CPU se queda con ellos y los búferes vuelven al despacho: es el final de una
+    /// generación, tras el que `gdn_s` tiene que ser la buena (instantáneas Kev, clones, exportar). Sin
+    /// `soltar`, la GPU sigue con la suya, que es igual: sirve para leerlos.
+    fn traer_gdn(&mut self, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>, soltar: bool) -> Result<(), ()> {
+        let mut r = Ok(());
+        for kv in self.kv.iter_mut() {
+            if kv.gdn_gpu.activo {
+                let traido = match gpu.as_deref_mut() {
+                    Some(g) => g.gdn_traer(kv.gdn_gpu.id, &mut kv.gdn_s),
+                    None => Err(()),
+                };
+                if traido.is_err() {
+                    // Se queda `activo`: `gdn_s` está atrasado y nadie debe tomarlo por bueno. La siguiente
+                    // secuencia lo pisa (reinicio o instantánea).
+                    r = Err(());
+                    continue;
+                }
+                if soltar {
+                    kv.gdn_gpu.activo = false;
+                }
+            }
+            if soltar && kv.gdn_gpu.id != 0 && !kv.gdn_gpu.activo {
+                if let Some(g) = gpu.as_deref_mut() {
+                    g.gdn_soltar(kv.gdn_gpu.id);
+                }
+            }
+        }
+        r
+    }
+
     /// Instantánea intermedia durante el prefill (`ctx` son todos los tokens del prompt).
-    fn instantanea_intermedia_gdn(&mut self, ctx: Option<&[u32]>) {
+    fn instantanea_intermedia_gdn(&mut self, ctx: Option<&[u32]>, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) {
         if self.pos < self.proxima_marca_gdn || !self.hay_gdn() {
             return;
         }
         self.proxima_marca_gdn = (self.pos / Self::INTERVALO_INSTANTANEAS_GDN + 1) * Self::INTERVALO_INSTANTANEAS_GDN;
         if let Some(c) = ctx.filter(|c| c.len() >= self.pos) {
             let tokens = c[..self.pos].to_vec();
-            self.guardar_instantanea_gdn(&tokens);
+            self.guardar_instantanea_gdn(&tokens, gpu);
         }
     }
 
@@ -725,8 +756,11 @@ impl Runtime {
     }
 
     /// Guarda el estado GDN tras el prefill de `prompt` (llamar con `self.pos == prompt.len()`).
-    fn guardar_instantanea_gdn(&mut self, prompt: &[u32]) {
+    fn guardar_instantanea_gdn(&mut self, prompt: &[u32], gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) {
         if !self.hay_gdn() || self.pos != prompt.len() {
+            return;
+        }
+        if self.traer_gdn(gpu, false).is_err() {
             return;
         }
         let capas: Vec<(usize, Vec<f32>, Vec<f32>)> = self
@@ -762,6 +796,7 @@ impl Runtime {
             for (l, s, c) in &snap.capas {
                 self.kv[*l].gdn_s.clone_from(s);
                 self.kv[*l].gdn_conv.clone_from(c);
+                self.kv[*l].gdn_gpu.activo = false;
             }
         }
         for l in 0..self.kv.len() {
@@ -1451,7 +1486,7 @@ impl Runtime {
                     return Ok(());
                 }
                 i += n;
-                self.instantanea_intermedia_gdn(hash_context);
+                self.instantanea_intermedia_gdn(hash_context, gpu);
                 continue;
             }
             let tok = prompt[i];
@@ -1496,7 +1531,7 @@ impl Runtime {
                 return Ok(());
             }
             i += 1;
-            self.instantanea_intermedia_gdn(hash_context);
+            self.instantanea_intermedia_gdn(hash_context, gpu);
         }
         Ok(())
     }
@@ -2130,6 +2165,25 @@ impl Runtime {
         gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>,
         cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
     ) -> Result<(Vec<u32>, GenerationReport), ()> {
+        let r = self.generate_stream_par_observed_dentro(source, prompt, options, sampler, observer, parallel, gpu, cluster);
+        // La recurrencia GDN pudo quedarse en la GPU: fuera de una generación la buena es la de la CPU.
+        let traido = self.traer_gdn(gpu, true);
+        let r = r?;
+        traido?;
+        Ok(r)
+    }
+
+    fn generate_stream_par_observed_dentro(
+        &mut self,
+        source: &mut impl TensorSource,
+        prompt: &[u32],
+        options: GenerationOptions,
+        sampler: &mut crate::sample::Sampler,
+        observer: &mut dyn GenerationObserver,
+        parallel: Option<&dyn RowParallel>,
+        gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>,
+        cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
+    ) -> Result<(Vec<u32>, GenerationReport), ()> {
         clear_infer_op();
         if prompt.is_empty() {
             note_infer_op(None, "prompt vacío");
@@ -2162,7 +2216,7 @@ impl Runtime {
         if cancel_slot.as_ref().is_some_and(|g| g.stopped) {
             return Ok((tokens, ledger.into_report()));
         }
-        self.guardar_instantanea_gdn(prompt);
+        self.guardar_instantanea_gdn(prompt, gpu);
         let greedy = sampler.temp <= 0.0;
         let mut remaining = options.max_new;
         if cancel_slot.as_mut().is_some_and(|g| {
@@ -2380,6 +2434,27 @@ impl Runtime {
         refresh_mem: &mut dyn FnMut() -> crate::plan::MemSnapshot,
         cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
     ) -> Result<(Vec<u32>, GenerationReport), ()> {
+        let r = self.generate_stream_planned_observed_dentro(source, prompt, options, sampler, observer, parallel, gpu, clock_ms, refresh_mem, cluster);
+        // La recurrencia GDN pudo quedarse en la GPU: fuera de una generación la buena es la de la CPU.
+        let traido = self.traer_gdn(gpu, true);
+        let r = r?;
+        traido?;
+        Ok(r)
+    }
+
+    fn generate_stream_planned_observed_dentro(
+        &mut self,
+        source: &mut impl TensorSource,
+        prompt: &[u32],
+        options: GenerationOptions,
+        sampler: &mut crate::sample::Sampler,
+        observer: &mut dyn GenerationObserver,
+        parallel: Option<&dyn RowParallel>,
+        gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>,
+        clock_ms: fn() -> u64,
+        refresh_mem: &mut dyn FnMut() -> crate::plan::MemSnapshot,
+        cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
+    ) -> Result<(Vec<u32>, GenerationReport), ()> {
         clear_infer_op();
         if prompt.is_empty() {
             note_infer_op(None, "prompt vacío");
@@ -2413,7 +2488,7 @@ impl Runtime {
         if cancel_slot.as_ref().is_some_and(|g| g.stopped) {
             return Ok((tokens, ledger.into_report()));
         }
-        self.guardar_instantanea_gdn(prompt);
+        self.guardar_instantanea_gdn(prompt, gpu);
         let greedy = sampler.temp <= 0.0;
         let mut remaining = options.max_new;
         let mut pendiente = None;

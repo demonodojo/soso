@@ -2,6 +2,7 @@
 #include "gsp_compute.h"
 #include "sass_sets.h"
 #include "sass_gprim.h"
+#include "sass_gdn.h"
 #include "sass_iq.h"
 /* Constantes de bloque de los formatos cuantizados, compartidas con los .cu. */
 #include "q4k_decode.h"
@@ -582,6 +583,38 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
         }
         lx_printk("nouveau-lx: compute — gprim (escena 2D) %s\n",
                   cp->gprim_ok ? "disponible" : "NO disponible en este juego de SASS");
+    }
+
+    /* gdn_paso (opcional): la recurrencia GDN del decode. Sin él va en CPU. */
+    {
+        static const struct gsp_sass_set *const dsets[] = GSP_SASS_GDN_SETS;
+        const struct gsp_sass_set *ds =
+            gsp_sass_pick(dsets, GSP_SASS_GDN_COUNT, cp->family);
+        const struct gsp_sass_variant *v = ds ? gsp_sass_variant_of(ds, "gdn_paso") : 0;
+
+        cp->gdn_ok = 0;
+        if (v && str_igual(ds->arch, cp->sass->arch)) {
+            struct gsp_kernel *k = &cp->gdn;
+
+            k->name = v->name;
+            k->arch = ds->arch;
+            k->sass = v->sass;
+            k->sass_len = v->sass_len;
+            k->regcount = v->regcount;
+            k->param_base = v->param_base;
+            k->param_size = v->param_size;
+            k->cbank_size = v->cbank_size;
+            k->param_off = v->param_off;
+            k->param_count = v->param_count;
+            k->shared_size = v->shared_size;
+            k->barrier_count = v->barrier_count;
+            k->sass_va = G14_SASS_VA;
+            if (kernel_check(k, 6u) == 0 && k->sass_len <= G_SASS_SLOT) {
+                cp->gdn_ok = 1;
+            }
+        }
+        lx_printk("nouveau-lx: compute — gdn_paso (recurrencia GDN) %s\n",
+                  cp->gdn_ok ? "disponible" : "NO disponible en este juego de SASS");
     }
 
     /* matvec_iq (opcional): i-quants y Q5_K. Sólo con QMD de Ampere, que es el que
@@ -2064,6 +2097,61 @@ int gsp_compute_gprim(struct gsp_compute *cp, struct gsp_ce *ce, uint64_t rt_va,
         return -1;
     }
     __asm__ __volatile__("mfence" ::: "memory");
+    return 0;
+}
+
+static int esperar_slots(struct gsp_compute *cp, unsigned mask);
+
+int gsp_compute_gdn_paso(struct gsp_compute *cp, struct gsp_ce *ce, uint64_t estado_va,
+                         const float *entrada, unsigned n_k, unsigned n_v, unsigned d,
+                         float *salida, uint64_t scratch_va, void *scratch_cpu)
+{
+    struct gsp_kernel *k;
+    unsigned long n_in, n_out;
+    unsigned por_cta;
+    uint64_t x_va;
+
+    if (!cp || !cp->ready || !cp->gdn_ok || !ce || !entrada || !salida || estado_va == 0 ||
+        n_k == 0u || n_v == 0u || d == 0u || d > G4F_CTA_THREADS || n_v % n_k != 0u ||
+        !cp->res_mapped || !cp->x_vram_va) {
+        return -1;
+    }
+    k = &cp->gdn;
+    n_in = (2ul * n_k + n_v) * d + 2ul * n_v;
+    n_out = (unsigned long)n_v * d;
+    por_cta = G4F_CTA_THREADS / d;
+    if (n_in * 4ul > G6_RES_X_BYTES || n_out * 4ul > G6_RES_Y_BYTES) {
+        return -1;
+    }
+    if (gsp_compute_stage_sass(cp, ce, k, scratch_va, scratch_cpu, G4F_STAGE_CHUNK) != 0) {
+        return -1;
+    }
+    if (esperar_slots(cp, ~0u) != 0) {
+        return -1;
+    }
+    memcpy(io_cpu(cp, G6_RES_X_OFF), entrada, n_in * 4ul);
+    x_va = x_a_vram(cp, ce, n_in * 4ul, cp->x_vram_va);
+    if (!x_va) {
+        return -1;
+    }
+    io_y_limpia(cp, n_out * 4ul);
+    *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
+    __asm__ __volatile__("mfence" ::: "memory");
+    {
+        unsigned char *p = cbank_prepare(cp, k);
+
+        *(uint64_t *)(p + k->param_off[0]) = estado_va;
+        *(uint64_t *)(p + k->param_off[1]) = x_va;
+        *(uint64_t *)(p + k->param_off[2]) = io_va(cp, G6_RES_Y_OFF);
+        *(int32_t *)(p + k->param_off[3]) = (int32_t)n_k;
+        *(int32_t *)(p + k->param_off[4]) = (int32_t)n_v;
+        *(int32_t *)(p + k->param_off[5]) = (int32_t)d;
+        __asm__ __volatile__("mfence" ::: "memory");
+    }
+    if (launch_wait_sem(cp, k, (n_v + por_cta - 1u) / por_cta, 1u, 0u, "gdn_paso") != 0) {
+        return -1;
+    }
+    io_y_leer(cp, salida, n_out * 4ul);
     return 0;
 }
 
