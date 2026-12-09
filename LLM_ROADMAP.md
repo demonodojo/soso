@@ -16,12 +16,19 @@ apunta la cifra en el [registro de mediciones](#registro-de-mediciones).
 
 | Métrica (ROG, qwen27-iq3) | soso hoy | llama.cpp | Techo físico |
 |---|---|---|---|
-| Decode | **20,6 tok/s** (48,5 ms/token: GPU 42,6 + host ~6) | ¿28–32? (estimado, sin medir: R0) | ~37 tok/s (11,8 GB a 448 GB/s ≈ 26 ms) |
-| Prefill | **~260 tok/s** (64 tokens en ~237 ms) | ¿>1000? (estimado, sin medir: R0) | limitado por cómputo |
+| Decode | **20,6 tok/s** (48,5 ms/token: GPU 42,6 + host ~6) | sin medir en la ROG (R0) | ~37 tok/s (11,8 GB a 448 GB/s ≈ 26 ms) |
+| Prefill | **~270 tok/s** (64 tokens en ~237 ms; el 92 % son los matmul) | sin medir en la ROG (R0) | limitado por cómputo |
 | Prompt de 433 tokens + 16 generados | **2,97 s** | sin medir | — |
 
-Las cifras de llama.cpp son estimaciones hasta cerrar R0; con ellas no se decide
-nada.
+**llama.cpp en la GPU del host** (R1: RTX 5070 Ti portátil, sm_120, 672 GB/s
+nominales, el mismo GGUF `Qwen3.6-27B-UD-IQ3_XXS`, imagen `server-cuda` con `-fa 1`):
+decode **31,8 tok/s**; prefill **570 tok/s** con lotes de 64 (pp64), **703 tok/s**
+con pp512 en lotes de 64 y **980 tok/s** con pp128 en lotes de 128.
+
+No es la misma GPU. Escalada por ancho de banda (448/672), el decode de llama.cpp
+rondaría los 21 tok/s en la ROG, o sea, el nuestro. Escalada por cálculo, el
+prefill rondaría los 500–700 tok/s, unas 2–2,5 veces el nuestro. Sólo R0 lo
+confirma.
 
 ## Cómo medir
 
@@ -34,6 +41,13 @@ nada.
   `SOSO_DEC_XQ=0`.
 - **Repartir el tiempo del decode:** `SOSO_DEC_OMITIR=mv|otros|vacio` deja fuera
   los matvec, el resto o todo.
+- **Repartir el tiempo del prefill:** `SOSO_PF_OMITIR=mm|gdn|attn|otros|todo` y
+  la fila `126 64×5120` de `SOSO_GPU_PERFIL` (µs por bloque en la columna
+  `lanzar`).
+- **llama.cpp en el host sin el toolkit de NVIDIA en Docker:** monta
+  `libcuda.so.*`, `libnvidia-{ptxjitcompiler,nvvm,ml,gpucomp}.so.*` y
+  `/dev/nvidia*`, y lanza `/app/llama bench` (la imagen no trae `llama-bench`
+  suelto). Con 12 GB de VRAM, pp512 sólo cabe con `-ub 64`.
 - **Kernels sueltos en la GPU del host:** `tools/gpu-iq/validar.py` y
   `tools/gpu-dec/validar.py` dan la corrección y el tiempo. Sólo sirven para
   comparar, no como cifra de la placa.
@@ -60,7 +74,7 @@ Las ganancias son estimaciones hasta que se miden. Estados: `pendiente`,
 | Id | Tarea | Por qué | Cierre | Estado |
 |---|---|---|---|---|
 | R0 | Medir llama.cpp con el mismo GGUF en la ROG (Linux + `ghcr.io/ggml-org/llama.cpp:server-cuda`, `llama-bench -p 512 -n 128`) | Sin esta cifra no sabemos cuánto hueco queda | pp512 y tg128 en el registro | pendiente |
-| R1 | La misma medición en el host (5070 Ti) con soso-llm-api CUDA y llama.cpp | Segunda referencia, sin depender de la placa | cifras en el registro | pendiente |
+| R1 | llama.cpp en el host (5070 Ti) con el mismo GGUF | Segunda referencia, sin depender de la placa | cifras en el registro | hecho (llama.cpp; soso CUDA del host sin medir) |
 
 ### D — Decode
 
@@ -79,8 +93,8 @@ Con D3, D4 y D5 hechos, el decode quedaría en ~37 ms/token (~27 tok/s).
 
 | Id | Tarea | Ganancia estimada | Cierre | Estado |
 |---|---|---|---|---|
-| P2 | Repartir el tiempo del grafo de prefill (matmul / GDN / atención / normas), con un `SOSO_DEC_OMITIR` para el de prefill | decide P3–P5 | reparto en el registro | pendiente |
-| P3 | `matmul_iq` con tensor cores (`mma.sync` int8, como el MMQ de llama.cpp en Ampere); hoy va por `dp4a` | probablemente la mayor del prefill (×2–4 en los matmul) | tok/s de prefill | pendiente |
+| P2 | Repartir el tiempo del grafo de prefill (`SOSO_PF_OMITIR`) | matmul 217 de 237 ms por bloque (92 %); todo lo demás junto, ~20 ms; lanzar, <1 ms | reparto en el registro | hecho |
+| P3 | `matmul_iq` con tensor cores (`mma.sync` int8, como el MMQ de llama.cpp en Ampere); hoy va por `dp4a`, a ~16 TOPS (3,4 TOP por bloque en 217 ms), muy lejos del pico | la mayor del prefill: es el 92 % | tok/s de prefill | pendiente |
 | P4 | Embeddings en la GPU (gather desde la tabla Q3_K residente): la ventana de E/S (`IO_MAX` 2,75 MB) limita hoy el bloque a 64 tokens de f32 | permite bloques de 128–256 tokens y ahorra la subida | tok/s de prefill | pendiente |
 | P5 | Bloques parciales: el último bloque cuesta como 64 tokens aunque lleve menos (49 tokens: 235 ms) | relevante en prompts cortos | tiempo del último bloque | pendiente |
 | P6 | El primer bloque cuesta ~300 ms frente a ~237: cambio de grafo, subida del estado y embeddings en la CPU | ~60 ms por petición | tiempo del primer bloque | pendiente |
@@ -106,3 +120,5 @@ Una línea por medición. Pon siempre la fecha, el commit, la máquina y el coma
 | 2026-12-09 | fca15b7b3 | ROG | decode | 20,6 tok/s; GPU 42,6 ms/token |
 | 2026-12-09 | efe113b74 | ROG | `run`, prompt de 433 tokens + 16, `SOSO_GPU_PERFIL=1` | 2,97 s (con `SOSO_PREFILL_GPU=0`: 23,4 s), mismo texto |
 | 2026-12-09 | efe113b74 | ROG | `ask`, prefill de 340 tokens | 1,5 s (antes 14,4 s); decode ~21 tok/s |
+| 2026-12-09 | 324328289+ | ROG | reparto del prefill, `SOSO_PF_OMITIR`, 435 tokens | por bloque de 64: todo 237 ms; sin matmul 20 ms; sin GDN 216; sin atención 220; sin normas/swiglu 217; sin nada 0,7 |
+| 2026-12-09 | — | host 5070 Ti | llama.cpp `server-cuda`, mismo GGUF, `-fa 1` | tg128 31,8 tok/s; pp64 570; pp512 (ub 64) 703; pp128 (ub 128) 980 |

@@ -192,6 +192,42 @@ impl Grafo {
     }
 }
 
+/// Sólo para medir el grafo de prefill (`SOSO_PF_OMITIR`): deja fuera una parte para ver cuánto se lleva. El resultado no vale.
+/// `mm` = matmul y lm_head; `gdn` = conv, prep, recurrencia y salida; `attn` = prep y atención; `otros` = normas, swiglu,
+/// `ultima`; `todo` = todo menos la copia de entrada.
+fn pf_omitir() -> u8 {
+    let mut buf = [0u8; 8];
+    let n = sys::getenv("SOSO_PF_OMITIR", &mut buf);
+    match &buf[..(n.max(0) as usize).min(8)] {
+        b"mm" => 1,
+        b"gdn" => 2,
+        b"attn" => 4,
+        b"otros" => 8,
+        b"todo" => 15,
+        _ => 0,
+    }
+}
+
+fn pf_op(gr: &mut Grafo, omit: u8, tipo: u8, id: u8, gx: usize, gy: usize, ps: &[P]) {
+    if omit != 0 {
+        let cat = if tipo != 0 || id == K_MV_B {
+            1
+        } else if matches!(id, K_GDN_CONV_B | K_GDN_PREP | K_GDN_PASO_B | K_GDN_SALIDA) {
+            2
+        } else if matches!(id, K_ATTN_PREP_B | K_ATTN_PF) {
+            4
+        } else if id == K_COPIAR {
+            0
+        } else {
+            8
+        };
+        if omit & cat != 0 {
+            return;
+        }
+    }
+    gr.op(tipo, id, gx, gy, ps);
+}
+
 /// Desplazamientos de las constantes de una capa en el búfer de constantes.
 struct OffC {
     attn: usize,
@@ -746,16 +782,17 @@ impl SysGpu {
         let dyn_ = P::Io(off_dyn);
         let mut gr = Grafo::nuevo();
         gr.omitir = 0;
+        let omit = pf_omitir();
         // `x` en f32 (para los pesos f32) y la misma cuantizada (para MMQ): y = W·x de los T tokens.
         let mm = |gr: &mut Grafo, w: (u64, u8), x: P, y: P, rows: usize, cols: usize| {
             if w.1 == 0 {
-                gr.op(0, K_MV_B, rows, t, &[P::B(w.0, 0), x, y, i(rows), i(cols)]);
+                pf_op(gr, omit, 0, K_MV_B, rows, t, &[P::B(w.0, 0), x, y, i(rows), i(cols)]);
             } else {
-                gr.op(3, w.1, 1, 1, &[P::B(w.0, 0), s(s_xq), y, i(rows), i(cols), i(t)]);
+                pf_op(gr, omit, 3, w.1, 1, 1, &[P::B(w.0, 0), s(s_xq), y, i(rows), i(cols), i(t)]);
             }
         };
-        let rms = |gr: &mut Grafo, w: P, a: P| gr.op(0, K_RMSNORM, 1, t, &[s(s_hid), w, s(s_xn), i(h), f(eps), s(s_xq), a]);
-        gr.op(0, K_COPIAR, (t * h).div_ceil(256), 1, &[s(s_hid), P::Io(0), i(t * h)]);
+        let rms = |gr: &mut Grafo, w: P, a: P| pf_op(gr, omit, 0, K_RMSNORM, 1, t, &[s(s_hid), w, s(s_xn), i(h), f(eps), s(s_xq), a]);
+        pf_op(&mut gr, omit, 0, K_COPIAR, (t * h).div_ceil(256), 1, &[s(s_hid), P::Io(0), i(t * h)]);
         for (ci, c) in plan.capas.iter().enumerate() {
             let w = &pesos[ci];
             let oc = &offs[ci];
@@ -769,22 +806,22 @@ impl SysGpu {
                 mm(&mut gr, w[1], s(s_xn), s(s_z), n_v * d, h);
                 mm(&mut gr, w[6], s(s_xn), s(s_braw), n_v, h);
                 mm(&mut gr, w[7], s(s_xn), s(s_araw), n_v, h);
-                gr.op(
+                pf_op(&mut gr, omit, 
                     0,
                     K_GDN_CONV_B,
                     qkv.div_ceil(256),
                     1,
                     &[P::B(cn.conv, 0), s(s_qkv), k(oc.c), s(s_up), i(qkv), i(g.kernel), dyn_, i(up_paso)],
                 );
-                gr.op(
+                pf_op(&mut gr, omit, 
                     0,
                     K_GDN_PREP,
                     2 * n_k + 1,
                     t,
                     &[s(s_up), s(s_araw), s(s_braw), k(oc.a), k(oc.b), i(n_k), i(n_v), i(d), f(eps)],
                 );
-                gr.op(0, K_GDN_PASO_B, n_v, 1, &[P::B(cn.est, 0), s(s_up), s(s_o), i(n_k), i(n_v), dyn_, i(up_paso)]);
-                gr.op(0, K_GDN_SALIDA, n_v, t, &[s(s_o), s(s_z), k(oc.d), i(d), f(eps), s(s_xq), i(n_v * d)]);
+                pf_op(&mut gr, omit, 0, K_GDN_PASO_B, n_v, 1, &[P::B(cn.est, 0), s(s_up), s(s_o), i(n_k), i(n_v), dyn_, i(up_paso)]);
+                pf_op(&mut gr, omit, 0, K_GDN_SALIDA, n_v, t, &[s(s_o), s(s_z), k(oc.d), i(d), f(eps), s(s_xq), i(n_v * d)]);
                 mm(&mut gr, w[2], s(s_o), s(s_y), h, n_v * d);
             } else {
                 let a = c.gated.as_ref().unwrap();
@@ -794,7 +831,7 @@ impl SysGpu {
                 mm(&mut gr, w[0], s(s_xn), s(s_qkv), 2 * heads * hd, h);
                 mm(&mut gr, w[1], s(s_xn), s(s_kk), kd, h);
                 mm(&mut gr, w[2], s(s_xn), s(s_vv), kd, h);
-                gr.op(
+                pf_op(&mut gr, omit, 
                     0,
                     K_ATTN_PREP_B,
                     heads + kvh,
@@ -818,7 +855,7 @@ impl SysGpu {
                         f(eps),
                     ],
                 );
-                gr.op(
+                pf_op(&mut gr, omit, 
                     0,
                     K_ATTN_PF,
                     kvh,
@@ -832,17 +869,17 @@ impl SysGpu {
             rms(&mut gr, k(oc.ffn), s(s_y));
             mm(&mut gr, w[nm], s(s_xn), s(s_g1), ffn, h);
             mm(&mut gr, w[nm + 1], s(s_xn), s(s_u1), ffn, h);
-            gr.op(0, K_SWIGLU, ffn.div_ceil(256), t, &[s(s_u1), s(s_g1), i(ffn), s(s_xq)]);
+            pf_op(&mut gr, omit, 0, K_SWIGLU, ffn.div_ceil(256), t, &[s(s_u1), s(s_g1), i(ffn), s(s_xq)]);
             mm(&mut gr, w[nm + 2], s(s_u1), s(s_y), h, ffn);
         }
         // Norma final de los T tokens y lm_head sólo del último de verdad.
         rms(&mut gr, k(off_final), s(s_y));
         if lm.1 != 0 {
-            gr.op(0, K_ULTIMA, fila_q.div_ceil(256), 1, &[s(s_ult), s(s_xq), dyn_, i(fila_q)]);
-            gr.op(2, lm.1, 1, 1, &[P::B(lm.0, 0), s(s_ult), P::Io(off_logits), i(plan.vocab), i(h)]);
+            pf_op(&mut gr, omit, 0, K_ULTIMA, fila_q.div_ceil(256), 1, &[s(s_ult), s(s_xq), dyn_, i(fila_q)]);
+            pf_op(&mut gr, omit, 2, lm.1, 1, 1, &[P::B(lm.0, 0), s(s_ult), P::Io(off_logits), i(plan.vocab), i(h)]);
         } else {
-            gr.op(0, K_ULTIMA, h.div_ceil(256), 1, &[s(s_ult), s(s_xn), dyn_, i(h)]);
-            gr.op(1, 0, 1, 1, &[P::B(lm.0, 0), s(s_ult), P::Io(off_logits), i(plan.vocab), i(h)]);
+            pf_op(&mut gr, omit, 0, K_ULTIMA, h.div_ceil(256), 1, &[s(s_ult), s(s_xn), dyn_, i(h)]);
+            pf_op(&mut gr, omit, 1, 0, 1, 1, &[P::B(lm.0, 0), s(s_ult), P::Io(off_logits), i(plan.vocab), i(h)]);
         }
         gr.cerrar_cmd();
         if gr.total > 1536 {
