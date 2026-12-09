@@ -68,6 +68,8 @@ impl Scratch {
 /// un resumen cada 500 operaciones. Es para la placa: «`ask` da texto
 /// incoherente» no dice qué tensor ni qué kernel, y la batería sólo prueba
 /// tamaños pequeños con pesos sintéticos.
+mod decode;
+
 mod comparar {
     use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
     use soso_llm_core::layer::{matvec_view, TensorView};
@@ -439,6 +441,12 @@ pub struct SysGpu {
     gdn: Vec<(u64, u64, u64)>,
     /// Búferes de estados ya soltados (fin de generación), para el siguiente: (handle, bytes).
     gdn_libres: Vec<(u64, u64)>,
+    /// Decode de un token entero en la GPU (el grafo del driver), si está preparado.
+    dec: Option<decode::DecNativo>,
+    /// Búferes de un grafo que se está preparando (para devolverlos si falla a medias).
+    dec_parcial: Option<Vec<u64>>,
+    /// Sin grafo: el kernel no tiene `GRAFE`, falló al prepararlo o `SOSO_DECODE_GPU=0`.
+    sin_dec: bool,
     /// `GDNPS` no está (kernel viejo, sin `gdn_paso`) o `SOSO_GDN_GPU=0`: la recurrencia va en CPU.
     sin_gdn: bool,
     /// Ciclos gastados en descuantizar y en `gpu_map`, por separado.
@@ -520,6 +528,13 @@ impl SysGpu {
             sin_matvn: false,
             gdn: Vec::new(),
             gdn_libres: Vec::new(),
+            dec: None,
+            dec_parcial: None,
+            sin_dec: {
+                let mut buf = [0u8; 8];
+                let n = sys::getenv("SOSO_DECODE_GPU", &mut buf);
+                n > 0 && buf[0] == b'0'
+            },
             sin_gdn: {
                 let mut buf = [0u8; 8];
                 let n = sys::getenv("SOSO_GDN_GPU", &mut buf);
@@ -1318,6 +1333,37 @@ fn tensor_mat_dims(shape: &[u32]) -> (usize, usize) {
 }
 
 impl GpuDispatch for SysGpu {
+    fn decode_por_defecto(&self) -> bool {
+        !self.sin_dec && !self.offload_dead
+    }
+
+    fn decode_preparar(&mut self, plan: &soso_llm_core::gpu::DecodePlan) -> Result<bool, ()> {
+        self.dec_preparar(plan)
+    }
+
+    fn decode_listo(&self) -> bool {
+        self.dec.is_some()
+    }
+
+    fn decode_subir_estado(&mut self, capas: &mut [soso_llm_core::gpu::EstadoCapaDec<'_>], pos: usize) -> Result<(), ()> {
+        self.dec_subir_estado(capas, pos)
+    }
+
+    fn decode_token(
+        &mut self,
+        embed: &[f32],
+        pos: usize,
+        _cpu_moe: &mut dyn FnMut(usize, &[f32], &[u32], &[f32], &mut [f32]) -> Result<(), ()>,
+        logits: &mut [f32],
+        kv_rows: &mut [u16],
+    ) -> Result<bool, ()> {
+        self.dec_token(embed, pos, logits, kv_rows)
+    }
+
+    fn decode_bajar_estado(&mut self, capas: &mut [soso_llm_core::gpu::EstadoCapaDec<'_>]) -> Result<(), ()> {
+        self.dec_bajar_estado(capas)
+    }
+
     fn gdn_paso_residente(
         &mut self,
         id: u64,
@@ -1912,6 +1958,7 @@ impl GpuDispatch for SysGpu {
 
 impl Drop for SysGpu {
     fn drop(&mut self) {
+        self.dec_soltar();
         for r in self.resident.drain(..) {
             let freed = sys::gpu_free(r.handle);
             if freed > 0 {

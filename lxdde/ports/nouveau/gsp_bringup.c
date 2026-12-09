@@ -1813,6 +1813,59 @@ int lx_nouveau_submit_gdn_paso(uint64_t estado_va, const float *entrada, unsigne
     return -1;
 }
 
+/* Grafo de decode (ver «grafo» en gsp_compute.c), por operación:
+ *   0 empezar · 1 kernel (a = id, b/c = rejilla, params) · 2 matvec (a = dtype; params =
+ *   w, x, y, filas, columnas) · 3 cerrar · 4 lanzar (a = bytes de entrada, b/c = desde
+ *   dónde y cuántos se leen) · 5 ventana de E/S (*out = puntero de CPU; devuelve bytes).
+ * -1 = no se pudo (el grafo queda a medias y hay que empezarlo otra vez). Al lanzar,
+ * 1 = calculado en la GPU. */
+int lx_nouveau_submit_grafo(unsigned op, unsigned a, unsigned b, unsigned c,
+                            const uint64_t *params, unsigned np, uint64_t *out)
+{
+    int r = -1;
+
+    if (!compute_usable() || !g_buf.ready) {
+        return -1;
+    }
+    switch (op) {
+    case 0:
+        r = gsp_compute_grafo_empezar(&g_compute, &g_ce, G4D_SCRATCH_VA, g_scratch.va);
+        break;
+    case 1:
+        r = gsp_compute_grafo_kernel(&g_compute, a, b, c, params, np);
+        break;
+    case 2:
+        if (np != 5u || !params || params[3] > 0xffffffffull || params[4] > 0xffffffffull) {
+            return -1;
+        }
+        r = gsp_compute_grafo_matvec(&g_compute, a, params[0], params[1], params[2],
+                                     (unsigned)params[3], (unsigned)params[4]);
+        break;
+    case 3:
+        r = gsp_compute_grafo_cerrar(&g_compute);
+        break;
+    case 4:
+        r = gsp_compute_grafo_lanzar(&g_compute, a, b, c);
+        compute_resultado(r == 0);
+        return r == 0 ? 1 : -1;
+    case 5:
+        if (!out || !gsp_compute_grafo_io(&g_compute)) {
+            return -1;
+        }
+        *out = (uint64_t)(uintptr_t)gsp_compute_grafo_io(&g_compute);
+        return (int)G4F_GRAFO_IO_SIZE;
+    default:
+        return -1;
+    }
+    return r == 0 ? 0 : -1;
+}
+
+/* VA de GPU de la ventana de E/S del grafo (para los parámetros que apuntan a ella). */
+uint64_t lx_nouveau_grafo_io_va(void)
+{
+    return gsp_compute_grafo_io_va();
+}
+
 /* Matmul cuantizado de varios vectores (prefill). Como el matvec: -1 = «hazlo tú». */
 int lx_nouveau_submit_matmul_q_resident(uint64_t w_va, unsigned dtype, unsigned rows,
                                         unsigned cols, unsigned n, const float *x,

@@ -121,6 +121,19 @@ struct GpuState {
     vram_used: u64,
     buffers: Vec<Option<GpuBuffer>>,
     owners: Vec<u64>,
+    /// El grafo de decode del driver (uno para todo el sistema): quién lo construye y qué búferes usa.
+    grafo: Grafo,
+}
+
+/// Estado del grafo de decode (`GRAFE`/`GRAFA`/`GRAFC`/`GRAFL`). Los lanzamientos llevan VAs de GPU
+/// escritas una vez: si uno de sus búferes se libera (o muere su dueño), el grafo deja de lanzarse,
+/// porque escribiría en lo que la VRAM le dé después a otro.
+#[derive(Default)]
+struct Grafo {
+    /// 0 = ninguno, 1 = construyéndose, 2 = cerrado (se puede lanzar).
+    estado: u8,
+    dueno: u64,
+    handles: Vec<u64>,
 }
 
 static GPU: Once<Mutex<GpuState>> = Once::new();
@@ -155,6 +168,9 @@ fn recoger_muertos(g: &mut GpuState) {
     let muertos: Vec<u64> = core::mem::take(&mut *MUERTOS.lock());
     if muertos.is_empty() {
         return;
+    }
+    if muertos.contains(&g.grafo.dueno) {
+        g.grafo = Grafo::default();
     }
     let mut n = 0usize;
     let mut bytes = 0u64;
@@ -251,6 +267,7 @@ pub fn init() {
             vram_used: 0,
             buffers: Vec::new(),
             owners: Vec::new(),
+            grafo: Grafo::default(),
         }
     } else if let Some(gpu) = intel {
         if gpu.bar0 != 0 && gpu.bar0_size > 0 {
@@ -271,6 +288,7 @@ pub fn init() {
             vram_used: 0,
             buffers: Vec::new(),
             owners: Vec::new(),
+            grafo: Grafo::default(),
         }
     } else {
         println!("gpu: sin GPU; modo CPU");
@@ -283,6 +301,7 @@ pub fn init() {
             vram_used: 0,
             buffers: Vec::new(),
             owners: Vec::new(),
+            grafo: Grafo::default(),
         }
     };
     GPU.call_once(|| Mutex::new(state));
@@ -571,6 +590,9 @@ pub fn free(handle: u64) -> Result<u64, i64> {
     }
     *slot = None;
     g.vram_used = g.vram_used.saturating_sub(bytes);
+    if g.grafo.handles.contains(&handle) {
+        g.grafo = Grafo::default();
+    }
     Ok(bytes)
 }
 
@@ -1253,6 +1275,16 @@ const MATVQ_MAX_FILAS: usize = 32768;
 /// - `b"GDNPS"` + u64 estado + u32 n_k + u32 n_v + u32 d + u64 entrada + u64 salida — un
 ///   paso de la recurrencia GDN (gdn_paso.cu) con el estado `n_v·d·d` f32 residente en
 ///   `estado`; `entrada` = q·k·v·decay·beta, `salida` = `n_v·d`.
+/// - `b"GRAFE"` — empieza el grafo de decode (vacía el anterior). ENOTSUP sin driver nativo con los
+///   kernels del decode.
+/// - `b"GRAFA"` + u16 n + n × (u8 tipo + u8 id + u8 np + u8 0 + u32 gx + u32 gy + np × (u8 etiqueta + u64
+///   valor + u32 desplazamiento)) — añade lanzamientos. Tipo 0 = kernel (`id` = `GSP_GK_*`), 1 = matvec
+///   (`id` = dtype de soso, 0 = f32; parámetros w, x, y, filas, columnas). Etiqueta 0 = inmediato, 1 =
+///   búfer (VA + desplazamiento), 2 = ventana de E/S del grafo (+ desplazamiento).
+/// - `b"GRAFC"` — cierra el grafo (el último lanzamiento señaliza).
+/// - `b"GRAFL"` + u32 n_in + u64 out_ptr + u32 out_off + u32 out_len + n_in bytes — copia la entrada
+///   al principio de la ventana de E/S, lanza el grafo entero, espera y copia `out_len` bytes desde
+///   `out_off` de la ventana a `out_ptr` del proceso.
 /// - `b"MATMQ"` + u64 w + u32 rows + u32 cols + u32 n + u64 x + u64 y + u8 dtype —
 ///   `n` vectores (x e y seguidos por vector) contra la matriz cuantizada: el prefill.
 /// - `b"GFINI"` — apaga GSP-RM y deja la tarjeta sin DMA (irreversible)
@@ -2015,6 +2047,9 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
         write_f32_buffer(&mut gpu().lock(), y_h, &y)?;
         return Ok(submit_bits(on_gpu));
     }
+    if cmd.len() >= 5 && matches!(&cmd[..5], b"GRAFE" | b"GRAFA" | b"GRAFC" | b"GRAFL") {
+        return grafo_cmd(g, soft, cmd);
+    }
     if cmd.len() >= 5 && &cmd[..5] == b"GDNPS" && cmd.len() >= 41 {
         // Un paso de la recurrencia GDN con el estado residente. El estado no viaja:
         // vive en `estado` entre tokens y sólo lo leen o escriben este comando,
@@ -2485,6 +2520,153 @@ pub fn wait_fence(sem_slot: u64) -> Result<u64, i64> {
 
 /// `COMPUTED` va siempre que hemos escrito el búfer; `ON_GPU` sólo si lo hizo la
 /// tarjeta. Ponerlos juntos en una función evita que un camino se olvide de uno.
+/// Los comandos del grafo de decode (ver la lista de comandos de `submit`). El dispositivo software no
+/// tiene grafo: ENOTSUP, y userspace sigue con el decode capa a capa.
+fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> Result<u64, i64> {
+    const IO_MAX: usize = 0x2c0000;
+    if soft || g.vendor != GPU_VENDOR_NVIDIA {
+        return Err(abi::ENOTSUP);
+    }
+    let yo = crate::task::current_space_id().ok_or(abi::EINVAL)?;
+    let rd32 = |o: usize| -> Result<u32, i64> {
+        Ok(u32::from_le_bytes(cmd.get(o..o + 4).ok_or(abi::EINVAL)?.try_into().map_err(|_| abi::EINVAL)?))
+    };
+    let rd64 = |o: usize| -> Result<u64, i64> {
+        Ok(u64::from_le_bytes(cmd.get(o..o + 8).ok_or(abi::EINVAL)?.try_into().map_err(|_| abi::EINVAL)?))
+    };
+    let mut nada = 0u64;
+    match &cmd[..5] {
+        b"GRAFE" => {
+            g.grafo = Grafo::default();
+            drop(g);
+            nvidia_compute::grafo(0, 0, 0, 0, &[], &mut nada).map_err(|()| abi::ENOTSUP)?;
+            let mut g = gpu().lock();
+            g.grafo = Grafo { estado: 1, dueno: yo, handles: Vec::new() };
+            Ok(submit_bits(true))
+        }
+        b"GRAFA" => {
+            if g.grafo.estado != 1 || g.grafo.dueno != yo || cmd.len() < 7 {
+                return Err(abi::EINVAL);
+            }
+            let n = u16::from_le_bytes([cmd[5], cmd[6]]) as usize;
+            let mut o = 7usize;
+            for _ in 0..n {
+                let tipo = *cmd.get(o).ok_or(abi::EINVAL)?;
+                let id = cmd[o + 1] as u32;
+                let np = *cmd.get(o + 2).ok_or(abi::EINVAL)? as usize;
+                let gx = rd32(o + 4)?;
+                let gy = rd32(o + 8)?;
+                o += 12;
+                if np > 24 {
+                    return Err(abi::EINVAL);
+                }
+                let mut p = [0u64; 24];
+                // Bytes que hay detrás de cada parámetro que apunta a memoria (para acotar el matvec).
+                let mut cap = [usize::MAX; 24];
+                for (i, pi) in p.iter_mut().enumerate().take(np) {
+                    let etq = *cmd.get(o).ok_or(abi::EINVAL)?;
+                    let val = rd64(o + 1)?;
+                    let off = rd32(o + 9)? as usize;
+                    o += 13;
+                    *pi = match etq {
+                        0 => val,
+                        1 => {
+                            require_buffer_owner(&g, val)?;
+                            let buf = g.buffers.get(val as usize).and_then(|b| b.as_ref()).ok_or(abi::EINVAL)?;
+                            let va = buf.device_va().ok_or(abi::EINVAL)?;
+                            if off > buf.len() {
+                                return Err(abi::EINVAL);
+                            }
+                            cap[i] = buf.len() - off;
+                            if !g.grafo.handles.contains(&val) {
+                                g.grafo.handles.push(val);
+                            }
+                            va + off as u64
+                        }
+                        2 => {
+                            if off >= IO_MAX {
+                                return Err(abi::EINVAL);
+                            }
+                            cap[i] = IO_MAX - off;
+                            nvidia_compute::grafo_io_va() + off as u64
+                        }
+                        _ => return Err(abi::EINVAL),
+                    };
+                }
+                let r = if tipo == 1 {
+                    // matvec: w, x, y, filas, columnas — que la matriz, `x` e `y` quepan en lo que apuntan.
+                    if np != 5 {
+                        return Err(abi::EINVAL);
+                    }
+                    let (filas, cols) = (p[3] as usize, p[4] as usize);
+                    let rb = if id == 0 {
+                        cols.checked_mul(4).ok_or(abi::EINVAL)?
+                    } else {
+                        sosomodel::dequant::row_bytes(id as u8, cols).ok_or(abi::EINVAL)?
+                    };
+                    if filas.checked_mul(rb).ok_or(abi::EINVAL)? > cap[0] || cols * 4 > cap[1] || filas * 4 > cap[2] {
+                        return Err(abi::EINVAL);
+                    }
+                    nvidia_compute::grafo(2, id, 0, 0, &p[..5], &mut nada)
+                } else if tipo == 0 {
+                    nvidia_compute::grafo(1, id, gx, gy, &p[..np], &mut nada)
+                } else {
+                    return Err(abi::EINVAL);
+                };
+                if r.is_err() {
+                    g.grafo = Grafo::default();
+                    return Err(abi::EIO);
+                }
+            }
+            Ok(submit_bits(true))
+        }
+        b"GRAFC" => {
+            if g.grafo.estado != 1 || g.grafo.dueno != yo {
+                return Err(abi::EINVAL);
+            }
+            if nvidia_compute::grafo(3, 0, 0, 0, &[], &mut nada).is_err() {
+                g.grafo = Grafo::default();
+                return Err(abi::EIO);
+            }
+            g.grafo.estado = 2;
+            Ok(submit_bits(true))
+        }
+        _ => {
+            // GRAFL
+            if g.grafo.estado != 2 || g.grafo.dueno != yo {
+                return Err(abi::EINVAL);
+            }
+            let n_in = rd32(5)? as usize;
+            let out_ptr = rd64(9)?;
+            let out_off = rd32(17)? as usize;
+            let out_len = rd32(21)? as usize;
+            let entrada = cmd.get(25..25 + n_in).ok_or(abi::EINVAL)?;
+            if n_in > IO_MAX || out_off.checked_add(out_len).is_none_or(|f| f > IO_MAX) {
+                return Err(abi::EINVAL);
+            }
+            let mut io = 0u64;
+            let tam = nvidia_compute::grafo(5, 0, 0, 0, &[], &mut io).map_err(|()| abi::EIO)? as usize;
+            if io == 0 || tam < IO_MAX {
+                return Err(abi::EIO);
+            }
+            // SAFETY: la ventana de E/S es memoria del driver, mapeada en el kernel, de `tam` bytes; sólo se toca con el
+            // candado de la GPU, que tenemos.
+            let ventana = unsafe { core::slice::from_raw_parts_mut(io as *mut u8, tam) };
+            ventana[..n_in].copy_from_slice(entrada);
+            if nvidia_compute::grafo(4, n_in as u32, out_off as u32, out_len as u32, &[], &mut nada).is_err() {
+                // El token no salió: el estado (GDN, KV) puede haber avanzado a medias. Quien llama lo da por perdido.
+                g.grafo = Grafo::default();
+                return Err(abi::EIO);
+            }
+            crate::task::with_current(|p| {
+                let space = p.space.as_ref().ok_or(abi::EFAULT)?;
+                space.write(out_ptr, &ventana[out_off..out_off + out_len]).ok_or(abi::EFAULT)
+            })?;
+            Ok(submit_bits(true))
+        }
+    }
+}
+
 fn submit_bits(on_gpu: bool) -> u64 {
     abi::GPU_SUBMIT_COMPUTED | if on_gpu { abi::GPU_SUBMIT_ON_GPU } else { 0 }
 }

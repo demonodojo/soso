@@ -443,6 +443,14 @@ pub fn submit_matvec_q_resident(
     gpu::submit_matvec_q_resident(w_va, dtype, rows, cols, x, y)
 }
 
+pub fn grafo(op: u32, a: u32, b: u32, c: u32, params: &[u64], out: &mut u64) -> Result<i32, ()> {
+    gpu::grafo(op, a, b, c, params, out)
+}
+
+pub fn grafo_io_va() -> u64 {
+    gpu::grafo_io_va()
+}
+
 pub fn submit_gdn_paso(estado_va: u64, entrada: &[f32], n_k: usize, n_v: usize, d: usize, salida: &mut [f32]) -> Result<bool, ()> {
     gpu::submit_gdn_paso(estado_va, entrada, n_k, n_v, d, salida)
 }

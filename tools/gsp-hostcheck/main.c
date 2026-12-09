@@ -507,6 +507,7 @@ static int gsp_vram_blit_pitch(uint64_t dst_va, uint32_t dst_pitch, uint64_t src
 #include "sass_gprim.h"
 #include "sass_iq.h"
 #include "sass_gdn.h"
+#include "sass_dec.h"
 #include "gsp_compute_body.inc"
 #include "gsp_3d_body.inc"
 #include "gsp_fini_body.inc"
@@ -2887,6 +2888,155 @@ static int check_iq(void)
            "banco 2, parámetros, shared por columnas, rejilla y Q4_K/Q8_0 por MMVQ\n",
            GSP_IQ_NTIPOS, con_c2);
     return 0;
+}
+
+/* Grafo de decode: lanzamientos escritos una vez en G4F_GRAFO_VA y un pushbuffer que
+ * los encola todos. Se comprueba sin silicio lo que en placa sólo se vería como un
+ * cuelgue o como texto distinto: que los kernels del decode se cargan sin solaparse,
+ * que cada lanzamiento lleva su banco 0 y su QMD en su área (no en `cp->data`), que
+ * los parámetros caen en su sitio y con su ancho, que sólo el último señaliza y que
+ * el pushbuffer es SET_OBJECT + WFI + ventanas + PCAS por lanzamiento. */
+static int check_grafo(void)
+{
+    static const struct gsp_sass_set *const sets[] = GSP_SASS_SETS;
+    static const struct gsp_sass_set *const gsets[] = GSP_SASS_GDN_SETS;
+    struct gsp_compute cp;
+    const struct gsp_sass_set *gs = gsp_sass_pick(gsets, GSP_SASS_GDN_COUNT, GSP_FAM_AMPERE);
+    const struct gsp_sass_variant *gv;
+    unsigned char *data = calloc(1, G4F_DATA_SIZE);
+    unsigned char *grafo = calloc(1, G4F_GRAFO_SIZE);
+    const uint32_t *pb;
+    const GspQmdV02 *q;
+    uint64_t prm[9];
+    unsigned i;
+    int r = -1;
+
+    memset(&cp, 0, sizeof(cp));
+    cp.ready = 1;
+    cp.data_va = G4F_DATA_VA;
+    cp.data.va = data;
+    cp.family = GSP_FAM_AMPERE;
+    cp.caps = gsp_family_caps_of(GSP_FAM_AMPERE);
+    cp.sass = gsp_sass_pick(sets, GSP_SASS_SET_COUNT, GSP_FAM_AMPERE);
+    cp.cls = 0xc7c0u;
+    cp.grafo.va = grafo;
+    cp.grafo_mapped = 1;
+    cargar_dec(&cp);
+    if (!cp.dec_ok) {
+        printf("FALLO: grafo — los kernels del decode nativo no cargan en Ampere\n");
+        goto fin;
+    }
+    for (i = 0; i < GSP_DEC_NK; i++) {
+        const struct gsp_kernel *k = &cp.dec[i];
+        uint64_t fin_k = (k->cbank2_len ? k->cbank2_va + GSP_CE_LINE_BYTES
+                                        : k->sass_va + ((k->sass_len + 4095u) & ~4095u));
+
+        if ((k->sass_va & 4095u) || fin_k > G15_SASS_FIN ||
+            (i + 1u < GSP_DEC_NK && fin_k > cp.dec[i + 1u].sass_va) ||
+            (k->cbank2_len && k->cbank2_va < k->sass_va + k->sass_len)) {
+            printf("FALLO: grafo — %s en 0x%llx se solapa (o se sale de G15)\n", k->name,
+                   (unsigned long long)k->sass_va);
+            goto fin;
+        }
+        cp.dec[i].staged = 1;
+    }
+    gv = gs ? gsp_sass_variant_of(gs, "gdn_paso") : 0;
+    if (!gv) {
+        printf("FALLO: grafo — sin gdn_paso sm_86\n");
+        goto fin;
+    }
+    cp.gdn.name = gv->name;
+    cp.gdn.sass = gv->sass;
+    cp.gdn.sass_len = gv->sass_len;
+    cp.gdn.param_base = gv->param_base;
+    cp.gdn.param_size = gv->param_size;
+    cp.gdn.cbank_size = gv->cbank_size;
+    cp.gdn.param_off = gv->param_off;
+    cp.gdn.param_count = gv->param_count;
+    cp.gdn.regcount = gv->regcount;
+    cp.gdn.sass_va = G14_SASS_VA;
+    cp.gdn.staged = 1;
+    cp.gdn_ok = 1;
+    cp.grafo_n = 0;
+    cp.grafo_pb = 0;
+    cp.grafo_cerrado = 0;
+    /* rmsnorm(x=0x1000, w=0x2000, y=0x3000, n=5120, eps=1e-6) y gdn_paso. */
+    prm[0] = 0x1000; prm[1] = 0x2000; prm[2] = 0x3000; prm[3] = 5120; prm[4] = 0x358637bdu;
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0 + 0u, 1u, 1u, prm, 5u) != 0) {
+        printf("FALLO: grafo — no admite dn_rmsnorm\n");
+        goto fin;
+    }
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0 + 0u, 1u, 1u, prm, 4u) == 0 ||
+        gsp_compute_grafo_kernel(&cp, 99u, 1u, 1u, prm, 5u) == 0) {
+        printf("FALLO: grafo — admite un número de parámetros o un kernel que no son\n");
+        goto fin;
+    }
+    prm[0] = 0x7000000; prm[1] = 0x8000; prm[2] = 0x9000; prm[3] = 16; prm[4] = 48; prm[5] = 128;
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_GDN_PASO, 24u, 1u, prm, 6u) != 0 ||
+        gsp_compute_grafo_cerrar(&cp) != 0) {
+        printf("FALLO: grafo — no admite gdn_paso o no cierra\n");
+        goto fin;
+    }
+    /* Lanzamiento 0: banco 0 en su área, con los parámetros y el ancho de cada uno. */
+    {
+        const struct gsp_kernel *k = &cp.dec[0];
+        const unsigned char *cb = grafo + k->param_base;
+        const unsigned char *cb1 = grafo + G4F_LANZ_STRIDE + cp.gdn.param_base;
+
+        if (*(const uint64_t *)(cb + k->param_off[0]) != 0x1000 ||
+            *(const uint64_t *)(cb + k->param_off[2]) != 0x3000 ||
+            *(const uint32_t *)(cb + k->param_off[3]) != 5120u ||
+            *(const uint32_t *)(cb + k->param_off[4]) != 0x358637bdu ||
+            *(const uint32_t *)(grafo + 0) != G4F_CTA_THREADS ||
+            *(const uint64_t *)(cb1 + cp.gdn.param_off[0]) != 0x7000000 ||
+            *(const uint32_t *)(cb1 + cp.gdn.param_off[5]) != 128u ||
+            *(const uint32_t *)(grafo + G4F_LANZ_STRIDE + 12) != 24u) {
+            printf("FALLO: grafo — parámetros o nctaid fuera de su sitio\n");
+            goto fin;
+        }
+        if (*(const uint32_t *)(data + G4F_CBANK_OFF) != 0u) {
+            printf("FALLO: grafo — escribió el banco 0 en cp->data\n");
+            goto fin;
+        }
+    }
+    /* QMD: el de en medio sin RELEASE, el último con él; cada uno con su banco 0. */
+    q = (const GspQmdV02 *)(grafo + 0x400);
+    if (qmd_get_bits(q->words, QMDV03_RELEASE0_ENABLE) != 0u ||
+        qmd_get_bits(q->words, QMDV03_CONSTANT_BUFFER_ADDR_LOWER0) != (uint32_t)G4F_GRAFO_VA ||
+        qmd_get_bits(q->words, QMDV03_PROGRAM_ADDRESS_LOWER) != (uint32_t)cp.dec[0].sass_va) {
+        printf("FALLO: grafo — QMD 0 (release=%u, banco 0, programa)\n",
+               (unsigned)qmd_get_bits(q->words, QMDV03_RELEASE0_ENABLE));
+        goto fin;
+    }
+    q = (const GspQmdV02 *)(grafo + G4F_LANZ_STRIDE + 0x400);
+    if (qmd_get_bits(q->words, QMDV03_RELEASE0_ENABLE) != 1u ||
+        qmd_get_bits(q->words, QMDV03_CONSTANT_BUFFER_ADDR_LOWER0) !=
+            (uint32_t)(G4F_GRAFO_VA + G4F_LANZ_STRIDE) ||
+        qmd_get_bits(q->words, QMDV03_CTA_RASTER_WIDTH) != 24u) {
+        printf("FALLO: grafo — el último QMD no señaliza o no es suyo\n");
+        goto fin;
+    }
+    /* Pushbuffer: 12 palabras por lanzamiento, PCAS_A con la VA de su QMD >> 8. */
+    pb = (const uint32_t *)(grafo + G4F_GRAFO_PB_OFF);
+    if (cp.grafo_pb != 2u * 12u * 4u || pb[1] != 0xc7c0u || pb[12 + 1] != 0xc7c0u ||
+        pb[10] != (uint32_t)((G4F_GRAFO_VA + 0x400) >> 8) ||
+        pb[12 + 10] != (uint32_t)((G4F_GRAFO_VA + G4F_LANZ_STRIDE + 0x400) >> 8)) {
+        printf("FALLO: grafo — pushbuffer de %u B (esperaba 96) o PCAS mal apuntado\n",
+               cp.grafo_pb);
+        goto fin;
+    }
+    if (gsp_compute_grafo_kernel(&cp, GSP_GK_DEC0, 1u, 1u, prm, 5u) == 0) {
+        printf("FALLO: grafo — admite lanzamientos ya cerrado\n");
+        goto fin;
+    }
+    printf("OK: grafo de decode — %u kernels sin solaparse, banco 0 y QMD por área, "
+           "parámetros de 4/8 B, sólo el último señaliza, pushbuffer de 12 palabras\n",
+           GSP_DEC_NK);
+    r = 0;
+fin:
+    free(data);
+    free(grafo);
+    return r;
 }
 
 /* EL AMARRE C↔RUST. La misma aritmética existe dos veces: aquí en C (lo que compila
@@ -5826,6 +5976,8 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         if (check_mvq_layout() != 0)
             return -1;
         if (check_iq() != 0)
+            return -1;
+        if (check_grafo() != 0)
             return -1;
         if (check_q4k_decode() != 0)
             return -1;

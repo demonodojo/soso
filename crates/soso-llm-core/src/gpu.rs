@@ -149,6 +149,8 @@ pub struct CapaDec {
     pub norma_ffn: alloc::vec::Vec<f32>,
     /// GDN: qkv, z, salida. Atención con puerta: q, k, v, salida.
     pub mats: alloc::vec::Vec<MatDec>,
+    /// FFN de un modelo denso (gate, up, down; `ffn_gate`/`ffn_up`/`ffn_down`). Si está, `moe` no tiene expertos.
+    pub denso: Option<[MatDec; 3]>,
     pub moe: MoeDec,
 }
 
@@ -688,6 +690,12 @@ pub trait GpuDispatch {
     fn decode_preparar(&mut self, plan: &DecodePlan) -> Result<bool, ()> {
         let _ = plan;
         Ok(false)
+    }
+
+    /// ¿Quiere el despacho el decode de un token entero en el dispositivo sin que nadie lo pida? (El backend
+    /// nativo de soso sí, salvo `SOSO_DECODE_GPU=0`; CUDA sólo con `SOSO_DECODE_GPU=1`.)
+    fn decode_por_defecto(&self) -> bool {
+        false
     }
 
     /// ¿Está preparado el decode en GPU?

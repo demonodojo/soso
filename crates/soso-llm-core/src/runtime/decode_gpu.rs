@@ -48,25 +48,27 @@ fn norma(source: &mut impl TensorSource, name: &str, n: usize) -> Result<Vec<f32
 }
 
 impl Runtime {
-    /// ¿Se puede (y se quiere) hacer el decode en la GPU? `SOSO_DECODE_GPU=1` lo activa.
+    /// ¿Se puede (y se quiere) hacer el decode en la GPU? `SOSO_DECODE_GPU=1` lo activa (con `std`), y el despacho
+    /// puede pedirlo por su cuenta (`decode_por_defecto`, el backend nativo de soso).
     pub fn decode_gpu_posible(&self, gpu: &Option<&mut dyn crate::gpu::GpuDispatch>) -> bool {
-        #[cfg(not(feature = "std"))]
-        {
-            let _ = gpu;
-            return false;
-        }
+        let por_defecto = gpu.as_ref().is_some_and(|g| g.decode_por_defecto());
         #[cfg(feature = "std")]
-        {
-            let pedido = std::env::var("SOSO_DECODE_GPU").as_deref() == Ok("1");
-            let backend = matches!(self.backend, Backend::Gpu | Backend::Auto);
-            let disp = gpu.as_ref().is_some_and(|g| g.available());
-            let kv_ok = self.kv.iter().all(|kv| kv.dtype == crate::kv::KvDtype::F16 && !kv.en_gpu);
-            let ok = self.decode_gpu.preparado != Some(false) && pedido && backend && disp && self.hay_gdn() && kv_ok;
-            if pedido && !ok {
-                std::eprintln!("[decode GPU] no aplicable: preparado={:?} backend={backend} gpu={disp} gdn={} kv={kv_ok}", self.decode_gpu.preparado, self.hay_gdn());
-            }
-            ok
+        let pedido = match std::env::var("SOSO_DECODE_GPU").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => por_defecto,
+        };
+        #[cfg(not(feature = "std"))]
+        let pedido = por_defecto;
+        let backend = matches!(self.backend, Backend::Gpu | Backend::Auto);
+        let disp = gpu.as_ref().is_some_and(|g| g.available());
+        let kv_ok = self.kv.iter().all(|kv| kv.dtype == crate::kv::KvDtype::F16 && !kv.en_gpu);
+        let ok = self.decode_gpu.preparado != Some(false) && pedido && backend && disp && self.hay_gdn() && kv_ok;
+        #[cfg(feature = "std")]
+        if pedido && !ok && self.decode_gpu.preparado != Some(false) {
+            std::eprintln!("[decode GPU] no aplicable: preparado={:?} backend={backend} gpu={disp} gdn={} kv={kv_ok}", self.decode_gpu.preparado, self.hay_gdn());
         }
+        ok
     }
 
     fn construir_plan_decode(&self, source: &mut impl TensorSource) -> Result<DecodePlan, ()> {
@@ -82,8 +84,10 @@ impl Runtime {
             let spec = m.layer(layer).cloned().ok_or(())?;
             let n_exp = m.effective_num_experts(layer) as usize;
             let top_k = m.effective_num_experts_per_tok(layer) as usize;
-            let ffn = m.effective_moe_ffn_dim(layer) as usize;
-            if n_exp == 0 || top_k == 0 || n_exp > 1024 || top_k > 16 || ffn == 0 {
+            // Sin expertos: FFN densa (Qwen3.6 27B), con su dimensión propia.
+            let es_denso = n_exp == 0;
+            let ffn = if es_denso { m.effective_ffn_dim(layer) as usize } else { m.effective_moe_ffn_dim(layer) as usize };
+            if ffn == 0 || (!es_denso && (top_k == 0 || n_exp > 1024 || top_k > 16)) {
                 return Err(());
             }
             let heads = m.effective_num_heads(layer) as usize;
@@ -135,6 +139,30 @@ impl Runtime {
                 }
                 _ => return Err(()),
             }
+            if es_denso {
+                capas.push(CapaDec {
+                    layer,
+                    gdn,
+                    gated,
+                    norma_attn: norma(source, &format!("{prefix}.attn_norm"), h)?,
+                    norma_ffn: norma(source, &format!("{prefix}.ffn_norm"), h)?,
+                    mats,
+                    denso: Some([
+                        mat(source, format!("{prefix}.ffn_gate"), ffn, h)?,
+                        mat(source, format!("{prefix}.ffn_up"), ffn, h)?,
+                        mat(source, format!("{prefix}.ffn_down"), h, ffn)?,
+                    ]),
+                    moe: MoeDec {
+                        router: VistaCruda { ptr: 0, len: 0, dtype: DTYPE_F32, elems: 0 },
+                        n_exp: 0,
+                        top_k: 0,
+                        ffn,
+                        expertos: Vec::new(),
+                        compartido: None,
+                    },
+                });
+                continue;
+            }
             let mut expertos = Vec::with_capacity(n_exp);
             for e in 0..n_exp {
                 let ep = format!("{prefix}.E{e:02}");
@@ -164,6 +192,7 @@ impl Runtime {
                 norma_attn: norma(source, &format!("{prefix}.attn_norm"), h)?,
                 norma_ffn: norma(source, &format!("{prefix}.ffn_norm"), h)?,
                 mats,
+                denso: None,
                 moe: MoeDec { router: crudo_f32(source, &format!("{prefix}.ffn_gate_inp"))?, n_exp, top_k, ffn, expertos, compartido },
             });
         }
@@ -240,21 +269,28 @@ impl Runtime {
         }
         let h = self.manifest.hidden_dim as usize;
         let pos = self.pos;
-        if self.planner.is_some() || pos + 1 >= self.manifest.max_seq as usize || self.hidden.len() != h {
+        if pos + 1 >= self.manifest.max_seq as usize || self.hidden.len() != h {
             self.decode_gpu_cerrar(gpu);
             return Ok(false);
         }
-        let g = match gpu.as_deref_mut() {
-            Some(g) => g,
-            None => return Ok(false),
-        };
         if !self.decode_gpu.sesion {
+            // El estado GDN bueno puede estar en la GPU del decode capa a capa (`gdn_paso_residente`): primero a la CPU.
+            if self.traer_gdn(gpu, true).is_err() {
+                return Ok(false);
+            }
+            let Some(g) = gpu.as_deref_mut() else {
+                return Ok(false);
+            };
             let mut estados = self.estados_dec(pos);
             if g.decode_subir_estado(&mut estados, pos).is_err() {
                 return Ok(false);
             }
             self.decode_gpu.sesion = true;
         }
+        let g = match gpu.as_deref_mut() {
+            Some(g) => g,
+            None => return Ok(false),
+        };
         let n_attn = self.decode_gpu.kv_dims.iter().filter(|&&d| d > 0).count();
         let kv_total: usize = self.decode_gpu.kv_dims.iter().sum();
         let mut kv_rows = core::mem::take(&mut self.decode_gpu.kv_rows);

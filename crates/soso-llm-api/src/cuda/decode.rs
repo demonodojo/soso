@@ -246,6 +246,10 @@ impl CudaGpu {
         if self.dec.is_some() {
             return Ok(true);
         }
+        // Este grafo es el de los MoE (router + expertos); una FFN densa no la sabe hacer.
+        if plan.capas.iter().any(|c| c.denso.is_some() || c.moe.n_exp == 0) {
+            return Ok(false);
+        }
         unsafe { ck((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")? };
         let get = |n: &str| -> Result<CuFunction, String> {
             let c = CString::new(n).unwrap();

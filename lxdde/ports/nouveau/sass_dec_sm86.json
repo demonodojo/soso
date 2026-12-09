@@ -1,0 +1,231 @@
+{
+  "arch": "sm_86",
+  "tag": "dec_sm86",
+  "familia": "GSP_FAM_AMPERE",
+  "kernels": [
+    {
+      "kernel": "dn_rmsnorm",
+      "simbolo": "dn_rmsnorm",
+      "arch": "sm_86",
+      "bytes": 9472,
+      "regcount": 39,
+      "param_base": 352,
+      "param_size": 32,
+      "cbank_size": 384,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        28
+      ],
+      "shared_size": 32,
+      "barrier_count": 1,
+      "cbank2_len": 8
+    },
+    {
+      "kernel": "dn_add",
+      "simbolo": "dn_add",
+      "arch": "sm_86",
+      "bytes": 384,
+      "regcount": 10,
+      "param_base": 352,
+      "param_size": 20,
+      "cbank_size": 372,
+      "param_off": [
+        0,
+        8,
+        16
+      ],
+      "shared_size": 0,
+      "barrier_count": 0,
+      "cbank2_len": 0
+    },
+    {
+      "kernel": "dn_copiar",
+      "simbolo": "dn_copiar",
+      "arch": "sm_86",
+      "bytes": 384,
+      "regcount": 8,
+      "param_base": 352,
+      "param_size": 20,
+      "cbank_size": 372,
+      "param_off": [
+        0,
+        8,
+        16
+      ],
+      "shared_size": 0,
+      "barrier_count": 0,
+      "cbank2_len": 0
+    },
+    {
+      "kernel": "dn_swiglu",
+      "simbolo": "dn_swiglu",
+      "arch": "sm_86",
+      "bytes": 2432,
+      "regcount": 16,
+      "param_base": 352,
+      "param_size": 20,
+      "cbank_size": 372,
+      "param_off": [
+        0,
+        8,
+        16
+      ],
+      "shared_size": 0,
+      "barrier_count": 0,
+      "cbank2_len": 0
+    },
+    {
+      "kernel": "dn_gdn_conv",
+      "simbolo": "dn_gdn_conv",
+      "arch": "sm_86",
+      "bytes": 9984,
+      "regcount": 40,
+      "param_base": 352,
+      "param_size": 40,
+      "cbank_size": 392,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        32,
+        36
+      ],
+      "shared_size": 0,
+      "barrier_count": 0,
+      "cbank2_len": 0
+    },
+    {
+      "kernel": "dn_gdn_prep",
+      "simbolo": "dn_gdn_prep",
+      "arch": "sm_86",
+      "bytes": 4864,
+      "regcount": 27,
+      "param_base": 352,
+      "param_size": 56,
+      "cbank_size": 408,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        32,
+        40,
+        44,
+        48,
+        52
+      ],
+      "shared_size": 32,
+      "barrier_count": 1,
+      "cbank2_len": 0
+    },
+    {
+      "kernel": "dn_gdn_salida",
+      "simbolo": "dn_gdn_salida",
+      "arch": "sm_86",
+      "bytes": 4992,
+      "regcount": 24,
+      "param_base": 352,
+      "param_size": 32,
+      "cbank_size": 384,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        28
+      ],
+      "shared_size": 32,
+      "barrier_count": 1,
+      "cbank2_len": 0
+    },
+    {
+      "kernel": "dn_attn_prep",
+      "simbolo": "dn_attn_prep",
+      "arch": "sm_86",
+      "bytes": 7552,
+      "regcount": 23,
+      "param_base": 352,
+      "param_size": 120,
+      "cbank_size": 472,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        32,
+        40,
+        48,
+        56,
+        64,
+        72,
+        80,
+        88,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ],
+      "shared_size": 1056,
+      "barrier_count": 1,
+      "cbank2_len": 8
+    },
+    {
+      "kernel": "dn_attn_split",
+      "simbolo": "dn_attn_split",
+      "arch": "sm_86",
+      "bytes": 25600,
+      "regcount": 82,
+      "param_base": 352,
+      "param_size": 72,
+      "cbank_size": 424,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        32,
+        40,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68
+      ],
+      "shared_size": 42176,
+      "barrier_count": 1,
+      "cbank2_len": 8
+    },
+    {
+      "kernel": "dn_attn_combine",
+      "simbolo": "dn_attn_combine",
+      "arch": "sm_86",
+      "bytes": 10496,
+      "regcount": 32,
+      "param_base": 352,
+      "param_size": 60,
+      "cbank_size": 412,
+      "param_off": [
+        0,
+        8,
+        16,
+        24,
+        32,
+        40,
+        44,
+        48,
+        52,
+        56
+      ],
+      "shared_size": 0,
+      "barrier_count": 0,
+      "cbank2_len": 0
+    }
+  ]
+}

@@ -164,6 +164,39 @@ pub fn submit_matvec_q_resident(
     Err(())
 }
 
+/// Una operación del grafo de decode (ver `lx_nouveau_submit_grafo`). `Err` = el driver no pudo.
+#[cfg_attr(not(feature = "lxdde"), allow(unused_variables))]
+pub fn grafo(op: u32, a: u32, b: u32, c: u32, params: &[u64], out: &mut u64) -> Result<i32, ()> {
+    let mut st = COMPUTE.lock();
+    let Some(s) = st.as_mut() else {
+        return Err(());
+    };
+    #[cfg(feature = "lxdde")]
+    {
+        let r = crate::lxdde::grafo(op, a, b, c, params, out);
+        if op == 4 {
+            s.gpu_path = r.is_ok();
+            s.channel_ready = crate::lxdde::gsp_ready();
+        }
+        return r;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = s;
+        Err(())
+    }
+}
+
+/// VA de GPU de la ventana de E/S del grafo (0 si no hay driver).
+pub fn grafo_io_va() -> u64 {
+    #[cfg(feature = "lxdde")]
+    {
+        return crate::lxdde::grafo_io_va();
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
 #[cfg_attr(not(feature = "lxdde"), allow(unused_variables))]
 pub fn submit_gdn_paso(estado_va: u64, entrada: &[f32], n_k: usize, n_v: usize, d: usize, salida: &mut [f32]) -> Result<bool, ()> {
     let mut st = COMPUTE.lock();

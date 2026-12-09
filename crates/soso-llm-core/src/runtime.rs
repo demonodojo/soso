@@ -2166,7 +2166,9 @@ impl Runtime {
         cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
     ) -> Result<(Vec<u32>, GenerationReport), ()> {
         let r = self.generate_stream_par_observed_dentro(source, prompt, options, sampler, observer, parallel, gpu, cluster);
-        // La recurrencia GDN pudo quedarse en la GPU: fuera de una generación la buena es la de la CPU.
+        // La recurrencia GDN pudo quedarse en la GPU: fuera de una generación la buena es la de la CPU. Lo mismo
+        // con el decode entero en la GPU, si una salida temprana dejó la sesión abierta.
+        self.decode_gpu_cerrar(gpu);
         let traido = self.traer_gdn(gpu, true);
         let r = r?;
         traido?;
@@ -2435,7 +2437,9 @@ impl Runtime {
         cluster: &mut Option<&mut crate::remoto::ClusterGen<'_>>,
     ) -> Result<(Vec<u32>, GenerationReport), ()> {
         let r = self.generate_stream_planned_observed_dentro(source, prompt, options, sampler, observer, parallel, gpu, clock_ms, refresh_mem, cluster);
-        // La recurrencia GDN pudo quedarse en la GPU: fuera de una generación la buena es la de la CPU.
+        // La recurrencia GDN pudo quedarse en la GPU: fuera de una generación la buena es la de la CPU. Lo mismo
+        // con el decode entero en la GPU, si una salida temprana dejó la sesión abierta.
+        self.decode_gpu_cerrar(gpu);
         let traido = self.traer_gdn(gpu, true);
         let r = r?;
         traido?;
@@ -2459,6 +2463,10 @@ impl Runtime {
         if prompt.is_empty() {
             note_infer_op(None, "prompt vacío");
             return Err(());
+        }
+        // Antes del prefill: preparar sube todos los pesos y reserva el estado del decode en la GPU.
+        if cluster.is_none() && self.decode_gpu_posible(gpu) {
+            self.decode_gpu_preparar(source, gpu);
         }
         let ya = self.begin_sequence_reusing(prompt);
         self.ultimo_prefijo_reutilizado = ya;
@@ -2497,6 +2505,9 @@ impl Runtime {
         }) {
             return Ok((tokens, ledger.into_report()));
         }
+        // Decode de un token entero en la GPU: sin borradores (el bloque especulativo va capa a capa y leería
+        // el estado del host, desfasado mientras dura la sesión).
+        let dec_gpu = cluster.is_none() && self.decode_gpu_posible(gpu);
         while remaining > 0 {
             if self.planner.is_none() && self.pos >= self.manifest.max_seq as usize {
                 ledger.note_context_limit();
@@ -2526,7 +2537,7 @@ impl Runtime {
             }
             avanzar_restriccion(&mut restr, next);
             remaining -= 1;
-            let mut drafts = if (greedy || restr.is_none()) && self.borrador_activo {
+            let mut drafts = if (greedy || restr.is_none()) && self.borrador_activo && !dec_gpu {
                 let (max_d, min_n, max_n, hint) = self
                     .planner
                     .as_ref()
@@ -2592,16 +2603,18 @@ impl Runtime {
                 let end = (self.pos + 1).min(tokens.len());
                 *prefix_hash = crate::pipeline::prefix_hash_tokens(&tokens[..end]);
             }
-            let replanificar = self.forward_step_timed(
-                source,
-                parallel,
-                gpu,
-                clock_ms,
-                Some(observer),
-                &mut cancel_slot,
-                Some(&mut ledger),
-                cluster,
-            )?;
+            let en_gpu = dec_gpu && self.forward_token_gpu(source, parallel, gpu)?;
+            let replanificar = !en_gpu
+                && self.forward_step_timed(
+                    source,
+                    parallel,
+                    gpu,
+                    clock_ms,
+                    Some(observer),
+                    &mut cancel_slot,
+                    Some(&mut ledger),
+                    cluster,
+                )?;
             self.forwards_decode += 1;
             if replanificar {
                 if let Some(pl) = self.planner.as_mut() {
@@ -2670,6 +2683,7 @@ impl Runtime {
                 pl.tune_pld(offered, accepted);
             }
         }
+        self.decode_gpu_cerrar(gpu);
         if !cancel_slot.as_ref().is_some_and(|g| g.stopped) {
             self.recordar_cache(&tokens);
         }

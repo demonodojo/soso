@@ -2955,7 +2955,9 @@ fn gpu_submit_medir(cmd: &[u8], t0: u64, r: &Result<u64, i64>) {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LENTOS: AtomicU64 = AtomicU64::new(0);
     let us = crate::arch::tsc::now_ns().saturating_sub(t0) / 1000;
-    if (us > 20_000 || r.is_err()) && LENTOS.fetch_add(1, Relaxed) < 40 {
+    // Un token entero del grafo de decode (`GRAFL`) tarda decenas de ms por diseño: sólo cuentan sus fallos.
+    let lento = us > 20_000 && cmd.get(..5) != Some(b"GRAFL".as_slice());
+    if (lento || r.is_err()) && LENTOS.fetch_add(1, Relaxed) < 40 {
         let tag = cmd.get(..5).unwrap_or(b"?????");
         crate::klogln!(
             "gpu: {} tardó {} ms (pid {}, {:?})",

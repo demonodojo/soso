@@ -31,6 +31,26 @@
 #define G13_SASS_VA   (GSP_VA_BASE + 0x70000ull)
 /* VRAM: `gdn_paso` (recurrencia GDN del decode), justo detrás de los `matvec_iq`. */
 #define G14_SASS_VA   (GSP_VA_BASE + 0xB0000ull)
+/* VRAM: los kernels del decode nativo (dec_nativo.cu), seguidos y alineados a 4 KiB,
+ * hasta la autoprueba 3D (+0x100000). */
+#define G15_SASS_VA   (GSP_VA_BASE + 0xC0000ull)
+#define G15_SASS_FIN  (GSP_VA_BASE + 0x100000ull)
+#define GSP_DEC_NK    10u
+/* Ids de kernel de un grafo (`gsp_compute_grafo_kernel`): 0 = gdn_paso, 1.. = los de
+ * dec_nativo.cu en el orden de tools/gpu-dec/cubin.py (KERNELS). */
+#define GSP_GK_GDN_PASO 0u
+#define GSP_GK_DEC0     1u
+/* Grafo de lanzamientos (decode de un token entero): banco 0 + QMD por lanzamiento,
+ * el pushbuffer que los encola y una ventana de E/S con la CPU. Se escribe una vez
+ * y se reenvía cada token con una sola entrada de GPFIFO y una sola espera. En el
+ * hueco libre entre G6_MMS y G6_SRC. */
+#define G4F_GRAFO_VA      (GSP_VA_BASE + 0x30800000ull)
+#define G4F_GRAFO_SIZE    0x600000u
+#define G4F_GRAFO_MAX     1536u                     /* lanzamientos (G4F_LANZ_STRIDE c/u) */
+#define G4F_GRAFO_PB_OFF  0x300000u
+#define G4F_GRAFO_PB_SIZE 0x40000u
+#define G4F_GRAFO_IO_OFF  0x340000u
+#define G4F_GRAFO_IO_SIZE (G4F_GRAFO_SIZE - G4F_GRAFO_IO_OFF)
 #define G13_IQ_SLOT   0x8000ull   /* el MMVQ de varios vectores pasa de 16 KiB */
 #define GSP_IQ_NTIPOS 8u
 /* Dtypes de soso (sosomodel::layout) que lleva `matvec_iq`. Aquí y no en
@@ -67,6 +87,8 @@
 #define G4F_SEM_OFF       0xc00u
 #define G4F_SEM_STRIDE    16u
 #define G4F_SEM_COUNT     16u
+/* `sem_slot` de un QMD que no señaliza (los de en medio de un grafo). */
+#define G4F_SEM_NINGUNO   0xffffffffu
 #define G4F_SEM_SLOT(i)   (G4F_SEM_OFF + (unsigned)(i) * G4F_SEM_STRIDE)
 #define G4F_MAX_N         256u      /* 1 KiB por vector */
 
@@ -212,6 +234,21 @@ struct gsp_compute {
     /* `gdn_paso` (opcional): sin él la recurrencia GDN del decode sigue en CPU. */
     struct gsp_kernel gdn;
     int gdn_ok;
+    /* Kernels del decode nativo (dec_nativo.cu); `dec_ok` si están todos. */
+    struct gsp_kernel dec[GSP_DEC_NK];
+    int dec_ok;
+    /* Grafo (G4F_GRAFO_VA): búfer, lanzamientos escritos, bytes de pushbuffer y si
+     * está cerrado (listo para lanzar). `ext_cb_*`: si no es 0, el banco 0 y el QMD
+     * del lanzamiento que se prepara van ahí (un área del grafo). */
+    struct gsp_dma_buf grafo;
+    int grafo_mapped;
+    unsigned grafo_n;
+    unsigned grafo_pb;
+    int grafo_cerrado;
+    const struct gsp_kernel *grafo_ult_k;
+    unsigned grafo_ult_gx, grafo_ult_gy;
+    unsigned char *ext_cb_cpu;
+    uint64_t ext_cb_gpu;
     /* Matvec de i-quants y Q5_K residentes tal cual (sass_iq.h), uno por tipo en el
      * orden de `gsp_iq_tipos` (gsp_compute.c). `iq_ok` = cargados; además hace
      * falta `iq_tab_va`, las tablas en VRAM, que sube gsp_bringup.c. Sin las dos
@@ -423,6 +460,24 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
  * van seguidos por vector. Lee y decodifica W una vez por cada tanda de
  * `gsp_compute_iq_max_tok` vectores. 0 si lo calculó la GPU. */
 unsigned gsp_compute_iq_max_tok(unsigned rows, unsigned cols);
+/* Grafo de lanzamientos. `empezar` lo vacía (y sube el SASS que falte); `kernel` y
+ * `matvec` añaden un lanzamiento (los parámetros de `kernel` son uno por parámetro
+ * del kernel, de 4 u 8 bytes según su firma); `cerrar` hace que el último señalice;
+ * `lanzar` publica los `in_bytes` primeros de la ventana de E/S, lo encola entero y
+ * espera, y luego invalida los `out_bytes` desde `out_off` para que la CPU los lea.
+ * Todo devuelve 0 si fue bien. Las VA de los búferes son del pool (residentes). */
+int gsp_compute_grafo_empezar(struct gsp_compute *cp, struct gsp_ce *ce, uint64_t scratch_va,
+                              void *scratch_cpu);
+int gsp_compute_grafo_kernel(struct gsp_compute *cp, unsigned kid, unsigned gx, unsigned gy,
+                             const uint64_t *params, unsigned np);
+int gsp_compute_grafo_matvec(struct gsp_compute *cp, unsigned dtype, uint64_t w_va,
+                             uint64_t x_va, uint64_t y_va, unsigned rows, unsigned cols);
+int gsp_compute_grafo_cerrar(struct gsp_compute *cp);
+int gsp_compute_grafo_lanzar(struct gsp_compute *cp, unsigned in_bytes, unsigned out_off,
+                             unsigned out_bytes);
+/* La ventana de E/S del grafo: en la CPU y en la GPU (G4F_GRAFO_IO_SIZE bytes). */
+unsigned char *gsp_compute_grafo_io(struct gsp_compute *cp);
+uint64_t gsp_compute_grafo_io_va(void);
 /* Un paso de la recurrencia GDN con el estado (n_v·d·d f32) residente en `estado_va`.
  * `entrada`: q·k (n_k·d cada uno) · v (n_v·d) · decay (n_v) · beta (n_v); `salida`:
  * n_v·d. Ver gdn_paso.cu. 0 si lo calculó la GPU. */

@@ -3,6 +3,7 @@
 #include "sass_sets.h"
 #include "sass_gprim.h"
 #include "sass_gdn.h"
+#include "sass_dec.h"
 #include "sass_iq.h"
 /* Constantes de bloque de los formatos cuantizados, compartidas con los .cu. */
 #include "q4k_decode.h"
@@ -95,24 +96,30 @@ static unsigned char *cp_data(struct gsp_compute *cp, unsigned off)
  * síncronos, los de su slot en G4F_LANZ_VA para un encolado (`cp->area`). */
 static unsigned char *cb_cpu(struct gsp_compute *cp)
 {
+    if (cp->ext_cb_cpu) {
+        return cp->ext_cb_cpu;
+    }
     return cp->area ? (unsigned char *)cp->lanz.va + (cp->area - 1u) * G4F_LANZ_STRIDE
                     : cp_data(cp, G4F_CBANK_OFF);
 }
 
 static uint64_t cb_gpu(struct gsp_compute *cp)
 {
+    if (cp->ext_cb_cpu) {
+        return cp->ext_cb_gpu;
+    }
     return cp->area ? G4F_LANZ_VA + (uint64_t)(cp->area - 1u) * G4F_LANZ_STRIDE
                     : cp->data_va + G4F_CBANK_OFF;
 }
 
 static unsigned char *qmd_cpu(struct gsp_compute *cp)
 {
-    return cp->area ? cb_cpu(cp) + G4F_LANZ_QMD_OFF : cp_data(cp, G4F_QMD_OFF);
+    return (cp->area || cp->ext_cb_cpu) ? cb_cpu(cp) + G4F_LANZ_QMD_OFF : cp_data(cp, G4F_QMD_OFF);
 }
 
 static uint64_t qmd_gpu(struct gsp_compute *cp)
 {
-    return cp->area ? cb_gpu(cp) + G4F_LANZ_QMD_OFF : cp->data_va + G4F_QMD_OFF;
+    return (cp->area || cp->ext_cb_cpu) ? cb_gpu(cp) + G4F_LANZ_QMD_OFF : cp->data_va + G4F_QMD_OFF;
 }
 
 static unsigned char *cp_mv(struct gsp_compute *cp, unsigned off)
@@ -393,6 +400,70 @@ static int kernel_check(const struct gsp_kernel *k, unsigned want_params)
     return 0;
 }
 
+/* Kernels del decode nativo (opcionales, todos o ninguno). Sólo con el QMD de
+ * Ampere: la atención usa 42 KiB de memoria compartida estática y el de Blackwell
+ * aún no la programa. Van seguidos desde G15_SASS_VA, alineados a 1 KiB. */
+static void cargar_dec(struct gsp_compute *cp)
+{
+    static const struct gsp_sass_set *const esets[] = GSP_SASS_DEC_SETS;
+    static const char *const nombres[GSP_DEC_NK] = {
+        "dn_rmsnorm", "dn_add", "dn_copiar", "dn_swiglu", "dn_gdn_conv", "dn_gdn_prep",
+        "dn_gdn_salida", "dn_attn_prep", "dn_attn_split", "dn_attn_combine",
+    };
+    const struct gsp_sass_set *es =
+        gsp_sass_pick(esets, GSP_SASS_DEC_COUNT, cp->family);
+    uint64_t va = G15_SASS_VA;
+    unsigned i, bien = 0;
+
+    cp->dec_ok = 0;
+    if (es && str_igual(es->arch, cp->sass->arch) && cp->caps &&
+        cp->caps->qmd_version == GSP_QMD_VERSION_AMPERE) {
+        for (i = 0; i < GSP_DEC_NK; i++) {
+            const struct gsp_sass_variant *v = gsp_sass_variant_of(es, nombres[i]);
+            struct gsp_kernel *k = &cp->dec[i];
+
+            if (!v) {
+                break;
+            }
+            k->name = v->name;
+            k->arch = es->arch;
+            k->sass = v->sass;
+            k->sass_len = v->sass_len;
+            k->regcount = v->regcount;
+            k->param_base = v->param_base;
+            k->param_size = v->param_size;
+            k->cbank_size = v->cbank_size;
+            k->param_off = v->param_off;
+            k->param_count = v->param_count;
+            k->shared_size = v->shared_size;
+            k->barrier_count = v->barrier_count;
+            k->sass_va = va;
+            va += ((uint64_t)v->sass_len + 0xffull) & ~0xffull;
+            /* Banco 2 (constantes que no van en inmediato) detrás del código; el CE
+             * copia al menos una línea entera, así que se le reserva una. */
+            k->cbank2 = v->cbank2;
+            k->cbank2_len = v->cbank2_len;
+            k->cbank2_va = v->cbank2_len ? va : 0;
+            if (v->cbank2_len) {
+                va += v->cbank2_len > GSP_CE_LINE_BYTES ? v->cbank2_len : GSP_CE_LINE_BYTES;
+            }
+            /* Y a línea de CE: la última tanda de la copia rellena hasta 4 KiB y pisaría
+             * el principio del kernel siguiente. */
+            va = (va + GSP_CE_LINE_BYTES - 1ull) & ~(uint64_t)(GSP_CE_LINE_BYTES - 1u);
+            if (va > G15_SASS_FIN || k->cbank_size > G4F_LANZ_CB_BYTES ||
+                kernel_check(k, v->param_count) != 0) {
+                break;
+            }
+            bien++;
+        }
+        cp->dec_ok = bien == GSP_DEC_NK;
+    }
+    lx_printk("nouveau-lx: compute — decode nativo (%u kernels, %u KiB) %s\n", bien,
+              (unsigned)((va - G15_SASS_VA) >> 10),
+              cp->dec_ok ? "disponible" : "NO disponible");
+}
+
+
 /* Sonda de variantes del objeto de compute, para gastar UN ciclo de hardware en vez
  * de uno por hipótesis.
  *
@@ -617,6 +688,8 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
                   cp->gdn_ok ? "disponible" : "NO disponible en este juego de SASS");
     }
 
+    cargar_dec(cp);
+
     /* matvec_iq (opcional): i-quants y Q5_K. Sólo con QMD de Ampere, que es el que
      * programa memoria compartida; sin él esos tipos se quedan en CPU. */
     {
@@ -751,6 +824,17 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
               cp->mms_mapped ? "sí (2 MiB WB)" : "no: por G6_RES a tramos");
     /* Banco 0 + QMD por slot para los encolados (G4F_LANZ_VA). Sin ellos un lote
      * espera cada lanzamiento antes de preparar el siguiente: correcto, más lento. */
+    /* Grafo (G4F_GRAFO_VA): en WB; se escribe una vez y se publica con clflush. */
+    if (gsp_dma_alloc_wb(&cp->grafo, G4F_GRAFO_SIZE, "compute grafo") == 0) {
+        if (gsp_vmm_map(chan->vmm, G4F_GRAFO_VA, cp->grafo.phys, G4F_GRAFO_SIZE,
+                        GSP_VMM_SYSMEM) == 0) {
+            memset(cp->grafo.va, 0, G4F_GRAFO_SIZE);
+            lx_dma_flush_range(cp->grafo.va, G4F_GRAFO_SIZE);
+            cp->grafo_mapped = 1;
+        } else {
+            gsp_dma_free(&cp->grafo);
+        }
+    }
     if (gsp_dma_alloc(&cp->lanz, G4F_LANZ_SIZE, "compute lanzamientos") == 0) {
         if (gsp_vmm_map(chan->vmm, G4F_LANZ_VA, cp->lanz.phys, G4F_LANZ_SIZE,
                         GSP_VMM_SYSMEM) == 0) {
@@ -1163,6 +1247,11 @@ static void gsp_compute_fill_qmd_v02_grid(struct gsp_compute *cp,
                      ((k->cbank2_len + 15u) & ~15u) >> 4);
     }
 
+    /* Sin RELEASE ni su FE_SYSMEMBAR: el WFI del siguiente ya ordena, y la barrera
+     * hacia sysmem la pone el último del grafo. */
+    if (sem_slot == G4F_SEM_NINGUNO) {
+        return;
+    }
     qmd_set_bits(qmd->words, QMDV03_RELEASE0_ENABLE,
                  NVC6C0_QMDV03_00_RELEASE0_ENABLE_TRUE);
     qmd_set_bits(qmd->words, QMDV03_RELEASE0_MEMBAR_TYPE,
@@ -2155,6 +2244,271 @@ int gsp_compute_gdn_paso(struct gsp_compute *cp, struct gsp_ce *ce, uint64_t est
     return 0;
 }
 
+/* ---------------------------------------------------------------- grafo
+ * Un token de decode entero son ~1000 lanzamientos. Encolados uno a uno, cada uno
+ * paga su ida y vuelta (submit, semáforo, copia de x, lectura de y): la mitad del
+ * tiempo del token. Aquí se escriben UNA vez —banco 0 y QMD de cada lanzamiento en su
+ * área de G4F_GRAFO_VA y el pushbuffer que los encola detrás— y cada token se reenvía
+ * el pushbuffer entero con una entrada de GPFIFO. El WFI que abre cada lanzamiento los
+ * serializa; sólo el último señaliza (G4F_GRAFO_SEM). Es lo que hace un grafo de CUDA. */
+#define G4F_GRAFO_SEM      (G4F_SEM_COUNT - 1u)
+
+static struct gsp_ce *g_grafo_ce;
+static uint64_t g_grafo_scratch_va;
+static void *g_grafo_scratch_cpu;
+
+static void grafo_area(struct gsp_compute *cp, unsigned i)
+{
+    cp->ext_cb_cpu = (unsigned char *)cp->grafo.va + (unsigned long)i * G4F_LANZ_STRIDE;
+    cp->ext_cb_gpu = G4F_GRAFO_VA + (uint64_t)i * G4F_LANZ_STRIDE;
+}
+
+static void grafo_pb(struct gsp_compute *cp, uint32_t v)
+{
+    *(uint32_t *)((unsigned char *)cp->grafo.va + G4F_GRAFO_PB_OFF + cp->grafo_pb) = v;
+    cp->grafo_pb += 4u;
+}
+
+static void grafo_pb_mthd(struct gsp_compute *cp, unsigned subc, unsigned method, unsigned count)
+{
+    grafo_pb(cp, (NVC56F_DMA_INCR_OPCODE_VALUE << 29) | (subc << 13) | (count << 16) |
+                     ((method >> 2) & 0xfffu));
+}
+
+static void grafo_pb_immd(struct gsp_compute *cp, unsigned subc, unsigned method, uint32_t data)
+{
+    grafo_pb(cp, (NVC56F_DMA_SEC_OP_IMMD_DATA_METHOD << 29) | (subc << 13) |
+                     ((data & 0x1fffu) << 16) | ((method >> 2) & 0xfffu));
+}
+
+/* QMD del lanzamiento `i` (el área ya elegida) y sus métodos en el pushbuffer del
+ * grafo: los mismos que `gsp_compute_encode_qmd` para Ampere. */
+static void grafo_qmd(struct gsp_compute *cp, const struct gsp_kernel *k, unsigned gx,
+                      unsigned gy, unsigned sem_slot)
+{
+    GspQmdV05 qmd;
+
+    gsp_compute_fill_qmd_grid(cp, k, &qmd, gx, gy, sem_slot);
+    memcpy(qmd_cpu(cp), qmd.words, sizeof(GspQmdV02));
+}
+
+static int grafo_anadir(struct gsp_compute *cp, const struct gsp_kernel *k, unsigned gx,
+                        unsigned gy)
+{
+    uint64_t qmd_va = qmd_gpu(cp);
+
+    if (cp->grafo_pb + 64u > G4F_GRAFO_PB_SIZE) {
+        return -1;
+    }
+    grafo_qmd(cp, k, gx, gy, G4F_SEM_NINGUNO);
+    grafo_pb_mthd(cp, GSP_COMPUTE_SUBCHANNEL, NVC7C0_SET_OBJECT, 1);
+    grafo_pb(cp, cp->cls);
+    grafo_pb_immd(cp, 0u, NVC86F_WFI, 0u);
+    grafo_pb_mthd(cp, GSP_COMPUTE_SUBCHANNEL, NVC7C0_SET_SHADER_SHARED_MEMORY_WINDOW_A, 2);
+    grafo_pb(cp, 0u);
+    grafo_pb(cp, NVC7C0_SHADER_SHARED_WINDOW);
+    grafo_pb_mthd(cp, GSP_COMPUTE_SUBCHANNEL, NVC7C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A, 2);
+    grafo_pb(cp, 0u);
+    grafo_pb(cp, NVC7C0_SHADER_LOCAL_WINDOW);
+    grafo_pb_mthd(cp, GSP_COMPUTE_SUBCHANNEL, NVC7C0_SEND_PCAS_A, 1);
+    grafo_pb(cp, (uint32_t)(qmd_va >> 8));
+    grafo_pb_immd(cp, GSP_COMPUTE_SUBCHANNEL, NVC7C0_SEND_SIGNALING_PCAS2_B,
+                  NVC7C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
+    cp->grafo_ult_k = k;
+    cp->grafo_ult_gx = gx;
+    cp->grafo_ult_gy = gy;
+    cp->grafo_n++;
+    return 0;
+}
+
+int gsp_compute_grafo_empezar(struct gsp_compute *cp, struct gsp_ce *ce, uint64_t scratch_va,
+                              void *scratch_cpu)
+{
+    unsigned i;
+
+    if (!cp || !cp->ready || !ce || !cp->grafo_mapped || !cp->dec_ok || !cp->gdn_ok ||
+        !cp->caps || cp->caps->qmd_version != GSP_QMD_VERSION_AMPERE) {
+        return -1;
+    }
+    if (esperar_slots(cp, ~0u) != 0) {
+        return -1;
+    }
+    if (gsp_compute_stage_sass(cp, ce, &cp->gdn, scratch_va, scratch_cpu, G4F_STAGE_CHUNK) != 0) {
+        return -1;
+    }
+    for (i = 0; i < GSP_DEC_NK; i++) {
+        if (gsp_compute_stage_sass(cp, ce, &cp->dec[i], scratch_va, scratch_cpu,
+                                   G4F_STAGE_CHUNK) != 0) {
+            return -1;
+        }
+    }
+    g_grafo_ce = ce;
+    g_grafo_scratch_va = scratch_va;
+    g_grafo_scratch_cpu = scratch_cpu;
+    cp->grafo_n = 0;
+    cp->grafo_pb = 0;
+    cp->grafo_cerrado = 0;
+    cp->grafo_ult_k = 0;
+    return 0;
+}
+
+int gsp_compute_grafo_kernel(struct gsp_compute *cp, unsigned kid, unsigned gx, unsigned gy,
+                             const uint64_t *params, unsigned np)
+{
+    const struct gsp_kernel *k;
+    unsigned char *p;
+    unsigned i;
+    int r;
+
+    if (!cp || !cp->grafo_mapped || cp->grafo_cerrado || cp->grafo_n >= G4F_GRAFO_MAX ||
+        gx == 0u || gy == 0u || (np && !params)) {
+        return -1;
+    }
+    if (kid == GSP_GK_GDN_PASO) {
+        k = &cp->gdn;
+    } else if (kid >= GSP_GK_DEC0 && kid < GSP_GK_DEC0 + GSP_DEC_NK) {
+        k = &cp->dec[kid - GSP_GK_DEC0];
+    } else {
+        return -1;
+    }
+    if (np != k->param_count || k->cbank_size > G4F_LANZ_CB_BYTES) {
+        return -1;
+    }
+    grafo_area(cp, cp->grafo_n);
+    p = cbank_prepare(cp, k);
+    for (i = 0; i < np; i++) {
+        unsigned fin = i + 1u < np ? k->param_off[i + 1u] : k->param_size;
+
+        if (fin - k->param_off[i] >= 8u) {
+            *(uint64_t *)(p + k->param_off[i]) = params[i];
+        } else {
+            *(uint32_t *)(p + k->param_off[i]) = (uint32_t)params[i];
+        }
+    }
+    r = grafo_anadir(cp, k, gx, gy);
+    cp->ext_cb_cpu = 0;
+    return r;
+}
+
+int gsp_compute_grafo_matvec(struct gsp_compute *cp, unsigned dtype, uint64_t w_va,
+                             uint64_t x_va, uint64_t y_va, unsigned rows, unsigned cols)
+{
+    struct gsp_kernel *k;
+    unsigned gx;
+    int r;
+
+    if (!cp || !cp->grafo_mapped || cp->grafo_cerrado || cp->grafo_n >= G4F_GRAFO_MAX ||
+        !w_va || !x_va || !y_va || rows == 0u || cols == 0u || cols > G5_MAX_COLS) {
+        return -1;
+    }
+    k = dtype ? q_kernel(cp, dtype) : &cp->matvec;
+    if (!k || k->sass_len == 0u || k->cbank_size > G4F_LANZ_CB_BYTES ||
+        (dtype && q_row_bytes(dtype, cols) == 0ul)) {
+        return -1;
+    }
+    if (!k->staged && gsp_compute_stage_sass(cp, g_grafo_ce, k, g_grafo_scratch_va,
+                                             g_grafo_scratch_cpu, G4F_STAGE_CHUNK) != 0) {
+        return -1;
+    }
+    grafo_area(cp, cp->grafo_n);
+    if (dtype) {
+        set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
+        gx = q_grid(cp, k, rows);
+    } else {
+        gsp_compute_set_mv_params(cp, k, w_va, x_va, y_va, rows, cols);
+        gx = (rows + G6_ROWS_PER_CTA - 1u) / G6_ROWS_PER_CTA;
+    }
+    r = grafo_anadir(cp, k, gx, 1u);
+    cp->ext_cb_cpu = 0;
+    return r;
+}
+
+int gsp_compute_grafo_cerrar(struct gsp_compute *cp)
+{
+    if (!cp || !cp->grafo_mapped || cp->grafo_n == 0u || !cp->grafo_ult_k) {
+        return -1;
+    }
+    /* El último lanzamiento es el que señaliza: con el WFI de cada uno, cuando él
+     * acaba han acabado todos. */
+    grafo_area(cp, cp->grafo_n - 1u);
+    {
+        GspQmdV05 qmd;
+
+        /* `fill_qmd_grid` vuelve a escribir nctaid en el banco 0: los mismos valores. */
+        gsp_compute_fill_qmd_grid(cp, cp->grafo_ult_k, &qmd, cp->grafo_ult_gx,
+                                  cp->grafo_ult_gy, G4F_GRAFO_SEM);
+        memcpy(qmd_cpu(cp), qmd.words, sizeof(GspQmdV02));
+    }
+    cp->ext_cb_cpu = 0;
+    __asm__ __volatile__("mfence" ::: "memory");
+    lx_dma_flush_range(cp->grafo.va, (unsigned long)cp->grafo_n * G4F_LANZ_STRIDE);
+    lx_dma_flush_range((unsigned char *)cp->grafo.va + G4F_GRAFO_PB_OFF, cp->grafo_pb);
+    __asm__ __volatile__("mfence" ::: "memory");
+    cp->grafo_cerrado = 1;
+    return 0;
+}
+
+unsigned char *gsp_compute_grafo_io(struct gsp_compute *cp)
+{
+    return cp && cp->grafo_mapped ? (unsigned char *)cp->grafo.va + G4F_GRAFO_IO_OFF : 0;
+}
+
+uint64_t gsp_compute_grafo_io_va(void)
+{
+    return G4F_GRAFO_VA + G4F_GRAFO_IO_OFF;
+}
+
+int gsp_compute_grafo_lanzar(struct gsp_compute *cp, unsigned in_bytes, unsigned out_off,
+                             unsigned out_bytes)
+{
+    volatile uint32_t *sem;
+    unsigned char *io;
+    extern uint64_t lx_ktime_get_ns(void);
+    uint64_t t0;
+
+    if (!cp || !cp->grafo_cerrado || in_bytes > G4F_GRAFO_IO_SIZE ||
+        out_off > G4F_GRAFO_IO_SIZE || out_bytes > G4F_GRAFO_IO_SIZE - out_off) {
+        return -1;
+    }
+    if (esperar_slots(cp, ~0u) != 0) {
+        return -1;
+    }
+    io = gsp_compute_grafo_io(cp);
+    sem = (volatile uint32_t *)cp_data(cp, G4F_SEM_SLOT(G4F_GRAFO_SEM));
+    *sem = 0;
+    __asm__ __volatile__("mfence" ::: "memory");
+    if (in_bytes) {
+        lx_dma_flush_range(io, in_bytes);
+    }
+    __asm__ __volatile__("mfence" ::: "memory");
+    if (gsp_chan_submit_va(cp->chan, G4F_GRAFO_VA + G4F_GRAFO_PB_OFF, cp->grafo_pb) != 0) {
+        return -1;
+    }
+    /* Un token son decenas de ms: se sondea sin dormir (el `lx_mdelay` cuantiza a 1 ms)
+     * hasta G4F_WAIT_MS. */
+    t0 = lx_ktime_get_ns();
+    for (;;) {
+        __asm__ __volatile__("mfence" ::: "memory");
+        if (*sem == G4F_SEM_PAYLOAD) {
+            break;
+        }
+        if (lx_ktime_get_ns() - t0 > (uint64_t)G4F_WAIT_MS * 1000000ull) {
+            lx_printk("nouveau-lx: grafo de %u lanzamientos — no señalizó en %u ms\n",
+                      cp->grafo_n, G4F_WAIT_MS);
+            gsp_chan_dump(cp->chan, "grafo");
+            return -1;
+        }
+        __asm__ __volatile__("pause");
+    }
+    gsp_chan_ack_progress(cp->chan);
+    if (out_bytes) {
+        __asm__ __volatile__("mfence" ::: "memory");
+        lx_dma_flush_range(io + out_off, out_bytes);
+        __asm__ __volatile__("mfence" ::: "memory");
+    }
+    return 0;
+}
+
 int gsp_compute_softmax_rows(struct gsp_compute *cp, struct gsp_ce *ce,
                              float *x, unsigned rows, unsigned cols,
                              uint64_t scratch_va, void *scratch_cpu)
@@ -2722,6 +3076,9 @@ void gsp_compute_fini(struct gsp_compute *cp)
     }
     if (cp->lanz.va) {
         gsp_dma_free(&cp->lanz);
+    }
+    if (cp->grafo.va) {
+        gsp_dma_free(&cp->grafo);
     }
     if (cp->data.va) {
         gsp_dma_free(&cp->data);

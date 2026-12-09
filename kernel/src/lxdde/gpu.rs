@@ -37,6 +37,8 @@ unsafe extern "C" {
         x: *const f32,
         y: *mut f32,
     ) -> i32;
+    fn lx_nouveau_compute_grafo(op: u32, a: u32, b: u32, c: u32, params: *const u64, np: u32, out: *mut u64) -> i32;
+    fn lx_nouveau_compute_grafo_io_va() -> u64;
     fn lx_nouveau_compute_gdn_paso(
         estado_va: u64,
         entrada: *const f32,
@@ -624,6 +626,18 @@ pub fn submit_matvec_multi(
         )
     };
     if rc < 0 { Err(()) } else { Ok(rc > 0) }
+}
+
+/// Grafo de decode: una operación (ver `lx_nouveau_submit_grafo`). Devuelve lo que devuelve el driver (≥ 0) y en
+/// `out` el puntero de la ventana de E/S cuando `op` = 5.
+pub fn grafo(op: u32, a: u32, b: u32, c: u32, params: &[u64], out: &mut u64) -> Result<i32, ()> {
+    let rc = unsafe { lx_nouveau_compute_grafo(op, a, b, c, params.as_ptr(), params.len() as u32, out) };
+    if rc < 0 { Err(()) } else { Ok(rc) }
+}
+
+/// VA de GPU de la ventana de E/S del grafo.
+pub fn grafo_io_va() -> u64 {
+    unsafe { lx_nouveau_compute_grafo_io_va() }
 }
 
 /// Un paso de la recurrencia GDN con el estado (`n_v·d·d` f32) residente en `estado_va`.

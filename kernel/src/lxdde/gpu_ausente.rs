@@ -132,6 +132,14 @@ pub fn submit_matvec_resident(
     Err(())
 }
 
+pub fn grafo(_op: u32, _a: u32, _b: u32, _c: u32, _params: &[u64], _out: &mut u64) -> Result<i32, ()> {
+    Err(())
+}
+
+pub fn grafo_io_va() -> u64 {
+    0
+}
+
 pub fn submit_gdn_paso(_estado_va: u64, _entrada: &[f32], _n_k: usize, _n_v: usize, _d: usize, _salida: &mut [f32]) -> Result<bool, ()> {
     Err(())
 }

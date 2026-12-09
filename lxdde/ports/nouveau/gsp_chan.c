@@ -592,16 +592,30 @@ void gsp_chan_ack_progress(struct gsp_chan *c)
     gsp_chan_barrier();
 }
 
+static int chan_submit_gp(struct gsp_chan *c, uint64_t gp_get, unsigned pb_len, unsigned put);
+
 int gsp_chan_submit(struct gsp_chan *c, unsigned pb_off, unsigned pb_len)
 {
-    uint64_t gp_get;
-    uint32_t e0, e1;
-    unsigned idx;
-    unsigned char *ring;
-
     if (!c || !c->ready || !pb_len || pb_off + pb_len > GSP_CHAN_PB_SIZE) {
         return -1;
     }
+    return chan_submit_gp(c, (uint64_t)c->pushbuf_va + pb_off, pb_len, pb_off + pb_len);
+}
+
+/* Un pushbuffer que no es el del canal (el de un grafo, ya escrito y que se reenvía tal cual). */
+int gsp_chan_submit_va(struct gsp_chan *c, uint64_t va, unsigned pb_len)
+{
+    if (!c || !c->ready || !pb_len || (va & 3ull)) {
+        return -1;
+    }
+    return chan_submit_gp(c, va, pb_len, (unsigned)c->pb_pos);
+}
+
+static int chan_submit_gp(struct gsp_chan *c, uint64_t gp_get, unsigned pb_len, unsigned put)
+{
+    uint32_t e0, e1;
+    unsigned idx;
+    unsigned char *ring;
     if (c->gpput - c->gpget >= GSP_CHAN_GPFIFO_ENTRIES) {
         lx_printk("nouveau-lx: GPFIFO lleno (gpget=%u gpput=%u, %u entradas) — "
                   "falta ack tras el wait del semáforo\n",
@@ -609,7 +623,6 @@ int gsp_chan_submit(struct gsp_chan *c, unsigned pb_off, unsigned pb_len)
         return -1;
     }
 
-    gp_get = (uint64_t)c->pushbuf_va + pb_off;
     /* `GET_HI` son 8 bits (`clc56f.h`, 7:0), así que una entrada de GPFIFO no
      * alcanza más allá del bit 39. Antes esto se truncaba con un `& 0xff` mudo y
      * con la base del mapa en 1 TiB se perdía justo el bit 40: el host iba a
@@ -654,7 +667,7 @@ int gsp_chan_submit(struct gsp_chan *c, unsigned pb_off, unsigned pb_len)
     /* GPPut en USERD es índice 0..ENTRIES-1 (nvidia-push enmascara igual).
      * Escribir el contador libre (4096, 4097…) cuelga el PBDMA en Blackwell. */
     chan_userd_wr32(c, USERD_OFF_GPPUT, c->gpput % GSP_CHAN_GPFIFO_ENTRIES);
-    chan_userd_wr32(c, USERD_OFF_PUT, pb_off + pb_len);
+    chan_userd_wr32(c, USERD_OFF_PUT, put);
 
     /* Y el doorbell, que es lo que faltaba: en Volta+ escribir GPPut en el USERD
      * no patea nada por sí solo —el host no sondea el USERD—, hay que avisarle

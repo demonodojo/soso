@@ -17,6 +17,9 @@ extern int lx_nouveau_submit_matvec_q_resident(uint64_t w_va, unsigned dtype,
 extern int lx_nouveau_submit_matvec_multi(const uint64_t *w_va, const unsigned *dtypes,
                                           const unsigned *rows, unsigned n, unsigned cols,
                                           const float *x, float *y);
+extern int lx_nouveau_submit_grafo(unsigned op, unsigned a, unsigned b, unsigned c,
+                                   const uint64_t *params, unsigned np, uint64_t *out);
+extern uint64_t lx_nouveau_grafo_io_va(void);
 extern int lx_nouveau_submit_gdn_paso(uint64_t estado_va, const float *entrada,
                                       unsigned n_k, unsigned n_v, unsigned d,
                                       float *salida);
@@ -137,6 +140,17 @@ int lx_nouveau_compute_matvec_multi(const uint64_t *w_va, const unsigned *dtypes
                                     const float *x, float *y)
 {
     return lx_nouveau_submit_matvec_multi(w_va, dtypes, rows, n, cols, x, y);
+}
+
+int lx_nouveau_compute_grafo(unsigned op, unsigned a, unsigned b, unsigned c,
+                             const uint64_t *params, unsigned np, uint64_t *out)
+{
+    return lx_nouveau_submit_grafo(op, a, b, c, params, np, out);
+}
+
+uint64_t lx_nouveau_compute_grafo_io_va(void)
+{
+    return lx_nouveau_grafo_io_va();
 }
 
 int lx_nouveau_compute_gdn_paso(uint64_t estado_va, const float *entrada, unsigned n_k,

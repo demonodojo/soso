@@ -117,6 +117,7 @@ void gsp_chan_ack_progress(struct gsp_chan *c);
 
 /* Encola un segmento del pushbuffer en el GPFIFO y publica Put/GPPut. */
 int gsp_chan_submit(struct gsp_chan *c, unsigned pb_off, unsigned pb_len);
+int gsp_chan_submit_va(struct gsp_chan *c, uint64_t va, unsigned pb_len);
 
 /* Lote: encolar sin doorbell; un solo kick al cerrar. */
 void gsp_chan_batch_begin(struct gsp_chan *c);
