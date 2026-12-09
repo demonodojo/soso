@@ -180,6 +180,26 @@ llega tal cual —sirve para copiar ficheros con `cat` a un fichero local— y l
 que mandes por la entrada estándar le llega a la orden hasta que el cliente la
 cierre. Con `-t` es un terminal: Ctrl-C interrumpe la orden.
 
+**Copiar ficheros con `scp` y `sftp`.** soso tiene el subsistema SFTP
+(`/bin/sftp-server`), que es lo que usan `sftp` y el `scp` de OpenSSH 9 o
+posterior:
+
+```sh
+scp -i target/soso_test_key -P 2222 modelo.gguf soso@localhost:/tmp/
+scp -i target/soso_test_key -P 2222 soso@localhost:/etc/motd .
+sftp -i target/soso_test_key -P 2222 soso@localhost
+```
+
+En `sftp` funcionan `ls`, `cd`, `put`, `get`, `mkdir`, `rm`, `rmdir` y
+`rename`. Tres límites que vienen del sistema de ficheros de soso:
+
+- Un fichero que se escribe se publica al cerrarlo, de una vez y entero, y se
+  escribe seguido: no se puede escribir a saltos ni volver atrás en él.
+- No hay permisos, dueños ni enlaces: `ls -l` muestra siempre `rw-r--r--`
+  para los ficheros y `rwxr-xr-x` para los directorios, y `chmod`/`chown`
+  no hacen nada.
+- `scp -O` (el protocolo antiguo, anterior a SFTP) no está.
+
 **Clave de acceso:** al construir la imagen, se inyecta una clave pública ed25519 en
 `/etc/authorized_key` del disco:
 

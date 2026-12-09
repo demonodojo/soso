@@ -12,7 +12,8 @@
 //! canal) y lo que llega por el canal va a la cola RX (que la shell lee
 //! por su fd 0).
 //!
-//! `exec` (`ssh soso 'orden'`) lanza `/bin/sosh -c 'orden'` del mismo modo.
+//! `exec` (`ssh soso 'orden'`) lanza `/bin/sosh -c 'orden'` del mismo modo, y
+//! el subsistema `sftp` (`sftp`, `scp`) lanza así `/bin/sftp-server`.
 //! Sin pty el canal es un tubo y no un terminal (la ranura queda «cruda»):
 //! la salida va tal cual, sin `\r` antes de `\n`; ^C y ^D son bytes; el EOF
 //! del cliente es el fin de la entrada, y al acabar se manda `exit-status`
@@ -517,6 +518,16 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                     match r.command() {
                         Ok(c) if !sess.tuvo_shell => {
                             orden = Some(String::from(c));
+                            r.succeed()?;
+                        }
+                        _ => r.fail()?,
+                    }
+                }
+                Event::Serv(ServEvent::SessionSubsystem(r)) => {
+                    // `sftp` (y `scp`, que va por SFTP desde OpenSSH 9): un servidor en userspace atado al canal, como un exec.
+                    match r.command() {
+                        Ok("sftp") if !sess.tuvo_shell => {
+                            orden = Some(String::from("/bin/sftp-server"));
                             r.succeed()?;
                         }
                         _ => r.fail()?,

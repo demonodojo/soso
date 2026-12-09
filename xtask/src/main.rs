@@ -992,6 +992,7 @@ pub(crate) fn build_user() -> bool {
         "ping",
         "dns",
         "tcpconn",
+        "sftp-server",
         "bajar",
         "redmon",
         "halt",

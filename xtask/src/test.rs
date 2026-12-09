@@ -854,6 +854,9 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_exec_ordenes(key, port)
             });
         });
+        filter.if_step(sid, "ssh: scp y sftp", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "ssh: scp y sftp", || ssh_scp_sftp(key, port));
+        });
         filter.if_step(sid, "tls: servicio post-cuántico", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "tls: servicio post-cuántico", || {
                 ssh_tls_post_cuantico(key, port)
@@ -2282,6 +2285,96 @@ fn ssh_exec_ordenes(key: &Path, ssh_port: u16) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Opciones de `scp`/`sftp` del host contra el guest (`-P` es el puerto en los dos).
+fn opciones_ssh_host(key: &Path, ssh_port: u16) -> Vec<String> {
+    let mut v = vec![String::from("-i"), key.display().to_string(), String::from("-P"), ssh_port.to_string()];
+    for o in [
+        "StrictHostKeyChecking=no",
+        "UserKnownHostsFile=/dev/null",
+        "LogLevel=ERROR",
+        "ConnectTimeout=10",
+        "BatchMode=yes",
+    ] {
+        v.push(String::from("-o"));
+        v.push(String::from(o));
+    }
+    v
+}
+
+/// Corre un cliente (`scp`/`sftp`) del host con límite de tiempo; `Ok(stdout)` si acaba con 0.
+fn cliente_ssh(mut c: Command, que: &str, limite: Duration) -> Result<String, String> {
+    let mut hijo = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{que}: {e}"))?;
+    let t0 = Instant::now();
+    loop {
+        if hijo.try_wait().map_err(|e| format!("{que}: {e}"))?.is_some() {
+            break;
+        }
+        if t0.elapsed() > limite {
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+            return Err(format!("{que} no acabó en {limite:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let o = hijo.wait_with_output().map_err(|e| format!("{que}: {e}"))?;
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    if !o.status.success() {
+        return Err(format!("{que}: {} — {}{}", o.status, out.trim(), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(out)
+}
+
+/// `scp` (que desde OpenSSH 9 va por el subsistema SFTP) de ida y vuelta con un fichero binario de varios paquetes, y `sftp` en lote.
+fn ssh_scp_sftp(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let limite = Duration::from_secs(120);
+    let dir = std::env::temp_dir().join(format!("soso-scp-{}-{ssh_port}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("{e}"))?;
+    let ida = dir.join("ida.bin");
+    let vuelta = dir.join("vuelta.bin");
+    // 300 KB que no se repiten en ningún tramo corto: un trozo cambiado de sitio no pasaría.
+    let mut datos = Vec::with_capacity(300_000);
+    let mut x: u32 = 0x9e37_79b9;
+    while datos.len() < 300_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        datos.extend_from_slice(&x.to_le_bytes());
+    }
+    fs::write(&ida, &datos).map_err(|e| format!("{e}"))?;
+    let r = (|| {
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg(&ida).arg("soso@localhost:/tmp/scp.bin");
+        cliente_ssh(c, "scp (subida)", limite)?;
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg("soso@localhost:/tmp/scp.bin").arg(&vuelta);
+        cliente_ssh(c, "scp (bajada)", limite)?;
+        let v = fs::read(&vuelta).map_err(|e| format!("{e}"))?;
+        if v != datos {
+            return Err(format!("scp: volvieron {} B distintos de los {} subidos", v.len(), datos.len()));
+        }
+        let lote = dir.join("lote");
+        fs::write(&lote, "cd /tmp\nls -l scp.bin\nrename scp.bin scp2.bin\nrm scp2.bin\nls\n").map_err(|e| format!("{e}"))?;
+        let mut c = Command::new("sftp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg("-b").arg(&lote).arg("soso@localhost");
+        let out = cliente_ssh(c, "sftp", limite)?;
+        if !out.lines().any(|l| l.contains(" 300000 ") && l.ends_with("scp.bin")) {
+            return Err(format!("sftp ls -l no da el tamaño: {out:?}"));
+        }
+        if out.rsplit("sftp> ls\n").next().is_some_and(|tras| tras.contains("scp2.bin")) {
+            return Err(format!("sftp rm no borró: {out:?}"));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    r
 }
 
 /// Un `openssl s_server` del host que se mata al soltarlo.
