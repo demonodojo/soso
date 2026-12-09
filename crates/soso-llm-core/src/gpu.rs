@@ -737,6 +737,18 @@ pub trait GpuDispatch {
         Err(())
     }
 
+    /// Copia el estado GDN de la sesión a una ranura del dispositivo (una instantánea que se baja luego con
+    /// [`Self::decode_instantanea_bajar`]), sin pasar por el host. `Ok(false)` = no hay ranura: quien llama la baja ya.
+    fn decode_instantanea_copiar(&mut self) -> Result<bool, ()> {
+        Ok(false)
+    }
+
+    /// Baja al host la instantánea que guardó [`Self::decode_instantanea_copiar`] (no toca la sesión ni su estado).
+    fn decode_instantanea_bajar(&mut self, capas: &mut [EstadoCapaDec<'_>]) -> Result<(), ()> {
+        let _ = capas;
+        Err(())
+    }
+
     /// Tokens por llamada de [`Self::decode_prefill`] (0 = no hay prefill en el dispositivo).
     fn decode_prefill_max(&self) -> usize {
         0

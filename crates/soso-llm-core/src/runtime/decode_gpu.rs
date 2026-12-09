@@ -18,6 +18,12 @@ pub struct DecGpu {
     pub ffn: Vec<usize>,
     pub kv_dims: Vec<usize>,
     pub kv_rows: Vec<u16>,
+    /// KV que el prefill dejó en el dispositivo sin bajar (desde esta posición): se baja al cerrar la sesión, junto con el de los
+    /// tokens de decode y en orden, para no retrasar el primer token. Mientras tanto el decode no añade sus filas al host.
+    pub kv_pendiente: Option<usize>,
+    /// Instantánea GDN del final del prompt guardada en la ranura del dispositivo (`decode_instantanea_copiar`): sus tokens. Se
+    /// baja al host al cerrar la sesión.
+    pub instantanea_pendiente: Option<Vec<u32>>,
 }
 
 fn crudo(source: &mut impl TensorSource, name: &str) -> Result<VistaCruda, ()> {
@@ -214,14 +220,40 @@ impl Runtime {
         }
         self.decode_gpu.sesion = false;
         self.decode_gpu.logits_listos = false;
+        // Lo que se dejó para después, antes del estado final: el KV del prefill (y el del decode, que fue detrás) y la instantánea.
+        if self.decode_gpu.kv_pendiente.is_some() && self.traer_kv_dec(self.pos, gpu).is_err() {
+            // El host se queda sin esas filas: que nadie reutilice esta caché.
+            self.olvidar_cache();
+        }
+        self.materializar_instantanea(gpu);
         if let Some(g) = gpu.as_deref_mut() {
             let mut estados = self.estados_dec(0);
             let _ = g.decode_bajar_estado(&mut estados);
         }
     }
 
+    /// Baja la instantánea pendiente de la ranura del dispositivo y la guarda (usa los búferes de estado del host de paso: con la
+    /// sesión abierta están atrasados, y al cerrarla se sobrescriben).
+    pub(crate) fn materializar_instantanea(&mut self, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) {
+        let Some(tokens) = self.decode_gpu.instantanea_pendiente.take() else {
+            return;
+        };
+        let Some(g) = gpu.as_deref_mut() else {
+            return;
+        };
+        let mut estados = self.estados_dec(0);
+        if g.decode_instantanea_bajar(&mut estados).is_ok() {
+            drop(estados);
+            self.insertar_instantanea_gdn(&tokens);
+        }
+    }
+
     /// Descarta la sesión sin bajar nada (el host va a restaurar su propio estado).
     pub fn decode_gpu_descartar(&mut self) {
+        if self.decode_gpu.kv_pendiente.take().is_some() {
+            self.olvidar_cache();
+        }
+        self.decode_gpu.instantanea_pendiente = None;
         self.decode_gpu.sesion = false;
         self.decode_gpu.logits_listos = false;
     }
@@ -291,6 +323,8 @@ impl Runtime {
     /// Las filas K/V `desde..self.pos` que el prefill del dispositivo escribió en su caché, al host (que sigue siendo la fuente de verdad
     /// del KV fuera de la sesión).
     fn traer_kv_dec(&mut self, desde: usize, gpu: &mut Option<&mut dyn crate::gpu::GpuDispatch>) -> Result<(), ()> {
+        // Lo que quedara pendiente va antes: el host tiene el KV seguido hasta ahí.
+        let desde = self.decode_gpu.kv_pendiente.take().map_or(desde, |p| p.min(desde));
         let hasta = self.pos;
         if hasta <= desde {
             return Ok(());
@@ -395,7 +429,10 @@ impl Runtime {
             self.decode_gpu_descartar();
             return Err(());
         }
-        if self.traer_kv_dec(desde, gpu).is_err() {
+        if hechos == total && self.pos > desde {
+            // La sesión sigue en el decode: el KV se baja al cerrarla (`kv_pendiente`), no antes del primer token.
+            self.decode_gpu.kv_pendiente = Some(self.decode_gpu.kv_pendiente.unwrap_or(desde).min(desde));
+        } else if self.traer_kv_dec(desde, gpu).is_err() {
             self.decode_gpu_descartar();
             return Err(());
         }
@@ -539,9 +576,14 @@ impl Runtime {
                 return Ok(false);
             }
         }
-        // KV nuevo al host (f16 tal cual salió del dispositivo) y el espejo del dispositivo ya lo tiene
+        // KV nuevo al host (f16 tal cual salió del dispositivo) y el espejo del dispositivo ya lo tiene. Con KV del prefill pendiente,
+        // no: iría delante de él; se baja todo junto al cerrar la sesión.
         let mut off = 0usize;
+        let pendiente = self.decode_gpu.kv_pendiente.is_some();
         for (kv, &kd) in self.kv.iter_mut().zip(self.decode_gpu.kv_dims.iter()) {
+            if pendiente {
+                break;
+            }
             if kd == 0 {
                 continue;
             }

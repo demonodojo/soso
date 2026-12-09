@@ -93,6 +93,10 @@ pub(crate) struct DecNativo {
     /// Grafo que pone a cero el estado GDN (recurrencia y conv de todas las capas) copiando de un búfer de ceros de la VRAM: al
     /// abrir una sesión desde la posición 0 el estado es cero, y subirlo desde la CPU eran ~150 MB y 135 ms en qwen27.
     cero: Option<Vec<Vec<u8>>>,
+    /// Ranura de instantánea en la VRAM: una copia (recurrencia, conv) por capa GDN, en el orden de `capas`, y el grafo que copia el
+    /// estado de la sesión en ella. Así la instantánea del final del prompt no retrasa el primer token: se baja al cerrar la sesión.
+    /// (búfer, offsets (recurrencia, conv) de cada capa GDN en el orden de `capas`, grafo).
+    inst: Option<(u64, Vec<(u64, u64)>, Vec<Vec<u8>>)>,
     /// Búferes propios (no los pesos, que son de `resident`).
     propios: Vec<u64>,
     cap: usize,
@@ -275,6 +279,27 @@ struct OffC {
 
 fn al(n: usize) -> usize {
     (n + 255) & !255
+}
+
+/// Lee `out.len()` floats del búfer `b` desde el byte `off`.
+fn read_f32_at(b: u64, off: u64, out: &mut [f32]) -> Result<(), ()> {
+    if sys::gpu_read_at(b, out.as_mut_ptr() as u64, (out.len() * 4) as u64, off) < 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Manda un grafo sin entrada ni salida (copias de VRAM a VRAM) y lo lanza una vez. Deja de estar cargado el de decode o prefill.
+fn lanzar_sin_es(cmds: &[Vec<u8>]) -> bool {
+    // El puntero de salida es uno de verdad aunque no se escriba nada.
+    let mut nada = [0u8; 8];
+    let mut l = Vec::with_capacity(25);
+    l.extend_from_slice(b"GRAFL");
+    l.extend_from_slice(&0u32.to_le_bytes());
+    l.extend_from_slice(&(nada.as_mut_ptr() as u64).to_le_bytes());
+    l.extend_from_slice(&0u32.to_le_bytes());
+    l.extend_from_slice(&0u32.to_le_bytes());
+    enviar(cmds).is_ok() && sys::gpu_submit(&l) >= 0
 }
 
 /// Manda el grafo entero (`GRAFE` + los `GRAFA` + `GRAFC`).
@@ -717,6 +742,39 @@ impl SysGpu {
                 None
             }
         };
+        // Ranura de instantánea (ver `DecNativo::inst`): después del prefill, que tiene prioridad, y en un solo búfer (cada reserva
+        // se redondea a 2 MiB y gasta una ranura de la tabla del driver). Si no cabe, sin ella: la instantánea se baja en el momento.
+        let inst = {
+            let gdn = || capas.iter().filter(|c| c.kd == 0);
+            let total: usize = gdn().map(|c| (c.n_est + c.n_conv) * 4).sum();
+            let mut p = self.dec_parcial.take().unwrap_or_default();
+            let b = if total > 0 { self.vram_propio(&mut p, total).ok() } else { None };
+            self.dec_parcial = Some(p);
+            match b {
+                Some(b) => {
+                    let mut gc = Grafo::nuevo();
+                    let mut sitios = Vec::new();
+                    let mut off = 0usize;
+                    for c in gdn() {
+                        let (oe, ov) = (off, off + c.n_est * 4);
+                        off = ov + c.n_conv * 4;
+                        gc.op(0, K_COPIAR, c.n_est.div_ceil(256), 1, &[P::B(b, oe), P::B(c.est, 0), i(c.n_est)]);
+                        gc.op(0, K_COPIAR, c.n_conv.div_ceil(256), 1, &[P::B(b, ov), P::B(c.conv, 0), i(c.n_conv)]);
+                        sitios.push((oe as u64, ov as u64));
+                    }
+                    gc.cerrar_cmd();
+                    if enviar(&gc.cmds).is_ok() {
+                        Some((b, sitios, gc.cmds))
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    libsoso::println!("[decode GPU] sin ranura de instantánea en la VRAM");
+                    None
+                }
+            }
+        };
         enviar(&gr.cmds).map_err(|_| "el driver rechazó el grafo")?;
         let propios = self.dec_parcial.take().unwrap_or_default();
         Ok(DecNativo {
@@ -724,6 +782,7 @@ impl SysGpu {
             pf,
             cargado: 0,
             cero,
+            inst,
             propios,
             cap,
             h,
@@ -1064,15 +1123,7 @@ impl SysGpu {
         if gdn_vacio {
             if let Some(cmds) = d.cero.as_ref() {
                 d.cargado = 2;
-                // Sin entrada ni salida; el puntero de salida es uno de verdad aunque no se escriba nada.
-                let mut nada = [0u8; 8];
-                let mut l = Vec::with_capacity(25);
-                l.extend_from_slice(b"GRAFL");
-                l.extend_from_slice(&0u32.to_le_bytes());
-                l.extend_from_slice(&(nada.as_mut_ptr() as u64).to_le_bytes());
-                l.extend_from_slice(&0u32.to_le_bytes());
-                l.extend_from_slice(&0u32.to_le_bytes());
-                gdn_hecho = enviar(cmds).is_ok() && sys::gpu_submit(&l) >= 0;
+                gdn_hecho = lanzar_sin_es(cmds);
                 if !gdn_hecho {
                     d.cero = None;
                 }
@@ -1215,6 +1266,50 @@ impl SysGpu {
                 if e.gdn_conv.len() == c.n_conv {
                     read_f32_into(c.conv, e.gdn_conv)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copia el estado GDN de la sesión a la ranura de instantánea (`DecNativo::inst`). `Ok(false)` = no hay ranura.
+    pub(crate) fn dec_instantanea_copiar(&mut self) -> Result<bool, ()> {
+        let _t = Traza::nueva("copiar instantánea", 0);
+        let Some(d) = self.dec.as_mut() else {
+            return Ok(false);
+        };
+        if !d.sesion {
+            return Ok(false);
+        }
+        let Some((_, _, cmds)) = d.inst.as_ref() else {
+            return Ok(false);
+        };
+        d.cargado = 2;
+        if lanzar_sin_es(cmds) {
+            Ok(true)
+        } else {
+            d.inst = None;
+            Ok(false)
+        }
+    }
+
+    /// Baja la ranura de instantánea al host, a los búferes de estado de cada capa GDN.
+    pub(crate) fn dec_instantanea_bajar(&mut self, estados: &mut [EstadoCapaDec<'_>]) -> Result<(), ()> {
+        let _t = Traza::nueva("bajar instantánea", 0);
+        let d = self.dec.as_ref().ok_or(())?;
+        let (b, sitios, _) = d.inst.as_ref().ok_or(())?;
+        if estados.len() != d.capas.len() {
+            return Err(());
+        }
+        let mut k = 0usize;
+        for (e, c) in estados.iter_mut().zip(d.capas.iter()) {
+            if c.kd == 0 {
+                let (oe, ov) = *sitios.get(k).ok_or(())?;
+                k += 1;
+                if e.gdn_s.len() != c.n_est || e.gdn_conv.len() != c.n_conv {
+                    return Err(());
+                }
+                read_f32_at(*b, oe, e.gdn_s)?;
+                read_f32_at(*b, ov, e.gdn_conv)?;
             }
         }
         Ok(())

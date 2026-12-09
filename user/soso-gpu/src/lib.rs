@@ -1380,6 +1380,14 @@ impl GpuDispatch for SysGpu {
         self.dec_prefill_max()
     }
 
+    fn decode_instantanea_copiar(&mut self) -> Result<bool, ()> {
+        self.dec_instantanea_copiar()
+    }
+
+    fn decode_instantanea_bajar(&mut self, capas: &mut [soso_llm_core::gpu::EstadoCapaDec<'_>]) -> Result<(), ()> {
+        self.dec_instantanea_bajar(capas)
+    }
+
     fn decode_prefill(&mut self, embeds: &[f32], n: usize, pos: usize, logits: &mut [f32]) -> Result<bool, ()> {
         self.dec_prefill(embeds, n, pos, logits)
     }

@@ -760,9 +760,27 @@ impl Runtime {
         if !self.hay_gdn() || self.pos != prompt.len() {
             return;
         }
+        if self.decode_gpu.sesion {
+            // Con la sesión abierta, una copia en el dispositivo y se baja al cerrarla (antes, la que hubiera pendiente).
+            self.materializar_instantanea(gpu);
+            if gpu.as_deref_mut().is_some_and(|g| g.decode_instantanea_copiar().unwrap_or(false)) {
+                self.decode_gpu.instantanea_pendiente = Some(prompt.to_vec());
+                return;
+            }
+        }
         if self.traer_gdn(gpu, false).is_err() || self.leer_estado_dec(gpu).is_err() {
             return;
         }
+        self.insertar_instantanea_gdn(prompt);
+    }
+
+    /// La caché de KV del host ya no es fiable (le faltan filas): ninguna petición reutilizará su prefijo.
+    pub(crate) fn olvidar_cache(&mut self) {
+        self.cached_tokens.clear();
+    }
+
+    /// Guarda como instantánea de `prompt` el estado GDN que tienen ahora los búferes del host.
+    pub(crate) fn insertar_instantanea_gdn(&mut self, prompt: &[u32]) {
         let capas: Vec<(usize, Vec<f32>, Vec<f32>)> = self
             .kv
             .iter()
