@@ -132,6 +132,18 @@ pub fn submit_matvec_resident(
     Err(())
 }
 
+pub fn submit_matmul_q_resident(
+    _w_va: u64,
+    _dtype: u8,
+    _rows: usize,
+    _cols: usize,
+    _n: usize,
+    _x: &[f32],
+    _y: &mut [f32],
+) -> Result<bool, ()> {
+    Err(())
+}
+
 pub fn submit_matvec_q_resident(
     _w_va: u64,
     _dtype: u8,

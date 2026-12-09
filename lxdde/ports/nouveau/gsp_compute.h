@@ -26,10 +26,10 @@
 #define G12_SASS_VA   (GSP_VA_BASE + 0x60000ull)     /* VRAM: blob SASS de gprim (escena 2D) */
 #define G_SASS_SLOT   0x10000ull                     /* hueco de los kernels cuantizados */
 /* VRAM: los ocho `matvec_iq<id>` (MMVQ: i-quants, Q4_K, Q5_K y Q8_0), uno cada
- * G13_IQ_SLOT, con su banco 2 detrás del código. Acaba en +0x90000, dentro del
+ * G13_IQ_SLOT, con su banco 2 detrás del código. Acaba en +0xB0000, dentro del
  * bloque de 2 MiB y antes de la autoprueba 3D (+0x100000). */
 #define G13_SASS_VA   (GSP_VA_BASE + 0x70000ull)
-#define G13_IQ_SLOT   0x4000ull
+#define G13_IQ_SLOT   0x8000ull   /* el MMVQ de varios vectores pasa de 16 KiB */
 #define GSP_IQ_NTIPOS 8u
 /* Dtypes de soso (sosomodel::layout) que lleva `matvec_iq`. Aquí y no en
  * q4k_decode.h, que tiene el hash fijado en crates/soso-llm-api/build.rs. */
@@ -46,6 +46,11 @@
  * (32768 → 36 KiB). */
 #define GSP_IQ_SMEM(cols) ((unsigned)(cols) + (unsigned)(cols) / 32u * 4u)
 #define GSP_IQ_SHARED_BYTES GSP_IQ_SMEM(32768u)
+/* Matmul de varios vectores (`gsp_compute_matmul_q_resident`): como mucho
+ * GSP_IQ_MAX_TOK por lanzamiento (IQN_MAX_TOK del kernel) y la memoria compartida
+ * de todos ellos bajo GSP_IQ_SMEM_MAX (el SM de Ampere da 100 KiB). */
+#define GSP_IQ_MAX_TOK  8u
+#define GSP_IQ_SMEM_MAX (96u * 1024u)
 /* QMD v05 (384 B) dentro de `cp->data`; SEND_PCAS_A exige alineación >>8. */
 #define G4F_QMD_OFF   0x1000u
 
@@ -116,6 +121,17 @@
  * (ver `lx_dma_flush_range`). Sólo la usan `io_*` de gsp_compute.c. */
 #define G6_RAP_VA         (GSP_VA_BASE + 0x30340000ull)
 #define G6_MAX_ROWS       (G6_RES_Y_BYTES / 4u)
+/* `x` e `y` del matmul MMVQ en VRAM (`mm_va`): 1 MiB cada uno, una página grande. */
+#define G6_MM_X_BYTES     0x100000u
+#define G6_MM_Y_BYTES     0x100000u
+/* Y su staging en sysmem WB (`mms`): `x` entera de una tanda entra en VRAM con UNA
+ * copia del CE, y `y` vuelve con otra. Por G6_RES (128 KiB) eran
+ * siete esperas por tanda de 8 vectores de 17408 filas, ~50 µs cada una: la mitad del
+ * tiempo del lanzamiento en la ROG. Entre el rebote (+0x30500000) y G6_SRC_VA. */
+#define G6_MMS_VA         (GSP_VA_BASE + 0x30600000ull)
+#define G6_MMS_X_OFF      0x000000u
+#define G6_MMS_Y_OFF      G6_MM_X_BYTES
+#define G6_MMS_SIZE       (G6_MM_X_BYTES + G6_MM_Y_BYTES)
 
 /* Memoria propia de cada lanzamiento encolado sin esperar, uno por semáforo: banco 0
  * (parámetros, ntid y nctaid) y QMD en sysmem aquí, y su copia de `x` en VRAM
@@ -226,6 +242,11 @@ struct gsp_compute {
      * 141 ms —350 MB/s efectivos en una 3080— y el tiempo seguía a filas×cols,
      * no a los bytes de W. Antes de lanzar, el CE copia `x` aquí. */
     uint64_t x_vram_va;
+    /* Matmul MMVQ de varios vectores: G6_MM_X_BYTES de `x` y luego G6_MM_Y_BYTES de
+     * `y`, en VRAM (una página grande). 0 si no hay: el matmul se declina. */
+    uint64_t mm_va;
+    struct gsp_dma_buf mms;
+    int mms_mapped;
     int mapped;
     int mv_mapped;
     int res_mapped;
@@ -393,6 +414,15 @@ int gsp_compute_matvec_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *c
                                         const float *x, uint64_t y_va,
                                         unsigned sem_slot,
                                         uint64_t scratch_va, void *scratch_cpu);
+/* y[t] = W·x[t] para t < n, con W cuantizada y residente (MMVQ, Ampere): x e y
+ * van seguidos por vector. Lee y decodifica W una vez por cada tanda de
+ * `gsp_compute_iq_max_tok` vectores. 0 si lo calculó la GPU. */
+unsigned gsp_compute_iq_max_tok(unsigned rows, unsigned cols);
+int gsp_compute_matmul_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
+                                  uint64_t w_va, unsigned dtype, unsigned rows,
+                                  unsigned cols, unsigned n, const float *x, float *y,
+                                  uint64_t scratch_va, void *scratch_cpu,
+                                  unsigned scratch_bytes);
 int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce *ce,
                                           uint64_t w_va, unsigned dtype,
                                           unsigned rows, unsigned cols,

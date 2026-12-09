@@ -1639,6 +1639,13 @@ static void compute_x_vram(void)
               g_compute.lanz_mapped ? "sí" : "no",
               (unsigned long long)g_compute.x_vram_lotes);
 
+    /* `x` e `y` del matmul de varios vectores (prefill): sin ellos se declina y
+     * userspace hace un matvec por token. */
+    g_compute.mm_va = gsp_buf_alloc(&g_buf, G6_MM_X_BYTES + G6_MM_Y_BYTES);
+    lx_printk("nouveau-lx: compute — matmul MMVQ de varios vectores %s (VA 0x%llx)\n",
+              g_compute.mm_va ? "sí" : "NO: un matvec por token",
+              (unsigned long long)g_compute.mm_va);
+
     /* Tablas de los i-quants para `matvec_iq` (iq_tab_nativo.c). Sin ellas
      * `q_kernel` no ofrece esos tipos y van a CPU. */
     if (g_compute.iq_ok) {
@@ -1750,6 +1757,26 @@ int lx_nouveau_submit_matvec_q_resident(uint64_t w_va, unsigned dtype,
     if (compute_usable() && g_compute.res_mapped && g_buf.ready) {
         int ok = gsp_compute_matvec_q_resident(&g_compute, &g_ce, w_va, dtype, rows,
                                                cols, x, y, G4D_SCRATCH_VA,
+                                               g_scratch.va, 4096u) == 0;
+        compute_resultado(ok);
+        if (ok) {
+            return 1;
+        }
+    }
+    return -1;
+}
+
+/* Matmul cuantizado de varios vectores (prefill). Como el matvec: -1 = «hazlo tú». */
+int lx_nouveau_submit_matmul_q_resident(uint64_t w_va, unsigned dtype, unsigned rows,
+                                        unsigned cols, unsigned n, const float *x,
+                                        float *y)
+{
+    if (!x || !y || rows == 0 || cols == 0 || n == 0 || w_va == 0) {
+        return -1;
+    }
+    if (compute_usable() && g_compute.res_mapped && g_buf.ready) {
+        int ok = gsp_compute_matmul_q_resident(&g_compute, &g_ce, w_va, dtype, rows,
+                                               cols, n, x, y, G4D_SCRATCH_VA,
                                                g_scratch.va, 4096u) == 0;
         compute_resultado(ok);
         if (ok) {

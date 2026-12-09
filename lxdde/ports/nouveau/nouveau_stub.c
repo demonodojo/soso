@@ -14,6 +14,9 @@ extern int lx_nouveau_submit_matvec_resident(uint64_t w_va, unsigned rows,
 extern int lx_nouveau_submit_matvec_q_resident(uint64_t w_va, unsigned dtype,
                                                unsigned rows, unsigned cols,
                                                const float *x, float *y);
+extern int lx_nouveau_submit_matmul_q_resident(uint64_t w_va, unsigned dtype,
+                                               unsigned rows, unsigned cols,
+                                               unsigned n, const float *x, float *y);
 extern int lx_nouveau_submit_matmul_resident(uint64_t w_va, unsigned rows,
                                              unsigned cols, unsigned n,
                                              const float *x, float *y);
@@ -121,6 +124,13 @@ int lx_nouveau_compute_matvec_q_resident(uint64_t w_va, unsigned dtype,
                                          const float *x, float *y)
 {
     return lx_nouveau_submit_matvec_q_resident(w_va, dtype, rows, cols, x, y);
+}
+
+int lx_nouveau_compute_matmul_q_resident(uint64_t w_va, unsigned dtype,
+                                         unsigned rows, unsigned cols, unsigned n,
+                                         const float *x, float *y)
+{
+    return lx_nouveau_submit_matmul_q_resident(w_va, dtype, rows, cols, n, x, y);
 }
 
 int lx_nouveau_compute_matmul_resident(uint64_t w_va, unsigned rows, unsigned cols,

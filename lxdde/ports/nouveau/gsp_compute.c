@@ -622,7 +622,7 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
                 k->cbank2_len = v->cbank2_len;
                 c2_off = ((uint64_t)v->sass_len + 255u) & ~255ull;
                 k->cbank2_va = k->cbank2_len ? k->sass_va + c2_off : 0;
-                if (kernel_check(k, 7u) != 0 ||
+                if (kernel_check(k, 8u) != 0 ||
                     c2_off + ((k->cbank2_len + 255u) & ~255u) > G13_IQ_SLOT) {
                     break;
                 }
@@ -702,6 +702,20 @@ int gsp_compute_init(struct gsp_rm *rm, struct gsp_chan *chan,
     }
     lx_printk("nouveau-lx: compute — staging x/y de matvec en %s\n",
               cp->rap_mapped ? "WB (clflush)" : "UC");
+    if (cp->rap_mapped && gsp_dma_alloc_wb(&cp->mms, G6_MMS_SIZE, "compute matmul x/y WB") == 0) {
+        if (gsp_vmm_map(chan->vmm, G6_MMS_VA, cp->mms.phys, G6_MMS_SIZE,
+                        GSP_VMM_SYSMEM) == 0) {
+            /* Ninguna línea sucia que pueda escribirse en RAM encima del `y` de la GPU:
+             * la CPU sólo vuelve a leer esta zona (y la invalida antes). */
+            memset(cp->mms.va, 0, G6_MMS_SIZE);
+            lx_dma_flush_range(cp->mms.va, G6_MMS_SIZE);
+            cp->mms_mapped = 1;
+        } else {
+            gsp_dma_free(&cp->mms);
+        }
+    }
+    lx_printk("nouveau-lx: compute — staging del matmul MMVQ %s\n",
+              cp->mms_mapped ? "sí (2 MiB WB)" : "no: por G6_RES a tramos");
     /* Banco 0 + QMD por slot para los encolados (G4F_LANZ_VA). Sin ellos un lote
      * espera cada lanzamiento antes de preparar el siguiente: correcto, más lento. */
     if (gsp_dma_alloc(&cp->lanz, G4F_LANZ_SIZE, "compute lanzamientos") == 0) {
@@ -1784,6 +1798,8 @@ static void set_q_params(struct gsp_compute *cp, const struct gsp_kernel *k,
 
         *(uint64_t *)(p + k->param_off[5]) = q_row_bytes(dtype, cols);
         *(uint64_t *)(p + k->param_off[6]) = cp->iq_tab_va;
+        /* Un vector: el matvec de siempre. `gsp_compute_matmul_q_resident` lo sube. */
+        *(int32_t *)(p + k->param_off[7]) = 1;
         ((struct gsp_kernel *)k)->shared_size = GSP_IQ_SMEM(cols);
         __asm__ __volatile__("mfence" ::: "memory");
     }
@@ -2293,6 +2309,148 @@ int gsp_compute_matvec_q_resident_enqueue(struct gsp_compute *cp, struct gsp_ce 
     r = gsp_compute_launch_enqueue(cp, k, grid, 1u, sem_slot, k->name);
     cp->area = 0;
     return r < 0 ? -1 : 0;
+}
+
+/* Vectores por lanzamiento del matmul MMVQ: los que caben en la memoria compartida
+ * (GSP_IQ_SMEM_MAX) y en el `y` de VRAM, hasta GSP_IQ_MAX_TOK (los acumuladores del
+ * kernel). 0 si ni uno cabe. */
+unsigned gsp_compute_iq_max_tok(unsigned rows, unsigned cols)
+{
+    unsigned por_smem = GSP_IQ_SMEM_MAX / GSP_IQ_SMEM(cols);
+    unsigned long fila_y = ((unsigned long)rows * 4ul + 4095ul) & ~4095ul;
+    unsigned por_y = fila_y ? (unsigned)(G6_MM_Y_BYTES / fila_y) : 0u;
+    unsigned por_x = (unsigned)(G6_MM_X_BYTES / ((unsigned long)cols * 4ul));
+    unsigned n = GSP_IQ_MAX_TOK;
+
+    if (por_smem < n) {
+        n = por_smem;
+    }
+    if (por_y < n) {
+        n = por_y;
+    }
+    if (por_x < n) {
+        n = por_x;
+    }
+    return n;
+}
+
+/* Rejilla del matmul: cada CTA cuantiza los `ntok` vectores enteros, así que con
+ * varios conviene menos CTAs que en el matvec (banco del host, tools/gpu-iq:
+ * 5120x17408 con 5 vectores, 49 µs por vector con 46 CTAs frente a 75 con 256). */
+static unsigned q_grid_mm(const struct gsp_compute *cp, const struct gsp_kernel *k,
+                          unsigned rows, unsigned cols, unsigned ntok)
+{
+    unsigned g = q_grid(cp, k, rows);
+    unsigned tope = cols > 8192u ? 96u : 192u;
+
+    if (ntok > 1u && g > tope) {
+        g = tope;
+    }
+    return g;
+}
+
+int gsp_compute_matmul_q_resident(struct gsp_compute *cp, struct gsp_ce *ce,
+                                  uint64_t w_va, unsigned dtype, unsigned rows,
+                                  unsigned cols, unsigned n, const float *x, float *y,
+                                  uint64_t scratch_va, void *scratch_cpu,
+                                  unsigned scratch_bytes)
+{
+    struct gsp_kernel *k;
+    unsigned nt, b0;
+    uint64_t x_va, y_va;
+
+    if (!cp || !cp->ready || !ce || !x || !y || rows == 0u || cols == 0u ||
+        n == 0u || w_va == 0 || !cp->res_mapped || !cp->mm_va) {
+        return -1;
+    }
+    k = q_kernel(cp, dtype);
+    if (!k || k->sass_len == 0u || !es_mmvq(cp, k) || q_row_bytes(dtype, cols) == 0ul) {
+        return -1;
+    }
+    nt = gsp_compute_iq_max_tok(rows, cols);
+    if (nt == 0u) {
+        return -1;
+    }
+    if (gsp_compute_stage_sass(cp, ce, k, scratch_va, scratch_cpu, scratch_bytes) != 0) {
+        return -1;
+    }
+    /* El staging de sysmem es compartido con los encolados. */
+    if (esperar_slots(cp, ~0u) != 0) {
+        return -1;
+    }
+    x_va = cp->mm_va;
+    /* `y` siempre en VRAM: que el kernel la escribiera en sysmem eran escrituras
+     * sueltas de 4 B por PCIe, y en la ROG un 17408x5120 de 8 vectores pasó de 670 a
+     * 870 µs. Vuelve con una copia del CE. */
+    y_va = cp->mm_va + G6_MM_X_BYTES;
+    for (b0 = 0u; b0 < n; b0 += nt) {
+        unsigned bn = (n - b0) < nt ? (n - b0) : nt;
+        unsigned long xb = (unsigned long)bn * cols * 4ul;
+        unsigned long yb = (unsigned long)bn * rows * 4ul;
+        unsigned long off;
+        unsigned char *p = cb_cpu(cp) + k->param_base;
+
+        if (cp->mms_mapped) {
+            unsigned char *xs = (unsigned char *)cp->mms.va + G6_MMS_X_OFF;
+
+            /* x: toda la tanda al staging WB, a RAM, y una sola copia a VRAM. */
+            memcpy(xs, (const unsigned char *)x + (unsigned long)b0 * cols * 4ul, xb);
+            lx_dma_flush_range(xs, xb);
+            __asm__ __volatile__("mfence" ::: "memory");
+            if (gsp_ce_copy_sync(ce, x_va, G6_MMS_VA + G6_MMS_X_OFF,
+                                 (uint32_t)((xb + 4095ul) & ~4095ul), GSP_CE_WAIT_MS) != 0) {
+                return -1;
+            }
+        }
+        /* x: por el staging de sysmem a VRAM, de G6_RES_X_BYTES en G6_RES_X_BYTES. */
+        for (off = 0ul; !cp->mms_mapped && off < xb; off += G6_RES_X_BYTES) {
+            unsigned long trozo = xb - off < G6_RES_X_BYTES ? xb - off : G6_RES_X_BYTES;
+
+            memcpy(io_cpu(cp, G6_RES_X_OFF), (const unsigned char *)x +
+                   (unsigned long)b0 * cols * 4ul + off, trozo);
+            if (!x_a_vram(cp, ce, trozo, x_va + off)) {
+                return -1;
+            }
+        }
+        *(uint32_t *)cp_data(cp, G4F_SEM_OFF) = 0;
+        set_q_params(cp, k, dtype, w_va, x_va, y_va, rows, cols);
+        *(int32_t *)(p + k->param_off[7]) = (int32_t)bn;
+        k->shared_size = GSP_IQ_SMEM(cols) * bn;
+        __asm__ __volatile__("mfence" ::: "memory");
+        if (launch_wait(cp, k, q_grid_mm(cp, k, rows, cols, bn), "matmul-q") != 0) {
+            k->shared_size = GSP_IQ_SMEM(cols);
+            return -1;
+        }
+        k->shared_size = GSP_IQ_SMEM(cols);
+        if (cp->mms_mapped) {
+            unsigned char *ys = (unsigned char *)cp->mms.va + G6_MMS_Y_OFF;
+
+            if (gsp_ce_copy_sync(ce, G6_MMS_VA + G6_MMS_Y_OFF, y_va,
+                                 (uint32_t)((yb + 4095ul) & ~4095ul), GSP_CE_WAIT_MS) != 0) {
+                return -1;
+            }
+            /* El CE escribió sin fisgar la caché: fuera las líneas que la CPU pudiera
+             * tener de antes, y entonces leer. */
+            __asm__ __volatile__("mfence" ::: "memory");
+            lx_dma_flush_range(ys, yb);
+            __asm__ __volatile__("mfence" ::: "memory");
+            memcpy((unsigned char *)y + (unsigned long)b0 * rows * 4ul, ys, yb);
+            continue;
+        }
+        /* y: de VRAM al staging con el CE y de ahí a la CPU, por tramos. */
+        for (off = 0ul; off < yb; off += G6_RES_Y_BYTES) {
+            unsigned long trozo = yb - off < G6_RES_Y_BYTES ? yb - off : G6_RES_Y_BYTES;
+            unsigned long pag = (trozo + 4095ul) & ~4095ul;
+
+            if (gsp_ce_copy_sync(ce, io_va(cp, G6_RES_Y_OFF), y_va + off, (uint32_t)pag,
+                                 GSP_CE_WAIT_MS) != 0) {
+                return -1;
+            }
+            io_y_leer(cp, (float *)((unsigned char *)y + (unsigned long)b0 * rows * 4ul + off),
+                      trozo);
+        }
+    }
+    return 0;
 }
 
 int gsp_compute_launch_enqueue(struct gsp_compute *cp, const struct gsp_kernel *k,

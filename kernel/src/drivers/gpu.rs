@@ -1248,6 +1248,8 @@ const MATVQ_MAX_FILAS: usize = 32768;
 ///   (`sosomodel::layout::DTYPE_Q4_K`/`Q8_0`/`MXFP4`) y se multiplica sin
 ///   expandirla. Es lo que permite subir los bytes del shard tal cual: 8× menos
 ///   tráfico y 8× menos VRAM que el plano f32.
+/// - `b"MATMQ"` + u64 w + u32 rows + u32 cols + u32 n + u64 x + u64 y + u8 dtype —
+///   `n` vectores (x e y seguidos por vector) contra la matriz cuantizada: el prefill.
 /// - `b"GFINI"` — apaga GSP-RM y deja la tarjeta sin DMA (irreversible)
 /// - `b"GCLR3"` + u64 rt_handle + u32 w + u32 h + u32 pitch + u32 rgba (A8B8G8R8)
 /// - `b"GQUAD"` + u64 rt_handle + u64 tex_handle + u32 dx + u32 dy + u32 w + u32 h
@@ -2001,6 +2003,70 @@ pub fn submit(cmd: &[u8]) -> Result<u64, i64> {
             // el heap del kernel, y descuantizarla con el bucle escalar de aquí es
             // estrictamente peor que el matvec fusionado con AVX2 que userspace ya
             // tiene sobre el shard mapeado. Que lo haga él.
+            drop(g);
+            return Ok(0);
+        };
+        drop(g);
+        write_f32_buffer(&mut gpu().lock(), y_h, &y)?;
+        return Ok(submit_bits(on_gpu));
+    }
+    if cmd.len() >= 5 && &cmd[..5] == b"MATMQ" && cmd.len() >= 42 {
+        // MATMF con la matriz cuantizada (u8 dtype al final): `n` vectores contra la
+        // misma matriz residente, que el kernel decodifica una vez por tanda. Es el
+        // prefill; los guardias son los de MATVQ.
+        let w_h = u64::from_le_bytes(cmd[5..13].try_into().unwrap_or([0; 8]));
+        let rows = u32::from_le_bytes(cmd[13..17].try_into().unwrap_or([0; 4])) as usize;
+        let cols = u32::from_le_bytes(cmd[17..21].try_into().unwrap_or([0; 4])) as usize;
+        let n = u32::from_le_bytes(cmd[21..25].try_into().unwrap_or([0; 4])) as usize;
+        let x_h = u64::from_le_bytes(cmd[25..33].try_into().unwrap_or([0; 8]));
+        let y_h = u64::from_le_bytes(cmd[33..41].try_into().unwrap_or([0; 8]));
+        let dtype = cmd[41];
+        let Some(row_bytes) = sosomodel::dequant::row_bytes(dtype, cols) else {
+            return Ok(0);
+        };
+        let total = rows.checked_mul(row_bytes).ok_or(abi::EINVAL)?;
+        let cap = g
+            .buffers
+            .get(w_h as usize)
+            .and_then(|b| b.as_ref())
+            .ok_or(abi::EINVAL)?
+            .len();
+        if total > cap || n == 0 {
+            return Err(abi::EINVAL);
+        }
+        let x = read_f32_vec(&g, x_h, cols.checked_mul(n).ok_or(abi::EINVAL)?)?;
+        let mut y = read_f32_vec(&g, y_h, rows.checked_mul(n).ok_or(abi::EINVAL)?)?;
+        let w_va = g
+            .buffers
+            .get(w_h as usize)
+            .and_then(|b| b.as_ref())
+            .and_then(|b| b.device_va());
+        let on_gpu = if soft {
+            let w = g
+                .buffers
+                .get(w_h as usize)
+                .and_then(|b| b.as_ref())
+                .and_then(|b| b.bytes())
+                .ok_or(abi::EINVAL)?;
+            let mut scratch = alloc::vec![0f32; cols];
+            for t in 0..n {
+                let xt = &x[t * cols..(t + 1) * cols];
+                for r in 0..rows {
+                    let fila = &w[r * row_bytes..(r + 1) * row_bytes];
+                    y[t * rows + r] = sosomodel::dequant::matvec_row(dtype, fila, cols, xt, &mut scratch)
+                        .ok_or(abi::EINVAL)?;
+                }
+            }
+            false
+        } else if let Some(va) = w_va {
+            match nvidia_compute::submit_matmul_q_resident(va, dtype, rows, cols, n, &x, &mut y) {
+                Ok(true) => true,
+                _ => {
+                    drop(g);
+                    return Ok(0);
+                }
+            }
+        } else {
             drop(g);
             return Ok(0);
         };

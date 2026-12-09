@@ -129,6 +129,12 @@ def x8(x):
     return (q * (a / np.float32(127.0)).astype(np.float32)).astype(np.float32).reshape(-1)
 
 
+def max_tok(cols):
+    """Lo mismo que `iq_max_tok` en gsp_compute.c: tantos vectores como quepan en 96 KiB de memoria
+    compartida, hasta 8 (los acumuladores del kernel)."""
+    return max(1, min(8, (96 * 1024) // (cols + cols // 32 * 4)))
+
+
 def rel(a, b):
     rms = float(np.sqrt(np.mean(b.astype(np.float64) ** 2)))
     return float(np.sqrt(np.mean((a.astype(np.float64) - b) ** 2))) / rms if rms else float("inf")
@@ -176,10 +182,11 @@ def main():
             def ref():
                 lanzar(refs.get(dtype, ref_fn), (rows + 7) // 8, ref_smem, ref_args)
 
-            def nat(grid):
-                lanzar(fn, grid, cols + cols // 32 * 4,
-                       [(ctypes.c_uint64, dw), (ctypes.c_uint64, dx), (ctypes.c_uint64, dy),
-                        (ctypes.c_int, rows), (ctypes.c_int, cols), (ctypes.c_long, rb), (ctypes.c_uint64, tab)])
+            def nat(grid, ntok=1, xs=None, ys=None):
+                lanzar(fn, grid, (cols + cols // 32 * 4) * ntok,
+                       [(ctypes.c_uint64, dw), (ctypes.c_uint64, xs or dx), (ctypes.c_uint64, ys or dy),
+                        (ctypes.c_int, rows), (ctypes.c_int, cols), (ctypes.c_long, rb), (ctypes.c_uint64, tab),
+                        (ctypes.c_int, ntok)])
 
             ref()
             yr = bajar(dy_ref, rows)
@@ -198,6 +205,27 @@ def main():
                     yn = y
             exacto, ruido = rel(yn, yr8), rel(yn, yr)
             bien = bool(np.isfinite(yn).all()) and exacto < 1e-4 and ruido < 0.01
+            # Varios vectores por lanzamiento (el matmul del prefill): cada `y` contra la referencia con su
+            # propia `x` cuantizada; y el tiempo por vector frente a un matvec.
+            nt = max_tok(cols)
+            xs = rng.standard_normal(nt * cols).astype(np.float32)
+            dxs, dys = subir(xs), subir(np.zeros(nt * rows, np.float32))
+            nat(g0, nt, dxs, dys)
+            ys = bajar(dys, nt * rows)
+            peor_t = 0.0
+            for tk in range(nt):
+                dxt = subir(x8(xs[tk * cols:(tk + 1) * cols]))
+                ref_args[1] = (ctypes.c_uint64, dxt)
+                ref()
+                yt = bajar(dy_ref, rows)
+                peor_t = max(peor_t, rel(ys[tk * rows:(tk + 1) * rows], yt))
+                cu.cuMemFree_v2(dxt)
+            ref_args[1] = (ctypes.c_uint64, dx)
+            bien_t = bool(np.isfinite(ys).all()) and peor_t < 1e-4
+            t_nt = cronometrar(lambda: nat(g0, nt, dxs, dys), 20)
+            cu.cuMemFree_v2(dxs)
+            cu.cuMemFree_v2(dys)
+            bien = bien and bien_t
             fallos += not bien
             mb = rows * rb / 1e6
             t_ref = cronometrar(ref, 20)
@@ -207,6 +235,8 @@ def main():
                   f"({mb / tiempos[g0]:4.0f} GB/s) ×{t_ref / tiempos[g0]:.1f}  [filas/CTA "
                   + " ".join(f"{(rows + g - 1) // g}:{t * 1e3:.0f}" for g, t in sorted(tiempos.items(), reverse=True))
                   + "]")
+            print(f"{'':8} {'':11} ntok={nt} {'OK ' if bien_t else 'MAL'} peor {peor_t:.1e}  "
+                  f"{t_nt * 1e3:6.1f} µs = {t_nt * 1e3 / nt:5.1f} µs por vector (matvec {tiempos[g0] * 1e3:.1f})")
             for d in (dw, dx, dx8, dy_ref, dy):
                 cu.cuMemFree_v2(d)
     print("OK" if not fallos else f"FALLOS: {fallos}")

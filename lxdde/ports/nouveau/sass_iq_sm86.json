@@ -7,11 +7,11 @@
       "kernel": "matvec_iq18",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 11008,
-      "regcount": 40,
+      "bytes": 18560,
+      "regcount": 62,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -19,7 +19,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
@@ -29,11 +30,11 @@
       "kernel": "matvec_iq21",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 10752,
-      "regcount": 40,
+      "bytes": 18560,
+      "regcount": 64,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -41,7 +42,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
@@ -51,11 +53,11 @@
       "kernel": "matvec_iq22",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 10624,
-      "regcount": 40,
+      "bytes": 18176,
+      "regcount": 62,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -63,7 +65,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
@@ -73,11 +76,11 @@
       "kernel": "matvec_iq17",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 10624,
-      "regcount": 40,
+      "bytes": 18048,
+      "regcount": 60,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -85,21 +88,22 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
-      "cbank2_len": 0
+      "cbank2_len": 8
     },
     {
       "kernel": "matvec_iq23",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 10752,
-      "regcount": 45,
+      "bytes": 18432,
+      "regcount": 67,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -107,7 +111,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
@@ -117,11 +122,11 @@
       "kernel": "matvec_iq13",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 9984,
-      "regcount": 40,
+      "bytes": 18816,
+      "regcount": 64,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -129,7 +134,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
@@ -139,11 +145,11 @@
       "kernel": "matvec_iq12",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 9600,
-      "regcount": 40,
+      "bytes": 18432,
+      "regcount": 58,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -151,7 +157,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,
@@ -161,11 +168,11 @@
       "kernel": "matvec_iq8",
       "simbolo": "matvec_iq",
       "arch": "sm_86",
-      "bytes": 11392,
-      "regcount": 40,
+      "bytes": 16256,
+      "regcount": 56,
       "param_base": 352,
-      "param_size": 48,
-      "cbank_size": 400,
+      "param_size": 52,
+      "cbank_size": 404,
       "param_off": [
         0,
         8,
@@ -173,7 +180,8 @@
         24,
         28,
         32,
-        40
+        40,
+        48
       ],
       "shared_size": 0,
       "barrier_count": 1,

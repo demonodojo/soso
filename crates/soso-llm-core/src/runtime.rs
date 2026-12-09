@@ -928,7 +928,16 @@ impl Runtime {
             if self.pos + n > pl.kv_window_tokens() {
                 return Some("la ventana de KV es más corta que el prompt");
             }
-            if (0..self.manifest.num_layers).any(|l| pl.layer_dest(l) != ExecDest::Cpu) {
+            // Qwen3.5/3.6 por bloques sabe usar la GPU (las proyecciones van a `matmul`, que la
+            // decodifica una vez por tanda; la recurrencia GDN y la atención, en CPU), así que
+            // con capas en GPU sigue valiendo. Antes se iba token a token: el prefill de `ask`
+            // corría a la velocidad del decode (~10 tok/s en la ROG con qwen27-iq3).
+            let gpu_vale = todas_q35 && base_gpu;
+            if (0..self.manifest.num_layers).any(|l| match pl.layer_dest(l) {
+                ExecDest::Cpu => false,
+                ExecDest::Gpu => !gpu_vale,
+                _ => true,
+            }) {
                 return Some("alguna capa no va en CPU");
             }
         } else if self.pos + n > self.manifest.max_seq as usize {

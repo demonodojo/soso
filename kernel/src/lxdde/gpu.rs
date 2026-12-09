@@ -28,6 +28,15 @@ unsafe extern "C" {
         x: *const f32,
         y: *mut f32,
     ) -> i32;
+    fn lx_nouveau_compute_matmul_q_resident(
+        w_va: u64,
+        dtype: u32,
+        rows: u32,
+        cols: u32,
+        n: u32,
+        x: *const f32,
+        y: *mut f32,
+    ) -> i32;
     fn lx_nouveau_compute_matmul_resident(
         w_va: u64,
         rows: u32,
@@ -564,6 +573,34 @@ pub fn submit_matvec_q_resident(
             dtype as u32,
             rows as u32,
             cols as u32,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        )
+    };
+    if rc < 0 { Err(()) } else { Ok(rc > 0) }
+}
+
+/// `n` vectores contra una matriz cuantizada residente, decodificándola una vez por
+/// tanda (prefill). `x` e `y` van seguidos por vector.
+pub fn submit_matmul_q_resident(
+    w_va: u64,
+    dtype: u8,
+    rows: usize,
+    cols: usize,
+    n: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<bool, ()> {
+    if w_va == 0 || n == 0 || x.len() != cols * n || y.len() != rows * n {
+        return Err(());
+    }
+    let rc = unsafe {
+        lx_nouveau_compute_matmul_q_resident(
+            w_va,
+            dtype as u32,
+            rows as u32,
+            cols as u32,
+            n as u32,
             x.as_ptr(),
             y.as_mut_ptr(),
         )

@@ -2647,6 +2647,28 @@ static int check_iq(void)
         printf("FALLO: sin juego sm_86 de matvec_iq\n");
         return -1;
     }
+    /* Vectores por lanzamiento del matmul MMVQ: la memoria compartida manda con
+     * cols grandes, el `y` de VRAM con filas grandes, y una cabeza de logits de
+     * 300 000 filas no cabe ni con uno (se declina y va por token). */
+    {
+        static const unsigned casos[][3] = {
+            {17408u, 5120u, 8u}, {5120u, 17408u, 5u}, {1024u, 5120u, 8u},
+            {248320u, 5120u, 1u}, {300000u, 5120u, 0u}, {5120u, 32768u, 2u},
+        };
+        unsigned c;
+
+        for (c = 0; c < sizeof(casos) / sizeof(casos[0]); c++) {
+            unsigned got = gsp_compute_iq_max_tok(casos[c][0], casos[c][1]);
+
+            if (got != casos[c][2] ||
+                (got && got * GSP_IQ_SMEM(casos[c][1]) > GSP_IQ_SMEM_MAX)) {
+                printf("FALLO: iq_max_tok(%u, %u) = %u (esperaba %u)\n", casos[c][0],
+                       casos[c][1], got, casos[c][2]);
+                return -1;
+            }
+        }
+        printf("OK: matmul MMVQ — vectores por lanzamiento según smem y el y de VRAM\n");
+    }
     for (i = 0; i < GSP_IQ_NTIPOS; i++) {
         const struct gsp_sass_variant *v = gsp_sass_variant_of(is, gsp_iq_tipos[i].nombre);
         uint64_t c2_off;
@@ -2655,9 +2677,9 @@ static int check_iq(void)
             printf("FALLO: falta %s en el juego iq\n", gsp_iq_tipos[i].nombre);
             return -1;
         }
-        if (v->param_count != 7u || v->param_off[5] % 8u || v->param_off[6] % 8u ||
-            v->shared_size != 0u || v->barrier_count != 1u) {
-            printf("FALLO: %s — %u params, shared %u, barreras %u (esperaba 7, 0, 1)\n",
+        if (v->param_count != 8u || v->param_off[5] % 8u || v->param_off[6] % 8u ||
+            v->param_off[7] % 4u || v->shared_size != 0u || v->barrier_count != 1u) {
+            printf("FALLO: %s — %u params, shared %u, barreras %u (esperaba 8, 0, 1)\n",
                    v->name, v->param_count, v->shared_size, v->barrier_count);
             return -1;
         }

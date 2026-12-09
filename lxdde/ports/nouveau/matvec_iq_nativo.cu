@@ -46,7 +46,7 @@
 
 /* Memoria compartida: `cols` bytes de x en int8 y luego una escala f32 por unidad de 32. gsp_compute.c
  * repite la cuenta (IQN_SMEM). */
-#define IQN_SMEM(cols) ((cols) + ((cols) / 32) * 4)
+#define IQN_SMEM(cols) ((cols) + ((cols) / 32) * 4)   /* por vector: ×ntok */
 
 #ifndef IQN_DTYPE
 #error "compila con -DIQN_DTYPE=<id GGML> (tools/gpu-iq/cubin.py)"
@@ -135,92 +135,85 @@ __device__ __forceinline__ int con_signo(unsigned g, unsigned s4)
     return (int)__vsub4(g ^ m, m);
 }
 
-/* Producto entero de la unidad `u` (32 pesos) de una fila con los 32 int8 de `x`, ya con la escala del bloque
- * de pesos (no la de `x`). `w` apunta al inicio de la fila. */
-__device__ __forceinline__ float unidad(const unsigned char *w, int u, const int *xv, const unsigned char *tab,
-                                        const unsigned *kv)
+/* Pesos de la unidad `u` (32) de una fila, decodificados a 8 palabras de 4 int8 (`wq`, en el orden de las 8
+ * palabras de `x`), y sus factores: el valor de la unidad contra los int8 de `x` (`xv`) es
+ *   f[0]·Σ dp4a(wq[0..4], xv[0..4]) + f[1]·Σ dp4a(wq[4..8], xv[4..8]) − f[2]·Σ x8
+ * (f[2] sólo en Q4_K/Q5_K, el mínimo del bloque). Se decodifica una vez por unidad y se multiplica por los
+ * `ntok` vectores: el matmul de varios tokens lee y decodifica los pesos una sola vez. `w` apunta a la fila. */
+__device__ __forceinline__ void decodificar(const unsigned char *w, int u, const unsigned char *tab,
+                                            const unsigned *kv, int *wq, float *f)
 {
     int sb = u >> 3;
     int ib = u & 7;
+    f[2] = 0.0f;
 #if IQN_DTYPE == 18 /* IQ3_XXS: d, qs[64], 8 × u32 (signos 4×7 bits, escala 4 bits) */
     const unsigned char *b = w + (long)sb * 98;
     const unsigned *grid = (const unsigned *)(tab + IQN_OFF_IQ3XXS_GRID);
     const unsigned char *ksig = tab + IQN_OFF_KSIGNS;
     unsigned aux = ld32a2(b + 66 + 4 * ib);
-    int s = 0;
 #pragma unroll
     for (int l = 0; l < 4; l++) {
         unsigned q = ld16(b + 2 + 8 * ib + 2 * l);
         unsigned sg = ksig[(aux >> (7 * l)) & 127u];
-        s = dp4a(con_signo(grid[q & 0xffu], sg), xv[2 * l], s);
-        s = dp4a(con_signo(grid[q >> 8], sg >> 4), xv[2 * l + 1], s);
+        wq[2 * l] = con_signo(grid[q & 0xffu], sg);
+        wq[2 * l + 1] = con_signo(grid[q >> 8], sg >> 4);
     }
-    return f16(ld16(b)) * (0.5f + (float)(aux >> 28)) * 0.5f * (float)s;
+    f[0] = f[1] = f16(ld16(b)) * (0.5f + (float)(aux >> 28)) * 0.5f;
 #elif IQN_DTYPE == 21 /* IQ3_S: d, qs[64], qh[8], signos[32], escalas[4] */
     const unsigned char *b = w + (long)sb * 110;
     const unsigned *grid = (const unsigned *)(tab + IQN_OFF_IQ3S_GRID);
     unsigned qh = b[66 + ib];
     unsigned sgn = ld32a2(b + 74 + 4 * ib);
-    int s = 0;
 #pragma unroll
     for (int l = 0; l < 4; l++) {
         unsigned q = ld16(b + 2 + 8 * ib + 2 * l);
         unsigned i1 = (q & 0xffu) | ((qh << (8 - 2 * l)) & 256u);
         unsigned i2 = (q >> 8) | ((qh << (7 - 2 * l)) & 256u);
         unsigned sg = sgn >> (8 * l);
-        s = dp4a(con_signo(grid[i1], sg), xv[2 * l], s);
-        s = dp4a(con_signo(grid[i2], sg >> 4), xv[2 * l + 1], s);
+        wq[2 * l] = con_signo(grid[i1], sg);
+        wq[2 * l + 1] = con_signo(grid[i2], sg >> 4);
     }
     unsigned sc = (b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xfu;
-    return f16(ld16(b)) * (float)(1 + 2 * (int)sc) * (float)s;
+    f[0] = f[1] = f16(ld16(b)) * (float)(1 + 2 * (int)sc);
 #elif IQN_DTYPE == 22 /* IQ2_S: d, qs[32] índices + qs[32] signos, qh[8], escalas[8] */
     const unsigned char *b = w + (long)sb * 82;
     const unsigned long long *grid = (const unsigned long long *)(tab + IQN_OFF_IQ2S_GRID);
     unsigned qh = b[66 + ib];
     unsigned qi = ld32a2(b + 2 + 4 * ib);
     unsigned sgn = ld32a2(b + 34 + 4 * ib);
-    int s0 = 0, s1 = 0;
 #pragma unroll
     for (int l = 0; l < 4; l++) {
         unsigned idx = ((qi >> (8 * l)) & 0xffu) | ((qh << (8 - 2 * l)) & 0x300u);
         unsigned long long g = grid[idx];
         unsigned sg = sgn >> (8 * l);
-        int t = dp4a(con_signo((unsigned)g, sg), xv[2 * l], 0);
-        t = dp4a(con_signo((unsigned)(g >> 32), sg >> 4), xv[2 * l + 1], t);
-        if (l < 2) {
-            s0 += t;
-        } else {
-            s1 += t;
-        }
+        wq[2 * l] = con_signo((unsigned)g, sg);
+        wq[2 * l + 1] = con_signo((unsigned)(g >> 32), sg >> 4);
     }
     unsigned sc = b[74 + ib];
-    return f16(ld16(b)) * 0.25f * ((0.5f + (float)(sc & 0xfu)) * (float)s0 + (0.5f + (float)(sc >> 4)) * (float)s1);
+    float d = f16(ld16(b)) * 0.25f;
+    f[0] = d * (0.5f + (float)(sc & 0xfu));
+    f[1] = d * (0.5f + (float)(sc >> 4));
 #elif IQN_DTYPE == 17 /* IQ2_XS: d, u16 qs[32] (9 bits de rejilla + 7 de signos), escalas[8] */
     const unsigned char *b = w + (long)sb * 74;
     const unsigned long long *grid = (const unsigned long long *)(tab + IQN_OFF_IQ2XS_GRID);
     const unsigned char *ksig = tab + IQN_OFF_KSIGNS;
-    int s0 = 0, s1 = 0;
 #pragma unroll
     for (int l = 0; l < 4; l++) {
         unsigned q = ld16(b + 2 + 2 * (4 * ib + l));
         unsigned long long g = grid[q & 511u];
         unsigned sg = ksig[q >> 9];
-        int t = dp4a(con_signo((unsigned)g, sg), xv[2 * l], 0);
-        t = dp4a(con_signo((unsigned)(g >> 32), sg >> 4), xv[2 * l + 1], t);
-        if (l < 2) {
-            s0 += t;
-        } else {
-            s1 += t;
-        }
+        wq[2 * l] = con_signo((unsigned)g, sg);
+        wq[2 * l + 1] = con_signo((unsigned)(g >> 32), sg >> 4);
     }
     unsigned sc = b[66 + ib];
-    return f16(ld16(b)) * 0.25f * ((0.5f + (float)(sc & 0xfu)) * (float)s0 + (0.5f + (float)(sc >> 4)) * (float)s1);
+    float d = f16(ld16(b)) * 0.25f;
+    f[0] = d * (0.5f + (float)(sc & 0xfu));
+    f[1] = d * (0.5f + (float)(sc >> 4));
 #elif IQN_DTYPE == 23 /* IQ4_XS: d, scales_h u16, scales_l[4], qs[128]; bloques de 136 B, alineados a 8 */
     const unsigned char *b = w + (long)sb * 136;
     unsigned sh = ld16(b + 2);
     int ls = (int)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xfu) | (((sh >> (2 * ib)) & 3u) << 4));
     const unsigned *qs = (const unsigned *)(b + 8 + 16 * ib);
-    int s = 0;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         unsigned q = qs[j];
@@ -234,10 +227,10 @@ __device__ __forceinline__ float unidad(const unsigned char *w, int u, const int
             unsigned lo = __byte_perm(kv[0], kv[1], sel);
             unsigned hi = __byte_perm(kv[2], kv[3], sel);
             unsigned m = ((v >> 3) & 0x01010101u) * 0xffu;
-            s = dp4a((int)((lo & ~m) | (hi & m)), xv[4 * h + j], s);
+            wq[4 * h + j] = (int)((lo & ~m) | (hi & m));
         }
     }
-    return f16(ld16(b)) * (float)(ls - 32) * (float)s;
+    f[0] = f[1] = f16(ld16(b)) * (float)(ls - 32);
 #elif IQN_DTYPE == 12 /* Q4_K: d, dmin, escalas[12], qs[128]; bloques de 144 B, alineados a 16 */
     const unsigned char *b = w + (long)sb * 144;
     const unsigned char *q6 = b + 4;
@@ -251,25 +244,22 @@ __device__ __forceinline__ float unidad(const unsigned char *w, int u, const int
     }
     const unsigned *qs = (const unsigned *)(b + 16 + 32 * (ib >> 1));
     int alto = 4 * (ib & 1);
-    int s = 0, sx = 0;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        s = dp4a((int)((qs[j] >> alto) & 0x0f0f0f0fu), xv[j], s);
-        sx = dp4a(0x01010101, xv[j], sx);
+        wq[j] = (int)((qs[j] >> alto) & 0x0f0f0f0fu);
     }
-    (void)sb;
-    return f16(ld16(b)) * (float)sc * (float)s - f16(ld16(b + 2)) * (float)mn * (float)sx;
+    f[0] = f[1] = f16(ld16(b)) * (float)sc;
+    f[2] = f16(ld16(b + 2)) * (float)mn;
 #elif IQN_DTYPE == 8 /* Q8_0 de soso: escala f32 + 32 int8 por unidad (36 B, alineados a 4) */
     const unsigned char *b = w + (long)u * 36;
     const int *qs = (const int *)(b + 4);
-    int s = 0;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        s = dp4a(qs[j], xv[j], s);
+        wq[j] = qs[j];
     }
     (void)sb;
     (void)ib;
-    return *(const float *)b * (float)s;
+    f[0] = f[1] = *(const float *)b;
 #elif IQN_DTYPE == 13 /* Q5_K: d, dmin, escalas[12], qh[32], qs[128]; bloques de 176 B, alineados a 16 */
     const unsigned char *b = w + (long)sb * 176;
     const unsigned char *q6 = b + 4;
@@ -284,34 +274,62 @@ __device__ __forceinline__ float unidad(const unsigned char *w, int u, const int
     const unsigned *qh = (const unsigned *)(b + 16);
     const unsigned *qs = (const unsigned *)(b + 48 + 32 * (ib >> 1));
     int alto = 4 * (ib & 1);
-    int s = 0, sx = 0;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        unsigned q = ((qs[j] >> alto) & 0x0f0f0f0fu) | (((qh[j] >> ib) & 0x01010101u) << 4);
-        s = dp4a((int)q, xv[j], s);
-        sx = dp4a(0x01010101, xv[j], sx);
+        wq[j] = (int)(((qs[j] >> alto) & 0x0f0f0f0fu) | (((qh[j] >> ib) & 0x01010101u) << 4));
     }
-    return f16(ld16(b)) * (float)sc * (float)s - f16(ld16(b + 2)) * (float)mn * (float)sx;
+    f[0] = f[1] = f16(ld16(b)) * (float)sc;
+    f[2] = f16(ld16(b + 2)) * (float)mn;
 #else
 #error "IQN_DTYPE sin kernel"
 #endif
 }
 
+/* Valor de una unidad ya decodificada contra los 32 int8 de un vector, con la escala de los pesos (no la de
+ * `x`). */
+__device__ __forceinline__ float producto(const int *wq, const float *f, const int *xv)
+{
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        s0 = dp4a(wq[j], xv[j], s0);
+        s1 = dp4a(wq[4 + j], xv[4 + j], s1);
+    }
+    float r = f[0] * (float)s0 + f[1] * (float)s1;
+#if IQN_DTYPE == 12 || IQN_DTYPE == 13
+    int sx = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        sx = dp4a(0x01010101, xv[j], sx);
+    }
+    r -= f[2] * (float)sx;
+#endif
+    return r;
+}
+
+/* Tope de vectores por lanzamiento: los acumuladores van en registros. El driver lo repite (IQN_MAX_TOK). */
+#define IQN_MAX_TOK 8
+
+/* y[t·rows + r] = W[r]·x[t·cols ..] para t < ntok (ntok = 1 es el matvec de siempre). Memoria compartida:
+ * los `ntok` vectores en int8 seguidos (cols bytes cada uno) y luego una escala f32 por unidad de 32 de
+ * cada vector: IQN_SMEM(cols) · ntok. */
 extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, float *y, int rows, int cols,
-                                     long row_bytes, const unsigned char *tab)
+                                     long row_bytes, const unsigned char *tab, int ntok)
 {
     const unsigned sh0 = iqn_sh0();
-    const unsigned sh_d = sh0 + (unsigned)cols;
     const int units = cols >> 5;
+    const unsigned sh_d = sh0 + (unsigned)(cols * ntok);
     const int warp = (int)threadIdx.x >> 5;
     const int lane = (int)threadIdx.x & 31;
 
     /* x → int8 con una escala por unidad: 8 lanes por unidad, 4 valores cada uno. `units` es múltiplo de 8
      * (cols lo es de 256), así que los cuatro grupos de un warp entran o salen del bucle juntos y los
-     * `shfl` tienen a todos los lanes. */
+     * `shfl` tienen a todos los lanes. Las unidades de los `ntok` vectores van seguidas: la `t` empieza en
+     * t·units, y su `x` en t·cols, que es lo mismo que (t·units)·32. */
     {
         const int sub = lane & 7;
-        for (int u = warp * 4 + (lane >> 3); u < units; u += 32) {
+        const int total = units * ntok;
+        for (int u = warp * 4 + (lane >> 3); u < total; u += 32) {
             float4 v = ((const float4 *)x)[u * 8 + sub];
             float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
             a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
@@ -347,18 +365,37 @@ extern "C" __global__ void matvec_iq(const unsigned char *w, const float *x, flo
     const int r1 = min(r0 + rpc, rows);
     for (int row = r0 + warp; row < r1; row += 8) {
         const unsigned char *wr = w + (long)row * row_bytes;
-        float acc = 0.0f;
+        float acc[IQN_MAX_TOK];
+#pragma unroll
+        for (int t = 0; t < IQN_MAX_TOK; t++) {
+            acc[t] = 0.0f;
+        }
         for (int u = lane; u < units; u += 32) {
-            int xv[8];
-            sh_ld_x32(sh0 + 32u * (unsigned)u, xv);
-            acc += sh_ld_f32(sh_d + 4u * (unsigned)u) * unidad(wr, u, xv, tab, kv);
+            int wq[8];
+            float f[3];
+            decodificar(wr, u, tab, kv, wq, f);
+#pragma unroll
+            for (int t = 0; t < IQN_MAX_TOK; t++) {
+                if (t < ntok) {
+                    int xv[8];
+                    const int ut = t * units + u;
+                    sh_ld_x32(sh0 + 32u * (unsigned)ut, xv);
+                    acc[t] += sh_ld_f32(sh_d + 4u * (unsigned)ut) * producto(wq, f, xv);
+                }
+            }
         }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, o);
-        }
-        if (lane == 0) {
-            y[row] = acc;
+        for (int t = 0; t < IQN_MAX_TOK; t++) {
+            if (t < ntok) {
+                float a = acc[t];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    a += __shfl_down_sync(0xffffffffu, a, o);
+                }
+                if (lane == 0) {
+                    y[(long)t * rows + row] = a;
+                }
+            }
         }
     }
 }

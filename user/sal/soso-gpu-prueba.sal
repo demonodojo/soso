@@ -709,6 +709,133 @@ fn prueba_iq(cont: Int, ts: Int, info: Int, dtype: Int, rows: Int, cols: Int, re
     else
         prueba_matvec(cont, ts, dtype, rows, cols, reps)
 
+# Matmul cuantizado de varios vectores (`MATMQ`, el prefill): el vector `t` es
+# (t+1)·x, así que su `y` ha de ser (t+1)·esperado, con la cota escalada igual. Un
+# kernel que mezcle vectores, o que escriba el `y` de uno en el sitio de otro, da otro
+# múltiplo.
+fn prueba_matmul_q(cont: Int, ts: Int, info: Int, dtype: Int, rows: Int, cols: Int, nv: Int, reps: Int) -> Int ! io, alloc
+    nombre = d"matmul-" + nombre_dtype(dtype) + d"-" + forma(rows, cols) + d"x" + int_to_str(nv)
+    if (bytes_get_u8(vista(info, 104), 98) & 1) == 0
+        saltar(nombre, d"quant_caps sin GPU_QUANT_IQ")
+    else
+        fb = fila_bytes(dtype, cols)
+        wbytes = rows * fb
+        plant = bloque(fb * 7)
+        t = 0
+        while t < 7
+            _p = plantilla(dtype, t, cols, plant + t * fb)
+            t = t + 1
+        w = bloque(wbytes)
+        vw = vista(w, wbytes)
+        vp = vista(plant, fb * 7)
+        r = 0
+        while r < rows
+            _c = bytes_copy(vw, r * fb, vp, (r % 7) * fb, fb)
+            r = r + 1
+        xs = bloque(nv * cols * 4)
+        vx = vista(xs, nv * cols * 4)
+        v = 0
+        while v < nv
+            c = 0
+            while c < cols
+                _x = bytes_set_u32(vx, (v * cols + c) * 4, f32_bits((v + 1) * x_val(c)))
+                c = c + 1
+            v = v + 1
+        ys = bloque(nv * rows * 4)
+        vy = vista(ys, nv * rows * 4)
+        _y = bytes_fill_u32(vy, 0, nv * rows, 2143289344)
+        wh = gpu_alloc_vram(wbytes)
+        xh = gpu_alloc_ram(nv * cols * 4)
+        yh = gpu_alloc_ram(nv * rows * 4)
+        if wh < 0 || xh < 0 || yh < 0
+            _a = gpu_free(wh)
+            _b = gpu_free(xh)
+            _d = gpu_free(yh)
+            informar(cont, nombre, 0, d"gpu_alloc w=" + int_to_str(wh) + d" x=" + int_to_str(xh) + d" y=" + int_to_str(yh))
+        else
+            rw = gpu_map(wh, w, wbytes)
+            rx = gpu_map(xh, xs, nv * cols * 4)
+            ry = gpu_map(yh, ys, nv * rows * 4)
+            cmd = bloque(48)
+            vc = vista(cmd, 48)
+            _m = str_bytes_copy(vc, 0, d"MATMQ")
+            _1 = bytes_set_i64(vc, 5, wh)
+            _2 = bytes_set_u32(vc, 13, rows)
+            _3 = bytes_set_u32(vc, 17, cols)
+            _4 = bytes_set_u32(vc, 21, nv)
+            _5 = bytes_set_i64(vc, 25, xh)
+            _6 = bytes_set_i64(vc, 33, yh)
+            _7 = bytes_set_u8(vc, 41, dtype)
+            fallo = 0
+            bits = 0
+            min_ns = 0
+            k = 0
+            while k < reps
+                if fallo == 0
+                    a = ahora_ns(ts)
+                    rc = gpu_submit(cmd, 42)
+                    dt = ahora_ns(ts) - a
+                    if rc < 0
+                        fallo = rc
+                    elsif (rc & bit_computed()) == 0
+                        fallo = 1
+                    else
+                        bits = rc
+                        if min_ns == 0
+                            min_ns = dt
+                        elsif dt < min_ns
+                            min_ns = dt
+                k = k + 1
+            rr = gpu_read(yh, ys, nv * rows * 4)
+            _f1 = gpu_free(wh)
+            _f2 = gpu_free(xh)
+            _f3 = gpu_free(yh)
+            if rw < 0 || rx < 0 || ry < 0
+                informar(cont, nombre, 0, d"gpu_map w=" + int_to_str(rw) + d" x=" + int_to_str(rx) + d" y=" + int_to_str(ry))
+            elsif fallo < 0
+                informar(cont, nombre, 0, d"gpu_submit=" + int_to_str(fallo) + d" (¿kernel sin MATMQ?)")
+            elsif fallo == 1
+                informar(cont, nombre, 0, d"el dispositivo no calculó (COMPUTED=0)")
+            elsif rr < 0
+                informar(cont, nombre, 0, d"gpu_read y=" + int_to_str(rr))
+            else
+                esp = bloque(112)
+                ve = vista(esp, 112)
+                tt = 0
+                while tt < 7
+                    _e = bytes_set_i64(ve, tt * 8, esperado(dtype, tt, cols, 0))
+                    _c = bytes_set_i64(ve, 56 + tt * 8, esperado(dtype, tt, cols, 1))
+                    tt = tt + 1
+                malos = 0
+                primero = 0 - 1
+                v2 = 0
+                while v2 < nv
+                    f = int_to_float(v2 + 1)
+                    r2 = 0
+                    while r2 < rows
+                        yb = bytes_get_u32(vy, (v2 * rows + r2) * 4)
+                        cota = f * int_to_float(bytes_get_i64(ve, 56 + (r2 % 7) * 8)) * (1.0 / 254.0 + 0.0001)
+                        err = f_abs(f32_valor(yb) - f * int_to_float(bytes_get_i64(ve, (r2 % 7) * 8)))
+                        mal = 0
+                        if ((yb >> 23) & 255) == 255
+                            mal = 1
+                        elsif err > cota
+                            mal = 1
+                        if mal != 0
+                            if primero < 0
+                                primero = v2 * rows + r2
+                            malos = malos + 1
+                        r2 = r2 + 1
+                    v2 = v2 + 1
+                donde = d"cpu"
+                if (bits & bit_on_gpu()) != 0
+                    donde = d"gpu"
+                _o = out(d"MEDIDA " + nombre + d" en=" + donde + d" lanzamiento_us min=" + int_to_str(min_ns / 1000) + d" por_vector_us=" + int_to_str(min_ns / 1000 / nv) + d"\n")
+                if malos == 0
+                    informar(cont, nombre, 1, d"los " + int_to_str(nv) + d" vectores dentro de la cota en " + int_to_str(rows) + d" filas")
+                else
+                    informar(cont, nombre, 0, int_to_str(malos) + d" valores mal; el primero, vector " + int_to_str(primero / rows) + d" fila " + int_to_str(primero % rows) + d" = " + hex(bytes_get_u32(vy, primero * 4)))
+
 # ---------------------------------------------------------------- 3D
 
 fn clear_3d(ts: Int, rt: Int, lado: Int, rgba: Int) -> Int ! io, alloc
@@ -1478,6 +1605,11 @@ fn main() -> Int ! io, alloc
             # El orden de una capa de atención de Qwen3.6: attn_v (iq3xxs) y luego
             # attn_output (iq3s, 6144 columnas). Así fallaba el primer lanzamiento.
             _j6 = prueba_iq(cont, ts, info, dtype_iq3s(), 5120, 6144, 5)
+            # Prefill: varios vectores por matriz (MATMQ). 13 no es múltiplo de la tanda,
+            # 17408 columnas caben 5 por lanzamiento y obligan a varios.
+            _k1 = prueba_matmul_q(cont, ts, info, dtype_iq3xxs(), 1024, 5120, 13, 3)
+            _k2 = prueba_matmul_q(cont, ts, info, dtype_iq3s(), 5120, 17408, 12, 3)
+            _k3 = prueba_matmul_q(cont, ts, info, dtype_q4k(), 17408, 5120, 8, 3)
         _l = prueba_lote(cont, ts, info)
         # Lo que manda el escritorio (GSCEN/GFRAM borran con el CE desde 0.3.85), y
         # el 3D el último: si su clear para GR, se lleva el compute del mismo canal.

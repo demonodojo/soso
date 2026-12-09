@@ -280,6 +280,8 @@ mod perfil {
     /// (dtype, filas, columnas, llamadas, ciclos de cada etapa ×4)
     static mut TABLA: [(u8, u32, u32, u64, [u64; 4]); MAX] = [(0, 0, 0, 0, [0; 4]); MAX];
     static mut USADAS: usize = 0;
+    /// Vectores multiplicados por entrada (en un matmul, `n` por llamada).
+    static mut VECTORES: [u64; MAX] = [0; MAX];
 
     pub fn activo() -> bool {
         match ESTADO.load(Relaxed) {
@@ -298,6 +300,14 @@ mod perfil {
     /// `marcas`: ciclos al empezar y al acabar cada etapa (5 marcas, 4 etapas).
     #[allow(static_mut_refs)]
     pub fn anotar(dtype: u8, rows: usize, cols: usize, marcas: [u64; 5]) {
+        anotar_n(dtype & 0x7f, rows, cols, 1, marcas);
+    }
+
+    /// Un matmul de `nv` vectores: entrada aparte (dtype con el bit 7) para no mezclar
+    /// su tiempo por llamada con el del matvec.
+    #[allow(static_mut_refs)]
+    pub fn anotar_n(dtype: u8, rows: usize, cols: usize, nv: usize, marcas: [u64; 5]) {
+        let dtype = if nv > 1 || dtype & 0x80 != 0 { dtype | 0x80 } else { dtype };
         unsafe {
             let n = USADAS;
             let i = match TABLA[..n].iter().position(|e| e.0 == dtype && e.1 == rows as u32 && e.2 == cols as u32) {
@@ -309,6 +319,7 @@ mod perfil {
                 }
                 None => return,
             };
+            VECTORES[i] += nv as u64;
             let e = &mut TABLA[i];
             e.3 += 1;
             for k in 0..4 {
@@ -352,9 +363,11 @@ mod perfil {
         let us = |c: u64| c * 3 / 10 / 1000;
         unsafe {
             let mut total = [0u64; 4];
-            libsoso::println!("gpu-perfil: dtype filas×cols llamadas | µs/llamada: pesos subir_x lanzar bajar_y | total ms | GB/s de pesos");
-            for e in TABLA[..USADAS].iter() {
-                let (d, r, c, n, s) = *e;
+            libsoso::println!("gpu-perfil: dtype filas×cols llamadas | µs/llamada: pesos subir_x lanzar bajar_y | total ms | GB/s de pesos (mm = matmul, ×vectores)");
+            for (i, e) in TABLA[..USADAS].iter().enumerate() {
+                let (d0, r, c, n, s) = *e;
+                let d = d0 & 0x7f;
+                let mm = if d0 & 0x80 != 0 { alloc::format!(" mm×{}", VECTORES[i]) } else { alloc::string::String::new() };
                 let tot: u64 = s.iter().sum();
                 for k in 0..4 {
                     total[k] += s[k];
@@ -362,7 +375,7 @@ mod perfil {
                 let bytes = sosomodel::dequant::row_bytes(d, c as usize).unwrap_or(c as usize * 4) as u64 * r as u64;
                 let gbs = if s[2] > 0 { bytes * n * 1000 / (us(s[2]).max(1) * 1_000_000) } else { 0 };
                 libsoso::println!(
-                    "gpu-perfil: {d:>2} {r}×{c} {n} | {} {} {} {} | {} ms | {gbs}",
+                    "gpu-perfil: {d:>2} {r}×{c} {n}{mm} | {} {} {} {} | {} ms | {gbs}",
                     us(s[0]) / n.max(1),
                     us(s[1]) / n.max(1),
                     us(s[2]) / n.max(1),
@@ -414,6 +427,9 @@ pub struct SysGpu {
     /// Tras un fallo de subida/submit (CE atascado, EIO…): no reintentar offload.
     /// Distinto de `sin_sitio`: eso es híbrido legítimo; esto es canal roto.
     offload_dead: bool,
+    /// El kernel no sabe `MATMQ` (uno anterior a él): el prefill cuantizado vuelve a
+    /// un matvec por token sin volver a preguntar.
+    sin_matmq: bool,
     /// Ciclos gastados en descuantizar y en `gpu_map`, por separado.
     ///
     /// En ciclos y no en milisegundos porque el reloj de `SYS_UPTIME_MS` es el PIT
@@ -489,6 +505,7 @@ impl SysGpu {
             pesos_fijos: false,
             last_fail: None,
             offload_dead: false,
+            sin_matmq: false,
             ciclos_dequant: 0,
             ciclos_map: 0,
             evictions: 0,
@@ -973,6 +990,89 @@ impl SysGpu {
         Ok(rc as u64)
     }
 
+    /// `MATMQ`. `Ok(None)`: el kernel no conoce el comando. `Ok(Some(false))`: no lo
+    /// calculó la GPU (otro camino). `Err` sólo con el canal roto.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_q(
+        &mut self,
+        key: &str,
+        view: &TensorView<'_>,
+        w_handle: u64,
+        fmt: Formato,
+        rows: usize,
+        cols: usize,
+        n: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<Option<bool>, ()> {
+        let x_bytes = (cols * n * 4) as u64;
+        let y_bytes = (rows * n * 4) as u64;
+        let Ok(x_handle) =
+            Self::ensure_scratch(&mut self.x, x_bytes, &mut self.vram_free, &mut self.last_fail, false)
+        else {
+            return Ok(Some(false));
+        };
+        let Ok(y_handle) =
+            Self::ensure_scratch(&mut self.y, y_bytes, &mut self.vram_free, &mut self.last_fail, false)
+        else {
+            return Ok(Some(false));
+        };
+        if write_f32(x_handle, x).is_err() {
+            self.kill_offload("gpu_map matmul-q x");
+            return Ok(Some(false));
+        }
+        let mut marcas = [0u64; 5];
+        let t0 = libsoso::ciclos();
+        marcas[0] = t0;
+        marcas[1] = t0;
+        marcas[2] = t0;
+        let mut cmd = [0u8; 42];
+        cmd[0..5].copy_from_slice(b"MATMQ");
+        cmd[5..13].copy_from_slice(&w_handle.to_le_bytes());
+        cmd[13..17].copy_from_slice(&(rows as u32).to_le_bytes());
+        cmd[17..21].copy_from_slice(&(cols as u32).to_le_bytes());
+        cmd[21..25].copy_from_slice(&(n as u32).to_le_bytes());
+        cmd[25..33].copy_from_slice(&x_handle.to_le_bytes());
+        cmd[33..41].copy_from_slice(&y_handle.to_le_bytes());
+        cmd[41] = Self::fmt_batch_byte(fmt);
+        let Ok(bits) = Self::submit_batch(&cmd) else {
+            // Un kernel anterior a MATMQ lo rechaza con EINVAL: no es el canal.
+            self.sin_matmq = true;
+            return Ok(None);
+        };
+        self.calls += 1;
+        self.on_gpu = bits & abi::GPU_SUBMIT_ON_GPU != 0;
+        if bits & abi::GPU_SUBMIT_COMPUTED == 0 {
+            perfil::rechazo(key, view.dtype, rows, cols, "matmul-q no calculado");
+            return Ok(Some(false));
+        }
+        marcas[3] = libsoso::ciclos();
+        if read_f32_into(y_handle, out).is_err() {
+            self.kill_offload("gpu_read matmul-q");
+            return Ok(Some(false));
+        }
+        if perfil::activo() {
+            marcas[4] = libsoso::ciclos();
+            perfil::anotar_n(view.dtype, rows, cols, n, marcas);
+        }
+        if comparar::activo() {
+            for t in 0..n {
+                let _ = comparar::una(
+                    "matmul-q",
+                    key,
+                    view,
+                    rows,
+                    cols,
+                    &x[t * cols..(t + 1) * cols],
+                    &out[t * rows..(t + 1) * rows],
+                );
+            }
+        }
+        let ns = libsoso::ciclos().wrapping_sub(t0) as u64 * 3 / 10;
+        self.note_launch(ns, x_bytes, y_bytes, (rows as u64).saturating_mul(cols as u64).saturating_mul(n as u64));
+        Ok(Some(true))
+    }
+
     fn fmt_batch_byte(fmt: Formato) -> u8 {
         match fmt {
             Formato::F32 => 0,
@@ -1241,10 +1341,27 @@ impl GpuDispatch for SysGpu {
             perfil::rechazo(key, view.dtype, rows, cols, "sin pesos residentes (matmul)");
             return Ok(false);
         };
+        // Q4_K/Q8_0 sólo con silicio: en el dispositivo software MATMQ es un bucle
+        // escalar en ring 0, peor que el matmul AVX2 de userspace al que iban.
+        let probar_mm = match fmt {
+            Formato::F32 => false,
+            Formato::Iq(_) => true,
+            Formato::Q4K | Formato::Q80 => self.on_gpu,
+        };
+        if probar_mm && !self.sin_matmq {
+            // Matmul cuantizado (MATMQ): el driver decodifica cada matriz una vez por
+            // tanda de vectores. Si no lo hace (kernel sin MATMQ, Blackwell sin MMVQ,
+            // filas que no caben), los i-quants vuelven al matvec por token.
+            if let Some(hecho) = self.matmul_q(key, view, w_handle, fmt, rows, cols, n, x, out)? {
+                if hecho {
+                    return Ok(true);
+                }
+            }
+        }
         if let Formato::Iq(_) = fmt {
-            // No hay matmul de i-quants: un matvec por token sobre la matriz ya
-            // residente. La CPU con estos tipos va a ~0,8 s por token en un 27B
-            // (ROG, 0.3.78); Q4_K/Q8_0 siguen yendo al matmul por bloques de CPU.
+            // Sin matmul: un matvec por token sobre la matriz ya residente. La CPU
+            // con estos tipos va a ~0,8 s por token en un 27B (ROG, 0.3.78); Q4_K/Q8_0
+            // siguen yendo al matmul por bloques de CPU.
             for t in 0..n {
                 let (xt, ot) = (&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
                 if !self.matvec(key, view, rows, cols, xt, ot)? {

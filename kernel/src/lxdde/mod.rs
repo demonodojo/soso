@@ -443,6 +443,18 @@ pub fn submit_matvec_q_resident(
     gpu::submit_matvec_q_resident(w_va, dtype, rows, cols, x, y)
 }
 
+pub fn submit_matmul_q_resident(
+    w_va: u64,
+    dtype: u8,
+    rows: usize,
+    cols: usize,
+    n: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<bool, ()> {
+    gpu::submit_matmul_q_resident(w_va, dtype, rows, cols, n, x, y)
+}
+
 pub fn submit_matmul_resident(
     w_va: u64,
     rows: usize,
