@@ -2360,6 +2360,23 @@ fn ssh_scp_sftp(key: &Path, ssh_port: u16) -> Result<(), String> {
         if v != datos {
             return Err(format!("scp: volvieron {} B distintos de los {} subidos", v.len(), datos.len()));
         }
+        // Sobrescribir: scp abre sin TRUNC y escribe desde 0. Con menos bytes, no debe quedar la cola del anterior.
+        let corto = &datos[1000..101_000];
+        fs::write(&ida, corto).map_err(|e| format!("{e}"))?;
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg(&ida).arg("soso@localhost:/tmp/scp.bin");
+        cliente_ssh(c, "scp (sobrescribir)", limite)?;
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg("soso@localhost:/tmp/scp.bin").arg(&vuelta);
+        cliente_ssh(c, "scp (bajada tras sobrescribir)", limite)?;
+        let v = fs::read(&vuelta).map_err(|e| format!("{e}"))?;
+        if v != corto {
+            return Err(format!("scp sobrescribiendo: volvieron {} B, se esperaban los {} nuevos", v.len(), corto.len()));
+        }
+        fs::write(&ida, &datos).map_err(|e| format!("{e}"))?;
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg(&ida).arg("soso@localhost:/tmp/scp.bin");
+        cliente_ssh(c, "scp (otra vez el grande)", limite)?;
         let lote = dir.join("lote");
         fs::write(&lote, "cd /tmp\nls -l scp.bin\nrename scp.bin scp2.bin\nrm scp2.bin\nls\n").map_err(|e| format!("{e}"))?;
         let mut c = Command::new("sftp");

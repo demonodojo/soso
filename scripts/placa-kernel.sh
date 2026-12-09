@@ -5,8 +5,8 @@
 #
 # 1. `cargo xtask placa-kernel`: kernel con el perfil de la release y el
 #    manifiesto de la versión instalada con otra línea `kernel`.
-# 2. Sube los dos ficheros a /tmp/kprueba de la placa por SSH (`cat >`; el
-#    servidor SSH de soso no tiene scp) y comprueba los tamaños.
+# 2. Sube los dos ficheros a /tmp/kprueba de la placa por SSH (`cat >`, que
+#    también vale con placas anteriores a la 0.3.90, sin scp) y comprueba los tamaños.
 # 3. `soso-update comprobar --local`: si algún fichero del rootfs no coincide con
 #    el manifiesto base, para sin tocar nada — haría falta el rootfs.pack.
 # 4. `soso-update aplicar --local /tmp/kprueba --forzar`: la transacción de

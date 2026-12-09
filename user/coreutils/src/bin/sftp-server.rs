@@ -5,7 +5,8 @@
 //!
 //! Lo que soso no tiene se resuelve así:
 //! - Escribir publica el contenido al cerrar y no admite huecos: las escrituras de un handle deben llegar seguidas (como las manda
-//!   `scp`/`sftp put`); una que salte a otro sitio devuelve FAILURE.
+//!   `scp`/`sftp put`); una que salte a otro sitio devuelve OP_UNSUPPORTED. Un fichero que ya existe y se abre sin TRUNC (así
+//!   sobrescribe `scp`) se abre de verdad en la primera escritura: desde 0 se reescribe entero; desde el final, se añade.
 //! - No hay permisos, dueños ni enlaces: los atributos se informan fijos (0644/0755, uid 0) y SETSTAT se acepta sin hacer nada.
 //!
 //! Nada de esto escribe en stdout salvo las respuestas: stdout es el canal.
@@ -58,7 +59,6 @@ const FX_OP_UNSUPPORTED: u32 = 8;
 
 const PF_READ: u32 = 1;
 const PF_WRITE: u32 = 2;
-const PF_APPEND: u32 = 4;
 const PF_CREAT: u32 = 8;
 const PF_TRUNC: u32 = 0x10;
 const PF_EXCL: u32 = 0x20;
@@ -76,6 +76,8 @@ const LECTURA_MAX: usize = 64 * 1024;
 
 enum Abierto {
     Fichero { fd: u64, pos: u64, escritura: bool },
+    /// Abierto para escribir un fichero que existe, sin TRUNC: aún sin abrir (ver la cabecera).
+    Pendiente { ruta: String, tam: u64 },
     Dir { entradas: Vec<(String, abi::Stat)>, dado: usize },
 }
 
@@ -270,7 +272,7 @@ impl Servidor {
                 // Al cerrar una escritura se publica el contenido: aquí es donde puede fallar.
                 if sys::close(fd) < 0 { FX_FAILURE } else { FX_OK }
             }
-            Some(Abierto::Dir { .. }) => FX_OK,
+            Some(Abierto::Dir { .. }) | Some(Abierto::Pendiente { .. }) => FX_OK,
             None => FX_FAILURE,
         }
     }
@@ -315,20 +317,21 @@ impl Servidor {
                         self.estado(id, FX_NO_SUCH_FILE);
                         return Some(());
                     }
-                    let mut fl = abi::O_WRONLY | abi::O_CREAT;
-                    if pf & PF_TRUNC != 0 {
-                        fl |= abi::O_TRUNC;
-                    } else if pf & PF_APPEND != 0 || (existe && st.size > 0) {
-                        // Sin TRUNC, se conserva lo que hay: las escrituras siguen donde acaba (o saltan a FAILURE).
-                        fl |= abi::O_APPEND;
+                    if existe && pf & PF_TRUNC == 0 && st.size > 0 {
+                        if st.file_type == abi::FT_DIR {
+                            self.estado(id, FX_FAILURE);
+                            return Some(());
+                        }
+                        // Sin TRUNC sobre algo con contenido: se abre en la primera escritura, cuando se sepa por dónde empieza.
+                        self.handle(id, Abierto::Pendiente { ruta, tam: st.size });
+                        return Some(());
                     }
-                    let fd = sys::open(&ruta, fl);
+                    let fd = sys::open(&ruta, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
                     if fd < 0 {
                         self.estado(id, estado_de_errno(fd));
                         return Some(());
                     }
-                    let pos = if fl & abi::O_APPEND != 0 { st.size } else { 0 };
-                    self.handle(id, Abierto::Fichero { fd: fd as u64, pos, escritura: true });
+                    self.handle(id, Abierto::Fichero { fd: fd as u64, pos: 0, escritura: true });
                 } else if pf & PF_READ != 0 {
                     let mut st = abi::Stat::default();
                     let r = sys::stat(&ruta, &mut st);
@@ -389,6 +392,23 @@ impl Servidor {
                 let h = Self::manejador(l)?;
                 let off = l.u64()?;
                 let datos = l.bytes()?;
+                if let Some(Abierto::Pendiente { ruta, tam }) = self.abiertos.get(&h) {
+                    // Desde 0 se reescribe; desde el final, se añade; por en medio, soso no sabe.
+                    let (fl, pos) = if off == 0 {
+                        (abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC, 0)
+                    } else if off == *tam {
+                        (abi::O_WRONLY | abi::O_APPEND, *tam)
+                    } else {
+                        self.estado(id, FX_OP_UNSUPPORTED);
+                        return Some(());
+                    };
+                    let fd = sys::open(ruta, fl);
+                    if fd < 0 {
+                        self.estado(id, estado_de_errno(fd));
+                        return Some(());
+                    }
+                    self.abiertos.insert(h, Abierto::Fichero { fd: fd as u64, pos, escritura: true });
+                }
                 let Some(Abierto::Fichero { fd, pos, escritura: true }) = self.abiertos.get_mut(&h) else {
                     self.estado(id, FX_FAILURE);
                     return Some(());
@@ -424,6 +444,12 @@ impl Servidor {
                             self.estado(id, FX_FAILURE);
                             return Some(());
                         }
+                        let mut e = Esc::nueva(R_ATTRS, id);
+                        e.attrs(&st);
+                        self.salida.extend_from_slice(&e.terminar());
+                    }
+                    Some(Abierto::Pendiente { tam, .. }) => {
+                        let st = abi::Stat { size: *tam, file_type: abi::FT_FILE, ..Default::default() };
                         let mut e = Esc::nueva(R_ATTRS, id);
                         e.attrs(&st);
                         self.salida.extend_from_slice(&e.terminar());
