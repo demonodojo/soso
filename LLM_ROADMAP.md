@@ -94,11 +94,13 @@ Con D3, D4 y D5 hechos, el decode quedaría en ~37 ms/token (~27 tok/s).
 |---|---|---|---|---|
 | P2 | Repartir el tiempo del grafo de prefill (`SOSO_PF_OMITIR`) | matmul 217 de 237 ms por bloque (92 %); todo lo demás junto, ~20 ms; lanzar, <1 ms | reparto en el registro | hecho |
 | P3 | `matmul_iq` con tensor cores (`mma.sync` int8, como el MMQ de llama.cpp en Ampere) en vez de `dp4a`, con pasos de 128 columnas | matmul del bloque 217 → 153 ms (−30 %); prefill ~270 → ~370 tok/s | tok/s de prefill | hecho (9b0abe1de) |
-| P4 | Embeddings en la GPU (gather desde la tabla Q3_K residente): la ventana de E/S (`IO_MAX` 2,75 MB) limita hoy el bloque a 64 tokens de f32 | permite bloques de 128–256 tokens y ahorra la subida | tok/s de prefill | pendiente |
+| P4 | Embeddings en la GPU (gather desde la tabla Q3_K residente): la ventana de E/S (`IO_MAX` 2,75 MB) limita hoy el bloque a 64 tokens de f32. Ojo: con el `matmul_iq` actual, un bloque de 128 tokens por CTA (`MMQ_FT=128`) sólo ganaba ~7 % en el host, porque lo que pesa es el coste por mma (decodificar y escalar), no releer pesos | por medir con un kernel nuevo | tok/s de prefill | pendiente |
 | P5 | Bloques parciales: el último bloque cuesta como 64 tokens aunque lleve menos (49 tokens: 235 ms) | relevante en prompts cortos | tiempo del último bloque | pendiente |
-| P6 | El primer bloque cuesta ~300 ms frente a ~237: cambio de grafo, subida del estado y embeddings en la CPU | ~60 ms por petición | tiempo del primer bloque | pendiente |
-| P7 | Coste de leer el estado GDN (~150 MB) para la instantánea después del prefill | por medir | ms en `ask` | pendiente |
+| P6 | El primer bloque costaba ~300 ms frente a ~179: era la subida del estado GDN a cero desde la CPU (~150 MB, 130 ms). Ahora un grafo copia ceros de un búfer de la VRAM | subir estado 130 → 1 ms por petición | `SOSO_PF_TRAZA=1` | hecho |
+| P7 | Leer el estado GDN (~150 MB) para la instantánea tras el prefill: 63 ms, más 32 ms del KV. Bajar por DMA a las páginas del proceso (espejo de la subida) salió **más lento**: 126 ms (trozos de 1 MiB esperados uno a uno y páginas de 4 KiB dispersas), descartado. Queda guardar la instantánea en la VRAM y bajarla sólo si hace falta | ~95 ms por petición | `SOSO_PF_TRAZA=1` | pendiente |
 | P8 | Atención por bloques para contextos largos (estilo flash attention) | crece con el contexto | prefill de 4k y 8k tokens | pendiente |
+| P9 | `matmul_iq`: `ksigns` calculado y la rejilla de IQ3_XXS/IQ3_S en memoria compartida | bloque 173 → 168 ms en la ROG (−3 %) | `mmq_bench.py --modelo --ab` | hecho |
+| P10 | `matmul_iq`: el coste por mma. En el host, sin decodificar pesos va un 33 % más rápido y sin el epílogo en coma flotante un 20 %; sin los dos, al 45 % del tiempo. Probado sin ganancia: la tabla `ksigns64` en compartida (+8,6 %, conflictos de banco), accesos a compartida en C en vez de `asm volatile` (±0) | epílogo entero por paso (necesita `x` con una escala por cada 128): ~−15 % de matmul estimado | `mmq_bench.py` | pendiente |
 
 ### C — Cobertura
 
@@ -124,3 +126,5 @@ Una línea por medición. Pon siempre la fecha, el commit, la máquina y el coma
 | 2026-12-09 | P3 (sin commit) | host 5070 Ti | `tools/gpu-iq/validar.py`, MMQ con T=256 | `dp4a`: ~32 TOPS; `mma.sync` int8 con pasos de 256 columnas: ~45; con pasos de 128: ~48–52 (IQ2_XS/Q4_K/Q5_K, 38–43). Sin el cálculo, 165 de 291 µs; sólo cargas, 66 |
 | 2026-12-09 | D5 (sin commit) | host 5070 Ti | `validar.py`, Q6_K reordenado frente a Q8_0, matvec con `x` cuantizada | 17408×5120: 148 frente a 157 µs; 5120×17408: 153 frente a 159; MMQ 44–55 TOPS; correcto frente a numpy (≤4,4e-7). Con el Q6_K de GGML tal cual, 175–187 µs (peor que Q8_0) |
 | 2026-12-09 | 9b0abe1de | ROG | `run`, prompt de 435 tokens + 16, `SOSO_GPU_PERFIL=1`, mismo texto | por bloque de 64: 173 ms (antes 237); sin matmul 20 ms, así que el matmul pasa de 217 a 153 ms (~22 TOPS) |
+| 2026-12-09 | P6, P9 (sin commit) | ROG | `run`, 435 tokens + 16, `SOSO_PF_TRAZA=1`, mismo texto | subir estado 130 → 1 ms; bloque de 64 173 → 168 ms; leer KV 32 ms y estado 63 ms; `run` 2537 → 2403 ms (sólo P6) |
+| 2026-12-09 | P9 | host 5070 Ti | `mmq_bench.py --modelo` (matmul de qwen27, T = 64) | 74 ms por bloque de 64 tokens (~860 tok/s si sólo fuera el matmul); llama.cpp entero, pp64 570 tok/s en el mismo host |

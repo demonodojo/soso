@@ -74,7 +74,7 @@ def dequant_q6k(w, rows, cols):
     return y.reshape(rows, cols)
 # Memoria compartida de matmul_iq (MMQ_SMEM en matvec_iq_nativo.cu).
 MMQ_U = 4
-MMQ_SMEM = 64 * (MMQ_U * 32 + 16) + 64 * MMQ_U * 16 + 64 * (MMQ_U * 32 + 16) + 64 * (MMQ_U * 8 + 8)
+MMQ_SMEM = 64 * (MMQ_U * 32 + 16) + 64 * MMQ_U * 16 + 64 * (MMQ_U * 32 + 16) + 64 * (MMQ_U * 8 + 8) + 2048
 FORMAS = [(5120, 5120), (17408, 5120), (5120, 17408), (1024, 5120)]
 
 cu = ctypes.CDLL("libcuda.so.1")

@@ -88,8 +88,11 @@ struct PfNativo {
 pub(crate) struct DecNativo {
     capas: Vec<CapaN>,
     pf: Option<PfNativo>,
-    /// Qué grafo tiene el driver: 0 = el de decode, 1 = el de prefill.
+    /// Qué grafo tiene el driver: 0 = el de decode, 1 = el de prefill, 2 = el de `cero` (o ninguno de los dos).
     cargado: u8,
+    /// Grafo que pone a cero el estado GDN (recurrencia y conv de todas las capas) copiando de un búfer de ceros de la VRAM: al
+    /// abrir una sesión desde la posición 0 el estado es cero, y subirlo desde la CPU eran ~150 MB y 135 ms en qwen27.
+    cero: Option<Vec<Vec<u8>>>,
     /// Búferes propios (no los pesos, que son de `resident`).
     propios: Vec<u64>,
     cap: usize,
@@ -188,6 +191,38 @@ impl Grafo {
         match xq {
             Some(q) if dtype != 0 => self.op(2, dtype, 1, 1, &[P::B(w, 0), q, y, i(rows), i(cols)]),
             _ => self.op(1, dtype, 1, 1, &[P::B(w, 0), x, y, i(rows), i(cols)]),
+        }
+    }
+}
+
+/// `SOSO_PF_TRAZA=1`: cuánto tarda cada llamada de la sesión de decode/prefill (subir y bajar estado, bloques, KV), en ms
+/// por la salida estándar. Para repartir el tiempo del prefill que no es de la GPU.
+fn traza_activa() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static T: AtomicU8 = AtomicU8::new(2);
+    let v = T.load(Ordering::Relaxed);
+    if v != 2 {
+        return v == 1;
+    }
+    let mut buf = [0u8; 8];
+    let n = sys::getenv("SOSO_PF_TRAZA", &mut buf);
+    let on = n > 0 && buf[0] == b'1';
+    T.store(on as u8, Ordering::Relaxed);
+    on
+}
+
+struct Traza(&'static str, i64, usize);
+
+impl Traza {
+    fn nueva(que: &'static str, n: usize) -> Self {
+        Traza(que, if traza_activa() { sys::uptime_ms() } else { -1 }, n)
+    }
+}
+
+impl Drop for Traza {
+    fn drop(&mut self) {
+        if self.1 >= 0 {
+            libsoso::println!("[pf-traza] {} ({}) {} ms", self.0, self.2, sys::uptime_ms() - self.1);
         }
     }
 }
@@ -515,6 +550,25 @@ impl SysGpu {
             }
         }
 
+        // Estado a cero sin subirlo (ver `DecNativo::cero`): un búfer de ceros del tamaño del mayor y una copia por capa.
+        let cero = {
+            let n = capas.iter().map(|c| c.n_est.max(c.n_conv)).max().unwrap_or(0);
+            let mut gc = Grafo::nuevo();
+            let b0 = if n > 0 { reservar(self, n * 4).ok() } else { None };
+            match b0 {
+                Some(b0) if write_f32(b0, &alloc::vec![0f32; n]).is_ok() => {
+                    for c in capas.iter().filter(|c| c.kd == 0) {
+                        for (dst, m) in [(c.est, c.n_est), (c.conv, c.n_conv)] {
+                            gc.op(0, K_COPIAR, m.div_ceil(256), 1, &[P::B(dst, 0), P::B(b0, 0), i(m)]);
+                        }
+                    }
+                    gc.cerrar_cmd();
+                    enviar(&gc.cmds).ok().map(|()| gc.cmds)
+                }
+                _ => None,
+            }
+        };
+
         // El grafo.
         let s = |off: usize| P::B(b_s, off);
         let k = |off: usize| P::B(b_cst, off);
@@ -669,6 +723,7 @@ impl SysGpu {
             capas,
             pf,
             cargado: 0,
+            cero,
             propios,
             cap,
             h,
@@ -895,6 +950,7 @@ impl SysGpu {
     /// decode abierta: avanza los estados GDN y escribe el KV en la VRAM, y deja en `logits` los del último. `Ok(false)` = no se hizo
     /// (no hay grafo de prefill o el driver lo rechazó antes de lanzar: nada ha cambiado); `Err` = se lanzó y falló (no hay estado bueno).
     pub(crate) fn dec_prefill(&mut self, embeds: &[f32], n: usize, pos: usize, logits: &mut [f32]) -> Result<bool, ()> {
+        let _t = Traza::nueva("bloque de prefill", n);
         let Some(d) = self.dec.as_mut() else {
             return Ok(false);
         };
@@ -907,6 +963,7 @@ impl SysGpu {
         let mut marcas = [0u64; 5];
         marcas[0] = libsoso::ciclos();
         if d.cargado != 1 {
+            let _t = Traza::nueva("enviar grafo de prefill", pf.cmds.len());
             if enviar(&pf.cmds).is_err() {
                 // Sin grafo de prefill a partir de aquí; el de decode, de vuelta (el driver vació el suyo al empezar este).
                 d.pf = None;
@@ -965,6 +1022,7 @@ impl SysGpu {
 
     /// Las filas K/V `desde..hasta` de las capas de atención, de la caché de la VRAM, en orden de capa y `[k..., v...]` (f16) cada una.
     pub(crate) fn dec_kv_leer(&mut self, desde: usize, hasta: usize, out: &mut Vec<u16>) -> Result<(), ()> {
+        let _t = Traza::nueva("leer KV", hasta - desde);
         let Some(d) = self.dec.as_ref() else {
             return Err(());
         };
@@ -993,14 +1051,38 @@ impl SysGpu {
     }
 
     pub(crate) fn dec_subir_estado(&mut self, estados: &mut [EstadoCapaDec<'_>], pos: usize) -> Result<(), ()> {
+        let _t = Traza::nueva("subir estado", pos);
         let Some(d) = self.dec.as_mut() else {
             return Err(());
         };
         if estados.len() != d.capas.len() || pos >= d.cap {
             return Err(());
         }
+        // En la posición 0 (o sin ningún estado GDN en el host) el estado es cero por definición: a cero en la GPU, sin subir nada.
+        let gdn_vacio = pos == 0 || estados.iter().zip(d.capas.iter()).all(|(e, c)| c.kd > 0 || (e.gdn_s.is_empty() && e.gdn_conv.is_empty()));
+        let mut gdn_hecho = false;
+        if gdn_vacio {
+            if let Some(cmds) = d.cero.as_ref() {
+                d.cargado = 2;
+                // Sin entrada ni salida; el puntero de salida es uno de verdad aunque no se escriba nada.
+                let mut nada = [0u8; 8];
+                let mut l = Vec::with_capacity(25);
+                l.extend_from_slice(b"GRAFL");
+                l.extend_from_slice(&0u32.to_le_bytes());
+                l.extend_from_slice(&(nada.as_mut_ptr() as u64).to_le_bytes());
+                l.extend_from_slice(&0u32.to_le_bytes());
+                l.extend_from_slice(&0u32.to_le_bytes());
+                gdn_hecho = enviar(cmds).is_ok() && sys::gpu_submit(&l) >= 0;
+                if !gdn_hecho {
+                    d.cero = None;
+                }
+            }
+        }
         for (e, c) in estados.iter_mut().zip(d.capas.iter()) {
             if c.kd == 0 {
+                if gdn_hecho {
+                    continue;
+                }
                 // Un estado que el host aún no tiene (la capa no ha corrido) es cero; la VRAM no viene a cero.
                 if e.gdn_s.len() == c.n_est {
                     write_f32(c.est, e.gdn_s)?;
@@ -1036,6 +1118,7 @@ impl SysGpu {
     }
 
     pub(crate) fn dec_token(&mut self, embed: &[f32], pos: usize, logits: &mut [f32], kv_rows: &mut [u16]) -> Result<bool, ()> {
+        let _t = Traza::nueva("token", pos);
         let Some(d) = self.dec.as_mut() else {
             return Ok(false);
         };
@@ -1063,6 +1146,7 @@ impl SysGpu {
         marcas[1] = libsoso::ciclos();
         if d.cargado != 0 {
             // El driver tiene el grafo de prefill: el de decode, de vuelta.
+            let _t = Traza::nueva("enviar grafo de decode", d.cmds.len());
             d.cargado = 0;
             if enviar(&d.cmds).is_err() {
                 return Ok(false);
@@ -1109,6 +1193,7 @@ impl SysGpu {
 
     /// Baja el estado GDN al host; con `cerrar`, además se acaba la sesión (sin él la GPU sigue con el suyo, que es el mismo).
     pub(crate) fn dec_leer_estado(&mut self, estados: &mut [EstadoCapaDec<'_>], cerrar: bool) -> Result<(), ()> {
+        let _t = Traza::nueva("leer estado", cerrar as usize);
         let Some(d) = self.dec.as_mut() else {
             return Ok(());
         };
