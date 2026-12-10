@@ -105,6 +105,20 @@ fn uso() {
 /// Los paquetes instalados, cada uno con la versión que tienes y la que hay
 /// publicada. Si no se puede consultar el catálogo (sin red), se listan igual
 /// y se dice que la columna «disponible» no se sabe.
+/// Clientes que trae soso de base y que sólo se actualizan por el catálogo: la release no lleva `bin/soso-update` (no se
+/// reemplaza mientras aplica una actualización). Una instalación que nunca los instaló como paquete se quedaba con los de
+/// cuando se instaló, porque `actualizar` sólo mira `/var/paquetes`; aquí cuentan como instalados aunque no estén ahí.
+const CLIENTES_BASE: [&str; 2] = ["soso-update", "soso-pkg"];
+
+/// Los clientes base que están en `/bin` pero no registrados como paquete.
+fn clientes_base_sin_registrar() -> Vec<&'static str> {
+    CLIENTES_BASE
+        .iter()
+        .copied()
+        .filter(|n| manifest_instalada(n).is_none() && fs::exists(&format!("/bin/{n}")))
+        .collect()
+}
+
 fn cmd_listar(origen_cli: &[String]) -> u8 {
     fs::mkdir_all("/var/paquetes");
     let mut incompletos = Vec::new();
@@ -130,7 +144,8 @@ fn cmd_listar(origen_cli: &[String]) -> u8 {
         }
     }
     let instalados = paquetes_instalados();
-    if instalados.is_empty() && sin_manifiesto.is_empty() {
+    let base = clientes_base_sin_registrar();
+    if instalados.is_empty() && sin_manifiesto.is_empty() && base.is_empty() {
         println!("No hay paquetes instalados.");
         println!("Para ver los que hay: soso-pkg buscar");
         return 0;
@@ -144,6 +159,7 @@ fn cmd_listar(origen_cli: &[String]) -> u8 {
         .iter()
         .map(|(n, _)| n.chars().count())
         .chain(sin_manifiesto.iter().map(|n| n.chars().count()))
+        .chain(base.iter().map(|n| n.chars().count()))
         .max()
         .unwrap_or(0)
         .max("PAQUETE".len());
@@ -171,6 +187,16 @@ fn cmd_listar(origen_cli: &[String]) -> u8 {
     }
     for n in &sin_manifiesto {
         println!("{n:<ancho$}  {:<11}  ?  (sin paquete.txt: instalación rota)", "?");
+    }
+    for n in &base {
+        let disponible = catalogo.as_ref().and_then(|c| c.mejor(n)).map(|(_, e)| e.version_raw.clone());
+        match disponible {
+            Some(v) => {
+                nuevas.push(String::from(*n));
+                println!("{n:<ancho$}  {:<11}  {v}  ← sin registrar: el de la instalación no se actualiza solo", "de base");
+            }
+            None => println!("{n:<ancho$}  {:<11}  ?", "de base"),
+        }
     }
     for n in &incompletos {
         println!("(hay una instalación a medias en /var/paquetes/{n})");
@@ -1004,6 +1030,8 @@ fn cmd_actualizar(nombre: Option<&str>, forzar: bool, origen_cli: &[String]) -> 
         Err(c) => return c,
     };
     let instalados = paquetes_instalados();
+    let base: Vec<&str> =
+        clientes_base_sin_registrar().into_iter().filter(|b| nombre.is_none_or(|n| n == *b)).collect();
     match nombre {
         Some(n) => println!("Buscando una versión nueva de {n}…"),
         None => println!("Buscando versiones nuevas de {} paquetes instalados…", instalados.len()),
@@ -1027,6 +1055,18 @@ fn cmd_actualizar(nombre: Option<&str>, forzar: bool, origen_cli: &[String]) -> 
         println!("Actualizando {n}: {} → {}", man.version_raw, ent.version_raw);
         actualizados += 1;
         if instalar_remoto(&n, forzar, &cat, &origenes) != 0 {
+            rc = 1;
+        }
+    }
+    // Los clientes base sin registrar: se instala la versión del catálogo, que es lo que los registra (no se sabe qué versión
+    // tiene el de /bin, sólo que no se ha actualizado desde que se instaló soso).
+    for n in base {
+        let Some((_, ent)) = cat.mejor(n) else {
+            continue;
+        };
+        println!("Actualizando {n}: el de la instalación → {} (y queda registrado como paquete)", ent.version_raw);
+        actualizados += 1;
+        if instalar_remoto(n, forzar, &cat, &origenes) != 0 {
             rc = 1;
         }
     }
