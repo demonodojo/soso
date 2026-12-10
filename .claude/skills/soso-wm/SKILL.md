@@ -96,6 +96,8 @@ Tests layout Rust: `cargo test -p soso-wm-proto`.
 | Alt+Q | Cerrar pestaña activa (la ventana si es la última) |
 | Alt+Mayús+Q | Cerrar ventana con todas sus pestañas |
 | Ctrl+Mayús+T | Nueva pestaña con la misma aplicación |
+| Arrastrar / doble clic en terminal | Seleccionar (palabra); se copia al soltar (`wm_sel_*`, `Term.sel_*`) |
+| Ctrl+Mayús+C / Ctrl+Mayús+V, botón central | Copiar selección / pegar en el foco (`wm_copiar_foco`, `wm_pegar`) |
 | Ctrl+Tab / Ctrl+Mayús+Tab | Pestaña siguiente / anterior |
 | Alt+1…9 | Ir a la pestaña n |
 | Alt+T | Flotante / mosaico |

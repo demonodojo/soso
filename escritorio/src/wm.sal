@@ -217,6 +217,15 @@ struct Estado
     bat_chk: Int
     bat_buf: Int
     bat_lanzado: Int
+    # Portapapeles (`wm_clip_cap` bytes de UTF-8) y selección con el ratón:
+    # panel que se está seleccionando (-1 ninguno), panel con la selección a
+    # la vista, y celda y hora del último clic para el doble clic.
+    clip: Int
+    clip_n: Int
+    sel_ix: Int
+    sel_vis: Int
+    sel_c: Int
+    sel_t: Int
 
 init Estado(evt_buf: Int, msg_buf: Int) ! alloc
     Estado(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -230,7 +239,8 @@ init Estado(evt_buf: Int, msg_buf: Int) ! alloc
            0, bytes_leak(bytes_new(wm_reg_max() * 32)), 0, 0, -1,
            0, 0, 0, 0, 0, bytes_leak(bytes_new(wm_geo_bytes())), 0,
            bytes_leak(bytes_new(wm_esp_bytes())), 65535, 1,
-           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_leak(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_leak(bytes_new(64)), -1, -100000, bytes_leak(bytes_new(64)), 0)
+           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_leak(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_leak(bytes_new(64)), -1, -100000, bytes_leak(bytes_new(64)), 0,
+           bytes_leak(bytes_new(wm_clip_cap())), 0, -1, -1, -1, 0)
 
 fn wm_escena_cap() -> Int
     160
@@ -4583,15 +4593,142 @@ fn wm_raton_mover(st: &mut Estado, x: Int, y: Int, botones: Int, sw: Int, sh: In
                 _rp = wm_pedir_repintar(st)
             elsif solo_geom == 0
                 _dn = wm_danar_ventana(st, dix)
+    if st.sel_ix >= 0
+        if (botones & 1) != 0
+            _sm = wm_sel_seguir(st, x, y)
     if dix < 0
         fi = st.focus
         if fi >= 0
             _r = wm_reenviar_raton_slot(st, fi, x, y, botones)
     0
 
+# ---- copiar y pegar --------------------------------------------------------------
+# En una terminal se selecciona arrastrando con el botón izquierdo (doble clic:
+# una palabra) y lo seleccionado se copia al soltar, como en X11; Ctrl+Mayús+C
+# lo vuelve a copiar. Ctrl+Mayús+V o el botón central pegan en la ventana con
+# foco: en una terminal se escribe en su PTY, y a un cliente le llega como
+# teclas, igual que si se tecleara. El portapapeles es del WM y dura lo que él.
+
+fn wm_clip_cap() -> Int
+    65536
+
+# Celda (`row * cols + col`) de la terminal del panel `p` bajo (x, y), llevada
+# al borde de la rejilla si el puntero está fuera.
+fn wm_term_celda(st: &mut Estado, p: Int, x: Int, y: Int) -> Int ! alloc
+    cols = st.tab.term_cols(p)
+    rows = st.tab.term_rows(p)
+    gw = max(wm_tab_gw(st, p), 1)
+    gh = max(wm_tab_gh(st, p), 1)
+    lx = x - st.tab.wx(p) - 4
+    ly = y - st.tab.wy(p) - wm_bar_h(st) - 4
+    col = 0
+    if lx > 0
+        col = min(lx / gw, cols - 1)
+    row = 0
+    if ly > 0
+        row = min(ly / gh, rows - 1)
+    row * cols + col
+
+# Quita la selección a la vista si es de otro panel (o de todos con -1).
+fn wm_sel_quitar_otra(st: &mut Estado, p: Int) -> Int ! alloc
+    v = st.sel_vis
+    if v >= 0
+        if v != p
+            if st.tab.slot_activo(v) != 0
+                if st.tab.tipo(v) == tab_tipo_term()
+                    _q = st.tab.term_sel_fijar(v, -1, -1)
+    st.sel_vis = p
+    0
+
+fn wm_sel_empezar(st: &mut Estado, p: Int, x: Int, y: Int) -> Int ! io, alloc
+    _q = wm_sel_quitar_otra(st, p)
+    c = wm_term_celda(st, p, x, y)
+    ahora = uptime_ms()
+    doble = 0
+    if st.sel_c == c
+        if ahora - st.sel_t < 400
+            doble = 1
+    if doble != 0
+        st.sel_t = 0
+        cols = st.tab.term_cols(p)
+        glen = cols * st.tab.term_rows(p) * celda_bytes()
+        _w = st.tab.term_sel_palabra(p, st.tab.shm_ptr(p), glen, c)
+        _cp = wm_sel_copiar(st, p)
+    else
+        st.sel_t = ahora
+        st.sel_c = c
+        _s = st.tab.term_sel_fijar(p, c, c)
+        st.sel_ix = p
+    0
+
+fn wm_sel_seguir(st: &mut Estado, x: Int, y: Int) -> Int ! alloc
+    p = st.sel_ix
+    if st.tab.slot_activo(p) != 0
+        c = wm_term_celda(st, p, x, y)
+        if c != st.tab.term_sel_b(p)
+            # El ancla es la celda del clic (`sel_c`).
+            _s = st.tab.term_sel_fijar(p, st.sel_c, c)
+    0
+
+fn wm_sel_soltar(st: &mut Estado) -> Int ! alloc
+    p = st.sel_ix
+    st.sel_ix = -1
+    if st.tab.slot_activo(p) != 0
+        _c = wm_sel_copiar(st, p)
+    0
+
+fn wm_sel_copiar(st: &mut Estado, p: Int) -> Int ! alloc
+    if st.tab.tipo(p) == tab_tipo_term()
+        if st.tab.term_sel_hay(p) != 0
+            cols = st.tab.term_cols(p)
+            glen = cols * st.tab.term_rows(p) * celda_bytes()
+            st.clip_n = st.tab.term_sel_texto(p, st.tab.shm_ptr(p), glen, st.clip, wm_clip_cap())
+    0
+
+# Ctrl+Mayús+C: copia la selección de la terminal con foco, si la tiene.
+fn wm_copiar_foco(st: &mut Estado) -> Int ! alloc
+    fi = st.focus
+    if fi >= 0
+        p = st.tab.grupo_panel_activo(fi)
+        if p == st.sel_vis
+            _c = wm_sel_copiar(st, p)
+    0
+
+fn wm_pegar(st: &mut Estado) -> Int ! io, alloc
+    fi = st.focus
+    n = st.clip_n
+    if fi >= 0
+        if n > 0
+            p = st.tab.grupo_panel_activo(fi)
+            clip = bytes_view_mem(st.clip, wm_clip_cap())
+            if st.tab.tipo(p) == tab_tipo_term()
+                # A trozos de un mensaje: un `write` por tecla serían 64 Ki
+                # llamadas para un portapapeles lleno.
+                fd = st.tab.fd(p)
+                msg = bytes_view_mem(st.msg_buf, msg_len())
+                o = 0
+                while o < n
+                    k = min(n - o, msg_len())
+                    j = 0
+                    while j < k
+                        _b = bytes_set_u8(msg, j, bytes_get_u8(clip, o + j))
+                        j = j + 1
+                    w = write_fd(fd, st.msg_buf, k)
+                    if w <= 0
+                        o = n
+                    o = o + k
+            else
+                o2 = 0
+                while o2 < n
+                    _t = wm_tecla_foco(st, bytes_get_u8(clip, o2))
+                    o2 = o2 + 1
+    0
+
 fn wm_raton_btn(st: &mut Estado, x: Int, y: Int, botones: Int, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! io, alloc
     _c = wm_cursor_actualizar(st, x, y, sw, sh)
     if botones == 0
+        if st.sel_ix >= 0
+            _sc = wm_sel_soltar(st)
         dix = st.drag_ix
         dk = st.drag_kind
         if dix >= 0
@@ -4714,7 +4851,14 @@ fn wm_raton_btn(st: &mut Estado, x: Int, y: Int, botones: Int, compos: Int, clen
                                 st.drag_oy = wy
                                 st.encaje = 0
                     else
-                        _r = wm_reenviar_raton_slot(st, i, x, y, botones)
+                        pa = st.tab.grupo_panel_activo(i)
+                        if st.tab.tipo(pa) == tab_tipo_term()
+                            if (botones & 1) != 0
+                                _se = wm_sel_empezar(st, pa, x, y)
+                            elsif (botones & 4) != 0
+                                _pm = wm_pegar(st)
+                        else
+                            _r = wm_reenviar_raton_slot(st, i, x, y, botones)
     0
 
 fn wm_reenviar_tecla(st: &mut Estado, key: Int, mods: Int) -> Int ! io, alloc
@@ -5076,7 +5220,8 @@ fn wm_tecla_es_q(key: Int) -> Int
 # Con Ctrl, el código de control que no es atajo del WM es de la ventana con
 # foco: Ctrl-C (3) interrumpe en la terminal, Ctrl-D, Ctrl-Z, Ctrl-U… Antes se
 # tragaban todos, y Ctrl-C además cerraba el escritorio entero. Atajos: Ctrl+Tab
-# (9) y Ctrl+Mayús+T (20); el zoom usa teclas imprimibles.
+# (9), Ctrl+Mayús+T (20), Ctrl+Mayús+C (3) y Ctrl+Mayús+V (22); el zoom usa
+# teclas imprimibles.
 fn wm_ctrl_para_foco(key: Int, mods: Int) -> Int
     if key <= 0
         0
@@ -5084,8 +5229,9 @@ fn wm_ctrl_para_foco(key: Int, mods: Int) -> Int
         0
     elsif key == 9
         0
-    elsif key == 20
-        if (mods & mod_shift()) != 0
+    elsif (mods & mod_shift()) != 0
+        # Ctrl+Mayús+T, +C y +V son del escritorio (pestaña, copiar, pegar).
+        if key == 20 || key == 3 || key == 22
             0
         else
             1
@@ -5166,6 +5312,11 @@ fn wm_input(st: &mut Estado, evt: Int, evt_len: Int, n: Int, compos: Int, clen: 
                             if (mods & mod_shift()) != 0
                                 if st.focus >= 0
                                     _np = wm_nueva_pestana(st, st.focus, compos, clen, sw, sh, stride, bpp, fmt)
+                        if (mods & mod_shift()) != 0
+                            if key == 3
+                                _cp = wm_copiar_foco(st)
+                            if key == 22
+                                _pg = wm_pegar(st)
                         zv = zoom_tecla(key, mods)
                         if zoom_sentido(zv) != zoom_sentido_nada()
                             _z = wm_zoom_aplicar(st, zv, compos, clen, sw, sh, stride, bpp, fmt)

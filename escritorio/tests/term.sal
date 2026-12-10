@@ -296,4 +296,53 @@ fn secuencias_edicion() -> Int ! alloc
             elsif cur_fila(&mut st) != 2
                 73
             else
-                0
+                seleccion()
+
+fn crlf(st: &mut Term, grid: Int, glen: Int, w: Int, h: Int) -> Int ! alloc
+    _r = st.feed_byte(grid, glen, w, h, 13)
+    st.feed_byte(grid, glen, w, h, 10)
+
+# Copiar: una fila sin los blancos del final, una línea partida por el salto
+# automático de una pieza, UTF-8, la palabra del doble clic y la selección que
+# sube con el scroll.
+fn seleccion() -> Int ! alloc
+    w = 6
+    h = 4
+    st = Term.new(w, h)
+    gb = term_capa(w, h)
+    g = bytes_ptr(gb)
+    l = w * h * celda_bytes()
+    db = bytes_new(64)
+    d = bytes_ptr(db)
+    _l = st.limpiar_pantalla(g, l, w, h)
+    _a = texto(&mut st, g, l, w, h, "ab")
+    _c1 = crlf(&mut st, g, l, w, h)
+    _b = texto(&mut st, g, l, w, h, "cdefghij")
+    _c2 = crlf(&mut st, g, l, w, h)
+    _n1 = st.feed_byte(g, l, w, h, 195)
+    _n2 = st.feed_byte(g, l, w, h, 177)
+    _s = st.sel_fijar(0, w * h - 1)
+    n = st.sel_texto(g, l, d, 64)
+    v = bytes_view_mem(d, 64)
+    if n != 14
+        80
+    elsif bytes_get_u8(v, 2) != 10 || bytes_get_u8(v, 3) != 99 || bytes_get_u8(v, 10) != 106 || bytes_get_u8(v, 11) != 10
+        81
+    elsif bytes_get_u8(v, 12) != 195 || bytes_get_u8(v, 13) != 177
+        82
+    else
+        _p = st.sel_palabra(g, l, w + 2)
+        if st.sel_texto(g, l, d, 64) != 6
+            83
+        else
+            # El cursor está en la última fila: un salto sube la pantalla y la
+            # selección (fila 1) pasa a la 0; con otro sale y desaparece.
+            _x = crlf(&mut st, g, l, w, h)
+            if st.sel_a != 0 || st.sel_b != w - 1
+                84
+            else
+                _z = crlf(&mut st, g, l, w, h)
+                if st.sel_hay() != 0
+                    85
+                else
+                    0

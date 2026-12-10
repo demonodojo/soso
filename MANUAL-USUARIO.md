@@ -1166,6 +1166,8 @@ Atajos habituales: **Alt+Intro** (terminal nueva), **Alt+Tab** (cambiar ventana)
 **Alt+Q** (cerrar), **Alt+T** (flotante / mosaico), **Alt+W** (abrir **soso-web** en ventana),
 **Alt+M** (salvapantallas del mono), **Alt+Mayús+E** (volver a consola).
 
+**Copiar y pegar en la terminal:** arrastra con el botón izquierdo para seleccionar texto (doble clic: una palabra). Lo seleccionado se copia al soltar el botón; **Ctrl+Mayús+C** lo vuelve a copiar. **Ctrl+Mayús+V**, o el botón central del ratón, pega en la ventana con foco: en una terminal, como si lo teclearas; en una aplicación, le llega como teclas. Una línea larga partida en varias filas se copia de una pieza. El portapapeles dura mientras el escritorio está abierto. Ctrl+C sin Mayús sigue interrumpiendo el programa de la terminal.
+
 **Pestañas:** una ventana puede tener varias pestañas. **Ctrl+Mayús+T** (o el botón «+») abre otra con la misma aplicación; **Ctrl+Tab / Ctrl+Mayús+Tab** y **Alt+1…9** cambian de pestaña; **Alt+Q** cierra la pestaña y **Alt+Mayús+Q** la ventana entera. Arrastra una pestaña para reordenarla; sácala de la barra para convertirla en ventana, y suéltala sobre la barra de otra ventana para unirla. **Alt+Mayús+D** saca la pestaña activa, **Alt+Mayús+H / L** la mueve a izquierda o derecha, y el clic derecho sobre una pestaña abre su menú (duplicar, sacar, cerrar otras, cerrar a la derecha, cerrar). 
 
 **Encajar ventanas:** arrastra una ventana por su barra de título contra el borde

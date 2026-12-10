@@ -905,6 +905,26 @@ method Tabla.term_pintar(&mut self, i: Int, grid: Int, glen: Int, cols: Int, row
     p = list_get(&mut self.ps, i)
     p.term.pintar(grid, glen, cols, rows, psf, psflen, gw, gh, tema, compos, clen, sw, sh, stride, bpp, fmt, ox, oy, force)
 
+method Tabla.term_sel_fijar(&mut self, i: Int, a: Int, b: Int) -> Int
+    p = list_get(&mut self.ps, i)
+    p.term.sel_fijar(a, b)
+
+method Tabla.term_sel_b(&mut self, i: Int) -> Int
+    p = list_get(&mut self.ps, i)
+    p.term.sel_b
+
+method Tabla.term_sel_hay(&mut self, i: Int) -> Int
+    p = list_get(&mut self.ps, i)
+    p.term.sel_hay()
+
+method Tabla.term_sel_palabra(&mut self, i: Int, grid: Int, glen: Int, c: Int) -> Int ! alloc
+    p = list_get(&mut self.ps, i)
+    p.term.sel_palabra(grid, glen, c)
+
+method Tabla.term_sel_texto(&mut self, i: Int, grid: Int, glen: Int, dst: Int, cap: Int) -> Int ! alloc
+    p = list_get(&mut self.ps, i)
+    p.term.sel_texto(grid, glen, dst, cap)
+
 method Tabla.term_redimensionar(&mut self, i: Int, ptr: Int, len: Int, ow: Int, oh: Int, nw: Int, nh: Int) -> Bytes ! alloc
     p = list_get(&mut self.ps, i)
     p.term.redimensionar(ptr, len, ow, oh, nw, nh)

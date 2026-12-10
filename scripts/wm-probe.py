@@ -18,6 +18,7 @@ Pasos (se ejecutan en orden):
     rclick:X,Y         mueve y pulsa el botón derecho
     dclick:X,Y         doble clic rápido (<400 ms entre pulsaciones)
     down:X,Y / up      pulsa / suelta el izquierdo (arrastrar: down, move, up)
+    mclick:X,Y         clic con el botón central
     wait:SEGUNDOS
     ssh:ORDEN          ejecuta una orden de sosh por SSH (preparar ficheros)
     shot:nombre        captura a DIR/nombre.png
@@ -138,7 +139,7 @@ def main():
                 mon.cmd("sendkey " + v, 0.3)
             elif k == "type":
                 teclear(v.replace("\\n", "\n"))
-            elif k in ("move", "click", "down", "dclick", "rclick"):
+            elif k in ("move", "click", "down", "dclick", "rclick", "mclick"):
                 x, y = (int(n) for n in v.split(","))
                 qmp.mover(x, y)
                 time.sleep(0.4)
@@ -146,6 +147,8 @@ def main():
                     qmp.boton(True); time.sleep(0.2); qmp.boton(False)
                 elif k == "rclick":
                     qmp.boton(True, "right"); time.sleep(0.2); qmp.boton(False, "right")
+                elif k == "mclick":
+                    qmp.boton(True, "middle"); time.sleep(0.2); qmp.boton(False, "middle")
                 elif k == "dclick":
                     for _ in range(2):
                         qmp.boton(True); time.sleep(0.08); qmp.boton(False); time.sleep(0.08)

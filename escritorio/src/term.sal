@@ -88,6 +88,11 @@ struct Term
     alt: Bytes
     alt_activo: Int
     alt_cursor: Int
+    # Selección del ratón: celdas `row * cols + col` de los dos extremos,
+    # inclusivos y en cualquier orden; `sel_a < 0` = no hay. Se pinta en
+    # inverso y sube con el texto cuando la pantalla hace scroll.
+    sel_a: Int
+    sel_b: Int
 
 init Term(cols: Int, rows: Int) ! alloc
     csi = list_new[Int]()
@@ -101,7 +106,7 @@ init Term(cols: Int, rows: Int) ! alloc
          csi, utf8_inicio(), -1, hist, cols, term_hist_cap(), 0, 0, 0,
          bytes_ceros(max(rows, 1)), bytes_ceros(term_hist_cap()),
          0, 0, 0, 0, -1, -1, col_default_fg(), col_default_bg(), 0, 0,
-         bytes_new(32), 0, bytes_new(8), 0, 0)
+         bytes_new(32), 0, bytes_new(8), 0, 0, -1, -1)
 
 method Term.csi_param(&self, i: Int) -> Int
     list_get(&self.csi, i)
@@ -332,6 +337,15 @@ method Term.hist_push(&mut self, ptr: Int, len: Int, w: Int, row: Int) -> Int ! 
 
 method Term.scroll(&mut self, ptr: Int, len: Int, w: Int, h: Int) -> Int ! alloc
     _h = self.hist_push(ptr, len, w, 0)
+    if self.sel_a >= 0
+        self.sel_a = self.sel_a - w
+        self.sel_b = self.sel_b - w
+        if max(self.sel_a, self.sel_b) < 0
+            self.sel_a = -1
+            self.sel_b = -1
+        else
+            self.sel_a = max(self.sel_a, 0)
+            self.sel_b = max(self.sel_b, 0)
     row = 1
     while row < h
         _cp = term_fila_mover(ptr, len, w, row - 1, row)
@@ -392,6 +406,8 @@ fn term_fila_largo(dir: Int, w: Int) -> Int ! alloc
 # pasa al historial; al ensanchar o crecer vuelve de él. El cursor sigue en el
 # mismo carácter. Las filas en blanco por debajo del cursor no se conservan.
 method Term.redimensionar(&mut self, ptr: Int, len: Int, ow: Int, oh: Int, nw0: Int, nh0: Int) -> Bytes ! alloc
+    self.sel_a = -1
+    self.sel_b = -1
     nw = max(nw0, 1)
     nh = max(nh0, 1)
     cb = celda_bytes()
@@ -1097,6 +1113,11 @@ method Term.pintar(&mut self, grid: Int, glen: Int, cols: Int, rows: Int, psf: I
                 fg = term_leer_fg(grid, glen, cols, col, row)
                 bg_i = term_leer_bg(grid, glen, cols, col, row)
                 at = term_leer_attr(grid, glen, cols, col, row)
+                if self.sel_contiene(row * cols + col) != 0
+                    if (at & attr_inv()) != 0
+                        at = at - attr_inv()
+                    else
+                        at = at + attr_inv()
                 # Negrita = color brillante, como los terminales de 16 colores.
                 if (at & attr_bold()) != 0 && fg < 8
                     fg = fg + 8
@@ -1143,6 +1164,140 @@ method Term.pintar(&mut self, grid: Int, glen: Int, cols: Int, rows: Int, psf: I
         cy = oy + cr * gh
         _c = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, cx, cy, cx + 2, cy + gh, tema_term_cursor(tema))
     0
+
+# ---- selección y portapapeles -------------------------------------------------
+
+# Hay selección visible: dos extremos distintos (un clic sin arrastrar no selecciona).
+method Term.sel_hay(&self) -> Int
+    if self.sel_a >= 0 && self.sel_b >= 0 && self.sel_a != self.sel_b
+        1
+    else
+        0
+
+method Term.sel_contiene(&self, c: Int) -> Int
+    if self.sel_hay() != 0
+        if c >= min(self.sel_a, self.sel_b) && c <= max(self.sel_a, self.sel_b)
+            1
+        else
+            0
+    else
+        0
+
+# Marca para repintar las filas de las celdas `c0..=c1` (cualquier orden).
+method Term.marcar_celdas(&mut self, c0: Int, c1: Int) -> Int
+    if c0 >= 0 && c1 >= 0 && self.cols > 0
+        r = min(c0, c1) / self.cols
+        r1 = min(max(c0, c1) / self.cols, self.rows - 1)
+        while r <= r1
+            _m = self.marcar_fila(r)
+            r = r + 1
+    0
+
+# Cambia la selección y marca las filas que cambian de aspecto.
+method Term.sel_fijar(&mut self, a: Int, b: Int) -> Int
+    if self.sel_hay() != 0
+        _v = self.marcar_celdas(self.sel_a, self.sel_b)
+    self.sel_a = a
+    self.sel_b = b
+    if self.sel_hay() != 0
+        _n = self.marcar_celdas(a, b)
+    0
+
+fn term_es_blanco(cp: Int) -> Int
+    if cp == 32
+        1
+    elsif cp == 0
+        1
+    else
+        0
+
+# La palabra (sin espacios) que contiene la celda `c`, para el doble clic.
+method Term.sel_palabra(&mut self, grid: Int, glen: Int, c: Int) -> Int ! alloc
+    w = self.cols
+    if w > 0 && c >= 0 && c < w * self.rows
+        row = c / w
+        col = c % w
+        if term_es_blanco(term_leer_cp(grid, glen, w, col, row)) == 0
+            a = col
+            while a > 0 && term_es_blanco(term_leer_cp(grid, glen, w, a - 1, row)) == 0
+                a = a - 1
+            b = col
+            while b + 1 < w && term_es_blanco(term_leer_cp(grid, glen, w, b + 1, row)) == 0
+                b = b + 1
+            # Una letra suelta (a == b) no cuenta como selección.
+            _s = self.sel_fijar(row * w + a, row * w + b)
+    0
+
+# Escribe `cp` en UTF-8 en `b` desde `o` si cabe; devuelve la posición nueva.
+fn utf8_poner(dst: Int, o: Int, cap: Int, cp: Int) -> Int ! alloc
+    b = bytes_view_mem(dst, cap)
+    if cp < 128
+        if o + 1 <= cap
+            _a = bytes_set_u8(b, o, u8(cp))
+            o + 1
+        else
+            o
+    elsif cp < 2048
+        if o + 2 <= cap
+            _b0 = bytes_set_u8(b, o, u8(192 + (cp >> 6)))
+            _b1 = bytes_set_u8(b, o + 1, u8(128 + (cp & 63)))
+            o + 2
+        else
+            o
+    elsif cp < 65536
+        if o + 3 <= cap
+            _c0 = bytes_set_u8(b, o, u8(224 + (cp >> 12)))
+            _c1 = bytes_set_u8(b, o + 1, u8(128 + ((cp >> 6) & 63)))
+            _c2 = bytes_set_u8(b, o + 2, u8(128 + (cp & 63)))
+            o + 3
+        else
+            o
+    elsif o + 4 <= cap
+        _d0 = bytes_set_u8(b, o, u8(240 + (cp >> 18)))
+        _d1 = bytes_set_u8(b, o + 1, u8(128 + ((cp >> 12) & 63)))
+        _d2 = bytes_set_u8(b, o + 2, u8(128 + ((cp >> 6) & 63)))
+        _d3 = bytes_set_u8(b, o + 3, u8(128 + (cp & 63)))
+        o + 4
+    else
+        o
+
+# El texto seleccionado en UTF-8, en `dst` (hasta `cap` bytes); devuelve su
+# longitud. Una fila acaba en salto de línea y sin los blancos del final,
+# salvo que siga en la de abajo por un salto automático (`cont`): así una
+# línea larga se copia entera y de una pieza, como en xterm.
+method Term.sel_texto(&mut self, grid: Int, glen: Int, dst: Int, cap: Int) -> Int ! alloc
+    o = 0
+    w = self.cols
+    if self.sel_hay() != 0 && w > 0
+        lo = min(self.sel_a, self.sel_b)
+        hi = min(max(self.sel_a, self.sel_b), w * self.rows - 1)
+        r1 = hi / w
+        row = lo / w
+        while row <= r1
+            c0 = 0
+            if row == lo / w
+                c0 = lo % w
+            c1 = w - 1
+            if row == r1
+                c1 = hi % w
+            sigue = 0
+            if row < r1 && self.cont_de(row + 1) != 0
+                sigue = 1
+            fin = c1
+            if sigue == 0
+                while fin >= c0 && term_es_blanco(term_leer_cp(grid, glen, w, fin, row)) != 0
+                    fin = fin - 1
+            col = c0
+            while col <= fin
+                cp = term_leer_cp(grid, glen, w, col, row)
+                if cp == 0
+                    cp = 32
+                o = utf8_poner(dst, o, cap, cp)
+                col = col + 1
+            if row < r1 && sigue == 0
+                o = utf8_poner(dst, o, cap, 10)
+            row = row + 1
+    o
 
 fn term_limpiar(ptr: Int, len: Int, w: Int, h: Int) -> Int ! alloc
     st = Term.new(w, h)
