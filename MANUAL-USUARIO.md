@@ -1589,6 +1589,8 @@ socker logs servidor                # salida de un contenedor lanzado con -d
 socker ps [demo]                    # procesos: todos (sin nombre) o solo los del contenedor
 socker parar servidor               # SIGTERM al grupo (con --forzar, SIGKILL)
 socker borrar demo                  # se niega si hay algo en marcha, salvo --forzar
+socker imagen instalar /tmp/mi-img  # publica la imagen en /var/imagenes/mi-img
+socker run --imagen mi-img demo -- echo hola  # con capa compartida de solo lectura
 ```
 
 Opciones de `run`/`crear`: `--base minima` (por defecto: la shell y las
@@ -1596,6 +1598,17 @@ coreutils copiadas de `/bin`) o `--base vacia` (árbol vacío, para llenarlo
 desde fuera copiando a `/var/contenedores/<nombre>/rootfs`); `--env CLAVE=VALOR`
 (repetible) y `--cwd DIR`. Dentro, `SOCKER=<nombre>` está en el entorno y
 `/etc/socker` dice el nombre.
+
+Imágenes (C2): `socker imagen instalar <árbol>` copia ese directorio a
+`/var/imagenes/<nombre>` y `socker run --imagen <capa>` (repetible) pone ese
+árbol **debajo** de la raíz escribible del contenedor «en solo lectura». La
+imagen se comparte entre contenedores sin copiarla: lo que se escribe dentro
+aterriza en la capa de escritura de cada contenedor (la primera escritura
+sobre un fichero de la imagen hace una copia al escribir), y borrar un
+fichero de la imagen solo lo oculta dentro de ese contenedor, sin tocar la
+imagen. Con `--imagen`, la capa de escritura nace vacía salvo que se pase
+además `--base`. `socker borrar` borra solo la capa de escritura, nunca la
+imagen compartida.
 
 Límites (C1): `--mem MiB` pone un tope de memoria al contenedor — al
 superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.

@@ -10,6 +10,7 @@
 
 pub mod addrspace;
 pub mod argv;
+pub mod capas;
 pub mod cerrojo;
 pub mod elf;
 pub mod espera;
@@ -347,6 +348,11 @@ pub struct Process {
     /// Toda ruta de usuario pasa por `path::abs_path_raiz`, que la antepone.
     /// Se hereda en `spawn` y en los hilos; sólo `spawn_io` con raíz la cambia.
     pub raiz: String,
+    /// Capas de solo lectura bajo `raiz` (socker C2), de abajo arriba: rutas
+    /// reales normalizadas, sin `/` final. Vacía = sin capas (como en C0/C1,
+    /// la raíz es el único árbol). Las comparte quien las hereda; la capa de
+    /// escritura sigue siendo `raiz`. Ver `capas.rs`.
+    pub capas: Vec<String>,
     /// Contenedor al que pertenece el proceso (socker C1): 0 = sistema.
     /// Lo asigna el primer proceso lanzado con raíz nueva (`spawn_io` con
     /// `raiz`): es el pid real de ese proceso, y de ahí se hereda en spawn
@@ -1636,7 +1642,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0)
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, &[])
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1662,6 +1668,7 @@ pub fn spawn_console_io_cwd(
     raiz_pedida: Option<&str>,
     mem_tope_paginas: u64,
     cpu_pct: u64,
+    capas_pedidas: &[String],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
     let total_argv: usize = argv.iter().map(|s| s.len()).sum();
@@ -1672,7 +1679,7 @@ pub fn spawn_console_io_cwd(
     }
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre) = {
+    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre) = {
         let procs = PROCS.lock();
         procs
             .iter()
@@ -1683,13 +1690,22 @@ pub fn spawn_console_io_cwd(
                     env,
                     p.cwd.clone(),
                     p.raiz.clone(),
+                    p.capas.clone(),
                     p.contenedor,
                     p.pid_vista,
                     p.mem_tope_paginas,
                     p.cpu_pct,
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), 0, 0, 0, 0))
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0))
+    };
+    // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
+    // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
+    // Sin raíz ni capas, la lista queda vacía y todo sigue como en C0/C1.
+    let capas: Vec<String> = if raiz_pedida.is_some() {
+        capas_pedidas.to_vec()
+    } else {
+        capas_padre.clone()
     };
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
@@ -1725,14 +1741,23 @@ pub fn spawn_console_io_cwd(
         String::from(path)
     } else {
         // rustc pide el enlazador por nombre (`wild-soso`), no por ruta.
-        buscar_en_path(path, &env_block, &raiz)?
+        buscar_en_path(path, &env_block, &raiz, &capas)?
     };
     // El ejecutable es una ruta virtual del hijo: dentro de un contenedor se
-    // busca en su árbol, nunca en el del sistema.
+    // busca en su árbol por capas (escritura, luego de arriba abajo), nunca
+    // en el del sistema.
+    let virtual_ejecutable = if raiz.is_empty() {
+        ejecutable.clone()
+    } else {
+        path::abs_path(&"/", &ejecutable)?
+    };
     let ejecutable = if raiz.is_empty() {
         ejecutable
-    } else {
+    } else if capas.is_empty() {
         path::abs_path_raiz(&raiz, "/", &ejecutable)?
+    } else {
+        let (real, _) = capas::buscar(&raiz, &capas, &virtual_ejecutable)?;
+        real
     };
     // Resolver el ELF antes de mover fds del padre: un ENOENT no debe
     // vaciar stdin de sosh (Linux copia la tabla; el exec fallido no la toca).
@@ -1757,7 +1782,13 @@ pub fn spawn_console_io_cwd(
             // una ruta relativa se resuelve contra el cwd del **padre**, que es
             // lo que espera quien llama.
             let abs = path::abs_path(base_cwd, p)?;
-            let real = path::abs_path_raiz(&raiz, "/", &abs)?;
+            let real = if capas.is_empty() {
+                path::abs_path_raiz(&raiz, "/", &abs)?
+            } else if raiz.is_empty() {
+                abs.clone()
+            } else {
+                capas::buscar(&raiz, &capas, &abs).map(|(r, _)| r)?
+            };
             let ino = crate::vfs::resolve(&real).map_err(|_| -abi::ENOENT)?;
             let st = crate::vfs::stat_inode(ino).map_err(|_| -abi::ENOENT)?;
             if st.file_type != sosofs::layout::FT_DIR {
@@ -1866,6 +1897,7 @@ pub fn spawn_console_io_cwd(
         console,
         cwd,
         raiz,
+        capas,
         contenedor,
         pid_vista,
         mem_tope_paginas: mem_tope,
@@ -1900,7 +1932,7 @@ pub fn spawn_console_io_cwd(
 /// Un nombre sin `/` se busca en `PATH` del entorno que heredará el hijo.
 ///
 /// Devuelve la ruta **virtual**; la comprobación se hace en la real (`raiz`).
-fn buscar_en_path(name: &str, env: &str, raiz: &str) -> Result<String, i64> {
+fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String]) -> Result<String, i64> {
     let path_var = env
         .split('\n')
         .find_map(|linea| linea.strip_prefix("PATH="))
@@ -1917,8 +1949,12 @@ fn buscar_en_path(name: &str, env: &str, raiz: &str) -> Result<String, i64> {
             candidato.push('/');
         }
         candidato.push_str(name);
-        let existe = if raiz.is_empty() {
+        let existe = if raiz.is_empty() && capas.is_empty() {
             crate::vfs::resolve(&candidato).is_ok()
+        } else if !capas.is_empty() {
+            path::abs_path(&"/", &candidato)
+                .map(|v| capas::buscar(raiz, capas, &v).is_ok())
+                .unwrap_or(false)
         } else {
             path::abs_path_raiz(raiz, "/", &candidato)
                 .map(|real| crate::vfs::resolve(&real).is_ok())
@@ -1942,13 +1978,14 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, contenedor, pid_vista, mem_tope, cpu, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
             p.console,
             p.cwd.clone(),
             p.raiz.clone(),
+            p.capas.clone(),
             p.contenedor,
             p.pid_vista,
             p.mem_tope_paginas,
@@ -1999,6 +2036,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             console,
             cwd,
             raiz,
+            capas,
             contenedor,
             pid_vista: vista,
             mem_tope_paginas: mem_tope,

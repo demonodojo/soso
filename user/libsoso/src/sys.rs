@@ -350,6 +350,32 @@ pub fn spawn_io_raiz_topes(
     )
 }
 
+/// Como [`spawn_io_raiz_topes`], con capas de solo lectura C2: el argumento
+/// de raíz viaja como bloque multilínea `raiz\ncapa…` (escritura en la
+/// primera línea, capas de abajo arriba en las siguientes). Un cliente sin
+/// capas pasa una sola línea y el kernel no ve diferencia. Sin raíz nueva
+/// (`raiz` vacía) se heredan — y este bloque se ignora igual que la raíz.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_io_raiz_topes_capas(
+    path: &str,
+    argv: &[&str],
+    env: &[&str],
+    fds: [u64; 4],
+    cwd: &str,
+    raiz: &str,
+    capas: &[&str],
+    mem_tope_paginas: u64,
+    cpu_pct: u64,
+) -> i64 {
+    use alloc::string::String;
+    let mut bloque = String::from(raiz);
+    for c in capas {
+        bloque.push('\n');
+        bloque.push_str(c);
+    }
+    spawn_io_raiz_topes(path, argv, env, fds, cwd, &bloque, mem_tope_paginas, cpu_pct)
+}
+
 pub fn pipe() -> Result<(u64, u64), i64> {
     let v = syscall1(abi::SYS_PIPE, 0);
     if v < 0 {

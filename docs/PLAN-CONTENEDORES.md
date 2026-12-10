@@ -1,9 +1,6 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-10): **C0 y C1 implementadas y aceptadas en invitado** (raíz
-por proceso, topes de memoria/CPU, vista de PIDs y ciclo de vida en el kernel;
-`crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`).
-C2 sin empezar. El nombre del producto es **socker**
+Estado (2026-12-10): **C0, C1 y C2 implementadas y aceptadas en invitado** (raíz por proceso, topes de memoria/CPU, vista de PIDs, ciclo de vida y capas de solo lectura con copy-up/whiteouts en el kernel; `crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`). El nombre del producto es **socker**
 (antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
@@ -52,7 +49,7 @@ Lo que ya está y se reutiliza tal cual:
 | No hay manifiesto ni layout de contenedor | — | **C0** |
 | Sin tope de memoria ni cuota de CPU | `AddrSpace` gana contador `paginas`; el tope vive por `Process`/grupo. CPU: ventana 1000 ms, el planificador salta al que agota su presupuesto | **C1 hecha** |
 | PIDs globales | `Process.contenedor` + `pid_vista`; `getpid`, `waitpid`, `kill`, `pslist` y `SYS_TCP_PEER_PID` traducen vista↔real; fuera del contenedor → `ESRCH` | **C1 hecha** |
-| Sin tabla de montajes ni capas | `kernel/src/fs.rs` monta un sosofs (raíz) y un sosomfs (`/models`) fijos; `vfs.rs` los enruta por bit alto del inodo | **C2** |
+| Sin tabla de montajes ni capas | `kernel/src/fs.rs` monta un sosofs (raíz) y un sosomfs (`/models`) fijos; `vfs.rs` los enruta por bit alto del inodo; las capas viven en `kernel/src/task/capas.rs` y son por proceso | **C2 hecha** |
 | Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; puertos y loopback globales | Fuera de alcance (§7) |
 | Sin uid/gid, capabilities ni seccomp | monousuario | Fuera de alcance (§7) |
 | Sin cuota de disco | el árbol del contenedor vive en el mismo sosofs que el sistema | Limitación declarada en C1 |
@@ -158,29 +155,39 @@ sólo los suyos. Aceptada en QEMU (`--guest sys --only socker`: `vista de pids`,
    sistema; contar lo que ocupa es un recorrido bajo demanda (lo que ya hace
    `soso-pkg listar`), no un límite duro.
 
-### C2 — imágenes y capas
+### C2 — imágenes y capas ✅ hecha (2026-12-10)
 
 Objetivo: una imagen base compartida por N contenedores sin copiarla N veces,
-con las escrituras de cada uno aisladas.
+con las escrituras de cada uno aisladas. Aceptada en QEMU (`--guest sys --only
+socker`: paso `socker: capas` en verde; ver §6).
+
+Hecho, distinto a lo propuesto en dos puntos:
 
 1. **Formato `SOCKER v2`**: `contenedor.txt` gana `capa=<dir>` repetible, en
-   orden de abajo arriba. Las capas son directorios con el mismo layout que un
-   pack (`bin/`, `share/`, `etc/`). `v1` (C0) sigue leyéndose: sin `capa=`, la
-   raíz es un solo directorio.
-2. **Resolución por capas** en `kernel/src/vfs.rs`: para una ruta virtual, se
-   prueba de la capa de arriba abajo y gana la primera que la tenga; los
-   directorios que existen en varias se fusionan en `getdents`, con la de arriba
-   tapando a la de abajo por nombre.
+   orden de abajo arriba, validada en `socker_core::capa_valida` (absoluta,
+   normalizada, sin barra final). `v1` (C0/C1) sigue leyéndose y escribiéndose
+   cuando no hay capas, byte a byte.
+2. **Resolución por capas en `kernel/src/task/capas.rs`**, no en `vfs.rs`
+   (`vfs.rs` enruta por inodo sosofs/sosomfs sin saber de procesos):
+   `Process.capas: Vec<String>` heredable; se prueba escritura → capas de
+   arriba abajo y gana la primera; `getdents` fusiona con la de arriba
+   tapando por nombre. El transporte al kernel va codificado en el argumento
+   de raíz ya existente de `SYS_SPAWN_IO` (escritura en la línea 1, capas en
+   las siguientes; `spawn_io_raiz_topes_capas` en libsoso), sin registro
+   nuevo: un cliente viejo pasa una sola línea y no ve diferencia.
 3. **Copy-up al escribir**: la primera escritura sobre un fichero de una capa
-   inferior lo copia al directorio de escritura del contenedor antes de
-   modificarlo. El binario en marcha no se rompe porque `vfs.rs` ya conserva el
-   contenido de un ELF en uso cuando su inodo se reemplaza (`EN_USO`).
+   inferior lo copia a la capa de escritura (creando los directorios
+   intermedios); la capa compartida no se toca.
 4. **Borrado en capas**: `unlink` de un fichero de capa inferior no puede
-   borrarlo (la capa es compartida); se anota en `.socker-ocultos` dentro de la
-   capa de escritura y la resolución lo salta.
-5. **Publicar imágenes**: `socker imagen instalar <fuente>` acepta un
-   directorio o un `.pack`, y `cargo xtask` puede empaquetar una capa base igual
-   que hoy empaqueta `soso-pkg` (misma receta, otro manifiesto).
+   borrarlo (la capa es compartida); se anota `.socker-ocultos/.w-<nombre>`
+   dentro de la capa de escritura y la resolución lo salta. El directorio no
+   se enseña en los listados.
+5. **Publicar imágenes**: `socker imagen instalar <fuente>` copia un árbol
+   (directorio) a `/var/imagenes/<nombre>`; `--imagen <capa>` (repetible, o el
+   nombre corto de una imagen allí instalada) la pone de solo lectura debajo
+   de la raíz escribible. Con imagen, la raíz de escritura nace vacía salvo
+   `--base` explícita: dedup real, sin copiar `/bin` encima. `borrar` solo
+   toca la capa de escritura, nunca la imagen.
 
 **No se hace en C2:** imagen por contenedor en un sosofs propio con tabla de
 montajes. Sería el camino «duro» (dispositivo de bloques respaldado por fichero
@@ -192,9 +199,10 @@ aislamiento a nivel de bloque o cuotas por contenedor.
 Implementado en C0 (cada orden acepta también su nombre de Docker):
 
 ```text
-socker ejecutar|run [-d] [--base minima|vacia] [--env K=V]... [--cwd DIR]
+socker ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--env K=V]... [--cwd DIR]
                     [--mem MiB] [--cpu PCT] <nombre> [--] [programa args...]
-socker crear|create [--base minima|vacia] [--mem MiB] [--cpu PCT] <nombre>
+socker crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] <nombre>
+socker imagen instalar <fuente>
 socker ls|ps [<nombre>]
 socker parar|stop [--forzar] <nombre>
 socker logs <nombre>
@@ -202,8 +210,8 @@ socker borrar|rm [--forzar] <nombre>
 ```
 
 Hecho en C1: `--mem MiB`, `--cpu PCT` y `socker ps <nombre>` (procesos del
-contenedor por descendencia `ppid`). Previsto para C2: `logs -f`, `--imagen`
-y `socker imagen …`.
+contenedor por descendencia `ppid`). Hecho en C2: `--imagen CAPA...` y
+`socker imagen instalar <fuente>`. Pendiente: `logs -f`.
 
 - `ejecutar` **crea si no existe** (como `docker run`). Si existe, reutiliza
   raíz y manifiesto; pedir otra `--base` es un error (125).
@@ -240,7 +248,7 @@ claves desconocidas se ignoran, para que un manifiesto de C1/C2 no rompa un
 socker de C0):
 
 ```text
-SOCKER v1
+SOCKER v1                        # v2 si hay capa= (C2)
 nombre=demo
 base=minima
 comando=/bin/sosh
@@ -249,6 +257,7 @@ env=HOME=/            # repetible
 env=PATH=/bin:/sbin
 mem_mib=256           # C1
 cpu_pct=50            # C1
+capa=/var/imagenes/base   # C2, repetible, abajo→arriba
 ```
 
 ## 6. Criterios de aceptación
@@ -288,18 +297,19 @@ Binario de prueba: `user/socker-prueba` (`vista`/`mem`/`cpu`/`nieto`/`hijo`/
 - `socker: parar mata el grupo`: `socker-prueba nieto` dentro deja un hijo
   dormido; `socker parar` lo mata a él y a su grupo, sin tocar la shell.
 
-**C2 — invitado**
+**C2 — invitado ✅** (`cargo xtask test -- --guest sys --only socker`)
 
-- `socker: capas compartidas`: dos contenedores de la misma imagen; escribir
-  en uno no se ve en el otro; la capa base no cambia de tamaño.
-- `socker: copy-up`: modificar `/bin/sosh` dentro de un contenedor no cambia
-  `/bin/sosh` del host ni el del otro contenedor.
-- `socker: borrado en capa`: `rm` de un fichero de la base dentro de un
-  contenedor → no existe ahí, sigue existiendo en la base.
-- Medición de deduplicación: dos contenedores de una base de N MiB ocupan
-  «N + escrituras», no «2·N». Se mide con `find` + `stat` sobre la capa de
-  escritura de cada uno (sólo debe tener lo escrito) y con los bloques usados
-  del volumen antes y después (no hay `du`; el dato se toma del host).
+Paso único `socker: capas` (`socker-prueba capas` dentro): dos contenedores
+de la misma imagen (`/var/imagenes/img-base` con `bin/sosh`, `bin/cat`,
+`bin/socker-prueba`, `base.txt`, `borrable.txt`).
+
+- Copy-up: el primero sobrescribe `/base.txt` (`editado`) y el segundo sigue
+  viendo `desde-la-capa`; el host tampoco ve el cambio.
+- Borrado en capa: `rm /borrable.txt` dentro deja whiteout (`.socker-ocultos/`
+  en la escritura); `stat` da `ENOENT` ahí y la imagen conserva el original.
+- Dedup real: con imagen la escritura nace sin `/bin` propio (sin
+  `bin/sosh` en `rootfs/`); solo contiene lo escrito y el whiteout.
+- Listado fusionado: `/` no enseña `.socker-ocultos` ni el borrado.
 
 ## 7. Fuera de alcance
 
@@ -353,7 +363,9 @@ Se listan para no prometerlas por omisión:
    `borrar`.
 3. C0 aceptación en QEMU y entrada en [`MANUAL-USUARIO.md`](../MANUAL-USUARIO.md).
 4. ~~C1 (límites y PIDs)~~ ✅ hecha y aceptada en invitado (2026-12-10).
-   Siguiente: C2 (capas): manifiesto `SOCKER v2` con `capa=`, resolución por
-   capas en `vfs.rs`, copy-up al escribir y borrado por `.socker-ocultos`.
+5. ~~C2 (capas)~~ ✅ hecha y aceptada en invitado (2026-12-10): manifiesto
+   `SOCKER v2` con `capa=`, resolución en `kernel/src/task/capas.rs`,
+   copy-up y whiteouts en `.socker-ocultos`, `--imagen` e `imagen instalar`.
+   Siguiente: decidir si se sigue con red propia o se cierra socker aquí.
 5. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
    aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.

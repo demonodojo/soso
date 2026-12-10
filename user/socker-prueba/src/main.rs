@@ -12,6 +12,11 @@
 //! - `nieto`: lanza un hijo que duerme 60 s (para `parar` por grupo) y
 //!   duerme a su vez; si el nieto muere con el grupo, `socker parar`
 //!   deja el árbol entero muerto.
+//! - `capas`: prueba C2 dentro del contenedor con imagen. Lee
+//!   `/base.txt` (de la capa), escribe `editado` encima (copy-up), borra
+//!   `/borrable.txt` (whiteout) y lista `/`. El llamante comprueba desde
+//!   fuera que la capa y el host quedan intactos y que la capa de
+//!   escritura es pequeña.
 
 #![no_std]
 #![no_main]
@@ -31,6 +36,7 @@ fn main(args: &[String]) -> u8 {
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
         "nieto" => nieto(),
+        "capas" => capas(),
         "hijo" => 7,
         "duerme" => {
             sys::sleep_ms(60_000);
@@ -169,6 +175,77 @@ fn cpu(ms: u64) -> u8 {
     }
     println!("CPU vueltas={vueltas} x={x}");
     0
+}
+
+fn capas() -> u8 {
+    let mut fallo = 0u8;
+    let leer = |ruta: &str| -> String {
+        let fd = sys::open(ruta, abi::O_RDONLY);
+        if fd < 0 {
+            return alloc::format!("ERR{fd}");
+        }
+        let mut out = String::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = sys::read(fd as u64, &mut buf);
+            if n <= 0 {
+                break;
+            }
+            out.push_str(core::str::from_utf8(&buf[..n as usize]).unwrap_or(""));
+        }
+        let _ = sys::close(fd as u64);
+        out
+    };
+    println!("CAPAS base={}", leer("/base.txt"));
+    println!("CAPAS bin-sosh-existe={}", {
+        let mut st = abi::Stat::default();
+        if sys::stat("/bin/sosh", &mut st) >= 0 { 1 } else { 0 }
+    });
+    // Copy-up: escribir /base.txt crea la copia en la capa de escritura.
+    let fd = sys::open("/base.txt", abi::O_WRONLY | abi::O_TRUNC);
+    if fd < 0 {
+        println!("CAPAS_FALLO abrir-base={fd}");
+        fallo = 1;
+    } else {
+        let _ = sys::write_all(fd as u64, b"editado\n");
+        let _ = sys::close(fd as u64);
+        println!("CAPAS tras-copyup={}", leer("/base.txt"));
+    }
+    // Whiteout: borrar un fichero que solo vive en la capa.
+    let r = sys::unlink("/borrable.txt");
+    println!("CAPAS rm-borrable={r}");
+    let mut st = abi::Stat::default();
+    let r2 = sys::stat("/borrable.txt", &mut st);
+    println!("CAPAS stat-borrable={r2}");
+    if r2 >= 0 {
+        println!("CAPAS_FALLO borrable-visible");
+        fallo = 1;
+    }
+    // Listado fusionado: sin .socker-ocultos ni borrable.txt.
+    let fd = sys::open("/", abi::O_RDONLY);
+    let mut vistos_ocultos = false;
+    let mut vistos_borrable = false;
+    if fd >= 0 {
+        let mut ents = [abi::Dirent::default(); 32];
+        loop {
+            let n = sys::getdents(fd as u64, &mut ents);
+            if n <= 0 { break; }
+            let cuantas = (n as usize / abi::DIRENT_SIZE).min(ents.len());
+            for e in &ents[..cuantas] {
+                let nombre = libsoso::str_hasta_nul(e.name_bytes());
+                if nombre == ".socker-ocultos" { vistos_ocultos = true; }
+                if nombre == "borrable.txt" { vistos_borrable = true; }
+            }
+        }
+        let _ = sys::close(fd as u64);
+    }
+    println!("CAPAS ls-ocultos={vistos_ocultos} borrable={vistos_borrable}");
+    if vistos_ocultos || vistos_borrable {
+        println!("CAPAS_FALLO listado");
+        fallo = 1;
+    }
+    if fallo == 0 { println!("CAPAS_OK"); }
+    fallo
 }
 
 /// Duerme 60 s tras lanzar un hijo que también duerme: `socker parar` debe

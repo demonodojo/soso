@@ -1,7 +1,8 @@
 //! socker: contenedores de soso (`docs/PLAN-CONTENEDORES.md`).
 //!
-//! Reglas puras, sin E/S: manifiesto `SOCKER v1`, nombres válidos y el layout
-//! en disco. Compartido entre `/bin/socker` (invitado) y las pruebas de host.
+//! Reglas puras, sin E/S: manifiesto `SOCKER v1` (C0/C1) y `SOCKER v2` (C2,
+//! con `capa=`), nombres válidos y el layout en disco. Compartido entre
+//! `/bin/socker` (invitado) y las pruebas de host.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -11,10 +12,15 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// Primera línea del manifiesto.
+/// Primera línea del manifiesto v1 (C0/C1, sin capas).
 pub const MAGIC: &str = "SOCKER v1";
+/// Primera línea del manifiesto v2 (C2): añade `capa=` repetible. Se lee
+/// también v1 (sin capas) para no romper contenedores ya creados.
+pub const MAGIC2: &str = "SOCKER v2";
 /// Donde viven los contenedores: uno por subdirectorio.
 pub const DIR_CONTENEDORES: &str = "/var/contenedores";
+/// Donde viven las imágenes C2: árboles de solo lectura compartidos.
+pub const DIR_IMAGENES: &str = "/var/imagenes";
 /// Código de salida de los errores del propio socker (como `docker run`): no
 /// se confunde con el de un programa de dentro, que va de 0 a 255 pero en la
 /// práctica usa 0, 1, 2, 127 y 128+señal.
@@ -71,6 +77,31 @@ pub fn nombre_valido(nombre: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Valida una ruta de capa C2 del manifiesto: absoluta, normalizada (sin
+/// componentes `.`/`..` ni vacíos), sin `/` final salvo la propia `/`, y sin
+/// saltos de línea. La existencia como directorio la comprueba quien la usa
+/// (en el host no se puede; el kernel revalida al lanzar).
+pub fn capa_valida(ruta: &str) -> Result<String, String> {
+    if ruta.is_empty() || !ruta.starts_with('/') {
+        return Err(format!("capa debe ser una ruta absoluta: «{ruta}»"));
+    }
+    if ruta.contains('\n') || ruta.contains('\r') {
+        return Err(format!("capa con salto de línea: «{ruta}»"));
+    }
+    if ruta.len() > 1 && ruta.ends_with('/') {
+        return Err(format!("capa sin barra final: «{ruta}»"));
+    }
+    if ruta == "/" {
+        return Ok(ruta.to_string());
+    }
+    for comp in ruta[1..].split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(format!("capa no normalizada: «{ruta}»"));
+        }
+    }
+    Ok(ruta.to_string())
+}
+
 /// De qué se llena la raíz al crear el contenedor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Base {
@@ -96,7 +127,7 @@ impl Base {
     }
 }
 
-/// Manifiesto `SOCKER v1` (`contenedor.txt`), `clave=valor` como `paquete.txt`.
+/// Manifiesto `SOCKER v1`/`v2` (`contenedor.txt`), `clave=valor` como `paquete.txt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifiesto {
     pub nombre: String,
@@ -111,6 +142,11 @@ pub struct Manifiesto {
     /// Cuota de CPU como porcentaje de una ventana (`cpu_pct=`; 0 = sin
     /// cuota, fase C1). 100 = todo el core.
     pub cpu_pct: u64,
+    /// Capas de solo lectura bajo la raíz escribible (C2, `capa=` repetible),
+    /// de abajo arriba: rutas reales normalizadas (absolutas, sin `.`/`..`,
+    /// sin `/` final). Vacía = sin capas, como en C0/C1. La raíz de escritura
+    /// sigue siendo `rootfs/` del contenedor.
+    pub capas: Vec<String>,
 }
 
 impl Manifiesto {
@@ -123,14 +159,19 @@ impl Manifiesto {
             env: ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect(),
             mem_mib: 0,
             cpu_pct: 0,
+            capas: Vec::new(),
         }
     }
 
     pub fn parse(texto: &str) -> Result<Manifiesto, String> {
         let mut lineas = texto.lines();
         match lineas.next().map(str::trim) {
-            Some(MAGIC) => {}
-            Some(otra) => return Err(format!("cabecera desconocida: «{otra}» (se esperaba «{MAGIC}»)")),
+            Some(MAGIC) | Some(MAGIC2) => {}
+            Some(otra) => {
+                return Err(format!(
+                    "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}» o «{MAGIC2}»)"
+                ))
+            }
             None => return Err("manifiesto vacío".into()),
         }
         let mut nombre = None;
@@ -140,6 +181,7 @@ impl Manifiesto {
         let mut env = Vec::new();
         let mut mem_mib = 0u64;
         let mut cpu_pct = 0u64;
+        let mut capas: Vec<String> = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
             if linea.is_empty() || linea.starts_with('#') {
@@ -178,8 +220,11 @@ impl Manifiesto {
                         return Err(format!("cpu_pct fuera de rango (0-100): «{v}»"));
                     }
                 }
-                // Claves de fases posteriores (p. ej. `capa` de C2): se
-                // ignoran para que un manifiesto nuevo no rompa un socker viejo.
+                "capa" => {
+                    capas.push(capa_valida(v)?);
+                }
+                // Claves de fases posteriores: se ignoran para que un
+                // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
             }
         }
@@ -195,16 +240,23 @@ impl Manifiesto {
             env,
             mem_mib,
             cpu_pct,
+            capas,
         })
     }
 
     pub fn a_texto(&self) -> String {
+        // v2 solo si hay capas: sin ellas el manifiesto sigue siendo el v1
+        // de C0/C1, byte a byte, y un socker viejo lo sigue leyendo.
+        let magia = if self.capas.is_empty() { MAGIC } else { MAGIC2 };
         let mut s = format!(
-            "{MAGIC}\nnombre={}\nbase={}\ncomando={}\n",
+            "{magia}\nnombre={}\nbase={}\ncomando={}\n",
             self.nombre,
             self.base.como_texto(),
             self.comando
         );
+        for c in &self.capas {
+            s.push_str(&format!("capa={c}\n"));
+        }
         for a in &self.args {
             s.push_str(&format!("arg={a}\n"));
         }
@@ -254,10 +306,42 @@ mod tests {
 
     #[test]
     fn claves_futuras_se_ignoran() {
-        let m = Manifiesto::parse("SOCKER v1\nnombre=x\ncapa=base\n").unwrap();
+        let m = Manifiesto::parse("SOCKER v1\nnombre=x\nclave_futura=1\n").unwrap();
         assert_eq!(m.nombre, "x");
         assert_eq!(m.mem_mib, 0);
         assert_eq!(m.cpu_pct, 0);
+        assert!(m.capas.is_empty());
+    }
+
+    #[test]
+    fn capas_c2() {
+        let mut m = Manifiesto::nuevo("demo", Base::Minima);
+        m.capas.push("/var/imagenes/base".into());
+        m.capas.push("/var/imagenes/extra".into());
+        let t = m.a_texto();
+        assert!(t.starts_with("SOCKER v2\n"), "{t}");
+        assert!(t.contains("capa=/var/imagenes/base\n"), "{t}");
+        assert_eq!(Manifiesto::parse(&t).unwrap(), m);
+        // Orden: el manifiesto guarda abajo→arriba tal cual llega.
+        let leido = Manifiesto::parse("SOCKER v2\nnombre=x\ncapa=/a\ncapa=/b/c\n").unwrap();
+        assert_eq!(leido.capas, alloc::vec!["/a".to_string(), "/b/c".to_string()]);
+        // Sin capas sigue siendo v1 byte a byte (C0/C1 intacto).
+        let sin = Manifiesto::nuevo("demo", Base::Minima).a_texto();
+        assert!(sin.starts_with("SOCKER v1\n"), "{sin}");
+        // v1 sin capa= se sigue leyendo.
+        let viejo = Manifiesto::parse("SOCKER v1\nnombre=x\n").unwrap();
+        assert!(viejo.capas.is_empty());
+        for mala in [
+            "SOCKER v2\nnombre=x\ncapa=relativa\n",
+            "SOCKER v2\nnombre=x\ncapa=/a/../b\n",
+            "SOCKER v2\nnombre=x\ncapa=/a//b\n",
+            "SOCKER v2\nnombre=x\ncapa=/a/\n",
+            "SOCKER v2\nnombre=x\ncapa=\n",
+        ] {
+            assert!(Manifiesto::parse(mala).is_err(), "{mala}");
+        }
+        assert!(capa_valida("/").is_ok());
+        assert!(capa_valida("/a/./b").is_err());
     }
 
     #[test]

@@ -999,6 +999,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_parar(key, port)
             });
         });
+        filter.if_step(sid, "socker: capas", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: capas", || {
+                ssh_socker_capas(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3351,6 +3356,58 @@ exit
     }
     if !texto.lines().any(|l| l.trim() == "GRUPO_BORRADO") {
         return Err(format!("socker-parar: falta GRUPO_BORRADO; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// socker C2: dos contenedores de la misma imagen no se pisan. El primero
+/// hace copy-up de `/base.txt` y borra `/borrable.txt` (whiteout); el
+/// segundo ve la imagen intacta y el host tampoco ve nada. La capa de
+/// escritura del primero queda pequeña: sin `/bin` copiado (dedup real,
+/// `/bin/sosh` viene de la imagen).
+fn ssh_socker_capas(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar capuno
+socker rm --forzar capdos
+mkdir /tmp/img-base
+mkdir /tmp/img-base/bin
+cp /bin/sosh /tmp/img-base/bin/sosh
+cp /bin/cat /tmp/img-base/bin/cat
+cp /bin/socker-prueba /tmp/img-base/bin/socker-prueba
+echo desde-la-capa > /tmp/img-base/base.txt
+echo borrable-original > /tmp/img-base/borrable.txt
+socker imagen instalar /tmp/img-base
+socker run --imagen img-base capuno -- socker-prueba capas
+cat /tmp/img-base/base.txt
+cat /tmp/img-base/borrable.txt
+socker run --imagen img-base capdos -- cat /base.txt
+socker run capdos -- cat /base.txt || echo SEGUNDO_SIN_BASE_SIN_CAPA
+ls /var/contenedores/capuno/rootfs/bin/sosh || echo SIN_SOSH_EN_ESCRITURA
+find /var/contenedores/capuno/rootfs
+socker rm --forzar capuno
+socker rm --forzar capdos
+rm -r /var/imagenes/img-base
+rm -r /tmp/img-base
+echo CAPAS_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
+    for m in [
+        "CAPAS_OK",
+        "CAPAS base=desde-la-capa",
+        "CAPAS tras-copyup=editado",
+        "CAPAS ls-ocultos=false borrable=false",
+        "desde-la-capa",
+        "borrable-original",
+        "SIN_SOSH_EN_ESCRITURA",
+        "CAPAS_PASO_OK",
+    ] {
+        if !texto.lines().any(|l| l.trim() == m) {
+            return Err(format!("socker-capas: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    if texto.contains("CAPAS_FALLO") {
+        return Err(format!("socker-capas: fallo interno; stdout: {texto:?}"));
     }
     Ok(())
 }

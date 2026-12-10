@@ -4,7 +4,8 @@
 //! ser la `/` de los procesos que se lanzan en él (`spawn_io_raiz_topes`; el
 //! kernel antepone la raíz a toda ruta y no deja salir con `..`). Fases C0+C1
 //! de `docs/PLAN-CONTENEDORES.md`: raíz propia, tope de memoria y cuota de CPU
-//! (`--mem`, `--cpu`), vista de PIDs dentro, y `parar` por grupo.
+//! (`--mem`, `--cpu`), vista de PIDs dentro, y `parar` por grupo. C2 añade
+//! capas: `--imagen <capa>` sobre `/var/imagenes/<nombre>` de solo lectura.
 
 #![no_std]
 #![no_main]
@@ -35,6 +36,7 @@ fn main(args: &[String]) -> u8 {
         "parar" | "stop" => parar(&resto),
         "logs" => logs(&resto),
         "borrar" | "rm" => borrar(&resto),
+        "imagen" => imagen_cmd(&resto),
         "--ayuda" | "-h" | "ayuda" | "help" => {
             uso();
             Ok(0)
@@ -53,11 +55,14 @@ fn main(args: &[String]) -> u8 {
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--mem MiB] [--cpu PCT] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
+  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
         crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
         -d lo deja en segundo plano con la salida en estado/log;
-        --mem/--cpu fijan los topes del contenedor (quedan en el manifiesto)
-  crear|create [--base minima|vacia] [--mem MiB] [--cpu PCT] <nombre>
+        --mem/--cpu fijan los topes del contenedor (quedan en el manifiesto);
+        --imagen pone capas de solo lectura (debajo de la raíz escribible);
+        sobre un contenedor existente, --imagen reemplaza sus capas
+  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] <nombre>
+  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
   parar|stop [--forzar] <nombre>
@@ -221,17 +226,19 @@ fn pid_vivo(nombre: &str) -> Option<u64> {
     (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
 }
 
-fn crear(nombre: &str, base: Base) -> Result<Manifiesto, String> {
-    crear_topes(nombre, base, 0, 0)
-}
-
 fn crear_topes(
     nombre: &str,
     base: Base,
     mem_mib: u64,
     cpu_pct: u64,
+    capas: Vec<String>,
 ) -> Result<Manifiesto, String> {
     core_::nombre_valido(nombre)?;
+    for c in &capas {
+        if !es_dir(c) {
+            return Err(format!("la capa «{c}» no es un directorio existente"));
+        }
+    }
     let dir = core_::dir(nombre);
     if existe(&dir) {
         return Err(format!("ya existe «{nombre}»"));
@@ -254,6 +261,7 @@ fn crear_topes(
         let mut m = Manifiesto::nuevo(nombre, base.clone());
         m.mem_mib = mem_mib;
         m.cpu_pct = cpu_pct;
+        m.capas = capas;
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         Ok::<_, String>(m)
     })();
@@ -268,6 +276,7 @@ fn crear_topes(
 
 struct Opciones<'a> {
     base: Option<Base>,
+    imagen: Vec<String>,
     mem_mib: Option<u64>,
     cpu_pct: Option<u64>,
     segundo_plano: bool,
@@ -281,6 +290,7 @@ struct Opciones<'a> {
 fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
     let mut o = Opciones {
         base: None,
+        imagen: Vec::new(),
         mem_mib: None,
         cpu_pct: None,
         segundo_plano: false,
@@ -309,6 +319,10 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                 "--base" => {
                     let v = valor()?;
                     o.base = Some(Base::parse(v).ok_or_else(|| format!("base desconocida: «{v}»"))?);
+                }
+                "--imagen" => {
+                    let v = valor()?;
+                    o.imagen.push(normalizar_imagen(v)?);
                 }
                 "--env" | "-e" => {
                     let v = valor()?;
@@ -348,14 +362,77 @@ fn nombre_de<'a>(o: &Opciones<'a>) -> Result<&'a str, String> {
     o.nombre.ok_or_else(|| "falta el nombre del contenedor".to_string())
 }
 
+/// `--imagen` acepta una ruta absoluta o el nombre corto de una imagen en
+/// `/var/imagenes/<nombre>`. Devuelve la ruta real ya validada.
+fn normalizar_imagen(v: &str) -> Result<String, String> {
+    if v.starts_with('/') {
+        core_::capa_valida(v).map_err(|e| format!("--imagen: {e}"))
+    } else {
+        core_::nombre_valido(v).map_err(|e| format!("--imagen: {e}"))?;
+        Ok(format!("{}/{}", core_::DIR_IMAGENES, v))
+    }
+}
+
+fn validar_imagenes(capas: &[String]) -> Result<(), String> {
+    for c in capas {
+        if !es_dir(c) {
+            return Err(format!("la capa «{c}» no es un directorio existente"));
+        }
+    }
+    Ok(())
+}
+
+fn copiar_arbol(origen: &str, destino: &str) -> Result<(), String> {
+    mkdir_p(destino)?;
+    for h in listar_dir(origen) {
+        let o = format!("{origen}/{h}");
+        let d = format!("{destino}/{h}");
+        if es_dir(&o) {
+            copiar_arbol(&o, &d)?;
+        } else {
+            copiar(&o, &d)?;
+        }
+    }
+    Ok(())
+}
+
+fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
+    match args {
+        ["instalar", fuente] => {
+            if !es_dir(fuente) {
+                return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
+            }
+            let nombre = fuente.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            if nombre.is_empty() {
+                return Err("la fuente no tiene nombre".into());
+            }
+            core_::nombre_valido(nombre)?;
+            let destino = format!("{}/{}", core_::DIR_IMAGENES, nombre);
+            if existe(&destino) {
+                return Err(format!("ya existe la imagen «{nombre}» ({destino})"));
+            }
+            mkdir_p(core_::DIR_IMAGENES)?;
+            copiar_arbol(fuente, &destino)?;
+            println!("socker: imagen «{nombre}» instalada en {destino}");
+            Ok(0)
+        }
+        _ => Err("uso: socker imagen instalar <fuente>".into()),
+    }
+}
+
 fn crear_cmd(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
     let nombre = nombre_de(&o)?;
+    validar_imagenes(&o.imagen)?;
+    // Con imagen manda la imagen: la capa de escritura nace vacía (dedup
+    // real, sin copiar /bin encima) salvo que se pida otra base.
+    let base = o.base.clone().unwrap_or(if o.imagen.is_empty() { Base::Minima } else { Base::Vacia });
     crear_topes(
         nombre,
-        o.base.unwrap_or(Base::Minima),
+        base,
         o.mem_mib.unwrap_or(0),
         o.cpu_pct.unwrap_or(0),
+        o.imagen.clone(),
     )?;
     println!("socker: creado «{nombre}»");
     Ok(0)
@@ -378,13 +455,25 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             cargar(nombre)?
         }
     } else {
+        validar_imagenes(&o.imagen)?;
+        let base = o.base.clone().unwrap_or(if o.imagen.is_empty() { Base::Minima } else { Base::Vacia });
         crear_topes(
             nombre,
-            o.base.clone().unwrap_or(Base::Minima),
+            base,
             o.mem_mib.unwrap_or(0),
             o.cpu_pct.unwrap_or(0),
+            o.imagen.clone(),
         )?
     };
+    // --imagen sobre un contenedor existente reemplaza sus capas (y queda en
+    // el manifiesto para los próximos lanzamientos).
+    if existe(&core_::dir(nombre)) && !o.imagen.is_empty() {
+        validar_imagenes(&o.imagen)?;
+        if m.capas != o.imagen {
+            m.capas = o.imagen.clone();
+            escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
+        }
+    }
     // --mem/--cpu sobre un contenedor existente: mandan los de esta orden y
     // quedan en el manifiesto para los próximos lanzamientos.
     let mut topes_cambian = false;
@@ -438,13 +527,15 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         [h(0), h(1), h(2), abi::FD_KERNEL_LOG]
     };
     let mem_paginas = m.mem_mib.saturating_mul(1024 * 1024 / 4096);
-    let pid = sys::spawn_io_raiz_topes(
+    let capas_ref: Vec<&str> = m.capas.iter().map(|s| s.as_str()).collect();
+    let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],
         &argv,
         &env,
         fds,
         o.cwd,
         &raiz,
+        &capas_ref,
         mem_paginas,
         m.cpu_pct,
     );

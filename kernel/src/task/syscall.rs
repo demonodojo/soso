@@ -9,7 +9,7 @@ use super::addrspace::{BRK_MAX, USER_MAX};
 use super::pipe;
 use super::{Context, Fd, MAX_FDS, State};
 use crate::arch::gdt;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::naked_asm;
 use soso_abi as abi;
@@ -740,6 +740,43 @@ fn resolve_parent(abs: &str) -> Result<(u64, String), i64> {
     }
     let dir = with_vfs(|| crate::vfs::resolve(parent))?;
     Ok((dir, String::from(name)))
+}
+
+// --- Capas de socker (C2) -------------------------------------------------
+//
+// `resolve_user_path` devuelve la ruta con la raíz de escritura puesta. Con
+// capas, la lectura (`open` sin escritura, `stat`, `chdir`, el ejecutable) se
+// resuelve con `resolver_visible`, que devuelve la ruta **real** ganadora
+// (escritura, luego capas de arriba abajo) o ENOENT si un whiteout oculta el
+// fichero. La escritura hace antes copy-up y trabaja siempre en la capa de
+// escritura; el borrado deja whiteout cuando el fichero también vive abajo.
+
+/// (raíz de escritura, capas) del proceso actual.
+fn raiz_y_capas() -> (String, Vec<String>) {
+    super::with_current(|p| (p.raiz.clone(), p.capas.clone()))
+}
+
+/// Ruta real ganadora de `real` (ya con la raíz puesta) por capas, o ENOENT.
+/// Sin capas (o sin raíz) es exactamente `real`.
+fn resolver_visible(real: &str) -> Result<String, i64> {
+    let (raiz, capas) = raiz_y_capas();
+    if capas.is_empty() || raiz.is_empty() {
+        return Ok(real.to_string());
+    }
+    let virtual_ = super::capas::a_virtual(&raiz, real).ok_or(-abi::ENOENT)?;
+    let (ganadora, _) = super::capas::buscar(&raiz, &capas, &virtual_)?;
+    Ok(ganadora)
+}
+
+/// Padre real en la capa de escritura de `real` (ya con raíz), creando la
+/// cadena de directorios que falte. Devuelve (inodo del padre, nombre).
+fn padre_en_escritura(real: &str) -> Result<(u64, String), i64> {
+    let (raiz, capas) = raiz_y_capas();
+    if capas.is_empty() || raiz.is_empty() {
+        return resolve_parent(real);
+    }
+    let virtual_ = super::capas::a_virtual(&raiz, real).ok_or(-abi::EINVAL)?;
+    super::capas::padre_escritura(&raiz, &capas, &virtual_)
 }
 
 fn with_fd<R>(fd: u64, f: impl FnOnce(&mut Fd) -> Result<R, i64>) -> Result<R, i64> {
@@ -1541,9 +1578,38 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
+    // Capas (C2): con escritura se hace copy-up antes de tocar nada y se
+    // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
+    // `/models` no lleva raíz ni capas (excepción C0) y cae en la vía normal.
+    let (raiz_c, capas_c) = raiz_y_capas();
+    let con_capas = !capas_c.is_empty() && !raiz_c.is_empty();
+    let path = if con_capas && flags & abi::O_WRONLY != 0 && !super::path::sin_raiz(&path) {
+        let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
+        puede_escribir(&path)?;
+        if flags & abi::O_EXCL != 0 && flags & abi::O_CREAT != 0 && super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
+            return Err(-abi::EEXIST);
+        }
+        if super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
+            // Copy-up: al abrir para escribir, el contenido de la capa
+            // inferior pasa primero a la capa de escritura (directorios
+            // incluidos). Con `O_TRUNC` se vacía igualmente abajo.
+            super::capas::copy_up(&raiz_c, &capas_c, &virtual_)?;
+        } else if flags & abi::O_CREAT == 0 {
+            return Err(-abi::ENOENT);
+        }
+        path.clone()
+    } else if con_capas && flags & abi::O_WRONLY == 0 {
+        resolver_visible(&path)?
+    } else {
+        path.clone()
+    };
     let nuevo = if flags & abi::O_WRONLY != 0 {
         puede_escribir(&path)?;
-        let (dir, name) = resolve_parent(&path)?;
+        let (dir, name) = if con_capas {
+            padre_en_escritura(&path)?
+        } else {
+            resolve_parent(&path)?
+        };
         let lookup = with_vfs(|| crate::vfs::lookup(dir, &name));
         let exists = lookup.is_ok();
         if flags & abi::O_EXCL != 0 && flags & abi::O_CREAT != 0 && exists {
@@ -1680,21 +1746,34 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
         let ino = with_vfs(|| crate::vfs::resolve(&path))?;
         let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
         if st.file_type == sosofs::layout::FT_DIR {
-            let entries = with_vfs(|| crate::vfs::read_dir(ino))?
-                .into_iter()
-                .map(|(name, child)| {
-                    let st = with_vfs(|| crate::vfs::stat_inode(child))?;
-                    let mut d = abi::Dirent {
-                        ino: child,
-                        file_type: st.file_type,
-                        name_len: name.len().min(abi::NAME_MAX) as u8,
-                        ..abi::Dirent::default()
-                    };
+            // Capas (C2): el listado fusionado tapa por nombre y respeta los
+            // whiteouts; el directorio `.socker-ocultos` no se enseña.
+            let entries = if con_capas {
+                let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::ENOENT)?;
+                let lista = super::capas::entradas(&raiz_c, &capas_c, &virtual_)?;
+                lista.into_iter().map(|(name, child, file_type)| {
+                    let mut d = abi::Dirent { ino: child, file_type, name_len: name.len().min(abi::NAME_MAX) as u8, ..abi::Dirent::default() };
                     let n = name.len().min(abi::NAME_MAX);
                     d.name[..n].copy_from_slice(&name.as_bytes()[..n]);
-                    Ok(d)
-                })
-                .collect::<Result<Vec<_>, i64>>()?;
+                    d
+                }).collect::<Vec<_>>()
+            } else {
+                with_vfs(|| crate::vfs::read_dir(ino))?
+                    .into_iter()
+                    .map(|(name, child)| {
+                        let st = with_vfs(|| crate::vfs::stat_inode(child))?;
+                        let mut d = abi::Dirent {
+                            ino: child,
+                            file_type: st.file_type,
+                            name_len: name.len().min(abi::NAME_MAX) as u8,
+                            ..abi::Dirent::default()
+                        };
+                        let n = name.len().min(abi::NAME_MAX);
+                        d.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+                        Ok(d)
+                    })
+                    .collect::<Result<Vec<_>, i64>>()?
+            };
             Fd::Dir { entries, pos: 0 }
         } else {
             let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
@@ -1791,6 +1870,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     if !user_range_ok(out, core::mem::size_of::<abi::Stat>() as u64, true) {
         return Err(-abi::EFAULT);
     }
+    let path = resolver_visible(&path)?;
     let (ino, st) = with_vfs(|| {
         let ino = crate::vfs::resolve(&path)?;
         Ok((ino, crate::vfs::stat_inode(ino)?))
@@ -1841,6 +1921,18 @@ fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
 fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
+    let (raiz_c, capas_c) = raiz_y_capas();
+    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+        let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
+        if super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
+            return Err(-abi::EEXIST);
+        }
+        let (dir, name) = super::capas::padre_escritura(&raiz_c, &capas_c, &virtual_)?;
+        let mtime = crate::time::wall_secs();
+        with_vfs(|| crate::vfs::mkdir(dir, &name, mtime))?;
+        super::capas::quitar_whiteout(&raiz_c, &virtual_);
+        return Ok(0);
+    }
     let (dir, name) = resolve_parent(&path)?;
     let mtime = crate::time::wall_secs();
     with_vfs(|| crate::vfs::mkdir(dir, &name, mtime))?;
@@ -1850,6 +1942,15 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
 fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
+    let (raiz_c, capas_c) = raiz_y_capas();
+    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+        let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
+        if !super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
+            return Err(-abi::ENOENT);
+        }
+        super::capas::borrar(&raiz_c, &capas_c, &virtual_)?;
+        return Ok(0);
+    }
     let (dir, name) = resolve_parent(&path)?;
     with_vfs(|| crate::vfs::unlink(dir, &name))?;
     Ok(0)
@@ -1869,7 +1970,8 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
         Ok::<_, i64>((v, r))
     })?;
     let real_ref = real.as_deref().unwrap_or(&virtual_);
-    let ino = with_vfs(|| crate::vfs::resolve(real_ref))?;
+    let real_ref = resolver_visible(real_ref)?;
+    let ino = with_vfs(|| crate::vfs::resolve(&real_ref))?;
     let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
     if st.file_type != sosofs::layout::FT_DIR {
         return Err(-abi::ENOTDIR);
@@ -1945,13 +2047,42 @@ fn sys_spawn_io(
     } else {
         Some(user_str(opts.cwd_ptr, opts.cwd_len)?)
     };
-    let raiz = if raiz_len == 0 {
-        None
-    } else if raiz_len > super::path::PATH_MAX as u64 {
+    // Raíz + capas (C2): el bloque de raíz codifica la capa de escritura y,
+    // tras un `\n`, las capas de solo lectura de abajo arriba, una por línea,
+    // tal y como las trae el manifiesto `capa=`. Un cliente viejo pasa una
+    // sola línea sin `\n` y no ve ninguna diferencia. Cada capa se valida
+    // como directorio existente **antes** de lanzar: una capa que no está es
+    // un error del llamante, no un contenedor a medias.
+    let (raiz, capas_pedidas): (Option<String>, Vec<String>) = if raiz_len == 0 {
+        (None, Vec::new())
+    } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
-        Some(user_str(raiz_ptr, raiz_len)?)
+        let bloque = user_str_max(raiz_ptr, raiz_len, 4096)?;
+        let mut partes = bloque.split('\n');
+        let primera = partes.next().unwrap_or("").to_string();
+        let mut caps: Vec<String> = Vec::new();
+        for linea in partes {
+            let t = linea.trim();
+            if !t.is_empty() {
+                caps.push(t.to_string());
+            }
+        }
+        (Some(primera), caps)
     };
+    for capa in &capas_pedidas {
+        if !capa.starts_with('/') || capa.contains("..") {
+            return Err(-abi::EINVAL);
+        }
+        if super::path::sin_raiz(capa) {
+            return Err(-abi::EINVAL);
+        }
+        let ino = with_vfs(|| crate::vfs::resolve(capa))?;
+        let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
+        if st.file_type != sosofs::layout::FT_DIR {
+            return Err(-abi::ENOTDIR);
+        }
+    }
     let stdio = [
         opts.stdin_fd,
         opts.stdout_fd,
@@ -1983,6 +2114,7 @@ fn sys_spawn_io(
         raiz.as_deref(),
         mem_tope_paginas,
         cpu_pct.min(100),
+        &capas_pedidas,
     )?;
     Ok(super::pid_para_llamante(pid_real))
 }
@@ -3949,11 +4081,46 @@ fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {
 }
 
 fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<u64, i64> {
-    let old = resolve_user_path(old_ptr, old_len)?;
-    let new = resolve_user_path(new_ptr, new_len)?;
-    // Las dos puntas: renombrar es escribir en origen y en destino.
-    puede_escribir(&old)?;
-    puede_escribir(&new)?;
+    let old_real = resolve_user_path(old_ptr, old_len)?;
+    let new_real = resolve_user_path(new_ptr, new_len)?;
+    puede_escribir(&old_real)?;
+    puede_escribir(&new_real)?;
+    let (raiz_c, capas_c) = raiz_y_capas();
+    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&old_real) && super::capas::a_virtual(&raiz_c, &old_real).is_some() {
+        let old_v = super::capas::a_virtual(&raiz_c, &old_real).unwrap();
+        let new_v = super::capas::a_virtual(&raiz_c, &new_real).ok_or(-abi::EINVAL)?;
+        if !super::capas::existe_visible(&raiz_c, &capas_c, &old_v) {
+            return Err(-abi::ENOENT);
+        }
+        // Copy-up del origen y del destino si existen: tras el incluso en la
+        // capa de escritura se borra el origen y se deja whiteout si también
+        // vivía abajo, para que no resucite desde la capa compartida.
+        super::capas::copy_up(&raiz_c, &capas_c, &old_v)?;
+        if super::capas::existe_visible(&raiz_c, &capas_c, &new_v) {
+            super::capas::copy_up(&raiz_c, &capas_c, &new_v)?;
+        }
+        let (old_dir, old_name) = super::capas::padre_escritura(&raiz_c, &capas_c, &old_v)?;
+        let (new_dir, new_name) = super::capas::padre_escritura(&raiz_c, &capas_c, &new_v)?;
+        let mtime = crate::time::wall_secs();
+        if let Ok(destino) = with_vfs(|| crate::vfs::lookup(new_dir, &new_name)) {
+            let st = with_vfs(|| crate::vfs::stat_inode(destino))?;
+            if st.file_type == sosofs::layout::FT_FILE && (old_dir, old_name.as_str()) != (new_dir, new_name.as_str()) {
+                with_vfs(|| crate::vfs::unlink(new_dir, &new_name))?;
+            }
+        }
+        let movido = with_vfs(|| crate::vfs::lookup(old_dir, &old_name)).ok();
+        with_vfs(|| crate::vfs::rename(old_dir, &old_name, new_dir, &new_name, mtime))?;
+        if let Some(ino) = movido {
+            super::fcache::renombrar(ino, new_dir, &new_name);
+        }
+        if super::capas::existe_en_alguna_capa(&capas_c, &old_v) {
+            super::capas::poner_whiteout(&raiz_c, &old_v)?;
+        }
+        super::capas::quitar_whiteout(&raiz_c, &new_v);
+        return Ok(0);
+    }
+    let old = old_real;
+    let new = new_real;
     let (old_dir, old_name) = resolve_parent(&old)?;
     let (new_dir, new_name) = resolve_parent(&new)?;
     let mtime = crate::time::wall_secs();
@@ -3977,6 +4144,14 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<
 fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
+    let (raiz_c, capas_c) = raiz_y_capas();
+    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+        let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
+        if !super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
+            return Err(-abi::ENOENT);
+        }
+        super::capas::copy_up(&raiz_c, &capas_c, &virtual_)?;
+    }
     let mtime = crate::time::wall_secs();
     with_vfs(|| crate::vfs::truncate_path(&path, size, mtime))?;
     Ok(0)
@@ -4259,6 +4434,14 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
 
 fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
+    let (raiz_c, capas_c) = raiz_y_capas();
+    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+        let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
+        if !super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
+            return Err(-abi::ENOENT);
+        }
+        super::capas::copy_up(&raiz_c, &capas_c, &virtual_)?;
+    }
     with_vfs(|| crate::vfs::utime_path(&path, mtime))?;
     Ok(0)
 }
