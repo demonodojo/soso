@@ -55,13 +55,14 @@ fn main(args: &[String]) -> u8 {
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
+  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
         crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
         -d lo deja en segundo plano con la salida en estado/log;
-        --mem/--cpu fijan los topes del contenedor (quedan en el manifiesto);
+        --mem/--cpu/--disco fijan los topes del contenedor (quedan en el manifiesto);
+        --disco limita lo que ocupa la capa de escritura: al llenarla, las\nescrituras dentro del contenedor reciben ENOSPC;
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] <nombre>
+  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
@@ -71,8 +72,8 @@ fn uso() {
         -f/--seguir la sigue en vivo hasta que el contenedor pare
   borrar|rm [--forzar] <nombre>
 Los contenedores viven en {}/<nombre>/ (rootfs/, contenedor.txt, estado/).
-Limitaciones: red compartida (dos contenedores con el mismo puerto colisionan),
-pantalla y /models compartidos, y sin cuota de disco. Dentro, el primer proceso
+Limitaciones: red compartida (dos contenedores con el mismo puerto colisionan)
+y pantalla y /models compartidos. Dentro, el primer proceso
 es el PID 1 y `ps` sólo ve los suyos. Código {CODIGO_ERROR} = error del propio socker.",
         core_::DIR_CONTENEDORES
     );
@@ -232,6 +233,7 @@ fn crear_topes(
     base: Base,
     mem_mib: u64,
     cpu_pct: u64,
+    disco_mib: u64,
     capas: Vec<String>,
 ) -> Result<Manifiesto, String> {
     core_::nombre_valido(nombre)?;
@@ -262,6 +264,7 @@ fn crear_topes(
         let mut m = Manifiesto::nuevo(nombre, base.clone());
         m.mem_mib = mem_mib;
         m.cpu_pct = cpu_pct;
+        m.disco_mib = disco_mib;
         m.capas = capas;
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         Ok::<_, String>(m)
@@ -280,6 +283,7 @@ struct Opciones<'a> {
     imagen: Vec<String>,
     mem_mib: Option<u64>,
     cpu_pct: Option<u64>,
+    disco_mib: Option<u64>,
     segundo_plano: bool,
     env: Vec<&'a str>,
     cwd: &'a str,
@@ -296,6 +300,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         imagen: Vec::new(),
         mem_mib: None,
         cpu_pct: None,
+        disco_mib: None,
         segundo_plano: false,
         env: Vec::new(),
         cwd: "",
@@ -359,6 +364,13 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                         return Err(format!("--cpu fuera de rango (0-100): «{v}»"));
                     }
                     o.cpu_pct = Some(pct);
+                }
+                "--disco" => {
+                    let v = valor()?;
+                    o.disco_mib = Some(
+                        v.parse()
+                            .map_err(|_| format!("--disco espera MiB enteros, no «{v}»"))?,
+                    );
                 }
                 _ if a.starts_with('-') => return Err(format!("opción desconocida: «{a}»")),
                 _ => o.nombre = Some(a),
@@ -443,6 +455,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         base,
         o.mem_mib.unwrap_or(0),
         o.cpu_pct.unwrap_or(0),
+        o.disco_mib.unwrap_or(0),
         o.imagen.clone(),
     )?;
     println!("socker: creado «{nombre}»");
@@ -473,6 +486,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             base,
             o.mem_mib.unwrap_or(0),
             o.cpu_pct.unwrap_or(0),
+            o.disco_mib.unwrap_or(0),
             o.imagen.clone(),
         )?
     };
@@ -485,8 +499,8 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         }
     }
-    // --mem/--cpu sobre un contenedor existente: mandan los de esta orden y
-    // quedan en el manifiesto para los próximos lanzamientos.
+    // --mem/--cpu/--disco sobre un contenedor existente: mandan los de esta
+    // orden y quedan en el manifiesto para los próximos lanzamientos.
     let mut topes_cambian = false;
     if let Some(v) = o.mem_mib {
         topes_cambian |= m.mem_mib != v;
@@ -495,6 +509,10 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     if let Some(v) = o.cpu_pct {
         topes_cambian |= m.cpu_pct != v;
         m.cpu_pct = v;
+    }
+    if let Some(v) = o.disco_mib {
+        topes_cambian |= m.disco_mib != v;
+        m.disco_mib = v;
     }
     if topes_cambian {
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
@@ -538,15 +556,26 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         [h(0), h(1), h(2), abi::FD_KERNEL_LOG]
     };
     let mem_paginas = m.mem_mib.saturating_mul(1024 * 1024 / 4096);
-    let capas_ref: Vec<&str> = m.capas.iter().map(|s| s.as_str()).collect();
+    let disco_bytes = m.disco_mib.saturating_mul(1024 * 1024);
+    // Bloque de raíz C4: raíz, capas (abajo→arriba) y, si hay cuota, una
+    // línea `disco=<bytes>` al final. El kernel la separa antes de validar
+    // las capas; un socker viejo no la escribe y no ve diferencia.
+    let mut bloque = raiz.clone();
+    for c in &m.capas {
+        bloque.push('\n');
+        bloque.push_str(c);
+    }
+    if disco_bytes != 0 {
+        bloque.push_str(&format!("\ndisco={disco_bytes}"));
+    }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],
         &argv,
         &env,
         fds,
         o.cwd,
-        &raiz,
-        &capas_ref,
+        &bloque,
+        &[],
         mem_paginas,
         m.cpu_pct,
     );

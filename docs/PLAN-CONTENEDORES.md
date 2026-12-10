@@ -152,9 +152,9 @@ sólo los suyos. Aceptada en QEMU (`--guest sys --only socker`: `vista de pids`,
    no pueden escuchar el mismo puerto hacia fuera (un solo socket smoltcp
    por puerto); el bucle local sí es propio desde C3. Se documenta en el
    manual y en el propio `socker --ayuda`; una red propia completa es §7.
-6. **Limitación declarada:** sin cuota de disco. El árbol vive en el sosofs del
-   sistema; contar lo que ocupa es un recorrido bajo demanda (lo que ya hace
-   `soso-pkg listar`), no un límite duro.
+6. **Cuota de disco (C4, cerrada):** `disco_mib` en el manifiesto y `--disco
+   MiB` en CLI; el kernel devuelve `ENOSPC` al llenar la capa de escritura
+   (ver §C4). Sin `--disco` sigue sin límite, como el host.
 
 ### C2 — imágenes y capas ✅ hecha (2026-12-10)
 
@@ -225,14 +225,43 @@ de red completo. Aceptada en QEMU (`--guest sys --only socker`: paso
    queda fuera de alcance (§7): haría falta una segunda `Interface` de
    smoltcp o NAT, sin necesidad real que lo pida.
 
+### C4 — cuota de disco dura en el kernel ✅ hecha (2026-12-10)
+
+Objetivo: que un contenedor no pueda llenar el volumen comúnmente compartido
+sin que nadie se entere. Aceptada en QEMU (`--guest sys --only socker`: paso
+`socker: disco` en verde; ver §6).
+
+1. **Manifiesto y CLI.** `disco_mib` en `socker-core` (0 = sin cuota, sólo se
+   escribe si ≠0) y `--disco MiB` en `socker` (`crear_topes`, persistencia
+   sobre contenedor existente, ayuda). Transporte al kernel codificado en el
+   bloque de raíz como línea final `disco=<bytes>` tras las capas (sin 6º
+   argumento en `SYS_SPAWN_IO`); `sys_spawn_io` la separa antes de validar
+   las capas.
+2. **Kernel.** Campo `Process.disco_tope_bytes: u64` heredable como
+   `mem`/`cpu` (con raíz nueva manda el pedido y si no, el del padre; en
+   spawn sin raíz y en hilos se hereda). Conteo del árbol escribible con
+   `vfs::resolve`/`stat_inode`/`read_dir` en `capas::ocupado` (suma `size` de
+   `FT_FILE`, ignora `.socker-ocultos`).
+3. **Puertas (devolviendo `ENOSPC`, -28).** Publicación de `WriteBuf`
+   (corte parcial al hueco que quede al cerrar el último descriptor),
+   `StreamWrite` (chunks al vaciar y al aceptar bytes), conversión
+   `WriteBuf`→stream (el prefijo publicado) y `pwrite`/`truncate`/
+   `ftruncate` crecientes. Sólo el crecimiento neto contra lo que el inodo
+   ocupa hoy en disco se cobra. La foto de la cuota se toma fuera de
+   `with_current`/`with_fd` y se pasa como `(tope, raíz)` — ver §8, abrazo
+   `PROCS`.
+4. **Lo que NO cuenta.** Las capas de solo lectura (la imagen) no se cobran:
+   la cuota mide la capa de escritura. Sin `--disco`, cero coste: la puerta
+   sale antes de recorrer nada.
+
 ## 5. Contrato de CLI
 
 Implementado en C0 (cada orden acepta también su nombre de Docker):
 
 ```text
 socker ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--env K=V]... [--cwd DIR]
-                    [--mem MiB] [--cpu PCT] <nombre> [--] [programa args...]
-socker crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] <nombre>
+                    [--mem MiB] [--cpu PCT] [--disco MiB] <nombre> [--] [programa args...]
+socker crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] <nombre>
 socker imagen instalar <fuente>
 socker ls|ps [<nombre>]
 socker parar|stop [--forzar] <nombre>
@@ -362,6 +391,17 @@ Paso `socker: red` (`socker-prueba red`/`red-escucha`/`red-conecta`):
 - Conectar a 18500 desde un contenedor no alcanza ni al otro contenedor
   ni al host (`REDCONECTA_RECHAZADO`), y al revés tampoco.
 
+**C4 — invitado ✅** (`cargo xtask test -- --guest sys --only socker`)
+
+Paso `socker: disco` (`socker-prueba disco` dentro, contenedor con base
+vacía y `--disco 1`):
+
+- Escribe en bloques de 64 KiB hasta que el kernel responde `ENOSPC`
+  (`DISCO_OK`); el `stat` desde el host muestra `/relleno` al tope sin pasar
+  la cuota menos el binario de prueba.
+- Los pasos anteriores (raíz, memoria, CPU, capas, red) siguen en verde: la
+  puerta no añade coste sin cuota y no rompe los caminos sin contenedor.
+
 ## 7. Fuera de alcance
 
 Se listan para no prometerlas por omisión:
@@ -405,6 +445,15 @@ Se listan para no prometerlas por omisión:
   `SYS_FS_RESIZE`, la red, el framebuffer, la GPU, `kill` a PIDs globales y
   el import de `/models` funcionan igual dentro que fuera. En C0 un contenedor
   aísla **ficheros**, no privilegios: soso es monousuario.
+- **La cuota de disco no puede pedir `PROCS` desde dentro de `with_fd` (C4).**
+  `PROCS` no es reentrante y `with_fd` ya lo tiene cogido: la primera versión
+  de C4 colgaba la máquina en el primer write con cuota. La foto
+  `(tope, raíz)` se toma **fuera** de todo `with_current`/`with_fd` y se pasa
+  a las puertas; `disco_actual()` usa `try_lock` y devuelve «sin cuota» si no
+  puede cogerlo al momento (el volcado al cerrar recorta, así que la cuota
+  dura no se escapa). Al morir un proceso, `soltar_fds` corre con `PROCS`
+  cogido: ahí no hay foto posible y el volcado publica tal cual — los
+  `write` ya cortaron con `ENOSPC` al escribir.
 
 ## 9. Orden de trabajo
 
@@ -418,11 +467,15 @@ Se listan para no prometerlas por omisión:
    `SOCKER v2` con `capa=`, resolución en `kernel/src/task/capas.rs`,
    copy-up y whiteouts en `.socker-ocultos`, `--imagen` e `imagen instalar`.
    Hecho después: `logs [-f]` en vivo (sondeo de `fcache`, sin kernel nuevo) y
-   C3 (bucle local propio). Siguiente: decidir si se sigue con red propia
-   completa o se cierra socker aquí.
+   C3 (bucle local propio).
 5. ~~C3 (bucle local propio)~~ ✅ hecha y aceptada en invitado (2026-12-10):
    sockets TCP/UDP de usuario etiquetados con `Process.contenedor`;
    `find_listener`/`entregar` local sólo dentro del mismo contenedor. NIC e
    IP compartidas.
-6. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
+6. ~~C4 (cuota de disco dura)~~ ✅ hecha y aceptada en invitado (2026-12-10):
+   `disco_mib`/`--disco`, `Process.disco_tope_bytes` heredable, puertas
+   `ENOSPC` en publicación/escritura; foto de cuota fuera de `with_fd`
+   (abrazo `PROCS`, §8). Siguiente: decidir si se sigue con red propia
+   completa (§7) o se cierra socker aquí.
+7. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
    aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.

@@ -322,6 +322,92 @@ pub fn entradas(
     Ok(vistos.into_iter().map(|(n, (i, t))| (n, i, t)).collect())
 }
 
+/// Bytes que ocupa el árbol escribible `raiz` en disco (cuota C4).
+///
+/// Suma el `size` de cada fichero regular bajo `raiz`, recursivo. Los
+/// directorios no cuentan (su metadata es despreciable frente al contenido)
+/// y los whiteouts tampoco: son ficheros vacíos de la infraestructura.
+/// `salto` permite plantar el recorrido si ya se ha superado el tope.
+///
+/// Esto es un recorrido completo bajo demanda: cuesta en proporción al
+/// número de ficheros del contenedor. Por eso el kernel lo llama sólo en el
+/// momento de publicar una escritura que crece el árbol —nunca en cada
+/// `write`—, y con `salto` para parar en cuanto el total ya no cabe.
+/// Si un `resolve`/`stat` falla a mitad, se suma lo que haya: contar de más
+/// (negando una escritura legítima) sería peor que contar de menos aquí,
+/// porque el siguiente volcado vuelve a contar desde cero.
+pub fn ocupado(raiz: &str) -> Result<u64, i64> {
+    fn recorrer(ruta: &str, total: &mut u64, salto: Option<u64>) -> Result<(), i64> {
+        let ino = crate::vfs::resolve(ruta).map_err(fs_a_errno)?;
+        let st = crate::vfs::stat_inode(ino).map_err(fs_a_errno)?;
+        if st.file_type == sosofs::layout::FT_DIR {
+            let entradas = crate::vfs::read_dir(ino).map_err(fs_a_errno)?;
+            for (nombre, _hijo) in entradas {
+                if nombre == DIR_OCULTOS {
+                    continue;
+                }
+                let hija = if ruta == "/" {
+                    format!("/{nombre}")
+                } else {
+                    format!("{ruta}/{nombre}")
+                };
+                recorrer(&hija, total, salto)?;
+                if let Some(tope) = salto {
+                    if *total > tope {
+                        return Ok(());
+                    }
+                }
+            }
+        } else if st.file_type == sosofs::layout::FT_FILE {
+            *total = total.saturating_add(st.size.get());
+        }
+        Ok(())
+    }
+    if raiz.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    recorrer(raiz, &mut total, None)?;
+    Ok(total)
+}
+
+/// Como [`ocupado`], pero para un padre ya resuelto a inodo: el tamaño de dos
+/// ficheros cualesquiera se conoce sin recorrer. Aquí `salto` transporta el
+/// tope y el recorrido se detiene en cuanto el total lo supera: la cuota es
+/// un booleano «cabe/no cabe» y el total exacto no hace falta.
+fn ocupado_hasta(raiz: &str, tope: u64) -> Result<u64, i64> {
+    fn recorrer(ruta: &str, total: &mut u64, tope: u64) -> Result<(), i64> {
+        if *total > tope {
+            return Ok(());
+        }
+        let ino = crate::vfs::resolve(ruta).map_err(fs_a_errno)?;
+        let st = crate::vfs::stat_inode(ino).map_err(fs_a_errno)?;
+        if st.file_type == sosofs::layout::FT_DIR {
+            let entradas = crate::vfs::read_dir(ino).map_err(fs_a_errno)?;
+            for (nombre, _hijo) in entradas {
+                if nombre == DIR_OCULTOS {
+                    continue;
+                }
+                let hija = if ruta == "/" {
+                    format!("/{nombre}")
+                } else {
+                    format!("{ruta}/{nombre}")
+                };
+                recorrer(&hija, total, tope)?;
+            }
+        } else if st.file_type == sosofs::layout::FT_FILE {
+            *total = total.saturating_add(st.size.get());
+        }
+        Ok(())
+    }
+    if raiz.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    recorrer(raiz, &mut total, tope)?;
+    Ok(total)
+}
+
 /// El padre real (en la capa de escritura) de `virtual_`, garantizando la
 /// cadena de directorios. Para `mkdir`/`create` dentro de un directorio que
 /// sólo existe en capas inferiores: la escritura recibe la cadena.

@@ -40,7 +40,7 @@ el alcance: consultar o editar documentación no inicia su implementación.
 | Lenguaje Sal, runtime y utilidades | [PLAN-SAL.md](../../../../docs/PLAN-SAL.md), SAL-1–SAL-4; fuentes del compilador en el checkout hermano Sal |
 | Escritorio gráfico `soso-wm` | [PLAN-ESCRITORIO.md](../../../../docs/PLAN-ESCRITORIO.md), W1–W3 kernel, S0–S4 Sal, W6–W7 clientes y pruebas |
 | Paquetes de aplicaciones (`soso-pkg`) | [PLAN-PAQUETES.md](../../../../docs/PLAN-PAQUETES.md), P0–P3; apps en `/var/paquetes`, fuera del OTA |
-| Contenedores (`socker`) | [PLAN-CONTENEDORES.md](../../../../docs/PLAN-CONTENEDORES.md), C0–C3; C0 (raíz por proceso), C1 (topes memoria/CPU, vista de PIDs, ciclo de vida), C2 (capas/imágenes: `capas.rs`, copy-up, whiteouts, `--imagen`) y C3 (bucle local propio: sockets etiquetados con `Process.contenedor`, `find_listener`/`entregar` filtrados; NIC/IP compartidas) hechas y aceptadas en invitado |
+| Contenedores (`socker`) | [PLAN-CONTENEDORES.md](../../../../docs/PLAN-CONTENEDORES.md), C0–C4; C0 (raíz por proceso), C1 (topes memoria/CPU, vista de PIDs, ciclo de vida), C2 (capas/imágenes: `capas.rs`, copy-up, whiteouts, `--imagen`), C3 (bucle local propio: sockets etiquetados con `Process.contenedor`, `find_listener`/`entregar` filtrados; NIC/IP compartidas) y C4 (cuota de disco dura: `disco_mib`/`--disco`, `Process.disco_tope_bytes`, `capas::ocupado`, puertas `ENOSPC`; foto fuera de `with_fd`) hechas y aceptadas en invitado |
 | Estado y evidencia física | [ESTADO.md](../../../../docs/ESTADO.md), [HW-MATRIX.md](../../../../docs/HW-MATRIX.md), [hw-matrix.json](../../../../docs/hw-matrix.json) y `docs/DIAGNOSTICO-*.md` |
 
 El mapa localiza documentos; no congela su estado. Contrastar revisión del

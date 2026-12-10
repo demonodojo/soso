@@ -1617,6 +1617,14 @@ superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.
 con dos contenedores compitiendo, el limitado rinde al menos un 30 % menos
 que el libre. Quedan guardados en el manifiesto y se aplican en `run`.
 
+Cuota de disco (C4): `--disco MiB` limita lo que ocupa la **capa de
+escritura** del contenedor (la imagen de solo lectura no cuenta). Al
+llenarla, las escrituras dentro del contenedor reciben `ENOSPC` («sin
+eespacio») en vez de seguir creciendo, y el sistema sigue vivo. Sin
+`--disco` no hay límite, como en el host. Queda en el manifiesto
+(`disco_mib=`) y se puede cambiar en un `run` posterior sobre el contenedor
+existente.
+
 Vista de PIDs: dentro del contenedor, el primer proceso es el **PID 1** y
 sus hijos reciben 2, 3, … (`ps` y `getpid` muestran esos números). Un `kill`
 a un PID del host desde dentro devuelve `ESRCH` («no existe»). `socker parar`
@@ -1630,8 +1638,8 @@ son los del programa de dentro.
 
 Lo que todavía **no** aísla del todo: la NIC y la IP se comparten con el
 host (dos contenedores no pueden escuchar el mismo puerto **hacia fuera**
-a la vez), la pantalla, la GPU y `/models` se comparten con el sistema, y
-no hay cuota de disco. Lo que sí aísla es el **bucle local**: cada
+a la vez), la pantalla, la GPU y `/models` se comparten con el sistema. Lo
+que sí aísla es el **bucle local**: cada
 contenedor ve su propio `127.0.0.1`, así que dos contenedores (o uno y el
 host) pueden escuchar el mismo puerto en local sin verse, y un
 `connect` a `127.0.0.1` no cruza de un bucle a otro. La salida de `-d` se

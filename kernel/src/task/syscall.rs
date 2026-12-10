@@ -829,7 +829,57 @@ fn fd_ok_for_stdout(fd: &Fd) -> bool {
 
 const STREAM_FLUSH: usize = 256 * 1024;
 
+/// Foto de la cuota de disco (C4) para atravesar caminos que ya tienen
+/// `PROCS` cogido: `disco_actual` no bloquea (ver su doc en `task/mod.rs`),
+/// pero ni así debe llamarse desde dentro de un `with_current`/`with_fd`,
+/// donde el propio proceso ya retiene el candado y el `try_lock` daría
+/// siempre «sin cuota» en silencio. En esos sitios la foto se toma **antes**
+/// de entrar y se pasa como `(tope, raíz)`.
+type CuotaDisco = (u64, alloc::string::String);
+
+fn cuota_actual() -> CuotaDisco {
+    super::disco_actual()
+}
+
+/// Cuota de disco C4: ¿cabe publicar `extra` bytes más en la raíz de la foto
+/// sin pasar su tope? Comparten esta puerta el volcado de caché
+/// (`WriteBuf`), el streaming y la conversión entre ambos: los tres acaban
+/// publicando bytes en la capa de escritura. La foto se toma **fuera** de
+/// todo `with_current`/`with_fd` (o se devuelve «sin cuota» de la foto):
+/// `PROCS` no es reentrante y volver a pedirlo dentro era el deadlock C4.
+fn comprobar_cabe_disco(cuota: &CuotaDisco, extra: u64) -> Result<(), i64> {
+    if extra == 0 {
+        return Ok(());
+    }
+    let (tope, raiz_actual) = cuota;
+    if *tope == 0 || raiz_actual.is_empty() {
+        return Ok(());
+    }
+    let ocupado = super::capas::ocupado(raiz_actual)?;
+    if ocupado.saturating_add(extra) > *tope {
+        return Err(-abi::ENOSPC);
+    }
+    Ok(())
+}
+
+/// Hueco que queda en la raíz de la foto para **este** fichero: el tope
+/// menos lo que ya ocupa el árbol, más lo que este fichero ya ocupaba en
+/// disco (que no se cobra dos veces). Lo usa el volcado al cerrar: si el
+/// contenido no cabe entero, se publica recortado a este tamaño y el resto
+/// se pierde — el `ENOSPC` ya se avisó en el `write` (o el proceso murió y
+/// no hay nadie a quien avisar).
+fn hueco_para(cuota: &CuotaDisco, previo: u64) -> Option<usize> {
+    let (tope, raiz_actual) = cuota;
+    if *tope == 0 || raiz_actual.is_empty() {
+        return None;
+    }
+    let ocupado = super::capas::ocupado(raiz_actual).unwrap_or(u64::MAX);
+    let hueco = tope.saturating_sub(ocupado).saturating_add(previo);
+    Some((hueco as usize).min(usize::MAX))
+}
+
 fn flush_stream_write(
+    cuota: &CuotaDisco,
     dir: u64,
     name: &str,
     inode: &mut Option<u64>,
@@ -852,6 +902,12 @@ fn flush_stream_write(
         }
         return Ok(());
     }
+    // Cuota C4: todo lo que se va a publicar cuenta. Si el streaming
+    // supera el tope a mitad de camino, el llamante ve ENOSPC en el
+    // `write` que disparó este vaciado, y el resto del búfer se queda en
+    // RAM hasta el siguiente intento (al cerrar se intentará otra vez, y
+    // si sigue sin caber, se pierde: el error ya se avisó al escribir).
+    comprobar_cabe_disco(cuota, buf.len() as u64)?;
     let mtime = crate::time::wall_secs();
     if let Some(ino) = *inode {
         with_vfs(|| crate::vfs::append_file(ino, buf, mtime))?;
@@ -1049,14 +1105,29 @@ pub fn build_child_fds(stdio: [u64; 4]) -> Result<ChildStdio, i64> {
 /// `pendiente` devuelve una copia en vez de escribir dentro del candado:
 /// publicar toca el VFS, y hacerlo con el candado de la caché cogido monta un
 /// abrazo mortal con cualquier otro camino que abra un fichero.
-fn volcar_si_es_el_ultimo(inode: u64) -> Result<(), i64> {
+fn volcar_si_es_el_ultimo(cuota: &CuotaDisco, inode: u64) -> Result<(), i64> {
     if super::fcache::refs(inode) <= 1 {
-        if let Some((dir, name, datos)) = super::fcache::pendiente(inode) {
+        if let Some((dir, name, mut datos)) = super::fcache::pendiente(inode) {
             let mtime = crate::time::wall_secs();
             // `name` vacío significa que la entrada se creó por un camino que
             // no conocía la ruta; publicar ahí escribiría en el sitio
             // equivocado, así que se prefiere no publicar y que se vea.
             if !name.is_empty() {
+                // Cuota C4: el crecimiento neto de este fichero (lo nuevo
+                // menos lo que ya ocupaba en disco) es lo que se cobra.
+                // Si no cabe entero, se publica recortado al hueco que
+                // quede y el resto se pierde con su ENOSPC ya avisado en el
+                // `write`: truncar aquí sería peor que recortar, porque el
+                // fichero ya tenía contenido válido en disco.
+                let previo = with_vfs(|| crate::vfs::stat_inode(inode))
+                    .map(|st| st.size.get())
+                    .unwrap_or(0);
+                let extra = (datos.len() as u64).saturating_sub(previo);
+                if comprobar_cabe_disco(cuota, extra).is_err() {
+                    if let Some(hueco) = hueco_para(cuota, previo) {
+                        datos.truncate(hueco.min(datos.len()));
+                    }
+                }
                 with_vfs(|| crate::vfs::create_file(dir, &name, &datos, mtime))?;
                 super::fcache::limpio(inode);
             }
@@ -1076,10 +1147,18 @@ pub fn close_fd_slot(p: &mut super::Process, fd: u64) {
 
 /// Cierra un fd y aplica efectos secundarios (commit, pipes).
 pub fn drop_fd(fd: Fd) -> Result<(), i64> {
+    drop_fd_con(&cuota_actual(), fd)
+}
+
+/// Como [`drop_fd`], con la cuota ya fotografiada por el llamante. Los sitios
+/// que llegan aquí con `PROCS` cogido (`soltar_fds` al morir el proceso,
+/// drenado de aplazados) fotografían antes de entrar, o no hay foto que
+/// pasar y el volcado publica sin preguntar.
+fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
     match fd {
         Fd::WriteBuf { inode, protegida, .. } => {
             sigue_pudiendo_publicar(protegida)?;
-            volcar_si_es_el_ultimo(inode)?;
+            volcar_si_es_el_ultimo(cuota, inode)?;
         }
         Fd::StreamWrite {
             dir,
@@ -1090,14 +1169,14 @@ pub fn drop_fd(fd: Fd) -> Result<(), i64> {
             ..
         } => {
             sigue_pudiendo_publicar(protegida)?;
-            flush_stream_write(dir, &name, &mut inode, &mut buf)?;
+            flush_stream_write(cuota, dir, &name, &mut inode, &mut buf)?;
         }
         Fd::File { inode, .. } => {
             // También un lector puede ser el último: si un escritor cerró
             // mientras este descriptor seguía abierto, el contenido sucio
             // todavía está en la caché y el que lo publica es quien apaga la
             // luz. Sin esto, la escritura se perdía en silencio.
-            volcar_si_es_el_ultimo(inode)?;
+            volcar_si_es_el_ultimo(cuota, inode)?;
         }
         Fd::PipeRead(id) => pipe::close_reader(id),
         Fd::PipeWrite(id) => pipe::close_writer(id),
@@ -1152,12 +1231,15 @@ pub fn drenar_fds_aplazados() {
     let lista = x86_64::instructions::interrupts::without_interrupts(|| {
         core::mem::take(&mut *FDS_APLAZADOS.lock())
     });
+    // Cuota C4: aquí el dueño ya murió; lo aplazado se publica sin
+    // preguntar (los `write` ya cortaron con ENOSPC al escribir).
+    let sin_cuota: CuotaDisco = (0, alloc::string::String::new());
     for fd in lista {
         if let Fd::PtyMaster(pty) = fd {
             super::pty::cerrar_master_diferido(pty);
             continue;
         }
-        let _ = drop_fd(fd);
+        let _ = drop_fd_con(&sin_cuota, fd);
     }
 }
 
@@ -1197,13 +1279,18 @@ pub fn soltar_fds_aplazando(fds: &mut super::TablaFds) {
 }
 
 pub fn close_all_fds(fds: &mut Vec<Option<Fd>>) {
+    // Cuota C4: la foto se toma antes de empezar; el proceso moribundo
+    // sigue en la tabla (sus llamantes tienen `PROCS` cogido, así que el
+    // `try_lock` de `disco_actual` dará «sin cuota» y el volcado publicará
+    // sin recortar — los `write` ya cortaron con ENOSPC al escribir).
+    let cuota = cuota_actual();
     for slot in fds.iter_mut() {
         if let Some(fd) = slot.take() {
             match fd {
                 Fd::PtyMaster(pty) => super::pty::cerrar_master_diferido(pty),
                 Fd::Tcp { .. } | Fd::Udp { .. } => aplazar_cierre(fd),
                 fd => {
-                    let _ = drop_fd(fd);
+                    let _ = drop_fd_con(&cuota, fd);
                 }
             }
         }
@@ -1344,8 +1431,10 @@ fn sys_write_plazo(
         super::pty::master_write(slot, &data);
         return Ok(len);
     }
-    // La consola se lee fuera de with_fd (que ya tiene tomado PROCS).
+    // La consola y la cuota C4 se leen fuera de with_fd (que ya tiene
+    // tomado PROCS): la foto de la cuota no debe cogerse desde dentro.
     let console = super::with_current(|p| p.console);
+    let cuota = cuota_actual();
     with_fd(fd, |f| match f {
         Fd::Tty => {
             console.write_bytes(&data);
@@ -1359,8 +1448,21 @@ fn sys_write_plazo(
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
             if *pos + data.len() > THRESH {
-                convert_writebuf_to_stream(f, &data)?;
+                convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
+            }
+            // Cuota C4: si el tamaño resultante ya supera lo que quedaría
+            // en disco, se deniega antes de tocar la caché — el error se ve
+            // en el `write` mismo y el contenido anterior queda intacto.
+            // El crecimiento neto se estima contra lo que el inodo ocupa
+            // hoy en disco; el volcado con corte parcial cubre el caso en
+            // que entre tanto otro fichero del contenedor haya crecido.
+            {
+                let fin = (*pos + data.len()) as u64;
+                let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
+                    .map(|st| st.size.get())
+                    .unwrap_or(0);
+                comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             }
             super::fcache::escribir(*inode, *pos, &data).ok_or(-abi::EIO)?;
             *pos += data.len();
@@ -1378,6 +1480,17 @@ fn sys_write_plazo(
             // hay que plantarse: si mientras tanto ha empezado una
             // actualización, este contenido ya no puede llegar al disco.
             sigue_pudiendo_publicar(*protegida)?;
+            // Cuota C4: antes de aceptar los bytes, el vaciado que
+            // disparan tiene que caber en disco. Si no cabe, este `write`
+            // recibe ENOSPC aunque el búfer ya esté en RAM.
+            {
+                let previo = inode
+                    .and_then(|ino| crate::vfs::stat_inode(ino).ok())
+                    .map(|st| st.size.get())
+                    .unwrap_or(0);
+                let fin = (*pos + data.len()) as u64;
+                comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
+            }
             *pos += data.len();
             buf.extend_from_slice(&data);
             while buf.len() >= STREAM_FLUSH {
@@ -2053,8 +2166,10 @@ fn sys_spawn_io(
     // sola línea sin `\n` y no ve ninguna diferencia. Cada capa se valida
     // como directorio existente **antes** de lanzar: una capa que no está es
     // un error del llamante, no un contenedor a medias.
-    let (raiz, capas_pedidas): (Option<String>, Vec<String>) = if raiz_len == 0 {
-        (None, Vec::new())
+    // Cuota de disco (C4): la línea `disco=<bytes>` va al final del bloque,
+    // tras las capas. Se separa antes de validar: no es una capa.
+    let (raiz, capas_pedidas, disco_tope_bytes): (Option<String>, Vec<String>, u64) = if raiz_len == 0 {
+        (None, Vec::new(), 0)
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
@@ -2062,13 +2177,19 @@ fn sys_spawn_io(
         let mut partes = bloque.split('\n');
         let primera = partes.next().unwrap_or("").to_string();
         let mut caps: Vec<String> = Vec::new();
+        let mut disco = 0u64;
         for linea in partes {
             let t = linea.trim();
-            if !t.is_empty() {
+            if t.is_empty() {
+                continue;
+            }
+            if let Some(v) = t.strip_prefix("disco=") {
+                disco = v.parse().map_err(|_| -abi::EINVAL)?;
+            } else {
                 caps.push(t.to_string());
             }
         }
-        (Some(primera), caps)
+        (Some(primera), caps, disco)
     };
     for capa in &capas_pedidas {
         if !capa.starts_with('/') || capa.contains("..") {
@@ -2114,6 +2235,7 @@ fn sys_spawn_io(
         raiz.as_deref(),
         mem_tope_paginas,
         cpu_pct.min(100),
+        disco_tope_bytes,
         &capas_pedidas,
     )?;
     Ok(super::pid_para_llamante(pid_real))
@@ -2911,7 +3033,7 @@ fn sys_disk_write(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
 /// A diferencia de `sys_disk_write`, esta sí puede tocar el disco de arranque:
 /// el destino es un único fichero pre-asignado, no un LBA a elección.
 #[cfg(feature = "drv-live-disk")]
-fn convert_writebuf_to_stream(f: &mut Fd, data: &[u8]) -> Result<(), i64> {
+fn convert_writebuf_to_stream(cuota: &CuotaDisco, f: &mut Fd, data: &[u8]) -> Result<(), i64> {
     let Fd::WriteBuf {
         inode,
         dir,
@@ -2934,6 +3056,8 @@ fn convert_writebuf_to_stream(f: &mut Fd, data: &[u8]) -> Result<(), i64> {
         .unwrap_or_default();
     prefix.truncate(written);
     super::fcache::cerrar(ino_val);
+    // Cuota C4: el prefijo también se publica, y cuenta igual que el resto.
+    comprobar_cabe_disco(cuota, prefix.len() as u64)?;
     let mtime = crate::time::wall_secs();
     let inode = if prefix.is_empty() {
         None
@@ -4152,6 +4276,18 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
         }
         super::capas::copy_up(&raiz_c, &capas_c, &virtual_)?;
     }
+    // Cuota C4: alargar el fichero también publica bytes (ceros). Sólo el
+    // crecimiento neto cuenta, igual que en las demás puertas.
+    {
+        let previo = super::capas::buscar(&raiz_c, &capas_c, &super::capas::a_virtual(&raiz_c, &path).unwrap_or_default())
+            .ok()
+            .and_then(|(real, _)| crate::vfs::resolve(&real).ok())
+            .and_then(|ino| crate::vfs::stat_inode(ino).ok())
+            .map(|st| st.size.get())
+            .unwrap_or(0);
+        let cuota = cuota_actual();
+        comprobar_cabe_disco(&cuota, size.saturating_sub(previo))?;
+    }
     let mtime = crate::time::wall_secs();
     with_vfs(|| crate::vfs::truncate_path(&path, size, mtime))?;
     Ok(0)
@@ -4211,6 +4347,9 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     if newfd > 255 {
         return Err(-abi::EBADF);
     }
+    // Cuota C4: el descriptor reemplazado se vuelca dentro del `with_current`
+    // de abajo, así que la foto va antes.
+    let cuota = cuota_actual();
     super::with_current(|p| {
         let old = p
             .fds
@@ -4222,7 +4361,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             p.fds.push(None);
         }
         if let Some(prev) = p.fds.get_mut(newfd as usize).and_then(|s| s.take()) {
-            drop_fd(prev)?;
+            drop_fd_con(&cuota, prev)?;
         }
         p.fds[newfd as usize] = Some(cloned);
         Ok(newfd)
@@ -4490,14 +4629,30 @@ fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
 }
 
 fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
+    let cuota = cuota_actual();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
+            // Cuota C4: alargar con ftruncate publica ceros al volcar, así
+            // que el crecimiento neto se cobra aquí igual que al escribir.
+            // `inode` ni siquiera se usa en esta rama: el tamaño previo es
+            // el del inodo en disco.
+            let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
+                .map(|st| st.size.get())
+                .unwrap_or(0);
+            comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
             super::fcache::truncar(*inode, len as usize).ok_or(-abi::EIO)?;
             Ok(0)
         }
         // Bajo `/var` los ficheros nuevos se escriben en streaming: lo que aún
         // no se ha vaciado está en `buf`.
-        Fd::StreamWrite { buf, .. } => {
+        Fd::StreamWrite { buf, inode, .. } => {
+            // Cuota C4: el crecimiento del búfer en RAM se publicará al
+            // vaciar; se cobra ya, contra lo que el inodo ocupa en disco.
+            let previo = inode
+                .and_then(|ino| crate::vfs::stat_inode(ino).ok())
+                .map(|st| st.size.get())
+                .unwrap_or(0);
+            comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
             buf.resize(len as usize, 0);
             Ok(0)
         }
@@ -4506,12 +4661,19 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
 }
 
 fn sys_fsync(fd: u64) -> Result<u64, i64> {
+    let cuota = cuota_actual();
     with_fd(fd, |slot| {
         match slot {
             Fd::WriteBuf { inode, .. } => {
                 // `fsync` publica aunque queden descriptores abiertos: el que
                 // lo pide quiere los bytes en disco ahora.
                 if let Some((dir, name, datos)) = super::fcache::pendiente(*inode) {
+                    // Cuota C4: lo mismo que al cerrar el último descriptor.
+                    let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
+                        .map(|st| st.size.get())
+                        .unwrap_or(0);
+                    let extra = (datos.len() as u64).saturating_sub(previo);
+                    comprobar_cabe_disco(&cuota, extra)?;
                     let mtime = crate::time::wall_secs();
                     with_vfs(|| crate::vfs::create_file(dir, &name, &datos, mtime))?;
                     super::fcache::limpio(*inode);
@@ -4524,7 +4686,7 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
                 buf,
                 ..
             } => {
-                flush_stream_write(*dir, name, inode, buf)?;
+                flush_stream_write(&cuota, *dir, name, inode, buf)?;
             }
             _ => {}
         }
@@ -4681,8 +4843,15 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
         return Ok(0);
     }
     let data = user_slice(buf, len)?;
+    let cuota = cuota_actual();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } => {
+            // Cuota C4: igual que el `write` secuencial (ver `sys_write`).
+            let fin = offset.saturating_add(len);
+            let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
+                .map(|st| st.size.get())
+                .unwrap_or(0);
+            comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             super::fcache::escribir(*inode, offset as usize, &data).ok_or(-abi::EIO)?;
             Ok(len)
         }
@@ -4697,6 +4866,12 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
             Ok(len)
         }
         Fd::File { inode, .. } => {
+            // Cuota C4: idem `WriteBuf`.
+            let fin = offset.saturating_add(len);
+            let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
+                .map(|st| st.size.get())
+                .unwrap_or(0);
+            comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             super::fcache::escribir(*inode, offset as usize, &data).ok_or(-abi::EIO)?;
             Ok(len)
         }

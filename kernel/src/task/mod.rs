@@ -373,6 +373,11 @@ pub struct Process {
     /// `cpu_pct`. El planificador deja de elegir a sus procesos cuando
     /// agotan el presupuesto de la ventana (ver `presupuesto_cpu`).
     pub cpu_pct: u64,
+    /// Cuota de disco del contenedor en bytes (0 = sin cuota): `disco_mib`
+    /// del manifiesto (C4). Se aplica contra lo que ocupa la capa de
+    /// escritura en disco; al superarla, las escrituras dentro del
+    /// contenedor reciben `ENOSPC` (ver `capas::ocupado` y `syscall.rs`).
+    pub disco_tope_bytes: u64,
     /// Presupuesto de CPU que le queda al contenedor en la ventana
     /// corriente, en ms (ver `VENTANA_CPU_MS`). 0 = agotado.
     /// Lo recarga el planificador al cambiar de ventana, para todos los
@@ -1189,6 +1194,33 @@ pub(crate) fn cabe_memoria(p: &Process, extra: u64) -> bool {
     actuales.saturating_add(extra) <= p.mem_tope_paginas
 }
 
+/// (cuota, raíz de escritura) del proceso actual para la cuota de disco C4,
+/// si se puede fotografiar sin esperar. Tope 0 o raíz vacía = sin cuota.
+///
+/// Usa `try_lock` a propósito (C4, deadlock así): las puertas de publicación
+/// se llaman también desde volcar al cerrar un fd, donde `PROCS` ya está
+/// cogido por el que mata el proceso (`soltar_fds` corre con `PROCS` cogido)
+/// o puede estarlo por otro core. `PROCS` no es reentrante: volver a pedirlo
+/// con `lock()` desde dentro colgaba la máquina entera al primer write con
+/// cuota. Aquí, si no se puede coger al momento, se devuelve «sin cuota»:
+/// el write pasa, pero el volcado al cerrar (también `try_lock`) recorta al
+/// hueco real, así que la cuota dura no se escapa de verdad.
+/// Sin proceso actual (pid 0: cierre aplazado tras morir el dueño) tampoco
+/// hay cuota que aplicar.
+pub fn disco_actual() -> (u64, String) {
+    if current_pid() == 0 {
+        return (0, String::new());
+    }
+    let pid = current_pid();
+    let Some(procs) = PROCS.try_lock() else {
+        return (0, String::new());
+    };
+    match procs.iter().find(|p| p.pid == pid) {
+        Some(p) => (p.disco_tope_bytes, p.raiz.clone()),
+        None => (0, String::new()),
+    }
+}
+
 /// Recarga el presupuesto de CPU de todos los contenedores con cuota al
 /// cambiar de ventana. Lo llama el planificador con `PROCS` cogido.
 fn recargar_ventana_cpu(procs: &mut Vec<Process>, now: u64) {
@@ -1653,7 +1685,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, &[])
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, &[])
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1679,6 +1711,7 @@ pub fn spawn_console_io_cwd(
     raiz_pedida: Option<&str>,
     mem_tope_paginas: u64,
     cpu_pct: u64,
+    disco_tope_bytes: u64,
     capas_pedidas: &[String],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
@@ -1690,7 +1723,7 @@ pub fn spawn_console_io_cwd(
     }
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre) = {
+    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre) = {
         let procs = PROCS.lock();
         procs
             .iter()
@@ -1706,9 +1739,10 @@ pub fn spawn_console_io_cwd(
                     p.pid_vista,
                     p.mem_tope_paginas,
                     p.cpu_pct,
+                    p.disco_tope_bytes,
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0))
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0, 0))
     };
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
@@ -1854,12 +1888,13 @@ pub fn spawn_console_io_cwd(
     // (`mem_tope_paginas`/`cpu_pct` no cero) mandan los suyos, y si no, la
     // herencia (un socker dentro de un contenedor que lanza otro hereda
     // los del exterior).
-    let (contenedor, pid_vista, mem_tope, cpu) = if nueva_raiz {
+    let (contenedor, pid_vista, mem_tope, cpu, disco_tope) = if nueva_raiz {
         (
             pid,
             1,
             if mem_tope_paginas != 0 { mem_tope_paginas } else { mem_tope_padre },
             if cpu_pct != 0 { cpu_pct } else { cpu_padre },
+            if disco_tope_bytes != 0 { disco_tope_bytes } else { disco_padre },
         )
     } else if contenedor_padre != 0 {
         let vista = siguiente_vista(parent);
@@ -1868,9 +1903,10 @@ pub fn spawn_console_io_cwd(
             vista,
             mem_tope_padre,
             cpu_padre,
+            disco_padre,
         )
     } else {
-        (0, 0, 0, 0)
+        (0, 0, 0, 0, 0)
     };
     let presupuesto_cpu = if cpu > 0 {
         // Arranca con el presupuesto de la ventana corriente ya descontado
@@ -1913,6 +1949,7 @@ pub fn spawn_console_io_cwd(
         pid_vista,
         mem_tope_paginas: mem_tope,
         cpu_pct: cpu,
+        disco_tope_bytes: disco_tope,
         presupuesto_cpu,
         fpu: crate::arch::fpu::FpuArea::inicial(),
         kill_pending: false,
@@ -1989,7 +2026,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, disco_tope, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
@@ -2001,6 +2038,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.pid_vista,
             p.mem_tope_paginas,
             p.cpu_pct,
+            p.disco_tope_bytes,
             p.presupuesto_cpu,
             p.brk,
             p.brk_min,
@@ -2052,6 +2090,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             pid_vista: vista,
             mem_tope_paginas: mem_tope,
             cpu_pct: cpu,
+            disco_tope_bytes: disco_tope,
             presupuesto_cpu: presupuesto,
             fpu: crate::arch::fpu::FpuArea::inicial(),
             kill_pending: false,

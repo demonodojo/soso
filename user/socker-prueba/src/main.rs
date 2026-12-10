@@ -48,6 +48,7 @@ fn main(args: &[String]) -> u8 {
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
         "nieto" => nieto(),
         "capas" => capas(),
+        "disco" => disco(),
         "emite" => emite(),
         "red" => red(),
         "red-escucha" => red_escucha(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18500), args.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(10)),
@@ -261,6 +262,45 @@ fn capas() -> u8 {
     }
     if fallo == 0 { println!("CAPAS_OK"); }
     fallo
+}
+
+/// Cuota de disco (C4): escribe en bloques hasta que el kernel responde
+/// `ENOSPC`. Con la cuota de 1 MiB del paso guest, el corte llega muy por
+/// debajo del tope de seguridad; sin cuota, el bucle llenaría el volumen y
+/// el paso tardaría minutos, así que el tope es sólo de seguridad.
+fn disco() -> u8 {
+    const BLOQUE: usize = 64 * 1024;
+    const MAXIMO: u64 = 64 * 1024 * 1024;
+    let fd = sys::open("/relleno", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 {
+        println!("DISCO_FALLO abrir={fd}");
+        return 1;
+    }
+    let fd = fd as u64;
+    let ceros = [0u8; BLOQUE];
+    let mut escrito: u64 = 0;
+    let fallo: Option<i64> = loop {
+        match sys::write_all(fd, &ceros) {
+            Ok(()) => {
+                escrito += BLOQUE as u64;
+                if escrito >= MAXIMO {
+                    println!("DISCO_FALLO sin-enospc escrito={escrito}");
+                    let _ = sys::close(fd);
+                    return 1;
+                }
+            }
+            Err(e) => break Some(e),
+        }
+    };
+    let _ = sys::close(fd);
+    println!("DISCO escrito={escrito} err={}", fallo.unwrap_or(0));
+    if fallo == Some(-(abi::ENOSPC as i64)) {
+        println!("DISCO_OK");
+        0
+    } else {
+        println!("DISCO_FALLO err={:?}", fallo.unwrap());
+        1
+    }
 }
 
 /// Bucle local (C3): el 127.0.0.1 es del contenedor. Mismo puerto que el

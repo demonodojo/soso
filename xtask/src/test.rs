@@ -1014,6 +1014,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_red(key, port)
             });
         });
+        filter.if_step(sid, "socker: disco", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: disco", || {
+                ssh_socker_disco(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3506,6 +3511,38 @@ exit
     }
     if texto.contains("RED_FALLO") || texto.contains("REDESCUCHA_FALLO") || texto.contains("REDCONECTA_FALLO") {
         return Err(format!("socker-red: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// `socker disco` (C4): la cuota dura de disco corta en `ENOSPC`.
+///
+/// Un contenedor con `--disco 1` (1 MiB de capa de escritura) escribe en
+/// bloques hasta que el kernel responde `ENOSPC` (`DISCO_OK`). La base es
+/// vacía para que el binario de prueba copiado dentro no se coma la cuota:
+/// el kernel cuenta el árbol escribible entero, binario incluido, así que
+/// con base de imagen el fichero apenas tendría hueco. La verificación de
+/// que el fichero quedó al tope va con `stat` sobre la capa desde el host:
+/// el tamanho no puede pasar la cuota menos el binario.
+fn ssh_socker_disco(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar discouno
+socker crear --base vacia discouno
+cp /bin/socker-prueba /var/contenedores/discouno/rootfs/bin/socker-prueba
+socker run --disco 1 discouno -- socker-prueba disco
+stat /var/contenedores/discouno/rootfs/relleno
+socker rm --forzar discouno
+echo DISCO_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
+    for m in ["DISCO_OK", "DISCO_PASO_OK"] {
+        if !texto.lines().any(|l| l.trim() == m) {
+            return Err(format!("socker-disco: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    if texto.contains("DISCO_FALLO") {
+        return Err(format!("socker-disco: fallo interno; stdout: {texto:?}"));
     }
     Ok(())
 }

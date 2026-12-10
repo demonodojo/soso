@@ -142,6 +142,10 @@ pub struct Manifiesto {
     /// Cuota de CPU como porcentaje de una ventana (`cpu_pct=`; 0 = sin
     /// cuota, fase C1). 100 = todo el core.
     pub cpu_pct: u64,
+    /// Cuota de disco en MiB (`disco_mib=`; 0 = sin cuota, fase C4): lo que
+    /// puede ocupar la capa de escritura. Al superarla, el kernel responde
+    /// `ENOSPC` a las escrituras dentro del contenedor.
+    pub disco_mib: u64,
     /// Capas de solo lectura bajo la raíz escribible (C2, `capa=` repetible),
     /// de abajo arriba: rutas reales normalizadas (absolutas, sin `.`/`..`,
     /// sin `/` final). Vacía = sin capas, como en C0/C1. La raíz de escritura
@@ -159,6 +163,7 @@ impl Manifiesto {
             env: ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect(),
             mem_mib: 0,
             cpu_pct: 0,
+            disco_mib: 0,
             capas: Vec::new(),
         }
     }
@@ -181,6 +186,7 @@ impl Manifiesto {
         let mut env = Vec::new();
         let mut mem_mib = 0u64;
         let mut cpu_pct = 0u64;
+        let mut disco_mib = 0u64;
         let mut capas: Vec<String> = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
@@ -220,6 +226,9 @@ impl Manifiesto {
                         return Err(format!("cpu_pct fuera de rango (0-100): «{v}»"));
                     }
                 }
+                "disco_mib" => {
+                    disco_mib = v.parse().map_err(|_| format!("disco_mib no es un número: «{v}»"))?;
+                }
                 "capa" => {
                     capas.push(capa_valida(v)?);
                 }
@@ -240,6 +249,7 @@ impl Manifiesto {
             env,
             mem_mib,
             cpu_pct,
+            disco_mib,
             capas,
         })
     }
@@ -268,6 +278,9 @@ impl Manifiesto {
         }
         if self.cpu_pct != 0 {
             s.push_str(&format!("cpu_pct={}\n", self.cpu_pct));
+        }
+        if self.disco_mib != 0 {
+            s.push_str(&format!("disco_mib={}\n", self.disco_mib));
         }
         s
     }
@@ -360,6 +373,20 @@ mod tests {
         assert!(Manifiesto::parse("SOCKER v1\nnombre=x\nmem_mib=abc\n").is_err());
         assert!(Manifiesto::parse("SOCKER v1\nnombre=x\ncpu_pct=101\n").is_err());
         assert!(Manifiesto::parse("SOCKER v1\nnombre=x\ncpu_pct=-1\n").is_err());
+    }
+
+    #[test]
+    fn disco_c4() {
+        let mut m = Manifiesto::nuevo("demo", Base::Minima);
+        m.disco_mib = 512;
+        let t = m.a_texto();
+        assert!(t.contains("disco_mib=512\n"), "{t}");
+        assert_eq!(Manifiesto::parse(&t).unwrap(), m);
+        // Sin cuota no se escribe la clave (manifiesto anterior intacto).
+        let sin = Manifiesto::nuevo("demo", Base::Minima).a_texto();
+        assert!(!sin.contains("disco_mib"), "{sin}");
+        assert!(Manifiesto::parse("SOCKER v1\nnombre=x\ndisco_mib=abc\n").is_err());
+        assert!(Manifiesto::parse("SOCKER v1\nnombre=x\ndisco_mib=-1\n").is_err());
     }
 
     #[test]
