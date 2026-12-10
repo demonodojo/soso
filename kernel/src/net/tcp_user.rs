@@ -67,6 +67,9 @@ pub struct UserTcp {
     pub handle: SocketHandle,
     pub role: TcpRole,
     pub port: u16,
+    /// Contenedor dueño (socker C3): 0 = el sistema. El bucle local es de
+    /// cada contenedor: `find_listener` sólo empareja dentro del mismo.
+    pub contenedor: u64,
     pub remote: Option<IpEndpoint>,
     pub closed: bool,
     pub connect_started: bool,
@@ -106,6 +109,7 @@ impl TcpTable {
         role: TcpRole,
         port: u16,
         remote: Option<IpEndpoint>,
+        contenedor: u64,
     ) -> Result<usize, ()> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         crate::mm::heap::punto("tcp-buf");
@@ -115,6 +119,7 @@ impl TcpTable {
             handle,
             role,
             port,
+            contenedor,
             remote,
             closed: false,
             connect_started: false,
@@ -134,6 +139,7 @@ impl TcpTable {
         role: TcpRole,
         pair_id: usize,
         side: super::loopback::LoopSide,
+        contenedor: u64,
     ) -> Result<usize, ()> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         let handle = sockets.add(tcp::Socket::new(
@@ -145,6 +151,7 @@ impl TcpTable {
             handle,
             role,
             port: 0,
+            contenedor,
             remote: None,
             closed: false,
             connect_started: false,
@@ -208,11 +215,19 @@ impl TcpTable {
         }
     }
 
-    /// Slot en escucha sobre `port`, si existe.
-    pub fn find_listener(&self, port: u16) -> Option<usize> {
+    /// Slot en escucha sobre `port` **dentro del contenedor dado**, si
+    /// existe (socker C3). Compiten los de smoltcp y los de bucle local: dos
+    /// contenedores pueden escuchar el mismo puerto en su 127.0.0.1, pero
+    /// hacia la NIC sigue habiendo un solo socket de escucha por puerto, así
+    /// que el segundo `listen` externo lo notará en smoltcp (ver `tcp_listen`).
+    pub fn find_listener(&self, port: u16, contenedor: u64) -> Option<usize> {
         self.entries.iter().enumerate().find_map(|(i, e)| {
             let e = e.as_ref()?;
-            if e.role == TcpRole::Listening && e.port == port && !e.closed {
+            if e.role == TcpRole::Listening
+                && e.port == port
+                && e.contenedor == contenedor
+                && !e.closed
+            {
                 Some(i)
             } else {
                 None
@@ -238,13 +253,13 @@ pub fn ceder_establecida(
     sockets: &mut smoltcp::iface::SocketSet<'static>,
     listener_slot: usize,
 ) -> Result<usize, i64> {
-    let (handle, port) = {
+    let (handle, port, contenedor) = {
         let e = table
             .entries
             .get(listener_slot)
             .and_then(|e| e.as_ref())
             .ok_or(-soso_abi::EBADF)?;
-        (e.handle, e.port)
+        (e.handle, e.port, e.contenedor)
     };
     let nuevo = table
         .entries
@@ -265,6 +280,8 @@ pub fn ceder_establecida(
         handle,
         role: TcpRole::Connected,
         port,
+        // Hereda el contenedor del listener (es su misma escucha).
+        contenedor,
         remote,
         closed: false,
         connect_started: false,

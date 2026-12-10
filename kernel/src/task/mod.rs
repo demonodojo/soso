@@ -1162,6 +1162,17 @@ pub fn pid_para_llamante(pid_real: u64) -> u64 {
     vista_de_pid(&procs, cont, pid_real)
 }
 
+/// Contenedor del proceso actual (0 = el sistema, sin contenedor).
+///
+/// Existe para la red (socker C3): el bucle local es propio de cada
+/// contenedor, así que `listen`/`connect`/`bind`/`send` locales van
+/// etiquetados con este id. Hay que leerlo **antes** de coger el candado de
+/// red: `with_current` toma `PROCS` y dentro de `net::` eso invertiría el
+/// orden de candados (abrazo mortal red/procesos).
+pub fn current_contenedor() -> u64 {
+    with_current(|p| p.contenedor)
+}
+
 /// `getpid` del proceso actual: vista dentro de un contenedor, real fuera.
 pub fn current_vista() -> u64 {
     with_current(|p| if p.contenedor != 0 { p.pid_vista } else { p.pid })

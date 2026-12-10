@@ -1628,10 +1628,15 @@ en el sistema: `socker run demo -- soso-llm` dice «no existe dentro de» y sale
 con 127. Los errores del propio `socker` salen con **125**; el resto de códigos
 son los del programa de dentro.
 
-Lo que todavía **no** aísla: la red (hay colisión de puertos con el host), la
-pantalla, la GPU y `/models` se comparten con el sistema, y no hay cuota de
-disco. La salida de `-d` se ve con `socker logs` al terminar el programa, en
-vivo con `socker logs -f` (también `--seguir`).
+Lo que todavía **no** aísla del todo: la NIC y la IP se comparten con el
+host (dos contenedores no pueden escuchar el mismo puerto **hacia fuera**
+a la vez), la pantalla, la GPU y `/models` se comparten con el sistema, y
+no hay cuota de disco. Lo que sí aísla es el **bucle local**: cada
+contenedor ve su propio `127.0.0.1`, así que dos contenedores (o uno y el
+host) pueden escuchar el mismo puerto en local sin verse, y un
+`connect` a `127.0.0.1` no cruza de un bucle a otro. La salida de `-d` se
+ve con `socker logs` al terminar el programa, en vivo con
+`socker logs -f` (también `--seguir`).
 El plan está en `docs/PLAN-CONTENEDORES.md`.
 
 ### soso-update — actualizar soso instalado

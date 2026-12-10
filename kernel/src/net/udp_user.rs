@@ -36,6 +36,9 @@ pub struct UserUdp {
     pub handle: Option<SocketHandle>,
     pub ip: [u8; 4],
     pub puerto: u16,
+    /// Contenedor dueño (socker C3): 0 = el sistema. La entrega local
+    /// (127.x y la IP de la interfaz) sólo cruza dentro del mismo.
+    pub contenedor: u64,
     /// Datagramas locales pendientes: (remitente, datos).
     pub cola: VecDeque<(soso_abi::SockAddr, Vec<u8>)>,
 }
@@ -48,6 +51,17 @@ pub struct UdpTable {
 impl UdpTable {
     pub fn new() -> Self {
         Self { entries: (0..MAX_USER_UDP).map(|_| None).collect(), siguiente_efimero: 0 }
+    }
+
+    /// ¿Hay un ligado a `puerto` **en este contenedor**? Para el bucle
+    /// local basta mirarlo aquí: cada contenedor ve su propio 127.0.0.1.
+    /// Hacia la NIC manda smoltcp, que sí tiene un solo socket por puerto
+    /// (ver `bind`).
+    fn puerto_ocupado_en(&self, puerto: u16, contenedor: u64) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|e| e.puerto == puerto && e.contenedor == contenedor)
     }
 
     fn puerto_ocupado(&self, puerto: u16) -> bool {
@@ -73,11 +87,20 @@ impl UdpTable {
         sockets: &mut smoltcp::iface::SocketSet<'static>,
         ip: [u8; 4],
         puerto: u16,
+        contenedor: u64,
     ) -> Result<usize, i64> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(-soso_abi::EMFILE)?;
+        // En bucle local el puerto sólo compite dentro del contenedor
+        // (socker C3); hacia fuera (0.0.0.0 o la IP de la interfaz) la
+        // unicidad es global y la refuerza el `bind` de smoltcp más abajo.
+        let ocupado = if ip[0] == 127 {
+            self.puerto_ocupado_en(puerto, contenedor)
+        } else {
+            self.puerto_ocupado(puerto)
+        };
         let puerto = if puerto == 0 {
             self.efimero().ok_or(-soso_abi::EADDRINUSE)?
-        } else if self.puerto_ocupado(puerto) || puerto == 49_152 {
+        } else if ocupado || puerto == 49_152 {
             return Err(-soso_abi::EADDRINUSE);
         } else {
             puerto
@@ -95,7 +118,8 @@ impl UdpTable {
             Some(h)
         };
         REFERENCIAS[slot].store(1, Ordering::Release);
-        self.entries[slot] = Some(UserUdp { handle, ip, puerto, cola: VecDeque::new() });
+        self.entries[slot] =
+            Some(UserUdp { handle, ip, puerto, contenedor, cola: VecDeque::new() });
         Ok(slot)
     }
 
@@ -107,17 +131,21 @@ impl UdpTable {
         }
     }
 
-    /// Entrega local: al socket ligado a `destino.port` que acepte esa IP.
+    /// Entrega local: al socket ligado a `destino.port` que acepte esa IP
+    /// **y sea del mismo contenedor** que el remitente (socker C3).
     /// Devuelve `false` si no hay nadie (el datagrama se pierde).
     pub fn entregar(
         &mut self,
         destino: soso_abi::SockAddr,
         origen: soso_abi::SockAddr,
         datos: &[u8],
+        contenedor_remitente: u64,
     ) -> bool {
         let a_loopback = destino.addr[0] == 127;
         let Some(e) = self.entries.iter_mut().flatten().find(|e| {
-            e.puerto == destino.port && (e.ip == [0; 4] || e.ip == destino.addr || (a_loopback && e.ip[0] == 127))
+            e.puerto == destino.port
+                && e.contenedor == contenedor_remitente
+                && (e.ip == [0; 4] || e.ip == destino.addr || (a_loopback && e.ip[0] == 127))
         }) else {
             return false;
         };

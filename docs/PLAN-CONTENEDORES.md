@@ -1,6 +1,6 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-10): **C0, C1 y C2 implementadas y aceptadas en invitado** (raíz por proceso, topes de memoria/CPU, vista de PIDs, ciclo de vida y capas de solo lectura con copy-up/whiteouts en el kernel; `crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`). El nombre del producto es **socker**
+Estado (2026-12-10): **C0, C1, C2 y C3 implementadas y aceptadas en invitado** (raíz por proceso, topes de memoria/CPU, vista de PIDs, ciclo de vida, capas de solo lectura con copy-up/whiteouts y bucle local propio por contenedor, en el kernel; `crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`). El nombre del producto es **socker**
 (antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
@@ -50,7 +50,7 @@ Lo que ya está y se reutiliza tal cual:
 | Sin tope de memoria ni cuota de CPU | `AddrSpace` gana contador `paginas`; el tope vive por `Process`/grupo. CPU: ventana 1000 ms, el planificador salta al que agota su presupuesto | **C1 hecha** |
 | PIDs globales | `Process.contenedor` + `pid_vista`; `getpid`, `waitpid`, `kill`, `pslist` y `SYS_TCP_PEER_PID` traducen vista↔real; fuera del contenedor → `ESRCH` | **C1 hecha** |
 | Sin tabla de montajes ni capas | `kernel/src/fs.rs` monta un sosofs (raíz) y un sosomfs (`/models`) fijos; `vfs.rs` los enruta por bit alto del inodo; las capas viven en `kernel/src/task/capas.rs` y son por proceso | **C2 hecha** |
-| Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; puertos y loopback globales | Fuera de alcance (§7) |
+| Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; NIC e IP compartidas, pero el bucle local va etiquetado por `Process.contenedor` (C3) | **C3 hecha** (bucle local); NIC/IP propias fuera de alcance (§7) |
 | Sin uid/gid, capabilities ni seccomp | monousuario | Fuera de alcance (§7) |
 | Sin cuota de disco | el árbol del contenedor vive en el mismo sosofs que el sistema | Limitación declarada en C1 |
 
@@ -148,9 +148,10 @@ sólo los suyos. Aceptada en QEMU (`--guest sys --only socker`: `vista de pids`,
    la shell lanzadora. `socker ps [<nombre>]`: sin argumento lista todo el
    sistema (`sys::pslist`); con nombre filtra por descendencia `ppid` desde
    el pid principal. `logs` lee `estado/log`.
-5. **Limitación declarada:** la red es compartida. Dos contenedores que pidan el
-   mismo puerto colisionan, porque `NET` es una pila única. Se documenta en el
-   manual y en el propio `socker --ayuda`; arreglarlo es §7.
+5. **Limitación declarada:** la NIC y la IP son compartidas. Dos contenedores
+   no pueden escuchar el mismo puerto hacia fuera (un solo socket smoltcp
+   por puerto); el bucle local sí es propio desde C3. Se documenta en el
+   manual y en el propio `socker --ayuda`; una red propia completa es §7.
 6. **Limitación declarada:** sin cuota de disco. El árbol vive en el sosofs del
    sistema; contar lo que ocupa es un recorrido bajo demanda (lo que ya hace
    `soso-pkg listar`), no un límite duro.
@@ -193,6 +194,36 @@ Hecho, distinto a lo propuesto en dos puntos:
 montajes. Sería el camino «duro» (dispositivo de bloques respaldado por fichero
 + tabla de montajes en `vfs`), y sólo compensa si más adelante se quiere
 aislamiento a nivel de bloque o cuotas por contenedor.
+
+### C3 — bucle local propio ✅ hecha (2026-12-10)
+
+Objetivo: cada contenedor ve su propio `127.0.0.1`, sin montar un namespace
+de red completo. Aceptada en QEMU (`--guest sys --only socker`: paso
+`socker: red` en verde; ver §6).
+
+1. **Etiqueta por contenedor en el kernel.** `Process.contenedor` (id del
+   proceso semilla con raíz nueva, 0 = el sistema) ya existía desde C1 para
+   la vista de PIDs; C3 lo reutiliza. `current_contenedor()` se lee **antes**
+   de coger el candado de red (orden PROCS → red) y viaja como parámetro a
+   `net::tcp_listen`/`tcp_connect`/`udp_bind`.
+2. **TCP loopback.** `UserTcp.contenedor` etiqueta cada entrada;
+   `find_listener(puerto, contenedor)` sólo empareja dentro del mismo
+   contenedor, y `tcp_listen` da `EADDRINUSE` sólo si ya escucha ese
+   contenedor. Dos contenedores (o uno y el host) pueden escuchar el mismo
+   puerto en su bucle local a la vez: el segundo `listen` de smoltcp falla y
+   queda sólo-loopback, sin tocar la pila.
+3. **UDP local.** `udp_user::UserUdp.contenedor` etiqueta cada ligado;
+   `entregar` sólo cruza dentro del mismo contenedor (remitente = dueño del
+   socket que envía), y el `bind` a 127.x sólo compite dentro del
+   contenedor. Hacia fuera (0.0.0.0 o la IP de la interfaz) la unicidad
+   sigue siendo global, reforzada por el `bind` de smoltcp.
+4. **Lo que NO cambia.** La NIC, la IP, el DHCP y la tabla de sockets de
+   smoltcp siguen siendo únicos: dos contenedores no pueden escuchar el
+   mismo puerto **hacia fuera** a la vez, y un servicio dentro de un
+   contenedor sigue siendo alcanzable desde la LAN por la IP del host si
+   consigue el puerto. Red propia «de verdad» (IP distinta por contenedor)
+   queda fuera de alcance (§7): haría falta una segunda `Interface` de
+   smoltcp o NAT, sin necesidad real que lo pida.
 
 ## 5. Contrato de CLI
 
@@ -321,6 +352,16 @@ Paso `socker: logs -f`: `socker-prueba emite` (una línea, espera 1,5 s, otra)
 en `-d`; `socker logs -f` ve ambas sin que el escritor cierre su stdout y
 termina solo cuando el proceso muere.
 
+**C3 — invitado ✅** (`cargo xtask test -- --guest sys --only socker`)
+
+Paso `socker: red` (`socker-prueba red`/`red-escucha`/`red-conecta`):
+
+- Dos contenedores escuchan el mismo puerto 18500 en `-d` a la vez;
+  cada uno hace eco en su bucle local (`RED_OK`); re-listen dentro del
+  mismo contenedor da `EADDRINUSE` (`RED relisten=-98`).
+- Conectar a 18500 desde un contenedor no alcanza ni al otro contenedor
+  ni al host (`REDCONECTA_RECHAZADO`), y al revés tampoco.
+
 ## 7. Fuera de alcance
 
 Se listan para no prometerlas por omisión:
@@ -328,7 +369,7 @@ Se listan para no prometerlas por omisión:
 | Cosa | Por qué | Condición para retomarla |
 |---|---|---|
 | Imágenes Linux / OCI | ABI propio; haría falta traducción de syscalls o un Linux bajo `lxdde` | Que se decida priorizar compatibilidad sobre nativo |
-| Red propia por contenedor | `NET` es una pila única global (`kernel/src/net/mod.rs:108`) | Necesidad real de dos servicios escuchando el mismo puerto |
+| Red propia completa (IP/NIC por contenedor) | `NET` es una pila única global (`kernel/src/net/mod.rs:108`); el bucle local ya es por contenedor (C3) | Necesidad real de dos servicios escuchando el mismo puerto **hacia fuera**; exigiría una segunda `Interface` de smoltcp o NAT |
 | Usuarios, capabilities, seccomp | soso es monousuario | Que existan cuentas de usuario |
 | Aislamiento de GPU | `SYS_GPU_*` opera el único dispositivo | Que haya más de una GPU o reparto de VRAM por proceso (ver [`PLAN-VRAM-16G-ROG.md`](PLAN-VRAM-16G-ROG.md)) |
 | Aislamiento de SHM y FB | `SYS_SHM_*` y `SYS_FB_*` son globales por diseño | No es un objetivo a corto plazo: compartir pantalla es lo que se quiere |
@@ -376,7 +417,12 @@ Se listan para no prometerlas por omisión:
 5. ~~C2 (capas)~~ ✅ hecha y aceptada en invitado (2026-12-10): manifiesto
    `SOCKER v2` con `capa=`, resolución en `kernel/src/task/capas.rs`,
    copy-up y whiteouts en `.socker-ocultos`, `--imagen` e `imagen instalar`.
-   Hecho después: `logs [-f]` en vivo (sondeo de `fcache`, sin kernel nuevo).
-   Siguiente: decidir si se sigue con red propia o se cierra socker aquí.
-5. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
+   Hecho después: `logs [-f]` en vivo (sondeo de `fcache`, sin kernel nuevo) y
+   C3 (bucle local propio). Siguiente: decidir si se sigue con red propia
+   completa o se cierra socker aquí.
+5. ~~C3 (bucle local propio)~~ ✅ hecha y aceptada en invitado (2026-12-10):
+   sockets TCP/UDP de usuario etiquetados con `Process.contenedor`;
+   `find_listener`/`entregar` local sólo dentro del mismo contenedor. NIC e
+   IP compartidas.
+6. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
    aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.

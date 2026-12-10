@@ -1009,6 +1009,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_logs(key, port)
             });
         });
+        filter.if_step(sid, "socker: red", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: red", || {
+                ssh_socker_red(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3438,6 +3443,69 @@ exit
         if !texto.lines().any(|l| l.trim() == m) {
             return Err(format!("socker-logs: falta «{m}»; stdout: {texto:?}"));
         }
+    }
+    Ok(())
+}
+
+/// `socker red` (C3): el bucle local es propio de cada contenedor.
+///
+/// - Dos contenedores escuchan el **mismo** puerto 18500 en `-d` a la vez
+///   (`REDESCUCHA_OK` en ambos logs): antes del filtrado por contenedor el
+///   segundo `listen` daba `EADDRINUSE`.
+/// - Cada uno hace eco en su bucle local (`socker-prueba red`, `RED_OK`).
+/// - Desde dentro de un contenedor, conectar a 18500 no alcanza ni al host
+///   ni al otro contenedor (`REDCONECTA_RECHAZADO`); y desde el host,
+///   conectar a 18500 tampoco alcanza a ninguno de los dos.
+///
+/// La NIC sigue siendo una: dos contenedores no pueden escuchar el mismo
+/// puerto hacia fuera a la vez (un solo socket smoltcp por puerto). Este
+/// paso sólo exige el bucle local.
+fn ssh_socker_red(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar reduno
+socker rm --forzar reddos
+socker run -d reduno -- socker-prueba red-escucha 18500 60
+socker run -d reddos -- socker-prueba red-escucha 18500 60
+socker run reduno -- socker-prueba red
+socker run reddos -- socker-prueba red
+socker run reduno -- socker-prueba red-conecta 18500
+socker run reddos -- socker-prueba red-conecta 18500
+socker logs reduno
+socker logs reddos
+socker-prueba red-conecta 18500
+socker parar --forzar reduno
+socker parar --forzar reddos
+socker logs reduno
+socker logs reddos
+socker rm --forzar reduno
+socker rm --forzar reddos
+echo RED_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(300))?;
+    let cuenta = |m: &str| texto.lines().filter(|l| l.trim() == m).count();
+    // Los dos contenedores escucharon a la vez: una línea por log (-d) y,
+    // tras `logs` al parar, otra por el volcado final.
+    if cuenta("REDESCUCHA_OK puerto=18500") < 4 {
+        return Err(format!(
+            "socker-red: faltan escuchas simultáneas; stdout: {texto:?}"
+        ));
+    }
+    for m in [
+        "RED_OK",
+        "RED relisten=-98",
+        "REDCONECTA_RECHAZADO puerto=18500",
+        "RED_PASO_OK",
+    ] {
+        if cuenta(m) == 0 {
+            return Err(format!("socker-red: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    if cuenta("RED_OK") < 2 || cuenta("REDCONECTA_RECHAZADO puerto=18500") < 3 {
+        return Err(format!("socker-red: marcas insuficientes; stdout: {texto:?}"));
+    }
+    if texto.contains("RED_FALLO") || texto.contains("REDESCUCHA_FALLO") || texto.contains("REDCONECTA_FALLO") {
+        return Err(format!("socker-red: fallo interno; stdout: {texto:?}"));
     }
     Ok(())
 }

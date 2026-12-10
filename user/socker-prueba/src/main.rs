@@ -12,6 +12,14 @@
 //! - `nieto`: lanza un hijo que duerme 60 s (para `parar` por grupo) y
 //!   duerme a su vez; si el nieto muere con el grupo, `socker parar`
 //!   deja el árbol entero muerto.
+//! - `red`: bucle local propio del contenedor (C3). Escucha en 18500,
+//!   conecta consigo mismo y hace eco; el mismo puerto en otro contenedor
+//!   (o en el host) es otro 127.0.0.1: re-listen dentro da `EADDRINUSE` y
+//!   conectar a un puerto que sólo escucha el host da `ECONNREFUSED`.
+//! - `red-escucha <puerto> <seg>`: escucha y duerme (para que otro
+//!   contenedor, o el host, intente conectar al mismo puerto).
+//! - `red-conecta <puerto>`: conecta a 127.0.0.1:puerto; marca
+//!   `REDCONECTA_RECHAZADO` si da `ECONNREFUSED`.
 //! - `emite`: escribe dos líneas separadas por una espera; sirve para
 //!   comprobar `socker logs -f` en vivo (la segunda llega sin cerrar el
 //!   log, y `logs -f` termina cuando este proceso muere).
@@ -41,6 +49,9 @@ fn main(args: &[String]) -> u8 {
         "nieto" => nieto(),
         "capas" => capas(),
         "emite" => emite(),
+        "red" => red(),
+        "red-escucha" => red_escucha(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18500), args.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(10)),
+        "red-conecta" => red_conecta(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18500)),
         "hijo" => 7,
         "duerme" => {
             sys::sleep_ms(60_000);
@@ -250,6 +261,97 @@ fn capas() -> u8 {
     }
     if fallo == 0 { println!("CAPAS_OK"); }
     fallo
+}
+
+/// Bucle local (C3): el 127.0.0.1 es del contenedor. Mismo puerto que el
+/// host, sin verse: el `listen` propio no estorba al del host y un
+/// `connect` aquí no alcanza al listener del host.
+fn red() -> u8 {
+    const PUERTO: u16 = 18500;
+    let mut fallo = 0u8;
+    let escucha = sys::tcp_listen(PUERTO);
+    println!("RED listen={escucha}");
+    if escucha < 0 {
+        println!("RED_FALLO listen={escucha}");
+        return 1;
+    }
+    let escucha = escucha as u64;
+    // Re-escuchar el mismo puerto dentro del mismo contenedor: en uso.
+    let otra = sys::tcp_listen(PUERTO);
+    println!("RED relisten={otra}");
+    if otra != -(abi::EADDRINUSE as i64) {
+        println!("RED_FALLO relisten={otra}");
+        fallo = 1;
+    }
+    let addr = sys::sock_addr(127, 0, 0, 1, PUERTO);
+    let cli = sys::tcp_connect(&addr, 5_000);
+    println!("RED connect={cli}");
+    if cli < 0 {
+        println!("RED_FALLO connect={cli}");
+        return 1;
+    }
+    let cli = cli as u64;
+    let ser = sys::tcp_accept(escucha, 5_000);
+    println!("RED accept={ser}");
+    if ser < 0 {
+        println!("RED_FALLO accept={ser}");
+        return 1;
+    }
+    let ser = ser as u64;
+    let _ = sys::write_all(cli, b"hola-red");
+    let mut buf = [0u8; 32];
+    let n = sys::read_timeout(ser, &mut buf, 5_000);
+    println!("RED echo-n={n}");
+    if n != 8 || &buf[..8] != b"hola-red" {
+        println!("RED_FALLO eco");
+        fallo = 1;
+    }
+    let _ = sys::close(cli);
+    let _ = sys::close(ser);
+    let _ = sys::close(escucha);
+    // Sin listener propio ya: conectar debe dar ECONNREFUSED (y no caer en
+    // el listener del host, que escucha el mismo puerto en el suyo).
+    let sin = sys::tcp_connect(&addr, 500);
+    println!("RED sin-listener={sin}");
+    if sin != -(abi::ECONNREFUSED as i64) {
+        println!("RED_FALLO sin-listener={sin}");
+        fallo = 1;
+    }
+    if fallo == 0 {
+        println!("RED_OK");
+    }
+    fallo
+}
+
+/// Escucha sin aceptar nada y duerme: el bucle local de otro contenedor
+/// (o el del host) no debe alcanzarla aunque sea el mismo puerto.
+fn red_escucha(puerto: u16, seg: u64) -> u8 {
+    let escucha = sys::tcp_listen(puerto);
+    if escucha < 0 {
+        println!("REDESCUCHA_FALLO listen={escucha} puerto={puerto}");
+        return 1;
+    }
+    println!("REDESCUCHA_OK puerto={puerto}");
+    sys::sleep_ms(seg.saturating_mul(1000));
+    let _ = sys::close(escucha as u64);
+    println!("REDESCUCHA_FIN puerto={puerto}");
+    0
+}
+
+/// Conecta a 127.0.0.1:puerto desde este bucle local: si sólo escucha otro
+/// contenedor (o el host), debe dar `ECONNREFUSED`, no conectar.
+fn red_conecta(puerto: u16) -> u8 {
+    let addr = sys::sock_addr(127, 0, 0, 1, puerto);
+    let rc = sys::tcp_connect(&addr, 1000);
+    println!("REDCONECTA puerto={puerto} rc={rc}");
+    if rc == -(abi::ECONNREFUSED as i64) {
+        println!("REDCONECTA_RECHAZADO puerto={puerto}");
+        0
+    } else {
+        if rc >= 0 { let _ = sys::close(rc as u64); }
+        println!("REDCONECTA_FALLO puerto={puerto} rc={rc}");
+        1
+    }
 }
 
 /// Primera línea inmediata, espera, segunda línea: da tiempo a que

@@ -1142,6 +1142,8 @@ fn poll_user_tcp(
 }
 
 pub fn tcp_listen(port: u16) -> Result<usize, i64> {
+    // El contenedor se lee antes del candado de red (orden PROCS → red).
+    let contenedor = crate::task::current_contenedor();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let NetStack {
@@ -1169,11 +1171,14 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
     } else {
         port
     };
-    if user_tcp.find_listener(port).is_some() {
+    // En uso sólo si ya escucha **este** contenedor: otro puede escuchar el
+    // mismo puerto en su bucle local (su `listen` de smoltcp fallará y
+    // quedará sólo-loopback; ver `listen_start` más abajo).
+    if user_tcp.find_listener(port, contenedor).is_some() {
         return Err(-soso_abi::EADDRINUSE);
     }
     let slot = user_tcp
-        .alloc(sockets, tcp_user::TcpRole::Listening, port, None)
+        .alloc(sockets, tcp_user::TcpRole::Listening, port, None, contenedor)
         .map_err(|_| -soso_abi::EMFILE)?;
     if let Some(entry) = user_tcp.entries[slot].as_mut() {
         entry.loop_listener = true;
@@ -1193,6 +1198,7 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     if loopback::is_loopback_addr(&remote.addr) {
         return tcp_connect_loopback(remote.port);
     }
+    let contenedor = crate::task::current_contenedor();
     // La vigilancia del heap (soso-pf-red) sigue la red de verdad, no el
     // loopback: en un kernel `debug` bajo TCG sus auditorías en cada
     // `net::poll` se comían el tick entero, y tras los connect a 127.0.0.1 de
@@ -1213,17 +1219,21 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
             tcp_user::TcpRole::Connecting,
             0,
             Some(ep),
+            contenedor,
         )
         .map_err(|_| -soso_abi::EMFILE)?;
     Ok(slot)
 }
 
 fn tcp_connect_loopback(port: u16) -> Result<usize, i64> {
+    // El contenedor se lee antes del candado de red (orden PROCS → red):
+    // sólo empareja con un listener del mismo contenedor (socker C3).
+    let contenedor = crate::task::current_contenedor();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let listener_slot = n
         .user_tcp
-        .find_listener(port)
+        .find_listener(port, contenedor)
         .ok_or(-soso_abi::ECONNREFUSED)?;
     let pair_id = loopback::alloc_pair();
     let client_slot = {
@@ -1234,6 +1244,7 @@ fn tcp_connect_loopback(port: u16) -> Result<usize, i64> {
                 tcp_user::TcpRole::Connected,
                 pair_id,
                 loopback::LoopSide::Client,
+                contenedor,
             )
             .map_err(|_| -soso_abi::EMFILE)?
     };
@@ -1245,6 +1256,7 @@ fn tcp_connect_loopback(port: u16) -> Result<usize, i64> {
                 tcp_user::TcpRole::Connected,
                 pair_id,
                 loopback::LoopSide::Server,
+                contenedor,
             )
             .map_err(|_| -soso_abi::EMFILE)?
     };
@@ -1953,6 +1965,7 @@ fn ip_interfaz(n: &NetStack) -> [u8; 4] {
 
 /// `SYS_UDP_BIND`: ocupa un slot ligado a `local`.
 pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
+    let contenedor = crate::task::current_contenedor();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let propia = ip_interfaz(&n);
@@ -1960,7 +1973,7 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
         return Err(-soso_abi::EADDRNOTAVAIL);
     }
     let NetStack { sockets, user_udp, .. } = &mut *n;
-    user_udp.bind(sockets, local.addr, local.port)
+    user_udp.bind(sockets, local.addr, local.port, contenedor)
 }
 
 /// Un descriptor más apunta a `slot`. Sin candados.
@@ -2004,13 +2017,17 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
     if destino.port == 0 {
         return Err(-soso_abi::EINVAL);
     }
+    // El contenedor del remitente se lee antes del candado de red: la
+    // entrega local sólo cruza dentro del mismo contenedor (socker C3).
+    // Es el del socket, no el del proceso que envía: un fd pasado a otro
+    // contenedor seguiría entregando como su dueño.
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     {
         let mut n = net.lock();
         let propia = ip_interfaz(&n);
         let NetStack { sockets, user_udp, .. } = &mut *n;
         let e = user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
-        let (handle, ip, puerto) = (e.handle, e.ip, e.puerto);
+        let (handle, ip, puerto, contenedor) = (e.handle, e.ip, e.puerto, e.contenedor);
         let local = destino.addr[0] == 127 || (destino.addr == propia && propia != [0; 4]);
         if local {
             if datos.len() > udp_user::MAX_LOCAL {
@@ -2025,7 +2042,7 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
                 ip
             };
             let origen = soso_abi::SockAddr { addr: origen_ip, port: puerto, _pad: 0 };
-            user_udp.entregar(destino, origen, datos);
+            user_udp.entregar(destino, origen, datos, contenedor);
             return Ok(datos.len() as u64);
         }
         let Some(h) = handle else { return Err(-soso_abi::ENETUNREACH) };
