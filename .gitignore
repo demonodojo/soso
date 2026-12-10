@@ -20,6 +20,7 @@
 /rootfs/etc/soso-release
 /rootfs/etc/ssh_host_key
 
+
 # Configuración local de Claude Code
 .claude/settings.local.json
 .claude/scheduled_tasks.lock
