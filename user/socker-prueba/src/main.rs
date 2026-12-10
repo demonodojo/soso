@@ -20,6 +20,14 @@
 //!   contenedor, o el host, intente conectar al mismo puerto).
 //! - `red-conecta <puerto>`: conecta a 127.0.0.1:puerto; marca
 //!   `REDCONECTA_RECHAZADO` si da `ECONNREFUSED`.
+//! - `redext`: IP propia del contenedor (C5). `netinfo` debe dar la IP
+//!   del manifiesto; escucha en 18501, acepta una conexión por ella y
+//!   hace eco (`REDEXT_OK`).
+//! - `redext-conecta <a.b.c.d>`: conecta a a.b.c.d:18501; marca
+//!   `REDEXTCONECTA_OK host=…` al conectar (y cierra) o
+//!   `REDEXTCONECTA_RECHAZADO` si da `ECONNREFUSED`.
+//! - `redext-escucha <seg>`: escucha en 18501 sin aceptar y duerme
+//!   (para que otro contenedor conecte por la IP alias).
 //! - `emite`: escribe dos líneas separadas por una espera; sirve para
 //!   comprobar `socker logs -f` en vivo (la segunda llega sin cerrar el
 //!   log, y `logs -f` termina cuando este proceso muere).
@@ -53,6 +61,9 @@ fn main(args: &[String]) -> u8 {
         "red" => red(),
         "red-escucha" => red_escucha(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18500), args.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(10)),
         "red-conecta" => red_conecta(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18500)),
+        "redext" => redext(),
+        "redext-escucha" => redext_escucha(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(60)),
+        "redext-conecta" => redext_conecta(args.get(1)),
         "hijo" => 7,
         "duerme" => {
             sys::sleep_ms(60_000);
@@ -390,6 +401,110 @@ fn red_conecta(puerto: u16) -> u8 {
     } else {
         if rc >= 0 { let _ = sys::close(rc as u64); }
         println!("REDCONECTA_FALLO puerto={puerto} rc={rc}");
+        1
+    }
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut ip = [0u8; 4];
+    let mut it = s.split('.');
+    for slot in ip.iter_mut() {
+        *slot = it.next()?.parse().ok()?;
+    }
+    if it.next().is_some() {
+        return None;
+    }
+    Some(ip)
+}
+
+/// IP propia (C5): `netinfo` debe enseñar la del contenedor, no la del
+/// host; y el `listen` va a esa dirección, con eco por ella. El otro
+/// extremo (el host o el otro contenedor) conecta desde fuera.
+fn redext() -> u8 {
+    const PUERTO: u16 = 18501;
+    let mut fallo = 0u8;
+    let mut info = abi::NetInfo::default();
+    let rc = sys::netinfo(&mut info);
+    println!("REDEXT netinfo-rc={rc} addr={}.{}.{}.{}", info.addr[0], info.addr[1], info.addr[2], info.addr[3]);
+    if rc < 0 || info.addr == [0; 4] || info.addr[0] == 127 {
+        println!("REDEXT_FALLO netinfo addr={:?}", info.addr);
+        return 1;
+    }
+    let escucha = sys::tcp_listen(PUERTO);
+    println!("REDEXT listen={escucha}");
+    if escucha < 0 {
+        println!("REDEXT_FALLO listen={escucha}");
+        return 1;
+    }
+    let escucha = escucha as u64;
+    let ser = sys::tcp_accept(escucha, 20_000);
+    println!("REDEXT accept={ser}");
+    if ser < 0 {
+        println!("REDEXT_FALLO accept={ser}");
+        return 1;
+    }
+    let ser = ser as u64;
+    let mut buf = [0u8; 32];
+    let n = sys::read_timeout(ser, &mut buf, 5_000);
+    println!("REDEXT eco-n={n}");
+    if n <= 0 {
+        println!("REDEXT_FALLO eco");
+        fallo = 1;
+    } else {
+        let _ = sys::write_all(ser, &buf[..n as usize]);
+    }
+    let _ = sys::close(ser);
+    let _ = sys::close(escucha);
+    if fallo == 0 {
+        println!("REDEXT_OK");
+    }
+    fallo
+}
+
+/// Escucha en la IP propia sin aceptar y duerme: deja el puerto ocupado
+/// en esa dirección para que otro contenedor pruebe el suyo.
+fn redext_escucha(seg: u64) -> u8 {
+    const PUERTO: u16 = 18501;
+    let escucha = sys::tcp_listen(PUERTO);
+    if escucha < 0 {
+        println!("REDEXTESCUCHA_FALLO listen={escucha}");
+        return 1;
+    }
+    println!("REDEXTESCUCHA_OK");
+    sys::sleep_ms(seg.saturating_mul(1000));
+    let _ = sys::close(escucha as u64);
+    0
+}
+
+/// Conecta a `ip:18501` (la IP alias de un contenedor, o la del host):
+/// marca el resultado; al conectar manda un «ping» y lee el eco.
+fn redext_conecta(arg: Option<&String>) -> u8 {
+    const PUERTO: u16 = 18501;
+    let Some(ip) = arg.and_then(|s| parse_ipv4(s)) else {
+        println!("REDEXTCONECTA_FALLO sin-ip");
+        return 1;
+    };
+    let addr = sys::sock_addr(ip[0], ip[1], ip[2], ip[3], PUERTO);
+    let rc = sys::tcp_connect(&addr, 5_000);
+    println!("REDEXTCONECTA rc={rc} a={}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    if rc == -(abi::ECONNREFUSED as i64) {
+        println!("REDEXTCONECTA_RECHAZADO");
+        return 0;
+    }
+    if rc < 0 {
+        println!("REDEXTCONECTA_FALLO rc={rc}");
+        return 1;
+    }
+    let cli = rc as u64;
+    let _ = sys::write_all(cli, b"ping");
+    let mut buf = [0u8; 32];
+    let n = sys::read_timeout(cli, &mut buf, 5_000);
+    let _ = sys::close(cli);
+    if n == 4 && &buf[..4] == b"ping" {
+        println!("REDEXTCONECTA_OK");
+        0
+    } else {
+        println!("REDEXTCONECTA_FALLO eco-n={n}");
         1
     }
 }

@@ -102,6 +102,39 @@ pub fn capa_valida(ruta: &str) -> Result<String, String> {
     Ok(ruta.to_string())
 }
 
+/// Parsea una IPv4 con puntos (`a.b.c.d`) y la valida para `ip=` (C5):
+/// usable como dirección propia — ni la no especificada, ni loopback, ni
+/// multicast/reservada, ni el broadcast. Que esté en la subred de la
+/// interfaz lo comprueba el kernel al registrarla (con la interfaz manda
+/// la prefijo del host).
+pub fn parsear_ip(texto: &str) -> Result<[u8; 4], String> {
+    let mut ip = [0u8; 4];
+    let mut partes = texto.split('.');
+    for slot in ip.iter_mut() {
+        let Some(p) = partes.next() else {
+            return Err(format!("ip no vale (faltan octetos): «{texto}»"));
+        };
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.starts_with('0')) {
+            return Err(format!("ip no vale (octeto «{p}»): «{texto}»"));
+        }
+        *slot = p
+            .parse()
+            .map_err(|_| format!("ip no vale (octeto «{p}»): «{texto}»"))?;
+    }
+    if partes.next().is_some() {
+        return Err(format!("ip no vale (sobran octetos): «{texto}»"));
+    }
+    if ip == [0; 4] || ip[0] == 127 || ip[0] >= 224 || ip == [255; 4] {
+        return Err(format!("ip no usable como dirección propia: «{texto}»"));
+    }
+    Ok(ip)
+}
+
+/// `a.b.c.d` de una IPv4, para el manifiesto y el bloque de raíz.
+pub fn texto_ip(ip: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
 /// De qué se llena la raíz al crear el contenedor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Base {
@@ -146,6 +179,11 @@ pub struct Manifiesto {
     /// puede ocupar la capa de escritura. Al superarla, el kernel responde
     /// `ENOSPC` a las escrituras dentro del contenedor.
     pub disco_mib: u64,
+    /// Dirección IPv4 propia del contenedor (`ip=`; 0.0.0.0 = sin IP propia,
+    /// fase C5): la red es compartida con el host pero los `listen`/`bind` de
+    /// dentro van forzados a esta dirección, así que dos contenedores pueden
+    /// escuchar el mismo puerto en IPs distintas a la vez.
+    pub ip: [u8; 4],
     /// Capas de solo lectura bajo la raíz escribible (C2, `capa=` repetible),
     /// de abajo arriba: rutas reales normalizadas (absolutas, sin `.`/`..`,
     /// sin `/` final). Vacía = sin capas, como en C0/C1. La raíz de escritura
@@ -164,6 +202,7 @@ impl Manifiesto {
             mem_mib: 0,
             cpu_pct: 0,
             disco_mib: 0,
+            ip: [0; 4],
             capas: Vec::new(),
         }
     }
@@ -187,6 +226,7 @@ impl Manifiesto {
         let mut mem_mib = 0u64;
         let mut cpu_pct = 0u64;
         let mut disco_mib = 0u64;
+        let mut ip = [0u8; 4];
         let mut capas: Vec<String> = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
@@ -229,6 +269,9 @@ impl Manifiesto {
                 "disco_mib" => {
                     disco_mib = v.parse().map_err(|_| format!("disco_mib no es un número: «{v}»"))?;
                 }
+                "ip" => {
+                    ip = parsear_ip(v)?;
+                }
                 "capa" => {
                     capas.push(capa_valida(v)?);
                 }
@@ -250,6 +293,7 @@ impl Manifiesto {
             mem_mib,
             cpu_pct,
             disco_mib,
+            ip,
             capas,
         })
     }
@@ -281,6 +325,9 @@ impl Manifiesto {
         }
         if self.disco_mib != 0 {
             s.push_str(&format!("disco_mib={}\n", self.disco_mib));
+        }
+        if self.ip != [0; 4] {
+            s.push_str(&format!("ip={}\n", texto_ip(self.ip)));
         }
         s
     }
@@ -387,6 +434,34 @@ mod tests {
         assert!(!sin.contains("disco_mib"), "{sin}");
         assert!(Manifiesto::parse("SOCKER v1\nnombre=x\ndisco_mib=abc\n").is_err());
         assert!(Manifiesto::parse("SOCKER v1\nnombre=x\ndisco_mib=-1\n").is_err());
+    }
+
+    #[test]
+    fn ip_c5() {
+        let mut m = Manifiesto::nuevo("demo", Base::Minima);
+        m.ip = [10, 0, 2, 16];
+        let t = m.a_texto();
+        assert!(t.contains("ip=10.0.2.16\n"), "{t}");
+        assert_eq!(Manifiesto::parse(&t).unwrap(), m);
+        // Sin IP propia no se escribe la clave (manifiesto anterior intacto).
+        let sin = Manifiesto::nuevo("demo", Base::Minima).a_texto();
+        assert!(!sin.contains("ip="), "{sin}");
+        assert_eq!(parsear_ip("192.168.1.20").unwrap(), [192, 168, 1, 20]);
+        assert_eq!(texto_ip([10, 0, 2, 16]), "10.0.2.16");
+        for mala in [
+            "SOCKER v1\nnombre=x\nip=abc\n",
+            "SOCKER v1\nnombre=x\nip=10.0.2\n",
+            "SOCKER v1\nnombre=x\nip=10.0.2.16.1\n",
+            "SOCKER v1\nnombre=x\nip=10.0.2.256\n",
+            "SOCKER v1\nnombre=x\nip=010.0.2.16\n",
+            "SOCKER v1\nnombre=x\nip=0.0.0.0\n",
+            "SOCKER v1\nnombre=x\nip=127.0.0.1\n",
+            "SOCKER v1\nnombre=x\nip=224.0.0.1\n",
+            "SOCKER v1\nnombre=x\nip=255.255.255.255\n",
+            "SOCKER v1\nnombre=x\nip=\n",
+        ] {
+            assert!(Manifiesto::parse(mala).is_err(), "{mala}");
+        }
     }
 
     #[test]

@@ -55,14 +55,17 @@ fn main(args: &[String]) -> u8 {
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
+  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
         crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
         -d lo deja en segundo plano con la salida en estado/log;
         --mem/--cpu/--disco fijan los topes del contenedor (quedan en el manifiesto);
         --disco limita lo que ocupa la capa de escritura: al llenarla, las\nescrituras dentro del contenedor reciben ENOSPC;
+        --ip da al contenedor su propia dirección IPv4 en la subred del host:
+        sus servidores escuchan en ella (dos contenedores pueden usar el
+        mismo puerto en IPs distintas) y otro contenedor lo alcanza por ella;
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] <nombre>
+  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
@@ -72,8 +75,8 @@ fn uso() {
         -f/--seguir la sigue en vivo hasta que el contenedor pare
   borrar|rm [--forzar] <nombre>
 Los contenedores viven en {}/<nombre>/ (rootfs/, contenedor.txt, estado/).
-Limitaciones: red compartida (dos contenedores con el mismo puerto colisionan)
-y pantalla y /models compartidos. Dentro, el primer proceso
+Limitaciones: la NIC y el cable son los del host (con --ip, el contenedor
+tiene su dirección en la misma subred); pantalla y /models compartidos. Dentro, el primer proceso
 es el PID 1 y `ps` sólo ve los suyos. Código {CODIGO_ERROR} = error del propio socker.",
         core_::DIR_CONTENEDORES
     );
@@ -234,6 +237,7 @@ fn crear_topes(
     mem_mib: u64,
     cpu_pct: u64,
     disco_mib: u64,
+    ip: [u8; 4],
     capas: Vec<String>,
 ) -> Result<Manifiesto, String> {
     core_::nombre_valido(nombre)?;
@@ -265,6 +269,7 @@ fn crear_topes(
         m.mem_mib = mem_mib;
         m.cpu_pct = cpu_pct;
         m.disco_mib = disco_mib;
+        m.ip = ip;
         m.capas = capas;
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         Ok::<_, String>(m)
@@ -284,6 +289,7 @@ struct Opciones<'a> {
     mem_mib: Option<u64>,
     cpu_pct: Option<u64>,
     disco_mib: Option<u64>,
+    ip: Option<[u8; 4]>,
     segundo_plano: bool,
     env: Vec<&'a str>,
     cwd: &'a str,
@@ -301,6 +307,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         mem_mib: None,
         cpu_pct: None,
         disco_mib: None,
+        ip: None,
         segundo_plano: false,
         env: Vec::new(),
         cwd: "",
@@ -370,6 +377,13 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                     o.disco_mib = Some(
                         v.parse()
                             .map_err(|_| format!("--disco espera MiB enteros, no «{v}»"))?,
+                    );
+                }
+                "--ip" => {
+                    let v = valor()?;
+                    o.ip = Some(
+                        core_::parsear_ip(v)
+                            .map_err(|e| format!("--ip: {e}"))?,
                     );
                 }
                 _ if a.starts_with('-') => return Err(format!("opción desconocida: «{a}»")),
@@ -456,6 +470,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.mem_mib.unwrap_or(0),
         o.cpu_pct.unwrap_or(0),
         o.disco_mib.unwrap_or(0),
+        o.ip.unwrap_or([0; 4]),
         o.imagen.clone(),
     )?;
     println!("socker: creado «{nombre}»");
@@ -487,6 +502,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             o.mem_mib.unwrap_or(0),
             o.cpu_pct.unwrap_or(0),
             o.disco_mib.unwrap_or(0),
+            o.ip.unwrap_or([0; 4]),
             o.imagen.clone(),
         )?
     };
@@ -513,6 +529,10 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     if let Some(v) = o.disco_mib {
         topes_cambian |= m.disco_mib != v;
         m.disco_mib = v;
+    }
+    if let Some(v) = o.ip {
+        topes_cambian |= m.ip != v;
+        m.ip = v;
     }
     if topes_cambian {
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
@@ -567,6 +587,11 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     }
     if disco_bytes != 0 {
         bloque.push_str(&format!("\ndisco={disco_bytes}"));
+    }
+    // IP propia (C5): línea `ip=<a.b.c.d>` al final del bloque, tras la
+    // cuota de disco. El kernel la separa antes de validar las capas.
+    if m.ip != [0; 4] {
+        bloque.push_str(&format!("\nip={}", core_::texto_ip(m.ip)));
     }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],

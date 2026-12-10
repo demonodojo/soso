@@ -1617,6 +1617,15 @@ superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.
 con dos contenedores compitiendo, el limitado rinde al menos un 30 % menos
 que el libre. Quedan guardados en el manifiesto y se aplican en `run`.
 
+IP propia (C5): `--ip A.B.C.D` da al contenedor su propia dirección IPv4
+en la subred del host (p. ej. `--ip 10.0.2.16` en QEMU). Sus servidores
+escuchan en ella aunque pidan `0.0.0.0`, así que **dos contenedores pueden
+usar el mismo puerto hacia fuera a la vez** si tienen IPs distintas, y
+otro contenedor (o el host) los alcanza por esa dirección. Dentro,
+`netinfo` enseña la IP propia. Queda en el manifiesto (`ip=`) y se puede
+cambiar en un `run` posterior. Sin `--ip`, el contenedor comparte la IP
+del host como en C3.
+
 Cuota de disco (C4): `--disco MiB` limita lo que ocupa la **capa de
 escritura** del contenedor (la imagen de solo lectura no cuenta). Al
 llenarla, las escrituras dentro del contenedor reciben `ENOSPC` («sin
@@ -1636,9 +1645,9 @@ en el sistema: `socker run demo -- soso-llm` dice «no existe dentro de» y sale
 con 127. Los errores del propio `socker` salen con **125**; el resto de códigos
 son los del programa de dentro.
 
-Lo que todavía **no** aísla del todo: la NIC y la IP se comparten con el
-host (dos contenedores no pueden escuchar el mismo puerto **hacia fuera**
-a la vez), la pantalla, la GPU y `/models` se comparten con el sistema. Lo
+Lo que todavía **no** aísla del todo: la NIC se comparte con el host (con
+`--ip` hay IP propia en la misma subred, pero no una red ni subred
+propias), la pantalla, la GPU y `/models` se comparten con el sistema. Lo
 que sí aísla es el **bucle local**: cada
 contenedor ve su propio `127.0.0.1`, así que dos contenedores (o uno y el
 host) pueden escuchar el mismo puerto en local sin verse, y un

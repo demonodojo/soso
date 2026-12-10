@@ -50,9 +50,9 @@ Lo que ya está y se reutiliza tal cual:
 | Sin tope de memoria ni cuota de CPU | `AddrSpace` gana contador `paginas`; el tope vive por `Process`/grupo. CPU: ventana 1000 ms, el planificador salta al que agota su presupuesto | **C1 hecha** |
 | PIDs globales | `Process.contenedor` + `pid_vista`; `getpid`, `waitpid`, `kill`, `pslist` y `SYS_TCP_PEER_PID` traducen vista↔real; fuera del contenedor → `ESRCH` | **C1 hecha** |
 | Sin tabla de montajes ni capas | `kernel/src/fs.rs` monta un sosofs (raíz) y un sosomfs (`/models`) fijos; `vfs.rs` los enruta por bit alto del inodo; las capas viven en `kernel/src/task/capas.rs` y son por proceso | **C2 hecha** |
-| Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; NIC e IP compartidas, pero el bucle local va etiquetado por `Process.contenedor` (C3) | **C3 hecha** (bucle local); NIC/IP propias fuera de alcance (§7) |
+| Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; NIC compartida y una sola `Interface`, pero el bucle local va etiquetado (C3) y con `--ip` el contenedor tiene IP propia como alias en la misma subred (C5) | **C3 + C5 hechas**; NIC/subred propias fuera de alcance (§7) |
 | Sin uid/gid, capabilities ni seccomp | monousuario | Fuera de alcance (§7) |
-| Sin cuota de disco | el árbol del contenedor vive en el mismo sosofs que el sistema | Limitación declarada en C1 |
+| Sin cuota de disco | el árbol del contenedor vive en el mismo sosofs que el sistema | **C4 hecha**: `--disco MiB`, `ENOSPC` duro en el kernel |
 
 ## 4. Fases
 
@@ -402,6 +402,58 @@ vacía y `--disco 1`):
 - Los pasos anteriores (raíz, memoria, CPU, capas, red) siguen en verde: la
   puerta no añade coste sin cuota y no rompe los caminos sin contenedor.
 
+**C5 — invitado ✅** (`cargo xtask test -- --guest sys --only socker`)
+
+Paso `socker: redext` (`socker-prueba redext`/`redext-conecta`):
+
+- Dos contenedores (`--ip 10.0.2.16` y `10.0.2.17`) escuchan el **mismo
+  puerto** (18501) a la vez en `-d`, sin colisión; `netinfo` dentro enseña
+  la IP propia de cada uno.
+- El host conecta a `10.0.2.16:18501` con eco, y el contenedor `.16`
+  conecta a `10.0.2.17:18501` con eco (exactamente dos `REDEXTCONECTA_OK`).
+- Al final, sin servidor en `.17`, conectar da `REDEXTCONECTA_RECHAZADO`
+  y nunca un tercer eco (la condición que cierra el paso).
+- Los pasos anteriores (raíz, memoria, CPU, capas, red C3, disco C4)
+  siguen en verde.
+
+### C5 — IP propia por contenedor ✅ hecha (2026-12-10)
+
+Objetivo: que dos contenedores puedan escuchar el **mismo puerto hacia
+fuera** a la vez, cada uno en su dirección. Aceptada en QEMU
+(`--guest sys --only socker`: paso `socker: redext` en verde; ver §6).
+
+1. **Manifiesto y CLI.** `ip: [u8; 4]` en `socker-core` (0.0.0.0 = sin IP
+   propia, sólo se escribe si ≠0) con `parsear_ip`/`texto_ip` (rechaza
+   0.0.0.0, 127.x, ≥224 y 255.255.255.255, y octetos con cero a la
+   izquierda). `--ip A.B.C.D` en `socker` (`crear_topes`, persistencia
+   sobre contenedor existente). Transporte como línea `ip=<a.b.c.d>` tras
+   `disco=` en el bloque de raíz; `sys_spawn_io` la separa con
+   `parsear_ip_bloque`.
+2. **Kernel: alias en la única `Interface`.** `Process.ip_contenedor`
+   heredable como `mem`/`cpu`/`disco`. Al nacer la semilla,
+   `registrar_ip_contenedor(ip, pid)` anota la IP en `NetStack.contenedores`
+   y `aplicar_alias_contenedores` la añade como `IpCidr` con el prefijo de
+   la IP del host (la de QEMU es /24). Si la pila no tiene IP aún, queda
+   anotada y `poll` la reaplica al configurarse (lease DHCP, estática o
+   el fallback de QEMU); `rehacer_interfaz` la quita y reaplica. La lista
+   no se purga al morir el proceso: `rm` no quita el alias, solo el
+   `listen` desaparece con el socket.
+3. **Bind forzado.** Dentro de un contenedor con IP propia, `listen` y
+   `bind` ligan a esa dirección (aunque pidan 0.0.0.0): TCP con
+   `UserTcp.bind_ip`/`alloc_ip`/`endpoint_escucha` (el `ip` que se pasa a
+   `tcp_listen` se ignora si hay IP propia) y UDP con la misma regla en
+   `udp_bind`. Sin IP propia, comportamiento de C3.
+4. **Alcance por la IP alias.** `tcp_connect` a una IP alias registrada va
+   al par loopback de usuario (`tcp_connect_alias`) con la IP destino
+   como identidad del dueño (el listen de ese contenedor, en su puerto);
+   UDP entrega por alias en `udp_send_to` (`cont_destino` desde la tabla)
+   con el origen etiquetado por `ip_de_contenedor`. `netinfo` devuelve la
+   IP del llamante si tiene IP propia.
+5. **Lo que NO cambia.** Una sola `Interface`, un solo DHCP y una sola
+   tabla de sockets smoltcp: la IP alias es una segunda dirección en la
+   misma subred, no una red propia. Sin `--ip`, todo es como C3. El alias
+   no se quita al morir el contenedor (ver §8).
+
 ## 7. Fuera de alcance
 
 Se listan para no prometerlas por omisión:
@@ -409,7 +461,7 @@ Se listan para no prometerlas por omisión:
 | Cosa | Por qué | Condición para retomarla |
 |---|---|---|
 | Imágenes Linux / OCI | ABI propio; haría falta traducción de syscalls o un Linux bajo `lxdde` | Que se decida priorizar compatibilidad sobre nativo |
-| Red propia completa (IP/NIC por contenedor) | `NET` es una pila única global (`kernel/src/net/mod.rs:108`); el bucle local ya es por contenedor (C3) | Necesidad real de dos servicios escuchando el mismo puerto **hacia fuera**; exigiría una segunda `Interface` de smoltcp o NAT |
+| Red propia completa (NIC por contenedor, subred propia) | una sola `Interface` smoltcp y un solo DHCP; C5 da IP propia como alias en la misma subred | Necesidad real de aislamiento de red total (otra subred, rutas propias): exigiría una segunda `Interface` de smoltcp o NAT |
 | Usuarios, capabilities, seccomp | soso es monousuario | Que existan cuentas de usuario |
 | Aislamiento de GPU | `SYS_GPU_*` opera el único dispositivo | Que haya más de una GPU o reparto de VRAM por proceso (ver [`PLAN-VRAM-16G-ROG.md`](PLAN-VRAM-16G-ROG.md)) |
 | Aislamiento de SHM y FB | `SYS_SHM_*` y `SYS_FB_*` son globales por diseño | No es un objetivo a corto plazo: compartir pantalla es lo que se quiere |
@@ -475,7 +527,10 @@ Se listan para no prometerlas por omisión:
 6. ~~C4 (cuota de disco dura)~~ ✅ hecha y aceptada en invitado (2026-12-10):
    `disco_mib`/`--disco`, `Process.disco_tope_bytes` heredable, puertas
    `ENOSPC` en publicación/escritura; foto de cuota fuera de `with_fd`
-   (abrazo `PROCS`, §8). Siguiente: decidir si se sigue con red propia
-   completa (§7) o se cierra socker aquí.
-7. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
+   (abrazo `PROCS`, §8).
+7. ~~C5 (IP propia por contenedor)~~ ✅ hecha y aceptada en invitado
+   (2026-12-10): `ip`/`--ip`, `Process.ip_contenedor` heredable, alias en
+   la única `Interface`, bind forzado y alcance por la IP alias. Siguiente:
+   decidir si se sigue con red propia completa (§7) o se cierra socker aquí.
+8. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
    aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.

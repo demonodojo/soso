@@ -1019,6 +1019,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_disco(key, port)
             });
         });
+        filter.if_step(sid, "socker: redext", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: redext", || {
+                ssh_socker_redext(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3524,6 +3529,62 @@ exit
 /// con base de imagen el fichero apenas tendría hueco. La verificación de
 /// que el fichero quedó al tope va con `stat` sobre la capa desde el host:
 /// el tamanho no puede pasar la cuota menos el binario.
+/// `socker redext` (C5): dos contenedores con IP propia distinta
+/// escuchan el **mismo puerto a la vez** (18501) en direcciones distintas,
+/// y se alcanzan por su IP alias con eco. Dentro, `netinfo` enseña la IP
+/// propia. IPs de la subred de QEMU (10.0.2.15/24): .16 y .17.
+fn ssh_socker_redext(key: &Path, ssh_port: u16) -> Result<(), String> {
+    // Dos servidores `redext` en -d a la vez en el mismo puerto con IPs
+    // distintas (si el segundo `listen` colisionara, su log diría
+    // REDEXT_FALLO); eco desde el host a .16 y cruzado .16→.17; al final,
+    // sin servidor, conectar a .17 da RECHAZADO y nunca un tercer eco.
+    let guion = "\
+socker rm --forzar redextuno
+socker rm --forzar redextdos
+socker run -d --ip 10.0.2.16 redextuno -- socker-prueba redext
+socker run -d --ip 10.0.2.17 redextdos -- socker-prueba redext
+socker-prueba espera 3
+socker-prueba redext-conecta 10.0.2.16
+socker run redextuno -- socker-prueba redext-conecta 10.0.2.17
+socker-prueba espera 2
+socker logs redextuno
+socker logs redextdos
+socker run redextuno -- socker-prueba redext-conecta 10.0.2.17
+socker rm --forzar redextuno
+socker rm --forzar redextdos
+echo REDEXT_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(300))?;
+    let cuenta = |m: &str| texto.lines().filter(|l| l.trim() == m).count();
+    for m in [
+        "REDEXT netinfo-rc=0 addr=10.0.2.16",
+        "REDEXT netinfo-rc=0 addr=10.0.2.17",
+        "REDEXTCONECTA_RECHAZADO",
+        "REDEXT_PASO_OK",
+    ] {
+        if cuenta(m) == 0 {
+            return Err(format!("socker-redext: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    // Exactamente dos ecos de cliente (host→.16 y redextuno→.17): un
+    // tercero sería el connect final, que no tiene servidor.
+    if cuenta("REDEXTCONECTA_OK") != 2 {
+        return Err(format!(
+            "socker-redext: ecos inesperados ({}) ; stdout: {texto:?}",
+            cuenta("REDEXTCONECTA_OK")
+        ));
+    }
+    // Los dos servidores sirvieron su conexión (su OK llega por `logs`).
+    if cuenta("REDEXT_OK") < 2 {
+        return Err(format!("socker-redext: faltan REDEXT_OK de servidor; stdout: {texto:?}"));
+    }
+    if texto.contains("REDEXT_FALLO") || texto.contains("REDEXTCONECTA_FALLO") {
+        return Err(format!("socker-redext: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
 fn ssh_socker_disco(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar discouno

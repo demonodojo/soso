@@ -2167,9 +2167,10 @@ fn sys_spawn_io(
     // como directorio existente **antes** de lanzar: una capa que no está es
     // un error del llamante, no un contenedor a medias.
     // Cuota de disco (C4): la línea `disco=<bytes>` va al final del bloque,
-    // tras las capas. Se separa antes de validar: no es una capa.
-    let (raiz, capas_pedidas, disco_tope_bytes): (Option<String>, Vec<String>, u64) = if raiz_len == 0 {
-        (None, Vec::new(), 0)
+    // tras las capas. Se separa antes de validar: no es una capa. IP propia
+    // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato.
+    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida): (Option<String>, Vec<String>, u64, [u8; 4]) = if raiz_len == 0 {
+        (None, Vec::new(), 0, [0; 4])
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
@@ -2178,6 +2179,7 @@ fn sys_spawn_io(
         let primera = partes.next().unwrap_or("").to_string();
         let mut caps: Vec<String> = Vec::new();
         let mut disco = 0u64;
+        let mut ip = [0u8; 4];
         for linea in partes {
             let t = linea.trim();
             if t.is_empty() {
@@ -2185,11 +2187,13 @@ fn sys_spawn_io(
             }
             if let Some(v) = t.strip_prefix("disco=") {
                 disco = v.parse().map_err(|_| -abi::EINVAL)?;
+            } else if let Some(v) = t.strip_prefix("ip=") {
+                ip = parsear_ip_bloque(v).ok_or(-abi::EINVAL)?;
             } else {
                 caps.push(t.to_string());
             }
         }
-        (Some(primera), caps, disco)
+        (Some(primera), caps, disco, ip)
     };
     for capa in &capas_pedidas {
         if !capa.starts_with('/') || capa.contains("..") {
@@ -2236,9 +2240,31 @@ fn sys_spawn_io(
         mem_tope_paginas,
         cpu_pct.min(100),
         disco_tope_bytes,
+        ip_pedida,
         &capas_pedidas,
     )?;
     Ok(super::pid_para_llamante(pid_real))
+}
+
+/// IPv4 con puntos del bloque de raíz (C5), con el mismo criterio que
+/// `socker_core::parsear_ip`: usable como dirección propia.
+fn parsear_ip_bloque(texto: &str) -> Option<[u8; 4]> {
+    let mut ip = [0u8; 4];
+    let mut partes = texto.split('.');
+    for slot in ip.iter_mut() {
+        let p = partes.next()?;
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        *slot = p.parse().ok()?;
+    }
+    if partes.next().is_some() {
+        return None;
+    }
+    if ip == [0; 4] || ip[0] == 127 || ip[0] >= 224 || ip == [255; 4] {
+        return None;
+    }
+    Some(ip)
 }
 
 fn read_spawn_env(envp_ptr: u64, envp_count: u64) -> Result<alloc::string::String, i64> {

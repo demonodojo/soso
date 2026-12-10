@@ -67,6 +67,10 @@ pub struct UserTcp {
     pub handle: SocketHandle,
     pub role: TcpRole,
     pub port: u16,
+    /// IP a la que ligar el `listen` de smoltcp (C5): la propia del
+    /// contenedor dueño si la tiene, o 0.0.0.0 (todas). En `poll_entry`
+    /// se usa igual para rearmar la escucha.
+    pub bind_ip: [u8; 4],
     /// Contenedor dueño (socker C3): 0 = el sistema. El bucle local es de
     /// cada contenedor: `find_listener` sólo empareja dentro del mismo.
     pub contenedor: u64,
@@ -111,6 +115,18 @@ impl TcpTable {
         remote: Option<IpEndpoint>,
         contenedor: u64,
     ) -> Result<usize, ()> {
+        self.alloc_ip(sockets, role, port, remote, contenedor, [0; 4])
+    }
+
+    pub fn alloc_ip(
+        &mut self,
+        sockets: &mut smoltcp::iface::SocketSet<'static>,
+        role: TcpRole,
+        port: u16,
+        remote: Option<IpEndpoint>,
+        contenedor: u64,
+        bind_ip: [u8; 4],
+    ) -> Result<usize, ()> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         crate::mm::heap::punto("tcp-buf");
         let handle = sockets.add(nuevo_socket());
@@ -119,6 +135,7 @@ impl TcpTable {
             handle,
             role,
             port,
+            bind_ip,
             contenedor,
             remote,
             closed: false,
@@ -151,6 +168,7 @@ impl TcpTable {
             handle,
             role,
             port: 0,
+            bind_ip: [0; 4],
             contenedor,
             remote: None,
             closed: false,
@@ -280,6 +298,7 @@ pub fn ceder_establecida(
         handle,
         role: TcpRole::Connected,
         port,
+        bind_ip: [0; 4],
         // Hereda el contenedor del listener (es su misma escucha).
         contenedor,
         remote,
@@ -312,9 +331,25 @@ pub fn listen_start(
 ) -> Result<(), ()> {
     let s = sockets.get_mut::<tcp::Socket>(entry.handle);
     if !s.is_open() {
-        s.listen(entry.port).map_err(|_| ())?;
+        // Con IP propia (C5) el listen va a esa dirección: dos contenedores
+        // pueden escuchar el mismo puerto en IPs distintas a la vez.
+        let ep = if entry.bind_ip == [0; 4] {
+            IpListenEndpoint::from(entry.port)
+        } else {
+            IpListenEndpoint::from((IpAddress::Ipv4(Ipv4Address::from(entry.bind_ip)), entry.port))
+        };
+        s.listen(ep).map_err(|_| ())?;
     }
     Ok(())
+}
+
+/// Endpoint de escucha de una entrada: su `bind_ip` (C5) o todas.
+fn endpoint_escucha(entry: &UserTcp) -> IpListenEndpoint {
+    if entry.bind_ip == [0; 4] {
+        IpListenEndpoint::from(entry.port)
+    } else {
+        IpListenEndpoint::from((IpAddress::Ipv4(Ipv4Address::from(entry.bind_ip)), entry.port))
+    }
 }
 
 /// Reexporta los estados de smoltcp para que `net::mod` no tenga que importar
@@ -478,7 +513,7 @@ pub fn poll_entry(
         TcpRole::Listening => {
             let s = sockets.get_mut::<tcp::Socket>(entry.handle);
             if !s.is_open() {
-                let _ = s.listen(entry.port);
+                let _ = s.listen(endpoint_escucha(entry));
             } else if s.state() == tcp::State::Established {
                 entry.role = TcpRole::Connected;
             }
@@ -488,7 +523,7 @@ pub fn poll_entry(
             if matches!(estado, tcp::State::Closed | tcp::State::TimeWait) {
                 let s = sockets.get_mut::<tcp::Socket>(entry.handle);
                 if !s.is_open() {
-                    let _ = s.listen(entry.port);
+                    let _ = s.listen(endpoint_escucha(entry));
                 }
             }
             entry.ultimo_estado = estado;

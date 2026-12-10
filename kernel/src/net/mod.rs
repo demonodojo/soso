@@ -83,6 +83,11 @@ struct NetStack {
     respaldo: bool,
     user_tcp: tcp_user::TcpTable,
     user_udp: udp_user::UdpTable,
+    /// IPs propias de contenedores (C5) registradas como alias en la
+    /// interfaz: `(ip, contenedor)`. Sin esto, un paquete a esa dirección
+    /// no llega. Se añaden al nacer el proceso semilla y se quitan al caer
+    /// la interfaz (`IPAddress`/`routes` se rehacen desde la NIC).
+    contenedores: Vec<([u8; 4], u64)>,
 }
 
 static mut DHCP_RX_BUF: [u8; 1500] = [0u8; 1500];
@@ -231,6 +236,69 @@ fn random_seed() -> u64 {
     }
 }
 
+/// Registra la IP propia de un contenedor (C5) como alias en la interfaz.
+/// Sin alias en la subred de la interfaz no hay forma de que llegue un
+/// paquete. La dirección comparte prefijo con la del host (la de QEMU es
+/// /24). Se la llama al nacer el proceso semilla; si la interfaz aún no
+/// tiene IP, queda anotada y se aplica cuando la tenga. La
+/// llamada es la semilla del contenedor desde `spawn_console_io_cwd`:
+/// sin interfaz todavía, la dirección queda anotada y se aplicará cuando
+/// la pila tenga IP.
+pub fn registrar_ip_contenedor(ip: [u8; 4], cont: u64) -> Result<(), i64> {
+    if ip == [0; 4] {
+        return Ok(());
+    }
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let mut n = net.lock();
+    n.contenedores.retain(|(i, _)| *i != ip);
+    n.contenedores.push((ip, cont));
+    aplicar_alias_contenedores(&mut n);
+    Ok(())
+}
+
+/// Aplica los alias de contenedor que quepan en la subred de ahora.
+/// Si la interfaz aún no tiene IP, no hace nada: `poll` lo reintenta al
+/// configurarse (la dirección del host puede llegar por DHCP después).
+fn aplicar_alias_contenedores(n: &mut NetStack) {
+    aplicar_alias_en(&mut n.iface, &n.contenedores);
+}
+
+fn aplicar_alias_en(iface: &mut Interface, contenedores: &[([u8; 4], u64)]) {
+    let Some(host) = ipv4_en_iface(iface) else { return };
+    let prefijo = host.prefix_len();
+    for &(ip, _cont) in contenedores {
+        let cidr = Ipv4Cidr::new(Ipv4Address::from(ip), prefijo);
+        // La de host no se duplica: si coinciden, el contenedor comparte.
+        if ip == host.address().octets() {
+            continue;
+        }
+        let puesto = iface
+            .ip_addrs()
+            .iter()
+            .any(|c| c.address() == IpAddress::Ipv4(Ipv4Address::from(ip)));
+        if !puesto {
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::Ipv4(cidr));
+            });
+        }
+    }
+}
+
+/// Quita los alias de contenedor de la interfaz (al rehacerla o al
+/// perder la IP): `set_ipv4_addr` ya limpia todo lo demás.
+fn quitar_alias_contenedores(n: &mut NetStack) {
+    let host = ipv4_en_iface(&n.iface).map(|c| c.address().octets()).unwrap_or([0; 4]);
+    let conts: Vec<[u8; 4]> = n.contenedores.iter().map(|(i, _)| *i).collect();
+    for ip in conts {
+        if ip == host {
+            continue;
+        }
+        n.iface.update_ip_addrs(|a| {
+            a.retain(|c| c.address() != IpAddress::Ipv4(Ipv4Address::from(ip)));
+        });
+    }
+}
+
 fn set_ipv4_addr(iface: &mut Interface, cidr: Ipv4Cidr) {
     iface.update_ip_addrs(|addrs| {
         addrs.clear();
@@ -249,6 +317,8 @@ fn apply_static_fallback(iface: &mut Interface, mac: [u8; 6]) {
 }
 
 fn clear_ipv4_config(iface: &mut Interface) {
+    // (los alias de contenedor se limpian en `quitar_alias_contenedores`,
+    // que necesita `NetStack`, no sólo la interfaz)
     iface.update_ip_addrs(|addrs| addrs.clear());
     iface.routes_mut().remove_default_ipv4_route();
 }
@@ -328,6 +398,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
             respaldo: false,
             user_tcp: tcp_user::TcpTable::new(),
             user_udp: udp_user::UdpTable::new(),
+            contenedores: Vec::new(),
         })
     });
     // Sólo con enlace usable: una WiFi aún sin autorizar la recibirá en
@@ -486,6 +557,9 @@ fn informar_rafaga(dev: &NicDev) {
 fn rehacer_interfaz(n: &mut NetStack) {
     let mut config = Config::new(n.iface.hardware_addr());
     config.random_seed = random_seed();
+    // Los alias de contenedor (C5) no se copian como parte de la configuración
+    // del host: se quitan antes de copiar y se reaplican al final.
+    quitar_alias_contenedores(n);
     let mut nueva = Interface::new(config, &mut n.dev, now());
     let addrs: Vec<IpCidr> = n.iface.ip_addrs().to_vec();
     nueva.update_ip_addrs(|a| {
@@ -501,6 +575,7 @@ fn rehacer_interfaz(n: &mut NetStack) {
         }
     });
     n.iface = nueva;
+    aplicar_alias_contenedores(n);
     informar_rafaga(&n.dev);
 }
 
@@ -673,6 +748,8 @@ fn aplicar_estatica(n: &mut NetStack, e: RedEstatica) {
     n.dns = [None; 3];
     n.dns[0] = e.dns.map(Ipv4Address::from);
     n.configured = true;
+    // Los alias de contenedor (C5) vuelven con la dirección fija.
+    aplicar_alias_contenedores(n);
     println!("net: ip estática {addr}/{}", e.prefijo);
 }
 
@@ -1088,6 +1165,7 @@ pub fn poll() {
         dhcp_expires_at,
         respaldo,
         user_tcp,
+        contenedores,
         ..
     } = &mut *n;
 
@@ -1116,6 +1194,11 @@ pub fn poll() {
             configured,
             respaldo,
         );
+        // Alias de contenedor (C5) con la IP ya fijada (lease, rescate o
+        // fija): se reaplican si faltan (es idempotente).
+        if *configured {
+            aplicar_alias_en(iface, contenedores);
+        }
     }
     poll_tcp_services(sockets, echo, ssh, *configured);
     poll_user_tcp(iface, sockets, user_tcp, *configured);
@@ -1144,6 +1227,8 @@ fn poll_user_tcp(
 pub fn tcp_listen(port: u16) -> Result<usize, i64> {
     // El contenedor se lee antes del candado de red (orden PROCS → red).
     let contenedor = crate::task::current_contenedor();
+    // IP propia (C5): el listen va forzado a ella; sin IP propia, todas.
+    let bind_ip = crate::task::current_ip();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let NetStack {
@@ -1178,7 +1263,7 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
         return Err(-soso_abi::EADDRINUSE);
     }
     let slot = user_tcp
-        .alloc(sockets, tcp_user::TcpRole::Listening, port, None, contenedor)
+        .alloc_ip(sockets, tcp_user::TcpRole::Listening, port, None, contenedor, bind_ip)
         .map_err(|_| -soso_abi::EMFILE)?;
     if let Some(entry) = user_tcp.entries[slot].as_mut() {
         entry.loop_listener = true;
@@ -1197,6 +1282,14 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
 pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     if loopback::is_loopback_addr(&remote.addr) {
         return tcp_connect_loopback(remote.port);
+    }
+    // IP alias de otro contenedor (C5): se resuelve dentro del kernel por
+    // el bucle local de usuario, con el mismo filtro por contenedor que
+    // 127.x más la etiqueta de la IP destino. Sin esto, un connect a la
+    // IP de otro contenedor saldría por la NIC (o al vacío) aunque el
+    // destino esté en esta misma máquina.
+    if ip_es_alias_contenedor(&remote.addr) {
+        return tcp_connect_alias(remote);
     }
     let contenedor = crate::task::current_contenedor();
     // La vigilancia del heap (soso-pf-red) sigue la red de verdad, no el
@@ -1223,6 +1316,82 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
         )
         .map_err(|_| -soso_abi::EMFILE)?;
     Ok(slot)
+}
+
+/// ¿`addr` es la IP propia de algún contenedor registrado (C5)?
+fn ip_es_alias_contenedor(addr: &[u8; 4]) -> bool {
+    let Some(net) = NET.get() else { return false };
+    let Some(n) = net.try_lock() else { return false };
+    n.contenedores.iter().any(|(ip, _)| ip == addr)
+}
+
+/// Contenedor dueño de la IP `addr` (C5), si consta.
+fn contenedor_de_ip(addr: &[u8; 4]) -> Option<u64> {
+    let net = NET.get()?;
+    let n = net.try_lock()?;
+    n.contenedores.iter().find(|(ip, _)| ip == addr).map(|(_, c)| *c)
+}
+
+/// `connect` a la IP alias de un contenedor (C5): par loopback de usuario
+/// contra el listener de ese contenedor, sea quien sea el llamante
+/// (host u otro contenedor). La entrega no exige mismo contenedor: la IP
+/// destino ya identifica al dueño, igual que en la red de verdad.
+fn tcp_connect_alias(remote: soso_abi::SockAddr) -> Result<usize, i64> {
+    let cont_destino = contenedor_de_ip(&remote.addr).ok_or(-soso_abi::ECONNREFUSED)?;
+    let cont_origen = crate::task::current_contenedor();
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    let mut n = net.lock();
+    let listener_slot = n
+        .user_tcp
+        .find_listener(remote.port, cont_destino)
+        .ok_or(-soso_abi::ECONNREFUSED)?;
+    let pair_id = loopback::alloc_pair();
+    let client_slot = {
+        let NetStack { sockets, user_tcp, .. } = &mut *n;
+        user_tcp
+            .alloc_loopback(
+                sockets,
+                tcp_user::TcpRole::Connected,
+                pair_id,
+                loopback::LoopSide::Client,
+                cont_origen,
+            )
+            .map_err(|_| -soso_abi::EMFILE)?
+    };
+    let server_slot = {
+        let NetStack { sockets, user_tcp, .. } = &mut *n;
+        user_tcp
+            .alloc_loopback(
+                sockets,
+                tcp_user::TcpRole::Connected,
+                pair_id,
+                loopback::LoopSide::Server,
+                cont_destino,
+            )
+            .map_err(|_| -soso_abi::EMFILE)?
+    };
+    let efimero = tcp_user::puerto_efimero();
+    let origen_ip = crate::task::current_ip();
+    let cli_ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(remote.addr)), remote.port);
+    let ser_ep = IpEndpoint::new(
+        IpAddress::Ipv4(Ipv4Address::from(if origen_ip == [0; 4] {
+            ip_interfaz(&n)
+        } else {
+            origen_ip
+        })),
+        efimero,
+    );
+    if let Some(e) = n.user_tcp.entries[client_slot].as_mut() {
+        e.port = efimero;
+        e.remote = Some(cli_ep);
+    }
+    if let Some(e) = n.user_tcp.entries[server_slot].as_mut() {
+        e.port = remote.port;
+        e.remote = Some(ser_ep);
+    }
+    loopback::register_pending(listener_slot, server_slot);
+    loopback::bind_client_pid(pair_id, crate::task::current_pid());
+    Ok(client_slot)
 }
 
 fn tcp_connect_loopback(port: u16) -> Result<usize, i64> {
@@ -1316,7 +1485,13 @@ pub fn tcp_addrs(slot: usize) -> Result<[soso_abi::SockAddr; 2], i64> {
         .unwrap_or([0; 4]);
     let local = match s.local_endpoint() {
         Some(ep) => abi(ep),
-        None => soso_abi::SockAddr { addr: ip_iface, port: e.port, _pad: 0 },
+        // Listener sin IP propia en el socket: si el dueño tiene IP de
+        // contenedor (C5), esa es su dirección local.
+        None => soso_abi::SockAddr {
+            addr: if e.bind_ip != [0; 4] { e.bind_ip } else { ip_iface },
+            port: e.port,
+            _pad: 0,
+        },
     };
     let remota = s.remote_endpoint().or(e.remote).map(abi).unwrap_or(cero);
     Ok([local, remota])
@@ -1623,6 +1798,10 @@ pub fn tcp_accept_wake(listener_slot: usize) -> Result<Option<usize>, i64> {
 pub use ping::ping;
 
 /// Foto de la IPv4 de la NIC activa. La pila sin adaptador no cuenta como presente.
+///
+/// Para un proceso con IP propia (C5) la dirección devuelta es la suya:
+/// dentro del contenedor esa es «su» IP, aunque la interfaz sea la del
+/// host con alias. El resto (MAC, backend, gateway) es el del host.
 pub fn info() -> soso_abi::NetInfo {
     let mut out = soso_abi::NetInfo::default();
     let Some(net) = NET.get() else {
@@ -1644,6 +1823,11 @@ pub fn info() -> soso_abi::NetInfo {
     if let Some(IpCidr::Ipv4(v4)) = n.iface.ip_addrs().first().copied() {
         out.addr = v4.address().octets();
         out.prefix_len = v4.prefix_len();
+    }
+    // IP propia del llamante (C5): si la tiene, es la suya la que se enseña.
+    let propia = crate::task::current_ip();
+    if propia != [0; 4] {
+        out.addr = propia;
     }
     if let Some(route) = n.iface.routes().get_default_ipv4_route() {
         let IpAddress::Ipv4(gw) = route.via_router;
@@ -1966,14 +2150,23 @@ fn ip_interfaz(n: &NetStack) -> [u8; 4] {
 /// `SYS_UDP_BIND`: ocupa un slot ligado a `local`.
 pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     let contenedor = crate::task::current_contenedor();
+    // IP propia (C5): un bind a 0.0.0.0 dentro de un contenedor con IP va
+    // forzado a esa dirección, como el `listen` de TCP.
+    let ip_propia = crate::task::current_ip();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let propia = ip_interfaz(&n);
-    if local.addr != [0; 4] && local.addr[0] != 127 && local.addr != propia {
+    let alias = n.contenedores.iter().any(|(ip, _)| *ip == local.addr);
+    if local.addr != [0; 4] && local.addr[0] != 127 && local.addr != propia && !alias {
         return Err(-soso_abi::EADDRNOTAVAIL);
     }
+    let addr_efectiva = if local.addr == [0; 4] && ip_propia != [0; 4] {
+        ip_propia
+    } else {
+        local.addr
+    };
     let NetStack { sockets, user_udp, .. } = &mut *n;
-    user_udp.bind(sockets, local.addr, local.port, contenedor)
+    user_udp.bind(sockets, addr_efectiva, local.port, contenedor)
 }
 
 /// Un descriptor más apunta a `slot`. Sin candados.
@@ -2025,10 +2218,19 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
     {
         let mut n = net.lock();
         let propia = ip_interfaz(&n);
+        // La puerta por IP alias (C5) se lee antes de desestructurar.
+        let es_alias = n.contenedores.iter().any(|(ip, _)| *ip == destino.addr);
+        let cont_destino = n
+            .contenedores
+            .iter()
+            .find(|(ip, _)| *ip == destino.addr)
+            .map(|(_, c)| *c);
         let NetStack { sockets, user_udp, .. } = &mut *n;
         let e = user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
         let (handle, ip, puerto, contenedor) = (e.handle, e.ip, e.puerto, e.contenedor);
-        let local = destino.addr[0] == 127 || (destino.addr == propia && propia != [0; 4]);
+        let local = destino.addr[0] == 127
+            || (destino.addr == propia && propia != [0; 4])
+            || es_alias;
         if local {
             if datos.len() > udp_user::MAX_LOCAL {
                 return Err(-soso_abi::EMSGSIZE);
@@ -2037,12 +2239,23 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
             let origen_ip = if destino.addr[0] == 127 {
                 [127, 0, 0, 1]
             } else if ip == [0; 4] {
-                propia
+                // Sin IP ligada: la propia del contenedor remitente si la
+                // tiene (C5), o la de la interfaz.
+                let del_remitente = user_udp
+                    .entries
+                    .get(slot)
+                    .and_then(|e| e.as_ref())
+                    .and_then(|e| crate::task::ip_de_contenedor(e.contenedor));
+                del_remitente.unwrap_or(propia)
             } else {
                 ip
             };
             let origen = soso_abi::SockAddr { addr: origen_ip, port: puerto, _pad: 0 };
-            user_udp.entregar(destino, origen, datos, contenedor);
+            // Hacia la IP alias de otro contenedor (C5) la entrega no exige
+            // mismo contenedor: la IP destino ya identifica al dueño. Al
+            // resto de destinos locales manda el filtro de C3.
+            let cont_entrega = cont_destino.unwrap_or(contenedor);
+            user_udp.entregar(destino, origen, datos, cont_entrega);
             return Ok(datos.len() as u64);
         }
         let Some(h) = handle else { return Err(-soso_abi::ENETUNREACH) };
