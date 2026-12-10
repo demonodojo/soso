@@ -1,0 +1,14 @@
+[package]
+name = "socker"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "socker"
+path = "src/main.rs"
+
+[dependencies]
+soso-abi = { workspace = true }
+libsoso = { workspace = true }
+socker-core = { path = "../../crates/socker-core" }

@@ -104,6 +104,12 @@ struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,
     mmap: Mutex<MmapBook>,
+    /// Páginas de usuario vivas en este espacio (socker C1: tope de memoria).
+    /// Se suma en cada mapeo nuevo y se resta en cada desmapeo; vale 0 cuando
+    /// el proceso no tiene contenedor con tope, pero se mantiene igual porque
+    /// el tope se aplica por proceso hijo (heredado) y el padre debe poder
+    /// saber cuánto ocupa ya el espacio al crear el proceso.
+    paginas: AtomicU64,
     /// Inodo del ELF que se carga bajo demanda (0 si se leyó entero); se
     /// retiene en el VFS para que reemplazar el fichero no lo deje sin páginas.
     inodo_elf: AtomicU64,
@@ -123,7 +129,7 @@ impl Drop for AddrSpaceInner {
             .cloned()
             .collect();
         for r in &shm_regions {
-            unmap_keep_frames(self.pml4, r.virt_start, r.len);
+            let _ = unmap_keep_frames(self.pml4, r.virt_start, r.len);
             super::shm::drop_ref(r.shm_id);
         }
         // El CR3 activo NO debe ser este espacio.
@@ -161,17 +167,20 @@ fn table_mut(frame: PhysFrame) -> &'static mut PageTable {
 }
 
 /// Desmapea un rango de usuario sin devolver los frames físicos (p. ej. shm).
-fn unmap_keep_frames(pml4: PhysFrame, start: u64, len: u64) {
+/// Devuelve cuántas páginas de 4 KiB (las de 2 MiB cuentan 512) desmapeó.
+fn unmap_keep_frames(pml4: PhysFrame, start: u64, len: u64) -> u64 {
     const HUGE: u64 = 2 * 1024 * 1024;
     let phys_offset = mm::phys_to_virt(0);
     let mut mapper = unsafe { OffsetPageTable::new(table_mut(pml4), phys_offset) };
     let end = start + len;
     let mut va = start & !0xfff;
+    let mut n: u64 = 0;
     while va < end {
         if va % HUGE == 0 && va + HUGE <= end {
             let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
             if let Ok((_, flush)) = mapper.unmap(page2m) {
                 flush.flush();
+                n += 512;
                 va += HUGE;
                 continue;
             }
@@ -179,9 +188,11 @@ fn unmap_keep_frames(pml4: PhysFrame, start: u64, len: u64) {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         if let Ok((_, flush)) = mapper.unmap(page) {
             flush.flush();
+            n += 1;
         }
         va += 4096;
     }
+    n
 }
 
 fn free_user_tree(pml4: PhysFrame) {
@@ -235,6 +246,7 @@ impl AddrSpace {
                     next: soso_abi::MMAP_BASE,
                 }),
                 inodo_elf: AtomicU64::new(0),
+                paginas: AtomicU64::new(0),
             }),
         })
     }
@@ -263,6 +275,38 @@ impl AddrSpace {
 
     pub fn id(&self) -> u64 {
         self.inner.id
+    }
+
+    /// Páginas de usuario actualmente mapeadas en este espacio (4 KiB; las
+    /// de 2 MiB cuentan 512). Es el contador del tope de memoria de socker
+    /// (C1): lo lee el kernel antes de admitir un mapeo nuevo, y lo
+    /// mantienen `map_page*`/`unmap_range*`/`evict_page`. No incluye las
+    /// páginas de las tablas, que no son del proceso.
+    pub fn paginas(&self) -> u64 {
+        self.inner.paginas.load(Ordering::Relaxed)
+    }
+
+    /// Suma (o resta, si `resta`) páginas al contador. Saturante hacia abajo:
+    /// un desmapeo doble no debe dejar un contador negativo que parezca
+    /// hueco libre.
+    fn paginas_suma(&self, n: u64, resta: bool) {
+        if resta {
+            let mut cur = self.inner.paginas.load(Ordering::Relaxed);
+            loop {
+                let nuevo = cur.saturating_sub(n);
+                match self.inner.paginas.compare_exchange_weak(
+                    cur,
+                    nuevo,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => cur = v,
+                }
+            }
+        } else {
+            self.inner.paginas.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     /// Este espacio lee su ELF de `ino` bajo demanda (ver `vfs::retener_inodo`).
@@ -303,9 +347,11 @@ impl AddrSpace {
                     PARENT_FLAGS,
                     &mut *fa,
                 )
-                .ok()?
-                .ignore();
+                .ok()?;
+            // .ignore() descartaba el flush; la página nueva no la ha tocado
+            // ningún otro core, así que no hay TLB que purgar.
         }
+        self.paginas_suma(1, false);
         Some(frame)
     }
 
@@ -383,17 +429,23 @@ impl AddrSpace {
         let flags = prot.leaf_flags();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
-            if let Ok((old, flush)) = mapper.unmap(page) {
+            let replaced = mapper.unmap(page);
+            if let Ok((old, flush)) = replaced {
                 flush.flush();
                 if old != frame {
                     fa.deallocate_frame(old);
                 }
+                // Reemplazar no suma: la página ya estaba contada.
+                mapper
+                    .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
+                    .ok()?;
+                return Some(());
             }
             mapper
                 .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
-                .ok()?
-                .ignore();
+                .ok()?;
         }
+        self.paginas_suma(1, false);
         Some(())
     }
 
@@ -407,9 +459,9 @@ impl AddrSpace {
         unsafe {
             mapper
                 .map_to_with_table_flags(page, frame2m, flags, PARENT_FLAGS, &mut *fa)
-                .ok()?
-                .ignore();
+                .ok()?;
         }
+        self.paginas_suma(512, false);
         Some(())
     }
 
@@ -426,6 +478,7 @@ impl AddrSpace {
                 unsafe {
                     fa.deallocate_2m(PhysFrame::containing_address(frame.start_address()));
                 }
+                self.paginas_suma(512, true);
             }
             return;
         }
@@ -435,12 +488,13 @@ impl AddrSpace {
             unsafe {
                 fa.deallocate_frame(frame);
             }
+            self.paginas_suma(1, true);
         }
     }
 
-    /// Desmapea sin liberar frames (shm u otros dueños externos del físico).
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
-        unmap_keep_frames(self.inner.pml4, start, len);
+        let n = unmap_keep_frames(self.inner.pml4, start, len);
+        self.paginas_suma(n, true);
     }
 
     /// Desmapea un rango de páginas (4 KiB o 2 MiB) y libera sus frames.
@@ -456,6 +510,7 @@ impl AddrSpace {
                 if let Ok((frame, flush)) = mapper.unmap(page2m) {
                     flush.flush();
                     unsafe { fa.deallocate_2m(PhysFrame::containing_address(frame.start_address())) };
+                    self.paginas_suma(512, true);
                     va += HUGE;
                     continue;
                 }
@@ -464,6 +519,7 @@ impl AddrSpace {
             if let Ok((frame, flush)) = mapper.unmap(page) {
                 flush.flush();
                 unsafe { fa.deallocate_frame(frame) };
+                self.paginas_suma(1, true);
             }
             va += 4096;
         }
@@ -559,6 +615,8 @@ impl AddrSpace {
             if sin_acceso {
                 if let Ok((_marco, flush)) = mapper.unmap(page) {
                     flush.flush();
+                    // La página sale del espacio: deja de contar para el tope.
+                    self.paginas_suma(1, true);
                 }
             } else {
                 let flush = unsafe { mapper.update_flags(page, flags).ok()? };

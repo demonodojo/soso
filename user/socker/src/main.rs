@@ -1,0 +1,620 @@
+//! socker: contenedores de soso, al estilo de Docker.
+//!
+//! Un contenedor es un árbol en `/var/contenedores/<nombre>/rootfs` que pasa a
+//! ser la `/` de los procesos que se lanzan en él (`spawn_io_raiz_topes`; el
+//! kernel antepone la raíz a toda ruta y no deja salir con `..`). Fases C0+C1
+//! de `docs/PLAN-CONTENEDORES.md`: raíz propia, tope de memoria y cuota de CPU
+//! (`--mem`, `--cpu`), vista de PIDs dentro, y `parar` por grupo.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use libsoso::{abi, errno_str, println, sys};
+use socker_core::{self as core_, Base, CODIGO_ERROR, Manifiesto};
+
+libsoso::entry!(main);
+
+fn main(args: &[String]) -> u8 {
+    let mut it = args.iter().map(|s| s.as_str());
+    let Some(cmd) = it.next() else {
+        uso();
+        return 2;
+    };
+    let resto: Vec<&str> = it.collect();
+    let r = match cmd {
+        "ejecutar" | "run" => ejecutar(&resto),
+        "crear" | "create" => crear_cmd(&resto),
+        "ls" | "listar" => listar(),
+        "ps" => ps_cmd(&resto),
+        "parar" | "stop" => parar(&resto),
+        "logs" => logs(&resto),
+        "borrar" | "rm" => borrar(&resto),
+        "--ayuda" | "-h" | "ayuda" | "help" => {
+            uso();
+            Ok(0)
+        }
+        otro => Err(format!("orden desconocida: «{otro}» (prueba «socker --ayuda»)")),
+    };
+    match r {
+        Ok(c) => c,
+        Err(e) => {
+            println!("socker: {e}");
+            CODIGO_ERROR
+        }
+    }
+}
+
+fn uso() {
+    println!(
+        "uso: socker <orden> ...
+  ejecutar|run [-d] [--base minima|vacia] [--mem MiB] [--cpu PCT] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
+        crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
+        -d lo deja en segundo plano con la salida en estado/log;
+        --mem/--cpu fijan los topes del contenedor (quedan en el manifiesto)
+  crear|create [--base minima|vacia] [--mem MiB] [--cpu PCT] <nombre>
+  ls                    contenedores y si tienen algo en marcha
+  ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
+  parar|stop [--forzar] <nombre>
+        SIGTERM (o SIGKILL con --forzar) a **todo el grupo** del contenedor
+  logs <nombre>         salida de un contenedor lanzado con -d
+  borrar|rm [--forzar] <nombre>
+Los contenedores viven en {}/<nombre>/ (rootfs/, contenedor.txt, estado/).
+Limitaciones: red compartida (dos contenedores con el mismo puerto colisionan),
+pantalla y /models compartidos, y sin cuota de disco. Dentro, el primer proceso
+es el PID 1 y `ps` sólo ve los suyos. Código {CODIGO_ERROR} = error del propio socker.",
+        core_::DIR_CONTENEDORES
+    );
+}
+
+// ---------------------------------------------------------------- ficheros
+
+fn existe(ruta: &str) -> bool {
+    let mut st = abi::Stat::default();
+    sys::stat(ruta, &mut st) >= 0
+}
+
+fn es_dir(ruta: &str) -> bool {
+    let mut st = abi::Stat::default();
+    sys::stat(ruta, &mut st) >= 0 && st.file_type == abi::FT_DIR
+}
+
+fn leer(ruta: &str) -> Option<Vec<u8>> {
+    let fd = sys::open(ruta, abi::O_RDONLY);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = sys::read(fd as u64, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    let _ = sys::close(fd as u64);
+    Some(out)
+}
+
+fn escribir(ruta: &str, datos: &[u8]) -> Result<(), String> {
+    let fd = sys::open(ruta, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 {
+        return Err(format!("{ruta}: {}", errno_str(fd)));
+    }
+    let r = sys::write_all(fd as u64, datos);
+    let c = sys::close(fd as u64);
+    if r.is_err() || c < 0 {
+        return Err(format!("{ruta}: no se pudo escribir"));
+    }
+    Ok(())
+}
+
+fn mkdir_p(ruta: &str) -> Result<(), String> {
+    if ruta.is_empty() || es_dir(ruta) {
+        return Ok(());
+    }
+    if let Some(i) = ruta.rfind('/') {
+        if i > 0 {
+            mkdir_p(&ruta[..i])?;
+        }
+    }
+    let r = sys::mkdir(ruta);
+    if r < 0 && !es_dir(ruta) {
+        return Err(format!("mkdir {ruta}: {}", errno_str(r)));
+    }
+    Ok(())
+}
+
+fn copiar(origen: &str, destino: &str) -> Result<(), String> {
+    let src = sys::open(origen, abi::O_RDONLY);
+    if src < 0 {
+        return Err(format!("{origen}: {}", errno_str(src)));
+    }
+    let dst = sys::open(destino, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if dst < 0 {
+        let _ = sys::close(src as u64);
+        return Err(format!("{destino}: {}", errno_str(dst)));
+    }
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let mut ok = true;
+    loop {
+        let n = sys::read(src as u64, &mut buf);
+        if n < 0 {
+            ok = false;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        if sys::write_all(dst as u64, &buf[..n as usize]).is_err() {
+            ok = false;
+            break;
+        }
+    }
+    let _ = sys::close(src as u64);
+    if sys::close(dst as u64) < 0 || !ok {
+        return Err(format!("no se pudo copiar {origen} → {destino}"));
+    }
+    Ok(())
+}
+
+fn listar_dir(ruta: &str) -> Vec<String> {
+    let fd = sys::open(ruta, abi::O_RDONLY);
+    if fd < 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut ents = [abi::Dirent::default(); 32];
+    loop {
+        let n = sys::getdents(fd as u64, &mut ents);
+        if n <= 0 {
+            break;
+        }
+        let cuantas = (n as usize / abi::DIRENT_SIZE).min(ents.len());
+        for e in &ents[..cuantas] {
+            let nombre = libsoso::str_hasta_nul(e.name_bytes());
+            if !nombre.is_empty() && nombre != "." && nombre != ".." {
+                out.push(nombre.to_string());
+            }
+        }
+    }
+    let _ = sys::close(fd as u64);
+    out
+}
+
+/// Borra un árbol de dentro hacia fuera; los nombres se copian antes de
+/// borrar (desligar con el directorio abierto mueve sus entradas).
+fn borrar_arbol(ruta: &str) {
+    if es_dir(ruta) {
+        for h in listar_dir(ruta) {
+            borrar_arbol(&format!("{ruta}/{h}"));
+        }
+    }
+    let _ = sys::unlink(ruta);
+}
+
+// ---------------------------------------------------------------- estado
+
+fn cargar(nombre: &str) -> Result<Manifiesto, String> {
+    core_::nombre_valido(nombre)?;
+    let texto = leer(&core_::manifiesto(nombre))
+        .ok_or_else(|| format!("no existe el contenedor «{nombre}»"))?;
+    let texto = core::str::from_utf8(&texto).map_err(|_| "manifiesto no es UTF-8".to_string())?;
+    let m = Manifiesto::parse(texto)?;
+    if m.nombre != nombre {
+        return Err(format!("el manifiesto de «{nombre}» dice llamarse «{}»", m.nombre));
+    }
+    Ok(m)
+}
+
+/// PID del proceso principal si sigue vivo. Los PID de soso no se reutilizan
+/// (contador monotónico), así que un `estado/pid` viejo no apunta a otro.
+fn pid_vivo(nombre: &str) -> Option<u64> {
+    let t = leer(&core_::fichero_pid(nombre))?;
+    let pid: u64 = core::str::from_utf8(&t).ok()?.trim().parse().ok()?;
+    (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
+}
+
+fn crear(nombre: &str, base: Base) -> Result<Manifiesto, String> {
+    crear_topes(nombre, base, 0, 0)
+}
+
+fn crear_topes(
+    nombre: &str,
+    base: Base,
+    mem_mib: u64,
+    cpu_pct: u64,
+) -> Result<Manifiesto, String> {
+    core_::nombre_valido(nombre)?;
+    let dir = core_::dir(nombre);
+    if existe(&dir) {
+        return Err(format!("ya existe «{nombre}»"));
+    }
+    let r = (|| {
+        let raiz = core_::raiz(nombre);
+        for sub in ["bin", "etc", "tmp", "var"] {
+            mkdir_p(&format!("{raiz}/{sub}"))?;
+        }
+        mkdir_p(&core_::estado(nombre))?;
+        if base == Base::Minima {
+            for b in core_::BASE_MINIMA {
+                let origen = format!("/bin/{b}");
+                if existe(&origen) {
+                    copiar(&origen, &format!("{raiz}/bin/{b}"))?;
+                }
+            }
+            escribir(&format!("{raiz}/etc/socker"), format!("{nombre}\n").as_bytes())?;
+        }
+        let mut m = Manifiesto::nuevo(nombre, base.clone());
+        m.mem_mib = mem_mib;
+        m.cpu_pct = cpu_pct;
+        escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
+        Ok::<_, String>(m)
+    })();
+    // Sin directorios a medias: o queda entero o no queda.
+    if r.is_err() {
+        borrar_arbol(&dir);
+    }
+    r
+}
+
+// ---------------------------------------------------------------- órdenes
+
+struct Opciones<'a> {
+    base: Option<Base>,
+    mem_mib: Option<u64>,
+    cpu_pct: Option<u64>,
+    segundo_plano: bool,
+    env: Vec<&'a str>,
+    cwd: &'a str,
+    forzar: bool,
+    nombre: Option<&'a str>,
+    programa: Vec<&'a str>,
+}
+
+fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
+    let mut o = Opciones {
+        base: None,
+        mem_mib: None,
+        cpu_pct: None,
+        segundo_plano: false,
+        env: Vec::new(),
+        cwd: "",
+        forzar: false,
+        nombre: None,
+        programa: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if o.nombre.is_some() {
+            // Tras el nombre, todo es el programa (`--` opcional).
+            if !(a == "--" && o.programa.is_empty()) {
+                o.programa.push(a);
+            }
+        } else {
+            let mut valor = || {
+                i += 1;
+                args.get(i).copied().ok_or_else(|| format!("{a} necesita un valor"))
+            };
+            match a {
+                "-d" | "--detach" => o.segundo_plano = true,
+                "--forzar" | "-f" => o.forzar = true,
+                "--base" => {
+                    let v = valor()?;
+                    o.base = Some(Base::parse(v).ok_or_else(|| format!("base desconocida: «{v}»"))?);
+                }
+                "--env" | "-e" => {
+                    let v = valor()?;
+                    if !v.contains('=') {
+                        return Err(format!("--env espera CLAVE=VALOR, no «{v}»"));
+                    }
+                    o.env.push(v);
+                }
+                "--cwd" | "-w" => o.cwd = valor()?,
+                "--mem" => {
+                    let v = valor()?;
+                    o.mem_mib = Some(
+                        v.parse()
+                            .map_err(|_| format!("--mem espera MiB enteros, no «{v}»"))?,
+                    );
+                }
+                "--cpu" => {
+                    let v = valor()?;
+                    let pct: u64 = v
+                        .parse()
+                        .map_err(|_| format!("--cpu espera un porcentaje, no «{v}»"))?;
+                    if pct > 100 {
+                        return Err(format!("--cpu fuera de rango (0-100): «{v}»"));
+                    }
+                    o.cpu_pct = Some(pct);
+                }
+                _ if a.starts_with('-') => return Err(format!("opción desconocida: «{a}»")),
+                _ => o.nombre = Some(a),
+            }
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn nombre_de<'a>(o: &Opciones<'a>) -> Result<&'a str, String> {
+    o.nombre.ok_or_else(|| "falta el nombre del contenedor".to_string())
+}
+
+fn crear_cmd(args: &[&str]) -> Result<u8, String> {
+    let o = opciones(args)?;
+    let nombre = nombre_de(&o)?;
+    crear_topes(
+        nombre,
+        o.base.unwrap_or(Base::Minima),
+        o.mem_mib.unwrap_or(0),
+        o.cpu_pct.unwrap_or(0),
+    )?;
+    println!("socker: creado «{nombre}»");
+    Ok(0)
+}
+
+fn ejecutar(args: &[&str]) -> Result<u8, String> {
+    let o = opciones(args)?;
+    let nombre = nombre_de(&o)?;
+    let mut m = if existe(&core_::dir(nombre)) {
+        if o.base.is_some() {
+            let m = cargar(nombre)?;
+            if Some(&m.base) != o.base.as_ref() {
+                return Err(format!(
+                    "«{nombre}» ya existe con base {}; bórralo para cambiarla",
+                    m.base.como_texto()
+                ));
+            }
+            m
+        } else {
+            cargar(nombre)?
+        }
+    } else {
+        crear_topes(
+            nombre,
+            o.base.clone().unwrap_or(Base::Minima),
+            o.mem_mib.unwrap_or(0),
+            o.cpu_pct.unwrap_or(0),
+        )?
+    };
+    // --mem/--cpu sobre un contenedor existente: mandan los de esta orden y
+    // quedan en el manifiesto para los próximos lanzamientos.
+    let mut topes_cambian = false;
+    if let Some(v) = o.mem_mib {
+        topes_cambian |= m.mem_mib != v;
+        m.mem_mib = v;
+    }
+    if let Some(v) = o.cpu_pct {
+        topes_cambian |= m.cpu_pct != v;
+        m.cpu_pct = v;
+    }
+    if topes_cambian {
+        escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
+    }
+    if let Some(pid) = pid_vivo(nombre) {
+        if o.segundo_plano {
+            return Err(format!("«{nombre}» ya tiene en marcha el pid {pid}"));
+        }
+    }
+
+    let mut argv: Vec<&str> = Vec::new();
+    if o.programa.is_empty() {
+        argv.push(&m.comando);
+        argv.extend(m.args.iter().map(|s| s.as_str()));
+    } else {
+        argv.extend(o.programa.iter().copied());
+    }
+    let mut env: Vec<&str> = m.env.iter().map(|s| s.as_str()).collect();
+    for e in &o.env {
+        let clave = e.split('=').next().unwrap_or("");
+        env.retain(|x| x.split('=').next() != Some(clave));
+        env.push(e);
+    }
+    // Contenedor marcado en el entorno, como `container=` en Linux.
+    let marca = format!("SOCKER={nombre}");
+    env.push(&marca);
+
+    let raiz = core_::raiz(nombre);
+    let fds = if o.segundo_plano {
+        let log = core_::fichero_log(nombre);
+        let fd = sys::open(&log, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd < 0 {
+            return Err(format!("{log}: {}", errno_str(fd)));
+        }
+        // Un solo fd de fichero para la salida: el kernel *mueve* el fd del
+        // padre al hijo, y darle el mismo a dos ranuras no vale.
+        [abi::FD_CLOSED, fd as u64, abi::FD_CLOSED, abi::FD_KERNEL_LOG]
+    } else {
+        // tty heredada si lo es; si no (tubería, fichero), se le pasa el fd.
+        let h = |fd: u64| if sys::isatty(fd) { abi::FD_INHERIT_TTY } else { fd };
+        [h(0), h(1), h(2), abi::FD_KERNEL_LOG]
+    };
+    let mem_paginas = m.mem_mib.saturating_mul(1024 * 1024 / 4096);
+    let pid = sys::spawn_io_raiz_topes(
+        argv[0],
+        &argv,
+        &env,
+        fds,
+        o.cwd,
+        &raiz,
+        mem_paginas,
+        m.cpu_pct,
+    );
+    if pid < 0 {
+        if pid == -abi::ENOENT {
+            println!("socker: «{}» no existe dentro de «{nombre}»", argv[0]);
+            return Ok(127);
+        }
+        return Err(format!("no se pudo lanzar {}: {}", argv[0], errno_str(pid)));
+    }
+    let pid = pid as u64;
+    let _ = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes());
+    if o.segundo_plano {
+        println!("{pid}");
+        return Ok(0);
+    }
+    let codigo = loop {
+        match sys::waitpid(pid as i64, 0) {
+            Ok(Some((_, abi::WAIT_EXIT, c))) => break c,
+            Ok(_) => continue,
+            Err(e) if e == -abi::EINTR => continue,
+            Err(e) => return Err(format!("waitpid {pid}: {}", errno_str(e))),
+        }
+    };
+    let _ = sys::unlink(&core_::fichero_pid(nombre));
+    Ok(codigo)
+}
+
+fn listar() -> Result<u8, String> {
+    let mut nombres = listar_dir(core_::DIR_CONTENEDORES);
+    nombres.sort();
+    println!("NOMBRE               ESTADO           COMANDO");
+    for n in nombres {
+        let (estado, comando) = match cargar(&n) {
+            Ok(m) => {
+                let e = match pid_vivo(&n) {
+                    Some(pid) => format!("en marcha ({pid})"),
+                    None => "parado".to_string(),
+                };
+                (e, m.comando)
+            }
+            Err(e) => ("roto".to_string(), e),
+        };
+        println!("{n:<20} {estado:<16} {comando}");
+    }
+    Ok(0)
+}
+
+fn parar(args: &[&str]) -> Result<u8, String> {
+    let o = opciones(args)?;
+    let nombre = nombre_de(&o)?;
+    cargar(nombre)?;
+    let Some(pid) = pid_vivo(nombre) else {
+        println!("socker: «{nombre}» no tiene nada en marcha");
+        return Ok(0);
+    };
+    let sig = if o.forzar { abi::SIGKILL } else { abi::SIGTERM };
+    // C1: se mata el **grupo** (-pid), no sólo el proceso principal: un
+    // hijo lanzado dentro (otra shell, un servidor) comparte el grupo del
+    // principal porque nace con su pgid. Si el grupo no existe (el
+    // principal ya es un huérfano de otro grupo), cae al pid a secas.
+    let r = sys::kill(-(pid as i64), sig);
+    let r = if r < 0 { sys::kill(pid as i64, sig) } else { r };
+    if r < 0 {
+        return Err(format!("kill {pid}: {}", errno_str(r)));
+    }
+    println!("socker: parado «{nombre}» (pid {pid}, grupo incluido)");
+    Ok(0)
+}
+
+/// `socker ps [<nombre>]`: procesos del sistema, o sólo los de un
+/// contenedor. Todos los pid son **reales** (socker corre fuera): el del
+/// contenedor es el de `estado/pid`, y de ahí se sigue el árbol por `ppid`.
+fn ps_cmd(args: &[&str]) -> Result<u8, String> {
+    let mut buf = [abi::ProcInfo::default(); 128];
+    let n = sys::pslist(&mut buf);
+    if n < 0 {
+        return Err(format!("pslist: {}", errno_str(n)));
+    }
+    let n = (n as usize).min(buf.len());
+    let procs = &buf[..n];
+    let semilla = if args.is_empty() {
+        None
+    } else if args.len() == 1 {
+        cargar(args[0])?;
+        Some(pid_vivo(args[0]))
+    } else {
+        return Err("ps acepta como mucho un contenedor".into());
+    };
+    let dentro = |p: &abi::ProcInfo| -> bool {
+        let Some(Some(raiz)) = semilla.as_ref().map(|s| s.map(|pid| pid)) else {
+            return semilla.is_none();
+        };
+        // Pertenece al contenedor si es la semilla o desciende de ella.
+        let mut cur = p.pid;
+        for _ in 0..64 {
+            if cur == raiz {
+                return true;
+            }
+            let Some(padre) = procs.iter().find(|q| q.pid == cur) else {
+                return false;
+            };
+            if padre.ppid == 0 || padre.ppid == cur {
+                return false;
+            }
+            cur = padre.ppid;
+        }
+        false
+    };
+    println!("  PID  PADRE   PGID  ESTADO     COMANDO");
+    for p in procs.iter().filter(|p| dentro(p)) {
+        let cmd = libsoso::str_hasta_nul(&p.name);
+        let hilo = if p.flags & abi::PROC_FLAG_THREAD != 0 { " (hilo)" } else { "" };
+        println!(
+            " {:>4} {:>6} {:>6}  {:<10} {cmd}{hilo}",
+            p.pid,
+            p.ppid,
+            p.pgid,
+            estado_texto(p.state),
+        );
+    }
+    Ok(0)
+}
+
+fn estado_texto(s: u8) -> &'static str {
+    match s {
+        abi::PROC_STATE_RUNNABLE => "listo",
+        abi::PROC_STATE_RUNNING => "corriendo",
+        abi::PROC_STATE_SLEEPING => "dormido",
+        abi::PROC_STATE_WAIT_CHILD => "hijo",
+        abi::PROC_STATE_WAIT_TTY => "tty",
+        abi::PROC_STATE_WAIT_PIPE => "pipe",
+        abi::PROC_STATE_WAIT_FUTEX => "futex",
+        abi::PROC_STATE_WAIT_SOCKET => "socket",
+        abi::PROC_STATE_ZOMBIE => "zombi",
+        abi::PROC_STATE_STOPPED => "parado",
+        abi::PROC_STATE_WAIT_EVENTOS => "eventos",
+        abi::PROC_STATE_WAIT_FLOCK => "flock",
+        _ => "?",
+    }
+}
+
+fn logs(args: &[&str]) -> Result<u8, String> {
+    let o = opciones(args)?;
+    let nombre = nombre_de(&o)?;
+    cargar(nombre)?;
+    if let Some(d) = leer(&core_::fichero_log(nombre)) {
+        let _ = sys::write_all(1, &d);
+    }
+    Ok(0)
+}
+
+fn borrar(args: &[&str]) -> Result<u8, String> {
+    let o = opciones(args)?;
+    let nombre = nombre_de(&o)?;
+    core_::nombre_valido(nombre)?;
+    let dir = core_::dir(nombre);
+    if !existe(&dir) {
+        return Err(format!("no existe el contenedor «{nombre}»"));
+    }
+    if let Some(pid) = pid_vivo(nombre) {
+        if !o.forzar {
+            return Err(format!("«{nombre}» tiene en marcha el pid {pid} (usa --forzar)"));
+        }
+        let _ = sys::kill(pid as i64, abi::SIGKILL);
+    }
+    borrar_arbol(&dir);
+    if existe(&dir) {
+        return Err(format!("no se pudo borrar {dir} entero"));
+    }
+    println!("socker: borrado «{nombre}»");
+    Ok(0)
+}

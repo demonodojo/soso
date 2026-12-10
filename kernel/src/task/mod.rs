@@ -339,7 +339,39 @@ pub struct Process {
     /// Consola a la que van fd 0/1/2 (Fd::Tty).
     pub console: Console,
     /// Directorio de trabajo (ruta absoluta normalizada).
+    ///
+    /// Es la ruta **virtual**: dentro de un contenedor, relativa a `raiz`.
     pub cwd: String,
+    /// Raíz del proceso (socker, `docs/PLAN-CONTENEDORES.md`): ruta real,
+    /// normalizada y sin `/` final. Vacía = la raíz del sistema (no reserva).
+    /// Toda ruta de usuario pasa por `path::abs_path_raiz`, que la antepone.
+    /// Se hereda en `spawn` y en los hilos; sólo `spawn_io` con raíz la cambia.
+    pub raiz: String,
+    /// Contenedor al que pertenece el proceso (socker C1): 0 = sistema.
+    /// Lo asigna el primer proceso lanzado con raíz nueva (`spawn_io` con
+    /// `raiz`): es el pid real de ese proceso, y de ahí se hereda en spawn
+    /// e hilos como la raíz. Los hijos dentro del contenedor comparten id;
+    /// el sistema (0) no tiene vista propia: ve los pid reales.
+    pub contenedor: u64,
+    /// PID visto dentro del contenedor (0 fuera de él): el primer proceso
+    /// es 1 y los demás van por orden de nacimiento dentro del contenedor.
+    /// `getpid`, `pslist`, `kill`, `waitpid` y `tcp_peer_pid` traducen
+    /// entre vista y pid real según el contenedor del llamante.
+    pub pid_vista: u64,
+    /// Tope de memoria del contenedor en páginas de 4 KiB (0 = sin tope):
+    /// `mem_mib` del manifiesto. Se aplica contra el contador de páginas
+    /// del espacio (`AddrSpace::paginas`); al superarlo, los mapeos nuevos
+    /// devuelven `ENOMEM` y no matan a nadie.
+    pub mem_tope_paginas: u64,
+    /// Cuota de CPU del contenedor como porcentaje (0 = sin cuota):
+    /// `cpu_pct`. El planificador deja de elegir a sus procesos cuando
+    /// agotan el presupuesto de la ventana (ver `presupuesto_cpu`).
+    pub cpu_pct: u64,
+    /// Presupuesto de CPU que le queda al contenedor en la ventana
+    /// corriente, en ms (ver `VENTANA_CPU_MS`). 0 = agotado.
+    /// Lo recarga el planificador al cambiar de ventana, para todos los
+    /// contenedores con cuota a la vez.
+    pub presupuesto_cpu: u32,
     /// Estado FPU/SSE (xsave) capturado al desalojar por timer; se
     /// restaura en cada reanudación.
     pub fpu: crate::arch::fpu::FpuArea,
@@ -374,6 +406,20 @@ pub struct Process {
 
 pub static PROCS: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+/// Ventana de la cuota de CPU (socker C1), en ms: se recarga el presupuesto
+/// de cada contenedor con `cpu_pct` cada vez que el reloj la cruza. 1000 ms
+/// mide el «avanza un 30 % menos» del criterio de aceptación sin que la
+/// granularidad se note en una interacción.
+const VENTANA_CPU_MS: u64 = 1000;
+/// Presupuesto de CPU de un contenedor en su ventana, en ms (el temporizador
+/// late a 1 kHz: cada tick de [`desalojar_si_toca`] cobra 1 ms). `cpu_pct`
+/// por ciento de la ventana.
+fn presupuesto_cpu_total(cpu_pct: u64) -> u32 {
+    (VENTANA_CPU_MS * cpu_pct.min(100) / 100) as u32
+}
+/// Última ventana ya recargada (ms de uptime / `VENTANA_CPU_MS`). Protegido
+/// por `PROCS`: sólo lo toca el planificador con el candado cogido.
+static VENTANA_CPU_ACTUAL: AtomicU64 = AtomicU64::new(0);
 /// Protegido por `PROCS` (solo se toca con el lock tomado): el reparto
 /// round-robin es global, compartido entre todos los cores.
 static RR_NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -727,11 +773,13 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     if !hijo_encaja(filtro, hpid, hpgid) || !evento_pedido(tipo, flags) {
         return false;
     }
+    // Dentro de un contenedor el padre ve la vista del hijo, no su pid real.
+    let vistos = vista_de_pid(procs, procs[pi].contenedor, hpid);
     procs[pi].state = State::Runnable;
     procs[pi].ctx.rax = if nuevo {
-        soso_abi::waitpid_pack(hpid, tipo, code)
+        soso_abi::waitpid_pack(vistos, tipo, code)
     } else {
-        wait_pack(hpid, code)
+        wait_pack(vistos, code)
     };
     true
 }
@@ -909,13 +957,41 @@ pub fn kill_target(pid: i64, sig: u64) -> Result<u32, i64> {
     };
     let me = current_pid();
     let mut procs = PROCS.lock();
+    let (mi_cont, mi_pgid) = procs
+        .iter()
+        .find(|p| p.pid == me)
+        .map(|p| (p.contenedor, p.pgid))
+        .unwrap_or((0, 0));
+
     let n = if pid > 0 {
-        u32::from(signal_one(&mut procs, pid as u64, sig))
+        match pid_real_de_vista(&procs, mi_cont, pid as u64) {
+            Some(real) => {
+                // Fuera del contenedor del llamante no hay pid: ESRCH.
+                let dentro = mi_cont == 0
+                    || procs.iter().any(|p| p.pid == real && p.contenedor == mi_cont);
+                if dentro {
+                    u32::from(signal_one(&mut procs, real, sig))
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        }
     } else if pid == 0 {
-        let pgid = procs.iter().find(|p| p.pid == me).map(|p| p.pgid).unwrap_or(0);
-        signal_pgid(&mut procs, pgid, sig)
+        signal_pgid(&mut procs, mi_pgid, sig)
     } else {
-        signal_pgid(&mut procs, pid.unsigned_abs(), sig)
+        // -pgid de vista: un pgid de fuera del contenedor no alcanza a nadie
+        // (y el propio sí: es lo que usa `socker parar`).
+        let pgid_vista = pid.unsigned_abs();
+        let pgid_real = if mi_cont == 0 {
+            Some(pgid_vista)
+        } else {
+            pid_real_de_vista(&procs, mi_cont, pgid_vista)
+        };
+        match pgid_real {
+            Some(r) => signal_pgid(&mut procs, r, sig),
+            None => 0,
+        }
     };
     if n == 0 {
         Err(-soso_abi::ESRCH)
@@ -928,15 +1004,36 @@ pub fn setpgid(pid: u64, pgid: u64) -> Result<(), i64> {
     if pgid == 0 {
         return Err(-soso_abi::EINVAL);
     }
-    let target = if pid == 0 { current_pid() } else { pid };
+    let me = current_pid();
     let mut procs = PROCS.lock();
+    let mi_cont = procs.iter().find(|p| p.pid == me).map(|p| p.contenedor).unwrap_or(0);
+    // Ambos argumentos llegan en la vista del llamante (0 = yo / mi grupo).
+    let target = if pid == 0 {
+        Some(me)
+    } else {
+        pid_real_de_vista(&procs, mi_cont, pid)
+    };
+    let Some(target) = target else {
+        return Err(-soso_abi::ESRCH);
+    };
+    let pgid_real = if pid == 0 && pgid == 0 {
+        target
+    } else {
+        match pid_real_de_vista(&procs, mi_cont, pgid) {
+            Some(r) => r,
+            None => return Err(-soso_abi::EINVAL),
+        }
+    };
     let Some(p) = procs.iter_mut().find(|p| p.pid == target) else {
         return Err(-soso_abi::ESRCH);
     };
     if matches!(p.state, State::Zombie(_)) {
         return Err(-soso_abi::ESRCH);
     }
-    p.pgid = pgid;
+    if mi_cont != 0 && p.contenedor != mi_cont {
+        return Err(-soso_abi::ESRCH);
+    }
+    p.pgid = pgid_real;
     Ok(())
 }
 
@@ -947,19 +1044,36 @@ pub fn setsid() -> Result<u64, i64> {
         return Err(-soso_abi::ESRCH);
     };
     if p.sid == me {
-        return Ok(me);
+        return Ok(if p.contenedor != 0 { p.pid_vista } else { me });
     }
+    let vista = if p.contenedor != 0 { p.pid_vista } else { me };
     p.sid = me;
     p.pgid = me;
-    Ok(me)
+    Ok(vista)
 }
 
-pub fn tcsetpgrp(pgid: u64) -> Result<(), i64> {
-    if pgid == 0 {
+/// `tcsetpgrp` con la vista del llamante: el pgid llega en la vista del
+/// contenedor (C1) y se guarda **real** en la consola, que es quien
+/// reparte las señales de teclado entre grupos.
+pub fn tcsetpgrp(pgid_vista: u64) -> Result<(), i64> {
+    if pgid_vista == 0 {
         return Err(-soso_abi::EINVAL);
     }
+    let me = current_pid();
+    let pgid_real = {
+        let procs = PROCS.lock();
+        let cont = procs.iter().find(|p| p.pid == me).map(|p| p.contenedor).unwrap_or(0);
+        if cont == 0 {
+            pgid_vista
+        } else {
+            match pid_real_de_vista(&procs, cont, pgid_vista) {
+                Some(real) => real,
+                None => return Err(-soso_abi::EPERM),
+            }
+        }
+    };
     let console = with_current(|p| p.console);
-    console.set_fg_pgid(pgid);
+    console.set_fg_pgid(pgid_real);
     Ok(())
 }
 
@@ -969,6 +1083,130 @@ pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
     let mut procs = PROCS.lock();
     let p = procs.iter_mut().find(|p| p.pid == pid).expect("sin proceso actual");
     f(p)
+}
+
+// ---- vista de PIDs y topes del contenedor (socker C1) ----
+
+/// Siguiente pid de vista libre dentro de `contenedor`: el menor entero
+/// positivo que nadie del contenedor tiene, distinto además de `excluir`.
+/// Fuera de un contenedor devuelve 0 (no hay vista).
+pub(crate) fn siguiente_vista_en(procs: &[Process], contenedor: u64, excluir: u64) -> u64 {
+    if contenedor == 0 {
+        return 0;
+    }
+    let mut v = 1u64;
+    loop {
+        if v != excluir
+            && !procs.iter().any(|p| p.contenedor == contenedor && p.pid_vista == v)
+        {
+            return v;
+        }
+        v += 1;
+    }
+}
+
+/// Como [`siguiente_vista_en`] pero mirando al padre: su contenedor manda.
+/// Toma `PROCS`; no llamarla con el candado ya cogido.
+pub fn siguiente_vista(parent: u64) -> u64 {
+    let procs = PROCS.lock();
+    let padre = procs.iter().find(|p| p.pid == parent);
+    let (cont, exc) = padre.map(|p| (p.contenedor, p.pid_vista)).unwrap_or((0, 0));
+    siguiente_vista_en(&procs, cont, exc)
+}
+
+/// Traduce un pid **de vista** del llamante a pid real. Sin contenedor
+/// (`contenedor == 0`) la vista ES el pid real. `None` si la vista no existe
+/// en ese contenedor: es el `ESRCH` que ve quien pide un pid del host desde
+/// dentro (nunca debe acertar por casualidad con uno de fuera).
+pub(crate) fn pid_real_de_vista(procs: &[Process], contenedor: u64, vista: u64) -> Option<u64> {
+    if vista == 0 {
+        return None;
+    }
+    if contenedor == 0 {
+        return Some(vista);
+    }
+    procs
+        .iter()
+        .find(|p| p.contenedor == contenedor && p.pid_vista == vista)
+        .map(|p| p.pid)
+}
+
+/// Traduce un pid real a la vista que ve un llamante de `contenedor`.
+/// Vale también para `pgid`/`ppid` cuando son el pid real de un proceso: 0 si
+/// ese proceso no es de este contenedor.
+pub(crate) fn vista_de_pid(procs: &[Process], contenedor: u64, pid_real: u64) -> u64 {
+    if contenedor == 0 {
+        return pid_real;
+    }
+    procs
+        .iter()
+        .find(|p| p.pid == pid_real)
+        .filter(|p| p.contenedor == contenedor)
+        .map(|p| p.pid_vista)
+        .unwrap_or(0)
+}
+
+/// El pid que debe ver el proceso actual para un proceso real recién creado
+/// (lo que devuelven `spawn`/`spawn_io`/`thread_spawn`): dentro de un
+/// contenedor es su vista, fuera el pid real.
+pub fn pid_para_llamante(pid_real: u64) -> u64 {
+    let me = current_pid();
+    let procs = PROCS.lock();
+    let cont = procs.iter().find(|p| p.pid == me).map(|p| p.contenedor).unwrap_or(0);
+    vista_de_pid(&procs, cont, pid_real)
+}
+
+/// `getpid` del proceso actual: vista dentro de un contenedor, real fuera.
+pub fn current_vista() -> u64 {
+    with_current(|p| if p.contenedor != 0 { p.pid_vista } else { p.pid })
+}
+
+/// ¿Cabén `extra` páginas más en el espacio de `p` sin pasar el tope de
+/// memoria de su contenedor? Tope 0 = sin límite. El contador es el del
+/// espacio (`AddrSpace::paginas`), compartido por los hilos del proceso.
+pub(crate) fn cabe_memoria(p: &Process, extra: u64) -> bool {
+    if p.mem_tope_paginas == 0 {
+        return true;
+    }
+    let actuales = p.space.as_ref().map(|s| s.paginas()).unwrap_or(0);
+    actuales.saturating_add(extra) <= p.mem_tope_paginas
+}
+
+/// Recarga el presupuesto de CPU de todos los contenedores con cuota al
+/// cambiar de ventana. Lo llama el planificador con `PROCS` cogido.
+fn recargar_ventana_cpu(procs: &mut Vec<Process>, now: u64) {
+    let ventana = now / VENTANA_CPU_MS;
+    if VENTANA_CPU_ACTUAL.load(Ordering::Relaxed) == ventana {
+        return;
+    }
+    VENTANA_CPU_ACTUAL.store(ventana, Ordering::Relaxed);
+    for p in procs.iter_mut() {
+        if p.cpu_pct > 0 {
+            p.presupuesto_cpu = presupuesto_cpu_total(p.cpu_pct);
+        }
+    }
+}
+
+/// Cobra 1 ms de CPU al contenedor de `pid` (el que corre ahora mismo). El
+/// presupuesto es del contenedor, no del proceso: se descuenta de la copia
+/// que guarda cada uno de sus procesos para que ninguna vea crédito extra.
+/// Con `PROCS` cogido.
+fn cobrar_tick_cpu(procs: &mut Vec<Process>, pid: u64) {
+    let Some((cont, pct)) = procs
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| (p.contenedor, p.cpu_pct))
+    else {
+        return;
+    };
+    if cont == 0 || pct == 0 {
+        return;
+    }
+    for p in procs.iter_mut() {
+        if p.contenedor == cont {
+            p.presupuesto_cpu = p.presupuesto_cpu.saturating_sub(1);
+        }
+    }
 }
 
 /// Bytes que trae de golpe una falta de página sobre un mapeo de fichero RO.
@@ -1101,7 +1339,13 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
     with_current(|p| {
         let space = p.space.as_ref().unwrap().clone();
         // Crecimiento de la pila principal: debajo de los 64 KiB iniciales.
+        // Tope C1: una página más, o el proceso muere donde está (el fault
+        // no tiene errno que devolver); los mapeos explícitos sí dan ENOMEM.
         if addr < STACK_TOP - STACK_SIZE && addr >= STACK_TOP - STACK_MAX {
+            if !cabe_memoria(p, 1) {
+                mmap_fault_fail(addr, is_write, "tope de memoria (pila)");
+                return false;
+            }
             return space.ensure_mapped(addr & !0xfff).is_some();
         }
         let region = match space.find_mmap_region(addr) {
@@ -1176,6 +1420,13 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
                 return false;
             }
             return true;
+        }
+        // Tope C1 antes de traer nada: el camino huge cuenta 512 (una página
+        // de 2 MiB son 512 de 4 KiB en el contador) y el de racimo, las que
+        // falten; si no cabe la página de 4 KiB, no cabe ninguno.
+        if !cabe_memoria(p, 1) {
+            mmap_fault_fail(addr, is_write, "tope de memoria (mmap)");
+            return false;
         }
         // Presión de memoria: evictar pesos mmap RO antes de pedir frames nuevos.
         if !region.writable && region.inode != 0 {
@@ -1385,7 +1636,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None)
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0)
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1394,6 +1645,11 @@ pub fn spawn_console_io(
 /// el padre tenga que hacer `chdir`** — que es del proceso y no de la llamada,
 /// así que dos herramientas en directorios distintos no podían lanzarse a la
 /// vez sin serializarlas.
+///
+/// `raiz_pedida` (socker): `None` hereda la raíz del padre. Con `Some`, la
+/// ruta (virtual para el padre) pasa a ser la `/` del hijo; el ejecutable, el
+/// `PATH` y el `cwd` se resuelven ya **dentro** de ella, o el contenedor
+/// correría binarios de fuera. Sin `cwd` pedido, el hijo arranca en su `/`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_console_io_cwd(
     path: &str,
@@ -1403,6 +1659,9 @@ pub fn spawn_console_io_cwd(
     stdio: [u64; 4],
     env: &str,
     cwd_pedido: Option<&str>,
+    raiz_pedida: Option<&str>,
+    mem_tope_paginas: u64,
+    cpu_pct: u64,
 ) -> Result<u64, i64> {
     use soso_abi as abi;
     let total_argv: usize = argv.iter().map(|s| s.len()).sum();
@@ -1411,15 +1670,49 @@ pub fn spawn_console_io_cwd(
     if total_argv > 120 * 1024 || argv.len() > 4096 {
         return Err(-abi::EINVAL);
     }
+    // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
+    // resolver rutas con PROCS tomado.
+    let (inherited, cwd_padre, raiz_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre) = {
+        let procs = PROCS.lock();
+        procs
+            .iter()
+            .find(|p| p.pid == parent)
+            .map(|p| {
+                let env = if env.is_empty() { p.env.clone() } else { String::new() };
+                (
+                    env,
+                    p.cwd.clone(),
+                    p.raiz.clone(),
+                    p.contenedor,
+                    p.pid_vista,
+                    p.mem_tope_paginas,
+                    p.cpu_pct,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), 0, 0, 0, 0))
+    };
+    let raiz = match raiz_pedida {
+        None => raiz_padre.clone(),
+        Some(pedida) => {
+            let virtual_ = path::abs_path(&cwd_padre, pedida)?;
+            if path::sin_raiz(&virtual_) {
+                return Err(-abi::EINVAL);
+            }
+            if virtual_ == "/" {
+                raiz_padre.clone()
+            } else {
+                let real = path::abs_path_raiz(&raiz_padre, "/", &virtual_)?;
+                let ino = crate::vfs::resolve(&real).map_err(|_| -abi::ENOENT)?;
+                let st = crate::vfs::stat_inode(ino).map_err(|_| -abi::ENOENT)?;
+                if st.file_type != sosofs::layout::FT_DIR {
+                    return Err(-abi::ENOTDIR);
+                }
+                real
+            }
+        }
+    };
+    let nueva_raiz = raiz != raiz_padre;
     let env_block = if env.is_empty() {
-        let inherited = {
-            let procs = PROCS.lock();
-            procs
-                .iter()
-                .find(|p| p.pid == parent)
-                .map(|p| p.env.clone())
-                .unwrap_or_default()
-        };
         if inherited.is_empty() {
             String::from("HOME=/\nPATH=/bin:/sbin")
         } else {
@@ -1432,7 +1725,14 @@ pub fn spawn_console_io_cwd(
         String::from(path)
     } else {
         // rustc pide el enlazador por nombre (`wild-soso`), no por ruta.
-        buscar_en_path(path, &env_block)?
+        buscar_en_path(path, &env_block, &raiz)?
+    };
+    // El ejecutable es una ruta virtual del hijo: dentro de un contenedor se
+    // busca en su árbol, nunca en el del sistema.
+    let ejecutable = if raiz.is_empty() {
+        ejecutable
+    } else {
+        path::abs_path_raiz(&raiz, "/", &ejecutable)?
     };
     // Resolver el ELF antes de mover fds del padre: un ENOENT no debe
     // vaciar stdin de sosh (Linux copia la tabla; el exec fallido no la toca).
@@ -1445,25 +1745,20 @@ pub fn spawn_console_io_cwd(
     if needs_parent && current_pid() == 0 {
         return Err(-abi::EINVAL);
     }
-    let cwd_padre = {
-        let procs = PROCS.lock();
-        procs
-            .iter()
-            .find(|p| p.pid == parent)
-            .map(|p| p.cwd.clone())
-            .unwrap_or_else(|| String::from("/"))
-    };
     // El directorio pedido se resuelve contra el del padre si es relativo, y
     // **tiene que existir**: lanzar al hijo en otro sitio porque el pedido no
-    // estaba sería la clase de sorpresa que se paga tarde.
+    // estaba sería la clase de sorpresa que se paga tarde. Con raíz nueva, el
+    // cwd del padre no significa nada dentro: la base es la `/` del hijo.
+    let base_cwd = if nueva_raiz { "/" } else { cwd_padre.as_str() };
     let cwd = match cwd_pedido {
-        None => cwd_padre,
+        None => String::from(base_cwd),
         Some(p) => {
             // `abs_path` es el mismo normalizador que usa `resolve_user_path`:
             // una ruta relativa se resuelve contra el cwd del **padre**, que es
             // lo que espera quien llama.
-            let abs = path::abs_path(&cwd_padre, p)?;
-            let ino = crate::vfs::resolve(&abs).map_err(|_| -abi::ENOENT)?;
+            let abs = path::abs_path(base_cwd, p)?;
+            let real = path::abs_path_raiz(&raiz, "/", &abs)?;
+            let ino = crate::vfs::resolve(&real).map_err(|_| -abi::ENOENT)?;
             let st = crate::vfs::stat_inode(ino).map_err(|_| -abi::ENOENT)?;
             if st.file_type != sosofs::layout::FT_DIR {
                 return Err(-abi::ENOTDIR);
@@ -1510,7 +1805,49 @@ pub fn spawn_console_io_cwd(
         spawn_into(&space, &data, argv)?
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    let (pgid, sid) = if parent == 0 {
+    // Identidad en el contenedor (C1). Sin raíz nueva se hereda entera,
+    // topes incluidos, y la vista sigue: el pid de vista es el siguiente
+    // libre dentro del contenedor. Con raíz nueva nace contenedor: su id
+    // es este pid real y su vista es 1; si el llamante pidió topes
+    // (`mem_tope_paginas`/`cpu_pct` no cero) mandan los suyos, y si no, la
+    // herencia (un socker dentro de un contenedor que lanza otro hereda
+    // los del exterior).
+    let (contenedor, pid_vista, mem_tope, cpu) = if nueva_raiz {
+        (
+            pid,
+            1,
+            if mem_tope_paginas != 0 { mem_tope_paginas } else { mem_tope_padre },
+            if cpu_pct != 0 { cpu_pct } else { cpu_padre },
+        )
+    } else if contenedor_padre != 0 {
+        let vista = siguiente_vista(parent);
+        (
+            contenedor_padre,
+            vista,
+            mem_tope_padre,
+            cpu_padre,
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    let presupuesto_cpu = if cpu > 0 {
+        // Arranca con el presupuesto de la ventana corriente ya descontado
+        // lo transcurrido de ella: si no, un contenedor que nace al final de
+        // una ventana correría gratis hasta la siguiente.
+        let transcurrido = (crate::arch::pit::uptime_ms() % VENTANA_CPU_MS) as u32;
+        presupuesto_cpu_total(cpu)
+            .saturating_sub(transcurrido)
+            .max(1)
+    } else {
+        0
+    };
+    let _ = pid_vista_padre;
+    // Con raíz nueva el proceso es la semilla del contenedor: nace como
+    // líder de su propio grupo y sesión. Así su árbol comparte un `pgid`
+    // propio que `socker parar` puede matar entero (C1) sin tocar al grupo
+    // de la shell que lo lanzó, y Ctrl-C sobre su consola no le cae a nadie
+    // más. Sin raíz nueva se hereda, como hasta ahora.
+    let (pgid, sid) = if parent == 0 || nueva_raiz {
         (pid, pid)
     } else {
         (parent_pgid, parent_sid)
@@ -1528,6 +1865,12 @@ pub fn spawn_console_io_cwd(
         brk_min: brk,
         console,
         cwd,
+        raiz,
+        contenedor,
+        pid_vista,
+        mem_tope_paginas: mem_tope,
+        cpu_pct: cpu,
+        presupuesto_cpu,
         fpu: crate::arch::fpu::FpuArea::inicial(),
         kill_pending: false,
         kill_code: 255,
@@ -1555,7 +1898,9 @@ pub fn spawn_console_io_cwd(
 }
 
 /// Un nombre sin `/` se busca en `PATH` del entorno que heredará el hijo.
-fn buscar_en_path(name: &str, env: &str) -> Result<String, i64> {
+///
+/// Devuelve la ruta **virtual**; la comprobación se hace en la real (`raiz`).
+fn buscar_en_path(name: &str, env: &str, raiz: &str) -> Result<String, i64> {
     let path_var = env
         .split('\n')
         .find_map(|linea| linea.strip_prefix("PATH="))
@@ -1572,7 +1917,14 @@ fn buscar_en_path(name: &str, env: &str) -> Result<String, i64> {
             candidato.push('/');
         }
         candidato.push_str(name);
-        if crate::vfs::resolve(&candidato).is_ok() {
+        let existe = if raiz.is_empty() {
+            crate::vfs::resolve(&candidato).is_ok()
+        } else {
+            path::abs_path_raiz(raiz, "/", &candidato)
+                .map(|real| crate::vfs::resolve(&real).is_ok())
+                .unwrap_or(false)
+        };
+        if existe {
             return Ok(candidato);
         }
     }
@@ -1590,12 +1942,18 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, contenedor, pid_vista, mem_tope, cpu, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
             p.console,
             p.cwd.clone(),
+            p.raiz.clone(),
+            p.contenedor,
+            p.pid_vista,
+            p.mem_tope_paginas,
+            p.cpu_pct,
+            p.presupuesto_cpu,
             p.brk,
             p.brk_min,
             p.name.clone(),
@@ -1624,32 +1982,43 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
         rdi: arg,
         ..Context::default()
     };
-    PROCS.lock().push(Process {
-        pid: tid,
-        parent,
-        name,
-        state: State::Runnable,
-        ctx,
-        space: Some(space),
-        fds,
-        brk,
-        brk_min,
-        console,
-        cwd,
-        fpu: crate::arch::fpu::FpuArea::inicial(),
-        kill_pending: false,
-        kill_code: 255,
-        kill_orphan: false,
-        sigint_pendiente: false,
-        senales,
-        pgid,
-        sid,
-        tls_base,
-        env,
-        is_thread: true,
-        join_uaddr,
-        espera: Vec::new(),
-    });
+    // Un solo candado: la vista se calcula contra la tabla ya cogida.
+    {
+        let mut procs = PROCS.lock();
+        let vista = siguiente_vista_en(&procs, contenedor, pid_vista);
+        procs.push(Process {
+            pid: tid,
+            parent,
+            name,
+            state: State::Runnable,
+            ctx,
+            space: Some(space),
+            fds,
+            brk,
+            brk_min,
+            console,
+            cwd,
+            raiz,
+            contenedor,
+            pid_vista: vista,
+            mem_tope_paginas: mem_tope,
+            cpu_pct: cpu,
+            presupuesto_cpu: presupuesto,
+            fpu: crate::arch::fpu::FpuArea::inicial(),
+            kill_pending: false,
+            kill_code: 255,
+            kill_orphan: false,
+            sigint_pendiente: false,
+            senales,
+            pgid,
+            sid,
+            tls_base,
+            env,
+            is_thread: true,
+            join_uaddr,
+            espera: Vec::new(),
+        });
+    }
     crate::arch::apic::kick_idle_cpus();
     Ok(tid)
 }
@@ -2319,16 +2688,30 @@ extern "C" fn schedule_inner() -> ! {
         }
 
         entregar_pendientes(&mut procs);
+        recargar_ventana_cpu(&mut procs, now);
         if procs.is_empty() {
             continue;
         }
 
-        // Round-robin desde el último elegido.
+        // Round-robin desde el último elegido. Un contenedor que agotó su
+        // cuota en esta ventana no se elige; si sólo quedan esos, se corre
+        // al primero que haya (nunca dormir con trabajo: la ventana se
+        // recarga sola en <=1 s y bloquear del todo simularía un cuelgue).
         let n = procs.len();
         let start = RR_NEXT.load(Ordering::Relaxed) % n;
+        let elegible = |p: &Process| {
+            p.state == State::Runnable
+                && !p.senales.detenido
+                && !(p.cpu_pct > 0 && p.presupuesto_cpu == 0)
+        };
         let pick = (0..n)
             .map(|i| (start + i) % n)
-            .find(|&i| procs[i].state == State::Runnable && !procs[i].senales.detenido);
+            .find(|&i| elegible(&procs[i]))
+            .or_else(|| {
+                (0..n)
+                    .map(|i| (start + i) % n)
+                    .find(|&i| procs[i].state == State::Runnable && !procs[i].senales.detenido)
+            });
         match pick {
             Some(i) => {
                 RR_NEXT.store((i + 1) % n, Ordering::Relaxed);
@@ -2816,6 +3199,11 @@ extern "C" fn ap_timer_tick(f: &mut TrapFrame) -> u64 {
 /// Runnable.
 fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
     let mut procs = PROCS.lock();
+    // Cuota CPU (socker C1): recargar ventana si cambió y cobrar este ms al
+    // contenedor que corre. El tick del timer late a 1 kHz, así que cada
+    // pasada son 1 ms de CPU de `cur`.
+    recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
+    cobrar_tick_cpu(&mut procs, cur);
     poll_pending_tty_signals(&mut procs);
     vencer_alarmas(&mut procs, crate::arch::pit::uptime_ms());
     // Una señal entregable o una parada también desalojan ya: el manejador se

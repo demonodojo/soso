@@ -33,6 +33,29 @@ fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     ret
 }
 
+/// Syscall de 5 argumentos: el quinto va en `r8` (socker C1: `cpu_pct` de
+/// `SYS_SPAWN_IO`). El kernel preserva `r8`/`r9` en la entrada, así que
+/// basta `inlateout("r8")`.
+fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            inlateout("rdi") a1 => _,
+            inlateout("rsi") a2 => _,
+            inlateout("rdx") a3 => _,
+            inlateout("r10") a4 => _,
+            inlateout("r8") a5 => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            lateout("r9") _,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
 fn syscall1(nr: u64, a1: u64) -> i64 {
     syscall4(nr, a1, 0, 0, 0)
 }
@@ -196,6 +219,21 @@ pub fn spawn_io_cwd(
     fds: [u64; 4],
     cwd: &str,
 ) -> i64 {
+    spawn_io_raiz(path, argv, env, fds, cwd, "")
+}
+
+/// Como [`spawn_io_cwd`], encerrando al hijo en `raiz` (socker): esa ruta
+/// pasa a ser su `/`, y `path` y `cwd` se resuelven **dentro** de ella.
+/// `raiz` vacía hereda la del padre. El kernel la recibe en los argumentos 2
+/// y 3 de `SYS_SPAWN_IO`, no en `SpawnIo` (ver `sys_spawn_io`).
+pub fn spawn_io_raiz(
+    path: &str,
+    argv: &[&str],
+    env: &[&str],
+    fds: [u64; 4],
+    cwd: &str,
+    raiz: &str,
+) -> i64 {
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -242,12 +280,73 @@ pub fn spawn_io_cwd(
         cwd_ptr: cwd.as_ptr() as u64,
         cwd_len: cwd.len() as u64,
     };
-    syscall4(
+    syscall5(
         abi::SYS_SPAWN_IO,
         &opts as *const abi::SpawnIo as u64,
+        raiz.as_ptr() as u64,
+        raiz.len() as u64,
         0,
         0,
-        0,
+    )
+}
+
+/// Como [`spawn_io_raiz`], con los topes C1 de socker: `mem_tope_paginas`
+/// (0 = sin tope) en el 4º argumento y `cpu_pct` (0 = sin cuota) en el 5º
+/// (`r8`). Sin raíz nueva se heredan los topes del padre.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_io_raiz_topes(
+    path: &str,
+    argv: &[&str],
+    env: &[&str],
+    fds: [u64; 4],
+    cwd: &str,
+    raiz: &str,
+    mem_tope_paginas: u64,
+    cpu_pct: u64,
+) -> i64 {
+    // Reutiliza la construcción de `spawn_io_raiz` duplicando su cuerpo
+    // mínimo: extraer un helper exigiría tocar la ruta caliente de spawn.
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    let args_joined = if argv.len() > 1 {
+        argv[1..].join(" ")
+    } else {
+        String::new()
+    };
+    let mut argv_table: Vec<u64> = Vec::with_capacity(argv.len() * 2);
+    for a in argv {
+        argv_table.push(a.as_ptr() as u64);
+        argv_table.push(a.len() as u64);
+    }
+    let mut env_table: Vec<u64> = Vec::with_capacity(env.len() * 2);
+    for e in env {
+        env_table.push(e.as_ptr() as u64);
+        env_table.push(e.len() as u64);
+    }
+    let opts = abi::SpawnIo {
+        path_ptr: path.as_ptr() as u64,
+        path_len: path.len() as u64,
+        args_ptr: args_joined.as_ptr() as u64,
+        args_len: args_joined.len() as u64,
+        stdin_fd: fds[0],
+        stdout_fd: fds[1],
+        stderr_fd: fds[2],
+        log_fd: fds[3],
+        argv_ptr: if argv.is_empty() { 0 } else { argv_table.as_ptr() as u64 },
+        argv_count: argv.len() as u64,
+        envp_ptr: if env.is_empty() { 0 } else { env_table.as_ptr() as u64 },
+        envp_count: env.len() as u64,
+        cwd_ptr: cwd.as_ptr() as u64,
+        cwd_len: cwd.len() as u64,
+    };
+    syscall5(
+        abi::SYS_SPAWN_IO,
+        &opts as *const abi::SpawnIo as u64,
+        raiz.as_ptr() as u64,
+        raiz.len() as u64,
+        mem_tope_paginas,
+        cpu_pct,
     )
 }
 

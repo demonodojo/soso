@@ -1005,6 +1005,8 @@ pub(crate) fn build_user() -> bool {
         "ask-modelo",
         "soso-update",
         "soso-pkg",
+        "socker",
+        "socker-prueba",
         "soso-resize",
         "soso-ed",
         "soso-forja",

@@ -1,7 +1,10 @@
-# Plan — contenedores («tipo Docker») en soso
+# Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-06): **propuesta**. C0–C2 sin empezar; no hay código ni contrato
-en el árbol todavía.
+Estado (2026-12-10): **C0 y C1 implementadas y aceptadas en invitado** (raíz
+por proceso, topes de memoria/CPU, vista de PIDs y ciclo de vida en el kernel;
+`crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`).
+C2 sin empezar. El nombre del producto es **socker**
+(antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
 esto), [`SELF-HOSTING.md`](SELF-HOSTING.md) (toolchain nativa),
@@ -47,8 +50,8 @@ Lo que ya está y se reutiliza tal cual:
 |---|---|---|
 | No hay raíz por proceso | `vfs::resolve` resuelve contra la raíz global; `Process` sólo tiene `cwd` | **C0** |
 | No hay manifiesto ni layout de contenedor | — | **C0** |
-| Sin tope de memoria ni cuota de CPU | `AddrSpace` crece sin contador; el reparto es round-robin puro (`RR_NEXT`/`REMAINING`) | **C1** |
-| PIDs globales | `PROCS: Mutex<Vec<Process>>` es una lista única; `kill`, `waitpid` y `SYS_TCP_PEER_PID` hablan de PID global | **C1** |
+| Sin tope de memoria ni cuota de CPU | `AddrSpace` gana contador `paginas`; el tope vive por `Process`/grupo. CPU: ventana 1000 ms, el planificador salta al que agota su presupuesto | **C1 hecha** |
+| PIDs globales | `Process.contenedor` + `pid_vista`; `getpid`, `waitpid`, `kill`, `pslist` y `SYS_TCP_PEER_PID` traducen vista↔real; fuera del contenedor → `ESRCH` | **C1 hecha** |
 | Sin tabla de montajes ni capas | `kernel/src/fs.rs` monta un sosofs (raíz) y un sosomfs (`/models`) fijos; `vfs.rs` los enruta por bit alto del inodo | **C2** |
 | Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; puertos y loopback globales | Fuera de alcance (§7) |
 | Sin uid/gid, capabilities ni seccomp | monousuario | Fuera de alcance (§7) |
@@ -58,7 +61,7 @@ Lo que ya está y se reutiliza tal cual:
 
 ### C0 — raíz propia por proceso
 
-Objetivo: `soso-ctr ejecutar demo` lanza `/bin/sosh` con `/var/contenedores/demo/rootfs`
+Objetivo: `socker ejecutar demo` lanza `/bin/sosh` con `/var/contenedores/demo/rootfs`
 como `/`, y nada de lo que haga se ve fuera.
 
 **Kernel.**
@@ -66,13 +69,13 @@ como `/`, y nada de lo que haga se ve fuera.
 1. `Process.raiz: String` (absoluta, normalizada, `/` = sin raíz). Se rellena en
    `spawn_console_io_cwd` y en los demás sitios que construyen `Process`
    (`init`, hilos: heredan la del padre).
-2. `SpawnIo` gana **al final** dos campos, `raiz_ptr` y `raiz_len`, con
-   `raiz_len == 0` = heredar la raíz del padre. La regla no es estética: es la
-   misma convención que ya documentan `cwd_ptr`/`cwd_len`, y existe porque un
-   cliente anterior escribe una estructura más corta y el kernel lee el resto
-   como ceros. `0` **tiene** que significar «lo de antes». Añadir a
-   `crates/soso-abi` una prueba de offsets como `pad_field_offsets`
-   (`gpu_info_pad_tests`).
+2. **Hecho distinto a lo propuesto:** la raíz va en los argumentos 2 y 3 de
+   `SYS_SPAWN_IO` (`raiz_ptr`, `raiz_len`), **no** al final de `SpawnIo`.
+   Los tres clientes (libsoso, la libstd de rust-soso y el runtime de Sal)
+   ya pasan ahí ceros explícitos, mientras que alargar la estructura hace que
+   el kernel lea basura de la pila de un binario viejo (lo que pasó con
+   `log_fd` y `cwd_len`). `raiz_len == 0` = heredar. libsoso:
+   `sys::spawn_io_raiz`.
 3. Validación al arrancar: la raíz pedida tiene que ser absoluta, existir, ser
    directorio y caber en `PATH_MAX` (`ENOENT` / `ENOTDIR` / `EINVAL`).
 4. Prefijado en **un solo punto**: `resolve_user_path` aplica la raíz a la ruta
@@ -93,10 +96,10 @@ como `/`, y nada de lo que haga se ve fuera.
 
 **Userspace.**
 
-- `crates/soso-ctr-core`: manifiesto, layout, validación y resolución de
+- `crates/socker-core`: manifiesto, layout, validación y resolución de
   nombres. `no_std` + feature `std` para prueba en host, igual que
   `soso-pkg-core`.
-- `user/soso-ctr`: cliente. Crea el árbol, escribe `estado/pid`, abre
+- `user/socker`: cliente. Crea el árbol, escribe `estado/pid`, abre
   `estado/log` como fd 3 del hijo (`log_fd` de `SpawnIo`), espera con
   `SYS_WAITPID` y devuelve el código de salida del hijo.
 - `user/Cargo.toml` gana el miembro; `build_user` (`xtask/src/main.rs:947`) lo
@@ -104,36 +107,53 @@ como `/`, y nada de lo que haga se ve fuera.
 
 **Imagen base de C0.** Dos formas, sin formato nuevo todavía:
 
-- `--base sistema`: copia `/bin` completo al `rootfs/` del contenedor (los ELF
-  son estáticos: no hace falta `/lib`) y un `/etc` mínimo. Es el equivalente a
-  «imagen base del sistema» y sirve para probar hoy.
+- `--base minima` (alias `sistema`, por defecto): copia la shell y las
+  coreutils (`socker_core::BASE_MINIMA`) al `rootfs/bin` del contenedor (los
+  ELF son estáticos: no hace falta `/lib`) y escribe `/etc/socker` con el
+  nombre. **No** copia `/bin` entero: con `soso-llm`, `soso-rustc` y compañía
+  son cientos de MiB por contenedor, que es justo lo que resuelve C2.
+- `--base vacia`: árbol vacío (`bin/ etc/ tmp/ var/`).
 - `--imagen <paquete>`: descomprime un pack de `soso-pkg` ya instalado en
   `rootfs/`. Reutiliza el contrato `paquete.pack` sin extenderlo.
 
 **No se hace en C0:** límites, vista de PIDs, capas, red propia, usuarios.
 
-### C1 — límites y vista de procesos
+### C1 — límites y vista de procesos ✅ hecha (2026-12-10)
 
 Objetivo: que un contenedor no pueda ahogar al sistema y que `ps` dentro vea
-sólo los suyos.
+sólo los suyos. Aceptada en QEMU (`--guest sys --only socker`: `vista de pids`,
+'tope de memoria', 'cuota de cpu' y 'parar mata el grupo' en verde; ver §6).
 
-1. **Memoria.** `AddrSpace` gana contador de páginas y tope; se comprueba en
-   `ensure_mapped`, `sys_mmap` y `sys_sbrk`. Superar el tope devuelve
-   `ENOMEM` al contenedor y no afecta al resto. Manifiesto: `mem_mib=` (0 = sin
-   tope).
-2. **CPU.** `Process` gana peso/cuota; el round-robin (`RR_NEXT`/`REMAINING`)
-   salta al proceso que agotó su cuota en la ventana. Manifiesto: `cpu_pct=`
-   (0 = sin cuota). Criterio honesto: se **mide** dejando dos contenedores
-   compitiendo y comprobando que el que no está limitado avanza más.
-3. **Vista de PIDs.** `Process` gana `contenedor: u32` y `pid_vista: u64`;
-   `SYS_KILL`, `SYS_WAITPID` y `SYS_TCP_PEER_PID` traducen entre vista y PID
-   real, y `SYS_KILL` de un PID fuera del contenedor devuelve `ESRCH`. Dentro,
-   el primer proceso es PID 1.
-4. **Ciclo de vida.** `soso-ctr parar` mata el **grupo** (`pgid`), no sólo el
-   hijo; `logs` lee `estado/log`; `ps` lista los procesos del contenedor.
+1. **Memoria.** El tope (`mem_tope_paginas`) y su contador viven en cada
+   `Process`/grupo contenedor, no sólo en `AddrSpace`: los hilos comparten
+   `AddrSpace` y el límite es por contenedor. `AddrSpace.paginas: AtomicU64`
+   siempre activo (suma al mapear, resta al desmapear). Se comprueba en
+   `sys_sbrk`, `sys_mmap` (reserva perezosa: se cobra al reservar y al
+   fault-in), `sys_mremap`, `sys_shm_map` (`shm::paginas(id)`) y en el
+   fault-in de pila/mmap. Manifiesto: `mem_mib=` (0 = sin tope).
+2. **CPU.** `Process.cpu_pct`/`presupuesto_cpu`: ventana de 1000 ms
+   (`VENTANA_CPU_MS`), presupuesto en ms (`presupuesto_cpu_total`, tick a
+   1 kHz). El planificador salta a los procesos con presupuesto agotado y
+   recarga al cambiar de ventana (con fallback a elegirlos si no queda nadie
+   elegible). Manifiesto: `cpu_pct=` (0 = sin cuota). Los topes viajan en los
+   args 4 (`r10`) y 5 (`r8`) de `SYS_SPAWN_IO` (0 = heredar/sin tope);
+   libsoso los expone con `spawn_io_raiz_topes`/`syscall5`.
+3. **Vista de PIDs.** `Process` gana `contenedor: u32` y `pid_vista: u64`.
+   `contenedor` = pid real del primer proceso con raíz nueva y su
+   `pid_vista = 1`; los demás reciben el siguiente libre por orden de
+   nacimiento. Traducen vista↔real: `getpid`, `waitpid`/`esperar_hijo`,
+   `sys_pslist`, `sys_tcp_peer_pid`, `sys_shm_grant`, los retornos de
+   spawn/thread_spawn y `tcsetpgrp`. `kill` a un PID del host desde dentro
+   devuelve `ESRCH`. Sin raíz nueva se heredan identidad y topes enteros.
+4. **Ciclo de vida.** Con raíz nueva el proceso semilla nace líder de su
+   propio grupo y sesión (`pgid = sid = pid`), para que `socker parar` mate
+   su grupo entero (`kill(-pid)`, con fallback a `kill(pid)`) sin tocar el de
+   la shell lanzadora. `socker ps [<nombre>]`: sin argumento lista todo el
+   sistema (`sys::pslist`); con nombre filtra por descendencia `ppid` desde
+   el pid principal. `logs` lee `estado/log`.
 5. **Limitación declarada:** la red es compartida. Dos contenedores que pidan el
    mismo puerto colisionan, porque `NET` es una pila única. Se documenta en el
-   manual y en el propio `soso-ctr --ayuda`; arreglarlo es §7.
+   manual y en el propio `socker --ayuda`; arreglarlo es §7.
 6. **Limitación declarada:** sin cuota de disco. El árbol vive en el sosofs del
    sistema; contar lo que ocupa es un recorrido bajo demanda (lo que ya hace
    `soso-pkg listar`), no un límite duro.
@@ -143,7 +163,7 @@ sólo los suyos.
 Objetivo: una imagen base compartida por N contenedores sin copiarla N veces,
 con las escrituras de cada uno aisladas.
 
-1. **Formato `SOSOCTR v2`**: `contenedor.txt` gana `capa=<dir>` repetible, en
+1. **Formato `SOCKER v2`**: `contenedor.txt` gana `capa=<dir>` repetible, en
    orden de abajo arriba. Las capas son directorios con el mismo layout que un
    pack (`bin/`, `share/`, `etc/`). `v1` (C0) sigue leyéndose: sin `capa=`, la
    raíz es un solo directorio.
@@ -156,9 +176,9 @@ con las escrituras de cada uno aisladas.
    modificarlo. El binario en marcha no se rompe porque `vfs.rs` ya conserva el
    contenido de un ELF en uso cuando su inodo se reemplaza (`EN_USO`).
 4. **Borrado en capas**: `unlink` de un fichero de capa inferior no puede
-   borrarlo (la capa es compartida); se anota en `.sosoctr-ocultos` dentro de la
+   borrarlo (la capa es compartida); se anota en `.socker-ocultos` dentro de la
    capa de escritura y la resolución lo salta.
-5. **Publicar imágenes**: `soso-ctr imagen instalar <fuente>` acepta un
+5. **Publicar imágenes**: `socker imagen instalar <fuente>` acepta un
    directorio o un `.pack`, y `cargo xtask` puede empaquetar una capa base igual
    que hoy empaqueta `soso-pkg` (misma receta, otro manifiesto).
 
@@ -169,24 +189,41 @@ aislamiento a nivel de bloque o cuotas por contenedor.
 
 ## 5. Contrato de CLI
 
+Implementado en C0 (cada orden acepta también su nombre de Docker):
+
 ```text
-soso-ctr ejecutar <nombre> [--imagen NOMBRE | --base sistema] [--comando CMD]
-                            [--mem MiB] [--cpu PCT] [--] [args...]
-soso-ctr ls
-soso-ctr ps <nombre>
-soso-ctr parar <nombre>
-soso-ctr logs <nombre> [-f]
-soso-ctr borrar <nombre>
-soso-ctr imagen listar | instalar <fuente> | borrar <nombre>
+socker ejecutar|run [-d] [--base minima|vacia] [--env K=V]... [--cwd DIR]
+                    [--mem MiB] [--cpu PCT] <nombre> [--] [programa args...]
+socker crear|create [--base minima|vacia] [--mem MiB] [--cpu PCT] <nombre>
+socker ls|ps [<nombre>]
+socker parar|stop [--forzar] <nombre>
+socker logs <nombre>
+socker borrar|rm [--forzar] <nombre>
 ```
 
+Hecho en C1: `--mem MiB`, `--cpu PCT` y `socker ps <nombre>` (procesos del
+contenedor por descendencia `ppid`). Previsto para C2: `logs -f`, `--imagen`
+y `socker imagen …`.
+
 - `ejecutar` **crea si no existe** (como `docker run`). Si existe, reutiliza
-  raíz y manifiesto y sólo aplica `--comando` y los argumentos.
-- `borrar` se niega si hay procesos vivos del contenedor (`EBUSY`), salvo
-  `--forzar`.
-- Códigos de salida: el del hijo (0–255); **125** para errores de `soso-ctr`
-  (manifiesto inválido, raíz inexistente, nombre repetido), de modo que un 125
-  nunca se confunda con un fallo del programa de dentro.
+  raíz y manifiesto; pedir otra `--base` es un error (125).
+- Sin programa, lanza `comando=` del manifiesto (`/bin/sosh`). Un nombre sin
+  `/` se busca en el `PATH` del contenedor, **dentro** de su raíz.
+- `-d`: stdin cerrado, stdout a `estado/log`, sin esperar; imprime el pid.
+  stderr va cerrado (el kernel *mueve* el fd del padre al hijo y no puede
+  ocupar dos ranuras). El log sólo tiene contenido al cerrar el fichero,
+  o sea cuando el programa termina.
+- En primer plano, stdio heredado (tty) o el fd tal cual si es tubería.
+- `parar` manda SIGTERM al **grupo** del contenedor (`kill(-pid)`, con
+  fallback a `kill(pid)`), `--forzar`: SIGKILL. El proceso semilla nace líder
+  de su grupo/sesión, así que no se toca el de la shell lanzadora.
+- `borrar` se niega si hay algo en marcha, salvo `--forzar`.
+- Códigos de salida: el del hijo (0–255); **127** si el programa no existe
+  dentro; **125** para errores de `socker` (manifiesto inválido, nombre no
+  válido, base distinta), de modo que un 125 nunca se confunda con un fallo
+  del programa de dentro. Un error al crear no deja directorio a medias.
+- El hijo lleva `SOCKER=<nombre>` en el entorno, y la base mínima trae
+  `/etc/socker` con el nombre.
 
 Layout en disco:
 
@@ -194,22 +231,24 @@ Layout en disco:
 /var/contenedores/<nombre>/
   contenedor.txt      # manifiesto
   rootfs/             # raíz del contenedor (C0) o capa de escritura (C2)
-  estado/pid          # pid del proceso principal
-  estado/log          # fd 3 del hijo
+  estado/pid          # pid del proceso principal (se borra al terminar en primer plano)
+  estado/log          # stdout con -d
 ```
 
-Manifiesto (`clave=valor`, `#` comentarios, mismo estilo que `paquete.txt`):
+Manifiesto (`clave=valor`, `#` comentarios, mismo estilo que `paquete.txt`;
+claves desconocidas se ignoran, para que un manifiesto de C1/C2 no rompa un
+socker de C0):
 
 ```text
-SOSOCTR v1
+SOCKER v1
 nombre=demo
-imagen=soso-base/1.0.0
-raiz=rootfs
+base=minima
 comando=/bin/sosh
-env=HOME=/
+arg=...               # repetible
+env=HOME=/            # repetible
 env=PATH=/bin:/sbin
-mem_mib=256
-cpu_pct=50
+mem_mib=256           # C1
+cpu_pct=50            # C1
 ```
 
 ## 6. Criterios de aceptación
@@ -219,38 +258,43 @@ Cada fase cierra con host + invitado; el invitado usa el mismo harness que
 
 **C0 — host**
 
-- `cargo test -p soso-ctr-core --features std`: manifiesto válido, inválido,
+- `cargo test -p socker-core --features std`: manifiesto válido, inválido,
   `raiz` relativa, nombre con `/`, `v1` sin `capa=`.
 - `cargo check -p soso-abi` con la prueba nueva de offsets de `SpawnIo`.
 - `cargo xtask check` en verde.
 
-**C0 — invitado** (`cargo xtask test -- --guest sys --only "soso-ctr"`)
+**C0 — invitado** (`cargo xtask test -- --guest sys --only "socker"`)
 
 | Paso | Comprobación |
 |---|---|
-| `soso-ctr: raíz propia` | `soso-ctr ejecutar demo --base sistema -- echo hola` sale 0 y escribe `hola`; `ls /` del host **no** muestra el fichero que el contenedor creó en `/` |
-| `soso-ctr: no escapa de la raíz` | Dentro: `cd /..`, `cat ../../etc/motd` → `ENOENT`; `/etc/motd` del host no se ve |
-| `soso-ctr: código de salida` | `-- /bin/falso` sale con 127 dentro del contenedor; `soso-ctr` devuelve 127, no 125 |
-| `soso-ctr: error de manifiesto` | Nombre repetido con `--imagen` distinta → 125 y mensaje en stderr, sin dejar directorio a medias |
+| `socker: raíz propia` | `socker ejecutar demo --base sistema -- echo hola` sale 0 y escribe `hola`; `ls /` del host **no** muestra el fichero que el contenedor creó en `/` |
+| `socker: no escapa de la raíz` | Dentro: `cd /..`, `cat ../../etc/motd` → `ENOENT`; `/etc/motd` del host no se ve |
+| `socker: código de salida` | `-- /bin/falso` sale con 127 dentro del contenedor; `socker` devuelve 127, no 125 |
+| `socker: error de manifiesto` | Nombre repetido con `--imagen` distinta → 125 y mensaje en stderr, sin dejar directorio a medias |
 
-**C1 — invitado**
+**C1 — invitado ✅** (`cargo xtask test -- --guest sys --only socker`, EXIT 0)
 
-- `soso-ctr: tope de memoria`: con `--mem 32` un `soso-std-test` que reserve de
-  más muere por `ENOMEM`; el sistema sigue respondiendo y `redmon` no se altera.
-- `soso-ctr: cuota de cpu`: dos contenedores con el mismo bucle, uno a
-  `--cpu 50`; se **mide** y el limitado avanza al menos un 30 % menos.
-- `soso-ctr: vista de pids`: dentro `pid 1`; `kill <pid del host>` desde dentro
-  → `ESRCH`.
-- `soso-ctr: parar mata el grupo`: un hijo lanzado por `sosh` dentro muere con
-  `parar`, y `ps` del host no deja zombis huérfanos.
+Binario de prueba: `user/socker-prueba` (`vista`/`mem`/`cpu`/`nieto`/`hijo`/
+`duerme`/`espera`), incluido en la base mínima y copiado a `rootfs/bin`.
+
+- `socker: vista de pids`: dentro, `getpid = 1`, el hijo interior recibe
+  vista 2 y se recoge con su código (7); `kill(3)` (pid del host) → `ESRCH`
+  (`VISTA kill-host=-3`).
+- `socker: tope de memoria`: con `--mem 32` la prueba toca páginas hasta
+  `ENOMEM` dentro del contenedor; el sistema sigue respondiendo.
+- `socker: cuota de cpu`: se **mide** con dos bucles `cpu` de igual duración:
+  libre 603 712 vueltas vs `--cpu 25` 215 552 (≈64 % menos; el paso exige
+  <55 % del libre).
+- `socker: parar mata el grupo`: `socker-prueba nieto` dentro deja un hijo
+  dormido; `socker parar` lo mata a él y a su grupo, sin tocar la shell.
 
 **C2 — invitado**
 
-- `soso-ctr: capas compartidas`: dos contenedores de la misma imagen; escribir
+- `socker: capas compartidas`: dos contenedores de la misma imagen; escribir
   en uno no se ve en el otro; la capa base no cambia de tamaño.
-- `soso-ctr: copy-up`: modificar `/bin/sosh` dentro de un contenedor no cambia
+- `socker: copy-up`: modificar `/bin/sosh` dentro de un contenedor no cambia
   `/bin/sosh` del host ni el del otro contenedor.
-- `soso-ctr: borrado en capa`: `rm` de un fichero de la base dentro de un
+- `socker: borrado en capa`: `rm` de un fichero de la base dentro de un
   contenedor → no existe ahí, sigue existiendo en la base.
 - Medición de deduplicación: dos contenedores de una base de N MiB ocupan
   «N + escrituras», no «2·N». Se mide con `find` + `stat` sobre la capa de
@@ -291,14 +335,25 @@ Se listan para no prometerlas por omisión:
   ruta prefijada que apunte a `/models` acabaría en sosofs y no en sosomfs. De
   ahí la excepción explícita de C0 en vez de un prefijado ciego.
 
+- **Todo el árbol de un contenedor está bajo `/var/`.** `sys_open` trata
+  distinto lo que empieza por `/var/` o `/tmp/` (con `O_APPEND` no carga el
+  fichero). Mira la ruta **real**, así que dentro de un contenedor cualquier
+  fichero abierto con `O_APPEND` sigue ese camino. Es correcto, pero no es lo
+  mismo que fuera.
+- **Lo que no pasa por una ruta no está encerrado.** `SYS_DISK_*`,
+  `SYS_FS_RESIZE`, la red, el framebuffer, la GPU, `kill` a PIDs globales y
+  el import de `/models` funcionan igual dentro que fuera. En C0 un contenedor
+  aísla **ficheros**, no privilegios: soso es monousuario.
+
 ## 9. Orden de trabajo
 
 1. C0 kernel: `raiz` en `Process`, campos en `SpawnIo`, prefijado en
    `resolve_user_path` y en el ejecutable. Prueba de offsets.
-2. C0 userspace: `soso-ctr-core` + `soso-ctr`, `--base sistema`, `ls`, `logs`,
+2. C0 userspace: `socker-core` + `socker`, `--base sistema`, `ls`, `logs`,
    `borrar`.
 3. C0 aceptación en QEMU y entrada en [`MANUAL-USUARIO.md`](../MANUAL-USUARIO.md).
-4. C1 (límites y PIDs) y C2 (capas) en ese orden: cada una se acepta antes de
-   empezar la siguiente.
+4. ~~C1 (límites y PIDs)~~ ✅ hecha y aceptada en invitado (2026-12-10).
+   Siguiente: C2 (capas): manifiesto `SOCKER v2` con `capa=`, resolución por
+   capas en `vfs.rs`, copy-up al escribir y borrado por `.socker-ocultos`.
 5. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
-   aplica la raíz, qué no se prefija) cuando C0 esté cerrado, no antes.
+   aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.

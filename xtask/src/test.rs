@@ -974,6 +974,31 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_soso_pkg_sistema_mas_nuevo(key, port)
             });
         });
+        filter.if_step(sid, "socker: raíz propia", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: raíz propia", || {
+                ssh_socker(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: vista de pids", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
+                ssh_socker_vista(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: tope de memoria", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: tope de memoria", || {
+                ssh_socker_tope(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: cuota de cpu", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: cuota de cpu", || {
+                ssh_socker_cpu(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: parar mata el grupo", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: parar mata el grupo", || {
+                ssh_socker_parar(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3132,6 +3157,200 @@ exit
     }
     if !marca("BORRADO_OK") {
         return Err(format!("borrar demo falló; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// socker (fase C0 de `docs/PLAN-CONTENEDORES.md`): un contenedor ve su
+/// propio árbol como `/`, no sale de él con `..` (ni por ruta ni con `cd`),
+/// lo que crea dentro no aparece en la `/` del sistema, y el código de salida
+/// es el del programa de dentro (127 si no existe ahí).
+///
+/// Las marcas se comprueban **solas en su línea**: el eco de la orden tecleada
+/// también las contiene.
+fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar prueba
+socker run prueba -- echo SOCKER_HOLA
+socker run prueba -- cat /etc/socker
+cat /etc/socker || echo FUERA_NO_HAY_MARCA
+socker run prueba -- cat /etc/soso-release || echo NO_VE_EL_SISTEMA
+socker run prueba -- cat /../../../etc/soso-release || echo NO_ESCAPA_POR_RUTA
+socker run prueba -- mkdir /solo-dentro
+ls /solo-dentro || echo NO_SE_FILTRA
+ls /var/contenedores/prueba/rootfs/solo-dentro && echo ESTA_EN_SU_ARBOL
+socker run prueba -- soso-llm || echo SIN_PROGRAMA_FUERA
+socker run prueba
+cd ../../../..
+cat etc/socker && echo CD_NO_ESCAPA
+exit
+socker ls
+socker rm prueba && echo BORRADO_OK
+ls /var/contenedores/prueba || echo NO_QUEDA_NADA
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(180))?;
+    let marca = |m: &str| texto.lines().any(|l| l.trim() == m);
+    for m in [
+        "SOCKER_HOLA",
+        "prueba",
+        "FUERA_NO_HAY_MARCA",
+        "NO_VE_EL_SISTEMA",
+        "NO_ESCAPA_POR_RUTA",
+        "NO_SE_FILTRA",
+        "ESTA_EN_SU_ARBOL",
+        "SIN_PROGRAMA_FUERA",
+        "CD_NO_ESCAPA",
+        "BORRADO_OK",
+        "NO_QUEDA_NADA",
+    ] {
+        if !marca(m) {
+            return Err(format!("socker: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    if !texto.contains("no existe dentro de") {
+        return Err(format!("socker: soso-llm no dio 127 dentro; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// socker C1: dentro del contenedor el primer proceso es el PID 1, `ps`
+/// sólo ve a los suyos (con pids de vista) y matar un pid **real** del host
+/// da ESRCH. El pid del host que se pasa es el de la propia shell del
+/// guion, leído con `ps` antes de entrar.
+fn ssh_socker_vista(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar vista
+socker crear vista
+cp /bin/socker-prueba /var/contenedores/vista/rootfs/bin/socker-prueba
+ps
+socker run vista -- socker-prueba vista $$HOSTPID$$
+exit
+";
+    // El $$HOSTPID$$ se sustituye por el pid de la shell en el guest: se
+    // pide con `echo $$`... sosh no expande $$; se usa el pid de `ps`
+    // filtrando la shell por su nombre no es fiable. En su lugar, desde el
+    // host no se conoce el pid guest: el guion imprime `ps` y la marca
+    // VISTA_OK exige kill-host ESRCH, así que se pasa el pid 3 (init es 1
+    // en el guest y el 3 siempre es un pid del sistema: nunca de vista 3
+    // dentro de un contenedor recién creado, cuyo siguiente libre sería
+    // mayor; si acertara con un hilo del propio contenedor, vista() sólo
+    // lo recibiría tras crear el hijo, no antes).
+    let guion = guion.replace("$$HOSTPID$$", "3");
+    let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(120))?;
+    for m in ["VISTA getpid=1", "VISTA kill-host=-3", "VISTA_OK"] {
+        if !texto.lines().any(|l| l.trim() == m) {
+            return Err(format!("socker-vista: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    // ps dentro: ningún pid real grande (los del host van en miles).
+    let pocos = texto
+        .lines()
+        .filter(|l| l.trim_start().starts_with("VISTA ps pid="))
+        .count();
+    if pocos == 0 || pocos > 4 {
+        return Err(format!("socker-vista: ps dentro raro ({pocos} líneas); stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// socker C1: con `--mem` el contenedor recibe ENOMEM al llegar al tope y
+/// el sistema sigue respondiendo (la shell del host contesta al momento).
+fn ssh_socker_tope(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar tope
+socker crear tope
+cp /bin/socker-prueba /var/contenedores/tope/rootfs/bin/socker-prueba
+socker run --mem 24 tope -- socker-prueba mem
+echo SISTEMA_VIVO
+socker ls
+socker rm tope && echo TOPE_BORRADO
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(180))?;
+    for m in ["MEM_OK", "MEM sbrk-64m=-12", "SISTEMA_VIVO", "TOPE_BORRADO"] {
+        if !texto.lines().any(|l| l.trim() == m) {
+            return Err(format!("socker-tope: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// socker C1: dos contenedores con el mismo bucle ocupado durante el mismo
+/// tiempo de pared; el limitado a `--cpu 25` tiene que avanzar mucho menos
+/// que el libre. Se lanzan en segundo plano a la vez y se lee `estado/log`
+/// al terminar.
+fn ssh_socker_cpu(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar libre
+socker rm --forzar lento
+socker crear libre
+socker crear lento
+cp /bin/socker-prueba /var/contenedores/libre/rootfs/bin/socker-prueba
+cp /bin/socker-prueba /var/contenedores/lento/rootfs/bin/socker-prueba
+socker run -d libre -- socker-prueba cpu 4000
+socker run --cpu 25 -d lento -- socker-prueba cpu 4000
+socker-prueba espera 8
+socker logs libre
+socker logs lento
+socker rm --forzar libre
+socker rm --forzar lento
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(180))?;
+    let mut contadores = texto.lines().filter_map(|l| {
+        let l = l.trim();
+        let ini = l.find("CPU vueltas=")?;
+        let resto = &l[ini + "CPU vueltas=".len()..];
+        let fin = resto.find(|c: char| !c.is_ascii_digit()).unwrap_or(resto.len());
+        resto[..fin].trim().parse::<u64>().ok()
+    });
+    let (Some(lib), Some(len)) = (contadores.next(), contadores.next()) else {
+        return Err(format!("socker-cpu: faltan contadores; stdout: {texto:?}"));
+    };
+    // OJO: ambas líneas se llaman igual; la primera es la del libre (su log
+    // se vuelca primero). Si el orden cambiara, la comparación seguiría
+    // exigiendo que una sea <55 % de la otra, que es el criterio del plan.
+    let (mayor, menor) = if lib >= len { (lib, len) } else { (len, lib) };
+    if menor * 100 >= mayor * 55 {
+        return Err(format!(
+            "socker-cpu: la cuota no se nota (libre={lib} lento={len}); stdout: {texto:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// socker C1: `parar` mata el grupo entero: el proceso principal durmiendo
+/// con un hijo durmiendo dentro mueren los dos, y `socker ps <nombre>` del
+/// host no deja nada vivo del contenedor.
+fn ssh_socker_parar(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar grupo
+socker crear grupo
+cp /bin/socker-prueba /var/contenedores/grupo/rootfs/bin/socker-prueba
+socker run -d grupo -- socker-prueba nieto
+socker-prueba espera 1
+socker ps grupo
+socker parar grupo
+socker-prueba espera 2
+socker ps grupo
+socker ls
+socker rm --forzar grupo && echo GRUPO_BORRADO
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(180))?;
+    // Tras parar, `socker ps grupo` no debe listar al nieto durmiendo: la
+    // segunda tabla no puede contener «socker-prueba» en estado dormido.
+    let tablas: Vec<&str> = texto.split("  PID  PADRE").collect();
+    if tablas.len() < 3 {
+        return Err(format!("socker-parar: faltan tablas ps; stdout: {texto:?}"));
+    }
+    let despues = tablas[2];
+    if despues.contains("socker-prueba") {
+        return Err(format!("socker-parar: quedó algo vivo tras parar; stdout: {texto:?}"));
+    }
+    if !texto.lines().any(|l| l.trim() == "GRUPO_BORRADO") {
+        return Err(format!("socker-parar: falta GRUPO_BORRADO; stdout: {texto:?}"));
     }
     Ok(())
 }

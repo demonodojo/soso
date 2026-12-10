@@ -29,6 +29,7 @@ el [`README.md`](README.md) (en inglés). Guía operativa de desarrollo:
 | Instalación | **soso-install** | Copiar el live a un disco NVMe desde soso, sin Linux |
 | Actualización | **soso-update** | Bajar e instalar releases nuevas (programas + kernel) |
 | Paquetes | **soso-pkg** | Instalar, actualizar y borrar aplicaciones en `/var/paquetes` (aparte del OTA) |
+| Contenedores | **socker** | Lanzar programas con su propio árbol de ficheros como `/`, al estilo de Docker |
 | Desarrollo | **soso-ed**, **soso-forja** | Editar fuentes en `/src/soso`; bucle remoto o plan local (`docs/SELF-HOSTING.md`) |
 | Programación | **sal**, **sal-contar** (paquete opcional) | Compilar utilidades Sal sin red; contar bytes y saltos de línea |
 | Utilidades | **cp**, **mv**, **grep**, **diff**, **find**, **wc**, **head**, **tail**, **stat** | Coreutils mínimas para editar y depurar en el guest |
@@ -1570,6 +1571,53 @@ Modos normal, inserción, visual (`v`, `V`) y `:` (`:w`, `:q`, `:wq`, `:s/a/b/g`
 `LINES`/`COLUMNS` digan otra cosa o se cambie con `:set lines=N columns=N`.
 Ctrl-C mata el editor (salvi no captura señales): sal con `:q`. En el
 host, `cargo xtask pkg-pack salvi` compila `../salvi` y publica el paquete.
+
+### socker — contenedores
+
+`socker` lanza un programa **encerrado en su propio árbol de ficheros**: para
+él, `/` es `/var/contenedores/<nombre>/rootfs`, no ve el resto del disco y no
+puede salir con `..` ni con `cd`. Lo que cree dentro no aparece fuera, y
+`socker borrar` lo quita todo. Las órdenes aceptan también su nombre de Docker
+(`run`, `create`, `ps`, `stop`, `rm`).
+
+```text
+socker run demo -- echo hola        # crea «demo» si no existe y ejecuta echo dentro
+socker run demo                     # una sosh dentro del contenedor; «exit» para volver
+socker run -d servidor -- mi-prog   # en segundo plano; imprime el pid
+socker ls                           # contenedores y si tienen algo en marcha
+socker logs servidor                # salida de un contenedor lanzado con -d
+socker ps [demo]                    # procesos: todos (sin nombre) o solo los del contenedor
+socker parar servidor               # SIGTERM al grupo (con --forzar, SIGKILL)
+socker borrar demo                  # se niega si hay algo en marcha, salvo --forzar
+```
+
+Opciones de `run`/`crear`: `--base minima` (por defecto: la shell y las
+coreutils copiadas de `/bin`) o `--base vacia` (árbol vacío, para llenarlo
+desde fuera copiando a `/var/contenedores/<nombre>/rootfs`); `--env CLAVE=VALOR`
+(repetible) y `--cwd DIR`. Dentro, `SOCKER=<nombre>` está en el entorno y
+`/etc/socker` dice el nombre.
+
+Límites (C1): `--mem MiB` pone un tope de memoria al contenedor — al
+superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.
+`--cpu PCT` (1-100) deja al contenedor como mucho ese porcentaje de la CPU:
+con dos contenedores compitiendo, el limitado rinde al menos un 30 % menos
+que el libre. Quedan guardados en el manifiesto y se aplican en `run`.
+
+Vista de PIDs: dentro del contenedor, el primer proceso es el **PID 1** y
+sus hijos reciben 2, 3, … (`ps` y `getpid` muestran esos números). Un `kill`
+a un PID del host desde dentro devuelve `ESRCH` («no existe»). `socker parar`
+mata el **grupo** del contenedor, no solo su proceso principal, así que no
+quedan hijos vivos al parar un lanzador con trabajos lanzados.
+
+Un programa que no esté **dentro** del contenedor no se encuentra aunque exista
+en el sistema: `socker run demo -- soso-llm` dice «no existe dentro de» y sale
+con 127. Los errores del propio `socker` salen con **125**; el resto de códigos
+son los del programa de dentro.
+
+Lo que todavía **no** aísla: la red (hay colisión de puertos con el host), la
+pantalla, la GPU y `/models` se comparten con el sistema, y no hay cuota de
+disco. La salida de `-d` aparece en `socker logs` cuando el programa termina.
+El plan está en `docs/PLAN-CONTENEDORES.md`.
 
 ### soso-update — actualizar soso instalado
 

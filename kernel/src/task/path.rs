@@ -20,6 +20,23 @@ pub const PATH_MAX: usize = 256;
 /// quedara corta: por eso el largo se comprueba contra la longitud que
 /// *tendría* la concatenación, que se calcula sin construirla.
 pub fn abs_path(cwd: &str, path: &str) -> Result<String, i64> {
+    abs_path_raiz("", cwd, path)
+}
+
+/// Como [`abs_path`], pero devuelve la ruta **real** de un proceso encerrado
+/// en `raiz` (socker, `docs/PLAN-CONTENEDORES.md`). `raiz` vacía = sin raíz.
+///
+/// `cwd` y `path` son rutas **virtuales** (las que ve el proceso). La raíz se
+/// pone delante y luego se normaliza con un suelo en su longitud: `..` nunca
+/// baja de ahí, igual que en `/` sin raíz. Normalizar después de concatenar
+/// sin ese suelo sería el agujero: `../../..` saldría del contenedor.
+///
+/// La misma reserva única de siempre: la raíz entra en la capacidad inicial.
+/// `PATH_MAX` se mide sobre la parte virtual, que es la que escribe el usuario.
+///
+/// Excepción: `/models` (sosomfs, otro montaje, varios GiB de pesos) no se
+/// prefija; ver [`sin_raiz`].
+pub fn abs_path_raiz(raiz: &str, cwd: &str, path: &str) -> Result<String, i64> {
     if path.len() > PATH_MAX {
         return Err(-abi::ENAMETOOLONG);
     }
@@ -36,22 +53,37 @@ pub fn abs_path(cwd: &str, path: &str) -> Result<String, i64> {
         return Err(-abi::ENAMETOOLONG);
     }
 
-    let mut out = String::with_capacity(largo_crudo + 1);
+    let suelo = raiz.len();
+    let mut out = String::with_capacity(suelo + largo_crudo + 1);
+    out.push_str(raiz);
     if !absoluta {
         for comp in cwd.split('/') {
-            empujar(&mut out, comp);
+            empujar(&mut out, comp, suelo);
         }
     }
     for comp in path.split('/') {
-        empujar(&mut out, comp);
+        empujar(&mut out, comp, suelo);
     }
+    // Con raíz, la raíz misma ya es una ruta real válida: «/» virtual = ella.
     if out.is_empty() {
         out.push('/');
     }
-    if out.len() > PATH_MAX {
+    if out.len() - suelo > PATH_MAX {
         return Err(-abi::ENAMETOOLONG);
     }
+    if suelo > 0 && sin_raiz(&out[suelo..]) {
+        out.replace_range(..suelo, "");
+    }
     Ok(out)
+}
+
+/// Rutas virtuales que **no** se encierran en la raíz del contenedor.
+///
+/// `/models` vive en sosomfs y `vfs.rs` lo enruta por el prefijo de la ruta:
+/// prefijado acabaría en sosofs, dentro del árbol del contenedor, y no
+/// encontraría los pesos. La tabla de excepciones está aquí y sólo aquí.
+pub fn sin_raiz(virtual_: &str) -> bool {
+    virtual_ == "/models" || virtual_.starts_with("/models/")
 }
 
 /// Añade un componente ya separado, aplicando `.` y `..`.
@@ -59,12 +91,17 @@ pub fn abs_path(cwd: &str, path: &str) -> Result<String, i64> {
 /// `out` está siempre o vacío o en forma `/a/b`: nunca acaba en `/`. Así
 /// `..` es quitar desde la última barra, y subir desde la raíz **no hace
 /// nada** — que es la contención que impide salirse de `/` con `../..`.
-fn empujar(out: &mut String, comp: &str) {
+///
+/// `suelo` es la longitud de la raíz del contenedor (0 sin raíz): `..` no
+/// recorta por debajo, así que tampoco se sale de ella.
+fn empujar(out: &mut String, comp: &str, suelo: usize) {
     match comp {
         "" | "." => {}
         ".." => {
             if let Some(i) = out.rfind('/') {
-                out.truncate(i);
+                if i >= suelo {
+                    out.truncate(i);
+                }
             }
         }
         name => {

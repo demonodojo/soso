@@ -679,6 +679,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "socker"
+version = "0.1.0"
+dependencies = [
+ "libsoso",
+ "socker-core",
+ "soso-abi",
+]
+
+[[package]]
+name = "socker-core"
+version = "0.1.0"
+
+[[package]]
+name = "socker-prueba"
+version = "0.1.0"
+dependencies = [
+ "libsoso",
+]
+
+[[package]]
 name = "sosh"
 version = "0.1.0"
 dependencies = [

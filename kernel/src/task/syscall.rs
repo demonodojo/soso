@@ -239,7 +239,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
             );
         }
     }
-    let (a1, a2, a3, a4) = (f.rdi, f.rsi, f.rdx, f.r10);
+    let (a1, a2, a3, a4, a5) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8);
     // Ctrl-C con la shell en marcha (copiando `ask`): no la mata; esta
     // syscall sale con EINTR para que suelte el socket.
     if f.nr != abi::SYS_EXIT && super::tomar_sigint_pendiente() {
@@ -330,7 +330,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         #[cfg(not(feature = "drv-gpu-nvidia"))]
         abi::SYS_GPU_WAIT => Err(-abi::ENOSYS),
         abi::SYS_PIPE => sys_pipe(),
-        abi::SYS_SPAWN_IO => sys_spawn_io(a1),
+        abi::SYS_SPAWN_IO => sys_spawn_io(a1, a2, a3, a4, a5),
         abi::SYS_CHDIR => sys_chdir(a1, a2),
         abi::SYS_GETCWD => sys_getcwd(a1, a2),
         abi::SYS_THREAD_SPAWN => sys_thread_spawn(a1, a2, a3, a4),
@@ -363,7 +363,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
             crate::som_import::scratch_read(a1, a2, a3, a4).map(|_| 0)
         }
         abi::SYS_SOM_SCRATCH_FREE => crate::som_import::scratch_free().map(|_| 0),
-        abi::SYS_GETPID => Ok(super::current_pid()),
+        abi::SYS_GETPID => Ok(super::current_vista()),
         abi::SYS_KILL => sys_kill(a1 as i64, a2),
         abi::SYS_SETPGID => sys_setpgid(a1, a2),
         abi::SYS_SETSID => sys_setsid(),
@@ -710,6 +710,10 @@ fn with_vfs<R>(f: impl FnOnce() -> Result<R, FsError>) -> Result<R, i64> {
 }
 
 /// Ruta de usuario resuelta contra el cwd del proceso actual.
+///
+/// Devuelve la ruta **real**: dentro de un contenedor (socker) lleva delante
+/// la raíz del proceso. Es el único punto por el que pasan las rutas de las
+/// syscalls de ficheros; no resolver rutas de usuario por otro camino.
 fn resolve_user_path(path_ptr: u64, path_len: u64) -> Result<String, i64> {
     let raw = user_str(path_ptr, path_len)?;
     // `abs_path` va **dentro** de `with_current` para no clonar el cwd. Era
@@ -717,7 +721,7 @@ fn resolve_user_path(path_ptr: u64, path_len: u64) -> Result<String, i64> {
     // cuesta ~243 000 ciclos porque el asignador audita su tabla entera
     // (N-013). Sólo lee `p.cwd`, así que no alarga la sección crítica más que
     // lo que ya duraba el clon.
-    super::with_current(|p| super::path::abs_path(&p.cwd, &raw))
+    super::with_current(|p| super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw))
 }
 
 /// Separa una ruta absoluta en (inode del padre, nombre final).
@@ -1852,13 +1856,25 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
 }
 
 fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
-    let path = resolve_user_path(path_ptr, path_len)?;
-    let ino = with_vfs(|| crate::vfs::resolve(&path))?;
+    let raw = user_str(path_ptr, path_len)?;
+    // El cwd se guarda en forma **virtual** (lo que devuelve `getcwd` dentro
+    // de un contenedor); se comprueba en la real.
+    let (virtual_, real) = super::with_current(|p| {
+        let v = super::path::abs_path(&p.cwd, &raw)?;
+        let r = if p.raiz.is_empty() {
+            None
+        } else {
+            Some(super::path::abs_path_raiz(&p.raiz, "/", &v)?)
+        };
+        Ok::<_, i64>((v, r))
+    })?;
+    let real_ref = real.as_deref().unwrap_or(&virtual_);
+    let ino = with_vfs(|| crate::vfs::resolve(real_ref))?;
     let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
     if st.file_type != sosofs::layout::FT_DIR {
         return Err(-abi::ENOTDIR);
     }
-    super::with_current(|p| p.cwd = path);
+    super::with_current(|p| p.cwd = virtual_);
     Ok(0)
 }
 
@@ -1889,10 +1905,26 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> Resu
     // El hijo hereda la consola del padre: si la shell corre por SSH, sus
     // coreutils deben escribir al canal SSH, no al puerto serie.
     let console = super::with_current(|p| p.console);
-    super::spawn_console(&path, args, super::current_pid(), console)
+    let pid_real = super::spawn_console(&path, args, super::current_pid(), console)?;
+    Ok(super::pid_para_llamante(pid_real))
 }
 
-fn sys_spawn_io(opts_ptr: u64) -> Result<u64, i64> {
+/// `spawn_io(opts, raiz_ptr, raiz_len, mem_tope_paginas, cpu_pct)`. La raíz
+/// del hijo (socker) va en los argumentos 2 y 3 y no en `SpawnIo`: todos los
+/// clientes —libsoso, la libstd de rust-soso y el runtime de Sal— pasan ahí
+/// ceros explícitos, mientras que alargar la estructura haría leer basura de
+/// la pila a los binarios viejos (lo que ya pasó con `log_fd` y `cwd_len`).
+/// `raiz_len == 0` = heredar (heredan también los topes del padre). Los
+/// argumentos 4 (`r10`) y 5 (`r8`) son los topes C1: 0 = sin tope pedido (se
+/// hereda con la raíz, ver `spawn_console_io_cwd`) — igual que la raíz, un
+/// cliente viejo que ni los escribe deja 0 y no recibe basura.
+fn sys_spawn_io(
+    opts_ptr: u64,
+    raiz_ptr: u64,
+    raiz_len: u64,
+    mem_tope_paginas: u64,
+    cpu_pct: u64,
+) -> Result<u64, i64> {
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
     let opts = unsafe { *(opts.as_ptr() as *const abi::SpawnIo) };
     let path = user_str(opts.path_ptr, opts.path_len)?;
@@ -1913,6 +1945,13 @@ fn sys_spawn_io(opts_ptr: u64) -> Result<u64, i64> {
     } else {
         Some(user_str(opts.cwd_ptr, opts.cwd_len)?)
     };
+    let raiz = if raiz_len == 0 {
+        None
+    } else if raiz_len > super::path::PATH_MAX as u64 {
+        return Err(-abi::ENAMETOOLONG);
+    } else {
+        Some(user_str(raiz_ptr, raiz_len)?)
+    };
     let stdio = [
         opts.stdin_fd,
         opts.stdout_fd,
@@ -1931,7 +1970,9 @@ fn sys_spawn_io(opts_ptr: u64) -> Result<u64, i64> {
     } else {
         super::with_current(|p| p.console)
     };
-    super::spawn_console_io_cwd(
+    // Tope de CPU disparatado = ignorar (0 %) antes que imposibilitar el
+    // proceso: el kernel recorta a 100 al construir el presupuesto.
+    let pid_real = super::spawn_console_io_cwd(
         &path,
         &args,
         super::current_pid(),
@@ -1939,7 +1980,11 @@ fn sys_spawn_io(opts_ptr: u64) -> Result<u64, i64> {
         stdio,
         &env,
         cwd.as_deref(),
-    )
+        raiz.as_deref(),
+        mem_tope_paginas,
+        cpu_pct.min(100),
+    )?;
+    Ok(super::pid_para_llamante(pid_real))
 }
 
 fn read_spawn_env(envp_ptr: u64, envp_count: u64) -> Result<alloc::string::String, i64> {
@@ -2079,12 +2124,27 @@ fn esperar_hijo(f: &mut SyscallFrame, pid: i64, flags: u64, nuevo: bool) -> Resu
     // askd vivo como hermano, ECHILD nunca llega a desbloquear.
     x86_64::instructions::interrupts::disable();
     let mut procs = super::PROCS.lock();
+    let mi_cont = procs
+        .iter()
+        .find(|p| p.pid == me)
+        .map(|p| p.contenedor)
+        .unwrap_or(0);
+    // El filtro llega en la vista del llamante: pid > 0 es pid de vista y
+    // < -1 es -pgid de vista (0 = mi propio grupo, que en real ya lo es).
     let filtro = match pid {
         0 => {
             let pgid = procs.iter().find(|p| p.pid == me).map(|p| p.pgid).unwrap_or(0);
             -(pgid as i64)
         }
-        p => p,
+        p if p > 0 => match super::pid_real_de_vista(&procs, mi_cont, p as u64) {
+            Some(real) => real as i64,
+            // Vista inexistente en mi contenedor: no hay tal hijo.
+            None => i64::MIN,
+        },
+        p => match super::pid_real_de_vista(&procs, mi_cont, p.unsigned_abs() as u64) {
+            Some(real) => -(real as i64),
+            None => i64::MIN,
+        },
     };
     let es_hijo =
         |p: &super::Process| p.parent == me && !p.is_thread && super::hijo_encaja(filtro, p.pid, p.pgid);
@@ -2094,20 +2154,31 @@ fn esperar_hijo(f: &mut SyscallFrame, pid: i64, flags: u64, nuevo: bool) -> Resu
         .iter()
         .position(|p| es_hijo(p) && matches!(p.state, State::Zombie(_)))
     {
-        let hijo = procs.remove(i);
-        let State::Zombie(code) = hijo.state else {
-            unreachable!()
+        // Vista antes de retirar: tras el `remove` el hijo ya no está en
+        // la lista y `vista_de_pid` daría 0.
+        let (hpid, code) = match procs[i].state {
+            State::Zombie(c) => (procs[i].pid, c),
+            _ => unreachable!(),
         };
+        let vistos = super::vista_de_pid(&procs, mi_cont, hpid);
+        procs.remove(i);
         Some(Ok(if nuevo {
-            abi::waitpid_pack(hijo.pid, abi::WAIT_EXIT, code)
+            abi::waitpid_pack(vistos, abi::WAIT_EXIT, code)
         } else {
-            super::wait_pack(hijo.pid, code)
+            super::wait_pack(vistos, code)
         }))
-    } else if let Some(p) = procs.iter_mut().find(|p| {
-        es_hijo(p) && p.senales.aviso_wait.is_some_and(|(t, _)| super::evento_pedido(t, flags))
-    }) {
-        let (tipo, code) = p.senales.aviso_wait.take().unwrap();
-        Some(Ok(abi::waitpid_pack(p.pid, tipo, code)))
+    } else if let Some((pid_h, tipo, code)) = procs
+        .iter_mut()
+        .find(|p| {
+            es_hijo(p) && p.senales.aviso_wait.is_some_and(|(t, _)| super::evento_pedido(t, flags))
+        })
+        .map(|p| {
+            let (tipo, code) = p.senales.aviso_wait.take().unwrap();
+            (p.pid, tipo, code)
+        })
+    {
+        let vistos = super::vista_de_pid(&procs, mi_cont, pid_h);
+        Some(Ok(abi::waitpid_pack(vistos, tipo, code)))
     } else if flags & abi::WNOHANG != 0 {
         Some(Ok(0))
     } else {
@@ -2220,6 +2291,12 @@ fn sys_sbrk(delta: i64) -> Result<u64, i64> {
             .filter(|&b| b >= p.brk_min && b <= BRK_MAX)
             .ok_or(-abi::ENOMEM)?;
         if nuevo > old {
+            // Tope C1: las páginas nuevas del brk cuentan de golpe.
+            let extra =
+                (nuevo.next_multiple_of(4096) - old.next_multiple_of(4096)) / 4096;
+            if !super::cabe_memoria(p, extra) {
+                return Err(-abi::ENOMEM);
+            }
             let space = p.space.as_ref().unwrap().clone();
             for va in (old.next_multiple_of(4096)..nuevo.next_multiple_of(4096)).step_by(4096)
             {
@@ -2260,6 +2337,13 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
         (ino, fsize, false)
     };
     super::with_current(|p| {
+        // Tope C1: la región nace perezosa, pero reservarla ya cuenta (si
+        // no, el límite se cobraría en el fault, que mata en vez de dar
+        // ENOMEM). El fault-in comprueba además por si la región creció.
+        let extra = len_aligned / 4096;
+        if !super::cabe_memoria(p, extra) {
+            return Err(-abi::ENOMEM);
+        }
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let virt = space.with_mmap_mut(|book| {
             let virt = super::mmap::next_addr(&book.regions, addr, len_aligned).ok_or(-abi::ENOMEM)?;
@@ -2595,14 +2679,25 @@ fn sys_pslist(out: u64, max: u64) -> Result<u64, i64> {
                 }
             }
         }
+        // Vista C1: dentro de un contenedor, `ps` sólo ve a sus procesos
+        // (con sus pids de vista); fuera ve el sistema entero con pids reales.
+        let mi_cont = {
+            let me = super::current_pid();
+            procs
+                .iter()
+                .find(|p| p.pid == me)
+                .map(|p| p.contenedor)
+                .unwrap_or(0)
+        };
         procs
             .iter()
+            .filter(|p| mi_cont == 0 || p.contenedor == mi_cont)
             .take(cap)
             .map(|p| {
                 let mut info = abi::ProcInfo::default();
-                info.pid = p.pid;
-                info.ppid = p.parent;
-                info.pgid = p.pgid;
+                info.pid = super::vista_de_pid(&procs, mi_cont, p.pid);
+                info.ppid = super::vista_de_pid(&procs, mi_cont, p.parent);
+                info.pgid = super::vista_de_pid(&procs, mi_cont, p.pgid);
                 info.state = if p.senales.detenido && !matches!(p.state, State::Zombie(_)) {
                     abi::PROC_STATE_STOPPED
                 } else {
@@ -3008,7 +3103,8 @@ fn sys_thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if join_uaddr != 0 && !user_range_ok(join_uaddr, 4, true) {
         return Err(-abi::EFAULT);
     }
-    super::thread_spawn(entry, arg, stack_top, join_uaddr)
+    let tid_real = super::thread_spawn(entry, arg, stack_top, join_uaddr)?;
+    Ok(super::pid_para_llamante(tid_real))
 }
 
 /// Longitud de una ruta C en memoria de usuario, sin el NUL.
@@ -3689,6 +3785,11 @@ fn sys_shm_create(len: u64) -> Result<u64, i64> {
 fn sys_shm_map(id: u64) -> Result<u64, i64> {
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
+        // Tope C1: las páginas del segmento ya vienen mapeadas al fondo.
+        let extra = super::shm::paginas(id).ok_or(-abi::EINVAL)?;
+        if !super::cabe_memoria(p, extra) {
+            return Err(-abi::ENOMEM);
+        }
         super::shm::map(id, space.clone())
     })
 }
@@ -3698,8 +3799,22 @@ fn sys_shm_free(id: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
-fn sys_shm_grant(id: u64, pid: u64) -> Result<u64, i64> {
-    super::shm::grant(id, pid)?;
+fn sys_shm_grant(id: u64, pid_vista: u64) -> Result<u64, i64> {
+    // El pid llega en la vista del llamante (C1); `shm::grant` quiere el real.
+    let me = super::current_pid();
+    let pid_real = {
+        let procs = super::PROCS.lock();
+        let cont = procs.iter().find(|p| p.pid == me).map(|p| p.contenedor).unwrap_or(0);
+        if cont == 0 {
+            pid_vista
+        } else {
+            match super::pid_real_de_vista(&procs, cont, pid_vista) {
+                Some(real) => real,
+                None => return Err(-abi::ESRCH),
+            }
+        }
+    };
+    super::shm::grant(id, pid_real)?;
     Ok(0)
 }
 
@@ -3708,7 +3823,14 @@ fn sys_tcp_peer_pid(fd: u64) -> Result<u64, i64> {
         Fd::Tcp { slot } => Ok(*slot),
         _ => Err(-abi::EBADF),
     })?;
-    crate::net::tcp_peer_pid(slot)
+    let real = crate::net::tcp_peer_pid(slot)?;
+    // Desde dentro de un contenedor el otro extremo no tiene pid de vista:
+    // 0 si no es del mismo contenedor (SWEPROBE a un pid del host no debe
+    // revelar nada; y un pid sin traducir colisionaría con la vista).
+    if real == 0 {
+        return Ok(0);
+    }
+    Ok(super::pid_para_llamante(real))
 }
 
 /// `SYS_TCP_SHUTDOWN(fd)`.
@@ -4354,6 +4476,10 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
         return Err(-abi::EINVAL);
     }
     super::with_current(|p| {
+        // Tope C1: sólo el crecimiento cuenta.
+        if new > old && !super::cabe_memoria(p, (new - old) / 4096) {
+            return Err(-abi::ENOMEM);
+        }
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
         let end = addr.saturating_add(old);
         if space.with_mmap_mut(|book| {

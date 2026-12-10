@@ -70,6 +70,17 @@ pub fn create(len: u64) -> Result<u64, i64> {
     }
 }
 
+/// Páginas del segmento `id` (`None` si no existe o ya se liberó). La usa
+/// el tope de memoria C1 para cobrar el mapeo antes de hacerlo.
+pub fn paginas(id: u64) -> Option<u64> {
+    if id == 0 {
+        return None;
+    }
+    let idx = (id - 1) as usize;
+    let segs = SEGMENTS.lock();
+    segs.get(idx).and_then(|s| s.as_ref()).map(|s| s.len / 4096)
+}
+
 fn permitido(seg: &Segment, as_id: u64) -> bool {
     seg.creador_as == as_id || seg.concedidos.iter().any(|&a| a == as_id)
 }
