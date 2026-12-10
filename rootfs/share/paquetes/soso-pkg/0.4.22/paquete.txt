@@ -1,0 +1,6 @@
+SOSOPKG v1
+nombre=soso-pkg
+version=0.4.22
+abi=1
+destino=sistema
+f da717d9b694d0fec557b38f8e68df034e1c3be9fcce52c1caa374c246cdba1f6 1685760 bin/soso-pkg

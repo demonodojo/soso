@@ -1,4 +1,4 @@
 SOSOPKG v1
 nombre=demo-base
 version=1.0.0
-f 7fe329bca4c1cbcad1937763714f4644d6704afb45344febfb1baf2210e73246 35480 bin/pkg-base
+f 10e2b2a2cb4a05a6fb28a5b4ab05639d44ec105eee186eaaa3597b80e755ae01 35536 bin/pkg-base
