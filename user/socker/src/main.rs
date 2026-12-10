@@ -592,6 +592,10 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     // cuota de disco. El kernel la separa antes de validar las capas.
     if m.ip != [0; 4] {
         bloque.push_str(&format!("\nip={}", core_::texto_ip(m.ip)));
+        // Nombre resoluble (C6): el kernel lo registra con su IP alias y
+        // el resolver lo responde antes que al DNS externo. Va tras `ip=`:
+        // sin IP propia no hay dirección que resolver.
+        bloque.push_str(&format!("\nnombre={nombre}"));
     }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],

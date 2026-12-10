@@ -416,6 +416,19 @@ Paso `socker: redext` (`socker-prueba redext`/`redext-conecta`):
 - Los pasos anteriores (raíz, memoria, CPU, capas, red C3, disco C4)
   siguen en verde.
 
+**C6 — invitado ✅** (`cargo xtask test -- --guest sys --only socker`)
+
+Paso `socker: nombre` (`socker-prueba redext-nombre`/`resuelve`):
+
+- `nombruno` (`--ip 10.0.2.16`) y `nombredos` (`--ip 10.0.2.17`) se alcanzan
+  **por nombre** con eco: desde dentro (`.16` → `nombredos`) y desde el host
+  (→ `nombruno`); el resolver responde desde la tabla del kernel antes que
+  al DNS externo.
+- Un nombre sin contenedor (`noexiste12345`) no se responde en local:
+  `dns_resolve` devuelve timeout y el paso marca `RESUELVE_SIN_LOCAL`.
+- Los pasos anteriores (raíz, memoria, CPU, capas, red C3, disco C4,
+  redext C5) siguen en verde.
+
 ### C5 — IP propia por contenedor ✅ hecha (2026-12-10)
 
 Objetivo: que dos contenedores puedan escuchar el **mismo puerto hacia
@@ -453,6 +466,38 @@ fuera** a la vez, cada uno en su dirección. Aceptada en QEMU
    tabla de sockets smoltcp: la IP alias es una segunda dirección en la
    misma subred, no una red propia. Sin `--ip`, todo es como C3. El alias
    no se quita al morir el contenedor (ver §8).
+
+### C6 — nombre de contenedor resoluble ✅ hecha (2026-12-10)
+
+Objetivo: alcanzar un contenedor con IP propia **por su nombre**, desde
+otro contenedor y desde el host, sin saber su dirección. Aceptada en QEMU
+(`--guest sys --only socker`: paso `socker: nombre` en verde; ver §6).
+
+1. **Transporte.** Como `ip=` (C5): línea `nombre=<nombre>` tras `ip=` en
+   el bloque de raíz; el cliente la escribe sólo si el contenedor tiene
+   IP propia (sin IP no hay dirección que resolver). `sys_spawn_io` la
+   separa con `nombre_valido_bloque` (mismo criterio que
+   `socker_core::nombre_valido`). Sin registro nuevo.
+2. **Kernel.** `Process.nombre_contenedor: String` heredable como
+   `ip_contenedor` (con raíz nueva manda el pedido y si no, el del
+   padre; hilos heredan). Al nacer la semilla,
+   `registrar_ip_contenedor(ip, cont, nombre)` guarda `(ip, cont,
+   nombre)` en `NetStack.contenedores`: una IP y un nombre apuntan a un
+   solo contenedor (el registro nuevo reemplaza al anterior en ambos
+   sentidos). `ip_de_nombre_contenedor` consulta con `try_lock`.
+3. **Resolver local.** `dns::resolve_hostname` responde desde esa tabla
+   **antes** de consultar el DNS externo (y después de IPv4 literal). Un
+   nombre sin contenedor registrado no se responde en local: sigue el
+   camino DNS normal. Sólo resuelven contenedores **con IP propia**:
+   sin `--ip` no hay entrada que registrar.
+4. **Alcance TCP por la IP alias (corrección C6).** `tcp_connect_alias`
+   busca al listener por su `bind_ip` (`find_listener_ip`) y toma el
+   contenedor **del que escucha**, no el de la tabla. Motivo: relanzar
+   dentro del contenedor crea una semilla nueva (otro id) que reemplaza
+   la entrada de la tabla; con el id de la tabla, el siguiente `connect`
+   a la IP alias daba `ECONNREFUSED` aunque el servidor seguía ahí. La
+   tabla queda para existencia del alias (y para UDP, que entrega por
+   `cont_destino` desde ella) y para el nombre.
 
 ## 7. Fuera de alcance
 
@@ -530,7 +575,12 @@ Se listan para no prometerlas por omisión:
    (abrazo `PROCS`, §8).
 7. ~~C5 (IP propia por contenedor)~~ ✅ hecha y aceptada en invitado
    (2026-12-10): `ip`/`--ip`, `Process.ip_contenedor` heredable, alias en
-   la única `Interface`, bind forzado y alcance por la IP alias. Siguiente:
-   decidir si se sigue con red propia completa (§7) o se cierra socker aquí.
-8. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
+   la única `Interface`, bind forzado y alcance por la IP alias.
+8. ~~C6 (nombre resoluble)~~ ✅ hecha y aceptada en invitado (2026-12-10):
+   línea `nombre=` en el bloque de raíz, `Process.nombre_contenedor`
+   heredable, `(ip, cont, nombre)` en `NetStack` y `resolve_hostname`
+   respondiendo en local antes que al DNS externo; `tcp_connect_alias`
+   busca al listener por su `bind_ip`. Siguiente: decidir si se sigue con
+   red propia completa (§7) o se cierra socker aquí.
+9. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
    aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.

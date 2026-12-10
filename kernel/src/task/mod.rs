@@ -384,6 +384,13 @@ pub struct Process {
     /// los topes: con raíz nueva manda la pedida si viene y si no, la del
     /// padre (un socker dentro de un contenedor hereda la de fuera).
     pub ip_contenedor: [u8; 4],
+    /// Nombre del contenedor (C6, vacío = sin nombre conocido): el que
+    /// `socker` pasa en el bloque de raíz como línea `nombre=`. Con IP
+    /// propia se registra junto a ella en la pila y el resolver del
+    /// kernel lo responde (`resolve_hostname`) antes que al DNS externo.
+    /// Heredable como la IP: con raíz nueva manda el pedido y si no, el
+    /// del padre; sin IP propia no se registra nada.
+    pub nombre_contenedor: String,
     /// Presupuesto de CPU que le queda al contenedor en la ventana
     /// corriente, en ms (ver `VENTANA_CPU_MS`). 0 = agotado.
     /// Lo recarga el planificador al cambiar de ventana, para todos los
@@ -1713,7 +1720,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], &[])
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[])
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1741,6 +1748,7 @@ pub fn spawn_console_io_cwd(
     cpu_pct: u64,
     disco_tope_bytes: u64,
     ip_pedida: [u8; 4],
+    nombre_pedido: &str,
     capas_pedidas: &[String],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
@@ -1752,7 +1760,7 @@ pub fn spawn_console_io_cwd(
     }
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre) = {
+    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre) = {
         let procs = PROCS.lock();
         procs
             .iter()
@@ -1770,9 +1778,10 @@ pub fn spawn_console_io_cwd(
                     p.cpu_pct,
                     p.disco_tope_bytes,
                     p.ip_contenedor,
+                    p.nombre_contenedor.clone(),
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4]))
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new()))
     };
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
@@ -1918,7 +1927,7 @@ pub fn spawn_console_io_cwd(
     // (`mem_tope_paginas`/`cpu_pct` no cero) mandan los suyos, y si no, la
     // herencia (un socker dentro de un contenedor que lanza otro hereda
     // los del exterior).
-    let (contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont) = if nueva_raiz {
+    let (contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont) = if nueva_raiz {
         (
             pid,
             1,
@@ -1926,6 +1935,7 @@ pub fn spawn_console_io_cwd(
             if cpu_pct != 0 { cpu_pct } else { cpu_padre },
             if disco_tope_bytes != 0 { disco_tope_bytes } else { disco_padre },
             if ip_pedida != [0; 4] { ip_pedida } else { ip_padre },
+            if !nombre_pedido.is_empty() { String::from(nombre_pedido) } else { nombre_padre.clone() },
         )
     } else if contenedor_padre != 0 {
         let vista = siguiente_vista(parent);
@@ -1936,16 +1946,17 @@ pub fn spawn_console_io_cwd(
             cpu_padre,
             disco_padre,
             ip_padre,
+            nombre_padre.clone(),
         )
     } else {
-        (0, 0, 0, 0, 0, [0; 4])
+        (0, 0, 0, 0, 0, [0; 4], String::new())
     };
     // La IP propia (C5) se registra en la pila al nacer el proceso semilla:
     // sin el alias en la interfaz, un paquete a esa dirección ni llegaría.
     // Sólo con raíz nueva (semilla): los demás la heredan ya registrada.
     if nueva_raiz && ip_cont != [0; 4] {
         // El semilla aún no es un `Process`: su id es `pid`.
-        if let Err(e) = crate::net::registrar_ip_contenedor(ip_cont, pid) {
+        if let Err(e) = crate::net::registrar_ip_contenedor(ip_cont, pid, &nombre_cont) {
             return Err(e);
         }
     }
@@ -1992,6 +2003,7 @@ pub fn spawn_console_io_cwd(
         cpu_pct: cpu,
         disco_tope_bytes: disco_tope,
         ip_contenedor: ip_cont,
+        nombre_contenedor: nombre_cont,
         presupuesto_cpu,
         fpu: crate::arch::fpu::FpuArea::inicial(),
         kill_pending: false,
@@ -2068,7 +2080,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
@@ -2082,6 +2094,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.cpu_pct,
             p.disco_tope_bytes,
             p.ip_contenedor,
+            p.nombre_contenedor.clone(),
             p.presupuesto_cpu,
             p.brk,
             p.brk_min,
@@ -2135,6 +2148,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             cpu_pct: cpu,
             disco_tope_bytes: disco_tope,
             ip_contenedor: ip_cont,
+            nombre_contenedor: nombre_cont,
             presupuesto_cpu: presupuesto,
             fpu: crate::arch::fpu::FpuArea::inicial(),
             kill_pending: false,

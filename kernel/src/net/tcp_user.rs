@@ -252,6 +252,28 @@ impl TcpTable {
             }
         })
     }
+
+    /// Listener que escucha en `ip:puerto` (C5/C6): un `listen` con IP
+    /// propia guarda esa IP en `bind_ip`, así que el destino por dirección
+    /// encuentra a su dueño sin depender del id de contenedor guardado en
+    /// la tabla de alias (que un relanzamiento posterior reemplazaría).
+    /// Acepta también el listener en 0.0.0.0 de ese puerto como respaldo.
+    pub fn find_listener_ip(&self, ip: [u8; 4], port: u16) -> Option<(usize, u64)> {
+        let mut respaldo: Option<(usize, u64)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let Some(e) = e.as_ref() else { continue };
+            if e.role != TcpRole::Listening || e.port != port || e.closed {
+                continue;
+            }
+            if e.bind_ip == ip {
+                return Some((i, e.contenedor));
+            }
+            if e.bind_ip == [0; 4] && respaldo.is_none() {
+                respaldo = Some((i, e.contenedor));
+            }
+        }
+        respaldo
+    }
 }
 
 /// Entrega al usuario una conexión **externa** ya establecida sobre el socket

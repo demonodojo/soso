@@ -64,6 +64,8 @@ fn main(args: &[String]) -> u8 {
         "redext" => redext(),
         "redext-escucha" => redext_escucha(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(60)),
         "redext-conecta" => redext_conecta(args.get(1)),
+        "redext-nombre" => redext_nombre(args.get(1)),
+        "resuelve" => resuelve(args.get(1)),
         "hijo" => 7,
         "duerme" => {
             sys::sleep_ms(60_000);
@@ -505,6 +507,74 @@ fn redext_conecta(arg: Option<&String>) -> u8 {
         0
     } else {
         println!("REDEXTCONECTA_FALLO eco-n={n}");
+        1
+    }
+}
+
+/// Conecta por **nombre de contenedor** (C6): `sys::dns_resolve` debe
+/// responder la IP alias del contenedor nombrado desde la tabla del
+/// kernel, sin salir al DNS externo. Marca `REDEXTNOMBRE_OK` con eco.
+fn redext_nombre(arg: Option<&String>) -> u8 {
+    const PUERTO: u16 = 18501;
+    let Some(nombre) = arg else {
+        println!("REDEXTNOMBRE_FALLO sin-nombre");
+        return 1;
+    };
+    let mut ip = [0u8; 4];
+    let rc = sys::dns_resolve(nombre, &mut ip);
+    let rc_num = match rc {
+        Ok(()) => 0,
+        Err(e) => e,
+    };
+    println!(
+        "REDEXTNOMBRE resuelve-rc={rc_num} nombre={nombre} ip={}.{}.{}.{}",
+        ip[0], ip[1], ip[2], ip[3]
+    );
+    if rc.is_err() || ip == [0; 4] {
+        println!("REDEXTNOMBRE_FALLO resuelve");
+        return 1;
+    }
+    let addr = sys::sock_addr(ip[0], ip[1], ip[2], ip[3], PUERTO);
+    let cli = sys::tcp_connect(&addr, 5_000);
+    if cli < 0 {
+        println!("REDEXTNOMBRE_FALLO connect={cli}");
+        return 1;
+    }
+    let cli = cli as u64;
+    let _ = sys::write_all(cli, b"ping");
+    let mut buf = [0u8; 32];
+    let n = sys::read_timeout(cli, &mut buf, 5_000);
+    let _ = sys::close(cli);
+    if n == 4 && &buf[..4] == b"ping" {
+        println!("REDEXTNOMBRE_OK");
+        0
+    } else {
+        println!("REDEXTNOMBRE_FALLO eco-n={n}");
+        1
+    }
+}
+
+/// Resuelve un nombre y lo imprime (`RESUELVE <nombre>=<ip>` o lo que
+/// devuelva el resolver): sirve para comprobar que un nombre que no es
+/// de ningún contenedor **no** se responde en local (C6).
+fn resuelve(arg: Option<&String>) -> u8 {
+    let Some(nombre) = arg else {
+        println!("RESUELVE_FALLO sin-nombre");
+        return 1;
+    };
+    let mut ip = [0u8; 4];
+    let rc = sys::dns_resolve(nombre, &mut ip);
+    let rc_num = match rc {
+        Ok(()) => 0,
+        Err(e) => e,
+    };
+    println!(
+        "RESUELVE nombre={nombre} rc={rc_num} ip={}.{}.{}.{}",
+        ip[0], ip[1], ip[2], ip[3]
+    );
+    if rc_num == 0 && ip != [0; 4] {
+        0
+    } else {
         1
     }
 }

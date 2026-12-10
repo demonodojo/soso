@@ -2168,9 +2168,10 @@ fn sys_spawn_io(
     // un error del llamante, no un contenedor a medias.
     // Cuota de disco (C4): la línea `disco=<bytes>` va al final del bloque,
     // tras las capas. Se separa antes de validar: no es una capa. IP propia
-    // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato.
-    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida): (Option<String>, Vec<String>, u64, [u8; 4]) = if raiz_len == 0 {
-        (None, Vec::new(), 0, [0; 4])
+    // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato. Nombre
+    // (C6): `nombre=<nombre>` va a continuación, tras la IP.
+    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido): (Option<String>, Vec<String>, u64, [u8; 4], String) = if raiz_len == 0 {
+        (None, Vec::new(), 0, [0; 4], String::new())
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
@@ -2180,6 +2181,7 @@ fn sys_spawn_io(
         let mut caps: Vec<String> = Vec::new();
         let mut disco = 0u64;
         let mut ip = [0u8; 4];
+        let mut nombre = String::new();
         for linea in partes {
             let t = linea.trim();
             if t.is_empty() {
@@ -2189,11 +2191,16 @@ fn sys_spawn_io(
                 disco = v.parse().map_err(|_| -abi::EINVAL)?;
             } else if let Some(v) = t.strip_prefix("ip=") {
                 ip = parsear_ip_bloque(v).ok_or(-abi::EINVAL)?;
+            } else if let Some(v) = t.strip_prefix("nombre=") {
+                if !nombre_valido_bloque(v) {
+                    return Err(-abi::EINVAL);
+                }
+                nombre = v.to_string();
             } else {
                 caps.push(t.to_string());
             }
         }
-        (Some(primera), caps, disco, ip)
+        (Some(primera), caps, disco, ip, nombre)
     };
     for capa in &capas_pedidas {
         if !capa.starts_with('/') || capa.contains("..") {
@@ -2241,9 +2248,26 @@ fn sys_spawn_io(
         cpu_pct.min(100),
         disco_tope_bytes,
         ip_pedida,
+        &nombre_pedido,
         &capas_pedidas,
     )?;
     Ok(super::pid_para_llamante(pid_real))
+}
+
+/// Nombre de contenedor del bloque de raíz (C6), con el mismo criterio
+/// que `socker_core::nombre_valido`: 1–64 caracteres alfanuméricos ASCII,
+/// `-`, `_` y `.`, sin empezar por `.` ni `-`, sin saltos de línea.
+fn nombre_valido_bloque(texto: &str) -> bool {
+    if texto.is_empty() || texto.len() > 64 {
+        return false;
+    }
+    let primero = texto.as_bytes()[0];
+    if primero == b'.' || primero == b'-' {
+        return false;
+    }
+    texto
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// IPv4 con puntos del bloque de raíz (C5), con el mismo criterio que

@@ -238,6 +238,16 @@ pub fn resolve_hostname(host: &str) -> Result<soso_abi::SockAddr, i64> {
             _pad: 0,
         });
     }
+    // Nombres de contenedor (C6): un contenedor con IP propia se alcanza
+    // por su nombre (`redextdos`) sin tocar el DNS externo. La tabla vive
+    // en la pila; sin IP registrada, no hay respuesta local.
+    if let Some(ip) = super::ip_de_nombre_contenedor(trimmed) {
+        return Ok(soso_abi::SockAddr {
+            addr: ip,
+            port: 0,
+            _pad: 0,
+        });
+    }
     let net = super::NET.get().ok_or(-soso_abi::EIO)?;
     let (configured, lista) = {
         let n = net.lock();

@@ -1024,6 +1024,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_redext(key, port)
             });
         });
+        filter.if_step(sid, "socker: nombre", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: nombre", || {
+                ssh_socker_nombre(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3581,6 +3586,57 @@ exit
     }
     if texto.contains("REDEXT_FALLO") || texto.contains("REDEXTCONECTA_FALLO") {
         return Err(format!("socker-redext: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// `socker nombre` (C6): un contenedor con `--ip` se alcanza por su
+/// **nombre** desde otro contenedor y desde el host. El kernel lo
+/// registra junto a la IP alias al nacer la semilla y `resolve_hostname`
+/// lo responde antes que al DNS externo. Un nombre sin contenedor no se
+/// responde en local (vuelve rc≠0 y marca `RESUELVE_SIN_LOCAL`).
+fn ssh_socker_nombre(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar nombruno
+socker rm --forzar nombredos
+socker run -d --ip 10.0.2.16 nombruno -- socker-prueba redext
+socker run -d --ip 10.0.2.17 nombredos -- socker-prueba redext
+socker-prueba espera 3
+socker run nombruno -- socker-prueba redext-nombre nombredos
+socker-prueba redext-nombre nombruno
+socker-prueba espera 2
+socker logs nombruno
+socker logs nombredos
+socker-prueba resuelve noexiste12345 || echo RESUELVE_SIN_LOCAL
+socker rm --forzar nombruno
+socker rm --forzar nombredos
+echo NOMBRE_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(300))?;
+    let cuenta = |m: &str| texto.lines().filter(|l| l.trim() == m).count();
+    for m in [
+        "REDEXTNOMBRE resuelve-rc=0 nombre=nombredos ip=10.0.2.17",
+        "REDEXTNOMBRE resuelve-rc=0 nombre=nombruno ip=10.0.2.16",
+        "REDEXTNOMBRE_OK",
+        "RESUELVE_SIN_LOCAL",
+        "NOMBRE_PASO_OK",
+    ] {
+        if cuenta(m) == 0 {
+            return Err(format!("socker-nombre: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    if cuenta("REDEXTNOMBRE_OK") != 2 {
+        return Err(format!(
+            "socker-nombre: ecos inesperados ({}) ; stdout: {texto:?}",
+            cuenta("REDEXTNOMBRE_OK")
+        ));
+    }
+    if cuenta("REDEXT_OK") < 2 {
+        return Err(format!("socker-nombre: faltan REDEXT_OK de servidor; stdout: {texto:?}"));
+    }
+    if texto.contains("REDEXTNOMBRE_FALLO") || texto.contains("REDEXT_FALLO") {
+        return Err(format!("socker-nombre: fallo interno; stdout: {texto:?}"));
     }
     Ok(())
 }

@@ -1626,6 +1626,13 @@ otro contenedor (o el host) los alcanza por esa dirección. Dentro,
 cambiar en un `run` posterior. Sin `--ip`, el contenedor comparte la IP
 del host como en C3.
 
+Nombre resoluble (C6): un contenedor **con** `--ip` se puede alcanzar por
+su nombre (`socker run -d --ip 10.0.2.17 servidor -- mi-prog` y luego,
+desde otro contenedor o el host, conectar a `servidor:puerto`): el kernel
+registra nombre ↔ IP al lanzarlo y su resolver lo responde antes de
+preguntar fuera. Sin `--ip` no hay nombre que resolver, y un nombre sin
+contenedor sigue el camino DNS normal.
+
 Cuota de disco (C4): `--disco MiB` limita lo que ocupa la **capa de
 escritura** del contenedor (la imagen de solo lectura no cuenta). Al
 llenarla, las escrituras dentro del contenedor reciben `ENOSPC` («sin
