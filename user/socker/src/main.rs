@@ -67,7 +67,8 @@ fn uso() {
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
   parar|stop [--forzar] <nombre>
         SIGTERM (o SIGKILL con --forzar) a **todo el grupo** del contenedor
-  logs <nombre>         salida de un contenedor lanzado con -d
+  logs [-f] <nombre>    salida de un contenedor lanzado con -d;
+        -f/--seguir la sigue en vivo hasta que el contenedor pare
   borrar|rm [--forzar] <nombre>
 Los contenedores viven en {}/<nombre>/ (rootfs/, contenedor.txt, estado/).
 Limitaciones: red compartida (dos contenedores con el mismo puerto colisionan),
@@ -283,6 +284,8 @@ struct Opciones<'a> {
     env: Vec<&'a str>,
     cwd: &'a str,
     forzar: bool,
+    /// `logs -f`: seguir la salida en vivo hasta que el contenedor pare.
+    seguir: bool,
     nombre: Option<&'a str>,
     programa: Vec<&'a str>,
 }
@@ -297,6 +300,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         env: Vec::new(),
         cwd: "",
         forzar: false,
+        seguir: false,
         nombre: None,
         programa: Vec::new(),
     };
@@ -315,7 +319,14 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
             };
             match a {
                 "-d" | "--detach" => o.segundo_plano = true,
-                "--forzar" | "-f" => o.forzar = true,
+                "--forzar" => o.forzar = true,
+                // `-f` es `--forzar` en parar/borrar y «seguir» en logs:
+                // se distingue por la orden, que aquí aún no se ve, así que
+                // se anota y `logs` lo interpreta; en el resto manda forzar.
+                "-f" | "--seguir" | "--follow" => {
+                    o.forzar = true;
+                    o.seguir = true;
+                }
                 "--base" => {
                     let v = valor()?;
                     o.base = Some(Base::parse(v).ok_or_else(|| format!("base desconocida: «{v}»"))?);
@@ -682,9 +693,43 @@ fn logs(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
     let nombre = nombre_de(&o)?;
     cargar(nombre)?;
-    if let Some(d) = leer(&core_::fichero_log(nombre)) {
-        let _ = sys::write_all(1, &d);
+    let ruta = core_::fichero_log(nombre);
+    if !o.seguir {
+        if let Some(d) = leer(&ruta) {
+            let _ = sys::write_all(1, &d);
+        }
+        return Ok(0);
     }
+    // `-f`: el fd abierto ve el contenido que el escritor tiene en la caché
+    // del kernel (`Fd::File` lee de `fcache`), así que se sondea el mismo fd
+    // en vez de reabrir (reabrir leería sólo lo ya volcado a disco, que con
+    // `WriteBuf` es nada hasta el `close` del escritor). Se sale cuando el
+    // proceso muere, tras drenar lo que quede.
+    let fd = sys::open(&ruta, abi::O_RDONLY);
+    if fd < 0 {
+        return Err(format!("{ruta}: {}", errno_str(fd)));
+    }
+    let mut buf = [0u8; 4096];
+    let mut vivo = pid_vivo(nombre).is_some();
+    loop {
+        let n = sys::read(fd as u64, &mut buf);
+        if n > 0 {
+            let _ = sys::write_all(1, &buf[..n as usize]);
+            continue;
+        }
+        if n < 0 && n != -abi::EINTR {
+            let _ = sys::close(fd as u64);
+            return Err(format!("leyendo {ruta}: {}", errno_str(n)));
+        }
+        // Sin datos nuevos: si el contenedor sigue en marcha, esperar; si
+        // ya murió, el drenado está hecho (la última lectura dio 0).
+        vivo = vivo && pid_vivo(nombre).is_some();
+        if !vivo {
+            break;
+        }
+        let _ = sys::sleep_ms(100);
+    }
+    let _ = sys::close(fd as u64);
     Ok(0)
 }
 

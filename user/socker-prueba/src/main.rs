@@ -12,6 +12,9 @@
 //! - `nieto`: lanza un hijo que duerme 60 s (para `parar` por grupo) y
 //!   duerme a su vez; si el nieto muere con el grupo, `socker parar`
 //!   deja el árbol entero muerto.
+//! - `emite`: escribe dos líneas separadas por una espera; sirve para
+//!   comprobar `socker logs -f` en vivo (la segunda llega sin cerrar el
+//!   log, y `logs -f` termina cuando este proceso muere).
 //! - `capas`: prueba C2 dentro del contenedor con imagen. Lee
 //!   `/base.txt` (de la capa), escribe `editado` encima (copy-up), borra
 //!   `/borrable.txt` (whiteout) y lista `/`. El llamante comprueba desde
@@ -37,6 +40,7 @@ fn main(args: &[String]) -> u8 {
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
         "nieto" => nieto(),
         "capas" => capas(),
+        "emite" => emite(),
         "hijo" => 7,
         "duerme" => {
             sys::sleep_ms(60_000);
@@ -246,6 +250,16 @@ fn capas() -> u8 {
     }
     if fallo == 0 { println!("CAPAS_OK"); }
     fallo
+}
+
+/// Primera línea inmediata, espera, segunda línea: da tiempo a que
+/// `socker logs -f` la vea en vivo antes de que este proceso muera y el
+/// log se vuelque al cerrar su stdout.
+fn emite() -> u8 {
+    println!("EMITE uno");
+    sys::sleep_ms(1500);
+    println!("EMITE dos");
+    0
 }
 
 /// Duerme 60 s tras lanzar un hijo que también duerme: `socker parar` debe

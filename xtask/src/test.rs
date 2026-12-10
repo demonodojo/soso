@@ -1004,6 +1004,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_capas(key, port)
             });
         });
+        filter.if_step(sid, "socker: logs -f", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: logs -f", || {
+                ssh_socker_logs(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3408,6 +3413,31 @@ exit
     }
     if texto.contains("CAPAS_FALLO") {
         return Err(format!("socker-capas: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// `socker logs -f`: sigue la salida de un contenedor `-d` en vivo. El
+/// programa `emite` imprime una línea, espera 1,5 s y otra; si `-f`
+/// funcionara reabriendo el fichero vería 0 bytes hasta que el escritor
+/// cerrara (su `WriteBuf` no vuelca hasta el último `close`). Aquí se exige
+/// que lleguen las dos líneas y que la orden termine sola al morir el
+/// proceso (si no, el guion se colgaría y saltaría el plazo).
+fn ssh_socker_logs(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar emisor
+socker run -d emisor -- socker-prueba emite
+socker logs -f emisor
+ echo LOGS_FIN
+socker rm --forzar emisor
+echo LOGS_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
+    for m in ["EMITE uno", "EMITE dos", "LOGS_FIN", "LOGS_PASO_OK"] {
+        if !texto.lines().any(|l| l.trim() == m) {
+            return Err(format!("socker-logs: falta «{m}»; stdout: {texto:?}"));
+        }
     }
     Ok(())
 }

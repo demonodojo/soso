@@ -1586,6 +1586,7 @@ socker run demo                     # una sosh dentro del contenedor; «exit» p
 socker run -d servidor -- mi-prog   # en segundo plano; imprime el pid
 socker ls                           # contenedores y si tienen algo en marcha
 socker logs servidor                # salida de un contenedor lanzado con -d
+socker logs -f servidor             # seguirla en vivo hasta que el contenedor pare
 socker ps [demo]                    # procesos: todos (sin nombre) o solo los del contenedor
 socker parar servidor               # SIGTERM al grupo (con --forzar, SIGKILL)
 socker borrar demo                  # se niega si hay algo en marcha, salvo --forzar
@@ -1629,7 +1630,8 @@ son los del programa de dentro.
 
 Lo que todavía **no** aísla: la red (hay colisión de puertos con el host), la
 pantalla, la GPU y `/models` se comparten con el sistema, y no hay cuota de
-disco. La salida de `-d` aparece en `socker logs` cuando el programa termina.
+disco. La salida de `-d` se ve con `socker logs` al terminar el programa, en
+vivo con `socker logs -f` (también `--seguir`).
 El plan está en `docs/PLAN-CONTENEDORES.md`.
 
 ### soso-update — actualizar soso instalado

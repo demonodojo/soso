@@ -205,13 +205,17 @@ socker crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu 
 socker imagen instalar <fuente>
 socker ls|ps [<nombre>]
 socker parar|stop [--forzar] <nombre>
-socker logs <nombre>
+socker logs [-f] <nombre>
 socker borrar|rm [--forzar] <nombre>
 ```
 
 Hecho en C1: `--mem MiB`, `--cpu PCT` y `socker ps <nombre>` (procesos del
 contenedor por descendencia `ppid`). Hecho en C2: `--imagen CAPA...` y
-`socker imagen instalar <fuente>`. Pendiente: `logs -f`.
+`socker imagen instalar <fuente>`. Hecho después de C2: `logs [-f]` sigue la
+salida en vivo. Cómo: el fd de lectura ve el contenido que el escritor tiene
+todavía en `fcache` (`Fd::File` lee de la caché por inodo), así que `logs -f`
+sondea el mismo fd con `read`/`sleep_ms` y sale cuando el proceso muere,
+tras drenar lo que quede. Sin kernel nuevo.
 
 - `ejecutar` **crea si no existe** (como `docker run`). Si existe, reutiliza
   raíz y manifiesto; pedir otra `--base` es un error (125).
@@ -311,6 +315,12 @@ de la misma imagen (`/var/imagenes/img-base` con `bin/sosh`, `bin/cat`,
   `bin/sosh` en `rootfs/`); solo contiene lo escrito y el whiteout.
 - Listado fusionado: `/` no enseña `.socker-ocultos` ni el borrado.
 
+**`logs -f` — invitado ✅** (`cargo xtask test -- --guest sys --only socker`)
+
+Paso `socker: logs -f`: `socker-prueba emite` (una línea, espera 1,5 s, otra)
+en `-d`; `socker logs -f` ve ambas sin que el escritor cierre su stdout y
+termina solo cuando el proceso muere.
+
 ## 7. Fuera de alcance
 
 Se listan para no prometerlas por omisión:
@@ -366,6 +376,7 @@ Se listan para no prometerlas por omisión:
 5. ~~C2 (capas)~~ ✅ hecha y aceptada en invitado (2026-12-10): manifiesto
    `SOCKER v2` con `capa=`, resolución en `kernel/src/task/capas.rs`,
    copy-up y whiteouts en `.socker-ocultos`, `--imagen` e `imagen instalar`.
+   Hecho después: `logs [-f]` en vivo (sondeo de `fcache`, sin kernel nuevo).
    Siguiente: decidir si se sigue con red propia o se cierra socker aquí.
 5. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
    aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.
