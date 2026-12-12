@@ -55,7 +55,7 @@ fn main(args: &[String]) -> u8 {
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
+  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
         crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
         -d lo deja en segundo plano con la salida en estado/log;
         --mem/--cpu/--disco fijan los topes del contenedor (quedan en el manifiesto);
@@ -65,10 +65,10 @@ fn uso() {
         mismo puerto en IPs distintas) y otro contenedor lo alcanza por ella;
         --red propia le da una subred virtual suya (10.x.y.z/30, puerta en el
         kernel): la LAN no la ve, la salida va NATeada por la IP del host y
-        sólo se entra por --publicar HOST:CONT (TCP);
+        se entra por --publicar HOST:CONT (TCP) o --publicar-udp HOST:CONT;
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... <nombre>
+  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
@@ -248,12 +248,13 @@ fn crear_topes(
     capas: Vec<String>,
     red: Red,
     publicar: Vec<(u16, u16)>,
+    publicar_udp: Vec<(u16, u16)>,
 ) -> Result<Manifiesto, String> {
     core_::nombre_valido(nombre)?;
     if red == Red::Propia && ip != [0; 4] {
         return Err("red propia e IP fija se excluyen: la subred la da el kernel".into());
     }
-    if !publicar.is_empty() && red != Red::Propia {
+    if (!publicar.is_empty() || !publicar_udp.is_empty()) && red != Red::Propia {
         return Err("publicar necesita red propia".into());
     }
     for c in &capas {
@@ -288,6 +289,7 @@ fn crear_topes(
         m.capas = capas;
         m.red = red;
         m.publicar = publicar;
+        m.publicar_udp = publicar_udp;
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         Ok::<_, String>(m)
     })();
@@ -309,6 +311,7 @@ struct Opciones<'a> {
     ip: Option<[u8; 4]>,
     red: Option<Red>,
     publicar: Vec<(u16, u16)>,
+    publicar_udp: Vec<(u16, u16)>,
     segundo_plano: bool,
     env: Vec<&'a str>,
     cwd: &'a str,
@@ -329,6 +332,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         ip: None,
         red: None,
         publicar: Vec::new(),
+        publicar_udp: Vec::new(),
         segundo_plano: false,
         env: Vec::new(),
         cwd: "",
@@ -419,6 +423,11 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                     core_::agregar_publicacion(&mut o.publicar, v)
                         .map_err(|e| format!("--publicar: {e}"))?;
                 }
+                "--publicar-udp" => {
+                    let v = valor()?;
+                    core_::agregar_publicacion(&mut o.publicar_udp, v)
+                        .map_err(|e| format!("--publicar-udp: {e}"))?;
+                }
                 _ if a.starts_with('-') => return Err(format!("opción desconocida: «{a}»")),
                 _ => o.nombre = Some(a),
             }
@@ -498,7 +507,7 @@ fn red_de(o: &Opciones, actual: Red) -> Result<Red, String> {
     if red == Red::Propia && o.ip.is_some() {
         return Err("--red propia y --ip se excluyen: la subred la da el kernel".into());
     }
-    if !o.publicar.is_empty() && red != Red::Propia {
+    if (!o.publicar.is_empty() || !o.publicar_udp.is_empty()) && red != Red::Propia {
         return Err("--publicar necesita --red propia".into());
     }
     Ok(red)
@@ -522,6 +531,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.imagen.clone(),
         red,
         o.publicar.clone(),
+        o.publicar_udp.clone(),
     )?;
     println!("socker: creado «{nombre}»");
     Ok(0)
@@ -556,6 +566,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             o.imagen.clone(),
             red_de(&o, Red::Compartida)?,
             o.publicar.clone(),
+            o.publicar_udp.clone(),
         )?
     };
     // Red propia (C7) sobre un contenedor existente: se puede activar o
@@ -571,11 +582,16 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         m.red = red;
         if red == Red::Compartida {
             m.publicar.clear();
+            m.publicar_udp.clear();
         }
         manifiesto_cambia = true;
     }
     if !o.publicar.is_empty() && m.publicar != o.publicar {
         m.publicar = o.publicar.clone();
+        manifiesto_cambia = true;
+    }
+    if !o.publicar_udp.is_empty() && m.publicar_udp != o.publicar_udp {
+        m.publicar_udp = o.publicar_udp.clone();
         manifiesto_cambia = true;
     }
     if manifiesto_cambia {
@@ -688,6 +704,9 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         bloque.push_str("\nred=propia");
         for (host, cont) in &m.publicar {
             bloque.push_str(&format!("\npublicar={host}:{cont}"));
+        }
+        for (host, cont) in &m.publicar_udp {
+            bloque.push_str(&format!("\npublicar_udp={host}:{cont}"));
         }
     }
     let pid = sys::spawn_io_raiz_topes_capas(

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp;
-use smoltcp::wire::IpAddress;
+use smoltcp::wire::{IpAddress, IpEndpoint};
 
 /// Sockets UDP de userspace en todo el sistema.
 pub const MAX_USER_UDP: usize = 32;
@@ -41,6 +41,8 @@ pub struct UserUdp {
     /// respuestas se vuelcan en `cola`, para que el usuario las vea como si
     /// vinieran de la red.
     pub nat: Option<(SocketHandle, u16)>,
+    /// Listener externo de una publicación UDP y último peer recibido.
+    pub publicado: Option<(SocketHandle, u16, Option<IpEndpoint>)>,
     pub red_propia: bool,
     pub ip: [u8; 4],
     pub puerto: u16,
@@ -136,6 +138,7 @@ impl UdpTable {
         self.entries[slot] = Some(UserUdp {
             handle,
             nat: None,
+            publicado: None,
             red_propia: solo_local,
             ip,
             puerto,
@@ -151,6 +154,9 @@ impl UdpTable {
                 sockets.remove(h);
             }
             if let Some((h, _)) = e.nat {
+                sockets.remove(h);
+            }
+            if let Some((h, _, _)) = e.publicado {
                 sockets.remove(h);
             }
         }
@@ -186,6 +192,20 @@ impl UdpTable {
     /// el remitente real para que `recv_from` lo devuelva tal cual.
     pub fn drenar_nat(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>) {
         for e in self.entries.iter_mut().flatten() {
+            if let Some((h, _, ref mut peer)) = e.publicado {
+                let s = sockets.get_mut::<udp::Socket>(h);
+                while let Ok((datos, meta)) = s.recv() {
+                    *peer = Some(meta.endpoint);
+                    if e.cola.len() < PAQUETES {
+                        let origen = soso_abi::SockAddr {
+                            addr: match meta.endpoint.addr { IpAddress::Ipv4(v4) => v4.octets() },
+                            port: meta.endpoint.port,
+                            _pad: 0,
+                        };
+                        e.cola.push_back((origen, datos.to_vec()));
+                    }
+                }
+            }
             let Some((h, _)) = e.nat else { continue };
             let s = sockets.get_mut::<udp::Socket>(h);
             while let Ok((datos, meta)) = s.recv() {

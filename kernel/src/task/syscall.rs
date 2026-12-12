@@ -2171,8 +2171,8 @@ fn sys_spawn_io(
     // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato. Nombre
     // (C6): `nombre=<nombre>` va a continuación, tras la IP. Red propia
     // (C7): `red=propia` y `publicar=<host>:<dentro>` repetible, al final.
-    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>) = if raiz_len == 0 {
-        (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new())
+    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados, publicados_udp): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>, Vec<(u16, u16)>) = if raiz_len == 0 {
+        (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new(), Vec::new())
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
@@ -2185,6 +2185,7 @@ fn sys_spawn_io(
         let mut nombre = String::new();
         let mut red = false;
         let mut publicados: Vec<(u16, u16)> = Vec::new();
+        let mut publicados_udp: Vec<(u16, u16)> = Vec::new();
         for linea in partes {
             let t = linea.trim();
             if t.is_empty() {
@@ -2224,14 +2225,20 @@ fn sys_spawn_io(
                     return Err(-abi::EINVAL);
                 }
                 publicados.push((host, cont));
+            } else if let Some(v) = t.strip_prefix("publicar_udp=") {
+                let Some((h, c)) = v.split_once(':') else { return Err(-abi::EINVAL) };
+                let puerto = |x: &str| match x.parse::<u16>() { Ok(0) | Err(_) => Err(-abi::EINVAL), Ok(p) => Ok(p) };
+                let (host, cont) = (puerto(h)?, puerto(c)?);
+                if publicados_udp.iter().any(|&(hh, cc)| hh == host || cc == cont) { return Err(-abi::EINVAL); }
+                publicados_udp.push((host, cont));
             } else {
                 caps.push(t.to_string());
             }
         }
-        if !publicados.is_empty() && !red {
+        if (!publicados.is_empty() || !publicados_udp.is_empty()) && !red {
             return Err(-abi::EINVAL);
         }
-        (Some(primera), caps, disco, ip, nombre, red, publicados)
+        (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp)
     };
     for capa in &capas_pedidas {
         if !capa.starts_with('/') || capa.contains("..") {
@@ -2283,6 +2290,7 @@ fn sys_spawn_io(
         &capas_pedidas,
         red_propia,
         &publicados,
+        &publicados_udp,
     )?;
     Ok(super::pid_para_llamante(pid_real))
 }

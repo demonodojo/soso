@@ -267,6 +267,7 @@ pub struct Manifiesto {
     /// Puertos TCP publicados (`publicar=HOST:CONT` repetible, C7): el host
     /// escucha en `HOST` sobre su IP y entrega al `CONT` del contenedor.
     pub publicar: Vec<(u16, u16)>,
+    pub publicar_udp: Vec<(u16, u16)>,
 }
 
 impl Manifiesto {
@@ -284,6 +285,7 @@ impl Manifiesto {
             capas: Vec::new(),
             red: Red::Compartida,
             publicar: Vec::new(),
+            publicar_udp: Vec::new(),
         }
     }
 
@@ -315,6 +317,7 @@ impl Manifiesto {
         let mut capas: Vec<String> = Vec::new();
         let mut red = Red::Compartida;
         let mut publicar: Vec<(u16, u16)> = Vec::new();
+        let mut publicar_udp: Vec<(u16, u16)> = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
             if linea.is_empty() || linea.starts_with('#') {
@@ -366,6 +369,7 @@ impl Manifiesto {
                     red = Red::parse(v).ok_or_else(|| format!("red desconocida: «{v}»"))?;
                 }
                 "publicar" => agregar_publicacion(&mut publicar, v)?,
+                "publicar_udp" => agregar_publicacion(&mut publicar_udp, v)?,
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
@@ -375,7 +379,7 @@ impl Manifiesto {
         if red == Red::Propia && ip != [0; 4] {
             return Err("red=propia y ip= se excluyen: la subred la da el kernel".into());
         }
-        if !publicar.is_empty() && red != Red::Propia {
+        if (!publicar.is_empty() || !publicar_udp.is_empty()) && red != Red::Propia {
             return Err("publicar= necesita red=propia".into());
         }
         if env.is_empty() {
@@ -394,6 +398,7 @@ impl Manifiesto {
             capas,
             red,
             publicar,
+            publicar_udp,
         })
     }
 
@@ -440,6 +445,9 @@ impl Manifiesto {
         }
         for (host, cont) in &self.publicar {
             s.push_str(&format!("publicar={host}:{cont}\n"));
+        }
+        for (host, cont) in &self.publicar_udp {
+            s.push_str(&format!("publicar_udp={host}:{cont}\n"));
         }
         s
     }
@@ -581,10 +589,12 @@ mod tests {
         let mut m = Manifiesto::nuevo("demo", Base::Minima);
         m.red = Red::Propia;
         m.publicar.push((8080, 80));
+        m.publicar_udp.push((5353, 53));
         let t = m.a_texto();
         assert!(t.starts_with("SOCKER v3\n"), "{t}");
         assert!(t.contains("red=propia\n"), "{t}");
         assert!(t.contains("publicar=8080:80\n"), "{t}");
+        assert!(t.contains("publicar_udp=5353:53\n"), "{t}");
         assert_eq!(Manifiesto::parse(&t).unwrap(), m);
         assert_eq!(m.puerto_publicado(80), Some(8080));
         assert_eq!(m.puerto_publicado(81), None);
@@ -607,6 +617,9 @@ mod tests {
             "SOCKER v3\nnombre=x\nred=propia\npublicar=8080:0\n",
             "SOCKER v3\nnombre=x\nred=propia\npublicar=8080:80\npublicar=8080:81\n",
             "SOCKER v3\nnombre=x\nred=propia\npublicar=8080:80\npublicar=8081:80\n",
+            "SOCKER v3\nnombre=x\npublicar_udp=5353:53\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar_udp=0:53\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar_udp=5353:0\n",
         ] {
             assert!(Manifiesto::parse(mala).is_err(), "{mala}");
         }

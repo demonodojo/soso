@@ -501,11 +501,12 @@ otro contenedor y desde el host, sin saber su dirección. Aceptada en QEMU
 
 `--red propia` asigna una IPv4 y una puerta de enlace en una subred /30.
 Desde soso se llega a los servicios del contenedor por su nombre o su
-dirección privada. Desde la LAN se entra por los puertos TCP publicados
-en la IP del sistema con `--publicar HOST:CONT`.
+dirección privada. Desde la LAN se entra por puertos publicados en la IP
+del sistema con `--publicar HOST:CONT` (TCP) o `--publicar-udp HOST:CONT` (UDP).
 
 1. El manifiesto `SOCKER v3` guarda `red=propia` y los mapeos
-   `publicar=HOST:CONT`, con puertos únicos en ambos extremos. La lectura
+   `publicar=HOST:CONT` y `publicar_udp=HOST:CONT`, con puertos únicos en
+   ambos extremos y protocolo. La lectura
    y escritura de v1/v2 sigue disponible para la configuración anterior.
    `--red compartida` elimina los mapeos. El cliente rechaza publicar en
    red compartida o combinar `--red propia` con `--ip`.
@@ -525,6 +526,19 @@ en la IP del sistema con `--publicar HOST:CONT`.
 5. TCP de salida usa la IP del sistema. UDP de salida crea un socket con
    un puerto efímero en esa misma IP y entrega las respuestas al socket
    privado. La interfaz física y DHCP se comparten.
+
+6. La publicación UDP liga el puerto externo al hacer `udp_bind` del puerto
+   interno configurado. Los datagramas entrantes se ponen en la cola del
+   socket privado; las respuestas se envían al último peer recibido por esa
+   publicación. El socket externo se libera al cerrar el último descriptor.
+
+### C9 — publicación UDP desde la interfaz compartida (implementada, falta prueba invitado)
+
+`--publicar-udp HOST:CONT` se guarda en el manifiesto y llega por el bloque
+de `SYS_SPAWN_IO` a los procesos del contenedor. Al ligar `CONT` dentro de
+la subred privada, el kernel crea un listener UDP de smoltcp en `HOST`, entrega
+datagramas al socket del contenedor y usa el peer más reciente para devolver
+las respuestas. Falta validar la ruta entrante con reenvío UDP de QEMU.
 
 ### C8 — ciclo de vida de las direcciones ✅ hecha (2026-12-12)
 
@@ -567,7 +581,7 @@ Se listan para no prometerlas por omisión:
 | Cosa | Por qué | Condición para retomarla |
 |---|---|---|
 | Imágenes Linux / OCI | ABI propio; haría falta traducción de syscalls o un Linux bajo `lxdde` | Que se decida priorizar compatibilidad sobre nativo |
-| NIC virtual por contenedor, rutas configurables y publicación UDP | C7 usa subredes virtuales, salida NAT y publicación TCP sobre la interfaz compartida | Priorizar esos requisitos de red en una fase posterior |
+| NIC virtual por contenedor y rutas configurables | C7 usa subredes virtuales y salida NAT sobre la interfaz compartida | Priorizar esos requisitos de red en una fase posterior |
 | Usuarios, capabilities, seccomp | soso es monousuario | Que existan cuentas de usuario |
 | Aislamiento de GPU | `SYS_GPU_*` opera el único dispositivo | Que haya más de una GPU o reparto de VRAM por proceso (ver [`PLAN-VRAM-16G-ROG.md`](PLAN-VRAM-16G-ROG.md)) |
 | Aislamiento de SHM y FB | `SYS_SHM_*` y `SYS_FB_*` son globales por diseño | No es un objetivo a corto plazo: compartir pantalla es lo que se quiere |
@@ -647,3 +661,5 @@ Se listan para no prometerlas por omisión:
    actualizados.
 10. ~~C8 (ciclo de vida de las direcciones)~~ ✅ hecha y aceptada en
     invitado (2026-12-12). C0–C8 completadas.
+11. C9 (publicación UDP): implementación en kernel, CLI y manifiesto; falta
+    prueba desde fuera de QEMU con reenvío UDP.

@@ -2242,6 +2242,7 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     // forzado a esa dirección, como el `listen` de TCP.
     let ip_propia = crate::task::current_ip();
     let red_propia = crate::task::current_red_propia();
+    let publicados_udp = crate::task::current_publicados_udp();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let propia = ip_interfaz(&n);
@@ -2266,7 +2267,23 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     // la subred virtual y sale por el NAT de `udp_send_to`.
     let solo_local = red_propia && addr_efectiva == ip_propia;
     let NetStack { sockets, user_udp, .. } = &mut *n;
-    user_udp.bind(sockets, addr_efectiva, local.port, contenedor, solo_local)
+    let slot = user_udp.bind(sockets, addr_efectiva, local.port, contenedor, solo_local)?;
+    if solo_local {
+        if let Some(&(host_port, _)) = publicados_udp.iter().find(|(_, cont_port)| *cont_port == local.port) {
+            let rx = smoltcp::socket::udp::PacketBuffer::new(
+                alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64], alloc::vec![0u8; 64 * 1024]);
+            let tx = smoltcp::socket::udp::PacketBuffer::new(
+                alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64], alloc::vec![0u8; 16 * 1024]);
+            let h = sockets.add(smoltcp::socket::udp::Socket::new(rx, tx));
+            if sockets.get_mut::<smoltcp::socket::udp::Socket>(h).bind(host_port).is_err() {
+                sockets.remove(h);
+                user_udp.free(sockets, slot);
+                return Err(-soso_abi::EADDRINUSE);
+            }
+            user_udp.entries[slot].as_mut().unwrap().publicado = Some((h, host_port, None));
+        }
+    }
+    Ok(slot)
 }
 
 /// Un descriptor más apunta a `slot`. Sin candados.
@@ -2328,6 +2345,17 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
         let e = user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
         let (handle, ip, puerto, contenedor, red_propia) =
             (e.handle, e.ip, e.puerto, e.contenedor, e.red_propia);
+        if let Some((publicado, _, Some(peer))) = e.publicado {
+            if destino.addr == match peer.addr { IpAddress::Ipv4(v4) => v4.octets() } && destino.port == peer.port {
+                if datos.len() > udp_user::MAX_RED { return Err(-soso_abi::EMSGSIZE); }
+                let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(match peer.addr { IpAddress::Ipv4(v4) => v4.octets() })), peer.port);
+                match sockets.get_mut::<smoltcp::socket::udp::Socket>(publicado).send_slice(datos, ep) {
+                    Ok(()) => { drop(n); poll(); return Ok(datos.len() as u64); }
+                    Err(smoltcp::socket::udp::SendError::BufferFull) => return Err(-soso_abi::EAGAIN),
+                    Err(smoltcp::socket::udp::SendError::Unaddressable) => return Err(-soso_abi::ENETUNREACH),
+                }
+            }
+        }
         let es_host = propia != [0; 4] && destino.addr == propia;
         let es_puerta = red_propia && destino.addr == gw_de_red(ip);
         let local = destino.addr[0] == 127

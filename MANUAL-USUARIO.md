@@ -1635,8 +1635,8 @@ recibe un error de dirección ocupada.
 
 Con `--red propia`, el contenedor recibe una subred IPv4 virtual. `netinfo`
 muestra su dirección y la puerta de enlace. El tráfico TCP y UDP de salida
-usa la dirección del sistema. Para recibir conexiones TCP desde la LAN,
-publica los puertos que necesites. Este ejemplo publica el puerto 8080 del
+usa la dirección del sistema. Para recibir tráfico desde la LAN, publica los
+puertos TCP o UDP que necesites. Este ejemplo publica el puerto TCP 8080 del
 contenedor como 8081 en la dirección del sistema.
 
 ```sh
@@ -1645,6 +1645,9 @@ socker run -d --red propia --publicar 8081:8080 servidor -- mi-prog
 
 Puedes repetir `--publicar` con puertos distintos en ambos extremos. La
 configuración se guarda para los siguientes `socker run servidor`.
+Para UDP, usa `--publicar-udp HOST:CONT`; el proceso debe ligar el puerto
+interno indicado. Las respuestas vuelven al último cliente que haya mandado
+un datagrama a esa publicación.
 `--red compartida` vuelve a la red del sistema y elimina las publicaciones
 guardadas. Elige entre `--red propia` y `--ip` al configurar el contenedor.
 

@@ -403,6 +403,8 @@ pub struct Process {
     /// Sólo con `red_propia`: el host escucha en su IP y entrega al
     /// contenedor. Heredable como la IP (un hijo dentro escucha lo mismo).
     pub publicados: Vec<(u16, u16)>,
+    /// Puertos UDP publicados (puerto visible, puerto del contenedor).
+    pub publicados_udp: Vec<(u16, u16)>,
     /// Presupuesto de CPU que le queda al contenedor en la ventana
     /// corriente, en ms (ver `VENTANA_CPU_MS`). 0 = agotado.
     /// Lo recarga el planificador al cambiar de ventana, para todos los
@@ -1223,6 +1225,10 @@ pub fn current_publicados() -> Vec<(u16, u16)> {
     with_current(|p| p.publicados.clone())
 }
 
+pub fn current_publicados_udp() -> Vec<(u16, u16)> {
+    with_current(|p| p.publicados_udp.clone())
+}
+
 /// IP propia de un contenedor por su id (0 = el sistema), si algún proceso
 /// suyo sigue existiendo. La usa la entrega UDP local (C5) para etiquetar
 /// al remitente. Con `try_lock`: puede llamarse con el candado de red
@@ -1745,7 +1751,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[], false, &[])
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[], false, &[], &[])
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1777,6 +1783,7 @@ pub fn spawn_console_io_cwd(
     capas_pedidas: &[String],
     red_propia_pedida: bool,
     publicados_pedidos: &[(u16, u16)],
+    publicados_udp_pedidos: &[(u16, u16)],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
     let total_argv: usize = argv.iter().map(|s| s.len()).sum();
@@ -1787,7 +1794,7 @@ pub fn spawn_console_io_cwd(
     }
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, vida_red_padre) = {
+    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre) = {
         let procs = PROCS.lock();
         procs
             .iter()
@@ -1808,10 +1815,11 @@ pub fn spawn_console_io_cwd(
                     p.nombre_contenedor.clone(),
                     p.red_propia,
                     p.publicados.clone(),
+                    p.publicados_udp.clone(),
                     p.vida_red.clone(),
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), None))
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None))
     };
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
@@ -1961,7 +1969,7 @@ pub fn spawn_console_io_cwd(
     // contenedor anidado hereda la red del padre (como la IP). La dirección
     // de la subred la da el kernel a partir del pid de la semilla: no hay
     // alias en la interfaz, así que la LAN no la ve.
-    let (contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_propia, publicados) = if nueva_raiz {
+    let (contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_propia, publicados, publicados_udp) = if nueva_raiz {
         let red = red_propia_pedida || (ip_pedida == [0; 4] && red_padre);
         let ip = if red_propia_pedida && ip_pedida != [0; 4] {
             // La dirección la elige el cliente (derivada del nombre, estable
@@ -1987,6 +1995,7 @@ pub fn spawn_console_io_cwd(
             if !nombre_pedido.is_empty() { String::from(nombre_pedido) } else { nombre_padre.clone() },
             red,
             publicados_pedidos.to_vec(),
+            publicados_udp_pedidos.to_vec(),
         )
     } else if contenedor_padre != 0 {
         let vista = siguiente_vista(parent);
@@ -2000,9 +2009,10 @@ pub fn spawn_console_io_cwd(
             nombre_padre.clone(),
             red_padre,
             publicados_padre.clone(),
+            publicados_udp_padre.clone(),
         )
     } else {
-        (0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new())
+        (0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new())
     };
     let vida_red = if nueva_raiz && ip_cont != [0; 4] {
         let vida = alloc::sync::Arc::new(());
@@ -2058,6 +2068,7 @@ pub fn spawn_console_io_cwd(
         vida_red,
         red_propia,
         publicados,
+        publicados_udp,
         presupuesto_cpu,
         fpu: crate::arch::fpu::FpuArea::inicial(),
         kill_pending: false,
@@ -2134,7 +2145,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
@@ -2151,6 +2162,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.nombre_contenedor.clone(),
             p.red_propia,
             p.publicados.clone(),
+            p.publicados_udp.clone(),
             p.vida_red.clone(),
             p.presupuesto_cpu,
             p.brk,
@@ -2209,6 +2221,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             vida_red,
             red_propia: red_padre,
             publicados: publicados_padre.clone(),
+            publicados_udp: publicados_udp_padre.clone(),
             presupuesto_cpu: presupuesto,
             fpu: crate::arch::fpu::FpuArea::inicial(),
             kill_pending: false,
