@@ -69,6 +69,7 @@ fn main(args: &[String]) -> u8 {
         "alias-retirado" => alias_retirado(args.get(1)),
         "tcp-externo" => tcp_externo(args.get(1).and_then(|s| s.parse().ok())),
         "udp-propia" => udp_propia(args.get(1).and_then(|s| s.parse().ok())),
+        "udp-escucha-propia" => udp_escucha_propia(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(15)),
         "redpropia" => redpropia(),
         "conecta-propia" => conecta_propia(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18502)),
         "conecta-host" => conecta_host(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18601), false),
@@ -712,6 +713,49 @@ fn udp_propia(puerto_externo: Option<u16>) -> u8 {
         return 1;
     }
     println!("UDPPROPIA_OK");
+    0
+}
+
+/// Servidor de eco para comprobar `--publicar-udp` desde el host/QEMU.
+fn udp_escucha_propia(segundos: u64) -> u8 {
+    let addr = sys::sock_addr(0, 0, 0, 0, 18504);
+    let fd = sys::raw4(abi::SYS_UDP_BIND, &addr as *const _ as u64, 0, 0, 0);
+    if fd < 0 {
+        println!("UDPPUBLICADO_FALLO bind={fd}");
+        return 1;
+    }
+    println!("UDPPUBLICADO_LISTO");
+    let ms = segundos.min(i64::MAX as u64 / 1000) as i64 * 1000;
+    let limite = sys::uptime_ms().saturating_add(ms);
+    while sys::uptime_ms() < limite {
+        let mut buf = [0u8; 128];
+        let mut io = abi::UdpRecv { plazo_ms: 1000, ..Default::default() };
+        let n = sys::raw4(
+            abi::SYS_UDP_RECV_FROM,
+            fd as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            &mut io as *mut _ as u64,
+        );
+        if n < 0 {
+            continue;
+        }
+        let n = n as usize;
+        let enviado = sys::raw4(
+            abi::SYS_UDP_SEND_TO,
+            fd as u64,
+            buf.as_ptr() as u64,
+            n as u64,
+            &io.origen as *const _ as u64,
+        );
+        if enviado != n as i64 {
+            println!("UDPPUBLICADO_FALLO send={enviado}");
+            let _ = sys::close(fd as u64);
+            return 1;
+        }
+        println!("UDPPUBLICADO_ECO");
+    }
+    let _ = sys::close(fd as u64);
     0
 }
 

@@ -1,6 +1,6 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-12): **C0–C8 implementadas y aceptadas en invitado** (raíz por proceso, topes de memoria/CPU/disco, vista de PIDs, ciclo de vida, capas de solo lectura con copy-up/whiteouts, bucle local propio, IP alias y nombre por contenedor, y subred virtual propia con salida NAT y puertos publicados, y liberación de direcciones y nombres; en el kernel; `crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`). El nombre del producto es **socker**
+Estado (2026-12-12): **C0–C9 implementadas y aceptadas**: raíz por proceso; topes de memoria/CPU/disco y vista de PIDs; capas e imágenes; bucle local propio; IP alias y nombre por contenedor; subred virtual con NAT, publicación TCP y UDP; ciclo de vida de direcciones y nombres. Evidencia guest C0–C8 en `cargo xtask test -- --guest sys --only socker`, y prueba host→QEMU→contenedor UDP para C9 en `scripts/test-socker-udp-forward.py`. El nombre del producto es **socker**
 (antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
@@ -527,19 +527,6 @@ del sistema con `--publicar HOST:CONT` (TCP) o `--publicar-udp HOST:CONT` (UDP).
    un puerto efímero en esa misma IP y entrega las respuestas al socket
    privado. La interfaz física y DHCP se comparten.
 
-6. La publicación UDP liga el puerto externo al hacer `udp_bind` del puerto
-   interno configurado. Los datagramas entrantes se ponen en la cola del
-   socket privado; las respuestas se envían al último peer recibido por esa
-   publicación. El socket externo se libera al cerrar el último descriptor.
-
-### C9 — publicación UDP desde la interfaz compartida (implementada, falta prueba invitado)
-
-`--publicar-udp HOST:CONT` se guarda en el manifiesto y llega por el bloque
-de `SYS_SPAWN_IO` a los procesos del contenedor. Al ligar `CONT` dentro de
-la subred privada, el kernel crea un listener UDP de smoltcp en `HOST`, entrega
-datagramas al socket del contenedor y usa el peer más reciente para devolver
-las respuestas. Falta validar la ruta entrante con reenvío UDP de QEMU.
-
 ### C8 — ciclo de vida de las direcciones ✅ hecha (2026-12-12)
 
 La IP y el nombre pertenecen a los procesos vivos del contenedor. Al salir
@@ -573,6 +560,19 @@ Verificación del 2026-12-12 con QEMU/KVM, UEFI y virtio-net. Base
 La primera pasada detectó que un `run` en primer plano reemplazaba el
 PID registrado del grupo anterior. La corrección conserva el PID vivo y
 la prueba final verifica que `socker parar` libera la subred.
+
+### C9 — publicación UDP desde la interfaz compartida ✅ hecha (2026-12-12)
+
+`--publicar-udp HOST:CONT` se guarda en el manifiesto y llega por el bloque
+de `SYS_SPAWN_IO` a los procesos del contenedor. Al ligar `CONT` dentro de
+la subred privada, el kernel crea un listener UDP de smoltcp en `HOST`, entrega
+datagramas al socket del contenedor y usa el peer más reciente para devolver
+las respuestas. Aceptada desde el host con `hostfwd=udp` de QEMU.
+
+| Comando | Resultado | Evidencia |
+|---|---|---|
+| `python3 scripts/test-socker-udp-forward.py` | 0, eco UDP desde el host a `--publicar-udp 18603:18504`; QEMU/KVM, UEFI, virtio-net y slirp UDP | `target/socker-c9-udp-host.log` |
+| `cargo xtask test -- --guest sys --only socker` | 0, todos los pasos C0–C8 guest con el servidor UDP C9 incluido en `socker-prueba` | `target/socker-c9-qemu.log` |
 
 ## 7. Fuera de alcance
 
@@ -660,6 +660,7 @@ Se listan para no prometerlas por omisión:
    aceptada en invitado (2026-12-12). Manual y skill de arquitectura
    actualizados.
 10. ~~C8 (ciclo de vida de las direcciones)~~ ✅ hecha y aceptada en
-    invitado (2026-12-12). C0–C8 completadas.
-11. C9 (publicación UDP): implementación en kernel, CLI y manifiesto; falta
-    prueba desde fuera de QEMU con reenvío UDP.
+    invitado (2026-12-12).
+11. ~~C9 (publicación UDP)~~ ✅ hecha y aceptada desde el host contra QEMU
+    (2026-12-12). C0–C9 completadas; NIC dedicada y rutas configurables
+    siguen fuera de alcance (§7).
