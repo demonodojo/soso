@@ -17,7 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use libsoso::{abi, errno_str, println, sys};
-use socker_core::{self as core_, Base, CODIGO_ERROR, Manifiesto};
+use socker_core::{self as core_, Base, CODIGO_ERROR, Manifiesto, Red};
 
 libsoso::entry!(main);
 
@@ -55,7 +55,7 @@ fn main(args: &[String]) -> u8 {
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
+  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
         crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
         -d lo deja en segundo plano con la salida en estado/log;
         --mem/--cpu/--disco fijan los topes del contenedor (quedan en el manifiesto);
@@ -63,9 +63,12 @@ fn uso() {
         --ip da al contenedor su propia dirección IPv4 en la subred del host:
         sus servidores escuchan en ella (dos contenedores pueden usar el
         mismo puerto en IPs distintas) y otro contenedor lo alcanza por ella;
+        --red propia le da una subred virtual suya (10.x.y.z/30, puerta en el
+        kernel): la LAN no la ve, la salida va NATeada por la IP del host y
+        sólo se entra por --publicar HOST:CONT (TCP);
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] <nombre>
+  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
@@ -223,11 +226,15 @@ fn cargar(nombre: &str) -> Result<Manifiesto, String> {
     Ok(m)
 }
 
+fn pid_registrado(nombre: &str) -> Option<u64> {
+    let texto = leer(&core_::fichero_pid(nombre))?;
+    core::str::from_utf8(&texto).ok()?.trim().parse().ok()
+}
+
 /// PID del proceso principal si sigue vivo. Los PID de soso no se reutilizan
 /// (contador monotónico), así que un `estado/pid` viejo no apunta a otro.
 fn pid_vivo(nombre: &str) -> Option<u64> {
-    let t = leer(&core_::fichero_pid(nombre))?;
-    let pid: u64 = core::str::from_utf8(&t).ok()?.trim().parse().ok()?;
+    let pid = pid_registrado(nombre)?;
     (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
 }
 
@@ -239,8 +246,16 @@ fn crear_topes(
     disco_mib: u64,
     ip: [u8; 4],
     capas: Vec<String>,
+    red: Red,
+    publicar: Vec<(u16, u16)>,
 ) -> Result<Manifiesto, String> {
     core_::nombre_valido(nombre)?;
+    if red == Red::Propia && ip != [0; 4] {
+        return Err("red propia e IP fija se excluyen: la subred la da el kernel".into());
+    }
+    if !publicar.is_empty() && red != Red::Propia {
+        return Err("publicar necesita red propia".into());
+    }
     for c in &capas {
         if !es_dir(c) {
             return Err(format!("la capa «{c}» no es un directorio existente"));
@@ -271,6 +286,8 @@ fn crear_topes(
         m.disco_mib = disco_mib;
         m.ip = ip;
         m.capas = capas;
+        m.red = red;
+        m.publicar = publicar;
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         Ok::<_, String>(m)
     })();
@@ -290,6 +307,8 @@ struct Opciones<'a> {
     cpu_pct: Option<u64>,
     disco_mib: Option<u64>,
     ip: Option<[u8; 4]>,
+    red: Option<Red>,
+    publicar: Vec<(u16, u16)>,
     segundo_plano: bool,
     env: Vec<&'a str>,
     cwd: &'a str,
@@ -308,6 +327,8 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         cpu_pct: None,
         disco_mib: None,
         ip: None,
+        red: None,
+        publicar: Vec::new(),
         segundo_plano: false,
         env: Vec::new(),
         cwd: "",
@@ -386,6 +407,18 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                             .map_err(|e| format!("--ip: {e}"))?,
                     );
                 }
+                "--red" => {
+                    let v = valor()?;
+                    o.red = Some(
+                        Red::parse(v)
+                            .ok_or_else(|| format!("--red desconocida: «{v}» (propia|compartida)"))?,
+                    );
+                }
+                "--publicar" | "-p" => {
+                    let v = valor()?;
+                    core_::agregar_publicacion(&mut o.publicar, v)
+                        .map_err(|e| format!("--publicar: {e}"))?;
+                }
                 _ if a.starts_with('-') => return Err(format!("opción desconocida: «{a}»")),
                 _ => o.nombre = Some(a),
             }
@@ -457,10 +490,25 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     }
 }
 
+/// Red efectiva de la orden, con las reglas cruzadas de C7: `--ip` y
+/// `--red propia` se excluyen (la subred la da el kernel) y publicar sólo
+/// tiene sentido con red propia.
+fn red_de(o: &Opciones, actual: Red) -> Result<Red, String> {
+    let red = o.red.unwrap_or(actual);
+    if red == Red::Propia && o.ip.is_some() {
+        return Err("--red propia y --ip se excluyen: la subred la da el kernel".into());
+    }
+    if !o.publicar.is_empty() && red != Red::Propia {
+        return Err("--publicar necesita --red propia".into());
+    }
+    Ok(red)
+}
+
 fn crear_cmd(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
     let nombre = nombre_de(&o)?;
     validar_imagenes(&o.imagen)?;
+    let red = red_de(&o, Red::Compartida)?;
     // Con imagen manda la imagen: la capa de escritura nace vacía (dedup
     // real, sin copiar /bin encima) salvo que se pida otra base.
     let base = o.base.clone().unwrap_or(if o.imagen.is_empty() { Base::Minima } else { Base::Vacia });
@@ -472,6 +520,8 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.disco_mib.unwrap_or(0),
         o.ip.unwrap_or([0; 4]),
         o.imagen.clone(),
+        red,
+        o.publicar.clone(),
     )?;
     println!("socker: creado «{nombre}»");
     Ok(0)
@@ -504,8 +554,33 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             o.disco_mib.unwrap_or(0),
             o.ip.unwrap_or([0; 4]),
             o.imagen.clone(),
+            red_de(&o, Red::Compartida)?,
+            o.publicar.clone(),
         )?
     };
+    // Red propia (C7) sobre un contenedor existente: se puede activar o
+    // reemplazar la lista de puertos publicados, pero no mezclar con --ip.
+    let red = red_de(&o, m.red)?;
+    let mut manifiesto_cambia = false;
+    if red != m.red {
+        if m.ip != [0; 4] {
+            return Err(format!(
+                "«{nombre}» tiene --ip; bórralo para pasar a red propia"
+            ));
+        }
+        m.red = red;
+        if red == Red::Compartida {
+            m.publicar.clear();
+        }
+        manifiesto_cambia = true;
+    }
+    if !o.publicar.is_empty() && m.publicar != o.publicar {
+        m.publicar = o.publicar.clone();
+        manifiesto_cambia = true;
+    }
+    if manifiesto_cambia {
+        escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
+    }
     // --imagen sobre un contenedor existente reemplaza sus capas (y queda en
     // el manifiesto para los próximos lanzamientos).
     if existe(&core_::dir(nombre)) && !o.imagen.is_empty() {
@@ -592,10 +667,28 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     // cuota de disco. El kernel la separa antes de validar las capas.
     if m.ip != [0; 4] {
         bloque.push_str(&format!("\nip={}", core_::texto_ip(m.ip)));
-        // Nombre resoluble (C6): el kernel lo registra con su IP alias y
-        // el resolver lo responde antes que al DNS externo. Va tras `ip=`:
-        // sin IP propia no hay dirección que resolver.
+    }
+    // Red propia (C7): la dirección sale del nombre (estable entre `run`), así
+    // que se manda como `ip=` y el kernel la trata como subred virtual.
+    if m.red == Red::Propia {
+        bloque.push_str(&format!(
+            "\nip={}",
+            core_::texto_ip(core_::ip_de_red(nombre))
+        ));
+    }
+    // Nombre resoluble (C6/C7): el kernel lo registra con su IP y el resolver
+    // lo responde antes que al DNS externo. Con red propia la IP la pone el
+    // kernel, así que el nombre es la única forma de apuntarle.
+    if m.ip != [0; 4] || m.red == Red::Propia {
         bloque.push_str(&format!("\nnombre={nombre}"));
+    }
+    // Red propia (C7): subred virtual y puertos publicados. El kernel separa
+    // estas líneas antes de validar las capas.
+    if m.red == Red::Propia {
+        bloque.push_str("\nred=propia");
+        for (host, cont) in &m.publicar {
+            bloque.push_str(&format!("\npublicar={host}:{cont}"));
+        }
     }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],
@@ -616,7 +709,12 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         return Err(format!("no se pudo lanzar {}: {}", argv[0], errno_str(pid)));
     }
     let pid = pid as u64;
-    let _ = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes());
+    // Un comando en primer plano puede convivir con una semilla anterior.
+    // Conserva el PID que usan `parar`, `ps` y `logs -f` para esa semilla.
+    let registra_pid = pid_vivo(nombre).is_none();
+    if registra_pid {
+        let _ = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes());
+    }
     if o.segundo_plano {
         println!("{pid}");
         return Ok(0);
@@ -629,7 +727,9 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             Err(e) => return Err(format!("waitpid {pid}: {}", errno_str(e))),
         }
     };
-    let _ = sys::unlink(&core_::fichero_pid(nombre));
+    if registra_pid && pid_registrado(nombre) == Some(pid) {
+        let _ = sys::unlink(&core_::fichero_pid(nombre));
+    }
     Ok(codigo)
 }
 

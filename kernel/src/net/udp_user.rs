@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp;
+use smoltcp::wire::IpAddress;
 
 /// Sockets UDP de userspace en todo el sistema.
 pub const MAX_USER_UDP: usize = 32;
@@ -32,8 +33,15 @@ pub const MAX_RED: usize = 1472;
 pub const MAX_LOCAL: usize = 65_507;
 
 pub struct UserUdp {
-    /// `None` = ligado a 127.0.0.1: sólo recibe lo local.
+    /// `None` = ligado a 127.0.0.1 o a una IP de subred propia (C7): sólo
+    /// recibe lo local.
     pub handle: Option<SocketHandle>,
+    /// Socket de salida NAT (C7): sólo para un socket local de contenedor con
+    /// red propia. Sale ligado a un puerto efímero de la IP del host y sus
+    /// respuestas se vuelcan en `cola`, para que el usuario las vea como si
+    /// vinieran de la red.
+    pub nat: Option<(SocketHandle, u16)>,
+    pub red_propia: bool,
     pub ip: [u8; 4],
     pub puerto: u16,
     /// Contenedor dueño (socker C3): 0 = el sistema. La entrega local
@@ -65,7 +73,7 @@ impl UdpTable {
     }
 
     fn puerto_ocupado(&self, puerto: u16) -> bool {
-        self.entries.iter().flatten().any(|e| e.puerto == puerto)
+        self.entries.iter().flatten().any(|e| e.puerto == puerto || e.nat.is_some_and(|(_, p)| p == puerto))
     }
 
     /// Puerto libre del rango efímero. Se salta el 49152, que es el del DNS
@@ -82,12 +90,15 @@ impl UdpTable {
     }
 
     /// Ocupa un slot ligado a `ip:puerto` (`puerto` 0 = uno efímero).
+    /// `solo_local` (C7) deja el socket sin handle de smoltcp: vive sólo en la
+    /// subred virtual del contenedor, y su salida va por el NAT de `asegurar_nat`.
     pub fn bind(
         &mut self,
         sockets: &mut smoltcp::iface::SocketSet<'static>,
         ip: [u8; 4],
         puerto: u16,
         contenedor: u64,
+        solo_local: bool,
     ) -> Result<usize, i64> {
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(-soso_abi::EMFILE)?;
         // En bucle local el puerto sólo compite dentro del contenedor
@@ -95,8 +106,12 @@ impl UdpTable {
         // unicidad es global y la refuerza el `bind` de smoltcp más abajo.
         let ocupado = if ip[0] == 127 {
             self.puerto_ocupado_en(puerto, contenedor)
+        } else if solo_local {
+            self.entries.iter().flatten().any(|e| e.ip == ip && e.puerto == puerto)
         } else {
-            self.puerto_ocupado(puerto)
+            self.entries.iter().flatten().any(|e| {
+                e.handle.is_some() && e.puerto == puerto || e.nat.is_some_and(|(_, p)| p == puerto)
+            })
         };
         let puerto = if puerto == 0 {
             self.efimero().ok_or(-soso_abi::EADDRINUSE)?
@@ -105,7 +120,7 @@ impl UdpTable {
         } else {
             puerto
         };
-        let handle = if ip[0] == 127 {
+        let handle = if ip[0] == 127 || solo_local {
             None
         } else {
             let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; RX_BYTES]);
@@ -118,8 +133,15 @@ impl UdpTable {
             Some(h)
         };
         REFERENCIAS[slot].store(1, Ordering::Release);
-        self.entries[slot] =
-            Some(UserUdp { handle, ip, puerto, contenedor, cola: VecDeque::new() });
+        self.entries[slot] = Some(UserUdp {
+            handle,
+            nat: None,
+            red_propia: solo_local,
+            ip,
+            puerto,
+            contenedor,
+            cola: VecDeque::new(),
+        });
         Ok(slot)
     }
 
@@ -128,24 +150,71 @@ impl UdpTable {
             if let Some(h) = e.handle {
                 sockets.remove(h);
             }
+            if let Some((h, _)) = e.nat {
+                sockets.remove(h);
+            }
         }
     }
 
-    /// Entrega local: al socket ligado a `destino.port` que acepte esa IP
-    /// **y sea del mismo contenedor** que el remitente (socker C3).
-    /// Devuelve `false` si no hay nadie (el datagrama se pierde).
+    /// Socket de salida NAT de un socket local de contenedor (C7), creado al
+    /// primer envío hacia fuera. Ligado a un puerto efímero de la IP del
+    /// host: el otro extremo ve al host, no la subred virtual.
+    pub fn asegurar_nat(
+        &mut self,
+        sockets: &mut smoltcp::iface::SocketSet<'static>,
+        slot: usize,
+    ) -> Result<SocketHandle, i64> {
+        if let Some((h, _)) = self.entries.get(slot).and_then(|e| e.as_ref()).and_then(|e| e.nat) {
+            return Ok(h);
+        }
+        self.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+        let puerto = self.efimero().ok_or(-soso_abi::EADDRINUSE)?;
+        let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; RX_BYTES]);
+        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; TX_BYTES]);
+        let h = sockets.add(udp::Socket::new(rx, tx));
+        if sockets.get_mut::<udp::Socket>(h).bind(puerto).is_err() {
+            sockets.remove(h);
+            return Err(-soso_abi::EADDRINUSE);
+        }
+        if let Some(e) = self.entries.get_mut(slot).and_then(|e| e.as_mut()) {
+            e.nat = Some((h, puerto));
+        }
+        Ok(h)
+    }
+
+    /// Vuelca en `cola` lo que llegó al socket NAT (respuestas de fuera), con
+    /// el remitente real para que `recv_from` lo devuelva tal cual.
+    pub fn drenar_nat(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>) {
+        for e in self.entries.iter_mut().flatten() {
+            let Some((h, _)) = e.nat else { continue };
+            let s = sockets.get_mut::<udp::Socket>(h);
+            while let Ok((datos, meta)) = s.recv() {
+                if e.cola.len() >= PAQUETES {
+                    continue;
+                }
+                let origen = soso_abi::SockAddr {
+                    addr: match meta.endpoint.addr {
+                        IpAddress::Ipv4(v4) => v4.octets(),
+                    },
+                    port: meta.endpoint.port,
+                    _pad: 0,
+                };
+                e.cola.push_back((origen, datos.to_vec()));
+            }
+        }
+    }
+
+    /// Entrega al primer socket que acepte el puerto y la identidad del
+    /// destino. Devuelve `false` si nadie escucha.
     pub fn entregar(
         &mut self,
-        destino: soso_abi::SockAddr,
+        puerto: u16,
         origen: soso_abi::SockAddr,
         datos: &[u8],
-        contenedor_remitente: u64,
+        acepta: impl Fn(u64, [u8; 4], bool) -> bool,
     ) -> bool {
-        let a_loopback = destino.addr[0] == 127;
         let Some(e) = self.entries.iter_mut().flatten().find(|e| {
-            e.puerto == destino.port
-                && e.contenedor == contenedor_remitente
-                && (e.ip == [0; 4] || e.ip == destino.addr || (a_loopback && e.ip[0] == 127))
+            e.puerto == puerto && acepta(e.contenedor, e.ip, e.red_propia)
         }) else {
             return false;
         };

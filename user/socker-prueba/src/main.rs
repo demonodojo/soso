@@ -65,6 +65,14 @@ fn main(args: &[String]) -> u8 {
         "redext-escucha" => redext_escucha(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(60)),
         "redext-conecta" => redext_conecta(args.get(1)),
         "redext-nombre" => redext_nombre(args.get(1)),
+        "red-huerfano" => red_huerfano(args.get(1)),
+        "alias-retirado" => alias_retirado(args.get(1)),
+        "tcp-externo" => tcp_externo(args.get(1).and_then(|s| s.parse().ok())),
+        "udp-propia" => udp_propia(args.get(1).and_then(|s| s.parse().ok())),
+        "redpropia" => redpropia(),
+        "conecta-propia" => conecta_propia(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18502)),
+        "conecta-host" => conecta_host(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18601), false),
+        "conecta-host-rechaza" => conecta_host(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18502), true),
         "resuelve" => resuelve(args.get(1)),
         "hijo" => 7,
         "duerme" => {
@@ -554,6 +562,227 @@ fn redext_nombre(arg: Option<&String>) -> u8 {
     }
 }
 
+/// Red propia (C7): `netinfo` debe dar una dirección 10/8 con la puerta en
+/// su mismo /30 (`.1`), no la de la interfaz. Escucha en 18502, se conecta a
+/// **su propia dirección** (entrega interna del kernel) y hace eco; después
+/// espera una segunda conexión, la del puerto publicado desde el host.
+fn redpropia() -> u8 {
+    const PUERTO: u16 = 18502;
+    let mut fallo = 0u8;
+    let mut info = abi::NetInfo::default();
+    let rc = sys::netinfo(&mut info);
+    let gw_esperada = [info.addr[0], info.addr[1], info.addr[2], (info.addr[3] & 0xfc) | 1];
+    println!(
+        "REDPROPIA netinfo-rc={rc} addr={}.{}.{}.{} gw={}.{}.{}.{} prefijo={}",
+        info.addr[0], info.addr[1], info.addr[2], info.addr[3],
+        info.gateway[0], info.gateway[1], info.gateway[2], info.gateway[3],
+        info.prefix_len
+    );
+    if rc < 0 || info.addr[0] != 10 || info.addr[3] & 3 != 2 || info.gateway != gw_esperada {
+        println!("REDPROPIA_FALLO netinfo addr={:?} gw={:?}", info.addr, info.gateway);
+        return 1;
+    }
+    let escucha = sys::tcp_listen(PUERTO);
+    println!("REDPROPIA listen={escucha}");
+    if escucha < 0 {
+        println!("REDPROPIA_FALLO listen={escucha}");
+        return 1;
+    }
+    let escucha = escucha as u64;
+    // Conexión a la propia dirección de la subred: el kernel la entrega por
+    // su bucle local, sin tocar la NIC.
+    let addr = sys::sock_addr(info.addr[0], info.addr[1], info.addr[2], info.addr[3], PUERTO);
+    let cli = sys::tcp_connect(&addr, 5_000);
+    println!("REDPROPIA connect-propia={cli}");
+    if cli < 0 {
+        println!("REDPROPIA_FALLO connect-propia={cli}");
+        return 1;
+    }
+    let cli = cli as u64;
+    let ser = sys::tcp_accept(escucha, 5_000);
+    if ser < 0 {
+        println!("REDPROPIA_FALLO accept-propia={ser}");
+        return 1;
+    }
+    let ser = ser as u64;
+    let _ = sys::write_all(cli, b"propia");
+    let mut buf = [0u8; 32];
+    let n = sys::read_timeout(ser, &mut buf, 5_000);
+    if n == 6 && &buf[..6] == b"propia" {
+        let _ = sys::write_all(ser, &buf[..6]);
+    } else {
+        println!("REDPROPIA_FALLO eco-propia n={n}");
+        fallo = 1;
+    }
+    let n = sys::read_timeout(cli, &mut buf, 5_000);
+    if n == 6 && &buf[..6] == b"propia" {
+        println!("REDPROPIA_OK");
+    } else {
+        println!("REDPROPIA_FALLO eco-vuelta n={n}");
+        fallo = 1;
+    }
+    let _ = sys::close(cli);
+    let _ = sys::close(ser);
+    // Dos conexiones más: la de otro proceso del mismo contenedor (por su
+    // subred) y la del puerto publicado, que entra desde el host.
+    for i in 0..2 {
+        let ser = sys::tcp_accept(escucha, 20_000);
+        if ser < 0 {
+            println!("REDPROPIA_FALLO accept-extra={ser} i={i}");
+            let _ = sys::close(escucha);
+            return 1;
+        }
+        let ser = ser as u64;
+        let n = sys::read_timeout(ser, &mut buf, 5_000);
+        if n > 0 {
+            let _ = sys::write_all(ser, &buf[..n as usize]);
+            println!("REDPROPIA_EXTRA_OK i={i}");
+        } else {
+            println!("REDPROPIA_FALLO eco-extra n={n} i={i}");
+            fallo = 1;
+        }
+        let _ = sys::close(ser);
+    }
+    let _ = sys::close(escucha);
+    fallo
+}
+
+/// Eco TCP con un servidor del banco de pruebas fuera de la VM.
+fn tcp_externo(puerto: Option<u16>) -> u8 {
+    let Some(puerto) = puerto else { return 2 };
+    let fd = sys::tcp_connect(&sys::sock_addr(10, 0, 2, 2, puerto), 5_000);
+    if fd < 0 {
+        println!("TCPEXTERNO_FALLO connect={fd}");
+        return 1;
+    }
+    let datos = b"socker TCP";
+    let _ = sys::write_all(fd as u64, datos);
+    let mut buf = [0; 32];
+    let n = sys::read_timeout(fd as u64, &mut buf, 5_000);
+    if n != datos.len() as i64 || &buf[..datos.len()] != datos {
+        println!("TCPEXTERNO_FALLO recv={n}");
+        return 1;
+    }
+    println!("TCPEXTERNO_OK");
+    0
+}
+
+/// Eco UDP por la subred del contenedor o por el NAT hacia el host QEMU.
+fn udp_propia(puerto_externo: Option<u16>) -> u8 {
+    fn bind(addr: &abi::SockAddr) -> i64 {
+        sys::raw4(abi::SYS_UDP_BIND, addr as *const _ as u64, 0, 0, 0)
+    }
+    let mut info = abi::NetInfo::default();
+    if sys::netinfo(&mut info) < 0 || info.prefix_len != 30 {
+        return 1;
+    }
+    let fd = bind(&sys::sock_addr(0, 0, 0, 0, 18503));
+    if fd < 0 {
+        println!("UDPPROPIA_FALLO bind={fd}");
+        return 1;
+    }
+    if bind(&sys::sock_addr(10, 0, 2, 15, 0)) != -abi::EADDRNOTAVAIL {
+        println!("UDPPROPIA_FALLO bind de la interfaz");
+        return 1;
+    }
+    let destino = if let Some(puerto) = puerto_externo {
+        sys::sock_addr(10, 0, 2, 2, puerto)
+    } else {
+        abi::SockAddr { addr: info.addr, port: 18503, _pad: 0 }
+    };
+    let datos = b"socker UDP";
+    let n = sys::raw4(
+        abi::SYS_UDP_SEND_TO, fd as u64, datos.as_ptr() as u64, datos.len() as u64,
+        &destino as *const _ as u64,
+    );
+    if n != datos.len() as i64 {
+        println!("UDPPROPIA_FALLO send={n}");
+        return 1;
+    }
+    let mut buf = [0; 32];
+    let mut io = abi::UdpRecv { plazo_ms: 5_000, ..Default::default() };
+    let n = sys::raw4(
+        abi::SYS_UDP_RECV_FROM, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64,
+        &mut io as *mut _ as u64,
+    );
+    if n != datos.len() as i64 || &buf[..datos.len()] != datos
+        || io.origen.addr != destino.addr || io.origen.port != destino.port
+    {
+        println!("UDPPROPIA_FALLO recv={n} origen={:?}:{}", io.origen.addr, io.origen.port);
+        return 1;
+    }
+    println!("UDPPROPIA_OK");
+    0
+}
+
+/// Conecta a la dirección propia del llamante (su subred virtual) y comprueba
+/// el eco: sirve desde un `socker run` nuevo sobre el mismo contenedor.
+fn conecta_propia(puerto: u16) -> u8 {
+    let mut info = abi::NetInfo::default();
+    if sys::netinfo(&mut info) < 0 || info.addr[0] != 10 {
+        println!("CONECTAPROPIA_FALLO netinfo addr={:?}", info.addr);
+        return 1;
+    }
+    let addr = sys::sock_addr(info.addr[0], info.addr[1], info.addr[2], info.addr[3], puerto);
+    let cli = sys::tcp_connect(&addr, 5_000);
+    if cli < 0 {
+        println!("CONECTAPROPIA_FALLO connect={cli}");
+        return 1;
+    }
+    let cli = cli as u64;
+    let _ = sys::write_all(cli, b"ping");
+    let mut buf = [0u8; 32];
+    let n = sys::read_timeout(cli, &mut buf, 5_000);
+    let _ = sys::close(cli);
+    if n == 4 && &buf[..4] == b"ping" {
+        println!("CONECTAPROPIA_OK");
+        0
+    } else {
+        println!("CONECTAPROPIA_FALLO eco-n={n}");
+        1
+    }
+}
+
+/// Conecta a la IP del host en `puerto` (el publicado). `rechaza` invierte la
+/// prueba: el puerto **de dentro** no debe estar abierto en la IP del host.
+fn conecta_host(puerto: u16, rechaza: bool) -> u8 {
+    let mut info = abi::NetInfo::default();
+    if sys::netinfo(&mut info) < 0 || info.addr == [0; 4] {
+        println!("CONECTAHOST_FALLO netinfo addr={:?}", info.addr);
+        return 1;
+    }
+    let addr = sys::sock_addr(info.addr[0], info.addr[1], info.addr[2], info.addr[3], puerto);
+    let rc = sys::tcp_connect(&addr, 5_000);
+    if rechaza {
+        if rc == -(abi::ECONNREFUSED as i64) {
+            println!("CONECTAHOST_RECHAZADO puerto={puerto}");
+            0
+        } else {
+            if rc >= 0 {
+                let _ = sys::close(rc as u64);
+            }
+            println!("CONECTAHOST_FALLO abierto puerto={puerto} rc={rc}");
+            1
+        }
+    } else if rc < 0 {
+        println!("CONECTAHOST_FALLO connect={rc} puerto={puerto}");
+        1
+    } else {
+        let cli = rc as u64;
+        let _ = sys::write_all(cli, b"ping");
+        let mut buf = [0u8; 32];
+        let n = sys::read_timeout(cli, &mut buf, 5_000);
+        let _ = sys::close(cli);
+        if n == 4 && &buf[..4] == b"ping" {
+            println!("CONECTAHOST_OK puerto={puerto}");
+            0
+        } else {
+            println!("CONECTAHOST_FALLO eco-n={n} puerto={puerto}");
+            1
+        }
+    }
+}
+
 /// Resuelve un nombre y lo imprime (`RESUELVE <nombre>=<ip>` o lo que
 /// devuelva el resolver): sirve para comprobar que un nombre que no es
 /// de ningún contenedor **no** se responde en local (C6).
@@ -577,6 +806,39 @@ fn resuelve(arg: Option<&String>) -> u8 {
     } else {
         1
     }
+}
+
+/// Deja vivo un descendiente con la red heredada tras salir la semilla.
+fn red_huerfano(segundos: Option<&String>) -> u8 {
+    let Some(segundos) = segundos else { return 2 };
+    let argv = ["/bin/socker-prueba", "espera", segundos.as_str()];
+    let pid = sys::spawn_io_raiz(
+        argv[0],
+        &argv,
+        &[],
+        [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG],
+        "",
+        "",
+    );
+    if pid < 0 {
+        println!("VIDARED_FALLO descendiente={pid}");
+        return 1;
+    }
+    println!("VIDARED_DESCENDIENTE_OK");
+    0
+}
+
+/// Desde el sistema, ligar a un alias liberado da EADDRNOTAVAIL.
+fn alias_retirado(arg: Option<&String>) -> u8 {
+    let Some(ip) = arg.and_then(|s| parse_ipv4(s)) else { return 2 };
+    let addr = abi::SockAddr { addr: ip, port: 0, _pad: 0 };
+    let rc = sys::raw4(abi::SYS_UDP_BIND, &addr as *const _ as u64, 0, 0, 0);
+    if rc != -abi::EADDRNOTAVAIL {
+        println!("VIDARED_FALLO alias todavía presente: bind={rc}");
+        return 1;
+    }
+    println!("VIDARED_ALIAS_RETIRADO");
+    0
 }
 
 /// Primera línea inmediata, espera, segunda línea: da tiempo a que

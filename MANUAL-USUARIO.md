@@ -1623,15 +1623,30 @@ escuchan en ella aunque pidan `0.0.0.0`, así que **dos contenedores pueden
 usar el mismo puerto hacia fuera a la vez** si tienen IPs distintas, y
 otro contenedor (o el host) los alcanza por esa dirección. Dentro,
 `netinfo` enseña la IP propia. Queda en el manifiesto (`ip=`) y se puede
-cambiar en un `run` posterior. Sin `--ip`, el contenedor comparte la IP
-del host como en C3.
+cambiar en un `run` posterior. La configuración de red predeterminada
+comparte la IP del sistema.
 
-Nombre resoluble (C6): un contenedor **con** `--ip` se puede alcanzar por
-su nombre (`socker run -d --ip 10.0.2.17 servidor -- mi-prog` y luego,
-desde otro contenedor o el host, conectar a `servidor:puerto`): el kernel
-registra nombre ↔ IP al lanzarlo y su resolver lo responde antes de
-preguntar fuera. Sin `--ip` no hay nombre que resolver, y un nombre sin
-contenedor sigue el camino DNS normal.
+Los contenedores con `--ip` o `--red propia` se pueden alcanzar por su
+nombre desde soso. Por ejemplo, después de lanzar `servidor`, puedes conectar
+a `servidor:8080` desde el sistema o desde otro contenedor. Al salir el
+último proceso del contenedor, se liberan el nombre y la dirección.
+Un segundo contenedor que solicite esa dirección mientras está en uso
+recibe un error de dirección ocupada.
+
+Con `--red propia`, el contenedor recibe una subred IPv4 virtual. `netinfo`
+muestra su dirección y la puerta de enlace. El tráfico TCP y UDP de salida
+usa la dirección del sistema. Para recibir conexiones TCP desde la LAN,
+publica los puertos que necesites. Este ejemplo publica el puerto 8080 del
+contenedor como 8081 en la dirección del sistema.
+
+```sh
+socker run -d --red propia --publicar 8081:8080 servidor -- mi-prog
+```
+
+Puedes repetir `--publicar` con puertos distintos en ambos extremos. La
+configuración se guarda para los siguientes `socker run servidor`.
+`--red compartida` vuelve a la red del sistema y elimina las publicaciones
+guardadas. Elige entre `--red propia` y `--ip` al configurar el contenedor.
 
 Cuota de disco (C4): `--disco MiB` limita lo que ocupa la **capa de
 escritura** del contenedor (la imagen de solo lectura no cuenta). Al
@@ -1645,20 +1660,18 @@ Vista de PIDs: dentro del contenedor, el primer proceso es el **PID 1** y
 sus hijos reciben 2, 3, … (`ps` y `getpid` muestran esos números). Un `kill`
 a un PID del host desde dentro devuelve `ESRCH` («no existe»). `socker parar`
 mata el **grupo** del contenedor, no solo su proceso principal, así que no
-quedan hijos vivos al parar un lanzador con trabajos lanzados.
+quedan hijos vivos al parar un lanzador con trabajos lanzados. Si ejecutas
+otra orden en primer plano mientras el contenedor sigue en segundo plano,
+`socker parar` sigue actuando sobre el grupo en segundo plano.
 
 Un programa que no esté **dentro** del contenedor no se encuentra aunque exista
 en el sistema: `socker run demo -- soso-llm` dice «no existe dentro de» y sale
 con 127. Los errores del propio `socker` salen con **125**; el resto de códigos
 son los del programa de dentro.
 
-Lo que todavía **no** aísla del todo: la NIC se comparte con el host (con
-`--ip` hay IP propia en la misma subred, pero no una red ni subred
-propias), la pantalla, la GPU y `/models` se comparten con el sistema. Lo
-que sí aísla es el **bucle local**: cada
-contenedor ve su propio `127.0.0.1`, así que dos contenedores (o uno y el
-host) pueden escuchar el mismo puerto en local sin verse, y un
-`connect` a `127.0.0.1` no cruza de un bucle a otro. La salida de `-d` se
+La NIC, la pantalla, la GPU y `/models` se comparten con el sistema.
+Cada contenedor tiene su propio bucle local `127.0.0.1`. Dos contenedores
+pueden escuchar en el mismo puerto de sus respectivos bucles locales. La salida de `-d` se
 ve con `socker logs` al terminar el programa, en vivo con
 `socker logs -f` (también `--seguir`).
 El plan está en `docs/PLAN-CONTENEDORES.md`.

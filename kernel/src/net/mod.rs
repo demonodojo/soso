@@ -84,13 +84,17 @@ struct NetStack {
     respaldo: bool,
     user_tcp: tcp_user::TcpTable,
     user_udp: udp_user::UdpTable,
-    /// IPs propias de contenedores (C5) registradas como alias en la
-    /// interfaz: `(ip, contenedor, nombre)`. El nombre (C6, vacío si el
-    /// cliente no lo pasó) es el que el resolver responde antes que al
-    /// DNS externo. Sin esto, un paquete a esa dirección no llega. Se
-    /// añaden al nacer el proceso semilla y se quitan al caer la interfaz
-    /// (`IPAddress`/`routes` se rehacen desde la NIC).
-    contenedores: Vec<([u8; 4], u64, String)>,
+    redes_contenedor: Vec<RedContenedor>,
+}
+
+/// Cada semilla registra su pertenencia. Los descendientes comparten
+/// la referencia fuerte, y la red sólo observa si sigue viva.
+struct RedContenedor {
+    ip: [u8; 4],
+    nombre: String,
+    propio: bool,
+    semilla: u64,
+    vida: alloc::sync::Weak<()>,
 }
 
 static mut DHCP_RX_BUF: [u8; 1500] = [0u8; 1500];
@@ -239,56 +243,97 @@ fn random_seed() -> u64 {
     }
 }
 
-/// Registra la IP propia de un contenedor (C5) como alias en la interfaz.
-/// Sin alias en la subred de la interfaz no hay forma de que llegue un
-/// paquete. La dirección comparte prefijo con la del host (la de QEMU es
-/// /24). Se la llama al nacer el proceso semilla; si la interfaz aún no
-/// tiene IP, queda anotada y se aplica cuando la tenga. La
-/// llamada es la semilla del contenedor desde `spawn_console_io_cwd`:
-/// sin interfaz todavía, la dirección queda anotada y se aplicará cuando
-/// la pila tenga IP.
-pub fn registrar_ip_contenedor(ip: [u8; 4], cont: u64, nombre: &str) -> Result<(), i64> {
-    if ip == [0; 4] {
-        return Ok(());
-    }
+/// Registra el alias (C5) o la subred virtual (C7) de una semilla.
+pub fn registrar_red_contenedor(
+    ip: [u8; 4],
+    semilla: u64,
+    nombre: &str,
+    propio: bool,
+    vida: &alloc::sync::Arc<()>,
+) -> Result<(), i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
-    // Una IP alias y un nombre apuntan a un solo contenedor: el registro
-    // nuevo reemplaza al anterior en ambos sentidos. Que un relanzamiento
-    // dentro del contenedor cree una semilla nueva (otro id) no rompe el
-    // alcance TCP: `tcp_connect_alias` busca al listener por su
-    // `bind_ip`, no por el id de esta tabla.
-    n.contenedores.retain(|(i, _, nom)| {
-        *i != ip && (nombre.is_empty() || nom.as_str() != nombre)
+    retirar_redes_extintas(&mut n);
+    for red in &n.redes_contenedor {
+        let misma_ip = red.ip == ip;
+        let mismo_nombre = !nombre.is_empty() && red.nombre == nombre;
+        let misma_red = misma_ip && red.nombre == nombre && red.propio == propio;
+        if (misma_ip || mismo_nombre) && !misma_red {
+            return Err(-soso_abi::EADDRINUSE);
+        }
+    }
+    n.redes_contenedor.push(RedContenedor {
+        ip,
+        nombre: String::from(nombre),
+        propio,
+        semilla,
+        vida: alloc::sync::Arc::downgrade(vida),
     });
-    n.contenedores.push((ip, cont, String::from(nombre)));
-    aplicar_alias_contenedores(&mut n);
+    if !propio {
+        aplicar_alias_contenedores(&mut n);
+    }
     Ok(())
 }
 
-/// IP propia de un contenedor por nombre (C6): la responde el resolver
-/// del kernel antes de preguntar fuera. `try_lock` porque puede llamarse
-/// con la red cogida; si no se puede mirar, «no está».
+/// Responde con la red de un contenedor vivo antes del DNS externo.
 pub fn ip_de_nombre_contenedor(nombre: &str) -> Option<[u8; 4]> {
-    let net = NET.get()?;
-    let n = net.try_lock()?;
-    n.contenedores
-        .iter()
-        .find(|(_, _, nom)| !nom.is_empty() && nom.as_str() == nombre)
-        .map(|(ip, _, _)| *ip)
+    let mut n = NET.get()?.lock();
+    retirar_redes_extintas(&mut n);
+    n.redes_contenedor.iter()
+        .find(|red| red.nombre == nombre)
+        .map(|red| red.ip)
+}
+
+/// Dirección de la subred virtual que le toca a un contenedor (C7), derivada
+/// del pid de su semilla: `10.<pid alto>.<pid medio>.<x>/30`, con `.2` para
+/// el contenedor y `.1` para la puerta (el host). Los tres octetos que llevan
+/// el pid escalonados 14/6/4 bits hacen la asignación inyectiva para pids por
+/// debajo de 4 M. Se usa si el cliente no envía una dirección. El registro
+/// comprueba colisiones y mantiene esta dirección fuera de la interfaz.
+pub fn ip_de_red(pid: u64) -> [u8; 4] {
+    [
+        10,
+        ((pid >> 14) & 0xff) as u8,
+        ((pid >> 6) & 0xff) as u8,
+        ((((pid & 0x0f) as u8) << 2) | 2),
+    ]
+}
+
+/// Puerta de la subred de un contenedor (C7): dentro de su mismo /30.
+pub fn gw_de_red(ip: [u8; 4]) -> [u8; 4] {
+    [ip[0], ip[1], ip[2], (ip[3] & 0xfc) | 1]
+}
+
+/// Quedan como máximo el IPv4 principal y los alias de redes vivas.
+fn retirar_redes_extintas(n: &mut NetStack) {
+    let anteriores = n.redes_contenedor.len();
+    n.redes_contenedor.retain(|red| red.vida.strong_count() > 0);
+    if n.redes_contenedor.len() == anteriores {
+        return;
+    }
+    let principal = ipv4_en_iface(&n.iface);
+    let redes = &n.redes_contenedor;
+    n.iface.update_ip_addrs(|addrs| addrs.retain(|cidr| {
+        let IpCidr::Ipv4(v4) = *cidr;
+        Some(v4) == principal || redes.iter().any(|red| {
+            !red.propio && v4.address().octets() == red.ip
+        })
+    }));
+    aplicar_alias_contenedores(n);
 }
 
 /// Aplica los alias de contenedor que quepan en la subred de ahora.
 /// Si la interfaz aún no tiene IP, no hace nada: `poll` lo reintenta al
 /// configurarse (la dirección del host puede llegar por DHCP después).
 fn aplicar_alias_contenedores(n: &mut NetStack) {
-    aplicar_alias_en(&mut n.iface, &n.contenedores);
+    aplicar_alias_en(&mut n.iface, &n.redes_contenedor);
 }
 
-fn aplicar_alias_en(iface: &mut Interface, contenedores: &[([u8; 4], u64, String)]) {
+fn aplicar_alias_en(iface: &mut Interface, redes: &[RedContenedor]) {
     let Some(host) = ipv4_en_iface(iface) else { return };
     let prefijo = host.prefix_len();
-    for &(ip, _cont, _) in contenedores {
+    for red in redes.iter().filter(|red| !red.propio) {
+        let ip = red.ip;
         let cidr = Ipv4Cidr::new(Ipv4Address::from(ip), prefijo);
         // La de host no se duplica: si coinciden, el contenedor comparte.
         if ip == host.address().octets() {
@@ -310,7 +355,7 @@ fn aplicar_alias_en(iface: &mut Interface, contenedores: &[([u8; 4], u64, String
 /// perder la IP): `set_ipv4_addr` ya limpia todo lo demás.
 fn quitar_alias_contenedores(n: &mut NetStack) {
     let host = ipv4_en_iface(&n.iface).map(|c| c.address().octets()).unwrap_or([0; 4]);
-    let conts: Vec<[u8; 4]> = n.contenedores.iter().map(|(i, _, _)| *i).collect();
+    let conts: Vec<[u8; 4]> = n.redes_contenedor.iter().filter(|r| !r.propio).map(|r| r.ip).collect();
     for ip in conts {
         if ip == host {
             continue;
@@ -420,7 +465,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
             respaldo: false,
             user_tcp: tcp_user::TcpTable::new(),
             user_udp: udp_user::UdpTable::new(),
-            contenedores: Vec::new(),
+            redes_contenedor: Vec::new(),
         })
     });
     // Sólo con enlace usable: una WiFi aún sin autorizar la recibirá en
@@ -1171,6 +1216,7 @@ pub fn poll() {
     };
     TRABAJO_PENDIENTE.store(false, core::sync::atomic::Ordering::Relaxed);
     anotar_sondeo();
+    retirar_redes_extintas(&mut n);
     let NetStack {
         iface,
         sockets,
@@ -1187,7 +1233,8 @@ pub fn poll() {
         dhcp_expires_at,
         respaldo,
         user_tcp,
-        contenedores,
+        user_udp,
+        redes_contenedor,
         ..
     } = &mut *n;
 
@@ -1219,11 +1266,14 @@ pub fn poll() {
         // Alias de contenedor (C5) con la IP ya fijada (lease, rescate o
         // fija): se reaplican si faltan (es idempotente).
         if *configured {
-            aplicar_alias_en(iface, contenedores);
+            aplicar_alias_en(iface, redes_contenedor);
         }
     }
     poll_tcp_services(sockets, echo, ssh, *configured);
     poll_user_tcp(iface, sockets, user_tcp, *configured);
+    // Respuestas que llegaron al NAT de UDP (C7): pasan a la cola del socket
+    // local del contenedor antes de que le pregunte nadie.
+    user_udp.drenar_nat(sockets);
     iface.poll(now(), dev, sockets);
     // Después del último `poll`: lo que quedara por enviar ya salió.
     user_tcp.purgar_cerrados(sockets);
@@ -1251,8 +1301,13 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
     let contenedor = crate::task::current_contenedor();
     // IP propia (C5): el listen va forzado a ella; sin IP propia, todas.
     let bind_ip = crate::task::current_ip();
+    // Red propia (C7): lo que se publica escucha hacia fuera en la IP del
+    // host; el resto queda sólo en la subred virtual (bucle local).
+    let red_propia = crate::task::current_red_propia();
+    let publicados = crate::task::current_publicados();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
+    let iface_ip = ip_interfaz(&n);
     let NetStack {
         sockets,
         user_tcp,
@@ -1284,17 +1339,52 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
     if user_tcp.find_listener(port, contenedor).is_some() {
         return Err(-soso_abi::EADDRINUSE);
     }
+    // Resolución del puerto externo (C7). Con red propia y un mapeo
+    // `publicar=host:dentro`, el listener de smoltcp va a la IP del host y al
+    // puerto de fuera; sin mapeo, sólo existe dentro de la subred virtual
+    // (nada de smoltcp: si escuchara en la IP privada no habría ruta).
+    let puerto_ext = if red_propia {
+        publicados.iter().find(|(_, c)| *c == port).map_or(0, |&(h, _)| h)
+    } else {
+        0
+    };
+    let solo_local = red_propia && puerto_ext == 0;
+    let ext_bind = if puerto_ext != 0 { iface_ip } else { bind_ip };
+    let puerto_escucha = if puerto_ext != 0 { puerto_ext } else { port };
+    let choca = user_tcp.entries.iter().flatten().any(|e| {
+        if !e.loop_listener || e.closed {
+            return false;
+        }
+        let mismo_interno = red_propia && e.red_ip == bind_ip && e.port == port;
+        let mismo_externo = !solo_local
+            && !e.solo_local
+            && (puerto_ext != 0 || e.puerto_ext != 0)
+            && (e.bind_ip == ext_bind || e.bind_ip == [0; 4] || ext_bind == [0; 4])
+            && e.puerto_externo() == puerto_escucha;
+        mismo_interno || mismo_externo
+    });
+    if choca || puerto_ext != 0 && matches!(puerto_ext, ECHO_PORT | ssh::SSH_PORT) {
+        return Err(-soso_abi::EADDRINUSE);
+    }
     let slot = user_tcp
-        .alloc_ip(sockets, tcp_user::TcpRole::Listening, port, None, contenedor, bind_ip)
+        .alloc_ip(sockets, tcp_user::TcpRole::Listening, port, None, contenedor, ext_bind)
         .map_err(|_| -soso_abi::EMFILE)?;
     if let Some(entry) = user_tcp.entries[slot].as_mut() {
         entry.loop_listener = true;
+        entry.puerto_ext = puerto_ext;
+        entry.solo_local = solo_local;
+        entry.red_ip = if red_propia { bind_ip } else { [0; 4] };
         // El accept de userspace es loopback (127.0.0.1); smoltcp listen es
         // opcional. Sin IP (NicDev::Ninguno) puede fallar, y si abortáramos
         // aquí el askd no levantaba nunca en placa sin driver de red.
-        let r = tcp_user::listen_start(sockets, entry);
+        let r = if solo_local || puerto_ext != 0 && iface_ip == [0; 4] {
+            Ok(())
+        } else {
+            tcp_user::listen_start(sockets, entry)
+        };
         crate::klogln!(
-            "tcp: listen puerto {port} slot {slot} smoltcp={}",
+            "tcp: listen puerto {port} slot {slot} ext={puerto_ext} local={} smoltcp={}",
+            if solo_local { "sí" } else { "no" },
             if r.is_ok() { "ok" } else { "no" }
         );
     }
@@ -1305,15 +1395,9 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     if loopback::is_loopback_addr(&remote.addr) {
         return tcp_connect_loopback(remote.port);
     }
-    // IP alias de otro contenedor (C5): se resuelve dentro del kernel por
-    // el bucle local de usuario, con el mismo filtro por contenedor que
-    // 127.x más la etiqueta de la IP destino. Sin esto, un connect a la
-    // IP de otro contenedor saldría por la NIC (o al vacío) aunque el
-    // destino esté en esta misma máquina.
-    if ip_es_alias_contenedor(&remote.addr) {
-        return tcp_connect_alias(remote);
-    }
     let contenedor = crate::task::current_contenedor();
+    let ip_llamante = crate::task::current_ip();
+    let red_llamante = crate::task::current_red_propia();
     // La vigilancia del heap (soso-pf-red) sigue la red de verdad, no el
     // loopback: en un kernel `debug` bajo TCG sus auditorías en cada
     // `net::poll` se comían el tick entero, y tras los connect a 127.0.0.1 de
@@ -1322,6 +1406,32 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     crate::mm::heap::vigilar();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
+    // Destinos que viven **dentro del kernel**: IP alias de un contenedor
+    // (C5), subred propia de uno (C7), la puerta de esa subred (el host) y la
+    // propia IP del host (smoltcp no se entrega a sí mismo). Se resuelven con
+    // el bucle local de usuario, sin sacar un paquete. Todo bajo el mismo
+    // candado: con `try_lock` la búsqueda fallaba cuando `poll` lo tenía y el
+    // `connect` se iba al cable a un destino que no existe (C7).
+    let host_ip = ip_interfaz(&n);
+    retirar_redes_extintas(&mut n);
+    let listener = if let Some(red) = n.redes_contenedor.iter().find(|r| r.ip == remote.addr) {
+        Some(if red.propio {
+            n.user_tcp.find_listener_red(remote.addr, remote.port)
+        } else {
+            n.user_tcp.find_listener_ip(remote.addr, remote.port, false)
+        })
+    } else if host_ip != [0; 4] && remote.addr == host_ip {
+        Some(n.user_tcp.find_listener_ip(remote.addr, remote.port, true))
+    } else if red_llamante && ip_llamante != [0; 4] && remote.addr == gw_de_red(ip_llamante) {
+        Some(n.user_tcp.find_listener(remote.port, 0).map(|slot| (slot, 0)))
+    } else {
+        None
+    };
+    if let Some(listener) = listener {
+        let (slot, destino) = listener.ok_or(-soso_abi::ECONNREFUSED)?;
+        let origen = if ip_llamante == [0; 4] { host_ip } else { ip_llamante };
+        return tcp_connect_a(&mut n, remote, slot, destino, contenedor, origen);
+    }
     let NetStack {
         sockets,
         user_tcp,
@@ -1340,39 +1450,19 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     Ok(slot)
 }
 
-/// ¿`addr` es la IP propia de algún contenedor registrado (C5)?
-fn ip_es_alias_contenedor(addr: &[u8; 4]) -> bool {
-    let Some(net) = NET.get() else { return false };
-    let Some(n) = net.try_lock() else { return false };
-    n.contenedores.iter().any(|(ip, _, _)| ip == addr)
-}
-
-/// Contenedor dueño de la IP `addr` (C5), si consta.
-fn contenedor_de_ip(addr: &[u8; 4]) -> Option<u64> {
-    let net = NET.get()?;
-    let n = net.try_lock()?;
-    n.contenedores.iter().find(|(ip, _, _)| ip == addr).map(|(_, c, _)| *c)
-}
-
-/// `connect` a la IP alias de un contenedor (C5): par loopback de usuario
-/// contra el listener de ese contenedor, sea quien sea el llamante
-/// (host u otro contenedor). La entrega no exige mismo contenedor: la IP
-/// destino ya identifica al dueño, igual que en la red de verdad.
-fn tcp_connect_alias(remote: soso_abi::SockAddr) -> Result<usize, i64> {
-    // La identidad del destino la da quien **escucha** en esa IP:puerto
-    // (`bind_ip` del listener), no la tabla de alias: relanzar dentro del
-    // contenedor crea un semilla nueva que reemplazaría la entrada y el
-    // `connect` dejaría de encontrar a su servidor (C6).
-    if contenedor_de_ip(&remote.addr).is_none() {
-        return Err(-soso_abi::ECONNREFUSED);
+/// Conecta al listener interno ya identificado, con el candado de red tomado.
+fn tcp_connect_a(
+    n: &mut NetStack,
+    remote: soso_abi::SockAddr,
+    listener_slot: usize,
+    cont_destino: u64,
+    cont_origen: u64,
+    origen_ip: [u8; 4],
+) -> Result<usize, i64> {
+    // Reserva ambos slots antes de crear el par para evitar altas parciales.
+    if n.user_tcp.entries.iter().filter(|e| e.is_none()).take(2).count() < 2 {
+        return Err(-soso_abi::EMFILE);
     }
-    let cont_origen = crate::task::current_contenedor();
-    let net = NET.get().ok_or(-soso_abi::EIO)?;
-    let mut n = net.lock();
-    let (listener_slot, cont_destino) = n
-        .user_tcp
-        .find_listener_ip(remote.addr, remote.port)
-        .ok_or(-soso_abi::ECONNREFUSED)?;
     let pair_id = loopback::alloc_pair();
     let client_slot = {
         let NetStack { sockets, user_tcp, .. } = &mut *n;
@@ -1399,22 +1489,23 @@ fn tcp_connect_alias(remote: soso_abi::SockAddr) -> Result<usize, i64> {
             .map_err(|_| -soso_abi::EMFILE)?
     };
     let efimero = tcp_user::puerto_efimero();
-    let origen_ip = crate::task::current_ip();
     let cli_ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(remote.addr)), remote.port);
-    let ser_ep = IpEndpoint::new(
-        IpAddress::Ipv4(Ipv4Address::from(if origen_ip == [0; 4] {
-            ip_interfaz(&n)
-        } else {
-            origen_ip
-        })),
-        efimero,
-    );
+    let ser_ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(origen_ip)), efimero);
+    let listener = n.user_tcp.entries[listener_slot].as_ref().unwrap();
+    let puerto_interno = listener.port;
+    let ip_interna = if listener.red_ip != [0; 4] && remote.addr[0] != 127 {
+        listener.red_ip
+    } else {
+        remote.addr
+    };
     if let Some(e) = n.user_tcp.entries[client_slot].as_mut() {
         e.port = efimero;
+        e.bind_ip = origen_ip;
         e.remote = Some(cli_ep);
     }
     if let Some(e) = n.user_tcp.entries[server_slot].as_mut() {
-        e.port = remote.port;
+        e.port = puerto_interno;
+        e.bind_ip = ip_interna;
         e.remote = Some(ser_ep);
     }
     loopback::register_pending(listener_slot, server_slot);
@@ -1432,48 +1523,8 @@ fn tcp_connect_loopback(port: u16) -> Result<usize, i64> {
         .user_tcp
         .find_listener(port, contenedor)
         .ok_or(-soso_abi::ECONNREFUSED)?;
-    let pair_id = loopback::alloc_pair();
-    let client_slot = {
-        let NetStack { sockets, user_tcp, .. } = &mut *n;
-        user_tcp
-            .alloc_loopback(
-                sockets,
-                tcp_user::TcpRole::Connected,
-                pair_id,
-                loopback::LoopSide::Client,
-                contenedor,
-            )
-            .map_err(|_| -soso_abi::EMFILE)?
-    };
-    let server_slot = {
-        let NetStack { sockets, user_tcp, .. } = &mut *n;
-        user_tcp
-            .alloc_loopback(
-                sockets,
-                tcp_user::TcpRole::Connected,
-                pair_id,
-                loopback::LoopSide::Server,
-                contenedor,
-            )
-            .map_err(|_| -soso_abi::EMFILE)?
-    };
-    // Direcciones del par para `SYS_TCP_ADDRS`: el cliente sale de un puerto
-    // efímero y el servidor es el del listener. El poll ignora las entradas
-    // loopback y `find_listener` sólo mira listeners, así que estos campos no
-    // cambian nada más.
-    let efimero = tcp_user::puerto_efimero();
-    let lo = |p: u16| IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), p);
-    if let Some(e) = n.user_tcp.entries[client_slot].as_mut() {
-        e.port = efimero;
-        e.remote = Some(lo(port));
-    }
-    if let Some(e) = n.user_tcp.entries[server_slot].as_mut() {
-        e.port = port;
-        e.remote = Some(lo(efimero));
-    }
-    loopback::register_pending(listener_slot, server_slot);
-    loopback::bind_client_pid(pair_id, crate::task::current_pid());
-    Ok(client_slot)
+    let local = soso_abi::SockAddr { addr: [127, 0, 0, 1], port, _pad: 0 };
+    tcp_connect_a(&mut n, local, listener_slot, contenedor, contenedor, local.addr)
 }
 
 /// `[local, remota]` de un slot TCP (`SYS_TCP_ADDRS`). Para los sockets de
@@ -1498,7 +1549,9 @@ pub fn tcp_addrs(slot: usize) -> Result<[soso_abi::SockAddr; 2], i64> {
     let cero = soso_abi::SockAddr { addr: [0; 4], port: 0, _pad: 0 };
     if e.loopback {
         let mut local = cero;
-        local.addr = [127, 0, 0, 1];
+        // Un listener de subred propia (C7) se anuncia con su dirección, no
+        // con 127.0.0.1; los del bucle local siguen dando 127.0.0.1.
+        local.addr = if e.bind_ip != [0; 4] { e.bind_ip } else { [127, 0, 0, 1] };
         local.port = e.port;
         return Ok([local, e.remote.map(abi).unwrap_or(cero)]);
     }
@@ -1831,6 +1884,8 @@ pub use ping::ping;
 /// dentro del contenedor esa es «su» IP, aunque la interfaz sea la del
 /// host con alias. El resto (MAC, backend, gateway) es el del host.
 pub fn info() -> soso_abi::NetInfo {
+    let propia = crate::task::current_ip();
+    let red_propia = crate::task::current_red_propia();
     let mut out = soso_abi::NetInfo::default();
     let Some(net) = NET.get() else {
         return out;
@@ -1853,13 +1908,18 @@ pub fn info() -> soso_abi::NetInfo {
         out.prefix_len = v4.prefix_len();
     }
     // IP propia del llamante (C5): si la tiene, es la suya la que se enseña.
-    let propia = crate::task::current_ip();
     if propia != [0; 4] {
         out.addr = propia;
     }
     if let Some(route) = n.iface.routes().get_default_ipv4_route() {
         let IpAddress::Ipv4(gw) = route.via_router;
         out.gateway = gw.octets();
+    }
+    // Red propia (C7): la dirección es suya y la puerta es el kernel en su
+    // mismo /30; el gateway de la NIC no significa nada para él.
+    if red_propia && propia != [0; 4] {
+        out.gateway = gw_de_red(propia);
+        out.prefix_len = 30;
     }
     out
 }
@@ -2181,20 +2241,32 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     // IP propia (C5): un bind a 0.0.0.0 dentro de un contenedor con IP va
     // forzado a esa dirección, como el `listen` de TCP.
     let ip_propia = crate::task::current_ip();
+    let red_propia = crate::task::current_red_propia();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     let propia = ip_interfaz(&n);
-    let alias = n.contenedores.iter().any(|(ip, _, _)| *ip == local.addr);
-    if local.addr != [0; 4] && local.addr[0] != 127 && local.addr != propia && !alias {
-        return Err(-soso_abi::EADDRNOTAVAIL);
+    retirar_redes_extintas(&mut n);
+    let alias = n.redes_contenedor.iter().any(|r| !r.propio && r.ip == local.addr);
+    if local.addr != [0; 4] && local.addr[0] != 127 {
+        let valida = if red_propia {
+            local.addr == ip_propia
+        } else {
+            local.addr == propia || alias
+        };
+        if !valida {
+            return Err(-soso_abi::EADDRNOTAVAIL);
+        }
     }
     let addr_efectiva = if local.addr == [0; 4] && ip_propia != [0; 4] {
         ip_propia
     } else {
         local.addr
     };
+    // Con red propia, un socket sobre su IP no se asoma al cable: sólo vive en
+    // la subred virtual y sale por el NAT de `udp_send_to`.
+    let solo_local = red_propia && addr_efectiva == ip_propia;
     let NetStack { sockets, user_udp, .. } = &mut *n;
-    user_udp.bind(sockets, addr_efectiva, local.port, contenedor)
+    user_udp.bind(sockets, addr_efectiva, local.port, contenedor, solo_local)
 }
 
 /// Un descriptor más apunta a `slot`. Sin candados.
@@ -2246,19 +2318,20 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
     {
         let mut n = net.lock();
         let propia = ip_interfaz(&n);
-        // La puerta por IP alias (C5) se lee antes de desestructurar.
-        let es_alias = n.contenedores.iter().any(|(ip, _, _)| *ip == destino.addr);
-        let cont_destino = n
-            .contenedores
-            .iter()
-            .find(|(ip, _, _)| *ip == destino.addr)
-            .map(|(_, c, _)| *c);
-        let NetStack { sockets, user_udp, .. } = &mut *n;
+        retirar_redes_extintas(&mut n);
+        let red_destino = n.redes_contenedor.iter().find(|r| r.ip == destino.addr);
+        // En una IP alias, el UDP puede corresponder a cualquiera de las
+        // semillas vivas que comparten esa dirección.
+        let destino_privado = red_destino.is_some_and(|r| r.propio);
+        let es_ip_contenedor = red_destino.is_some();
+        let NetStack { sockets, user_udp, redes_contenedor: redes, .. } = &mut *n;
         let e = user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
-        let (handle, ip, puerto, contenedor) = (e.handle, e.ip, e.puerto, e.contenedor);
+        let (handle, ip, puerto, contenedor, red_propia) =
+            (e.handle, e.ip, e.puerto, e.contenedor, e.red_propia);
+        let es_host = propia != [0; 4] && destino.addr == propia;
+        let es_puerta = red_propia && destino.addr == gw_de_red(ip);
         let local = destino.addr[0] == 127
-            || (destino.addr == propia && propia != [0; 4])
-            || es_alias;
+            || es_host || es_puerta || es_ip_contenedor;
         if local {
             if datos.len() > udp_user::MAX_LOCAL {
                 return Err(-soso_abi::EMSGSIZE);
@@ -2279,14 +2352,33 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
                 ip
             };
             let origen = soso_abi::SockAddr { addr: origen_ip, port: puerto, _pad: 0 };
-            // Hacia la IP alias de otro contenedor (C5) la entrega no exige
-            // mismo contenedor: la IP destino ya identifica al dueño. Al
-            // resto de destinos locales manda el filtro de C3.
-            let cont_entrega = cont_destino.unwrap_or(contenedor);
-            user_udp.entregar(destino, origen, datos, cont_entrega);
+            // Hacia la IP alias (C5) o la subred propia (C7) de otro
+            // contenedor la entrega no exige mismo contenedor: la IP destino
+            // ya identifica al dueño. Al resto manda el filtro de C3.
+            let acepta = |dueño, ligada: [u8; 4], privada| {
+                if destino_privado {
+                    return privada && ligada == destino.addr;
+                }
+                if es_ip_contenedor {
+                    return ligada == destino.addr
+                        && redes.iter().any(|r| r.ip == destino.addr && r.semilla == dueño);
+                }
+                let cont_entrega = if es_puerta || red_propia && es_host { 0 } else { contenedor };
+                dueño == cont_entrega
+                    && (ligada == [0; 4] || ligada == destino.addr
+                        || destino.addr[0] == 127 && ligada[0] == 127)
+            };
+            user_udp.entregar(destino.port, origen, datos, acepta);
             return Ok(datos.len() as u64);
         }
-        let Some(h) = handle else { return Err(-soso_abi::ENETUNREACH) };
+        // Sin handle de smoltcp: 127.x, o la IP de una subred propia (C7).
+        // Fuera de un contenedor con red propia no hay por dónde salir; dentro,
+        // el primer envío crea el socket NAT del host.
+        let h = match handle {
+            Some(h) => h,
+            None if red_propia => user_udp.asegurar_nat(sockets, slot)?,
+            None => return Err(-soso_abi::ENETUNREACH),
+        };
         if datos.len() > udp_user::MAX_RED {
             return Err(-soso_abi::EMSGSIZE);
         }

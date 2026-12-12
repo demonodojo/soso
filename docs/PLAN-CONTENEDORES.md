@@ -1,6 +1,6 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-10): **C0, C1, C2 y C3 implementadas y aceptadas en invitado** (raíz por proceso, topes de memoria/CPU, vista de PIDs, ciclo de vida, capas de solo lectura con copy-up/whiteouts y bucle local propio por contenedor, en el kernel; `crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`). El nombre del producto es **socker**
+Estado (2026-12-12): **C0–C8 implementadas y aceptadas en invitado** (raíz por proceso, topes de memoria/CPU/disco, vista de PIDs, ciclo de vida, capas de solo lectura con copy-up/whiteouts, bucle local propio, IP alias y nombre por contenedor, y subred virtual propia con salida NAT y puertos publicados, y liberación de direcciones y nombres; en el kernel; `crates/socker-core`, `/bin/socker`, pasos `socker: …` de `cargo xtask test`). El nombre del producto es **socker**
 (antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
@@ -50,7 +50,7 @@ Lo que ya está y se reutiliza tal cual:
 | Sin tope de memoria ni cuota de CPU | `AddrSpace` gana contador `paginas`; el tope vive por `Process`/grupo. CPU: ventana 1000 ms, el planificador salta al que agota su presupuesto | **C1 hecha** |
 | PIDs globales | `Process.contenedor` + `pid_vista`; `getpid`, `waitpid`, `kill`, `pslist` y `SYS_TCP_PEER_PID` traducen vista↔real; fuera del contenedor → `ESRCH` | **C1 hecha** |
 | Sin tabla de montajes ni capas | `kernel/src/fs.rs` monta un sosofs (raíz) y un sosomfs (`/models`) fijos; `vfs.rs` los enruta por bit alto del inodo; las capas viven en `kernel/src/task/capas.rs` y son por proceso | **C2 hecha** |
-| Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; NIC compartida y una sola `Interface`, pero el bucle local va etiquetado (C3) y con `--ip` el contenedor tiene IP propia como alias en la misma subred (C5) | **C3 + C5 hechas**; NIC/subred propias fuera de alcance (§7) |
+| Pila de red única | `kernel/src/net/mod.rs:108`: `static NET: Once<Mutex<NetStack>>`; NIC compartida y una sola `Interface`, pero el bucle local va etiquetado (C3), con `--ip` el contenedor tiene una IP alias en la misma subred (C5) y con `--red propia` una subred virtual suya fuera de la LAN, con NAT de salida y puertos publicados (C7) | **C3 + C5 + C7 hechas**; NIC propia (segunda `Interface`) fuera de alcance (§7) |
 | Sin uid/gid, capabilities ni seccomp | monousuario | Fuera de alcance (§7) |
 | Sin cuota de disco | el árbol del contenedor vive en el mismo sosofs que el sistema | **C4 hecha**: `--disco MiB`, `ENOSPC` duro en el kernel |
 
@@ -429,6 +429,18 @@ Paso `socker: nombre` (`socker-prueba redext-nombre`/`resuelve`):
 - Los pasos anteriores (raíz, memoria, CPU, capas, red C3, disco C4,
   redext C5) siguen en verde.
 
+**C7 — invitado ✅ (2026-12-12)**
+
+| Comando | Resultado | Evidencia |
+|---|---|---|
+| `cargo test -p socker-core` | 0, 10 pruebas | `target/socker-c7-host.log` |
+| `cargo xtask test -- --guest sys --only socker` | 0, 12 pasos de socker. C7 comprobó la subred /30, las conexiones internas y a puertos publicados, UDP local y eco TCP/UDP desde el contenedor a un servicio fuera de la VM | `target/socker-c7-qemu.log` |
+| `python3 target/socker-c7-entrada.py` | 0, eco desde el host por el puerto publicado y rechazo por el puerto interno. QEMU con reenvío TCP de slirp | `target/socker-c7-entrada.log` |
+
+Pruebas con QEMU/KVM, UEFI y virtio-net. Base `daa8514a9`. SHA-256 del
+diff de código y pruebas
+`06a3494ce4fe0cf56ccfe248320196d3ba05db0ca410d35194d5bd1a1de71a74`.
+
 ### C5 — IP propia por contenedor ✅ hecha (2026-12-10)
 
 Objetivo: que dos contenedores puedan escuchar el **mismo puerto hacia
@@ -443,14 +455,10 @@ fuera** a la vez, cada uno en su dirección. Aceptada en QEMU
    `disco=` en el bloque de raíz; `sys_spawn_io` la separa con
    `parsear_ip_bloque`.
 2. **Kernel: alias en la única `Interface`.** `Process.ip_contenedor`
-   heredable como `mem`/`cpu`/`disco`. Al nacer la semilla,
-   `registrar_ip_contenedor(ip, pid)` anota la IP en `NetStack.contenedores`
-   y `aplicar_alias_contenedores` la añade como `IpCidr` con el prefijo de
-   la IP del host (la de QEMU es /24). Si la pila no tiene IP aún, queda
-   anotada y `poll` la reaplica al configurarse (lease DHCP, estática o
-   el fallback de QEMU); `rehacer_interfaz` la quita y reaplica. La lista
-   no se purga al morir el proceso: `rm` no quita el alias, solo el
-   `listen` desaparece con el socket.
+   se hereda. Al nacer la semilla, el kernel registra la IP y añade un
+   `IpCidr` con el prefijo del sistema. Si la interfaz espera una IP,
+   `poll` aplica los alias al configurarse por DHCP, dirección estática
+   o fallback de QEMU. C8 define cuándo se retira cada alias.
 3. **Bind forzado.** Dentro de un contenedor con IP propia, `listen` y
    `bind` ligan a esa dirección (aunque pidan 0.0.0.0): TCP con
    `UserTcp.bind_ip`/`alloc_ip`/`endpoint_escucha` (el `ip` que se pasa a
@@ -462,10 +470,9 @@ fuera** a la vez, cada uno en su dirección. Aceptada en QEMU
    UDP entrega por alias en `udp_send_to` (`cont_destino` desde la tabla)
    con el origen etiquetado por `ip_de_contenedor`. `netinfo` devuelve la
    IP del llamante si tiene IP propia.
-5. **Lo que NO cambia.** Una sola `Interface`, un solo DHCP y una sola
-   tabla de sockets smoltcp: la IP alias es una segunda dirección en la
-   misma subred, no una red propia. Sin `--ip`, todo es como C3. El alias
-   no se quita al morir el contenedor (ver §8).
+5. El alias usa la subred del sistema, con una sola `Interface`, un
+   solo DHCP y una sola tabla de sockets smoltcp. El modo predeterminado
+   usa el bucle local de C3.
 
 ### C6 — nombre de contenedor resoluble ✅ hecha (2026-12-10)
 
@@ -478,26 +485,80 @@ otro contenedor y desde el host, sin saber su dirección. Aceptada en QEMU
    IP propia (sin IP no hay dirección que resolver). `sys_spawn_io` la
    separa con `nombre_valido_bloque` (mismo criterio que
    `socker_core::nombre_valido`). Sin registro nuevo.
-2. **Kernel.** `Process.nombre_contenedor: String` heredable como
-   `ip_contenedor` (con raíz nueva manda el pedido y si no, el del
-   padre; hilos heredan). Al nacer la semilla,
-   `registrar_ip_contenedor(ip, cont, nombre)` guarda `(ip, cont,
-   nombre)` en `NetStack.contenedores`: una IP y un nombre apuntan a un
-   solo contenedor (el registro nuevo reemplaza al anterior en ambos
-   sentidos). `ip_de_nombre_contenedor` consulta con `try_lock`.
+2. **Kernel.** `Process.nombre_contenedor` se hereda junto con la IP.
+   El registro de red asocia el nombre a la IP mientras haya procesos
+   vivos, según C8.
 3. **Resolver local.** `dns::resolve_hostname` responde desde esa tabla
    **antes** de consultar el DNS externo (y después de IPv4 literal). Un
    nombre sin contenedor registrado no se responde en local: sigue el
    camino DNS normal. Sólo resuelven contenedores **con IP propia**:
    sin `--ip` no hay entrada que registrar.
-4. **Alcance TCP por la IP alias (corrección C6).** `tcp_connect_alias`
-   busca al listener por su `bind_ip` (`find_listener_ip`) y toma el
-   contenedor **del que escucha**, no el de la tabla. Motivo: relanzar
-   dentro del contenedor crea una semilla nueva (otro id) que reemplaza
-   la entrada de la tabla; con el id de la tabla, el siguiente `connect`
-   a la IP alias daba `ECONNREFUSED` aunque el servidor seguía ahí. La
-   tabla queda para existencia del alias (y para UDP, que entrega por
-   `cont_destino` desde ella) y para el nombre.
+4. **Alcance TCP por la IP alias.** `find_listener_ip` busca al
+   listener por `bind_ip`. Así, otro `socker run` con la misma red puede
+   alcanzarlo aunque su vista de PIDs tenga otro identificador.
+
+### C7 — subred virtual por contenedor ✅ hecha (2026-12-12)
+
+`--red propia` asigna una IPv4 y una puerta de enlace en una subred /30.
+Desde soso se llega a los servicios del contenedor por su nombre o su
+dirección privada. Desde la LAN se entra por los puertos TCP publicados
+en la IP del sistema con `--publicar HOST:CONT`.
+
+1. El manifiesto `SOCKER v3` guarda `red=propia` y los mapeos
+   `publicar=HOST:CONT`, con puertos únicos en ambos extremos. La lectura
+   y escritura de v1/v2 sigue disponible para la configuración anterior.
+   `--red compartida` elimina los mapeos. El cliente rechaza publicar en
+   red compartida o combinar `--red propia` con `--ip`.
+2. `socker_core::ip_de_red` deriva una IPv4 privada del nombre con FNV-1a.
+   El cliente la envía junto con `red=propia` en el bloque de raíz de
+   `SYS_SPAWN_IO`. `NetStack.redes_contenedor` registra la subred para resolución y
+   entrega en el kernel. Las colisiones entre nombres se rechazan con
+   `EADDRINUSE`.
+3. TCP busca los listeners privados por dirección y puerto interno. UDP
+   entrega por la IP a la que se ligó el socket. En ambos casos se puede
+   alcanzar un servidor lanzado por una ejecución anterior de `socker run`
+   sobre el mismo contenedor.
+4. Los listeners publicados usan la IP del sistema en smoltcp. El kernel
+   comprueba conflictos de puertos y vuelve a ligar la escucha si cambia
+   la dirección de la interfaz. Los listeners privados usan la entrega
+   interna.
+5. TCP de salida usa la IP del sistema. UDP de salida crea un socket con
+   un puerto efímero en esa misma IP y entrega las respuestas al socket
+   privado. La interfaz física y DHCP se comparten.
+
+### C8 — ciclo de vida de las direcciones ✅ hecha (2026-12-12)
+
+La IP y el nombre pertenecen a los procesos vivos del contenedor. Al salir
+la última semilla o descendiente se libera el registro. En C5 se retira
+también el alias de la interfaz. Otro contenedor puede reclamar esa
+dirección desde ese momento. Varios lanzamientos del mismo contenedor
+comparten dirección y nombre mientras quede alguna semilla viva.
+
+Cada semilla mantiene una referencia fuerte que heredan sus hijos e hilos.
+La tabla de red conserva una referencia débil y retira las entradas vencidas
+en el sondeo y al acceder a ellas. La salida normal y la terminación por señal
+sueltan la referencia aunque el proceso quede zombi. Cada alta comprueba que
+el nombre y la IP estén libres o pertenezcan a la misma red.
+
+Si una ejecución en primer plano coincide con un proceso anterior registrado,
+`socker` conserva el PID anterior para que el grupo siga accesible mediante
+`socker parar`. La prueba del ciclo de vida cubre el alias C5 hasta la salida
+de un huérfano y dos redes C7 cuyos nombres producen el mismo hash.
+
+Verificación del 2026-12-12 con QEMU/KVM, UEFI y virtio-net. Base
+`daa8514a9` con C7 en la copia de trabajo. SHA-256 del diff de código y pruebas
+`0a9dfc0bc51bea2e39b48b1ecdecf18cbba482e587c7584991dbbc1177e7b14b`.
+
+| Comando | Resultado | Evidencia |
+|---|---|---|
+| `cargo test -p socker-core` | 0, 10 pruebas | `target/socker-c8-host.log` |
+| `cargo xtask test -- --guest sys --only socker` | 0, 13 pasos de socker, incluido el ciclo de vida de red | `target/socker-c8-qemu.log` |
+| `SOSO_QEMU_SMP=4 cargo xtask test -- --guest sys --only 'ciclo de vida de red'` | 0, C8 con cuatro vCPU | `target/socker-c8-qemu-smp4.log` |
+| `python3 target/socker-c7-entrada.py` | 0, eco TCP por el puerto publicado desde fuera de QEMU y rechazo por el puerto interno | `target/socker-c8-entrada.log` |
+
+La primera pasada detectó que un `run` en primer plano reemplazaba el
+PID registrado del grupo anterior. La corrección conserva el PID vivo y
+la prueba final verifica que `socker parar` libera la subred.
 
 ## 7. Fuera de alcance
 
@@ -506,7 +567,7 @@ Se listan para no prometerlas por omisión:
 | Cosa | Por qué | Condición para retomarla |
 |---|---|---|
 | Imágenes Linux / OCI | ABI propio; haría falta traducción de syscalls o un Linux bajo `lxdde` | Que se decida priorizar compatibilidad sobre nativo |
-| Red propia completa (NIC por contenedor, subred propia) | una sola `Interface` smoltcp y un solo DHCP; C5 da IP propia como alias en la misma subred | Necesidad real de aislamiento de red total (otra subred, rutas propias): exigiría una segunda `Interface` de smoltcp o NAT |
+| NIC virtual por contenedor, rutas configurables y publicación UDP | C7 usa subredes virtuales, salida NAT y publicación TCP sobre la interfaz compartida | Priorizar esos requisitos de red en una fase posterior |
 | Usuarios, capabilities, seccomp | soso es monousuario | Que existan cuentas de usuario |
 | Aislamiento de GPU | `SYS_GPU_*` opera el único dispositivo | Que haya más de una GPU o reparto de VRAM por proceso (ver [`PLAN-VRAM-16G-ROG.md`](PLAN-VRAM-16G-ROG.md)) |
 | Aislamiento de SHM y FB | `SYS_SHM_*` y `SYS_FB_*` son globales por diseño | No es un objetivo a corto plazo: compartir pantalla es lo que se quiere |
@@ -580,7 +641,9 @@ Se listan para no prometerlas por omisión:
    línea `nombre=` en el bloque de raíz, `Process.nombre_contenedor`
    heredable, `(ip, cont, nombre)` en `NetStack` y `resolve_hostname`
    respondiendo en local antes que al DNS externo; `tcp_connect_alias`
-   busca al listener por su `bind_ip`. Siguiente: decidir si se sigue con
-   red propia completa (§7) o se cierra socker aquí.
-9. Actualizar la skill `soso-architecture` con lo que sea operativo (dónde se
-   aplica la raíz, qué no se prefija, topes y vista de PIDs) al cerrar cada fase.
+   busca al listener por su `bind_ip`.
+9. ~~C7 (subred virtual, salida TCP/UDP y publicación TCP)~~ ✅ hecha y
+   aceptada en invitado (2026-12-12). Manual y skill de arquitectura
+   actualizados.
+10. ~~C8 (ciclo de vida de las direcciones)~~ ✅ hecha y aceptada en
+    invitado (2026-12-12). C0–C8 completadas.

@@ -71,6 +71,17 @@ pub struct UserTcp {
     /// contenedor dueño si la tiene, o 0.0.0.0 (todas). En `poll_entry`
     /// se usa igual para rearmar la escucha.
     pub bind_ip: [u8; 4],
+    /// Puerto externo cuando no coincide con `port` (C7): un contenedor con
+    /// red propia escucha dentro en `port` y publica `host:puerto` fuera. 0 =
+    /// el mismo `port`.
+    pub puerto_ext: u16,
+    /// IP de la subred propia del contenedor del listener (C7, 0 = ninguna).
+    /// El `connect` a esa dirección encuentra al dueño sin depender del id de
+    /// contenedor, que cambia en cada `socker run`.
+    pub red_ip: [u8; 4],
+    /// El listener no tiene socket de smoltcp: sólo existe en la subred
+    /// virtual del contenedor (C7). `poll_entry` no lo rearma.
+    pub solo_local: bool,
     /// Contenedor dueño (socker C3): 0 = el sistema. El bucle local es de
     /// cada contenedor: `find_listener` sólo empareja dentro del mismo.
     pub contenedor: u64,
@@ -86,6 +97,14 @@ pub struct UserTcp {
     pub loop_side: super::loopback::LoopSide,
     /// Listener loopback: no pasa a Connected al aceptar.
     pub loop_listener: bool,
+}
+
+impl UserTcp {
+    /// Puerto externo de una entrada (C7): `puerto_ext` si lo publica, o el
+    /// propio `port`.
+    pub fn puerto_externo(&self) -> u16 {
+        if self.puerto_ext != 0 { self.puerto_ext } else { self.port }
+    }
 }
 
 pub struct TcpTable {
@@ -136,6 +155,9 @@ impl TcpTable {
             role,
             port,
             bind_ip,
+            puerto_ext: 0,
+            red_ip: [0; 4],
+            solo_local: false,
             contenedor,
             remote,
             closed: false,
@@ -169,6 +191,9 @@ impl TcpTable {
             role,
             port: 0,
             bind_ip: [0; 4],
+            puerto_ext: 0,
+            red_ip: [0; 4],
+            solo_local: false,
             contenedor,
             remote: None,
             closed: false,
@@ -257,22 +282,43 @@ impl TcpTable {
     /// propia guarda esa IP en `bind_ip`, así que el destino por dirección
     /// encuentra a su dueño sin depender del id de contenedor guardado en
     /// la tabla de alias (que un relanzamiento posterior reemplazaría).
-    /// Acepta también el listener en 0.0.0.0 de ese puerto como respaldo.
-    pub fn find_listener_ip(&self, ip: [u8; 4], port: u16) -> Option<(usize, u64)> {
+    /// En la IP del host también se admite su listener en 0.0.0.0.
+    pub fn find_listener_ip(
+        &self,
+        ip: [u8; 4],
+        port: u16,
+        es_host: bool,
+    ) -> Option<(usize, u64)> {
         let mut respaldo: Option<(usize, u64)> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let Some(e) = e.as_ref() else { continue };
-            if e.role != TcpRole::Listening || e.port != port || e.closed {
+            if !e.loop_listener || e.closed || e.solo_local {
+                continue;
+            }
+            // El puerto externo: el de dentro, o el publicado (C7).
+            if e.puerto_externo() != port {
                 continue;
             }
             if e.bind_ip == ip {
                 return Some((i, e.contenedor));
             }
-            if e.bind_ip == [0; 4] && respaldo.is_none() {
+            if es_host && e.contenedor == 0 && e.bind_ip == [0; 4] && respaldo.is_none() {
                 respaldo = Some((i, e.contenedor));
             }
         }
         respaldo
+    }
+
+    /// Listener de la subred propia de `ip` en el puerto de **dentro** (C7),
+    /// aunque además esté publicado en la IP del host. Así un contenedor
+    /// alcanza a su servidor por su dirección sin que importe que el `socker
+    /// run` de ahora tenga otro id de contenedor que el de antes.
+    pub fn find_listener_red(&self, ip: [u8; 4], port: u16) -> Option<(usize, u64)> {
+        self.entries.iter().enumerate().find_map(|(i, e)| {
+            let e = e.as_ref()?;
+            (e.loop_listener && !e.closed && e.red_ip == ip && e.port == port)
+                .then_some((i, e.contenedor))
+        })
     }
 }
 
@@ -321,6 +367,9 @@ pub fn ceder_establecida(
         role: TcpRole::Connected,
         port,
         bind_ip: [0; 4],
+        puerto_ext: 0,
+        red_ip: [0; 4],
+        solo_local: false,
         // Hereda el contenedor del listener (es su misma escucha).
         contenedor,
         remote,
@@ -353,24 +402,20 @@ pub fn listen_start(
 ) -> Result<(), ()> {
     let s = sockets.get_mut::<tcp::Socket>(entry.handle);
     if !s.is_open() {
-        // Con IP propia (C5) el listen va a esa dirección: dos contenedores
-        // pueden escuchar el mismo puerto en IPs distintas a la vez.
-        let ep = if entry.bind_ip == [0; 4] {
-            IpListenEndpoint::from(entry.port)
-        } else {
-            IpListenEndpoint::from((IpAddress::Ipv4(Ipv4Address::from(entry.bind_ip)), entry.port))
-        };
-        s.listen(ep).map_err(|_| ())?;
+        s.listen(endpoint_escucha(entry)).map_err(|_| ())?;
     }
     Ok(())
 }
 
-/// Endpoint de escucha de una entrada: su `bind_ip` (C5) o todas.
+/// Endpoint de escucha de una entrada: su `bind_ip` (C5, o la del host en un
+/// puerto publicado de C7) y el puerto externo (`puerto_ext`, C7), que sin
+/// publicar es el propio `port`.
 fn endpoint_escucha(entry: &UserTcp) -> IpListenEndpoint {
+    let puerto = entry.puerto_externo();
     if entry.bind_ip == [0; 4] {
-        IpListenEndpoint::from(entry.port)
+        IpListenEndpoint::from(puerto)
     } else {
-        IpListenEndpoint::from((IpAddress::Ipv4(Ipv4Address::from(entry.bind_ip)), entry.port))
+        IpListenEndpoint::from((IpAddress::Ipv4(Ipv4Address::from(entry.bind_ip)), puerto))
     }
 }
 
@@ -525,7 +570,7 @@ pub fn poll_entry(
     entry: &mut UserTcp,
     configured: bool,
 ) {
-    if entry.closed || entry.loopback {
+    if entry.closed || entry.loopback || entry.solo_local {
         return;
     }
     if !configured {
@@ -534,6 +579,18 @@ pub fn poll_entry(
     match entry.role {
         TcpRole::Listening => {
             let s = sockets.get_mut::<tcp::Socket>(entry.handle);
+            if entry.puerto_ext != 0 {
+                let Some(smoltcp::wire::IpCidr::Ipv4(cidr)) = iface.ip_addrs().first().copied() else {
+                    return;
+                };
+                let ip = cidr.address().octets();
+                if entry.bind_ip != ip {
+                    if s.state() == tcp::State::Listen {
+                        s.abort();
+                    }
+                    entry.bind_ip = ip;
+                }
+            }
             if !s.is_open() {
                 let _ = s.listen(endpoint_escucha(entry));
             } else if s.state() == tcp::State::Established {

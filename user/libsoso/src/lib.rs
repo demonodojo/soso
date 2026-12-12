@@ -346,6 +346,7 @@ pub fn errno_str(e: i64) -> &'static str {
         x if x == abi::ENOTSUP => "no soportado",
         x if x == abi::ETIMEDOUT => "timeout",
         x if x == abi::ENOTCONN => "sin red",
+        x if x == abi::EADDRINUSE => "dirección en uso",
         // Escribir en una tubería cuyo lector cerró. Faltaba en esta tabla, y
         // sin el nombre la sonda de T33 informaba «error desconocido» de algo
         // que soso hace **bien**: devolver EPIPE en vez de matar al escritor.

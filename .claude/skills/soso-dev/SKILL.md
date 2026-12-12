@@ -62,6 +62,7 @@ Estado y matriz hardware: [`docs/ESTADO.md`](../../docs/ESTADO.md), [`docs/HW-MA
 | `cargo xtask mkfs` | Force-regenerate sosofs data image from `rootfs/` |
 | `cargo xtask test` | Full integration: sosofs, boot, TCP, SSH, soso-llm, halt |
 | `cargo xtask sal-build` | Compila el escritorio y las utilidades Sal con la **versión publicada** de `config/sal-version` (la baja a `target/sal/v<X.Y.Z>/`: compilador Linux, `runtime/`+`std/` de la etiqueta, compilador nativo del paquete `sal`). Nunca usa `../sal`; `SOSO_SAL_SOURCE=<checkout>` es el modo desarrollo de Sal. Subir de versión = cambiar `config/sal-version` |
+| `cargo xtask test -- --guest sys --only socker` | Pruebas de contenedores en QEMU. El paso `socker: ciclo de vida de red` comprueba la retirada y reutilización de alias y subredes. |
 | `cargo xtask test-sal` | Banco offline Sal en QEMU aislado: compilar desde fuentes, ejecutar y recompilar. Guía y estado en `docs/PLAN-SAL.md` |
 | `cargo xtask bench-llm` | Medir tok/s decode (modelo `bench`, SMP configurable) |
 | `cargo xtask package-usb` | Artefactos clásicos (UEFI + data + models separados) |

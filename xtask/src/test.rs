@@ -1029,6 +1029,16 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_nombre(key, port)
             });
         });
+        filter.if_step(sid, "socker: red propia", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: red propia", || {
+                ssh_socker_redpropia(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: ciclo de vida de red", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: ciclo de vida de red", || {
+                ssh_socker_vida_red(key, port)
+            });
+        });
         filter.if_step(sid, "opencode-sal: instalar y --version", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "opencode-sal: instalar y --version", || {
                 ssh_opencode_sal(key, port)
@@ -3542,7 +3552,7 @@ fn ssh_socker_redext(key: &Path, ssh_port: u16) -> Result<(), String> {
     // Dos servidores `redext` en -d a la vez en el mismo puerto con IPs
     // distintas (si el segundo `listen` colisionara, su log diría
     // REDEXT_FALLO); eco desde el host a .16 y cruzado .16→.17; al final,
-    // sin servidor, conectar a .17 da RECHAZADO y nunca un tercer eco.
+    // El ciclo de vida de la dirección se prueba aparte (C8).
     let guion = "\
 socker rm --forzar redextuno
 socker rm --forzar redextdos
@@ -3554,7 +3564,6 @@ socker run redextuno -- socker-prueba redext-conecta 10.0.2.17
 socker-prueba espera 2
 socker logs redextuno
 socker logs redextdos
-socker run redextuno -- socker-prueba redext-conecta 10.0.2.17
 socker rm --forzar redextuno
 socker rm --forzar redextdos
 echo REDEXT_PASO_OK
@@ -3565,15 +3574,13 @@ exit
     for m in [
         "REDEXT netinfo-rc=0 addr=10.0.2.16",
         "REDEXT netinfo-rc=0 addr=10.0.2.17",
-        "REDEXTCONECTA_RECHAZADO",
         "REDEXT_PASO_OK",
     ] {
         if cuenta(m) == 0 {
             return Err(format!("socker-redext: falta «{m}»; stdout: {texto:?}"));
         }
     }
-    // Exactamente dos ecos de cliente (host→.16 y redextuno→.17): un
-    // tercero sería el connect final, que no tiene servidor.
+    // Exactamente dos ecos de cliente (host→.16 y redextuno→.17).
     if cuenta("REDEXTCONECTA_OK") != 2 {
         return Err(format!(
             "socker-redext: ecos inesperados ({}) ; stdout: {texto:?}",
@@ -3637,6 +3644,176 @@ exit
     }
     if texto.contains("REDEXTNOMBRE_FALLO") || texto.contains("REDEXT_FALLO") {
         return Err(format!("socker-nombre: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// `socker red propia` (C7): subred virtual por contenedor, sin alias en la
+/// interfaz, con entrega interna y puertos publicados.
+///
+/// - Dos contenedores con `--red propia` escuchan el **mismo puerto de
+///   dentro** (18502) a la vez, cada uno en su subred; `netinfo` dentro da
+///   una dirección 10/8 con la puerta en su mismo /30.
+/// - Cada uno se conecta a su propia dirección (entrega interna) y hace eco
+///   (`REDPROPIA_OK`).
+/// - Un `socker run` nuevo sobre el mismo contenedor alcanza su listener por
+///   la subred (`CONECTAPROPIA_OK`): la dirección sale del nombre, no del pid.
+/// - El host entra por los puertos publicados 18601/18602
+///   (`CONECTAHOST_OK`), y **no** por el puerto de dentro en la IP del host
+///   (`CONECTAHOST_RECHAZADO`).
+/// - El tráfico TCP y UDP alcanza servicios de eco fuera de QEMU.
+fn ssh_socker_redpropia(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let tcp_port = tcp.local_addr().map_err(|e| e.to_string())?.port();
+    let udp_port = udp.local_addr().map_err(|e| e.to_string())?.port();
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+    udp.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+    let eco = std::thread::spawn(move || -> std::io::Result<()> {
+        let limite = std::time::Instant::now() + Duration::from_secs(120);
+        let mut cliente = loop {
+            match tcp.accept() {
+                Ok((cliente, _)) => break cliente,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < limite =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        cliente.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut mensaje = [0; 10];
+        cliente.read_exact(&mut mensaje)?;
+        cliente.write_all(&mensaje)?;
+        let (n, remitente) = udp.recv_from(&mut mensaje)?;
+        udp.send_to(&mensaje[..n], remitente)?;
+        Ok(())
+    });
+    let guion = format!("\
+socker rm --forzar propuno
+socker rm --forzar propdos
+socker run -d --red propia --publicar 18601:18502 propuno -- socker-prueba redpropia
+socker run -d --red propia --publicar 18602:18502 propdos -- socker-prueba redpropia
+socker-prueba espera 2
+socker run propuno -- socker-prueba conecta-propia 18502
+socker run propuno -- socker-prueba udp-propia
+socker run propuno -- socker-prueba tcp-externo {tcp_port}
+socker run propuno -- socker-prueba udp-propia {udp_port}
+socker-prueba conecta-host 18601
+socker-prueba conecta-host 18602
+socker-prueba conecta-host-rechaza 18502
+socker-prueba espera 2
+socker logs propuno
+socker logs propdos
+socker rm --forzar propuno
+socker rm --forzar propdos
+echo REDPROPIA_PASO_OK
+exit
+");
+    let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(300))?;
+    let cuenta = |m: &str| texto.lines().filter(|l| l.trim() == m).count();
+    for m in [
+        "REDPROPIA_OK",
+        "CONECTAPROPIA_OK",
+        "TCPEXTERNO_OK",
+        "CONECTAHOST_OK puerto=18601",
+        "CONECTAHOST_OK puerto=18602",
+        "CONECTAHOST_RECHAZADO puerto=18502",
+        "REDPROPIA_PASO_OK",
+    ] {
+        if cuenta(m) == 0 {
+            return Err(format!("socker-redpropia: falta «{m}»; stdout: {texto:?}"));
+        }
+    }
+    if cuenta("UDPPROPIA_OK") != 2 {
+        return Err(format!("socker-redpropia: UDP local o salida NAT falló; stdout: {texto:?}"));
+    }
+    eco.join().map_err(|_| "pánico en el eco del host")?
+        .map_err(|e| format!("eco del host: {e}"))?;
+    // Tres conexiones extra en total: propuno recibe la interna y la
+    // publicada, propdos sólo la publicada; su netinfo dio 10/8 con /30.
+    let extra = texto
+        .lines()
+        .filter(|l| l.trim().starts_with("REDPROPIA_EXTRA_OK"))
+        .count();
+    if extra != 3 {
+        return Err(format!(
+            "socker-redpropia: faltan conexiones aceptadas ({extra}); stdout: {texto:?}"
+        ));
+    }
+    let subred = texto.lines().filter(|l| l.contains("prefijo=30")).count();
+    let addr10 = texto.lines().filter(|l| l.contains("addr=10.")).count();
+    if subred < 2 || addr10 < 2 {
+        return Err(format!(
+            "socker-redpropia: netinfo sin subred propia; stdout: {texto:?}"
+        ));
+    }
+    if texto.contains("REDPROPIA_FALLO")
+        || texto.contains("UDPPROPIA_FALLO")
+        || texto.contains("CONECTAPROPIA_FALLO")
+        || texto.contains("CONECTAHOST_FALLO")
+    {
+        return Err(format!("socker-redpropia: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// C8: los nombres y direcciones siguen a procesos vivos, incluidos hijos
+/// huérfanos y lanzamientos simultáneos. Prueba alias C5 y colisión C7.
+fn ssh_socker_vida_red(key: &Path, ssh_port: u16) -> Result<(), String> {
+    // Estas dos subredes de C7 producen 10.198.129.2 con el hash del nombre.
+    let guion = "\
+socker rm --forzar vidalias
+socker rm --forzar vidreuse
+socker rm --forzar vidared2681
+socker rm --forzar vidared3400
+socker run --ip 10.0.2.18 vidalias -- socker-prueba red-huerfano 9
+socker-prueba resuelve vidalias
+socker run --ip 10.0.2.18 vidreuse -- echo VIDA_ALIAS_INDEBIDO || echo VIDA_ALIAS_OCUPADO
+socker run vidalias -- echo VIDA_OTRA_SEMILLA
+socker-prueba resuelve vidalias
+socker-prueba redext-conecta 10.0.2.18
+socker-prueba espera 10
+socker-prueba alias-retirado 10.0.2.18
+socker run vidreuse -- socker-prueba resuelve vidreuse
+socker-prueba resuelve vidalias || echo VIDA_ALIAS_SIN_DNS
+socker run -d --red propia vidared2681 -- socker-prueba espera 60
+socker run --red propia vidared3400 -- echo VIDA_PROPIA_INDEBIDA || echo VIDA_PROPIA_OCUPADA
+socker run vidared2681 -- echo VIDA_PROPIA_OTRA_SEMILLA
+socker-prueba resuelve vidared2681
+socker parar --forzar vidared2681
+socker run vidared3400 -- socker-prueba resuelve vidared3400
+socker-prueba resuelve vidared2681 || echo VIDA_PROPIA_SIN_DNS
+socker rm --forzar vidalias
+socker rm --forzar vidreuse
+socker rm --forzar vidared2681
+socker rm --forzar vidared3400
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(300))?;
+    let cuenta = |m: &str| texto.lines().filter(|l| l.trim() == m).count();
+    for (marca, esperado) in [
+        ("VIDARED_DESCENDIENTE_OK", 1),
+        ("RESUELVE nombre=vidalias rc=0 ip=10.0.2.18", 2),
+        ("socker: no se pudo lanzar echo: dirección en uso", 2),
+        ("VIDA_ALIAS_INDEBIDO", 0),
+        ("VIDA_ALIAS_OCUPADO", 1),
+        ("VIDA_OTRA_SEMILLA", 1),
+        ("REDEXTCONECTA_RECHAZADO", 1),
+        ("VIDARED_ALIAS_RETIRADO", 1),
+        ("RESUELVE nombre=vidreuse rc=0 ip=10.0.2.18", 1),
+        ("VIDA_ALIAS_SIN_DNS", 1),
+        ("VIDA_PROPIA_INDEBIDA", 0),
+        ("VIDA_PROPIA_OCUPADA", 1),
+        ("VIDA_PROPIA_OTRA_SEMILLA", 1),
+        ("RESUELVE nombre=vidared2681 rc=0 ip=10.198.129.2", 1),
+        ("RESUELVE nombre=vidared3400 rc=0 ip=10.198.129.2", 1),
+        ("VIDA_PROPIA_SIN_DNS", 1),
+    ] {
+        if cuenta(marca) != esperado {
+            return Err(format!("socker-vida-red: se esperaba {marca:?} × {esperado}; stdout: {texto:?}"));
+        }
     }
     Ok(())
 }

@@ -2169,9 +2169,10 @@ fn sys_spawn_io(
     // Cuota de disco (C4): la línea `disco=<bytes>` va al final del bloque,
     // tras las capas. Se separa antes de validar: no es una capa. IP propia
     // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato. Nombre
-    // (C6): `nombre=<nombre>` va a continuación, tras la IP.
-    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido): (Option<String>, Vec<String>, u64, [u8; 4], String) = if raiz_len == 0 {
-        (None, Vec::new(), 0, [0; 4], String::new())
+    // (C6): `nombre=<nombre>` va a continuación, tras la IP. Red propia
+    // (C7): `red=propia` y `publicar=<host>:<dentro>` repetible, al final.
+    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>) = if raiz_len == 0 {
+        (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new())
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
@@ -2182,6 +2183,8 @@ fn sys_spawn_io(
         let mut disco = 0u64;
         let mut ip = [0u8; 4];
         let mut nombre = String::new();
+        let mut red = false;
+        let mut publicados: Vec<(u16, u16)> = Vec::new();
         for linea in partes {
             let t = linea.trim();
             if t.is_empty() {
@@ -2196,11 +2199,39 @@ fn sys_spawn_io(
                     return Err(-abi::EINVAL);
                 }
                 nombre = v.to_string();
+            } else if let Some(v) = t.strip_prefix("red=") {
+                red = match v {
+                    "propia" => true,
+                    // La red compartida es la de siempre: no hace falta
+                    // mandarla, pero aceptarla deja al cliente decirla.
+                    "compartida" => false,
+                    _ => return Err(-abi::EINVAL),
+                };
+            } else if let Some(v) = t.strip_prefix("publicar=") {
+                let Some((h, c)) = v.split_once(':') else {
+                    return Err(-abi::EINVAL);
+                };
+                let puerto = |x: &str| -> Result<u16, i64> {
+                    // 0 no es un puerto: lo rechaza el kernel aunque el
+                    // cliente no lo haya validado.
+                    match x.parse::<u16>() {
+                        Ok(0) | Err(_) => Err(-abi::EINVAL),
+                        Ok(p) => Ok(p),
+                    }
+                };
+                let (host, cont) = (puerto(h)?, puerto(c)?);
+                if publicados.iter().any(|&(h, c)| h == host || c == cont) {
+                    return Err(-abi::EINVAL);
+                }
+                publicados.push((host, cont));
             } else {
                 caps.push(t.to_string());
             }
         }
-        (Some(primera), caps, disco, ip, nombre)
+        if !publicados.is_empty() && !red {
+            return Err(-abi::EINVAL);
+        }
+        (Some(primera), caps, disco, ip, nombre, red, publicados)
     };
     for capa in &capas_pedidas {
         if !capa.starts_with('/') || capa.contains("..") {
@@ -2250,6 +2281,8 @@ fn sys_spawn_io(
         ip_pedida,
         &nombre_pedido,
         &capas_pedidas,
+        red_propia,
+        &publicados,
     )?;
     Ok(super::pid_para_llamante(pid_real))
 }

@@ -1,8 +1,9 @@
 //! socker: contenedores de soso (`docs/PLAN-CONTENEDORES.md`).
 //!
-//! Reglas puras, sin E/S: manifiesto `SOCKER v1` (C0/C1) y `SOCKER v2` (C2,
-//! con `capa=`), nombres válidos y el layout en disco. Compartido entre
-//! `/bin/socker` (invitado) y las pruebas de host.
+//! Reglas puras, sin E/S: manifiesto `SOCKER v1` (C0/C1), `SOCKER v2` (C2,
+//! con `capa=`) y `SOCKER v3` (C7, con `red=propia` y `publicar=`), nombres
+//! válidos y el layout en disco. Compartido entre `/bin/socker` (invitado) y
+//! las pruebas de host.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -17,6 +18,33 @@ pub const MAGIC: &str = "SOCKER v1";
 /// Primera línea del manifiesto v2 (C2): añade `capa=` repetible. Se lee
 /// también v1 (sin capas) para no romper contenedores ya creados.
 pub const MAGIC2: &str = "SOCKER v2";
+/// Primera línea del manifiesto v3 (C7): añade `red=propia` y `publicar=`.
+/// v1 y v2 se siguen leyendo y, sin red propia, se siguen escribiendo.
+pub const MAGIC3: &str = "SOCKER v3";
+/// Red del contenedor. `Compartida` es la de C3–C6: la NIC y la IP del host,
+/// con bucle local propio y, si hay `ip=`, una dirección alias en la misma
+/// subred. `Propia` (C7) le da una subred virtual suya, fuera de la LAN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Red {
+    Compartida,
+    Propia,
+}
+
+impl Red {
+    pub fn parse(s: &str) -> Option<Red> {
+        match s {
+            "compartida" | "host" => Some(Red::Compartida),
+            "propia" | "virtual" | "aislada" => Some(Red::Propia),
+            _ => None,
+        }
+    }
+    pub fn como_texto(&self) -> &'static str {
+        match self {
+            Red::Compartida => "compartida",
+            Red::Propia => "propia",
+        }
+    }
+}
 /// Donde viven los contenedores: uno por subdirectorio.
 pub const DIR_CONTENEDORES: &str = "/var/contenedores";
 /// Donde viven las imágenes C2: árboles de solo lectura compartidos.
@@ -135,6 +163,50 @@ pub fn texto_ip(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
+/// Dirección de la subred virtual de un contenedor (C7), derivada de su
+/// **nombre**: estable entre `socker run` y `socker run` (el pid de la
+/// semilla cambia en cada lanzamiento y con él cambiaría la dirección).
+/// `10.<hash alto>.<hash bajo>.2/30`, con la puerta en `.1`; 10/8 es privado
+/// y no choca con la LAN. Dos nombres que coincidan en el hash de 16 bits
+/// chocan: el kernel rechaza la segunda subred con `EADDRINUSE`.
+pub fn ip_de_red(nombre: &str) -> [u8; 4] {
+    // FNV-1a de 32 bits, recortado a 16: barato y sin dependencias.
+    let mut h: u32 = 0x811c_9dc5;
+    for b in nombre.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    [10, (h >> 8) as u8, h as u8, 2]
+}
+
+/// Parsea `puerto:puerto` de `publicar=` (C7). Los dos extremos son puertos
+/// TCP 1–65535: el de fuera (el del host) y el de dentro del contenedor.
+pub fn parsear_publicar(texto: &str) -> Result<(u16, u16), String> {
+    let Some((a, b)) = texto.split_once(':') else {
+        return Err(format!("publicar espera HOST:CONTENEDOR, no «{texto}»"));
+    };
+    let puerto = |v: &str, cual: &str| -> Result<u16, String> {
+        let p: u16 = v
+            .parse()
+            .map_err(|_| format!("publicar: {cual} no es un puerto: «{v}»"))?;
+        if p == 0 {
+            return Err(format!("publicar: {cual} no puede ser 0"));
+        }
+        Ok(p)
+    };
+    Ok((puerto(a, "el puerto de fuera")?, puerto(b, "el de dentro")?))
+}
+
+/// Añade un mapeo TCP con un puerto único en cada extremo.
+pub fn agregar_publicacion(puertos: &mut Vec<(u16, u16)>, texto: &str) -> Result<(), String> {
+    let (host, cont) = parsear_publicar(texto)?;
+    if puertos.iter().any(|&(h, c)| h == host || c == cont) {
+        return Err(format!("publicar: el mapeo {host}:{cont} repite un puerto"));
+    }
+    puertos.push((host, cont));
+    Ok(())
+}
+
 /// De qué se llena la raíz al crear el contenedor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Base {
@@ -189,6 +261,12 @@ pub struct Manifiesto {
     /// sin `/` final). Vacía = sin capas, como en C0/C1. La raíz de escritura
     /// sigue siendo `rootfs/` del contenedor.
     pub capas: Vec<String>,
+    /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
+    /// la puerta en el kernel; sin alias en la interfaz del host.
+    pub red: Red,
+    /// Puertos TCP publicados (`publicar=HOST:CONT` repetible, C7): el host
+    /// escucha en `HOST` sobre su IP y entrega al `CONT` del contenedor.
+    pub publicar: Vec<(u16, u16)>,
 }
 
 impl Manifiesto {
@@ -204,16 +282,23 @@ impl Manifiesto {
             disco_mib: 0,
             ip: [0; 4],
             capas: Vec::new(),
+            red: Red::Compartida,
+            publicar: Vec::new(),
         }
+    }
+
+    /// Puerto del host publicado hacia `cont` (C7), si lo hay.
+    pub fn puerto_publicado(&self, cont: u16) -> Option<u16> {
+        self.publicar.iter().find(|(_, c)| *c == cont).map(|(h, _)| *h)
     }
 
     pub fn parse(texto: &str) -> Result<Manifiesto, String> {
         let mut lineas = texto.lines();
         match lineas.next().map(str::trim) {
-            Some(MAGIC) | Some(MAGIC2) => {}
+            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) => {}
             Some(otra) => {
                 return Err(format!(
-                    "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}» o «{MAGIC2}»)"
+                    "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}», «{MAGIC2}» o «{MAGIC3}»)"
                 ))
             }
             None => return Err("manifiesto vacío".into()),
@@ -228,6 +313,8 @@ impl Manifiesto {
         let mut disco_mib = 0u64;
         let mut ip = [0u8; 4];
         let mut capas: Vec<String> = Vec::new();
+        let mut red = Red::Compartida;
+        let mut publicar: Vec<(u16, u16)> = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
             if linea.is_empty() || linea.starts_with('#') {
@@ -275,12 +362,22 @@ impl Manifiesto {
                 "capa" => {
                     capas.push(capa_valida(v)?);
                 }
+                "red" => {
+                    red = Red::parse(v).ok_or_else(|| format!("red desconocida: «{v}»"))?;
+                }
+                "publicar" => agregar_publicacion(&mut publicar, v)?,
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
             }
         }
         let nombre = nombre.ok_or("falta «nombre=»")?;
+        if red == Red::Propia && ip != [0; 4] {
+            return Err("red=propia y ip= se excluyen: la subred la da el kernel".into());
+        }
+        if !publicar.is_empty() && red != Red::Propia {
+            return Err("publicar= necesita red=propia".into());
+        }
         if env.is_empty() {
             env = ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect();
         }
@@ -295,13 +392,22 @@ impl Manifiesto {
             disco_mib,
             ip,
             capas,
+            red,
+            publicar,
         })
     }
 
     pub fn a_texto(&self) -> String {
-        // v2 solo si hay capas: sin ellas el manifiesto sigue siendo el v1
-        // de C0/C1, byte a byte, y un socker viejo lo sigue leyendo.
-        let magia = if self.capas.is_empty() { MAGIC } else { MAGIC2 };
+        // v3 solo si hay red propia o puertos publicados; v2 si sólo hay
+        // capas; si no, el v1 de C0/C1 byte a byte. Un socker viejo ignora
+        // las claves que no conoce.
+        let magia = if self.red == Red::Propia || !self.publicar.is_empty() {
+            MAGIC3
+        } else if self.capas.is_empty() {
+            MAGIC
+        } else {
+            MAGIC2
+        };
         let mut s = format!(
             "{magia}\nnombre={}\nbase={}\ncomando={}\n",
             self.nombre,
@@ -328,6 +434,12 @@ impl Manifiesto {
         }
         if self.ip != [0; 4] {
             s.push_str(&format!("ip={}\n", texto_ip(self.ip)));
+        }
+        if self.red == Red::Propia {
+            s.push_str("red=propia\n");
+        }
+        for (host, cont) in &self.publicar {
+            s.push_str(&format!("publicar={host}:{cont}\n"));
         }
         s
     }
@@ -462,6 +574,50 @@ mod tests {
         ] {
             assert!(Manifiesto::parse(mala).is_err(), "{mala}");
         }
+    }
+
+    #[test]
+    fn red_propia_c7() {
+        let mut m = Manifiesto::nuevo("demo", Base::Minima);
+        m.red = Red::Propia;
+        m.publicar.push((8080, 80));
+        let t = m.a_texto();
+        assert!(t.starts_with("SOCKER v3\n"), "{t}");
+        assert!(t.contains("red=propia\n"), "{t}");
+        assert!(t.contains("publicar=8080:80\n"), "{t}");
+        assert_eq!(Manifiesto::parse(&t).unwrap(), m);
+        assert_eq!(m.puerto_publicado(80), Some(8080));
+        assert_eq!(m.puerto_publicado(81), None);
+        // Sin red propia ni publicación, el manifiesto no cambia de versión.
+        let mut capas = Manifiesto::nuevo("demo", Base::Minima);
+        capas.capas.push("/var/imagenes/base".into());
+        assert!(capas.a_texto().starts_with("SOCKER v2\n"));
+        assert_eq!(capas.red, Red::Compartida);
+        // Se lee explícitamente `red=compartida` y los alias v3.
+        let leido = Manifiesto::parse("SOCKER v3\nnombre=x\nred=compartida\n").unwrap();
+        assert_eq!(leido.red, Red::Compartida);
+        assert_eq!(Red::parse("virtual"), Some(Red::Propia));
+        // Reglas cruzadas.
+        for mala in [
+            "SOCKER v3\nnombre=x\nred=rara\n",
+            "SOCKER v3\nnombre=x\nred=propia\nip=10.0.2.16\n",
+            "SOCKER v3\nnombre=x\nip=10.0.2.16\npublicar=8080:80\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar=8080\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar=0:80\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar=8080:0\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar=8080:80\npublicar=8080:81\n",
+            "SOCKER v3\nnombre=x\nred=propia\npublicar=8080:80\npublicar=8081:80\n",
+        ] {
+            assert!(Manifiesto::parse(mala).is_err(), "{mala}");
+        }
+        assert_eq!(parsear_publicar("8080:80").unwrap(), (8080, 80));
+        // La subred virtual sale del nombre y es estable; dos nombres
+        // distintos no comparten dirección (salvo choque de hash).
+        let a = ip_de_red("propuno");
+        assert_eq!(a, ip_de_red("propuno"));
+        assert_eq!(a[0], 10);
+        assert_eq!(a[3] & 3, 2);
+        assert_ne!(a, ip_de_red("propdos"));
     }
 
     #[test]
