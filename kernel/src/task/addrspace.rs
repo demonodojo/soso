@@ -647,7 +647,7 @@ impl AddrSpace {
         let mut va = addr & !0xfff;
         let mut mapper = self.mapper();
         while va < end {
-            if !self.is_mapped(va) {
+            if !matches!(mapper.translate(VirtAddr::new(va)), x86_64::structures::paging::mapper::TranslateResult::Mapped { .. }) {
                 // mmap perezoso: los permisos se aplican al fault-in vía
                 // MmapRegion::writable / sin_acceso (que actualiza
                 // `sys_mprotect`). Una guarda sobre una página nunca tocada no
