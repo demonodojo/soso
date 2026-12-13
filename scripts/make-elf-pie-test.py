@@ -711,12 +711,12 @@ def linux_signal_fixture():
     emit("48813c250812400000020000");fail()
     imm("b8",62);emit("4489e7");imm("be",10);emit("0f05");eq(0)
     call(13,9,0x401240,0,8);eq(-22)
-    call(1,1,0x400900,13);eq(13)
+    call(1,1,0x400900,14);eq(14)
     call(60)
     end=len(code);call(60,1);emit("0f0b")
     for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
     data[0x200:0x200+len(code)]=code
-    data[0x900:0x90d]=b"L10_SIGNAL_OK\n"
+    data[0x900:0x90e]=b"L10_SIGNAL_OK\n"
     return data
 (out/"pie-linux-signal").write_bytes(linux_signal_fixture())
 
@@ -754,7 +754,7 @@ def linux_virtual_fixture():
     emit("813c25001240004e616d65");fail()
     fdcall(3);eq(0)
     call(2,0x400940,1);eq(-13)
-    call(1,1,0x400980,14);eq(14)
+    call(1,1,0x400980,15);eq(15)
     call(60)
     end=len(code);call(60,1);emit("0f0b")
     for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
