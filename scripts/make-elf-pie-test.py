@@ -384,11 +384,12 @@ def linux_static():
     emit("488b04244885c0");fail("0f84")
     emit("488b442408803800");fail("0f84")
     emit("4889e083e00f");fail("0f85")
-    # Linux getpid (39), unknown syscall (-ENOSYS), and rt_sigprocmask
-    # (14) must not enter native HALT. It is intentionally unsupported.
+    # Linux getpid and unknown syscalls must not enter native ABI.
     imm("b8",39);emit("0f054885c0");fail("0f8e")
-    for nr in (999,14):
+    for nr in (999,15):
         imm("b8",nr);emit("31ff31f631d24531d20f054883f8da");fail("0f85")
+    # Invalid Linux rt_sigprocmask size must not enter native HALT.
+    imm("b8",14);emit("31ff31f631d24531d20f054883f8ea");fail("0f85")
     # Linux write(1, message, 9); Linux exit_group(0).
     imm("b8",1);imm("bf",1);emit("488d35")
     code.extend(struct.pack("<i",0x600-(0x200+len(code)+4)))
@@ -681,3 +682,40 @@ def linux_exec_fixture(target):
     return data
 (out/"pie-linux-exec").write_bytes(linux_exec_fixture(False))
 (out/"pie-linux-exec-target").write_bytes(linux_exec_fixture(True))
+
+# L10: Linux wire signal mask, pending default signal, ignore and unblock.
+def linux_signal_fixture():
+    data=linux_static()
+    data.extend(bytes(max(0,0x1400-len(data))))
+    struct.pack_into("<QQ",data,64+56+32,len(data)-0x1000,len(data)-0x1000)
+    struct.pack_into("<Q",data,0x1200,1<<9) # SIGUSR1 = 10
+    struct.pack_into("<QQQQ",data,0x1240,1,0,0,0) # SIG_IGN
+    code=bytearray()
+    fixes=[]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def imm(op,n):emit(op);code.extend(struct.pack("<I",n&0xffffffff))
+    def fail():emit("0f85");fixes.append(len(code));code.extend(bytes(4))
+    def call(n,a=0,b=0,c=0,d=0):
+        imm("b8",n);imm("bf",a);imm("be",b);imm("ba",c);imm("41ba",d);emit("0f05")
+    def eq(n):emit("483d");code.extend(struct.pack("<i",n));fail()
+    call(14,0,0x401200,0x401208,8);eq(0)
+    emit("48833c250812400000");fail() # previous mask zero
+    call(39);emit("4989c4")
+    imm("b8",62);emit("4489e7");imm("be",10);emit("0f05");eq(0)
+    call(127,0x401210,8);eq(0)
+    emit("48813c251012400000020000");fail() # pending SIGUSR1
+    call(13,10,0x401240,0x401260,8);eq(0)
+    call(127,0x401210,8);eq(0)
+    emit("48833c251012400000");fail() # ignore clears pending
+    call(14,1,0x401200,0x401208,8);eq(0)
+    emit("48813c250812400000020000");fail()
+    imm("b8",62);emit("4489e7");imm("be",10);emit("0f05");eq(0)
+    call(13,9,0x401240,0,8);eq(-22)
+    call(1,1,0x400900,13);eq(13)
+    call(60)
+    end=len(code);call(60,1);emit("0f0b")
+    for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
+    data[0x200:0x200+len(code)]=code
+    data[0x900:0x90d]=b"L10_SIGNAL_OK\n"
+    return data
+(out/"pie-linux-signal").write_bytes(linux_signal_fixture())
