@@ -1465,6 +1465,7 @@ fn sys_write_plazo(
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
             if *pos + data.len() > THRESH {
+                if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
             }
@@ -5208,6 +5209,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
         262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
+        265 if (a==0xffff_ff9c || a==(-100i64 as u64)) && (c==0xffff_ff9c || c==(-100i64 as u64)) && e==0 => linux_link(b,d),
         266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
         267 if a==0xffff_ff9c || a==(-100i64 as u64) => linux_readlink(b,c,d),
         318 if c==0 => sys_getrandom(a,b,c),
