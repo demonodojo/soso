@@ -58,7 +58,7 @@ fn virtual_de(raiz: &str, real: &str) -> Option<String> {
     if real == base {
         return Some("/".to_string());
     }
-    real.strip_prefix(base).map(|resto| resto.to_string())
+    real.strip_prefix(base).filter(|resto|resto.starts_with('/')).map(|resto| resto.to_string())
 }
 
 /// Ruta del whiteout de `virtual_` en la capa de escritura `raiz`:
@@ -193,12 +193,17 @@ pub fn copy_up(raiz: &str, capas: &[String], virtual_: &str) -> Result<String, i
     if st.file_type == sosofs::layout::FT_DIR {
         // Crear la cadena ya basta: `buscar` lo encontrará arriba.
     } else {
-        let datos = crate::vfs::read_file(ino).map_err(fs_a_errno)?;
         let (_, nombre) = destino.rsplit_once('/')
             .unwrap_or((raiz, virtual_.rsplit('/').next().unwrap_or("")));
         let dir_ino = crate::vfs::resolve(padre).map_err(fs_a_errno)?;
         let mtime = crate::time::wall_secs();
-        crate::vfs::create_file(dir_ino, nombre, &datos, mtime).map_err(fs_a_errno)?;
+        if st.file_type==sosofs::layout::FT_SYMLINK {
+            let target=crate::vfs::readlink(ino).map_err(fs_a_errno)?;
+            crate::vfs::symlink(dir_ino,nombre,&target,mtime).map_err(fs_a_errno)?;
+        }else{
+            let datos=crate::vfs::read_file(ino).map_err(fs_a_errno)?;
+            crate::vfs::create_file(dir_ino,nombre,&datos,mtime).map_err(fs_a_errno)?;
+        }
     }
     quitar_whiteout(raiz, virtual_);
     Ok(destino)
