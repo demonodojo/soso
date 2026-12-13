@@ -246,7 +246,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     if f.nr != abi::SYS_EXIT && super::tomar_sigint_pendiente() {
         return -abi::EINTR;
     }
-    let r = match f.nr {
+    let linux = super::with_current(|p| p.space.as_ref().is_some_and(|s|s.is_linux_abi()));
+    let r = if linux { dispatch_linux(f) } else { match f.nr {
         abi::SYS_EXIT => {
             let code = a1 as u8;
             if code == 101 && a2 != 0 {
@@ -456,7 +457,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         // (dirfd, ruta C, flags, mode); soso abre con (ptr, len, flags).
         257 => sys_linux_openat(a1, a2, a3),
         _ => Err(-abi::ENOSYS),
-    };
+    }};
     let ret = match r {
         Ok(v) => v as i64,
         Err(e) => e,
@@ -5142,4 +5143,53 @@ fn sys_dlsym(handle: u64, ptr: u64, len: u64) -> Result<u64,i64> {
 fn sys_dlclose(handle: u64) -> Result<u64,i64> {
     let space=super::with_current(|p|p.space.as_ref().cloned()).ok_or(-abi::ENOMEM)?;
     space.dlclose(handle).map(|_|0).map_err(|_|-abi::EINVAL)
+}
+
+ // Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
+fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
+    let (a,b,c,d,e)=(f.rdi,f.rsi,f.rdx,f.r10,f.r8);
+    match f.nr {
+        0 => sys_read(f,a,b,c),
+        1 => sys_write(f,a,b,c),
+        2 => sys_linux_openat(-100i64 as u64,a,b),
+        3 => sys_close(a),
+        8 => sys_seek(a,b as i64,c),
+        // Only private anonymous mappings; no MAP_FIXED or file mappings.
+        9 if a==0 && d==0x22 && e==u64::MAX && matches!(c,0|1|3|5) => {
+            let addr=sys_mmap(0,b,u64::MAX,0)?;
+            if c!=3 {
+                if let Err(err)=sys_mprotect(addr,b,c) {
+                    let _=sys_munmap(addr,b);return Err(err)
+                }
+            }
+            Ok(addr)
+        }
+        10 => sys_mprotect(a,b,c),
+        11 if a%4096==0 => sys_munmap(a,b),
+        12 => {
+            let old=super::with_current(|p|p.brk);
+            if a==0 || a<old {return Ok(old)}
+            let Ok(delta)=i64::try_from(a-old) else {return Ok(old)};
+            if sys_sbrk(delta).is_ok() {Ok(a)} else {Ok(old)}
+        }
+        24 => sys_sched_yield(f),
+        32 => sys_dup(a),
+        33 => sys_dup2(a,b),
+        39 | 186 => Ok(super::current_vista()),
+        60 => super::exit_current(a as u8),
+        74 => sys_fsync(a),
+        77 => sys_ftruncate(a,b),
+        79 => {
+            sys_getcwd(a,b)?;
+            Ok(super::with_current(|p|p.cwd.len() as u64+1))
+        }
+        80 => sys_chdir(a,user_cstr_len(a)?),
+        158 if a==0x1002 => sys_set_tls(b),
+        202 => sys_linux_futex(f,a,b,c,d),
+        228 => sys_clock_gettime(a,b),
+        231 => super::exit_group(a as u8),
+        257 => sys_linux_openat(a,b,c),
+        318 if c==0 => sys_getrandom(a,b,c),
+        _ => Err(-abi::ENOSYS),
+    }
 }

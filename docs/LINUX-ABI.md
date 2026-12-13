@@ -1,0 +1,7 @@
+# Linux x86-64 ABI — L1
+
+This experimental path runs static ELF64 ET_EXEC binaries explicitly marked ELFOSABI_LINUX (EI_OSABI=3). Many ordinary Linux binaries use SYSV (0); these are deliberately not auto-detected because native Soso executables also use that value. Mark only known Linux executables offline. PT_INTERP, PT_DYNAMIC, PT_TLS and PIE are rejected in L1. The entry stack supplies argc, argv, envp and a minimal auxv, including AT_PHDR, AT_PHNUM, AT_PAGESZ and AT_RANDOM. RDRAND is required.
+
+Linux syscall dispatch is isolated from native dispatch. Unsupported numbers return ENOSYS. Initial services: read, write, open/openat (AT_FDCWD), close, lseek, restricted anonymous mmap, mprotect, munmap, growth-only brk, sched_yield, dup/dup2, getpid/gettid, exit/exit_group, fsync, ftruncate, getcwd/chdir, ARCH_SET_FS, basic futex, clock_gettime and getrandom. Existing Soso path, fd, memory and container checks apply. Linux semantics are a subset, not a complete ABI; stat, signals, clone, execve, file-backed mmap, libc startup and general OCI images are not supported. No claim of musl or glibc compatibility yet.
+
+QEMU acceptance: cargo xtask test -- --guest sys --only elf-pie. The generated marked static ELF checks entry stack alignment and argv, Linux getpid/write/exit_group, and ENOSYS for unknown calls and Linux syscall 14 (must never halt Soso). A marked PIE is rejected. Native fixtures remain active.
