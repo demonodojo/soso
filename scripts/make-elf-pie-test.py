@@ -37,3 +37,43 @@ def fixture(kind):
 
 for kind in ("ok", "large", "needed", "textrel", "symbol"):
     (out / ("pie-" + kind)).write_bytes(fixture(kind))
+
+# Shared object and caller use real ELF dynamic tables and a JUMP_SLOT.
+def linked(library=False, missing=False):
+    data = bytearray(0x1400)
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, ident, 3, 62, 1,
+                     0 if library else 0x200, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    def ph(i, typ, flags, off, size, align):
+        struct.pack_into("<IIQQQQQQ", data, 64+i*56, typ, flags, off, off,
+                         off, size, size, align)
+    ph(0, 1, 5, 0, 0x1000, 4096)
+    ph(1, 1, 6, 0x1000, 0x400, 4096)
+    strings = b"\0answer\0libpie-test.so\0libpie-absent.so\0"
+    data[0x1200:0x1200+len(strings)] = strings
+    struct.pack_into("<IIIII", data, 0x1250, 1, 2, 1, 0, 0)
+    struct.pack_into("<IBBHQQ", data, 0x1280+24, 1, 0x12, 0,
+                     1 if library else 0, 0x200 if library else 0, 6 if library else 0)
+    tags = [(4,0x1250),(5,0x1200),(6,0x1280),(10,len(strings)),(11,24)]
+    if library:
+        data[0x200:0x206] = bytes.fromhex("b82a000000c3")
+    else:
+        tags += [(1,23 if missing else 8),(23,0x1300),(2,24),(20,7)]
+        struct.pack_into("<QQq", data, 0x1300, 0x1000, (1<<32)|7, 0)
+        # call [rip+disp32], compare eax with 42, write message only on success.
+        code = bytes.fromhex("ff15") + struct.pack("<i",0x1000-0x206)
+        code += bytes.fromhex("83f82a7521")
+        code += bytes.fromhex("b802000000bf01000000488d35") + struct.pack("<i",0x300-(0x200+10+17))
+        code += bytes.fromhex("ba070000004531d20f0531c031ff0f05")
+        code += bytes.fromhex("31c0bf010000000f050f0b")
+        data[0x200:0x200+len(code)] = code
+        data[0x300:0x307] = b"DSO_OK\n"
+    tags.append((0,0))
+    ph(2,2,6,0x1010,len(tags)*16,8)
+    for i,(tag,val) in enumerate(tags):
+        struct.pack_into("<QQ",data,0x1010+i*16,tag,val)
+    return data
+
+(out / "libpie-test.so").write_bytes(linked(library=True))
+(out / "pie-linked").write_bytes(linked())
+(out / "pie-missing").write_bytes(linked(missing=True))
