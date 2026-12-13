@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Convert a local OCI image layout into a native Socker image (host tool)."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import re
+import shutil
+import tarfile
+import tempfile
+from pathlib import Path
+
+MAX_BLOB = 512 * 1024 * 1024
+MAX_EXPANDED = 1024 * 1024 * 1024
+MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+CONFIG = "application/vnd.oci.image.config.v1+json"
+LAYER = "application/vnd.oci.image.layer.v1.tar"
+
+
+def blob(layout, desc):
+    digest = desc["digest"]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("unsupported digest")
+    size = desc["size"]
+    if type(size) is not int or not 0 <= size <= MAX_BLOB:
+        raise ValueError("invalid blob size")
+    path = layout / "blobs" / "sha256" / digest[7:]
+    with path.open("rb") as f:
+        data = f.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest[7:]:
+        raise ValueError("blob integrity failure: " + digest)
+    return data
+
+
+def parts(name):
+    if name.startswith("/") or "\x00" in name:
+        raise ValueError("unsafe path")
+    p = tuple(x for x in name.split("/") if x not in ("", "."))
+    if any(x == ".." or x == ".socker-ocultos" or
+           len(x.encode()) > 255 or any(ord(c) < 32 for c in x) for x in p):
+        raise ValueError("unsafe path: " + name)
+    if p and p[0] == "models":
+        raise ValueError("/models is reserved by Soso")
+    return p
+
+
+def remove(path):
+    if path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
+
+
+def ensure_dir(path, root):
+    if path == root:
+        return
+    ensure_dir(path.parent, root)
+    if path.exists() and not path.is_dir():
+        path.unlink()
+    path.mkdir(exist_ok=True)
+
+
+def apply_layer(root, data, media, diff_id):
+    if media == LAYER + "+gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+            data = stream.read(MAX_EXPANDED + 1)
+    elif media != LAYER:
+        raise ValueError("unsupported layer media type: " + media)
+    if len(data) > MAX_EXPANDED:
+        raise ValueError("expanded layer too large")
+    if diff_id != "sha256:" + hashlib.sha256(data).hexdigest():
+        raise ValueError("layer diff_id mismatch")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        entries = []
+        seen = set()
+        for member in archive:
+            p = parts(member.name)
+            if not p:
+                if not member.isdir():
+                    raise ValueError("non-directory root entry")
+                continue
+            if p in seen:
+                raise ValueError("duplicate tar path")
+            seen.add(p)
+            if not (member.isdir() or member.isreg()):
+                raise ValueError("unsupported link or special file: " + member.name)
+            if p[-1].startswith(".wh.") and (not member.isreg() or member.size != 0):
+                raise ValueError("invalid whiteout")
+            entries.append((p, member))
+        # Whiteouts only hide LOWER layers, regardless of tar entry order.
+        for p, member in entries:
+            if not p[-1].startswith(".wh."):
+                continue
+            parent = root.joinpath(*p[:-1])
+            if p[-1] == ".wh..wh..opq":
+                if parent.is_dir():
+                    for child in parent.iterdir():
+                        remove(child)
+            else:
+                target = p[-1][4:]
+                if target in ("", ".", "..", ".socker-ocultos"):
+                    raise ValueError("invalid whiteout target")
+                remove(parent / target)
+        for p, member in entries:
+            if p[-1].startswith(".wh."):
+                continue
+            path = root.joinpath(*p)
+            if member.isdir():
+                ensure_dir(path, root)
+            else:
+                ensure_dir(path.parent, root)
+                remove(path)
+                with archive.extractfile(member) as src, path.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def metadata(name, config):
+    c = config.get("config") or {}
+    if c.get("User") not in (None, "", "0", "0:0", "root"):
+        raise ValueError("Soso does not support OCI users")
+    if c.get("Volumes"):
+        raise ValueError("OCI volumes require explicit Socker configuration")
+    def strings(key):
+        value = c.get(key) or []
+        if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
+            raise ValueError("invalid " + key)
+        return value
+    argv = strings("Entrypoint") + strings("Cmd")
+    env = strings("Env")
+    cwd = c.get("WorkingDir") or "/"
+    if not argv or not argv[0].startswith("/") or not cwd.startswith("/"):
+        raise ValueError("absolute command and working directory required")
+    for path in (argv[0], cwd):
+        if path != "/" and ("/" + "/".join(parts(path[1:]))) != path:
+            raise ValueError("non-normalized configuration path")
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", e) for e in env):
+        raise ValueError("invalid environment")
+    if any(any(ch in s for ch in "\r\n\x00") for s in argv + env + [cwd]):
+        raise ValueError("configuration cannot be represented in Socker manifest")
+    return "\n".join(["SOCKER v1", "nombre=" + name, "base=vacia",
+                      "comando=" + argv[0]] +
+                     ["arg=" + a for a in argv[1:]] +
+                     ["env=" + e for e in env] + ["cwd=" + cwd, ""])
+
+
+def convert(layout, dest, tag=None):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", dest.name):
+        raise ValueError("invalid Socker image name")
+    if dest.exists() or dest.is_symlink():
+        raise ValueError("destination already exists")
+    if json.loads((layout / "oci-layout").read_bytes())["imageLayoutVersion"] != "1.0.0":
+        raise ValueError("unsupported OCI layout")
+    index = json.loads((layout / "index.json").read_bytes())
+    if index.get("schemaVersion") != 2:
+        raise ValueError("invalid OCI index")
+    candidates = [d for d in index["manifests"] if
+                  tag is None or d.get("annotations", {}).get("org.opencontainers.image.ref.name") == tag]
+    if len(candidates) != 1 or candidates[0]["mediaType"] != MANIFEST:
+        raise ValueError("select exactly one OCI image manifest (nested indexes unsupported)")
+    manifest = json.loads(blob(layout, candidates[0]))
+    if manifest.get("schemaVersion") != 2 or manifest["config"]["mediaType"] != CONFIG:
+        raise ValueError("unsupported manifest")
+    config = json.loads(blob(layout, manifest["config"]))
+    if (config.get("os"), config.get("architecture")) != ("soso", "amd64"):
+        raise ValueError("only native soso/amd64 images are runnable; Linux ABI is not supported")
+    meta = metadata(dest.name, config)
+    rootfs = config["rootfs"]
+    layers = manifest["layers"]
+    if rootfs["type"] != "layers" or len(rootfs["diff_ids"]) != len(layers):
+        raise ValueError("invalid rootfs")
+    # Stage beside destination; do not publish partial or failed imports.
+    with tempfile.TemporaryDirectory(prefix=".oci-", dir=dest.parent) as tmp:
+        stage = Path(tmp) / "image"
+        root = stage / "rootfs"
+        root.mkdir(parents=True)
+        for desc, diff in zip(layers, rootfs["diff_ids"]):
+            apply_layer(root, blob(layout, desc), desc["mediaType"], diff)
+        (stage / "socker-image.txt").write_text(meta, encoding="utf-8")
+        if dest.exists() or dest.is_symlink():
+            raise ValueError("destination already exists")
+        stage.rename(dest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("layout", type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--tag")
+    args = parser.parse_args()
+    try:
+        convert(args.layout, args.destination, args.tag)
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, EOFError) as exc:
+        parser.exit(1, f"OCI import: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
