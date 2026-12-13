@@ -364,7 +364,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let rsp: u64;
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
     registrar_panic(info, rsp);
-    println!("panic de usuario: {info}");
+    // Do not acquire the console lock in a panic: it may be held by the
+    // failing thread. The kernel records the termination and wakes waiters.
     sys::exit_panic(rsp);
 }
 
