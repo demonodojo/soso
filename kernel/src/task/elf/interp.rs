@@ -41,17 +41,19 @@ pub fn load_interpreted<F>(space: &AddrSpace, data: &[u8], mut fetch: F)
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     if data.len()>LIMIT { return Err("ELF demasiado grande"); }
     let app=ElfFile::new(data)?;
-    let bias=check_exec_mode(&app,true)?;
+    let fixed=check_exec_mode(&app,true)?;
+    let bias=if fixed==0 {0} else {super::aslr::choose(USER_BASE,0x1000_0000,WINDOW,super::aslr::alignment(&app)?)?};
     let path=interpreter_path(&app)?;
     // The existing fetch function resolves /lib relative to the child's root.
     let bytes=fetch(&path[5..])?;
     if bytes.len()>LIMIT || !is_pie(&bytes) { return Err("intérprete inválido"); }
     let loader=ElfFile::new(&bytes)?;
     check_exec(&loader)?;
+    let interp_base=super::aslr::choose(INTERP_BASE,0x4800_0000,WINDOW+4096,super::aslr::alignment(&loader)?)?;
     let app_loads=collect_load_phs(&app,data.len() as u64,bias)?;
-    let ld_loads=collect_load_phs(&loader,bytes.len() as u64,INTERP_BASE)?;
-    if app_loads.is_empty() || app_loads.iter().any(|p| p.vaddr+p.memsz>INTERP_BASE) ||
-        ld_loads.is_empty() || ld_loads.iter().any(|p|p.vaddr+p.memsz>INTERP_BASE+WINDOW) {
+    let ld_loads=collect_load_phs(&loader,bytes.len() as u64,interp_base)?;
+    if app_loads.is_empty() || app_loads.iter().any(|p| p.vaddr+p.memsz>0x4000_0000) ||
+        ld_loads.is_empty() || ld_loads.iter().any(|p|p.vaddr+p.memsz>interp_base+WINDOW) {
         return Err("ventanas ELF solapadas o inválidas");
     }
     // TLS and W+X remain unsupported for interpreted startup.
@@ -60,12 +62,12 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     }
     for p in loader.program_iter() {
         if p.get_type()? == Type::Tls {return Err("TLS del intérprete no soportado")}
-        if p.get_type()? == Type::Load && p.align()>1 && INTERP_BASE%p.align()!=0 {
+        if p.get_type()? == Type::Load && p.align()>1 && interp_base%p.align()!=0 {
             return Err("alineación intérprete");
         }
     }
     let app_entry=app.header.pt2.entry_point().checked_add(bias).ok_or("entry overflow")?;
-    let ld_entry=loader.header.pt2.entry_point().checked_add(INTERP_BASE).ok_or("entry overflow")?;
+    let ld_entry=loader.header.pt2.entry_point().checked_add(interp_base).ok_or("entry overflow")?;
     if !entry_in_exec_load(app_entry,&app_loads) || !entry_in_exec_load(ld_entry,&ld_loads) {
         return Err("entry inválida");
     }
@@ -82,16 +84,16 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
         }
     }
     let phdr=phdr.ok_or("PHDR no mapeado")?;
-    let reloc=relative_relocations(&loader,&bytes,INTERP_BASE,&ld_loads)?;
+    let reloc=relative_relocations(&loader,&bytes,interp_base,&ld_loads)?;
     // App relocations are intentionally deferred to the interpreter.
     let (_,app_end,_)=map_image(space,data,&app,bias,app_entry,Vec::new())?;
-    let (_,ld_end,_)=map_image(space,&bytes,&loader,INTERP_BASE,ld_entry,reloc)?;
+    let (_,ld_end,_)=map_image(space,&bytes,&loader,interp_base,ld_entry,reloc)?;
     let meta=ld_end;
     let brk=meta.checked_add(4096).ok_or("metadata overflow")?;
     if brk>BRK_MAX {return Err("metadata fuera de rango")}
     // Native startup metadata: magic, version, AT_ENTRY, AT_PHDR,
     // AT_PHENT, AT_PHNUM, AT_BASE, main load bias, main brk.
-    let words=[0x534f534f494e5450u64,1,app_entry,phdr,56,u64::from(h.ph_count()),INTERP_BASE,bias,app_end];
+    let words=[0x534f534f494e5450u64,1,app_entry,phdr,56,u64::from(h.ph_count()),interp_base,bias,app_end];
     let mut buf=Vec::new();
     for word in words {buf.extend_from_slice(&word.to_le_bytes());}
     space.ensure_mapped_prot(meta,UserProt::R).ok_or("metadata memoria")?;

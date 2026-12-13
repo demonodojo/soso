@@ -427,6 +427,7 @@ pub fn load_lazy(
 }
 
 pub(crate) mod tls;
+mod aslr;
 mod dynamic;
 pub use dynamic::load_linked;
 pub(crate) use dynamic::RuntimeLibraries;

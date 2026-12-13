@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2474,6 +2474,14 @@ cp /tmp/ld-soso-test.so /var/contenedores/pie-interp/rootfs/lib/ld-soso-test.so
 socker run pie-interp -- /bin/pie-interp && echo INTERP_CONTAINER_PASS
 socker rm --forzar pie-interp
 rm /lib/ld-soso-test.so
+/tmp/pie-aslr
+/tmp/pie-aslr
+/tmp/pie-aslr
+/tmp/pie-aslr
+/tmp/pie-aslr
+/tmp/pie-aslr
+/tmp/pie-aslr
+/tmp/pie-aslr
 /tmp/pie-tls && echo TLS_THREAD_PASS
 /tmp/pie-tls-bad || echo TLS_BAD_REJECT
 /tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
@@ -2483,6 +2491,16 @@ rm /lib/ld-soso-test.so
                 return Err(format!("falta {marker}: {out}"));
             }
         }
+        let bases: Vec<u64> = out.lines().filter_map(|line| {
+            let line = line.trim();
+            if line.len() != 16 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {return None}
+            u64::from_str_radix(line,16).ok()
+        }).collect();
+        if bases.len()!=8 || bases.iter().any(|&v| v < 0x400000 || v >= 0x10000000 || v & 4095 != 0x207) {
+            return Err(format!("invalid ASLR addresses: {bases:x?}"));
+        }
+        let unique: std::collections::BTreeSet<_> = bases.iter().copied().collect();
+        if unique.len()<2 {return Err("ASLR reused the same address eight times".into())}
         let lifecycle: Vec<_> = out.lines().map(str::trim).filter(|line|
             matches!(*line, "LIB_INIT" | "APP_INIT" | "APP_FINI" | "LIB_FINI")).collect();
         if lifecycle != ["LIB_INIT", "APP_INIT", "APP_FINI", "LIB_FINI"] {
