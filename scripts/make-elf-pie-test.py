@@ -451,3 +451,20 @@ name=b"/lib64/ld-linux-x86-64.so.2\0"
 glibc_app[0x680:0x680+len(name)]=name
 struct.pack_into("<IIQQQQQQ",glibc_app,64+2*56,3,4,0x680,0x400680,0x400680,len(name),len(name),1)
 (out/"pie-linux-glibc").write_bytes(glibc_app)
+
+# L5: direct Linux writev, checking the byte count and vector order.
+app=linux_static()
+code=bytearray()
+def l5emit(s):code.extend(bytes.fromhex(s))
+def l5imm(op,n):l5emit(op);code.extend(struct.pack("<I",n))
+l5imm("b8",20);l5imm("bf",1);l5imm("be",0x401200);l5imm("ba",2)
+l5emit("0f054883f80b7509")
+l5imm("b8",60);l5emit("31ff0f05")
+l5imm("b8",60);l5imm("bf",1);l5emit("0f050f0b")
+# Keep vectors and text within the original writable/readable segments.
+app[0x200:0x200+len(code)]=code
+app[0x700:0x70b]=b"LINUX_VEC!\n"
+app.extend(bytes(max(0,0x1220-len(app))))
+struct.pack_into("<QQQQ",app,0x1200,0x400700,5,0x400705,6)
+struct.pack_into("<QQ",app,64+56+32,len(app)-0x1000,len(app)-0x1000)
+(out/"pie-linux-writev").write_bytes(app)
