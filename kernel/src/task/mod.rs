@@ -1952,7 +1952,7 @@ pub fn spawn_console_io_cwd(
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
-        let abs = alloc::format!("/lib/{name}");
+        let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
         let real = if let Some(real) = path::en_volumen(&montajes, &abs) {
             real
         } else if capas.is_empty() {
