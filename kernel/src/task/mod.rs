@@ -1981,7 +1981,7 @@ pub fn spawn_console_io_cwd(
             }
             let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
             if elf::linux::marked(&data) {
-                elf::linux::spawn(&space,&data,argv,&env_block).map_err(|_|-abi::EINVAL)?
+                elf::linux::spawn(&space,&data,argv,&env_block,&fetch_library).map_err(|_|-abi::EINVAL)?
             } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
         } else {
             let r = elf::load_lazy(&space, &head, ino, file_size).map_err(|e| {
@@ -2007,7 +2007,7 @@ pub fn spawn_console_io_cwd(
     } else {
         let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
         if elf::linux::marked(&data) {
-            elf::linux::spawn(&space,&data,argv,&env_block).map_err(|_|-abi::EINVAL)?
+            elf::linux::spawn(&space,&data,argv,&env_block,&fetch_library).map_err(|_|-abi::EINVAL)?
         } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
