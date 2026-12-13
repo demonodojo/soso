@@ -108,7 +108,13 @@ fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
     if elf.header.pt2.machine().as_machine() != header::Machine::X86_64 {
         return Err("no es x86_64");
     }
+    if !elf.input.starts_with(b"\x7fELF\x02\x01") {
+        return Err("ELF no es ELF64 little-endian");
+    }
     let pt2 = &elf.header.pt2;
+    if pt2.ph_entry_size() != 56 || pt2.ph_count() > 1024 {
+        return Err("program headers inválidos");
+    }
     let ph_end = pt2
         .ph_offset()
         .saturating_add((pt2.ph_entry_size() as u64).saturating_mul(pt2.ph_count() as u64));
