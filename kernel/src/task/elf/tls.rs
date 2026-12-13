@@ -71,8 +71,14 @@ impl Layout {
                 space.write(tp.checked_add_signed(m.offset)?,&m.image)?;
             }
             space.write(tp,&tp.to_le_bytes())?;
-            // Native stack protector expects FS:0x28. Seed from the existing
-            // kernel randomness API is intentionally left to the CRT.
+            // Native stack protector expects FS:0x28; inherit a process-local
+            // canary from the initialized main block for subsequent threads.
+            let canary = if start == BASE { 0x00c0_ffee_5050_1234u64 } else {
+                let mut bytes=[0u8;8];
+                space.read(BASE+span+0x28,&mut bytes)?;
+                u64::from_le_bytes(bytes)
+            };
+            space.write(tp+0x28,&(canary & !0xff).to_le_bytes())?;
             Some(tp)
         })();
         if result.is_none() {space.unmap_range(start,len);return None}
