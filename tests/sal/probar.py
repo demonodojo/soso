@@ -23,12 +23,16 @@ def preparar():
         source = REPO / "rootfs/bin" / name
         if source.exists(): shutil.copy2(source, ROOT / "bin" / name)
     shutil.copy2(REPO / "user/target/x86_64-soso-user/release/examples/sonda", ROOT / "bin/sal-sonda")
-    shutil.copy2(REPO / "target/sal/native/sal", ROOT / "bin/sal")
-    shutil.copy2(REPO / "target/sal/native/sal-llc", ROOT / "lib/sal/bin/sal-llc")
+    if os.environ.get("SOSO_PQC_ONLY") != "1":
+        shutil.copy2(REPO / "target/sal/native/sal", ROOT / "bin/sal")
+        shutil.copy2(REPO / "target/sal/native/sal-llc", ROOT / "lib/sal/bin/sal-llc")
     for name in ["runtime.o", "kernels.o", "libsal-soso.a", "link.ld", "manifest.txt"]:
         shutil.copy2(REPO / "target/sal/sdk" / name, ROOT / "lib/sal" / name)
     for name in ["hello", "runtime", "sal-contar"]:
         shutil.copy2(REPO / "target/sal" / name, ROOT / "tests" / name)
+    if os.environ.get("SOSO_PQC_ONLY") == "1":
+        for name in ["soso-crypto", "test_ml_kem", "test_ml_dsa", "test_sha3"]:
+            shutil.copy2(REPO / "target/sal" / name, ROOT / "tests" / name)
     for p in (REPO / "tests/sal").glob("*.sal"):
         shutil.copy2(p, ROOT / "tests" / p.name)
     shutil.copy2(REPO / "user/sal/sal-contar.sal", ROOT / "tests/sal-contar.sal")
@@ -73,6 +77,10 @@ def probar():
         print(text, flush=True)
     try:
         esperar(rb"\$ ", 120)
+        if os.environ.get("SOSO_PQC_ONLY") == "1":
+            for name in ["test_sha3", "test_ml_kem", "test_ml_dsa", "soso-crypto"]:
+                ejecutar(f"/bin/sal-sonda 0 /tests/{name}", ["SAL_OK código 0"], 600)
+            return
         ejecutar("/bin/sal-sonda 42 /tests/hello", ["SAL_OK código 42"])
         ejecutar('/bin/sal-sonda 0 /tests/runtime "dos palabras"', ["SAL_OK código 0", "hola ñ"])
         for path, code, wanted in [("vacio",0,"bytes=0 lineas=0"),("utf8",0,"bytes=13 lineas=1"),

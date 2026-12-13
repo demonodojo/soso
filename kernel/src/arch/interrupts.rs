@@ -222,15 +222,15 @@ extern "sysv64" fn watch_panic_shim(_: u64, _b: u64) -> u64 {
 
 fn excepcion_generica(stack_frame: &InterruptStackFrame, vector: u8, error_code: u64) {
     crate::arch::cpu_hardening::clac_en_entrada_isr();
-    if desde_usuario(stack_frame) {
-        EXC_VECTOR.store(vector as u64, Ordering::Relaxed);
-        con_rsp_alineado(kill_vector_shim, vector as u64, 0);
-    }
     stash_exc(
         stack_frame.instruction_pointer.as_u64(),
         stack_frame.stack_pointer.as_u64(),
         error_code,
     );
+    if desde_usuario(stack_frame) {
+        EXC_VECTOR.store(vector as u64, Ordering::Relaxed);
+        con_rsp_alineado(kill_vector_shim, vector as u64, 0);
+    }
     EXC_VECTOR.store(vector as u64, Ordering::Relaxed);
     let _ = con_rsp_alineado(exception_vector_panic_shim, 0, 0);
     loop {}
@@ -367,14 +367,14 @@ fn stash_exc(rip: u64, rsp: u64, extra: u64) {
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
-    if desde_usuario(&stack_frame) {
-        con_rsp_alineado(kill_shim, 2, 0);
-    }
     stash_exc(
         stack_frame.instruction_pointer.as_u64(),
         stack_frame.stack_pointer.as_u64(),
         0,
     );
+    if desde_usuario(&stack_frame) {
+        con_rsp_alineado(kill_shim, 2, 0);
+    }
     let _ = con_rsp_alineado(exception_panic_shim, 0, 0);
     loop {}
 }
