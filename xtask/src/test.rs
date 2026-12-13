@@ -2525,6 +2525,7 @@ cat /tmp/l6-host-only && echo SYMLINK_HOST_SURVIVES
 socker rm --forzar l6-overlay
 socker rm --forzar l6-sibling
 rm -r /var/imagenes/l6-layer
+mkdir /var/imagenes
 mkdir /var/imagenes/l6-layer
 mkdir /var/imagenes/l6-layer/tmp
 mkdir /var/imagenes/l6-layer/bin
