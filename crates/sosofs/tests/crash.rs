@@ -48,7 +48,7 @@ impl BlockDevice for RecordingDevice {
 }
 
 /// Contenido lógico completo: ruta -> Some(datos) o None (directorio).
-type Snapshot = BTreeMap<String, Option<Vec<u8>>>;
+type Snapshot = BTreeMap<String, (u64, u32, Option<Vec<u8>>)>;
 
 fn snapshot<D: BlockDevice>(fs: &mut Sosofs<D>) -> Result<Snapshot, FsError> {
     fn walk<D: BlockDevice>(
@@ -61,10 +61,10 @@ fn snapshot<D: BlockDevice>(fs: &mut Sosofs<D>) -> Result<Snapshot, FsError> {
             let ruta = format!("{prefijo}/{nombre}");
             let st = fs.stat_inode(ino)?;
             if st.file_type == FT_DIR {
-                out.insert(ruta.clone(), None);
+                out.insert(ruta.clone(), (ino, st.nlink(), None));
                 walk(fs, ino, &ruta, out)?;
             } else {
-                out.insert(ruta, Some(fs.read_file(ino)?));
+                out.insert(ruta, (ino, st.nlink(), Some(fs.read_file(ino)?)));
             }
         }
         Ok(())
@@ -162,7 +162,15 @@ fn cortes_de_luz_en_todos_los_puntos() {
     }
     fs.unlink(d, "b.bin").unwrap();
     sellar(&mut fs);
-    fs.create_file(d, "final", b"tras borrar", 105).unwrap();
+    let linked=fs.create_file(d, "final", b"tras borrar", 105).unwrap();
+    sellar(&mut fs);
+    fs.link(linked,ROOT_INODE,"alias").unwrap();
+    sellar(&mut fs);
+    fs.replace_contents(linked,b"nuevo contenido compartido",106).unwrap();
+    sellar(&mut fs);
+    fs.unlink(d,"final").unwrap();
+    sellar(&mut fs);
+    fs.unlink(ROOT_INODE,"alias").unwrap();
     sellar(&mut fs);
 
     let ops = ops.borrow();
