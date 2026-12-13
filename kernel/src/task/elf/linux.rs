@@ -18,7 +18,7 @@ pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,mut fetch:impl 
         if interp.is_some() || p.file_size()>256 {return Err("invalid Linux interpreter")}
         let bytes=file_slice(data,p.offset(),p.file_size())?;
         let name=core::str::from_utf8(bytes.strip_suffix(&[0]).ok_or("interpreter NUL")?).map_err(|_|"interpreter UTF8")?;
-        if name!="/lib/ld-musl-x86_64.so.1" {return Err("unsupported Linux interpreter")}
+        if !matches!(name,"/lib/ld-musl-x86_64.so.1"|"/lib64/ld-linux-x86-64.so.2") {return Err("unsupported Linux interpreter")}
         interp=Some(name);
     }
     if interp.is_none() && fixed!=0 {return Err("static PIE not supported")}
@@ -41,7 +41,7 @@ pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,mut fetch:impl 
     }
     let phdr=phdr.ok_or("Linux program headers not mapped")?;
     let (start,brk,at_base)=if let Some(name)=interp {
-        let bytes=fetch(&name[5..])?;
+        let bytes=fetch(name)?;
         if bytes.len()>16*1024*1024 || !is_pie(&bytes) {return Err("invalid Linux loader")}
         let loader=ElfFile::new(&bytes)?;
         check_exec_mode(&loader,true)?;
