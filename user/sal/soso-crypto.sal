@@ -11,7 +11,10 @@ fn same(a: &Bytes, b: &Bytes) -> Bool
     while i < a.len()
         diff = diff | (a.get_u8(i) ^ b.get_u8(i))
         i = i + 1
-    diff == 0
+    if diff == 0
+        true
+    else
+        false
 
 fn kem_test(kem: &MlKem) -> Int ! io, alloc
     kp = kem.keygen_random()
