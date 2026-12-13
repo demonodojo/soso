@@ -1733,7 +1733,12 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
-    let path = resolve_user_path_mode(path_ptr,path_len,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),flags & abi::O_CREAT!=0)?;
+    // Native Soso O_WRONLY historically creates a missing file on the
+    // unlayered filesystem, even without O_CREAT (init, sosh, legacy tools).
+    // Only the final component may be absent; layered creation policy is
+    // still enforced below, after following links and selecting the mount.
+    let allow_missing = flags & (abi::O_WRONLY | abi::O_CREAT) != 0;
+    let path = resolve_user_path_mode(path_ptr,path_len,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
     // Capas (C2): con escritura se hace copy-up antes de tocar nada y se
     // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
     // `/models` no lleva raíz ni capas (excepción C0) y cae en la vía normal.
