@@ -19,8 +19,13 @@ def tar(files):
     with tarfile.open(fileobj=out, mode="w") as archive:
         for name, value in files.items():
             entry = tarfile.TarInfo(name)
-            entry.size = len(value)
-            archive.addfile(entry, io.BytesIO(value))
+            if isinstance(value,tuple):
+                entry.type=tarfile.SYMTYPE
+                entry.linkname=value[0]
+                archive.addfile(entry)
+            else:
+                entry.size = len(value)
+                archive.addfile(entry, io.BytesIO(value))
     return out.getvalue()
 
 
@@ -88,6 +93,43 @@ class ImportTests(unittest.TestCase):
         self.image([tar({"bin/echo": b"#!/bin/sh"})], os="linux")
         with self.assertRaises(ValueError):
             oci.convert(self.layout, self.dest, allow_linux=True)
+        self.assertFalse(self.dest.exists())
+
+    def test_symlink_transport_and_whiteouts(self):
+        self.image([tar({"bin/echo":b"native","bin/alias":("echo",),"dangling":("/missing",),"cycle":("cycle",),"gone":("bin/echo",),"d/old":("../bin/echo",)}),
+                    tar({".wh.gone":b"","d/.wh..wh..opq":b"","d/new":("../bin/echo",)})])
+        oci.convert(self.layout,self.dest)
+        lines=(self.dest/"socker-links.txt").read_text().splitlines()
+        self.assertEqual(lines[0],"SOCKER-LINKS v1")
+        links={bytes.fromhex(p).decode():bytes.fromhex(t).decode() for p,t in (line.split() for line in lines[1:])}
+        self.assertEqual(links,{"bin/alias":"echo","dangling":"/missing","cycle":"cycle","d/new":"../bin/echo"})
+        self.assertFalse((self.dest/"rootfs/bin/alias").exists())
+        self.assertFalse((self.dest/"rootfs/bin/alias").is_symlink())
+
+    def test_link_parent_cannot_escape_host(self):
+        outside=self.base/"outside"
+        outside.mkdir()
+        (outside/"marker").write_bytes(b"untouched")
+        self.image([tar({"escape":(str(outside),),"escape/marker":b"changed"})])
+        with self.assertRaises(ValueError):
+            oci.convert(self.layout,self.dest)
+        self.assertEqual((outside/"marker").read_bytes(),b"untouched")
+        self.assertFalse(self.dest.exists())
+
+    def test_linux_symlink_entrypoint(self):
+        elf=bytearray(64)
+        elf[:7]=b"\x7fELF\x02\x01\x01"
+        elf[16:20]=b"\x02\x00\x3e\x00"
+        self.image([tar({"bin/echo":("/bin/busybox",),"bin/busybox":bytes(elf)})],os="linux")
+        oci.convert(self.layout,self.dest,allow_linux=True)
+        elf[7]=3
+        self.assertEqual((self.dest/"rootfs/bin/busybox").read_bytes(),bytes(elf))
+        self.assertIn("62696e2f6563686f 2f62696e2f62757379626f78",(self.dest/"socker-links.txt").read_text())
+
+    def test_linux_symlink_cycle_entrypoint_rejected(self):
+        self.image([tar({"bin/echo":("loop",),"bin/loop":("echo",)})],os="linux")
+        with self.assertRaises(ValueError):
+            oci.convert(self.layout,self.dest,allow_linux=True)
         self.assertFalse(self.dest.exists())
 
     def test_linux_rejected(self):
