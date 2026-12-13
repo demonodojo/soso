@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2435,7 +2435,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("libpie-test.so"))
             .arg("soso@localhost:/tmp/libpie-test.so");
         cliente_ssh(c, "scp DSO", Duration::from_secs(60))?;
-        for name in ["libpie-gnu.so", "libpie-bad-gnu.so", "libpie-relro.so", "libpie-unsealed.so", "libpie-versioned.so", "libpie-wrong-version.so"] {
+        for name in ["libpie-gnu.so", "libpie-bad-gnu.so", "libpie-relro.so", "libpie-unsealed.so", "libpie-versioned.so", "libpie-wrong-version.so", "libpie-lifecycle.so"] {
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(name))
                 .arg(format!("soso@localhost:/tmp/{name}"));
@@ -2455,12 +2455,20 @@ cp /tmp/libpie-versioned.so /lib/libpie-test.so
 /tmp/pie-bad-version || echo DSO_VERSION_MALFORMED
 cp /tmp/libpie-wrong-version.so /lib/libpie-test.so
 /tmp/pie-versioned || echo DSO_VERSION_MISMATCH
+cp /tmp/libpie-lifecycle.so /lib/libpie-test.so
+/tmp/pie-lifecycle && echo DSO_LIFECYCLE_PASS
+/tmp/pie-bad-lifecycle || echo DSO_LIFECYCLE_REJECT
 rm /lib/libpie-test.so\n/tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
             Duration::from_secs(90))?;
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
+        }
+        let lifecycle: Vec<_> = out.lines().map(str::trim).filter(|line|
+            matches!(*line, "LIB_INIT" | "APP_INIT" | "APP_FINI" | "LIB_FINI")).collect();
+        if lifecycle != ["LIB_INIT", "APP_INIT", "APP_FINI", "LIB_FINI"] {
+            return Err(format!("orden de lifecycle incorrecto: {lifecycle:?}"));
         }
         if out.lines().filter(|line| line.trim() == "DSO_OK").count() != 5 {
             return Err(format!("salida DSO inesperada: {out}"));

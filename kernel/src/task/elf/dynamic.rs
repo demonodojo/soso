@@ -1,4 +1,4 @@
-//! Restricted native ELF linker. No Linux ABI, interpreter or constructors.
+//! Restricted native ELF linker. Native lifecycle callbacks are supplied to the CRT; no Linux ABI or interpreter.
 use super::*;
 use alloc::{string::String, vec::Vec};
 
@@ -49,7 +49,7 @@ impl Object {
                 match tag {
                     0 => { end = true; break; }
                     1 => { if needed.len() >= MAX_OBJECTS { return Err("demasiadas dependencias"); } needed.push(val); }
-                    2..=11 | 14 | 20 | 21 | 23 | 24 | 0x6ffffef5 | 0x6ffffff9 | 0x6ffffff0 | 0x6ffffffc | 0x6ffffffd | 0x6ffffffe | 0x6fffffff => {
+                    2..=14 | 20 | 21 | 23..=28 | 32 | 33 | 0x6ffffef5 | 0x6ffffff9 | 0x6ffffff0 | 0x6ffffffc | 0x6ffffffd | 0x6ffffffe | 0x6fffffff => {
                         if tags.insert(tag,val).is_some() { return Err("tag duplicado"); }
                     }
                     30 if val & !8 == 0 => {},
@@ -301,28 +301,32 @@ fn relocations(objects: &[Object], obj: &Object) -> Result<Vec<(u64,u64)>, &'sta
     Ok(out)
 }
 
-pub fn load_linked<F>(space: &AddrSpace, data: &[u8], mut fetch: F) -> Result<(u64,u64,u64), &'static str>
+pub fn load_linked<F>(space: &AddrSpace, data: &[u8], mut fetch: F) -> Result<(u64,u64,u64,u64,u64), &'static str>
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
-    if !is_pie(data) { return load(space,data); }
+    if !is_pie(data) { return load(space,data).map(|(e,b,t)| (e,b,t,0,0)); }
     let main = Object::new(data.to_vec(), USER_BASE)?;
     // Even a standalone PIE may contain RELRO; use the common mapper.
 
     let mut objects = alloc::vec![main];
     let mut names: Vec<String> = Vec::new();
+    let mut edges: Vec<Vec<usize>> = Vec::new();
     let mut i = 0;
     while i < objects.len() {
         let deps: Vec<String> = objects[i].needed.iter().map(|&off|
             objects[i].name(off).map(String::from)).collect::<Result<_,_>>()?;
+        let mut children = Vec::new();
         for name in deps {
             if name.is_empty() || name.len() > 128 || !name.bytes().all(|b|
                 b.is_ascii_alphanumeric() || matches!(b,b'.'|b'_'|b'-')) ||
                 name == "." || name == ".." { return Err("nombre DSO inválido"); }
-            if names.contains(&name) { continue; }
+            if let Some(pos) = names.iter().position(|n| n == &name) { children.push(pos+1); continue; }
             if objects.len() >= MAX_OBJECTS { return Err("demasiados objetos"); }
             let bias = USER_BASE + SLOT * objects.len() as u64;
             objects.push(Object::new(fetch(&name)?,bias)?);
             names.push(name);
+            children.push(objects.len()-1);
         }
+        edges.push(children);
         i += 1;
     }
     let main_elf = ElfFile::new(&objects[0].data)?;
@@ -337,7 +341,8 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
         seal_relro(space, object, &elf)?;
         brk = brk.max(end);
     }
-    Ok((entry,brk,0))
+    let (init,fini,end) = lifecycle(space,&objects,&edges,brk)?;
+    Ok((entry,end,0,init,fini))
 }
 
 // GNU_RELRO protects complete pages after eager relocations. Reject ranges
@@ -363,4 +368,77 @@ fn seal_relro(space: &AddrSpace, obj: &Object, elf: &ElfFile<'_>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn lifecycle(space: &AddrSpace, objects: &[Object], edges: &[Vec<usize>], brk: u64)
+    -> Result<(u64,u64,u64), &'static str> {
+    fn visit(i: usize, edges: &[Vec<usize>], seen: &mut [u8], order: &mut Vec<usize>) {
+        if seen[i] != 0 { return; }
+        seen[i] = 1;
+        for &j in &edges[i] { visit(j,edges,seen,order); }
+        seen[i] = 2;
+        order.push(i);
+    }
+    let mut order = Vec::new();
+    visit(0,edges,&mut alloc::vec![0;objects.len()],&mut order);
+    let mut init = Vec::new();
+    let mut fini = Vec::new();
+    let executable = |addr: u64| -> bool {
+        objects.iter().any(|o| ElfFile::new(&o.data).ok().is_some_and(|e|
+            collect_load_phs(&e,o.data.len() as u64,o.bias).ok().is_some_and(|p| entry_in_exec_load(addr,&p))))
+    };
+    let array = |o: &Object, tag: u64, size: u64| -> Result<Vec<u64>, &'static str> {
+        let (addr,len) = match (o.tags.get(&tag),o.tags.get(&size)) {
+            (None,None) => return Ok(Vec::new()),
+            (Some(&a),Some(&n)) if n%8==0 && n<=8192 => (a,n),
+            _ => return Err("lifecycle array invalid"),
+        };
+        // Require file-backed range in this object; read relocated pointers.
+        o.at(addr,len)?;
+        let mut result = Vec::new();
+        for off in (0..len).step_by(8) {
+            let mut b=[0u8;8];
+            let va=o.bias.checked_add(addr).and_then(|v|v.checked_add(off)).ok_or("lifecycle overflow")?;
+            space.read(va,&mut b).ok_or("lifecycle read")?;
+            let ptr=u64::from_le_bytes(b);
+            if ptr==0 || ptr==u64::MAX { continue; }
+            if !executable(ptr) { return Err("lifecycle callback not executable"); }
+            result.push(ptr);
+        }
+        Ok(result)
+    };
+    let single = |o: &Object, tag: u64| -> Result<Option<u64>, &'static str> {
+        let Some(&v)=o.tags.get(&tag) else {return Ok(None)};
+        if v==0 {return Ok(None)}
+        let ptr=o.bias.checked_add(v).ok_or("lifecycle overflow")?;
+        if !executable(ptr) {return Err("lifecycle callback not executable")}
+        Ok(Some(ptr))
+    };
+    init.extend(array(&objects[0],32,33)?);
+    for &i in &order {
+        let o=&objects[i];
+        if i!=0 && (o.tags.contains_key(&32)||o.tags.contains_key(&33)) {return Err("DSO preinit invalid")}
+        init.extend(single(o,12)?);
+        init.extend(array(o,25,27)?);
+    }
+    for &i in order.iter().rev() {
+        let o=&objects[i];
+        fini.extend(array(o,26,28)?.into_iter().rev());
+        fini.extend(single(o,13)?);
+    }
+    if init.is_empty() && fini.is_empty() {return Ok((0,0,brk))}
+    // Read-only, zero-terminated callback vectors. CRT calls in ring 3.
+    let mut bytes=Vec::new();
+    for &v in &init {bytes.extend_from_slice(&v.to_le_bytes());}
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let fini_offset=bytes.len() as u64;
+    for &v in &fini {bytes.extend_from_slice(&v.to_le_bytes());}
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let end=brk.checked_add((bytes.len() as u64).next_multiple_of(4096)).ok_or("lifecycle overflow")?;
+    if end>BRK_MAX {return Err("lifecycle range")}
+    for va in (brk..end).step_by(4096) {
+        space.ensure_mapped_prot(va,UserProt::R).ok_or("lifecycle memory")?;
+    }
+    space.write(brk,&bytes).ok_or("lifecycle write")?;
+    Ok((brk,brk+fini_offset,end))
 }

@@ -127,14 +127,30 @@ pub fn args_for_main(blob: &[u8]) -> alloc::vec::Vec<alloc::string::String> {
 macro_rules! entry {
     ($main:ident) => {
         #[unsafe(no_mangle)]
-        extern "C" fn __soso_main(ptr: *const u8, len: usize) -> u8 {
+        extern "C" fn __soso_main(ptr: *const u8, len: usize, init: *const usize, fini: *const usize) -> u8 {
             $crate::tls_init();
             $crate::heap_init();
             let blob = unsafe { core::slice::from_raw_parts(ptr, len) };
             let args = $crate::args_for_main(blob);
-            $main(&args)
+            unsafe { $crate::run_elf_callbacks(init); }
+            let code = $main(&args);
+            unsafe { $crate::run_elf_callbacks(fini); }
+            code
         }
     };
+}
+
+/// Invoke the kernel-supplied, zero-terminated native ELF callback vector.
+#[doc(hidden)]
+pub unsafe fn run_elf_callbacks(mut list: *const usize) {
+    if list.is_null() { return; }
+    unsafe {
+        while list.read() != 0 {
+            let callback: extern "C" fn() = core::mem::transmute(list.read());
+            callback();
+            list = list.add(1);
+        }
+    }
 }
 
 #[unsafe(naked)]
