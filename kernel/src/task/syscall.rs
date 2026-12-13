@@ -413,6 +413,9 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SHM_FREE => sys_shm_free(a1),
         abi::SYS_SHM_GRANT => sys_shm_grant(a1, a2),
         abi::SYS_TCP_PEER_PID => sys_tcp_peer_pid(a1),
+        abi::SYS_DLOPEN => sys_dlopen(a1,a2),
+        abi::SYS_DLSYM => sys_dlsym(a1,a2,a3),
+        abi::SYS_DLCLOSE => sys_dlclose(a1),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
         abi::SYS_UPD_READ => sys_upd_read(a1, a2, a3, a4),
@@ -2705,7 +2708,7 @@ fn sys_sbrk(delta: i64) -> Result<u64, i64> {
         let old = p.brk;
         let nuevo = old
             .checked_add_signed(delta)
-            .filter(|&b| b >= p.brk_min && b <= BRK_MAX)
+            .filter(|&b| b >= p.brk_min && b <= BRK_MAX.min(0x4800_0000))
             .ok_or(-abi::ENOMEM)?;
         if nuevo > old {
             // Tope C1: las páginas nuevas del brk cuentan de golpe.
@@ -5102,4 +5105,41 @@ fn sys_fs_resize(op: u64, arg: u64, out: u64) -> Result<u64, i64> {
         FS_RESIZE_GROW_ROOT => crate::fs_resize::grow_root(arg),
         _ => Err(-abi::EINVAL),
     }
+}
+
+fn sys_dlopen(ptr: u64, len: u64) -> Result<u64,i64> {
+    let name = user_str_max(ptr,len,128)?;
+    if name.is_empty() || name=="." || name==".." ||
+        !name.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'.'|b'-'|b'_')) {
+        return Err(-abi::EINVAL);
+    }
+    let abs=alloc::format!("/lib/{name}");
+    let (space,real)=super::with_current(|p| {
+        let space=p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
+        // Runtime mapping is not yet charged atomically to a container quota.
+        // Reject capped address spaces until that accounting is implemented.
+        if p.mem_tope_paginas != 0 {return Err(-abi::ENOMEM)}
+        if p.brk > 0x4800_0000 {return Err(-abi::EINVAL)}
+        let real=if let Some(real)=super::path::en_volumen(&p.montajes,&abs) {real}
+            else if !p.raiz.is_empty() && !p.capas.is_empty() {
+                super::capas::buscar(&p.raiz,&p.capas,&abs)?.0
+            } else {super::path::abs_path_raiz(&p.raiz,"/",&abs)?};
+        Ok::<_,i64>((space,real))
+    })?;
+    let ino=crate::vfs::resolve(&real).map_err(fs_errno)?;
+    let st=crate::vfs::stat_inode(ino).map_err(fs_errno)?;
+    if st.size.get()>16*1024*1024 || st.file_type==sosofs::layout::FT_DIR {return Err(-abi::EINVAL)}
+    let data=crate::vfs::read_file(ino).map_err(fs_errno)?;
+    space.dlopen(&name,data).map_err(|_|-abi::EINVAL)
+}
+
+fn sys_dlsym(handle: u64, ptr: u64, len: u64) -> Result<u64,i64> {
+    let name=user_str_max(ptr,len,256)?;
+    let space=super::with_current(|p|p.space.as_ref().cloned()).ok_or(-abi::ENOMEM)?;
+    space.dlsym(handle,&name).map_err(|_|-abi::ENOENT)
+}
+
+fn sys_dlclose(handle: u64) -> Result<u64,i64> {
+    let space=super::with_current(|p|p.space.as_ref().cloned()).ok_or(-abi::ENOMEM)?;
+    space.dlclose(handle).map(|_|0).map_err(|_|-abi::EINVAL)
 }

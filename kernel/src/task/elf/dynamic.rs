@@ -474,3 +474,91 @@ fn lifecycle(space: &AddrSpace, objects: &[Object], edges: &[Vec<usize>], brk: u
     space.write(brk,&bytes).ok_or("lifecycle write")?;
     Ok((brk,brk+fini_offset,end))
 }
+
+// Runtime local libraries: intentionally NODELETE until all callers can be
+// proven quiescent. No global interposition or startup-graph mutation.
+const RUNTIME_BASE: u64 = 0x4800_0000;
+const RUNTIME_SLOTS: usize = 8;
+
+struct RuntimeObject {
+    name: String,
+    object: Object,
+    refs: u64,
+    handle: u64,
+}
+
+pub(crate) struct RuntimeLibraries {
+    objects: Vec<RuntimeObject>,
+    next_handle: u64,
+}
+
+impl RuntimeLibraries {
+    pub fn new() -> Self {
+        Self { objects: Vec::new(), next_handle: 1 }
+    }
+
+    pub fn open(&mut self, space: &AddrSpace, name: &str, data: Vec<u8>) -> Result<u64, &'static str> {
+        if let Some(o) = self.objects.iter_mut().find(|o| o.name == name) {
+            if o.refs == 0 {
+                o.handle = self.next_handle;
+                self.next_handle = self.next_handle.checked_add(1).ok_or("handle overflow")?;
+            }
+            o.refs = o.refs.checked_add(1).ok_or("reference overflow")?;
+            return Ok(o.handle);
+        }
+        if self.objects.len() >= RUNTIME_SLOTS { return Err("runtime library limit"); }
+        let bias = RUNTIME_BASE + SLOT * self.objects.len() as u64;
+        let object = Object::new(data,bias)?;
+        if !object.needed.is_empty() || [12,13,25,26,27,28,32,33].iter().any(|t|object.tags.contains_key(t)) {
+            return Err("runtime dependency or lifecycle unsupported");
+        }
+        let mut layout = super::tls::Layout::new();
+        layout.add(&object.data)?;
+        if layout.present() { return Err("runtime TLS unsupported"); }
+        let relocs = relocations(core::slice::from_ref(&object),&object,&layout)?;
+        let elf = ElfFile::new(&object.data)?;
+        let loads = collect_load_phs(&elf,object.data.len() as u64,bias)?;
+        // Never overwrite an existing mapping. The range is below BRK_MAX;
+        // the heap allocator must reserve it separately.
+        for p in &loads {
+            for va in (p.vaddr & !4095..(p.vaddr+p.memsz).next_multiple_of(4096)).step_by(4096) {
+                if space.is_mapped(va) || space.find_mmap_region(va).is_some() { return Err("runtime mapping collision"); }
+            }
+        }
+        let result = map_image(space,&object.data,&elf,bias,0,relocs)
+            .and_then(|_|seal_relro(space,&object,&elf));
+        if let Err(e) = result {
+            for p in &loads {
+                let start=p.vaddr & !4095;
+                space.unmap_range(start,(p.vaddr+p.memsz).next_multiple_of(4096)-start);
+            }
+            return Err(e);
+        }
+        let handle=self.next_handle;
+        self.next_handle=self.next_handle.checked_add(1).ok_or("handle overflow")?;
+        self.objects.push(RuntimeObject {name:String::from(name),object,refs:1,handle});
+        Ok(handle)
+    }
+
+    pub fn symbol(&self, handle: u64, name: &str) -> Result<u64, &'static str> {
+        let o=&self.objects.iter().find(|o|o.handle==handle && o.refs>0).ok_or("invalid handle")?.object;
+        let mut weak=None;
+        for i in 1..o.count()? {
+            let (n,info,vis,sec,val)=o.symbol(i)?;
+            if n!=name || sec==0 || sec>=0xff00 || !matches!(info&15,0|1|2) ||
+                !matches!(vis&3,0|3) || o.version_index(i)?&0x8000!=0 {continue}
+            match info>>4 {
+                1 => return o.address(val),
+                2 => weak=Some(o.address(val)?),
+                _ => {}
+            }
+        }
+        weak.ok_or("symbol absent")
+    }
+
+    pub fn close(&mut self, handle: u64) -> Result<(), &'static str> {
+        let o=self.objects.iter_mut().find(|o|o.handle==handle && o.refs>0).ok_or("invalid handle")?;
+        o.refs-=1;
+        Ok(())
+    }
+}

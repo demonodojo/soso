@@ -193,6 +193,10 @@ pub const SYS_UDP_RECV_FROM: u64 = 121;
 /// después da `EPIPE`. Syscall nuevo (no sube `ABI_VERSION`).
 pub const SYS_TCP_SHUTDOWN: u64 = 122;
 
+pub const SYS_DLOPEN: u64 = 123;
+pub const SYS_DLSYM: u64 = 124;
+pub const SYS_DLCLOSE: u64 = 125;
+
 /// Entrada/salida de [`SYS_UDP_RECV_FROM`].
 #[derive(Clone, Copy, Default)]
 #[repr(C)]

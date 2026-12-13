@@ -114,6 +114,7 @@ struct AddrSpaceInner {
     /// retiene en el VFS para que reemplazar el fichero no lo deje sin páginas.
     inodo_elf: AtomicU64,
     elf_tls: Mutex<Option<super::elf::tls::Layout>>,
+    runtime_libraries: Mutex<super::elf::RuntimeLibraries>,
 }
 
 impl Drop for AddrSpaceInner {
@@ -248,9 +249,20 @@ impl AddrSpace {
                 }),
                 inodo_elf: AtomicU64::new(0),
                 elf_tls: Mutex::new(None),
+                runtime_libraries: Mutex::new(super::elf::RuntimeLibraries::new()),
                 paginas: AtomicU64::new(0),
             }),
         })
+    }
+
+    pub fn dlopen(&self, name: &str, data: Vec<u8>) -> Result<u64, &'static str> {
+        self.inner.runtime_libraries.lock().open(self,name,data)
+    }
+    pub fn dlsym(&self, handle: u64, name: &str) -> Result<u64, &'static str> {
+        self.inner.runtime_libraries.lock().symbol(handle,name)
+    }
+    pub fn dlclose(&self, handle: u64) -> Result<(), &'static str> {
+        self.inner.runtime_libraries.lock().close(handle)
     }
 
     pub fn install_elf_tls(&self, layout: super::elf::tls::Layout) -> Option<u64> {

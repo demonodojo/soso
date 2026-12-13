@@ -301,3 +301,48 @@ def tls_fixture(bad=False):
 
 (out/"pie-tls").write_bytes(tls_fixture())
 (out/"pie-tls-bad").write_bytes(tls_fixture(True))
+
+# D7: exercise native syscall ABI with a local DSO exporting answer() = 42.
+def dl_fixture():
+    data=fixture("ok")
+    # No PT_DYNAMIC is needed for this caller.
+    struct.pack_into("<H",data,56,2)
+    code=bytearray()
+    fixes=[]
+    base=0x200
+    def emit(s): code.extend(bytes.fromhex(s))
+    def imm(reg,v): emit(reg);code.extend(struct.pack("<I",v))
+    def lea(reg,target):
+        emit(reg);code.extend(struct.pack("<i",target-(base+len(code)+4)))
+    def check(op):
+        emit(op);fixes.append(len(code));code.extend(bytes(4))
+    def call_open():
+        lea("488d3d",0x600);imm("be",14);imm("b8",123);emit("0f05")
+    def call_sym(name=0x620,n=6):
+        emit("4c89e7");lea("488d35",name);imm("ba",n);imm("b8",124);emit("0f05")
+    def close():
+        emit("4c89e7");imm("b8",125);emit("0f0585c0");check("0f85")
+    call_open();emit("4885c0");check("0f8e");emit("4989c4")
+    call_open();emit("4c39e0");check("0f85")
+    call_sym();emit("4885c0");check("0f8e");emit("ffd083f82a");check("0f85")
+    call_sym(0x630,7);emit("4885c0");check("0f89")
+    close()
+    call_sym();emit("4885c0");check("0f8e")
+    close()
+    call_sym();emit("4885c0");check("0f89")
+    call_open();emit("4885c0");check("0f8e");emit("4c39e0");check("0f84");emit("4989c4")
+    call_sym();emit("4885c0");check("0f8e");emit("ffd083f82a");check("0f85")
+    close()
+    imm("b8",2);imm("bf",1);lea("488d35",0x640);imm("ba",6);emit("4531d20f0531c031ff0f050f0b")
+    failure=len(code)
+    emit("31c0bf010000000f050f0b")
+    for pos in fixes:struct.pack_into("<i",code,pos,failure-pos-4)
+    assert base+len(code)<0x600
+    data[base:base+len(code)]=code
+    data[0x600:0x60e]=b"libpie-test.so"
+    data[0x620:0x626]=b"answer"
+    data[0x630:0x637]=b"missing"
+    data[0x640:0x646]=b"DL_OK\n"
+    return data
+
+(out/"pie-dlopen").write_bytes(dl_fixture())

@@ -1225,3 +1225,20 @@ pub fn tcp_addrs(fd: u64) -> Result<[abi::SockAddr; 2], i64> {
     let r = syscall4(abi::SYS_TCP_ADDRS, fd, out.as_mut_ptr() as u64, 0, 0);
     if r < 0 { Err(r) } else { Ok(out) }
 }
+
+/// Open a local native DSO by basename under /lib. Negative errno on failure.
+pub fn dlopen(name: &str) -> i64 {
+    syscall4(abi::SYS_DLOPEN,name.as_ptr() as u64,name.len() as u64,0,0)
+}
+
+/// Resolve a symbol in a live handle. The caller must check the return value
+/// and use the correct function/data type before dereferencing or calling it.
+pub fn dlsym(handle: u64, name: &str) -> i64 {
+    syscall4(abi::SYS_DLSYM,handle,name.as_ptr() as u64,name.len() as u64,0)
+}
+
+/// Drop one reference. The current native implementation retains mappings
+/// until process exit (NODELETE); a closed handle is nevertheless invalid.
+pub fn dlclose(handle: u64) -> i64 {
+    syscall1(abi::SYS_DLCLOSE,handle)
+}
