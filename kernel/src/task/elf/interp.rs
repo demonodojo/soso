@@ -59,6 +59,7 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
         if p.get_type()? == Type::Tls {return Err("TLS interpretado no soportado")}
     }
     for p in loader.program_iter() {
+        if p.get_type()? == Type::Tls {return Err("TLS del intérprete no soportado")}
         if p.get_type()? == Type::Load && p.align()>1 && INTERP_BASE%p.align()!=0 {
             return Err("alineación intérprete");
         }

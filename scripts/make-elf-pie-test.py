@@ -234,3 +234,70 @@ def native_loader():
 (out/"pie-interp-missing").write_bytes(interpreted(b"/lib/ld-soso-missing.so\0"))
 (out/"pie-interp-linux").write_bytes(interpreted(b"/lib64/ld-linux-x86-64.so.2\0"))
 (out/"pie-interp-duplicate").write_bytes(interpreted(malformed=True))
+
+# Initial-exec TLS fixture: main mutates its variable, then a new thread
+# must see the original template value. Main must retain its own value.
+def tls_fixture(bad=False):
+    data = linked(library=True)
+    data.extend(bytes(0x4000-len(data)))
+    struct.pack_into("<Q",data,24,0x200)
+    struct.pack_into("<H",data,56,4)
+    struct.pack_into("<QQ",data,64+56+32,0x3000,0x3000)
+    struct.pack_into("<IIQQQQQQ",data,64+3*56,7,4,0x1400,0x1400,0x1400,8,16,8)
+    struct.pack_into("<Q",data,0x1400,42)
+    # STT_TLS global defined, value is offset in TLS template.
+    struct.pack_into("<IBBHQQ",data,0x1280+24,1,0x16,0,1,16 if bad else 0,8)
+    tags=[(4,0x1250),(5,0x1200),(6,0x1280),(10,38),(11,24),(7,0x1300),(8,24),(9,24),(0,0)]
+    for i,(tag,val) in enumerate(tags):
+        struct.pack_into("<QQ",data,0x1010+i*16,tag,val)
+    struct.pack_into("<QQ",data,64+2*56+32,len(tags)*16,len(tags)*16)
+    struct.pack_into("<QQq",data,0x1300,0x1000,(1<<32)|18,0)
+    # Assemble code with local rel32 labels.
+    def code_at(base, child):
+        code=bytearray()
+        fix=[]
+        def emit(s): code.extend(bytes.fromhex(s))
+        def rip(s,target):
+            emit(s)
+            code.extend(struct.pack("<i",target-(base+len(code)+4)))
+        def fail(s):
+            emit(s); fix.append(len(code)); code.extend(bytes(4))
+        rip("488b1d",0x1000) # rbx = TPOFF
+        emit("6448833b2a") # cmp qword fs:[rbx],42
+        fail("0f85")
+        if child:
+            emit("6448c70363000000") # child TLS = 99
+            rip("c605",0x1410-1); emit("01") # shared flag
+            emit("31c031ff0f050f0b")
+        else:
+            emit("6448c7034d000000") # main TLS = 77
+            rip("488d3d",0x400)
+            emit("31f6")
+            rip("488d15",0x4000) # stack top
+            emit("4531d2b8190000000f054885c0")
+            fail("0f88")
+            # bounded spin with sched_yield; counter in r12d
+            emit("41bc10270000")
+            loop=len(code)
+            rip("803d",0x1410-1); emit("01")
+            emit("7415") # jump past yield/dec/jnz/failure to check
+            emit("b84d0000000f0541ffcc")
+            emit("0f85"); code.extend(struct.pack("<i",loop-(len(code)+4)))
+            fail("e9")
+            emit("6448833b4d"); fail("0f85")
+            emit("b802000000bf01000000"); rip("488d35",0x600)
+            emit("ba070000004531d20f0531c031ff0f050f0b")
+        failure=len(code)
+        emit("31c0bf010000000f050f0b")
+        for pos in fix: struct.pack_into("<i",code,pos,failure-(pos+4))
+        return code
+    # Use a simpler main-only check if the child test is being generated:
+    # actual main and child both exercise FS and thread_spawn.
+    for at,child in [(0x200,False),(0x400,True)]:
+        code=code_at(at,child)
+        data[at:at+len(code)]=code
+    data[0x600:0x607]=b"TLS_OK\n"
+    return data
+
+(out/"pie-tls").write_bytes(tls_fixture())
+(out/"pie-tls-bad").write_bytes(tls_fixture(True))

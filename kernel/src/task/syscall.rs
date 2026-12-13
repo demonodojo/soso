@@ -4882,12 +4882,15 @@ fn sys_getrandom(buf: u64, len: u64, _flags: u64) -> Result<u64, i64> {
 }
 
 fn sys_set_tls(base: u64) -> Result<u64, i64> {
+    if base >= super::addrspace::USER_MAX { return Err(-abi::EINVAL); }
     super::with_current(|p| {
+        if p.space.as_ref().is_some_and(|s| s.has_elf_tls()) && base != p.tls_base {
+            return Err(-abi::EINVAL);
+        }
         p.tls_base = base;
-    });
-    if base != 0 {
-        x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(base));
-    }
+        Ok(())
+    })?;
+    x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(base));
     Ok(0)
 }
 
