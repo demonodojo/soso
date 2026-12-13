@@ -1885,11 +1885,8 @@ pub fn spawn_console_io_cwd(
     // El ejecutable es una ruta virtual del hijo: dentro de un contenedor se
     // busca en su árbol por capas (escritura, luego de arriba abajo), nunca
     // en el del sistema.
-    let virtual_ejecutable = if raiz.is_empty() {
-        ejecutable.clone()
-    } else {
-        path::abs_path(&"/", &ejecutable)?
-    };
+    let virtual_ejecutable = path::follow_links(&raiz,&capas,&montajes,"/",&ejecutable,true,false)?;
+    let ejecutable=virtual_ejecutable.clone();
     let ejecutable = if let Some(real) = path::en_volumen(&montajes, &virtual_ejecutable) {
         real
     } else if raiz.is_empty() {
@@ -1953,6 +1950,7 @@ pub fn spawn_console_io_cwd(
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
+        let abs=path::follow_links(&raiz,&capas,&montajes,"/",&abs,true,false).map_err(|_|"DSO link resolution")?;
         let real = if let Some(real) = path::en_volumen(&montajes, &abs) {
             real
         } else if capas.is_empty() {
