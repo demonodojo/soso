@@ -20,7 +20,7 @@ def tar(files):
         for name, value in files.items():
             entry = tarfile.TarInfo(name)
             if isinstance(value,tuple):
-                entry.type=tarfile.SYMTYPE
+                entry.type=tarfile.LNKTYPE if len(value)==2 and value[1]=='hard' else tarfile.SYMTYPE
                 entry.linkname=value[0]
                 archive.addfile(entry)
             else:
@@ -94,6 +94,64 @@ class ImportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             oci.convert(self.layout, self.dest, allow_linux=True)
         self.assertFalse(self.dest.exists())
+
+    def hardlinks(self):
+        manifest = self.dest / "socker-hardlinks.txt"
+        if not manifest.exists():
+            return {}
+        lines = manifest.read_text().splitlines()
+        self.assertEqual(lines[0], "SOCKER-HARDLINKS v1")
+        return {bytes.fromhex(a).decode(): bytes.fromhex(b).decode()
+                for a, b in (line.split() for line in lines[1:])}
+
+    def test_hardlink_groups_and_chains(self):
+        self.image([tar({"bin/echo": b"native", "bin/b": ("bin/echo", "hard"),
+                         "bin/c": ("bin/b", "hard"), "bin/s": ("echo",)})])
+        oci.convert(self.layout, self.dest)
+        self.assertEqual(self.hardlinks(), {"bin/c": "bin/b", "bin/echo": "bin/b"})
+        self.assertEqual((self.dest/"rootfs/bin/b").read_bytes(), b"native")
+        self.assertFalse((self.dest/"rootfs/bin/echo").exists())
+        self.assertTrue((self.dest/"socker-links.txt").exists())
+
+    def test_hardlink_layers_replacement_whiteout(self):
+        self.image([tar({"original": b"old", "a": ("original", "hard"),
+                         "b": ("original", "hard"), "d/c": ("original", "hard")}),
+                    tar({"original": b"new", ".wh.b": b"", "d/.wh..wh..opq": b"",
+                         "e": ("a", "hard")})])
+        oci.convert(self.layout, self.dest)
+        self.assertEqual(self.hardlinks(), {"e": "a"})
+        root = self.dest/"rootfs"
+        self.assertEqual((root/"a").read_bytes(), b"old")
+        self.assertEqual((root/"original").read_bytes(), b"new")
+        self.assertFalse((root/"b").exists())
+        self.assertFalse((root/"d/c").exists())
+
+    def test_hardlink_only_surviving_name_is_regular(self):
+        self.image([tar({"a": b"x", "b": ("a", "hard")}), tar({".wh.a": b""})])
+        oci.convert(self.layout, self.dest)
+        self.assertEqual(self.hardlinks(), {})
+        self.assertEqual((self.dest/"rootfs/b").read_bytes(), b"x")
+
+    def test_hardlink_bad_targets(self):
+        for target in ("../escape", "/escape", "missing", "self", "d", "s", "s/file",
+                       "large", "models/private"):
+            with self.subTest(target=target):
+                self.image([tar({"d/file": b"x", "s": ("d",), "large": b"x"*(1024*1024+1),
+                                 "self": (target, "hard")})])
+                with self.assertRaises(ValueError):
+                    oci.convert(self.layout, self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_hardlink_linux_entrypoint(self):
+        elf=bytearray(64)
+        elf[:7]=b"\x7fELF\x02\x01\x01"
+        elf[16:20]=b"\x02\x00\x3e\x00"
+        self.image([tar({"bin/real": bytes(elf), "bin/echo": ("bin/real", "hard")})],
+                   os="linux")
+        oci.convert(self.layout, self.dest, allow_linux=True)
+        elf[7]=3
+        self.assertEqual(self.hardlinks(), {"bin/real": "bin/echo"})
+        self.assertEqual((self.dest/"rootfs/bin/echo").read_bytes(), bytes(elf))
 
     def test_symlink_transport_and_whiteouts(self):
         self.image([tar({"bin/echo":b"native","bin/alias":("echo",),"dangling":("/missing",),"cycle":("cycle",),"gone":("bin/echo",),"d/old":("../bin/echo",)}),
