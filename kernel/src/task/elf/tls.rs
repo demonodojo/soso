@@ -18,11 +18,12 @@ pub struct Layout {
     pub modules: Vec<Option<Module>>,
     span: u64,
     next: u64,
+    first: Option<u64>,
 }
 
 impl Layout {
     pub fn new() -> Self {
-        Self { modules: Vec::new(), span: 0, next: BASE }
+        Self { modules: Vec::new(), span: 0, next: BASE, first: None }
     }
 
     pub fn add(&mut self, data: &[u8]) -> Result<(), &'static str> {
@@ -53,7 +54,9 @@ impl Layout {
     pub fn allocate(&mut self, space: &AddrSpace) -> Option<u64> {
         let span=self.span.next_multiple_of(4096);
         let len=span.checked_add(TCB)?.next_multiple_of(4096);
-        let start=self.next;
+        let start=if self.first.is_none() {
+            super::aslr::choose(BASE,BASE+0x100_0000,len,4096).ok()?
+        } else {self.next};
         let end=start.checked_add(len)?;
         if end>END {return None}
         let tp=start+span;
@@ -73,15 +76,16 @@ impl Layout {
             space.write(tp,&tp.to_le_bytes())?;
             // Native stack protector expects FS:0x28; inherit a process-local
             // canary from the initialized main block for subsequent threads.
-            let canary = if start == BASE { 0x00c0_ffee_5050_1234u64 } else {
+            let canary = if self.first.is_none() { 0x00c0_ffee_5050_1234u64 } else {
                 let mut bytes=[0u8;8];
-                space.read(BASE+span+0x28,&mut bytes)?;
+                space.read(self.first?+span+0x28,&mut bytes)?;
                 u64::from_le_bytes(bytes)
             };
             space.write(tp+0x28,&(canary & !0xff).to_le_bytes())?;
             Some(tp)
         })();
         if result.is_none() {space.unmap_range(start,len);return None}
+        if self.first.is_none() { self.first=Some(start); }
         self.next=end;
         result
     }
