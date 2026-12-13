@@ -5153,6 +5153,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         1 => sys_write(f,a,b,c),
         2 => sys_linux_openat(-100i64 as u64,a,b),
         3 => sys_close(a),
+        4 => linux_stat_path(a,b),
+        5 => linux_fstat(a,b),
         8 => sys_seek(a,b as i64,c),
         // Only private anonymous mappings; no MAP_FIXED or file mappings.
         9 if a==0 && d==0x22 && e==u64::MAX && matches!(c,0|1|3|5) => {
@@ -5184,12 +5186,50 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
             Ok(super::with_current(|p|p.cwd.len() as u64+1))
         }
         80 => sys_chdir(a,user_cstr_len(a)?),
+        102 | 104 | 107 | 108 => Ok(0), // single-user root identity
         158 if a==0x1002 => sys_set_tls(b),
+        158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
         202 => sys_linux_futex(f,a,b,c,d),
         228 => sys_clock_gettime(a,b),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
+        262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
         318 if c==0 => sys_getrandom(a,b,c),
         _ => Err(-abi::ENOSYS),
     }
+}
+
+ // Linux x86-64 stat is a 144-byte wire structure, not Soso's Stat.
+fn linux_copyout(ptr:u64,bytes:&[u8])->Result<u64,i64>{
+    if !user_range_ok(ptr,bytes.len() as u64,true) {return Err(-abi::EFAULT)}
+    super::with_current(|p|{
+        p.space.as_ref().ok_or(-abi::EFAULT)?.write(ptr,bytes).ok_or(-abi::EFAULT)?;
+        Ok(0)
+    })
+}
+fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8)->[u8;144]{
+    let mut out=[0u8;144];
+    let mode:u32=if kind==abi::FT_DIR {0o040755} else {0o100755};
+    for (offset,value) in [(0,1u64),(8,ino),(16,1),(48,size),(56,4096),(64,size.div_ceil(512)),(72,mtime),(88,mtime),(104,mtime)] {
+        out[offset..offset+8].copy_from_slice(&value.to_le_bytes());
+    }
+    out[24..28].copy_from_slice(&mode.to_le_bytes());
+    out
+}
+fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
+    let real=resolver_visible(&resolve_user_path(path,user_cstr_len(path)?)?)?;
+    let (ino,st)=with_vfs(||{
+        let ino=crate::vfs::resolve(&real)?;
+        Ok((ino,crate::vfs::stat_inode(ino)?))
+    })?;
+    linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type))
+}
+fn linux_fstat(fd:u64,out:u64)->Result<u64,i64>{
+    let bytes=with_fd(fd,|slot|{
+        let ino=inodo_de(slot).ok_or(-abi::EBADF)?;
+        let st=with_vfs(||crate::vfs::stat_inode(ino))?;
+        let size=super::fcache::largo(ino).map(|n|n as u64).unwrap_or(st.size.get());
+        Ok(linux_stat_bytes(ino,size,st.mtime.get(),st.file_type))
+    })?;
+    linux_copyout(out,&bytes)
 }
