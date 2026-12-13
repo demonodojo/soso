@@ -119,8 +119,7 @@ fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
         if ph.get_type()? == Type::Interp {
             return Err("PT_INTERP aún no soportado");
         }
-        // El PIE inicial es autocontenido: no hay resolución de DT_NEEDED
-        // ni relocaciones por el kernel. El crt0 debe ser PIC/autorreubicable.
+        // El PIE inicial es autocontenido: sólo admite R_X86_64_RELATIVE.
         if bias != 0 && ph.get_type()? == Type::Tls {
             return Err("PT_TLS en PIE aún no soportado");
         }
@@ -130,13 +129,106 @@ fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
                 return Err("alineación PIE no soportada");
             }
         }
-        // Sin tabla dinámica: no ejecutar silenciosamente un DSO que
-        // requiere relocaciones o bibliotecas que todavía no resolvemos.
-        if ph.get_type()? == Type::Dynamic {
-            return Err("PT_DYNAMIC aún no soportado");
+        if bias == 0 && ph.get_type()? == Type::Dynamic {
+            return Err("PT_DYNAMIC en ET_EXEC aún no soportado");
         }
     }
     Ok(bias)
+}
+
+/// ELF64 LE ET_DYN: el camino eager valida y aplica las relocaciones.
+pub fn is_pie(head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF\x02\x01") && head.get(16..18) == Some(&[3, 0][..])
+}
+
+fn read_u64(data: &[u8], offset: usize) -> Result<u64, &'static str> {
+    let end = offset.checked_add(8).ok_or("offset ELF desbordado")?;
+    let bytes = data.get(offset..end).ok_or("tabla dinámica truncada")?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| "u64 ELF inválido")?))
+}
+
+fn file_slice(data: &[u8], offset: u64, len: u64) -> Result<&[u8], &'static str> {
+    let end = offset.checked_add(len).ok_or("offset ELF desbordado")?;
+    data.get(usize::try_from(offset).map_err(|_| "offset ELF inválido")?..
+        usize::try_from(end).map_err(|_| "offset ELF inválido")?)
+        .ok_or("tabla dinámica truncada")
+}
+
+/// Valida antes de mapear; no admite símbolos externos, REL, RELR ni PLT.
+fn relative_relocations(
+    elf: &ElfFile<'_>, data: &[u8], bias: u64, loads: &[LoadPh],
+) -> Result<alloc::vec::Vec<(u64, u64)>, &'static str> {
+    let mut result = alloc::vec::Vec::new();
+    if bias == 0 {
+        return Ok(result);
+    }
+    let mut seen = false;
+    for ph in elf.program_iter() {
+        if ph.get_type()? != Type::Dynamic {
+            continue;
+        }
+        if seen {
+            return Err("PT_DYNAMIC duplicado");
+        }
+        seen = true;
+        let table = file_slice(data, ph.offset(), ph.file_size())?;
+        if table.len() % 16 != 0 {
+            return Err("PT_DYNAMIC inválido");
+        }
+        let (mut rela, mut size, mut ent) = (None, None, None);
+        let mut terminated = false;
+        for offset in (0..table.len()).step_by(16) {
+            let tag = read_u64(table, offset)?;
+            let val = read_u64(table, offset + 8)?;
+            match tag {
+                0 => { terminated = true; break; }
+                7 if rela.is_none() => rela = Some(val),
+                8 if size.is_none() => size = Some(val),
+                9 if ent.is_none() => ent = Some(val),
+                // Metadatos de símbolos/hash y flags de PIE, sin uso en esta fase.
+                4 | 5 | 6 | 10 | 11 | 21 | 0x6ffffef5 | 0x6ffffff9 => {},
+                30 if val & !8 == 0 => {},
+                0x6ffffffb if val & !(0x08000000 | 1) == 0 => {},
+                _ => return Err("tag dinámico no soportado"),
+            }
+        }
+        if !terminated {
+            return Err("PT_DYNAMIC sin DT_NULL");
+        }
+        let (addr, len) = match (rela, size, ent) {
+            (None, None, None) => continue,
+            (Some(addr), Some(len), Some(24)) if len % 24 == 0 => (addr, len),
+            _ => return Err("DT_RELA inválido"),
+        };
+        let end = addr.checked_add(len).ok_or("DT_RELA desbordado")?;
+        let mut bytes = None;
+        for p in elf.program_iter() {
+            if p.get_type()? != Type::Load { continue; }
+            let start = p.virtual_addr();
+            let limit = start.checked_add(p.file_size()).ok_or("PT_LOAD desbordado")?;
+            if addr >= start && end <= limit {
+                let off = p.offset().checked_add(addr - start).ok_or("offset DT_RELA desbordado")?;
+                bytes = Some(file_slice(data, off, len)?);
+                break;
+            }
+        }
+        let bytes = bytes.ok_or("DT_RELA fuera de PT_LOAD")?;
+        if bytes.len() / 24 > 65536 { return Err("demasiadas relocaciones"); }
+        for off in (0..bytes.len()).step_by(24) {
+            let target = read_u64(bytes, off)?.checked_add(bias).ok_or("relocación desbordada")?;
+            let info = read_u64(bytes, off + 8)?;
+            let addend = read_u64(bytes, off + 16)? as i64;
+            if info != 8 { return Err("relocación distinta de R_X86_64_RELATIVE"); }
+            let target_end = target.checked_add(8).ok_or("relocación desbordada")?;
+            if !loads.iter().any(|p| p.write && !p.exec && target >= p.vaddr
+                && target_end <= p.vaddr + p.memsz) {
+                return Err("relocación fuera de PT_LOAD escribible");
+            }
+            let value = bias.checked_add_signed(addend).ok_or("addend desbordado")?;
+            result.push((target, value));
+        }
+    }
+    Ok(result)
 }
 
 fn ph_user_prot(write: bool, exec: bool) -> UserProt {
@@ -164,6 +256,7 @@ pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static 
         return Err("entry fuera de segmentos cargados");
     }
 
+    let relocations = relative_relocations(&elf, data, bias, &loads)?;
     let mut page_prot = BTreeMap::new();
     for ph in elf.program_iter() {
         let ty = ph.get_type()?;
@@ -243,6 +336,9 @@ pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static 
         }
     }
 
+    for (target, value) in relocations {
+        space.write(target, &value.to_le_bytes()).ok_or("escritura de relocación")?;
+    }
     Ok((entry, brk.next_multiple_of(4096), tls_base))
 }
 
@@ -255,6 +351,9 @@ pub fn load_lazy(
 ) -> Result<(u64, u64, u64), &'static str> {
     let elf = ElfFile::new(head)?;
     let bias = check_exec(&elf)?;
+    if bias != 0 {
+        return Err("PIE requiere carga eager");
+    }
     let loads = collect_load_phs(&elf, file_size, bias)?;
     let entry = elf.header.pt2.entry_point().checked_add(bias).ok_or("entry ELF desbordada")?;
     if !entry_in_exec_load(entry, &loads) {
