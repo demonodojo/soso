@@ -5160,16 +5160,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         5 => linux_fstat(a,b),
         6 => linux_lstat(a,b),
         8 => sys_seek(a,b as i64,c),
-        // Only private anonymous mappings; no MAP_FIXED or file mappings.
-        9 if a==0 && d==0x22 && e==u64::MAX && matches!(c,0|1|3|5) => {
-            let addr=sys_mmap(0,b,u64::MAX,0)?;
-            if c!=3 {
-                if let Err(err)=sys_mprotect(addr,b,c) {
-                    let _=sys_munmap(addr,b);return Err(err)
-                }
-            }
-            Ok(addr)
-        }
+        9 => linux_mmap(a,b,c,d,e,f.r9),
         10 => sys_mprotect(a,b,c),
         11 if a%4096==0 => sys_munmap(a,b),
         12 => {
@@ -5344,4 +5335,81 @@ fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
     let (dir,name)=padre_en_escritura(&new)?;
     with_vfs(||crate::vfs::link(ino,dir,&name))?;
     Ok(0)
+}
+
+// Bounded private snapshots and exact, non-replacing placement.
+fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i64>{
+    const FIXED_NOREPLACE:u64=0x100000;
+    const ANON:u64=0x20;
+    if addr==0 && matches!(prot,0|1|3|5) && flags==0x22 && fd==u64::MAX && off==0 && len>0 {
+        let base=sys_mmap(0,len,u64::MAX,0)?;
+        if prot!=3 {if let Err(e)=sys_mprotect(base,len,prot){let _=sys_munmap(base,len);return Err(e)}}
+        return Ok(base)
+    }
+    if len==0 || len>MAX_SYSCALL_BUF || !matches!(prot,1|3|5) || flags & !(2|ANON|FIXED_NOREPLACE)!=0 || flags&2==0 {
+        return Err(-abi::EINVAL)
+    }
+    let aligned=len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+    let fixed=flags&FIXED_NOREPLACE!=0;
+    if fixed && (addr%4096!=0 || addr<abi::MMAP_BASE || addr.checked_add(aligned).is_none_or(|end|end>abi::MMAP_LIMIT)) {
+        return Err(-abi::EINVAL)
+    }
+    let data=if flags&ANON!=0 {
+        if fd!=u64::MAX || off!=0 {return Err(-abi::EINVAL)}
+        alloc::vec::Vec::new()
+    } else {
+        if off%4096!=0 {return Err(-abi::EINVAL)}
+        with_fd(fd,|slot|{
+            let (ino,size)=match slot {
+                Fd::File{inode,..}=>(*inode,super::fcache::largo(*inode).unwrap_or(0) as u64),
+                Fd::LazyFile{inode,size,..}=>(*inode,*size as u64),
+                _=>return Err(-abi::EBADF),
+            };
+            // Reject mappings crossing full EOF pages (SIGBUS not implemented).
+            if off>=size || off.checked_add(aligned).is_none_or(|end|end>size.next_multiple_of(4096)) {return Err(-abi::EINVAL)}
+            let n=aligned.min(size-off) as usize;
+            let mut bytes=alloc::vec![0u8;n];
+            if matches!(slot,Fd::File{..}) {
+                if super::fcache::leer(ino,off as usize,&mut bytes)!=Some(n){return Err(-abi::EIO)}
+            }else{with_vfs(||crate::vfs::read_file_range(ino,off as usize,n,&mut bytes))?;}
+            Ok(bytes)
+        })?
+    };
+    super::with_current(|p|{
+        if !super::cabe_memoria(p,aligned/4096) {return Err(-abi::ENOMEM)}
+        let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        let base=space.with_mmap_mut(|book|{
+            if fixed {
+                if book.regions.iter().any(|r|addr<r.virt_start.saturating_add(r.len)&&r.virt_start<addr+aligned) {
+                    return Err(-abi::EEXIST)
+                }
+                Ok(addr)
+            } else {
+                super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)
+            }
+        })?;
+        if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)) {return Err(-abi::EEXIST)}
+        let perm=match prot {
+            1=>super::addrspace::UserProt::R,
+            5=>super::addrspace::UserProt::Rx,
+            _=>super::addrspace::UserProt::Rw,
+        };
+        for va in (base..base+aligned).step_by(4096) {
+            if space.ensure_mapped_prot(va,perm).is_none() {
+                space.unmap_range(base,va-base);
+                return Err(-abi::ENOMEM)
+            }
+        }
+        if space.write(base,&data).is_none(){
+            space.unmap_range(base,aligned);return Err(-abi::EFAULT)
+        }
+        space.with_mmap_mut(|book|{
+            book.regions.push(super::mmap::MmapRegion{
+                virt_start:base,len:aligned,inode:0,file_offset:0,file_len:0,
+                writable:prot&2!=0,exec:prot&4!=0,sin_acceso:false,shm_id:0,
+            });
+            book.next=book.next.max(base+aligned);
+        });
+        Ok(base)
+    })
 }
