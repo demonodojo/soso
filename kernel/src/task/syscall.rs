@@ -5197,6 +5197,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         }
         13 => linux_sigaction(a,b,c,d),
         14 => linux_sigprocmask(a,b,c,d),
+        15 => linux_rt_sigreturn(f),
         20 => linux_writev(f,a,b,c),
         21 if b==0 => {
             let path=resolver_visible(&resolve_user_path(a,user_cstr_len(a)?)?)?;
@@ -5509,23 +5510,54 @@ fn linux_sigprocmask(how:u64,set:u64,old:u64,size:u64)->Result<u64,i64>{
 }
 
 fn linux_sigaction(sig:u64,act:u64,old:u64,size:u64)->Result<u64,i64>{
+    use super::senal::{LinuxAction,SA_RESTORER,SA_NODEFER,SA_RESETHAND};
     if size!=8 || !abi::senal_valida(sig){return Err(-abi::EINVAL)}
     if old!=0 && !user_range_ok(old,32,true){return Err(-abi::EFAULT)}
-    let previous=if act==0{
-        super::with_current(|p|p.senales.acciones[sig as usize])
-    }else{
+    let action=if act==0{None}else{
+        if abi::SENALES_INCAPTURABLES&abi::sig_bit(sig)!=0{return Err(-abi::EINVAL)}
         let raw=user_slice(act,32)?;
-        let handler=u64::from_le_bytes(raw[..8].try_into().unwrap());
-        let flags=u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        if handler>abi::SIG_IGN || flags & !0x0400_0000!=0{return Err(-abi::ENOSYS)}
-        sys_sigaction(sig,handler,0,0)?
+        let word=|off:usize|u64::from_le_bytes(raw[off..off+8].try_into().unwrap());
+        let handler=word(0);let flags=word(8);let restorer=word(16);
+        if flags&!(SA_RESTORER|SA_NODEFER|SA_RESETHAND)!=0{return Err(-abi::ENOSYS)}
+        if handler>abi::SIG_IGN && (handler>=USER_MAX || handler<4096 || flags&SA_RESTORER==0
+            || restorer<4096 || restorer>=USER_MAX){return Err(-abi::EINVAL)}
+        Some((handler,LinuxAction{flags,restorer,mask:word(24)}))
+    };
+    let previous={
+        let me=super::current_pid();
+        let mut procs=super::PROCS.lock();
+        let idx=procs.iter().position(|p|p.pid==me).ok_or(-abi::ESRCH)?;
+        let prev=(procs[idx].senales.acciones[sig as usize],procs[idx].senales.linux_actions[sig as usize]);
+        let id=procs[idx].space.as_ref().map(|s|s.id());
+        if let Some((handler,action))=action{
+            let discard=handler==abi::SIG_IGN || (handler==abi::SIG_DFL &&
+                matches!(super::senal::defecto(sig),super::senal::Defecto::Ignorar|super::senal::Defecto::Continuar));
+            for p in procs.iter_mut(){
+                if p.pid==me || (id.is_some() && p.space.as_ref().map(|s|s.id())==id){
+                    p.senales.acciones[sig as usize]=handler;
+                    p.senales.linux_actions[sig as usize]=action;
+                    if discard{p.senales.pendientes&=!abi::sig_bit(sig);}
+                }
+            }
+        }
+        prev
     };
     if old!=0{
         let mut bytes=[0u8;32];
-        bytes[..8].copy_from_slice(&previous.to_le_bytes());
+        for (i,v) in [previous.0,previous.1.flags,previous.1.restorer,previous.1.mask].iter().enumerate(){
+            bytes[i*8..i*8+8].copy_from_slice(&v.to_le_bytes());
+        }
         linux_copyout(old,&bytes)?;
     }
     Ok(0)
+}
+
+fn linux_rt_sigreturn(f:&SyscallFrame)->Result<u64,i64>{
+    let Some(ctx)=super::with_current(|p|super::senal::linux_return(p,f.user_rsp)) else{
+        super::kill_current("invalid Linux rt_sigreturn frame");
+    };
+    super::senal::marcar();
+    super::block_current(ctx,State::Runnable)
 }
 
 // First virtual Linux files. Exact absolute names only; never traverse host
