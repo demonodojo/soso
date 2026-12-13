@@ -2441,7 +2441,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 .arg(format!("soso@localhost:/tmp/{name}"));
             cliente_ssh(c, "scp GNU DSO", Duration::from_secs(60))?;
         }
-        let out = ssh_guion(key, ssh_port,
+        let mut out = ssh_guion(key, ssh_port,
             "mkdir /lib\ncp /tmp/libpie-test.so /lib/libpie-test.so\n/tmp/pie-dlopen && echo DL_RUNTIME_PASS\n/tmp/pie-linked && echo DSO_LINK_PASS\n/tmp/pie-missing || echo DSO_MISSING_REJECT\nsocker rm --forzar pie-dso\nsocker crear --base vacia pie-dso\nmkdir /var/contenedores/pie-dso/rootfs/lib\ncp /tmp/pie-linked /var/contenedores/pie-dso/rootfs/bin/pie-linked\nsocker run pie-dso -- /bin/pie-linked || echo DSO_ISOLATED\ncp /tmp/libpie-test.so /var/contenedores/pie-dso/rootfs/lib/libpie-test.so\nsocker run pie-dso -- /bin/pie-linked && echo DSO_CONTAINER_PASS\nsocker rm --forzar pie-dso\ncp /tmp/libpie-gnu.so /lib/libpie-test.so
 /tmp/pie-linked && echo DSO_GNU_PASS
 cp /tmp/libpie-bad-gnu.so /lib/libpie-test.so
@@ -2484,7 +2484,33 @@ rm /lib/ld-soso-test.so
 /tmp/pie-aslr
 /tmp/pie-linux-static && echo LINUX_STATIC_PASS
 /tmp/pie-linux-writev && echo LINUX_WRITEV_PASS
-socker rm --forzar l6-links
+/tmp/pie-linux-invalid || echo LINUX_INVALID_REJECT
+/tmp/pie-linux-interp || echo LINUX_INTERP_MISSING
+cp /tmp/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
+/tmp/pie-linux-interp && echo LINUX_INTERP_PASS
+rm /lib/ld-musl-x86_64.so.1
+mkdir /lib64
+cp /tmp/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
+/tmp/pie-linux-glibc && echo LINUX_GLIBC_BOOTSTRAP
+rm /lib64/ld-linux-x86-64.so.2
+/tmp/pie-tls && echo TLS_THREAD_PASS
+/tmp/pie-tls-bad || echo TLS_BAD_REJECT
+/tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
+            Duration::from_secs(300))?;
+        // Run L6 in a separate session so cleanup cannot hide failures in
+        // the pre-existing PIE/DSO suite. Verify uploaded L6 fixtures first.
+        for name in ["pie-linux-symlink", "pie-linux-symlink-seed", "pie-linux-symlink-layer", "pie-linux-symlink-sibling", "pie-linux-symlink-volume", "pie-linux-symlink-volume-reopen"] {
+            let roundtrip = dir.join(format!("{name}.roundtrip"));
+            let mut c = Command::new("scp");
+            c.args(opciones_ssh_host(key, ssh_port)).arg(format!("soso@localhost:/tmp/{name}")).arg(&roundtrip);
+            cliente_ssh(c, &format!("verify SCP {name}"), Duration::from_secs(60))?;
+            if fs::read(&roundtrip).map_err(|e| e.to_string())? != fs::read(dir.join(name)).map_err(|e| e.to_string())? {
+                return Err(format!("SCP fixture {name}: contents differ"));
+            }
+        }
+        out.push('\n');
+        out.push_str(&ssh_guion(key, ssh_port,
+            r#"socker rm --forzar l6-links
 socker crear --base vacia l6-links
 mkdir /var/contenedores/l6-links/rootfs/bin
 mkdir /var/contenedores/l6-links/rootfs/tmp
@@ -2492,7 +2518,8 @@ echo HOST > /tmp/l6-host-only
 echo GUEST > /var/contenedores/l6-links/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink /var/contenedores/l6-links/rootfs/bin/symlink-test
 socker run l6-links -- /bin/symlink-test && echo SYMLINK_CONTAINER_PASS
-socker rm --forzar l6-links
+socker rm --forzar l6-links && echo SYMLINK_REMOVE_OK
+cat /tmp/l6-host-only && echo SYMLINK_HOST_SURVIVES
 mkdir /var/imagenes/l6-layer
 mkdir /var/imagenes/l6-layer/tmp
 mkdir /var/imagenes/l6-layer/bin
@@ -2522,20 +2549,9 @@ socker run l6-reopen -- /bin/test && echo SYMLINK_VOLUME_REOPEN_PASS
 socker rm --forzar l6-reopen
 socker volumen borrar l6-vol
 rm /tmp/l6-host-only
-/tmp/pie-linux-invalid || echo LINUX_INVALID_REJECT
-/tmp/pie-linux-interp || echo LINUX_INTERP_MISSING
-cp /tmp/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
-/tmp/pie-linux-interp && echo LINUX_INTERP_PASS
-rm /lib/ld-musl-x86_64.so.1
-mkdir /lib64
-cp /tmp/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
-/tmp/pie-linux-glibc && echo LINUX_GLIBC_BOOTSTRAP
-rm /lib64/ld-linux-x86-64.so.2
-/tmp/pie-tls && echo TLS_THREAD_PASS
-/tmp/pie-tls-bad || echo TLS_BAD_REJECT
-/tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
-            Duration::from_secs(300))?;
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS"] {
+exit
+"#, Duration::from_secs(300))?);
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
@@ -3527,11 +3543,9 @@ exit
     let (Some(lib), Some(len)) = (contadores.next(), contadores.next()) else {
         return Err(format!("socker-cpu: faltan contadores; stdout: {texto:?}"));
     };
-    // OJO: ambas líneas se llaman igual; la primera es la del libre (su log
-    // se vuelca primero). Si el orden cambiara, la comparación seguiría
-    // exigiendo que una sea <55 % de la otra, que es el criterio del plan.
-    let (mayor, menor) = if lib >= len { (lib, len) } else { (len, lib) };
-    if menor * 100 >= mayor * 55 {
+    // Logs are emitted in explicit order: the restricted workload must
+    // be slower than the unrestricted one, not merely different.
+    if lib == 0 || len == 0 || (len as u128) * 100 >= (lib as u128) * 55 {
         return Err(format!(
             "socker-cpu: la cuota no se nota (libre={lib} lento={len}); stdout: {texto:?}"
         ));

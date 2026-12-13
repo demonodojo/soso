@@ -1242,3 +1242,7 @@ pub fn dlsym(handle: u64, name: &str) -> i64 {
 pub fn dlclose(handle: u64) -> i64 {
     syscall1(abi::SYS_DLCLOSE,handle)
 }
+
+pub fn lstat(path:&str,out:&mut abi::Stat)->i64{
+    syscall4(abi::SYS_LSTAT,path.as_ptr() as u64,path.len() as u64,out as *mut abi::Stat as u64,0)
+}

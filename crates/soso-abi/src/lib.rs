@@ -196,6 +196,7 @@ pub const SYS_TCP_SHUTDOWN: u64 = 122;
 pub const SYS_DLOPEN: u64 = 123;
 pub const SYS_DLSYM: u64 = 124;
 pub const SYS_DLCLOSE: u64 = 125;
+pub const SYS_LSTAT: u64 = 128;
 
 /// Entrada/salida de [`SYS_UDP_RECV_FROM`].
 #[derive(Clone, Copy, Default)]
