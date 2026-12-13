@@ -346,3 +346,21 @@ def dl_fixture():
     return data
 
 (out/"pie-dlopen").write_bytes(dl_fixture())
+
+# Print the actual PIE code address in hexadecimal, not a random token.
+def aslr_fixture():
+    data=fixture("ok")
+    struct.pack_into("<H",data,56,2)
+    # lea rax,[rip+0]; convert address into 16 hex digits on writable stack.
+    # Rotate left four bits each iteration, emit low nibble.
+    code=bytes.fromhex(
+        "488d05000000004883ec204989c0"
+        "31c9"
+        "49c1c0044c89c283e20f80fa09760380c20780c23088140c"
+        "ffc183f91075e1"
+        "c64424100ab802000000bf010000004889e6ba110000004531d20f05"
+        "31c031ff0f050f0b")
+    data[0x200:0x200+len(code)]=code
+    return data
+
+(out/"pie-aslr").write_bytes(aslr_fixture())
