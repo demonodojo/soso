@@ -220,7 +220,8 @@ pub fn load_linked<F>(space: &AddrSpace, data: &[u8], mut fetch: F) -> Result<(u
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     if !is_pie(data) { return load(space,data); }
     let main = Object::new(data.to_vec(), USER_BASE)?;
-    if main.needed.is_empty() && !main.tags.contains_key(&6) { return load(space,data); }
+    // Even a standalone PIE may contain RELRO; use the common mapper.
+
     let mut objects = alloc::vec![main];
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
