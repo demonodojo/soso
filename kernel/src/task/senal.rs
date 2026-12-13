@@ -26,6 +26,8 @@ use soso_abi as abi;
 /// pendientes son de cada hilo.
 #[derive(Clone)]
 pub struct Estado {
+    pub linux_actions: [LinuxAction; abi::NSIG],
+    pub linux_frames: alloc::vec::Vec<LinuxFrame>,
     pub acciones: [u64; abi::NSIG],
     /// A dónde vuelve el manejador con `ret` (la rutina que llama a
     /// `SYS_SIGRETURN`).
@@ -47,6 +49,8 @@ impl Estado {
     /// y SIGQUIT, y si sus hijos lo heredaran Ctrl-Z no pararía a ninguno.
     pub const fn nuevo() -> Self {
         Self {
+            linux_actions: [LinuxAction::DEFAULT; abi::NSIG],
+            linux_frames: alloc::vec::Vec::new(),
             acciones: [abi::SIG_DFL; abi::NSIG],
             restaurador: 0,
             mascara: 0,
@@ -61,6 +65,8 @@ impl Estado {
     /// crea; nada pendiente.
     pub fn para_hilo(&self) -> Self {
         Self {
+            linux_actions: self.linux_actions,
+            linux_frames: alloc::vec::Vec::new(),
             acciones: self.acciones,
             restaurador: self.restaurador,
             mascara: self.mascara,
@@ -134,7 +140,7 @@ pub fn preparar(p: &mut Process) -> Entrega {
                 Defecto::Terminar => return Entrega::Terminar(abi::exit_by_signal(sig as u8)),
                 Defecto::Parar => return Entrega::Parar(sig as u8),
             },
-            manejador => return inyectar(p, sig, manejador),
+            manejador => return if p.space.as_ref().is_some_and(|s|s.is_linux_abi()) {inyectar_linux(p,sig,manejador)} else {inyectar(p,sig,manejador)},
         }
     }
 }
@@ -291,4 +297,78 @@ pub fn interrumpir_bloqueo(p: &mut Process) {
         p.ctx.rax = (-abi::EINTR) as u64;
         p.state = State::Runnable;
     }
+}
+
+ // Linux x86-64 kernel sigaction wire: handler, flags, restorer, 64-bit mask.
+#[derive(Clone,Copy)]
+pub struct LinuxAction {
+    pub flags:u64,
+    pub restorer:u64,
+    pub mask:u64,
+}
+impl LinuxAction {
+    pub const DEFAULT:Self=Self{flags:0,restorer:0,mask:0};
+}
+#[derive(Clone)]
+pub struct LinuxFrame {
+    address:u64,
+    fpu:crate::arch::fpu::FpuArea,
+}
+pub const SA_RESTORER:u64=0x04000000;
+pub const SA_NODEFER:u64=0x40000000;
+pub const SA_RESETHAND:u64=0x80000000;
+const LINUX_FRAME_LEN:usize=440;
+const GREGS:usize=48;
+const MASK:usize=304;
+fn put64(buf:&mut [u8],off:usize,value:u64){buf[off..off+8].copy_from_slice(&value.to_le_bytes());}
+fn get64(buf:&[u8],off:usize)->u64{u64::from_le_bytes(buf[off..off+8].try_into().unwrap())}
+
+fn inyectar_linux(p:&mut Process,sig:u64,handler:u64)->Entrega{
+    let Some(space)=p.space.as_ref() else{return Entrega::Nada};
+    let action=p.senales.linux_actions[sig as usize];
+    if p.senales.linux_frames.len()>=8 || action.restorer==0{return Entrega::Terminar(255)}
+    let Some(dir)=p.ctx.rsp.checked_sub(128+LINUX_FRAME_LEN as u64)
+        .map(|v|(v&!15).wrapping_sub(8)).filter(|&v|v>=4096) else{return Entrega::Terminar(255)};
+    let mut frame=[0u8;LINUX_FRAME_LEN];
+    put64(&mut frame,0,action.restorer);
+    // ucontext_t: stack disabled, then the x86-64 gregset in kernel order.
+    put64(&mut frame,32,2);
+    let c=&p.ctx;
+    let regs=[c.r8,c.r9,c.r10,c.r11,c.r12,c.r13,c.r14,c.r15,c.rdi,c.rsi,c.rbp,c.rbx,c.rdx,c.rax,c.rcx,c.rsp,c.rip,c.rflags];
+    for (i,v) in regs.iter().enumerate(){put64(&mut frame,GREGS+i*8,*v);}
+    put64(&mut frame,GREGS+18*8,0x002b_0000_0000_0033);
+    put64(&mut frame,GREGS+21*8,p.senales.mascara>>1);
+    put64(&mut frame,MASK,p.senales.mascara>>1);
+    // FPU state remains in a trusted per-thread stack until full Linux
+    // XSAVE signal-frame support exists. Plain one-argument handlers only.
+    if !preparar_pila(space,dir,LINUX_FRAME_LEN as u64)
+        || super::uaccess::copy_to_space(space,dir,&frame).is_err(){return Entrega::Terminar(255)}
+    p.senales.linux_frames.push(LinuxFrame{address:dir,fpu:p.fpu.clone()});
+    p.ctx.rip=handler;p.ctx.rsp=dir;p.ctx.rdi=sig;
+    p.ctx.rflags=(p.ctx.rflags&!(0x400|0x100|0x4_0000))|0x202;
+    p.senales.mascara|=(action.mask<<1)&abi::SENALES_SOPORTADAS&!abi::SENALES_INCAPTURABLES;
+    if action.flags&SA_NODEFER==0{p.senales.mascara|=abi::sig_bit(sig);}
+    if action.flags&SA_RESETHAND!=0{
+        p.senales.acciones[sig as usize]=abi::SIG_DFL;
+        p.senales.linux_actions[sig as usize]=LinuxAction::DEFAULT;
+    }
+    Entrega::Inyectada
+}
+
+pub(crate) fn linux_return(p:&mut Process,rsp:u64)->Option<Context>{
+    let saved=p.senales.linux_frames.last()?;
+    let dir=rsp.checked_sub(8)?;
+    if saved.address!=dir{return None}
+    let space=p.space.as_ref()?;
+    let mut frame=[0u8;LINUX_FRAME_LEN];
+    super::uaccess::copy_from_space(space,dir,&mut frame).ok()?;
+    let g=|i:usize|get64(&frame,GREGS+i*8);
+    let rip=g(16);let rsp=g(15);
+    if rip<4096 || rip>=USER_MAX || rsp<4096 || rsp>=USER_MAX{return None}
+    let ctx=Context{r8:g(0),r9:g(1),r10:g(2),r11:g(3),r12:g(4),r13:g(5),r14:g(6),r15:g(7),
+        rdi:g(8),rsi:g(9),rbp:g(10),rbx:g(11),rdx:g(12),rax:g(13),rcx:g(14),rsp,rip,
+        rflags:(g(17)&0x8d5)|0x202};
+    p.senales.mascara=(get64(&frame,MASK)<<1)&abi::SENALES_SOPORTADAS&!abi::SENALES_INCAPTURABLES;
+    p.fpu=p.senales.linux_frames.pop()?.fpu;
+    Some(ctx)
 }
