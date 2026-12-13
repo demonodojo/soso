@@ -11,7 +11,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mm;
 use spin::Mutex;
 
@@ -113,6 +113,7 @@ struct AddrSpaceInner {
     /// Inodo del ELF que se carga bajo demanda (0 si se leyó entero); se
     /// retiene en el VFS para que reemplazar el fichero no lo deje sin páginas.
     inodo_elf: AtomicU64,
+    linux_abi: AtomicBool,
     elf_tls: Mutex<Option<super::elf::tls::Layout>>,
     runtime_libraries: Mutex<super::elf::RuntimeLibraries>,
 }
@@ -248,6 +249,7 @@ impl AddrSpace {
                     next: soso_abi::MMAP_BASE,
                 }),
                 inodo_elf: AtomicU64::new(0),
+                linux_abi: AtomicBool::new(false),
                 elf_tls: Mutex::new(None),
                 runtime_libraries: Mutex::new(super::elf::RuntimeLibraries::new()),
                 paginas: AtomicU64::new(0),
@@ -263,6 +265,15 @@ impl AddrSpace {
     }
     pub fn dlclose(&self, handle: u64) -> Result<(), &'static str> {
         self.inner.runtime_libraries.lock().close(handle)
+    }
+
+    /// Set only while constructing a new executable address space.
+    pub(crate) fn set_linux_abi(&self) {
+        self.inner.linux_abi.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_linux_abi(&self) -> bool {
+        self.inner.linux_abi.load(Ordering::Acquire)
     }
 
     pub fn install_elf_tls(&self, layout: super::elf::tls::Layout) -> Option<u64> {
