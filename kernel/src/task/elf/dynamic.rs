@@ -11,6 +11,7 @@ struct Object {
     bias: u64,
     tags: BTreeMap<u64, u64>,
     needed: Vec<u64>,
+    symbol_count: Option<u64>,
 }
 
 fn word(bytes: &[u8], off: usize) -> Result<u32, &'static str> {
@@ -58,7 +59,11 @@ impl Object {
             }
             if !end { return Err("PT_DYNAMIC sin DT_NULL"); }
         }
-        Ok(Self { data, bias, tags, needed })
+        let mut object = Self { data, bias, tags, needed, symbol_count: None };
+        if object.tags.contains_key(&6) {
+            object.symbol_count = Some(object.compute_count()?);
+        }
+        Ok(object)
     }
 
     fn at(&self, addr: u64, len: u64) -> Result<&[u8], &'static str> {
@@ -87,13 +92,47 @@ impl Object {
         core::str::from_utf8(&tail[..end]).map_err(|_| "nombre inválido")
     }
 
-    fn count(&self) -> Result<u64, &'static str> {
-        // SysV hash supplies an explicit symbol count. GNU-only hash is not yet supported.
-        let header = self.at(self.tag(4)?, 8)?;
-        let count = u64::from(word(header, 4)?);
+    fn compute_count(&self) -> Result<u64, &'static str> {
+        let count = if let Some(&addr) = self.tags.get(&4) {
+            u64::from(word(self.at(addr, 8)?, 4)?)
+        } else {
+            // GNU hash: derive the last symbol from bounded bucket/chain walks.
+            let addr = self.tag(0x6ffffef5)?;
+            let h = self.at(addr, 16)?;
+            let buckets = u64::from(word(h, 0)?);
+            let first = u64::from(word(h, 4)?);
+            let bloom = u64::from(word(h, 8)?);
+            if buckets == 0 || buckets > 65536 || bloom == 0 || bloom > 65536 || first > 65536 {
+                return Err("GNU hash inválido");
+            }
+            let start = addr.checked_add(16 + bloom * 8).ok_or("GNU hash desbordado")?;
+            let table = self.at(start, buckets * 4)?;
+            let chains = start.checked_add(buckets * 4).ok_or("GNU hash desbordado")?;
+            let mut last = first;
+            let mut budget = 65536u64;
+            for off in (0..table.len()).step_by(4) {
+                let mut sym = u64::from(word(table, off)?);
+                if sym == 0 { continue; }
+                if sym < first { return Err("bucket GNU inválido"); }
+                loop {
+                    if sym >= 65536 || budget == 0 { return Err("cadena GNU inválida"); }
+                    budget -= 1;
+                    let loc = chains.checked_add((sym-first)*4).ok_or("GNU hash desbordado")?;
+                    let value = word(self.at(loc,4)?,0)?;
+                    last = last.max(sym+1);
+                    if value & 1 != 0 { break; }
+                    sym += 1;
+                }
+            }
+            last
+        };
         if count == 0 || count > 65536 || self.tag(11)? != 24 { return Err("dynsym inválido"); }
         self.at(self.tag(6)?, count * 24)?;
         Ok(count)
+    }
+
+    fn count(&self) -> Result<u64, &'static str> {
+        self.symbol_count.ok_or("dynsym ausente")
     }
 
     fn symbol(&self, index: u64) -> Result<(&str, u8, u8, u16, u64), &'static str> {
@@ -181,7 +220,8 @@ pub fn load_linked<F>(space: &AddrSpace, data: &[u8], mut fetch: F) -> Result<(u
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     if !is_pie(data) { return load(space,data); }
     let main = Object::new(data.to_vec(), USER_BASE)?;
-    if main.needed.is_empty() { return load(space,data); }
+    // Even a standalone PIE may contain RELRO; use the common mapper.
+
     let mut objects = alloc::vec![main];
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
@@ -209,7 +249,33 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     for (object,relocs) in objects.iter().zip(all) {
         let elf = ElfFile::new(&object.data)?;
         let (_,end,_) = map_image(space,&object.data,&elf,object.bias,entry,relocs)?;
+        seal_relro(space, object, &elf)?;
         brk = brk.max(end);
     }
     Ok((entry,brk,0))
+}
+
+// GNU_RELRO protects complete pages after eager relocations. Reject ranges
+// outside writable non-executable PT_LOAD rather than touching other objects.
+fn seal_relro(space: &AddrSpace, obj: &Object, elf: &ElfFile<'_>) -> Result<(), &'static str> {
+    let loads = collect_load_phs(elf, obj.data.len() as u64, obj.bias)?;
+    // Inspect raw headers: GNU_RELRO is a platform-specific type.
+    let h = &elf.header.pt2;
+    for i in 0..u64::from(h.ph_count()) {
+        let off = h.ph_offset().checked_add(i*56).ok_or("RELRO header")?;
+        let p = file_slice(&obj.data,off,56)?;
+        if word(p,0)? != 0x6474e552 { continue; }
+        let start = obj.bias.checked_add(read_u64(p,16)?).ok_or("RELRO desbordado")?;
+        let end = start.checked_add(read_u64(p,40)?).ok_or("RELRO desbordado")?;
+        if start == end { continue; }
+        if !loads.iter().any(|l| l.write && !l.exec && start >= l.vaddr && end <= l.vaddr+l.memsz) {
+            return Err("RELRO fuera de datos");
+        }
+        let first = start.next_multiple_of(4096);
+        let last = end & !4095;
+        if first < last {
+            space.set_prot(first,last-first,UserProt::R,false).ok_or("RELRO mprotect")?;
+        }
+    }
+    Ok(())
 }

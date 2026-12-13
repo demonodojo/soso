@@ -77,3 +77,30 @@ def linked(library=False, missing=False):
 (out / "libpie-test.so").write_bytes(linked(library=True))
 (out / "pie-linked").write_bytes(linked())
 (out / "pie-missing").write_bytes(linked(missing=True))
+
+# Replace SysV hash in the provider with a GNU-only hash.
+gnu = linked(library=True)
+struct.pack_into("<QQ", gnu, 0x1010, 0x6ffffef5, 0x1250)
+struct.pack_into("<IIIIQII", gnu, 0x1250, 1, 1, 1, 5, 0xffffffffffffffff, 1, 1)
+(out / "libpie-gnu.so").write_bytes(gnu)
+# Keep the requested library name unchanged; the test swaps the provider.
+bad_gnu = bytearray(gnu)
+struct.pack_into("<I", bad_gnu, 0x1250+24, 65536)
+(out / "libpie-bad-gnu.so").write_bytes(bad_gnu)
+
+# Full-page RELRO: library function writes to its own sealed data.
+# The same image without RELRO must execute successfully.
+def relro_library(sealed):
+    data = linked(library=True)
+    data.extend(bytes(0x2000-len(data)))
+    struct.pack_into("<QQ", data, 64+56+32, 0x1000, 0x1000)
+    # mov byte ptr [rip+disp32], 1; mov eax,42; ret
+    code = bytes.fromhex("c605") + struct.pack("<i",0x1400-0x207) + b"\x01" + bytes.fromhex("b82a000000c3")
+    data[0x200:0x200+len(code)] = code
+    if sealed:
+        struct.pack_into("<H",data,56,4)
+        struct.pack_into("<IIQQQQQQ",data,64+3*56,0x6474e552,4,0x1000,0x1000,0x1000,0x1000,0x1000,1)
+    return data
+
+(out / "libpie-relro.so").write_bytes(relro_library(True))
+(out / "libpie-unsealed.so").write_bytes(relro_library(False))
