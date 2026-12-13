@@ -1,0 +1,28 @@
+name: Linux real userland
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  musl-busybox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc musl-tools busybox-static
+      - name: Real Linux static binaries in QEMU
+        env:
+          SOSO_LINUX_REAL_FIXTURES: "1"
+          SOSO_QEMU_ACCEL: tcg
+        run: cargo xtask test -- --guest sys --only init,elf-pie
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-linux-qemu-logs
+          path: |
+            target/test-*-serial.log
+            target/test-*-run.log
+          if-no-files-found: warn
