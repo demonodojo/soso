@@ -2450,6 +2450,27 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 }
             }
         }
+        if std::env::var("SOSO_ALPINE_OCI_FIXTURE").as_deref()==Ok("1") {
+            let status=Command::new("python3").arg("scripts/prepare-alpine-oci-fixture.py").arg(&dir)
+                .status().map_err(|e|e.to_string())?;
+            if !status.success(){return Err("Alpine OCI fixture preparation failed".into())}
+            let mut c=Command::new("scp");
+            c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
+                .arg("soso@localhost:/tmp/");
+            cliente_ssh(c,"scp Alpine rootfs",Duration::from_secs(300))?;
+            let alpine=ssh_guion(key,ssh_port,
+                "socker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --base vacia --imagen alpine-l12 l12-echo -- /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --base vacia --imagen alpine-l12 l12-release -- /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --base vacia --imagen alpine-l12 l12-shell -- /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --forzar l12-echo\nsocker rm --forzar l12-release\nsocker rm --forzar l12-shell\nexit\n",
+                Duration::from_secs(300))?;
+            for marker in ["L12_INSTALL_OK","L12_ALPINE_OK","L12_ECHO_EXIT_OK","L12_RELEASE_OK",
+                           "L12_SHELL_OK","L12_SHELL_EXIT_OK"]{
+                if !alpine.lines().any(|line|line.trim()==marker){
+                    return Err(format!("missing Alpine OCI marker {marker}: {alpine}"))
+                }
+            }
+            if !alpine.lines().any(|line|line.trim().starts_with("3.22.")){
+                return Err(format!("Alpine release not read: {alpine}"))
+            }
+        }
         let mut c = Command::new("scp");
         c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("libpie-test.so"))
             .arg("soso@localhost:/tmp/libpie-test.so");
