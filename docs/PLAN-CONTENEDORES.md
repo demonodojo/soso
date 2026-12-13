@@ -1,11 +1,21 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-13): **C0–C10 implementadas y aceptadas**; C11 (volúmenes persistentes gestionados por socker) implementada, pendiente de aceptación guest. C10 añade construcción de imágenes desde Sockerfile. Evidencia previa guest en `cargo xtask test -- --guest sys --only socker` y desde el host para UDP en `scripts/test-socker-udp-forward.py`. El nombre del producto es **socker**
-(antes `soso-ctr` en este documento).
+**soso 0.4.0 · 2026-12-13 · C0–C17 implementadas y aceptadas en QEMU.**
+
+Esta versión reúne el cliente **socker**, el soporte del kernel y el
+[ejemplo de Socker Compose](../rootfs/share/socker/socker-compose.yml).
+Para pasar desde 0.3.91 hay que actualizar juntos el kernel y el sistema de
+archivos. El cliente usa las extensiones de `SYS_SPAWN_IO` para montar
+volúmenes, registrar redes privadas y ejecutar órdenes en servicios activos.
+
+La suite `cargo xtask test -- --guest sys --only socker` superó los 16 pasos
+sin reintentos. La prueba `scripts/test-socker-udp-forward.py` verificó la
+publicación UDP desde el host. La evidencia detallada figura en el §6.
+
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
 esto), [`SELF-HOSTING.md`](SELF-HOSTING.md) (toolchain nativa),
-[`MANUAL-USUARIO.md`](../MANUAL-USUARIO.md) (sección de usuario al terminar C0).
+[manual de Socker Compose](../MANUAL-USUARIO.md#socker-compose-c12).
 
 ## 1. Objetivo
 
@@ -592,7 +602,7 @@ fuera del dialecto.
 | `cargo xtask test -- --guest sys --only 'socker: Sockerfile'` | 0, `FROM minima`, `COPY`, `RUN`, `ENV`, `WORKDIR`, `CMD` y ejecución de la imagen | `target/sockerfile-c10-qemu.log` |
 | `cargo xtask test -- --guest sys --only socker` | 0, suite guest completa de contenedores C0–C10 | `target/sockerfile-qemu.log` |
 
-### C11 — volúmenes persistentes gestionados por socker (implementada, guest pendiente)
+### C11 — volúmenes persistentes gestionados por socker ✅ aceptada en QEMU (2026-12-13)
 
 `socker volumen crear|ls|borrar nombre` administra árboles persistentes bajo
 `/var/volumenes/<nombre>/datos`, sin depender de una ruta seleccionada del host.
@@ -608,7 +618,109 @@ comparte el espacio del sosofs del sistema.
 |---|---|---|
 | `cargo check --manifest-path user/Cargo.toml -p socker --target x86_64-unknown-none` | 0 | compilación userspace |
 | `cargo check --manifest-path kernel/Cargo.toml --target x86_64-unknown-none` | 0 | compilación kernel |
-| Prueba guest de persistencia y protección contra borrado de volumen en uso | pendiente de añadir/ejecutar | C11 no aceptada todavía |
+| `cargo xtask test -- --guest sys --only 'socker: compose'` | 0 | `target/socker-c12.log`. Rechaza borrar el volumen asociado a un contenedor parado. Lo monta en otra ruta tras borrar el contenedor y recupera el fichero. |
+
+### C12 — Socker Compose ✅ aceptada en QEMU (2026-12-13)
+
+Base `c126caef1` del 2026-12-13. Usa las imágenes C2/C10, la red C7–C9 y
+los volúmenes C11. El lector de `socker-core` admite el subconjunto de YAML
+documentado en el [manual](../MANUAL-USUARIO.md#socker-compose-c12).
+Valida las referencias, las colisiones de nombres, subredes y puertos
+y ordena los servicios por dependencias antes de crear recursos.
+
+`socker compose` lee `socker-compose.yml` o el fichero indicado con `-f`.
+Las órdenes de escritura se coordinan con `flock`. La marca en
+`estado/compose` vincula cada contenedor con el fichero, proyecto y servicio.
+Al repetir `up` se conservan los grupos activos. Si falla un lanzamiento se
+intenta parar en orden inverso lo arrancado en esa llamada. Se conservan
+los contenedores para consultar sus logs. `down` actúa sobre los servicios
+declarados y conserva las imágenes y los volúmenes. La shell de un servicio
+sin terminal mantiene su grupo y pasa la salida al log del contenedor.
+
+| Comando y entorno | Resultado |
+|---|---|
+| `cargo check -p socker-core` en host | 0 |
+| `cargo build --release -p socker -p sosh -p socker-prueba --target-dir ../target/user` desde `user/` | 0, ELF para `x86_64-soso-user` |
+| `cargo xtask test -- --guest sys --only 'socker: compose'` | 0, `target/socker-c12.log`. El [ejemplo](../rootfs/share/socker/socker-compose.yml) conserva el servidor en el segundo `up` y ambas escrituras tras `down`. El borrado de un contenedor ajeno falla. |
+
+### C13 — reinicio automático ✅ aceptada en QEMU
+
+`restart: always` inicia un supervisor por servicio fuera del grupo de la
+semilla y de la sesión SSH. El supervisor recoge los hijos que lanza y
+reintenta con demora creciente hasta 30 s. Revalida el permiso de ejecución
+y la propiedad del contenedor bajo el cerrojo de Compose. `stop`, `down`
+y la reversión de un arranque cancelan la supervisión antes de parar los
+grupos. El arranque tras reiniciar el sistema sigue siendo manual.
+
+### C14 — salud y dependencias ✅ aceptada en QEMU
+
+`healthcheck.test` acepta texto, `CMD` o `CMD-SHELL`. El supervisor entra
+en el contenedor con C17 y cancela el grupo de la sonda al vencer el plazo.
+Aplica `interval`, `timeout`, `retries` y `start_period`. `ps` vincula la
+salud al PID actual. `depends_on` con `condition: service_healthy` espera al
+primer éxito y aborta el arranque si la dependencia queda en `unhealthy`.
+La política de C13 se aplica al terminar el grupo de procesos.
+
+### C15 — redes privadas y DNS de servicios ✅ aceptada en QEMU
+
+Cada servicio de red propia usa `proyecto:default` o las redes declaradas
+en `networks`. El bloque de raíz lleva `servicio=` y una línea `privada=`
+por red. El registro C8 asocia las redes a la semilla. DNS, TCP y UDP
+comprueban la pertenencia a una red común antes de permitir el acceso
+directo a un destino privado. El nombre corto del servicio tiene prioridad
+en la red local. Se mantienen los puertos publicados y la salida NAT.
+
+### C16 — variables de Compose ✅ aceptada en QEMU
+
+El lector combina el `.env` del directorio del YAML con el entorno del
+proceso, que tiene prioridad. Expande `${CLAVE}` y `${CLAVE:-defecto}` en
+escalares una vez separados los elementos, con `$$` y comillas simples
+para literales. Una variable obligatoria ausente falla antes de crear recursos.
+
+### C17 — ejecución en caliente ✅ aceptada en QEMU
+
+`socker exec nombre [--] programa args...` usa la línea `exec=PID` de
+`SYS_SPAWN_IO`. El kernel sólo acepta al llamante del sistema, comprueba
+que la semilla viva tenga la raíz esperada y reutiliza su contexto, incluida
+la referencia de red. Reserva el PID de vista bajo el cerrojo de procesos.
+El cliente conserva la paternidad para esperar el resultado y no modifica
+`estado/pid`. La variante `sonda=PID` crea un grupo cancelable.
+El supervisor drena la salida por una tubería para que escribir en ella
+no falsee el resultado de la comprobación.
+
+**Evidencia compartida del 2026-12-13**, sobre la base `c126caef1` con los
+cambios C12–C17. Perfil QEMU UEFI, guest `sys`, acceso SSH por clave.
+
+| Comando | Salida | Cobertura |
+|---|---|---|
+| `cargo xtask test -- --guest sys --only socker` | 0, `target/socker-c17-aceptacion.log` | Los 16 pasos de socker pasaron sin reintentos. Incluye la recuperación de salud sin cambiar de PID, la cancelación de sondas, el reinicio manual y la limpieza de conexiones entre servicios. |
+| `cargo xtask test -- --guest sys --only 'socker: compose'` | 0, `target/socker-c17.log` | `compose y volumenes` y `compose supervision`. Segundo SSH, PID nuevo tras SIGKILL, parada explícita, salud correcta y timeout, resolución del alias y aislamiento TCP/UDP por IP, valor de .env, PID de vista 2 sobre imagen en capas, datos compartidos y rechazo de exec en parado. |
+| `cargo test -p socker-core` | 0, `target/socker-c17-core.log` | 16 pruebas. Cobertura de precedencia, literales, interpolación de listas, errores de YAML, dependencias, tiempos, redes y colisiones. |
+| `cargo check --manifest-path kernel/Cargo.toml --target x86_64-unknown-none` | 0, `target/socker-c17-kernel.log` | Kernel con cinco avisos previos. |
+| `cargo check --manifest-path user/Cargo.toml --target x86_64-unknown-none -p socker -p socker-prueba -p sosh` | 0, `target/socker-c17-user.log` | Clientes y shell. |
+| `cargo check -p xtask` | 0, `target/socker-c17-xtask.log` | Ejecutor de la suite. |
+| `python3 scripts/test-socker-udp-forward.py` | 0, `target/socker-c17-udp-final.log` | Eco desde el host por el puerto UDP publicado en la imagen actual. |
+
+Comprobación adicional con dos proyectos simultáneos en otra VM sobre la
+misma imagen (`python3 target/socker-c17-extra.py`, salida 0, registro local
+`target/socker-c17-extra.log`). Ambos ejecutaron `motor` con `restart: always`
+y una sonda `[CMD, cat, /listo]`. Tras crear `/listo` mediante `exec` sólo en
+`uno-motor`, pasó de `unhealthy` a `healthy` con el mismo PID 22. `dos-motor`
+siguió en `unhealthy`. Al resolver `motor` desde cada contenedor se obtuvo
+`10.143.23.2` y `10.67.97.2`, respectivamente. SSH recibió el código 7 de
+`socker exec uno-motor socker-prueba hijo` y 127 al pedir un programa ausente.
+
+Se comprobó también el fallo de una dependencia en una VM limpia
+(`python3 target/socker-c17-rollback.py`, salida 0, registro local
+`target/socker-c17-rollback.log`). Tras dos fallos de `cat /ausente`,
+`up` devolvió 125. El servicio `bd` con `restart: always` quedó parado y
+el cliente que exigía `service_healthy` quedó sin crear.
+
+Durante la validación, `redext` encontró en el primer intento una conexión
+pendiente de un servicio anterior. El cierre del listener ahora libera los
+extremos pendientes antes de reutilizar su índice. Al terminar por señal,
+los hijos pasan al recolector de huérfanos. El paso `compose supervision`
+comprueba que el puerto quede limpio y que no queden procesos zombi de socker.
 
 ## 7. Fuera de alcance
 
@@ -701,6 +813,13 @@ Se listan para no prometerlas por omisión:
     (2026-12-12).
 12. ~~C10 (construcción con Sockerfile)~~ ✅ hecha y aceptada en guest
     (2026-12-13).
-13. C11 (volúmenes persistentes gestionados por socker): implementación
-    añadida; aceptación guest pendiente. Después de validar, C0–C11 quedarán
-    completadas; NIC dedicada y rutas configurables siguen fuera de alcance (§7).
+13. C11 ✅ Volúmenes gestionados, persistencia y protección contra borrado.
+14. C12 ✅ Proyectos con Socker Compose y `socker-compose.yml`.
+15. C13 ✅ Reinicio automático del servicio.
+16. C14 ✅ Comprobaciones de salud y dependencias.
+17. C15 ✅ Redes privadas y DNS por servicio.
+18. C16 ✅ Interpolación de variables y fichero `.env`.
+19. C17 ✅ Ejecución en contenedores activos mediante `socker exec`.
+
+Fases previstas cerradas. La NIC dedicada y las rutas configurables siguen
+fuera de alcance (§7).

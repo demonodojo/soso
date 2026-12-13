@@ -727,12 +727,8 @@ fn resolve_user_path(path_ptr: u64, path_len: u64) -> Result<String, i64> {
             return super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw);
         }
         let virtual_ = super::path::abs_path_raiz("", &p.cwd, &raw)?;
-        if let Some((destino, origen)) = p.montajes.iter()
-            .filter(|(destino, _)| virtual_ == *destino || virtual_.starts_with(&format!("{destino}/")))
-            .max_by_key(|(destino, _)| destino.len())
-        {
-            let sufijo = &virtual_[destino.len()..];
-            return Ok(format!("{}{}", origen.trim_end_matches('/'), sufijo));
+        if let Some(real) = super::path::en_volumen(&p.montajes, &virtual_) {
+            return Ok(real);
         }
         super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw)
     })
@@ -2098,6 +2094,8 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
         let v = super::path::abs_path(&p.cwd, &raw)?;
         let r = if p.raiz.is_empty() {
             None
+        } else if let Some(real) = super::path::en_volumen(&p.montajes, &v) {
+            Some(real)
         } else {
             Some(super::path::abs_path_raiz(&p.raiz, "/", &v)?)
         };
@@ -2192,6 +2190,9 @@ fn sys_spawn_io(
     // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato. Nombre
     // (C6): `nombre=<nombre>` va a continuación, tras la IP. Red propia
     // (C7): `red=propia` y `publicar=<host>:<dentro>` repetible, al final.
+    let mut entrar = None;
+    let mut servicio = String::new();
+    let mut redes = Vec::new();
     let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados, publicados_udp, montajes): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>, Vec<(u16, u16)>, Vec<(String, String)>) = if raiz_len == 0 {
         (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), Vec::new())
     } else if raiz_len > 4096 {
@@ -2213,7 +2214,27 @@ fn sys_spawn_io(
             if t.is_empty() {
                 continue;
             }
-            if let Some(v) = t.strip_prefix("disco=") {
+            if let Some((tipo @ ("exec" | "sonda"), v)) = t.split_once('=') {
+                // C17: sólo el host puede entrar. La raíz identifica a la
+                // semilla, no permite sustituir su configuración.
+                if super::current_contenedor() != 0 || !env.is_empty()
+                    || bloque.lines().count() != 2 || mem_tope_paginas != 0 || cpu_pct != 0 {
+                    return Err(-abi::EPERM);
+                }
+                entrar = Some((v.parse::<u64>().map_err(|_| -abi::EINVAL)?, tipo == "sonda"));
+            } else if let Some(v) = t.strip_prefix("servicio=") {
+                if !servicio.is_empty() || !nombre_valido_bloque(v) {
+                    return Err(-abi::EINVAL);
+                }
+                servicio = v.to_string();
+            } else if let Some(v) = t.strip_prefix("privada=") {
+                let (proyecto, red) = v.split_once(':').ok_or(-abi::EINVAL)?;
+                if !nombre_valido_bloque(proyecto) || !nombre_valido_bloque(red)
+                    || super::current_contenedor() != 0 {
+                    return Err(-abi::EINVAL);
+                }
+                redes.push(v.to_string());
+            } else if let Some(v) = t.strip_prefix("disco=") {
                 disco = v.parse().map_err(|_| -abi::EINVAL)?;
             } else if let Some(v) = t.strip_prefix("ip=") {
                 ip = parsear_ip_bloque(v).ok_or(-abi::EINVAL)?;
@@ -2278,7 +2299,8 @@ fn sys_spawn_io(
                 caps.push(t.to_string());
             }
         }
-        if (!publicados.is_empty() || !publicados_udp.is_empty()) && !red {
+        if servicio.is_empty() != redes.is_empty()
+            || (!redes.is_empty() || !publicados.is_empty() || !publicados_udp.is_empty()) && !red {
             return Err(-abi::EINVAL);
         }
         (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp, montajes)
@@ -2307,7 +2329,10 @@ fn sys_spawn_io(
     // askd heredaba el canal SSH, escribía el diagnóstico de carga ahí, y
     // `take()` del mismo fd de tubo tres veces dejaba stdout/stderr en tty
     // SSH de todos modos (2026-08-31).
-    let console = if stdio.iter().any(|&f| f == abi::FD_SERIAL_TTY) {
+    // Una semilla sin terminal (socker -d) sobrevive al cierre del SSH.
+    let desligado = raiz.is_some() && entrar.is_none() && stdio[0] == abi::FD_CLOSED
+        && !stdio.iter().copied().any(abi::stdio_es_tty);
+    let console = if desligado || stdio.iter().any(|&f| f == abi::FD_SERIAL_TTY) {
         super::Console::Serial
     } else if let Some(slot) = stdio.iter().find_map(|&f| abi::pty_stdio_slot(f)) {
         super::Console::Pty(slot)
@@ -2335,6 +2360,9 @@ fn sys_spawn_io(
         &publicados,
         &publicados_udp,
         &montajes,
+        entrar,
+        &servicio,
+        &redes,
     )?;
     Ok(super::pid_para_llamante(pid_real))
 }
@@ -3743,7 +3771,7 @@ fn sys_dns_resolve(host_ptr: u64, host_len: u64, out_ptr: u64) -> Result<u64, i6
     if !user_range_ok(out_ptr, 4, true) {
         return Err(-abi::EFAULT);
     }
-    let sa = crate::net::dns::resolve_hostname(&host)?;
+    let sa = crate::net::dns::resolver_desde(&host, super::current_contenedor())?;
     let mut out = user_slice_mut(out_ptr, 4)?;
     out.copy_from_slice(&sa.addr);
     out.flush()?;

@@ -225,6 +225,10 @@ pub fn servidores(dhcp: &[Option<Ipv4Address>]) -> alloc::vec::Vec<Ipv4Address> 
 }
 
 pub fn resolve_hostname(host: &str) -> Result<soso_abi::SockAddr, i64> {
+    resolver_desde(host, 0)
+}
+
+pub fn resolver_desde(host: &str, origen: u64) -> Result<soso_abi::SockAddr, i64> {
     crate::mm::heap::vigilar();
     crate::mm::heap::punto("dns");
     let trimmed = host.trim_end_matches('.');
@@ -241,7 +245,7 @@ pub fn resolve_hostname(host: &str) -> Result<soso_abi::SockAddr, i64> {
     // Nombres de contenedor (C6): un contenedor con IP propia se alcanza
     // por su nombre (`redextdos`) sin tocar el DNS externo. La tabla vive
     // en la pila; sin IP registrada, no hay respuesta local.
-    if let Some(ip) = super::ip_de_nombre_contenedor(trimmed) {
+    if let Some(ip) = super::ip_de_nombre_contenedor(trimmed, origen)? {
         return Ok(soso_abi::SockAddr {
             addr: ip,
             port: 0,

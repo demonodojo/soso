@@ -137,10 +137,18 @@ fn escribir_marca_listo(prefault_ms: i64) {
     libsoso::logln!("sosh: marca lista pid={pid} prefault={prefault_ms}ms write={marca_ms}ms");
 }
 
+// En un servicio de Socker el fd 1 es el log. El servicio conserva su
+// grupo para que stop alcance también a los comandos de un guion.
+fn servicio_socker() -> bool {
+    !sys::isatty(1) && !sys::isatty(0) && sys::getenv("SOCKER", &mut [0u8; 64]) > 0
+}
+
 fn main(args: &[alloc::string::String]) -> u8 {
     let shell_pgid = sys::getpid();
-    let _ = sys::setsid();
-    let _ = sys::tcsetpgrp(shell_pgid);
+    if !servicio_socker() {
+        let _ = sys::setsid();
+        let _ = sys::tcsetpgrp(shell_pgid);
+    }
     // Ctrl-C no mata a la shell: interrumpe su espera (`EINTR`) y deja el bit
     // en `senal::tomar`. Ctrl-Z y Ctrl-\ no le hacen nada. Los hijos no heredan
     // nada de esto (`spawn` lo devuelve todo al defecto).
@@ -1025,6 +1033,7 @@ fn lookup_paquete(cmd: &str) -> Option<String> {
 
 fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
     let n = cmds.len();
+    let servicio = servicio_socker();
     // `> f` en un paso que no es el último no tiene a quién escribir: ha
     // lanzado su salida al tubo. Antes se ignoraba en silencio y el fichero
     // ni se creaba; se dice, como el resto de lo que sosh no hace (N-010).
@@ -1115,6 +1124,24 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         // duplicar es pasar el mismo número dos veces. Se resuelve de dentro
         // hacia fuera (3, 2, 1) para que lo duplicado sea el destino ya
         // montado: `1>&2 2>f` manda stdout al fichero de stderr.
+        // spawn mueve los descriptores. Duplica el log para poder seguir
+        // usándolo en la siguiente orden y respeta las redirecciones explícitas.
+        let (stdin_fd, stdout_fd, stderr_fd) = if servicio {
+            let cerrado = |fd| if fd == abi::FD_INHERIT_TTY { abi::FD_CLOSED } else { fd };
+            let salida = if stdout_fd == abi::FD_INHERIT_TTY && matches!(cmd.stdout, RedirSpec::Tty) {
+                let copia = sys::dup(1);
+                if copia < 0 {
+                    return abortar_pipeline(errno_str(copia), ctx, &mut abiertos, &pipes);
+                }
+                abiertos.push(copia as u64);
+                copia as u64
+            } else {
+                stdout_fd
+            };
+            (cerrado(stdin_fd), salida, cerrado(stderr_fd))
+        } else {
+            (stdin_fd, stdout_fd, stderr_fd)
+        };
         let mut montados = [stdin_fd, stdout_fd, stderr_fd, log_fd];
         let log_fd = resolver_dup(&cmd.log, montados, log_fd);
         montados[3] = log_fd;
@@ -1131,7 +1158,7 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         pids.push(pid);
     }
 
-    if let Some(&first) = pids.first() {
+    if !servicio && let Some(&first) = pids.first() {
         for &pid in &pids {
             let _ = sys::setpgid(pid as u64, first as u64);
         }
@@ -1170,6 +1197,10 @@ fn esperar_trabajo(
         match esperar_hijo(pid) {
             Ok(Fin::Parado) => parados.push((prog, pid)),
             Ok(Fin::Salio(code)) => {
+                if servicio_socker() {
+                    // dup comparte el contenido del fichero pero copia la posición.
+                    let _ = sys::seek(1, 0, abi::SEEK_END);
+                }
                 informar_salida(&prog, code, i + 1 == n);
                 if matches!(code, 101 | 255) && prog != "notifybug" && prog != "/bin/notifybug" {
                     crashes.push((prog, pid, code));
@@ -1182,7 +1213,9 @@ fn esperar_trabajo(
             }
         }
     }
-    let _ = sys::tcsetpgrp(shell_pgid);
+    if !servicio_socker() {
+        let _ = sys::tcsetpgrp(shell_pgid);
+    }
     for (programa, pid, code) in crashes {
         enviar_informe_crash(&programa, pid, code);
     }

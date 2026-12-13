@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+pub mod compose;
+
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -53,6 +55,24 @@ pub const DIR_IMAGENES: &str = "/var/imagenes";
 pub const DIR_VOLUMENES: &str = "/var/volumenes";
 pub fn volumen(nombre: &str) -> String { format!("{DIR_VOLUMENES}/{nombre}") }
 pub fn datos_volumen(nombre: &str) -> String { format!("{}/{}/datos", DIR_VOLUMENES, nombre) }
+
+/// Misma validación para la CLI, el manifiesto y Compose.
+pub fn agregar_volumen(volumenes: &mut Vec<(String, String)>, v: &str) -> Result<(), String> {
+    let (nombre, destino) = v.split_once(':').ok_or("se esperaba NOMBRE:/ruta")?;
+    nombre_valido(nombre)?;
+    capa_valida(destino)?;
+    if destino == "/" || destino == "/models" || destino.starts_with("/models/") {
+        return Err(format!("destino de volumen no válido: «{destino}»"));
+    }
+    if volumenes.iter().any(|(n, d)| {
+        n == nombre || d == destino || destino.starts_with(&format!("{d}/"))
+            || d.starts_with(&format!("{destino}/"))
+    }) {
+        return Err(format!("volumen repetido o destinos solapados: «{v}»"));
+    }
+    volumenes.push((nombre.into(), destino.into()));
+    Ok(())
+}
 /// Código de salida de los errores del propio socker (como `docker run`): no
 /// se confunde con el de un programa de dentro, que va de 0 a 255 pero en la
 /// práctica usa 0, 1, 2, 127 y 128+señal.
@@ -312,6 +332,15 @@ fn parsear_cmd(s: &str) -> Result<Vec<String>, String> {
     if !s.starts_with('[') {
         return Ok(alloc::vec![String::from("/bin/sosh"), String::from("-c"), s.into()]);
     }
+    let args = lista_json(s)?;
+    if args.first().is_none_or(String::is_empty) {
+        return Err("CMD JSON vacío".into());
+    }
+    Ok(args)
+}
+
+/// Cadenas JSON para CMD y los escalares con comillas dobles de Compose.
+fn lista_json(s: &str) -> Result<Vec<String>, String> {
     let bytes = s.as_bytes();
     let mut i = 1;
     let mut args = Vec::new();
@@ -374,7 +403,7 @@ fn parsear_cmd(s: &str) -> Result<Vec<String>, String> {
             _ => return Err("se esperaba «,» o «]» en CMD".into()),
         }
     }
-    if !s.as_bytes()[i..].iter().all(u8::is_ascii_whitespace) || args.is_empty() || args[0].is_empty() {
+    if !s.as_bytes()[i..].iter().all(u8::is_ascii_whitespace) {
         return Err("CMD JSON vacío o con contenido sobrante".into());
     }
     Ok(args)
@@ -553,18 +582,7 @@ impl Manifiesto {
                 }
                 "publicar" => agregar_publicacion(&mut publicar, v)?,
                 "publicar_udp" => agregar_publicacion(&mut publicar_udp, v)?,
-                "volumen" => {
-                    let Some((nombre, destino)) = v.split_once(':') else { return Err(format!("volumen no válido: «{v}»")) };
-                    nombre_valido(nombre)?;
-                    capa_valida(destino)?;
-                    if destino == "/" || destino == "/models" || destino.starts_with("/models/") {
-                        return Err(format!("destino de volumen reservado o raíz: «{destino}»"));
-                    }
-                    if volumenes.iter().any(|(n, d)| n == nombre || d == destino || destino.starts_with(&format!("{d}/")) || d.starts_with(&format!("{destino}/"))) {
-                        return Err(format!("volumen o destino repetido: «{v}»"));
-                    }
-                    volumenes.push((nombre.to_string(), destino.to_string()));
-                }
+                "volumen" => agregar_volumen(&mut volumenes, v)?,
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
@@ -871,5 +889,15 @@ mod tests {
             assert!(nombre_valido(malo).is_err(), "{malo}");
         }
         assert!(nombre_valido(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn compose_interpolacion_env() {
+        let yaml = "name: demo\nservices:\n  app:\n    image: ${IMG}\n    environment:\n      TEXTO: \"${MENSAJE:-hola}\"\n";
+        let p = compose::parsear_con_entorno(yaml, "demo", None, "IMG=minima\n", "IMG=otra\n")
+            .unwrap();
+        assert_eq!(p.servicios[0].imagen, "otra");
+        assert_eq!(p.servicios[0].entorno, ["TEXTO=hola"]);
+        assert!(compose::parsear(yaml, "demo", None).is_err());
     }
 }

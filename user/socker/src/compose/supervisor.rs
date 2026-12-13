@@ -1,0 +1,240 @@
+//! C13 y C14. Un vigilante por servicio, independiente de la sesión SSH.
+//! La orden de parada retira su permiso antes de matar el grupo de servicio.
+use super::*;
+use core_::compose::Salud;
+
+fn archivo(s: &Servicio, clave: &str) -> String {
+    format!("{}/{}", core_::estado(&s.contenedor), clave)
+}
+
+fn leer_texto(s: &Servicio, clave: &str) -> Option<String> {
+    String::from_utf8(leer(&archivo(s, clave))?).ok()
+}
+
+fn vigente(s: &Servicio) -> bool {
+    leer_texto(s, "vigilar").and_then(|v| v.parse().ok()) == Some(sys::getpid())
+}
+
+fn vigilante(s: &Servicio) -> Option<i64> {
+    let pid: i64 = leer_texto(s, "vigilar")?.parse().ok()?;
+    (pid > 1 && sys::kill(pid, abi::SIGPROBE) >= 0).then_some(pid)
+}
+
+pub(super) fn estado_salud(s: &Servicio, pid: i64) -> String {
+    if vigilante(s).is_none() {
+        return "sin supervisor".into();
+    }
+    let estado = leer_texto(s, "salud").unwrap_or_default();
+    estado
+        .strip_prefix(&format!("{pid} "))
+        .unwrap_or("starting")
+        .into()
+}
+
+pub(super) fn cancelar(s: &Servicio) -> Result<(), String> {
+    let pid = vigilante(s);
+    let ruta = archivo(s, "vigilar");
+    if existe(&ruta) && sys::unlink(&ruta) < 0 {
+        return Err(format!("no se pudo retirar {ruta}"));
+    }
+    if let Some(pid) = pid {
+        let fin = sys::uptime_ms() + 3000;
+        while sys::kill(pid, abi::SIGPROBE) >= 0 {
+            if sys::uptime_ms() >= fin {
+                return Err(format!("el supervisor de {} no responde", s.nombre));
+            }
+            sys::sleep_ms(25);
+        }
+    }
+    let _ = sys::unlink(&archivo(s, "listo"));
+    let _ = sys::unlink(&archivo(s, "salud"));
+    Ok(())
+}
+
+impl Aplicacion<'_> {
+    pub(super) fn supervisar(&self, s: &Servicio) -> Result<(), String> {
+        if (!s.reiniciar && s.salud.is_none()) || vigilante(s).is_some() {
+            return Ok(());
+        }
+        let args = [
+            "/bin/socker",
+            "compose",
+            "-f",
+            self.ruta,
+            "-p",
+            &self.proyecto.nombre,
+            "__vigilar",
+            &s.nombre,
+        ];
+        let fds = [
+            abi::FD_CLOSED,
+            abi::FD_CLOSED,
+            abi::FD_SERIAL_TTY,
+            abi::FD_KERNEL_LOG,
+        ];
+        let pid = sys::spawn_io_full(args[0], &args, &[], fds);
+        if pid < 0 {
+            return Err(format!("supervisor: {}", errno_str(pid)));
+        }
+        let id = pid.to_string();
+        escribir(&archivo(s, "vigilar"), id.as_bytes())?;
+        let fin = sys::uptime_ms() + 5000;
+        while sys::uptime_ms() < fin && sys::kill(pid, abi::SIGPROBE) >= 0 {
+            if leer_texto(s, "listo").as_deref() == Some(&id) {
+                return Ok(());
+            }
+            sys::sleep_ms(20);
+        }
+        cancelar(s)?;
+        Err("no arrancó el supervisor".into())
+    }
+
+    pub(super) fn esperar_salud(&self, nombre: &str) -> Result<(), String> {
+        let s = self
+            .proyecto
+            .servicios
+            .iter()
+            .find(|s| s.nombre == nombre)
+            .ok_or("dependencia desconocida")?;
+        let h = s.salud.as_ref().ok_or("dependencia sin healthcheck")?;
+        let plazo = h
+            .inicio
+            .saturating_add((h.intervalo + h.timeout + 250).saturating_mul(h.intentos as u64))
+            .saturating_add(5000);
+        let inicio = sys::uptime_ms();
+        while ((sys::uptime_ms() - inicio) as u64) < plazo {
+            let Some(pid) = grupo_vivo(s)? else { break };
+            match estado_salud(s, pid).as_str() {
+                "healthy" => return Ok(()),
+                "starting" => {
+                    sys::sleep_ms(50);
+                }
+                _ => break,
+            }
+        }
+        Err(format!("la dependencia «{nombre}» no está sana"))
+    }
+
+    pub(super) fn vigilar(&self, nombre: &str) -> Result<(), String> {
+        let s = self
+            .proyecto
+            .servicios
+            .iter()
+            .find(|s| s.nombre == nombre)
+            .ok_or("servicio desconocido")?;
+        let fin = sys::uptime_ms() + 2000;
+        while !vigente(s) {
+            if sys::uptime_ms() >= fin {
+                return Ok(());
+            }
+            sys::sleep_ms(20);
+        }
+        if !self.propio(s, true)? {
+            return Ok(());
+        }
+        escribir(&archivo(s, "listo"), sys::getpid().to_string().as_bytes())?;
+        let mut anterior = None;
+        let mut inicio = 0;
+        let mut proxima = 0;
+        let mut fallos = 0u32;
+        let mut espera = 500;
+        let mut reintento = 0;
+        let mut estado = "starting";
+        while vigente(s) {
+            // Recoger semillas que arrancó el propio vigilante.
+            while let Ok(Some(_)) = sys::waitpid(-1, abi::WNOHANG) {}
+            let ahora = sys::uptime_ms();
+            let actual = grupo_vivo(s)?;
+            if actual != anterior {
+                anterior = actual;
+                inicio = ahora;
+                proxima = ahora;
+                fallos = 0;
+                estado = "starting";
+                reintento = ahora + espera;
+            }
+            if let Some(pid) = actual {
+                if ahora - inicio >= 10000 {
+                    espera = 500;
+                }
+                if let Some(h) = &s.salud {
+                    if ahora >= proxima {
+                        let ok = sondear(s, pid, h);
+                        let previo = estado;
+                        if ok {
+                            fallos = 0;
+                            estado = "healthy";
+                        } else if estado != "starting" || ahora - inicio >= h.inicio as i64 {
+                            fallos = fallos.saturating_add(1);
+                            if fallos >= h.intentos {
+                                estado = "unhealthy";
+                            }
+                        }
+                        if estado != previo && vigente(s) {
+                            escribir(&archivo(s, "salud"), format!("{pid} {estado}").as_bytes())?;
+                        }
+                        proxima = sys::uptime_ms() + h.intervalo as i64;
+                    }
+                }
+            } else if !s.reiniciar {
+                return Ok(());
+            } else if ahora >= reintento {
+                // Nunca esperar al cerrojo que tiene stop mientras espera
+                // nuestra salida. Revalidar la orden y propiedad bajo él.
+                let fd = sys::open("/var/socker-compose.lock", abi::O_WRONLY);
+                if fd >= 0 {
+                    if sys::flock(fd as u64, abi::LOCK_EX | abi::LOCK_NB) >= 0
+                        && vigente(s)
+                        && self.propio(s, true)?
+                        && grupo_vivo(s)?.is_none()
+                    {
+                        if let Err(e) = arrancar(s) {
+                            let _ = escribir(&archivo(s, "error-reinicio"), e.as_bytes());
+                        }
+                        espera = (espera * 2).min(30000);
+                        reintento = sys::uptime_ms() + espera;
+                    }
+                    sys::close(fd as u64);
+                }
+            }
+            sys::sleep_ms(100);
+        }
+        Ok(())
+    }
+}
+
+fn sondear(s: &Servicio, semilla: i64, h: &Salud) -> bool {
+    let args: Vec<_> = h.comando.iter().map(String::as_str).collect();
+    // Una sonda puede escribir (por ejemplo cat). Drenar su salida sin
+    // almacenarla evita tanto EBADF como el bloqueo al llenar la tubería.
+    let Ok((lectura, escritura)) = sys::pipe() else {
+        return false;
+    };
+    let fds = [abi::FD_CLOSED, escritura, escritura, abi::FD_KERNEL_LOG];
+    let pid = entrar(&s.contenedor, semilla as u64, &args, fds, true);
+    if pid < 0 {
+        sys::close(escritura);
+        sys::close(lectura);
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let fin = sys::uptime_ms() + h.timeout as i64;
+    let ok = loop {
+        match sys::waitpid(pid, abi::WNOHANG) {
+            Ok(Some((_, abi::WAIT_EXIT, c))) => break c == 0,
+            Err(e) if e != -abi::EINTR => break false,
+            _ => {}
+        }
+        if sys::uptime_ms() >= fin || !vigente(s) || sys::kill(semilla, abi::SIGPROBE) < 0 {
+            break false;
+        }
+        let n = sys::read_timeout(lectura, &mut buf, 20);
+        if n == 0 {
+            sys::sleep_ms(5);
+        }
+    };
+    let _ = sys::kill(-pid, abi::SIGKILL);
+    sys::close(lectura);
+    let _ = sys::waitpid(pid, 0);
+    ok
+}

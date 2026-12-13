@@ -90,6 +90,8 @@ struct NetStack {
 /// Cada semilla registra su pertenencia. Los descendientes comparten
 /// la referencia fuerte, y la red sólo observa si sigue viva.
 struct RedContenedor {
+    servicio: String,
+    redes: Vec<String>,
     ip: [u8; 4],
     nombre: String,
     propio: bool,
@@ -250,6 +252,8 @@ pub fn registrar_red_contenedor(
     nombre: &str,
     propio: bool,
     vida: &alloc::sync::Arc<()>,
+    servicio: &str,
+    redes: &[String],
 ) -> Result<(), i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
@@ -258,11 +262,14 @@ pub fn registrar_red_contenedor(
         let misma_ip = red.ip == ip;
         let mismo_nombre = !nombre.is_empty() && red.nombre == nombre;
         let misma_red = misma_ip && red.nombre == nombre && red.propio == propio;
-        if (misma_ip || mismo_nombre) && !misma_red {
+        let alias_repetido = red.servicio == servicio && redes.iter().any(|r| red.redes.contains(r));
+        if alias_repetido || (misma_ip || mismo_nombre) && (!misma_red || !red.redes.is_empty() || !redes.is_empty()) {
             return Err(-soso_abi::EADDRINUSE);
         }
     }
     n.redes_contenedor.push(RedContenedor {
+        servicio: String::from(servicio),
+        redes: redes.to_vec(),
         ip,
         nombre: String::from(nombre),
         propio,
@@ -275,13 +282,31 @@ pub fn registrar_red_contenedor(
     Ok(())
 }
 
-/// Responde con la red de un contenedor vivo antes del DNS externo.
-pub fn ip_de_nombre_contenedor(nombre: &str) -> Option<[u8; 4]> {
-    let mut n = NET.get()?.lock();
+// C15: TCP, UDP y DNS consultan la misma pertenencia, identificada por la
+// semilla del emisor. El puerto publicado se alcanza por la IP del host.
+fn visible(redes: &[RedContenedor], origen: u64, destino: &RedContenedor) -> bool {
+    destino.redes.is_empty() || redes.iter().any(|r| r.semilla == origen
+        && r.redes.iter().any(|nombre| destino.redes.contains(nombre)))
+}
+
+fn ip_de_nombre_contenedor(nombre: &str, origen: u64) -> Result<Option<[u8; 4]>, i64> {
+    let Some(net) = NET.get() else { return Ok(None) };
+    let mut n = net.lock();
     retirar_redes_extintas(&mut n);
-    n.redes_contenedor.iter()
-        .find(|red| red.nombre == nombre)
-        .map(|red| red.ip)
+    let mut oculto = false;
+    // Un alias de la red local tiene prioridad sobre los nombres globales.
+    for alias in [true, false] {
+        for red in &n.redes_contenedor {
+            if nombre == if alias { &red.servicio } else { &red.nombre } {
+                if visible(&n.redes_contenedor, origen, red) {
+                    return Ok(Some(red.ip));
+                }
+                oculto = true;
+            }
+        }
+    }
+    // No remitir nombres privados conocidos al resolver externo.
+    if oculto { Err(-soso_abi::ENOENT) } else { Ok(None) }
 }
 
 /// Dirección de la subred virtual que le toca a un contenedor (C7), derivada
@@ -1415,6 +1440,9 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     let host_ip = ip_interfaz(&n);
     retirar_redes_extintas(&mut n);
     let listener = if let Some(red) = n.redes_contenedor.iter().find(|r| r.ip == remote.addr) {
+        if !visible(&n.redes_contenedor, contenedor, red) {
+            return Err(-soso_abi::ENETUNREACH);
+        }
         Some(if red.propio {
             n.user_tcp.find_listener_red(remote.addr, remote.port)
         } else {
@@ -2339,6 +2367,12 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
         let red_destino = n.redes_contenedor.iter().find(|r| r.ip == destino.addr);
         // En una IP alias, el UDP puede corresponder a cualquiera de las
         // semillas vivas que comparten esa dirección.
+        if let Some(red) = red_destino {
+            let emisor = n.user_udp.entries.get(slot).and_then(Option::as_ref).ok_or(-soso_abi::EBADF)?;
+            if !visible(&n.redes_contenedor, emisor.contenedor, red) {
+                return Err(-soso_abi::ENETUNREACH);
+            }
+        }
         let destino_privado = red_destino.is_some_and(|r| r.propio);
         let es_ip_contenedor = red_destino.is_some();
         let NetStack { sockets, user_udp, redes_contenedor: redes, .. } = &mut *n;

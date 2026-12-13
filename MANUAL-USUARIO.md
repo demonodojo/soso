@@ -1574,16 +1574,21 @@ host, `cargo xtask pkg-pack salvi` compila `../salvi` y publica el paquete.
 
 ### socker — contenedores
 
-`socker` lanza un programa **encerrado en su propio árbol de ficheros**: para
-él, `/` es `/var/contenedores/<nombre>/rootfs`, no ve el resto del disco y no
-puede salir con `..` ni con `cd`. Lo que cree dentro no aparece fuera, y
-`socker borrar` lo quita todo. Las órdenes aceptan también su nombre de Docker
-(`run`, `create`, `ps`, `stop`, `rm`).
+Desde **soso 0.4.0** puedes crear contenedores con `socker` y gestionar
+varios servicios con [Socker Compose](#socker-compose-c12). Para probarlo,
+usa el ejemplo incluido en `/share/socker`.
+
+Cada contenedor tiene su propia raíz `/`. Su capa de escritura se guarda en
+`/var/contenedores/<nombre>/rootfs`. Al borrar el contenedor se eliminan
+esa capa y sus registros. Los volúmenes conservan sus datos y `/models`
+se comparte con el sistema. Las órdenes también admiten los nombres
+`run`, `create`, `ps`, `stop` y `rm`.
 
 ```text
 socker run demo -- echo hola        # crea «demo» si no existe y ejecuta echo dentro
 socker run demo                     # una sosh dentro del contenedor; «exit» para volver
 socker run -d servidor -- mi-prog   # en segundo plano; imprime el pid
+socker exec servidor -- cat /etc/socker  # orden dentro de un contenedor activo
 socker ls                           # contenedores y si tienen algo en marcha
 socker logs servidor                # salida de un contenedor lanzado con -d
 socker logs -f servidor             # seguirla en vivo hasta que el contenedor pare
@@ -1644,6 +1649,162 @@ del contenedor. No se puede borrar mientras algún contenedor lo tenga asociado.
 La ruta de montaje debe ser absoluta, normalizada y distinta de `/`. Los
 volúmenes comparten el espacio disponible del sistema; `--disco` limita la
 capa escribible del contenedor, no configura una cuota por volumen.
+
+#### Socker Compose (C12)
+
+Guarda los servicios de un proyecto en `socker-compose.yml`. En soso tienes
+un ejemplo en `/share/socker` con dos servicios y un `Sockerfile`. El primero
+escucha en el puerto TCP 18500 durante diez minutos. El segundo resuelve el
+nombre del primero, guarda la dirección en el volumen y termina. Por eso es
+normal que `ps` muestre `registro` parado.
+
+```text
+cd /share/socker
+socker compose config
+socker compose up -d
+socker compose ps
+socker compose logs servidor
+socker exec demo-servidor socker-prueba resuelve servidor
+socker run demo-registro -- cat /datos/direcciones
+socker compose down
+```
+
+El ejemplo usa este `socker-compose.yml`.
+
+```yaml
+name: demo
+services:
+  servidor:
+    build: .
+    ports:
+      - "18580:18500/tcp"
+  registro:
+    image: minima
+    depends_on: [servidor]
+    volumes:
+      - datos:/datos
+    command: socker-prueba resuelve servidor >> /datos/direcciones
+volumes:
+  datos: {}
+```
+
+| Orden | Efecto |
+|---|---|
+| `socker compose config` | Valida el YAML y muestra el orden de arranque, los nombres, los puertos y los volúmenes. |
+| `socker compose build` | Construye las imágenes que falten. |
+| `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados. |
+| `socker compose ps` | Muestra el estado de cada servicio. |
+| `socker compose logs` | Muestra la salida estándar de todos los servicios. Añade el nombre de uno para ver sólo su salida. |
+| `socker compose stop` | Para los servicios en orden inverso y conserva los contenedores. |
+| `socker compose restart` | Para y vuelve a arrancar el proyecto. |
+| `socker compose down` | Para los servicios y borra sus contenedores, incluidos los logs y los ficheros de la capa escribible. Conserva imágenes y volúmenes. |
+
+Puedes elegir otro fichero con `socker compose -f /tmp/app.yml config`.
+El nombre del proyecto sale de `name` o del directorio del fichero. Para
+cambiarlo usa `-p` y mantén ese nombre en las demás órdenes. Por defecto
+los contenedores y volúmenes se llaman `proyecto-servicio` y
+`proyecto-volumen`. Usa `container_name` para fijar el nombre del contenedor.
+Ejecuta `down` antes de cambiar la configuración, quitar servicios o mover
+el fichero. Guarda los datos que quieras conservar en volúmenes.
+
+Compose admite un subconjunto de YAML con mapas en bloque, listas con
+guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.
+
+- Cada servicio necesita `image` (nombre local o `minima`) o `build`. El
+  contexto de `build` se resuelve desde el directorio del YAML. También puedes
+  indicar un mapa con `context` y `sockerfile` relativo al contexto. Si indicas
+  ambos campos `image` y `build`, `image` da nombre al resultado. Las imágenes
+  se reutilizan por nombre y origen. Para construir cambios usa una etiqueta
+  nueva en `image`.
+- `command` admite texto ejecutado por `sosh -c` o una lista de argumentos,
+  por ejemplo `["/bin/echo", "hola mundo"]`. Si lo omites se usa el comando
+  de la imagen. `environment` admite un mapa o una lista de `CLAVE=VALOR`.
+  `working_dir` debe existir dentro del contenedor. Los límites opcionales
+  son `mem_mib`, `cpu_pct` y `disco_mib`.
+- `depends_on: [servidor]` fija el orden de lanzamiento. Para esperar a que
+  el servicio esté listo, usa `condition: service_healthy` como en el ejemplo
+  siguiente. Si la dependencia queda en `unhealthy`, falla el arranque y
+  Compose para los servicios que inició en esa llamada.
+- Cada proyecto tiene su propia red `default`. Usa el nombre del servicio
+  (`servidor`) o del contenedor (`demo-servidor`) desde un servicio de la
+  misma red. Si declaras `networks`, cada servicio se conecta a las redes de
+  su lista. El acceso directo por IP y la resolución local de nombres de
+  un servicio privado requieren al menos una red común. Para recibir tráfico
+  desde fuera, publica `HOST:CONTENEDOR` en `ports`, con sufijo opcional
+  `/tcp` o `/udp`. Para usar `network_mode: compartida`, omite `networks`
+  y `ports`.
+- Declara cada volumen en el mapa superior `volumes`. Con `datos: {}` Compose
+  crea `demo-datos` en este ejemplo. Para conectar un volumen existente por
+  su nombre exacto, escribe `external: true` en una línea sangrada debajo de
+  su nombre.
+
+#### Reinicio, salud y variables en Compose
+
+Puedes guardar `MENSAJE=disponible` en un fichero `.env` junto al YAML.
+Compose sustituye `${MENSAJE}` en los valores y elementos de listas.
+El entorno desde el que ejecutas Compose tiene prioridad sobre `.env`.
+Si falta la variable, la orden falla. Usa `${MENSAJE:-listo}` para dar un
+valor por defecto si falta o está vacía. Las comillas simples conservan el
+texto literal y `$$` escribe un dólar. Para que un valor llegue al proceso,
+inclúyelo en `environment` o en su comando.
+
+```yaml
+name: ejemplo
+services:
+  api:
+    image: minima
+    command: [socker-prueba, redext-escucha, 300]
+    restart: always
+    networks: [interna]
+    environment:
+      TEXTO: ${MENSAJE:-listo}
+    healthcheck:
+      test: [CMD, socker-prueba, env, TEXTO]
+      interval: 5s
+      timeout: 2s
+      start_period: 1s
+      retries: 3
+  cliente:
+    image: minima
+    command: [socker-prueba, resuelve, api]
+    networks: [interna]
+    depends_on:
+      api:
+        condition: service_healthy
+networks:
+  interna: {}
+```
+
+Con `restart: always`, al terminar el grupo de procesos del servicio se
+vuelve a ejecutar su comando. Si termina repetidamente, el intervalo de
+reintento aumenta hasta 30 segundos. Sin esa opción, o con `restart: no`,
+el servicio queda parado. Con `always`, si usas `socker parar ejemplo-api`,
+el supervisor vuelve a arrancarlo. Para cancelar la supervisión usa
+`socker compose stop` o `socker compose down`. Tras reiniciar soso, ejecuta
+`socker compose up` de nuevo.
+
+`socker compose ps` muestra `starting` hasta que la sonda devuelve cero
+(`healthy`) o acumula los fallos seguidos indicados en `retries`
+(`unhealthy`). Una sonda posterior que tenga éxito recupera `healthy`.
+El estado de salud por sí solo no reinicia el proceso. En este ejemplo la
+sonda comprueba que se puede leer `TEXTO` dentro del servicio. Adapta la
+orden a lo que necesita tu aplicación.
+
+Usa `[CMD, programa, argumento]` para ejecutar directamente o
+`[CMD-SHELL, "orden"]` o texto para usar `sosh -c`. Las duraciones admiten
+enteros con `ms`, `s`, `m` o `h`, hasta 24 horas. Por defecto, la sonda
+se repite a los 30 segundos, tiene 30 segundos de plazo y admite tres
+fallos consecutivos. `start_period` permite ignorar los fallos iniciales.
+
+#### Ejecutar una orden en un contenedor activo
+
+`socker exec nombre [--] programa [argumentos]` usa el entorno, el directorio
+de trabajo, las capas, los volúmenes, los límites y la red del proceso
+principal. Comparte su espacio de PID y devuelve el código de la orden.
+Si el contenedor está parado, la orden falla. Por ejemplo, con el proyecto
+anterior en marcha puedes ejecutar `socker exec ejemplo-api socker-prueba env TEXTO`.
+
+#### Límites y red de los contenedores
 
 Límites (C1): `--mem MiB` pone un tope de memoria al contenedor — al
 superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.
@@ -1990,7 +2151,11 @@ Tras el arranque, el filesystem **sosofs** expone al menos:
 │   ├── tiny-moe/         # Modelo MoE sintético (4 expertos, top-2)
 │   ├── whisper-tiny/     # ASR Whisper (live con fetch-whisper)
 │   └── …                 # Modelos importados (soso-hf, mkfs, …)
+├── share/socker/        # Ejemplo de Socker Compose y Sockerfile
 ├── var/
+│   ├── contenedores/     # Contenedores y logs de Socker
+│   ├── imagenes/         # Imágenes locales
+│   ├── volumenes/        # Volúmenes persistentes de Socker
 │   ├── paquetes/         # Apps instaladas (p. ej. soso-web) + comandos para sosh
 │   ├── log/              # Logs persistentes en instalación (kernel, apps, OTA)
 │   └── actualiza-prueba/ # Solo en imágenes de prueba (E2E actualización)
@@ -3082,6 +3247,15 @@ cat nota.txt
 sal-contar nota.txt          # si está incluido el paquete Sal
 ls /
 ls /models
+
+# Socker Compose en soso 0.4.0
+cd /share/socker
+socker compose config
+socker compose up -d
+socker compose ps
+socker exec demo-servidor socker-prueba resuelve servidor
+socker compose down
+cd /tmp
 
 # LLM
 ask ¿cuánto es 2 > 1?       # texto literal al modelo (askd en :7420)

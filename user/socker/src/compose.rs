@@ -1,0 +1,449 @@
+//! C12. El proyecto coordina las operaciones normales de socker. Sólo se
+//! administran contenedores con la marca de este fichero, proyecto y servicio.
+use super::*;
+mod supervisor;
+use core_::compose::{Proyecto, Servicio};
+use supervisor::{cancelar, estado_salud};
+
+const AYUDA: &str = "uso: socker compose [-f socker-compose.yml] [-p proyecto] ORDEN
+  config                 valida el proyecto y muestra el orden de arranque
+  build                  construye las imágenes que falten
+  up [-d]                crea recursos y arranca los servicios en segundo plano
+  ps                     muestra contenedores y PID del proyecto
+  logs [servicio]         muestra la salida de uno o todos los servicios
+  stop                   detiene los servicios sin borrar contenedores
+  restart                detiene y vuelve a arrancar el proyecto
+  down                   detiene y borra sus contenedores, conserva imágenes y volúmenes";
+
+pub fn orden(args: &[&str]) -> Result<u8, String> {
+    let mut archivo = None;
+    let mut nombre = None;
+    let mut posicion = Vec::new();
+    let mut detach = false;
+    let mut it = args.iter().copied();
+    while let Some(arg) = it.next() {
+        match arg {
+            "-h" | "--help" | "--ayuda" | "help" => {
+                println!("{AYUDA}");
+                return Ok(0);
+            }
+            "-f" | "--file" if archivo.is_none() => {
+                archivo = Some(it.next().ok_or("falta la ruta de -f")?)
+            }
+            "-p" | "--project-name" if nombre.is_none() => {
+                nombre = Some(it.next().ok_or("falta el nombre de -p")?)
+            }
+            "-d" | "--detach" if !detach => detach = true,
+            a if a.starts_with('-') => return Err(format!("opción desconocida o repetida «{a}»")),
+            a => posicion.push(a),
+        }
+    }
+    let accion = match posicion.as_slice() {
+        [a @ ("config" | "build" | "ps" | "logs" | "up" | "stop" | "restart" | "down")] => *a,
+        ["logs", _] => "logs",
+        ["__vigilar", _] => "__vigilar",
+        _ => return Err(AYUDA.into()),
+    };
+    if detach && accion != "up" {
+        return Err("-d sólo se admite con up".into());
+    }
+    let ruta = ruta_absoluta(archivo.unwrap_or("socker-compose.yml"))?;
+    if ruta.contains(['\n', '\r', '\0']) {
+        return Err("ruta del proyecto no válida".into());
+    }
+    let dir = ruta.rsplit_once('/').unwrap().0;
+    let base = dir
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("socker");
+    let bytes = leer(&ruta).ok_or_else(|| format!("no se pudo leer {ruta}"))?;
+    let texto = core::str::from_utf8(&bytes).map_err(|_| "el YAML debe ser UTF-8")?;
+    let dotenv_ruta = format!("{dir}/.env");
+    let dotenv = if existe(&dotenv_ruta) {
+        leer(&dotenv_ruta).ok_or_else(|| format!("no se pudo leer {dotenv_ruta}"))?
+    } else {
+        Vec::new()
+    };
+    let dotenv = core::str::from_utf8(&dotenv).map_err(|_| ".env debe ser UTF-8")?;
+    let mut entorno = alloc::vec![0u8; 1024];
+    let mut n = sys::getenv("", &mut entorno);
+    if n > entorno.len() as i64 {
+        entorno.resize(n as usize, 0);
+        n = sys::getenv("", &mut entorno);
+    }
+    if n < 0 || n as usize > entorno.len() {
+        return Err(format!("no se pudo leer el entorno: {}", errno_str(n)));
+    }
+    let entorno =
+        core::str::from_utf8(&entorno[..n as usize]).map_err(|_| "entorno no es UTF-8")?;
+    let p = core_::compose::parsear_con_entorno(texto, base, nombre, dotenv, entorno)
+        .map_err(|e| format!("{ruta}: {e}"))?;
+    let app = Aplicacion {
+        proyecto: &p,
+        ruta: &ruta,
+        dir,
+    };
+    match accion {
+        "__vigilar" => app.vigilar(posicion[1])?,
+        "config" => app.config(),
+        "ps" | "logs" => app.mostrar(accion, posicion.get(1).copied())?,
+        _ => {
+            // Evita dos up simultáneos sobre los mismos nombres. El cierre
+            // del descriptor (también al morir el proceso) suelta el cerrojo.
+            mkdir_p("/var")?;
+            let fd = sys::open("/var/socker-compose.lock", abi::O_WRONLY | abi::O_CREAT);
+            if fd < 0 {
+                return Err(format!("cerrojo: {}", errno_str(fd)));
+            }
+            let rc = sys::flock(fd as u64, abi::LOCK_EX);
+            let resultado = if rc < 0 {
+                Err(format!("no se pudo bloquear Compose: {}", errno_str(rc)))
+            } else {
+                app.aplicar(accion)
+            };
+            let _ = sys::close(fd as u64);
+            resultado?;
+        }
+    }
+    Ok(0)
+}
+
+struct Aplicacion<'a> {
+    proyecto: &'a Proyecto,
+    ruta: &'a str,
+    dir: &'a str,
+}
+
+fn marca(s: &Servicio) -> String {
+    format!("{}/compose", core_::estado(&s.contenedor))
+}
+
+impl Aplicacion<'_> {
+    fn config(&self) {
+        println!("proyecto {}", self.proyecto.nombre);
+        for v in &self.proyecto.volumenes {
+            let tipo = if v.externo { "externo" } else { "gestionado" };
+            println!("volumen {} -> {} ({tipo})", v.clave, v.nombre);
+        }
+        for s in &self.proyecto.servicios {
+            println!(
+                "{} -> {}  imagen={} red={}",
+                s.nombre,
+                s.contenedor,
+                s.imagen,
+                s.red.como_texto()
+            );
+            if !s.redes.is_empty() {
+                println!("  networks {}", s.redes.join(", "));
+            }
+            if s.reiniciar {
+                println!("  restart always");
+            }
+            if let Some(h) = &s.salud {
+                println!(
+                    "  healthcheck cada {} ms, plazo {} ms, {} intentos",
+                    h.intervalo, h.timeout, h.intentos
+                );
+            }
+            if let Some(b) = &s.build {
+                println!("  build {}/{}", b.contexto, b.fichero);
+            }
+            for (protocolo, lista) in [("tcp", &s.tcp), ("udp", &s.udp)] {
+                for (host, cont) in lista {
+                    println!("  {host}:{cont}/{protocolo}");
+                }
+            }
+            for (vol, ruta) in &s.volumenes {
+                println!("  {vol}:{ruta}");
+            }
+            if !s.depende.is_empty() {
+                println!("  depende de {}", s.depende.join(", "));
+            }
+        }
+    }
+
+    fn propietario(&self, s: &Servicio) -> String {
+        format!(
+            "SOCKER-COMPOSE v1\n{}\n{}\n{}\n",
+            self.ruta, self.proyecto.nombre, s.nombre
+        )
+    }
+
+    // La marca de propiedad no cambia al editar el YAML. Se compara aparte
+    // la configuración efectiva para evitar arrancar con opciones obsoletas.
+    fn registro(&self, s: &Servicio) -> String {
+        let mut huella = 0xcbf29ce484222325u64;
+        for b in format!("{s:?}").bytes() {
+            huella = (huella ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        format!("{}{huella:016x}\n", self.propietario(s))
+    }
+
+    fn propio(&self, s: &Servicio, comprobar_config: bool) -> Result<bool, String> {
+        let nombre = &s.contenedor;
+        if !existe(&core_::dir(nombre)) {
+            return Ok(false);
+        }
+        let bytes = leer(&marca(s)).unwrap_or_default();
+        if !bytes.starts_with(self.propietario(s).as_bytes()) {
+            return Err(format!(
+                "«{nombre}» ya existe y no pertenece a este servicio"
+            ));
+        }
+        if comprobar_config && bytes != self.registro(s).as_bytes() {
+            return Err(format!(
+                "cambió «{}», ejecuta down y up para recrear sus contenedores",
+                s.nombre
+            ));
+        }
+        cargar(nombre)?;
+        Ok(true)
+    }
+
+    fn mostrar(&self, accion: &str, filtro: Option<&str>) -> Result<(), String> {
+        let mut encontrado = false;
+        if accion == "ps" {
+            println!("SERVICIO  CONTENEDOR  ESTADO");
+        }
+        for s in &self.proyecto.servicios {
+            if filtro.is_some_and(|f| f != s.nombre) {
+                continue;
+            }
+            encontrado = true;
+            let existe = self.propio(s, false)?;
+            if accion == "logs" {
+                if existe {
+                    println!("--- {} ---", s.nombre);
+                    logs(&[&s.contenedor])?;
+                }
+            } else {
+                let estado = if !existe {
+                    String::from("sin crear")
+                } else if let Some(pid) = grupo_vivo(s)? {
+                    if s.salud.is_some() {
+                        format!("en marcha ({pid}) {}", estado_salud(s, pid))
+                    } else {
+                        format!("en marcha ({pid})")
+                    }
+                } else {
+                    String::from("parado")
+                };
+                println!("{}  {}  {estado}", s.nombre, s.contenedor);
+            }
+        }
+        if !encontrado {
+            return Err("servicio desconocido".into());
+        }
+        Ok(())
+    }
+
+    fn construir(&self) -> Result<(), String> {
+        for s in &self.proyecto.servicios {
+            let Some(b) = &s.build else { continue };
+            let contexto = if b.contexto.starts_with('/') {
+                ruta_absoluta(&b.contexto)?
+            } else {
+                ruta_absoluta(&format!("{}/{}", self.dir, b.contexto))?
+            };
+            let dir = format!("{}/{}", core_::DIR_IMAGENES, s.imagen);
+            let origen = format!("{dir}/compose");
+            let receta = format!("{contexto}\n{}\n", b.fichero);
+            if existe(&dir) {
+                if leer(&origen).as_deref() != Some(receta.as_bytes())
+                    || !es_dir(&format!("{dir}/rootfs"))
+                {
+                    return Err(format!(
+                        "«{}» ya existe con otro origen, elige otra etiqueta en image",
+                        s.imagen
+                    ));
+                }
+                println!("{}: se reutiliza la imagen «{}»", s.nombre, s.imagen);
+                continue;
+            }
+            construir_imagen(
+                &["-t", &s.imagen, "-f", &b.fichero, &contexto],
+                Some(&receta),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn preparar(&self) -> Result<(), String> {
+        for v in &self.proyecto.volumenes {
+            let datos = core_::datos_volumen(&v.nombre);
+            if !es_dir(&datos) && (v.externo || existe(&core_::volumen(&v.nombre))) {
+                return Err(format!("el volumen «{}» no está disponible", v.nombre));
+            }
+            if !v.externo && es_dir(&datos) {
+                let marca = format!("{}/compose", core_::volumen(&v.nombre));
+                if leer(&marca).as_deref() != Some(self.proyecto.nombre.as_bytes()) {
+                    return Err(format!(
+                        "el volumen «{}» pertenece a otro origen, usa external para compartirlo",
+                        v.nombre
+                    ));
+                }
+            }
+        }
+        self.construir()?;
+        for s in &self.proyecto.servicios {
+            if s.imagen != "minima" && !es_dir(&normalizar_imagen(&s.imagen)?) {
+                return Err(format!(
+                    "{}: no existe la imagen local «{}»",
+                    s.nombre, s.imagen
+                ));
+            }
+        }
+        for v in &self.proyecto.volumenes {
+            if !v.externo && !es_dir(&core_::datos_volumen(&v.nombre)) {
+                volumen_cmd(&["crear", &v.nombre])?;
+                let marca = format!("{}/compose", core_::volumen(&v.nombre));
+                escribir(&marca, self.proyecto.nombre.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn crear(&self, s: &Servicio) -> Result<(), String> {
+        let (base, capas) = if s.imagen == "minima" {
+            (Base::Minima, Vec::new())
+        } else {
+            (Base::Vacia, alloc::vec![normalizar_imagen(&s.imagen)?])
+        };
+        crear_topes(
+            &s.contenedor,
+            base,
+            s.mem_mib,
+            s.cpu_pct,
+            s.disco_mib,
+            [0; 4],
+            capas,
+            s.volumenes.clone(),
+            s.red,
+            s.tcp.clone(),
+            s.udp.clone(),
+        )?;
+        if let Err(e) = escribir(&marca(s), self.registro(s).as_bytes()) {
+            borrar_arbol(&core_::dir(&s.contenedor));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn aplicar(&self, accion: &str) -> Result<(), String> {
+        if accion == "build" {
+            return self.construir();
+        }
+        let servicios = &self.proyecto.servicios;
+        let arranque = matches!(accion, "up" | "restart");
+        // Comprueba todos los nombres antes de parar siquiera el primer grupo.
+        for s in servicios {
+            self.propio(s, arranque)?;
+        }
+        if arranque {
+            self.preparar()?;
+        }
+        if accion != "up" {
+            for s in servicios.iter().rev() {
+                if self.propio(s, false)? {
+                    detener(s)?;
+                    if accion == "down" {
+                        borrar(&[&s.contenedor])?;
+                    }
+                }
+            }
+        }
+        if !arranque {
+            return Ok(());
+        }
+        let mut iniciados = Vec::new();
+        for s in servicios {
+            let resultado = (|| {
+                for dep in &s.esperar_salud {
+                    self.esperar_salud(dep)?;
+                }
+                if !self.propio(s, true)? {
+                    self.crear(s)?;
+                } else if let Some(pid) = grupo_vivo(s)? {
+                    self.supervisar(s)?;
+                    println!("{}: ya en marcha ({pid})", s.nombre);
+                    return Ok(());
+                }
+                cancelar(s)?;
+                arrancar(s)?;
+                iniciados.push(s);
+                self.supervisar(s)?;
+                Ok::<_, String>(())
+            })();
+            if let Err(e) = resultado {
+                for previo in iniciados.into_iter().rev() {
+                    if let Err(error) = detener(previo) {
+                        println!("compose: {error}");
+                    }
+                }
+                return Err(format!("{}: {e}", s.nombre));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn arrancar(s: &Servicio) -> Result<(), String> {
+    let mut args: Vec<&str> = alloc::vec!["-d"];
+    for par in &s.entorno {
+        args.extend(["--env", par.as_str()]);
+    }
+    if !s.cwd.is_empty() {
+        args.extend(["--cwd", &s.cwd]);
+    }
+    args.push(&s.contenedor);
+    args.extend(s.comando.iter().map(String::as_str));
+    println!("{}: arrancando «{}»", s.nombre, s.contenedor);
+    let codigo = ejecutar_servicio(&args, Some(s))?;
+    if codigo != 0 {
+        return Err(format!("falló el lanzamiento (código {codigo})"));
+    }
+    Ok(())
+}
+
+// El líder puede terminar antes que los demás procesos del grupo. En ese
+// caso up debe seguir reconociéndolo, sin sobrescribir su PID registrado.
+fn grupo_vivo(s: &Servicio) -> Result<Option<i64>, String> {
+    let Some(pid) = pid_registrado(&s.contenedor) else {
+        return Ok(None);
+    };
+    if pid < 2 || pid > i64::MAX as u64 {
+        return Err(format!("PID no válido en «{}»", s.contenedor));
+    }
+    let pid = pid as i64;
+    match sys::kill(-pid, abi::SIGPROBE) {
+        rc if rc == -abi::ESRCH => Ok(None),
+        rc if rc < 0 => Err(format!(
+            "consultando el grupo de «{}»: {}",
+            s.contenedor,
+            errno_str(rc)
+        )),
+        _ => Ok(Some(pid)),
+    }
+}
+
+fn detener(s: &Servicio) -> Result<(), String> {
+    cancelar(s)?;
+    let Some(pid) = grupo_vivo(s)? else {
+        return Ok(());
+    };
+    let grupo = -pid;
+    for (senal, plazo) in [(abi::SIGTERM, 2000), (abi::SIGKILL, 1000)] {
+        let _ = sys::kill(grupo, senal);
+        let fin = sys::uptime_ms() + plazo;
+        while sys::uptime_ms() < fin {
+            if sys::kill(grupo, abi::SIGPROBE) == -abi::ESRCH {
+                let _ = sys::unlink(&core_::fichero_pid(&s.contenedor));
+                println!("{}: parado", s.nombre);
+                return Ok(());
+            }
+            sys::sleep_ms(25);
+        }
+    }
+    Err(format!("no se pudo parar el grupo de «{}»", s.contenedor))
+}

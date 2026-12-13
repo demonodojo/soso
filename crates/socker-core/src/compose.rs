@@ -1,0 +1,556 @@
+//! C12. Configuración de Socker Compose y planificación sin E/S.
+mod yaml;
+
+use crate::{Red, agregar_publicacion, agregar_volumen, ip_de_red, nombre_valido};
+use alloc::{format, string::String, vec, vec::Vec};
+use yaml::Campo;
+
+pub struct Proyecto {
+    pub nombre: String,
+    /// Orden de arranque. La parada recorre la lista al revés.
+    pub servicios: Vec<Servicio>,
+    pub volumenes: Vec<Volumen>,
+}
+
+pub struct Volumen {
+    pub clave: String,
+    pub nombre: String,
+    pub externo: bool,
+}
+
+#[derive(Debug)]
+pub struct Build {
+    pub contexto: String,
+    pub fichero: String,
+}
+
+#[derive(Debug)]
+pub struct Salud {
+    pub comando: Vec<String>,
+    pub intervalo: u64,
+    pub timeout: u64,
+    pub inicio: u64,
+    pub intentos: u32,
+}
+
+fn duracion(c: &Campo, cero: bool) -> Result<u64, String> {
+    let texto = c.texto()?;
+    for (unidad, factor) in [("ms", 1), ("s", 1000), ("m", 60000), ("h", 3600000)] {
+        if let Some(ms) = texto
+            .strip_suffix(unidad)
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|n| n.checked_mul(factor))
+            .filter(|n| *n <= 86400000 && (*n > 0 || cero))
+        {
+            return Ok(ms);
+        }
+    }
+    Err(format!(
+        "{} requiere una duración en ms, s, m o h de hasta 24 h",
+        c.clave
+    ))
+}
+
+fn salud(c: &Campo) -> Result<Salud, String> {
+    let mut h = Salud {
+        comando: Vec::new(),
+        intervalo: 30000,
+        timeout: 30000,
+        inicio: 0,
+        intentos: 3,
+    };
+    let shell = |cmd: String| vec!["/bin/sosh".into(), "-c".into(), cmd];
+    for campo in c.mapa()? {
+        match campo.clave {
+            "test" => {
+                h.comando = if campo.es_lista() {
+                    let args = campo.lista()?;
+                    match args.split_first() {
+                        Some((tipo, [cmd])) if tipo == "CMD-SHELL" => shell(cmd.clone()),
+                        Some((tipo, resto)) if tipo == "CMD" => resto.to_vec(),
+                        _ => return Err("healthcheck.test requiere CMD o CMD-SHELL".into()),
+                    }
+                } else {
+                    shell(campo.texto()?)
+                }
+            }
+            "interval" => h.intervalo = duracion(&campo, false)?,
+            "timeout" => h.timeout = duracion(&campo, false)?,
+            "start_period" => h.inicio = duracion(&campo, true)?,
+            "retries" => {
+                h.intentos = u32::try_from(numero(&campo)?)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("retries debe ser positivo")?
+            }
+            _ => return Err(campo.desconocido()),
+        }
+    }
+    if h.comando.first().is_none_or(String::is_empty)
+        || h.comando.last().is_some_and(String::is_empty)
+    {
+        return Err("falta un healthcheck.test válido".into());
+    }
+    Ok(h)
+}
+
+#[derive(Debug)]
+pub struct Servicio {
+    pub nombre: String,
+    pub contenedor: String,
+    pub imagen: String,
+    pub build: Option<Build>,
+    pub comando: Vec<String>,
+    pub entorno: Vec<String>,
+    pub cwd: String,
+    pub depende: Vec<String>,
+    pub esperar_salud: Vec<String>,
+    pub reiniciar: bool,
+    pub salud: Option<Salud>,
+    pub redes: Vec<String>,
+    pub volumenes: Vec<(String, String)>,
+    pub tcp: Vec<(u16, u16)>,
+    pub udp: Vec<(u16, u16)>,
+    pub red: Red,
+    pub mem_mib: u64,
+    pub cpu_pct: u64,
+    pub disco_mib: u64,
+}
+
+fn build(c: &Campo) -> Result<Build, String> {
+    let mut contexto = String::from(".");
+    let mut fichero = String::from("Sockerfile");
+    if c.hijos.is_empty() {
+        contexto = c.texto()?;
+    } else {
+        for campo in c.mapa()? {
+            match campo.clave {
+                "context" => contexto = campo.texto()?,
+                "sockerfile" => fichero = campo.texto()?,
+                _ => return Err(campo.desconocido()),
+            }
+        }
+    }
+    if contexto.is_empty() || fichero.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return Err("build necesita un contexto y un Sockerfile relativo a él".into());
+    }
+    Ok(Build { contexto, fichero })
+}
+
+fn entorno(c: &Campo) -> Result<Vec<String>, String> {
+    let mut valores = Vec::new();
+    if c.es_lista() {
+        valores = c.lista()?;
+    } else {
+        for variable in c.mapa()? {
+            valores.push(format!("{}={}", variable.clave, variable.texto()?));
+        }
+    }
+    let mut claves = Vec::new();
+    for par in &valores {
+        let (clave, _) = par
+            .split_once('=')
+            .ok_or("environment requiere CLAVE=VALOR")?;
+        if !crate::clave_valida(clave) || clave == "SOCKER" || claves.contains(&clave) {
+            return Err(format!(
+                "variable no válida, reservada o repetida «{clave}»"
+            ));
+        }
+        claves.push(clave);
+    }
+    Ok(valores)
+}
+
+fn numero(c: &Campo) -> Result<u64, String> {
+    c.texto()?.parse().map_err(|_| {
+        format!(
+            "línea {}: {} requiere un entero positivo o cero",
+            c.n, c.clave
+        )
+    })
+}
+
+fn servicio(
+    c: &Campo,
+    proyecto: &str,
+    volumenes: &[Volumen],
+    redes: &[&str],
+) -> Result<Servicio, String> {
+    nombre_valido(c.clave)?;
+    let mut s = Servicio {
+        nombre: c.clave.into(),
+        contenedor: format!("{proyecto}-{}", c.clave),
+        imagen: String::new(),
+        build: None,
+        comando: Vec::new(),
+        entorno: Vec::new(),
+        cwd: String::new(),
+        depende: Vec::new(),
+        esperar_salud: Vec::new(),
+        reiniciar: false,
+        salud: None,
+        redes: Vec::new(),
+        volumenes: Vec::new(),
+        tcp: Vec::new(),
+        udp: Vec::new(),
+        red: Red::Propia,
+        mem_mib: 0,
+        cpu_pct: 0,
+        disco_mib: 0,
+    };
+    for campo in c.mapa()? {
+        match campo.clave {
+            "container_name" => s.contenedor = campo.texto()?,
+            "image" => {
+                s.imagen = campo.texto()?;
+                nombre_valido(&s.imagen)?;
+            }
+            "build" => s.build = Some(build(&campo)?),
+            "command" => {
+                s.comando = if campo.es_lista() {
+                    campo.lista()?
+                } else {
+                    vec!["/bin/sosh".into(), "-c".into(), campo.texto()?]
+                };
+                if s.comando.first().is_none_or(String::is_empty) {
+                    return Err("command sin programa".into());
+                }
+            }
+            "environment" => s.entorno = entorno(&campo)?,
+            "working_dir" => {
+                s.cwd = campo.texto()?;
+                if !crate::ruta_absoluta_simple(&s.cwd) {
+                    return Err("working_dir debe ser una ruta absoluta normalizada".into());
+                }
+            }
+            "restart" => {
+                s.reiniciar = match campo.texto()?.as_str() {
+                    "always" => true,
+                    "no" => false,
+                    _ => return Err("restart requiere always o no".into()),
+                }
+            }
+            "healthcheck" => s.salud = Some(salud(&campo)?),
+            "depends_on" if campo.es_lista() => s.depende = campo.lista()?,
+            "depends_on" => {
+                for dep in campo.mapa()? {
+                    let condiciones = dep.mapa()?;
+                    if condiciones.len() != 1 || condiciones[0].clave != "condition" {
+                        return Err("depends_on requiere condition".into());
+                    }
+                    match condiciones[0].texto()?.as_str() {
+                        "service_started" => (),
+                        "service_healthy" => s.esperar_salud.push(dep.clave.into()),
+                        _ => return Err("condition desconocida".into()),
+                    }
+                    s.depende.push(dep.clave.into());
+                }
+            }
+            "networks" => {
+                let lista = campo.lista()?;
+                if lista.is_empty() {
+                    return Err("networks vacío".into());
+                }
+                for n in lista {
+                    if n != "default" && !redes.contains(&n.as_str()) {
+                        return Err(format!("red sin declarar «{n}»"));
+                    }
+                    let red = format!("{proyecto}:{n}");
+                    if s.redes.contains(&red) {
+                        return Err(format!("red repetida «{n}»"));
+                    }
+                    s.redes.push(red);
+                }
+            }
+            "volumes" => {
+                for entrada in campo.lista()? {
+                    let (clave, ruta) = entrada
+                        .split_once(':')
+                        .ok_or("volumes requiere NOMBRE:/ruta")?;
+                    if ruta.contains(['|', ':']) || ruta.trim() != ruta {
+                        return Err(format!("destino de volumen no admitido «{ruta}»"));
+                    }
+                    let vol = volumenes
+                        .iter()
+                        .find(|v| v.clave == clave)
+                        .ok_or_else(|| format!("volumen «{clave}» sin declarar en volumes"))?;
+                    agregar_volumen(&mut s.volumenes, &format!("{}:{ruta}", vol.nombre))?;
+                }
+            }
+            "ports" => {
+                for entrada in campo.lista()? {
+                    if let Some(par) = entrada.strip_suffix("/udp") {
+                        agregar_publicacion(&mut s.udp, par)?;
+                    } else {
+                        agregar_publicacion(
+                            &mut s.tcp,
+                            entrada.strip_suffix("/tcp").unwrap_or(&entrada),
+                        )?;
+                    }
+                }
+            }
+            "network_mode" => {
+                s.red = Red::parse(&campo.texto()?)
+                    .ok_or("network_mode requiere propia o compartida")?
+            }
+            "mem_mib" => s.mem_mib = numero(&campo)?,
+            "cpu_pct" => s.cpu_pct = numero(&campo)?,
+            "disco_mib" => s.disco_mib = numero(&campo)?,
+            _ => return Err(campo.desconocido()),
+        }
+    }
+    nombre_valido(&s.contenedor)?;
+    if s.imagen.is_empty() {
+        if s.build.is_none() {
+            return Err("falta image o build".into());
+        }
+        s.imagen = s.contenedor.clone();
+    }
+    if s.imagen == "minima" && s.build.is_some() {
+        return Err("minima es una base reservada".into());
+    }
+    if s.red != Red::Propia && (!s.tcp.is_empty() || !s.udp.is_empty()) {
+        return Err("ports necesita network_mode propia".into());
+    }
+    if s.red == Red::Propia && s.redes.is_empty() {
+        s.redes.push(format!("{proyecto}:default"));
+    } else if s.red != Red::Propia && !s.redes.is_empty() {
+        return Err("networks requiere red propia".into());
+    }
+    if s.cpu_pct > 100 {
+        return Err("cpu_pct fuera de 0-100".into());
+    }
+    Ok(s)
+}
+
+fn ordenar(mut pendientes: Vec<Servicio>) -> Result<Vec<Servicio>, String> {
+    let mut nombres = Vec::new();
+    let mut ips = Vec::new();
+    let mut puertos = Vec::new();
+    for s in &pendientes {
+        if nombres.contains(&&s.contenedor) {
+            return Err(format!("contenedor duplicado «{}»", s.contenedor));
+        }
+        nombres.push(&s.contenedor);
+        if s.red == Red::Propia {
+            let ip = ip_de_red(&s.contenedor);
+            if ips.contains(&ip) {
+                return Err(format!(
+                    "subred repetida, cambia container_name de «{}»",
+                    s.nombre
+                ));
+            }
+            ips.push(ip);
+        }
+        for (protocolo, lista) in [("tcp", &s.tcp), ("udp", &s.udp)] {
+            for &(host, _) in lista {
+                if puertos.contains(&(protocolo, host)) {
+                    return Err(format!("puerto del host repetido {host}/{protocolo}"));
+                }
+                puertos.push((protocolo, host));
+            }
+        }
+        for dep in &s.depende {
+            if s.esperar_salud.contains(dep)
+                && !pendientes
+                    .iter()
+                    .any(|otro| otro.nombre == *dep && otro.salud.is_some())
+            {
+                return Err(format!("«{dep}» necesita healthcheck"));
+            }
+            if !pendientes.iter().any(|otro| otro.nombre == *dep) {
+                return Err(format!("«{}» depende de «{dep}», que no existe", s.nombre));
+            }
+        }
+    }
+    let mut orden: Vec<Servicio> = Vec::new();
+    while !pendientes.is_empty() {
+        let i = pendientes
+            .iter()
+            .position(|s| {
+                s.depende
+                    .iter()
+                    .all(|d| orden.iter().any(|otro| otro.nombre == *d))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "ciclo en depends_on entre servicios pendientes de «{}»",
+                    pendientes[0].nombre
+                )
+            })?;
+        orden.push(pendientes.remove(i));
+    }
+    Ok(orden)
+}
+
+/// El nombre explícito (-p) prevalece sobre name y el directorio del fichero.
+pub fn parsear(texto: &str, directorio: &str, proyecto: Option<&str>) -> Result<Proyecto, String> {
+    parsear_con_entorno(texto, directorio, proyecto, "", "")
+}
+
+pub fn parsear_con_entorno(
+    texto: &str,
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+) -> Result<Proyecto, String> {
+    let variables = yaml::variables(dotenv, entorno)?;
+    let lineas = yaml::lineas(texto, &variables)?;
+    let mut redes = Vec::new();
+    let campos = yaml::mapa(&lineas)?;
+    let mut nombre = String::from(directorio);
+    let mut servicios = None;
+    let mut declaraciones = Vec::new();
+    for c in &campos {
+        match c.clave {
+            "name" => nombre = c.texto()?,
+            "services" => servicios = Some(c.mapa()?),
+            "networks" => {
+                for red in c.mapa()? {
+                    nombre_valido(red.clave)?;
+                    if !red.mapa()?.is_empty() {
+                        return Err("declara cada red con {}".into());
+                    }
+                    redes.push(red.clave);
+                }
+            }
+            "volumes" => declaraciones = c.mapa()?,
+            "version" => {
+                c.texto()?;
+            }
+            _ => return Err(c.desconocido()),
+        }
+    }
+    if let Some(p) = proyecto {
+        nombre = p.into();
+    }
+    nombre_valido(&nombre).map_err(|e| format!("proyecto: {e} (usa -p)"))?;
+    let mut volumenes = Vec::new();
+    for v in declaraciones {
+        nombre_valido(v.clave)?;
+        let mut externo = false;
+        for campo in v.mapa()? {
+            if campo.clave != "external" {
+                return Err(campo.desconocido());
+            }
+            externo = campo
+                .texto()?
+                .parse()
+                .map_err(|_| "external requiere true o false")?;
+        }
+        let real = if externo {
+            v.clave.into()
+        } else {
+            format!("{nombre}-{}", v.clave)
+        };
+        nombre_valido(&real)?;
+        if volumenes.iter().any(|v: &Volumen| v.nombre == real) {
+            return Err(format!("volumen duplicado «{real}»"));
+        }
+        volumenes.push(Volumen {
+            clave: v.clave.into(),
+            nombre: real,
+            externo,
+        });
+    }
+    let mut lista = Vec::new();
+    for c in servicios.ok_or("falta services")? {
+        let s = servicio(&c, &nombre, &volumenes, &redes)
+            .map_err(|e| format!("servicio «{}»: {e}", c.clave))?;
+        lista.push(s);
+    }
+    if lista.is_empty() {
+        return Err("services está vacío".into());
+    }
+    Ok(Proyecto {
+        nombre,
+        servicios: ordenar(lista)?,
+        volumenes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orden_salud_red_y_proyecto() {
+        let yaml = r#"name: base
+services:
+  cliente:
+    image: minima
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [a, b]
+  api:
+    image: minima
+    restart: always
+    networks: [a]
+    healthcheck:
+      test: [CMD-SHELL, "cat /listo"]
+      retries: 4
+      start_period: 1m
+      timeout: 500ms
+      interval: 2s
+networks:
+  a: {}
+  b: {}"#;
+        let p = parsear(yaml, "dir", Some("otro")).unwrap();
+        let api = &p.servicios[0];
+        assert_eq!(api.nombre, "api");
+        assert!(api.reiniciar);
+        assert_eq!(api.redes, ["otro:a"]);
+        let h = api.salud.as_ref().unwrap();
+        assert_eq!(h.comando, ["/bin/sosh", "-c", "cat /listo"]);
+        assert_eq!(
+            (h.intervalo, h.timeout, h.inicio, h.intentos),
+            (2000, 500, 60000, 4)
+        );
+        assert_eq!(p.servicios[1].esperar_salud, ["api"]);
+        for (de, a) in [
+            ("always", "maybe"),
+            ("500ms", "0ms"),
+            ("1m", "25h"),
+            ("retries: 4", "retries: 0"),
+            ("[a, b]", "[a, c]"),
+            ("[a, b]", "[a, a]"),
+            ("CMD-SHELL", "otro"),
+            ("condition: service_healthy", "condition: otro"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "dir", None).is_err(), "{a}");
+        }
+    }
+
+    #[test]
+    fn no_inyecta_yaml() {
+        let yaml = r#"services:
+  app:
+    image: minima
+    command: [echo, "${A}", '${A}', "$$${A}", "$${A}"]"#;
+        let p = parsear_con_entorno(yaml, "p", None, "A='a, b # c'", "").unwrap();
+        assert_eq!(
+            p.servicios[0].comando,
+            ["echo", "a, b # c", "${A}", "$a, b # c", "${A}"]
+        );
+        assert_eq!(p.servicios[0].redes, ["p:default"]);
+        assert!(parsear_con_entorno(yaml, "p", None, "sin_asignar", "").is_err());
+    }
+
+    #[test]
+    fn rechaza_conflictos() {
+        for opcion in [
+            "depends_on: [app]",
+            "depends_on: [otro]",
+            "image: extra",
+            "volumes: [v:/datos]",
+            "ports: [123:80, 123:81]",
+            "network_mode: compartida\n    networks: [default]",
+            "depends_on:\n      app:\n        condition: service_healthy",
+        ] {
+            let yaml = format!("services:\n  app:\n    image: minima\n    {opcion}");
+            assert!(parsear(&yaml, "p", None).is_err(), "{opcion}");
+        }
+    }
+}

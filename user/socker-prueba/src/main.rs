@@ -51,6 +51,20 @@ fn main(args: &[String]) -> u8 {
     libsoso::heap_init();
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
+        "privada" => privada(args.get(1)),
+        "sin-pendientes" => {
+            let fd = sys::tcp_listen(18501);
+            if fd < 0 {return 1;}
+            let rc = sys::tcp_accept(fd as u64, 250);
+            let _ = sys::close(fd as u64);
+            if rc != -abi::EAGAIN {return 1;}
+            println!("COLA_TCP_LIMPIA");
+            0
+        }
+        "identidad" => {
+            println!("IDENTIDAD pid={}", sys::getpid());
+            0
+        }
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -415,6 +429,43 @@ fn red_conecta(puerto: u16) -> u8 {
         println!("REDCONECTA_FALLO puerto={puerto} rc={rc}");
         1
     }
+}
+
+fn privada(arg: Option<&String>) -> u8 {
+    let Some(ip) = arg.and_then(|s| parse_ipv4(s)) else {
+        return 1;
+    };
+    let destino = abi::SockAddr {
+        addr: ip,
+        port: 18501,
+        _pad: 0,
+    };
+    let tcp = sys::tcp_connect(&destino, 1000);
+    if tcp >= 0 {
+        let _ = sys::close(tcp as u64);
+    }
+    let local = sys::sock_addr(0, 0, 0, 0, 18509);
+    let fd = sys::raw4(abi::SYS_UDP_BIND, &local as *const _ as u64, 0, 0, 0);
+    if fd < 0 {
+        return 1;
+    }
+    let udp = sys::raw4(
+        abi::SYS_UDP_SEND_TO,
+        fd as u64,
+        b"a".as_ptr() as u64,
+        1,
+        &destino as *const _ as u64,
+    );
+    let _ = sys::close(fd as u64);
+    if tcp == -abi::ENETUNREACH && udp == -abi::ENETUNREACH {
+        println!("PRIVADA_AISLADA");
+    } else if tcp >= 0 {
+        println!("PRIVADA_VISIBLE");
+    } else {
+        println!("PRIVADA_FALLO tcp={tcp} udp={udp}");
+        return 1;
+    }
+    0
 }
 
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {

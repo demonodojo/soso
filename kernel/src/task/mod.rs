@@ -865,6 +865,14 @@ pub fn signal_console(console: Console, sig: u8) {
     signal_pgid(&mut procs, pgid, sig);
 }
 
+// Al cancelar un grupo (incluidas las sondas de shell), el padre
+// puede morir antes que sus hijos. El planificador recoge a los huérfanos.
+fn dejar_huerfanos(procs: &mut [Process], pid: u64) {
+    for p in procs.iter_mut().filter(|p| p.parent == pid) {
+        p.parent = 0;
+    }
+}
+
 fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     let Some(idx) = procs.iter().position(|p| p.pid == pid) else {
         return;
@@ -895,6 +903,7 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
         procs.remove(idx);
         return;
     }
+    dejar_huerfanos(procs, pid);
     let parent = procs[idx].parent;
     if despertar_padre(procs, idx, soso_abi::WAIT_EXIT, code) {
         procs.remove(idx);
@@ -1144,15 +1153,6 @@ pub(crate) fn siguiente_vista_en(procs: &[Process], contenedor: u64, excluir: u6
         }
         v += 1;
     }
-}
-
-/// Como [`siguiente_vista_en`] pero mirando al padre: su contenedor manda.
-/// Toma `PROCS`; no llamarla con el candado ya cogido.
-pub fn siguiente_vista(parent: u64) -> u64 {
-    let procs = PROCS.lock();
-    let padre = procs.iter().find(|p| p.pid == parent);
-    let (cont, exc) = padre.map(|p| (p.contenedor, p.pid_vista)).unwrap_or((0, 0));
-    siguiente_vista_en(&procs, cont, exc)
 }
 
 /// Traduce un pid **de vista** del llamante a pid real. Sin contenedor
@@ -1753,7 +1753,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[], false, &[], &[], &[])
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[], false, &[], &[], &[], None, "", &[])
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1787,6 +1787,9 @@ pub fn spawn_console_io_cwd(
     publicados_pedidos: &[(u16, u16)],
     publicados_udp_pedidos: &[(u16, u16)],
     montajes_pedidos: &[(String, String)],
+    entrar: Option<(u64, bool)>,
+    servicio: &str,
+    redes: &[String],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
     let total_argv: usize = argv.iter().map(|s| s.len()).sum();
@@ -1795,13 +1798,21 @@ pub fn spawn_console_io_cwd(
     if total_argv > 120 * 1024 || argv.len() > 4096 {
         return Err(-abi::EINVAL);
     }
+    // C17: el llamante conserva la paternidad (waitpid y descriptores).
+    // Sólo la identidad y los recursos proceden de la semilla viva.
+    let contexto = entrar.map_or(parent, |(semilla, _)| semilla);
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
     let (inherited, cwd_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre) = {
         let procs = PROCS.lock();
-        procs
-            .iter()
-            .find(|p| p.pid == parent)
+        let origen = procs.iter().find(|p| p.pid == contexto);
+        if entrar.is_some() && !origen.is_some_and(|p| {
+            p.contenedor != 0 && p.contenedor == p.pid && !matches!(p.state, State::Zombie(_))
+                && !p.kill_pending && Some(p.raiz.as_str()) == raiz_pedida
+        }) {
+            return Err(-abi::ESRCH);
+        }
+        origen
             .map(|p| {
                 let env = if env.is_empty() { p.env.clone() } else { String::new() };
                 (
@@ -1825,6 +1836,7 @@ pub fn spawn_console_io_cwd(
             })
             .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None))
     };
+    let raiz_pedida = raiz_pedida.filter(|_| entrar.is_none());
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
     // Sin raíz ni capas, la lista queda vacía y todo sigue como en C0/C1.
@@ -1834,12 +1846,6 @@ pub fn spawn_console_io_cwd(
         capas_padre.clone()
     };
     let montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
-    let ruta_montada = |virtual_: &str| -> Option<String> {
-        montajes.iter()
-            .filter(|(destino, _)| virtual_ == destino || virtual_.starts_with(&alloc::format!("{destino}/")))
-            .max_by_key(|(destino, _)| destino.len())
-            .map(|(destino, origen)| alloc::format!("{}{}", origen.trim_end_matches('/'), &virtual_[destino.len()..]))
-    };
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
         Some(pedida) => {
@@ -1874,7 +1880,7 @@ pub fn spawn_console_io_cwd(
         String::from(path)
     } else {
         // rustc pide el enlazador por nombre (`wild-soso`), no por ruta.
-        buscar_en_path(path, &env_block, &raiz, &capas)?
+        buscar_en_path(path, &env_block, &raiz, &capas, &montajes)?
     };
     // El ejecutable es una ruta virtual del hijo: dentro de un contenedor se
     // busca en su árbol por capas (escritura, luego de arriba abajo), nunca
@@ -1884,7 +1890,7 @@ pub fn spawn_console_io_cwd(
     } else {
         path::abs_path(&"/", &ejecutable)?
     };
-    let ejecutable = if let Some(real) = ruta_montada(&virtual_ejecutable) {
+    let ejecutable = if let Some(real) = path::en_volumen(&montajes, &virtual_ejecutable) {
         real
     } else if raiz.is_empty() {
         ejecutable
@@ -1917,7 +1923,7 @@ pub fn spawn_console_io_cwd(
             // una ruta relativa se resuelve contra el cwd del **padre**, que es
             // lo que espera quien llama.
             let abs = path::abs_path(base_cwd, p)?;
-            let real = if let Some(real) = ruta_montada(&abs) {
+            let real = if let Some(real) = path::en_volumen(&montajes, &abs) {
                 real
             } else if capas.is_empty() {
                 path::abs_path_raiz(&raiz, "/", &abs)?
@@ -2013,7 +2019,7 @@ pub fn spawn_console_io_cwd(
             publicados_udp_pedidos.to_vec(),
         )
     } else if contenedor_padre != 0 {
-        let vista = siguiente_vista(parent);
+        let vista = 0; // se asigna al insertar en PROCS
         (
             contenedor_padre,
             vista,
@@ -2031,7 +2037,7 @@ pub fn spawn_console_io_cwd(
     };
     let vida_red = if nueva_raiz && ip_cont != [0; 4] {
         let vida = alloc::sync::Arc::new(());
-        crate::net::registrar_red_contenedor(ip_cont, pid, &nombre_cont, red_propia, &vida)?;
+        crate::net::registrar_red_contenedor(ip_cont, pid, &nombre_cont, red_propia, &vida, servicio, redes)?;
         Some(vida)
     } else {
         vida_red_padre
@@ -2047,19 +2053,33 @@ pub fn spawn_console_io_cwd(
     } else {
         0
     };
-    let _ = pid_vista_padre;
     // Con raíz nueva el proceso es la semilla del contenedor: nace como
     // líder de su propio grupo y sesión. Así su árbol comparte un `pgid`
     // propio que `socker parar` puede matar entero (C1) sin tocar al grupo
     // de la shell que lo lanzó, y Ctrl-C sobre su consola no le cae a nadie
     // más. Sin raíz nueva se hereda, como hasta ahora.
-    let (pgid, sid) = if parent == 0 || nueva_raiz {
+    let (pgid, sid) = if let Some((semilla, sonda)) = entrar {
+        // Las sondas forman un grupo cancelable al vencer el
+        // plazo, incluidos los hijos de CMD-SHELL.
+        let grupo = if sonda { pid } else { semilla };
+        (grupo, semilla)
+    } else if parent == 0 || nueva_raiz {
         (pid, pid)
     } else {
         (parent_pgid, parent_sid)
     };
     let fds = TablaFds::nueva(stdio_fds.into_fds());
-    PROCS.lock().push(Process {
+    let mut procs = PROCS.lock();
+    if entrar.is_some() && !procs.iter().any(|p| p.pid == contexto
+        && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
+        return Err(-abi::ESRCH);
+    }
+    // El ELF puede haber tardado en cargarse. Asigna la vista bajo el
+    // mismo cerrojo que la inserción para no repetirla entre dos exec.
+    let pid_vista = if !nueva_raiz && contenedor != 0 {
+        siguiente_vista_en(&procs, contenedor, pid_vista_padre)
+    } else { pid_vista };
+    procs.push(Process {
         pid,
         parent,
         name: String::from(path),
@@ -2100,6 +2120,7 @@ pub fn spawn_console_io_cwd(
         join_uaddr: 0,
         espera: Vec::new(),
     });
+    drop(procs);
     // Sesión nueva sólo al **entrar** en el PTY (el WM lanza la shell de una
     // terminal). Lo que esa shell lanza dentro del mismo PTY sigue en su
     // sesión: si no, cada programa era líder de sesión y se le aplicaba la
@@ -2115,7 +2136,7 @@ pub fn spawn_console_io_cwd(
 /// Un nombre sin `/` se busca en `PATH` del entorno que heredará el hijo.
 ///
 /// Devuelve la ruta **virtual**; la comprobación se hace en la real (`raiz`).
-fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String]) -> Result<String, i64> {
+fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String], montajes: &[(String, String)]) -> Result<String, i64> {
     let path_var = env
         .split('\n')
         .find_map(|linea| linea.strip_prefix("PATH="))
@@ -2132,6 +2153,12 @@ fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String]) -> Result
             candidato.push('/');
         }
         candidato.push_str(name);
+        if !montajes.is_empty() {
+            if let Some(real) = path::en_volumen(montajes, &path::abs_path("/", &candidato)?) {
+                if crate::vfs::resolve(&real).is_ok() { return Ok(candidato); }
+                continue;
+            }
+        }
         let existe = if raiz.is_empty() && capas.is_empty() {
             crate::vfs::resolve(&candidato).is_ok()
         } else if !capas.is_empty() {
@@ -2336,11 +2363,7 @@ pub fn exit_current(code: u8) -> ! {
         let pid = current_pid();
         // Los hijos zombis mueren con él; los vivos pasan a huérfanos.
         procs.retain(|p| !(p.parent == pid && matches!(p.state, State::Zombie(_))));
-        for p in procs.iter_mut() {
-            if p.parent == pid {
-                p.parent = 0;
-            }
-        }
+        dejar_huerfanos(&mut procs, pid);
         let idx = procs.iter().position(|p| p.pid == pid).expect("exit sin proceso");
         let is_thread = procs[idx].is_thread;
         let join_uaddr = procs[idx].join_uaddr;
@@ -3533,7 +3556,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             if orphan {
                 procs[idx].parent = 0;
             }
-            let _ = pid;
+            dejar_huerfanos(&mut procs, pid);
             if despertar_padre(&mut procs, idx, soso_abi::WAIT_EXIT, code) {
                 procs.remove(idx);
             } else {

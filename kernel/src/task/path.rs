@@ -110,3 +110,12 @@ fn empujar(out: &mut String, comp: &str, suelo: usize) {
         }
     }
 }
+
+/// Traduce una ruta virtual ya normalizada. Un prefijo parcial de componente
+/// (por ejemplo /datos2 frente a /datos) no pertenece al volumen.
+pub fn en_volumen(montajes: &[(String, String)], ruta: &str) -> Option<String> {
+    montajes.iter().find_map(|(destino, origen)| {
+        let sufijo = ruta.strip_prefix(destino.as_str())?;
+        (sufijo.is_empty() || sufijo.starts_with('/')).then(|| alloc::format!("{origen}{sufijo}"))
+    })
+}

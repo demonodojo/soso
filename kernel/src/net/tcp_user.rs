@@ -209,6 +209,15 @@ impl TcpTable {
 
     pub fn free(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>, slot: usize) {
         if let Some(entry) = self.entries[slot].take() {
+            // Una conexión local aún no aceptada pertenece al listener.
+            // Liberarla antes de reutilizar su índice evita entregar tráfico
+            // del servicio anterior a otro contenedor tras un reinicio.
+            if entry.loop_listener {
+                while let Some(pendiente) = super::loopback::take_pending(slot) {
+                    REFERENCIAS[pendiente].store(0, core::sync::atomic::Ordering::Release);
+                    self.free(sockets, pendiente);
+                }
+            }
             if entry.loopback {
                 if let (Some(pair), side) = (entry.loop_pair, entry.loop_side) {
                     super::loopback::close_side(pair, side);

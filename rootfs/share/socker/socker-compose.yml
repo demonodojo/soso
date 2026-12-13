@@ -1,0 +1,14 @@
+name: demo
+services:
+  servidor:
+    build: .
+    ports:
+      - "18580:18500/tcp"
+  registro:
+    image: minima
+    depends_on: [servidor]
+    volumes:
+      - datos:/datos
+    command: socker-prueba resuelve servidor >> /datos/direcciones
+volumes:
+  datos: {}

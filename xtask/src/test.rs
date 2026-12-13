@@ -1009,6 +1009,16 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_sockerfile(key, port)
             });
         });
+        filter.if_step(sid, "socker: compose y volumenes", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: compose y volumenes", || {
+                ssh_socker_compose(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: compose supervision", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: compose supervision", || {
+                ssh_socker_supervision(key, port)
+            });
+        });
         filter.if_step(sid, "socker: logs -f", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: logs -f", || {
                 ssh_socker_logs(key, port)
@@ -3448,6 +3458,206 @@ exit
     }
     if texto.contains("CAPAS_FALLO") {
         return Err(format!("socker-capas: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+fn ssh_socker_supervision(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let yaml = r#"name: c15
+services:
+  cliente:
+    image: minima
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [interna]
+    command: [socker-prueba, espera, 300]
+    healthcheck:
+      test: [CMD, cat, /listo]
+      interval: 300ms
+      retries: 1
+      timeout: 1s
+  api:
+    image: minima
+    networks: [interna]
+    restart: always
+    volumes: [datos:/datos]
+    working_dir: /datos
+    environment:
+      TEXTO: ${MENSAJE}
+    command: [socker-prueba, redext-escucha, 300]
+    healthcheck:
+      test: [CMD-SHELL, "socker-prueba env TEXTO"]
+      interval: 500ms
+      timeout: 2s
+      retries: 2
+  externo:
+    image: minima
+    command: [socker-prueba, espera, 300]
+    healthcheck:
+      test: [CMD, socker-prueba, espera, 30]
+      interval: 300ms
+      timeout: 200ms
+      retries: 1
+networks:
+  interna: {}
+volumes:
+  datos: {}"#;
+    let mut guion = String::from("mkdir /tmp/c15\ncd /tmp/c15\necho MENSAJE=valor16 > .env\n");
+    for linea in yaml.lines() {
+        guion.push_str(&format!("echo '{linea}' >> socker-compose.yml\n"));
+    }
+    guion.push_str("socker compose up -d\nsocker compose up\nsocker compose ps\nexit\n");
+    let inicio = ssh_guion(key, ssh_port, &guion, Duration::from_secs(180))?;
+    if !inicio.contains("api: ya en marcha") || !inicio.contains("cliente: ya en marcha") {
+        return Err(format!("arranque C13-17: {inicio:?}"));
+    }
+    let texto = ssh_guion(
+        key,
+        ssh_port,
+        r#"cd /tmp/c15
+socker-prueba espera 1
+socker compose ps
+socker exec c15-cliente sosh -c 'echo ok > /listo'
+socker exec c15-api -- socker-prueba env TEXTO
+socker exec c15-api sosh -c 'echo datos17 > marca'
+socker exec c15-api cat /datos/marca
+socker exec c15-api socker-prueba hijo || echo EXEC_NO_CERO
+socker exec c15-api mkdir /datos/sub
+socker exec c15-api sosh -c 'cd /datos/sub && echo sub17 > prueba'
+socker exec c15-api cat /datos/sub/prueba
+socker exec c15-cliente socker-prueba resuelve api
+socker exec c15-cliente socker-prueba privada 10.21.57.2
+socker exec c15-externo socker-prueba resuelve api
+socker exec c15-externo socker-prueba privada 10.21.57.2
+socker parar --forzar c15-api
+socker-prueba espera 3
+socker compose ps
+socker exec c15-api cat marca
+socker compose stop
+socker-prueba espera 2
+socker compose ps
+socker exec c15-api cat marca
+socker-prueba sin-pendientes
+socker compose restart
+socker compose ps
+socker exec c15-api cat /datos/sub/prueba
+socker compose down
+socker volumen borrar c15-datos
+ps
+rm -r /tmp/c15
+exit
+"#,
+        Duration::from_secs(180),
+    )?;
+    let pids: Vec<_> = texto
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("api  c15-api  en marcha (")
+                .and_then(|v| v.strip_suffix(") healthy"))
+        })
+        .collect();
+    let clientes: Vec<_> = texto
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("cliente  c15-cliente  en marcha (")
+                .and_then(|v| v.split_once(") "))
+        })
+        .collect();
+    if clientes.len() != 3
+        || clientes[0].0 != clientes[1].0
+        || clientes[0].1 != "unhealthy"
+        || clientes[1].1 != "healthy"
+        || texto
+            .lines()
+            .any(|l| l.contains("zombi") && l.contains("/bin/socker"))
+        || pids.len() != 3
+        || pids[0] == pids[1]
+        || pids[1] == pids[2]
+        || texto.lines().filter(|l| l.trim() == "sub17").count() != 2
+        || !texto.lines().any(|l| {
+            l.contains("externo  c15-externo  en marcha") && l.trim().ends_with(") unhealthy")
+        })
+        || !texto
+            .lines()
+            .any(|l| l.trim().starts_with("RESUELVE nombre=api rc=-"))
+        || texto.lines().filter(|l| l.trim() == "datos17").count() != 2
+    {
+        return Err(format!("supervisión C13-17: {texto:?}"));
+    }
+    for marca in [
+        "COLA_TCP_LIMPIA",
+        "EXEC_NO_CERO",
+        "ENV TEXTO=valor16",
+        "RESUELVE nombre=api rc=0 ip=10.21.57.2",
+        "PRIVADA_VISIBLE",
+        "PRIVADA_AISLADA",
+        "api  c15-api  parado",
+        "socker: «c15-api» está parado",
+        "socker: volumen «c15-datos» borrado",
+    ] {
+        if !texto.lines().any(|l| l.trim() == marca) {
+            return Err(format!("falta {marca} en {texto:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn ssh_socker_compose(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(
+        key,
+        ssh_port,
+        r#"socker volumen crear prueba11
+socker run --volumen prueba11:/datos uno11 -- sosh -c 'echo persistente11 > /datos/marca'
+socker volumen borrar prueba11
+socker rm uno11
+socker run --volumen prueba11:/nuevo dos11 -- cat /nuevo/marca
+socker rm dos11
+socker volumen borrar prueba11
+cd /share/socker
+socker compose config
+socker compose up -d
+socker-prueba espera 1
+socker compose up
+socker-prueba espera 1
+socker compose ps
+socker exec demo-servidor socker-prueba identidad
+socker compose down
+socker run --volumen demo-datos:/datos lector12 -- cat /datos/direcciones
+socker rm lector12
+socker volumen borrar demo-datos
+socker crear demo-servidor
+socker compose down
+socker rm demo-servidor
+echo FIN_C12
+exit
+"#,
+        Duration::from_secs(240),
+    )?;
+    for marca in [
+        "está conectado al contenedor «uno11»",
+        "volumen «prueba11» borrado",
+        "servidor: ya en marcha",
+        "servidor  demo-servidor  en marcha",
+        "volumen «demo-datos» borrado",
+        "«demo-servidor» ya existe y no pertenece",
+    ] {
+        if !texto.contains(marca) {
+            return Err(format!("falta «{marca}» en {texto:?}"));
+        }
+    }
+    if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
+        || !texto.lines().any(|l| l.trim() == "persistente11")
+        || texto
+            .lines()
+            .filter(|l| l.trim().starts_with("RESUELVE nombre=servidor rc=0"))
+            .count()
+            != 2
+        || !texto.lines().any(|l| l.trim() == "FIN_C12")
+    {
+        return Err(format!("persistencia C11/C12: {texto:?}"));
     }
     Ok(())
 }

@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+mod compose;
+
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -30,6 +32,7 @@ fn main(args: &[String]) -> u8 {
     let resto: Vec<&str> = it.collect();
     let r = match cmd {
         "ejecutar" | "run" => ejecutar(&resto),
+        "exec" => exec_cmd(&resto),
         "crear" | "create" => crear_cmd(&resto),
         "ls" | "listar" => listar(),
         "ps" => ps_cmd(&resto),
@@ -38,6 +41,7 @@ fn main(args: &[String]) -> u8 {
         "borrar" | "rm" => borrar(&resto),
         "imagen" => imagen_cmd(&resto),
         "build" => build_cmd(&resto),
+        "compose" => compose::orden(&resto).map_err(|e| format!("compose: {e}")),
         "volumen" | "volume" => volumen_cmd(&resto),
         "--ayuda" | "-h" | "ayuda" | "help" => {
             uso();
@@ -73,6 +77,9 @@ fn uso() {
   crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
+  exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
+  compose [-f fichero] [-p proyecto] config|build|up|ps|logs|stop|restart|down
+        gestiona los servicios de socker-compose.yml (compose --ayuda)
   volumen crear|ls|borrar <nombre>  almacenamiento persistente gestionado por socker
   --volumen <nombre>:/ruta          conecta un volumen a un contenedor
   ls                    contenedores y si tienen algo en marcha
@@ -111,7 +118,14 @@ fn leer(ruta: &str) -> Option<Vec<u8>> {
     let mut buf = [0u8; 4096];
     loop {
         let n = sys::read(fd as u64, &mut buf);
-        if n <= 0 {
+        if n == -abi::EINTR {
+            continue;
+        }
+        if n < 0 {
+            let _ = sys::close(fd as u64);
+            return None;
+        }
+        if n == 0 {
             break;
         }
         out.extend_from_slice(&buf[..n as usize]);
@@ -391,17 +405,8 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
                 }
-                "--volumen" => {
-                    let v = valor()?;
-                    let Some((nombre, destino)) = v.split_once(':') else { return Err("--volumen requiere NOMBRE:/ruta".into()) };
-                    core_::nombre_valido(nombre)?;
-                    core_::capa_valida(destino)?;
-                    if destino == "/" || destino == "/models" || destino.starts_with("/models/") { return Err("destino de volumen reservado o raíz".into()); }
-                    if o.volumenes.iter().any(|(n, d)| n == nombre || d == destino || destino.starts_with(&format!("{d}/")) || d.starts_with(&format!("{destino}/"))) {
-                        return Err(format!("volumen o destino repetido: «{v}»"));
-                    }
-                    o.volumenes.push((nombre.into(), destino.into()));
-                }
+                "--volumen" => core_::agregar_volumen(&mut o.volumenes, valor()?)
+                    .map_err(|e| format!("--volumen: {e}"))?,
                 "--env" | "-e" => {
                     let v = valor()?;
                     if !v.contains('=') {
@@ -689,6 +694,10 @@ fn preparar_base(rootfs: &str, origen: &str) -> Result<Option<(Manifiesto, Strin
 }
 
 fn build_cmd(args: &[&str]) -> Result<u8, String> {
+    construir_imagen(args, None)
+}
+
+fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, String> {
     let mut nombre = None;
     let mut fichero = None;
     let mut contexto = None;
@@ -772,6 +781,9 @@ fn build_cmd(args: &[&str]) -> Result<u8, String> {
         let mut meta_txt = meta.a_texto();
         meta_txt.push_str(&format!("cwd={workdir}\nfrom={}\n", base.unwrap_or_default()));
         escribir(&format!("{temporal}/socker-image.txt"), meta_txt.as_bytes())?;
+        if let Some(receta) = receta_compose {
+            escribir(&format!("{temporal}/compose"), receta.as_bytes())?;
+        }
         if sys::rename(&temporal, &destino) < 0 {
             return Err(format!("build: no se pudo publicar la imagen «{nombre}»"));
         }
@@ -824,7 +836,61 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
     Ok(0)
 }
 
+fn terminal() -> [u64; 4] {
+    let h = |fd: u64| {
+        if sys::isatty(fd) {
+            abi::FD_INHERIT_TTY
+        } else {
+            fd
+        }
+    };
+    [h(0), h(1), h(2), abi::FD_KERNEL_LOG]
+}
+
+// C17. Sólo se envía la identidad esperada. El kernel toma el entorno,
+// las capas, los límites y la vista de procesos de la semilla viva.
+fn entrar(nombre: &str, pid: u64, argv: &[&str], fds: [u64; 4], sonda: bool) -> i64 {
+    let tipo = if sonda { "sonda" } else { "exec" };
+    let bloque = format!("{}\n{tipo}={pid}", core_::raiz(nombre));
+    sys::spawn_io_raiz(argv[0], argv, &[], fds, "", &bloque)
+}
+
+fn exec_cmd(args: &[&str]) -> Result<u8, String> {
+    let uso = "uso: socker exec nombre [--] programa [args...]";
+    let (nombre, resto) = args.split_first().ok_or(uso)?;
+    let argv = resto.strip_prefix(&["--"]).unwrap_or(resto);
+    if argv.first().is_none_or(|a| a.is_empty()) {
+        return Err(uso.into());
+    }
+    cargar(nombre)?;
+    let semilla = pid_vivo(nombre).ok_or_else(|| format!("«{nombre}» está parado"))?;
+    let pid = entrar(nombre, semilla, argv, terminal(), false);
+    if pid == -abi::ENOENT {
+        println!("socker: «{}» no existe dentro de «{nombre}»", argv[0]);
+        return Ok(127);
+    }
+    if pid < 0 {
+        return Err(format!("exec en «{nombre}»: {}", errno_str(pid)));
+    }
+    esperar_salida(pid)
+}
+
+fn esperar_salida(pid: i64) -> Result<u8, String> {
+    loop {
+        match sys::waitpid(pid, 0) {
+            Ok(Some((_, abi::WAIT_EXIT, c))) => return Ok(c),
+            Ok(_) => continue,
+            Err(e) if e == -abi::EINTR => continue,
+            Err(e) => return Err(format!("waitpid {pid}: {}", errno_str(e))),
+        }
+    }
+}
+
 fn ejecutar(args: &[&str]) -> Result<u8, String> {
+    ejecutar_servicio(args, None)
+}
+
+fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>) -> Result<u8, String> {
     let o = opciones(args)?;
     let nombre = nombre_de(&o)?;
     let mut m = if existe(&core_::dir(nombre)) {
@@ -969,8 +1035,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         [abi::FD_CLOSED, fd as u64, abi::FD_CLOSED, abi::FD_KERNEL_LOG]
     } else {
         // tty heredada si lo es; si no (tubería, fichero), se le pasa el fd.
-        let h = |fd: u64| if sys::isatty(fd) { abi::FD_INHERIT_TTY } else { fd };
-        [h(0), h(1), h(2), abi::FD_KERNEL_LOG]
+        terminal()
     };
     let mem_paginas = m.mem_mib.saturating_mul(1024 * 1024 / 4096);
     let disco_bytes = m.disco_mib.saturating_mul(1024 * 1024);
@@ -1018,6 +1083,12 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     for (nombre_vol, destino) in &m.volumenes {
         bloque.push_str(&format!("\nvol={destino}|{}", core_::datos_volumen(nombre_vol)));
     }
+    if let Some(s) = servicio.filter(|s| !s.redes.is_empty()) {
+        bloque.push_str(&format!("\nservicio={}", s.nombre));
+        for red in &s.redes {
+            bloque.push_str(&format!("\nprivada={red}"));
+        }
+    }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],
         &argv,
@@ -1041,20 +1112,18 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     // Conserva el PID que usan `parar`, `ps` y `logs -f` para esa semilla.
     let registra_pid = pid_vivo(nombre).is_none();
     if registra_pid {
-        let _ = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes());
+        if let Err(e) = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes()) {
+            if o.segundo_plano {
+                let _ = sys::kill(-(pid as i64), abi::SIGKILL);
+                return Err(e);
+            }
+        }
     }
     if o.segundo_plano {
         println!("{pid}");
         return Ok(0);
     }
-    let codigo = loop {
-        match sys::waitpid(pid as i64, 0) {
-            Ok(Some((_, abi::WAIT_EXIT, c))) => break c,
-            Ok(_) => continue,
-            Err(e) if e == -abi::EINTR => continue,
-            Err(e) => return Err(format!("waitpid {pid}: {}", errno_str(e))),
-        }
-    };
+    let codigo = esperar_salida(pid as i64)?;
     if registra_pid && pid_registrado(nombre) == Some(pid) {
         let _ = sys::unlink(&core_::fichero_pid(nombre));
     }
