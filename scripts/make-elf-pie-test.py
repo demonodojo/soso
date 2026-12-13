@@ -530,10 +530,10 @@ def linux_symlink_fixture(mode='scope'):
         opencheck("/bin/relative",None)
         opencheck("/tmp/l6-guest",b"GUES")
     if mode=="seed":
-        link("/tmp/l6-guest","/tmp/l6-layer/base-link")
-        link("/tmp/l6-guest","/tmp/l6-layer/rename-link")
-        link("/tmp/l6-guest","/tmp/l6-layer/delete-link")
-        link("/tmp/l6-guest","/tmp/l6-layer/upper-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/base-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/rename-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/delete-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/upper-link")
     elif mode=="layer":
         opencheck("/base-link",b"GUES")
         call(82,ptr("/rename-link"),ptr("/renamed"));eq(0)
