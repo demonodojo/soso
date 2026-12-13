@@ -56,7 +56,7 @@ fn collect_load_phs(elf: &ElfFile<'_>, file_limit: u64, bias: u64) -> Result<all
     let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     for ph in elf.program_iter() {
         let ty = ph.get_type()?;
-        if ty != Type::Load && ty != Type::Tls {
+        if ty != Type::Load && (ty != Type::Tls || bias != 0) {
             continue;
         }
         let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
@@ -130,9 +130,7 @@ fn check_exec_mode(elf: &ElfFile<'_>, interpreted: bool) -> Result<u64, &'static
             return Err("PT_INTERP aún no soportado");
         }
         // El PIE inicial es autocontenido: sólo admite R_X86_64_RELATIVE.
-        if bias != 0 && ph.get_type()? == Type::Tls {
-            return Err("PT_TLS en PIE aún no soportado");
-        }
+
         if bias != 0 && ph.get_type()? == Type::Load {
             let align = ph.align();
             if align > 1 && (!align.is_power_of_two() || bias % align != 0) {
@@ -260,6 +258,7 @@ fn merge_page_prot(map: &mut BTreeMap<u64, UserProt>, page: u64, want: UserProt)
 pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static str> {
     let elf = ElfFile::new(data)?;
     let bias = check_exec(&elf)?;
+    if bias != 0 && elf.program_iter().any(|p| p.get_type() == Ok(Type::Tls)) { return Err("PIE TLS requires linked loader"); }
     let loads = collect_load_phs(&elf, data.len() as u64, bias)?;
     let entry = elf.header.pt2.entry_point().checked_add(bias).ok_or("entry ELF desbordada")?;
     if !entry_in_exec_load(entry, &loads) {
@@ -275,7 +274,7 @@ fn map_image(space: &AddrSpace, data: &[u8], elf: &ElfFile<'_>, bias: u64,
     let mut page_prot = BTreeMap::new();
     for ph in elf.program_iter() {
         let ty = ph.get_type()?;
-        if ty != Type::Load && ty != Type::Tls {
+        if ty != Type::Load && (ty != Type::Tls || bias != 0) {
             continue;
         }
         let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
@@ -303,7 +302,7 @@ fn map_image(space: &AddrSpace, data: &[u8], elf: &ElfFile<'_>, bias: u64,
     let mut tls_base = 0u64;
     for ph in elf.program_iter() {
         let ty = ph.get_type()?;
-        if ty != Type::Load && ty != Type::Tls {
+        if ty != Type::Load && (ty != Type::Tls || bias != 0) {
             continue;
         }
         let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
@@ -427,6 +426,7 @@ pub fn load_lazy(
     Ok((entry, brk.next_multiple_of(4096), tls_base))
 }
 
+pub(crate) mod tls;
 mod dynamic;
 pub use dynamic::load_linked;
 mod interp;
