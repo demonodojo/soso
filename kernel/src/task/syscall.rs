@@ -5174,6 +5174,12 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
             let Ok(delta)=i64::try_from(a-old) else {return Ok(old)};
             if sys_sbrk(delta).is_ok() {Ok(a)} else {Ok(old)}
         }
+        20 => linux_writev(f,a,b,c),
+        21 if b==0 => {
+            let path=resolver_visible(&resolve_user_path(a,user_cstr_len(a)?)?)?;
+            with_vfs(||crate::vfs::resolve(&path))?;
+            Ok(0)
+        }
         24 => sys_sched_yield(f),
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
@@ -5186,6 +5192,9 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
             Ok(super::with_current(|p|p.cwd.len() as u64+1))
         }
         80 => sys_chdir(a,user_cstr_len(a)?),
+        82 => sys_rename(a,user_cstr_len(a)?,b,user_cstr_len(b)?),
+        83 => sys_mkdir(a,user_cstr_len(a)?),
+        87 => sys_unlink(a,user_cstr_len(a)?),
         102 | 104 | 107 | 108 => Ok(0), // single-user root identity
         158 if a==0x1002 => sys_set_tls(b),
         158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
@@ -5232,4 +5241,24 @@ fn linux_fstat(fd:u64,out:u64)->Result<u64,i64>{
         Ok(linux_stat_bytes(ino,size,st.mtime.get(),st.file_type))
     })?;
     linux_copyout(out,&bytes)
+}
+
+ // Bounded vector writes. Stop at a short write; after partial progress
+ // report bytes transferred instead of losing the result to a later error.
+fn linux_writev(f:&mut SyscallFrame,fd:u64,iov:u64,count:u64)->Result<u64,i64>{
+    if count>1024 {return Err(-abi::EINVAL)}
+    let table=user_slice(iov,count*16)?;
+    let mut total=0u64;
+    for row in table.chunks_exact(16){
+        let ptr=u64::from_le_bytes(row[..8].try_into().unwrap());
+        let len=u64::from_le_bytes(row[8..].try_into().unwrap());
+        if len==0 {continue}
+        let n=match sys_write(f,fd,ptr,len.min(MAX_SYSCALL_BUF-total)){
+            Ok(n)=>n,
+            Err(e)=>if total==0 {return Err(e)} else {return Ok(total)},
+        };
+        total+=n;
+        if n<len || total>=MAX_SYSCALL_BUF {break}
+    }
+    Ok(total)
 }
