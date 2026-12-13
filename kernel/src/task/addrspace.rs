@@ -113,6 +113,7 @@ struct AddrSpaceInner {
     /// Inodo del ELF que se carga bajo demanda (0 si se leyó entero); se
     /// retiene en el VFS para que reemplazar el fichero no lo deje sin páginas.
     inodo_elf: AtomicU64,
+    elf_tls: Mutex<Option<super::elf::tls::Layout>>,
 }
 
 impl Drop for AddrSpaceInner {
@@ -246,9 +247,29 @@ impl AddrSpace {
                     next: soso_abi::MMAP_BASE,
                 }),
                 inodo_elf: AtomicU64::new(0),
+                elf_tls: Mutex::new(None),
                 paginas: AtomicU64::new(0),
             }),
         })
+    }
+
+    pub fn install_elf_tls(&self, layout: super::elf::tls::Layout) -> Option<u64> {
+        let mut state = self.inner.elf_tls.lock();
+        if state.is_some() { return None; }
+        *state = Some(layout);
+        state.as_mut()?.allocate(self)
+    }
+
+    pub fn new_thread_tls(&self, inherited: u64) -> Option<u64> {
+        let mut state = self.inner.elf_tls.lock();
+        match state.as_mut() {
+            Some(layout) => layout.allocate(self),
+            None => Some(inherited),
+        }
+    }
+
+    pub fn has_elf_tls(&self) -> bool {
+        self.inner.elf_tls.lock().is_some()
     }
 
     pub fn with_mmap_mut<R>(&self, f: impl FnOnce(&mut MmapBook) -> R) -> R {
