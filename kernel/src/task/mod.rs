@@ -54,7 +54,7 @@ pub enum State {
     Sleeping(u64),
     /// `wait`/`waitpid`. `filtro`: pid (>0), -1 = cualquiera, -pgid (< -1).
     /// `nuevo` = contestar con `waitpid_pack` (si no, el `wait_pack` viejo).
-    WaitingChild { filtro: i64, flags: u64, nuevo: bool },
+    WaitingChild { filtro: i64, flags: u64, nuevo: bool, linux_status: Option<u64> },
     /// read() de la tty sin datos: (puntero, longitud) del buffer usuario.
     /// `deadline_ms` es 0 para un `read` normal; con `read_timeout` es el
     /// instante (uptime) en que se contesta EAGAIN si no llegó nada.
@@ -818,7 +818,7 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     let Some(pi) = procs.iter().position(|p| p.pid == parent) else {
         return false;
     };
-    let State::WaitingChild { filtro, flags, nuevo } = procs[pi].state else {
+    let State::WaitingChild { filtro, flags, nuevo, linux_status } = procs[pi].state else {
         return false;
     };
     if !hijo_encaja(filtro, hpid, hpgid) || !evento_pedido(tipo, flags) {
@@ -827,7 +827,13 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     // Dentro de un contenedor el padre ve la vista del hijo, no su pid real.
     let vistos = vista_de_pid(procs, procs[pi].contenedor, hpid);
     procs[pi].state = State::Runnable;
-    procs[pi].ctx.rax = if nuevo {
+    procs[pi].ctx.rax = if let Some(status)=linux_status {
+        if status!=0 && !procs[pi].space.as_ref().is_some_and(|sp|sp.range_ok(status,4,true) && sp.write(status,&((code as u32)<<8).to_le_bytes()).is_some()){
+            procs[pi].ctx.rax=(-soso_abi::EFAULT) as u64;
+            return false;
+        }
+        vistos
+    } else if nuevo {
         soso_abi::waitpid_pack(vistos, tipo, code)
     } else {
         wait_pack(vistos, code)
@@ -3707,4 +3713,43 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
     if let Some(sp)=old.as_ref(){crate::mm::reclaim::forget_space(sp);}
     drop(old);
     schedule()
+}
+
+pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
+    use soso_abi as abi;
+    let me=current_pid();
+    let mut procs=PROCS.lock();
+    let p=procs.iter().find(|p|p.pid==me).ok_or(-abi::ESRCH)?;
+    let parent_space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+    if p.is_thread || p.kill_pending || procs.iter().filter(|q|q.space.as_ref().is_some_and(|s|s.id()==parent_space.id())).count()!=1{
+        return Err(-abi::EBUSY)
+    }
+    // Existing native regular-file dup copies offsets, so do not claim
+    // Linux open-description sharing for those descriptors yet.
+    if p.fds.iter().flatten().any(|f|!matches!(f,Fd::Tty|Fd::Log|Fd::PipeRead(_)|Fd::PipeWrite(_)|Fd::Virtual{..})){
+        return Err(-abi::ENOSYS)
+    }
+    let space=parent_space.fork_linux_private().ok_or(-abi::ENOMEM)?;
+    if p.mem_tope_paginas!=0 && space.paginas()>p.mem_tope_paginas{return Err(-abi::ENOMEM)}
+    let pid=NEXT_PID.fetch_add(1,Ordering::Relaxed);
+    let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
+    let fds=TablaFds::nueva(p.fds.iter().map(|f|f.as_ref().map(syscall::clone_fd)).collect());
+    let mut fpu=crate::arch::fpu::FpuArea::inicial();
+    unsafe{crate::arch::fpu::save(&mut fpu)};
+    let child=Process{
+        pid,parent:me,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space),fds,
+        brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
+        capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
+        mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
+        ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
+        vida_red:p.vida_red.clone(),red_propia:p.red_propia,publicados:p.publicados.clone(),
+        publicados_udp:p.publicados_udp.clone(),presupuesto_cpu:p.presupuesto_cpu,fpu,
+        kill_pending:false,kill_code:255,kill_orphan:false,sigint_pendiente:false,
+        senales:p.senales.para_hilo(),pgid:p.pgid,sid:p.sid,tls_base:p.tls_base,env:p.env.clone(),
+        is_thread:false,join_uaddr:0,espera:Vec::new(),
+    };
+    let result=if p.contenedor==0{pid}else{vista};
+    procs.push(child);drop(procs);
+    crate::arch::apic::kick_idle_cpus();
+    Ok(result)
 }
