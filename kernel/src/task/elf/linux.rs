@@ -33,7 +33,7 @@ pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,mut fetch:impl 
     let mut phdr=None;
     for p in elf.program_iter() {
         let ty=p.get_type()?;
-        if interp.is_none() && matches!(ty,Type::Tls|Type::Dynamic) {return Err("static TLS/dynamic unsupported")}
+        if interp.is_none() && ty==Type::Dynamic {return Err("static dynamic unsupported")}
         if ty==Type::Load && phoff>=p.offset() &&
             phoff.checked_add(phsize).is_some_and(|end|p.offset().checked_add(p.file_size()).is_some_and(|limit|end<=limit)) {
             phdr=p.virtual_addr().checked_add(bias).and_then(|v|v.checked_add(phoff-p.offset()));
@@ -55,7 +55,8 @@ pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,mut fetch:impl 
         let (_,ld_end,_)=map_image(space,&bytes,&loader,base,ldentry,Vec::new())?;
         (ldentry,app_end.max(ld_end),base)
     } else {
-        let (_,end,_)=load(space,data)?;
+        // Static Linux libc initializes PT_TLS itself from AT_PHDR; do not install native TLS.
+        let (_,end,_)=map_image(space,data,&elf,bias,entry,Vec::new())?;
         (entry,end,0)
     };
     for va in (STACK_TOP-STACK_SIZE..STACK_TOP).step_by(4096) {
