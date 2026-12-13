@@ -27,6 +27,9 @@ pub const KIND_EXTENT: u8 = 3;
 // Tipos de inode.
 pub const FT_FILE: u8 = 1;
 pub const FT_DIR: u8 = 2;
+/// Symbolic link: target bytes stored in ordinary checksummed extents.
+pub const FT_SYMLINK: u8 = 3;
+pub const SYMLINK_MAX: usize = 4096;
 
 /// Clave lógica del árbol. El orden derivado (inode, kind, offset) ES el
 /// orden on-disk: no reordenar los campos.
