@@ -558,6 +558,14 @@ def linux_symlink_fixture(mode='scope'):
         opencheck("/datos/escape",None)
         link("marker","/datos/local")
         opencheck("/datos/local",b"VOLU")
+    elif mode=="oci-hardlink":
+        call(4,ptr("/bin/real"),0x401080);eq(0)
+        call(4,ptr("/bin/hard"),0x401180);eq(0)
+        emit("488b042588104000483b042588114000");fail("0f85")
+        emit("48833c259010400002");fail("0f85")
+        emit("48833c259011400002");fail("0f85")
+        opencheck("/bin/real",b"GUES")
+        opencheck("/bin/hard",b"GUES")
     elif mode=="hardlink":
         call(86,ptr("/tmp/l6-guest"),ptr("/bin/hard"));eq(0)
         call(4,ptr("/tmp/l6-guest"),0x401080);eq(0)
@@ -596,5 +604,5 @@ def linux_symlink_fixture(mode='scope'):
     return data
 
 (out/"pie-linux-symlink").write_bytes(linux_symlink_fixture())
-for mode in ("seed","layer","sibling","volume","volume-reopen","hardlink"):
+for mode in ("seed","layer","sibling","volume","volume-reopen","hardlink","oci-hardlink"):
     (out/("pie-linux-symlink-"+mode)).write_bytes(linux_symlink_fixture(mode))
