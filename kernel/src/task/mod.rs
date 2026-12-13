@@ -2253,6 +2253,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.senales.para_hilo(),
         ))
     })?;
+    let tls_base = space.new_thread_tls(tls_base).ok_or(-abi::ENOMEM)?;
     let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     // ABI SysV: en la entrada de una función (como tras un `call`)
     // `rsp % 16 == 8`. El iretq no hace `call`, así que dejamos la pila
@@ -3022,11 +3023,9 @@ extern "C" fn schedule_inner() -> ! {
                 // Restaurar el estado FPU del proceso justo antes de saltar
                 // a usuario (después de esto, nada de SSE en este camino).
                 unsafe { crate::arch::fpu::restore(&procs[i].fpu) };
-                if procs[i].tls_base != 0 {
-                    x86_64::registers::model_specific::FsBase::write(
-                        x86_64::VirtAddr::new(procs[i].tls_base),
-                    );
-                }
+                x86_64::registers::model_specific::FsBase::write(
+                    x86_64::VirtAddr::new(procs[i].tls_base),
+                );
                 drop(procs);
                 unsafe { resume_user(&ctx) }
             }
