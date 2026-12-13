@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2474,9 +2474,11 @@ cp /tmp/ld-soso-test.so /var/contenedores/pie-interp/rootfs/lib/ld-soso-test.so
 socker run pie-interp -- /bin/pie-interp && echo INTERP_CONTAINER_PASS
 socker rm --forzar pie-interp
 rm /lib/ld-soso-test.so
+/tmp/pie-tls && echo TLS_THREAD_PASS
+/tmp/pie-tls-bad || echo TLS_BAD_REJECT
 /tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
             Duration::from_secs(180))?;
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
@@ -2488,6 +2490,9 @@ rm /lib/ld-soso-test.so
         }
         if out.lines().filter(|line| line.trim() == "DSO_OK").count() != 5 {
             return Err(format!("salida DSO inesperada: {out}"));
+        }
+        if out.lines().filter(|line| line.trim() == "TLS_OK").count() != 1 {
+            return Err(format!("TLS thread fixture failed: {out}"));
         }
         if out.lines().filter(|line| line.trim() == "PIE_OK").count() != 4 {
             return Err(format!("salida PIE inesperada: {out}"));
