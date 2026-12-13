@@ -40,7 +40,7 @@ el alcance: consultar o editar documentación no inicia su implementación.
 | Lenguaje Sal, runtime y utilidades | [PLAN-SAL.md](../../../../docs/PLAN-SAL.md), SAL-1–SAL-4; fuentes del compilador en el checkout hermano Sal |
 | Escritorio gráfico `soso-wm` | [PLAN-ESCRITORIO.md](../../../../docs/PLAN-ESCRITORIO.md), W1–W3 kernel, S0–S4 Sal, W6–W7 clientes y pruebas |
 | Paquetes de aplicaciones (`soso-pkg`) | [PLAN-PAQUETES.md](../../../../docs/PLAN-PAQUETES.md), P0–P3; apps en `/var/paquetes`, fuera del OTA |
-| Contenedores (`socker`) | [PLAN-CONTENEDORES.md](../../../../docs/PLAN-CONTENEDORES.md), C0–C9; raíz por proceso; topes y PIDs; capas e imágenes; bucle local; cuota de disco; IP alias; nombre resoluble; subred virtual/NAT y publicaciones TCP/UDP; ciclo de vida de red. C0–C8 aceptadas en guest; C9 también probada desde host vía QEMU/slirp |
+| Contenedores (`socker`) | [PLAN-CONTENEDORES.md](../../../../docs/PLAN-CONTENEDORES.md), C0–C11; raíz por proceso; topes y PIDs; capas e imágenes/Sockerfile; volúmenes persistentes gestionados; bucle local; cuota de disco; IP alias; nombre resoluble; subred virtual/NAT y publicaciones TCP/UDP; ciclo de vida de red. C0–C10 aceptadas; C11 guest pendiente |
 | Estado y evidencia física | [ESTADO.md](../../../../docs/ESTADO.md), [HW-MATRIX.md](../../../../docs/HW-MATRIX.md), [hw-matrix.json](../../../../docs/hw-matrix.json) y `docs/DIAGNOSTICO-*.md` |
 
 El mapa localiza documentos; no congela su estado. Contrastar revisión del

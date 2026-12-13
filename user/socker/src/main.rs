@@ -38,6 +38,7 @@ fn main(args: &[String]) -> u8 {
         "borrar" | "rm" => borrar(&resto),
         "imagen" => imagen_cmd(&resto),
         "build" => build_cmd(&resto),
+        "volumen" | "volume" => volumen_cmd(&resto),
         "--ayuda" | "-h" | "ayuda" | "help" => {
             uso();
             Ok(0)
@@ -72,6 +73,8 @@ fn uso() {
   crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
+  volumen crear|ls|borrar <nombre>  almacenamiento persistente gestionado por socker
+  --volumen <nombre>:/ruta          conecta un volumen a un contenedor
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
   parar|stop [--forzar] <nombre>
@@ -248,6 +251,7 @@ fn crear_topes(
     disco_mib: u64,
     ip: [u8; 4],
     capas: Vec<String>,
+    volumenes: Vec<(String, String)>,
     red: Red,
     publicar: Vec<(u16, u16)>,
     publicar_udp: Vec<(u16, u16)>,
@@ -264,6 +268,12 @@ fn crear_topes(
             return Err(format!("la capa «{c}» no es un directorio existente"));
         }
     }
+    for (nombre_vol, _) in &volumenes {
+        core_::nombre_valido(nombre_vol)?;
+        if !es_dir(&core_::datos_volumen(nombre_vol)) {
+            return Err(format!("no existe el volumen «{nombre_vol}»; créalo con socker volumen crear"));
+        }
+    }
     let dir = core_::dir(nombre);
     if existe(&dir) {
         return Err(format!("ya existe «{nombre}»"));
@@ -272,6 +282,9 @@ fn crear_topes(
         let raiz = core_::raiz(nombre);
         for sub in ["bin", "etc", "tmp", "var"] {
             mkdir_p(&format!("{raiz}/{sub}"))?;
+        }
+        for (_, destino) in &volumenes {
+            mkdir_p(&format!("{}{}", raiz.trim_end_matches('/'), destino))?;
         }
         mkdir_p(&core_::estado(nombre))?;
         if base == Base::Minima {
@@ -289,6 +302,7 @@ fn crear_topes(
         m.disco_mib = disco_mib;
         m.ip = ip;
         m.capas = capas;
+        m.volumenes = volumenes;
         m.red = red;
         m.publicar = publicar;
         m.publicar_udp = publicar_udp;
@@ -308,6 +322,7 @@ fn crear_topes(
 struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
+    volumenes: Vec<(String, String)>,
     mem_mib: Option<u64>,
     cpu_pct: Option<u64>,
     disco_mib: Option<u64>,
@@ -329,6 +344,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
     let mut o = Opciones {
         base: None,
         imagen: Vec::new(),
+        volumenes: Vec::new(),
         mem_mib: None,
         cpu_pct: None,
         disco_mib: None,
@@ -374,6 +390,17 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                 "--imagen" => {
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
+                }
+                "--volumen" => {
+                    let v = valor()?;
+                    let Some((nombre, destino)) = v.split_once(':') else { return Err("--volumen requiere NOMBRE:/ruta".into()) };
+                    core_::nombre_valido(nombre)?;
+                    core_::capa_valida(destino)?;
+                    if destino == "/" || destino == "/models" || destino.starts_with("/models/") { return Err("destino de volumen reservado o raíz".into()); }
+                    if o.volumenes.iter().any(|(n, d)| n == nombre || d == destino || destino.starts_with(&format!("{d}/")) || d.starts_with(&format!("{destino}/"))) {
+                        return Err(format!("volumen o destino repetido: «{v}»"));
+                    }
+                    o.volumenes.push((nombre.into(), destino.into()));
                 }
                 "--env" | "-e" => {
                     let v = valor()?;
@@ -506,6 +533,45 @@ fn copiar_arbol(origen: &str, destino: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn volumen_cmd(args: &[&str]) -> Result<u8, String> {
+    match args {
+        ["crear", nombre] | ["create", nombre] => {
+            core_::nombre_valido(nombre)?;
+            let dir = core_::volumen(nombre);
+            if existe(&dir) { return Err(format!("ya existe el volumen «{nombre}»")); }
+            mkdir_p(&core_::datos_volumen(nombre))?;
+            if let Err(e) = escribir(&format!("{dir}/volumen.txt"), format!("SOCKER-VOLUME v1\nnombre={nombre}\n").as_bytes()) {
+                borrar_arbol(&dir);
+                return Err(e);
+            }
+            println!("socker: volumen «{nombre}» creado");
+            Ok(0)
+        }
+        ["ls"] | ["listar"] | ["list"] => {
+            for nombre in listar_dir(core_::DIR_VOLUMENES) { println!("{nombre}"); }
+            Ok(0)
+        }
+        ["borrar", nombre] | ["rm", nombre] | ["remove", nombre] => {
+            core_::nombre_valido(nombre)?;
+            let dir = core_::volumen(nombre);
+            if !es_dir(&dir) { return Err(format!("no existe el volumen «{nombre}»")); }
+            for cont in listar_dir(core_::DIR_CONTENEDORES) {
+                let ruta = core_::manifiesto(&cont);
+                if existe(&ruta) {
+                    let m = cargar(&cont)?;
+                    if m.volumenes.iter().any(|(n, _)| n == nombre) {
+                        return Err(format!("el volumen «{nombre}» está conectado al contenedor «{cont}»"));
+                    }
+                }
+            }
+            borrar_arbol(&dir);
+            println!("socker: volumen «{nombre}» borrado");
+            Ok(0)
+        }
+        _ => Err("uso: socker volumen crear <nombre> | ls | borrar <nombre>".into()),
+    }
 }
 
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
@@ -749,6 +815,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.disco_mib.unwrap_or(0),
         o.ip.unwrap_or([0; 4]),
         o.imagen.clone(),
+        o.volumenes.clone(),
         red,
         o.publicar.clone(),
         o.publicar_udp.clone(),
@@ -784,6 +851,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
             o.disco_mib.unwrap_or(0),
             o.ip.unwrap_or([0; 4]),
             o.imagen.clone(),
+            o.volumenes.clone(),
             red_de(&o, Red::Compartida)?,
             o.publicar.clone(),
             o.publicar_udp.clone(),
@@ -812,6 +880,21 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     }
     if !o.publicar_udp.is_empty() && m.publicar_udp != o.publicar_udp {
         m.publicar_udp = o.publicar_udp.clone();
+        manifiesto_cambia = true;
+    }
+    if !o.volumenes.is_empty() && m.volumenes != o.volumenes {
+        if pid_vivo(nombre).is_some() {
+            return Err(format!("no se pueden cambiar los volúmenes de «{nombre}» mientras está en marcha"));
+        }
+        for (nombre_vol, _) in &o.volumenes {
+            if !es_dir(&core_::datos_volumen(nombre_vol)) {
+                return Err(format!("no existe el volumen «{nombre_vol}»; créalo con socker volumen crear"));
+            }
+        }
+        for (_, destino) in &o.volumenes {
+            mkdir_p(&format!("{}{}", core_::raiz(nombre).trim_end_matches('/'), destino))?;
+        }
+        m.volumenes = o.volumenes.clone();
         manifiesto_cambia = true;
     }
     if manifiesto_cambia {
@@ -931,6 +1014,9 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         for (host, cont) in &m.publicar_udp {
             bloque.push_str(&format!("\npublicar_udp={host}:{cont}"));
         }
+    }
+    for (nombre_vol, destino) in &m.volumenes {
+        bloque.push_str(&format!("\nvol={destino}|{}", core_::datos_volumen(nombre_vol)));
     }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],

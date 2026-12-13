@@ -353,6 +353,8 @@ pub struct Process {
     /// la raíz es el único árbol). Las comparte quien las hereda; la capa de
     /// escritura sigue siendo `raiz`. Ver `capas.rs`.
     pub capas: Vec<String>,
+    /// Montajes persistentes de socker: (ruta virtual, raíz de volumen real).
+    pub montajes: Vec<(String, String)>,
     /// Contenedor al que pertenece el proceso (socker C1): 0 = sistema.
     /// Lo asigna el primer proceso lanzado con raíz nueva (`spawn_io` con
     /// `raiz`): es el pid real de ese proceso, y de ahí se hereda en spawn
@@ -1751,7 +1753,7 @@ pub fn spawn_console_io(
     stdio: [u64; 4],
     env: &str,
 ) -> Result<u64, i64> {
-    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[], false, &[], &[])
+    spawn_console_io_cwd(path, argv, parent, console, stdio, env, None, None, 0, 0, 0, [0; 4], "", &[], false, &[], &[], &[])
 }
 
 /// Como [`spawn_console_io`], con directorio de trabajo explícito (N-003).
@@ -1784,6 +1786,7 @@ pub fn spawn_console_io_cwd(
     red_propia_pedida: bool,
     publicados_pedidos: &[(u16, u16)],
     publicados_udp_pedidos: &[(u16, u16)],
+    montajes_pedidos: &[(String, String)],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
     let total_argv: usize = argv.iter().map(|s| s.len()).sum();
@@ -1794,7 +1797,7 @@ pub fn spawn_console_io_cwd(
     }
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, capas_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre) = {
+    let (inherited, cwd_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre) = {
         let procs = PROCS.lock();
         procs
             .iter()
@@ -1806,6 +1809,7 @@ pub fn spawn_console_io_cwd(
                     p.cwd.clone(),
                     p.raiz.clone(),
                     p.capas.clone(),
+                    p.montajes.clone(),
                     p.contenedor,
                     p.pid_vista,
                     p.mem_tope_paginas,
@@ -1819,7 +1823,7 @@ pub fn spawn_console_io_cwd(
                     p.vida_red.clone(),
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None))
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None))
     };
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
@@ -1828,6 +1832,13 @@ pub fn spawn_console_io_cwd(
         capas_pedidas.to_vec()
     } else {
         capas_padre.clone()
+    };
+    let montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
+    let ruta_montada = |virtual_: &str| -> Option<String> {
+        montajes.iter()
+            .filter(|(destino, _)| virtual_ == destino || virtual_.starts_with(&alloc::format!("{destino}/")))
+            .max_by_key(|(destino, _)| destino.len())
+            .map(|(destino, origen)| alloc::format!("{}{}", origen.trim_end_matches('/'), &virtual_[destino.len()..]))
     };
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
@@ -1873,7 +1884,9 @@ pub fn spawn_console_io_cwd(
     } else {
         path::abs_path(&"/", &ejecutable)?
     };
-    let ejecutable = if raiz.is_empty() {
+    let ejecutable = if let Some(real) = ruta_montada(&virtual_ejecutable) {
+        real
+    } else if raiz.is_empty() {
         ejecutable
     } else if capas.is_empty() {
         path::abs_path_raiz(&raiz, "/", &ejecutable)?
@@ -1904,7 +1917,9 @@ pub fn spawn_console_io_cwd(
             // una ruta relativa se resuelve contra el cwd del **padre**, que es
             // lo que espera quien llama.
             let abs = path::abs_path(base_cwd, p)?;
-            let real = if capas.is_empty() {
+            let real = if let Some(real) = ruta_montada(&abs) {
+                real
+            } else if capas.is_empty() {
                 path::abs_path_raiz(&raiz, "/", &abs)?
             } else if raiz.is_empty() {
                 abs.clone()
@@ -2058,6 +2073,7 @@ pub fn spawn_console_io_cwd(
         cwd,
         raiz,
         capas,
+        montajes,
         contenedor,
         pid_vista,
         mem_tope_paginas: mem_tope,
@@ -2145,7 +2161,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
@@ -2153,6 +2169,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.cwd.clone(),
             p.raiz.clone(),
             p.capas.clone(),
+            p.montajes.clone(),
             p.contenedor,
             p.pid_vista,
             p.mem_tope_paginas,
@@ -2211,6 +2228,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             cwd,
             raiz,
             capas,
+            montajes,
             contenedor,
             pid_vista: vista,
             mem_tope_paginas: mem_tope,

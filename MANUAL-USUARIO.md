@@ -1627,6 +1627,24 @@ imagen guarda `ENV`, `WORKDIR` y `CMD` como valores por defecto. `CMD` acepta
 una lista JSON de argumentos o shell form. Las instrucciones no soportadas
 dan error; no es una implementación compatible con Docker ni OCI.
 
+Volúmenes persistentes gestionados por socker (C11):
+
+```text
+socker volumen crear datos
+socker crear --volumen datos:/datos mi-contenedor
+socker ejecutar mi-contenedor -- programa /datos/archivo
+socker volumen ls
+socker volumen borrar datos
+```
+
+El volumen se guarda en `/var/volumenes/<nombre>/datos`, separado del `rootfs`
+del contenedor; conserva sus datos al borrar y volver a crear contenedores.
+`--volumen nombre:/ruta` conecta el volumen y queda guardado en el manifiesto
+del contenedor. No se puede borrar mientras algún contenedor lo tenga asociado.
+La ruta de montaje debe ser absoluta, normalizada y distinta de `/`. Los
+volúmenes comparten el espacio disponible del sistema; `--disco` limita la
+capa escribible del contenedor, no configura una cuota por volumen.
+
 Límites (C1): `--mem MiB` pone un tope de memoria al contenedor — al
 superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.
 `--cpu PCT` (1-100) deja al contenedor como mucho ese porcentaje de la CPU:

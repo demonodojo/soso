@@ -49,6 +49,10 @@ impl Red {
 pub const DIR_CONTENEDORES: &str = "/var/contenedores";
 /// Donde viven las imágenes C2: árboles de solo lectura compartidos.
 pub const DIR_IMAGENES: &str = "/var/imagenes";
+/// Volúmenes persistentes gestionados por socker, separados de los contenedores.
+pub const DIR_VOLUMENES: &str = "/var/volumenes";
+pub fn volumen(nombre: &str) -> String { format!("{DIR_VOLUMENES}/{nombre}") }
+pub fn datos_volumen(nombre: &str) -> String { format!("{}/{}/datos", DIR_VOLUMENES, nombre) }
 /// Código de salida de los errores del propio socker (como `docker run`): no
 /// se confunde con el de un programa de dentro, que va de 0 a 255 pero en la
 /// práctica usa 0, 1, 2, 127 y 128+señal.
@@ -443,6 +447,8 @@ pub struct Manifiesto {
     /// escucha en `HOST` sobre su IP y entrega al `CONT` del contenedor.
     pub publicar: Vec<(u16, u16)>,
     pub publicar_udp: Vec<(u16, u16)>,
+    /// Volúmenes persistentes gestionados por socker: (nombre, montaje virtual).
+    pub volumenes: Vec<(String, String)>,
 }
 
 impl Manifiesto {
@@ -461,6 +467,7 @@ impl Manifiesto {
             red: Red::Compartida,
             publicar: Vec::new(),
             publicar_udp: Vec::new(),
+            volumenes: Vec::new(),
         }
     }
 
@@ -493,6 +500,7 @@ impl Manifiesto {
         let mut red = Red::Compartida;
         let mut publicar: Vec<(u16, u16)> = Vec::new();
         let mut publicar_udp: Vec<(u16, u16)> = Vec::new();
+        let mut volumenes: Vec<(String, String)> = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
             if linea.is_empty() || linea.starts_with('#') {
@@ -545,6 +553,18 @@ impl Manifiesto {
                 }
                 "publicar" => agregar_publicacion(&mut publicar, v)?,
                 "publicar_udp" => agregar_publicacion(&mut publicar_udp, v)?,
+                "volumen" => {
+                    let Some((nombre, destino)) = v.split_once(':') else { return Err(format!("volumen no válido: «{v}»")) };
+                    nombre_valido(nombre)?;
+                    capa_valida(destino)?;
+                    if destino == "/" || destino == "/models" || destino.starts_with("/models/") {
+                        return Err(format!("destino de volumen reservado o raíz: «{destino}»"));
+                    }
+                    if volumenes.iter().any(|(n, d)| n == nombre || d == destino || destino.starts_with(&format!("{d}/")) || d.starts_with(&format!("{destino}/"))) {
+                        return Err(format!("volumen o destino repetido: «{v}»"));
+                    }
+                    volumenes.push((nombre.to_string(), destino.to_string()));
+                }
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
@@ -574,6 +594,7 @@ impl Manifiesto {
             red,
             publicar,
             publicar_udp,
+            volumenes,
         })
     }
 
@@ -623,6 +644,9 @@ impl Manifiesto {
         }
         for (host, cont) in &self.publicar_udp {
             s.push_str(&format!("publicar_udp={host}:{cont}\n"));
+        }
+        for (nombre, destino) in &self.volumenes {
+            s.push_str(&format!("volumen={nombre}:{destino}\n"));
         }
         s
     }

@@ -1,6 +1,6 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-13): **C0–C10 implementadas y aceptadas**: aislamiento por raíz, recursos, capas, red y ciclo de vida; C10 añade construcción de imágenes desde Sockerfile. Evidencia guest en `cargo xtask test -- --guest sys --only socker` y desde el host para UDP en `scripts/test-socker-udp-forward.py`. El nombre del producto es **socker**
+Estado (2026-12-13): **C0–C10 implementadas y aceptadas**; C11 (volúmenes persistentes gestionados por socker) implementada, pendiente de aceptación guest. C10 añade construcción de imágenes desde Sockerfile. Evidencia previa guest en `cargo xtask test -- --guest sys --only socker` y desde el host para UDP en `scripts/test-socker-udp-forward.py`. El nombre del producto es **socker**
 (antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
@@ -592,6 +592,24 @@ fuera del dialecto.
 | `cargo xtask test -- --guest sys --only 'socker: Sockerfile'` | 0, `FROM minima`, `COPY`, `RUN`, `ENV`, `WORKDIR`, `CMD` y ejecución de la imagen | `target/sockerfile-c10-qemu.log` |
 | `cargo xtask test -- --guest sys --only socker` | 0, suite guest completa de contenedores C0–C10 | `target/sockerfile-qemu.log` |
 
+### C11 — volúmenes persistentes gestionados por socker (implementada, guest pendiente)
+
+`socker volumen crear|ls|borrar nombre` administra árboles persistentes bajo
+`/var/volumenes/<nombre>/datos`, sin depender de una ruta seleccionada del host.
+`--volumen nombre:/ruta` registra la asociación en el manifiesto del
+contenedor. El kernel mantiene el montaje por proceso y enruta las operaciones
+de archivos del punto de montaje directamente al árbol del volumen, incluso
+con imágenes en capas; los hijos e hilos heredan el montaje. Borrar un
+contenedor no borra el volumen, y borrarlo se rechaza mientras quede asociado
+a un manifiesto de contenedor. No se ofrece cuota individual del volumen:
+comparte el espacio del sosofs del sistema.
+
+| Comando | Resultado | Estado/evidencia |
+|---|---|---|
+| `cargo check --manifest-path user/Cargo.toml -p socker --target x86_64-unknown-none` | 0 | compilación userspace |
+| `cargo check --manifest-path kernel/Cargo.toml --target x86_64-unknown-none` | 0 | compilación kernel |
+| Prueba guest de persistencia y protección contra borrado de volumen en uso | pendiente de añadir/ejecutar | C11 no aceptada todavía |
+
 ## 7. Fuera de alcance
 
 Se listan para no prometerlas por omisión:
@@ -682,5 +700,7 @@ Se listan para no prometerlas por omisión:
 11. ~~C9 (publicación UDP)~~ ✅ hecha y aceptada desde el host contra QEMU
     (2026-12-12).
 12. ~~C10 (construcción con Sockerfile)~~ ✅ hecha y aceptada en guest
-    (2026-12-13). C0–C10 completadas; NIC dedicada y rutas configurables
-    siguen fuera de alcance (§7).
+    (2026-12-13).
+13. C11 (volúmenes persistentes gestionados por socker): implementación
+    añadida; aceptación guest pendiente. Después de validar, C0–C11 quedarán
+    completadas; NIC dedicada y rutas configurables siguen fuera de alcance (§7).

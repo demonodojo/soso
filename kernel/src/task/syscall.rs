@@ -9,6 +9,7 @@ use super::addrspace::{BRK_MAX, USER_MAX};
 use super::pipe;
 use super::{Context, Fd, MAX_FDS, State};
 use crate::arch::gdt;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::naked_asm;
@@ -721,7 +722,20 @@ fn resolve_user_path(path_ptr: u64, path_len: u64) -> Result<String, i64> {
     // cuesta ~243 000 ciclos porque el asignador audita su tabla entera
     // (N-013). Sólo lee `p.cwd`, así que no alarga la sección crítica más que
     // lo que ya duraba el clon.
-    super::with_current(|p| super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw))
+    super::with_current(|p| {
+        if p.montajes.is_empty() {
+            return super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw);
+        }
+        let virtual_ = super::path::abs_path_raiz("", &p.cwd, &raw)?;
+        if let Some((destino, origen)) = p.montajes.iter()
+            .filter(|(destino, _)| virtual_ == *destino || virtual_.starts_with(&format!("{destino}/")))
+            .max_by_key(|(destino, _)| destino.len())
+        {
+            let sufijo = &virtual_[destino.len()..];
+            return Ok(format!("{}{}", origen.trim_end_matches('/'), sufijo));
+        }
+        super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw)
+    })
 }
 
 /// Separa una ruta absoluta en (inode del padre, nombre final).
@@ -756,6 +770,13 @@ fn raiz_y_capas() -> (String, Vec<String>) {
     super::with_current(|p| (p.raiz.clone(), p.capas.clone()))
 }
 
+fn raiz_de_montaje(real: &str) -> Option<String> {
+    super::with_current(|p| p.montajes.iter()
+        .filter(|(_, origen)| real == origen || real.starts_with(&format!("{}/", origen.trim_end_matches('/'))))
+        .max_by_key(|(_, origen)| origen.len())
+        .map(|(_, origen)| origen.clone()))
+}
+
 /// Ruta real ganadora de `real` (ya con la raíz puesta) por capas, o ENOENT.
 /// Sin capas (o sin raíz) es exactamente `real`.
 fn resolver_visible(real: &str) -> Result<String, i64> {
@@ -763,7 +784,7 @@ fn resolver_visible(real: &str) -> Result<String, i64> {
     if capas.is_empty() || raiz.is_empty() {
         return Ok(real.to_string());
     }
-    let virtual_ = super::capas::a_virtual(&raiz, real).ok_or(-abi::ENOENT)?;
+    let Some(virtual_) = super::capas::a_virtual(&raiz, real) else { return Ok(real.to_string()) };
     let (ganadora, _) = super::capas::buscar(&raiz, &capas, &virtual_)?;
     Ok(ganadora)
 }
@@ -775,7 +796,7 @@ fn padre_en_escritura(real: &str) -> Result<(u64, String), i64> {
     if capas.is_empty() || raiz.is_empty() {
         return resolve_parent(real);
     }
-    let virtual_ = super::capas::a_virtual(&raiz, real).ok_or(-abi::EINVAL)?;
+    let Some(virtual_) = super::capas::a_virtual(&raiz, real) else { return resolve_parent(real) };
     super::capas::padre_escritura(&raiz, &capas, &virtual_)
 }
 
@@ -1695,7 +1716,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
     // `/models` no lleva raíz ni capas (excepción C0) y cae en la vía normal.
     let (raiz_c, capas_c) = raiz_y_capas();
-    let con_capas = !capas_c.is_empty() && !raiz_c.is_empty();
+    let con_capas = !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some();
     let path = if con_capas && flags & abi::O_WRONLY != 0 && !super::path::sin_raiz(&path) {
         let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
         puede_escribir(&path)?;
@@ -2035,7 +2056,7 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
-    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+    if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
         let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
         if super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
             return Err(-abi::EEXIST);
@@ -2056,7 +2077,7 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
-    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+    if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
         let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
         if !super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
             return Err(-abi::ENOENT);
@@ -2171,8 +2192,8 @@ fn sys_spawn_io(
     // (C5): `ip=<a.b.c.d>` va a continuación, con el mismo trato. Nombre
     // (C6): `nombre=<nombre>` va a continuación, tras la IP. Red propia
     // (C7): `red=propia` y `publicar=<host>:<dentro>` repetible, al final.
-    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados, publicados_udp): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>, Vec<(u16, u16)>) = if raiz_len == 0 {
-        (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new(), Vec::new())
+    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados, publicados_udp, montajes): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>, Vec<(u16, u16)>, Vec<(String, String)>) = if raiz_len == 0 {
+        (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), Vec::new())
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
     } else {
@@ -2186,6 +2207,7 @@ fn sys_spawn_io(
         let mut red = false;
         let mut publicados: Vec<(u16, u16)> = Vec::new();
         let mut publicados_udp: Vec<(u16, u16)> = Vec::new();
+        let mut montajes: Vec<(String, String)> = Vec::new();
         for linea in partes {
             let t = linea.trim();
             if t.is_empty() {
@@ -2231,6 +2253,27 @@ fn sys_spawn_io(
                 let (host, cont) = (puerto(h)?, puerto(c)?);
                 if publicados_udp.iter().any(|&(hh, cc)| hh == host || cc == cont) { return Err(-abi::EINVAL); }
                 publicados_udp.push((host, cont));
+            } else if let Some(v) = t.strip_prefix("vol=") {
+                let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
+                let normalizada = |p: &str| p.starts_with('/') && !p.ends_with('/') && !p.contains("//")
+                    && p.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != "..");
+                let origen_valido = origen.strip_prefix("/var/volumenes/").is_some_and(|resto| {
+                    let mut partes = resto.split('/');
+                    let nombre = partes.next().unwrap_or("");
+                    let datos = partes.next().unwrap_or("");
+                    !nombre.is_empty() && nombre.len() <= 64
+                        && nombre.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                        && !nombre.starts_with('.') && !nombre.starts_with('-')
+                        && datos == "datos" && partes.next().is_none()
+                });
+                if !normalizada(destino) || !normalizada(origen) || destino == "/" || destino == "/models"
+                    || destino.starts_with("/models/") || !origen_valido
+                    || montajes.iter().any(|(d, _)| d == destino || destino.starts_with(&format!("{d}/")) || d.starts_with(&format!("{destino}/"))) {
+                    return Err(-abi::EINVAL);
+                }
+                let ino = with_vfs(|| crate::vfs::resolve(origen))?;
+                if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
+                montajes.push((destino.to_string(), origen.to_string()));
             } else {
                 caps.push(t.to_string());
             }
@@ -2238,7 +2281,7 @@ fn sys_spawn_io(
         if (!publicados.is_empty() || !publicados_udp.is_empty()) && !red {
             return Err(-abi::EINVAL);
         }
-        (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp)
+        (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp, montajes)
     };
     for capa in &capas_pedidas {
         if !capa.starts_with('/') || capa.contains("..") {
@@ -2291,6 +2334,7 @@ fn sys_spawn_io(
         red_propia,
         &publicados,
         &publicados_udp,
+        &montajes,
     )?;
     Ok(super::pid_para_llamante(pid_real))
 }
@@ -4300,6 +4344,7 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<
     let new_real = resolve_user_path(new_ptr, new_len)?;
     puede_escribir(&old_real)?;
     puede_escribir(&new_real)?;
+    if raiz_de_montaje(&old_real) != raiz_de_montaje(&new_real) { return Err(-abi::EINVAL); }
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&old_real) && super::capas::a_virtual(&raiz_c, &old_real).is_some() {
         let old_v = super::capas::a_virtual(&raiz_c, &old_real).unwrap();
@@ -4360,7 +4405,7 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
-    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+    if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
         let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
         if !super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
             return Err(-abi::ENOENT);
@@ -4665,7 +4710,7 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
 fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
     let (raiz_c, capas_c) = raiz_y_capas();
-    if !capas_c.is_empty() && !raiz_c.is_empty() && !super::path::sin_raiz(&path) {
+    if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
         let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;
         if !super::capas::existe_visible(&raiz_c, &capas_c, &virtual_) {
             return Err(-abi::ENOENT);
