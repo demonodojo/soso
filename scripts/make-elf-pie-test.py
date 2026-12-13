@@ -104,3 +104,39 @@ def relro_library(sealed):
 
 (out / "libpie-relro.so").write_bytes(relro_library(True))
 (out / "libpie-unsealed.so").write_bytes(relro_library(False))
+
+# Versioned caller/provider: indexes deliberately differ between objects.
+def versioned(library, mismatch=False, malformed=False):
+    data = linked(library=library)
+    strings = b"\0answer\0libpie-test.so\0libpie-absent.so\0VER_1\0VER_2\0"
+    data[0x1200:0x1200+len(strings)] = strings
+    tags = []
+    pos = 0x1010
+    while True:
+        tag, val = struct.unpack_from("<QQ", data, pos)
+        if not tag:
+            break
+        tags.append((tag, len(strings) if tag == 10 else val))
+        pos += 16
+    index = 3 if library else 2
+    struct.pack_into("<HH", data, 0x1350, 0, index)
+    tags.append((0x6ffffff0, 0x1350))
+    name = strings.index(b"VER_2" if mismatch else b"VER_1")
+    if library:
+        struct.pack_into("<HHHHIII", data, 0x1360, 1, 0, index, 1, 0, 20, 0)
+        struct.pack_into("<II", data, 0x1374, name, 0)
+        tags += [(0x6ffffffc, 0x1360), (0x6ffffffd, 1)]
+    else:
+        struct.pack_into("<HHIII", data, 0x1360, 1, 1, 8, 16, 0)
+        struct.pack_into("<IHHII", data, 0x1370, 0, 0, index, name, 0)
+        tags += [(0x6ffffffe, 0x1360), (0x6fffffff, 2 if malformed else 1)]
+    tags.append((0,0))
+    for i,(tag,val) in enumerate(tags):
+        struct.pack_into("<QQ",data,0x1010+i*16,tag,val)
+    struct.pack_into("<QQ",data,64+2*56+32,len(tags)*16,len(tags)*16)
+    return data
+
+(out / "pie-versioned").write_bytes(versioned(False))
+(out / "pie-bad-version").write_bytes(versioned(False, malformed=True))
+(out / "libpie-versioned.so").write_bytes(versioned(True))
+(out / "libpie-wrong-version.so").write_bytes(versioned(True, mismatch=True))
