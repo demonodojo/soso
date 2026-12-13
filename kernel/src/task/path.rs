@@ -126,7 +126,15 @@ pub fn en_volumen(montajes: &[(String, String)], ruta: &str) -> Option<String> {
 pub fn follow_links(raiz:&str,capas:&[String],montajes:&[(String,String)],cwd:&str,raw:&str,follow_final:bool,allow_missing:bool)->Result<String,i64>{
     use alloc::collections::VecDeque;
     use alloc::vec::Vec;
-    if raw.len()>PATH_MAX || raw.is_empty(){return Err(-abi::EINVAL)}
+    // Preserve the native path-length contract (N-012) before traversal:
+    // oversized input is ENAMETOOLONG, including a relative path plus cwd.
+    let raw_len = if raw.starts_with('/') {
+        raw.len()
+    } else {
+        raw.len().saturating_add(if cwd == "/" { 1 } else { cwd.len().saturating_add(1) })
+    };
+    if raw_len > PATH_MAX { return Err(-abi::ENAMETOOLONG); }
+    if raw.is_empty() { return Err(-abi::EINVAL); }
     let mut pending:VecDeque<String>=if raw.starts_with('/') {VecDeque::new()} else {
         cwd.split('/').filter(|c|!c.is_empty()).map(String::from).collect()
     };
