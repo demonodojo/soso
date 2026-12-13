@@ -1132,6 +1132,32 @@ fn suite() -> u8 {
     let mut st2 = abi::Stat::default();
     check!(sys::stat("/tmp/init.txt", &mut st2) == -abi::ENOENT, "el fichero ya no está");
 
+    // L6: resolving symbolic links must not change native creation flags.
+    let name = "/tmp/init-native-open-l6";
+    let _ = sys::unlink(name);
+    check!(sys::open(name, abi::O_RDONLY) == -abi::ENOENT,
+        "L6 native missing read rejected");
+    let fd = sys::open(name, abi::O_WRONLY);
+    check!(fd >= 0, "L6 native O_WRONLY creates missing leaf");
+    check!(sys::write(fd as u64, b"a") == 1, "L6 native leaf write");
+    check!(sys::close(fd as u64) == 0, "L6 native leaf close");
+    let fd = sys::open(name, abi::O_WRONLY | abi::O_APPEND);
+    check!(fd >= 0, "L6 native existing append");
+    check!(sys::write(fd as u64, b"b") == 1, "L6 native append write");
+    check!(sys::close(fd as u64) == 0, "L6 native append close");
+    let fd = sys::open(name, abi::O_RDONLY);
+    check!(fd >= 0, "L6 native reopen");
+    let n = sys::read(fd as u64, &mut buf);
+    check!(n == 2 && &buf[..2] == b"ab", "L6 native append preserved");
+    check!(sys::close(fd as u64) == 0, "L6 native read close");
+    check!(sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL)
+        == -abi::EEXIST, "L6 exclusive existing leaf rejected");
+    check!(sys::open("/tmp/init-native-open-l6/child", abi::O_WRONLY)
+        == -abi::ENOTDIR, "L6 non-directory parent rejected");
+    check!(sys::open("/tmp/init-l6-missing-parent/child", abi::O_WRONLY)
+        == -abi::ENOENT, "L6 missing parent rejected");
+    check!(sys::unlink(name) == 0, "L6 native cleanup");
+
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
     check!(base > 0, "sbrk(+8192) (base {base:#x})");
