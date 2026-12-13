@@ -47,3 +47,7 @@ El conversor conserva los destinos en `socker-links.txt` (SOCKER-LINKS v1, rutas
 ## Enlaces duros
 
 El conversor conserva grupos de inodos regulares mediante `socker-hardlinks.txt` (SOCKER-HARDLINKS v1, alias y ruta canónica relativa en hexadecimal). La extracción mantiene la identidad de los ficheros en un directorio temporal privado; se recalculan los grupos después de aplicar whiteouts, reemplazos y marcado ELF. Transfiere el árbol completo, incluido el manifiesto. Socker valida las rutas y crea los enlaces nativos antes de los simbólicos. No se admiten destinos absolutos, ascendentes, simbólicos, directorios, ausentes ni referencias adelantadas; el destino debe existir al procesar la entrada tar. Se mantiene el límite L6e de 1 MiB para ficheros enlazados. La escritura con copy-up compartido entre aliases de capas inferiores no está soportada todavía.
+
+## Aceptación Alpine (experimental)
+
+`SOSO_ALPINE_OCI_FIXTURE=1 cargo xtask test -- --guest sys --only init,elf-pie` ejecuta la aceptación real: copia Alpine 3.22 amd64 con skopeo, registra su digest, convierte el layout OCI, transfiere rootfs y manifiestos a Soso e instala con Socker. Comprueba BusyBox echo, lectura de /etc/alpine-release y /bin/sh -c. Requiere skopeo, Python, acceso al registro y QEMU. La etiqueta de distribución es mutable; el digest se registra en el CI. No implica compatibilidad general con Alpine, apk, redes o todos los applets. El CI debe pasar antes de declarar alcanzado el hito.
