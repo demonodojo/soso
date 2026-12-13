@@ -26,13 +26,15 @@ jobs:
           rustup target add x86_64-unknown-none x86_64-unknown-uefi
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk clang zstd
+      - name: Move Sal outside Soso Cargo workspace
+        run: mv target/pqc-sal-source "$RUNNER_TEMP/pqc-sal-source"
       - name: Build experimental SDK
-        run: SOSO_SAL_SOURCE="$PWD/target/pqc-sal-source" cargo xtask sal-build --cross-only
+        run: SOSO_SAL_SOURCE="$RUNNER_TEMP/pqc-sal-source" cargo xtask sal-build --cross-only
       - name: Cross compile cryptographic tests
         run: |
           set -euo pipefail
           root="$PWD"
-          source="$root/target/pqc-sal-source"
+          source="$RUNNER_TEMP/pqc-sal-source"
           sal_target=$(cargo metadata --format-version 1 --manifest-path "$source/Cargo.toml" --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           export SAL_SDK="$root/target/sal/sdk"
           export SAL_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
