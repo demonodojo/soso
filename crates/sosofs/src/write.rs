@@ -480,7 +480,17 @@ impl<D: BlockDevice> Sosofs<D> {
         data: &[u8],
         mtime: u64,
     ) -> Result<u64, FsError> {
-        let r = self.create_file_inner(dir, name, data, mtime);
+        let r = self.create_file_inner(dir, name, data, mtime, FT_FILE);
+        self.finish(r)
+    }
+
+    /// Create a link without following or replacing an existing dirent.
+    pub fn symlink(&mut self, dir:u64, name:&str, target:&str, mtime:u64) -> Result<u64, FsError> {
+        if target.is_empty() || target.len()>SYMLINK_MAX || target.as_bytes().contains(&0) ||
+            name.is_empty() || name=="." || name==".." || name.contains('/') || name.as_bytes().contains(&0) {
+            return Err(FsError::NameTooLong);
+        }
+        let r=self.create_file_inner(dir,name,target.as_bytes(),mtime,FT_SYMLINK);
         self.finish(r)
     }
 
@@ -590,9 +600,11 @@ impl<D: BlockDevice> Sosofs<D> {
         name: &str,
         data: &[u8],
         mtime: u64,
+        kind: u8,
     ) -> Result<u64, FsError> {
         self.check_dir(dir)?;
         if let Ok(existing) = self.lookup(dir, name) {
+            if kind==FT_SYMLINK { return Err(FsError::Exists); }
             if self.stat_inode(existing)?.file_type == FT_DIR {
                 return Err(FsError::NotAFile);
             }
@@ -601,7 +613,7 @@ impl<D: BlockDevice> Sosofs<D> {
         let ino = self.next_inode;
         self.next_inode += 1;
         let inode = InodeItem {
-            file_type: FT_FILE,
+            file_type: kind,
             _pad: [0; 7],
             size: (data.len() as u64).into(),
             mtime: mtime.into(),

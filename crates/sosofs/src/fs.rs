@@ -31,6 +31,7 @@ pub enum FsError {
     Exists,
     DirNotEmpty,
     Corrupt,
+    SymlinkLoop,
 }
 
 pub struct Sosofs<D: BlockDevice> {
@@ -437,6 +438,54 @@ impl<D: BlockDevice> Sosofs<D> {
         Ok(ino)
     }
 
+    /// Resolve within a caller-supplied root inode. Absolute link targets
+    /// start at that root, not the global filesystem root. Never follow
+    /// more than 40 links. The caller must select a trusted root inode.
+    /// The legacy resolve() remains a non-following walk for VFS callers
+    /// until all container and mount paths can carry an explicit root.
+    pub fn resolve_scoped(&mut self, root:u64, path:&str, follow_final:bool) -> Result<u64, FsError> {
+        if self.stat_inode(root)?.file_type != FT_DIR { return Err(FsError::NotADir); }
+        if path.len()>SYMLINK_MAX || path.as_bytes().contains(&0) { return Err(FsError::NameTooLong); }
+        let mut stack=vec![root];
+        let mut pending:alloc::collections::VecDeque<String>=path.split('/').filter(|s|!s.is_empty()).map(String::from).collect();
+        let mut links=0;
+        while let Some(comp)=pending.pop_front() {
+            let dir=*stack.last().ok_or(FsError::Corrupt)?;
+            if self.stat_inode(dir)?.file_type!=FT_DIR { return Err(FsError::NotADir); }
+            if comp=="." { continue; }
+            if comp==".." { if stack.len()>1 { stack.pop(); } continue; }
+            let ino=self.lookup(dir,&comp)?;
+            let st=self.stat_inode(ino)?;
+            if st.file_type==FT_SYMLINK && (follow_final || !pending.is_empty()) {
+                links+=1;
+                if links>40 { return Err(FsError::SymlinkLoop); }
+                let target=self.readlink(ino)?;
+                if target.starts_with('/') { stack.truncate(1); }
+                let expanded=target.len().checked_add(pending.iter().map(|s|s.len()+1).sum::<usize>()).ok_or(FsError::NameTooLong)?;
+                if expanded>SYMLINK_MAX { return Err(FsError::NameTooLong); }
+                for part in target.split('/').rev().filter(|s|!s.is_empty()) {
+                    pending.push_front(String::from(part));
+                }
+            } else {
+                stack.push(ino);
+            }
+        }
+        let ino=*stack.last().ok_or(FsError::Corrupt)?;
+        if path.ends_with('/') && self.stat_inode(ino)?.file_type!=FT_DIR { return Err(FsError::NotADir); }
+        Ok(ino)
+    }
+
+    /// Read the stored target without following it.
+    pub fn readlink(&mut self, ino:u64) -> Result<String, FsError> {
+        let st=self.stat_inode(ino)?;
+        if st.file_type!=FT_SYMLINK { return Err(FsError::NotAFile); }
+        if st.size.get()==0 || st.size.get()>SYMLINK_MAX as u64 { return Err(FsError::Corrupt); }
+        let mut bytes=vec![0;st.size.get() as usize];
+        self.read_extent_bytes(ino,0,bytes.len(),&mut bytes,FT_SYMLINK)?;
+        if bytes.contains(&0) { return Err(FsError::Corrupt); }
+        String::from_utf8(bytes).map_err(|_|FsError::Corrupt)
+    }
+
     pub fn read_dir(&mut self, dir: u64) -> Result<Vec<(String, u64)>, FsError> {
         let st = self.stat_inode(dir)?;
         if st.file_type != FT_DIR {
@@ -472,15 +521,19 @@ impl<D: BlockDevice> Sosofs<D> {
         len: usize,
         out: &mut [u8],
     ) -> Result<(), FsError> {
+        self.read_extent_bytes(ino,offset,len,out,FT_FILE)
+    }
+
+    fn read_extent_bytes(&mut self, ino:u64, offset:usize, len:usize, out:&mut [u8], kind:u8) -> Result<(),FsError> {
         if out.len() < len {
             return Err(FsError::Corrupt);
         }
         let st = self.stat_inode(ino)?;
-        if st.file_type != FT_FILE {
+        if st.file_type != kind {
             return Err(FsError::NotAFile);
         }
         let size = st.size.get() as usize;
-        if offset > size || offset + len > size {
+        if offset > size || offset.checked_add(len).is_none_or(|end|end>size) {
             return Err(FsError::Corrupt);
         }
         if len == 0 {
