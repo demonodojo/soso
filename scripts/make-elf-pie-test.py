@@ -77,3 +77,13 @@ def linked(library=False, missing=False):
 (out / "libpie-test.so").write_bytes(linked(library=True))
 (out / "pie-linked").write_bytes(linked())
 (out / "pie-missing").write_bytes(linked(missing=True))
+
+# Replace SysV hash in the provider with a GNU-only hash.
+gnu = linked(library=True)
+struct.pack_into("<QQ", gnu, 0x1010, 0x6ffffef5, 0x1250)
+struct.pack_into("<IIIIQII", gnu, 0x1250, 1, 1, 1, 5, 0xffffffffffffffff, 1, 1)
+(out / "libpie-gnu.so").write_bytes(gnu)
+# Keep the requested library name unchanged; the test swaps the provider.
+bad_gnu = bytearray(gnu)
+struct.pack_into("<I", bad_gnu, 0x1250+24, 65536)
+(out / "libpie-bad-gnu.so").write_bytes(bad_gnu)
