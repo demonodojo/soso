@@ -145,7 +145,33 @@ def metadata(name, config):
                      ["env=" + e for e in env] + ["cwd=" + cwd, ""])
 
 
-def convert(layout, dest, tag=None):
+def mark_linux_elfs(root, command):
+    # OCI platform is the explicit opt-in; do not infer ABI for native images.
+    # No links or special files have been admitted by apply_layer.
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        with path.open("r+b") as f:
+            head = f.read(64)
+            if not head.startswith(b"\x7fELF"):
+                continue
+            if (len(head) != 64 or head[4:7] != b"\x02\x01\x01"
+                    or head[18:20] != b"\x3e\x00"
+                    or head[7] not in (0, 3)):
+                raise ValueError("unsupported Linux ELF: " + str(path.relative_to(root)))
+            if head[16:18] in (b"\x02\x00", b"\x03\x00"):
+                f.seek(7)
+                f.write(b"\x03")
+    entry = root.joinpath(*parts(command[1:]))
+    if not entry.is_file():
+        raise ValueError("Linux entrypoint absent")
+    with entry.open("rb") as f:
+        h = f.read(64)
+    if not h.startswith(b"\x7fELF\x02\x01\x01\x03") or h[16:18] not in (b"\x02\x00", b"\x03\x00"):
+        raise ValueError("Linux entrypoint must be a marked ELF executable")
+
+
+def convert(layout, dest, tag=None, allow_linux=False):
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", dest.name):
         raise ValueError("invalid Socker image name")
     if dest.exists() or dest.is_symlink():
@@ -163,8 +189,10 @@ def convert(layout, dest, tag=None):
     if manifest.get("schemaVersion") != 2 or manifest["config"]["mediaType"] != CONFIG:
         raise ValueError("unsupported manifest")
     config = json.loads(blob(layout, manifest["config"]))
-    if (config.get("os"), config.get("architecture")) != ("soso", "amd64"):
-        raise ValueError("only native soso/amd64 images are runnable; Linux ABI is not supported")
+    platform = (config.get("os"), config.get("architecture"))
+    linux = platform == ("linux", "amd64")
+    if platform != ("soso", "amd64") and not (linux and allow_linux):
+        raise ValueError("native soso/amd64 or explicit --allow-linux linux/amd64 required")
     meta = metadata(dest.name, config)
     rootfs = config["rootfs"]
     layers = manifest["layers"]
@@ -177,6 +205,10 @@ def convert(layout, dest, tag=None):
         root.mkdir(parents=True)
         for desc, diff in zip(layers, rootfs["diff_ids"]):
             apply_layer(root, blob(layout, desc), desc["mediaType"], diff)
+        if linux:
+            settings = config.get("config") or {}
+            command = (settings.get("Entrypoint") or []) + (settings.get("Cmd") or [])
+            mark_linux_elfs(root, command[0])
         (stage / "socker-image.txt").write_text(meta, encoding="utf-8")
         if dest.exists() or dest.is_symlink():
             raise ValueError("destination already exists")
@@ -188,9 +220,10 @@ def main():
     parser.add_argument("layout", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--tag")
+    parser.add_argument("--allow-linux", action="store_true", help="experimental marked Linux ELF import")
     args = parser.parse_args()
     try:
-        convert(args.layout, args.destination, args.tag)
+        convert(args.layout, args.destination, args.tag, args.allow_linux)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, EOFError) as exc:
         parser.exit(1, f"OCI import: {exc}\n")
 
