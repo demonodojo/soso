@@ -3,7 +3,7 @@ use super::*;
 
 fn random() -> Result<u64, &'static str> {
     // CPUID leaf 1 ECX bit 30: RDRAND.
-    if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+    if (unsafe { core::arch::x86_64::__cpuid(1) }).ecx & (1 << 30) == 0 {
         return Err("ASLR: RDRAND unavailable");
     }
     for _ in 0..16 {
