@@ -2518,8 +2518,13 @@ echo HOST > /tmp/l6-host-only
 echo GUEST > /var/contenedores/l6-links/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink /var/contenedores/l6-links/rootfs/bin/symlink-test
 socker run l6-links -- /bin/symlink-test && echo SYMLINK_CONTAINER_PASS
+rm -r /var/contenedores/l6-links/rootfs/bin/rm-dirlink/ && echo SYMLINK_RM_OK
+cat /tmp/l6-host-only && echo SYMLINK_RM_HOST_SURVIVES
 socker rm --forzar l6-links && echo SYMLINK_REMOVE_OK
 cat /tmp/l6-host-only && echo SYMLINK_HOST_SURVIVES
+socker rm --forzar l6-overlay
+socker rm --forzar l6-sibling
+rm -r /var/imagenes/l6-layer
 mkdir /var/imagenes/l6-layer
 mkdir /var/imagenes/l6-layer/tmp
 mkdir /var/imagenes/l6-layer/bin
@@ -2532,6 +2537,10 @@ socker run --base vacia --imagen l6-layer l6-overlay -- /bin/layer-test && echo 
 socker run --base vacia --imagen l6-layer l6-sibling -- /bin/sibling-test && echo SYMLINK_SIBLING_PASS
 socker rm --forzar l6-overlay
 socker rm --forzar l6-sibling
+rm -r /var/imagenes/l6-layer
+socker rm --forzar l6-volume
+socker rm --forzar l6-reopen
+socker volumen borrar l6-vol
 socker volumen crear l6-vol
 echo VOLUME > /var/volumenes/l6-vol/datos/marker
 socker crear --base vacia --volumen l6-vol:/datos l6-volume
@@ -2551,7 +2560,7 @@ socker volumen borrar l6-vol
 rm /tmp/l6-host-only
 exit
 "#, Duration::from_secs(300))?);
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_RM_OK", "SYMLINK_RM_HOST_SURVIVES", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
