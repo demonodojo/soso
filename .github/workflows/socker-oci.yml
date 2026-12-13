@@ -1,0 +1,16 @@
+name: Socker OCI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  oci-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test OCI importer
+        run: python3 scripts/test-socker-oci-import.py -v
