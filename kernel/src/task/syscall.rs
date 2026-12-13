@@ -5378,6 +5378,12 @@ fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
 fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i64>{
     const FIXED_NOREPLACE:u64=0x100000;
     const ANON:u64=0x20;
+    const FIXED:u64=0x10;
+    if flags&FIXED!=0 {
+        if flags==2|ANON|FIXED && fd==u64::MAX && off==0 {return linux_fixed_anon(addr,len,prot)}
+        if flags==2|FIXED {return linux_mmap(addr,len,prot,2|FIXED_NOREPLACE,fd,off)}
+        return Err(-abi::EINVAL)
+    }
     if addr==0 && matches!(prot,0|1|3|5) && flags==0x22 && fd==u64::MAX && off==0 && len>0 {
         let base=sys_mmap(0,len,u64::MAX,0)?;
         if prot!=3 {if let Err(e)=sys_mprotect(base,len,prot){let _=sys_munmap(base,len);return Err(e)}}
@@ -5545,4 +5551,45 @@ fn linux_virtual_stat(kind:u8,_len:usize)->[u8;144]{
         bytes[40..48].copy_from_slice(&rdev.to_le_bytes());
     }
     bytes
+}
+
+ // MAP_FIXED replacement is limited to private anonymous mappings in the
+ // mmap arena. Validate the entire range before removing anything.
+fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
+    if len==0 || len>MAX_SYSCALL_BUF || addr%4096!=0 || addr<abi::MMAP_BASE || !matches!(prot,0|1|3|5){
+        return Err(-abi::EINVAL)
+    }
+    let len=len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+    let end=addr.checked_add(len).filter(|e|*e<=abi::MMAP_LIMIT).ok_or(-abi::EINVAL)?;
+    super::with_current(|p|{
+        let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        // Reject foreign mappings (including shared memory, huge pages and
+        // image pages), rather than freeing frames owned by another mapping.
+        let mut reclaimed=0;
+        for va in (addr..end).step_by(4096){
+            let region=space.find_mmap_region(va);
+            if region.as_ref().is_some_and(|r|r.inode!=0 || r.shm_id!=0){return Err(-abi::EINVAL)}
+            if let Some(flags)=space.translate_flags(va){
+                if region.is_none() || flags.contains(x86_64::structures::paging::PageTableFlags::HUGE_PAGE){
+                    return Err(-abi::EINVAL)
+                }
+                reclaimed+=1;
+            }
+        }
+        if !super::cabe_memoria(p,(len/4096).saturating_sub(reclaimed)){return Err(-abi::ENOMEM)}
+        space.with_mmap_mut(|book|{
+            super::mmap::remove_region(&mut book.regions,addr,len);
+        });
+        space.unmap_range(addr,len);
+        crate::mm::reclaim::forget_range(space,addr,len);
+        crate::arch::apic::tlb_shootdown_all();
+        space.with_mmap_mut(|book|{
+            book.regions.push(super::mmap::MmapRegion{
+                virt_start:addr,len,inode:0,file_offset:0,file_len:0,
+                writable:prot&2!=0,exec:prot&4!=0,sin_acceso:prot==0,shm_id:0,
+            });
+            book.next=book.next.max(end);
+        });
+        Ok(addr)
+    })
 }
