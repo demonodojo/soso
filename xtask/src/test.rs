@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2493,6 +2493,34 @@ echo GUEST > /var/contenedores/l6-links/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink /var/contenedores/l6-links/rootfs/bin/symlink-test
 socker run l6-links -- /bin/symlink-test && echo SYMLINK_CONTAINER_PASS
 socker rm --forzar l6-links
+mkdir /var/imagenes/l6-layer
+mkdir /var/imagenes/l6-layer/tmp
+mkdir /var/imagenes/l6-layer/bin
+echo GUEST > /var/imagenes/l6-layer/tmp/l6-guest
+echo UPPER > /var/imagenes/l6-layer/tmp/l6-upper
+/tmp/pie-linux-symlink-seed && echo SYMLINK_SEED_PASS
+cp /tmp/pie-linux-symlink-layer /var/imagenes/l6-layer/bin/layer-test
+cp /tmp/pie-linux-symlink-sibling /var/imagenes/l6-layer/bin/sibling-test
+socker run --base vacia --imagen l6-layer l6-overlay -- /bin/layer-test && echo SYMLINK_LAYER_PASS
+socker run --base vacia --imagen l6-layer l6-sibling -- /bin/sibling-test && echo SYMLINK_SIBLING_PASS
+socker rm --forzar l6-overlay
+socker rm --forzar l6-sibling
+socker volumen crear l6-vol
+echo VOLUME > /var/volumenes/l6-vol/datos/marker
+socker crear --base vacia --volumen l6-vol:/datos l6-volume
+mkdir /var/contenedores/l6-volume/rootfs/bin
+mkdir /var/contenedores/l6-volume/rootfs/tmp
+echo GUEST > /var/contenedores/l6-volume/rootfs/tmp/l6-guest
+cp /tmp/pie-linux-symlink-volume /var/contenedores/l6-volume/rootfs/bin/test
+socker run l6-volume -- /bin/test && echo SYMLINK_VOLUME_PASS
+socker rm --forzar l6-volume
+socker crear --base vacia --volumen l6-vol:/nuevo l6-reopen
+mkdir /var/contenedores/l6-reopen/rootfs/bin
+mkdir /var/contenedores/l6-reopen/rootfs/tmp
+cp /tmp/pie-linux-symlink-volume-reopen /var/contenedores/l6-reopen/rootfs/bin/test
+socker run l6-reopen -- /bin/test && echo SYMLINK_VOLUME_REOPEN_PASS
+socker rm --forzar l6-reopen
+socker volumen borrar l6-vol
 rm /tmp/l6-host-only
 /tmp/pie-linux-invalid || echo LINUX_INVALID_REJECT
 /tmp/pie-linux-interp || echo LINUX_INTERP_MISSING
@@ -2506,8 +2534,8 @@ rm /lib64/ld-linux-x86-64.so.2
 /tmp/pie-tls && echo TLS_THREAD_PASS
 /tmp/pie-tls-bad || echo TLS_BAD_REJECT
 /tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
-            Duration::from_secs(180))?;
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS"] {
+            Duration::from_secs(300))?;
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
