@@ -558,3 +558,16 @@ pub fn cache_policy_for_inode(ino: u64) -> u8 {
     }
     sosomfs::layout::CACHE_PIN
 }
+ // Raw link operations: never dereference the target in the global VFS.
+pub fn readlink(ino:u64)->Result<String,SosoFsError>{
+    #[cfg(feature="drv-usb")]
+    if crate::drivers::usbfs::es(ino){return Err(SosoFsError::NotAFile)}
+    if is_sosomfs(ino){return Err(SosoFsError::NotAFile)}
+    crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock().readlink(ino)
+}
+pub fn symlink(dir:u64,name:&str,target:&str,mtime:u64)->Result<u64,SosoFsError>{
+    #[cfg(feature="drv-usb")]
+    if crate::drivers::usbfs::es(dir){return Err(SosoFsError::NotAFile)}
+    if is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
+    crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock().symlink(dir,name,target,mtime)
+}

@@ -720,23 +720,15 @@ fn with_vfs<R>(f: impl FnOnce() -> Result<R, FsError>) -> Result<R, i64> {
 /// Devuelve la ruta **real**: dentro de un contenedor (socker) lleva delante
 /// la raíz del proceso. Es el único punto por el que pasan las rutas de las
 /// syscalls de ficheros; no resolver rutas de usuario por otro camino.
-fn resolve_user_path(path_ptr: u64, path_len: u64) -> Result<String, i64> {
-    let raw = user_str(path_ptr, path_len)?;
-    // `abs_path` va **dentro** de `with_current` para no clonar el cwd. Era
-    // una reserva de montón por cada llamada con ruta, y en soso una reserva
-    // cuesta ~243 000 ciclos porque el asignador audita su tabla entera
-    // (N-013). Sólo lee `p.cwd`, así que no alarga la sección crítica más que
-    // lo que ya duraba el clon.
-    super::with_current(|p| {
-        if p.montajes.is_empty() {
-            return super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw);
-        }
-        let virtual_ = super::path::abs_path_raiz("", &p.cwd, &raw)?;
-        if let Some(real) = super::path::en_volumen(&p.montajes, &virtual_) {
-            return Ok(real);
-        }
-        super::path::abs_path_raiz(&p.raiz, &p.cwd, &raw)
-    })
+fn resolve_user_path(path_ptr:u64,path_len:u64)->Result<String,i64>{
+    resolve_user_path_mode(path_ptr,path_len,true,false)
+}
+fn resolve_user_path_mode(path_ptr:u64,path_len:u64,follow:bool,missing:bool)->Result<String,i64>{
+    let raw=user_str(path_ptr,path_len)?;
+    let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
+    let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,&raw,follow,missing)?;
+    if let Some(real)=super::path::en_volumen(&montajes,&v){return Ok(real)}
+    super::path::abs_path_raiz(&raiz,"/",&v)
 }
 
 /// Separa una ruta absoluta en (inode del padre, nombre final).
@@ -1712,7 +1704,12 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
-    let path = resolve_user_path(path_ptr, path_len)?;
+    // Native Soso O_WRONLY historically creates a missing file on the
+    // unlayered filesystem, even without O_CREAT (init, sosh, legacy tools).
+    // Only the final component may be absent; layered creation policy is
+    // still enforced below, after following links and selecting the mount.
+    let allow_missing = flags & (abi::O_WRONLY | abi::O_CREAT) != 0;
+    let path = resolve_user_path_mode(path_ptr,path_len,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
     // Capas (C2): con escritura se hace copy-up antes de tocar nada y se
     // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
     // `/models` no lleva raíz ni capas (excepción C0) y cae en la vía normal.
@@ -2054,7 +2051,7 @@ fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
 }
 
 fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let path = resolve_user_path_mode(path_ptr,path_len,false,true)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -2075,7 +2072,7 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
 }
 
 fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let path = resolve_user_path_mode(path_ptr,path_len,false,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -2095,17 +2092,9 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
     // El cwd se guarda en forma **virtual** (lo que devuelve `getcwd` dentro
     // de un contenedor); se comprueba en la real.
-    let (virtual_, real) = super::with_current(|p| {
-        let v = super::path::abs_path(&p.cwd, &raw)?;
-        let r = if p.raiz.is_empty() {
-            None
-        } else if let Some(real) = super::path::en_volumen(&p.montajes, &v) {
-            Some(real)
-        } else {
-            Some(super::path::abs_path_raiz(&p.raiz, "/", &v)?)
-        };
-        Ok::<_, i64>((v, r))
-    })?;
+    let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
+    let virtual_=super::path::follow_links(&raiz,&capas,&montajes,&cwd,&raw,true,false)?;
+    let real=Some(if let Some(r)=super::path::en_volumen(&montajes,&virtual_){r}else{super::path::abs_path_raiz(&raiz,"/",&virtual_)?});
     let real_ref = real.as_deref().unwrap_or(&virtual_);
     let real_ref = resolver_visible(real_ref)?;
     let ino = with_vfs(|| crate::vfs::resolve(&real_ref))?;
@@ -4373,8 +4362,8 @@ fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {
 }
 
 fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<u64, i64> {
-    let old_real = resolve_user_path(old_ptr, old_len)?;
-    let new_real = resolve_user_path(new_ptr, new_len)?;
+    let old_real = resolve_user_path_mode(old_ptr,old_len,false,false)?;
+    let new_real = resolve_user_path_mode(new_ptr,new_len,false,true)?;
     puede_escribir(&old_real)?;
     puede_escribir(&new_real)?;
     if raiz_de_montaje(&old_real) != raiz_de_montaje(&new_real) { return Err(-abi::EINVAL); }
