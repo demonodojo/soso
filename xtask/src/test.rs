@@ -5161,7 +5161,7 @@ fn ssh_probe_carga(key: &Path, ssh_port: u16) -> Result<(), String> {
         "carga/c-ajeno-compilado-y-enlazado ok",
         "carga/c-ajeno-escribe-en-memoria-del-llamante ok",
         "carga/copia-intacta-arranca ok",
-        "carga/un-et-dyn-no-arranca ok",
+        "carga/un-et-rel-no-arranca ok",
     ] {
         if !salida.contains(esperado) {
             return Err(format!("falta el caso «{esperado}»: {salida:?}"));

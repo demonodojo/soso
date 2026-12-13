@@ -63,7 +63,7 @@ def linked(library=False, missing=False):
         # call [rip+disp32], compare eax with 42, write message only on success.
         code = bytes.fromhex("ff15") + struct.pack("<i",0x1000-0x206)
         code += bytes.fromhex("83f82a7521")
-        code += bytes.fromhex("b802000000bf01000000488d35") + struct.pack("<i",0x300-(0x200+10+17))
+        code += bytes.fromhex("b802000000bf01000000488d35") + struct.pack("<i",0x300-(0x200+11+17))
         code += bytes.fromhex("ba070000004531d20f0531c031ff0f05")
         code += bytes.fromhex("31c0bf010000000f050f0b")
         data[0x200:0x200+len(code)] = code

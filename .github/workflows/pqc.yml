@@ -1,0 +1,60 @@
+name: Sal PQC experimental
+on:
+  pull_request:
+    paths:
+      - 'user/sal/soso-crypto.sal'
+      - 'tests/sal/probar.py'
+      - '.github/workflows/pqc.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pqc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: demonodojo/sal
+          ref: 6a4b4031b8568e6cc9f3c20f7b965b7e72d12375
+          path: target/pqc-sal-source
+          persist-credentials: false
+      - name: Toolchain and dependencies
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk clang zstd
+      - name: Move Sal outside Soso Cargo workspace
+        run: mv target/pqc-sal-source "$RUNNER_TEMP/pqc-sal-source"
+      - name: Build experimental SDK
+        run: SOSO_SAL_SOURCE="$RUNNER_TEMP/pqc-sal-source" cargo xtask sal-build --cross-only
+      - name: Cross compile cryptographic tests
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          source="$RUNNER_TEMP/pqc-sal-source"
+          sal_target=$(cargo metadata --format-version 1 --manifest-path "$source/Cargo.toml" --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          export SAL_SDK="$root/target/sal/sdk"
+          export SAL_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          cd "$source"
+          cp "$root/user/sal/soso-crypto.sal" ./soso-crypto.sal
+          "$sal_target/release/sal" build soso-crypto.sal --target soso -o "$root/target/sal/soso-crypto"
+          for test in test_sha3 test_ml_kem test_ml_dsa; do
+            "$sal_target/release/sal" build "tests/sal/$test.sal" --target soso -o "$root/target/sal/$test"
+          done
+      - name: Prepare QEMU guest
+        run: |
+          cargo xtask build
+          cargo xtask mkfs
+          (cd user && cargo build --release -p sal-runtime --example sonda)
+          cargo build --release -p mkfs-soso
+      - name: Run vectors on Soso
+        run: SOSO_PQC_ONLY=1 python3 tests/sal/probar.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pqc-qemu-log
+          path: target/sal/test/serial.log
+          if-no-files-found: warn
