@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2483,6 +2483,7 @@ rm /lib/ld-soso-test.so
 /tmp/pie-aslr
 /tmp/pie-aslr
 /tmp/pie-linux-static && echo LINUX_STATIC_PASS
+/tmp/pie-linux-writev && echo LINUX_WRITEV_PASS
 /tmp/pie-linux-invalid || echo LINUX_INVALID_REJECT
 /tmp/pie-linux-interp || echo LINUX_INTERP_MISSING
 cp /tmp/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
@@ -2496,7 +2497,7 @@ rm /lib64/ld-linux-x86-64.so.2
 /tmp/pie-tls-bad || echo TLS_BAD_REJECT
 /tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
             Duration::from_secs(180))?;
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
