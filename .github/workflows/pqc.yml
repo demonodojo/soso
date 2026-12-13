@@ -47,6 +47,7 @@ jobs:
       - name: Prepare QEMU guest
         run: |
           cargo xtask build
+          cargo xtask mkfs
           (cd user && cargo build --release -p sal-runtime --example sonda)
           cargo build --release -p mkfs-soso
       - name: Run vectors on Soso
