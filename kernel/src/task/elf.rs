@@ -1,5 +1,5 @@
 //! Carga de ELF64 nativos ET_EXEC y PIE autocontenidos ET_DYN.
-//! El intérprete dinámico y las dependencias externas quedan fuera de esta fase.
+//! Enlace nativo inicial de dependencias mediante DT_NEEDED; PT_INTERP queda pendiente.
 
 use super::addrspace::{AddrSpace, UserProt, BRK_MAX, USER_BASE};
 use crate::mm;
@@ -257,6 +257,11 @@ pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static 
     }
 
     let relocations = relative_relocations(&elf, data, bias, &loads)?;
+    map_image(space, data, &elf, bias, entry, relocations)
+}
+
+fn map_image(space: &AddrSpace, data: &[u8], elf: &ElfFile<'_>, bias: u64,
+    entry: u64, relocations: alloc::vec::Vec<(u64,u64)>) -> Result<(u64,u64,u64), &'static str> {
     let mut page_prot = BTreeMap::new();
     for ph in elf.program_iter() {
         let ty = ph.get_type()?;
@@ -278,6 +283,7 @@ pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static 
     }
     for prot in page_prot.values() {
         if *prot == UserProt::Rwx {
+            if bias != 0 { return Err("PIE/DSO W+X"); }
             crate::klogln!("elf: página W+X compartida entre segmentos PT_LOAD (transición W^X)");
             break;
         }
@@ -410,3 +416,6 @@ pub fn load_lazy(
     }
     Ok((entry, brk.next_multiple_of(4096), tls_base))
 }
+
+mod dynamic;
+pub use dynamic::load_linked;
