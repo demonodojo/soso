@@ -364,3 +364,44 @@ def aslr_fixture():
     return data
 
 (out/"pie-aslr").write_bytes(aslr_fixture())
+
+# L1: genuine Linux syscall numbers and process-entry stack, no Soso CRT.
+def linux_static():
+    data=fixture("ok")
+    data[7]=3 # ELFOSABI_LINUX (explicit opt-in)
+    struct.pack_into("<H",data,16,2)
+    struct.pack_into("<Q",data,24,0x400200)
+    struct.pack_into("<H",data,56,2)
+    for i in range(2):
+        struct.pack_into("<Q",data,64+i*56+16,0x400000+i*4096)
+        struct.pack_into("<Q",data,64+i*56+24,0x400000+i*4096)
+    code=bytearray()
+    fixes=[]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def imm(op,n):emit(op);code.extend(struct.pack("<I",n))
+    def fail(op):emit(op);fixes.append(len(code));code.extend(bytes(4))
+    # argc >= 1, argv[0] nonempty, 16-byte aligned rsp.
+    emit("488b04244885c0");fail("0f84")
+    emit("488b442408803800");fail("0f84")
+    emit("4889e083e00f");fail("0f85")
+    # Linux getpid (39), unknown syscall (-ENOSYS), and rt_sigprocmask
+    # (14) must not enter native HALT. It is intentionally unsupported.
+    imm("b8",39);emit("0f054885c0");fail("0f8e")
+    for nr in (999,14):
+        imm("b8",nr);emit("31ff31f631d24531d20f054883f8da");fail("0f85")
+    # Linux write(1, message, 9); Linux exit_group(0).
+    imm("b8",1);imm("bf",1);emit("488d35")
+    code.extend(struct.pack("<i",0x600-(0x200+len(code)+4)))
+    imm("ba",9);emit("0f054883f809");fail("0f85")
+    imm("b8",231);emit("31ff0f050f0b")
+    end=len(code)
+    imm("b8",60);imm("bf",1);emit("0f050f0b")
+    for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
+    data[0x200:0x200+len(code)]=code
+    data[0x600:0x609]=b"LINUX_OK\n"
+    return data
+
+(out/"pie-linux-static").write_bytes(linux_static())
+bad_linux=fixture("ok")
+bad_linux[7]=3
+(out/"pie-linux-invalid").write_bytes(bad_linux)
