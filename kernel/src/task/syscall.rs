@@ -706,6 +706,7 @@ pub fn fs_errno(e: FsError) -> i64 {
         FsError::NoSpace => abi::ENOSPC,
         FsError::Exists => abi::EEXIST,
         FsError::DirNotEmpty => abi::ENOTEMPTY,
+        FsError::SymlinkLoop => 40, // ELOOP
         _ => abi::EIO,
     }
 }
