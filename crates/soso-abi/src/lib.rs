@@ -1118,6 +1118,8 @@ pub const ETIMEDOUT: i64 = 110;
 pub const EBADF: i64 = 9;
 pub const ECHILD: i64 = 10;
 pub const ENOMEM: i64 = 12;
+/// Permission denied (Linux errno 13).
+pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
 pub const ENOTDIR: i64 = 20;
