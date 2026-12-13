@@ -405,3 +405,42 @@ def linux_static():
 bad_linux=fixture("ok")
 bad_linux[7]=3
 (out/"pie-linux-invalid").write_bytes(bad_linux)
+
+# L2: synthetic Linux interpreter validates AT_BASE and AT_ENTRY, then jumps
+# to the application. This is a bootstrap test, not a real musl acceptance.
+def linux_interp_app():
+    data=linux_static()
+    name=b"/lib/ld-musl-x86_64.so.1\0"
+    data[0x680:0x680+len(name)]=name
+    struct.pack_into("<H",data,56,3)
+    struct.pack_into("<IIQQQQQQ",data,64+2*56,3,4,0x680,0x400680,0x400680,len(name),len(name),1)
+    return data
+
+def linux_interp_stub():
+    data=fixture("ok")
+    struct.pack_into("<H",data,56,2)
+    # Walk argc, argv, envp, then auxv. Extract AT_ENTRY and AT_BASE.
+    code=bytearray()
+    labels={}
+    jumps=[]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def label(n):labels[n]=len(code)
+    def jump(op,n):emit(op);jumps.append((len(code),n));code.extend(bytes(4))
+    emit("488b0424488d74c410") # rsi = envp
+    label("env");emit("48ad4885c0");jump("0f85","env")
+    emit("4531c04531c9")
+    label("aux");emit("48ad4885c0");jump("0f84","done")
+    emit("488b164883c6084883f809");jump("0f85","base")
+    emit("4989d0")
+    label("base");emit("4883f807");jump("0f85","aux")
+    emit("4989d1");jump("e9","aux")
+    label("done");emit("4d85c0");jump("0f84","bad")
+    emit("4d85c9");jump("0f84","bad")
+    emit("41ffe0")
+    label("bad");emit("b83c000000bf010000000f050f0b")
+    for pos,n in jumps:struct.pack_into("<i",code,pos,labels[n]-pos-4)
+    data[0x200:0x200+len(code)]=code
+    return data
+
+(out/"pie-linux-interp").write_bytes(linux_interp_app())
+(out/"ld-musl-x86_64.so.1").write_bytes(linux_interp_stub())
