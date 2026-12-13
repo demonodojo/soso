@@ -1,0 +1,73 @@
+name: Release
+on:
+  workflow_run:
+    workflows: [check]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: soso-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Check release eligibility
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Never publish an obsolete main commit after a newer push.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$head" != "$(git rev-parse HEAD)" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - name: Install toolchain
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - name: Install build dependencies
+        if: steps.version.outputs.publish == 'true'
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk clang zstd
+      - name: OCI tests
+        if: steps.version.outputs.publish == 'true'
+        run: python3 scripts/test-socker-oci-import.py -v
+      - name: Build Sal
+        if: steps.version.outputs.publish == 'true'
+        run: cargo xtask sal-build
+      - name: Build OTA artifacts
+        if: steps.version.outputs.publish == 'true'
+        run: cargo xtask release
+      - name: Publish release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="target/release-soso/v$VERSION"
+          sha=$(git rev-parse HEAD)
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [ "$head" = "$sha" ] || { echo "main advanced; skipping obsolete build"; exit 0; }
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$sha" --title "soso $VERSION" --notes-file "$dir/NOTES.md" "$dir/manifest.txt" "$dir/rootfs.pack" "$dir/kernel-x86_64"
