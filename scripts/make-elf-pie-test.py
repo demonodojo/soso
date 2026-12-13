@@ -140,3 +140,49 @@ def versioned(library, mismatch=False, malformed=False):
 (out / "pie-bad-version").write_bytes(versioned(False, malformed=True))
 (out / "libpie-versioned.so").write_bytes(versioned(True))
 (out / "libpie-wrong-version.so").write_bytes(versioned(True, mismatch=True))
+
+# Native lifecycle ABI: RDX/RCX point to zero-terminated init/fini vectors.
+# This freestanding entry exercises them without depending on the host CRT.
+def lifecycle_fixture(library=False, bad=False):
+    data = linked(library=library)
+    tags = []
+    pos = 0x1010
+    while True:
+        tag,val = struct.unpack_from("<QQ",data,pos)
+        if not tag:
+            break
+        tags.append((tag,val))
+        pos += 16
+    # Each callback writes a distinct marker to stdout.
+    def callback(at, marker):
+        msg = at + 32
+        code = bytes.fromhex("b802000000bf01000000488d35")
+        code += struct.pack("<i",msg-(at+17))
+        code += bytes.fromhex("ba") + struct.pack("<I",len(marker))
+        code += bytes.fromhex("4531d20f05c3")
+        data[at:at+len(code)] = code
+        data[msg:msg+len(marker)] = marker
+    callback(0x500,b"LIB_INIT\n" if library else b"APP_INIT\n")
+    callback(0x580,b"LIB_FINI\n" if library else b"APP_FINI\n")
+    tags += [(12,0x1000 if bad else 0x500),(13,0x580),(0,0)]
+    for i,(tag,val) in enumerate(tags):
+        struct.pack_into("<QQ",data,0x1010+i*16,tag,val)
+    struct.pack_into("<QQ",data,64+2*56+32,len(tags)*16,len(tags)*16)
+    if not library:
+        struct.pack_into("<Q",data,24,0x400)
+        # save init/fini vectors in callee-saved registers, walk both.
+        # call helper (0x440) with r12 = vector; helper preserves r13.
+        code = bytes.fromhex("4989d44989cd")
+        code += b"\xe8"+struct.pack("<i",0x440-(0x400+len(code)+5))
+        code += bytes.fromhex("4d89ec")
+        code += b"\xe8"+struct.pack("<i",0x440-(0x400+len(code)+5))
+        code += bytes.fromhex("31c031ff0f050f0b")
+        data[0x400:0x400+len(code)] = code
+        # helper: align stack, load callback, call, increment, repeat.
+        helper = bytes.fromhex("4883ec08498b04244885c07408ffd04983c408ebef4883c408c3")
+        data[0x440:0x440+len(helper)] = helper
+    return data
+
+(out / "pie-lifecycle").write_bytes(lifecycle_fixture())
+(out / "pie-bad-lifecycle").write_bytes(lifecycle_fixture(bad=True))
+(out / "libpie-lifecycle.so").write_bytes(lifecycle_fixture(library=True))
