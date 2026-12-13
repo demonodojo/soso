@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2435,7 +2435,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("libpie-test.so"))
             .arg("soso@localhost:/tmp/libpie-test.so");
         cliente_ssh(c, "scp DSO", Duration::from_secs(60))?;
-        for name in ["libpie-gnu.so", "libpie-bad-gnu.so", "libpie-relro.so", "libpie-unsealed.so", "libpie-versioned.so", "libpie-wrong-version.so", "libpie-lifecycle.so", "ld-soso-test.so"] {
+        for name in ["libpie-gnu.so", "libpie-bad-gnu.so", "libpie-relro.so", "libpie-unsealed.so", "libpie-versioned.so", "libpie-wrong-version.so", "libpie-lifecycle.so", "ld-soso-test.so", "ld-musl-x86_64.so.1"] {
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(name))
                 .arg(format!("soso@localhost:/tmp/{name}"));
@@ -2484,16 +2484,20 @@ rm /lib/ld-soso-test.so
 /tmp/pie-aslr
 /tmp/pie-linux-static && echo LINUX_STATIC_PASS
 /tmp/pie-linux-invalid || echo LINUX_INVALID_REJECT
+/tmp/pie-linux-interp || echo LINUX_INTERP_MISSING
+cp /tmp/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
+/tmp/pie-linux-interp && echo LINUX_INTERP_PASS
+rm /lib/ld-musl-x86_64.so.1
 /tmp/pie-tls && echo TLS_THREAD_PASS
 /tmp/pie-tls-bad || echo TLS_BAD_REJECT
 /tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
             Duration::from_secs(180))?;
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }
         }
-        if out.lines().filter(|line|line.trim()=="LINUX_OK").count()!=1 {
+        if out.lines().filter(|line|line.trim()=="LINUX_OK").count()!=2 {
             return Err(format!("Linux ABI fixture failed: {out}"));
         }
         let bases: Vec<u64> = out.lines().filter_map(|line| {
