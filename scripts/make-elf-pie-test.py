@@ -186,3 +186,51 @@ def lifecycle_fixture(library=False, bad=False):
 (out / "pie-lifecycle").write_bytes(lifecycle_fixture())
 (out / "pie-bad-lifecycle").write_bytes(lifecycle_fixture(bad=True))
 (out / "libpie-lifecycle.so").write_bytes(lifecycle_fixture(library=True))
+
+# PT_INTERP startup: the native loader receives app entry in RDX and
+# metadata in RCX. It checks the metadata, relocates the fixture's pointer,
+# then jumps to the app (not a kernel-side relocation).
+def interpreted(path=b"/lib/ld-soso-test.so\0", malformed=False):
+    data = fixture("ok")
+    struct.pack_into("<H",data,56,4)
+    data[0x380:0x380+len(path)] = path
+    struct.pack_into("<IIQQQQQQ",data,64+3*56,3,4,0x380,0x380,0x380,len(path),len(path),1)
+    if malformed:
+        struct.pack_into("<H",data,56,5)
+        data[64+4*56:64+5*56] = data[64+3*56:64+4*56]
+    return data
+
+def native_loader():
+    data = bytearray(0x1000)
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    struct.pack_into("<16sHHIQQQIHHHHHH",data,0,ident,3,62,1,0x200,64,0,0,64,56,1,0,0,0)
+    struct.pack_into("<IIQQQQQQ",data,64,1,5,0,0,0,0x1000,0x1000,4096)
+    # cmp [rcx], magic; cmp [rcx+16],rdx; verify unrelocated app pointer.
+    code = bytes.fromhex("48b8") + struct.pack("<Q",0x534f534f494e5450)
+    code += bytes.fromhex("483901")
+    branches = []
+    def reject_if(op):
+        branches.append(len(code)+1)
+        return op+b"\0"
+    code += reject_if(b"\x75")
+    code += bytes.fromhex("48395110")
+    code += reject_if(b"\x75")
+    # rax = app bias; require zero pointer before relocation; patch pointer.
+    code += bytes.fromhex("488b41384883b80010000000")
+    code += reject_if(b"\x75")
+    code += bytes.fromhex("4c8d80000300004c898000100000")
+    # Jump to app, clearing lifecycle registers (native CRT contract).
+    code += bytes.fromhex("4989d031d231c941ffe0")
+    failure = len(code)
+    code += bytes.fromhex("31c0bf010000000f050f0b")
+    code = bytearray(code)
+    for pos in branches:
+        code[pos] = failure-(pos+1)
+    data[0x200:0x200+len(code)] = code
+    return data
+
+(out/"ld-soso-test.so").write_bytes(native_loader())
+(out/"pie-interp").write_bytes(interpreted())
+(out/"pie-interp-missing").write_bytes(interpreted(b"/lib/ld-soso-missing.so\0"))
+(out/"pie-interp-linux").write_bytes(interpreted(b"/lib64/ld-linux-x86-64.so.2\0"))
+(out/"pie-interp-duplicate").write_bytes(interpreted(malformed=True))
