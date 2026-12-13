@@ -233,7 +233,10 @@ pub fn tls_init() {
         // Byte bajo a cero: un desbordamiento por cadena no puede copiar el
         // canario entero con un `strcpy`.
         (*p).canario = canario & !0xff;
-        sys::set_tls(p as u64);
+        if sys::set_tls(p as u64) < 0 {
+            // The linked ELF loader already installed a per-thread TCB.
+            core::arch::asm!("mov fs:[0x28], {}", in(reg) canario & !0xff, options(nostack, preserves_flags));
+        }
     }
 }
 
