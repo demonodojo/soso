@@ -230,6 +230,8 @@ const _: () = {
 /// Descriptores de fichero.
 pub enum Fd {
     Tty,
+    /// Linux-only virtual files. Duplicated descriptors share their cursor.
+    Virtual { kind:u8, acc:u8, data:alloc::sync::Arc<[u8]>, pos:alloc::sync::Arc<spin::Mutex<usize>> },
     /// Fichero pequeño. El contenido vive en [`fcache`], no aquí: así dos
     /// descriptores del mismo inodo se ven entre sí (N-001).
     File { inode: u64, pos: usize },
