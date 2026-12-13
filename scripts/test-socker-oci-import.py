@@ -74,6 +74,22 @@ class ImportTests(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.assertFalse((self.base / "escape").exists())
 
+    def test_linux_opt_in_marks_elf(self):
+        elf = bytearray(64)
+        elf[:7] = b"\x7fELF\x02\x01\x01"
+        elf[16:20] = b"\x02\x00\x3e\x00"
+        self.image([tar({"bin/echo": bytes(elf), "data": b"unchanged"})], os="linux")
+        oci.convert(self.layout, self.dest, allow_linux=True)
+        elf[7] = 3
+        self.assertEqual((self.dest / "rootfs/bin/echo").read_bytes(), bytes(elf))
+        self.assertEqual((self.dest / "rootfs/data").read_bytes(), b"unchanged")
+
+    def test_linux_invalid_entrypoint(self):
+        self.image([tar({"bin/echo": b"#!/bin/sh"})], os="linux")
+        with self.assertRaises(ValueError):
+            oci.convert(self.layout, self.dest, allow_linux=True)
+        self.assertFalse(self.dest.exists())
+
     def test_linux_rejected(self):
         self.image([], os="linux")
         with self.assertRaises(ValueError):
