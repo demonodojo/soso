@@ -331,7 +331,9 @@ fn relocations(objects: &[Object], obj: &Object, layout: &super::tls::Layout) ->
 pub fn load_linked<F>(space: &AddrSpace, data: &[u8], mut fetch: F) -> Result<(u64,u64,u64,u64,u64), &'static str>
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     if !is_pie(data) { return load(space,data).map(|(e,b,t)| (e,b,t,0,0)); }
-    let base = super::aslr::choose(USER_BASE,0x1000_0000,SLOT,super::aslr::alignment(&ElfFile::new(data)?)?)?;
+    let header = ElfFile::new(data)?;
+    check_exec(&header)?;
+    let base = super::aslr::choose(USER_BASE,0x1000_0000,SLOT,super::aslr::alignment(&header)?)?;
     let main = Object::new(data.to_vec(), base)?;
     // Even a standalone PIE may contain RELRO; use the common mapper.
 
@@ -352,7 +354,9 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
             let bytes=fetch(&name)?;
             // Each dependency owns a disjoint 64 MiB arena.
             let start=0x1000_0000 + (objects.len() as u64-1)*2*SLOT;
-            let bias=super::aslr::choose(start,start+2*SLOT,SLOT,super::aslr::alignment(&ElfFile::new(&bytes)?)?)?;
+            let header=ElfFile::new(&bytes)?;
+            check_exec(&header)?;
+            let bias=super::aslr::choose(start,start+2*SLOT,SLOT,super::aslr::alignment(&header)?)?;
             objects.push(Object::new(bytes,bias)?);
             names.push(name);
             children.push(objects.len()-1);
@@ -513,6 +517,7 @@ impl RuntimeLibraries {
         if self.objects.len() >= RUNTIME_SLOTS { return Err("runtime library limit"); }
         let start=RUNTIME_BASE+SLOT*self.objects.len() as u64;
         let elf=ElfFile::new(&data)?;
+        check_exec(&elf)?;
         let align=super::aslr::alignment(&elf)?;
         let span=elf.program_iter().filter(|p|p.get_type()==Ok(Type::Load))
             .map(|p|p.virtual_addr().checked_add(p.mem_size()).ok_or("runtime span overflow"))
