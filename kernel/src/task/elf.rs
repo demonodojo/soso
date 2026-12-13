@@ -97,6 +97,10 @@ fn entry_in_exec_load(entry: u64, loads: &[LoadPh]) -> bool {
 }
 
 fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
+    check_exec_mode(elf, false)
+}
+
+fn check_exec_mode(elf: &ElfFile<'_>, interpreted: bool) -> Result<u64, &'static str> {
     if elf.header.pt1.magic != header::MAGIC {
         return Err("bad magic number");
     }
@@ -122,7 +126,7 @@ fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
         return Err("program header table out of range");
     }
     for ph in elf.program_iter() {
-        if ph.get_type()? == Type::Interp {
+        if ph.get_type()? == Type::Interp && !interpreted {
             return Err("PT_INTERP aún no soportado");
         }
         // El PIE inicial es autocontenido: sólo admite R_X86_64_RELATIVE.
@@ -135,7 +139,7 @@ fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
                 return Err("alineación PIE no soportada");
             }
         }
-        if bias == 0 && ph.get_type()? == Type::Dynamic {
+        if bias == 0 && ph.get_type()? == Type::Dynamic && !interpreted {
             return Err("PT_DYNAMIC en ET_EXEC aún no soportado");
         }
     }
@@ -425,3 +429,5 @@ pub fn load_lazy(
 
 mod dynamic;
 pub use dynamic::load_linked;
+mod interp;
+pub use interp::{has_interp, load_interpreted};
