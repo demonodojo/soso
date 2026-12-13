@@ -49,7 +49,7 @@ impl Object {
                 match tag {
                     0 => { end = true; break; }
                     1 => { if needed.len() >= MAX_OBJECTS { return Err("demasiadas dependencias"); } needed.push(val); }
-                    2..=11 | 14 | 20 | 21 | 23 | 24 | 0x6ffffef5 | 0x6ffffff9 => {
+                    2..=11 | 14 | 20 | 21 | 23 | 24 | 0x6ffffef5 | 0x6ffffff9 | 0x6ffffff0 | 0x6ffffffc | 0x6ffffffd | 0x6ffffffe | 0x6fffffff => {
                         if tags.insert(tag,val).is_some() { return Err("tag duplicado"); }
                     }
                     30 if val & !8 == 0 => {},
@@ -63,6 +63,7 @@ impl Object {
         if object.tags.contains_key(&6) {
             object.symbol_count = Some(object.compute_count()?);
         }
+        object.validate_versions()?;
         Ok(object)
     }
 
@@ -143,6 +144,85 @@ impl Object {
             u16::from_le_bytes([s[6],s[7]]), read_u64(s,8)?))
     }
 
+
+    fn version_index(&self, index: u64) -> Result<u16, &'static str> {
+        if let Some(&addr) = self.tags.get(&0x6ffffff0) {
+            let at = addr.checked_add(index.checked_mul(2).ok_or("versym overflow")?).ok_or("versym overflow")?;
+            let s = self.at(at,2)?;
+            Ok(u16::from_le_bytes([s[0],s[1]]))
+        } else { Ok(1) }
+    }
+
+    // ELF version indices are local to each object; compare version names,
+    // never the numerical indices of different objects.
+    fn versions(&self, definitions: bool) -> Result<BTreeMap<u16, &str>, &'static str> {
+        let (base_tag,count_tag) = if definitions {(0x6ffffffc,0x6ffffffd)} else {(0x6ffffffe,0x6fffffff)};
+        let mut out = BTreeMap::new();
+        let (mut addr,count) = match (self.tags.get(&base_tag),self.tags.get(&count_tag)) {
+            (None,None) => return Ok(out),
+            (Some(&a),Some(&n)) if n > 0 && n <= 1024 => (a,n),
+            _ => return Err("version table invalid"),
+        };
+        for i in 0..count {
+            let h = self.at(addr,if definitions {20} else {16})?;
+            let half = |off: usize| u16::from_le_bytes([h[off],h[off+1]]);
+            if half(0) != 1 { return Err("version format"); }
+            let n = half(if definitions {6} else {2});
+            if n == 0 || n > 1024 { return Err("version aux count"); }
+            let aux_offset = word(h,if definitions {12} else {8})?;
+            if aux_offset < if definitions {20} else {16} { return Err("version aux offset"); }
+            let mut aux = addr.checked_add(u64::from(aux_offset)).ok_or("version overflow")?;
+            for j in 0..n {
+                let a = self.at(aux,if definitions {8} else {16})?;
+                let (index,name,next) = if definitions {
+                    (half(4)&0x7fff,word(a,0)?,word(a,4)?)
+                } else {
+                    (u16::from_le_bytes([a[6],a[7]])&0x7fff,word(a,8)?,word(a,12)?)
+                };
+                if !definitions || j == 0 {
+                    let name = self.name(u64::from(name))?;
+                    if name.is_empty() || index == 0 || (!definitions && index < 2) ||
+                        out.insert(index,name).is_some() { return Err("version index invalid"); }
+                }
+                if j+1 < n {
+                    if next < if definitions {8} else {16} { return Err("version aux next"); }
+                    aux = aux.checked_add(u64::from(next)).ok_or("version overflow")?;
+                } else if next != 0 { return Err("version aux tail"); }
+            }
+            let next = word(h,if definitions {16} else {12})?;
+            if i+1 < count {
+                if next < if definitions {20} else {16} { return Err("version next"); }
+                addr = addr.checked_add(u64::from(next)).ok_or("version overflow")?;
+            } else if next != 0 { return Err("version tail"); }
+        }
+        Ok(out)
+    }
+
+    fn validate_versions(&self) -> Result<(), &'static str> {
+        let defs = self.versions(true)?;
+        let needs = self.versions(false)?;
+        if let Some(&addr) = self.tags.get(&0x6ffffff0) {
+            let count = self.count()?;
+            self.at(addr,count*2)?;
+            for i in 0..count {
+                let index = self.version_index(i)? & 0x7fff;
+                if index > 1 {
+                    let (_,_,_,section,_) = self.symbol(i)?;
+                    if !(if section == 0 {needs.contains_key(&index)} else {defs.contains_key(&index)}) {
+                        return Err("unknown symbol version");
+                    }
+                }
+            }
+        } else if !defs.is_empty() || !needs.is_empty() { return Err("DT_VERSYM missing"); }
+        Ok(())
+    }
+
+    fn symbol_version(&self, index: u64, defined: bool) -> Result<Option<&str>, &'static str> {
+        let id = self.version_index(index)? & 0x7fff;
+        if id <= 1 { return Ok(None); }
+        self.versions(defined)?.get(&id).copied().map(Some).ok_or("unknown symbol version")
+    }
+
     fn address(&self, value: u64) -> Result<u64, &'static str> {
         let addr = self.bias.checked_add(value).ok_or("símbolo desbordado")?;
         let elf = ElfFile::new(&self.data)?;
@@ -161,6 +241,7 @@ fn resolve(objects: &[Object], obj: &Object, index: u64) -> Result<u64, &'static
         if section >= 0xff00 { return Err("sección especial no soportada"); }
         return obj.address(value);
     }
+    let required = obj.symbol_version(index, section != 0)?;
     let mut weak = None;
     for candidate in objects {
         if !candidate.tags.contains_key(&6) { continue; }
@@ -168,6 +249,10 @@ fn resolve(objects: &[Object], obj: &Object, index: u64) -> Result<u64, &'static
             let (n, binding, visibility, sec, val) = candidate.symbol(i)?;
             if n != name || sec == 0 || visibility & 3 != 0 ||
                 !matches!(binding & 15, 0 | 1 | 2) { continue; }
+            let provided = candidate.symbol_version(i,true)?;
+            if let Some(required) = required {
+                if provided != Some(required) { continue; }
+            } else if candidate.version_index(i)? & 0x8000 != 0 { continue; }
             if sec >= 0xff00 { return Err("sección especial no soportada"); }
             match binding >> 4 {
                 1 => return candidate.address(val),
