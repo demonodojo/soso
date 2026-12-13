@@ -1,5 +1,5 @@
-//! Carga de ELFs estáticos (ET_EXEC, enlazados a USER_BASE) en un
-//! espacio de direcciones de proceso.
+//! Carga de ELF64 nativos ET_EXEC y PIE autocontenidos ET_DYN.
+//! El intérprete dinámico y las dependencias externas quedan fuera de esta fase.
 
 use super::addrspace::{AddrSpace, UserProt, BRK_MAX, USER_BASE};
 use crate::mm;
@@ -10,7 +10,7 @@ use xmas_elf::ElfFile;
 use xmas_elf::header;
 use xmas_elf::program::Type;
 
-/// ET_EXEC x86_64 con la tabla de program headers dentro de `elf.input`.
+/// ELF64 x86_64 con la tabla de program headers dentro de `elf.input`.
 /// No exige la tabla de secciones: en un ELF típico vive al final del fichero
 /// y `load_lazy` solo tiene los primeros 64 KiB.
 struct LoadPh {
@@ -51,7 +51,7 @@ fn check_load_ph(
     Ok(())
 }
 
-fn collect_load_phs(elf: &ElfFile<'_>, file_limit: u64) -> Result<alloc::vec::Vec<LoadPh>, &'static str> {
+fn collect_load_phs(elf: &ElfFile<'_>, file_limit: u64, bias: u64) -> Result<alloc::vec::Vec<LoadPh>, &'static str> {
     let mut out = alloc::vec::Vec::new();
     let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     for ph in elf.program_iter() {
@@ -59,7 +59,7 @@ fn collect_load_phs(elf: &ElfFile<'_>, file_limit: u64) -> Result<alloc::vec::Ve
         if ty != Type::Load && ty != Type::Tls {
             continue;
         }
-        let vaddr = ph.virtual_addr();
+        let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
         let memsz = ph.mem_size();
         let filesz = ph.file_size();
         let offset = ph.offset();
@@ -96,13 +96,15 @@ fn entry_in_exec_load(entry: u64, loads: &[LoadPh]) -> bool {
         .any(|p| p.exec && entry >= p.vaddr && entry < p.vaddr.saturating_add(p.memsz))
 }
 
-fn check_exec(elf: &ElfFile<'_>) -> Result<(), &'static str> {
+fn check_exec(elf: &ElfFile<'_>) -> Result<u64, &'static str> {
     if elf.header.pt1.magic != header::MAGIC {
         return Err("bad magic number");
     }
-    if elf.header.pt2.type_().as_type() != header::Type::Executable {
-        return Err("no es un ejecutable estático (ET_EXEC)");
-    }
+    let bias = match elf.header.pt2.type_().as_type() {
+        header::Type::Executable => 0,
+        header::Type::SharedObject => USER_BASE,
+        _ => return Err("tipo ELF no ejecutable"),
+    };
     if elf.header.pt2.machine().as_machine() != header::Machine::X86_64 {
         return Err("no es x86_64");
     }
@@ -113,7 +115,28 @@ fn check_exec(elf: &ElfFile<'_>) -> Result<(), &'static str> {
     if ph_end > elf.input.len() as u64 {
         return Err("program header table out of range");
     }
-    Ok(())
+    for ph in elf.program_iter() {
+        if ph.get_type()? == Type::Interp {
+            return Err("PT_INTERP aún no soportado");
+        }
+        // El PIE inicial es autocontenido: no hay resolución de DT_NEEDED
+        // ni relocaciones por el kernel. El crt0 debe ser PIC/autorreubicable.
+        if bias != 0 && ph.get_type()? == Type::Tls {
+            return Err("PT_TLS en PIE aún no soportado");
+        }
+        if bias != 0 && ph.get_type()? == Type::Load {
+            let align = ph.align();
+            if align > 1 && (!align.is_power_of_two() || bias % align != 0) {
+                return Err("alineación PIE no soportada");
+            }
+        }
+        // Sin tabla dinámica: no ejecutar silenciosamente un DSO que
+        // requiere relocaciones o bibliotecas que todavía no resolvemos.
+        if ph.get_type()? == Type::Dynamic {
+            return Err("PT_DYNAMIC aún no soportado");
+        }
+    }
+    Ok(bias)
 }
 
 fn ph_user_prot(write: bool, exec: bool) -> UserProt {
@@ -134,9 +157,9 @@ fn merge_page_prot(map: &mut BTreeMap<u64, UserProt>, page: u64, want: UserProt)
 /// Carga los segmentos PT_LOAD y PT_TLS. Devuelve (entry, brk, tls_base).
 pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static str> {
     let elf = ElfFile::new(data)?;
-    check_exec(&elf)?;
-    let loads = collect_load_phs(&elf, data.len() as u64)?;
-    let entry = elf.header.pt2.entry_point();
+    let bias = check_exec(&elf)?;
+    let loads = collect_load_phs(&elf, data.len() as u64, bias)?;
+    let entry = elf.header.pt2.entry_point().checked_add(bias).ok_or("entry ELF desbordada")?;
     if !entry_in_exec_load(entry, &loads) {
         return Err("entry fuera de segmentos cargados");
     }
@@ -147,7 +170,7 @@ pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static 
         if ty != Type::Load && ty != Type::Tls {
             continue;
         }
-        let vaddr = ph.virtual_addr();
+        let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
         let memsz = ph.mem_size();
         if memsz == 0 {
             continue;
@@ -174,7 +197,7 @@ pub fn load(space: &AddrSpace, data: &[u8]) -> Result<(u64, u64, u64), &'static 
         if ty != Type::Load && ty != Type::Tls {
             continue;
         }
-        let vaddr = ph.virtual_addr();
+        let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
         let memsz = ph.mem_size();
         let filesz = ph.file_size();
         let offset = ph.offset();
@@ -231,9 +254,9 @@ pub fn load_lazy(
     file_size: u64,
 ) -> Result<(u64, u64, u64), &'static str> {
     let elf = ElfFile::new(head)?;
-    check_exec(&elf)?;
-    let loads = collect_load_phs(&elf, file_size)?;
-    let entry = elf.header.pt2.entry_point();
+    let bias = check_exec(&elf)?;
+    let loads = collect_load_phs(&elf, file_size, bias)?;
+    let entry = elf.header.pt2.entry_point().checked_add(bias).ok_or("entry ELF desbordada")?;
     if !entry_in_exec_load(entry, &loads) {
         return Err("entry fuera de segmentos cargados");
     }
@@ -241,7 +264,7 @@ pub fn load_lazy(
     let mut tls_base = 0u64;
     for ph in elf.program_iter() {
         let ty = ph.get_type()?;
-        let vaddr = ph.virtual_addr();
+        let vaddr = ph.virtual_addr().checked_add(bias).ok_or("dirección ELF desbordada")?;
         let memsz = ph.mem_size();
         let filesz = ph.file_size();
         let offset = ph.offset();
