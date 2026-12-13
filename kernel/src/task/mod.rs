@@ -1955,25 +1955,34 @@ pub fn spawn_console_io_cwd(
         let mut head = alloc::vec![0u8; head_len];
         crate::vfs::read_file_range(ino, 0, head_len, &mut head)
             .map_err(crate::task::syscall::fs_errno)?;
-        let r = elf::load_lazy(&space, &head, ino, file_size).map_err(|e| {
-            crate::println!("spawn: elf inválido: {e}");
-            -abi::EINVAL
-        })?;
-        space.retener_elf(ino);
-        let (entry, brk, tls) = r;
-        for va in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(4096) {
-            space.ensure_mapped(va).ok_or(-abi::ENOMEM)?;
+        if elf::is_pie(&head) {
+            // Límite explícito hasta disponer de relocaciones sobre el mapa lazy.
+            if file_size > 16 * 1024 * 1024 {
+                return Err(-abi::EINVAL);
+            }
+            let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
+            spawn_into(&space, &data, argv)?
+        } else {
+            let r = elf::load_lazy(&space, &head, ino, file_size).map_err(|e| {
+                crate::println!("spawn: elf inválido: {e}");
+                -abi::EINVAL
+            })?;
+            space.retener_elf(ino);
+            let (entry, brk, tls) = r;
+            for va in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(4096) {
+                space.ensure_mapped(va).ok_or(-abi::ENOMEM)?;
+            }
+            let args_va = argv::write_stack(&space, argv).ok_or(-abi::ENOMEM)?;
+            let ctx = Context {
+                rip: entry,
+                rsp: args_va.0 - 16,
+                rflags: 0x202,
+                rdi: args_va.0,
+                rsi: args_va.1,
+                ..Context::default()
+            };
+            (ctx, brk, tls)
         }
-        let args_va = argv::write_stack(&space, argv).ok_or(-abi::ENOMEM)?;
-        let ctx = Context {
-            rip: entry,
-            rsp: args_va.0 - 16,
-            rflags: 0x202,
-            rdi: args_va.0,
-            rsi: args_va.1,
-            ..Context::default()
-        };
-        (ctx, brk, tls)
     } else {
         let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
         spawn_into(&space, &data, argv)?
