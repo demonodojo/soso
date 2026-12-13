@@ -590,13 +590,18 @@ fn volumen_cmd(args: &[&str]) -> Result<u8, String> {
 
 // The OCI converter transfers only regular files. Decode and validate the
 // manifest before creating real symlink inodes inside the installed root.
-fn instalar_enlaces(destino:&str)->Result<(),String>{
-    let manifest=format!("{destino}/socker-links.txt");
-    let Some(bytes)=leer(&manifest) else{return Ok(())};
+fn instalar_enlaces(destino:&str,duros:bool)->Result<(),String>{
+    let nombre=if duros{"socker-hardlinks.txt"}else{"socker-links.txt"};
+    let manifest=format!("{destino}/{nombre}");
+    let mut mst=abi::Stat::default();
+    let status=sys::lstat(&manifest,&mut mst);
+    if status==-abi::ENOENT{return Ok(())}
+    if status<0 || mst.file_type!=abi::FT_FILE || mst.size>16*1024*1024{return Err("invalid link manifest file".into())}
+    let bytes=leer(&manifest).ok_or("cannot read link manifest")?;
     if bytes.len()>16*1024*1024{return Err("link manifest too large".into())}
     let txt=core::str::from_utf8(&bytes).map_err(|_|"invalid link manifest")?;
     let mut lines=txt.lines();
-    if lines.next()!=Some("SOCKER-LINKS v1"){return Err("invalid link manifest version".into())}
+    if lines.next()!=Some(if duros{"SOCKER-HARDLINKS v1"}else{"SOCKER-LINKS v1"}){return Err("invalid link manifest version".into())}
     fn unhex(s:&str)->Result<String,String>{
         if s.len()%2!=0{return Err("invalid hex".into())}
         let mut b=Vec::new();
@@ -613,6 +618,7 @@ fn instalar_enlaces(destino:&str)->Result<(),String>{
         if p.is_empty() || p.len()>256 || t.is_empty() || t.len()>4096 || t.contains('\0') ||
            p.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) ||
            p=="models" || p.starts_with("models/") {return Err("unsafe link record".into())}
+        if duros && (t.len()>256 || t.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) || t=="models" || t.starts_with("models/")){return Err("unsafe hard link target".into())}
         if entries.insert(p,t).is_some(){return Err("duplicate link record".into())}
     }
     let root=format!("{destino}/rootfs");
@@ -633,9 +639,26 @@ fn instalar_enlaces(destino:&str)->Result<(),String>{
             return Err("link ancestor in manifest".into())
         }
     }
+    if duros {
+        for t in entries.values(){
+            let mut path=root.clone();
+            let mut comps=t.split('/').peekable();
+            while let Some(c)=comps.next(){
+                path.push('/');path.push_str(c);
+                let mut st=abi::Stat::default();
+                if sys::lstat(&path,&mut st)<0{return Err("missing hard link target".into())}
+                if comps.peek().is_some(){
+                    if st.file_type!=abi::FT_DIR{return Err("invalid hard link target parent".into())}
+                }else if st.file_type!=abi::FT_FILE || st.size>1024*1024{
+                    return Err("invalid hard link target".into())
+                }
+            }
+        }
+    }
     for (p,t) in entries{
         let path=format!("{root}/{p}");
-        if sys::symlink(&t,&path)<0{return Err(format!("cannot install link {p}"))}
+        let result=if duros{sys::link(&format!("{root}/{t}"),&path)}else{sys::symlink(&t,&path)};
+        if result<0{return Err(format!("cannot install link {p}"))}
     }
     if sys::unlink(&manifest)<0{return Err("cannot remove link manifest".into())}
     Ok(())
@@ -657,7 +680,7 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
                 return Err(format!("ya existe la imagen «{nombre}» ({destino})"));
             }
             mkdir_p(core_::DIR_IMAGENES)?;
-            if let Err(e)=copiar_arbol(fuente,&destino).and_then(|_|instalar_enlaces(&destino)){
+            if let Err(e)=copiar_arbol(fuente,&destino).and_then(|_|instalar_enlaces(&destino,true)).and_then(|_|instalar_enlaces(&destino,false)){
                 borrar_arbol(&destino);return Err(e)
             }
             println!("socker: imagen «{nombre}» instalada en {destino}");
