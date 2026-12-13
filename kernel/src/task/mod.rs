@@ -1974,7 +1974,7 @@ pub fn spawn_console_io_cwd(
         let mut head = alloc::vec![0u8; head_len];
         crate::vfs::read_file_range(ino, 0, head_len, &mut head)
             .map_err(crate::task::syscall::fs_errno)?;
-        if elf::is_pie(&head) {
+        if elf::is_pie(&head) || elf::has_interp(&head) {
             // Límite explícito hasta disponer de relocaciones sobre el mapa lazy.
             if file_size > 16 * 1024 * 1024 {
                 return Err(-abi::EINVAL);
@@ -2318,7 +2318,12 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
 fn spawn_into_linked<F>(space: &AddrSpace, data: &[u8], argv: &[String], fetch: F) -> Result<(Context, u64, u64), i64>
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     use soso_abi as abi;
-    let (entry, brk, tls_base, init, fini) = elf::load_linked(space, data, fetch).map_err(|e| {
+    let loaded = if elf::has_interp(data) {
+        elf::load_interpreted(space, data, fetch).map(|(entry, brk, app, meta)| (entry, brk, 0, app, meta))
+    } else {
+        elf::load_linked(space, data, fetch)
+    };
+    let (entry, brk, tls_base, init, fini) = loaded.map_err(|e| {
         crate::println!("spawn: elf inválido: {e}");
         -abi::EINVAL
     })?;
