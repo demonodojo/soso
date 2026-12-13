@@ -1974,13 +1974,15 @@ pub fn spawn_console_io_cwd(
         let mut head = alloc::vec![0u8; head_len];
         crate::vfs::read_file_range(ino, 0, head_len, &mut head)
             .map_err(crate::task::syscall::fs_errno)?;
-        if elf::is_pie(&head) || elf::has_interp(&head) {
+        if elf::linux::marked(&head) || elf::is_pie(&head) || elf::has_interp(&head) {
             // Límite explícito hasta disponer de relocaciones sobre el mapa lazy.
             if file_size > 16 * 1024 * 1024 {
                 return Err(-abi::EINVAL);
             }
             let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
-            spawn_into_linked(&space, &data, argv, &fetch_library)?
+            if elf::linux::marked(&data) {
+                elf::linux::spawn(&space,&data,argv,&env_block).map_err(|_|-abi::EINVAL)?
+            } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
         } else {
             let r = elf::load_lazy(&space, &head, ino, file_size).map_err(|e| {
                 crate::println!("spawn: elf inválido: {e}");
@@ -2004,7 +2006,9 @@ pub fn spawn_console_io_cwd(
         }
     } else {
         let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
-        spawn_into_linked(&space, &data, argv, &fetch_library)?
+        if elf::linux::marked(&data) {
+            elf::linux::spawn(&space,&data,argv,&env_block).map_err(|_|-abi::EINVAL)?
+        } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     // Identidad en el contenedor (C1). Sin raíz nueva se hereda entera,
