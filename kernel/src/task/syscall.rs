@@ -5179,6 +5179,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
         39 | 186 => Ok(super::current_vista()),
+        59 => linux_execve(a,b,c),
         60 => super::exit_current(a as u8),
         74 => sys_fsync(a),
         77 => sys_ftruncate(a,b),
@@ -5194,6 +5195,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
         102 | 104 | 107 | 108 => Ok(0), // single-user root identity
+        110 => {let parent=super::with_current(|p|p.parent);Ok(super::pid_para_llamante(parent))},
         158 if a==0x1002 => sys_set_tls(b),
         158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
         202 => sys_linux_futex(f,a,b,c,d),
@@ -5412,4 +5414,35 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
         });
         Ok(base)
     })
+}
+
+// Linux execve vectors are arrays of 64-bit user pointers, not Soso's
+// serialized spawn argv. Bound both the pointer count and total bytes.
+fn linux_exec_vector(ptr:u64,total:&mut usize)->Result<alloc::vec::Vec<String>,i64>{
+    let mut out=alloc::vec::Vec::new();
+    if ptr==0{return Ok(out)}
+    for i in 0..256u64{
+        let at=ptr.checked_add(i*8).ok_or(-abi::EFAULT)?;
+        let bytes=user_slice(at,8)?;
+        let address=u64::from_le_bytes(bytes[..].try_into().unwrap());
+        if address==0{return Ok(out)}
+        let value=user_str(address,user_cstr_len(address)?)?;
+        *total=total.checked_add(value.len()+1).ok_or(-abi::EINVAL)?;
+        if *total>48*1024{return Err(-abi::EINVAL)}
+        out.push(value);
+    }
+    Err(-abi::EINVAL)
+}
+
+fn linux_execve(path:u64,argv:u64,envp:u64)->Result<u64,i64>{
+    let len=user_cstr_len(path)?;
+    if len==0{return Err(-abi::ENOENT)}
+    let name=user_str(path,len)?;
+    let real=resolver_visible(&resolve_user_path(path,len)?)?;
+    let mut total=0usize;
+    let args=linux_exec_vector(argv,&mut total)?;
+    let vars=linux_exec_vector(envp,&mut total)?;
+    if vars.iter().any(|v|!v.contains('=') || v.contains('\n')){return Err(-abi::EINVAL)}
+    let env=vars.join("\n");
+    super::linux_exec_current(&real,&name,&args,env)
 }
