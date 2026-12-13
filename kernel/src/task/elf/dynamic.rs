@@ -264,7 +264,7 @@ fn resolve(objects: &[Object], obj: &Object, index: u64) -> Result<u64, &'static
     weak.or_else(|| if info >> 4 == 2 { Some(0) } else { None }).ok_or("símbolo indefinido")
 }
 
-fn relocations(objects: &[Object], obj: &Object) -> Result<Vec<(u64,u64)>, &'static str> {
+fn relocations(objects: &[Object], obj: &Object, layout: &super::tls::Layout) -> Result<Vec<(u64,u64)>, &'static str> {
     let elf = ElfFile::new(&obj.data)?;
     let loads = collect_load_phs(&elf, obj.data.len() as u64, obj.bias)?;
     let mut tables = Vec::new();
@@ -290,6 +290,33 @@ fn relocations(objects: &[Object], obj: &Object) -> Result<Vec<(u64,u64)>, &'sta
             let index = info >> 32;
             let addend = read_u64(bytes,off+16)? as i64;
             let value = match info as u32 {
+                18 if index != 0 => {
+                    let (name, info, vis, sec, val) = obj.symbol(index)?;
+                    if info & 15 != 6 { return Err("TPOFF64 requires STT_TLS"); }
+                    let mut found = None;
+                    if sec != 0 && (info >> 4 == 0 || vis & 3 != 0) {
+                        let j = objects.iter().position(|o| core::ptr::eq(o,obj)).ok_or("TLS object")?;
+                        found = Some((j,val));
+                    } else {
+                        let required = obj.symbol_version(index,sec != 0)?;
+                        for (j,o) in objects.iter().enumerate() {
+                            if !o.tags.contains_key(&6) {continue}
+                            for k in 1..o.count()? {
+                                let (n,i,v,s,value)=o.symbol(k)?;
+                                if n==name && i&15==6 && i>>4==1 && v&3==0 && s!=0 && s<0xff00 &&
+                                    (if let Some(ver)=required {o.symbol_version(k,true)?==Some(ver)}
+                                     else {o.version_index(k)?&0x8000==0}) {
+                                    found=Some((j,value));break;
+                                }
+                            }
+                            if found.is_some(){break}
+                        }
+                    }
+                    let (j,v)=found.ok_or("TLS symbol unresolved")?;
+                    let m=layout.modules[j].as_ref().ok_or("TLS module absent")?;
+                    if v>=m.size {return Err("TLS symbol outside template")}
+                    Some(m.offset.checked_add(v as i64).and_then(|x|x.checked_add(addend)).ok_or("TLS offset overflow")? as u64)
+                }
                 8 if index == 0 => obj.bias.checked_add_signed(addend),
                 1 if index != 0 => resolve(objects,obj,index)?.checked_add_signed(addend),
                 6 | 7 if index != 0 && addend == 0 => Some(resolve(objects,obj,index)?),
@@ -333,7 +360,9 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     let entry = main_elf.header.pt2.entry_point().checked_add(USER_BASE).ok_or("entry desbordada")?;
     let loads = collect_load_phs(&main_elf, objects[0].data.len() as u64, USER_BASE)?;
     if !entry_in_exec_load(entry,&loads) { return Err("entry inválida"); }
-    let all = objects.iter().map(|o| relocations(&objects,o)).collect::<Result<Vec<_>,_>>()?;
+    let mut tls_layout = super::tls::Layout::new();
+    for o in &objects { tls_layout.add(&o.data)?; }
+    let all = objects.iter().map(|o| relocations(&objects,o,&tls_layout)).collect::<Result<Vec<_>,_>>()?;
     let mut brk = USER_BASE;
     for (object,relocs) in objects.iter().zip(all) {
         let elf = ElfFile::new(&object.data)?;
@@ -342,7 +371,10 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
         brk = brk.max(end);
     }
     let (init,fini,end) = lifecycle(space,&objects,&edges,brk)?;
-    Ok((entry,end,0,init,fini))
+    let tls_base = if tls_layout.present() {
+        space.install_elf_tls(tls_layout).ok_or("TLS allocation")?
+    } else {0};
+    Ok((entry,end,tls_base,init,fini))
 }
 
 // GNU_RELRO protects complete pages after eager relocations. Reject ranges
