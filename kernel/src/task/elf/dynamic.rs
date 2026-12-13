@@ -331,7 +331,8 @@ fn relocations(objects: &[Object], obj: &Object, layout: &super::tls::Layout) ->
 pub fn load_linked<F>(space: &AddrSpace, data: &[u8], mut fetch: F) -> Result<(u64,u64,u64,u64,u64), &'static str>
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     if !is_pie(data) { return load(space,data).map(|(e,b,t)| (e,b,t,0,0)); }
-    let main = Object::new(data.to_vec(), USER_BASE)?;
+    let base = super::aslr::choose(USER_BASE,0x1000_0000,SLOT,super::aslr::alignment(&ElfFile::new(data)?)?)?;
+    let main = Object::new(data.to_vec(), base)?;
     // Even a standalone PIE may contain RELRO; use the common mapper.
 
     let mut objects = alloc::vec![main];
@@ -348,8 +349,11 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
                 name == "." || name == ".." { return Err("nombre DSO inválido"); }
             if let Some(pos) = names.iter().position(|n| n == &name) { children.push(pos+1); continue; }
             if objects.len() >= MAX_OBJECTS { return Err("demasiados objetos"); }
-            let bias = USER_BASE + SLOT * objects.len() as u64;
-            objects.push(Object::new(fetch(&name)?,bias)?);
+            let bytes=fetch(&name)?;
+            // Each dependency owns a disjoint 64 MiB arena.
+            let start=0x1000_0000 + (objects.len() as u64-1)*2*SLOT;
+            let bias=super::aslr::choose(start,start+2*SLOT,SLOT,super::aslr::alignment(&ElfFile::new(&bytes)?)?)?;
+            objects.push(Object::new(bytes,bias)?);
             names.push(name);
             children.push(objects.len()-1);
         }
@@ -357,8 +361,8 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
         i += 1;
     }
     let main_elf = ElfFile::new(&objects[0].data)?;
-    let entry = main_elf.header.pt2.entry_point().checked_add(USER_BASE).ok_or("entry desbordada")?;
-    let loads = collect_load_phs(&main_elf, objects[0].data.len() as u64, USER_BASE)?;
+    let entry = main_elf.header.pt2.entry_point().checked_add(base).ok_or("entry desbordada")?;
+    let loads = collect_load_phs(&main_elf, objects[0].data.len() as u64, base)?;
     if !entry_in_exec_load(entry,&loads) { return Err("entry inválida"); }
     let mut tls_layout = super::tls::Layout::new();
     for o in &objects { tls_layout.add(&o.data)?; }
@@ -507,7 +511,13 @@ impl RuntimeLibraries {
             return Ok(o.handle);
         }
         if self.objects.len() >= RUNTIME_SLOTS { return Err("runtime library limit"); }
-        let bias = RUNTIME_BASE + SLOT * self.objects.len() as u64;
+        let start=RUNTIME_BASE+SLOT*self.objects.len() as u64;
+        let elf=ElfFile::new(&data)?;
+        let align=super::aslr::alignment(&elf)?;
+        let span=elf.program_iter().filter(|p|p.get_type()==Ok(Type::Load))
+            .map(|p|p.virtual_addr().checked_add(p.mem_size()).ok_or("runtime span overflow"))
+            .collect::<Result<Vec<_>,_>>()?.into_iter().max().ok_or("runtime PT_LOAD absent")?;
+        let bias=super::aslr::choose(start,start+SLOT,span.checked_next_multiple_of(4096).ok_or("runtime span overflow")?,align)?;
         let object = Object::new(data,bias)?;
         if !object.needed.is_empty() || [12,13,25,26,27,28,32,33].iter().any(|t|object.tags.contains_key(t)) {
             return Err("runtime dependency or lifecycle unsupported");
