@@ -444,3 +444,10 @@ def linux_interp_stub():
 
 (out/"pie-linux-interp").write_bytes(linux_interp_app())
 (out/"ld-musl-x86_64.so.1").write_bytes(linux_interp_stub())
+
+# L4: synthetic interpreter with glibc's canonical path.
+glibc_app=linux_interp_app()
+name=b"/lib64/ld-linux-x86-64.so.2\0"
+glibc_app[0x680:0x680+len(name)]=name
+struct.pack_into("<IIQQQQQQ",glibc_app,64+2*56,3,4,0x680,0x400680,0x400680,len(name),len(name),1)
+(out/"pie-linux-glibc").write_bytes(glibc_app)
