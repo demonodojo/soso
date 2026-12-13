@@ -143,6 +143,9 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
                 BuildError::NameTooLong(n.to_string_lossy().into_owned())
             })?;
             let tipo = entrada.file_type()?;
+            if !tipo.is_dir() && !tipo.is_file() && !tipo.is_symlink() {
+                return Err(BuildError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,"unsupported special file")));
+            }
             let child = self.alloc_inode();
             self.put_dirent(ino, &nombre, child)?;
             if tipo.is_dir() {
@@ -150,8 +153,13 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             } else if tipo.is_file() {
                 self.add_file(&entrada.path(), child)?;
             } else {
-                // symlinks y demás: fuera del alcance de v1
-                self.next_inode -= 1;
+                let target=std::fs::read_link(entrada.path())?;
+                let target=target.to_str().ok_or_else(||BuildError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,"non-UTF8 symlink")))?;
+                if target.is_empty() || target.len()>SYMLINK_MAX || target.as_bytes().contains(&0) {
+                    return Err(BuildError::NameTooLong(target.into()));
+                }
+                let md=std::fs::symlink_metadata(entrada.path())?;
+                self.add_bytes(child,FT_SYMLINK,target.as_bytes(),Self::mtime_of(&md))?;
             }
         }
         Ok(())
@@ -163,11 +171,15 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
 
+        self.add_bytes(ino,FT_FILE,&data,Self::mtime_of(&md))
+    }
+
+    fn add_bytes(&mut self,ino:u64,kind:u8,data:&[u8],mtime:u64)->Result<(),BuildError>{
         let inode = InodeItem {
-            file_type: FT_FILE,
+            file_type: kind,
             _pad: [0; 7],
             size: (data.len() as u64).into(),
-            mtime: Self::mtime_of(&md).into(),
+            mtime: mtime.into(),
         };
         self.put(Key::inode(ino), inode.as_bytes());
 
