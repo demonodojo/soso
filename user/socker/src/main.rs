@@ -17,7 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use libsoso::{abi, errno_str, println, sys};
-use socker_core::{self as core_, Base, CODIGO_ERROR, Manifiesto, Red};
+use socker_core::{self as core_, Base, CODIGO_ERROR, InstruccionBuild, Manifiesto, Red};
 
 libsoso::entry!(main);
 
@@ -37,6 +37,7 @@ fn main(args: &[String]) -> u8 {
         "logs" => logs(&resto),
         "borrar" | "rm" => borrar(&resto),
         "imagen" => imagen_cmd(&resto),
+        "build" => build_cmd(&resto),
         "--ayuda" | "-h" | "ayuda" | "help" => {
             uso();
             Ok(0)
@@ -70,6 +71,7 @@ fn uso() {
         sobre un contenedor existente, --imagen reemplaza sus capas
   crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
+  build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   ls                    contenedores y si tienen algo en marcha
   ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
   parar|stop [--forzar] <nombre>
@@ -290,6 +292,7 @@ fn crear_topes(
         m.red = red;
         m.publicar = publicar;
         m.publicar_udp = publicar_udp;
+        aplicar_defaults_imagen(&mut m);
         escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         Ok::<_, String>(m)
     })();
@@ -448,8 +451,38 @@ fn normalizar_imagen(v: &str) -> Result<String, String> {
         core_::capa_valida(v).map_err(|e| format!("--imagen: {e}"))
     } else {
         core_::nombre_valido(v).map_err(|e| format!("--imagen: {e}"))?;
-        Ok(format!("{}/{}", core_::DIR_IMAGENES, v))
+        let anidada = format!("{}/{v}/rootfs", core_::DIR_IMAGENES);
+        if es_dir(&anidada) {
+            Ok(anidada)
+        } else {
+            Ok(format!("{}/{}", core_::DIR_IMAGENES, v))
+        }
     }
+}
+
+fn meta_imagen(capa: &str) -> Option<(Manifiesto, String)> {
+    let padre = capa.rsplit_once('/')?.0;
+    let bytes = leer(&format!("{padre}/socker-image.txt"))?;
+    let texto = core::str::from_utf8(&bytes).ok()?;
+    let m = Manifiesto::parse(texto).ok()?;
+    let cwd = texto.lines().find_map(|l| l.strip_prefix("cwd="))
+        .unwrap_or("/").to_string();
+    Some((m, cwd))
+}
+
+fn aplicar_defaults_imagen(m: &mut Manifiesto) {
+    for capa in m.capas.iter().rev() {
+        if let Some((imagen, _)) = meta_imagen(capa) {
+            m.comando = imagen.comando;
+            m.args = imagen.args;
+            m.env = imagen.env;
+            break;
+        }
+    }
+}
+
+fn cwd_imagen(capas: &[String]) -> Option<String> {
+    capas.iter().rev().find_map(|c| meta_imagen(c).map(|(_, cwd)| cwd))
 }
 
 fn validar_imagenes(capas: &[String]) -> Result<(), String> {
@@ -497,6 +530,193 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
         }
         _ => Err("uso: socker imagen instalar <fuente>".into()),
     }
+}
+
+fn ruta_absoluta(ruta: &str) -> Result<String, String> {
+    let inicio = if ruta.starts_with('/') {
+        String::from("/")
+    } else {
+        let mut buf = [0u8; 4096];
+        let n = sys::getcwd(&mut buf);
+        if n < 0 { return Err(format!("getcwd: {}", errno_str(n))); }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from(core::str::from_utf8(&buf[..len]).map_err(|_| "cwd no es UTF-8")?)
+    };
+    let combinado = if ruta.starts_with('/') { ruta.to_string() } else { format!("{inicio}/{ruta}") };
+    let mut partes: Vec<&str> = Vec::new();
+    for p in combinado.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => { partes.pop(); }
+            _ => partes.push(p),
+        }
+    }
+    Ok(format!("/{}", partes.join("/")))
+}
+
+fn copiar_build(origen: &str, destino: &str) -> Result<(), String> {
+    if es_dir(origen) {
+        copiar_arbol(origen, destino)
+    } else {
+        let destino = if es_dir(destino) || destino == "/" {
+            let nombre = origen.rsplit('/').next().unwrap_or(origen);
+            format!("{}/{}", destino.trim_end_matches('/'), nombre)
+        } else {
+            destino.to_string()
+        };
+        if let Some((padre, _)) = destino.rsplit_once('/') {
+            mkdir_p(if padre.is_empty() { "/" } else { padre })?;
+        }
+        copiar(origen, &destino)
+    }
+}
+
+fn entorno_set(env: &mut Vec<String>, clave: &str, valor: &str) {
+    env.retain(|v| v.split_once('=').map(|(k, _)| k) != Some(clave));
+    env.push(format!("{clave}={valor}"));
+}
+
+fn ejecutar_run_build(raiz: &str, cwd: &str, env: &[String], comando: &str) -> Result<(), String> {
+    if !es_dir(&format!("{raiz}/bin")) || !existe(&format!("{raiz}/bin/sosh")) {
+        return Err("RUN necesita /bin/sosh en la imagen base".into());
+    }
+    let argv = ["/bin/sosh", "-c", comando];
+    let entorno: Vec<&str> = env.iter().map(String::as_str).collect();
+    let pid = sys::spawn_io_raiz(
+        "/bin/sosh", &argv, &entorno,
+        [abi::FD_CLOSED, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG],
+        cwd, raiz,
+    );
+    if pid < 0 {
+        return Err(format!("no se pudo iniciar RUN: {}", errno_str(pid)));
+    }
+    loop {
+        match sys::waitpid(pid, 0) {
+            Ok(Some((_, abi::WAIT_EXIT, 0))) => return Ok(()),
+            Ok(Some((_, abi::WAIT_EXIT, codigo))) => return Err(format!("RUN terminó con código {codigo}: {comando}")),
+            Ok(_) => {}
+            Err(e) if e == -abi::EINTR => {}
+            Err(e) => return Err(format!("waitpid de RUN: {}", errno_str(e))),
+        }
+    }
+}
+
+fn preparar_base(rootfs: &str, origen: &str) -> Result<Option<(Manifiesto, String)>, String> {
+    mkdir_p(rootfs)?;
+    if matches!(origen, "scratch" | "vacia" | "vacía") {
+        return Ok(None);
+    }
+    if matches!(origen, "minima" | "mínima" | "sistema") {
+        mkdir_p(&format!("{rootfs}/bin"))?;
+        mkdir_p(&format!("{rootfs}/etc"))?;
+        for b in core_::BASE_MINIMA {
+            let src = format!("/bin/{b}");
+            if existe(&src) { copiar(&src, &format!("{rootfs}/bin/{b}"))?; }
+        }
+        escribir(&format!("{rootfs}/etc/socker"), b"imagen\n")?;
+        return Ok(None);
+    }
+    let base = normalizar_imagen(origen)?;
+    if !es_dir(&base) { return Err(format!("FROM: no existe la imagen «{origen}»")); }
+    copiar_arbol(&base, rootfs)?;
+    Ok(meta_imagen(&base))
+}
+
+fn build_cmd(args: &[&str]) -> Result<u8, String> {
+    let mut nombre = None;
+    let mut fichero = None;
+    let mut contexto = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-t" | "--tag" => {
+                if nombre.is_some() { return Err("build: -t solo puede indicarse una vez".into()); }
+                i += 1;
+                nombre = Some(*args.get(i).ok_or("build: -t necesita un nombre")?);
+            }
+            "-f" | "--file" => {
+                if fichero.is_some() { return Err("build: -f solo puede indicarse una vez".into()); }
+                i += 1;
+                fichero = Some(*args.get(i).ok_or("build: -f necesita una ruta")?);
+            }
+            a if a.starts_with('-') => return Err(format!("build: opción desconocida «{a}»")),
+            a => {
+                if contexto.replace(a).is_some() { return Err("build: solo se admite un contexto".into()); }
+            }
+        }
+        i += 1;
+    }
+    let nombre = nombre.ok_or("uso: socker build -t imagen [-f Sockerfile] [contexto]")?;
+    core_::nombre_valido(nombre)?;
+    let contexto = ruta_absoluta(contexto.unwrap_or("."))?;
+    if !es_dir(&contexto) { return Err(format!("build: el contexto «{contexto}» no es un directorio")); }
+    let fichero = fichero.unwrap_or("Sockerfile");
+    if fichero.starts_with('/') || fichero.split('/').any(|p| p == "..") {
+        return Err("build: Sockerfile debe estar dentro del contexto".into());
+    }
+    let ruta_fichero = format!("{contexto}/{fichero}");
+    let bytes = leer(&ruta_fichero).ok_or_else(|| format!("build: no se puede leer {ruta_fichero}"))?;
+    let texto = core::str::from_utf8(&bytes).map_err(|_| "build: Sockerfile no es UTF-8")?;
+    let instrucciones = core_::parsear_sockerfile(texto)?;
+    let destino = format!("{}/{}", core_::DIR_IMAGENES, nombre);
+    if existe(&destino) { return Err(format!("build: ya existe la imagen «{nombre}»")); }
+    mkdir_p(core_::DIR_IMAGENES)?;
+    let temporal = format!("{}/.build-{}-{}", core_::DIR_IMAGENES, nombre, sys::getpid());
+    if existe(&temporal) { borrar_arbol(&temporal); }
+    let rootfs = format!("{temporal}/rootfs");
+    let resultado = (|| {
+        let mut base = None;
+        let mut workdir = String::from("/");
+        let mut env: Vec<String> = core_::ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect();
+        let mut cmd = alloc::vec![core_::COMANDO_POR_DEFECTO.to_string()];
+        for inst in instrucciones {
+            match inst {
+                InstruccionBuild::From(nombre) => {
+                    if let Some((meta, dir)) = preparar_base(&rootfs, &nombre)? {
+                        cmd.clear();
+                        cmd.push(meta.comando);
+                        cmd.extend(meta.args);
+                        env = meta.env;
+                        workdir = dir;
+                    }
+                    base = Some(nombre);
+                }
+                InstruccionBuild::Copy { origen, destino: destino_rel } => {
+                    let src = format!("{contexto}/{origen}");
+                    if !existe(&src) { return Err(format!("COPY: no existe «{origen}» en el contexto")); }
+                    let dst = if destino_rel == "/" { rootfs.clone() } else { format!("{rootfs}{destino_rel}") };
+                    copiar_build(&src, &dst)?;
+                }
+                InstruccionBuild::Run(run) => {
+                    ejecutar_run_build(&rootfs, &workdir, &env, &run)?;
+                }
+                InstruccionBuild::Env { clave, valor } => entorno_set(&mut env, &clave, &valor),
+                InstruccionBuild::Workdir(dir) => {
+                    let fs_dir = if dir == "/" { rootfs.clone() } else { format!("{rootfs}{dir}") };
+                    mkdir_p(&fs_dir)?;
+                    workdir = dir;
+                }
+                InstruccionBuild::Cmd(args) => cmd = args,
+            }
+        }
+        let mut meta = Manifiesto::nuevo(nombre, Base::Vacia);
+        meta.comando = cmd.remove(0);
+        meta.args = cmd;
+        meta.env = env;
+        let mut meta_txt = meta.a_texto();
+        meta_txt.push_str(&format!("cwd={workdir}\nfrom={}\n", base.unwrap_or_default()));
+        escribir(&format!("{temporal}/socker-image.txt"), meta_txt.as_bytes())?;
+        if sys::rename(&temporal, &destino) < 0 {
+            return Err(format!("build: no se pudo publicar la imagen «{nombre}»"));
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(e) = resultado {
+        borrar_arbol(&temporal);
+        return Err(e);
+    }
+    println!("socker: imagen «{nombre}» construida desde {ruta_fichero}");
+    Ok(0)
 }
 
 /// Red efectiva de la orden, con las reglas cruzadas de C7: `--ip` y
@@ -603,6 +823,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         validar_imagenes(&o.imagen)?;
         if m.capas != o.imagen {
             m.capas = o.imagen.clone();
+            aplicar_defaults_imagen(&mut m);
             escribir(&core_::manifiesto(nombre), m.a_texto().as_bytes())?;
         }
     }
@@ -652,6 +873,8 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     env.push(&marca);
 
     let raiz = core_::raiz(nombre);
+    let cwd_meta = cwd_imagen(&m.capas);
+    let cwd = if o.cwd.is_empty() { cwd_meta.as_deref().unwrap_or("") } else { o.cwd };
     let fds = if o.segundo_plano {
         let log = core_::fichero_log(nombre);
         let fd = sys::open(&log, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
@@ -714,7 +937,7 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
         &argv,
         &env,
         fds,
-        o.cwd,
+        cwd,
         &bloque,
         &[],
         mem_paginas,

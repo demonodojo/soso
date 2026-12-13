@@ -1004,6 +1004,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_capas(key, port)
             });
         });
+        filter.if_step(sid, "socker: Sockerfile", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Sockerfile", || {
+                ssh_sockerfile(key, port)
+            });
+        });
         filter.if_step(sid, "socker: logs -f", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: logs -f", || {
                 ssh_socker_logs(key, port)
@@ -3443,6 +3448,51 @@ exit
     }
     if texto.contains("CAPAS_FALLO") {
         return Err(format!("socker-capas: fallo interno; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// Sockerfile de una etapa: FROM, COPY, ENV, WORKDIR, RUN y CMD producen una
+/// imagen reutilizable y su configuración por defecto llega a `socker run`.
+fn ssh_sockerfile(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+mkdir /tmp/sf-context
+echo payload-sockerfile > /tmp/sf-context/payload
+echo 'FROM minima' > /tmp/sf-context/Sockerfile
+echo 'WORKDIR /app' >> /tmp/sf-context/Sockerfile
+echo 'ENV GREETING=hola' >> /tmp/sf-context/Sockerfile
+echo 'COPY payload /app/payload' >> /tmp/sf-context/Sockerfile
+echo 'RUN echo run-ok > env.txt' >> /tmp/sf-context/Sockerfile
+echo 'CMD cat payload' >> /tmp/sf-context/Sockerfile
+socker build -t sf-smoke /tmp/sf-context
+socker run --imagen sf-smoke sf-container
+socker run sf-container -- cat env.txt
+socker run sf-container -- socker-prueba env GREETING
+echo 'FROM sf-smoke' > /tmp/sf-context/Derived
+echo 'RUN echo derived-ok >> env.txt' >> /tmp/sf-context/Derived
+socker build -f Derived -t sf-derived /tmp/sf-context
+socker run --imagen sf-derived sf-derived-container
+socker run sf-derived-container -- cat env.txt
+socker run sf-derived-container -- socker-prueba env GREETING
+socker rm --forzar sf-container
+socker rm --forzar sf-derived-container
+rm -r /var/imagenes/sf-smoke
+rm -r /var/imagenes/sf-derived
+rm -r /tmp/sf-context
+echo SOCKERFILE_PASO_OK
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
+    if !texto.contains("socker: imagen «sf-smoke» construida") {
+        return Err(format!("sockerfile: no se publicó la imagen; stdout: {texto:?}"));
+    }
+    for marca in ["payload-sockerfile", "run-ok", "derived-ok", "ENV GREETING=hola", "SOCKERFILE_PASO_OK"] {
+        if !texto.lines().any(|l| l.trim() == marca) {
+            return Err(format!("sockerfile: falta «{marca}»; stdout: {texto:?}"));
+        }
+    }
+    if texto.contains("Sockerfile:") || texto.contains("socker: build:") {
+        return Err(format!("sockerfile: error de construcción; stdout: {texto:?}"));
     }
     Ok(())
 }

@@ -70,6 +70,7 @@ fn main(args: &[String]) -> u8 {
         "tcp-externo" => tcp_externo(args.get(1).and_then(|s| s.parse().ok())),
         "udp-propia" => udp_propia(args.get(1).and_then(|s| s.parse().ok())),
         "udp-escucha-propia" => udp_escucha_propia(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(15)),
+        "env" => env_prueba(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "redpropia" => redpropia(),
         "conecta-propia" => conecta_propia(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18502)),
         "conecta-host" => conecta_host(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18601), false),
@@ -756,6 +757,17 @@ fn udp_escucha_propia(segundos: u64) -> u8 {
         println!("UDPPUBLICADO_ECO");
     }
     let _ = sys::close(fd as u64);
+    0
+}
+
+fn env_prueba(clave: &str) -> u8 {
+    let mut valor = [0u8; 256];
+    let n = sys::getenv(clave, &mut valor);
+    if n < 0 || n as usize > valor.len() {
+        println!("ENV_FALLO clave={clave} rc={n}");
+        return 1;
+    }
+    println!("ENV {clave}={}", core::str::from_utf8(&valor[..n as usize]).unwrap_or("?"));
     0
 }
 

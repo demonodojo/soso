@@ -1,6 +1,6 @@
 # Plan — socker: contenedores («tipo Docker») en soso
 
-Estado (2026-12-12): **C0–C9 implementadas y aceptadas**: raíz por proceso; topes de memoria/CPU/disco y vista de PIDs; capas e imágenes; bucle local propio; IP alias y nombre por contenedor; subred virtual con NAT, publicación TCP y UDP; ciclo de vida de direcciones y nombres. Evidencia guest C0–C8 en `cargo xtask test -- --guest sys --only socker`, y prueba host→QEMU→contenedor UDP para C9 en `scripts/test-socker-udp-forward.py`. El nombre del producto es **socker**
+Estado (2026-12-13): **C0–C10 implementadas y aceptadas**: aislamiento por raíz, recursos, capas, red y ciclo de vida; C10 añade construcción de imágenes desde Sockerfile. Evidencia guest en `cargo xtask test -- --guest sys --only socker` y desde el host para UDP en `scripts/test-socker-udp-forward.py`. El nombre del producto es **socker**
 (antes `soso-ctr` en este documento).
 Relacionado: [`PLAN-PAQUETES.md`](PLAN-PAQUETES.md) (packs, índices, `soso-pkg`),
 [`PLAN-ACTUALIZACIONES.md`](PLAN-ACTUALIZACIONES.md) (OTA, que no se mezcla con
@@ -574,6 +574,24 @@ las respuestas. Aceptada desde el host con `hostfwd=udp` de QEMU.
 | `python3 scripts/test-socker-udp-forward.py` | 0, eco UDP desde el host a `--publicar-udp 18603:18504`; QEMU/KVM, UEFI, virtio-net y slirp UDP | `target/socker-c9-udp-host.log` |
 | `cargo xtask test -- --guest sys --only socker` | 0, todos los pasos C0–C8 guest con el servidor UDP C9 incluido en `socker-prueba` | `target/socker-c9-qemu.log` |
 
+### C10 — construcción de imágenes con Sockerfile ✅ hecha (2026-12-13)
+
+`socker build -t nombre [-f fichero] contexto` analiza un dialecto de una
+etapa: `FROM`, `COPY`, `RUN`, `ENV`, `WORKDIR` y `CMD`. Las imágenes se
+construyen en un directorio temporal y se publican mediante rename solo cuando
+todas las instrucciones terminan bien. `COPY` queda confinado al contexto;
+`RUN` ejecuta `/bin/sosh -c` dentro de la raíz de construcción. El sidecar de
+la imagen conserva comando, argumentos, entorno y directorio de trabajo para
+`socker run --imagen nombre`. No pretende compatibilidad Docker/OCI; directivas
+desconocidas, stages múltiples y expansiones de shell no implementadas quedan
+fuera del dialecto.
+
+| Comando | Resultado | Evidencia |
+|---|---|---|
+| `cargo test -p socker-core` | 0, parser y validación del dialecto | `target/sockerfile-host.log` |
+| `cargo xtask test -- --guest sys --only 'socker: Sockerfile'` | 0, `FROM minima`, `COPY`, `RUN`, `ENV`, `WORKDIR`, `CMD` y ejecución de la imagen | `target/sockerfile-c10-qemu.log` |
+| `cargo xtask test -- --guest sys --only socker` | 0, suite guest completa de contenedores C0–C10 | `target/sockerfile-qemu.log` |
+
 ## 7. Fuera de alcance
 
 Se listan para no prometerlas por omisión:
@@ -662,5 +680,7 @@ Se listan para no prometerlas por omisión:
 10. ~~C8 (ciclo de vida de las direcciones)~~ ✅ hecha y aceptada en
     invitado (2026-12-12).
 11. ~~C9 (publicación UDP)~~ ✅ hecha y aceptada desde el host contra QEMU
-    (2026-12-12). C0–C9 completadas; NIC dedicada y rutas configurables
+    (2026-12-12).
+12. ~~C10 (construcción con Sockerfile)~~ ✅ hecha y aceptada en guest
+    (2026-12-13). C0–C10 completadas; NIC dedicada y rutas configurables
     siguen fuera de alcance (§7).

@@ -216,6 +216,181 @@ pub enum Base {
     Vacia,
 }
 
+/// Instrucción del dialecto Sockerfile (un stage, sin compatibilidad OCI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstruccionBuild {
+    From(String),
+    Copy { origen: String, destino: String },
+    Run(String),
+    Env { clave: String, valor: String },
+    Workdir(String),
+    Cmd(Vec<String>),
+}
+
+/// Analiza el dialecto documentado de Sockerfile. `RUN` conserva su shell form;
+/// `CMD` admite JSON array o shell form (`/bin/sosh -c`).
+pub fn parsear_sockerfile(texto: &str) -> Result<Vec<InstruccionBuild>, String> {
+    let mut salida = Vec::new();
+    let mut hay_from = false;
+    for (n, linea) in texto.lines().enumerate() {
+        let linea = linea.trim();
+        if linea.is_empty() || linea.starts_with('#') {
+            continue;
+        }
+        let (op, resto) = linea.split_once(char::is_whitespace)
+            .map(|(a, b)| (a.to_ascii_uppercase(), b.trim()))
+            .unwrap_or_else(|| (linea.to_ascii_uppercase(), ""));
+        if resto.is_empty() {
+            return Err(format!("línea {}: falta el argumento de {op}", n + 1));
+        }
+        if !hay_from && op != "FROM" {
+            return Err(format!("línea {}: la primera instrucción debe ser FROM", n + 1));
+        }
+        let instruccion = match op.as_str() {
+            "FROM" => {
+                if hay_from || resto.split_whitespace().count() != 1 {
+                    return Err(format!("línea {}: se admite un solo FROM <imagen>", n + 1));
+                }
+                hay_from = true;
+                InstruccionBuild::From(resto.into())
+            }
+            "COPY" => {
+                let mut partes = resto.split_whitespace();
+                let origen = partes.next().ok_or_else(|| format!("línea {}: COPY sin origen", n + 1))?;
+                let destino = partes.next().ok_or_else(|| format!("línea {}: COPY sin destino", n + 1))?;
+                if partes.next().is_some() || origen.starts_with('/')
+                    || origen.split('/').any(|p| p == "..")
+                    || !ruta_absoluta_simple(destino)
+                {
+                    return Err(format!("línea {}: COPY requiere origen del contexto y destino absoluto normalizado", n + 1));
+                }
+                InstruccionBuild::Copy { origen: origen.into(), destino: destino.into() }
+            }
+            "RUN" => InstruccionBuild::Run(resto.into()),
+            "ENV" => {
+                let (clave, valor) = resto.split_once('=').ok_or_else(|| {
+                    format!("línea {}: ENV requiere CLAVE=VALOR", n + 1)
+                })?;
+                if !clave_valida(clave) {
+                    return Err(format!("línea {}: clave ENV no válida: «{clave}»", n + 1));
+                }
+                InstruccionBuild::Env { clave: clave.into(), valor: valor.into() }
+            }
+            "WORKDIR" => {
+                if !ruta_absoluta_simple(resto) {
+                    return Err(format!("línea {}: WORKDIR debe ser absoluta y normalizada", n + 1));
+                }
+                InstruccionBuild::Workdir(resto.into())
+            }
+            "CMD" => InstruccionBuild::Cmd(parsear_cmd(resto).map_err(|e| format!("línea {}: {e}", n + 1))?),
+            _ => return Err(format!("línea {}: instrucción Sockerfile desconocida: «{op}»", n + 1)),
+        };
+        salida.push(instruccion);
+    }
+    if !hay_from {
+        return Err("falta FROM <imagen>".into());
+    }
+    Ok(salida)
+}
+
+fn clave_valida(s: &str) -> bool {
+    !s.is_empty() && s.bytes().enumerate().all(|(i, b)| {
+        b.is_ascii_alphanumeric() || b == b'_' || i > 0 && b == b'-'
+    })
+}
+
+fn ruta_absoluta_simple(s: &str) -> bool {
+    s == "/" || s.starts_with('/') && !s.ends_with('/') && !s.contains("//")
+        && s.split('/').skip(1).all(|p| !p.is_empty() && p != "." && p != "..")
+}
+
+fn parsear_cmd(s: &str) -> Result<Vec<String>, String> {
+    if !s.starts_with('[') {
+        return Ok(alloc::vec![String::from("/bin/sosh"), String::from("-c"), s.into()]);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    let mut args = Vec::new();
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        if bytes.get(i) == Some(&b']') {
+            i += 1;
+            break;
+        }
+        if bytes.get(i) != Some(&b'"') { return Err("CMD JSON requiere una lista de cadenas".into()); }
+        i += 1;
+        let mut arg = String::new();
+        let mut cerrado = false;
+        while let Some(&b) = bytes.get(i) {
+            i += 1;
+            match b {
+                b'"' => { cerrado = true; break; }
+                b'\\' => {
+                    let Some(&esc) = bytes.get(i) else { return Err("escape incompleto en CMD".into()) };
+                    i += 1;
+                    match esc {
+                        b'"' => arg.push('"'), b'\\' => arg.push('\\'), b'/' => arg.push('/'),
+                        b'b' => arg.push('\u{8}'), b'f' => arg.push('\u{c}'),
+                        b'n' => arg.push('\n'), b'r' => arg.push('\r'), b't' => arg.push('\t'),
+                        b'u' => {
+                            let hi = leer_hex4(bytes, &mut i).ok_or("escape unicode incompleto en CMD")? as u32;
+                            let code = if (0xd800..=0xdbff).contains(&hi) {
+                                if bytes.get(i..i + 2) != Some(b"\\u") { return Err("par sustituto inválido en CMD".into()); }
+                                i += 2;
+                                let lo = leer_hex4(bytes, &mut i).ok_or("par sustituto incompleto en CMD")? as u32;
+                                if !(0xdc00..=0xdfff).contains(&lo) { return Err("par sustituto inválido en CMD".into()); }
+                                0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+                            } else if (0xdc00..=0xdfff).contains(&hi) {
+                                return Err("sustituto aislado en CMD".into());
+                            } else { hi };
+                            arg.push(char::from_u32(code).ok_or("escape unicode inválido en CMD")?);
+                        }
+                        _ => return Err("escape JSON no admitido en CMD".into()),
+                    }
+                }
+                0..=0x1f => return Err("carácter de control en CMD".into()),
+                _ => {
+                    let inicio = i - 1;
+                    let ch = s[inicio..].chars().next().ok_or("UTF-8 inválido en CMD")?;
+                    arg.push(ch);
+                    i = inicio + ch.len_utf8();
+                }
+            }
+        }
+        if !cerrado { return Err("cadena CMD sin cerrar".into()); }
+        args.push(arg);
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        match bytes.get(i) {
+            Some(b',') => {
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+                if bytes.get(i) == Some(&b']') { return Err("coma final no válida en CMD".into()); }
+            }
+            Some(b']') => { i += 1; break; }
+            _ => return Err("se esperaba «,» o «]» en CMD".into()),
+        }
+    }
+    if !s.as_bytes()[i..].iter().all(u8::is_ascii_whitespace) || args.is_empty() || args[0].is_empty() {
+        return Err("CMD JSON vacío o con contenido sobrante".into());
+    }
+    Ok(args)
+}
+
+fn leer_hex4(bytes: &[u8], i: &mut usize) -> Option<u16> {
+    let mut valor = 0u16;
+    for _ in 0..4 {
+        let b = *bytes.get(*i)?;
+        *i += 1;
+        valor = (valor << 4) | match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+    }
+    Some(valor)
+}
+
 impl Base {
     pub fn parse(s: &str) -> Option<Base> {
         match s {
@@ -456,6 +631,38 @@ impl Manifiesto {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn sockerfile_dialecto_basico() {
+        let b = parsear_sockerfile("# base\nFROM minima\nWORKDIR /app\nCOPY src /app/src\nENV SALUDO=hola mundo\nRUN mkdir /cache\nCMD [\"/bin/echo\", \"hola mundo\"]\n").unwrap();
+        assert_eq!(b, vec![
+            InstruccionBuild::From("minima".into()),
+            InstruccionBuild::Workdir("/app".into()),
+            InstruccionBuild::Copy { origen: "src".into(), destino: "/app/src".into() },
+            InstruccionBuild::Env { clave: "SALUDO".into(), valor: "hola mundo".into() },
+            InstruccionBuild::Run("mkdir /cache".into()),
+            InstruccionBuild::Cmd(vec!["/bin/echo".into(), "hola mundo".into()]),
+        ]);
+        assert_eq!(parsear_sockerfile("FROM minima\nCMD echo hola\n").unwrap().last(), Some(&InstruccionBuild::Cmd(vec!["/bin/sosh".into(), "-c".into(), "echo hola".into()])));
+        assert_eq!(parsear_sockerfile("FROM minima\nCMD [\"/bin/echo\",\"caf\\u00e9\"]\n").unwrap().last(), Some(&InstruccionBuild::Cmd(vec!["/bin/echo".into(), "café".into()])));
+    }
+
+    #[test]
+    fn sockerfile_rechaza_rutas_y_formas_ambiguas() {
+        for texto in [
+            "RUN echo antes de FROM\nFROM minima\n",
+            "FROM minima\nCOPY ../secreto /app\n",
+            "FROM minima\nCOPY a /app/../escape\n",
+            "FROM minima\nENV MAL\n",
+            "FROM minima\nCMD []\n",
+            "FROM minima\nCMD [\"/bin/echo\",]\n",
+            "FROM minima\nADD a /app\n",
+            "FROM minima\nFROM minima\n",
+        ] {
+            assert!(parsear_sockerfile(texto).is_err(), "{texto}");
+        }
+    }
 
     #[test]
     fn ida_y_vuelta() {

@@ -1611,6 +1611,22 @@ imagen. Con `--imagen`, la capa de escritura nace vacía salvo que se pase
 además `--base`. `socker borrar` borra solo la capa de escritura, nunca la
 imagen compartida.
 
+Construcción con `Sockerfile`:
+
+```text
+socker build -t mi-app .                 # lee ./Sockerfile y publica /var/imagenes/mi-app
+socker build -f contenedor.socker -t mi-app ./fuentes
+socker run --imagen mi-app app           # usa CMD si no se indica un programa
+```
+
+El dialecto de soso acepta `FROM`, `COPY`, `RUN`, `ENV`, `WORKDIR` y `CMD`,
+con un solo stage. `FROM` puede ser `minima`, `scratch` o una imagen existente.
+`COPY` toma rutas relativas al contexto y no admite subir con `..`; su destino
+debe ser absoluto. `RUN` ejecuta `/bin/sosh -c` durante la construcción y la
+imagen guarda `ENV`, `WORKDIR` y `CMD` como valores por defecto. `CMD` acepta
+una lista JSON de argumentos o shell form. Las instrucciones no soportadas
+dan error; no es una implementación compatible con Docker ni OCI.
+
 Límites (C1): `--mem MiB` pone un tope de memoria al contenedor — al
 superarlo, los `sbrk`/`mmap` devuelven `ENOMEM` y **no** tumba el sistema.
 `--cpu PCT` (1-100) deja al contenedor como mucho ese porcentaje de la CPU:
