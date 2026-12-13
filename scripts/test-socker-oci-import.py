@@ -90,6 +90,43 @@ class ImportTests(unittest.TestCase):
             oci.convert(self.layout, self.dest, allow_linux=True)
         self.assertFalse(self.dest.exists())
 
+    def test_linux_copy_links(self):
+        elf = bytearray(64)
+        elf[:7] = b"\x7fELF\x02\x01\x01"
+        elf[16:20] = b"\x02\x00\x3e\x00"
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as archive:
+            entry = tarfile.TarInfo("bin/busybox")
+            entry.size = len(elf)
+            archive.addfile(entry, io.BytesIO(elf))
+            for name, target, kind in [
+                ("bin/echo", "busybox", tarfile.SYMTYPE),
+                ("bin/cat", "bin/busybox", tarfile.LNKTYPE),
+            ]:
+                entry = tarfile.TarInfo(name)
+                entry.type = kind
+                entry.linkname = target
+                archive.addfile(entry)
+        self.image([data.getvalue()], os="linux")
+        oci.convert(self.layout, self.dest, allow_linux=True, copy_links=True)
+        elf[7] = 3
+        for name in ("busybox", "echo", "cat"):
+            p = self.dest / "rootfs/bin" / name
+            self.assertFalse(p.is_symlink())
+            self.assertEqual(p.read_bytes(), bytes(elf))
+
+    def test_copy_links_reject_escape(self):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as archive:
+            entry = tarfile.TarInfo("bin/echo")
+            entry.type = tarfile.SYMTYPE
+            entry.linkname = "../../outside"
+            archive.addfile(entry)
+        self.image([data.getvalue()], os="linux")
+        with self.assertRaises(ValueError):
+            oci.convert(self.layout, self.dest, allow_linux=True, copy_links=True)
+        self.assertFalse(self.dest.exists())
+
     def test_linux_rejected(self):
         self.image([], os="linux")
         with self.assertRaises(ValueError):
