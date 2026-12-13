@@ -2318,7 +2318,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
 fn spawn_into_linked<F>(space: &AddrSpace, data: &[u8], argv: &[String], fetch: F) -> Result<(Context, u64, u64), i64>
 where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     use soso_abi as abi;
-    let (entry, brk, tls_base) = elf::load_linked(space, data, fetch).map_err(|e| {
+    let (entry, brk, tls_base, init, fini) = elf::load_linked(space, data, fetch).map_err(|e| {
         crate::println!("spawn: elf inválido: {e}");
         -abi::EINVAL
     })?;
@@ -2332,6 +2332,8 @@ where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
         rflags: 0x202, // IF=1: sin ella no habría preempción
         rdi: args_va,
         rsi: args_len,
+        rdx: init,
+        rcx: fini,
         ..Context::default()
     };
     Ok((ctx, brk, tls_base))
