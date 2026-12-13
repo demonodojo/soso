@@ -1681,12 +1681,14 @@ fn suite() -> u8 {
             sys::write_all(abi::LOG_FD, marker.as_bytes()).is_ok(),
             "write fd 3"
         );
-        let mut ring = [0u8; 4096];
+        // El ring conserva hasta 64 KiB; una lectura de 4 KiB desde cero
+        // no alcanza necesariamente el registro recién escrito.
+        let mut ring = alloc::vec![0u8; 64 * 1024];
         let n = sys::log_read(0, &mut ring);
         check!(n > 0, "log_read devolvió datos");
-        let text = core::str::from_utf8(&ring[..n as usize]).unwrap_or("");
+        let text = core::str::from_utf8(&ring[..n.max(0) as usize]).unwrap_or("");
         check!(
-            text.contains(marker) && text.contains("pid="),
+            text.lines().any(|line| line.contains(marker) && line.contains("pid=")),
             "log con sello de pid"
         );
 

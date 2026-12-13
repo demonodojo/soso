@@ -55,8 +55,8 @@ jobs:
         # Baja la release publicada de Sal; ver docs/PLAN-SAL.md.
         continue-on-error: true
         run: cargo xtask sal-build
-      - name: cargo xtask test sys init
-        run: cargo xtask test -- --guest sys --only init
+      - name: cargo xtask test sys init and dynamic ELF
+        run: cargo xtask test -- --guest sys --only init,elf-pie
       - name: Conservar logs
         if: always()
         uses: actions/upload-artifact@v4

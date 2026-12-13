@@ -854,6 +854,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_exec_ordenes(key, port)
             });
         });
+        filter.if_step(sid, "elf-pie: relocaciones y rechazo", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "elf-pie: relocaciones y rechazo", || {
+                ssh_elf_pie(key, port)
+            });
+        });
         filter.if_step(sid, "ssh: scp y sftp", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "ssh: scp y sftp", || ssh_scp_sftp(key, port));
         });
@@ -2412,6 +2417,44 @@ fn cliente_ssh(mut c: Command, que: &str, limite: Duration) -> Result<String, St
 }
 
 /// `scp` (que desde OpenSSH 9 va por el subsistema SFTP) de ida y vuelta con un fichero binario de varios paquetes, y `sftp` en lote.
+fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("soso-pie-{}-{ssh_port}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
+            .arg(&dir).status().map_err(|e| e.to_string())?;
+        if !status.success() { return Err("generador PIE falló".into()); }
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing"] {
+            let name = format!("pie-{kind}");
+            let mut c = Command::new("scp");
+            c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
+                .arg(format!("soso@localhost:/tmp/{name}"));
+            cliente_ssh(c, "scp PIE", Duration::from_secs(60))?;
+        }
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("libpie-test.so"))
+            .arg("soso@localhost:/tmp/libpie-test.so");
+        cliente_ssh(c, "scp DSO", Duration::from_secs(60))?;
+        let out = ssh_guion(key, ssh_port,
+            "mkdir /lib\ncp /tmp/libpie-test.so /lib/libpie-test.so\n/tmp/pie-linked && echo DSO_LINK_PASS\n/tmp/pie-missing || echo DSO_MISSING_REJECT\nsocker rm --forzar pie-dso\nsocker crear --base vacia pie-dso\nmkdir /var/contenedores/pie-dso/rootfs/lib\ncp /tmp/pie-linked /var/contenedores/pie-dso/rootfs/bin/pie-linked\nsocker run pie-dso -- /bin/pie-linked || echo DSO_ISOLATED\ncp /tmp/libpie-test.so /var/contenedores/pie-dso/rootfs/lib/libpie-test.so\nsocker run pie-dso -- /bin/pie-linked && echo DSO_CONTAINER_PASS\nsocker rm --forzar pie-dso\nrm /lib/libpie-test.so\n/tmp/pie-ok && echo PIE_SMALL_PASS\n/tmp/pie-large && echo PIE_LARGE_PASS\n/tmp/pie-needed || echo PIE_NEEDED_REJECT\n/tmp/pie-textrel || echo PIE_TEXT_REJECT\n/tmp/pie-symbol || echo PIE_SYMBOL_REJECT\nexit\n",
+            Duration::from_secs(90))?;
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS"] {
+            if !out.lines().any(|line| line.trim() == marker) {
+                return Err(format!("falta {marker}: {out}"));
+            }
+        }
+        if out.lines().filter(|line| line.trim() == "DSO_OK").count() != 2 {
+            return Err(format!("salida DSO inesperada: {out}"));
+        }
+        if out.lines().filter(|line| line.trim() == "PIE_OK").count() != 2 {
+            return Err(format!("salida PIE inesperada: {out}"));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
 fn ssh_scp_sftp(key: &Path, ssh_port: u16) -> Result<(), String> {
     let limite = Duration::from_secs(120);
     let dir = std::env::temp_dir().join(format!("soso-scp-{}-{ssh_port}", std::process::id()));
@@ -5099,7 +5142,7 @@ fn ssh_probe_carga(key: &Path, ssh_port: u16) -> Result<(), String> {
         "carga/c-ajeno-compilado-y-enlazado ok",
         "carga/c-ajeno-escribe-en-memoria-del-llamante ok",
         "carga/copia-intacta-arranca ok",
-        "carga/un-et-dyn-no-arranca ok",
+        "carga/un-et-rel-no-arranca ok",
     ] {
         if !salida.contains(esperado) {
             return Err(format!("falta el caso «{esperado}»: {salida:?}"));
