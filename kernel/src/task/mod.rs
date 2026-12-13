@@ -1950,6 +1950,25 @@ pub fn spawn_console_io_cwd(
     };
     let stdio_fds = syscall::build_child_fds(stdio)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
+    // Native shared objects are resolved in the child's root and layer view.
+    let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
+        let abs = alloc::format!("/lib/{name}");
+        let real = if let Some(real) = path::en_volumen(&montajes, &abs) {
+            real
+        } else if capas.is_empty() {
+            path::abs_path_raiz(&raiz, "/", &abs).map_err(|_| "ruta DSO inválida")?
+        } else if raiz.is_empty() {
+            abs
+        } else {
+            capas::buscar(&raiz, &capas, &abs).map_err(|_| "DSO ausente")?.0
+        };
+        let ino = crate::vfs::resolve(&real).map_err(|_| "DSO ausente")?;
+        let st = crate::vfs::stat_inode(ino).map_err(|_| "stat DSO")?;
+        if st.file_type == sosofs::layout::FT_DIR || st.size.get() > 16 * 1024 * 1024 {
+            return Err("DSO inválido o demasiado grande");
+        }
+        crate::vfs::read_file(ino).map_err(|_| "lectura DSO")
+    };
     let (ctx, brk, tls_base) = if file_size > abi::LAZY_FILE_THRESHOLD {
         let head_len = core::cmp::min(file_size as usize, 65536);
         let mut head = alloc::vec![0u8; head_len];
@@ -1961,7 +1980,7 @@ pub fn spawn_console_io_cwd(
                 return Err(-abi::EINVAL);
             }
             let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
-            spawn_into(&space, &data, argv)?
+            spawn_into_linked(&space, &data, argv, &fetch_library)?
         } else {
             let r = elf::load_lazy(&space, &head, ino, file_size).map_err(|e| {
                 crate::println!("spawn: elf inválido: {e}");
@@ -1985,7 +2004,7 @@ pub fn spawn_console_io_cwd(
         }
     } else {
         let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
-        spawn_into(&space, &data, argv)?
+        spawn_into_linked(&space, &data, argv, &fetch_library)?
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     // Identidad en el contenedor (C1). Sin raíz nueva se hereda entera,
@@ -2296,9 +2315,10 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     Ok(tid)
 }
 
-fn spawn_into(space: &AddrSpace, data: &[u8], argv: &[String]) -> Result<(Context, u64, u64), i64> {
+fn spawn_into_linked<F>(space: &AddrSpace, data: &[u8], argv: &[String], fetch: F) -> Result<(Context, u64, u64), i64>
+where F: FnMut(&str) -> Result<Vec<u8>, &'static str> {
     use soso_abi as abi;
-    let (entry, brk, tls_base) = elf::load(space, data).map_err(|e| {
+    let (entry, brk, tls_base) = elf::load_linked(space, data, fetch).map_err(|e| {
         crate::println!("spawn: elf inválido: {e}");
         -abi::EINVAL
     })?;
