@@ -62,7 +62,7 @@ def ensure_dir(path, root):
     path.mkdir(exist_ok=True)
 
 
-def apply_layer(root, data, media, diff_id):
+def apply_layer(root, data, media, diff_id, links=None):
     if media == LAYER + "+gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
             data = stream.read(MAX_EXPANDED + 1)
@@ -84,17 +84,26 @@ def apply_layer(root, data, media, diff_id):
             if p in seen:
                 raise ValueError("duplicate tar path")
             seen.add(p)
-            if not (member.isdir() or member.isreg()):
+            if not (member.isdir() or member.isreg() or (links is not None and (member.issym() or member.islnk()))):
                 raise ValueError("unsupported link or special file: " + member.name)
             if p[-1].startswith(".wh.") and (not member.isreg() or member.size != 0):
                 raise ValueError("invalid whiteout")
             entries.append((p, member))
+        def forget(prefix):
+            if links is not None:
+                for key in list(links):
+                    if key[:len(prefix)] == prefix:
+                        del links[key]
         # Whiteouts only hide LOWER layers, regardless of tar entry order.
         for p, member in entries:
             if not p[-1].startswith(".wh."):
                 continue
             parent = root.joinpath(*p[:-1])
             if p[-1] == ".wh..wh..opq":
+                if links is not None:
+                    for key in list(links):
+                        if key[:len(p)-1] == p[:-1] and len(key) >= len(p):
+                            del links[key]
                 if parent.is_dir():
                     for child in parent.iterdir():
                         remove(child)
@@ -102,11 +111,23 @@ def apply_layer(root, data, media, diff_id):
                 target = p[-1][4:]
                 if target in ("", ".", "..", ".socker-ocultos"):
                     raise ValueError("invalid whiteout target")
+                forget(p[:-1] + (target,))
                 remove(parent / target)
         for p, member in entries:
             if p[-1].startswith(".wh."):
                 continue
             path = root.joinpath(*p)
+            if links is not None:
+                if any(p[:n] in links for n in range(1,len(p))):
+                    raise ValueError('layer traverses link: ' + member.name)
+                if member.isdir():
+                    links.pop(p, None)
+                else:
+                    forget(p)
+            if member.issym() or member.islnk():
+                remove(path)
+                links[p] = (member.linkname, member.issym())
+                continue
             if member.isdir():
                 ensure_dir(path, root)
             else:
@@ -171,7 +192,45 @@ def mark_linux_elfs(root, command):
         raise ValueError("Linux entrypoint must be a marked ELF executable")
 
 
-def convert(layout, dest, tag=None, allow_linux=False):
+def materialize_links(root, links):
+    """Explicitly lossy compatibility mode: copy regular-file targets only."""
+    def resolve(p, chain):
+        if len(chain) >= 40 or p in chain:
+            raise ValueError("link cycle or excessive depth")
+        if p in links:
+            name, symbolic = links[p]
+            if not name or "\x00" in name:
+                raise ValueError("invalid link")
+            base = list(p[:-1]) if symbolic and not name.startswith("/") else []
+            for part in name.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if not base:
+                        raise ValueError("link escapes root")
+                    base.pop()
+                else:
+                    base.append(part)
+            target = parts("/".join(base))
+            return resolve(target, chain + [p])
+        if any(p[:n] in links for n in range(1,len(p))):
+            raise ValueError("directory links unsupported")
+        src = root.joinpath(*p)
+        if not src.is_file():
+            raise ValueError("link target not a regular file: " + "/".join(p))
+        return src
+    # Resolve all targets before writing; no host symlink is ever created.
+    sources = [(p, resolve(p, [])) for p in links]
+    total = sum(src.stat().st_size for _, src in sources)
+    if total > MAX_EXPANDED:
+        raise ValueError("materialized links too large")
+    for p, src in sources:
+        dst = root.joinpath(*p)
+        ensure_dir(dst.parent, root)
+        shutil.copyfile(src, dst)
+
+
+def convert(layout, dest, tag=None, allow_linux=False, copy_links=False):
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", dest.name):
         raise ValueError("invalid Socker image name")
     if dest.exists() or dest.is_symlink():
@@ -203,8 +262,11 @@ def convert(layout, dest, tag=None, allow_linux=False):
         stage = Path(tmp) / "image"
         root = stage / "rootfs"
         root.mkdir(parents=True)
+        links = {} if linux and copy_links else None
         for desc, diff in zip(layers, rootfs["diff_ids"]):
-            apply_layer(root, blob(layout, desc), desc["mediaType"], diff)
+            apply_layer(root, blob(layout, desc), desc["mediaType"], diff, links)
+        if links is not None:
+            materialize_links(root, links)
         if linux:
             settings = config.get("config") or {}
             command = (settings.get("Entrypoint") or []) + (settings.get("Cmd") or [])
@@ -221,9 +283,10 @@ def main():
     parser.add_argument("destination", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--allow-linux", action="store_true", help="experimental marked Linux ELF import")
+    parser.add_argument("--copy-links", action="store_true", help="lossy regular-file link copies for Linux images")
     args = parser.parse_args()
     try:
-        convert(args.layout, args.destination, args.tag, args.allow_linux)
+        convert(args.layout, args.destination, args.tag, args.allow_linux, args.copy_links)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, EOFError) as exc:
         parser.exit(1, f"OCI import: {exc}\n")
 
