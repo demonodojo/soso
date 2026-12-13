@@ -10,14 +10,8 @@
 //!   target de soso y enlazado en este binario, se ejecuta. `soso-http` ya
 //!   enlaza el C de `ring`, pero eso llegó con una dependencia; aquí se mide
 //!   la capacidad, no la herencia.
-//! - **Lo que no**: un ELF que no sea `ET_EXEC` **no arranca**. Y se mide con
-//!   un control de **un byte**: el mismo binario que acaba de arrancar,
-//!   copiado, con `e_type` cambiado de 2 a 3. Si el que no arranca fallara por
-//!   cualquier otra razón —la ruta, los permisos, el tamaño—, el control
-//!   habría fallado también.
-//!
-//! El control es la mitad que suele faltar. Sin él, «el ET_DYN no arrancó» es
-//! compatible con «nada de /tmp arranca», que es una conclusión distinta.
+//! - **Control negativo**: una copia con tipo ELF inválido no debe arrancar.
+//!   ET_DYN ya es un tipo soportado; el control usa ET_REL (no ejecutable).
 
 use alloc::format;
 use alloc::string::String;
@@ -29,10 +23,10 @@ use crate::{errno, unir, Caso};
 
 const DIR: &str = "/tmp";
 const YO: &str = "/bin/soso-agent-probe";
-/// `e_type` vive en el byte 16 del ELF: 2 = `ET_EXEC`, 3 = `ET_DYN`.
+/// `e_type` vive en el byte 16 del ELF: 2 = `ET_EXEC`, 1 = `ET_REL`.
 const OFF_E_TYPE: usize = 16;
 const ET_EXEC: u8 = 2;
-const ET_DYN: u8 = 3;
+const ET_REL: u8 = 1;
 /// Con qué código sale el hijo de control. Un valor que no es 0 ni 1, para que
 /// no se confunda con «salió bien» ni con «falló».
 const CODIGO_CONTROL: i64 = 7;
@@ -175,7 +169,7 @@ pub fn ejecutar() -> Vec<Caso> {
     );
 
     // 3. El **control**: una copia byte a byte de este mismo binario arranca.
-    //    Va antes que el caso del ET_DYN a propósito: si esto fallara, el
+    //    Va antes que el caso del ET_REL a propósito: si esto fallara, el
     //    siguiente no mediría lo que dice medir.
     let Some(mio) = leer(YO) else {
         anotar(
@@ -200,7 +194,7 @@ pub fn ejecutar() -> Vec<Caso> {
         ),
     );
 
-    // 4. La misma copia con **un byte** cambiado: `ET_EXEC` → `ET_DYN`. Lo que
+    // 4. La misma copia con **un byte** cambiado: `ET_EXEC` → `ET_REL`. Lo que
     //    se mide es que el cargador lo rechace, no que se caiga: un ELF que
     //    arrancara a medias sería peor que uno que no arranca.
     let mut torcido = mio;
@@ -210,7 +204,7 @@ pub fn ejecutar() -> Vec<Caso> {
             torcido.get(OFF_E_TYPE)
         )
     } else {
-        torcido[OFF_E_TYPE] = ET_DYN;
+        torcido[OFF_E_TYPE] = ET_REL;
         match escribir(&dyn_, &torcido) {
             Ok(()) => arrancar(&dyn_),
             Err(e) => e,
@@ -219,7 +213,7 @@ pub fn ejecutar() -> Vec<Caso> {
     anotar(
         &mut casos,
         Caso::nuevo(
-            "carga/un-et-dyn-no-arranca",
+            "carga/un-et-rel-no-arranca",
             "no arrancó: argumento inválido (-22)",
             observado,
         ),

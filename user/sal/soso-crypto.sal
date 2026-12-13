@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Experimental self-test, not a production key-management interface.
+import "std/crypto/ml_kem.sal"
+import "std/crypto/ml_dsa.sal"
+
+fn same(a: &Bytes, b: &Bytes) -> Bool
+    if a.len() != b.len()
+        return false
+    diff = 0
+    i = 0
+    while i < a.len()
+        diff = diff | (a.get_u8(i) ^ b.get_u8(i))
+        i = i + 1
+    if diff == 0
+        true
+    else
+        false
+
+fn kem_test(kem: &MlKem) -> Int ! io, alloc
+    kp = kem.keygen_random()
+    if kp.ek.len() != kem.encapsulation_key_bytes() || kp.dk.len() != kem.decapsulation_key_bytes()
+        return 1
+    enc = kem.encapsulate_random(&kp.ek)
+    if enc.shared_secret.len() != 32 || enc.ciphertext.len() != kem.ciphertext_bytes()
+        return 2
+    ss = kem.decapsulate(&kp.dk, &enc.ciphertext)
+    if !same(&ss, &enc.shared_secret)
+        return 3
+    0
+
+fn dsa_test(dsa: &MlDsa) -> Int ! io, alloc
+    kp = dsa.keygen_random()
+    if kp.pk.len() != dsa.public_key_bytes() || kp.sk.len() != dsa.secret_key_bytes()
+        return 4
+    msg = Bytes.new(1)
+    msg.set_u8(0, 42)
+    ctx = Bytes.new(0)
+    sig = dsa.sign_random(&kp.sk, &msg, &ctx)
+    if sig.len() != dsa.signature_bytes() || !dsa.verify(&kp.pk, &msg, &sig, &ctx)
+        return 5
+    msg.set_u8(0, 43)
+    if dsa.verify(&kp.pk, &msg, &sig, &ctx)
+        return 6
+    0
+
+fn main() -> Int ! io, alloc
+    a = kem_test(&MlKem.ml_kem_512())
+    b = kem_test(&MlKem.ml_kem_768())
+    c = kem_test(&MlKem.ml_kem_1024())
+    d = dsa_test(&MlDsa.ml_dsa_44())
+    e = dsa_test(&MlDsa.ml_dsa_65())
+    f = dsa_test(&MlDsa.ml_dsa_87())
+    if a + b + c + d + e + f == 0
+        print("PQC self-test OK")
+        0
+    else
+        print("PQC self-test FAILED")
+        1
