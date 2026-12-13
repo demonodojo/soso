@@ -558,6 +558,25 @@ def linux_symlink_fixture(mode='scope'):
         opencheck("/datos/escape",None)
         link("marker","/datos/local")
         opencheck("/datos/local",b"VOLU")
+    elif mode=="hardlink":
+        call(86,ptr("/tmp/l6-guest"),ptr("/bin/hard"));eq(0)
+        call(4,ptr("/tmp/l6-guest"),0x401080);eq(0)
+        call(4,ptr("/bin/hard"),0x401180);eq(0)
+        emit("488b042588104000483b042588114000");fail("0f85")
+        emit("48833c259010400002");fail("0f85")
+        emit("48833c259011400002");fail("0f85")
+        call(2,ptr("/bin/hard"),513,0)
+        emit("4885c0");fail("0f88");emit("4989c4")
+        imm("b8",1);emit("4489e7");imm("be",ptr("EDIT"));imm("ba",4);emit("0f05");eq(4)
+        imm("b8",74);emit("4489e70f05");eq(0)
+        imm("b8",3);emit("4489e70f05");eq(0)
+        opencheck("/tmp/l6-guest",b"EDIT")
+        call(87,ptr("/bin/hard"));eq(0)
+        opencheck("/tmp/l6-guest",b"EDIT")
+        call(4,ptr("/tmp/l6-guest"),0x401080);eq(0)
+        emit("48833c259010400001");fail("0f85")
+        call(86,ptr("/tmp"),ptr("/bin/baddir"));eq(-1)
+        call(86,ptr("/tmp/l6-host-only"),ptr("/bin/escape"));eq(-2)
     elif mode=="volume-reopen":
         opencheck("/nuevo/local",b"VOLU")
         opencheck("/nuevo/escape",None)
@@ -577,5 +596,5 @@ def linux_symlink_fixture(mode='scope'):
     return data
 
 (out/"pie-linux-symlink").write_bytes(linux_symlink_fixture())
-for mode in ("seed","layer","sibling","volume","volume-reopen"):
+for mode in ("seed","layer","sibling","volume","volume-reopen","hardlink"):
     (out/("pie-linux-symlink-"+mode)).write_bytes(linux_symlink_fixture(mode))
