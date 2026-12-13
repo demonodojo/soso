@@ -5140,6 +5140,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         3 => sys_close(a),
         4 => linux_stat_path(a,b),
         5 => linux_fstat(a,b),
+        6 => linux_lstat(a,b),
         8 => sys_seek(a,b as i64,c),
         // Only private anonymous mappings; no MAP_FIXED or file mappings.
         9 if a==0 && d==0x22 && e==u64::MAX && matches!(c,0|1|3|5) => {
@@ -5180,6 +5181,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         82 => sys_rename(a,user_cstr_len(a)?,b,user_cstr_len(b)?),
         83 => sys_mkdir(a,user_cstr_len(a)?),
         87 => sys_unlink(a,user_cstr_len(a)?),
+        88 => linux_symlink(a,b),
+        89 => linux_readlink(a,b,c),
         102 | 104 | 107 | 108 => Ok(0), // single-user root identity
         158 if a==0x1002 => sys_set_tls(b),
         158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
@@ -5188,6 +5191,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
         262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
+        266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
+        267 if a==0xffff_ff9c || a==(-100i64 as u64) => linux_readlink(b,c,d),
         318 if c==0 => sys_getrandom(a,b,c),
         _ => Err(-abi::ENOSYS),
     }
@@ -5203,7 +5208,7 @@ fn linux_copyout(ptr:u64,bytes:&[u8])->Result<u64,i64>{
 }
 fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8)->[u8;144]{
     let mut out=[0u8;144];
-    let mode:u32=if kind==abi::FT_DIR {0o040755} else {0o100755};
+    let mode:u32=if kind==abi::FT_DIR {0o040755} else if kind==sosofs::layout::FT_SYMLINK {0o120777} else {0o100755};
     for (offset,value) in [(0,1u64),(8,ino),(16,1),(48,size),(56,4096),(64,size.div_ceil(512)),(72,mtime),(88,mtime),(104,mtime)] {
         out[offset..offset+8].copy_from_slice(&value.to_le_bytes());
     }
@@ -5246,4 +5251,34 @@ fn linux_writev(f:&mut SyscallFrame,fd:u64,iov:u64,count:u64)->Result<u64,i64>{
         if n<len || total>=MAX_SYSCALL_BUF {break}
     }
     Ok(total)
+}
+
+fn linux_symlink(target:u64,link:u64)->Result<u64,i64>{
+    let target=user_str(target,user_cstr_len(target)?)?;
+    let real=resolve_user_path_mode(link,user_cstr_len(link)?,false,true)?;
+    puede_escribir(&real)?;
+    let (raiz,capas)=raiz_y_capas();
+    if let Some(v)=super::capas::a_virtual(&raiz,&real){
+        if !capas.is_empty() && super::capas::existe_visible(&raiz,&capas,&v){return Err(-abi::EEXIST)}
+    }
+    let (dir,name)=padre_en_escritura(&real)?;
+    with_vfs(||crate::vfs::symlink(dir,&name,&target,crate::time::wall_secs()))?;
+    if !raiz.is_empty(){if let Some(v)=super::capas::a_virtual(&raiz,&real){super::capas::quitar_whiteout(&raiz,&v)}}
+    Ok(0)
+}
+fn linux_readlink(path:u64,out:u64,len:u64)->Result<u64,i64>{
+    if len==0{return Err(-abi::EINVAL)}
+    let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
+    let ino=with_vfs(||crate::vfs::resolve(&real))?;
+    if with_vfs(||crate::vfs::stat_inode(ino))?.file_type!=sosofs::layout::FT_SYMLINK{return Err(-abi::EINVAL)}
+    let target=with_vfs(||crate::vfs::readlink(ino))?;
+    let n=(target.len() as u64).min(len) as usize;
+    linux_copyout(out,&target.as_bytes()[..n])?;
+    Ok(n as u64)
+}
+fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
+    let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
+    let ino=with_vfs(||crate::vfs::resolve(&real))?;
+    let st=with_vfs(||crate::vfs::stat_inode(ino))?;
+    linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type))
 }
