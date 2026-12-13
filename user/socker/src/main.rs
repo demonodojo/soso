@@ -223,7 +223,8 @@ fn listar_dir(ruta: &str) -> Vec<String> {
 /// Borra un árbol de dentro hacia fuera; los nombres se copian antes de
 /// borrar (desligar con el directorio abierto mueve sus entradas).
 fn borrar_arbol(ruta: &str) {
-    if es_dir(ruta) {
+    let mut st=abi::Stat::default();
+    if sys::lstat(ruta,&mut st)>=0 && st.file_type==abi::FT_DIR {
         for h in listar_dir(ruta) {
             borrar_arbol(&format!("{ruta}/{h}"));
         }
@@ -531,7 +532,15 @@ fn copiar_arbol(origen: &str, destino: &str) -> Result<(), String> {
     for h in listar_dir(origen) {
         let o = format!("{origen}/{h}");
         let d = format!("{destino}/{h}");
-        if es_dir(&o) {
+        let mut st=abi::Stat::default();
+        if sys::lstat(&o,&mut st)<0{return Err(format!("lstat: {o}"))}
+        if st.file_type==3 {
+            let mut buf=[0u8;4096];
+            let n=sys::readlink(&o,&mut buf);
+            if n<0{return Err(format!("readlink: {o}"))}
+            let target=core::str::from_utf8(&buf[..n as usize]).map_err(|_|"invalid link target")?;
+            if sys::symlink(target,&d)<0{return Err(format!("symlink: {d}"))}
+        } else if st.file_type==abi::FT_DIR {
             copiar_arbol(&o, &d)?;
         } else {
             copiar(&o, &d)?;
@@ -579,6 +588,59 @@ fn volumen_cmd(args: &[&str]) -> Result<u8, String> {
     }
 }
 
+// The OCI converter transfers only regular files. Decode and validate the
+// manifest before creating real symlink inodes inside the installed root.
+fn instalar_enlaces(destino:&str)->Result<(),String>{
+    let manifest=format!("{destino}/socker-links.txt");
+    let Some(bytes)=leer(&manifest) else{return Ok(())};
+    if bytes.len()>16*1024*1024{return Err("link manifest too large".into())}
+    let txt=core::str::from_utf8(&bytes).map_err(|_|"invalid link manifest")?;
+    let mut lines=txt.lines();
+    if lines.next()!=Some("SOCKER-LINKS v1"){return Err("invalid link manifest version".into())}
+    fn unhex(s:&str)->Result<String,String>{
+        if s.len()%2!=0{return Err("invalid hex".into())}
+        let mut b=Vec::new();
+        for p in s.as_bytes().chunks_exact(2){
+            let h=|v:u8|match v{b'0'..=b'9'=>Some(v-b'0'),b'a'..=b'f'=>Some(v-b'a'+10),_=>None};
+            b.push(h(p[0]).ok_or("invalid hex")?*16+h(p[1]).ok_or("invalid hex")?);
+        }
+        String::from_utf8(b).map_err(|_|"invalid UTF-8".into())
+    }
+    let mut entries:alloc::collections::BTreeMap<String,String>=alloc::collections::BTreeMap::new();
+    for line in lines{
+        let (p,t)=line.split_once(' ').ok_or("invalid link record")?;
+        let p=unhex(p)?;let t=unhex(t)?;
+        if p.is_empty() || p.len()>256 || t.is_empty() || t.len()>4096 || t.contains('\0') ||
+           p.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) ||
+           p=="models" || p.starts_with("models/") {return Err("unsafe link record".into())}
+        if entries.insert(p,t).is_some(){return Err("duplicate link record".into())}
+    }
+    let root=format!("{destino}/rootfs");
+    // All ancestors must be real directories, never a link from this or a
+    // previous record. Validate before mutating anything.
+    for p in entries.keys(){
+        let mut parent=root.clone();
+        let mut st=abi::Stat::default();
+        if sys::lstat(&parent,&mut st)<0 || st.file_type!=abi::FT_DIR{return Err("invalid rootfs".into())}
+        let mut comps=p.split('/').peekable();
+        while let Some(c)=comps.next(){
+            parent.push('/');parent.push_str(c);
+            if comps.peek().is_some(){
+                if sys::lstat(&parent,&mut st)<0 || st.file_type!=abi::FT_DIR{return Err("link parent is not a directory".into())}
+            }else if sys::lstat(&parent,&mut st)!=-abi::ENOENT{return Err("link destination exists or is inaccessible".into())}
+        }
+        if entries.keys().any(|q|q!=p && p.strip_prefix(q.as_str()).is_some_and(|s|s.starts_with('/'))){
+            return Err("link ancestor in manifest".into())
+        }
+    }
+    for (p,t) in entries{
+        let path=format!("{root}/{p}");
+        if sys::symlink(&t,&path)<0{return Err(format!("cannot install link {p}"))}
+    }
+    if sys::unlink(&manifest)<0{return Err("cannot remove link manifest".into())}
+    Ok(())
+}
+
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
         ["instalar", fuente] => {
@@ -595,7 +657,9 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
                 return Err(format!("ya existe la imagen «{nombre}» ({destino})"));
             }
             mkdir_p(core_::DIR_IMAGENES)?;
-            copiar_arbol(fuente, &destino)?;
+            if let Err(e)=copiar_arbol(fuente,&destino).and_then(|_|instalar_enlaces(&destino)){
+                borrar_arbol(&destino);return Err(e)
+            }
             println!("socker: imagen «{nombre}» instalada en {destino}");
             Ok(0)
         }
