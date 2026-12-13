@@ -97,7 +97,7 @@ fn conservar_si_en_uso(fs: &mut crate::fs::Fs, dir: u64, name: &str) {
     let Ok(st) = fs.stat_inode(ino) else {
         return;
     };
-    if st.file_type != FT_FILE {
+    if st.file_type != FT_FILE || st.nlink()>1 {
         return;
     }
     let size = st.size.get() as usize;
@@ -570,4 +570,27 @@ pub fn symlink(dir:u64,name:&str,target:&str,mtime:u64)->Result<u64,SosoFsError>
     if crate::drivers::usbfs::es(dir){return Err(SosoFsError::NotAFile)}
     if is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
     crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock().symlink(dir,name,target,mtime)
+}
+
+pub fn link(ino:u64,dir:u64,name:&str)->Result<(),SosoFsError>{
+    #[cfg(feature="drv-usb")]
+    if crate::drivers::usbfs::es(ino)||crate::drivers::usbfs::es(dir){return Err(SosoFsError::NotAFile)}
+    if is_sosomfs(ino)||is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
+    crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock().link(ino,dir,name)
+}
+/// Publish shared inode content without replacing one of its directory entries.
+pub fn publish_file(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<(),SosoFsError>{
+    #[cfg(feature="drv-usb")]
+    if crate::drivers::usbfs::es(ino)||crate::drivers::usbfs::es(dir){
+        return create_file(dir,name,data,mtime).map(|_|())
+    }
+    if is_sosomfs(ino)||is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
+    let mut fs=crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
+    if let Ok(st)=fs.stat_inode(ino){
+        if st.nlink()>1 || st._pad[..4]!=[0;4] {
+            return fs.replace_contents(ino,data,mtime)
+        }
+    }
+    conservar_si_en_uso(&mut fs,dir,name);
+    fs.create_file(dir,name,data,mtime).map(|_|())
 }
