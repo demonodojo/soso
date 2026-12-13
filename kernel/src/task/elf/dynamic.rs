@@ -11,6 +11,7 @@ struct Object {
     bias: u64,
     tags: BTreeMap<u64, u64>,
     needed: Vec<u64>,
+    symbol_count: Option<u64>,
 }
 
 fn word(bytes: &[u8], off: usize) -> Result<u32, &'static str> {
@@ -58,7 +59,11 @@ impl Object {
             }
             if !end { return Err("PT_DYNAMIC sin DT_NULL"); }
         }
-        Ok(Self { data, bias, tags, needed })
+        let mut object = Self { data, bias, tags, needed, symbol_count: None };
+        if object.tags.contains_key(&6) {
+            object.symbol_count = Some(object.compute_count()?);
+        }
+        Ok(object)
     }
 
     fn at(&self, addr: u64, len: u64) -> Result<&[u8], &'static str> {
@@ -87,7 +92,7 @@ impl Object {
         core::str::from_utf8(&tail[..end]).map_err(|_| "nombre inválido")
     }
 
-    fn count(&self) -> Result<u64, &'static str> {
+    fn compute_count(&self) -> Result<u64, &'static str> {
         let count = if let Some(&addr) = self.tags.get(&4) {
             u64::from(word(self.at(addr, 8)?, 4)?)
         } else {
@@ -124,6 +129,10 @@ impl Object {
         if count == 0 || count > 65536 || self.tag(11)? != 24 { return Err("dynsym inválido"); }
         self.at(self.tag(6)?, count * 24)?;
         Ok(count)
+    }
+
+    fn count(&self) -> Result<u64, &'static str> {
+        self.symbol_count.ok_or("dynsym ausente")
     }
 
     fn symbol(&self, index: u64) -> Result<(&str, u8, u8, u16, u64), &'static str> {
