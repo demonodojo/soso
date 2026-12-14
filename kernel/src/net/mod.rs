@@ -2277,8 +2277,13 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     retirar_redes_extintas(&mut n);
     let alias = n.redes_contenedor.iter().any(|r| !r.propio && r.ip == local.addr);
     if local.addr != [0; 4] && local.addr[0] != 127 {
-        let valida = if red_propia {
+        // A container with an assigned address may not bind a host or
+        // another container's alias. Shared-network containers may bind
+        // the host address, but never someone else's registered alias.
+        let valida = if contenedor != 0 && ip_propia != [0; 4] {
             local.addr == ip_propia
+        } else if contenedor != 0 {
+            local.addr == propia
         } else {
             local.addr == propia || alias
         };
@@ -2404,11 +2409,10 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
             } else if ip == [0; 4] {
                 // Sin IP ligada: la propia del contenedor remitente si la
                 // tiene (C5), o la de la interfaz.
-                let del_remitente = user_udp
-                    .entries
-                    .get(slot)
-                    .and_then(|e| e.as_ref())
-                    .and_then(|e| crate::task::ip_de_contenedor(e.contenedor));
+                // The live network registry already carries this identity.
+                // Never take PROCS while holding NET (scheduler uses reverse order).
+                let del_remitente = redes.iter()
+                    .find(|r| r.semilla == contenedor).map(|r| r.ip);
                 del_remitente.unwrap_or(propia)
             } else {
                 ip

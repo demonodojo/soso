@@ -290,11 +290,10 @@ pub fn resolver_desde(host: &str, origen: u64) -> Result<soso_abi::SockAddr, i64
 
 fn parse_dotted_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut oct = [0u8; 4];
-    for (i, part) in s.split('.').enumerate() {
-        if i >= 4 {
-            return None;
-        }
-        oct[i] = part.parse().ok()?;
+    let mut parts = s.split('.');
+    for byte in &mut oct {
+        *byte = parts.next()?.parse().ok()?;
     }
+    if parts.next().is_some() { return None; }
     Some(oct)
 }

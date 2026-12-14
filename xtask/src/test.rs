@@ -1009,6 +1009,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_shm(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: red", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: red", || {
+                ssh_socker_seguridad_red(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3665,6 +3670,29 @@ exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
     for marca in ["SEC_SHM_OK", "SEC_SHM_HOST"] {
+        if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
+    }
+    Ok(())
+}
+
+fn ssh_socker_seguridad_red(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar sec-red-a
+socker rm --forzar sec-red-b
+socker crear sec-red-a
+socker crear sec-red-b
+cp /bin/socker-prueba /var/contenedores/sec-red-a/rootfs/bin/socker-prueba
+cp /bin/socker-prueba /var/contenedores/sec-red-b/rootfs/bin/socker-prueba
+socker run -d --ip 10.0.2.16 sec-red-a -- socker-prueba espera 60
+socker-prueba espera 1
+socker run --ip 10.0.2.17 sec-red-b -- socker-prueba seguridad-red 10.0.2.16
+socker rm --forzar sec-red-a
+socker rm --forzar sec-red-b
+echo SEC_RED_HOST
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
+    for marca in ["SEC_RED_OK", "SEC_RED_HOST"] {
         if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
     }
     Ok(())
