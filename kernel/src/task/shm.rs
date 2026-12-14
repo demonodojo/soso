@@ -37,9 +37,7 @@ pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Res
     if segs.len() >= SHM_MAX_SEGMENTS && !segs.iter().any(|s| s.is_none()) {
         return Err(-soso_abi::EMFILE);
     }
-    let reserved = segs.iter().flatten().filter(|s| s.contenedor == contenedor)
-        .fold(0u64, |sum, s| sum.saturating_add(s.len / 4096));
-    if contenedor != 0 && reserved.saturating_add(pages as u64) > available {
+    if pages as u64 > available {
         return Err(-soso_abi::ENOMEM);
     }
     let mut frames = Vec::with_capacity(pages);
@@ -221,4 +219,9 @@ pub fn owner_gone(as_id: u64) {
             if let Some(mut dead) = entry.take() { free_frames(&mut dead.frames); }
         }
     }
+}
+
+pub fn reserved_pages(contenedor: u64) -> u64 {
+    SEGMENTS.lock().iter().flatten().filter(|s| s.contenedor == contenedor)
+        .fold(0u64, |sum, s| sum.saturating_add(s.len / 4096))
 }

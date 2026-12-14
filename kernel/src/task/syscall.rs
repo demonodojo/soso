@@ -2888,7 +2888,7 @@ fn sys_sigreturn(f: &SyscallFrame) -> Result<u64, i64> {
 }
 
 fn sys_sbrk(delta: i64) -> Result<u64, i64> {
-    super::with_current(|p| {
+    super::with_current_memoria(|p, available| {
         let old = p.brk;
         let nuevo = old
             .checked_add_signed(delta)
@@ -2898,7 +2898,7 @@ fn sys_sbrk(delta: i64) -> Result<u64, i64> {
             // Tope C1: las páginas nuevas del brk cuentan de golpe.
             let extra =
                 (nuevo.next_multiple_of(4096) - old.next_multiple_of(4096)) / 4096;
-            if !super::cabe_memoria(p, extra) {
+            if extra > available {
                 return Err(-abi::ENOMEM);
             }
             let space = p.space.as_ref().unwrap().clone();
@@ -2940,12 +2940,12 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
         }
         (ino, fsize, false)
     };
-    super::with_current(|p| {
+    super::with_current_memoria(|p, available| {
         // Tope C1: la región nace perezosa, pero reservarla ya cuenta (si
         // no, el límite se cobraría en el fault, que mata en vez de dar
         // ENOMEM). El fault-in comprueba además por si la región creció.
         let extra = len_aligned / 4096;
-        if !super::cabe_memoria(p, extra) {
+        if extra > available {
             return Err(-abi::ENOMEM);
         }
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
@@ -4401,22 +4401,17 @@ fn sys_isatty(fd: u64) -> Result<u64, i64> {
     Ok(u64::from(es_tty))
 }
 
-fn shm_available(p: &super::Process) -> u64 {
-    if p.mem_tope_paginas == 0 { u64::MAX }
-    else { p.mem_tope_paginas.saturating_sub(p.space.as_ref().map(|s| s.paginas()).unwrap_or(0)) }
-}
-
 fn sys_shm_create(len: u64) -> Result<u64, i64> {
-    super::with_current(|p| {
+    super::with_current_memoria(|p, available| {
         let as_id = p.space.as_ref().ok_or(-abi::EFAULT)?.id();
-        super::shm::create(len, as_id, p.contenedor, shm_available(p))
+        super::shm::create(len, as_id, p.contenedor, available)
     })
 }
 
 fn sys_shm_map(id: u64) -> Result<u64, i64> {
-    super::with_current(|p| {
+    super::with_current_memoria(|p, available| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        super::shm::map(id, space.clone(), p.contenedor, shm_available(p))
+        super::shm::map(id, space.clone(), p.contenedor, available)
     })
 }
 
@@ -5193,9 +5188,9 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
     if addr.checked_add(new).is_none() {
         return Err(-abi::EINVAL);
     }
-    super::with_current(|p| {
+    super::with_current_memoria(|p, available| {
         // Tope C1: sólo el crecimiento cuenta.
-        if new > old && !super::cabe_memoria(p, (new - old) / 4096) {
+        if new > old && (new - old) / 4096 > available {
             return Err(-abi::ENOMEM);
         }
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
@@ -5610,8 +5605,8 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
             Ok(bytes)
         })?
     };
-    super::with_current(|p|{
-        if !super::cabe_memoria(p,aligned/4096) {return Err(-abi::ENOMEM)}
+    super::with_current_memoria(|p, available|{
+        if aligned/4096 > available {return Err(-abi::ENOMEM)}
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let base=space.with_mmap_mut(|book|{
             if fixed {
@@ -5800,7 +5795,7 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
     }
     let len=len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
     let end=addr.checked_add(len).filter(|e|*e<=abi::MMAP_LIMIT).ok_or(-abi::EINVAL)?;
-    super::with_current(|p|{
+    super::with_current_memoria(|p, available|{
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
         // Reject foreign mappings (including shared memory, huge pages and
         // image pages), rather than freeing frames owned by another mapping.
@@ -5815,7 +5810,7 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
                 reclaimed+=1;
             }
         }
-        if !super::cabe_memoria(p,(len/4096).saturating_sub(reclaimed)){return Err(-abi::ENOMEM)}
+        if (len/4096).saturating_sub(reclaimed) > available{return Err(-abi::ENOMEM)}
         space.with_mmap_mut(|book|{
             super::mmap::remove_region(&mut book.regions,addr,len);
         });
