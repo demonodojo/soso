@@ -452,6 +452,17 @@ pub struct Process {
 
 pub static PROCS: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate an incarnation without ever wrapping or reissuing zero.
+/// Reserving MAX also keeps synthetic diagnostic identities separate.
+pub(super) fn allocate_identity(counter: &AtomicU64) -> Option<u64> {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |n| if n == 0 { None } else { n.checked_add(1) }).ok()
+}
+
+fn allocate_pid() -> Result<u64, i64> {
+    allocate_identity(&NEXT_PID).ok_or(-soso_abi::EAGAIN)
+}
 /// Ventana de la cuota de CPU (socker C1), en ms: se recarga el presupuesto
 /// de cada contenedor con `cpu_pct` cada vez que el reloj la cruza. 1000 ms
 /// mide el «avanza un 30 % menos» del criterio de aceptación sin que la
@@ -1229,6 +1240,21 @@ pub fn pid_para_llamante(pid_real: u64) -> u64 {
 /// etiquetados con este id. Hay que leerlo **antes** de coger el candado de
 /// red: `with_current` toma `PROCS` y dentro de `net::` eso invertiría el
 /// orden de candados (abrazo mortal red/procesos).
+/// Snapshot descriptor authority from one live kernel task under PROCS.
+/// Never accept a PID, namespace, address-space incarnation or UID from
+/// userspace. A new exec address space invalidates the old owner token.
+/// Drop PROCS before taking any filesystem lock.
+pub(crate) fn current_file_authority() -> Result<(sosofs::permissions::DescriptorOwner, Credentials), i64> {
+    let pid = current_pid();
+    let procs = PROCS.lock();
+    let p = procs.iter().find(|p| p.pid == pid).ok_or(-soso_abi::ESRCH)?;
+    let epoch = p.space.as_ref().ok_or(-soso_abi::ESRCH)?.id();
+    if p.pid == 0 || epoch == 0 { return Err(-soso_abi::ESRCH); }
+    Ok((sosofs::permissions::DescriptorOwner {
+        process: p.pid, epoch, namespace: p.contenedor,
+    }, p.credentials))
+}
+
 pub fn current_credentials() -> Credentials {
     with_current(|p| p.credentials)
 }
@@ -2083,7 +2109,7 @@ pub fn spawn_console_io_cwd(
             elf::linux::spawn(&space,&data,argv,&env_block,&fetch_library).map_err(|_|-abi::EINVAL)?
         } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
     };
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let pid = allocate_pid()?;
     // Identidad en el contenedor (C1). Sin raíz nueva se hereda entera,
     // topes incluidos, y la vista sigue: el pid de vista es el siguiente
     // libre dentro del contenedor. Con raíz nueva nace contenedor: su id
@@ -2341,7 +2367,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.credentials,
         ))
     })?;
-    let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let tid = allocate_pid()?;
     // ABI SysV: en la entrada de una función (como tras un `call`)
     // `rsp % 16 == 8`. El iretq no hace `call`, así que dejamos la pila
     // 8 bytes por debajo del alineado a 16.
@@ -3819,7 +3845,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     if parent_space.paginas()>available{return Err(-abi::ENOMEM)}
     let space=parent_space.fork_linux_private().ok_or(-abi::ENOMEM)?;
     if space.paginas()>available{return Err(-abi::ENOMEM)}
-    let pid=NEXT_PID.fetch_add(1,Ordering::Relaxed);
+    let pid=allocate_pid()?;
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
     let fds=TablaFds::nueva(p.fds.iter().map(|f|f.as_ref().map(syscall::clone_fd)).collect());
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
@@ -3862,7 +3888,7 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     if !space.is_linux_abi() || space.has_elf_tls() || p.kill_pending || !p.senales.linux_frames.is_empty(){return Err(-abi::EBUSY)}
     if !container_task_room(&procs,p.contenedor){return Err(-abi::EAGAIN)}
     let leader=procs.iter().find(|q|!q.is_thread && q.space.as_ref().is_some_and(|s|s.id()==space.id())).ok_or(-abi::ESRCH)?;
-    let tid=NEXT_PID.fetch_add(1,Ordering::Relaxed);
+    let tid=allocate_pid()?;
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
     let result=if p.contenedor==0{tid}else{vista};
     if result>i32::MAX as u64{return Err(-abi::EAGAIN)}
@@ -3895,6 +3921,13 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
 /// Boot diagnostic only: authenticate the bootstrap identity internally and
 /// check permission and ELF signature without executing anything from v12.
 pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result<(), &'static str> {
+    // Exercise the same allocation primitive without mutating live counters.
+    let probe = AtomicU64::new(u64::MAX - 1);
+    if allocate_identity(&probe) != Some(u64::MAX - 1)
+        || allocate_identity(&probe).is_some()
+        || allocate_identity(&AtomicU64::new(0)).is_some() {
+        return Err("descriptor incarnation allocator wrapped");
+    }
     let mut fs = sosofs::migration::InspectionV12::open(dev, 16_384)
         .map_err(|_| "invalid or oversized v12 tree")?;
     let credentials = Credentials::boot();
