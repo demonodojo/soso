@@ -538,7 +538,7 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
 /// A permission-checked v12 filesystem that never exposes the raw Sosofs
 /// mutation interface. For now this is used by isolated tests, not the
 /// production root mount. Identity must come from a trusted kernel caller.
-pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>);
+pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>, crate::permissions::DescriptorTable);
 
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
@@ -547,11 +547,34 @@ impl<D: BlockDevice> RestrictedV12<D> {
         for (_, payload) in inode_payloads(&mut fs, limit)? {
             if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
         }
-        Ok(Self(fs))
+        Ok(Self(fs, crate::permissions::DescriptorTable::new()))
     }
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
+    }
+    pub fn open_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
+        identity: crate::permissions::Identity<'_>, path: &str, mode: crate::permissions::FileAccess)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.open(&mut self.0, owner, identity, path, mode)
+    }
+    pub fn descriptor<'a, 'id>(&'a mut self, owner: crate::permissions::DescriptorOwner,
+        id: u64, identity: crate::permissions::Identity<'id>)
+        -> core::result::Result<crate::permissions::AuthorizedFile<'a, 'id, D>, crate::permissions::AuthorizationError> {
+        self.1.file(&mut self.0, owner, id, identity)
+    }
+    pub fn duplicate_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
+        identity: crate::permissions::Identity<'_>, mode: crate::permissions::FileAccess)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.duplicate(&mut self.0, owner, id, identity, mode)
+    }
+    pub fn close_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
+        identity: crate::permissions::Identity<'_>)
+        -> core::result::Result<(), crate::permissions::AuthorizationError> {
+        self.1.close(owner, id, identity)
+    }
+    pub fn revoke_descriptors(&mut self, owner: crate::permissions::DescriptorOwner) {
+        self.1.revoke(owner)
     }
 }
 
@@ -1189,6 +1212,61 @@ mod tests {
         }
         let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
         assert_eq!(editor.authorized(owner, 0o077).read("/original").unwrap(), b"existing");
+    }
+
+    #[test]
+    fn v12_persistent_descriptors_deny_foreign_owners_and_stale_handles() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 1000, gid: 100, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o750 }).unwrap();
+        let mut fs = RestrictedV12::open(editor.into_device(), 128).unwrap();
+        let identity = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other_id = Identity { uid: 2000, gid: 100, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let other = DescriptorOwner { process: 8, ..owner };
+        let reused = DescriptorOwner { epoch: 2, ..owner };
+        let confined = DescriptorOwner { namespace: 1, ..owner };
+        assert_eq!(fs.open_descriptor(confined, identity, "/original", FileAccess::Read), Err(AuthorizationError::Denied));
+        let fd = fs.open_descriptor(owner, identity, "/original", FileAccess::ReadWrite).unwrap();
+        for caller in [other, reused, confined] {
+            assert!(matches!(fs.descriptor(caller, fd, identity), Err(AuthorizationError::Denied)));
+            assert_eq!(fs.close_descriptor(caller, fd, identity), Err(AuthorizationError::Denied));
+        }
+        assert!(matches!(fs.descriptor(owner, fd, other_id), Err(AuthorizationError::Denied)));
+        assert_eq!(fs.duplicate_descriptor(owner, fd, identity, FileAccess::Execute), Err(AuthorizationError::Denied));
+        let read = fs.duplicate_descriptor(owner, fd, identity, FileAccess::Read).unwrap();
+        assert_eq!(fs.descriptor(owner, read, identity).unwrap().append(b"x", 0), Err(AuthorizationError::Denied));
+        let mut buf = [0; 16];
+        assert_eq!(fs.descriptor(owner, read, identity).unwrap().read_at(0, &mut buf).unwrap(), 16);
+        assert_eq!(&buf, b"existing content");
+        fs.authorized(identity, 0o077).rename_file("/original", "/renamed", 0).unwrap();
+        assert_eq!(fs.descriptor(owner, read, identity).unwrap().read_at(0, &mut buf).unwrap(), 16);
+        fs.authorized(identity, 0o077).chmod("/renamed", 0o400).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, identity).unwrap().append(b"x", 0), Err(AuthorizationError::Denied));
+        fs.close_descriptor(owner, fd, identity).unwrap();
+        assert!(matches!(fs.descriptor(owner, fd, identity), Err(AuthorizationError::Denied)));
+        let fresh = fs.open_descriptor(owner, identity, "/alias", FileAccess::Read).unwrap();
+        assert!(fresh > fd && fresh > read);
+        fs.authorized(identity, 0o077).unlink_file("/renamed").unwrap();
+        fs.authorized(identity, 0o077).unlink_file("/alias").unwrap();
+        fs.authorized(identity, 0o077).create("/alias", b"new", 0, 0o600, false).unwrap();
+        assert!(fs.descriptor(owner, fresh, identity).unwrap().read_at(0, &mut buf).is_err());
+        fs.revoke_descriptors(owner);
+        assert!(matches!(fs.descriptor(owner, read, identity), Err(AuthorizationError::Denied)));
+        let live = fs.open_descriptor(reused, identity, "/alias", FileAccess::Read).unwrap();
+        assert!(live > fresh);
+        for _ in 1..256 {
+            fs.duplicate_descriptor(reused, live, identity, FileAccess::Read).unwrap();
+        }
+        assert_eq!(fs.duplicate_descriptor(reused, live, identity, FileAccess::Read),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        fs.revoke_descriptors(reused);
+        assert!(fs.open_descriptor(reused, identity, "/alias", FileAccess::Read).is_ok());
     }
 
     #[test]

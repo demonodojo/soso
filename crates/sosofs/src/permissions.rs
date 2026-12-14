@@ -357,6 +357,90 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     }
 }
 
+/// Kernel-issued process identity including an incarnation/session epoch.
+/// Do not construct from untrusted syscall arguments. For now only host
+/// namespace is admitted, until the namespace-aware VFS is integrated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorOwner {
+    pub process: u64,
+    pub epoch: u64,
+    pub namespace: u64,
+}
+
+#[derive(Clone, Copy)]
+struct DescriptorEntry {
+    owner: DescriptorOwner,
+    uid: u32,
+    gid: u32,
+    ino: u64,
+    mode: FileAccess,
+}
+
+/// Mount-local, bounded descriptor registry. IDs are never reused during
+/// this mount; destroying the registry invalidates all its descriptors.
+pub(crate) struct DescriptorTable {
+    entries: alloc::collections::BTreeMap<u64, DescriptorEntry>,
+    next: u64,
+}
+impl DescriptorTable {
+    const LIMIT: usize = 256;
+    pub(crate) fn new() -> Self {
+        Self { entries: alloc::collections::BTreeMap::new(), next: 1 }
+    }
+    fn valid(owner: DescriptorOwner) -> bool {
+        owner.process != 0 && owner.epoch != 0 && owner.namespace == 0
+    }
+    fn insert(&mut self, entry: DescriptorEntry) -> Result<u64> {
+        if self.entries.len() >= Self::LIMIT { return Err(FsError::NoSpace.into()); }
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or(FsError::NoSpace)?;
+        self.entries.insert(id, entry);
+        Ok(id)
+    }
+    pub(crate) fn open<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
+        identity: Identity<'_>, path: &str, mode: FileAccess) -> Result<u64> {
+        if !Self::valid(owner) { return Err(AuthorizationError::Denied); }
+        let mut view = AuthorizedV12::new(fs, identity, 0o777);
+        let ino = view.resolve(path)?;
+        if view.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
+        view.check(ino, mode.required())?;
+        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode })
+    }
+    fn entry(&self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<DescriptorEntry> {
+        let entry = self.entries.get(&id).copied().ok_or(AuthorizationError::Denied)?;
+        if !Self::valid(owner) || entry.owner != owner || entry.uid != identity.uid
+            || entry.gid != identity.gid { return Err(AuthorizationError::Denied); }
+        Ok(entry)
+    }
+    pub(crate) fn file<'a, 'id, D: BlockDevice>(&self, fs: &'a mut Sosofs<D>, owner: DescriptorOwner,
+        id: u64, identity: Identity<'id>) -> Result<AuthorizedFile<'a, 'id, D>> {
+        let entry = self.entry(owner, id, identity)?;
+        // An unlinked inode fails closed: this prototype does not retain
+        // deleted inode contents. Never substitute a newly created path.
+        Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode })
+    }
+    pub(crate) fn duplicate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
+        id: u64, identity: Identity<'_>, mode: FileAccess) -> Result<u64> {
+        let entry = self.entry(owner, id, identity)?;
+        let required = mode.required();
+        if entry.mode.required().0 & required.0 != required.0
+            || fs.stat_inode(entry.ino)?.file_type != FT_FILE
+            || !permits(identity, fs.inode_permissions(entry.ino)?, required) {
+            return Err(AuthorizationError::Denied);
+        }
+        self.insert(DescriptorEntry { mode, ..entry })
+    }
+    pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
+        self.entry(owner, id, identity)?;
+        self.entries.remove(&id);
+        Ok(())
+    }
+    /// Trusted lifecycle hook for process exit or identity replacement.
+    pub(crate) fn revoke(&mut self, owner: DescriptorOwner) {
+        self.entries.retain(|_, entry| entry.owner != owner);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
