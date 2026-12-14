@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn other_filesystem_fallback_requires_two_readable_unrecognized_slots() {
-        let kinds = [FormatMarker::Other, FormatMarker::Legacy11, FormatMarker::Permissions12,
+        let kinds = [FormatMarker::Other, FormatMarker::Legacy10, FormatMarker::Legacy11, FormatMarker::Permissions12,
             FormatMarker::Migrating, FormatMarker::UnknownSosofs];
         for first in kinds {
             for second in kinds {
