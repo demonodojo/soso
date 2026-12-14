@@ -66,6 +66,7 @@ fn main(args: &[String]) -> u8 {
         "v12-mmap" => v12_mmap(),
         "v12-append" => v12_append(),
         "v12-paths" => v12_paths(),
+        "v12-root" => v12_root(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -1489,5 +1490,19 @@ fn v12_paths() -> u8 {
     let path = "/@v12/new";
     if sys::raw4(abi::SYS_MKDIR,path.as_ptr() as u64,path.len() as u64,0,0) != -abi::EROFS { return 1; }
     println!("V12_NATIVE_PATH_OK");
+    0
+}
+
+fn v12_root() -> u8 {
+    // No host capabilities, despite UID 0. No legacy root exists.
+    if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0) != -abi::EPERM
+        || sys::open("/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/probe", abi::O_WRONLY | abi::O_APPEND) != -abi::EROFS { return 1; }
+    let fd = sys::open("/probe", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut data = [0u8; 16];
+    if sys::read(fd as u64, &mut data) != 9 || &data[..9] != b"v12 probe"
+        || sys::close(fd as u64) < 0 { return 1; }
+    println!("V12_ROOT_RING3_OK");
     0
 }
