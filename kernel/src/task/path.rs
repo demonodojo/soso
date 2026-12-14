@@ -127,7 +127,7 @@ pub fn follow_links(raiz:&str,capas:&[String],montajes:&[(String,String)],cwd:&s
         raw.len().saturating_add(if cwd == "/" { 1 } else { cwd.len().saturating_add(1) })
     };
     if raw_len > PATH_MAX { return Err(-abi::ENAMETOOLONG); }
-    if raw.is_empty() { return Err(-abi::EINVAL); }
+    if raw.is_empty() || raw.as_bytes().contains(&0) { return Err(-abi::EINVAL); }
     let mut pending:VecDeque<String>=if raw.starts_with('/') {VecDeque::new()} else {
         cwd.split('/').filter(|c|!c.is_empty()).map(String::from).collect()
     };
@@ -155,6 +155,8 @@ pub fn follow_links(raiz:&str,capas:&[String],montajes:&[(String,String)],cwd:&s
         if st.file_type==sosofs::layout::FT_SYMLINK && (follow_final || !pending.is_empty() || raw.ends_with('/')){
             links+=1;if links>40{return Err(-40)}
             let target=crate::vfs::readlink(ino).map_err(super::syscall::fs_errno)?;
+            if target.is_empty() { return Err(-abi::ENOENT); }
+            if target.as_bytes().contains(&0) { return Err(-abi::EINVAL); }
             done.pop();
             if target.starts_with('/'){done.clear()}
             if target.len()+pending.iter().map(|s|s.len()+1).sum::<usize>()>4096{return Err(-abi::ENAMETOOLONG)}
