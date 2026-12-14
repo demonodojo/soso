@@ -6818,6 +6818,7 @@ pub fn run_sosofs_v12_boot() {
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_POSITIONED_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -6829,6 +6830,10 @@ pub fn run_sosofs_v12_boot() {
     let created = editor.fs().resolve("/created").unwrap();
     assert_eq!(editor.fs().read_file(created).unwrap(), b"created");
     assert_eq!(editor.fs().inode_permissions(created).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    let positioned = editor.fs().resolve("/positioned").unwrap();
+    assert_eq!(editor.fs().read_file(positioned).unwrap(), b"ZbXY");
+    assert_eq!(editor.fs().inode_permissions(positioned).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o600 });
     assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
