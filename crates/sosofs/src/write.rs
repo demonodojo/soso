@@ -523,6 +523,27 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Create a link and its owner in a single transaction, with no
+    /// replacement of an existing name.
+    pub(crate) fn symlink_owned(&mut self, dir: u64, name: &str, target: &str,
+        mtime: u64, perms: InodePermissions) -> Result<u64, FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        if target.is_empty() || target.len() > SYMLINK_MAX || target.as_bytes().contains(&0)
+            || name.is_empty() || name == "." || name == ".." || name.contains('/')
+            || name.as_bytes().contains(&0) { return Err(FsError::NameTooLong); }
+        match self.lookup(dir, name) {
+            Err(FsError::NotFound) => {},
+            Ok(_) => return Err(FsError::Exists),
+            Err(e) => return Err(e),
+        }
+        let r = (|| {
+            let ino = self.create_file_inner(dir, name, target.as_bytes(), mtime, FT_SYMLINK)?;
+            self.set_permissions_inner(ino, perms)?;
+            Ok(ino)
+        })();
+        self.finish(r)
+    }
+
     pub fn mkdir(&mut self, dir: u64, name: &str, mtime: u64) -> Result<u64, FsError> {
         let r = self.mkdir_inner(dir, name, mtime);
         self.finish(r)
