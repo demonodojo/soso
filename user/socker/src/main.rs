@@ -223,6 +223,8 @@ fn listar_dir(ruta: &str) -> Vec<String> {
 /// Borra un árbol de dentro hacia fuera; los nombres se copian antes de
 /// borrar (desligar con el directorio abierto mueve sus entradas).
 fn borrar_arbol(ruta: &str) {
+    // Never descend through a symlink: absolute targets in a container's
+    // rootfs are otherwise resolved in the host namespace during removal.
     let mut st=abi::Stat::default();
     if sys::lstat(ruta,&mut st)>=0 && st.file_type==abi::FT_DIR {
         for h in listar_dir(ruta) {
