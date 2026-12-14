@@ -1960,6 +1960,30 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
     if super::v12_io::reserved(&raw) {
         if let Some(path) = super::v12_io::path(&raw) {
+            if flags == super::v12_io::EXCLUSIVE_CREATE {
+                let (owner, credentials) = super::current_file_authority()?;
+                // Reserve the process FD capacity before publishing the name.
+                // Keep the process identity and slot stable across the bounded
+                // transaction; same PROCS -> VOLUME order as v12 write/read.
+                return super::with_current(|p| {
+                    let space = p.space.as_ref().ok_or(-abi::ESRCH)?;
+                    if p.pid != owner.process || p.contenedor != owner.namespace
+                        || space.id() != owner.epoch || p.credentials != credentials {
+                        return Err(-abi::EACCES);
+                    }
+                    let slot = if let Some(i) = p.fds.iter().position(|f| f.is_none()) {
+                        i
+                    } else {
+                        if p.fds.len() >= MAX_FDS { return Err(-abi::EMFILE); }
+                        p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
+                        p.fds.len()
+                    };
+                    let lease = super::v12_io::create_exclusive(path, owner, credentials)?;
+                    let fd = Some(Fd::V12Read { lease, pos: 0 });
+                    if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
+                    Ok(slot as u64)
+                });
+            }
             let lease = super::v12_io::open(path, flags)?;
             return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
         }
