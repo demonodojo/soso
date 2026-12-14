@@ -450,12 +450,10 @@ pub fn init() {
                 }
             }
             #[cfg(feature = "v12-test-root")]
-            if markers == [FormatMarker::Permissions12; 2]
-                && crate::drivers::virtio_blk::BLK0.get().is_some() {
-                // Release the diagnostic cache before installing the sole
-                // restricted view of the same standalone primary device.
-                drop(cached);
-                if crate::task::v12_io::mount_root_test() { return; }
+            if markers == [FormatMarker::Permissions12; 2] {
+                // Transfer the same probed backend; do not rediscover a
+                // possibly different device. Test mount remains read-only.
+                if crate::task::v12_io::mount_root_test(cached.into_inner()) { return; }
                 println!("V12_ROOT_TEST_REJECTED");
                 return;
             }
