@@ -72,6 +72,8 @@ fn main(args: &[String]) -> u8 {
         "seguridad-shm" => seguridad_shm(),
         "seguridad-red" => seguridad_red(args.get(1)),
         "seguridad-cuota" => seguridad_cuota(),
+        "seguridad-dispositivos" => seguridad_dispositivos(),
+        "seguridad-log-hijo" => if sys::raw4(abi::SYS_WRITE, 3, 0, 0, 0) == -abi::EPERM { 7 } else { 1 },
         "seguridad-cuota-hijo" => if sys::sbrk(16 * 1024 * 1024) == -abi::ENOMEM { 7 } else { 1 },
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
@@ -1206,5 +1208,18 @@ fn seguridad_cuota() -> u8 {
         return 1;
     }
     println!("SEC_CUOTA_OK");
+    0
+}
+
+fn seguridad_dispositivos() -> u8 {
+    // The global diagnostic descriptor is intentionally supplied by the
+    // parent for this regression. It must still be denied in the child.
+    let argv = ["/bin/socker-prueba", "seguridad-log-hijo"];
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
+        println!("SEC_DEV_FALLO pid={pid}");
+        return 1;
+    }
+    println!("SEC_DEV_OK");
     0
 }
