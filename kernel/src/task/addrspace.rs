@@ -232,6 +232,7 @@ impl AddrSpace {
     /// PML4 nuevo con las entradas del kernel copiadas, EXCEPTO la 0: ahí
     /// vive el usuario (todo < 512 GiB).
     pub fn new() -> Option<Self> {
+        let id = super::allocate_identity(&NEXT_ADDR_SPACE_ID)?;
         let frame = mm::FRAME_ALLOC.get()?.lock().allocate_frame()?;
         let dst = table_mut(frame);
         dst.zero();
@@ -243,7 +244,7 @@ impl AddrSpace {
         }
         Some(Self {
             inner: Arc::new(AddrSpaceInner {
-                id: NEXT_ADDR_SPACE_ID.fetch_add(1, Ordering::Relaxed),
+                id,
                 pml4: frame,
                 mmap: Mutex::new(MmapBook {
                     regions: Vec::new(),
