@@ -3707,6 +3707,8 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
         if *handler!=abi::SIG_IGN{*handler=abi::SIG_DFL}
     }
     p.senales.restaurador=0;
+    p.senales.linux_frames.clear();
+    p.senales.linux_actions=[senal::LinuxAction::DEFAULT;soso_abi::NSIG];
     p.state=State::Runnable;
     crate::arch::percpu::set_current_pid(0);
     drop(procs);
@@ -3721,7 +3723,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let mut procs=PROCS.lock();
     let p=procs.iter().find(|p|p.pid==me).ok_or(-abi::ESRCH)?;
     let parent_space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
-    if p.is_thread || p.kill_pending || procs.iter().filter(|q|q.space.as_ref().is_some_and(|s|s.id()==parent_space.id())).count()!=1{
+    if !p.senales.linux_frames.is_empty() || p.is_thread || p.kill_pending || procs.iter().filter(|q|q.space.as_ref().is_some_and(|s|s.id()==parent_space.id())).count()!=1{
         return Err(-abi::EBUSY)
     }
     // Existing native regular-file dup copies offsets, so do not claim

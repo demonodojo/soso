@@ -400,7 +400,7 @@ def linux_static():
             emit("4885c0");fail("0f85")
         for mov,cmp,value in regs:
             imm(cmp,value);fail("0f85")
-    for nr in (999,15):
+    for nr in (999,16):
         imm("b8",nr);emit("31ff31f631d24531d20f054883f8da");fail("0f85")
     # Invalid Linux rt_sigprocmask size must not enter native HALT.
     imm("b8",14);emit("31ff31f631d24531d20f054883f8ea");fail("0f85")
