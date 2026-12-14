@@ -62,6 +62,7 @@ fn main(args: &[String]) -> u8 {
             0
         }
         "v12-read" => v12_read(),
+        "v12-exec" => v12_exec(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -1412,5 +1413,21 @@ fn v12_read() -> u8 {
         if fd < 0 || sys::close(fd as u64) < 0 { return 1; }
     }
     println!("V12_NATIVE_READ_OK");
+    0
+}
+
+fn v12_exec() -> u8 {
+    let spawn = |path: &str| sys::spawn_io_raiz(path, &[path], &[],
+        [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG], "", "");
+    if spawn("/@v12/bin/pie-noexec") != -abi::EACCES
+        || spawn("/@v12/bin/pie-missing") >= 0 { return 1; }
+    for path in ["/@v12/bin/pie-ok", "/@v12/bin/pie-linked", "/@v12/bin/pie-dlopen"] {
+        let pid = spawn(path);
+        if pid <= 0 || !matches!(sys::waitpid(pid, 0), Ok(Some((_, abi::WAIT_EXIT, 0)))) {
+            println!("V12_EXEC_FAILED path={path} pid={pid}");
+            return 1;
+        }
+    }
+    println!("V12_NATIVE_EXEC_OK");
     0
 }
