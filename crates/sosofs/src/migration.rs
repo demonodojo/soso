@@ -413,14 +413,16 @@ fn latest_legacy_slot(headers: &[Block; 2]) -> Result<usize, FsError> {
     }
 }
 
-/// Internal offline in-place protocol. NOT wired to the kernel or CLI.
+/// Experimental offline in-place protocol. Never wired to the kernel.
 /// The backup must be a durable, independent, immutable full-device copy,
 /// and target must be exclusively offline. A separate recovery gate is
-/// required before exposing this operation to an administrator.
-pub(crate) fn stage_in_place<B: BlockDevice, T: BlockDevice, F>(
+/// is implemented by recover_in_place; callers must retain the backup.
+#[cfg(any(feature = "std", test))]
+pub fn stage_in_place<B: BlockDevice, T: BlockDevice, F>(
     backup: &mut B, target: &mut T, limit: usize, policy: F,
 ) -> Result<PreparationReport, FsError>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
+    if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
     let source = preflight(backup)?;
     if backup.block_count() != target.block_count() { return Err(FsError::Corrupt); }
     let mut a = [0; BLOCK_SIZE];
@@ -490,7 +492,8 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
 /// v12 filesystem has been mounted writable or modified by another tool.
 /// Every originally allocated block must match before either header changes.
 /// Free blocks may retain staged data; they are free again under legacy v11.
-pub(crate) fn recover_in_place<B: BlockDevice, T: BlockDevice>(
+#[cfg(any(feature = "std", test))]
+pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
     backup: &mut B, target: &mut T, limit: usize,
 ) -> Result<(), FsError> {
     let source = preflight(backup)?;
