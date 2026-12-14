@@ -26,6 +26,8 @@ enum Scope {
 pub struct Credentials {
     uid: u32,
     gid: u32,
+    groups: [u32; 16],
+    group_count: u8,
     effective: u64,
     inheritable: u64,
     scope: Scope,
@@ -34,7 +36,7 @@ pub struct Credentials {
 impl Credentials {
     const ALL: u64 = (1 << (Capability::SecurityAdmin as u8 + 1)) - 1;
     pub(super) const fn boot() -> Self {
-        Self { uid: 0, gid: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global }
+        Self { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global }
     }
     pub(super) const fn confined(self) -> Self {
         Self { effective: 0, inheritable: 0, ..self }
@@ -87,6 +89,36 @@ impl Credentials {
         Self { effective: self.effective & !mask, inheritable: self.inheritable & !mask, ..self }
     }
 
+    /// Construct a non-privileged identity from a trusted account record.
+    /// No account lookup or authentication is performed by this constructor.
+    pub(super) const fn ordinary(uid: u32, gid: u32, groups: &[u32]) -> Option<Self> {
+        if groups.len() > 16 || uid == u32::MAX || gid == u32::MAX { return None; }
+        let mut stored = [0; 16];
+        let mut i = 0;
+        while i < groups.len() {
+            if groups[i] == u32::MAX || groups[i] == gid { return None; }
+            let mut j = 0;
+            while j < i {
+                if stored[j] == groups[i] { return None; }
+                j += 1;
+            }
+            stored[i] = groups[i];
+            i += 1;
+        }
+        Some(Self { uid, gid, groups: stored, group_count: groups.len() as u8,
+            effective: 0, inheritable: 0, scope: Scope::Global })
+    }
+
+    pub const fn in_group(self, gid: u32) -> bool {
+        if self.gid == gid { return true; }
+        let mut i = 0;
+        while i < self.group_count as usize {
+            if self.groups[i] == gid { return true; }
+            i += 1;
+        }
+        false
+    }
+
     pub const fn uid(self) -> u32 { self.uid }
     pub const fn gid(self) -> u32 { self.gid }
     pub const fn allows(self, namespace: u64, cap: Capability) -> bool {
@@ -111,8 +143,21 @@ const _: () = {
     assert!(!limited.allows(0, Capability::ContainerAdmin));
     assert!(!limited.child().allows(0, Capability::SystemUpdate));
     assert!(!limited.allows(1, Capability::SystemUpdate));
-    let ordinary = Credentials { uid: 1000, gid: 1000, effective: 0, inheritable: 0, scope: Scope::Global };
+    let ordinary = Credentials { uid: 1000, gid: 1000, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global };
     assert!(!ordinary.allows(0, Capability::Shutdown));
+    let account = match Credentials::ordinary(1000, 100, &[20, 30]) {
+        Some(c) => c, None => panic!("valid groups rejected"),
+    };
+    assert!(account.in_group(100) && account.in_group(20) && account.in_group(30));
+    assert!(!account.in_group(0) && !account.in_group(40));
+    assert!(account.child().in_group(20));
+    assert!(!account.allows(0, Capability::UserAdmin));
+    assert!(Credentials::ordinary(1, 1, &[2, 2]).is_none());
+    assert!(Credentials::ordinary(1, 1, &[1]).is_none());
+    assert!(Credentials::ordinary(1, 1, &[2; 17]).is_none());
+    assert!(Credentials::ordinary(u32::MAX, 1, &[]).is_none());
+    assert!(Credentials::ordinary(1, u32::MAX, &[]).is_none());
+    assert!(Credentials::ordinary(1, 1, &[u32::MAX]).is_none());
     let update = 1 << Capability::SystemUpdate as u8;
     let grant = match boot.delegate(0, ordinary, 0, update) {
         Some(g) => g, None => panic!("authorized delegation rejected"),
@@ -148,6 +193,6 @@ const _: () = {
     assert!(boot.delegate(0, ordinary, 0, 1 << Capability::SecurityAdmin as u8).is_none());
     assert!(boot.delegate(0, ordinary, 0, 1 << 63).is_none());
     assert!(boot.delegate(0, ordinary, 0, 0).is_none());
-    assert!(!Credentials { uid: 0, gid: 0, effective: 0, inheritable: 0, scope: Scope::Global }
+    assert!(!Credentials { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global }
         .allows(0, Capability::Shutdown));
 };
