@@ -551,6 +551,10 @@ impl<D: BlockDevice> OfflineV12<D> {
         Ok(Self(fs))
     }
     pub fn fs(&mut self) -> &mut Sosofs<D> { &mut self.0 }
+    pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
+        -> crate::permissions::AuthorizedV12<'a, 'id, D> {
+        crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
+    }
     pub fn set_permissions(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
         self.0.set_permissions_offline(ino, perms)
     }
@@ -936,6 +940,50 @@ mod tests {
         assert_eq!(editor.fs().resolve("/renamed").unwrap(), ino);
         assert_eq!(editor.fs().inode_permissions(ino).unwrap(), perms);
         assert_eq!(editor.fs().read_file(ino).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn v12_authorized_operations_enforce_identity_and_atomic_creation() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o640 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[100] };
+        {
+            let mut view = editor.authorized(other, 0o027);
+            assert_eq!(view.read("/alias").unwrap(), b"existing content");
+            assert_eq!(view.replace("/alias", b"no", 0), Err(AuthorizationError::Denied));
+            assert_eq!(view.unlink_file("/original"), Err(AuthorizationError::Denied));
+            assert_eq!(view.chmod("/original", 0o777), Err(AuthorizationError::Denied));
+            assert_eq!(view.read("/symbolic"), Err(AuthorizationError::Denied));
+            view.create("/mine", b"mine", 0, 0o666, false).unwrap();
+        }
+        let mine = editor.fs().resolve("/mine").unwrap();
+        assert_eq!(editor.fs().inode_permissions(mine).unwrap(),
+            InodePermissions { uid: 2000, gid: 200, mode: 0o640 });
+        {
+            let mut view = editor.authorized(user, 0o077);
+            view.replace("/original", b"changed", 0).unwrap();
+            assert_eq!(view.read("/alias").unwrap(), b"changed");
+            assert_eq!(view.read("/mine"), Err(AuthorizationError::Denied));
+            assert_eq!(view.read("/../mine"), Err(AuthorizationError::InvalidPath));
+            view.rename_file("/original", "/renamed", 0).unwrap();
+            view.chmod("/renamed", 0o600).unwrap();
+            view.create("/private", b"", 0, 0o777, true).unwrap();
+            view.create("/private/secret", b"secret", 0, 0o666, false).unwrap();
+        }
+        {
+            let mut view = editor.authorized(other, 0o027);
+            assert_eq!(view.read("/alias"), Err(AuthorizationError::Denied));
+            assert_eq!(view.read("/private/secret"), Err(AuthorizationError::Denied));
+        }
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.authorized(user, 0o077).read("/renamed").unwrap(), b"changed");
     }
 
     #[test]
