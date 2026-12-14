@@ -3604,7 +3604,7 @@ socker rm --forzar sec-raiz
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_RAIZ_OK", "SEC_LOCAL_VISIBLE", "SEC_GLOBAL_INTACTO"] {
+    for marca in ["SEC_RAIZ_OK", "localSEC_LOCAL_VISIBLE", "SEC_GLOBAL_INTACTO"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
