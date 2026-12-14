@@ -170,8 +170,14 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     prepare_inner(dev, limit, None, policy)
 }
 
-fn prepare_inner<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>, mut policy: F)
+fn prepare_inner<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>, policy: F)
     -> Result<PreparationReport, FsError>
+where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
+    stage(dev, limit, fail_after, policy).map(|(report, _)| report)
+}
+
+fn stage<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>, mut policy: F)
+    -> Result<(PreparationReport, Scratch<'_, D>), FsError>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     use zerocopy::FromBytes;
     // Keep this first staging implementation bounded on host and kernel.
@@ -196,9 +202,68 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     let mut candidate = Sosofs::mount(fs.into_device())?;
     if candidate.generation() != source.generation + 1
         || inode_payloads(&mut candidate, limit)? != expected { return Err(FsError::Corrupt); }
-    Ok(PreparationReport { source_generation: source.generation,
+    let report = PreparationReport { source_generation: source.generation,
         candidate_generation: candidate.generation(), inodes: expected.len(),
-        staged_blocks: candidate.dev.blocks.len(), write_operations: candidate.dev.writes })
+        staged_blocks: candidate.dev.blocks.len(), write_operations: candidate.dev.writes };
+    Ok((report, candidate.into_device()))
+}
+
+
+/// Publish a verified candidate into a NEW, separate, exclusively owned
+/// block device. The caller must guarantee source and destination do not
+/// alias physically, and must not expose the destination until success.
+/// Never use this API for in-place conversion of an installed partition.
+/// V12 is intentionally not writable by the regular filesystem yet.
+pub fn publish_copy<S: BlockDevice, T: BlockDevice, F>(
+    source: &mut S, destination: &mut T, limit: usize, policy: F,
+) -> Result<PreparationReport, FsError>
+where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
+    let (report, mut scratch) = stage(source, limit, None, policy)?;
+    if destination.block_count() != scratch.block_count() {
+        return Err(FsError::Corrupt);
+    }
+    let mut block = [0; BLOCK_SIZE];
+    // Require unused superblock slots. This rejects ordinary existing images
+    // and interrupted candidates: a retry uses a fresh destination.
+    for slot in 0..2 {
+        destination.invalidate_block(slot);
+        destination.read_block(slot, &mut block).map_err(|_| FsError::Io)?;
+        if block.iter().any(|b| *b != 0) { return Err(FsError::Corrupt); }
+    }
+    scratch.read_block(report.candidate_generation % 2, &mut block).map_err(|_| FsError::Io)?;
+    let mut sb = Superblock::parse(&block).ok_or(FsError::Corrupt)?;
+    if sb.generation.get() != report.candidate_generation { return Err(FsError::Corrupt); }
+    // Both slots are fenced before copying any tree or data blocks.
+    let mut fence = [0; BLOCK_SIZE];
+    fence[..8].copy_from_slice(&MAGIC_MIGRATING);
+    for slot in 0..2 {
+        destination.write_block(slot, &fence).map_err(|_| FsError::Io)?;
+    }
+    destination.flush().map_err(|_| FsError::Io)?;
+    for b in 2..sb.block_count.get() {
+        scratch.read_block(b, &mut block).map_err(|_| FsError::Io)?;
+        destination.write_block(b, &block).map_err(|_| FsError::Io)?;
+    }
+    destination.flush().map_err(|_| FsError::Io)?;
+    // Verify every copied block before publishing. The source remains untouched.
+    let mut actual = [0; BLOCK_SIZE];
+    for b in 2..sb.block_count.get() {
+        scratch.read_block(b, &mut block).map_err(|_| FsError::Io)?;
+        destination.invalidate_block(b);
+        destination.read_block(b, &mut actual).map_err(|_| FsError::Io)?;
+        if actual != block { return Err(FsError::Corrupt); }
+    }
+    sb.magic = MAGIC_V12;
+    block.fill(0);
+    sb.write_to_block(&mut block);
+    for slot in 0..2 {
+        destination.write_block(slot, &block).map_err(|_| FsError::Io)?;
+        destination.flush().map_err(|_| FsError::Io)?;
+        destination.invalidate_block(slot);
+        destination.read_block(slot, &mut actual).map_err(|_| FsError::Io)?;
+        if actual != block { return Err(FsError::Corrupt); }
+    }
+    Ok(report)
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -208,7 +273,9 @@ mod tests {
     use block_dev::MemBlockDevice;
 
     fn image() -> MemBlockDevice {
-        let dir = std::env::temp_dir().join(format!("sosofs-preflight-{}", std::process::id()));
+        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sosofs-preflight-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut dev = MemBlockDevice::new(128);
         build_image(&dir, &mut dev).unwrap();
@@ -285,6 +352,26 @@ mod tests {
         let before = dev.data().to_vec();
         assert_eq!(prepare(&mut dev, 128, policy), Err(FsError::NoSpace));
         assert_eq!(dev.data(), before.as_slice());
+    }
+
+    #[test]
+    fn published_copy_never_exposes_legacy_superblock() {
+        let mut src = image();
+        let before = src.data().to_vec();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        let report = publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        assert_eq!(report.candidate_generation, report.source_generation + 1);
+        assert_eq!(src.data(), before.as_slice());
+        for slot in 0..2 {
+            let mut block = [0; BLOCK_SIZE];
+            dst.read_block(slot, &mut block).unwrap();
+            assert_eq!(&block[..8], &MAGIC_V12);
+            assert!(Superblock::parse(&block).is_none());
+        }
+        assert!(Sosofs::mount(dst.clone()).is_err());
+        let before_dst = dst.data().to_vec();
+        assert_eq!(publish_copy(&mut src, &mut dst, 128, policy), Err(FsError::Corrupt));
+        assert_eq!(dst.data(), before_dst.as_slice());
     }
 
     #[test]
