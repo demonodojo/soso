@@ -1068,6 +1068,12 @@ fn seguridad_raiz() -> u8 {
         println!("SEC_RAIZ_FALLO configuración={rc}");
         return 1;
     }
+    // A caller cannot configure a new memory budget even without a root.
+    let rc = sys::raw4(abi::SYS_SPAWN_IO, 0, 0, 0, 1);
+    if rc != -abi::EPERM {
+        println!("SEC_RAIZ_FALLO presupuesto={rc}");
+        return 1;
+    }
     // Ordinary descendants inherit the existing security identity.
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
