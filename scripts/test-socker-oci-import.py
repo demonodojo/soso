@@ -8,6 +8,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("oci", Path(__file__).with_name("socker-oci-import.py"))
 oci = importlib.util.module_from_spec(spec)
@@ -188,6 +189,61 @@ class ImportTests(unittest.TestCase):
         self.image([tar({"bin/echo":("loop",),"bin/loop":("echo",)})],os="linux")
         with self.assertRaises(ValueError):
             oci.convert(self.layout,self.dest,allow_linux=True)
+        self.assertFalse(self.dest.exists())
+
+    def test_global_image_budgets(self):
+        one = tar({"a": b"x"})
+        two = tar({"b": b"y"})
+        descs = self.image([one, two])
+        for setting, limit in [
+            ("MAX_LAYERS", 1),
+            ("MAX_IMAGE_COMPRESSED", sum(d["size"] for d in descs) - 1),
+            ("MAX_IMAGE_EXPANDED", len(one) + len(two) - 1),
+            ("MAX_IMAGE_ENTRIES", 1),
+            ("MAX_IMAGE_COMPONENTS", 1),
+        ]:
+            with self.subTest(setting=setting), mock.patch.object(oci, setting, limit):
+                with self.assertRaises(ValueError):
+                    oci.convert(self.layout, self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_metadata_and_depth_limits(self):
+        self.image([tar({"a/b/c": b"x"})])
+        with mock.patch.object(oci, "MAX_METADATA", 16):
+            with self.assertRaises(ValueError):
+                oci.convert(self.layout, self.dest)
+        with mock.patch.object(oci, "MAX_DEPTH", 2):
+            with self.assertRaises(ValueError):
+                oci.convert(self.layout, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_layout_symlink_not_followed(self):
+        desc = self.image([tar({"a": b"x"})])[0]
+        path = self.layout / "blobs/sha256" / desc["digest"][7:]
+        outside = self.base / "outside-blob"
+        path.rename(outside)
+        path.symlink_to(outside)
+        with self.assertRaises((ValueError, OSError)):
+            oci.convert(self.layout, self.dest)
+        self.assertFalse(self.dest.exists())
+        path.unlink()
+        outside.rename(path)
+        directory = self.layout / "blobs/sha256"
+        moved = self.base / "outside-directory"
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises((ValueError, OSError)):
+            oci.convert(self.layout, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_layout_special_file_rejected(self):
+        import os
+        desc = self.image([tar({"a": b"x"})])[0]
+        path = self.layout / "blobs/sha256" / desc["digest"][7:]
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises((ValueError, OSError)):
+            oci.convert(self.layout, self.dest)
         self.assertFalse(self.dest.exists())
 
     def test_linux_rejected(self):

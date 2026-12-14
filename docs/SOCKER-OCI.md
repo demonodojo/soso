@@ -34,8 +34,7 @@ Limitaciones deliberadas: importación en host, no pull nativo; manifiesto
 especiales, zstd, permisos Unix, usuarios distintos de root ni volúmenes
 OCI. Linux amd64 requiere --allow-linux; la ejecución sigue siendo experimental. No verifica firmas ni procedencia: los
 digests comprueban integridad, no autenticidad. No es una certificación
-de conformidad OCI. El procesamiento tiene límites por blob/capa, no
-una cuota global; importar sólo imágenes de confianza en esta fase.
+de conformidad OCI. El procesamiento limita también el conjunto de la imagen: 128 capas, 1 GiB comprimido, 2 GiB expandido, 100 000 entradas y límites de profundidad, componentes y manifiestos de enlaces. Los blobs y metadatos se abren sin seguir enlaces simbólicos en el layout; se rechazan ficheros especiales y entradas tar dispersas. El padre del destino sigue siendo de confianza. Importar sólo imágenes de confianza hasta validar las demás fronteras de seguridad.
 
 Próximos hitos: pruebas QEMU de una imagen con ELF nativo real, integración
 del importador en Socker, cliente de registros HTTPS y caché de blobs.
