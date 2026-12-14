@@ -8,6 +8,8 @@ If interrupted, keep the original. Discard only the incomplete scratch file afte
 
 Acceptance: source byte identity; matching inode IDs, link counts and extent CRCs; volume contents; no-clobber publication; interruption at every write and flush; rejection of mixed and corrupted headers; no space and invalid policies. Tests simulate block-device semantics, not arbitrary hardware failures.
 
+Secondary-disk classification is fail-closed: only two successfully read, unrecognized raw markers allow fallback to another filesystem driver. Any SosoFS marker (including legacy, interrupted or unknown formats), or either read failing, prevents the models mount on that boot path. A read failure is not proof that the disk is blank. This does not enable migration or mounting of legacy secondary data.
+
 Remaining activation gates: offline in-place migration with durable recovery or verified deployment procedure, safe v12 inode mutations, kernel DAC enforcement including symlinks/hardlinks and privileged configuration, installer/resize/recovery audit, full-system boot/update tests, backup/rollback strategy and explicit production ownership policy. No automatic migration or writable v12 mount until all gates pass.
 
 ## Experimental in-place image migration
