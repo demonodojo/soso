@@ -1,0 +1,86 @@
+name: SosoFS migration
+
+on:
+  pull_request:
+    paths:
+      - 'crates/sosofs/**'
+      - 'crates/block-dev/**'
+      - 'crates/soso-resize-core/**'
+      - 'tools/mkfs-soso/**'
+      - 'kernel/src/drivers/raw_disk.rs'
+      - 'kernel/src/drivers/live_disk.rs'
+      - 'kernel/src/fs.rs'
+      - 'kernel/src/fs_resize.rs'
+      - 'user/coreutils/src/bin/soso-install.rs'
+      - 'xtask/src/test_install.rs'
+      - 'xtask/src/test_resize.rs'
+      - 'docs/SOSOFS-MIGRATION.md'
+      - '.github/workflows/sosofs-migration.yml'
+  push:
+    branches: [main, master]
+    paths:
+      - 'crates/sosofs/**'
+      - 'crates/block-dev/**'
+      - 'crates/soso-resize-core/**'
+      - 'tools/mkfs-soso/**'
+      - 'kernel/src/drivers/**'
+      - 'kernel/src/fs.rs'
+      - 'kernel/src/fs_resize.rs'
+      - 'user/coreutils/src/bin/soso-install.rs'
+      - 'xtask/src/test_install.rs'
+      - 'xtask/src/test_resize.rs'
+      - '.github/workflows/sosofs-migration.yml'
+  workflow_dispatch:
+
+jobs:
+  migration-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Filesystem and fault-injection tests
+        run: |
+          cargo test -p sosofs --features std
+          cargo test -p sosofs --features std --example migrate
+          cargo test -p block-dev --features std
+          cargo test -p mkfs-soso
+      - name: Ensure no-std filesystem build remains available
+        run: cargo check -p sosofs --no-default-features
+
+  migration-qemu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [test-install, test-resize]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk
+      - name: Free runner space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+      - name: Legacy installation and resize regression
+        env:
+          SOSO_TEST_JOBS: "1"
+          SOSO_QEMU_ACCEL: tcg
+        run: cargo xtask ${{ matrix.suite }}
+      - name: Preserve logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sosofs-${{ matrix.suite }}-logs
+          path: |
+            target/test-install/*.log
+            target/test-resize/*.log
+            target/*.log
+          if-no-files-found: warn

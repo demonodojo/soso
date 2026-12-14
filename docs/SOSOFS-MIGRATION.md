@@ -13,3 +13,7 @@ Remaining activation gates: offline in-place migration with durable recovery or 
 ## Experimental in-place image migration
 
 Unix regular image files only. Create an independent, durable full copy of the exact offline target first. The tool rejects hardlinked/symlinked inputs, acquires advisory locks, compares the full backup against the target, and fences both legacy headers before writing free CoW blocks. It does not prevent non-cooperating programs from writing; stop them first. Keep the backup throughout. `--in-place TARGET BACKUP --locked-policy --offline` creates an experimental, nonbootable v12 image. `--recover TARGET BACKUP --offline` restores the legacy generation only if all formerly allocated blocks still match. Never use rollback after a future writable v12 mount. Raw partitions, mounted filesystems and whole-disk images are unsupported.
+
+## CI gate
+
+The SosoFS migration workflow runs host filesystem, administrative CLI, mkfs and block-device regressions plus separate disposable QEMU installation and resize suites on migration-relevant changes. No tests may be disabled to allow a migration PR to merge. The workflow is not a substitute for validating a future writable v12 kernel or real storage hardware. Repository branch protection must explicitly require the appropriate checks before activation; this change does not edit branch protection.
