@@ -266,6 +266,110 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     Ok(report)
 }
 
+
+/// Private adapter for offline inspection only. The regular mount path
+/// continues to reject v12. Neither the source nor candidate can be written.
+struct V12ReadOnly<'a, D>(&'a mut D);
+impl<D: BlockDevice> BlockDevice for V12ReadOnly<'_, D> {
+    fn block_count(&self) -> u64 { self.0.block_count() }
+    fn read_block(&mut self, b: u64, buf: &mut Block) -> Result<(), BlockError> {
+        self.0.invalidate_block(b);
+        self.0.read_block(b, buf)?;
+        if b < 2 {
+            if buf[..8] != MAGIC_V12 { return Err(BlockError::Io); }
+            buf[..8].copy_from_slice(&MAGIC);
+        }
+        Ok(())
+    }
+    fn write_block(&mut self, _: u64, _: &Block) -> Result<(), BlockError> { Err(BlockError::Io) }
+    fn flush(&mut self) -> Result<(), BlockError> { Err(BlockError::Io) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerificationReport {
+    pub generation: u64,
+    pub inodes: usize,
+    pub extents: usize,
+    pub data_blocks: u64,
+}
+
+/// Verify a completed offline copy against its original. Require matching
+/// v12 slots, identical keys and legacy payloads, valid permission metadata,
+/// identical extent bytes and matching extent CRCs. Not a general fsck.
+pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut T, limit: usize)
+    -> Result<VerificationReport, FsError> {
+    use zerocopy::FromBytes;
+    if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+    let source_plan = preflight(source)?;
+    let mut a = [0; BLOCK_SIZE];
+    let mut b = [0; BLOCK_SIZE];
+    for slot in 0..2 {
+        target.invalidate_block(slot);
+    }
+    target.read_block(0, &mut a).map_err(|_| FsError::Io)?;
+    target.read_block(1, &mut b).map_err(|_| FsError::Io)?;
+    if a != b || a[..8] != MAGIC_V12 { return Err(FsError::Corrupt); }
+    a[..8].copy_from_slice(&MAGIC);
+    let sb = Superblock::parse(&a).ok_or(FsError::Corrupt)?;
+    if sb.generation.get() != source_plan.generation + 1
+        || sb.block_count.get() != source_plan.blocks || sb.next_inode.get() != source_plan.next_inode {
+        return Err(FsError::Corrupt);
+    }
+    let mut target = V12ReadOnly(target);
+    preflight(&mut target)?;
+    let mut src = Sosofs::mount(ReadOnly(source))?;
+    let mut dst = Sosofs::mount(target)?;
+    let originals = inode_payloads(&mut src, limit)?;
+    let migrated = inode_payloads(&mut dst, limit)?;
+    if originals.len() != migrated.len() { return Err(FsError::Corrupt); }
+    let mut old = alloc::vec::Vec::new();
+    let mut new = alloc::vec::Vec::new();
+    src.scan_range(Key::MIN, Key::MAX, &mut old)?;
+    dst.scan_range(Key::MIN, Key::MAX, &mut new)?;
+    if old.len() != new.len() { return Err(FsError::Corrupt); }
+    let mut extents = 0usize;
+    let mut data_blocks = 0u64;
+    let mut seen = alloc::collections::BTreeSet::new();
+    for ((ok, op), (nk, np)) in old.iter().zip(new.iter()) {
+        if ok != nk { return Err(FsError::Corrupt); }
+        match ok.kind {
+            KIND_INODE => {
+                if op[..24] != np[..24] || op[40..] != np[40..]
+                    || InodePermissions::decode(np).is_none() {
+                    return Err(FsError::Corrupt);
+                }
+            }
+            KIND_DIRENT => if op != np { return Err(FsError::Corrupt); },
+            KIND_EXTENT => {
+                if op != np { return Err(FsError::Corrupt); }
+                let (extent, _) = ExtentItem::read_from_prefix(op).map_err(|_| FsError::Corrupt)?;
+                let start = extent.start_block.get();
+                let n = u64::from(extent.block_count.get());
+                if start < 2 || n == 0 || n > EXTENT_MAX_BLOCKS
+                    || start.checked_add(n).is_none_or(|end| end > source_plan.blocks) {
+                    return Err(FsError::Corrupt);
+                }
+                let mut bytes = alloc::vec![0; n as usize * BLOCK_SIZE];
+                for i in 0..n {
+                    let block = start + i;
+                    if !src.bloque_en_uso(block) || !dst.bloque_en_uso(block)
+                        || !seen.insert(block) { return Err(FsError::Corrupt); }
+                    src.dev.read_block(block, &mut a).map_err(|_| FsError::Io)?;
+                    dst.dev.read_block(block, &mut b).map_err(|_| FsError::Io)?;
+                    if a != b { return Err(FsError::Corrupt); }
+                    let offset = i as usize * BLOCK_SIZE;
+                    bytes[offset..offset + BLOCK_SIZE].copy_from_slice(&a);
+                }
+                if crate::crc32c(&bytes) != extent.crc.get() { return Err(FsError::Corrupt); }
+                extents += 1;
+                data_blocks += n;
+            }
+            _ => return Err(FsError::Corrupt),
+        }
+    }
+    Ok(VerificationReport { generation: sb.generation.get(), inodes: originals.len(), extents, data_blocks })
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -445,6 +549,33 @@ mod tests {
             }
         }
         assert_eq!(src.data(), before.as_slice());
+    }
+
+    #[test]
+    fn verify_copy_checks_all_data_and_rejects_mixed_slots() {
+        let mut src = image();
+        let before = src.data().to_vec();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let verified = verify_copy(&mut src, &mut dst, 128).unwrap();
+        assert_eq!(verified.inodes, 3);
+        assert!(verified.extents >= 2 && verified.data_blocks >= 2);
+        let clean = dst.data().to_vec();
+        assert_eq!(src.data(), before.as_slice());
+        assert_eq!(verify_copy(&mut src, &mut dst, 128).unwrap(), verified);
+        assert_eq!(dst.data(), clean.as_slice());
+        let mut fs = Sosofs::mount(src.clone()).unwrap();
+        let mut items = alloc::vec::Vec::new();
+        fs.scan_range(Key::MIN, Key::MAX, &mut items).unwrap();
+        use zerocopy::FromBytes;
+        let (_, payload) = items.iter().find(|(k, _)| k.kind == KIND_EXTENT).unwrap();
+        let (extent, _) = ExtentItem::read_from_prefix(payload).unwrap();
+        dst.data_mut()[extent.start_block.get() as usize * BLOCK_SIZE] ^= 1;
+        assert_eq!(verify_copy(&mut src, &mut dst, 128), Err(FsError::Corrupt));
+        dst.data_mut().copy_from_slice(&clean);
+        dst.data_mut()[..8].copy_from_slice(&MAGIC);
+        assert_eq!(verify_copy(&mut src, &mut dst, 128), Err(FsError::Corrupt));
+        assert!(Sosofs::mount(dst).is_err());
     }
 
     #[test]
