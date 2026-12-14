@@ -49,3 +49,8 @@ required-features = ["std"]
 [[example]]
 name = "crecer"
 required-features = ["std"]
+
+[[example]]
+name = "migrate"
+required-features = ["std"]
+test = true
