@@ -535,6 +535,28 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
     Ok(())
 }
 
+/// Explicit, trusted offline editor; never used by the normal boot mount.
+/// The caller must exclusively own the device and retain a backup.
+#[cfg(feature = "std")]
+pub struct OfflineV12<D: BlockDevice>(Sosofs<D>);
+
+#[cfg(feature = "std")]
+impl<D: BlockDevice> OfflineV12<D> {
+    pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
+        if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+        let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
+        for (_, payload) in inode_payloads(&mut fs, limit)? {
+            if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
+        }
+        Ok(Self(fs))
+    }
+    pub fn fs(&mut self) -> &mut Sosofs<D> { &mut self.0 }
+    pub fn set_permissions(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
+        self.0.set_permissions_offline(ino, perms)
+    }
+    pub fn into_device(self) -> D { self.0.into_device() }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -886,6 +908,34 @@ mod tests {
         let before = target.data().to_vec();
         assert_eq!(recover_in_place(&mut backup, &mut target, 128), Err(FsError::Corrupt));
         assert_eq!(target.data(), before.as_slice());
+    }
+
+    #[test]
+    fn v12_writes_preserve_permissions_and_never_publish_v11() {
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        let perms = InodePermissions { uid: 1000, gid: 100, mode: 0o640 };
+        editor.set_permissions(ino, perms).unwrap();
+        editor.fs().append_file(ino, b"!", 20).unwrap();
+        editor.fs().truncate_file(ino, 8, 21).unwrap();
+        editor.fs().set_mtime(ino, 22).unwrap();
+        editor.fs().rename(ROOT_INODE, "original", ROOT_INODE, "renamed", 23).unwrap();
+        editor.fs().link(ino, ROOT_INODE, "second-alias").unwrap();
+        editor.fs().unlink(ROOT_INODE, "second-alias").unwrap();
+        assert_eq!(editor.fs().inode_permissions(ino).unwrap(), perms);
+        assert_eq!(editor.fs().stat_inode(ino).unwrap().nlink(), 2);
+        let new = editor.fs().create_file(ROOT_INODE, "new", b"new", 0).unwrap();
+        assert_eq!(editor.fs().inode_permissions(new).unwrap().mode, 0o600);
+        let dst = editor.into_device();
+        assert_eq!(probe(&mut dst.clone()).unwrap(), [FormatMarker::Permissions12; 2]);
+        assert!(Sosofs::mount(dst.clone()).is_err());
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        assert_eq!(editor.fs().resolve("/renamed").unwrap(), ino);
+        assert_eq!(editor.fs().inode_permissions(ino).unwrap(), perms);
+        assert_eq!(editor.fs().read_file(ino).unwrap(), b"existing");
     }
 
     #[test]
