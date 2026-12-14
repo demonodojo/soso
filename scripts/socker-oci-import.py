@@ -9,36 +9,72 @@ import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 from pathlib import Path
 
 MAX_BLOB = 512 * 1024 * 1024
 MAX_EXPANDED = 1024 * 1024 * 1024
+MAX_METADATA = 8 * 1024 * 1024
+MAX_IMAGE_COMPRESSED = 1024 * 1024 * 1024
+MAX_IMAGE_EXPANDED = 2 * 1024 * 1024 * 1024
+MAX_IMAGE_ENTRIES = 100_000
+MAX_IMAGE_COMPONENTS = 1_000_000
+MAX_LAYERS = 128
+MAX_DEPTH = 64
+MAX_PATH_BYTES = 4096
+MAX_LINKS = 16_384
+MAX_LINK_SCANS = 10_000_000
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 LAYER = "application/vnd.oci.image.layer.v1.tar"
 
 
-def blob(layout, desc):
+def read_layout_file(layout, components, limit):
+    # OCI layouts are untrusted local inputs. Refuse symlinks in every
+    # relative component and special files (including blocking FIFOs).
+    directory = os.open(layout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in components[:-1]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(components[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+                raise ValueError("OCI layout entry is not a bounded regular file")
+            data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("OCI layout entry exceeds limit")
+            return data
+    finally:
+        os.close(directory)
+
+
+def blob(layout, desc, limit=None):
     digest = desc["digest"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError("unsupported digest")
     size = desc["size"]
-    if type(size) is not int or not 0 <= size <= MAX_BLOB:
+    limit = MAX_BLOB if limit is None else min(limit, MAX_BLOB)
+    if type(size) is not int or not 0 <= size <= limit:
         raise ValueError("invalid blob size")
-    path = layout / "blobs" / "sha256" / digest[7:]
-    with path.open("rb") as f:
-        data = f.read(size + 1)
+    data = read_layout_file(layout, ("blobs", "sha256", digest[7:]), size)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest[7:]:
         raise ValueError("blob integrity failure: " + digest)
     return data
 
 
 def parts(name):
-    if name.startswith("/") or "\x00" in name:
+    if name.startswith("/") or "\x00" in name or len(name.encode()) > MAX_PATH_BYTES:
         raise ValueError("unsafe path")
     p = tuple(x for x in name.split("/") if x not in ("", "."))
+    if len(p) > MAX_DEPTH:
+        raise ValueError("OCI path nesting limit")
     if any(x == ".." or x == ".socker-ocultos" or
            len(x.encode()) > 255 or any(ord(c) < 32 for c in x) for x in p):
         raise ValueError("unsafe path: " + name)
@@ -63,21 +99,39 @@ def ensure_dir(path, root):
     path.mkdir(exist_ok=True)
 
 
-def apply_layer(root, data, media, diff_id, links=None):
+def charge(budget, key, amount, limit):
+    budget[key] = budget.get(key, 0) + amount
+    if budget[key] > limit:
+        raise ValueError("OCI image budget exceeded: " + key)
+
+
+def apply_layer(root, data, media, diff_id, links=None, budget=None):
+    if budget is None:
+        budget = {}
+    remaining = min(MAX_EXPANDED, MAX_IMAGE_EXPANDED - budget.get("expanded", 0))
     if media == LAYER + "+gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-            data = stream.read(MAX_EXPANDED + 1)
+            data = stream.read(remaining + 1)
     elif media != LAYER:
         raise ValueError("unsupported layer media type: " + media)
-    if len(data) > MAX_EXPANDED:
-        raise ValueError("expanded layer too large")
+    if len(data) > remaining:
+        raise ValueError("expanded layer or image too large")
+    charge(budget, "expanded", len(data), MAX_IMAGE_EXPANDED)
     if diff_id != "sha256:" + hashlib.sha256(data).hexdigest():
         raise ValueError("layer diff_id mismatch")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
         entries = []
         seen = set()
         for member in archive:
+            charge(budget, "entries", 1, MAX_IMAGE_ENTRIES)
             p = parts(member.name)
+            charge(budget, "components", len(p), MAX_IMAGE_COMPONENTS)
+            if member.size < 0 or member.issparse():
+                raise ValueError("sparse or invalid tar entry")
+            if member.isreg():
+                if member.size > MAX_EXPANDED:
+                    raise ValueError("oversized tar entry")
+                charge(budget, "payload", member.size, MAX_IMAGE_EXPANDED)
             if not p:
                 if not member.isdir():
                     raise ValueError("non-directory root entry")
@@ -92,6 +146,7 @@ def apply_layer(root, data, media, diff_id, links=None):
             entries.append((p, member))
         def forget(p):
             if links is not None:
+                charge(budget, "link scans", len(links), MAX_LINK_SCANS)
                 for key in list(links):
                     if key[:len(p)] == p:
                         del links[key]
@@ -106,6 +161,7 @@ def apply_layer(root, data, media, diff_id, links=None):
             parent = root.joinpath(*p[:-1])
             if p[-1] == ".wh..wh..opq":
                 if links is not None:
+                    charge(budget, "link scans", len(links), MAX_LINK_SCANS)
                     for key in list(links):
                         if key[:len(p)-1] == p[:-1] and len(key) >= len(p):
                             del links[key]
@@ -148,6 +204,8 @@ def apply_layer(root, data, media, diff_id, links=None):
                 ensure_dir(path.parent,root)
                 remove(path)
                 links[p]=target
+                if len(links) > MAX_LINKS:
+                    raise ValueError("too many symbolic links")
                 continue
             if member.isdir():
                 ensure_dir(path, root)
@@ -275,19 +333,19 @@ def convert(layout, dest, tag=None, allow_linux=False):
         raise ValueError("invalid Socker image name")
     if dest.exists() or dest.is_symlink():
         raise ValueError("destination already exists")
-    if json.loads((layout / "oci-layout").read_bytes())["imageLayoutVersion"] != "1.0.0":
+    if json.loads(read_layout_file(layout, ("oci-layout",), MAX_METADATA))["imageLayoutVersion"] != "1.0.0":
         raise ValueError("unsupported OCI layout")
-    index = json.loads((layout / "index.json").read_bytes())
+    index = json.loads(read_layout_file(layout, ("index.json",), MAX_METADATA))
     if index.get("schemaVersion") != 2:
         raise ValueError("invalid OCI index")
     candidates = [d for d in index["manifests"] if
                   tag is None or d.get("annotations", {}).get("org.opencontainers.image.ref.name") == tag]
     if len(candidates) != 1 or candidates[0]["mediaType"] != MANIFEST:
         raise ValueError("select exactly one OCI image manifest (nested indexes unsupported)")
-    manifest = json.loads(blob(layout, candidates[0]))
+    manifest = json.loads(blob(layout, candidates[0], MAX_METADATA))
     if manifest.get("schemaVersion") != 2 or manifest["config"]["mediaType"] != CONFIG:
         raise ValueError("unsupported manifest")
-    config = json.loads(blob(layout, manifest["config"]))
+    config = json.loads(blob(layout, manifest["config"], MAX_METADATA))
     platform = (config.get("os"), config.get("architecture"))
     linux = platform == ("linux", "amd64")
     if platform != ("soso", "amd64") and not (linux and allow_linux):
@@ -297,6 +355,14 @@ def convert(layout, dest, tag=None, allow_linux=False):
     layers = manifest["layers"]
     if rootfs["type"] != "layers" or len(rootfs["diff_ids"]) != len(layers):
         raise ValueError("invalid rootfs")
+    if len(layers) > MAX_LAYERS:
+        raise ValueError("too many OCI layers")
+    budget = {}
+    for desc in layers:
+        size = desc["size"]
+        if type(size) is not int or not 0 <= size <= MAX_BLOB:
+            raise ValueError("invalid layer size")
+        charge(budget, "compressed", size, MAX_IMAGE_COMPRESSED)
     # Stage beside destination; do not publish partial or failed imports.
     with tempfile.TemporaryDirectory(prefix=".oci-", dir=dest.parent) as tmp:
         stage = Path(tmp) / "image"
@@ -304,7 +370,7 @@ def convert(layout, dest, tag=None, allow_linux=False):
         root.mkdir(parents=True)
         links = {}
         for desc, diff in zip(layers, rootfs["diff_ids"]):
-            apply_layer(root, blob(layout, desc), desc["mediaType"], diff, links)
+            apply_layer(root, blob(layout, desc), desc["mediaType"], diff, links, budget)
         if linux:
             settings = config.get("config") or {}
             command = (settings.get("Entrypoint") or []) + (settings.get("Cmd") or [])
@@ -314,7 +380,10 @@ def convert(layout, dest, tag=None, allow_linux=False):
             lines=["SOCKER-LINKS v1"]
             for p,target in sorted(links.items()):
                 lines.append("/".join(p).encode().hex()+" "+target.encode().hex())
-            (stage/"socker-links.txt").write_text("\n".join(lines)+"\n",encoding="ascii")
+            payload = "\n".join(lines) + "\n"
+            if len(payload) > 16 * 1024 * 1024:
+                raise ValueError("symbolic link manifest too large")
+            (stage/"socker-links.txt").write_text(payload,encoding="ascii")
         write_hardlinks(root, stage)
         (stage / "socker-image.txt").write_text(meta, encoding="utf-8")
         if dest.exists() or dest.is_symlink():

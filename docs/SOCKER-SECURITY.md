@@ -92,3 +92,13 @@ Linux /dev/null, /dev/zero and random devices are not hardware delegation.
 No physical GPU, audio, input, display, raw disk or Wi-Fi grants are exposed:
 per-object ownership, device lifecycle, DMA/IOMMU and driver isolation must
 be designed before enabling such grants. QEMU checks inherited log denial.
+
+## SEC10a — host OCI import budgets
+
+Use descriptor-relative, no-follow opens for the local OCI layout. Reject
+special input files, sparse tar entries and excessive metadata, path depth,
+layer count, total compressed/expanded data, entries and link processing.
+Unit regressions use reduced limits, symlinked layout components and a FIFO;
+failed imports must not publish the destination. This does not authenticate
+images, sandbox the Python process or validate the guest installer against
+malicious hand-written manifests. Those remain distinct trust boundaries.
