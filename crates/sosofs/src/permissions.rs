@@ -58,7 +58,7 @@ pub fn creation_permissions(id: Identity<'_>, parent: InodePermissions,
 
 
 use crate::{FsError, Sosofs};
-use crate::layout::{FT_DIR, FT_FILE, ROOT_INODE, NAME_MAX};
+use crate::layout::{FT_DIR, FT_FILE, FT_SYMLINK, ROOT_INODE, NAME_MAX};
 use block_dev::BlockDevice;
 use alloc::{vec::Vec, string::String};
 
@@ -71,8 +71,9 @@ type Result<T> = core::result::Result<T, AuthorizationError>;
 
 /// Permission-checked view of v12, with an exclusive filesystem borrow.
 /// No raw inode handles escape; every operation resolves and checks under
-/// the same borrow. For now symlinks, dot components and directory renames
-/// are explicitly rejected, rather than following an unchecked path.
+/// the same borrow. Follow symlinks within this filesystem only, checking
+/// every traversed directory. Explicit dot components and directory renames
+/// remain unsupported.
 /// Trusted caller supplies authenticated identity, never from a path.
 pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
@@ -100,20 +101,61 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
             return Err(AuthorizationError::InvalidPath);
         }
-        let mut ino = ROOT_INODE;
-        if path == "/" { return Ok(ino); }
+        if path == "/" { return Ok(ROOT_INODE); }
+        let mut pending = alloc::collections::VecDeque::new();
         for name in path[1..].split('/') {
             Self::component(name)?;
-            if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
-            self.check(ino, Access::SEARCH)?;
-            ino = self.fs.lookup(ino, name)?;
-            if !matches!(self.fs.stat_inode(ino)?.file_type, FT_FILE | FT_DIR) {
-                return Err(AuthorizationError::Denied);
+            pending.push_back(String::from(name));
+        }
+        let mut parents = alloc::vec![ROOT_INODE];
+        let mut followed = 0usize;
+        let mut steps = 0usize;
+        while let Some(name) = pending.pop_front() {
+            steps += 1;
+            if steps > 4096 { return Err(AuthorizationError::InvalidPath); }
+            let dir = *parents.last().ok_or(AuthorizationError::InvalidPath)?;
+            if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
+            self.check(dir, Access::SEARCH)?;
+            // Dot components from link targets must not bypass search rights.
+            if name == "." { continue; }
+            if name == ".." {
+                if parents.len() == 1 { return Err(AuthorizationError::InvalidPath); }
+                parents.pop();
+                continue;
+            }
+            Self::component(&name)?;
+            let ino = self.fs.lookup(dir, &name)?;
+            match self.fs.stat_inode(ino)?.file_type {
+                FT_SYMLINK => {
+                    // Validate the link's own metadata, but like POSIX do
+                    // not treat its mode as authority over the target.
+                    self.fs.inode_permissions(ino)?;
+                    followed += 1;
+                    if followed > 40 { return Err(FsError::SymlinkLoop.into()); }
+                    let target = self.fs.readlink(ino)?;
+                    if target.is_empty() || target.len() > 4096 {
+                        return Err(AuthorizationError::InvalidPath);
+                    }
+                    if target.starts_with('/') { parents.truncate(1); }
+                    // Preserve trailing-directory semantics with a dot check.
+                    if target.ends_with('/') { pending.push_front(String::from(".")); }
+                    for part in target.split('/').rev().filter(|s| !s.is_empty()) {
+                        if part != "." && part != ".." { Self::component(part)?; }
+                        pending.push_front(String::from(part));
+                    }
+                    if pending.len() > 4096 || pending.iter().map(|p| p.len()+1).sum::<usize>() > 4096 {
+                        return Err(AuthorizationError::InvalidPath);
+                    }
+                }
+                FT_DIR => parents.push(ino),
+                FT_FILE if pending.is_empty() => return Ok(ino),
+                _ => return Err(AuthorizationError::Denied),
             }
         }
-        Ok(ino)
+        parents.last().copied().ok_or(AuthorizationError::InvalidPath)
     }
     fn parent<'p>(&mut self, path: &'p str) -> Result<(u64, &'p str)> {
+        if !path.starts_with('/') || path.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
         Self::component(name)?;
         let ino = self.resolve(if prefix.is_empty() { "/" } else { prefix })?;
