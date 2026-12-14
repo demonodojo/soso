@@ -38,3 +38,12 @@ hard links and host-side root verification. This is not a full concurrent
 path-walk proof: SEC4b must bind authorization and mutation to stable inode
 identities, audit overlay and volume boundaries, and add adversarial SMP
 race tests before claiming containment.
+
+## SEC5a — processes and terminals
+
+Scope group signals to the caller's container, authorize explicit PTY
+selection with a held master or existing console, and prevent inherited
+TTY sentinels from reopening closed or redirected descriptors. Guest
+regressions exercise a closed PTY master, process groups and child wait.
+Full terminal lifecycle, host-delegated descriptors and container-wide
+termination across independent sessions need further review.

@@ -858,10 +858,10 @@ pub fn tomar_sigint_pendiente() -> bool {
     pendiente
 }
 
-fn signal_pgid(procs: &mut Vec<Process>, pgid: u64, sig: u8) -> u32 {
+fn signal_pgid_scoped(procs: &mut Vec<Process>, pgid: u64, sig: u8, cont: u64) -> u32 {
     let pids: Vec<u64> = procs
         .iter()
-        .filter(|p| p.pgid == pgid && !matches!(p.state, State::Zombie(_)))
+        .filter(|p| p.pgid == pgid && (cont == 0 || p.contenedor == cont) && !matches!(p.state, State::Zombie(_)))
         .map(|p| p.pid)
         .collect();
     let mut n = 0u32;
@@ -871,6 +871,10 @@ fn signal_pgid(procs: &mut Vec<Process>, pgid: u64, sig: u8) -> u32 {
         }
     }
     n
+}
+
+fn signal_pgid(procs: &mut Vec<Process>, pgid: u64, sig: u8) -> u32 {
+    signal_pgid_scoped(procs, pgid, sig, 0)
 }
 
 pub fn signal_console(console: Console, sig: u8) {
@@ -1045,7 +1049,7 @@ pub fn kill_target(pid: i64, sig: u64) -> Result<u32, i64> {
             None => 0,
         }
     } else if pid == 0 {
-        signal_pgid(&mut procs, mi_pgid, sig)
+        signal_pgid_scoped(&mut procs, mi_pgid, sig, mi_cont)
     } else {
         // -pgid de vista: un pgid de fuera del contenedor no alcanza a nadie
         // (y el propio sí: es lo que usa `socker parar`).
@@ -1056,7 +1060,7 @@ pub fn kill_target(pid: i64, sig: u64) -> Result<u32, i64> {
             pid_real_de_vista(&procs, mi_cont, pgid_vista)
         };
         match pgid_real {
-            Some(r) => signal_pgid(&mut procs, r, sig),
+            Some(r) => signal_pgid_scoped(&mut procs, r, sig, mi_cont),
             None => 0,
         }
     };
@@ -1966,6 +1970,19 @@ pub fn spawn_console_io_cwd(
             .map(|p| (p.pgid, p.sid, Some(p.console)))
             .unwrap_or((0, 0, None))
     };
+    // Inherited TTY sentinels must not reopen an absent descriptor in a
+    // confined caller (notably a detached container on the serial console).
+    let mut stdio = stdio;
+    if contenedor_padre != 0 && entrar.is_none() {
+        with_current(|p| {
+            for (i, spec) in stdio.iter_mut().enumerate().take(3) {
+                if *spec == abi::FD_INHERIT_TTY
+                    && !matches!(p.fds.get(i).and_then(|f| f.as_ref()), Some(Fd::Tty)) {
+                    *spec = abi::FD_CLOSED;
+                }
+            }
+        });
+    }
     let stdio_fds = syscall::build_child_fds(stdio)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
