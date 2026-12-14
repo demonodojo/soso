@@ -389,12 +389,14 @@ mod tests {
     use crate::builder::build_image;
     use block_dev::MemBlockDevice;
 
-    fn image() -> MemBlockDevice {
+    fn image() -> MemBlockDevice { image_with_blocks(128) }
+
+    fn image_with_blocks(blocks: u64) -> MemBlockDevice {
         static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sosofs-preflight-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut dev = MemBlockDevice::new(128);
+        let mut dev = MemBlockDevice::new(blocks);
         build_image(&dir, &mut dev).unwrap();
         let _ = std::fs::remove_dir(&dir);
         let mut fs = Sosofs::mount(dev).unwrap();
@@ -603,6 +605,51 @@ mod tests {
             assert_eq!(dev.data(), before.as_slice());
             assert!(preflight(&mut dev).is_err());
         }
+    }
+
+    #[test]
+    fn migration_preserves_multilevel_tree_and_container_volume_contents() {
+        let mut fs = Sosofs::mount(image_with_blocks(512)).unwrap();
+        let var = fs.mkdir(ROOT_INODE, "var", 11).unwrap();
+        let volumes = fs.mkdir(var, "volumenes", 12).unwrap();
+        let volume = fs.mkdir(volumes, "example", 13).unwrap();
+        let data = fs.mkdir(volume, "datos", 14).unwrap();
+        let mut files = alloc::vec::Vec::new();
+        for n in 0..32u8 {
+            let name = alloc::format!("file-{n:02}");
+            let bytes = alloc::vec![n; 4097 + n as usize];
+            let ino = fs.create_file(data, &name, &bytes, n as u64).unwrap();
+            files.push((ino, name, bytes));
+        }
+        let link = fs.symlink(data, "relative", "file-00", 19).unwrap();
+        fs.link(files[0].0, data, "hard-alias").unwrap();
+        let mut src = fs.into_device();
+        let before = src.data().to_vec();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        let report = publish_copy(&mut src, &mut dst, 512, |ino, st| {
+            Ok(InodePermissions { uid: if ino == data { 1000 } else { 0 }, gid: 0,
+                mode: if st.file_type == FT_DIR { 0o700 } else { 0o600 } })
+        }).unwrap();
+        assert_eq!(report.inodes, 40);
+        let verified = verify_copy(&mut src, &mut dst, 512).unwrap();
+        assert_eq!(verified.inodes, report.inodes);
+        assert!(verified.data_blocks >= 64);
+        assert_eq!(src.data(), before.as_slice());
+
+        // The private read-only adapter is for testing/inspection, not mount activation.
+        let mut candidate = Sosofs::mount(V12ReadOnly(&mut dst)).unwrap();
+        let payloads = inode_payloads(&mut candidate, 512).unwrap();
+        let (_, payload) = payloads.iter().find(|(k, _)| *k == Key::inode(data)).unwrap();
+        assert_eq!(InodePermissions::decode(payload).unwrap().uid, 1000);
+        assert_eq!(candidate.resolve("/var/volumenes/example/datos").unwrap(), data);
+        for (ino, name, bytes) in files {
+            assert_eq!(candidate.lookup(data, &name).unwrap(), ino);
+            assert_eq!(candidate.read_file(ino).unwrap(), bytes);
+        }
+        assert_eq!(candidate.lookup(data, "relative").unwrap(), link);
+        assert_eq!(candidate.readlink(link).unwrap(), "file-00");
+        assert_eq!(candidate.lookup(data, "hard-alias").unwrap(),
+            candidate.lookup(data, "file-00").unwrap());
     }
 
     #[test]
