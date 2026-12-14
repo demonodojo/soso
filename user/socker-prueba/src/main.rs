@@ -68,6 +68,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-syscalls" => seguridad_syscalls(),
         "seguridad-raiz" => seguridad_raiz(),
         "seguridad-enlaces" => seguridad_enlaces(),
+        "seguridad-procesos" => seguridad_procesos(),
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -1126,5 +1127,27 @@ fn seguridad_enlaces() -> u8 {
     let _ = sys::close(fd as u64);
     if n != 2 || &buf != b"ok" { return 1; }
     println!("SEC_LINK_OK");
+    0
+}
+
+fn seguridad_procesos() -> u8 {
+    let argv = ["/bin/socker-prueba", "hijo"];
+    let fd = sys::raw4(abi::SYS_PTY_OPEN, 0, 0, 0, 0);
+    if fd < 0 { return 1; }
+    let master = (fd as u64) >> 32;
+    let slot = (fd as u64 & 0xff) as u8;
+    let spec = abi::FD_PTY_TTY_BASE - u64::from(slot);
+    // Closed masters must not authorize attaching to the selected terminal.
+    let _ = sys::close(master);
+    let r = sys::spawn_io_raiz(argv[0], &argv, &[], [spec, spec, spec, abi::FD_KERNEL_LOG], "", "");
+    if r != -abi::EPERM {
+        println!("SEC_PROC_FALLO terminal={r}");
+        return 1;
+    }
+    let r = sys::kill(-777, abi::SIGPROBE);
+    if r != -abi::ESRCH { return 1; }
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) { return 1; }
+    println!("SEC_PROC_OK");
     0
 }

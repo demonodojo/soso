@@ -2494,6 +2494,23 @@ fn sys_spawn_io(
         opts.stderr_fd,
         abi::spawn_log_fd(opts.log_fd),
     ];
+    // An explicit terminal selector is not a capability. Confined callers
+    // may use their own console or a PTY master they actually hold.
+    super::with_current(|p| {
+        if p.contenedor == 0 { return Ok(()); }
+        for &spec in &stdio {
+            if spec == abi::FD_SERIAL_TTY && p.console != super::Console::Serial {
+                return Err(-abi::EPERM);
+            }
+            if let Some(slot) = abi::pty_stdio_slot(spec) {
+                if p.console != super::Console::Pty(slot)
+                    && !p.fds.iter().flatten().any(|f| matches!(f, Fd::PtyMaster(s) if *s == slot)) {
+                    return Err(-abi::EPERM);
+                }
+            }
+        }
+        Ok(())
+    })?;
     // Un centinela `FD_SERIAL_TTY` despega al hijo de la sesión SSH del padre:
     // fd 0/1/2 quedan en `Fd::Tty` atados a la consola serie. Sin esto, el
     // askd heredaba el canal SSH, escribía el diagnóstico de carga ahí, y

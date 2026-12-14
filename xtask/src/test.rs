@@ -999,6 +999,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_enlaces(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: procesos", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: procesos", || {
+                ssh_socker_seguridad_procesos(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3622,6 +3627,23 @@ exit
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
+    }
+    Ok(())
+}
+
+fn ssh_socker_seguridad_procesos(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar sec-procesos
+socker crear sec-procesos
+cp /bin/socker-prueba /var/contenedores/sec-procesos/rootfs/bin/socker-prueba
+socker run sec-procesos -- socker-prueba seguridad-procesos
+socker rm --forzar sec-procesos
+echo SEC_PROC_HOST
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
+    for marca in ["SEC_PROC_OK", "SEC_PROC_HOST"] {
+        if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
     }
     Ok(())
 }
