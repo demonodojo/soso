@@ -73,7 +73,12 @@ pub struct Sosofs<D: BlockDevice> {
 }
 
 impl<D: BlockDevice> Sosofs<D> {
-    pub fn mount(mut dev: D) -> Result<Self, FsError> {
+    pub fn mount(dev: D) -> Result<Self, FsError> {
+        Self::mount_format(dev, MAGIC)
+    }
+
+    // Only the explicit offline administration path may call this for v12.
+    pub(crate) fn mount_format(mut dev: D, magic: [u8; 8]) -> Result<Self, FsError> {
         let mut best: Option<Superblock> = None;
         for slot in 0..2 {
             let mut buf: Box<Block> = Box::new([0; BLOCK_SIZE]);
@@ -82,16 +87,29 @@ impl<D: BlockDevice> Sosofs<D> {
                 // writable mount cannot safely assume it is a legacy slot.
                 return Err(FsError::Io);
             }
-            if incompatible_superblock_marker(&buf[..]) {
+            if magic == MAGIC_V12 {
+                if buf[..8] != MAGIC_V12 { return Err(FsError::NoValidSuperblock); }
+                buf[..8].copy_from_slice(&MAGIC);
+            } else if incompatible_superblock_marker(&buf[..]) {
                 return Err(FsError::NoValidSuperblock);
             }
-            if let Some(sb) = Superblock::parse(&buf)
+            if let Some(mut sb) = Superblock::parse(&buf)
                 && best.is_none_or(|b| sb.generation.get() > b.generation.get())
             {
+                sb.magic = magic;
                 best = Some(sb);
             }
         }
         let sb = best.ok_or(FsError::NoValidSuperblock)?;
+        let blocks = sb.block_count.get();
+        let start = sb.bitmap_start.get();
+        let n = u64::from(sb.bitmap_blocks.get());
+        if blocks < 4 || blocks > dev.block_count() || start < 2 || n == 0
+            || start.checked_add(n).is_none_or(|end| end > blocks)
+            || n != blocks.div_ceil(BLOCK_SIZE as u64 * 8)
+            || n > (usize::MAX / BLOCK_SIZE) as u64
+            || sb.tree_root.get() < 2 || sb.tree_root.get() >= blocks
+            || sb.next_inode.get() <= ROOT_INODE { return Err(FsError::Corrupt); }
 
         // Cargar el bitmap de la generación comprometida.
         let mut bitmap = alloc::vec![0u8; (sb.bitmap_blocks.get() as usize) * BLOCK_SIZE];
@@ -399,6 +417,13 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     // ---- API de ficheros ----
+
+    pub fn inode_permissions(&mut self, ino: u64) -> Result<InodePermissions, FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let k = Key::inode(ino);
+        let (_, payload) = self.find_first(k, k, &mut |_| true)?.ok_or(FsError::NotFound)?;
+        InodePermissions::decode(&payload).ok_or(FsError::Corrupt)
+    }
 
     pub fn stat_inode(&mut self, ino: u64) -> Result<InodeItem, FsError> {
         // Una consulta puntual no necesita un `Vec`: pedía uno y empujaba un
