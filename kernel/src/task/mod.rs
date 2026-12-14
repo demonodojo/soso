@@ -1923,6 +1923,12 @@ pub fn spawn_console_io_cwd(
             })
             .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None, if parent == 0 { Credentials::boot() } else { Credentials::boot().confined() }))
     };
+    // The test bootstrap is deliberately unprivileged (UID zero alone
+    // grants no bypass). Normal production boot credentials are unchanged.
+    let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
+    let credentials_padre = if root_bootstrap {
+        Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?
+    } else { credentials_padre };
     // Defense in depth for callers other than SYS_SPAWN_IO.
     if contenedor_padre != 0 && raiz_pedida.is_some() && entrar.is_none() {
         return Err(-abi::EPERM);
@@ -1974,7 +1980,7 @@ pub fn spawn_console_io_cwd(
     };
     let v12_data = if v12_io::mounted() {
         if let Some(inner) = v12_io::path(path) {
-            if parent == 0 || parent != current_pid() || contenedor_padre != 0
+            if (parent == 0 && !root_bootstrap) || parent != current_pid() || contenedor_padre != 0
                 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()
                 || !capas.is_empty() || !montajes.is_empty() {
                 return Err(-abi::EACCES);

@@ -276,6 +276,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::fatlog::flush_checkpoint();
     task::init();
 
+    #[cfg(feature = "v12-test-root")]
+    if task::v12_io::root_test() {
+        // This fixture proves real ring-3 execution on the primary v12
+        // image without a legacy root. Production init is not enabled.
+        match task::spawn("/bin/init", "v12-root", 0) {
+            Ok(pid) => {
+                println!("V12_ROOT_TEST_INIT_STARTED {pid}");
+                task::schedule();
+            }
+            Err(e) => println!("V12_ROOT_TEST_INIT_FAILED {e}"),
+        }
+        kshell::run();
+    }
+
     // Si hay un init de usuario, arranca en ring 3; si no, kernel-shell.
     // Con una pareja kernel/rootfs incoherente no se lanza nada de usuario:
     // se queda en la consola de emergencia para diagnosticar.
