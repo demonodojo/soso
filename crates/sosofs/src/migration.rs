@@ -374,6 +374,79 @@ mod tests {
         assert_eq!(dst.data(), before_dst.as_slice());
     }
 
+    // Model a write-back disk: writes are volatile until a successful flush.
+    // A cut discards volatile writes; a failed write may persist a torn prefix.
+    struct CrashDisk {
+        durable: MemBlockDevice,
+        pending: alloc::collections::BTreeMap<u64, Block>,
+        ops: usize,
+        cut: usize,
+        torn: bool,
+    }
+
+    impl BlockDevice for CrashDisk {
+        fn block_count(&self) -> u64 { self.durable.block_count() }
+        fn read_block(&mut self, b: u64, buf: &mut Block) -> Result<(), BlockError> {
+            if let Some(data) = self.pending.get(&b) { *buf = *data; return Ok(()); }
+            self.durable.read_block(b, buf)
+        }
+        fn write_block(&mut self, b: u64, buf: &Block) -> Result<(), BlockError> {
+            if self.ops == self.cut {
+                if self.torn {
+                    let mut old = [0; BLOCK_SIZE];
+                    self.durable.read_block(b, &mut old)?;
+                    old[..BLOCK_SIZE / 2].copy_from_slice(&buf[..BLOCK_SIZE / 2]);
+                    self.durable.write_block(b, &old)?;
+                }
+                return Err(BlockError::Io);
+            }
+            self.ops += 1;
+            self.pending.insert(b, *buf);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), BlockError> {
+            if self.ops == self.cut { return Err(BlockError::Io); }
+            self.ops += 1;
+            for (b, data) in core::mem::take(&mut self.pending) {
+                self.durable.write_block(b, &data)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cuts_during_copy_publication_never_damage_original_or_expose_v11() {
+        let mut src = image();
+        let before = src.data().to_vec();
+        let mut complete = CrashDisk { durable: MemBlockDevice::new(src.block_count()),
+            pending: alloc::collections::BTreeMap::new(), ops: 0, cut: usize::MAX, torn: false };
+        publish_copy(&mut src, &mut complete, 128, policy).unwrap();
+        let operations = complete.ops;
+        assert!(complete.pending.is_empty());
+        for torn in [false, true] {
+            for cut in 0..operations {
+                let mut dst = CrashDisk { durable: MemBlockDevice::new(src.block_count()),
+                    pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn };
+                assert!(publish_copy(&mut src, &mut dst, 128, policy).is_err(), "cut {cut}");
+                assert_eq!(src.data(), before.as_slice(), "cut {cut}");
+                assert!(Sosofs::mount(dst.durable.clone()).is_err(), "cut {cut}");
+                // Every valid-looking v12 header must point to already durable data.
+                for slot in 0..2 {
+                    let mut block = [0; BLOCK_SIZE];
+                    dst.durable.read_block(slot, &mut block).unwrap();
+                    if block[..8] == MAGIC_V12 {
+                        block[..8].copy_from_slice(&MAGIC);
+                        if Superblock::parse(&block).is_some() {
+                            assert_eq!(&dst.durable.data()[2 * BLOCK_SIZE..],
+                                &complete.durable.data()[2 * BLOCK_SIZE..], "cut {cut}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(src.data(), before.as_slice());
+    }
+
     #[test]
     fn invalid_geometry_is_rejected_without_writes() {
         let mut dev = image();
