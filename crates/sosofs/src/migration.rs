@@ -24,6 +24,19 @@ impl<D: BlockDevice> BlockDevice for ReadOnly<'_, D> {
     fn flush(&mut self) -> Result<(), BlockError> { Err(BlockError::Io) }
 }
 
+/// Inspect both raw markers without changing the image. Report them
+/// separately, since a mixed pair may be evidence of an interrupted migration.
+pub fn probe<D: BlockDevice>(dev: &mut D) -> Result<[FormatMarker; 2], FsError> {
+    let mut markers = [FormatMarker::Other; 2];
+    let mut block = [0; BLOCK_SIZE];
+    for slot in 0..2 {
+        dev.invalidate_block(slot);
+        dev.read_block(slot, &mut block).map_err(|_| FsError::Io)?;
+        markers[slot as usize] = format_marker(&block);
+    }
+    Ok(markers)
+}
+
 /// Validate superblock geometry before allocating the legacy bitmap.
 /// This is a preliminary check, not a full fsck or a migration-space guarantee.
 pub fn preflight<D: BlockDevice>(dev: &mut D) -> Result<MigrationPlan, FsError> {
@@ -576,6 +589,20 @@ mod tests {
         dst.data_mut()[..8].copy_from_slice(&MAGIC);
         assert_eq!(verify_copy(&mut src, &mut dst, 128), Err(FsError::Corrupt));
         assert!(Sosofs::mount(dst).is_err());
+    }
+
+    #[test]
+    fn probe_reports_mixed_interrupted_and_unknown_markers_without_writes() {
+        let mut dev = image();
+        assert_eq!(probe(&mut dev).unwrap(), [FormatMarker::Legacy11; 2]);
+        for (marker, kind) in [(MAGIC_V12, FormatMarker::Permissions12),
+            (MAGIC_MIGRATING, FormatMarker::Migrating), (*b"SOSOFS99", FormatMarker::UnknownSosofs)] {
+            dev.data_mut()[..8].copy_from_slice(&marker);
+            let before = dev.data().to_vec();
+            assert_eq!(probe(&mut dev).unwrap(), [kind, FormatMarker::Legacy11]);
+            assert_eq!(dev.data(), before.as_slice());
+            assert!(preflight(&mut dev).is_err());
+        }
     }
 
     #[test]
