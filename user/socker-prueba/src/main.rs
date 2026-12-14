@@ -70,6 +70,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-enlaces" => seguridad_enlaces(),
         "seguridad-procesos" => seguridad_procesos(),
         "seguridad-shm" => seguridad_shm(),
+        "seguridad-red" => seguridad_red(args.get(1)),
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -1170,5 +1171,26 @@ fn seguridad_shm() -> u8 {
     }
     if raw(abi::SYS_MUNMAP, va as u64, 8192) != 0 { return 1; }
     println!("SEC_SHM_OK");
+    0
+}
+
+fn seguridad_red(arg: Option<&String>) -> u8 {
+    let Some(foreign) = arg.and_then(|s| parse_ipv4(s)) else { return 1; };
+    let mut info = abi::NetInfo::default();
+    if sys::netinfo(&mut info) < 0 || info.addr == foreign { return 1; }
+    let bind = |addr| {
+        let local = abi::SockAddr { addr, port: 0, _pad: 0 };
+        sys::raw4(abi::SYS_UDP_BIND, &local as *const _ as u64, 0, 0, 0)
+    };
+    let r = bind(foreign);
+    if r != -abi::EADDRNOTAVAIL {
+        if r >= 0 { let _ = sys::close(r as u64); }
+        println!("SEC_RED_FALLO bind={r}");
+        return 1;
+    }
+    let r = bind(info.addr);
+    if r < 0 { println!("SEC_RED_FALLO own={r}"); return 1; }
+    let _ = sys::close(r as u64);
+    println!("SEC_RED_OK");
     0
 }

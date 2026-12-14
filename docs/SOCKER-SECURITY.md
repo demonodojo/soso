@@ -58,3 +58,13 @@ rejected until reference-safe region splitting is implemented. Reserved
 segment pages are bounded at creation. Tests cover quota rejection, repeated
 free, partial unmap and survival of an existing mapping. Full aggregate
 memory accounting and concurrent fault/IPC stress remain pending.
+
+## SEC7a — network identity
+
+UDP binds in a container with an assigned address cannot select a foreign
+alias or host address. Shared-network containers retain host-address access
+but cannot bind foreign aliases. Local UDP source selection uses the network
+registry instead of acquiring PROCS under NET. IPv4 literal parsing requires
+four components. QEMU regression exercises two live IP aliases and an allowed
+own-address bind. Default egress policy, shared network exposure, descriptor
+transfer, connection teardown and private-network stress remain pending.
