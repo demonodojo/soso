@@ -1716,6 +1716,17 @@ fn sys_write_plazo(
 }
 
 fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let mut dst = user_slice_mut(buf, len.min(4096))?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let n = lease.read(owner, credentials, *pos, dst.as_mut_slice())?;
+            dst.flush()?;
+            *pos = pos.checked_add(n).ok_or(-abi::EINVAL)?;
+            Ok(n as u64)
+        });
+    }
     // Un `read` por encima del techo de búfer no es un error: es una lectura corta, y
     // quien lee en bucle sigue. `cargo` lee la salida de `rustc` con `read_to_end`, que pide
     // todo el hueco de un `Vec` que ya pasa de 16 MiB, y daba EFAULT («bad address»).
@@ -1937,6 +1948,13 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
+    if super::v12_io::mounted() {
+        let raw = user_str(path_ptr, path_len)?;
+        if let Some(path) = super::v12_io::path(&raw) {
+            let lease = super::v12_io::open(path, flags)?;
+            return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
+        }
+    }
     // Native Soso O_WRONLY historically creates a missing file on the
     // unlayered filesystem, even without O_CREAT (init, sosh, legacy tools).
     // Only the final component may be absent; layered creation policy is
@@ -3838,6 +3856,11 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
             }))
         }
     }
+    // Until the Linux fd/stat/mmap ABI is integrated, do not translate away
+    // unsupported Linux flags for the experimental native-only namespace.
+    if super::v12_io::mounted() && super::v12_io::path(&user_str(path_ptr,len)?).is_some() {
+        return Err(-abi::ENOSYS);
+    }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
     let mut soso = 0u64;
@@ -4777,6 +4800,7 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
+        if matches!(old, Fd::V12Read { .. }) { return Err(-abi::EPERM); }
         if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
@@ -4803,6 +4827,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
+        if matches!(old, Fd::V12Read { .. }) { return Err(-abi::EPERM); }
         if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
@@ -4822,6 +4847,8 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
 
 pub(super) fn clone_fd(f: &Fd) -> Fd {
     match f {
+        // Internal copies do not grant rights to another task incarnation.
+        Fd::V12Read { lease, pos } => Fd::V12Read { lease: lease.clone(), pos: *pos },
         Fd::Virtual{kind,acc,data,pos}=>Fd::Virtual{kind:*kind,acc:*acc,data:data.clone(),pos:pos.clone()},
         Fd::File { inode, pos } => {
             // El hijo comparte el contenido con el padre: una referencia más,
