@@ -1577,6 +1577,12 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
         // N-002: una región sin acceso **no se mapea nunca**. Es lo que
         // convierte una página en guarda: tocarla mata al proceso en vez de
         // dejarle escribir en lo que haya debajo.
+        if region.v12_snapshot {
+            // These pages were populated eagerly and are never reclaimable
+            // file pages. A fault is not permission to reload or remap them.
+            mmap_fault_fail(addr, is_write, "v12 snapshot fault");
+            return false;
+        }
         if region.sin_acceso {
             mmap_fault_fail(addr, is_write, "región sin acceso (PROT_NONE)");
             return false;

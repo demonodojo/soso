@@ -6771,9 +6771,9 @@ pub fn run_sosofs_v12_boot() {
         .expect("secondary v12 not mounted");
     esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).expect("legacy userspace not ready");
     let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
-        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\nexit\n", Duration::from_secs(120)).unwrap();
+        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
-    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
+    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
         assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
     }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");

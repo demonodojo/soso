@@ -63,6 +63,7 @@ fn main(args: &[String]) -> u8 {
         }
         "v12-read" => v12_read(),
         "v12-exec" => v12_exec(),
+        "v12-mmap" => v12_mmap(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -1429,5 +1430,27 @@ fn v12_exec() -> u8 {
         }
     }
     println!("V12_NATIVE_EXEC_OK");
+    0
+}
+
+fn v12_mmap() -> u8 {
+    let fd = sys::open("/@v12/probe", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    if sys::mmap(0, 10, fd, 0) >= 0 || sys::mmap(0, 1, fd, 1) >= 0 { return 1; }
+    let address = sys::mmap(0, 9, fd, 0);
+    if address <= 0 { return 1; }
+    let va = address as u64;
+    if sys::close(fd) < 0 { return 1; }
+    let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, 4096) };
+    if &bytes[..9] != b"v12 probe" || bytes[9..].iter().any(|&b| b != 0) { return 1; }
+    for prot in [abi::PROT_READ | abi::PROT_WRITE, abi::PROT_READ | abi::PROT_EXEC, 0] {
+        if sys::raw4(abi::SYS_MPROTECT, va, 4096, prot, 0) >= 0
+            || sys::raw4(abi::SYS_MPROTECT, va+1, 1, prot, 0) >= 0 { return 1; }
+    }
+    if sys::raw4(abi::SYS_MREMAP, va, 4096, 8192, 0) >= 0
+        || sys::raw4(abi::SYS_MUNMAP, va+1, 4096, 0, 0) >= 0
+        || sys::raw4(abi::SYS_MUNMAP, va, 4096, 0, 0) < 0 { return 1; }
+    println!("V12_NATIVE_MMAP_OK");
     0
 }

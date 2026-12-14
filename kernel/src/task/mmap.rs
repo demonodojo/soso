@@ -29,6 +29,9 @@ pub struct MmapRegion {
     pub sin_acceso: bool,
     /// Segmento compartido (`SYS_SHM_*`); 0 si no aplica.
     pub shm_id: u64,
+    /// Eager private v12 snapshot; must never be faulted from legacy inodes,
+    /// made writable/executable, or grown as anonymous memory.
+    pub v12_snapshot: bool,
 }
 
 pub fn region_prot(r: &MmapRegion) -> UserProt {
@@ -124,6 +127,7 @@ pub fn split_prot(
                 exec: r.exec,
                 sin_acceso: r.sin_acceso,
                 shm_id: r.shm_id,
+                v12_snapshot: r.v12_snapshot,
             });
         }
         let mid_start = r.virt_start.max(addr);
@@ -139,6 +143,7 @@ pub fn split_prot(
                 exec,
                 sin_acceso,
                 shm_id: r.shm_id,
+                v12_snapshot: r.v12_snapshot,
             });
         }
         if rend > end {
@@ -152,6 +157,7 @@ pub fn split_prot(
                 exec: r.exec,
                 sin_acceso: r.sin_acceso,
                 shm_id: r.shm_id,
+                v12_snapshot: r.v12_snapshot,
             });
         }
     }
