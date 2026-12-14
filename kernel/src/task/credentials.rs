@@ -119,6 +119,13 @@ impl Credentials {
         false
     }
 
+    /// Borrow kernel-owned supplementary groups; callers cannot fabricate
+    /// effective filesystem identities from syscall arguments.
+    pub fn filesystem_identity(&self) -> sosofs::permissions::Identity<'_> {
+        sosofs::permissions::Identity { uid: self.uid, gid: self.gid,
+            groups: &self.groups[..self.group_count as usize] }
+    }
+
     pub const fn uid(self) -> u32 { self.uid }
     pub const fn gid(self) -> u32 { self.gid }
     pub const fn allows(self, namespace: u64, cap: Capability) -> bool {
