@@ -170,6 +170,33 @@ pub fn run() {
         }
     }
 
+    // Mixed v11/migration marker in the SECOND root superblock must
+    // prevent both ordinary installation and --force.
+    let protected = dir.join("nvme-protected-migration.img");
+    crear_disco_ajeno(&protected, 2 * 1024 * 1024 * 1024);
+    let p2 = gpt_part_lba(&protected, 2).expect("p2 protegida");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&protected).unwrap();
+        f.seek(SeekFrom::Start(p2 * 512)).unwrap();
+        f.write_all(b"SOSOFS11").unwrap();
+        f.seek(SeekFrom::Start(p2 * 512 + 4096)).unwrap();
+        f.write_all(b"SOSOFSMG").unwrap();
+        f.sync_all().unwrap();
+    }
+    let before_gpt = leer_en(&protected, 0, 34 * 512).expect("GPT protegida");
+    let before_root = leer_en(&protected, p2 * 512, 8192).expect("superbloques protegidos");
+    let serial5 = dir.join("boot-protected.log");
+    match fase_protegida(&ovmf_code, &vars, &live, &target, &protected, &serial5, &key) {
+        Ok(()) if leer_en(&protected, 0, 34 * 512).ok().as_ref() == Some(&before_gpt)
+            && leer_en(&protected, p2 * 512, 8192).ok().as_ref() == Some(&before_root) =>
+            marca("migración interrumpida: --yes y --force rechazan disco protegido", true),
+        result => {
+            marca(&format!("protección de migración: {result:?}"), false);
+            fallos += 1;
+        }
+    }
+
     if fallos > 0 {
         eprintln!("\ntest-install: {fallos} comprobación(es) fallaron");
         std::process::exit(1);
@@ -371,6 +398,26 @@ fn fase_instalar(
         return Err(format!("`status` no ve la petición de arranque; stdout: {salida:?}"));
     }
     Ok(salida)
+}
+
+fn fase_protegida(
+    code: &Path, vars: &Path, live: &Path, target: &Path,
+    protected: &Path, serial: &Path, key: &Path,
+) -> Result<(), String> {
+    let _ = std::fs::remove_file(serial);
+    let qemu = lanzar(code, vars, serial, Discos::LiveYDestino {
+        live, target, ajeno: Some(protected),
+    })?;
+    let _guard = Matar(qemu);
+    esperar_en_fichero(serial, "sosh —", Duration::from_secs(240))?;
+    let output = ssh_guion(key, SSH_PORT,
+        "soso-install list\nsoso-install 3 --yes\nsoso-install 3 --force\nexit\n",
+        Duration::from_secs(120))?;
+    if output.matches("destino protegido de solo lectura").count() != 2
+        || output.contains("copia terminada") {
+        return Err(format!("disco protegido no rechazado: {output:?}"));
+    }
+    Ok(())
 }
 
 fn fase_registrar(
