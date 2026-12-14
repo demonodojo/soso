@@ -4740,6 +4740,9 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
+        if matches!(old, Fd::Log) && !host_device_allowed(p.contenedor, HostDevice::KernelLog) {
+            return Err(-abi::EPERM);
+        }
         // Hueco antes de copiar: `clone_fd` sube contadores (tuberías,
         // sockets) que un `EMFILE` posterior dejaría colgando.
         if p.fds.iter().all(|s| s.is_some()) && p.fds.len() >= MAX_FDS {
@@ -4763,6 +4766,9 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
+        if matches!(old, Fd::Log) && !host_device_allowed(p.contenedor, HostDevice::KernelLog) {
+            return Err(-abi::EPERM);
+        }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
         if oldfd == newfd { return Ok(newfd); }
         let cloned = clone_fd(old);
