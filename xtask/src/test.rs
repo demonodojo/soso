@@ -6684,3 +6684,49 @@ soso-llm: generado (3 tokens, 40 ms, 0.08 tok/s)\n\
     }
 }
 
+
+/// Boot the actual kernel against a disposable migrated v12 root image.
+/// The positive assertion is read-only inspection, not launching init.
+pub fn run_sosofs_v12_boot() {
+    use block_dev::{BlockDevice, FileBlockDevice};
+    use sosofs::layout::{FT_DIR, InodePermissions};
+    use sosofs::migration::{publish_copy, verify_copy};
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-boot-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("unique v12 boot fixture");
+    super::build_user();
+    let boot = super::build_image();
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("bin")).unwrap();
+    std::fs::copy(root.join("rootfs/bin/init"), tree.join("bin/init")).unwrap();
+    let legacy = dir.join("legacy.img");
+    let target = dir.join("migrated.img");
+    let mut src = FileBlockDevice::create(&legacy, 4096).unwrap();
+    sosofs::builder::build_image(&tree, &mut src).unwrap();
+    let mut dst = FileBlockDevice::create(&target, src.block_count()).unwrap();
+    publish_copy(&mut src, &mut dst, 4096, |_, st| {
+        Ok(InodePermissions { uid: 0, gid: 0, mode: if st.file_type == FT_DIR { 0o755 } else { 0o755 } })
+    }).unwrap();
+    verify_copy(&mut src, &mut dst, 4096).unwrap();
+    drop(dst);
+    drop(src);
+    let before = std::fs::read(&target).unwrap();
+    let serial = dir.join("boot.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-boot.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", target.display())])
+        .args(["-device", "virtio-blk-pci,drive=v12"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch v12 boot QEMU"));
+    let inspected = esperar_en_fichero(&serial, "V12_BOOT_INSPECTION_OK", Duration::from_secs(240));
+    let refused = esperar_en_fichero(&serial, "V12_ROOT_NOT_MOUNTED", Duration::from_secs(30));
+    drop(guest);
+    inspected.expect("kernel did not inspect v12 init");
+    refused.expect("kernel did not refuse writable v12 root");
+    assert_eq!(std::fs::read(&target).unwrap(), before, "kernel changed v12 disk");
+    println!("v12 read-only boot inspection OK; logs: {}", serial.display());
+}
