@@ -769,3 +769,45 @@ impl AddrSpace {
 pub fn activate_kernel() {
     unsafe { Cr3::write(mm::kernel_pml4(), Cr3Flags::empty()) };
 }
+
+impl AddrSpace {
+    /// Eager snapshot of a single-thread Linux address space. Never copy
+    /// shared-memory frames, native lazy files, huge pages or device maps.
+    pub(crate) fn fork_linux_private(&self)->Option<Self>{
+        if !self.is_linux_abi() || self.has_elf_tls() ||
+            self.inner.inodo_elf.load(Ordering::Acquire)!=0 || self.paginas()>16384 {return None}
+        let (regions,next)=self.with_mmap_mut(|b|(b.regions.clone(),b.next));
+        if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0){return None}
+        let child=Self::new()?;
+        let root=table_mut(self.pml4());
+        let e=&root[0];
+        if !e.is_unused(){
+            let l3=table_mut(PhysFrame::containing_address(e.addr()));
+            for (i3,e3) in l3.iter().enumerate().filter(|(_,e)|!e.is_unused()){
+                if e3.flags().contains(PageTableFlags::HUGE_PAGE){return None}
+                let l2=table_mut(PhysFrame::containing_address(e3.addr()));
+                for (i2,e2) in l2.iter().enumerate().filter(|(_,e)|!e.is_unused()){
+                    if e2.flags().contains(PageTableFlags::HUGE_PAGE){return None}
+                    let l1=table_mut(PhysFrame::containing_address(e2.addr()));
+                    for (i1,e1) in l1.iter().enumerate().filter(|(_,e)|!e.is_unused()){
+                        let flags=e1.flags();
+                        if !flags.contains(PageTableFlags::PRESENT|PageTableFlags::USER_ACCESSIBLE){return None}
+                        let va=((i3 as u64)<<30)|((i2 as u64)<<21)|((i1 as u64)<<12);
+                        let prot=match (flags.contains(PageTableFlags::WRITABLE),flags.contains(PageTableFlags::NO_EXECUTE)){
+                            (true,true)=>UserProt::Rw,
+                            (false,true)=>UserProt::R,
+                            (false,false)=>UserProt::Rx,
+                            (true,false)=>return None,
+                        };
+                        child.ensure_mapped_prot(va,prot)?;
+                        let bytes=unsafe{core::slice::from_raw_parts(mm::phys_to_virt(e1.addr().as_u64()).as_ptr::<u8>(),4096)};
+                        child.write(va,bytes)?;
+                    }
+                }
+            }
+        }
+        child.with_mmap_mut(|b|{b.regions=regions;b.next=next;});
+        child.set_linux_abi();
+        Some(child)
+    }
+}

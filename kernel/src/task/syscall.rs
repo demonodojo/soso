@@ -2658,7 +2658,7 @@ fn esperar_hijo(f: &mut SyscallFrame, pid: i64, flags: u64, nuevo: bool) -> Resu
         .position(|p| p.pid == me)
         .expect("wait sin proceso");
     procs[idx].ctx = ctx_from_frame(f);
-    procs[idx].state = State::WaitingChild { filtro, flags, nuevo };
+    procs[idx].state = State::WaitingChild { filtro, flags, nuevo, linux_status: None };
     drop(procs);
     crate::arch::percpu::set_current_pid(0);
     super::schedule();
@@ -4591,7 +4591,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     })
 }
 
-fn clone_fd(f: &Fd) -> Fd {
+pub(super) fn clone_fd(f: &Fd) -> Fd {
     match f {
         Fd::Virtual{kind,acc,data,pos}=>Fd::Virtual{kind:*kind,acc:*acc,data:data.clone(),pos:pos.clone()},
         Fd::File { inode, pos } => {
@@ -5234,8 +5234,11 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
         39 | 186 => Ok(super::current_vista()),
+        56 if a==17 && b==0 && c==0 && d==0 && e==0 => linux_fork(f),
+        57 => linux_fork(f),
         59 => linux_execve(a,b,c),
         60 => super::exit_current(a as u8),
+        61 => linux_wait4(f,a as i64,b,c,d),
         62 if (a as i64)>0 && a<=i32::MAX as u64 => sys_kill(a as i64,b).map(|_|0),
         74 => sys_fsync(a),
         77 => sys_ftruncate(a,b),
@@ -5619,4 +5622,43 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
         });
         Ok(addr)
     })
+}
+
+fn linux_fork(f:&SyscallFrame)->Result<u64,i64>{
+    let mut ctx=ctx_from_frame(f);
+    ctx.rdi=f.rdi;ctx.rsi=f.rsi;ctx.rdx=f.rdx;ctx.r10=f.r10;ctx.r8=f.r8;ctx.r9=f.r9;
+    ctx.rcx=f.rip;ctx.r11=f.rflags;ctx.rax=0;
+    super::linux_fork_current(ctx)
+}
+
+// Initial wait4: ordinary exit codes, exact positive PID or any child,
+// WNOHANG and blocking. rusage and signalled-vs-normal exit encoding are
+// not yet supported; native waitpid encoding is intentionally unchanged.
+fn linux_wait4(f:&mut SyscallFrame,pid:i64,status:u64,flags:u64,rusage:u64)->Result<u64,i64>{
+    if pid==0 || pid< -1 || flags&!1!=0 || rusage!=0{return Err(-abi::ENOSYS)}
+    if status!=0 && !user_range_ok(status,4,true){return Err(-abi::EFAULT)}
+    let me=super::current_pid();
+    x86_64::instructions::interrupts::disable();
+    let mut procs=super::PROCS.lock();
+    let idx=procs.iter().position(|p|p.pid==me).expect("wait4");
+    let cont=procs[idx].contenedor;
+    let filtro=if pid==-1{-1}else{super::pid_real_de_vista(&procs,cont,pid as u64).map_or(i64::MIN,|p|p as i64)};
+    let child=|p:&super::Process|p.parent==me && !p.is_thread && super::hijo_encaja(filtro,p.pid,p.pgid);
+    let result=if let Some(i)=procs.iter().position(|p|child(p)&&matches!(p.state,State::Zombie(_))){
+        let code=match procs[i].state{State::Zombie(c)=>c,_=>unreachable!()};
+        let seen=super::vista_de_pid(&procs,cont,procs[i].pid);
+        if status!=0 && !procs[idx].space.as_ref().is_some_and(|s|s.write(status,&((code as u32)<<8).to_le_bytes()).is_some()){
+            Some(Err(-abi::EFAULT))
+        }else{procs.remove(i);Some(Ok(seen))}
+    }else if !procs.iter().any(child){Some(Err(-abi::ECHILD))}
+    else if flags&1!=0{Some(Ok(0))}else{None};
+    if let Some(r)=result{drop(procs);x86_64::instructions::interrupts::enable();return r}
+    let mut ctx=ctx_from_frame(f);
+    ctx.rdi=f.rdi;ctx.rsi=f.rsi;ctx.rdx=f.rdx;ctx.r10=f.r10;ctx.r8=f.r8;ctx.r9=f.r9;
+    ctx.rcx=f.rip;ctx.r11=f.rflags;
+    procs[idx].ctx=ctx;
+    procs[idx].state=State::WaitingChild{filtro,flags,nuevo:false,linux_status:Some(status)};
+    drop(procs);
+    crate::arch::percpu::set_current_pid(0);
+    super::schedule()
 }
