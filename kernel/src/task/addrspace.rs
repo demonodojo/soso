@@ -650,6 +650,12 @@ impl AddrSpace {
         if addr == 0 || addr.checked_add(len).is_none_or(|e| e > USER_MAX) {
             return None;
         }
+        let start = addr & !0xfff;
+        let end = addr.checked_add(len)?;
+        if self.with_mmap_mut(|book| book.regions.iter().any(|r|
+            r.v12_snapshot && r.virt_start < end && r.virt_start.saturating_add(r.len) > start)) {
+            return None;
+        }
         let flags = if sin_acceso {
             PageTableFlags::empty()
         } else {
@@ -723,7 +729,7 @@ impl AddrSpace {
             let idx = book
                 .regions
                 .iter()
-                .position(|r| r.virt_start == addr && r.inode == 0 && r.len == old_len)?;
+                .position(|r| r.virt_start == addr && r.inode == 0 && !r.v12_snapshot && r.len == old_len)?;
             for (i, r) in book.regions.iter().enumerate() {
                 if i == idx {
                     continue;
@@ -767,7 +773,7 @@ impl AddrSpace {
         if let Some(r) = book
             .regions
             .iter_mut()
-            .find(|r| r.virt_start == addr && r.inode == 0 && r.len == new_len)
+            .find(|r| r.virt_start == addr && r.inode == 0 && !r.v12_snapshot && r.len == new_len)
         {
             r.len = old_len;
         }
@@ -789,7 +795,7 @@ impl AddrSpace {
         if !self.is_linux_abi() || self.has_elf_tls() ||
             self.inner.inodo_elf.load(Ordering::Acquire)!=0 || self.paginas()>16384 {return None}
         let (regions,next)=self.with_mmap_mut(|b|(b.regions.clone(),b.next));
-        if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0){return None}
+        if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0 || r.v12_snapshot){return None}
         let child=Self::new()?;
         let root=table_mut(self.pml4());
         let e=&root[0];
