@@ -150,6 +150,8 @@ fn som_errno(e: SomFsError) -> SosoFsError {
 }
 
 pub fn resolve(path: &str) -> Result<u64, SosoFsError> {
+    // The old inode router cannot issue authority for protected v12 paths.
+    if crate::task::v12_io::reserved(path) { return Err(SosoFsError::NotFound); }
     #[cfg(feature = "drv-usb")]
     if crate::drivers::usbfs::es_ruta(path) {
         return crate::drivers::usbfs::resolve(path);
@@ -531,6 +533,10 @@ pub fn utime_path(path: &str, mtime: u64) -> Result<(), SosoFsError> {
 }
 
 pub fn lookup(dir: u64, name: &str) -> Result<u64, SosoFsError> {
+    if dir == sosofs::layout::ROOT_INODE && name == "@v12"
+        && crate::task::v12_io::reserved("/@v12") {
+        return Err(SosoFsError::NotFound);
+    }
     let entries = read_dir(dir)?;
     entries
         .into_iter()
