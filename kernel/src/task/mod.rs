@@ -327,7 +327,26 @@ impl core::ops::DerefMut for TablaFds {
     }
 }
 
+/// Kernel-owned identity, independent of the namespace-local numeric UID.
+/// No user-supplied identity or elevation transition exists yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    uid: u32,
+    gid: u32,
+    host_admin: bool,
+}
+impl Credentials {
+    const fn boot() -> Self { Self { uid: 0, gid: 0, host_admin: true } }
+    const fn confined(self) -> Self { Self { host_admin: false, ..self } }
+    pub const fn uid(self) -> u32 { self.uid }
+    pub const fn gid(self) -> u32 { self.gid }
+    pub const fn may_admin_host(self, namespace: u64) -> bool {
+        namespace == 0 && self.host_admin && self.uid == 0
+    }
+}
+
 pub struct Process {
+    pub credentials: Credentials,
     pub pid: u64,
     pub parent: u64,
     pub name: String,
@@ -1225,6 +1244,10 @@ pub fn pid_para_llamante(pid_real: u64) -> u64 {
 /// etiquetados con este id. Hay que leerlo **antes** de coger el candado de
 /// red: `with_current` toma `PROCS` y dentro de `net::` eso invertiría el
 /// orden de candados (abrazo mortal red/procesos).
+pub fn current_credentials() -> Credentials {
+    with_current(|p| p.credentials)
+}
+
 pub fn current_contenedor() -> u64 {
     with_current(|p| p.contenedor)
 }
@@ -1847,7 +1870,7 @@ pub fn spawn_console_io_cwd(
     let contexto = entrar.map_or(parent, |(semilla, _)| semilla);
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre) = {
+    let (inherited, cwd_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
         let procs = PROCS.lock();
         let origen = procs.iter().find(|p| p.pid == contexto);
         if entrar.is_some() && !origen.is_some_and(|p| {
@@ -1876,13 +1899,19 @@ pub fn spawn_console_io_cwd(
                     p.publicados.clone(),
                     p.publicados_udp.clone(),
                     p.vida_red.clone(),
+                    p.credentials,
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None))
+            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None, if parent == 0 { Credentials::boot() } else { Credentials::boot().confined() }))
     };
     // Defense in depth for callers other than SYS_SPAWN_IO.
     if contenedor_padre != 0 && raiz_pedida.is_some() && entrar.is_none() {
         return Err(-abi::EPERM);
+    }
+    if raiz_pedida.is_some() || entrar.is_some() {
+        let authorized = parent == 0 || PROCS.lock().iter().find(|p| p.pid == parent)
+            .is_some_and(|p| p.credentials.may_admin_host(p.contenedor));
+        if !authorized { return Err(-abi::EPERM); }
     }
     let raiz_pedida = raiz_pedida.filter(|_| entrar.is_none());
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
@@ -2180,6 +2209,7 @@ pub fn spawn_console_io_cwd(
         siguiente_vista_en(&procs, contenedor, pid_vista_padre)
     } else { pid_vista };
     procs.push(Process {
+        credentials: if contenedor != 0 { credentials_padre.confined() } else { credentials_padre },
         pid,
         parent,
         name: String::from(path),
@@ -2288,7 +2318,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
@@ -2323,6 +2353,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.tls_base,
             p.fds.compartir(),
             p.senales.para_hilo(),
+            p.credentials,
         ))
     })?;
     let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
@@ -2351,6 +2382,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);
         let vista = siguiente_vista_en(&procs, contenedor, pid_vista);
         procs.push(Process {
+            credentials,
             pid: tid,
             parent,
             name,
@@ -3808,6 +3840,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
     unsafe{crate::arch::fpu::save(&mut fpu)};
     let child=Process{
+        credentials:p.credentials,
         pid,parent:me,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space),fds,
         brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
@@ -3857,6 +3890,7 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
     unsafe{crate::arch::fpu::save(&mut fpu)};
     let child=Process{
+        credentials:p.credentials,
         pid:tid,parent:leader.pid,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space.clone()),
         fds:p.fds.compartir(),brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
