@@ -6723,9 +6723,11 @@ pub fn run_sosofs_v12_boot() {
         .stdout(Stdio::null()).stderr(Stdio::null());
     let guest = QemuVivo(qemu.spawn().expect("launch v12 boot QEMU"));
     let inspected = esperar_en_fichero(&serial, "V12_BOOT_INSPECTION_OK", Duration::from_secs(240));
+    let descriptors = esperar_en_fichero(&serial, "V12_DESCRIPTOR_INSPECTION_OK", Duration::from_secs(30));
     let refused = esperar_en_fichero(&serial, "V12_ROOT_NOT_MOUNTED", Duration::from_secs(30));
     drop(guest);
     inspected.expect("kernel did not inspect v12 init");
+    descriptors.expect("kernel did not validate descriptor authorization");
     refused.expect("kernel did not refuse writable v12 root");
     assert_eq!(std::fs::read(&target).unwrap(), before, "kernel changed v12 disk");
     println!("v12 read-only boot inspection OK; logs: {}", serial.display());
