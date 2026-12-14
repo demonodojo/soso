@@ -3,7 +3,8 @@
 **soso** is a bare-metal x86_64 operating system written in Rust: own kernel,
 copy-on-write filesystem with checksums (sosofs), a second read-only disk for
 LLM models (sosomfs), SSH, Ethernet and WiFi drivers, voice recognition, a
-minimal web browser, native install, application packages, Socker containers,
+a native graphical desktop written in Sal, a minimal web browser, native install,
+application packages, Socker containers,
 experimental Linux binary compatibility, over-the-air updates, and an NVIDIA GPU
 stack (L6). Single-user by design — no Unix permissions, up to **four** SSH
 sessions at once.
@@ -28,6 +29,7 @@ Operational docs (Spanish): [`docs/GUIA-OPERATIVA.md`](docs/GUIA-OPERATIVA.md),
 | **LLM** | **soso-llm** + resident **askd**; models in `/models/`; MoE, MLA, Qwen; GPU offload when a VRAM pool exists |
 | **Models** | **soso-hf** pulls GGUF from Hugging Face; **ask-modelo** picks the default; host tools convert GGUF → `.som` |
 | **Voice** | **soso-voz** / **voz** — Whisper ASR via Intel HDA or a WAV; push-to-talk (F4) |
+| **Desktop** | **soso-wm** + **soso-comp** — native Sal window manager, tiled/floating windows, tabbed terminals, file manager, themes and optional GPU composition |
 | **Web** | **soso-web** — HTTPS fetch, HTML→text or framebuffer GUI (no JavaScript) |
 | **Install** | **soso-install** — clone the live USB to NVMe from soso |
 | **Disk** | **soso-resize** — grow sosofs by taking free space from the end of the models partition |
@@ -129,10 +131,11 @@ e1000e under QEMU slirp — not for WiFi and not for rtl8169. Port forwards:
 | `kernel/` | `no_std` kernel (`x86_64-unknown-none`, outside the root workspace) |
 | `boot-shim/` | UEFI shim: BOOTMARK, install/update mailbox, chainload |
 | `xtask/` | Disk images, mkfs, QEMU, releases, integration tests |
-| `crates/` | socker-core, soso-pkg-core, sosofs, sosomfs, soso-abi, soso-llm-core, soso-llm-api, soso-http, soso-update-core, soso-web-core, soso-audio, soso-gpu, soso-std, soso-rt, soso-alloc, soso-improve-core, gptdisk, xhci-nostd, … |
+| `crates/` | soso-wm-proto, socker-core, soso-pkg-core, sosofs, sosomfs, soso-abi, soso-llm-core, soso-llm-api, soso-http, soso-update-core, soso-web-core, soso-audio, soso-gpu, soso-std, soso-rt, soso-alloc, soso-improve-core, gptdisk, xhci-nostd, … |
 | `tools/` | mkfs-soso, mkfs-sosomfs, mkmodel-soso, convert-gguf, convert-whisper, cuda-proxy, soso-forja-server, sosoas, wild-soso |
 | `user/` | socker, soso-pkg, sal-runtime, libsoso, init, sosh, soso-llm, soso-voz, soso-web, soso-hf, soso-update, soso-install, soso-ed, soso-forja, soso-git, soso-improve, coreutils |
 | `config/rust-soso/` | Rust std PAL and bootstrap patches for a future native toolchain |
+| `escritorio/` | Native desktop in Sal: window manager, compositor, graphical clients and host tests |
 | `rootfs/` | Source tree embedded into the data disk — see [`rootfs/README.md`](rootfs/README.md) |
 | `lxdde/` | Freestanding C ports: e1000e, nouveau/nvkm, iwlwifi, ath11k |
 | `docs/` | Status, hardware matrix, live USB, OTA, self-hosting, L6, Steam Deck |
@@ -167,6 +170,42 @@ e1000e under QEMU slirp — not for WiFi and not for rtl8169. Port forwards:
 - [x] **soso-install** / **soso-resize** — live→NVMe installer (GPT relayout, UEFI boot entry via the shim); grow the root filesystem on a GPT disk
 - [x] **soso-update** — kernel slot with `SOSOKRN.MET` recovery; rootfs pack applied per file with progress in `/etc/actualiza.estado`
 - [x] **SIMD** — userspace AVX2+FMA; the kernel saves x87/XMM/YMM with `xsave64`
+
+### Graphical desktop
+
+**soso-wm** is Soso's native window manager, written in [Sal](docs/PLAN-SAL.md).
+It runs directly on Soso's own graphical stack.
+
+- Floating and tiled layouts, window snapping and maximization, focus switching,
+  tabbed windows with drag-to-reorder and detach/merge, and terminal clipboard.
+- Native terminals, **soso-files** file manager, **soso-web** graphical browser,
+  application launcher, task bar, light/dark themes, scaling and wallpapers.
+- Battery, network and clock indicators; keyboard shortcuts, PS/2 and USB HID
+  mouse support, and HID-over-I2C touchpad support (hardware-dependent).
+- **soso-comp** provides optional NVIDIA GPU composition; CPU/framebuffer
+  rendering remains available without GPU acceleration.
+- A kernel framebuffer watchdog restores the text console if the desktop
+  becomes unresponsive. This does not imply that all GPU paths are validated
+  on current physical hardware.
+
+Start from the Soso shell:
+
+```sh
+soso-wm                 # graphical desktop
+soso-wm --sin-comp      # CPU/framebuffer fallback
+soso-wm --prueba-layout # layout self-test
+```
+
+**Shortcuts:** Alt+Enter opens a terminal, Alt+Tab switches windows,
+Alt+T toggles floating/tiled layout, Alt+W opens the browser,
+Alt+Shift+E returns to the console. Ctrl+Alt+Backspace is an emergency
+return to text mode.
+
+The desktop uses a versioned client/WM protocol over loopback with shared
+memory surfaces and a separate compositor protocol. The Rust side lives in
+`crates/soso-wm-proto`; the Sal implementation lives in `escritorio/`.
+See the [desktop contract](escritorio/CONTRATO.md) and
+[user guide](MANUAL-USUARIO.md#soso-wm--escritorio-gráfico).
 
 ### Packages and containers
 
@@ -323,6 +362,8 @@ SOSO_ROOTFS_SIZE=64G                    # data image size (default 32G)
 | Layer | Command |
 |-------|---------|
 | All host checks + builds | `cargo xtask check` |
+| Desktop protocol (host) | `cargo test -p soso-wm-proto` |
+| Desktop Sal tests (host, after sal-build) | `python3 escritorio/tests/probar_host.py` |
 | Socker integration (QEMU) | `cargo xtask test -- --guest sys --only socker` |
 | sosofs crash-safety (host) | `cargo test -p sosofs --features std` |
 | sosomfs (host) | `cargo test -p sosomfs --features std` |
