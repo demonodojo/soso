@@ -7,7 +7,7 @@ pub fn marked(data:&[u8])->bool {
     data.starts_with(b"\x7fELF\x02\x01") && data.get(7)==Some(&3)
 }
 
-pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,mut fetch:impl FnMut(&str)->Result<Vec<u8>, &'static str>)
+pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,credentials:crate::task::Credentials,mut fetch:impl FnMut(&str)->Result<Vec<u8>, &'static str>)
     ->Result<(Context,u64,u64), &'static str> {
     if !marked(data) {return Err("Linux ABI marker absent")}
     let elf=ElfFile::new(data)?;
@@ -95,7 +95,7 @@ pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,mut fetch:impl 
     words.push(args.len() as u64);words.extend(args);words.push(0);
     words.extend(vars);words.push(0);
     for (tag,val) in [(3,phdr),(4,56),(5,u64::from(h.ph_count())),(6,4096),(7,at_base),(9,entry),
-        (11,0),(12,0),(13,0),(14,0),(15,platform),(23,0),(25,random),(31,execfn),(0,0)] {
+        (11,credentials.uid() as u64),(12,credentials.uid() as u64),(13,credentials.gid() as u64),(14,credentials.gid() as u64),(15,platform),(23,0),(25,random),(31,execfn),(0,0)] {
         words.push(tag);words.push(val);
     }
     let bytes:Vec<u8>=words.iter().flat_map(|w|w.to_le_bytes()).collect();

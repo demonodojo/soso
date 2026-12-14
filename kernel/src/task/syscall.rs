@@ -5916,7 +5916,9 @@ fn linux_execve(path:u64,argv:u64,envp:u64)->Result<u64,i64>{
     let len=user_cstr_len(path)?;
     if len==0{return Err(-abi::ENOENT)}
     let name=user_str(path,len)?;
-    let real=resolver_visible(&resolve_user_path(path,len)?)?;
+    let real=if super::v12_io::mounted() && super::v12_io::path(&name).is_some() {
+        name.clone()
+    } else { resolver_visible(&resolve_user_path(path,len)?)? };
     let mut total=0usize;
     let args=linux_exec_vector(argv,&mut total)?;
     let vars=linux_exec_vector(envp,&mut total)?;

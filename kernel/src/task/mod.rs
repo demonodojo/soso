@@ -2094,9 +2094,13 @@ pub fn spawn_console_io_cwd(
     };
     let (ctx, brk, tls_base) = if let Some(data) = v12_data.as_ref() {
         // Linux exec/fork and mmap are separate integration gates.
-        if elf::linux::marked(data) { return Err(-abi::ENOSYS); }
         space.set_v12_executable();
-        spawn_into_linked(&space, data, argv, &fetch_library)?
+        if elf::linux::marked(data) {
+            if elf::has_interp(data) { return Err(-abi::ENOSYS); }
+            elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), |_| Err("v12 Linux interpreter disabled")).map_err(|_|-abi::EINVAL)?
+        } else {
+            spawn_into_linked(&space, data, argv, &fetch_library)?
+        }
     } else if file_size > abi::LAZY_FILE_THRESHOLD {
         let head_len = core::cmp::min(file_size as usize, 65536);
         let mut head = alloc::vec![0u8; head_len];
@@ -2109,7 +2113,7 @@ pub fn spawn_console_io_cwd(
             }
             let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
             if elf::linux::marked(&data) {
-                elf::linux::spawn(&space,&data,argv,&env_block,&fetch_library).map_err(|_|-abi::EINVAL)?
+                elf::linux::spawn(&space,&data,argv,&env_block,if nueva_raiz || contenedor_padre != 0 { credentials_padre.confined() } else { credentials_padre.child() },&fetch_library).map_err(|_|-abi::EINVAL)?
             } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
         } else {
             let r = elf::load_lazy(&space, &head, ino, file_size).map_err(|e| {
@@ -2135,7 +2139,7 @@ pub fn spawn_console_io_cwd(
     } else {
         let data = crate::vfs::read_file(ino).map_err(crate::task::syscall::fs_errno)?;
         if elf::linux::marked(&data) {
-            elf::linux::spawn(&space,&data,argv,&env_block,&fetch_library).map_err(|_|-abi::EINVAL)?
+            elf::linux::spawn(&space,&data,argv,&env_block,if nueva_raiz || contenedor_padre != 0 { credentials_padre.confined() } else { credentials_padre.child() },&fetch_library).map_err(|_|-abi::EINVAL)?
         } else { spawn_into_linked(&space, &data, argv, &fetch_library)? }
     };
     let pid = allocate_pid()?;
@@ -3788,20 +3792,31 @@ pub fn dump_user_stack_n(rsp: u64, n: usize) {
 // changing the current process. Keep identity, fds, namespace and quotas.
 pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)->Result<u64,i64>{
     use soso_abi as abi;
-    let (raiz,capas,montajes,limit,old_id)=with_current(|p|{
+    let (raiz,capas,montajes,limit,old_id,credentials,namespace)=with_current(|p|{
         if p.is_thread{return Err(-abi::EBUSY)}
         Ok((p.raiz.clone(),p.capas.clone(),p.montajes.clone(),
-            p.mem_tope_paginas,p.space.as_ref().ok_or(-abi::ENOMEM)?.id()))
+            p.mem_tope_paginas,p.space.as_ref().ok_or(-abi::ENOMEM)?.id(),p.credentials,p.contenedor))
     })?;
     if PROCS.lock().iter().filter(|p|p.space.as_ref().is_some_and(|s|s.id()==old_id)).count()!=1{
         return Err(-abi::EBUSY)
     }
-    let ino=crate::vfs::resolve(real).map_err(syscall::fs_errno)?;
-    let st=crate::vfs::stat_inode(ino).map_err(syscall::fs_errno)?;
-    if st.file_type!=sosofs::layout::FT_FILE || st.size.get()>16*1024*1024{return Err(-8)}
-    let data=crate::vfs::read_file(ino).map_err(syscall::fs_errno)?;
+    let v12 = v12_io::mounted() && v12_io::path(real).is_some();
+    let data = if v12 {
+        if namespace != 0 || !raiz.is_empty() || !capas.is_empty() || !montajes.is_empty() {
+            return Err(-abi::EACCES);
+        }
+        let bytes = v12_io::load_executable(v12_io::path(real).ok_or(-abi::EINVAL)?, credentials)?;
+        if elf::has_interp(&bytes) { return Err(-abi::ENOSYS); }
+        bytes
+    } else {
+        let ino=crate::vfs::resolve(real).map_err(syscall::fs_errno)?;
+        let st=crate::vfs::stat_inode(ino).map_err(syscall::fs_errno)?;
+        if st.file_type!=sosofs::layout::FT_FILE || st.size.get()>16*1024*1024{return Err(-8)}
+        crate::vfs::read_file(ino).map_err(syscall::fs_errno)?
+    };
     if !elf::linux::marked(&data){return Err(-8)} // ENOEXEC
     let fetch=|path_name:&str|->Result<Vec<u8>, &'static str>{
+        if v12 { return Err("v12 Linux interpreter disabled"); }
         let v=path::follow_links(&raiz,&capas,&montajes,"/",path_name,true,false).map_err(|_|"interpreter path")?;
         let real=if let Some(r)=path::en_volumen(&montajes,&v){r}
             else if !raiz.is_empty() && !capas.is_empty(){capas::buscar(&raiz,&capas,&v).map_err(|_|"interpreter absent")?.0}
@@ -3812,7 +3827,8 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
         crate::vfs::read_file(ino).map_err(|_|"interpreter read")
     };
     let space=AddrSpace::new().ok_or(-abi::ENOMEM)?;
-    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,fetch).map_err(|_|-8)?;
+    if v12 { space.set_v12_executable(); }
+    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,credentials,fetch).map_err(|_|-8)?;
     if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
     // No thread may run on this address space while it is being replaced.
     let pid=current_pid();
@@ -3820,7 +3836,8 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
     let mut procs=PROCS.lock();
     let idx=procs.iter().position(|p|p.pid==pid).expect("exec sin proceso");
     if procs.iter().filter(|p|p.space.as_ref().is_some_and(|s|s.id()==old_id)).count()!=1
-        || procs[idx].kill_pending{
+        || procs[idx].kill_pending || procs[idx].credentials != credentials
+        || procs[idx].contenedor != namespace {
         drop(procs);
         x86_64::instructions::interrupts::enable();
         return Err(-abi::EBUSY)
@@ -3831,6 +3848,12 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
         return Err(-abi::ENOMEM)
     }
     let p=&mut procs[idx];
+    // v12 leases are bound to the old address-space incarnation. Remove
+    // them on successful exec only; a failed exec leaves the table intact.
+    let mut stale_v12 = Vec::new();
+    for slot in p.fds.iter_mut() {
+        if matches!(slot, Some(Fd::V12Read { .. })) { stale_v12.extend(slot.take()); }
+    }
     addrspace::activate_kernel();
     let old=p.space.replace(space);
     p.ctx=ctx;
@@ -3851,6 +3874,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
     crate::arch::percpu::set_current_pid(0);
     drop(procs);
     if let Some(sp)=old.as_ref(){crate::mm::reclaim::forget_space(sp);}
+    drop(stale_v12);
     drop(old);
     schedule()
 }

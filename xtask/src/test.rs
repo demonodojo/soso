@@ -6711,6 +6711,9 @@ pub fn run_sosofs_v12_boot() {
         std::fs::copy(fixtures.join(name), tree.join("bin").join(name)).unwrap();
     }
     std::fs::copy(fixtures.join("pie-ok"), tree.join("bin/pie-noexec")).unwrap();
+    std::fs::copy(fixtures.join("pie-linux-static"), tree.join("bin/linux-static")).unwrap();
+    std::fs::copy(fixtures.join("pie-linux-static"), tree.join("bin/linux-noexec")).unwrap();
+    std::fs::copy(fixtures.join("pie-linux-interp"), tree.join("bin/linux-interp")).unwrap();
     std::fs::copy(fixtures.join("libpie-test.so"), tree.join("lib/libpie-test.so")).unwrap();
     std::fs::copy(fixtures.join("libpie-test.so"), tree.join("lib/libpie-absent.so")).unwrap();
     let legacy = dir.join("legacy.img");
@@ -6721,11 +6724,12 @@ pub fn run_sosofs_v12_boot() {
     let mut legacy_fs = sosofs::Sosofs::mount(src).unwrap();
     let private = legacy_fs.resolve("/private").unwrap();
     let noexec = legacy_fs.resolve("/bin/pie-noexec").unwrap();
+    let linux_noexec = legacy_fs.resolve("/bin/linux-noexec").unwrap();
     let denied_dso = legacy_fs.resolve("/lib/libpie-absent.so").unwrap();
     let mut src = legacy_fs.into_device();
     publish_copy(&mut src, &mut dst, 4096, |ino, _| {
         Ok(if ino == private { InodePermissions { uid: 1000, gid: 1000, mode: 0o600 } }
-            else { InodePermissions { uid: 0, gid: 0, mode: if ino == noexec || ino == denied_dso { 0o644 } else { 0o755 } } })
+            else { InodePermissions { uid: 0, gid: 0, mode: if ino == noexec || ino == linux_noexec || ino == denied_dso { 0o644 } else { 0o755 } } })
     }).unwrap();
     verify_copy(&mut src, &mut dst, 4096).unwrap();
     drop(dst);
@@ -6760,6 +6764,7 @@ pub fn run_sosofs_v12_boot() {
         let mut legacy = sosofs::Sosofs::mount(FileBlockDevice::open(&data).unwrap()).unwrap();
         let bin = legacy.resolve("/bin").unwrap();
         legacy.create_file(bin, "v12-linux-read", &std::fs::read(fixtures.join("pie-v12-linux-read")).unwrap(), 0).unwrap();
+        legacy.create_file(bin, "v12-linux-exec", &std::fs::read(fixtures.join("pie-v12-linux-exec")).unwrap(), 0).unwrap();
     }
     let serial = dir.join("native-read.log");
     let mut qemu = Command::new("qemu-system-x86_64");
@@ -6779,9 +6784,9 @@ pub fn run_sosofs_v12_boot() {
         .expect("secondary v12 not mounted");
     esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).expect("legacy userspace not ready");
     let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
-        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\n/bin/v12-linux-read\nexit\n", Duration::from_secs(120)).unwrap();
+        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\n/bin/v12-linux-read\n/bin/v12-linux-exec\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
-    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_LINUX_READ_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
+    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_LINUX_READ_OK", "V12_LINUX_EXEC_READY", "LINUX_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
         assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
     }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
