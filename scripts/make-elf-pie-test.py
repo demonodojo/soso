@@ -607,3 +607,45 @@ def linux_symlink_fixture(mode='scope'):
 (out/"pie-linux-symlink").write_bytes(linux_symlink_fixture())
 for mode in ("seed","layer","sibling","volume","volume-reopen","hardlink","oci-hardlink"):
     (out/("pie-linux-symlink-"+mode)).write_bytes(linux_symlink_fixture(mode))
+
+# L7: private mapping, exact placement, collision and unmap.
+def linux_mmap_fixture():
+    data=linux_static()
+    code=bytearray()
+    fixes=[]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def imm(op,n):emit(op);code.extend(struct.pack("<I",n&0xffffffff))
+    def fail(op="0f85"):emit(op);fixes.append(len(code));code.extend(bytes(4))
+    def eq(n):emit("483d");code.extend(struct.pack("<i",n));fail()
+    def mmap(flags,fd,fixed=False):
+        imm("b8",9)
+        if fixed:emit("48bf");code.extend(struct.pack("<Q",0x1000000000))
+        else:emit("31ff")
+        imm("be",4096);imm("ba",3);imm("41ba",flags)
+        if fd=="saved":emit("4d89e0")
+        else:emit("49c7c0ffffffff")
+        emit("4531c90f05")
+    mmap(0x100022,-1,True)
+    emit("48b900000000100000004839c8");fail()
+    emit("c6005a")
+    mmap(0x100022,-1,True);eq(-17)
+    emit("48bf0000000010000000");imm("b8",11);imm("be",4096);emit("0f05");eq(0)
+    imm("b8",2);imm("bf",0x400800);emit("31f631d20f054885c0");fail("0f88");emit("4989c4")
+    mmap(2,"saved")
+    emit("4885c0");fail("0f88")
+    emit("4989c5813847554553");fail()
+    emit("80781000");fail()
+    emit("c60058")
+    imm("b8",3);emit("4489e70f05");eq(0)
+    imm("b8",11);emit("4c89ef");imm("be",4096);emit("0f05");eq(0)
+    imm("b8",1);imm("bf",1);imm("be",0x400820);imm("ba",14);emit("0f05");eq(14)
+    imm("b8",60);emit("31ff0f05")
+    end=len(code);imm("b8",60);imm("bf",1);emit("0f050f0b")
+    for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
+    assert 0x200+len(code)<0x800
+    data[0x200:0x200+len(code)]=code
+    path=b"/tmp/l7-mmap\0"
+    data[0x800:0x800+len(path)]=path
+    data[0x820:0x82e]=b"L7_MMAP_OK!!!\n"
+    return data
+(out/"pie-linux-mmap").write_bytes(linux_mmap_fixture())
