@@ -2721,10 +2721,13 @@ fn user_read_u64(addr: u64) -> Result<u64, i64> {
 }
 
 fn sys_pipe() -> Result<u64, i64> {
-    let id = pipe::alloc_pipe();
-    pipe::add_reader(id);
-    pipe::add_writer(id);
     super::with_current(|p| {
+        let available = p.fds.iter().filter(|s| s.is_none()).count()
+            + MAX_FDS.saturating_sub(p.fds.len());
+        if available < 2 { return Err(-abi::EMFILE); }
+        let id = pipe::alloc_pipe();
+        pipe::add_reader(id);
+        pipe::add_writer(id);
         let read_fd = alloc_fd(p, Fd::PipeRead(id))?;
         let write_fd = alloc_fd(p, Fd::PipeWrite(id))?;
         Ok((write_fd << 32) | read_fd)
@@ -4357,7 +4360,7 @@ fn sys_pty_open() -> Result<u64, i64> {
     super::with_current(|p| {
         let fd = alloc_fd(p, Fd::PtyMaster(slot))?;
         Ok((fd as u64) << 32 | u64::from(slot))
-    })
+    }).inspect_err(|_| super::pty::close_master(slot))
 }
 
 fn sys_pty_resize(fd: u64, cols: u64, rows: u64) -> Result<u64, i64> {
