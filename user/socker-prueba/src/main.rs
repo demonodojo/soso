@@ -61,6 +61,7 @@ fn main(args: &[String]) -> u8 {
             println!("COLA_TCP_LIMPIA");
             0
         }
+        "v12-read" => v12_read(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -1387,5 +1388,29 @@ fn seguridad_integral_b(arg: Option<&String>) -> u8 {
     }
     if !sec_marker(b"SEC_MARKER_B\n") { return 1; }
     println!("SEC_INTEGRAL_B_OK");
+    0
+}
+
+fn v12_read() -> u8 {
+    let path = "/@v12/probe";
+    if sys::open("/@v12/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open(path, abi::O_WRONLY) != -abi::EROFS
+        || sys::open("/@v12/../probe", abi::O_RDONLY) >= 0 { return 1; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { println!("V12_OPEN_FAILED {fd}"); return 1; }
+    let fd = fd as u64;
+    let mut data = [0u8; 64];
+    if sys::read(fd, &mut data) != 9 || &data[..9] != b"v12 probe"
+        || sys::read(fd, &mut data) != 0
+        || sys::raw4(abi::SYS_DUP, fd, 0, 0, 0) != -abi::EPERM
+        || sys::mmap(0, 4096, fd, 0) >= 0
+        || sys::raw4(abi::SYS_WRITE, fd, data.as_ptr() as u64, 1, 0) >= 0
+        || sys::close(fd) < 0 || sys::read(fd, &mut data) != -abi::EBADF { return 1; }
+    // More opens than registry capacity: each close must release its lease.
+    for _ in 0..260 {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd < 0 || sys::close(fd as u64) < 0 { return 1; }
+    }
+    println!("V12_NATIVE_READ_OK");
     0
 }
