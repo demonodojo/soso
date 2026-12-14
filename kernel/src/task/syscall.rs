@@ -1892,6 +1892,15 @@ fn puede_escribir(path: &str) -> Result<(), i64> {
     if anchor {
         return Err(-abi::EPERM);
     }
+    // Defense in depth: resolved writes must remain within the writable root
+    // or an explicitly configured volume, with component-aware boundaries.
+    let allowed = super::with_current(|p| {
+        let within = |root: &str| !root.is_empty() && path.strip_prefix(root)
+            .is_some_and(|tail| tail.starts_with('/'));
+        p.contenedor == 0 || within(&p.raiz)
+            || p.montajes.iter().any(|(_, origen)| within(origen))
+    });
+    if !allowed { return Err(-abi::EPERM); }
     crate::drivers::txnlock::comprobar_escritura(super::current_pid(), path)
 }
 
@@ -2495,7 +2504,8 @@ fn sys_spawn_io(
             } else if let Some(v) = t.strip_prefix("vol=") {
                 let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
                 let normalizada = |p: &str| p.starts_with('/') && !p.ends_with('/') && !p.contains("//")
-                    && p.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != "..");
+                    && !p.as_bytes().contains(&0)
+                    && p.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != ".." && c != ".socker-ocultos");
                 let origen_valido = origen.strip_prefix("/var/volumenes/").is_some_and(|resto| {
                     let mut partes = resto.split('/');
                     let nombre = partes.next().unwrap_or("");
