@@ -1,7 +1,7 @@
 //! Offline image migration. Never accepts raw devices or overwrites files.
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use sosofs::layout::{FT_DIR, InodeItem, InodePermissions};
-use sosofs::migration::{preflight, prepare, publish_copy, verify_copy};
+use sosofs::migration::{preflight, prepare, probe, publish_copy, verify_copy};
 use sosofs::FsError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -88,6 +88,10 @@ fn copy(src: &Path, dst: &Path) -> Result<()> {
 
 fn run(args: &[String]) -> Result<()> {
     match args {
+        [cmd, src] if cmd == "--probe" => {
+            println!("{:?}", probe(&mut Image::open(Path::new(src))?).map_err(fs_error)?);
+            Ok(())
+        }
         [cmd, src] if cmd == "--check" => {
             println!("{:?}", preflight(&mut Image::open(Path::new(src))?).map_err(fs_error)?);
             Ok(())
@@ -103,7 +107,7 @@ fn run(args: &[String]) -> Result<()> {
                 &mut Image::open(Path::new(dst))?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --check SRC | --dry-run SRC --locked-policy | --copy SRC DST --locked-policy | --verify SRC DST; offline regular image files only; v12 output is NOT bootable".into()),
+        _ => Err("usage: --probe SRC | --check SRC | --dry-run SRC --locked-policy | --copy SRC DST --locked-policy | --verify SRC DST; offline regular image files only; v12 output is NOT bootable".into()),
     }
 }
 fn main() {
