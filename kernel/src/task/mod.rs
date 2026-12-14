@@ -3970,6 +3970,6 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         return Err("closed descriptor remained usable");
     }
     fs.close_descriptor(owner, read, id).map_err(|_| "descriptor close failed")?;
-    println!("V12_DESCRIPTOR_INSPECTION_OK");
+    crate::println!("V12_DESCRIPTOR_INSPECTION_OK");
     Ok(())
 }
