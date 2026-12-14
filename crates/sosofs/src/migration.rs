@@ -1138,6 +1138,60 @@ mod tests {
     }
 
     #[test]
+    fn v12_open_handles_limit_operations_and_executable_pages() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o750 }).unwrap();
+        let owner = Identity { uid: 1000, gid: 100, groups: &[] };
+        let group = Identity { uid: 2000, gid: 200, groups: &[100] };
+        let mut page = [0xff; 4096];
+        {
+            let mut view = editor.authorized(group, 0o077);
+            assert!(matches!(view.open_file("/alias", FileAccess::Write), Err(AuthorizationError::Denied)));
+            assert!(matches!(view.open_file("/", FileAccess::Read), Err(AuthorizationError::Denied)));
+            let mut file = view.open_file("/symbolic", FileAccess::Read).unwrap();
+            assert_eq!(file.read_at(9, &mut page).unwrap(), 7);
+            assert_eq!(&page[..7], b"content");
+            assert_eq!(file.read_at(usize::MAX, &mut page).unwrap(), 0);
+            assert_eq!(file.append(b"no", 0), Err(AuthorizationError::Denied));
+            assert_eq!(file.truncate(0, 0), Err(AuthorizationError::Denied));
+            assert_eq!(file.executable_page(0, &mut page), Err(AuthorizationError::Denied));
+        }
+        {
+            let mut view = editor.authorized(group, 0o077);
+            let mut file = view.open_file("/alias", FileAccess::Execute).unwrap();
+            assert_eq!(file.executable_page(0, &mut page).unwrap(), 16);
+            assert_eq!(&page[..16], b"existing content");
+            assert!(page[16..].iter().all(|&b| b == 0));
+            assert_eq!(file.append(b"no", 0), Err(AuthorizationError::Denied));
+        }
+        {
+            let mut view = editor.authorized(owner, 0o077);
+            let mut file = view.open_file("/original", FileAccess::Write).unwrap();
+            assert_eq!(file.read_at(0, &mut page), Err(AuthorizationError::Denied));
+            file.append(b"!", 0).unwrap();
+            file.truncate(8, 0).unwrap();
+            assert_eq!(file.truncate(9, 0), Err(AuthorizationError::InvalidPath));
+        }
+        {
+            let mut view = editor.authorized(owner, 0o077);
+            view.chmod("/original", 0o600).unwrap();
+        }
+        {
+            let mut view = editor.authorized(group, 0o077);
+            assert!(matches!(view.open_file("/alias", FileAccess::Read), Err(AuthorizationError::Denied)));
+            assert!(matches!(view.open_file("/alias", FileAccess::Execute), Err(AuthorizationError::Denied)));
+        }
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.authorized(owner, 0o077).read("/original").unwrap(), b"existing");
+    }
+
+    #[test]
     fn invalid_geometry_is_rejected_without_writes() {
         let mut dev = image();
         let mut block = [0; BLOCK_SIZE];
