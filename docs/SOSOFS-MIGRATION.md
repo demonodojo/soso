@@ -1,0 +1,11 @@
+# SosoFS11 → SosoFS12 migration (experimental)
+
+The first supported workflow is an offline, non-destructive copy of a standalone filesystem image. Never run it against a mounted filesystem or a whole-disk GPT image. Do not boot or attach a v12 result as a writable volume: the normal kernel intentionally rejects it.
+
+Use a trusted destination directory and keep the original and a verified external backup. `cargo run -p sosofs --features std --example migrate -- --probe ORIGINAL` reports the two raw markers; `--check ORIGINAL` validates basic geometry; `--dry-run ORIGINAL --locked-policy` stages metadata in memory; `--copy ORIGINAL DEST --locked-policy` writes a new verified image without replacing existing files; `--verify ORIGINAL DEST` compares filesystem metadata and data extents. The locked demonstration policy deliberately does not preserve executability or establish a real user database.
+
+If interrupted, keep the original. Discard only the incomplete scratch file after inspection and create a fresh destination. Never manually change the v12 magic back to v11. Older kernels and disk tools are not migration-aware; do not allow them access to the candidate. A directory-sync error can mean a verified destination exists; inspect and verify rather than overwriting it.
+
+Acceptance: source byte identity; matching inode IDs, link counts and extent CRCs; volume contents; no-clobber publication; interruption at every write and flush; rejection of mixed and corrupted headers; no space and invalid policies. Tests simulate block-device semantics, not arbitrary hardware failures.
+
+Remaining activation gates: offline in-place migration with durable recovery or verified deployment procedure, safe v12 inode mutations, kernel DAC enforcement including symlinks/hardlinks and privileged configuration, installer/resize/recovery audit, full-system boot/update tests, backup/rollback strategy and explicit production ownership policy. No automatic migration or writable v12 mount until all gates pass.
