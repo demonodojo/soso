@@ -17,3 +17,15 @@ Unix regular image files only. Create an independent, durable full copy of the e
 ## CI gate
 
 The SosoFS migration workflow runs host filesystem, administrative CLI, mkfs and block-device regressions plus separate disposable QEMU installation and resize suites on migration-relevant changes. No tests may be disabled to allow a migration PR to merge. The workflow is not a substitute for validating a future writable v12 kernel or real storage hardware. Repository branch protection must explicitly require the appropriate checks before activation; this change does not edit branch protection.
+
+## Physical-storage validation (operator-run; not an automated hardware pass)
+
+Use a dedicated non-production machine and a scratch volume on the actual storage device under test. Stop every writer to the source image, retain a separately stored backup, and use only a standalone regular SosoFS11 image (not a device node, mounted filesystem or whole-disk GPT image). The harness writes only independent disposable files in the chosen scratch directory. It records SHA-256, Git revision, Linux boot ID, mount and storage inventory and migration outputs.
+
+```sh
+python3 scripts/sosofs-hardware-validation.py prepare --source /safe/legacy.img --workdir /mnt/scratch --offline
+# Retain the printed run directory. Reboot the test machine normally.
+python3 scripts/sosofs-hardware-validation.py verify --run /mnt/scratch/sosofs-hw-... --require-reboot --offline
+````
+
+Keep prepared.json and verified.json as evidence. Run separately on SATA, NVMe and USB storage where available. A normal reboot checks persisted bytes and logical rollback; it is not evidence of arbitrary power-cut safety or native Soso boot on v12. Controlled unexpected-power tests need an isolated sacrificial device and a separate supervised procedure; never perform them on production storage. The harness does not certify physical independence, power-loss protection or a real hardware pass until an operator executes it and reviews the results. Full v12 user-space boot is still gated on complete DAC integration.

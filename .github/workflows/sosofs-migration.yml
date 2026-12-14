@@ -18,6 +18,8 @@ on:
       - 'kernel/src/task/mod.rs'
       - 'xtask/src/test_resize.rs'
       - 'docs/SOSOFS-MIGRATION.md'
+      - 'scripts/sosofs-hardware-validation.py'
+      - 'scripts/test-sosofs-hardware-validation.py'
       - '.github/workflows/sosofs-migration.yml'
   push:
     branches: [main, master]
@@ -32,6 +34,8 @@ on:
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
       - 'xtask/src/test_resize.rs'
+      - 'scripts/sosofs-hardware-validation.py'
+      - 'scripts/test-sosofs-hardware-validation.py'
       - '.github/workflows/sosofs-migration.yml'
   workflow_dispatch:
 
@@ -49,6 +53,7 @@ jobs:
           cargo test -p sosofs --features std --example migrate
           cargo test -p block-dev --features std
           cargo test -p mkfs-soso
+          python3 scripts/test-sosofs-hardware-validation.py
       - name: Ensure no-std filesystem build remains available
         run: cargo check -p sosofs --no-default-features
 
