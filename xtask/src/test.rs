@@ -2424,7 +2424,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         let status = Command::new("python3").arg("scripts/make-elf-pie-test.py")
             .arg(&dir).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("generador PIE falló".into()); }
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen", "linux-symlink-hardlink", "linux-symlink-oci-hardlink", "linux-mmap"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen", "linux-symlink-hardlink", "linux-symlink-oci-hardlink", "linux-mmap", "linux-exec", "linux-exec-target"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
@@ -2595,6 +2595,7 @@ mkdir /tmp/l6-oci-bad-hard/rootfs
 echo 'SOCKER-HARDLINKS v1' > /tmp/l6-oci-bad-hard/socker-hardlinks.txt
 echo '616c696173 2e2e2f657363617065' >> /tmp/l6-oci-bad-hard/socker-hardlinks.txt
 socker imagen instalar /tmp/l6-oci-bad-hard || echo OCI_BAD_HARDLINK_REJECT
+/tmp/pie-linux-exec && echo L9_EXEC_PASS
 echo GUEST > /tmp/l7-mmap
 /tmp/pie-linux-mmap && echo L7_MMAP_PASS
 rm /tmp/l7-mmap
@@ -2620,7 +2621,7 @@ socker volumen borrar l6-vol
 rm /tmp/l6-host-only
 exit
 "#, Duration::from_secs(300))?);
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_RM_OK", "SYMLINK_RM_HOST_SURVIVES", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS", "OCI_LINK_INSTALL_PASS", "OCI_LINK_EXEC_PASS", "OCI_REL_LINK_EXEC_PASS", "OCI_DANGLING_REJECT", "SYMLINK_HARDLINK_OK", "HARDLINK_CONTAINER_PASS", "OCI_HARDLINK_INSTALL_PASS", "OCI_HARDLINK_EXEC_PASS", "SYMLINK_OCI_HARDLINK_OK", "OCI_BAD_HARDLINK_REJECT", "L7_MMAP_OK!!!", "L7_MMAP_PASS"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_RM_OK", "SYMLINK_RM_HOST_SURVIVES", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS", "OCI_LINK_INSTALL_PASS", "OCI_LINK_EXEC_PASS", "OCI_REL_LINK_EXEC_PASS", "OCI_DANGLING_REJECT", "SYMLINK_HARDLINK_OK", "HARDLINK_CONTAINER_PASS", "OCI_HARDLINK_INSTALL_PASS", "OCI_HARDLINK_EXEC_PASS", "SYMLINK_OCI_HARDLINK_OK", "OCI_BAD_HARDLINK_REJECT", "L7_MMAP_OK!!!", "L7_MMAP_PASS", "L9_EXEC_OK", "L9_EXEC_PASS"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }

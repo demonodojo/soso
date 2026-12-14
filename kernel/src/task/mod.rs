@@ -3633,3 +3633,67 @@ pub fn dump_user_stack_n(rsp: u64, n: usize) {
         }
     }
 }
+
+// Atomic single-threaded Linux exec. Prepare a complete new image before
+// changing the current process. Keep identity, fds, namespace and quotas.
+pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)->Result<u64,i64>{
+    use soso_abi as abi;
+    let (raiz,capas,montajes,limit,old_id)=with_current(|p|{
+        if p.is_thread{return Err(-abi::EBUSY)}
+        Ok((p.raiz.clone(),p.capas.clone(),p.montajes.clone(),
+            p.mem_tope_paginas,p.space.as_ref().ok_or(-abi::ENOMEM)?.id()))
+    })?;
+    if PROCS.lock().iter().filter(|p|p.space.as_ref().is_some_and(|s|s.id()==old_id)).count()!=1{
+        return Err(-abi::EBUSY)
+    }
+    let ino=crate::vfs::resolve(real).map_err(syscall::fs_errno)?;
+    let st=crate::vfs::stat_inode(ino).map_err(syscall::fs_errno)?;
+    if st.file_type!=sosofs::layout::FT_FILE || st.size.get()>16*1024*1024{return Err(-8)}
+    let data=crate::vfs::read_file(ino).map_err(syscall::fs_errno)?;
+    if !elf::linux::marked(&data){return Err(-8)} // ENOEXEC
+    let fetch=|path_name:&str|->Result<Vec<u8>, &'static str>{
+        let v=path::follow_links(&raiz,&capas,&montajes,"/",path_name,true,false).map_err(|_|"interpreter path")?;
+        let real=if let Some(r)=path::en_volumen(&montajes,&v){r}
+            else if !raiz.is_empty() && !capas.is_empty(){capas::buscar(&raiz,&capas,&v).map_err(|_|"interpreter absent")?.0}
+            else{path::abs_path_raiz(&raiz,"/",&v).map_err(|_|"interpreter path")?};
+        let ino=crate::vfs::resolve(&real).map_err(|_|"interpreter absent")?;
+        let st=crate::vfs::stat_inode(ino).map_err(|_|"interpreter stat")?;
+        if st.file_type!=sosofs::layout::FT_FILE || st.size.get()>16*1024*1024{return Err("invalid interpreter")}
+        crate::vfs::read_file(ino).map_err(|_|"interpreter read")
+    };
+    let space=AddrSpace::new().ok_or(-abi::ENOMEM)?;
+    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,fetch).map_err(|_|-8)?;
+    if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
+    // No thread may run on this address space while it is being replaced.
+    let pid=current_pid();
+    x86_64::instructions::interrupts::disable();
+    let mut procs=PROCS.lock();
+    let idx=procs.iter().position(|p|p.pid==pid).expect("exec sin proceso");
+    if procs.iter().filter(|p|p.space.as_ref().is_some_and(|s|s.id()==old_id)).count()!=1
+        || procs[idx].kill_pending{
+        drop(procs);
+        x86_64::instructions::interrupts::enable();
+        return Err(-abi::EBUSY)
+    }
+    let p=&mut procs[idx];
+    addrspace::activate_kernel();
+    let old=p.space.replace(space);
+    p.ctx=ctx;
+    p.brk=brk;
+    p.brk_min=brk;
+    p.tls_base=tls_base;
+    p.name=String::from(name);
+    p.env=env;
+    p.join_uaddr=0;
+    p.fpu=crate::arch::fpu::FpuArea::inicial();
+    for handler in &mut p.senales.acciones{
+        if *handler!=abi::SIG_IGN{*handler=abi::SIG_DFL}
+    }
+    p.senales.restaurador=0;
+    p.state=State::Runnable;
+    crate::arch::percpu::set_current_pid(0);
+    drop(procs);
+    if let Some(sp)=old.as_ref(){crate::mm::reclaim::forget_space(sp);}
+    drop(old);
+    schedule()
+}

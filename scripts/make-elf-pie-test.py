@@ -663,3 +663,36 @@ def linux_mmap_fixture():
     data[0x820:0x82e]=b"L7_MMAP_OK!!!\n"
     return data
 (out/"pie-linux-mmap").write_bytes(linux_mmap_fixture())
+
+# L9: exec failure must leave the original process intact; a successful exec
+# replaces the image and never returns. The new image validates argv and envp.
+def linux_exec_fixture(target):
+    data=linux_static()
+    data.extend(bytes(max(0,0x1400-len(data))))
+    struct.pack_into("<QQ",data,64+56+32,len(data)-0x1000,len(data)-0x1000)
+    code=bytearray()
+    fixes=[]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def imm(op,n):emit(op);code.extend(struct.pack("<I",n&0xffffffff))
+    def fail():emit("0f85");fixes.append(len(code));code.extend(bytes(4))
+    if target:
+        emit("48833c2402");fail() # argc
+        emit("488b4424108138534f534f");fail() # argv[1] = SOSO
+        emit("488b44242081384b3d4f4b");fail() # env[0] = K=OK
+        imm("b8",1);imm("bf",1);imm("be",0x400900);imm("ba",11);emit("0f05")
+        imm("b8",60);emit("31ff0f05")
+        data[0x900:0x90b]=b"L9_EXEC_OK\n"
+    else:
+        imm("b8",59);imm("bf",0x400900);imm("be",0x401200);imm("ba",0x401220);emit("0f054883f8fe");fail()
+        imm("b8",59);imm("bf",0x400940);imm("be",0x401200);imm("ba",0x401220);emit("0f05")
+        for off,value in [(0x900,b"/tmp/no-l9\0"),(0x940,b"/tmp/pie-linux-exec-target\0"),
+                          (0x980,b"SOSO\0"),(0x990,b"K=OK\0")]:
+            data[off:off+len(value)]=value
+        struct.pack_into("<QQQ",data,0x1200,0x400940,0x400980,0)
+        struct.pack_into("<QQ",data,0x1220,0x400990,0)
+    end=len(code);imm("b8",60);imm("bf",1);emit("0f050f0b")
+    for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
+    data[0x200:0x200+len(code)]=code
+    return data
+(out/"pie-linux-exec").write_bytes(linux_exec_fixture(False))
+(out/"pie-linux-exec-target").write_bytes(linux_exec_fixture(True))
