@@ -80,3 +80,15 @@ checks that two descendants cannot independently consume the same memory
 budget. Lazy reservations, transient loader allocations, kernel heap,
 page-table overhead, disk quotas, SMP CPU overshoot and default limits are
 not yet a complete resource isolation contract.
+
+## SEC9a — device permission classes
+
+Explicitly classify host device and administrative syscalls and enforce
+host-only access independently of the native allowlist. Deny writes to the
+global diagnostic descriptor even if inherited by a confined process, and
+do not invoke the host panic-dump hook from a confined exit. Container
+stdout/stderr and the file used by socker logs remain available. Synthetic
+Linux /dev/null, /dev/zero and random devices are not hardware delegation.
+No physical GPU, audio, input, display, raw disk or Wi-Fi grants are exposed:
+per-object ownership, device lifecycle, DMA/IOMMU and driver isolation must
+be designed before enabling such grants. QEMU checks inherited log denial.

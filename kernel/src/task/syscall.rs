@@ -336,6 +336,42 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
     )
 }
 
+/// Explicit permission classes for global resources. No physical-device
+/// delegation is supported until object ownership and DMA isolation exist.
+#[derive(Clone, Copy)]
+enum HostDevice {
+    Gpu,
+    Audio,
+    DisplayInput,
+    Wifi,
+    Disk,
+    Firmware,
+    ModelStore,
+    GlobalNetwork,
+    KernelLog,
+    HostTelemetry,
+}
+fn host_device_syscall(nr: u64) -> Option<HostDevice> {
+    match nr {
+        abi::SYS_GPU_INFO | abi::SYS_GPU_ALLOC | abi::SYS_GPU_MAP | abi::SYS_GPU_READ | abi::SYS_GPU_FREE | abi::SYS_GPU_SUBMIT | abi::SYS_GPU_WAIT => Some(HostDevice::Gpu),
+        abi::SYS_AUDIO_OPEN | abi::SYS_AUDIO_READ | abi::SYS_AUDIO_CLOSE => Some(HostDevice::Audio),
+        abi::SYS_FB_INFO | abi::SYS_FB_SET_MODE | abi::SYS_FB_PRESENT | abi::SYS_FB_PRESENT_RECT | abi::SYS_FB_KEEPALIVE | abi::SYS_INPUT_POLL => Some(HostDevice::DisplayInput),
+        abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
+        abi::SYS_DISK_LIST | abi::SYS_DISK_READ | abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::Disk),
+        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_HALT => Some(HostDevice::Firmware),
+        abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE => Some(HostDevice::ModelStore),
+        abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
+        abi::SYS_FATLOG_FLUSH | abi::SYS_LOG_READ => Some(HostDevice::KernelLog),
+        abi::SYS_BATERIA | abi::SYS_MEMINFO | abi::SYS_IOSTAT | abi::SYS_FSINFO => Some(HostDevice::HostTelemetry),
+        _ => None,
+    }
+}
+fn host_device_allowed(contenedor: u64, _device: HostDevice) -> bool {
+    // All these devices remain host-only. A future grant must be a kernel
+    // object capability, not a flag supplied by an untrusted process.
+    contenedor == 0
+}
+
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     super::pty::drenar_cierres();
     drenar_fds_aplazados();
@@ -362,14 +398,16 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     if f.nr != abi::SYS_EXIT && super::tomar_sigint_pendiente() {
         return -abi::EINTR;
     }
-    let linux = super::with_current(|p| p.space.as_ref().is_some_and(|s|s.is_linux_abi()));
-    let r = if linux { dispatch_linux(f) } else if super::current_contenedor() != 0
-        && !container_native_syscall_allowed(f.nr) {
+    let (linux, contenedor) = super::with_current(|p|
+        (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor));
+    let r = if linux { dispatch_linux(f) } else if host_device_syscall(f.nr)
+        .is_some_and(|dev| !host_device_allowed(contenedor, dev))
+        || (contenedor != 0 && !container_native_syscall_allowed(f.nr)) {
         Err(-abi::EPERM)
     } else { match f.nr {
         abi::SYS_EXIT => {
             let code = a1 as u8;
-            if code == 101 && a2 != 0 {
+            if code == 101 && a2 != 0 && host_device_allowed(contenedor, HostDevice::KernelLog) {
                 super::panic_current(f.rip, a2);
             }
             super::exit_current(code)
@@ -1549,6 +1587,9 @@ fn sys_write_plazo(
     }
     let is_log = with_fd(fd, |slot| Ok(matches!(slot, Fd::Log)))?;
     if is_log {
+        if !host_device_allowed(super::current_contenedor(), HostDevice::KernelLog) {
+            return Err(-abi::EPERM);
+        }
         if len == 0 {
             return Ok(0);
         }
