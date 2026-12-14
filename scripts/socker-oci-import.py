@@ -243,19 +243,29 @@ def write_hardlinks(root, stage):
 
 
 def metadata(name, config):
-    c = config.get("config") or {}
+    c = config.get("config")
+    if c is None:
+        c = {}
+    if not isinstance(c, dict):
+        raise ValueError("invalid OCI config object")
     if c.get("User") not in (None, "", "0", "0:0", "root"):
         raise ValueError("Soso does not support OCI users")
     if c.get("Volumes"):
         raise ValueError("OCI volumes require explicit Socker configuration")
     def strings(key):
-        value = c.get(key) or []
+        value = c.get(key)
+        if value is None:
+            value = []
         if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
             raise ValueError("invalid " + key)
         return value
     argv = strings("Entrypoint") + strings("Cmd")
     env = strings("Env")
-    cwd = c.get("WorkingDir") or "/"
+    cwd = c.get("WorkingDir")
+    if cwd is None or cwd == "":
+        cwd = "/"
+    if not isinstance(cwd, str):
+        raise ValueError("invalid WorkingDir")
     if not argv or not argv[0].startswith("/") or not cwd.startswith("/"):
         raise ValueError("absolute command and working directory required")
     for path in (argv[0], cwd):
@@ -263,6 +273,9 @@ def metadata(name, config):
             raise ValueError("non-normalized configuration path")
     if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", e) for e in env):
         raise ValueError("invalid environment")
+    keys = [e.split("=", 1)[0] for e in env]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate environment key")
     if any(any(ch in s for ch in "\r\n\x00") for s in argv + env + [cwd]):
         raise ValueError("configuration cannot be represented in Socker manifest")
     return "\n".join(["SOCKER v1", "nombre=" + name, "base=vacia",
