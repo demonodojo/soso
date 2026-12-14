@@ -81,7 +81,7 @@ impl ReadLease {
         if owner != self.owner { return Err(-abi::EACCES); }
         #[cfg(feature = "drv-virtio-blk")]
         {
-            let mut fs = VOLUME.get().ok_or(-abi::ENODEV)?.lock();
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             fs.descriptor(owner, self.id, credentials.filesystem_identity())
                 .map_err(errno)?.read_at(offset, out).map_err(errno)
         }
@@ -104,7 +104,7 @@ pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     if flags != abi::O_RDONLY { return Err(-abi::EROFS); }
     #[cfg(feature = "drv-virtio-blk")]
     {
-        let id = VOLUME.get().ok_or(-abi::ENODEV)?.lock()
+        let id = VOLUME.get().ok_or(-abi::EIO)?.lock()
             .open_descriptor(owner, credentials.filesystem_identity(), path, FileAccess::Read)
             .map_err(errno)?;
         Ok(Arc::new(ReadLease { owner, credentials, id }))
