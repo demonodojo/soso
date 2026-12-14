@@ -1080,6 +1080,17 @@ fn seguridad_raiz() -> u8 {
         println!("SEC_RAIZ_FALLO herencia={pid}");
         return 1;
     }
+    // A traversal spelling must still resolve to an ordinary local file.
+    let fd = sys::open("/../../tmp/sec-boundary", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    if sys::write_all(fd as u64, b"local").is_err() { return 1; }
+    let _ = sys::close(fd as u64);
+    let fd = sys::open("/tmp/sec-boundary", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut marker = [0u8; 5];
+    let n = sys::read(fd as u64, &mut marker);
+    let _ = sys::close(fd as u64);
+    if n != 5 || &marker != b"local" { return 1; }
     // /models is now a normal virtual path, not an implicit host mount.
     let dir = "/models";
     if sys::raw4(abi::SYS_MKDIR, dir.as_ptr() as u64, dir.len() as u64, 0, 0) < 0 {
