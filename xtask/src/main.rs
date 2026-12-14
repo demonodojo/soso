@@ -713,6 +713,12 @@ pub(crate) fn build_image_with_profile(
     profile: &drivers::DriverProfile,
     reserve_update_slots: bool,
 ) -> PathBuf {
+    build_image_with_extra_features(profile, reserve_update_slots, &[])
+}
+
+// Explicitly used by disposable-image tests; normal images pass no extra features.
+fn build_image_with_extra_features(profile: &drivers::DriverProfile,
+    reserve_update_slots: bool, extra: &[&str]) -> PathBuf {
     let root = project_root();
     let _as_user = as_user::as_invoking_user_for_build(&root);
     let ports = drivers::lx_ports_for_build(profile);
@@ -722,7 +728,8 @@ pub(crate) fn build_image_with_profile(
         lx_build::run(&["all".into()]);
     }
     let target = root.join("kernel/x86_64-soso.json");
-    let feats = drivers::kernel_feature_args(profile);
+    let mut feats = drivers::kernel_feature_args(profile);
+    feats.extend(extra.iter().map(|f| f.to_string()));
     let mut cmd = Command::new("cargo");
     as_user::apply_invoking_user(&mut cmd);
     cmd.current_dir(root.join("kernel"))
