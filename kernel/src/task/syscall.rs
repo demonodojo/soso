@@ -1835,6 +1835,16 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
 /// ahora mismo. Se comprueba **antes** de abrir o resolver el padre: si la
 /// respuesta es que no, tampoco hay que crear el directorio de paso.
 fn puede_escribir(path: &str) -> Result<(), i64> {
+    // Namespace anchors belong to the host, not to the contained process.
+    // In particular, resolving virtual "/" must never authorize a directory
+    // entry mutation in the parent of the container root or a mounted volume.
+    let anchor = super::with_current(|p| {
+        p.contenedor != 0 && (p.raiz.as_str() == path
+            || p.montajes.iter().any(|(_, origen)| origen.as_str() == path))
+    });
+    if anchor {
+        return Err(-abi::EPERM);
+    }
     crate::drivers::txnlock::comprobar_escritura(super::current_pid(), path)
 }
 
@@ -4911,6 +4921,7 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
 
 fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
     let path = resolve_user_path(path_ptr, path_len)?;
+    puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
         let virtual_ = super::capas::a_virtual(&raiz_c, &path).ok_or(-abi::EINVAL)?;

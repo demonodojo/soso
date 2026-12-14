@@ -67,6 +67,7 @@ fn main(args: &[String]) -> u8 {
         }
         "seguridad-syscalls" => seguridad_syscalls(),
         "seguridad-raiz" => seguridad_raiz(),
+        "seguridad-enlaces" => seguridad_enlaces(),
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -1080,5 +1081,50 @@ fn seguridad_raiz() -> u8 {
     let _ = sys::close(fd as u64);
     if n != 5 || &buf != b"local" { return 1; }
     println!("SEC_RAIZ_OK");
+    0
+}
+
+fn seguridad_enlaces() -> u8 {
+    let link = |target: &str, name: &str| {
+        sys::raw4(abi::SYS_SYMLINK, target.as_ptr() as u64, target.len() as u64, name.as_ptr() as u64, name.len() as u64)
+    };
+    let unlink = |name: &str| {
+        sys::raw4(abi::SYS_UNLINK, name.as_ptr() as u64, name.len() as u64, 0, 0)
+    };
+    let rename = |old: &str, new: &str| {
+        sys::raw4(abi::SYS_RENAME, old.as_ptr() as u64, old.len() as u64, new.as_ptr() as u64, new.len() as u64)
+    };
+    if link("/../../", "/sec-anchor") < 0 { return 1; }
+    for anchor in ["/", "/..", "/sec-anchor/"] {
+        if unlink(anchor) != -abi::EPERM || rename(anchor, "/tmp/sec-moved") != -abi::EPERM {
+            println!("SEC_LINK_FALLO anchor={anchor}");
+            return 1;
+        }
+    }
+    // Removing the link itself is legitimate and leaves the root intact.
+    if unlink("/sec-anchor") < 0 { return 1; }
+    if link("/sec-loop", "/sec-loop") < 0 { return 1; }
+    if sys::open("/sec-loop", abi::O_RDONLY) != -40 {
+        println!("SEC_LINK_FALLO loop");
+        return 1;
+    }
+    if unlink("/sec-loop") < 0 { return 1; }
+    // A hard link between ordinary writable files is still supported.
+    let src = "/tmp/sec-file";
+    let dst = "/tmp/sec-hard";
+    let fd = sys::open(src, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    let ok = sys::write_all(fd as u64, b"ok").is_ok();
+    let _ = sys::close(fd as u64);
+    if !ok { return 1; }
+    let rc = sys::raw4(abi::SYS_LINK, src.as_ptr() as u64, src.len() as u64, dst.as_ptr() as u64, dst.len() as u64);
+    if rc < 0 { println!("SEC_LINK_FALLO hard={rc}"); return 1; }
+    let fd = sys::open(dst, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut buf = [0u8; 2];
+    let n = sys::read(fd as u64, &mut buf);
+    let _ = sys::close(fd as u64);
+    if n != 2 || &buf != b"ok" { return 1; }
+    println!("SEC_LINK_OK");
     0
 }

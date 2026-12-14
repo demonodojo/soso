@@ -994,6 +994,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_raiz(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: enlaces", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: enlaces", || {
+                ssh_socker_seguridad_enlaces(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3595,6 +3600,25 @@ exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
     for marca in ["SEC_RAIZ_OK", "localSEC_LOCAL_VISIBLE", "SEC_GLOBAL_INTACTO"] {
+        if !texto.lines().any(|l| l.trim() == marca) {
+            return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn ssh_socker_seguridad_enlaces(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar sec-enlaces
+socker crear sec-enlaces
+cp /bin/socker-prueba /var/contenedores/sec-enlaces/rootfs/bin/socker-prueba
+socker run sec-enlaces -- socker-prueba seguridad-enlaces
+cat /var/contenedores/sec-enlaces/rootfs/etc/socker && echo SEC_ANCLA_INTACTA
+socker rm --forzar sec-enlaces
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
+    for marca in ["SEC_LINK_OK", "SEC_ANCLA_INTACTA"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
