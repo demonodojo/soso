@@ -5532,6 +5532,8 @@ fn linux_symlink(target:u64,link:u64)->Result<u64,i64>{
 }
 fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>{
     let target=user_str(target,target_len)?;
+    if target.is_empty() { return Err(-abi::ENOENT); }
+    if target.as_bytes().contains(&0) { return Err(-abi::EINVAL); }
     let real=resolve_user_path_mode(link,link_len,false,true)?;
     puede_escribir(&real)?;
     let (raiz,capas)=raiz_y_capas();
