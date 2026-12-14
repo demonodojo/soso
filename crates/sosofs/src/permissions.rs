@@ -126,6 +126,17 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::READ)?;
         Ok(self.fs.read_file(ino)?)
     }
+    pub fn read_prefix(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
+        if max > 4096 { return Err(AuthorizationError::InvalidPath); }
+        let ino = self.resolve(path)?;
+        self.check(ino, Access::READ)?;
+        let st = self.fs.stat_inode(ino)?;
+        if st.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
+        let len = st.size.get().min(max as u64) as usize;
+        let mut bytes = alloc::vec![0; len];
+        self.fs.read_file_range(ino, 0, len, &mut bytes)?;
+        Ok(bytes)
+    }
     pub fn list(&mut self, path: &str) -> Result<Vec<(String, u64)>> {
         let ino = self.resolve(path)?;
         self.check(ino, Access::LIST_DIRECTORY)?;

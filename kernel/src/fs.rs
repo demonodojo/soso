@@ -439,7 +439,20 @@ pub fn init() {
         return;
     };
 
-    let cached = CachedBlockDevice::with_capacity(root_backend, 512);
+    let mut cached = CachedBlockDevice::with_capacity(root_backend, 512);
+    use sosofs::layout::FormatMarker;
+    if let Ok(markers) = sosofs::migration::probe(&mut cached) {
+        if markers.iter().any(|m| matches!(m, FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)) {
+            if markers == [FormatMarker::Permissions12; 2] {
+                match crate::task::inspect_v12_boot(&mut cached) {
+                    Ok(()) => println!("V12_BOOT_INSPECTION_OK"),
+                    Err(e) => println!("V12_BOOT_INSPECTION_FAILED: {e}"),
+                }
+            }
+            println!("V12_ROOT_NOT_MOUNTED: permission-aware root activation disabled");
+            return;
+        }
+    }
     let part_blocks = cached.block_count();
     match Sosofs::mount(cached) {
         Ok(mut fs) => {
