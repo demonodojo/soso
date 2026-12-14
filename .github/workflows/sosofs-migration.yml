@@ -13,6 +13,9 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/test.rs'
+      - 'kernel/src/task/credentials.rs'
+      - 'kernel/src/task/mod.rs'
       - 'xtask/src/test_resize.rs'
       - 'docs/SOSOFS-MIGRATION.md'
       - '.github/workflows/sosofs-migration.yml'
@@ -55,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [test-install, test-resize]
+        suite: [test-install, test-resize, test-v12-boot]
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -82,5 +85,6 @@ jobs:
           path: |
             target/test-install/*.log
             target/test-resize/*.log
+            target/test-v12-boot-*/*.log
             target/*.log
           if-no-files-found: warn
