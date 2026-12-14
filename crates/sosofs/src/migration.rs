@@ -1001,7 +1001,7 @@ mod tests {
             assert_eq!(view.replace("/alias", b"no", 0), Err(AuthorizationError::Denied));
             assert_eq!(view.unlink_file("/original"), Err(AuthorizationError::Denied));
             assert_eq!(view.chmod("/original", 0o777), Err(AuthorizationError::Denied));
-            assert_eq!(view.read("/symbolic"), Err(AuthorizationError::Denied));
+            assert_eq!(view.read("/symbolic").unwrap(), b"existing content");
             view.create("/mine", b"mine", 0, 0o666, false).unwrap();
         }
         let mine = editor.fs().resolve("/mine").unwrap();
@@ -1054,6 +1054,45 @@ mod tests {
         assert_eq!(restricted.authorized(root, 0o077).replace("/alias", b"no", 0), Err(AuthorizationError::Denied));
         restricted.authorized(owner, 0o077).replace("/alias", b"yes", 0).unwrap();
         assert_eq!(restricted.authorized(owner, 0o077).read("/original").unwrap(), b"yes");
+    }
+
+    #[test]
+    fn v12_symlinks_require_target_and_every_directory_permission() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        let dir = editor.fs().mkdir(ROOT_INODE, "private", 0).unwrap();
+        let ino = editor.fs().create_file(dir, "secret", b"secret", 0).unwrap();
+        editor.set_permissions(dir, InodePermissions { uid: 1000, gid: 100, mode: 0o700 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o600 }).unwrap();
+        for (name, target) in [("absolute", "/private/secret"), ("relative", "private/secret"),
+            ("loop-a", "loop-b"), ("loop-b", "loop-a"), ("escape", "../private/secret"),
+            ("trailing", "private/secret/"), ("dot-bypass", "private/../symbolic")] {
+            editor.fs().symlink(ROOT_INODE, name, target, 0).unwrap();
+        }
+        editor.fs().symlink(dir, "parent", "../original", 0).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(other, 0o077);
+            for path in ["/absolute", "/relative", "/private/parent", "/dot-bypass"] {
+                assert_eq!(view.read(path), Err(AuthorizationError::Denied));
+            }
+        }
+        {
+            let mut view = editor.authorized(user, 0o077);
+            assert_eq!(view.read("/absolute").unwrap(), b"secret");
+            assert_eq!(view.read("/relative").unwrap(), b"secret");
+            view.replace("/relative", b"updated", 0).unwrap();
+            assert_eq!(view.read("/private/secret").unwrap(), b"updated");
+            assert_eq!(view.read("/loop-a"), Err(AuthorizationError::Filesystem(FsError::SymlinkLoop)));
+            assert_eq!(view.read("/escape"), Err(AuthorizationError::InvalidPath));
+            assert_eq!(view.read("/trailing"), Err(AuthorizationError::Denied));
+        }
+        assert_eq!(editor.fs().read_file(ino).unwrap(), b"updated");
     }
 
     #[test]
