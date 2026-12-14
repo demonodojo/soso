@@ -1190,6 +1190,11 @@ fn seguridad_shm() -> u8 {
         if core::ptr::read_volatile(ptr) != 42 { return 1; }
     }
     if raw(abi::SYS_MUNMAP, va as u64, 8192) != 0 { return 1; }
+    let fresh = raw(abi::SYS_SHM_CREATE, 8192, 0);
+    if fresh <= 0 || fresh == id { return 1; }
+    if raw(abi::SYS_SHM_MAP, id as u64, 0) != -abi::EINVAL { return 1; }
+    if raw(abi::SYS_SHM_FREE, id as u64, 0) != -abi::EINVAL { return 1; }
+    if raw(abi::SYS_SHM_FREE, fresh as u64, 0) != 0 { return 1; }
     println!("SEC_SHM_OK");
     0
 }
