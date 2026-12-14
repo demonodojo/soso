@@ -3034,27 +3034,31 @@ fn sys_sigreturn(f: &SyscallFrame) -> Result<u64, i64> {
 }
 
 fn sys_sbrk(delta: i64) -> Result<u64, i64> {
+    mover_brk(|actual| actual.checked_add_signed(delta))
+}
+
+/// Mueve el `brk` del espacio actual a lo que diga `destino(actual)` y devuelve
+/// el anterior. La lectura y el cambio van bajo el mismo candado: dos hilos que
+/// piden a la vez reciben trozos distintos.
+fn mover_brk(destino: impl FnOnce(u64) -> Option<u64>) -> Result<u64, i64> {
     super::with_current_memoria(|p, available| {
-        let old = p.brk;
-        let nuevo = old
-            .checked_add_signed(delta)
-            .filter(|&b| b >= p.brk_min && b <= BRK_MAX.min(0x4800_0000))
-            .ok_or(-abi::ENOMEM)?;
-        if nuevo > old {
-            // Tope C1: las páginas nuevas del brk cuentan de golpe.
-            let extra =
-                (nuevo.next_multiple_of(4096) - old.next_multiple_of(4096)) / 4096;
-            if extra > available {
-                return Err(-abi::ENOMEM);
+        let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        space.mover_brk(|old, minimo| {
+            let nuevo = destino(old)
+                .filter(|&b| b >= minimo && b <= BRK_MAX.min(0x4800_0000))
+                .ok_or(-abi::ENOMEM)?;
+            if nuevo > old {
+                // Tope C1: las páginas nuevas del brk cuentan de golpe.
+                let (desde, hasta) = (old.next_multiple_of(4096), nuevo.next_multiple_of(4096));
+                if (hasta - desde) / 4096 > available {
+                    return Err(-abi::ENOMEM);
+                }
+                for va in (desde..hasta).step_by(4096) {
+                    space.ensure_mapped(va).ok_or(-abi::ENOMEM)?;
+                }
             }
-            let space = p.space.as_ref().unwrap().clone();
-            for va in (old.next_multiple_of(4096)..nuevo.next_multiple_of(4096)).step_by(4096)
-            {
-                space.ensure_mapped(va).ok_or(-abi::ENOMEM)?;
-            }
-        }
-        p.brk = nuevo;
-        Ok(old)
+            Ok(nuevo)
+        })
     })
 }
 
@@ -3228,6 +3232,12 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         // (`mmap::next_addr` es first-fit). Además es lo que mantiene la cola del
         // tamaño del working set en vez de crecer con cada shard que se libera.
         crate::mm::reclaim::forget_range(space, addr, len_aligned);
+        // `unmap_range` sólo invalida el TLB de esta CPU. Otro hilo vivo puede
+        // conservar la traducción —el que creó un hilo escribió en su bloque—
+        // y, si `mmap` reparte la misma dirección, escribiría en un marco ajeno.
+        if space.compartido() {
+            crate::arch::apic::tlb_shootdown_all();
+        }
         Ok(0)
     })
 }
@@ -5553,7 +5563,7 @@ fn sys_dlopen(ptr: u64, len: u64) -> Result<u64,i64> {
     let v12 = super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         if !space.is_v12_executable() { return Ok(None); }
-        if p.contenedor != 0 || p.mem_tope_paginas != 0 || p.brk > 0x4800_0000 {
+        if p.contenedor != 0 || p.mem_tope_paginas != 0 || space.brk() > 0x4800_0000 {
             return Err(-abi::EACCES);
         }
         Ok(Some((space.clone(), p.credentials)))
@@ -5567,7 +5577,7 @@ fn sys_dlopen(ptr: u64, len: u64) -> Result<u64,i64> {
         // Runtime mapping is not yet charged atomically to a container quota.
         // Reject capped address spaces until that accounting is implemented.
         if p.mem_tope_paginas != 0 {return Err(-abi::ENOMEM)}
-        if p.brk > 0x4800_0000 {return Err(-abi::EINVAL)}
+        if space.brk() > 0x4800_0000 {return Err(-abi::EINVAL)}
         let real=if let Some(real)=super::path::en_volumen(&p.montajes,&abs) {real}
             else if !p.raiz.is_empty() && !p.capas.is_empty() {
                 super::capas::buscar(&p.raiz,&p.capas,&abs)?.0
@@ -5621,10 +5631,11 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         10 => sys_mprotect(a,b,c),
         11 if a%4096==0 => sys_munmap(a,b),
         12 => {
-            let old=super::with_current(|p|p.brk);
-            if a==0 || a<old {return Ok(old)}
-            let Ok(delta)=i64::try_from(a-old) else {return Ok(old)};
-            if sys_sbrk(delta).is_ok() {Ok(a)} else {Ok(old)}
+            // Linux: si no se puede mover (o piden menos), el tope actual.
+            match mover_brk(|old|(a>=old).then_some(a)) {
+                Ok(_)=>Ok(a),
+                Err(_)=>super::with_current(|p|Ok(p.space.as_ref().ok_or(-abi::ENOMEM)?.brk())),
+            }
         }
         13 => linux_sigaction(a,b,c,d),
         14 => linux_sigprocmask(a,b,c,d),

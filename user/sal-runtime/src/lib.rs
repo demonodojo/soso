@@ -14,7 +14,7 @@ use core::{
     ffi::{CStr, c_char, c_int},
     ptr, slice,
 };
-use libsoso::{abi, sys};
+use libsoso::{abi, sys, thread};
 
 unsafe extern "C" {
     #[link_name = "main"]
@@ -427,6 +427,68 @@ pub unsafe extern "C" fn sal_os_capture(bin: *const c_char, arg: *const c_char) 
         fallo("el proceso terminó con error");
     }
     copiar(&out)
+}
+
+// ---- hilos ----
+//
+// Contrato para `runtime/soso/platform.h` de Sal:
+//   int64_t sal_os_thread_spawn(void (*entry)(void *), void *arg, size_t stack);
+//   int     sal_os_thread_join(int64_t handle);
+//   int     sal_os_futex_wait(const uint32_t *addr, uint32_t expected);
+//   int     sal_os_futex_wake(const uint32_t *addr, uint32_t n);
+//   void   *sal_os_tls_get(void);
+//   void    sal_os_tls_set(void *);
+
+/// Arranca `entry(arg)` con `stack` bytes de pila (0 = el tamaño por defecto).
+/// Devuelve un handle positivo o errno negativo. El hilo acaba al volver
+/// `entry`; hay que unirlo exactamente una vez, o su pila no se libera.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sal_os_thread_spawn(
+    entry: extern "C" fn(u64),
+    arg: *mut u8,
+    stack: usize,
+) -> i64 {
+    let pila = if stack == 0 { thread::DEFAULT_STACK } else { stack };
+    match thread::spawn_que_vuelve(entry, arg as u64, pila) {
+        Ok(h) => h.into_raw() as i64,
+        Err(e) => e,
+    }
+}
+
+/// Espera al hilo y libera su pila. 0 o errno negativo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sal_os_thread_join(handle: i64) -> c_int {
+    if handle <= 0 {
+        return -abi::EINVAL as c_int;
+    }
+    match thread::JoinHandle::from_raw(handle as *mut u8).join() {
+        Ok(()) => 0,
+        Err(e) => e as c_int,
+    }
+}
+
+/// Duerme mientras `*addr == expected`. Puede volver antes de tiempo: quien
+/// llama repite la comprobación.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sal_os_futex_wait(addr: *const u32, expected: u32) -> c_int {
+    sys::futex_wait(addr, expected) as c_int
+}
+
+/// Despierta hasta `n` hilos. Devuelve cuántos, o errno negativo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sal_os_futex_wake(addr: *const u32, n: u32) -> c_int {
+    sys::futex_wake(addr, n as u64) as c_int
+}
+
+/// El puntero propio del hilo actual; nulo hasta que se fija.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_os_tls_get() -> *mut u8 {
+    thread::ranura()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_os_tls_set(p: *mut u8) {
+    thread::fijar_ranura(p)
 }
 
 #[unsafe(no_mangle)]

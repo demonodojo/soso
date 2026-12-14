@@ -94,6 +94,14 @@ const PARENT_FLAGS: PageTableFlags = PageTableFlags::PRESENT
     .union(PageTableFlags::WRITABLE)
     .union(PageTableFlags::USER_ACCESSIBLE);
 
+/// Tope del montón (`sbrk`). Es del espacio y no del hilo: con una copia por
+/// hilo, quien crecía dejaba a los demás con un tope antiguo (issue #95).
+#[derive(Clone, Copy, Default)]
+struct Brk {
+    actual: u64,
+    minimo: u64,
+}
+
 /// Regiones mmap compartidas entre hilos del mismo AddrSpace.
 pub struct MmapBook {
     pub regions: Vec<MmapRegion>,
@@ -104,6 +112,7 @@ struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,
     mmap: Mutex<MmapBook>,
+    brk: Mutex<Brk>,
     /// Páginas de usuario vivas en este espacio (socker C1: tope de memoria).
     /// Se suma en cada mapeo nuevo y se resta en cada desmapeo; vale 0 cuando
     /// el proceso no tiene contenedor con tope, pero se mantiene igual porque
@@ -251,6 +260,7 @@ impl AddrSpace {
                     regions: Vec::new(),
                     next: soso_abi::MMAP_BASE,
                 }),
+                brk: Mutex::new(Brk::default()),
                 inodo_elf: AtomicU64::new(0),
                 linux_abi: AtomicBool::new(false),
                 v12_executable: AtomicBool::new(false),
@@ -305,6 +315,33 @@ impl AddrSpace {
 
     pub fn has_elf_tls(&self) -> bool {
         self.inner.elf_tls.lock().is_some()
+    }
+
+    /// Fija el `brk` inicial al cargar un ejecutable; por debajo no baja.
+    pub fn fijar_brk(&self, inicio: u64) {
+        *self.inner.brk.lock() = Brk { actual: inicio, minimo: inicio };
+    }
+
+    pub fn brk(&self) -> u64 {
+        self.inner.brk.lock().actual
+    }
+
+    /// Mueve el `brk` de forma atómica entre hilos. `f` recibe `(actual,
+    /// mínimo)` y devuelve el nuevo; si falla, no cambia. Devuelve el anterior.
+    ///
+    /// `f` corre con el candado cogido: puede mapear páginas, pero no volver a
+    /// pedir el `brk`. Orden de candados: `PROCS` → `brk` → marcos.
+    pub fn mover_brk(&self, f: impl FnOnce(u64, u64) -> Result<u64, i64>) -> Result<u64, i64> {
+        let mut brk = self.inner.brk.lock();
+        let anterior = brk.actual;
+        brk.actual = f(anterior, brk.minimo)?;
+        Ok(anterior)
+    }
+
+    /// Si alguien más tiene este espacio (otro hilo): sus CPUs pueden guardar
+    /// traducciones que un `invlpg` local no quita.
+    pub fn compartido(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
     }
 
     pub fn with_mmap_mut<R>(&self, f: impl FnOnce(&mut MmapBook) -> R) -> R {
@@ -825,6 +862,9 @@ impl AddrSpace {
             }
         }
         child.with_mmap_mut(|b|{b.regions=regions;b.next=next;});
+        // Copia propia: a partir de aquí cada proceso mueve la suya.
+        let brk=*self.inner.brk.lock();
+        *child.inner.brk.lock()=brk;
         child.set_linux_abi();
         Some(child)
     }

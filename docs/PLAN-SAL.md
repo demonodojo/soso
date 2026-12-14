@@ -56,7 +56,9 @@ La std actual necesita las cabeceras de sección mapeadas: el compilador Rust
 se enlaza con Wild del host, forzando las bibliotecas estáticas. Se usa
 `panic=abort`; `__register_frame` tiene el mismo stub que en el enlazador nativo.
 
-El runtime v1 es monohilo. Se rechazan instrumentación, GPU y TPU, incluso en
+El runtime v1 de Sal es monohilo; `user/sal-runtime` ya exporta lo que necesita
+uno con hilos (`sal_os_thread_*`, `sal_os_futex_*`, `sal_os_tls_*`, contrato en
+`tests/sal/hilos.c`) y falta declararlo en `runtime/soso/platform.h` de Sal. Se rechazan instrumentación, GPU y TPU, incluso en
 imports. `exec_capture` acepta argumentos separados por espacios, sin sintaxis
 de shell. `sal run archivo.sal -- "dos palabras"` conserva los argumentos y
 el código de salida. Las utilidades conservan las representaciones de cadenas

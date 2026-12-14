@@ -492,6 +492,9 @@ pub fn gpu_wait(fence: u64) -> i64 {
 }
 
 /// Crea un hilo: `entry(arg)` con pila en `stack_top` (tope, alineado).
+///
+/// El hilo hereda la base FS del que llama. Lo normal es `thread::spawn`, que
+/// le da TCB propio, pila con guarda y liberación en `join`.
 pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> i64 {
     syscall4(abi::SYS_THREAD_SPAWN, entry, arg, stack_top, join_uaddr)
 }

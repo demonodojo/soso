@@ -184,7 +184,8 @@ extern "C" fn _start() -> ! {
 /// que recordarlo en cada dependencia nueva; proveer el símbolo lo arregla de
 /// una vez y además **conserva la comprobación**: si el canario salta, el
 /// proceso muere aquí en vez de seguir con la pila corrupta.
-/// Bloque TLS mínimo del hilo principal.
+/// Bloque TLS mínimo: uno estático para el hilo principal y uno por hilo en el
+/// bloque que reserva [`thread::spawn`].
 ///
 /// `-fstack-protector` no sólo llama a `__stack_chk_fail` cuando el canario
 /// salta: **lee** el canario en `%fs:0x28` al entrar en cada función. Sin base
@@ -194,29 +195,51 @@ extern "C" fn _start() -> ! {
 /// fallo está en leer el canario, no en comprobarlo.
 ///
 /// El layout es el del ABI de TLS de x86-64: puntero a sí mismo en `fs:0x00` y
-/// canario en `fs:0x28`. Nada más se usa; si algún día hace falta `#[thread_local]`
+/// canario en `fs:0x28`. En `fs:0x30` hay una ranura de un puntero para quien
+/// necesite estado por hilo sin `PT_TLS` ([`thread::ranura`]); cabe también en el
+/// TCB de 128 bytes que pone el kernel a los ELF enlazados. Si hace falta `#[thread_local]`
 /// de verdad, esto se queda corto y hay que montar el bloque desde `PT_TLS`.
 #[repr(C, align(16))]
-struct Tcb {
+pub(crate) struct Tcb {
     propio: *mut Tcb,
     _reservado: [u64; 4],
     canario: u64,
-    _cola: [u64; 8],
+    ranura: *mut u8,
+    _cola: [u64; 7],
 }
 
 const _: () = assert!(core::mem::offset_of!(Tcb, canario) == 0x28);
+const _: () = assert!(core::mem::offset_of!(Tcb, ranura) == thread::RANURA);
+
+impl Tcb {
+    /// Prepara el bloque de un hilo nuevo, con el canario del proceso y la
+    /// ranura a cero. `p` es memoria propia del hilo, aún sin publicar.
+    pub(crate) unsafe fn iniciar(p: *mut Tcb) {
+        unsafe {
+            p.write(Tcb {
+                propio: p,
+                _reservado: [0; 4],
+                canario: (&raw const TCB.canario).read(),
+                ranura: core::ptr::null_mut(),
+                _cola: [0; 7],
+            });
+        }
+    }
+}
 
 static mut TCB: Tcb = Tcb {
     propio: core::ptr::null_mut(),
     _reservado: [0; 4],
     canario: 0,
-    _cola: [0; 8],
+    ranura: core::ptr::null_mut(),
+    _cola: [0; 7],
 };
 
 /// Fija la base FS del proceso. La llama el `entry!` antes que nada; sin heap.
 ///
-/// Los hilos heredan `tls_base` del padre (`task::thread_spawn`), así que
-/// comparten este bloque: el canario sólo se lee, nunca se escribe.
+/// Un hilo nace con la `tls_base` de quien lo crea (`task::thread_spawn`) y
+/// [`thread::spawn`] le pone la suya antes de llamar a su función. Quien use
+/// `sys::thread_spawn` a pelo comparte el bloque, ranura incluida.
 pub fn tls_init() {
     unsafe {
         let p = &raw mut TCB;

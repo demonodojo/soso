@@ -1315,6 +1315,15 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_sosh_kill(key, port)
             });
         });
+        filter.if_step(sid, "crash de usuario: vuelve la terminal y queda el diagnóstico", || {
+            report.paso_ssh_sys(
+                &mut qemu,
+                slot,
+                sid,
+                "crash de usuario: vuelve la terminal y queda el diagnóstico",
+                || ssh_crash_usuario(key, port),
+            );
+        });
         filter.if_step(sid, "fd 3: redirección y comando log", || {
             report.paso_ssh_sys(
                 &mut qemu,
@@ -5306,6 +5315,14 @@ fn ssh_probe_hilos(key: &Path, ssh_port: u16) -> Result<(), String> {
         "hilos/guarda-de-pila-se-puede-instalar",
         "hilos/libsoso-dice-la-verdad",
         "hilos/tocar-la-guarda-mata-al-proceso",
+        "hilos/desbordar-la-pila-no-pisa-nada",
+        "hilos/cada-hilo-lee-su-ranura",
+        "hilos/el-principal-conserva-su-tcb",
+        "hilos/el-brk-es-del-proceso",
+        "hilos/sbrk-a-la-vez-no-repite",
+        "hilos/diez-mil-en-serie-no-pierden-memoria",
+        "hilos/pila-a-medida",
+        "hilos/pila-imposible-da-errno",
         "temporizadores/dormir-no-vuelve-antes",
         "temporizadores/el-reloj-no-retrocede",
         "temporizadores/el-reloj-de-pared-avanza",
@@ -5814,6 +5831,48 @@ fn ssh_sosh_kill(key: &Path, ssh_port: u16) -> Result<(), String> {
     ] {
         if !texto.contains(esperado) {
             return Err(format!("falta {esperado:?} en la salida: {texto:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Issue #3: una falta de página y un pánico matan sólo a su proceso, la shell
+/// sigue, queda el contexto en los registros y el informe automático dice que
+/// falta el token en vez de bloquear.
+///
+/// Borra antes `/etc/notifybug.conf`: con un token puesto en el rootfs local,
+/// este paso abriría issues de verdad.
+fn ssh_crash_usuario(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+rm /etc/notifybug.conf
+soso-agent-probe tocar-guarda
+echo TRAS_FALTA
+soso-agent-probe panico
+echo TRAS_PANICO
+cat /var/log/kernel.log | grep soso-agent-probe
+cat /var/log/aplicaciones.log | grep user-panic
+cat /var/log/aplicaciones.log | grep propósito
+cat /var/log/aplicaciones.log | grep notifybug
+echo FIN-CRASH
+";
+    let texto = ssh_guion_hasta(key, ssh_port, guion, Duration::from_secs(120), "FIN-CRASH")?;
+    for m in [
+        "salió con código 255",
+        "TRAS_FALTA",
+        "salió con código 101",
+        "TRAS_PANICO",
+        "crash detectado",
+        // Kernel: quién, dirección de la falta, rip y rsp.
+        "matado: page fault",
+        "panic de usuario",
+        "rsp=0x",
+        // Pánico: mensaje y sitio.
+        "pánico de prueba a propósito",
+        "soso-agent-probe/src/main.rs:",
+        "notifybug: falta token",
+    ] {
+        if !texto.contains(m) {
+            return Err(format!("crash de usuario: falta «{m}»; salida: {texto:?}"));
         }
     }
     Ok(())

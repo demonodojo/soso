@@ -58,11 +58,127 @@ extern "C" fn duerme_y_marca(_arg: u64) -> ! {
     sys::exit(0)
 }
 
-fn lanzar_guarda() -> i64 {
+const HILOS_RANURA: u64 = 8;
+static RANURA_MAL: AtomicU32 = AtomicU32::new(0);
+
+/// Guarda un puntero distinto en su ranura y lo relee tras muchos cambios de
+/// contexto (dormir cambia además de CPU cuando hay varias).
+extern "C" fn ranura_propia(arg: u64) -> ! {
+    if !thread::ranura().is_null() {
+        RANURA_MAL.fetch_add(1, Ordering::SeqCst);
+    }
+    let mio = (0x1000 * arg) as *mut u8;
+    thread::fijar_ranura(mio);
+    for i in 0..50 {
+        if i % 5 == 0 {
+            sys::sleep_ms(1 + arg % 3);
+        }
+        // Bastante trabajo para que también lo desaloje el temporizador.
+        for _ in 0..20_000 {
+            if thread::ranura() != mio {
+                RANURA_MAL.fetch_add(1, Ordering::SeqCst);
+                sys::exit(0);
+            }
+        }
+    }
+    sys::exit(0)
+}
+
+fn canario() -> u64 {
+    let c: u64;
+    unsafe { core::arch::asm!("mov {}, fs:[0x28]", out(reg) c, options(nostack, readonly)) };
+    c
+}
+
+/// `brk` que vio el hilo después de crecer.
+static BRK_HILO: AtomicU64 = AtomicU64::new(0);
+const CRECE: i64 = 64 * 1024;
+
+extern "C" fn crece_el_brk(_arg: u64) -> ! {
+    if sys::sbrk(CRECE) > 0 {
+        BRK_HILO.store(sys::sbrk(0) as u64, Ordering::SeqCst);
+    }
+    sys::exit(0)
+}
+
+const TROZOS: usize = 50;
+static REPARTO: [AtomicU64; 4 * TROZOS] = [const { AtomicU64::new(0) }; 4 * TROZOS];
+
+extern "C" fn pide_trozos(hilo: u64) -> ! {
+    for i in 0..TROZOS {
+        let p = sys::sbrk(4096);
+        if p > 0 {
+            REPARTO[hilo as usize * TROZOS + i].store(p as u64, Ordering::SeqCst);
+        }
+    }
+    sys::exit(0)
+}
+
+extern "C" fn nada(_arg: u64) -> ! {
+    sys::exit(0)
+}
+
+fn libres() -> u64 {
+    let mut m = abi::MemInfo::default();
+    if sys::meminfo(&mut m) < 0 { 0 } else { m.free_frames }
+}
+
+static SOBREVIVIO: AtomicU32 = AtomicU32::new(0);
+
+#[inline(never)]
+fn recursion(n: u64) -> u64 {
+    let mut marco = [n; 64];
+    core::hint::black_box(&mut marco);
+    if n == 0 {
+        return marco[1];
+    }
+    recursion(n - 1).wrapping_add(marco[(n % 64) as usize])
+}
+
+extern "C" fn desborda(_arg: u64) -> ! {
+    core::hint::black_box(recursion(1_000_000));
+    SOBREVIVIO.store(1, Ordering::SeqCst);
+    sys::exit(0)
+}
+
+/// Unos 5 MiB de marcos: no caben en la pila por defecto.
+extern "C" fn hondo(_arg: u64) -> ! {
+    core::hint::black_box(recursion(10_000));
+    SOBREVIVIO.store(1, Ordering::SeqCst);
+    sys::exit(0)
+}
+
+/// Subcomando auxiliar: un hilo desborda su pila con una región vecina justo
+/// debajo. 0 si la vecina queda intacta y el hilo no llegó al final.
+pub fn desbordar_pila() -> u8 {
+    const LARGO: u64 = 16 * 4096;
+    const PATRON: u8 = 0x5a;
+    // `mmap` reparte hacia arriba: la pila del hilo queda encima de la vecina.
+    let vecina = sys::mmap(0, LARGO, u64::MAX, 0);
+    if vecina < 0 {
+        return 2;
+    }
+    let vecina = vecina as *mut u8;
+    unsafe { core::ptr::write_bytes(vecina, PATRON, LARGO as usize) };
+    let h = match thread::spawn(desborda, 0) {
+        Ok(h) => h,
+        Err(_) => return 3,
+    };
+    let _ = h.join();
+    let intacta = (0..LARGO as usize)
+        .all(|i| unsafe { core::ptr::read_volatile(vecina.add(i)) } == PATRON);
+    match (intacta, SOBREVIVIO.load(Ordering::SeqCst)) {
+        (true, 0) => 0,
+        (false, _) => 4,
+        (true, _) => 5,
+    }
+}
+
+fn lanzar(orden: &str) -> i64 {
     const YO: &str = "/bin/soso-agent-probe";
     sys::spawn_io_ex(
         YO,
-        &[YO, "tocar-guarda"],
+        &[YO, orden],
         &[],
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
@@ -152,14 +268,9 @@ pub fn ejecutar() -> Vec<Caso> {
         Caso::nuevo("hilos/join-espera-de-verdad", "1", observado),
     );
 
-    // 3. **La guarda de pila.** `thread::spawn` intenta instalarla con
-    //    `mprotect(base, 4096, 0)` — quitar todos los permisos— y se traga el
-    //    error con un `let _`. Pero `sys_mprotect` **rechaza `prot == 0`**, y
-    //    tampoco deja quitar la lectura: no hay forma de marcar una página
-    //    como inaccesible. Así que la guarda no existe y desbordar la pila de
-    //    un hilo no falla: pisa lo que haya debajo.
-    //
-    //    Se mide pidiéndolo, no leyendo el kernel.
+    // 3. **La guarda de pila.** `thread::spawn` la instala con
+    //    `mprotect(base, 4096, 0)`, que el kernel admite desde N-002. Se mide
+    //    pidiéndolo, no leyendo el kernel.
     let pagina = sys::mmap(0, 4096, u64::MAX, 0);
     let (sin_permisos, solo_escritura) = if pagina < 0 {
         (format!("mmap = {}", errno(pagina)), String::new())
@@ -209,7 +320,7 @@ pub fn ejecutar() -> Vec<Caso> {
 
     // **Lo que hace útil a una guarda**: tocarla tiene que matar al proceso.
     // Se mide en un hijo, porque el que la toca no vuelve a contarlo.
-    let pid = lanzar_guarda();
+    let pid = lanzar("tocar-guarda");
     let observado = if pid < 0 {
         format!("spawn = {}", errno(pid))
     } else {
@@ -230,6 +341,160 @@ pub fn ejecutar() -> Vec<Caso> {
                 observado
             },
         ),
+    );
+
+    // Y la guarda de un hilo de verdad: recursión sin fondo con memoria ajena
+    // justo debajo de la pila.
+    let pid = lanzar("desbordar-pila");
+    let observado = if pid < 0 {
+        format!("spawn = {}", errno(pid))
+    } else {
+        match esperar_hijo(pid as u64) {
+            Ok(0) => String::from("el hilo muere y la vecina queda intacta"),
+            Ok(4) => String::from("la recursión pisó la región vecina"),
+            Ok(c) => format!("código {c}"),
+            Err(e) => e,
+        }
+    };
+    anotar(
+        &mut casos,
+        Caso::nuevo(
+            "hilos/desbordar-la-pila-no-pisa-nada",
+            "el hilo muere y la vecina queda intacta",
+            observado,
+        ),
+    );
+
+    // Estado por hilo (issue #94): cada uno lee su ranura, y el principal
+    // conserva la suya y su canario.
+    let marca = 0xabc0 as *mut u8;
+    thread::fijar_ranura(marca);
+    let canario_antes = canario();
+    RANURA_MAL.store(0, Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for i in 1..=HILOS_RANURA {
+        if let Ok(h) = thread::spawn(ranura_propia, i) {
+            handles.push(h);
+        }
+    }
+    let lanzados = handles.len();
+    for h in handles {
+        let _ = h.join();
+    }
+    anotar(
+        &mut casos,
+        Caso::nuevo(
+            "hilos/cada-hilo-lee-su-ranura",
+            "8 hilos, 0 lecturas ajenas",
+            format!("{lanzados} hilos, {} lecturas ajenas", RANURA_MAL.load(Ordering::SeqCst)),
+        ),
+    );
+    let principal = thread::ranura() == marca && canario() == canario_antes && canario_antes != 0;
+    thread::fijar_ranura(core::ptr::null_mut());
+    anotar(
+        &mut casos,
+        Caso::nuevo("hilos/el-principal-conserva-su-tcb", "true", format!("{principal}")),
+    );
+
+    // El `brk` es del proceso (issue #95): lo que crece un hilo lo ven los
+    // demás, y dos hilos a la vez no reciben el mismo trozo. Sin reservas de
+    // montón por medio, para devolver el `brk` a su sitio al acabar.
+    BRK_HILO.store(0, Ordering::SeqCst);
+    let antes = sys::sbrk(0);
+    let rc = thread::spawn(crece_el_brk, 0).and_then(|h| h.join());
+    let despues = sys::sbrk(0);
+    let visto = BRK_HILO.load(Ordering::SeqCst);
+    let deshecho = sys::sbrk(antes - despues);
+    let bien = rc.is_ok() && despues == antes + CRECE && visto == despues as u64 && deshecho > 0;
+    anotar(
+        &mut casos,
+        Caso::nuevo(
+            "hilos/el-brk-es-del-proceso",
+            "el principal ve lo que creció el hilo",
+            if bien {
+                String::from("el principal ve lo que creció el hilo")
+            } else {
+                format!("antes={antes:#x} hilo={visto:#x} principal={despues:#x}")
+            },
+        ),
+    );
+
+    let antes = sys::sbrk(0);
+    let hs: [_; 4] = core::array::from_fn(|i| thread::spawn(pide_trozos, i as u64));
+    for h in hs {
+        let _ = h.and_then(|h| h.join());
+    }
+    let despues = sys::sbrk(0);
+    let _ = sys::sbrk(antes - despues);
+    let mut trozos: Vec<u64> = REPARTO.iter().map(|a| a.load(Ordering::SeqCst)).collect();
+    trozos.sort_unstable();
+    trozos.dedup();
+    trozos.retain(|&p| p != 0);
+    anotar(
+        &mut casos,
+        Caso::nuevo(
+            "hilos/sbrk-a-la-vez-no-repite",
+            format!("{} trozos distintos", 4 * TROZOS),
+            format!("{} trozos distintos", trozos.len()),
+        ),
+    );
+
+    // Un servidor con un hilo por petición: crear y unir no puede dejar nada.
+    // Se tolera ruido del resto del sistema; una pila perdida por hilo serían
+    // al menos 2 páginas × 10 000.
+    const VUELTAS: u64 = 10_000;
+    let _ = thread::spawn(nada, 0).and_then(|h| h.join());
+    let (antes, t0) = (libres(), sys::uptime_ms());
+    let mut fallo = None;
+    for i in 0..VUELTAS {
+        if let Err(e) = thread::spawn(nada, i).and_then(|h| h.join()) {
+            fallo = Some(format!("hilo {i} = {}", errno(e)));
+            break;
+        }
+    }
+    let perdidas = antes.saturating_sub(libres());
+    let tardo = sys::uptime_ms() - t0;
+    anotar(
+        &mut casos,
+        Caso::nuevo(
+            "hilos/diez-mil-en-serie-no-pierden-memoria",
+            "menos de 1000 páginas",
+            fallo.unwrap_or_else(|| {
+                if perdidas < 1000 {
+                    String::from("menos de 1000 páginas")
+                } else {
+                    format!("{perdidas} páginas")
+                }
+            }),
+        ),
+    );
+    anotar(
+        &mut casos,
+        Caso::observacion(
+            "hilos/coste-de-diez-mil",
+            format!("{tardo} ms, {perdidas} páginas menos"),
+        ),
+    );
+
+    // Pila a medida: una recursión que con la de por defecto se desborda.
+    SOBREVIVIO.store(0, Ordering::SeqCst);
+    let observado = match thread::spawn_con_pila(hondo, 0, 64 * 1024 * 1024) {
+        Err(e) => format!("spawn = {}", errno(e)),
+        Ok(h) => match h.join() {
+            Ok(()) => format!("{}", SOBREVIVIO.load(Ordering::SeqCst)),
+            Err(e) => format!("join = {}", errno(e)),
+        },
+    };
+    anotar(&mut casos, Caso::nuevo("hilos/pila-a-medida", "1", observado));
+
+    // Una pila que no cabe devuelve el errno, no un hilo roto.
+    let observado = match thread::spawn_con_pila(nada, 0, 1 << 46) {
+        Ok(_) => String::from("se creó"),
+        Err(e) => errno(e),
+    };
+    anotar(
+        &mut casos,
+        Caso::nuevo("hilos/pila-imposible-da-errno", errno(-abi::ENOMEM), observado),
     );
 
     // 4. Temporizadores y reloj. Lo que un runtime necesita de un reloj es que
