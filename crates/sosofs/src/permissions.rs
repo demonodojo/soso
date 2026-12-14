@@ -339,6 +339,13 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok(())
     }
 
+    /// Metadata is exposed only through a currently authorized read handle.
+    /// The inode number is a volume-local stat identity, not a VFS handle.
+    pub fn metadata(&mut self) -> Result<(u64, crate::layout::InodeItem, InodePermissions)> {
+        self.check(Access::READ)?;
+        Ok((self.ino, self.fs.stat_inode(self.ino)?, self.fs.inode_permissions(self.ino)?))
+    }
+
     /// Return at most the requested bytes, bounded to one page per call.
     pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<usize> {
         self.check(Access::READ)?;
