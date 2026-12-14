@@ -5428,6 +5428,20 @@ fn sys_dlopen(ptr: u64, len: u64) -> Result<u64,i64> {
         return Err(-abi::EINVAL);
     }
     let abs=alloc::format!("/lib/{name}");
+    // Runtime DSOs for a v12 executable must use the same permission-aware
+    // volume; never fall back to a same-named legacy library.
+    let v12 = super::with_current(|p| {
+        let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        if !space.is_v12_executable() { return Ok(None); }
+        if p.contenedor != 0 || p.mem_tope_paginas != 0 || p.brk > 0x4800_0000 {
+            return Err(-abi::EACCES);
+        }
+        Ok(Some((space.clone(), p.credentials)))
+    })?;
+    if let Some((space, credentials)) = v12 {
+        let data = super::v12_io::load_executable(&abs, credentials)?;
+        return space.dlopen(&name, data).map_err(|_| -abi::EINVAL);
+    }
     let (space,real)=super::with_current(|p| {
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         // Runtime mapping is not yet charged atomically to a container quota.
