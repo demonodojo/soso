@@ -13,6 +13,19 @@ pub const MAGIC_MIGRATING: [u8; 8] = *b"SOSOFSMG";
 
 /// Refuse writable mounting when any slot advertises an incompatible format
 /// or migration, even if its checksum is invalid. Never fall back to v11.
+/// Classification for inspection tools. Never use an unknown or migration
+/// marker as permission to initialize or reformat a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatMarker { Legacy10, Legacy11, Permissions12, Migrating, UnknownSosofs, Other }
+pub fn format_marker(block: &[u8]) -> FormatMarker {
+    if block.starts_with(&MAGIC) { FormatMarker::Legacy11 }
+    else if block.starts_with(&MAGIC_V10) { FormatMarker::Legacy10 }
+    else if block.starts_with(&MAGIC_V12) { FormatMarker::Permissions12 }
+    else if block.starts_with(&MAGIC_MIGRATING) { FormatMarker::Migrating }
+    else if block.starts_with(b"SOSOFS") { FormatMarker::UnknownSosofs }
+    else { FormatMarker::Other }
+}
+
 pub fn incompatible_superblock_marker(block: &[u8]) -> bool {
     block.starts_with(&MAGIC_MIGRATING) || (block.starts_with(b"SOSOFS")
         && !block.starts_with(&MAGIC))
