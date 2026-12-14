@@ -1,5 +1,5 @@
 //! Experimental secondary SosoFS12 volume: native read-only descriptors.
-//! No root registration, raw inode exposure or namespace crossing.
+//! No production root registration, raw inode exposure or namespace crossing.
 //! Writes exist only in the explicitly enabled disposable-image test build.
 use alloc::sync::Arc;
 use sosofs::permissions::{AuthorizationError, DescriptorOwner, FileAccess};
@@ -10,22 +10,27 @@ use soso_abi as abi;
 use block_dev::{Block, BlockDevice, BlockError};
 
 #[cfg(feature = "drv-virtio-blk")]
-struct SecondaryDisk(crate::fs::VirtioDev1);
+enum SecondaryDisk {
+    Secondary(crate::fs::VirtioDev1),
+    Root(crate::fs::VirtioDev0),
+}
 #[cfg(feature = "drv-virtio-blk")]
 impl BlockDevice for SecondaryDisk {
-    fn block_count(&self) -> u64 { self.0.block_count() }
+    fn block_count(&self) -> u64 { match self { Self::Secondary(d) => d.block_count(), Self::Root(d) => d.block_count() } }
     fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> {
-        self.0.read_block(b, out)
+        match self { Self::Secondary(d) => d.read_block(b, out), Self::Root(d) => d.read_block(b, out) }
     }
     fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
-        if !cfg!(feature = "v12-test-write") || failed() { return Err(BlockError::Io); }
-        let result = self.0.write_block(b, data);
+        if !writes_allowed() || failed() { return Err(BlockError::Io); }
+        let Self::Secondary(disk) = self else { return Err(BlockError::Io); };
+        let result = disk.write_block(b, data);
         if result.is_err() { poison(); }
         result
     }
     fn flush(&mut self) -> Result<(), BlockError> {
-        if !cfg!(feature = "v12-test-write") || failed() { return Err(BlockError::Io); }
-        let result = self.0.flush();
+        if !writes_allowed() || failed() { return Err(BlockError::Io); }
+        let Self::Secondary(disk) = self else { return Err(BlockError::Io); };
+        let result = disk.flush();
         if result.is_err() { poison(); }
         result
     }
@@ -43,7 +48,11 @@ fn failed() -> bool { FAILED.load(core::sync::atomic::Ordering::Acquire) }
 fn poison() { FAILED.store(true, core::sync::atomic::Ordering::Release); }
 
 pub(crate) const PREFIX: &str = "/@v12";
+static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
+fn writes_allowed() -> bool { cfg!(feature = "v12-test-write") && !root_test() }
 pub(crate) fn path(path: &str) -> Option<&str> {
+    if root_test() { return path.starts_with('/').then_some(path); }
     if path == PREFIX { Some("/") } else { path.strip_prefix(PREFIX).filter(|tail| tail.starts_with('/')) }
 }
 static RESERVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -64,7 +73,7 @@ pub(crate) fn mounted() -> bool {
 pub(crate) fn mount_secondary() -> bool {
     use sosofs::layout::FormatMarker;
     if crate::drivers::virtio_blk::BLK1.get().is_none() { return false; }
-    let mut disk = SecondaryDisk(crate::fs::VirtioDev1);
+    let mut disk = SecondaryDisk::Secondary(crate::fs::VirtioDev1);
     let Ok(markers) = sosofs::migration::probe(&mut disk) else { return false; };
     if !markers.iter().any(|m| matches!(m, FormatMarker::Permissions12 |
         FormatMarker::Migrating | FormatMarker::UnknownSosofs)) { return false; }
@@ -82,6 +91,23 @@ pub(crate) fn mount_secondary() -> bool {
             Err(_) => crate::println!("V12_SECONDARY_REJECTED"),
         }
     }
+    true
+}
+
+/// Compile-time test-only mount of a standalone primary virtio image.
+/// No raw Sosofs handle is ever registered in crate::fs::FS. Always RO.
+#[cfg(feature = "v12-test-root")]
+pub(crate) fn mount_root_test() -> bool {
+    if cfg!(feature = "v12-test-write") || VOLUME.get().is_some() { return false; }
+    use sosofs::layout::FormatMarker;
+    let mut disk = SecondaryDisk::Root(crate::fs::VirtioDev0);
+    if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
+    let Ok(fs) = sosofs::migration::RestrictedV12::open(
+        sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) else { return false; };
+    VOLUME.call_once(|| spin::Mutex::new(fs));
+    ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
+    RESERVED.store(true, core::sync::atomic::Ordering::Release);
+    crate::println!("V12_ROOT_TEST_READ_ONLY");
     true
 }
 
@@ -159,7 +185,7 @@ impl ReadLease {
 impl ReadLease {
     pub(crate) fn append(&self, owner: DescriptorOwner, credentials: Credentials,
         data: &[u8], mtime: u64) -> Result<usize, i64> {
-        if !cfg!(feature = "v12-test-write") { return Err(-abi::EROFS); }
+        if !writes_allowed() { return Err(-abi::EROFS); }
         if owner != self.owner || owner.namespace != 0 || self.mode != FileAccess::Write {
             return Err(-abi::EACCES);
         }
@@ -191,7 +217,7 @@ pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials) = super::current_file_authority()?;
     if owner.namespace != 0 { return Err(-abi::EACCES); }
     let mode = if flags == abi::O_RDONLY { FileAccess::Read }
-        else if cfg!(feature = "v12-test-write") && flags == (abi::O_WRONLY | abi::O_APPEND) {
+        else if writes_allowed() && flags == (abi::O_WRONLY | abi::O_APPEND) {
             FileAccess::Write
         } else { return Err(-abi::EROFS); };
     #[cfg(feature = "drv-virtio-blk")]
@@ -256,7 +282,7 @@ pub(crate) enum PathMutation<'a> {
 pub(crate) fn mutate(op: PathMutation<'_>) -> Result<u64, i64> {
     let (owner, credentials) = super::current_file_authority()?;
     if owner.namespace != 0 { return Err(-abi::EACCES); }
-    if !cfg!(feature = "v12-test-write") { return Err(-abi::EROFS); }
+    if !writes_allowed() { return Err(-abi::EROFS); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
