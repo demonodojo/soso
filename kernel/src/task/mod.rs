@@ -3891,3 +3891,16 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     crate::arch::apic::kick_idle_cpus();
     Ok(result)
 }
+
+/// Boot diagnostic only: authenticate the bootstrap identity internally and
+/// check permission and ELF signature without executing anything from v12.
+pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result<(), &'static str> {
+    let mut fs = sosofs::migration::InspectionV12::open(dev, 16_384)
+        .map_err(|_| "invalid or oversized v12 tree")?;
+    let credentials = Credentials::boot();
+    let id = credentials.filesystem_identity();
+    fs.executable(id, "/bin/init").map_err(|_| "init execute permission denied")?;
+    let bytes = fs.read_prefix(id, "/bin/init", 4).map_err(|_| "init read denied")?;
+    if bytes.as_slice() != b"\x7fELF" { return Err("invalid init ELF signature"); }
+    Ok(())
+}
