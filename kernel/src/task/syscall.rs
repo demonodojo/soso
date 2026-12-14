@@ -1527,8 +1527,16 @@ fn sys_write_plazo(
         let (owner, credentials) = super::current_file_authority()?;
         let data = user_slice(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
-            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
-            Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            if lease.positioned() {
+                let next = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+                let n = lease.write_at(owner, credentials, *pos, &data, crate::time::wall_secs())?;
+                debug_assert_eq!(n, data.len());
+                *pos = next;
+                Ok(n as u64)
+            } else {
+                Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+            }
         });
     }
     // Escritura corta por encima del techo, igual que `sys_read`.
@@ -1988,6 +1996,8 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
             return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
         }
     }
+    // This new access mode has not been implemented by the legacy VFS.
+    if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
     // Native Soso O_WRONLY historically creates a missing file on the
     // unlayered filesystem, even without O_CREAT (init, sosh, legacy tools).
     // Only the final component may be absent; layered creation policy is
@@ -5254,6 +5264,14 @@ fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
 }
 
 fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            lease.truncate(owner, credentials, len, crate::time::wall_secs())?;
+            Ok(0)
+        });
+    }
     let cuota = cuota_actual();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
@@ -5286,6 +5304,14 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
 }
 
 fn sys_fsync(fd: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            lease.sync(owner, credentials)?;
+            Ok(0)
+        });
+    }
     let cuota = cuota_actual();
     with_fd(fd, |slot| {
         match slot {
@@ -5467,6 +5493,15 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
 }
 
 fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
+        let data = user_slice(buf, len.min(4096))?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            Ok(lease.write_at(owner, credentials, offset, &data, crate::time::wall_secs())? as u64)
+        });
+    }
     if len == 0 {
         return Ok(0);
     }
