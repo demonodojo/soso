@@ -366,6 +366,12 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         _ => None,
     }
 }
+/// Namespace and budget administration is a host-only authority. Ordinary
+/// descendants inherit their policy and cannot supply new limits.
+fn namespace_configuration_allowed(contenedor: u64) -> bool {
+    contenedor == 0
+}
+
 fn host_device_allowed(contenedor: u64, _device: HostDevice) -> bool {
     // All these devices remain host-only. A future grant must be a kernel
     // object capability, not a flag supplied by an untrusted process.
@@ -2367,7 +2373,8 @@ fn sys_spawn_io(
     // Namespace configuration belongs to the host. A confined child can
     // spawn ordinary descendants, but cannot select new roots, layers,
     // volumes, network identities or budgets.
-    if raiz_len != 0 && super::current_contenedor() != 0 {
+    if !namespace_configuration_allowed(super::current_contenedor())
+        && (raiz_len != 0 || mem_tope_paginas != 0 || cpu_pct != 0) {
         return Err(-abi::EPERM);
     }
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
