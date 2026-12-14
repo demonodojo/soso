@@ -12,6 +12,7 @@ const SHM_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const SHM_MAX_SEGMENTS: usize = 32;
 
 struct Segment {
+    id: u64,
     frames: Vec<PhysFrame<Size4KiB>>,
     len: u64,
     creador_as: u64,
@@ -20,6 +21,9 @@ struct Segment {
     concedidos: Vec<u64>,
     refs: u32,
 }
+
+// Allocated under SEGMENTS; never recycle a public handle.
+static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 static SEGMENTS: Mutex<Vec<Option<Segment>>> = Mutex::new(Vec::new());
 
@@ -40,6 +44,7 @@ pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Res
     if pages as u64 > available {
         return Err(-soso_abi::ENOMEM);
     }
+    let id = NEXT_ID.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| -soso_abi::ENOMEM)?;
     let mut frames = Vec::with_capacity(pages);
     let mut fa = mm::FRAME_ALLOC.get().ok_or(-soso_abi::ENOMEM)?.lock();
     for _ in 0..pages {
@@ -59,6 +64,7 @@ pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Res
         }
     }
     let seg = Segment {
+        id,
         frames,
         len,
         creador_as,
@@ -69,10 +75,10 @@ pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Res
     };
     if let Some(hole) = segs.iter().position(|s| s.is_none()) {
         segs[hole] = Some(seg);
-        Ok(hole as u64 + 1)
+        Ok(id)
     } else {
         segs.push(Some(seg));
-        Ok(segs.len() as u64)
+        Ok(id)
     }
 }
 
@@ -83,9 +89,8 @@ fn permitido(seg: &Segment, as_id: u64, contenedor: u64) -> bool {
 
 pub fn grant(id: u64, caller: u64, target_as: u64, contenedor: u64) -> Result<(), i64> {
     if id == 0 { return Err(-soso_abi::EINVAL); }
-    let idx = (id - 1) as usize;
     let mut segs = SEGMENTS.lock();
-    let seg = segs.get_mut(idx).and_then(|s| s.as_mut()).ok_or(-soso_abi::EINVAL)?;
+    let seg = segs.iter_mut().flatten().find(|s| s.id == id).ok_or(-soso_abi::EINVAL)?;
     if !seg.owner_live || seg.contenedor != contenedor || seg.creador_as != caller {
         return Err(-soso_abi::EPERM);
     }
@@ -100,9 +105,8 @@ pub fn map(id: u64, space: AddrSpace, contenedor: u64, available: u64) -> Result
         return Err(-soso_abi::EINVAL);
     }
     let as_id = space.id();
-    let idx = (id - 1) as usize;
     let mut segs = SEGMENTS.lock();
-    let Some(seg) = segs.get_mut(idx).and_then(|s| s.as_mut()) else {
+    let Some(seg) = segs.iter_mut().flatten().find(|s| s.id == id) else {
         return Err(-soso_abi::EINVAL);
     };
     if !permitido(seg, as_id, contenedor) {
@@ -154,9 +158,8 @@ pub fn drop_ref(id: u64) {
     if id == 0 {
         return;
     }
-    let idx = (id - 1) as usize;
     let mut segs = SEGMENTS.lock();
-    let Some(entry) = segs.get_mut(idx) else {
+    let Some(entry) = segs.iter_mut().find(|entry| entry.as_ref().is_some_and(|s| s.id == id)) else {
         return;
     };
     let Some(seg) = entry.as_mut() else {
@@ -184,9 +187,8 @@ pub fn free(id: u64, as_id: u64, contenedor: u64) -> Result<(), i64> {
     if id == 0 {
         return Err(-soso_abi::EINVAL);
     }
-    let idx = (id - 1) as usize;
     let mut segs = SEGMENTS.lock();
-    let Some(entry) = segs.get_mut(idx) else {
+    let Some(entry) = segs.iter_mut().find(|entry| entry.as_ref().is_some_and(|s| s.id == id)) else {
         return Err(-soso_abi::EINVAL);
     };
     let Some(seg) = entry.as_mut() else {
