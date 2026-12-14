@@ -201,10 +201,51 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.fs.create_owned(parent, name, data, mtime, perms, directory)?;
         Ok(())
     }
+    /// Only owners can create hardlinks, even if a different user can
+    /// read the source. Never create directory hardlinks or replace names.
+    pub fn link_file(&mut self, old: &str, new: &str) -> Result<()> {
+        let ino = self.resolve(old)?;
+        if self.fs.stat_inode(ino)?.file_type != FT_FILE
+            || self.fs.inode_permissions(ino)?.uid != self.identity.uid {
+            return Err(AuthorizationError::Denied);
+        }
+        let (parent, name) = self.parent(new)?;
+        match self.fs.lookup(parent, name) {
+            Err(FsError::NotFound) => {},
+            Ok(_) => return Err(FsError::Exists.into()),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self.fs.link(ino, parent, name)?)
+    }
+
+    /// Link ownership is derived from the creator. Link mode is not used
+    /// to authorize access to the target, which may not exist yet.
+    pub fn symlink(&mut self, path: &str, target: &str, mtime: u64) -> Result<()> {
+        let (parent, name) = self.parent(path)?;
+        let mut perms = creation_permissions(self.identity, self.fs.inode_permissions(parent)?,
+            0o666, self.umask, false).ok_or(AuthorizationError::Denied)?;
+        perms.mode = 0o777;
+        self.fs.symlink_owned(parent, name, target, mtime, perms)?;
+        Ok(())
+    }
+
+    /// Read the link itself, not the target; only directory search is needed.
+    pub fn readlink(&mut self, path: &str) -> Result<String> {
+        if !path.starts_with('/') || path.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        Self::component(name)?;
+        let dir = self.resolve(if prefix.is_empty() { "/" } else { prefix })?;
+        if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
+        self.check(dir, Access::SEARCH)?;
+        let ino = self.fs.lookup(dir, name)?;
+        self.fs.inode_permissions(ino)?;
+        Ok(self.fs.readlink(ino)?)
+    }
+
     pub fn unlink_file(&mut self, path: &str) -> Result<()> {
         let (parent, name) = self.parent(path)?;
         let ino = self.fs.lookup(parent, name)?;
-        if self.fs.stat_inode(ino)?.file_type != FT_FILE
+        if !matches!(self.fs.stat_inode(ino)?.file_type, FT_FILE | FT_SYMLINK)
             || !permits_remove(self.identity, self.fs.inode_permissions(parent)?, self.fs.inode_permissions(ino)?) {
             return Err(AuthorizationError::Denied);
         }
@@ -214,7 +255,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let (from, old_name) = self.parent(old)?;
         let (to, new_name) = self.parent(new)?;
         let ino = self.fs.lookup(from, old_name)?;
-        if self.fs.stat_inode(ino)?.file_type != FT_FILE
+        if !matches!(self.fs.stat_inode(ino)?.file_type, FT_FILE | FT_SYMLINK)
             || !permits_remove(self.identity, self.fs.inode_permissions(from)?, self.fs.inode_permissions(ino)?) {
             return Err(AuthorizationError::Denied);
         }
