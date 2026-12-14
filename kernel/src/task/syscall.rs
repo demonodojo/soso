@@ -2989,6 +2989,10 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
                 .cloned()
                 .collect()
         });
+        // Splitting shared regions would duplicate their single reference.
+        if shm_touch.iter().any(|r| r.virt_start < addr || r.virt_start.saturating_add(r.len) > end) {
+            return Err(-abi::EINVAL);
+        }
         let ok = space.with_mmap_mut(|book| {
             super::mmap::remove_region(&mut book.regions, addr, len_aligned)
         });
@@ -4397,43 +4401,43 @@ fn sys_isatty(fd: u64) -> Result<u64, i64> {
     Ok(u64::from(es_tty))
 }
 
+fn shm_available(p: &super::Process) -> u64 {
+    if p.mem_tope_paginas == 0 { u64::MAX }
+    else { p.mem_tope_paginas.saturating_sub(p.space.as_ref().map(|s| s.paginas()).unwrap_or(0)) }
+}
+
 fn sys_shm_create(len: u64) -> Result<u64, i64> {
-    super::shm::create(len)
+    super::with_current(|p| {
+        let as_id = p.space.as_ref().ok_or(-abi::EFAULT)?.id();
+        super::shm::create(len, as_id, p.contenedor, shm_available(p))
+    })
 }
 
 fn sys_shm_map(id: u64) -> Result<u64, i64> {
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        // Tope C1: las páginas del segmento ya vienen mapeadas al fondo.
-        let extra = super::shm::paginas(id).ok_or(-abi::EINVAL)?;
-        if !super::cabe_memoria(p, extra) {
-            return Err(-abi::ENOMEM);
-        }
-        super::shm::map(id, space.clone())
+        super::shm::map(id, space.clone(), p.contenedor, shm_available(p))
     })
 }
 
 fn sys_shm_free(id: u64) -> Result<u64, i64> {
-    super::shm::free(id, super::current_pid())?;
-    Ok(0)
+    super::with_current(|p| {
+        let as_id = p.space.as_ref().ok_or(-abi::EFAULT)?.id();
+        super::shm::free(id, as_id, p.contenedor)?;
+        Ok(0)
+    })
 }
 
 fn sys_shm_grant(id: u64, pid_vista: u64) -> Result<u64, i64> {
-    // El pid llega en la vista del llamante (C1); `shm::grant` quiere el real.
     let me = super::current_pid();
-    let pid_real = {
-        let procs = super::PROCS.lock();
-        let cont = procs.iter().find(|p| p.pid == me).map(|p| p.contenedor).unwrap_or(0);
-        if cont == 0 {
-            pid_vista
-        } else {
-            match super::pid_real_de_vista(&procs, cont, pid_vista) {
-                Some(real) => real,
-                None => return Err(-abi::ESRCH),
-            }
-        }
-    };
-    super::shm::grant(id, pid_real)?;
+    let procs = super::PROCS.lock();
+    let p = procs.iter().find(|p| p.pid == me).ok_or(-abi::ESRCH)?;
+    let caller = p.space.as_ref().ok_or(-abi::EFAULT)?.id();
+    let target_pid = super::pid_real_de_vista(&procs, p.contenedor, pid_vista).ok_or(-abi::ESRCH)?;
+    let target = procs.iter().find(|q| q.pid == target_pid && q.contenedor == p.contenedor)
+        .ok_or(-abi::ESRCH)?;
+    let target_as = target.space.as_ref().ok_or(-abi::ESRCH)?.id();
+    super::shm::grant(id, caller, target_as, p.contenedor)?;
     Ok(0)
 }
 
