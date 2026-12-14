@@ -6826,4 +6826,47 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().inode_permissions(ino).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o755 });
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
+
+    // Independent minimal ring-3 init fixture on a primary v12 image.
+    // The real distribution init remains blocked pending complete VFS.
+    let root_tree = dir.join("root-tree");
+    std::fs::create_dir_all(root_tree.join("bin")).unwrap();
+    std::fs::copy(root.join("rootfs/bin/socker-prueba"), root_tree.join("bin/init")).unwrap();
+    std::fs::write(root_tree.join("probe"), b"v12 probe").unwrap();
+    std::fs::write(root_tree.join("private"), b"private").unwrap();
+    let mut legacy_root = FileBlockDevice::create(&dir.join("root-legacy.img"), 4096).unwrap();
+    sosofs::builder::build_image(&root_tree, &mut legacy_root).unwrap();
+    let mut legacy_fs = sosofs::Sosofs::mount(legacy_root).unwrap();
+    let private = legacy_fs.resolve("/private").unwrap();
+    let mut legacy_root = legacy_fs.into_device();
+    let root_image = dir.join("root-migrated.img");
+    let mut migrated_root = FileBlockDevice::create(&root_image, 4096).unwrap();
+    publish_copy(&mut legacy_root, &mut migrated_root, 4096, |ino, _|
+        Ok(if ino == private { InodePermissions { uid: 1000, gid: 1000, mode: 0o600 } }
+            else { InodePermissions { uid: 0, gid: 0, mode: 0o755 } })).unwrap();
+    verify_copy(&mut legacy_root, &mut migrated_root, 4096).unwrap();
+    drop(migrated_root);
+    drop(legacy_root);
+    let root_before = std::fs::read(&root_image).unwrap();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-root"]);
+    let serial = dir.join("root-ring3.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-root-ring3.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", root_image.display())])
+        .args(["-device", "virtio-blk-pci,drive=v12"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch primary v12 ring3 QEMU"));
+    let mounted = esperar_en_fichero(&serial, "V12_ROOT_TEST_READ_ONLY", Duration::from_secs(240));
+    let started = esperar_en_fichero(&serial, "V12_ROOT_TEST_INIT_STARTED", Duration::from_secs(60));
+    let ring3 = esperar_en_fichero(&serial, "V12_ROOT_RING3_OK", Duration::from_secs(60));
+    drop(guest);
+    mounted.expect("primary v12 not mounted");
+    started.expect("test init did not start");
+    ring3.expect("ring3 init did not pass permission checks");
+    assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "primary v12 fixture changed");
 }
