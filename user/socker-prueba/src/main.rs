@@ -65,6 +65,7 @@ fn main(args: &[String]) -> u8 {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
         }
+        "seguridad-syscalls" => seguridad_syscalls(),
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -968,5 +969,75 @@ fn nieto() -> u8 {
         return 1;
     }
     sys::sleep_ms(60_000);
+    0
+}
+
+/// Run only in the disposable QEMU guest. Authorization must precede argument
+/// validation and any device action. A failing regression cannot touch a real host.
+fn seguridad_syscalls() -> u8 {
+    let denied = [
+        abi::SYS_HALT,
+        abi::SYS_DISK_LIST,
+        abi::SYS_DISK_READ,
+        abi::SYS_DISK_WRITE,
+        abi::SYS_BOOTREQ_WRITE,
+        abi::SYS_BOOTREQ_READ,
+        abi::SYS_UPD_WRITE,
+        abi::SYS_UPD_READ,
+        abi::SYS_FS_RESIZE,
+        abi::SYS_FATLOG_FLUSH,
+        abi::SYS_LOG_READ,
+        abi::SYS_NETCFG,
+        abi::SYS_TXN_CONFIRM,
+        abi::SYS_TXN_LOCK,
+        abi::SYS_SOM_BEGIN,
+        abi::SYS_SOM_PUT,
+        abi::SYS_SOM_COMMIT,
+        abi::SYS_SOM_ABORT,
+        abi::SYS_SOM_SCRATCH_ALLOC,
+        abi::SYS_SOM_SCRATCH_WRITE,
+        abi::SYS_SOM_SCRATCH_READ,
+        abi::SYS_SOM_SCRATCH_FREE,
+        abi::SYS_GPU_INFO,
+        abi::SYS_GPU_ALLOC,
+        abi::SYS_GPU_MAP,
+        abi::SYS_GPU_READ,
+        abi::SYS_GPU_FREE,
+        abi::SYS_GPU_SUBMIT,
+        abi::SYS_GPU_WAIT,
+        abi::SYS_WIFI_SCAN,
+        abi::SYS_WIFI_STATUS,
+        abi::SYS_WIFI_CONNECT,
+        abi::SYS_AUDIO_OPEN,
+        abi::SYS_AUDIO_READ,
+        abi::SYS_AUDIO_CLOSE,
+        abi::SYS_FB_INFO,
+        abi::SYS_FB_SET_MODE,
+        abi::SYS_FB_PRESENT,
+        abi::SYS_FB_PRESENT_RECT,
+        abi::SYS_FB_KEEPALIVE,
+        abi::SYS_INPUT_POLL,
+        abi::SYS_BATERIA,
+        abi::SYS_MEMINFO,
+        abi::SYS_IOSTAT,
+        abi::SYS_FSINFO,
+        u64::MAX,
+    ];
+    for nr in denied {
+        let rc = sys::raw4(nr, 0, 0, 0, 0);
+        if rc != -abi::EPERM {
+            println!("SEC_SYSCALL_FALLO nr={nr} rc={rc}");
+            return 1;
+        }
+    }
+    if sys::getpid() != 1 {
+        return 1;
+    }
+    let fd = sys::open("/etc/socker", abi::O_RDONLY);
+    if fd < 0 {
+        return 1;
+    }
+    let _ = sys::close(fd as u64);
+    println!("SEC_SYSCALL_OK");
     0
 }

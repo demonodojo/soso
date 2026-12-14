@@ -984,6 +984,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: syscalls", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: syscalls", || {
+                ssh_socker_seguridad_syscalls(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3553,6 +3558,25 @@ exit
 /// sólo ve a los suyos (con pids de vista) y matar un pid **real** del host
 /// da ESRCH. El pid del host que se pasa es el de la propia shell del
 /// guion, leído con `ps` antes de entrar.
+fn ssh_socker_seguridad_syscalls(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar sec-syscalls
+socker crear sec-syscalls
+cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
+socker run sec-syscalls -- socker-prueba seguridad-syscalls
+socker rm --forzar sec-syscalls
+echo SEC_HOST_VIVO
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
+    for marca in ["SEC_SYSCALL_OK", "SEC_HOST_VIVO"] {
+        if !texto.lines().any(|l| l.trim() == marca) {
+            return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
+        }
+    }
+    Ok(())
+}
+
 fn ssh_socker_vista(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar vista

@@ -242,6 +242,100 @@ fn ctx_from_frame(f: &SyscallFrame) -> Context {
     }
 }
 
+/// Native ABI policy for confined processes. New native syscalls are denied
+/// until explicitly reviewed. Linux has a separate, restricted dispatcher;
+/// never interpret its syscall numbers as native operations.
+fn container_native_syscall_allowed(nr: u64) -> bool {
+    matches!(nr,
+        abi::SYS_EXIT
+        | abi::SYS_READ
+        | abi::SYS_WRITE
+        | abi::SYS_WRITE_TIMEOUT
+        | abi::SYS_OPEN
+        | abi::SYS_CLOSE
+        | abi::SYS_SEEK
+        | abi::SYS_STAT
+        | abi::SYS_GETDENTS
+        | abi::SYS_MKDIR
+        | abi::SYS_UNLINK
+        | abi::SYS_FLOCK
+        | abi::SYS_FTRUNCATE
+        | abi::SYS_EXIT_GROUP
+        | abi::SYS_SPAWN
+        | abi::SYS_WAIT
+        | abi::SYS_SBRK
+        | abi::SYS_SLEEP_MS
+        | abi::SYS_MMAP
+        | abi::SYS_MUNMAP
+        | abi::SYS_PIPE
+        | abi::SYS_SPAWN_IO
+        | abi::SYS_CHDIR
+        | abi::SYS_GETCWD
+        | abi::SYS_THREAD_SPAWN
+        | abi::SYS_FUTEX
+        | abi::SYS_NCPU
+        | abi::SYS_UPTIME_MS
+        | abi::SYS_TCP_CONNECT
+        | abi::SYS_TCP_LISTEN
+        | abi::SYS_TCP_ACCEPT
+        | abi::SYS_READ_TIMEOUT
+        | abi::SYS_DNS_RESOLVE
+        | abi::SYS_GETPID
+        | abi::SYS_KILL
+        | abi::SYS_SETPGID
+        | abi::SYS_SETSID
+        | abi::SYS_TCSETPGRP
+        | abi::SYS_PTY_OPEN
+        | abi::SYS_PTY_RESIZE
+        | abi::SYS_TTY_SIZE
+        | abi::SYS_ISATTY
+        | abi::SYS_ESPERAR
+        | abi::SYS_TCP_ADDRS
+        | abi::SYS_DUP
+        | abi::SYS_UDP_BIND
+        | abi::SYS_TCP_SHUTDOWN
+        | abi::SYS_UDP_SEND_TO
+        | abi::SYS_UDP_RECV_FROM
+        | abi::SYS_SIGACTION
+        | abi::SYS_SIGRETURN
+        | abi::SYS_SIGPROCMASK
+        | abi::SYS_SIGPENDING
+        | abi::SYS_ALARM
+        | abi::SYS_WAITPID
+        | abi::SYS_SHM_CREATE
+        | abi::SYS_SHM_MAP
+        | abi::SYS_SHM_FREE
+        | abi::SYS_SHM_GRANT
+        | abi::SYS_TCP_PEER_PID
+        | abi::SYS_DLOPEN
+        | abi::SYS_DLSYM
+        | abi::SYS_DLCLOSE
+        | abi::SYS_SYMLINK
+        | abi::SYS_READLINK
+        | abi::SYS_LSTAT
+        | abi::SYS_LINK
+        | abi::SYS_VERSION
+        | abi::SYS_RENAME
+        | abi::SYS_TRUNCATE
+        | abi::SYS_CLOCK_GETTIME
+        | abi::SYS_DUP2
+        | abi::SYS_FSTAT
+        | abi::SYS_UTIME
+        | abi::SYS_FSYNC
+        | abi::SYS_SCHED_YIELD
+        | abi::SYS_GETRANDOM
+        | abi::SYS_SET_TLS
+        | abi::SYS_MPROTECT
+        | abi::SYS_MREMAP
+        | abi::SYS_PWRITE
+        | abi::SYS_GETENV
+        | abi::SYS_NETINFO
+        | abi::SYS_PING
+        | abi::SYS_PSLIST
+        | 202 | 257 // native compatibility aliases: futex, openat
+    )
+}
+
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     super::pty::drenar_cierres();
     drenar_fds_aplazados();
@@ -269,7 +363,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         return -abi::EINTR;
     }
     let linux = super::with_current(|p| p.space.as_ref().is_some_and(|s|s.is_linux_abi()));
-    let r = if linux { dispatch_linux(f) } else { match f.nr {
+    let r = if linux { dispatch_linux(f) } else if super::current_contenedor() != 0
+        && !container_native_syscall_allowed(f.nr) {
+        Err(-abi::EPERM)
+    } else { match f.nr {
         abi::SYS_EXIT => {
             let code = a1 as u8;
             if code == 101 && a2 != 0 {
