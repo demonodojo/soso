@@ -734,3 +734,48 @@ def linux_signal_fixture():
     data[0x900:0x90e]=b"L10_SIGNAL_OK\n"
     return data
 (out/"pie-linux-signal").write_bytes(linux_signal_fixture())
+
+# L11: null EOF, zero data, discarded writes, proc self only, stat wire mode.
+def linux_virtual_fixture():
+    data=linux_static()
+    data.extend(bytes(max(0,0x1400-len(data))))
+    struct.pack_into("<QQ",data,64+56+32,len(data)-0x1000,len(data)-0x1000)
+    code=bytearray()
+    fixes=[]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def imm(op,n):emit(op);code.extend(struct.pack("<I",n&0xffffffff))
+    def fail(op="0f85"):emit(op);fixes.append(len(code));code.extend(bytes(4))
+    def call(n,a=0,b=0,c=0):
+        imm("b8",n);imm("bf",a);imm("be",b);imm("ba",c);emit("0f05")
+    def eq(n):emit("483d");code.extend(struct.pack("<i",n));fail()
+    def op(path,acc):
+        call(2,path,acc);emit("4885c0");fail("0f88");emit("4989c4")
+    def fdcall(n,b=0,c=0):
+        imm("b8",n);emit("4489e7");imm("be",b);imm("ba",c);emit("0f05")
+    op(0x400900,2)
+    fdcall(0,0x401200,16);eq(0)
+    fdcall(1,0x400900,9);eq(9)
+    fdcall(5,0x401240);eq(0)
+    emit("813c2558124000b6210000");fail() # character device 020666
+    fdcall(3);eq(0)
+    op(0x400920,0)
+    emit("c7042500124000ffffffff")
+    fdcall(0,0x401200,4);eq(4)
+    emit("833c250012400000");fail()
+    fdcall(1,0x400920,4);eq(-9)
+    fdcall(3);eq(0)
+    op(0x400940,0)
+    fdcall(0,0x401200,16);eq(16)
+    emit("813c25001240004e616d65");fail()
+    fdcall(3);eq(0)
+    call(2,0x400940,1);eq(-13)
+    call(1,1,0x400980,15);eq(15)
+    call(60)
+    end=len(code);call(60,1);emit("0f0b")
+    for pos in fixes:struct.pack_into("<i",code,pos,end-pos-4)
+    data[0x200:0x200+len(code)]=code
+    for off,value in [(0x900,b"/dev/null\0"),(0x920,b"/dev/zero\0"),
+                      (0x940,b"/proc/self/status\0"),(0x980,b"L11_VIRTUAL_OK\n")]:
+        data[off:off+len(value)]=value
+    return data
+(out/"pie-linux-virtual").write_bytes(linux_virtual_fixture())

@@ -1476,6 +1476,7 @@ fn sys_write_plazo(
     let console = super::with_current(|p| p.console);
     let cuota = cuota_actual();
     with_fd(fd, |f| match f {
+        Fd::Virtual{kind,acc,..} if *kind!=3 && *acc!=0=>Ok(len),
         Fd::Tty => {
             console.write_bytes(&data);
             Ok(len)
@@ -1679,6 +1680,18 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         );
     }
     with_fd(fd, |f| match f {
+        Fd::Virtual{kind,acc,data,pos}=>{
+            if *acc==1{return Err(-abi::EBADF)}
+            match *kind {
+                1=>Ok(0),
+                2=>{dst.as_mut_slice().fill(0);dst.flush()?;Ok(len)},
+                3=>{let mut cursor=pos.lock();let n=dst.len().min(data.len().saturating_sub(*cursor));
+                    if n==0{return Ok(0)}
+                    dst.as_mut_slice()[..n].copy_from_slice(&data[*cursor..*cursor+n]);
+                    dst.flush()?;*cursor+=n;Ok(n as u64)},
+                _=>Err(-abi::EBADF),
+            }
+        }
         Fd::File { inode, pos } => {
             // Se lee de la caché, no de una copia del descriptor: por eso un
             // lector abierto antes ve lo que escribe otro (N-001).
@@ -3587,6 +3600,18 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     if len == 0 {
         return Err(-abi::EINVAL);
     }
+    // Do not change the legacy native openat compatibility bridge.
+    if super::with_current(|p|p.space.as_ref().is_some_and(|sp|sp.is_linux_abi())){
+        let name=user_str(path_ptr,len)?;
+        if let Some((kind,data))=linux_virtual_spec(&name){
+            let acc=(flags&3) as u8;
+            if acc==3 || flags & !(3|0x800|0x8000)!=0{return Err(-abi::EINVAL)}
+            if kind==3 && acc!=0{return Err(-abi::EACCES)}
+            return super::with_current(|p|alloc_fd(p,Fd::Virtual{
+                kind,acc,data:data.into(),pos:alloc::sync::Arc::new(spin::Mutex::new(0)),
+            }))
+        }
+    }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
     let mut soso = 0u64;
@@ -4568,6 +4593,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
 
 fn clone_fd(f: &Fd) -> Fd {
     match f {
+        Fd::Virtual{kind,acc,data,pos}=>Fd::Virtual{kind:*kind,acc:*acc,data:data.clone(),pos:pos.clone()},
         Fd::File { inode, pos } => {
             // El hijo comparte el contenido con el padre: una referencia más,
             // no una copia. Antes se clonaba el `Vec` entero y los dos
@@ -5260,6 +5286,8 @@ fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8,nlink:u32)->[u8;144]{
     out
 }
 fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
+    let name=user_str(path,user_cstr_len(path)?)?;
+    if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
     let real=resolver_visible(&resolve_user_path(path,user_cstr_len(path)?)?)?;
     let (ino,st)=with_vfs(||{
         let ino=crate::vfs::resolve(&real)?;
@@ -5269,6 +5297,7 @@ fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
 }
 fn linux_fstat(fd:u64,out:u64)->Result<u64,i64>{
     let bytes=with_fd(fd,|slot|{
+        if let Fd::Virtual{kind,data,..}=slot{return Ok(linux_virtual_stat(*kind,data.len()))}
         let ino=inodo_de(slot).ok_or(-abi::EBADF)?;
         let st=with_vfs(||crate::vfs::stat_inode(ino))?;
         let size=super::fcache::largo(ino).map(|n|n as u64).unwrap_or(st.size.get());
@@ -5327,6 +5356,8 @@ fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
     Ok(n as u64)
 }
 fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
+    let name=user_str(path,user_cstr_len(path)?)?;
+    if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
     let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
@@ -5513,4 +5544,32 @@ fn linux_sigaction(sig:u64,act:u64,old:u64,size:u64)->Result<u64,i64>{
         linux_copyout(old,&bytes)?;
     }
     Ok(0)
+}
+
+// First virtual Linux files. Exact absolute names only; never traverse host
+// /proc or /dev and never expose another process's namespace.
+fn linux_virtual_spec(path:&str)->Option<(u8,Vec<u8>)>{
+    match path{
+        "/dev/null"=>Some((1,Vec::new())),
+        "/dev/zero"=>Some((2,Vec::new())),
+        "/proc/self/status"=>{
+            let (name,parent)=super::with_current(|p|(p.name.clone(),p.parent));
+            let name:String=name.rsplit('/').next().unwrap_or("").chars()
+                .filter(|c|!c.is_control()).take(15).collect();
+            let pid=super::current_vista();
+            let ppid=super::pid_para_llamante(parent);
+            Some((3,alloc::format!("Name:\t{name}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n").into_bytes()))
+        }
+        _=>None,
+    }
+}
+fn linux_virtual_stat(kind:u8,_len:usize)->[u8;144]{
+    let mut bytes=linux_stat_bytes(0x7000_0000+kind as u64,0,0,abi::FT_FILE,1);
+    let mode:u32=if kind==3{0o100444}else{0o020666};
+    bytes[24..28].copy_from_slice(&mode.to_le_bytes());
+    if kind!=3{
+        let rdev:u64=0x100+if kind==1{3}else{5};
+        bytes[40..48].copy_from_slice(&rdev.to_le_bytes());
+    }
+    bytes
 }
