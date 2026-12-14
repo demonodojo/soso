@@ -1327,6 +1327,27 @@ mod tests {
     }
 
     #[test]
+    fn v12_executable_snapshot_requires_both_rights_and_checks_links() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        let owner = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        for mode in [0o400, 0o100] {
+            editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode }).unwrap();
+            assert_eq!(editor.authorized(owner, 0o077).load_executable("/alias"), Err(AuthorizationError::Denied));
+        }
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o500 }).unwrap();
+        assert_eq!(editor.authorized(owner, 0o077).load_executable("/symbolic").unwrap(), b"existing content");
+        assert_eq!(editor.authorized(other, 0o077).load_executable("/symbolic"), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(owner, 0o077).load_executable("/"), Err(AuthorizationError::Denied));
+    }
+
+    #[test]
     fn invalid_geometry_is_rejected_without_writes() {
         let mut dev = image();
         let mut block = [0; BLOCK_SIZE];

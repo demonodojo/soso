@@ -112,3 +112,16 @@ pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
 }
+
+/// Eager executable/DSO snapshot; caller supplies only kernel-derived
+/// credentials, after enforcing the host-only execution boundary.
+pub(crate) fn load_executable(path: &str, credentials: Credentials) -> Result<alloc::vec::Vec<u8>, i64> {
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        VOLUME.get().ok_or(-abi::EIO)?.lock()
+            .authorized(credentials.filesystem_identity(), 0o777)
+            .load_executable(path).map_err(errno)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+}

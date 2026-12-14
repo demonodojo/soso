@@ -195,6 +195,22 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::LIST_DIRECTORY)?;
         Ok(self.fs.read_dir(ino)?)
     }
+    /// Resolve, authorize and copy an entire executable under one borrow.
+    /// No raw inode escapes to lazy paging or the legacy VFS.
+    pub fn load_executable(&mut self, path: &str) -> Result<Vec<u8>> {
+        let ino = self.resolve(path)?;
+        let st = self.fs.stat_inode(ino)?;
+        if st.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
+        self.check(ino, Access::READ.union(Access::EXECUTE))?;
+        let size = usize::try_from(st.size.get()).map_err(|_| AuthorizationError::InvalidPath)?;
+        if size == 0 || size > 16 * 1024 * 1024 { return Err(AuthorizationError::InvalidPath); }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| FsError::NoSpace)?;
+        bytes.resize(size, 0);
+        self.fs.read_file_range(ino, 0, size, &mut bytes)?;
+        Ok(bytes)
+    }
+
     pub fn executable(&mut self, path: &str) -> Result<()> {
         let ino = self.resolve(path)?;
         if self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
