@@ -515,6 +515,7 @@ def linux_symlink_fixture(mode='scope'):
         link("/bin/cycle-b","/bin/cycle-a")
         link("/bin/cycle-a","/bin/cycle-b")
         link("/tmp","/bin/dirlink")
+        link("/tmp","/bin/rm-dirlink")
         for name in ("/bin/absolute","/bin/relative","/bin/clamped","/bin/dirlink/l6-guest"):
             opencheck(name,b"GUES")
         for name in ("/bin/hostabs","/bin/hostrel"):
