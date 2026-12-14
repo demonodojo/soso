@@ -19,6 +19,7 @@
 extern crate alloc;
 
 pub mod layout;
+pub mod migration;
 pub mod uso;
 
 mod cache;
