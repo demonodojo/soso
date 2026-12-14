@@ -1400,6 +1400,7 @@ fn v12_read() -> u8 {
     let path = "/@v12/probe";
     if sys::open("/@v12/private", abi::O_RDONLY) != -abi::EACCES
         || sys::open("/@v12/created", abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL) != -abi::EROFS
+        || sys::open(path, abi::O_RDWR) != -abi::EROFS
         || sys::open(path, abi::O_WRONLY) != -abi::EROFS
         || sys::open("/@v12/../probe", abi::O_RDONLY) >= 0 { return 1; }
     let fd = sys::open(path, abi::O_RDONLY);
@@ -1506,6 +1507,33 @@ fn v12_append() -> u8 {
     if read < 0 || sys::read(read as u64, &mut data) != 7
         || &data[..7] != b"created" || sys::close(read as u64) < 0 { return 1; }
     println!("V12_NATIVE_CREATE_OK");
+    // Positioned writes must not silently acquire append semantics.
+    let path = "/@v12/positioned";
+    let fd = sys::open(path, create);
+    if fd < 0 { return 1; }
+    let initial = b"abcdef";
+    if sys::write_all(fd as u64, initial).is_err()
+        || sys::raw4(abi::SYS_PWRITE, fd as u64, initial.as_ptr() as u64, 1, 0) >= 0
+        || sys::close(fd as u64) < 0 { return 1; }
+    if sys::open("/@v12/private", abi::O_RDWR) != -abi::EACCES { return 1; }
+    let fd = sys::open(path, abi::O_RDWR);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let patch = b"XY";
+    let pwrite = |offset| sys::raw4(abi::SYS_PWRITE, fd, patch.as_ptr() as u64, 2, offset);
+    if pwrite(2) != 2 || pwrite(7) >= 0
+        || sys::write_all(fd, b"Z").is_err()
+        || sys::read(fd, &mut data) != 5 || &data[..5] != b"bXYef"
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 4, 0, 0) != 0
+        || sys::raw4(abi::SYS_FSYNC, fd, 0, 0, 0) != 0
+        || sys::close(fd) < 0 { return 1; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 || sys::read(fd as u64, &mut data) != 4 || &data[..4] != b"ZbXY"
+        || sys::raw4(abi::SYS_PWRITE, fd as u64, patch.as_ptr() as u64, 2, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd as u64, 0, 0, 0) >= 0
+        || sys::close(fd as u64) < 0 { return 1; }
+    println!("V12_NATIVE_POSITIONED_OK");
     println!("V12_NATIVE_APPEND_OK");
     0
 }
@@ -1527,6 +1555,7 @@ fn v12_root() -> u8 {
     // No host capabilities, despite UID 0. No legacy root exists.
     if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0) != -abi::EPERM
         || sys::open("/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/probe", abi::O_RDWR) != -abi::EROFS
         || sys::open("/probe", abi::O_WRONLY | abi::O_APPEND) != -abi::EROFS { return 1; }
     let fd = sys::open("/probe", abi::O_RDONLY);
     if fd < 0 { return 1; }
