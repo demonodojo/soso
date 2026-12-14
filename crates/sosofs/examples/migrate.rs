@@ -145,6 +145,28 @@ mod tests {
         assert_eq!(std::fs::read(&src).unwrap(), before);
         assert_eq!(std::fs::read(&dst).unwrap(), after);
         assert!(verify_copy(&mut Image::open(&src).unwrap(), &mut Image::open(&dst).unwrap(), LIMIT).is_ok());
+        // Corrupt a source extent; the administration tool must never
+        // publish the invalid copy at the requested destination.
+        let mut fs = Sosofs::mount(FileBlockDevice::open(&src).unwrap()).unwrap();
+        let ino = fs.resolve("/hello").unwrap();
+        let (min, max) = sosofs::layout::Key::range(ino, sosofs::layout::KIND_EXTENT);
+        let mut items = Vec::new();
+        fs.scan_range(min, max, &mut items).unwrap();
+        use zerocopy::FromBytes;
+        let (extent, _) = sosofs::layout::ExtentItem::read_from_prefix(&items[0].1[..]).unwrap();
+        let mut dev = fs.into_device();
+        let mut block = [0; BLOCK_SIZE];
+        let b = extent.start_block.get();
+        dev.read_block(b, &mut block).unwrap();
+        block[0] ^= 1;
+        dev.write_block(b, &block).unwrap();
+        dev.flush().unwrap();
+        drop(dev);
+        let damaged = std::fs::read(&src).unwrap();
+        let rejected = dir.join("rejected.img");
+        assert!(copy(&src, &rejected).is_err());
+        assert!(!rejected.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), damaged);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
