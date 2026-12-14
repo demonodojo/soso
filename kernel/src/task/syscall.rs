@@ -5247,11 +5247,18 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         24 => sys_sched_yield(f),
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
-        39 | 186 => Ok(super::current_vista()),
+        39 => Ok(super::linux_group_identity().0),
+        186 => Ok(super::current_vista()),
         56 if a==17 && b==0 && c==0 && d==0 && e==0 => linux_fork(f),
+        56 => linux_clone_thread(f,a,b,c,d,e),
         57 => linux_fork(f),
         59 => linux_execve(a,b,c),
-        60 => super::exit_current(a as u8),
+        60 => {
+            if super::with_current(|p|p.is_thread){super::exit_current(a as u8)}
+            // Keep the leader alive as the group identity until group teardown.
+            // Independent leader exit while sibling threads continue is pending.
+            super::exit_group(a as u8)
+        },
         61 => linux_wait4(f,a as i64,b,c,d),
         62 if (a as i64)>0 && a<=i32::MAX as u64 => sys_kill(a as i64,b).map(|_|0),
         74 => sys_fsync(a),
@@ -5268,12 +5275,17 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
         102 | 104 | 107 | 108 => Ok(0), // single-user root identity
-        110 => {let parent=super::with_current(|p|p.parent);Ok(super::pid_para_llamante(parent))},
+        110 => Ok(super::linux_group_identity().1),
         127 if b==8 => {let pending=super::with_current(|p|p.senales.pendientes & p.senales.mascara);linux_copyout(a,&(pending>>1).to_le_bytes())},
         158 if a==0x1002 => sys_set_tls(b),
         158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
         202 => sys_linux_futex(f,a,b,c,d),
         217 => linux_getdents64(a,b,c),
+        218 => {
+            if a!=0 && (a%4!=0 || !user_range_ok(a,4,true)){return Err(-abi::EFAULT)}
+            super::with_current(|p|p.join_uaddr=a);
+            Ok(super::current_vista())
+        },
         228 => sys_clock_gettime(a,b),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
@@ -5778,4 +5790,30 @@ fn linux_getdents64(fd:u64,buf:u64,len:u64)->Result<u64,i64>{
     })?;
     dst.flush()?;
     Ok(n)
+}
+
+fn linux_clone_thread(f:&SyscallFrame,flags:u64,stack:u64,parent_tid:u64,child_tid:u64,tls:u64)->Result<u64,i64>{
+    const REQUIRED:u64=0x100|0x400|0x800|0x10000; // VM, FILES, SIGHAND, THREAD
+    const SETTLS:u64=0x80000;
+    const PARENT_SETTID:u64=0x100000;
+    const CHILD_CLEARTID:u64=0x200000;
+    const CHILD_SETTID:u64=0x1000000;
+    if flags&REQUIRED!=REQUIRED || flags&!(REQUIRED|SETTLS|PARENT_SETTID|CHILD_CLEARTID|CHILD_SETTID)!=0{
+        return Err(-abi::ENOSYS)
+    }
+    if stack<4096 || stack>=USER_MAX || stack%16!=0 || !user_range_ok(stack-16,16,true){
+        return Err(-abi::EFAULT)
+    }
+    if flags&SETTLS!=0 && tls>=USER_MAX{return Err(-abi::EINVAL)}
+    let ptid=if flags&PARENT_SETTID!=0{parent_tid}else{0};
+    let ctid=if flags&CHILD_SETTID!=0{child_tid}else{0};
+    let clear=if flags&CHILD_CLEARTID!=0{child_tid}else{0};
+    if flags&PARENT_SETTID!=0 && ptid==0 || flags&(CHILD_SETTID|CHILD_CLEARTID)!=0 && child_tid==0{
+        return Err(-abi::EFAULT)
+    }
+    for ptr in [ptid,ctid,clear]{
+        if ptr!=0 && (ptr%4!=0 || !user_range_ok(ptr,4,true)){return Err(-abi::EFAULT)}
+    }
+    let mut ctx=ctx_from_frame(f);ctx.rsp=stack;ctx.rax=0;
+    super::linux_clone_thread(ctx,(flags&SETTLS!=0).then_some(tls),ptid,ctid,clear)
 }

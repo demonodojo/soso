@@ -2430,11 +2430,17 @@ pub fn exit_current(code: u8) -> ! {
         // el teclado en exclusiva para un proceso muerto, sin salida posible.
         crate::drivers::fb::release_owner_if(pid);
         if is_thread {
+            let linux=procs[idx].space.as_ref().is_some_and(|sp|sp.is_linux_abi());
+            // Clear a Linux TID while the page tables are protected by PROCS.
+            let cleared=linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
+                sp.range_ok(join_uaddr,4,true) && sp.write(join_uaddr,&0u32.to_le_bytes()).is_some());
             syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
-            if join_uaddr != 0 {
+            if cleared {
+                if let Some(pml4)=join_pml4{futex::wake(pml4,join_uaddr,1);}
+            } else if !linux && join_uaddr != 0 {
                 if let Some(ref sp) = space {
                     let one = 1u32.to_le_bytes();
                     let _ = sp.write(join_uaddr, &one);
@@ -3751,6 +3757,53 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
         is_thread:false,join_uaddr:0,espera:Vec::new(),
     };
     let result=if p.contenedor==0{pid}else{vista};
+    procs.push(child);drop(procs);
+    crate::arch::apic::kick_idle_cpus();
+    Ok(result)
+}
+
+ // Thread group identity is the leader's visible PID, not the current TID.
+pub(crate) fn linux_group_identity()->(u64,u64){
+    let me=current_pid();
+    let procs=PROCS.lock();
+    let p=procs.iter().find(|p|p.pid==me).expect("linux group");
+    let id=p.space.as_ref().map(|s|s.id());
+    let leader=procs.iter().find(|q|!q.is_thread && id.is_some() && q.space.as_ref().map(|s|s.id())==id).unwrap_or(p);
+    (vista_de_pid(&procs,p.contenedor,leader.pid),vista_de_pid(&procs,p.contenedor,leader.parent))
+}
+
+pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,clear:u64)->Result<u64,i64>{
+    use soso_abi as abi;
+    let me=current_pid();
+    let mut procs=PROCS.lock();
+    let p=procs.iter().find(|p|p.pid==me).ok_or(-abi::ESRCH)?;
+    let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+    if !space.is_linux_abi() || space.has_elf_tls() || p.kill_pending || !p.senales.linux_frames.is_empty(){return Err(-abi::EBUSY)}
+    let leader=procs.iter().find(|q|!q.is_thread && q.space.as_ref().is_some_and(|s|s.id()==space.id())).ok_or(-abi::ESRCH)?;
+    let tid=NEXT_PID.fetch_add(1,Ordering::Relaxed);
+    let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
+    let result=if p.contenedor==0{tid}else{vista};
+    if result>i32::MAX as u64{return Err(-abi::EAGAIN)}
+    for ptr in [ptid,ctid,clear]{
+        if ptr!=0 && !space.range_ok(ptr,4,true){return Err(-abi::EFAULT)}
+    }
+    let bytes=(result as u32).to_le_bytes();
+    if ptid!=0{space.write(ptid,&bytes).ok_or(-abi::EFAULT)?;}
+    if ctid!=0{space.write(ctid,&bytes).ok_or(-abi::EFAULT)?;}
+    let mut fpu=crate::arch::fpu::FpuArea::inicial();
+    unsafe{crate::arch::fpu::save(&mut fpu)};
+    let child=Process{
+        pid:tid,parent:leader.pid,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space.clone()),
+        fds:p.fds.compartir(),brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
+        capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
+        mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
+        ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
+        vida_red:p.vida_red.clone(),red_propia:p.red_propia,publicados:p.publicados.clone(),
+        publicados_udp:p.publicados_udp.clone(),presupuesto_cpu:p.presupuesto_cpu,fpu,
+        kill_pending:false,kill_code:255,kill_orphan:false,sigint_pendiente:false,
+        senales:p.senales.para_hilo(),pgid:p.pgid,sid:p.sid,tls_base:tls.unwrap_or(p.tls_base),
+        env:p.env.clone(),is_thread:true,join_uaddr:clear,espera:Vec::new(),
+    };
     procs.push(child);drop(procs);
     crate::arch::apic::kick_idle_cpus();
     Ok(result)
