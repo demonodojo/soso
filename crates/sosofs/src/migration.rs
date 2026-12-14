@@ -484,6 +484,54 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     Ok(report)
 }
 
+
+/// Restore the original generation after an interrupted offline migration.
+/// The backup must be independently stored and immutable. Never use after a
+/// v12 filesystem has been mounted writable or modified by another tool.
+/// Every originally allocated block must match before either header changes.
+/// Free blocks may retain staged data; they are free again under legacy v11.
+pub(crate) fn recover_in_place<B: BlockDevice, T: BlockDevice>(
+    backup: &mut B, target: &mut T, limit: usize,
+) -> Result<(), FsError> {
+    let source = preflight(backup)?;
+    if backup.block_count() != target.block_count() { return Err(FsError::Corrupt); }
+    let mut headers = [[0; BLOCK_SIZE]; 2];
+    for slot in 0..2 { uncached(backup, slot, &mut headers[slot as usize])?; }
+    let latest = latest_legacy_slot(&headers)?;
+    let mut original = Sosofs::mount(ReadOnly(&mut *backup))?;
+    inode_payloads(&mut original, limit)?;
+    let frozen = original.frozen.clone();
+    let old = original.sb;
+    drop(original);
+    let bitmap_end = old.bitmap_start.get() + u64::from(old.bitmap_blocks.get());
+    let mut a = [0; BLOCK_SIZE];
+    let mut b = [0; BLOCK_SIZE];
+    for block in 2..source.blocks {
+        if frozen[(block / 8) as usize] & (1 << (block % 8)) == 0
+            && !(block >= old.bitmap_start.get() && block < bitmap_end) { continue; }
+        uncached(backup, block, &mut a)?;
+        uncached(target, block, &mut b)?;
+        if a != b { return Err(FsError::Corrupt); }
+    }
+    // The operator must identify the target; do not overwrite an unrelated
+    // valid legacy generation, or an unsupported format marker.
+    for slot in 0..2 {
+        uncached(target, slot, &mut a)?;
+        if let Some(sb) = Superblock::parse(&a) {
+            if a != headers[slot as usize] && a != headers[latest]
+                || sb.generation.get() > source.generation { return Err(FsError::Corrupt); }
+        } else if matches!(format_marker(&a), FormatMarker::Legacy10 | FormatMarker::UnknownSosofs) {
+            return Err(FsError::Corrupt);
+        }
+    }
+    // Restore the newest valid header first. The legacy kernel must never
+    // see only a stale valid generation, including during recovery itself.
+    durable_write(target, latest as u64, &headers[latest])?;
+    durable_write(target, (1 - latest) as u64, &headers[1 - latest])?;
+    if preflight(target)?.generation != source.generation { return Err(FsError::Corrupt); }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -776,6 +824,65 @@ mod tests {
             assert_eq!(&target.data()[start..start + BLOCK_SIZE], &before[start..start + BLOCK_SIZE]);
         }
         assert!(Sosofs::mount(target).is_err());
+    }
+
+    #[test]
+    fn in_place_every_write_and_flush_cut_can_restore_original_generation() {
+        let mut backup = image();
+        let before = backup.data().to_vec();
+        let generation = preflight(&mut backup).unwrap().generation;
+        let mut complete = CrashDisk { durable: backup.clone(),
+            pending: alloc::collections::BTreeMap::new(), ops: 0, cut: usize::MAX, torn: false };
+        stage_in_place(&mut backup, &mut complete, 128, policy).unwrap();
+        for torn in [false, true] {
+            for cut in 0..complete.ops {
+                let mut disk = CrashDisk { durable: backup.clone(),
+                    pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn };
+                assert!(stage_in_place(&mut backup, &mut disk, 128, policy).is_err(), "cut {cut}");
+                assert_eq!(backup.data(), before.as_slice());
+                let mut recovered = disk.durable;
+                let mut valid = alloc::vec::Vec::new();
+                for slot in 0..2 {
+                    let mut block = [0; BLOCK_SIZE];
+                    recovered.read_block(slot, &mut block).unwrap();
+                    if let Some(sb) = Superblock::parse(&block) { valid.push(sb.generation.get()); }
+                }
+                // A pre-migration kernel either sees the most recent legacy
+                // generation or cannot mount; it never falls back to stale data.
+                if let Some(max) = valid.into_iter().max() { assert_eq!(max, generation); }
+                recover_in_place(&mut backup, &mut recovered, 128).unwrap();
+                recover_in_place(&mut backup, &mut recovered, 128).unwrap();
+                let mut fs = Sosofs::mount(recovered).unwrap();
+                assert_eq!(fs.generation(), generation);
+                let ino = fs.resolve("/original").unwrap();
+                assert_eq!(fs.resolve("/alias").unwrap(), ino);
+                assert_eq!(fs.stat_inode(ino).unwrap().nlink(), 2);
+                assert_eq!(fs.read_file(ino).unwrap(), b"existing content");
+            }
+        }
+        // Interrupted rollback is itself repeatable.
+        for cut in 0..4 {
+            let mut disk = CrashDisk { durable: complete.durable.clone(),
+                pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn: true };
+            assert!(recover_in_place(&mut backup, &mut disk, 128).is_err());
+            let mut restored = disk.durable;
+            recover_in_place(&mut backup, &mut restored, 128).unwrap();
+            assert_eq!(preflight(&mut restored).unwrap().generation, generation);
+        }
+        assert_eq!(backup.data(), before.as_slice());
+    }
+
+    #[test]
+    fn recovery_refuses_damaged_original_allocated_blocks() {
+        let mut backup = image();
+        let mut target = backup.clone();
+        stage_in_place(&mut backup, &mut target, 128, policy).unwrap();
+        let fs = Sosofs::mount(backup.clone()).unwrap();
+        let b = fs.bitmap_start() as usize * BLOCK_SIZE;
+        target.data_mut()[b] ^= 1;
+        let before = target.data().to_vec();
+        assert_eq!(recover_in_place(&mut backup, &mut target, 128), Err(FsError::Corrupt));
+        assert_eq!(target.data(), before.as_slice());
     }
 
     #[test]
