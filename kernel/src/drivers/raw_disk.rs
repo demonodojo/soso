@@ -212,10 +212,22 @@ fn gpt_part2_flags(id: RawId, entry_lba: u64) -> u32 {
         return 0;
     }
     let first = u64::from_le_bytes(ent[32..40].try_into().unwrap_or([0; 8]));
-    if read_sector(id, first, &mut sec).is_err() {
-        return 0;
+    let last = u64::from_le_bytes(ent[40..48].try_into().unwrap_or([0; 8]));
+    let Some(second) = first.checked_add((block_dev::BLOCK_SIZE / SECTOR) as u64) else {
+        return DISK_FLAG_READONLY;
+    };
+    if second > last || read_sector(id, first, &mut sec).is_err() {
+        return DISK_FLAG_READONLY;
     }
-    if sosofs::layout::looks_like_sosofs(&sec) {
+    let legacy = sosofs::layout::looks_like_sosofs(&sec);
+    if sosofs::layout::protects_against_reinitialization(&sec) {
+        return DISK_FLAG_READONLY;
+    }
+    if read_sector(id, second, &mut sec).is_err()
+        || sosofs::layout::protects_against_reinitialization(&sec) {
+        return DISK_FLAG_READONLY;
+    }
+    if legacy {
         DISK_FLAG_SOSO
     } else {
         0
@@ -241,7 +253,7 @@ pub fn write(id: u32, lba: u64, buf: &[u8]) -> Result<(), i64> {
     if is_boot(id) {
         return Err(-soso_abi::EBUSY);
     }
-    if !writable(id) {
+    if !writable(id) || probe_content(id) & DISK_FLAG_READONLY != 0 {
         return Err(-soso_abi::EROFS);
     }
     for (i, part) in buf.chunks(MAX_XFER).enumerate() {

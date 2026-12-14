@@ -245,6 +245,26 @@ mod file_dev {
             Ok(Self { file, blocks })
         }
 
+        /// Check an opened regular image before truncating the same handle.
+        /// Use for format-aware mkfs tools; the check must not mutate the file.
+        pub fn create_checked(
+            path: &Path, blocks: u64,
+            check: impl FnOnce(&mut File) -> std::io::Result<()>,
+        ) -> std::io::Result<Self> {
+            let mut file = OpenOptions::new().read(true).write(true).create(true)
+                .truncate(false).open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular image file"));
+            }
+            file.try_lock().map_err(|e| std::io::Error::other(format!("image lock: {e:?}")))?;
+            check(&mut file)?;
+            let bytes = blocks.checked_mul(BLOCK_SIZE as u64)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "image too large"))?;
+            file.set_len(0)?;
+            file.set_len(bytes)?;
+            Ok(Self { file, blocks })
+        }
+
         pub fn open(path: &Path) -> std::io::Result<Self> {
             let file = OpenOptions::new().read(true).write(true).open(path)?;
             let blocks = file.metadata()?.len() / BLOCK_SIZE as u64;
