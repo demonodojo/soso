@@ -414,6 +414,7 @@ pub fn load_lazy(
                 exec: ph.flags().is_execute(),
                 sin_acceso: false,
                 shm_id: 0,
+                v12_snapshot: false,
             });
         });
         let mut page = (vaddr + filesz).next_multiple_of(4096);
