@@ -76,7 +76,13 @@ fn main(args: &[String]) -> u8 {
         "seguridad-fuzz" => seguridad_fuzz(),
         "seguridad-integral-a" => seguridad_integral_a(),
         "seguridad-integral-b" => seguridad_integral_b(args.get(1)),
-        "seguridad-log-hijo" => if sys::raw4(abi::SYS_WRITE, 3, 0, 0, 0) == -abi::EPERM { 7 } else { 1 },
+        "seguridad-log-hijo" => {
+            let denied = sys::raw4(abi::SYS_WRITE, 3, 0, 0, 0) == -abi::EPERM
+                && sys::raw4(abi::SYS_DUP, 3, 0, 0, 0) == -abi::EPERM
+                && sys::raw4(abi::SYS_DUP2, 3, 1, 0, 0) == -abi::EPERM
+                && sys::raw4(abi::SYS_DUP2, 3, 3, 0, 0) == -abi::EPERM;
+            if denied { 7 } else { 1 }
+        },
         "seguridad-cuota-hijo" => if sys::sbrk(16 * 1024 * 1024) == -abi::ENOMEM { 7 } else { 1 },
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
