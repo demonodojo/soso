@@ -1522,6 +1522,14 @@ fn sys_write_plazo(
     len: u64,
     plazo_ms: Option<u64>,
 ) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let data = user_slice(buf, len.min(4096))?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+        });
+    }
     // Escritura corta por encima del techo, igual que `sys_read`.
     let len = len.min(MAX_SYSCALL_BUF);
     let pipe_id = with_fd(fd, |slot| {

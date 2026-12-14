@@ -6777,4 +6777,40 @@ pub fn run_sosofs_v12_boot() {
         assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
     }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
+
+    // Explicit write-test build, on a separate disposable copy only.
+    let write_image = dir.join("write-test.img");
+    std::fs::copy(&target, &write_image).unwrap();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-write"]);
+    let serial = dir.join("native-append.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-append.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=data0,file={}", data.display())])
+        .args(["-device", "virtio-blk-pci,drive=data0"])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", write_image.display())])
+        .args(["-device", "virtio-blk-pci,drive=v12"]);
+    super::apply_qemu_nic_with_ports(&mut qemu, 2247, 7787, Some("52:54:00:12:34:47"), None);
+    qemu.args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch native v12 append QEMU"));
+    esperar_en_fichero(&serial, "V12_SECONDARY_TEST_WRITE", Duration::from_secs(240))
+        .expect("test write volume not mounted");
+    esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).unwrap();
+    let output = ssh_guion(&root.join("target/soso_test_key"), 2247,
+        "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
+    drop(guest);
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
+    // Independently reopen the device after stopping the VM, checking both
+    // file bytes and preserved ownership, not merely a guest cache.
+    let dev = FileBlockDevice::open(&write_image).unwrap();
+    let mut editor = sosofs::migration::OfflineV12::open(dev, 4096).unwrap();
+    let ino = editor.fs().resolve("/probe").unwrap();
+    assert_eq!(editor.fs().read_file(ino).unwrap(), b"v12 probe appended");
+    assert_eq!(editor.fs().inode_permissions(ino).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o755 });
+    assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 }
