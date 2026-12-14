@@ -490,13 +490,36 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Trusted offline metadata editor. Kernel access control must precede
     /// any future userspace exposure.
     pub(crate) fn set_permissions_offline(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
+        let r = self.set_permissions_inner(ino, perms);
+        self.finish(r)
+    }
+
+    fn set_permissions_inner(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
         let key = Key::inode(ino);
         let (_, mut payload) = self.find_first(key, key, &mut |_| true)?.ok_or(FsError::NotFound)?;
         if InodePermissions::decode(&payload).is_none() || !perms.encode(&mut payload) {
             return Err(FsError::Corrupt);
         }
-        let r = self.tree_insert_raw(key, &payload);
+        self.tree_insert_raw(key, &payload)
+    }
+
+    /// The caller holds the exclusive filesystem borrow and has checked the
+    /// parent's permissions. Publish creation and ownership in one commit.
+    pub(crate) fn create_owned(&mut self, dir: u64, name: &str, data: &[u8],
+        mtime: u64, perms: InodePermissions, directory: bool) -> Result<u64, FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        match self.lookup(dir, name) {
+            Err(FsError::NotFound) => {},
+            Ok(_) => return Err(FsError::Exists),
+            Err(e) => return Err(e),
+        }
+        let r = (|| {
+            let ino = if directory { self.mkdir_inner(dir, name, mtime)? }
+                else { self.create_file_inner(dir, name, data, mtime, FT_FILE)? };
+            self.set_permissions_inner(ino, perms)?;
+            Ok(ino)
+        })();
         self.finish(r)
     }
 
