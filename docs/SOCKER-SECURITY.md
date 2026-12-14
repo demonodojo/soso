@@ -68,3 +68,15 @@ registry instead of acquiring PROCS under NET. IPv4 literal parsing requires
 four components. QEMU regression exercises two live IP aliases and an allowed
 own-address bind. Default egress policy, shared network exposure, descriptor
 transfer, connection teardown and private-network stress remain pending.
+
+## SEC8a — aggregate resource admission
+
+Count resident user pages across distinct address spaces in a container,
+plus conservative SHM reservation charges. Check growth, page faults,
+new images, fork and exec under PROCS. Bound tasks to 64 per container,
+including threads and zombies; carry remaining CPU budget to new tasks and
+remove the scheduler fallback that ignored exhausted budgets. QEMU test
+checks that two descendants cannot independently consume the same memory
+budget. Lazy reservations, transient loader allocations, kernel heap,
+page-table overhead, disk quotas, SMP CPU overshoot and default limits are
+not yet a complete resource isolation contract.

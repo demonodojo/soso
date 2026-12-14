@@ -1275,12 +1275,35 @@ pub fn current_vista() -> u64 {
 /// ¿Cabén `extra` páginas más en el espacio de `p` sin pasar el tope de
 /// memoria de su contenedor? Tope 0 = sin límite. El contador es el del
 /// espacio (`AddrSpace::paginas`), compartido por los hilos del proceso.
-pub(crate) fn cabe_memoria(p: &Process, extra: u64) -> bool {
-    if p.mem_tope_paginas == 0 {
-        return true;
+// Limit all tasks, including threads and unreaped zombies, in a container.
+const CONTAINER_TASK_MAX: usize = 64;
+
+fn container_task_room(procs: &[Process], cont: u64) -> bool {
+    cont == 0 || procs.iter().filter(|p| p.contenedor == cont).count() < CONTAINER_TASK_MAX
+}
+
+// Called with PROCS held. Count each shared address space once; reserved
+// SHM frames are conservatively charged in addition to mapped user pages.
+fn memoria_disponible(procs: &[Process], cont: u64, limit: u64, excluir: Option<u64>) -> u64 {
+    if limit == 0 { return u64::MAX; }
+    let mut used = shm::reserved_pages(cont);
+    for (i, p) in procs.iter().enumerate() {
+        if p.contenedor != cont { continue; }
+        let Some(space) = p.space.as_ref() else { continue; };
+        let id = space.id();
+        if Some(id) == excluir || procs[..i].iter().any(|q| q.contenedor == cont
+            && q.space.as_ref().is_some_and(|s| s.id() == id)) { continue; }
+        used = used.saturating_add(space.paginas());
     }
-    let actuales = p.space.as_ref().map(|s| s.paginas()).unwrap_or(0);
-    actuales.saturating_add(extra) <= p.mem_tope_paginas
+    limit.saturating_sub(used)
+}
+
+pub(crate) fn with_current_memoria<R>(f: impl FnOnce(&mut Process, u64) -> R) -> R {
+    let pid = current_pid();
+    let mut procs = PROCS.lock();
+    let i = procs.iter().position(|p| p.pid == pid).expect("sin proceso actual");
+    let available = memoria_disponible(&procs, procs[i].contenedor, procs[i].mem_tope_paginas, None);
+    f(&mut procs[i], available)
 }
 
 /// (cuota, raíz de escritura) del proceso actual para la cuota de disco C4,
@@ -1474,13 +1497,13 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
     if current_pid() == 0 {
         return false;
     }
-    with_current(|p| {
+    with_current_memoria(|p, available| {
         let space = p.space.as_ref().unwrap().clone();
         // Crecimiento de la pila principal: debajo de los 64 KiB iniciales.
         // Tope C1: una página más, o el proceso muere donde está (el fault
         // no tiene errno que devolver); los mapeos explícitos sí dan ENOMEM.
         if addr < STACK_TOP - STACK_SIZE && addr >= STACK_TOP - STACK_MAX {
-            if !cabe_memoria(p, 1) {
+            if available < 1 {
                 mmap_fault_fail(addr, is_write, "tope de memoria (pila)");
                 return false;
             }
@@ -1562,7 +1585,7 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
         // Tope C1 antes de traer nada: el camino huge cuenta 512 (una página
         // de 2 MiB son 512 de 4 KiB en el contador) y el de racimo, las que
         // falten; si no cabe la página de 4 KiB, no cabe ninguno.
-        if !cabe_memoria(p, 1) {
+        if available < 1 {
             mmap_fault_fail(addr, is_write, "tope de memoria (mmap)");
             return false;
         }
@@ -1593,7 +1616,7 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
             && off_2m % HUGE == 0
             && off_2m + HUGE <= region.file_len
             && !space.is_mapped(va_2m);
-        if huge_ok {
+        if huge_ok && available >= 512 {
             if !region.writable && region.inode != 0 {
                 let _ = crate::mm::reclaim::ensure_free_frames(512);
             }
@@ -1640,7 +1663,7 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
         // 2 MiB: con el modelo `tiny` (2,3 MiB repartidos en tensores de
         // decenas de KiB) el camino huge no entra NUNCA, y la carga en frío
         // eran 577 faltas de 4 KiB, cada una con su viaje al disco.
-        if region.inode != 0 && !region.writable && racimo(&space, &region, addr) {
+        if available >= RACIMO / 4096 && region.inode != 0 && !region.writable && racimo(&space, &region, addr) {
             return true;
         }
 
@@ -2142,6 +2165,15 @@ pub fn spawn_console_io_cwd(
         && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
         return Err(-abi::ESRCH);
     }
+    if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
+    if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
+        return Err(-abi::ENOMEM);
+    }
+    recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
+    let presupuesto_cpu = if contenedor != 0 && !nueva_raiz {
+        procs.iter().find(|p| p.contenedor == contenedor).map(|p| p.presupuesto_cpu)
+            .unwrap_or(presupuesto_cpu)
+    } else { presupuesto_cpu };
     // El ELF puede haber tardado en cargarse. Asigna la vista bajo el
     // mismo cerrojo que la inserción para no repetirla entre dos exec.
     let pid_vista = if !nueva_raiz && contenedor != 0 {
@@ -2293,7 +2325,6 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.senales.para_hilo(),
         ))
     })?;
-    let tls_base = space.new_thread_tls(tls_base).ok_or(-abi::ENOMEM)?;
     let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     // ABI SysV: en la entrada de una función (como tras un `call`)
     // `rsp % 16 == 8`. El iretq no hace `call`, así que dejamos la pila
@@ -2309,6 +2340,15 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     // Un solo candado: la vista se calcula contra la tabla ya cogida.
     {
         let mut procs = PROCS.lock();
+        if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
+        // Native TLS layout has a bounded maximum (1 MiB plus TCB page).
+        if space.has_elf_tls() && memoria_disponible(&procs, contenedor, mem_tope, None) < 257 {
+            return Err(-abi::ENOMEM);
+        }
+        let tls_base = space.new_thread_tls(tls_base).ok_or(-abi::ENOMEM)?;
+        recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
+        let presupuesto = procs.iter().find(|p| p.pid == parent)
+            .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);
         let vista = siguiente_vista_en(&procs, contenedor, pid_vista);
         procs.push(Process {
             pid: tid,
@@ -3038,9 +3078,8 @@ extern "C" fn schedule_inner() -> ! {
         }
 
         // Round-robin desde el último elegido. Un contenedor que agotó su
-        // cuota en esta ventana no se elige; si sólo quedan esos, se corre
-        // al primero que haya (nunca dormir con trabajo: la ventana se
-        // recarga sola en <=1 s y bloquear del todo simularía un cuelgue).
+        // cuota en esta ventana no se elige, aunque no haya otro runnable.
+        // El temporizador despierta al scheduler para recargar la ventana.
         let n = procs.len();
         let start = RR_NEXT.load(Ordering::Relaxed) % n;
         let elegible = |p: &Process| {
@@ -3050,12 +3089,7 @@ extern "C" fn schedule_inner() -> ! {
         };
         let pick = (0..n)
             .map(|i| (start + i) % n)
-            .find(|&i| elegible(&procs[i]))
-            .or_else(|| {
-                (0..n)
-                    .map(|i| (start + i) % n)
-                    .find(|&i| procs[i].state == State::Runnable && !procs[i].senales.detenido)
-            });
+            .find(|&i| elegible(&procs[i]));
         match pick {
             Some(i) => {
                 RR_NEXT.store((i + 1) % n, Ordering::Relaxed);
@@ -3719,6 +3753,11 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
         x86_64::instructions::interrupts::enable();
         return Err(-abi::EBUSY)
     }
+    if space.paginas()>memoria_disponible(&procs,procs[idx].contenedor,limit,Some(old_id)){
+        drop(procs);
+        x86_64::instructions::interrupts::enable();
+        return Err(-abi::ENOMEM)
+    }
     let p=&mut procs[idx];
     addrspace::activate_kernel();
     let old=p.space.replace(space);
@@ -3758,8 +3797,11 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     if p.fds.iter().flatten().any(|f|!matches!(f,Fd::Tty|Fd::Log|Fd::PipeRead(_)|Fd::PipeWrite(_)|Fd::Virtual{..})){
         return Err(-abi::ENOSYS)
     }
+    if !container_task_room(&procs,p.contenedor){return Err(-abi::EAGAIN)}
+    let available=memoria_disponible(&procs,p.contenedor,p.mem_tope_paginas,None);
+    if parent_space.paginas()>available{return Err(-abi::ENOMEM)}
     let space=parent_space.fork_linux_private().ok_or(-abi::ENOMEM)?;
-    if p.mem_tope_paginas!=0 && space.paginas()>p.mem_tope_paginas{return Err(-abi::ENOMEM)}
+    if space.paginas()>available{return Err(-abi::ENOMEM)}
     let pid=NEXT_PID.fetch_add(1,Ordering::Relaxed);
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
     let fds=TablaFds::nueva(p.fds.iter().map(|f|f.as_ref().map(syscall::clone_fd)).collect());
@@ -3800,6 +3842,7 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     let p=procs.iter().find(|p|p.pid==me).ok_or(-abi::ESRCH)?;
     let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
     if !space.is_linux_abi() || space.has_elf_tls() || p.kill_pending || !p.senales.linux_frames.is_empty(){return Err(-abi::EBUSY)}
+    if !container_task_room(&procs,p.contenedor){return Err(-abi::EAGAIN)}
     let leader=procs.iter().find(|q|!q.is_thread && q.space.as_ref().is_some_and(|s|s.id()==space.id())).ok_or(-abi::ESRCH)?;
     let tid=NEXT_PID.fetch_add(1,Ordering::Relaxed);
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);

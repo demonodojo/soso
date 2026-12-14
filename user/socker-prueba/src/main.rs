@@ -71,6 +71,8 @@ fn main(args: &[String]) -> u8 {
         "seguridad-procesos" => seguridad_procesos(),
         "seguridad-shm" => seguridad_shm(),
         "seguridad-red" => seguridad_red(args.get(1)),
+        "seguridad-cuota" => seguridad_cuota(),
+        "seguridad-cuota-hijo" => if sys::sbrk(16 * 1024 * 1024) == -abi::ENOMEM { 7 } else { 1 },
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -1192,5 +1194,17 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     if r < 0 { println!("SEC_RED_FALLO own={r}"); return 1; }
     let _ = sys::close(r as u64);
     println!("SEC_RED_OK");
+    0
+}
+
+fn seguridad_cuota() -> u8 {
+    if sys::sbrk(16 * 1024 * 1024) < 0 { return 1; }
+    let argv = ["/bin/socker-prueba", "seguridad-cuota-hijo"];
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
+        println!("SEC_CUOTA_FALLO pid={pid}");
+        return 1;
+    }
+    println!("SEC_CUOTA_OK");
     0
 }

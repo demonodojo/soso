@@ -1014,6 +1014,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_red(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: cuota", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: cuota", || {
+                ssh_socker_seguridad_cuota(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3693,6 +3698,23 @@ exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
     for marca in ["SEC_RED_OK", "SEC_RED_HOST"] {
+        if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
+    }
+    Ok(())
+}
+
+fn ssh_socker_seguridad_cuota(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar sec-cuota
+socker crear --mem 24 sec-cuota
+cp /bin/socker-prueba /var/contenedores/sec-cuota/rootfs/bin/socker-prueba
+socker run sec-cuota -- socker-prueba seguridad-cuota
+socker rm --forzar sec-cuota
+echo SEC_CUOTA_HOST
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
+    for marca in ["SEC_CUOTA_OK", "SEC_CUOTA_HOST"] {
         if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
     }
     Ok(())
