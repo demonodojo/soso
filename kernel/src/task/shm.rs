@@ -130,6 +130,7 @@ pub fn map(id: u64, space: AddrSpace, contenedor: u64, available: u64) -> Result
             exec: false,
             sin_acceso: false,
             shm_id: id,
+            v12_snapshot: false,
         });
         Ok::<u64, i64>(virt)
     });
