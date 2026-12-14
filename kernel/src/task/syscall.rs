@@ -368,14 +368,14 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
 }
 /// Namespace and budget administration is a host-only authority. Ordinary
 /// descendants inherit their policy and cannot supply new limits.
-fn namespace_configuration_allowed(contenedor: u64) -> bool {
-    contenedor == 0
+fn namespace_configuration_allowed() -> bool {
+    super::with_current(|p| p.credentials.may_admin_host(p.contenedor))
 }
 
-fn host_device_allowed(contenedor: u64, _device: HostDevice) -> bool {
+fn host_device_allowed(credentials: super::Credentials, contenedor: u64, _device: HostDevice) -> bool {
     // All these devices remain host-only. A future grant must be a kernel
     // object capability, not a flag supplied by an untrusted process.
-    contenedor == 0
+    credentials.may_admin_host(contenedor)
 }
 
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
@@ -404,16 +404,16 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     if f.nr != abi::SYS_EXIT && super::tomar_sigint_pendiente() {
         return -abi::EINTR;
     }
-    let (linux, contenedor) = super::with_current(|p|
-        (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor));
+    let (linux, contenedor, credentials) = super::with_current(|p|
+        (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor, p.credentials));
     let r = if linux { dispatch_linux(f) } else if host_device_syscall(f.nr)
-        .is_some_and(|dev| !host_device_allowed(contenedor, dev))
+        .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr)) {
         Err(-abi::EPERM)
     } else { match f.nr {
         abi::SYS_EXIT => {
             let code = a1 as u8;
-            if code == 101 && a2 != 0 && host_device_allowed(contenedor, HostDevice::KernelLog) {
+            if code == 101 && a2 != 0 && host_device_allowed(credentials, contenedor, HostDevice::KernelLog) {
                 super::panic_current(f.rip, a2);
             }
             super::exit_current(code)
@@ -1593,7 +1593,7 @@ fn sys_write_plazo(
     }
     let is_log = with_fd(fd, |slot| Ok(matches!(slot, Fd::Log)))?;
     if is_log {
-        if !host_device_allowed(super::current_contenedor(), HostDevice::KernelLog) {
+        if !super::with_current(|p| host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog)) {
             return Err(-abi::EPERM);
         }
         if len == 0 {
@@ -2382,7 +2382,7 @@ fn sys_spawn_io(
     // Namespace configuration belongs to the host. A confined child can
     // spawn ordinary descendants, but cannot select new roots, layers,
     // volumes, network identities or budgets.
-    if !namespace_configuration_allowed(super::current_contenedor())
+    if !namespace_configuration_allowed()
         && (raiz_len != 0 || mem_tope_paginas != 0 || cpu_pct != 0) {
         return Err(-abi::EPERM);
     }
@@ -4757,7 +4757,7 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
-        if matches!(old, Fd::Log) && !host_device_allowed(p.contenedor, HostDevice::KernelLog) {
+        if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
         // Hueco antes de copiar: `clone_fd` sube contadores (tuberías,
@@ -4783,7 +4783,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
-        if matches!(old, Fd::Log) && !host_device_allowed(p.contenedor, HostDevice::KernelLog) {
+        if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
@@ -5486,7 +5486,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         86 => linux_link(a,b),
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
-        102 | 104 | 107 | 108 => Ok(0), // single-user root identity
+        102 | 107 => Ok(u64::from(super::current_credentials().uid())),
+        104 | 108 => Ok(u64::from(super::current_credentials().gid())),
         110 => Ok(super::linux_group_identity().1),
         127 if b==8 => {let pending=super::with_current(|p|p.senales.pendientes & p.senales.mascara);linux_copyout(a,&(pending>>1).to_le_bytes())},
         158 if a==0x1002 => sys_set_tls(b),
@@ -5855,7 +5856,9 @@ fn linux_virtual_spec(path:&str)->Option<(u8,Vec<u8>)>{
                 .filter(|c|!c.is_control()).take(15).collect();
             let pid=super::current_vista();
             let ppid=super::pid_para_llamante(parent);
-            Some((3,alloc::format!("Name:\t{name}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n").into_bytes()))
+            let credentials = super::current_credentials();
+            let (uid, gid) = (credentials.uid(), credentials.gid());
+            Some((3,alloc::format!("Name:\t{name}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n").into_bytes()))
         }
         _=>None,
     }
