@@ -357,6 +357,9 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok(())
     }
 
+    /// Revalidate the complete rights of this descriptor without mutation.
+    pub fn validate(&mut self) -> Result<()> { self.check(self.mode.required()) }
+
     /// Metadata is exposed only through a currently authorized read handle.
     /// The inode number is a volume-local stat identity, not a VFS handle.
     pub fn metadata(&mut self) -> Result<(u64, crate::layout::InodeItem, InodePermissions)> {
