@@ -6701,6 +6701,16 @@ pub fn run_sosofs_v12_boot() {
     std::fs::copy(root.join("rootfs/bin/init"), tree.join("bin/init")).unwrap();
     std::fs::write(tree.join("probe"), b"v12 probe").unwrap();
     std::fs::write(tree.join("private"), b"private").unwrap();
+    let fixtures = dir.join("elf");
+    assert!(Command::new("python3").arg(root.join("scripts/make-elf-pie-test.py"))
+        .arg(&fixtures).status().unwrap().success());
+    std::fs::create_dir(tree.join("lib")).unwrap();
+    for name in ["pie-ok", "pie-linked", "pie-missing", "pie-dlopen"] {
+        std::fs::copy(fixtures.join(name), tree.join("bin").join(name)).unwrap();
+    }
+    std::fs::copy(fixtures.join("pie-ok"), tree.join("bin/pie-noexec")).unwrap();
+    std::fs::copy(fixtures.join("libpie-test.so"), tree.join("lib/libpie-test.so")).unwrap();
+    std::fs::copy(fixtures.join("libpie-test.so"), tree.join("lib/libpie-absent.so")).unwrap();
     let legacy = dir.join("legacy.img");
     let target = dir.join("migrated.img");
     let mut src = FileBlockDevice::create(&legacy, 4096).unwrap();
@@ -6708,10 +6718,12 @@ pub fn run_sosofs_v12_boot() {
     let mut dst = FileBlockDevice::create(&target, src.block_count()).unwrap();
     let mut legacy_fs = sosofs::Sosofs::mount(src).unwrap();
     let private = legacy_fs.resolve("/private").unwrap();
+    let noexec = legacy_fs.resolve("/bin/pie-noexec").unwrap();
+    let denied_dso = legacy_fs.resolve("/lib/libpie-absent.so").unwrap();
     let mut src = legacy_fs.into_device();
     publish_copy(&mut src, &mut dst, 4096, |ino, _| {
         Ok(if ino == private { InodePermissions { uid: 1000, gid: 1000, mode: 0o600 } }
-            else { InodePermissions { uid: 0, gid: 0, mode: 0o755 } })
+            else { InodePermissions { uid: 0, gid: 0, mode: if ino == noexec || ino == denied_dso { 0o644 } else { 0o755 } } })
     }).unwrap();
     verify_copy(&mut src, &mut dst, 4096).unwrap();
     drop(dst);
@@ -6759,8 +6771,10 @@ pub fn run_sosofs_v12_boot() {
         .expect("secondary v12 not mounted");
     esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).expect("legacy userspace not ready");
     let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
-        "/bin/socker-prueba v12-read\nexit\n", Duration::from_secs(120)).unwrap();
+        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
-    assert!(output.contains("V12_NATIVE_READ_OK"), "{output}");
+    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
+        assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
+    }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
 }
