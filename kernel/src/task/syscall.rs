@@ -344,11 +344,14 @@ enum HostDevice {
     Audio,
     DisplayInput,
     Wifi,
-    Disk,
+    DiskRead,
+    DiskWrite,
     Firmware,
+    Shutdown,
     ModelStore,
     GlobalNetwork,
     KernelLog,
+    KernelLogRead,
     HostTelemetry,
 }
 fn host_device_syscall(nr: u64) -> Option<HostDevice> {
@@ -357,11 +360,14 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_AUDIO_OPEN | abi::SYS_AUDIO_READ | abi::SYS_AUDIO_CLOSE => Some(HostDevice::Audio),
         abi::SYS_FB_INFO | abi::SYS_FB_SET_MODE | abi::SYS_FB_PRESENT | abi::SYS_FB_PRESENT_RECT | abi::SYS_FB_KEEPALIVE | abi::SYS_INPUT_POLL => Some(HostDevice::DisplayInput),
         abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
-        abi::SYS_DISK_LIST | abi::SYS_DISK_READ | abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::Disk),
-        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_HALT => Some(HostDevice::Firmware),
+        abi::SYS_DISK_LIST | abi::SYS_DISK_READ => Some(HostDevice::DiskRead),
+        abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
+        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM => Some(HostDevice::Firmware),
+        abi::SYS_HALT => Some(HostDevice::Shutdown),
         abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE => Some(HostDevice::ModelStore),
         abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
-        abi::SYS_FATLOG_FLUSH | abi::SYS_LOG_READ => Some(HostDevice::KernelLog),
+        abi::SYS_FATLOG_FLUSH => Some(HostDevice::KernelLog),
+        abi::SYS_LOG_READ => Some(HostDevice::KernelLogRead),
         abi::SYS_BATERIA | abi::SYS_MEMINFO | abi::SYS_IOSTAT | abi::SYS_FSINFO => Some(HostDevice::HostTelemetry),
         _ => None,
     }
@@ -369,13 +375,27 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
 /// Namespace and budget administration is a host-only authority. Ordinary
 /// descendants inherit their policy and cannot supply new limits.
 fn namespace_configuration_allowed() -> bool {
-    super::with_current(|p| p.credentials.may_admin_host(p.contenedor))
+    super::with_current(|p| p.credentials.allows(p.contenedor, super::Capability::ContainerAdmin))
 }
 
-fn host_device_allowed(credentials: super::Credentials, contenedor: u64, _device: HostDevice) -> bool {
-    // All these devices remain host-only. A future grant must be a kernel
-    // object capability, not a flag supplied by an untrusted process.
-    credentials.may_admin_host(contenedor)
+fn host_device_allowed(credentials: super::Credentials, contenedor: u64, device: HostDevice) -> bool {
+    use super::Capability as C;
+    let capability = match device {
+        HostDevice::Gpu => C::Gpu,
+        HostDevice::Audio => C::Audio,
+        HostDevice::DisplayInput => C::DisplayInput,
+        HostDevice::Wifi => C::Wifi,
+        HostDevice::DiskRead => C::DiskRead,
+        HostDevice::DiskWrite => C::DiskWrite,
+        HostDevice::Firmware => C::SystemUpdate,
+        HostDevice::Shutdown => C::Shutdown,
+        HostDevice::ModelStore => C::ModelStore,
+        HostDevice::GlobalNetwork => C::NetAdmin,
+        HostDevice::KernelLog => C::LogWrite,
+        HostDevice::KernelLogRead => C::LogRead,
+        HostDevice::HostTelemetry => C::Telemetry,
+    };
+    credentials.allows(contenedor, capability)
 }
 
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {

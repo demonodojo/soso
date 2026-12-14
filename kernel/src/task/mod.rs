@@ -327,23 +327,8 @@ impl core::ops::DerefMut for TablaFds {
     }
 }
 
-/// Kernel-owned identity, independent of the namespace-local numeric UID.
-/// No user-supplied identity or elevation transition exists yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Credentials {
-    uid: u32,
-    gid: u32,
-    host_admin: bool,
-}
-impl Credentials {
-    const fn boot() -> Self { Self { uid: 0, gid: 0, host_admin: true } }
-    const fn confined(self) -> Self { Self { host_admin: false, ..self } }
-    pub const fn uid(self) -> u32 { self.uid }
-    pub const fn gid(self) -> u32 { self.gid }
-    pub const fn may_admin_host(self, namespace: u64) -> bool {
-        namespace == 0 && self.host_admin && self.uid == 0
-    }
-}
+pub mod credentials;
+pub use credentials::{Capability, Credentials};
 
 pub struct Process {
     pub credentials: Credentials,
@@ -1910,7 +1895,7 @@ pub fn spawn_console_io_cwd(
     }
     if raiz_pedida.is_some() || entrar.is_some() {
         let authorized = parent == 0 || PROCS.lock().iter().find(|p| p.pid == parent)
-            .is_some_and(|p| p.credentials.may_admin_host(p.contenedor));
+            .is_some_and(|p| p.credentials.allows(p.contenedor, Capability::ContainerAdmin));
         if !authorized { return Err(-abi::EPERM); }
     }
     let raiz_pedida = raiz_pedida.filter(|_| entrar.is_none());
@@ -2209,7 +2194,7 @@ pub fn spawn_console_io_cwd(
         siguiente_vista_en(&procs, contenedor, pid_vista_padre)
     } else { pid_vista };
     procs.push(Process {
-        credentials: if contenedor != 0 { credentials_padre.confined() } else { credentials_padre },
+        credentials: if contenedor != 0 { credentials_padre.confined() } else { credentials_padre.child() },
         pid,
         parent,
         name: String::from(path),
@@ -3840,7 +3825,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
     unsafe{crate::arch::fpu::save(&mut fpu)};
     let child=Process{
-        credentials:p.credentials,
+        credentials:p.credentials.child(),
         pid,parent:me,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space),fds,
         brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
