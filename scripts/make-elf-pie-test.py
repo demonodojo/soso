@@ -468,3 +468,115 @@ app.extend(bytes(max(0,0x1220-len(app))))
 struct.pack_into("<QQQQ",app,0x1200,0x400700,5,0x400705,6)
 struct.pack_into("<QQ",app,64+56+32,len(app)-0x1000,len(app)-0x1000)
 (out/"pie-linux-writev").write_bytes(app)
+
+# L6: run inside a fresh Socker root. Check actual syscall results and bytes,
+# not just that the process started. Host has a different /tmp/l6-host-only.
+def linux_symlink_fixture(mode='scope'):
+    data=linux_static()
+    data.extend(bytes(max(0,0x2000-len(data))))
+    struct.pack_into("<QQ",data,64+56+32,0x1000,0x1000)
+    code=bytearray()
+    fixes=[]
+    strings={}
+    pos=0xa00
+    def ptr(s):
+        nonlocal pos
+        if s not in strings:
+            v=s.encode()+b"\0"
+            strings[s]=0x400000+pos
+            data[pos:pos+len(v)]=v
+            pos+=len(v)
+        return strings[s]
+    def emit(s):code.extend(bytes.fromhex(s))
+    def imm(op,n):emit(op);code.extend(struct.pack("<I",n&0xffffffff))
+    def fail(op):emit(op);fixes.append(len(code));code.extend(bytes(4))
+    def call(n,a=0,b=0,c=0):
+        imm("b8",n);imm("bf",a);imm("be",b);imm("ba",c);emit("0f05")
+    def eq(n):
+        emit("483d");code.extend(struct.pack("<i",n));fail("0f85")
+    def link(target,name):
+        call(88,ptr(target),ptr(name));eq(0)
+    def opencheck(name,expected):
+        call(2,ptr(name),0,0)
+        if expected is None:
+            eq(-2);return
+        emit("4885c0");fail("0f88")
+        emit("4989c4") # save fd in r12
+        imm("b8",0);emit("4489e7");imm("be",0x401000);imm("ba",4);emit("0f05");eq(4)
+        emit("813c2500104000");code.extend(expected);fail("0f85")
+        imm("b8",3);emit("4489e70f05");eq(0)
+    def scope():
+        link("/tmp/l6-guest","/bin/absolute")
+        link("../tmp/l6-guest","/bin/relative")
+        link("../../../../tmp/l6-guest","/bin/clamped")
+        link("/tmp/l6-host-only","/bin/hostabs")
+        link("../../../../tmp/l6-host-only","/bin/hostrel")
+        link("/bin/cycle-b","/bin/cycle-a")
+        link("/bin/cycle-a","/bin/cycle-b")
+        link("/tmp","/bin/dirlink")
+        link("/tmp","/bin/rm-dirlink")
+        for name in ("/bin/absolute","/bin/relative","/bin/clamped","/bin/dirlink/l6-guest"):
+            opencheck(name,b"GUES")
+        for name in ("/bin/hostabs","/bin/hostrel"):
+            opencheck(name,None)
+        call(2,ptr("/bin/cycle-a"));eq(-40)
+        # readlink returns exact target bytes, no terminating NUL.
+        call(89,ptr("/bin/relative"),0x401000,64);eq(len("../tmp/l6-guest"))
+        emit("813c2500104000");code.extend(b"../t");fail("0f85")
+        call(6,ptr("/bin/relative"),0x401080);eq(0)
+        emit("8b04259810400025") # st_mode at +24
+        code.extend(struct.pack("<I",0o170000))
+        emit("3d");code.extend(struct.pack("<I",0o120000));fail("0f85")
+        call(87,ptr("/bin/relative"));eq(0)
+        opencheck("/bin/relative",None)
+        opencheck("/tmp/l6-guest",b"GUES")
+    if mode=="seed":
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/base-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/rename-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/delete-link")
+        link("/tmp/l6-guest","/var/imagenes/l6-layer/upper-link")
+    elif mode=="layer":
+        opencheck("/base-link",b"GUES")
+        call(82,ptr("/rename-link"),ptr("/renamed"));eq(0)
+        call(89,ptr("/renamed"),0x401000,64);eq(len("/tmp/l6-guest"))
+        opencheck("/renamed",b"GUES")
+        opencheck("/rename-link",None)
+        call(87,ptr("/delete-link"));eq(0)
+        opencheck("/delete-link",None)
+        call(87,ptr("/upper-link"));eq(0)
+        link("/tmp/l6-upper","/upper-link")
+        opencheck("/upper-link",b"UPPE")
+    elif mode=="sibling":
+        for name in ("/base-link","/rename-link","/delete-link","/upper-link"):
+            opencheck(name,b"GUES")
+        opencheck("/renamed",None)
+    elif mode=="volume":
+        link("/datos/marker","/bin/vol-link")
+        opencheck("/bin/vol-link",b"VOLU")
+        link("/tmp/l6-guest","/datos/back")
+        opencheck("/datos/back",b"GUES")
+        link("../../tmp/l6-host-only","/datos/escape")
+        opencheck("/datos/escape",None)
+        link("marker","/datos/local")
+        opencheck("/datos/local",b"VOLU")
+    elif mode=="volume-reopen":
+        opencheck("/nuevo/local",b"VOLU")
+        opencheck("/nuevo/escape",None)
+        call(89,ptr("/nuevo/back"),0x401000,64);eq(len("/tmp/l6-guest"))
+    else:
+        scope()
+    msg="SYMLINK_"+mode.upper().replace("-","_")+"_OK\n"
+    call(1,1,ptr(msg),len(msg));eq(len(msg))
+    call(60,0)
+    failure=len(code)
+    call(60,1)
+    emit("0f0b")
+    for p in fixes:struct.pack_into("<i",code,p,failure-p-4)
+    assert 0x200+len(code)<0xa00, len(code)
+    assert pos<0x1000
+    data[0x200:0x200+len(code)]=code
+    return data
+
+(out/"pie-linux-symlink").write_bytes(linux_symlink_fixture())
+for mode in ("seed","layer","sibling","volume","volume-reopen"):
+    (out/("pie-linux-symlink-"+mode)).write_bytes(linux_symlink_fixture(mode))
