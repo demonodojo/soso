@@ -535,6 +535,43 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
     Ok(())
 }
 
+/// A permission-checked v12 filesystem that never exposes the raw Sosofs
+/// mutation interface. For now this is used by isolated tests, not the
+/// production root mount. Identity must come from a trusted kernel caller.
+pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>);
+
+impl<D: BlockDevice> RestrictedV12<D> {
+    pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
+        if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+        let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
+        for (_, payload) in inode_payloads(&mut fs, limit)? {
+            if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
+        }
+        Ok(Self(fs))
+    }
+    pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
+        -> crate::permissions::AuthorizedV12<'a, 'id, D> {
+        crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
+    }
+}
+
+/// A strictly read-only permission-checked inspection of a v12 device.
+/// No raw inode operations, writable handles or administrative setters.
+pub struct InspectionV12<'a, D: BlockDevice>(RestrictedV12<ReadOnly<'a, D>>);
+impl<'a, D: BlockDevice> InspectionV12<'a, D> {
+    pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
+        Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
+    }
+    pub fn executable(&mut self, id: crate::permissions::Identity<'_>, path: &str)
+        -> core::result::Result<(), crate::permissions::AuthorizationError> {
+        self.0.authorized(id, 0o777).executable(path)
+    }
+    pub fn read(&mut self, id: crate::permissions::Identity<'_>, path: &str)
+        -> core::result::Result<alloc::vec::Vec<u8>, crate::permissions::AuthorizationError> {
+        self.0.authorized(id, 0o777).read(path)
+    }
+}
+
 /// Explicit, trusted offline editor; never used by the normal boot mount.
 /// The caller must exclusively own the device and retain a backup.
 #[cfg(feature = "std")]
@@ -984,6 +1021,33 @@ mod tests {
         }
         let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
         assert_eq!(editor.authorized(user, 0o077).read("/renamed").unwrap(), b"changed");
+    }
+
+    #[test]
+    fn restricted_v12_uses_authenticated_identity_and_inspection_is_read_only() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o700 }).unwrap();
+        let mut dst = editor.into_device();
+        let before = dst.data().to_vec();
+        let owner = Identity { uid: 1000, gid: 100, groups: &[] };
+        let root = Identity { uid: 0, gid: 0, groups: &[] };
+        {
+            let mut view = InspectionV12::open(&mut dst, 128).unwrap();
+            assert!(view.executable(owner, "/original").is_ok());
+            assert_eq!(view.read(root, "/original"), Err(AuthorizationError::Denied));
+            assert_eq!(view.read(owner, "/original").unwrap(), b"existing content");
+        }
+        assert_eq!(dst.data(), before.as_slice());
+        let mut restricted = RestrictedV12::open(dst, 128).unwrap();
+        assert_eq!(restricted.authorized(root, 0o077).replace("/alias", b"no", 0), Err(AuthorizationError::Denied));
+        restricted.authorized(owner, 0o077).replace("/alias", b"yes", 0).unwrap();
+        assert_eq!(restricted.authorized(owner, 0o077).read("/original").unwrap(), b"yes");
     }
 
     #[test]
