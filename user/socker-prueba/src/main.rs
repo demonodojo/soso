@@ -1145,6 +1145,14 @@ fn seguridad_enlaces() -> u8 {
 }
 
 fn seguridad_procesos() -> u8 {
+    // Self-duplication preserves a live descriptor and rejects a closed one.
+    let fd = sys::open("/tmp/sec-dup2", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    let dup2 = |a, b| sys::raw4(abi::SYS_DUP2, a, b, 0, 0);
+    if dup2(fd as u64, fd as u64) != fd { return 1; }
+    if sys::write_all(fd as u64, b"ok").is_err() { return 1; }
+    let _ = sys::close(fd as u64);
+    if dup2(fd as u64, fd as u64) != -abi::EBADF { return 1; }
     let argv = ["/bin/socker-prueba", "hijo"];
     let fd = sys::raw4(abi::SYS_PTY_OPEN, 0, 0, 0, 0);
     if fd < 0 { return 1; }
