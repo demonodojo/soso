@@ -622,6 +622,12 @@ impl<D: BlockDevice> Sosofs<D> {
         payload[..core::mem::size_of::<InodeItem>()].copy_from_slice(inode.as_bytes());
         self.tree_insert(Key::inode(ino), &payload)?;
 
+        self.write_new_extents(ino,data)?;
+        self.insert_dirent(dir, name, ino)?;
+        Ok(ino)
+    }
+
+    fn write_new_extents(&mut self,ino:u64,data:&[u8])->Result<(),FsError>{
         let mut off = 0usize;
         while off < data.len() {
             let restante = data.len() - off;
@@ -646,8 +652,52 @@ impl<D: BlockDevice> Sosofs<D> {
             off += chunk_len;
         }
 
-        self.insert_dirent(dir, name, ino)?;
-        Ok(ino)
+        Ok(())
+    }
+
+    /// Replace contents in place, preserving inode identity and link count.
+    pub fn replace_contents(&mut self,ino:u64,data:&[u8],mtime:u64)->Result<(),FsError>{
+        let r=self.replace_contents_inner(ino,data,mtime);
+        self.finish(r)
+    }
+    fn replace_contents_inner(&mut self,ino:u64,data:&[u8],mtime:u64)->Result<(),FsError>{
+        let mut st=self.stat_inode(ino)?;
+        if st.file_type!=FT_FILE{return Err(FsError::NotAFile)}
+        self.release_extents(ino)?;
+        self.write_new_extents(ino,data)?;
+        st.size=(data.len() as u64).into();st.mtime=mtime.into();
+        self.put_inode(ino,&st)
+    }
+    fn put_inode(&mut self,ino:u64,st:&InodeItem)->Result<(),FsError>{
+        let mut payload=[0u8;ITEM_PAYLOAD];
+        payload[..core::mem::size_of::<InodeItem>()].copy_from_slice(st.as_bytes());
+        self.tree_insert(Key::inode(ino),&payload)
+    }
+    fn release_extents(&mut self,ino:u64)->Result<(),FsError>{
+        let (min,max)=Key::range(ino,KIND_EXTENT);
+        let mut extents=Vec::new();
+        self.scan_range(min,max,&mut extents)?;
+        for (key,payload) in &extents{
+            let (ext,_)=ExtentItem::read_from_prefix(payload).map_err(|_|FsError::Corrupt)?;
+            for i in 0..ext.block_count.get() as u64{self.free_block(ext.start_block.get()+i);}
+            self.tree_delete(*key)?;
+        }
+        Ok(())
+    }
+    /// Add a name for an existing regular inode; no new data blocks.
+    pub fn link(&mut self,ino:u64,dir:u64,name:&str)->Result<(),FsError>{
+        let r=self.link_inner(ino,dir,name);
+        self.finish(r)
+    }
+    fn link_inner(&mut self,ino:u64,dir:u64,name:&str)->Result<(),FsError>{
+        self.check_dir(dir)?;
+        if name.is_empty()||name=="."||name==".."||name.contains('/')||name.as_bytes().contains(&0)||name.len()>NAME_MAX{return Err(FsError::NameTooLong)}
+        match self.lookup(dir,name){Ok(_)=>return Err(FsError::Exists),Err(FsError::NotFound)=>{},Err(e)=>return Err(e)}
+        let mut st=self.stat_inode(ino)?;
+        if st.file_type!=FT_FILE{return Err(FsError::NotAFile)}
+        st.set_nlink(st.nlink().checked_add(1).ok_or(FsError::NoSpace)?);
+        self.put_inode(ino,&st)?;
+        self.insert_dirent(dir,name,ino)
     }
 
     fn append_file_inner(&mut self, ino: u64, data: &[u8], mtime: u64) -> Result<u64, FsError> {
@@ -700,7 +750,7 @@ impl<D: BlockDevice> Sosofs<D> {
         let mut payload_inode = [0u8; ITEM_PAYLOAD];
         let inode = InodeItem {
             file_type: FT_FILE,
-            _pad: [0; 7],
+            _pad: st._pad,
             size: (new_size as u64).into(),
             mtime: mtime.into(),
         };
@@ -747,6 +797,13 @@ impl<D: BlockDevice> Sosofs<D> {
         let ino = self.lookup(dir, name)?;
         let st = self.stat_inode(ino)?;
 
+        if st.file_type==FT_FILE && st.nlink()>1 {
+            let mut st=st;
+            st.set_nlink(st.nlink()-1);
+            self.put_inode(ino,&st)?;
+            self.tree_delete(dirent_key)?;
+            return Ok(())
+        }
         if st.file_type == FT_DIR {
             let (min, max) = Key::range(ino, KIND_DIRENT);
             let mut out = Vec::new();
@@ -796,7 +853,7 @@ impl<D: BlockDevice> Sosofs<D> {
         let st = self.stat_inode(ino)?;
         let inode = InodeItem {
             file_type: st.file_type,
-            _pad: [0; 7],
+            _pad: st._pad,
             size: st.size,
             mtime: mtime.into(),
         };
@@ -815,7 +872,7 @@ impl<D: BlockDevice> Sosofs<D> {
         if new_size >= old_size {
             let inode = InodeItem {
                 file_type: FT_FILE,
-                _pad: [0; 7],
+                _pad: st._pad,
                 size: new_size.into(),
                 mtime: mtime.into(),
             };
@@ -874,7 +931,7 @@ impl<D: BlockDevice> Sosofs<D> {
         }
         let inode = InodeItem {
             file_type: FT_FILE,
-            _pad: [0; 7],
+            _pad: st._pad,
             size: new_size.into(),
             mtime: mtime.into(),
         };
@@ -888,7 +945,7 @@ impl<D: BlockDevice> Sosofs<D> {
         let st = self.stat_inode(ino)?;
         let inode = InodeItem {
             file_type: st.file_type,
-            _pad: [0; 7],
+            _pad: st._pad,
             size: st.size,
             mtime: mtime.into(),
         };

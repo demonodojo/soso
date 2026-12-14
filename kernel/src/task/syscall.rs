@@ -1145,7 +1145,7 @@ fn volcar_si_es_el_ultimo(cuota: &CuotaDisco, inode: u64) -> Result<(), i64> {
                         datos.truncate(hueco.min(datos.len()));
                     }
                 }
-                with_vfs(|| crate::vfs::create_file(dir, &name, &datos, mtime))?;
+                with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime))?;
                 super::fcache::limpio(inode);
             }
         }
@@ -1465,6 +1465,7 @@ fn sys_write_plazo(
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
             if *pos + data.len() > THRESH {
+                if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
             }
@@ -1772,6 +1773,19 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
             let mtime = crate::time::wall_secs();
             let ino = with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?;
             reservado = Some(ino);
+        }
+        if exists {
+            let ino=lookup.unwrap();
+            let st=with_vfs(||crate::vfs::stat_inode(ino))?;
+            if st.nlink()>1 || st._pad[..4]!=[0;4] {
+                if st.size.get()>1024*1024 {return Err(-abi::EINVAL)}
+                let data=with_vfs(||crate::vfs::read_file(ino))?;
+                let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(data.len())} else {0};
+                super::fcache::abrir(ino,dir,&name,||data);
+                if flags & abi::O_TRUNC!=0 {super::fcache::truncar(ino,0).ok_or(-abi::EIO)?;}
+                let fd=Fd::WriteBuf{inode:ino,dir,name,pos:if flags & abi::O_TRUNC!=0{0}else{pos},protegida:soso_update_core::es_administrada(&path)};
+                return super::with_current(|p|alloc_fd(p,fd));
+            }
         }
         let mut data = Vec::new();
         let mut append_ino = reservado;
@@ -4836,7 +4850,7 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
                     let extra = (datos.len() as u64).saturating_sub(previo);
                     comprobar_cabe_disco(&cuota, extra)?;
                     let mtime = crate::time::wall_secs();
-                    with_vfs(|| crate::vfs::create_file(dir, &name, &datos, mtime))?;
+                    with_vfs(|| crate::vfs::publish_file(*inode,dir,&name,&datos,mtime))?;
                     super::fcache::limpio(*inode);
                 }
             }
@@ -5189,6 +5203,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         82 => sys_rename(a,user_cstr_len(a)?,b,user_cstr_len(b)?),
         83 => sys_mkdir(a,user_cstr_len(a)?),
         87 => sys_unlink(a,user_cstr_len(a)?),
+        86 => linux_link(a,b),
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
         102 | 104 | 107 | 108 => Ok(0), // single-user root identity
@@ -5199,6 +5214,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
         262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
+        265 if (a==0xffff_ff9c || a==(-100i64 as u64)) && (c==0xffff_ff9c || c==(-100i64 as u64)) && e==0 => linux_link(b,d),
         266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
         267 if a==0xffff_ff9c || a==(-100i64 as u64) => linux_readlink(b,c,d),
         318 if c==0 => sys_getrandom(a,b,c),
@@ -5214,10 +5230,10 @@ fn linux_copyout(ptr:u64,bytes:&[u8])->Result<u64,i64>{
         Ok(0)
     })
 }
-fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8)->[u8;144]{
+fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8,nlink:u32)->[u8;144]{
     let mut out=[0u8;144];
     let mode:u32=if kind==abi::FT_DIR {0o040755} else if kind==sosofs::layout::FT_SYMLINK {0o120777} else {0o100755};
-    for (offset,value) in [(0,1u64),(8,ino),(16,1),(48,size),(56,4096),(64,size.div_ceil(512)),(72,mtime),(88,mtime),(104,mtime)] {
+    for (offset,value) in [(0,1u64),(8,ino),(16,nlink as u64),(48,size),(56,4096),(64,size.div_ceil(512)),(72,mtime),(88,mtime),(104,mtime)] {
         out[offset..offset+8].copy_from_slice(&value.to_le_bytes());
     }
     out[24..28].copy_from_slice(&mode.to_le_bytes());
@@ -5229,14 +5245,14 @@ fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
         let ino=crate::vfs::resolve(&real)?;
         Ok((ino,crate::vfs::stat_inode(ino)?))
     })?;
-    linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type))
+    linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type,st.nlink()))
 }
 fn linux_fstat(fd:u64,out:u64)->Result<u64,i64>{
     let bytes=with_fd(fd,|slot|{
         let ino=inodo_de(slot).ok_or(-abi::EBADF)?;
         let st=with_vfs(||crate::vfs::stat_inode(ino))?;
         let size=super::fcache::largo(ino).map(|n|n as u64).unwrap_or(st.size.get());
-        Ok(linux_stat_bytes(ino,size,st.mtime.get(),st.file_type))
+        Ok(linux_stat_bytes(ino,size,st.mtime.get(),st.file_type,st.nlink()))
     })?;
     linux_copyout(out,&bytes)
 }
@@ -5294,7 +5310,7 @@ fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
     let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
-    linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type))
+    linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type,st.nlink()))
 }
 
 fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
@@ -5304,4 +5320,29 @@ fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
     let stat=abi::Stat{ino,size:st.size.get(),mtime:st.mtime.get(),file_type:st.file_type,_pad:[0;7]};
     let bytes=unsafe{core::slice::from_raw_parts((&stat as *const abi::Stat).cast::<u8>(),core::mem::size_of::<abi::Stat>())};
     linux_copyout(out,bytes)
+}
+
+ // Hard links are restricted to regular files in the same writable namespace.
+ // Never link a lower shared layer into the writable layer or across mounts.
+fn linux_link(old:u64,new:u64)->Result<u64,i64>{
+    let old=resolve_user_path_mode(old,user_cstr_len(old)?,false,false)?;
+    let new=resolve_user_path_mode(new,user_cstr_len(new)?,false,true)?;
+    puede_escribir(&old)?;puede_escribir(&new)?;
+    if raiz_de_montaje(&old)!=raiz_de_montaje(&new){return Err(-18)}
+    let (raiz,capas)=raiz_y_capas();
+    if !raiz.is_empty() && (super::path::sin_raiz(&old)||super::path::sin_raiz(&new)){return Err(-18)}
+    if !capas.is_empty(){
+        if resolver_visible(&old)?!=old{return Err(-18)}
+        if let Some(v)=super::capas::a_virtual(&raiz,&new){
+            if super::capas::existe_visible(&raiz,&capas,&v){return Err(-abi::EEXIST)}
+        }
+    }
+    let ino=with_vfs(||crate::vfs::resolve(&old))?;
+    let st=with_vfs(||crate::vfs::stat_inode(ino))?;
+    if st.file_type!=sosofs::layout::FT_FILE{return Err(-1)}
+    // The stream writer does not yet support shared inode identity.
+    if st.size.get()>1024*1024 || super::fcache::refs(ino)!=0{return Err(-16)}
+    let (dir,name)=padre_en_escritura(&new)?;
+    with_vfs(||crate::vfs::link(ino,dir,&name))?;
+    Ok(0)
 }

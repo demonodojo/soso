@@ -152,6 +152,17 @@ pub struct InodeItem {
     pub mtime: U64,
 }
 
+impl InodeItem {
+    /// Legacy zero padding represents one link. Explicit counts are stored
+    /// little-endian in the first four reserved bytes.
+    pub fn nlink(&self)->u32 {
+        u32::from_le_bytes(self._pad[..4].try_into().unwrap()).max(1)
+    }
+    pub fn set_nlink(&mut self,n:u32){
+        self._pad[..4].copy_from_slice(&n.to_le_bytes());
+    }
+}
+
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
 #[repr(C)]
 pub struct DirentItem {
