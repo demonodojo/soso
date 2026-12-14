@@ -1853,6 +1853,10 @@ pub fn spawn_console_io_cwd(
             })
             .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None))
     };
+    // Defense in depth for callers other than SYS_SPAWN_IO.
+    if contenedor_padre != 0 && raiz_pedida.is_some() && entrar.is_none() {
+        return Err(-abi::EPERM);
+    }
     let raiz_pedida = raiz_pedida.filter(|_| entrar.is_none());
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.

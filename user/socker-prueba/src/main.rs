@@ -66,6 +66,7 @@ fn main(args: &[String]) -> u8 {
             0
         }
         "seguridad-syscalls" => seguridad_syscalls(),
+        "seguridad-raiz" => seguridad_raiz(),
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -1039,5 +1040,45 @@ fn seguridad_syscalls() -> u8 {
     }
     let _ = sys::close(fd as u64);
     println!("SEC_SYSCALL_OK");
+    0
+}
+
+fn seguridad_raiz() -> u8 {
+    let argv = ["/bin/socker-prueba", "hijo"];
+    let stdio = [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG];
+    let rc = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "/");
+    if rc != -abi::EPERM {
+        println!("SEC_RAIZ_FALLO configuración={rc}");
+        return 1;
+    }
+    // Ordinary descendants inherit the existing security identity.
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "");
+    if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
+        println!("SEC_RAIZ_FALLO herencia={pid}");
+        return 1;
+    }
+    // /models is now a normal virtual path, not an implicit host mount.
+    let dir = "/models";
+    if sys::raw4(abi::SYS_MKDIR, dir.as_ptr() as u64, dir.len() as u64, 0, 0) < 0 {
+        println!("SEC_RAIZ_FALLO mkdir");
+        return 1;
+    }
+    let fd = sys::open("/models/sec-local", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    let ok = sys::write_all(fd as u64, b"local").is_ok();
+    let _ = sys::close(fd as u64);
+    if !ok { return 1; }
+    let target = "/models/sec-local";
+    let link = "/sec-link";
+    if sys::raw4(abi::SYS_SYMLINK, target.as_ptr() as u64, target.len() as u64, link.as_ptr() as u64, link.len() as u64) < 0 {
+        return 1;
+    }
+    let fd = sys::open(link, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut buf = [0u8; 5];
+    let n = sys::read(fd as u64, &mut buf);
+    let _ = sys::close(fd as u64);
+    if n != 5 || &buf != b"local" { return 1; }
+    println!("SEC_RAIZ_OK");
     0
 }

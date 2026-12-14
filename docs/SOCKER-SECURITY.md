@@ -16,3 +16,14 @@ Prueba en QEMU desechable:
 `cargo xtask test -- --guest sys --only socker-seguridad`.
 La prueba de regresión comprueba EPERM, operaciones ordinarias y que el
 host invitado sigue vivo. No ejecutar el binario de prueba en el host real.
+
+## SEC3 — namespace configuration
+
+Only the host may configure roots, layers, volumes, network identities and
+resource limits. A confined process may spawn ordinary descendants with the
+same inherited namespace, but nested Socker is deliberately unsupported
+until hierarchical delegation is implemented. Global /models is no longer
+implicitly shared. Explicit sharing of model data will require a separate
+permission design. Tests cover refusal, ordinary descendants, private model
+paths and absolute symbolic links in that namespace. Concurrent namespace
+mutation, object identity and general link races remain open for SEC4.

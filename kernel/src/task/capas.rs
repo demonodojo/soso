@@ -21,8 +21,8 @@
 //!
 //! Las rutas que llegan aquí ya son **reales** (llevan la raíz puesta, ver
 //! `abs_path_raiz`): `/var/contenedores/demo/rootfs` + `/bin/cat`. La virtual
-//! se recupera recortando la raíz. `/models` ni se mira: la excepción de C0
-//! (`path::sin_raiz`) lo deja fuera de la raíz y aquí tampoco se apila nada.
+//! se recupera recortando la raíz. Los montajes globales del host no son
+//! visibles implícitamente desde una raíz confinada.
 
 use alloc::format;
 use alloc::string::{String, ToString};
