@@ -10,7 +10,7 @@
 //!   (extraídos de su formato OpenSSH), si se pasa una.
 
 use block_dev::{BLOCK_SIZE, FileBlockDevice};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::exit;
 
@@ -27,7 +27,7 @@ fn main() {
 
     inyectar_claves(src, args.get(4).map(String::as_str));
 
-    let mut dev = FileBlockDevice::create(img, blocks).unwrap_or_else(|e| {
+    let mut dev = FileBlockDevice::create_checked(img, blocks, reject_protected_image).unwrap_or_else(|e| {
         eprintln!("mkfs-soso: no se pudo crear {}: {e}", img.display());
         exit(1);
     });
@@ -46,6 +46,43 @@ fn main() {
             eprintln!("mkfs-soso: {e:?}");
             exit(1);
         }
+    }
+}
+
+/// Refuse to reinitialize protected formats, even with a torn CRC or a
+/// mixed pair of superblocks. Inspect the same opened handle as mkfs uses.
+fn reject_protected_image(file: &mut std::fs::File) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    for offset in [0, BLOCK_SIZE as u64] {
+        if len < offset + 8 { continue; }
+        let mut marker = [0; 8];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut marker)?;
+        if sosofs::layout::protects_against_reinitialization(&marker) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                "SosoFS migration or newer format: refusing reinitialization"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    #[test]
+    fn mkfs_does_not_truncate_either_protected_superblock() {
+        let path = std::env::temp_dir().join(format!("mkfs-protected-{}.img", std::process::id()));
+        for slot in 0..2 {
+            for marker in [sosofs::layout::MAGIC_V12, sosofs::layout::MAGIC_MIGRATING, *b"SOSOFS99"] {
+                let mut bytes = vec![0u8; BLOCK_SIZE * 2];
+                bytes[..8].copy_from_slice(&sosofs::layout::MAGIC);
+                bytes[slot * BLOCK_SIZE..slot * BLOCK_SIZE + 8].copy_from_slice(&marker);
+                std::fs::write(&path, &bytes).unwrap();
+                assert!(FileBlockDevice::create_checked(&path, 8, reject_protected_image).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
 
