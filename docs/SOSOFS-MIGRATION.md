@@ -26,6 +26,21 @@ Use a dedicated non-production machine and a scratch volume on the actual storag
 python3 scripts/sosofs-hardware-validation.py prepare --source /safe/legacy.img --workdir /mnt/scratch --offline
 # Retain the printed run directory. Reboot the test machine normally.
 python3 scripts/sosofs-hardware-validation.py verify --run /mnt/scratch/sosofs-hw-... --require-reboot --offline
-````
+```
 
 Keep prepared.json and verified.json as evidence. Run separately on SATA, NVMe and USB storage where available. A normal reboot checks persisted bytes and logical rollback; it is not evidence of arbitrary power-cut safety or native Soso boot on v12. Controlled unexpected-power tests need an isolated sacrificial device and a separate supervised procedure; never perform them on production storage. The harness does not certify physical independence, power-loss protection or a real hardware pass until an operator executes it and reviews the results. Full v12 user-space boot is still gated on complete DAC integration.
+
+
+## Minimal native read-only boot on a physical test machine
+
+The default kernel still refuses a v12 root. The test-only build deliberately boots a minimal unprivileged init, not the distribution init; it exposes no legacy root and never permits v12 writes. The QEMU suite covers both virtio and the NVMe controller path, but emulation is not a physical pass.
+
+```sh
+cargo xtask prepare-v12-hardware
+```
+
+This produces a unique directory containing two regular files, `root-test-boot.img` (UEFI test boot image) and `root-migrated.img` (verified standalone root fixture), plus the untouched v11 source. Record SHA-256 and the exact Git revision. The command never writes to a raw device.
+
+Physical procedure: use a dedicated test computer with all production drives disconnected, an independently backed-up disposable boot medium and an isolated sacrificial NVMe device. Have an operator verify device identities and deploy the fixture using their established offline imaging procedure; this tool does not perform that step. The standalone v12 fixture must be at the beginning of the selected NVMe namespace, not inside a GPT partition. Boot the matching test kernel from separate media, capture the complete serial log, and require `V12_ROOT_TEST_READ_ONLY backend=nvme`, `V12_ROOT_TEST_INIT_STARTED` and `V12_ROOT_RING3_OK` in order. Power off normally and compare a read-only dump of the original fixture length to the original hash. Record hardware/controller/firmware, storage geometry, kernel build, logs and before/after hashes. A failure is not authorization to reformat or recover an installed system.
+
+This is a non-production native read-only boot experiment. It does not validate writable NVMe commits (including flush durability), actual distribution init, GPT/USB live migration, power-loss behavior or production activation. A real device pass remains unrecorded until an operator performs and reviews the test.
