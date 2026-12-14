@@ -1966,6 +1966,20 @@ pub fn spawn_console_io_cwd(
     } else {
         String::from(env)
     };
+    let v12_data = if v12_io::mounted() {
+        if let Some(inner) = v12_io::path(path) {
+            if parent == 0 || parent != current_pid() || contenedor_padre != 0
+                || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()
+                || !capas.is_empty() || !montajes.is_empty() {
+                return Err(-abi::EACCES);
+            }
+            Some(v12_io::load_executable(inner, credentials_padre.child())?)
+        } else { None }
+    } else { None };
+    let (ino, file_size) = if let Some(data) = v12_data.as_ref() {
+        // No legacy raw inode or lazy ELF mapping is ever created.
+        (0, data.len() as u64)
+    } else {
     let ejecutable = if path.contains('/') {
         String::from(path)
     } else {
@@ -1989,7 +2003,6 @@ pub fn spawn_console_io_cwd(
     };
     // Resolver el ELF antes de mover fds del padre: un ENOENT no debe
     // vaciar stdin de sosh (Linux copia la tabla; el exec fallido no la toca).
-    let (ino, file_size) = {
         let ino = crate::vfs::resolve(&ejecutable).map_err(crate::task::syscall::fs_errno)?;
         let st = crate::vfs::stat_inode(ino).map_err(crate::task::syscall::fs_errno)?;
         (ino, st.size.get())
@@ -2053,6 +2066,9 @@ pub fn spawn_console_io_cwd(
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
+        if v12_data.is_some() {
+            return v12_io::load_executable(&abs, credentials_padre.child()).map_err(|_| "v12 DSO denied or absent");
+        }
         let abs=path::follow_links(&raiz,&capas,&montajes,"/",&abs,true,false).map_err(|_|"DSO link resolution")?;
         let real = if let Some(real) = path::en_volumen(&montajes, &abs) {
             real
@@ -2070,7 +2086,12 @@ pub fn spawn_console_io_cwd(
         }
         crate::vfs::read_file(ino).map_err(|_| "lectura DSO")
     };
-    let (ctx, brk, tls_base) = if file_size > abi::LAZY_FILE_THRESHOLD {
+    let (ctx, brk, tls_base) = if let Some(data) = v12_data.as_ref() {
+        // Linux exec/fork and mmap are separate integration gates.
+        if elf::linux::marked(data) { return Err(-abi::ENOSYS); }
+        space.set_v12_executable();
+        spawn_into_linked(&space, data, argv, &fetch_library)?
+    } else if file_size > abi::LAZY_FILE_THRESHOLD {
         let head_len = core::cmp::min(file_size as usize, 65536);
         let mut head = alloc::vec![0u8; head_len];
         crate::vfs::read_file_range(ino, 0, head_len, &mut head)
