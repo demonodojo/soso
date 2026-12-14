@@ -5401,8 +5401,21 @@ fn sys_dlclose(handle: u64) -> Result<u64,i64> {
     space.dlclose(handle).map(|_|0).map_err(|_|-abi::EINVAL)
 }
 
- // Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
+/// Separate, default-deny Linux syscall policy for confined processes.
+/// Keep ENOSYS for unimplemented Linux operations, as expected by libc.
+fn container_linux_syscall_allowed(nr: u64) -> bool {
+    matches!(nr, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
+        | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 74 | 77
+        | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
+        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
+        | 267 | 318)
+}
+
+// Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
 fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
+    if super::current_contenedor() != 0 && !container_linux_syscall_allowed(f.nr) {
+        return Err(-abi::ENOSYS);
+    }
     let (a,b,c,d,e)=(f.rdi,f.rsi,f.rdx,f.r10,f.r8);
     match f.nr {
         0 => sys_read(f,a,b,c),

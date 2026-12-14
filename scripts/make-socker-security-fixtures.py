@@ -58,7 +58,7 @@ def fail_if(op):
 imm("b8", 39)     # getpid
 emit("0f054883f801")
 fail_if("0f85")
-for nr in (169, 165, 101, 172, 173, 272, 308):
+for nr in (169, 165, 101, 172, 173, 272, 308, 166, 155, 175, 176, 246, 298, 321, 323, 425, 435, 0xffffffff):
     emit("31ff31f631d24531d24531c04531c9")
     imm("b8", nr)
     emit("0f054883f8da")    # ENOSYS (-38)
