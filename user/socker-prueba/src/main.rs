@@ -65,6 +65,7 @@ fn main(args: &[String]) -> u8 {
         "v12-exec" => v12_exec(),
         "v12-mmap" => v12_mmap(),
         "v12-append" => v12_append(),
+        "v12-paths" => v12_paths(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -1475,5 +1476,18 @@ fn v12_append() -> u8 {
     let n = sys::read(fd as u64, &mut data);
     if sys::close(fd as u64) < 0 || n != 18 || &data[..18] != b"v12 probe appended" { return 1; }
     println!("V12_NATIVE_APPEND_OK");
+    0
+}
+
+fn v12_paths() -> u8 {
+    let mut st = abi::Stat::default();
+    let stat = |path: &str, st: &mut abi::Stat| sys::raw4(abi::SYS_STAT,
+        path.as_ptr() as u64, path.len() as u64, st as *mut _ as u64, 0);
+    if stat("/@v12/probe", &mut st) != 0 || st.size != 9
+        || stat("/@v12/private", &mut st) != -abi::EACCES
+        || stat("/@v12", &mut st) != 0 || st.file_type != abi::FT_DIR { return 1; }
+    let path = "/@v12/new";
+    if sys::raw4(abi::SYS_MKDIR,path.as_ptr() as u64,path.len() as u64,0,0) != -abi::EROFS { return 1; }
+    println!("V12_NATIVE_PATH_OK");
     0
 }
