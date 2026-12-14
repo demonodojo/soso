@@ -912,6 +912,7 @@ fn resolve_user_path(path_ptr:u64,path_len:u64)->Result<String,i64>{
 }
 fn resolve_user_path_mode(path_ptr:u64,path_len:u64,follow:bool,missing:bool)->Result<String,i64>{
     let raw=user_str(path_ptr,path_len)?;
+    if super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
     let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
     let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,&raw,follow,missing)?;
     if let Some(real)=super::path::en_volumen(&montajes,&v){return Ok(real)}
@@ -1956,8 +1957,8 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
-    if super::v12_io::mounted() {
-        let raw = user_str(path_ptr, path_len)?;
+    let raw = user_str(path_ptr, path_len)?;
+    if super::v12_io::reserved(&raw) {
         if let Some(path) = super::v12_io::path(&raw) {
             let lease = super::v12_io::open(path, flags)?;
             return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
@@ -2280,7 +2281,19 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
     })
 }
 
+fn v12_native_stat(path: &str, follow: bool, out: u64) -> Result<u64, i64> {
+    let (ino, st, _) = super::v12_io::path_metadata(path, follow)?;
+    let stat = abi::Stat { ino, size: st.size.get(), mtime: st.mtime.get(),
+        file_type: st.file_type, _pad: [0; 7] };
+    let bytes = unsafe { core::slice::from_raw_parts((&stat as *const abi::Stat).cast::<u8>(),
+        core::mem::size_of::<abi::Stat>()) };
+    linux_copyout(out, bytes)
+}
 fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
+    let raw = user_str(path_ptr, path_len)?;
+    if super::v12_io::reserved(&raw) {
+        return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, true, out);
+    }
     let path = resolve_user_path(path_ptr, path_len)?;
     // Nada de prestar el búfer del usuario: se comprueba y se copia DENTRO de
     // `with_current`, que sostiene PROCS. `munmap` también necesita PROCS, así que
@@ -2339,6 +2352,11 @@ fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
 }
 
 fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
+    let raw = user_str(path_ptr, path_len)?;
+    if super::v12_io::reserved(&raw) {
+        let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path));
+    }
     let path = resolve_user_path_mode(path_ptr,path_len,false,true)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
@@ -2360,6 +2378,11 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
 }
 
 fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
+    let raw = user_str(path_ptr, path_len)?;
+    if super::v12_io::reserved(&raw) {
+        let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Unlink(path));
+    }
     let path = resolve_user_path_mode(path_ptr,path_len,false,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
@@ -3942,7 +3965,7 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     }
     // Do not translate away Linux flags on protected files. In particular
     // O_CLOEXEC, write modes and creation are not yet supported here.
-    if super::v12_io::mounted() && super::v12_io::path(&user_str(path_ptr,len)?).is_some() {
+    if super::v12_io::reserved(&user_str(path_ptr,len)?) {
         if flags & !0x8000 != 0 { return Err(-abi::ENOSYS); }
         return sys_open(path_ptr, len, abi::O_RDONLY);
     }
@@ -4756,6 +4779,13 @@ fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {
 }
 
 fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<u64, i64> {
+    let raw_old = user_str(old_ptr, old_len)?;
+    let raw_new = user_str(new_ptr, new_len)?;
+    if super::v12_io::reserved(&raw_old) || super::v12_io::reserved(&raw_new) {
+        let old = super::v12_io::path(&raw_old).ok_or(-18)?;
+        let new = super::v12_io::path(&raw_new).ok_or(-18)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Rename(old,new));
+    }
     let old_real = resolve_user_path_mode(old_ptr,old_len,false,false)?;
     let new_real = resolve_user_path_mode(new_ptr,new_len,false,true)?;
     puede_escribir(&old_real)?;
@@ -4818,6 +4848,11 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<
 }
 
 fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
+    let raw = user_str(path_ptr, path_len)?;
+    if super::v12_io::reserved(&raw) {
+        let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Truncate(path, size));
+    }
     let path = resolve_user_path(path_ptr, path_len)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
@@ -5674,8 +5709,25 @@ fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8,nlink:u32)->[u8;144]{
     out[24..28].copy_from_slice(&mode.to_le_bytes());
     out
 }
+fn v12_linux_stat(path: &str, follow: bool, out: u64) -> Result<u64,i64> {
+    let (ino, st, perms) = super::v12_io::path_metadata(path, follow)?;
+    let mut bytes = linux_stat_bytes(ino, st.size.get(), st.mtime.get(), st.file_type, st.nlink());
+    let kind = match st.file_type {
+        sosofs::layout::FT_DIR => 0o040000u32,
+        sosofs::layout::FT_SYMLINK => 0o120000,
+        _ => 0o100000,
+    };
+    bytes[..8].copy_from_slice(&12u64.to_le_bytes());
+    bytes[24..28].copy_from_slice(&(kind | u32::from(perms.mode)).to_le_bytes());
+    bytes[28..32].copy_from_slice(&perms.uid.to_le_bytes());
+    bytes[32..36].copy_from_slice(&perms.gid.to_le_bytes());
+    linux_copyout(out,&bytes)
+}
 fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
     let name=user_str(path,user_cstr_len(path)?)?;
+    if super::v12_io::reserved(&name) {
+        return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, true, out);
+    }
     if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
     let real=resolver_visible(&resolve_user_path(path,user_cstr_len(path)?)?)?;
     let (ino,st)=with_vfs(||{
@@ -5736,6 +5788,11 @@ fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>
     let target=user_str(target,target_len)?;
     if target.is_empty() { return Err(-abi::ENOENT); }
     if target.as_bytes().contains(&0) { return Err(-abi::EINVAL); }
+    let raw = user_str(link,link_len)?;
+    if super::v12_io::reserved(&raw) {
+        return super::v12_io::mutate(super::v12_io::PathMutation::Symlink(
+            super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, &target));
+    }
     let real=resolve_user_path_mode(link,link_len,false,true)?;
     puede_escribir(&real)?;
     let (raiz,capas)=raiz_y_capas();
@@ -5752,6 +5809,13 @@ fn linux_readlink(path:u64,out:u64,len:u64)->Result<u64,i64>{
 }
 fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
     if len==0{return Err(-abi::EINVAL)}
+    let raw = user_str(path,path_len)?;
+    if super::v12_io::reserved(&raw) {
+        let target = super::v12_io::readlink(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?)?;
+        let n = (target.len() as u64).min(len) as usize;
+        linux_copyout(out, &target.as_bytes()[..n])?;
+        return Ok(n as u64);
+    }
     let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     if with_vfs(||crate::vfs::stat_inode(ino))?.file_type!=sosofs::layout::FT_SYMLINK{return Err(-abi::EINVAL)}
@@ -5762,6 +5826,9 @@ fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
 }
 fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
     let name=user_str(path,user_cstr_len(path)?)?;
+    if super::v12_io::reserved(&name) {
+        return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, false, out);
+    }
     if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
     let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
@@ -5770,6 +5837,10 @@ fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
 }
 
 fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
+    let raw = user_str(path, path_len)?;
+    if super::v12_io::reserved(&raw) {
+        return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, false, out);
+    }
     let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
@@ -5784,6 +5855,13 @@ fn linux_link(old:u64,new:u64)->Result<u64,i64>{
     sys_link(old,user_cstr_len(old)?,new,user_cstr_len(new)?)
 }
 fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
+    let raw_old = user_str(old, old_len)?;
+    let raw_new = user_str(new, new_len)?;
+    if super::v12_io::reserved(&raw_old) || super::v12_io::reserved(&raw_new) {
+        let old = super::v12_io::path(&raw_old).ok_or(-18)?;
+        let new = super::v12_io::path(&raw_new).ok_or(-18)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Link(old,new));
+    }
     let old=resolve_user_path_mode(old,old_len,false,false)?;
     let new=resolve_user_path_mode(new,new_len,false,true)?;
     puede_escribir(&old)?;puede_escribir(&new)?;

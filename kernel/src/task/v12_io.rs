@@ -44,7 +44,11 @@ fn poison() { FAILED.store(true, core::sync::atomic::Ordering::Release); }
 
 pub(crate) const PREFIX: &str = "/@v12";
 pub(crate) fn path(path: &str) -> Option<&str> {
-    path.strip_prefix(PREFIX).filter(|tail| tail.starts_with('/'))
+    if path == PREFIX { Some("/") } else { path.strip_prefix(PREFIX).filter(|tail| tail.starts_with('/')) }
+}
+static RESERVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn reserved(name: &str) -> bool {
+    RESERVED.load(core::sync::atomic::Ordering::Acquire) && path(name).is_some()
 }
 pub(crate) fn mounted() -> bool {
     #[cfg(feature = "drv-virtio-blk")]
@@ -64,6 +68,7 @@ pub(crate) fn mount_secondary() -> bool {
     let Ok(markers) = sosofs::migration::probe(&mut disk) else { return false; };
     if !markers.iter().any(|m| matches!(m, FormatMarker::Permissions12 |
         FormatMarker::Migrating | FormatMarker::UnknownSosofs)) { return false; }
+    RESERVED.store(true, core::sync::atomic::Ordering::Release);
     if markers == [FormatMarker::Permissions12; 2] {
         match sosofs::migration::RestrictedV12::open(sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) {
             Ok(fs) => {
@@ -212,4 +217,63 @@ pub(crate) fn load_executable(path: &str, credentials: Credentials) -> Result<al
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
+}
+
+pub(crate) fn path_metadata(path: &str, follow: bool)
+    -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        fs.authorized(credentials.filesystem_identity(), 0o077).path_metadata(path, follow).map_err(errno)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, follow, credentials); Err(-abi::ENOSYS) }
+}
+pub(crate) fn readlink(path: &str) -> Result<alloc::string::String, i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        fs.authorized(credentials.filesystem_identity(), 0o077).readlink(path).map_err(errno)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+}
+
+pub(crate) enum PathMutation<'a> {
+    Mkdir(&'a str),
+    Unlink(&'a str),
+    Rename(&'a str, &'a str),
+    Link(&'a str, &'a str),
+    Symlink(&'a str, &'a str),
+    Truncate(&'a str, u64),
+}
+pub(crate) fn mutate(op: PathMutation<'_>) -> Result<u64, i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    if !cfg!(feature = "v12-test-write") { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let mut view = fs.authorized(credentials.filesystem_identity(), 0o077);
+        let now = crate::time::wall_secs();
+        match op {
+            PathMutation::Mkdir(path) => view.create(path, &[], now, 0o777, true),
+            PathMutation::Unlink(path) => view.unlink_file(path),
+            PathMutation::Rename(old, new) => view.rename_file(old, new, now),
+            PathMutation::Link(old, new) => view.link_file(old, new),
+            PathMutation::Symlink(path, target) => view.symlink(path, target, now),
+            PathMutation::Truncate(path, len) => view.open_file(path, FileAccess::Write)
+                .and_then(|mut file| file.truncate(len, now)),
+        }.map_err(errno)?;
+        Ok(0)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (op, credentials); Err(-abi::ENOSYS) }
 }
