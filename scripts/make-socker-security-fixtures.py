@@ -39,3 +39,44 @@ for linux in (False, True):
         struct.pack_into(fmt, bad, offset, value)
         (out / f"{name}-bad-{i}").write_bytes(bad)
     (out / f"{name}-bad-7").write_bytes(data[:48])
+
+# Linux ABI positive control plus denied host operations. Arguments are
+# deliberately zero and this fixture runs only in the disposable guest.
+data = seed(True)
+code = bytearray()
+fixes = []
+def emit(hex_code):
+    code.extend(bytes.fromhex(hex_code))
+def imm(op, value):
+    emit(op)
+    code.extend(struct.pack("<I", value))
+def fail_if(op):
+    emit(op)
+    fixes.append(len(code))
+    code.extend(bytes(4))
+
+imm("b8", 39)     # getpid
+emit("0f054883f801")
+fail_if("0f85")
+for nr in (169, 165, 101, 172, 173, 272, 308):
+    emit("31ff31f631d24531d24531c04531c9")
+    imm("b8", nr)
+    emit("0f054883f8da")    # ENOSYS (-38)
+    fail_if("0f85")
+# A host-only file must not be visible in the confined Linux namespace.
+imm("b8", 2)
+emit("48bf")
+code.extend(struct.pack("<Q", 0x400800))
+emit("31f631d20f054885c0")
+fail_if("0f89")     # fail on nonnegative descriptor
+imm("b8", 231)
+emit("31ff0f050f0b")
+failure = len(code)
+imm("b8", 231)
+imm("bf", 1)
+emit("0f050f0b")
+for pos in fixes:
+    struct.pack_into("<i", code, pos, failure - pos - 4)
+data[0x200:0x200 + len(code)] = code
+data[0x800:0x800 + len(b"/tmp/sec-host-marker\x00")] = b"/tmp/sec-host-marker\x00"
+(out / "linux-security").write_bytes(data)

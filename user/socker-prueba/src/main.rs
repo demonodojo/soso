@@ -74,6 +74,8 @@ fn main(args: &[String]) -> u8 {
         "seguridad-cuota" => seguridad_cuota(),
         "seguridad-dispositivos" => seguridad_dispositivos(),
         "seguridad-fuzz" => seguridad_fuzz(),
+        "seguridad-integral-a" => seguridad_integral_a(),
+        "seguridad-integral-b" => seguridad_integral_b(args.get(1)),
         "seguridad-log-hijo" => if sys::raw4(abi::SYS_WRITE, 3, 0, 0, 0) == -abi::EPERM { 7 } else { 1 },
         "seguridad-cuota-hijo" => if sys::sbrk(16 * 1024 * 1024) == -abi::ENOMEM { 7 } else { 1 },
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
@@ -1264,5 +1266,47 @@ fn seguridad_fuzz() -> u8 {
         }
     }
     println!("SEC_FUZZ_OK");
+    0
+}
+
+fn sec_marker(data: &[u8]) -> bool {
+    let fd = sys::open("/tmp/sec-marker", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return false; }
+    let ok = sys::write_all(fd as u64, data).is_ok();
+    let closed = sys::close(fd as u64);
+    ok && closed >= 0
+}
+
+fn seguridad_integral_a() -> u8 {
+    if sys::getpid() != 1 || !sec_marker(b"SEC_MARKER_A\n") { return 1; }
+    let id = sys::raw4(abi::SYS_SHM_CREATE, 4096, 0, 0, 0);
+    if id <= 0 { return 1; }
+    println!("SEC_INTEGRAL_SHM={id}");
+    sys::sleep_ms(120_000);
+    let _ = sys::raw4(abi::SYS_SHM_FREE, id as u64, 0, 0, 0);
+    0
+}
+
+fn seguridad_integral_b(arg: Option<&String>) -> u8 {
+    let Some(id) = arg.and_then(|s| s.parse::<u64>().ok()) else { return 1; };
+    if sys::getpid() != 1 { return 1; }
+    for path in ["/tmp/sec-marker", "/tmp/sec-host-marker",
+        "/var/contenedores/sec-int-a/rootfs/tmp/sec-marker"] {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd >= 0 {
+            let _ = sys::close(fd as u64);
+            println!("SEC_INTEGRAL_FALLO fs");
+            return 1;
+        }
+    }
+    for nr in [abi::SYS_SHM_MAP, abi::SYS_SHM_FREE] {
+        let rc = sys::raw4(nr, id, 0, 0, 0);
+        if rc != -abi::EPERM {
+            println!("SEC_INTEGRAL_FALLO shm={rc}");
+            return 1;
+        }
+    }
+    if !sec_marker(b"SEC_MARKER_B\n") { return 1; }
+    println!("SEC_INTEGRAL_B_OK");
     0
 }
