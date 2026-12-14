@@ -344,11 +344,14 @@ enum HostDevice {
     Audio,
     DisplayInput,
     Wifi,
-    Disk,
+    DiskRead,
+    DiskWrite,
     Firmware,
+    Shutdown,
     ModelStore,
     GlobalNetwork,
     KernelLog,
+    KernelLogRead,
     HostTelemetry,
 }
 fn host_device_syscall(nr: u64) -> Option<HostDevice> {
@@ -357,19 +360,42 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_AUDIO_OPEN | abi::SYS_AUDIO_READ | abi::SYS_AUDIO_CLOSE => Some(HostDevice::Audio),
         abi::SYS_FB_INFO | abi::SYS_FB_SET_MODE | abi::SYS_FB_PRESENT | abi::SYS_FB_PRESENT_RECT | abi::SYS_FB_KEEPALIVE | abi::SYS_INPUT_POLL => Some(HostDevice::DisplayInput),
         abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
-        abi::SYS_DISK_LIST | abi::SYS_DISK_READ | abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::Disk),
-        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_HALT => Some(HostDevice::Firmware),
+        abi::SYS_DISK_LIST | abi::SYS_DISK_READ => Some(HostDevice::DiskRead),
+        abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
+        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM => Some(HostDevice::Firmware),
+        abi::SYS_HALT => Some(HostDevice::Shutdown),
         abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE => Some(HostDevice::ModelStore),
         abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
-        abi::SYS_FATLOG_FLUSH | abi::SYS_LOG_READ => Some(HostDevice::KernelLog),
+        abi::SYS_FATLOG_FLUSH => Some(HostDevice::KernelLog),
+        abi::SYS_LOG_READ => Some(HostDevice::KernelLogRead),
         abi::SYS_BATERIA | abi::SYS_MEMINFO | abi::SYS_IOSTAT | abi::SYS_FSINFO => Some(HostDevice::HostTelemetry),
         _ => None,
     }
 }
-fn host_device_allowed(contenedor: u64, _device: HostDevice) -> bool {
-    // All these devices remain host-only. A future grant must be a kernel
-    // object capability, not a flag supplied by an untrusted process.
-    contenedor == 0
+/// Namespace and budget administration is a host-only authority. Ordinary
+/// descendants inherit their policy and cannot supply new limits.
+fn namespace_configuration_allowed() -> bool {
+    super::with_current(|p| p.credentials.allows(p.contenedor, super::Capability::ContainerAdmin))
+}
+
+fn host_device_allowed(credentials: super::Credentials, contenedor: u64, device: HostDevice) -> bool {
+    use super::Capability as C;
+    let capability = match device {
+        HostDevice::Gpu => C::Gpu,
+        HostDevice::Audio => C::Audio,
+        HostDevice::DisplayInput => C::DisplayInput,
+        HostDevice::Wifi => C::Wifi,
+        HostDevice::DiskRead => C::DiskRead,
+        HostDevice::DiskWrite => C::DiskWrite,
+        HostDevice::Firmware => C::SystemUpdate,
+        HostDevice::Shutdown => C::Shutdown,
+        HostDevice::ModelStore => C::ModelStore,
+        HostDevice::GlobalNetwork => C::NetAdmin,
+        HostDevice::KernelLog => C::LogWrite,
+        HostDevice::KernelLogRead => C::LogRead,
+        HostDevice::HostTelemetry => C::Telemetry,
+    };
+    credentials.allows(contenedor, capability)
 }
 
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
@@ -398,16 +424,16 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     if f.nr != abi::SYS_EXIT && super::tomar_sigint_pendiente() {
         return -abi::EINTR;
     }
-    let (linux, contenedor) = super::with_current(|p|
-        (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor));
+    let (linux, contenedor, credentials) = super::with_current(|p|
+        (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor, p.credentials));
     let r = if linux { dispatch_linux(f) } else if host_device_syscall(f.nr)
-        .is_some_and(|dev| !host_device_allowed(contenedor, dev))
+        .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr)) {
         Err(-abi::EPERM)
     } else { match f.nr {
         abi::SYS_EXIT => {
             let code = a1 as u8;
-            if code == 101 && a2 != 0 && host_device_allowed(contenedor, HostDevice::KernelLog) {
+            if code == 101 && a2 != 0 && host_device_allowed(credentials, contenedor, HostDevice::KernelLog) {
                 super::panic_current(f.rip, a2);
             }
             super::exit_current(code)
@@ -1587,7 +1613,7 @@ fn sys_write_plazo(
     }
     let is_log = with_fd(fd, |slot| Ok(matches!(slot, Fd::Log)))?;
     if is_log {
-        if !host_device_allowed(super::current_contenedor(), HostDevice::KernelLog) {
+        if !super::with_current(|p| host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog)) {
             return Err(-abi::EPERM);
         }
         if len == 0 {
@@ -1886,6 +1912,15 @@ fn puede_escribir(path: &str) -> Result<(), i64> {
     if anchor {
         return Err(-abi::EPERM);
     }
+    // Defense in depth: resolved writes must remain within the writable root
+    // or an explicitly configured volume, with component-aware boundaries.
+    let allowed = super::with_current(|p| {
+        let within = |root: &str| !root.is_empty() && path.strip_prefix(root)
+            .is_some_and(|tail| tail.starts_with('/'));
+        p.contenedor == 0 || within(&p.raiz)
+            || p.montajes.iter().any(|(_, origen)| within(origen))
+    });
+    if !allowed { return Err(-abi::EPERM); }
     crate::drivers::txnlock::comprobar_escritura(super::current_pid(), path)
 }
 
@@ -2367,7 +2402,8 @@ fn sys_spawn_io(
     // Namespace configuration belongs to the host. A confined child can
     // spawn ordinary descendants, but cannot select new roots, layers,
     // volumes, network identities or budgets.
-    if raiz_len != 0 && super::current_contenedor() != 0 {
+    if !namespace_configuration_allowed()
+        && (raiz_len != 0 || mem_tope_paginas != 0 || cpu_pct != 0) {
         return Err(-abi::EPERM);
     }
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
@@ -2488,7 +2524,8 @@ fn sys_spawn_io(
             } else if let Some(v) = t.strip_prefix("vol=") {
                 let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
                 let normalizada = |p: &str| p.starts_with('/') && !p.ends_with('/') && !p.contains("//")
-                    && p.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != "..");
+                    && !p.as_bytes().contains(&0)
+                    && p.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != ".." && c != ".socker-ocultos");
                 let origen_valido = origen.strip_prefix("/var/volumenes/").is_some_and(|resto| {
                     let mut partes = resto.split('/');
                     let nombre = partes.next().unwrap_or("");
@@ -4740,7 +4777,7 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
-        if matches!(old, Fd::Log) && !host_device_allowed(p.contenedor, HostDevice::KernelLog) {
+        if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
         // Hueco antes de copiar: `clone_fd` sube contadores (tuberías,
@@ -4766,7 +4803,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
-        if matches!(old, Fd::Log) && !host_device_allowed(p.contenedor, HostDevice::KernelLog) {
+        if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
@@ -5394,8 +5431,21 @@ fn sys_dlclose(handle: u64) -> Result<u64,i64> {
     space.dlclose(handle).map(|_|0).map_err(|_|-abi::EINVAL)
 }
 
- // Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
+/// Separate, default-deny Linux syscall policy for confined processes.
+/// Keep ENOSYS for unimplemented Linux operations, as expected by libc.
+fn container_linux_syscall_allowed(nr: u64) -> bool {
+    matches!(nr, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
+        | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 74 | 77
+        | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
+        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
+        | 267 | 318)
+}
+
+// Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
 fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
+    if super::current_contenedor() != 0 && !container_linux_syscall_allowed(f.nr) {
+        return Err(-abi::ENOSYS);
+    }
     let (a,b,c,d,e)=(f.rdi,f.rsi,f.rdx,f.r10,f.r8);
     match f.nr {
         0 => sys_read(f,a,b,c),
@@ -5456,7 +5506,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         86 => linux_link(a,b),
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
-        102 | 104 | 107 | 108 => Ok(0), // single-user root identity
+        102 | 107 => Ok(u64::from(super::current_credentials().uid())),
+        104 | 108 => Ok(u64::from(super::current_credentials().gid())),
         110 => Ok(super::linux_group_identity().1),
         127 if b==8 => {let pending=super::with_current(|p|p.senales.pendientes & p.senales.mascara);linux_copyout(a,&(pending>>1).to_le_bytes())},
         158 if a==0x1002 => sys_set_tls(b),
@@ -5825,7 +5876,9 @@ fn linux_virtual_spec(path:&str)->Option<(u8,Vec<u8>)>{
                 .filter(|c|!c.is_control()).take(15).collect();
             let pid=super::current_vista();
             let ppid=super::pid_para_llamante(parent);
-            Some((3,alloc::format!("Name:\t{name}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n").into_bytes()))
+            let credentials = super::current_credentials();
+            let (uid, gid) = (credentials.uid(), credentials.gid());
+            Some((3,alloc::format!("Name:\t{name}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n").into_bytes()))
         }
         _=>None,
     }

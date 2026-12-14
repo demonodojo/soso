@@ -1,0 +1,200 @@
+//! Kernel-owned identity and host capability policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Capability {
+    ContainerAdmin, Gpu, Audio, DisplayInput, Wifi, DiskRead, DiskWrite,
+    SystemUpdate, Shutdown, ModelStore, NetAdmin, LogRead, LogWrite,
+    Telemetry, UserAdmin, ProcessAdmin, FsMount, SecurityAdmin,
+}
+
+/// A resource identifier is kernel-issued and includes a generation so that
+/// reuse of a numeric slot does not transfer authorization to a new object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResourceId {
+    pub(super) kind: u32,
+    pub(super) slot: u64,
+    pub(super) generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Global,
+    Resource(ResourceId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    uid: u32,
+    gid: u32,
+    groups: [u32; 16],
+    group_count: u8,
+    effective: u64,
+    inheritable: u64,
+    scope: Scope,
+}
+
+impl Credentials {
+    const ALL: u64 = (1 << (Capability::SecurityAdmin as u8 + 1)) - 1;
+    pub(super) const fn boot() -> Self {
+        Self { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global }
+    }
+    pub(super) const fn confined(self) -> Self {
+        Self { effective: 0, inheritable: 0, ..self }
+    }
+    pub(super) const fn child(self) -> Self {
+        Self { effective: self.effective & self.inheritable, ..self }
+    }
+    /// Issue a strictly bounded, non-inheritable grant. Only a host security
+    /// administrator may delegate, and only authority it already possesses.
+    /// The caller must separately authenticate and authorize the recipient.
+    pub(super) const fn delegate(self, issuer_namespace: u64, recipient: Self,
+        recipient_namespace: u64, requested: u64) -> Option<Self> {
+        if !self.allows(issuer_namespace, Capability::SecurityAdmin)
+            || recipient_namespace != 0 || requested == 0
+            || requested & !Self::ALL != 0
+            || requested & !self.effective != 0
+            || requested & (1 << Capability::SecurityAdmin as u8) != 0 {
+            return None;
+        }
+        // Replace rather than accumulate authority; preserve identity.
+        Some(Self { effective: requested, inheritable: 0, scope: Scope::Global, ..recipient })
+    }
+
+    /// A resource grant cannot authorize a global operation. The eventual
+    /// syscall must obtain the resource identity from the kernel object,
+    /// never directly from untrusted arguments.
+    pub(super) const fn delegate_resource(self, issuer_namespace: u64,
+        recipient: Self, recipient_namespace: u64, cap: Capability,
+        resource: ResourceId) -> Option<Self> {
+        if resource.generation == 0 { return None; }
+        match self.delegate(issuer_namespace, recipient, recipient_namespace, 1 << cap as u8) {
+            Some(grant) => Some(Self { scope: Scope::Resource(resource), ..grant }),
+            None => None,
+        }
+    }
+
+    pub(super) const fn allows_resource(self, namespace: u64, cap: Capability,
+        resource: ResourceId) -> bool {
+        if namespace != 0 || self.effective & (1u64 << cap as u8) == 0
+            || resource.generation == 0 { return false; }
+        match self.scope {
+            Scope::Global => true,
+            Scope::Resource(r) => r.kind == resource.kind && r.slot == resource.slot
+                && r.generation == resource.generation,
+        }
+    }
+
+    /// Irreversible local attenuation: also remove authority from inheritance.
+    pub(super) const fn revoke(self, mask: u64) -> Self {
+        Self { effective: self.effective & !mask, inheritable: self.inheritable & !mask, ..self }
+    }
+
+    /// Construct a non-privileged identity from a trusted account record.
+    /// No account lookup or authentication is performed by this constructor.
+    pub(super) const fn ordinary(uid: u32, gid: u32, groups: &[u32]) -> Option<Self> {
+        if groups.len() > 16 || uid == u32::MAX || gid == u32::MAX { return None; }
+        let mut stored = [0; 16];
+        let mut i = 0;
+        while i < groups.len() {
+            if groups[i] == u32::MAX || groups[i] == gid { return None; }
+            let mut j = 0;
+            while j < i {
+                if stored[j] == groups[i] { return None; }
+                j += 1;
+            }
+            stored[i] = groups[i];
+            i += 1;
+        }
+        Some(Self { uid, gid, groups: stored, group_count: groups.len() as u8,
+            effective: 0, inheritable: 0, scope: Scope::Global })
+    }
+
+    pub const fn in_group(self, gid: u32) -> bool {
+        if self.gid == gid { return true; }
+        let mut i = 0;
+        while i < self.group_count as usize {
+            if self.groups[i] == gid { return true; }
+            i += 1;
+        }
+        false
+    }
+
+    pub const fn uid(self) -> u32 { self.uid }
+    pub const fn gid(self) -> u32 { self.gid }
+    pub const fn allows(self, namespace: u64, cap: Capability) -> bool {
+        namespace == 0 && matches!(self.scope, Scope::Global) && self.effective & (1u64 << cap as u8) != 0
+    }
+}
+
+// These assertions compile in the kernel build, independent of a test harness.
+const _: () = {
+    let boot = Credentials::boot();
+    assert!(boot.allows(0, Capability::ContainerAdmin));
+    assert!(!boot.allows(1, Capability::ContainerAdmin));
+    assert!(!boot.confined().allows(0, Capability::ContainerAdmin));
+    let limited = Credentials {
+        uid: 1000, gid: 1000,
+        groups: [0; 16],
+        group_count: 0,
+        effective: 1 << Capability::SystemUpdate as u8,
+        inheritable: 0,
+        scope: Scope::Global,
+    };
+    assert!(limited.allows(0, Capability::SystemUpdate));
+    assert!(!limited.allows(0, Capability::DiskWrite));
+    assert!(!limited.allows(0, Capability::ContainerAdmin));
+    assert!(!limited.child().allows(0, Capability::SystemUpdate));
+    assert!(!limited.allows(1, Capability::SystemUpdate));
+    let ordinary = Credentials { uid: 1000, gid: 1000, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global };
+    assert!(!ordinary.allows(0, Capability::Shutdown));
+    let account = match Credentials::ordinary(1000, 100, &[20, 30]) {
+        Some(c) => c, None => panic!("valid groups rejected"),
+    };
+    assert!(account.in_group(100) && account.in_group(20) && account.in_group(30));
+    assert!(!account.in_group(0) && !account.in_group(40));
+    assert!(account.child().in_group(20));
+    assert!(!account.allows(0, Capability::UserAdmin));
+    assert!(Credentials::ordinary(1, 1, &[2, 2]).is_none());
+    assert!(Credentials::ordinary(1, 1, &[1]).is_none());
+    assert!(Credentials::ordinary(1, 1, &[2; 17]).is_none());
+    assert!(Credentials::ordinary(u32::MAX, 1, &[]).is_none());
+    assert!(Credentials::ordinary(1, u32::MAX, &[]).is_none());
+    assert!(Credentials::ordinary(1, 1, &[u32::MAX]).is_none());
+    let update = 1 << Capability::SystemUpdate as u8;
+    let grant = match boot.delegate(0, ordinary, 0, update) {
+        Some(g) => g, None => panic!("authorized delegation rejected"),
+    };
+    assert!(grant.uid() == 1000 && grant.gid() == 1000);
+    assert!(grant.allows(0, Capability::SystemUpdate));
+    assert!(!grant.allows(0, Capability::Shutdown));
+    let resource = ResourceId { kind: 1, slot: 7, generation: 1 };
+    let other = ResourceId { slot: 8, ..resource };
+    let reused = ResourceId { generation: 2, ..resource };
+    let wrong_kind = ResourceId { kind: 2, ..resource };
+    let invalid = ResourceId { generation: 0, ..resource };
+    let scoped = match boot.delegate_resource(0, ordinary, 0, Capability::ContainerAdmin, resource) {
+        Some(g) => g, None => panic!("resource delegation rejected"),
+    };
+    assert!(scoped.allows_resource(0, Capability::ContainerAdmin, resource));
+    assert!(!scoped.allows(0, Capability::ContainerAdmin));
+    assert!(!scoped.allows_resource(0, Capability::ContainerAdmin, other));
+    assert!(!scoped.allows_resource(0, Capability::ContainerAdmin, reused));
+    assert!(!scoped.allows_resource(0, Capability::ContainerAdmin, wrong_kind));
+    assert!(!scoped.allows_resource(1, Capability::ContainerAdmin, resource));
+    assert!(!scoped.allows_resource(0, Capability::DiskRead, resource));
+    assert!(!scoped.child().allows_resource(0, Capability::ContainerAdmin, resource));
+    assert!(boot.delegate_resource(0, ordinary, 0, Capability::ContainerAdmin, invalid).is_none());
+    assert!(scoped.delegate(0, ordinary, 0, update).is_none());
+    assert!(!grant.child().allows(0, Capability::SystemUpdate));
+    assert!(!grant.revoke(update).allows(0, Capability::SystemUpdate));
+    assert!(!boot.revoke(update).child().allows(0, Capability::SystemUpdate));
+    assert!(boot.delegate(1, ordinary, 0, update).is_none());
+    assert!(boot.delegate(0, ordinary, 1, update).is_none());
+    assert!(ordinary.delegate(0, ordinary, 0, update).is_none());
+    assert!(boot.revoke(update).delegate(0, ordinary, 0, update).is_none());
+    assert!(boot.delegate(0, ordinary, 0, 1 << Capability::SecurityAdmin as u8).is_none());
+    assert!(boot.delegate(0, ordinary, 0, 1 << 63).is_none());
+    assert!(boot.delegate(0, ordinary, 0, 0).is_none());
+    assert!(!Credentials { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global }
+        .allows(0, Capability::Shutdown));
+};
