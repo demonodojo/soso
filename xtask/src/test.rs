@@ -2431,6 +2431,25 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 .arg(format!("soso@localhost:/tmp/{name}"));
             cliente_ssh(c, "scp PIE", Duration::from_secs(60))?;
         }
+        if std::env::var("SOSO_LINUX_REAL_FIXTURES").as_deref()==Ok("1") {
+            let status=Command::new("python3").arg("scripts/prepare-linux-real-fixtures.py").arg(&dir)
+                .status().map_err(|e|e.to_string())?;
+            if !status.success(){return Err("real Linux fixture preparation failed".into())}
+            for name in ["real-musl","busybox"]{
+                let mut c=Command::new("scp");
+                c.args(opciones_ssh_host(key,ssh_port)).arg(dir.join(name))
+                    .arg(format!("soso@localhost:/tmp/{name}"));
+                cliente_ssh(c,"scp real Linux fixture",Duration::from_secs(60))?;
+            }
+            let real=ssh_guion(key,ssh_port,
+                "/tmp/real-musl soso && echo L8_MUSL_EXIT_OK\n/tmp/busybox echo L8_BUSYBOX_OK && echo L8_BUSYBOX_EXIT_OK\nexit\n",
+                Duration::from_secs(120))?;
+            for marker in ["L8_MUSL_OK","L8_MUSL_EXIT_OK","L8_BUSYBOX_OK","L8_BUSYBOX_EXIT_OK"]{
+                if !real.lines().any(|line|line.trim()==marker){
+                    return Err(format!("missing real Linux marker {marker}: {real}"))
+                }
+            }
+        }
         let mut c = Command::new("scp");
         c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("libpie-test.so"))
             .arg("soso@localhost:/tmp/libpie-test.so");
