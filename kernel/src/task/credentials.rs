@@ -134,6 +134,8 @@ const _: () = {
     assert!(!boot.confined().allows(0, Capability::ContainerAdmin));
     let limited = Credentials {
         uid: 1000, gid: 1000,
+        groups: [0; 16],
+        group_count: 0,
         effective: 1 << Capability::SystemUpdate as u8,
         inheritable: 0,
         scope: Scope::Global,
