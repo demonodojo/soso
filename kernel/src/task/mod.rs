@@ -3935,5 +3935,41 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
     fs.executable(id, "/bin/init").map_err(|_| "init execute permission denied")?;
     let bytes = fs.read_prefix(id, "/bin/init", 4).map_err(|_| "init read denied")?;
     if bytes.as_slice() != b"\x7fELF" { return Err("invalid init ELF signature"); }
+    // Diagnostic-only owner: no live task exists at this early boot point.
+    // MAX is reserved by the task allocator. The table is dropped before
+    // normal task initialization and cannot grant a userspace descriptor.
+    use sosofs::permissions::{DescriptorOwner, AuthorizationError};
+    let owner = DescriptorOwner { process: u64::MAX, epoch: 1, namespace: 0 };
+    let stale = DescriptorOwner { epoch: 2, ..owner };
+    let other = Credentials::ordinary(1000, 1000, &[]).ok_or("invalid diagnostic identity")?;
+    let read = fs.open_read_descriptor(owner, id, "/bin/init", false)
+        .map_err(|_| "init descriptor open denied")?;
+    let mut prefix = [0u8; 4];
+    if fs.read_descriptor(owner, read, id, 0, &mut prefix) != Ok(4)
+        || prefix != *b"\x7fELF" {
+        return Err("descriptor init read failed");
+    }
+    if fs.read_descriptor(stale, read, id, 0, &mut prefix) != Err(AuthorizationError::Denied)
+        || fs.read_descriptor(owner, read, other.filesystem_identity(), 0, &mut prefix)
+            != Err(AuthorizationError::Denied) {
+        return Err("descriptor accepted foreign authority");
+    }
+    let mut page = alloc::boxed::Box::new([0u8; 4096]);
+    if fs.read_executable_descriptor(owner, read, id, 0, &mut page) != Err(AuthorizationError::Denied) {
+        return Err("read descriptor gained execute rights");
+    }
+    let exec = fs.open_read_descriptor(owner, id, "/bin/init", true)
+        .map_err(|_| "executable descriptor open denied")?;
+    let n = fs.read_executable_descriptor(owner, exec, id, 0, &mut page)
+        .map_err(|_| "executable page read denied")?;
+    if n < 4 || &page[..4] != b"\x7fELF" {
+        return Err("invalid executable descriptor page");
+    }
+    fs.close_descriptor(owner, exec, id).map_err(|_| "descriptor close failed")?;
+    if fs.read_descriptor(owner, exec, id, 0, &mut prefix) != Err(AuthorizationError::Denied) {
+        return Err("closed descriptor remained usable");
+    }
+    fs.close_descriptor(owner, read, id).map_err(|_| "descriptor close failed")?;
+    println!("V12_DESCRIPTOR_INSPECTION_OK");
     Ok(())
 }
