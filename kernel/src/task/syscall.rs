@@ -3016,6 +3016,15 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
         return Err(-abi::EINVAL);
     }
     let len_aligned = len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+    if fd != u64::MAX {
+        let lease = with_fd(fd, |slot| Ok(match slot {
+            Fd::V12Read { lease, .. } => Some(lease.clone()),
+            _ => None,
+        }))?;
+        if let Some(lease) = lease {
+            return mmap_v12_snapshot(addr, len, len_aligned, offset, lease);
+        }
+    }
     let (inode, file_len, writable) = if fd == u64::MAX {
         (0u64, 0u64, true)
     } else {
@@ -3060,6 +3069,7 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
                 exec: false,
                 sin_acceso: false,
                 shm_id: 0,
+                v12_snapshot: false,
             });
             if virt >= book.next {
                 book.next = virt + len_aligned;
@@ -3067,6 +3077,51 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
             Ok::<u64, i64>(virt)
         })?;
         Ok(virt)
+    })
+}
+
+/// Map a bounded authorized snapshot, never a legacy inode. The mapping
+/// has private resident frames, read-only and NX for its whole lifetime.
+fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
+    lease: alloc::sync::Arc<super::v12_io::ReadLease>) -> Result<u64, i64> {
+    if addr != 0 || offset % 4096 != 0 || len > 16 * 1024 * 1024 {
+        return Err(-abi::EINVAL);
+    }
+    let (owner, credentials) = super::current_file_authority()?;
+    let off = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
+    let data = lease.snapshot(owner, credentials, off, len as usize)?;
+    super::with_current_memoria(|p, available| {
+        let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        if p.pid != owner.process || p.contenedor != owner.namespace
+            || space.id() != owner.epoch || p.credentials != credentials {
+            return Err(-abi::EACCES);
+        }
+        if aligned / 4096 > available { return Err(-abi::ENOMEM); }
+        let base = space.with_mmap_mut(|book|
+            super::mmap::next_addr(&book.regions, 0, aligned)).ok_or(-abi::ENOMEM)?;
+        if (base..base+aligned).step_by(4096).any(|va| space.is_mapped(va)) {
+            return Err(-abi::EEXIST);
+        }
+        for va in (base..base+aligned).step_by(4096) {
+            if space.ensure_mapped_prot(va, super::addrspace::UserProt::R).is_none() {
+                space.unmap_range(base, va-base);
+                return Err(-abi::ENOMEM);
+            }
+        }
+        // Kernel direct copy; all user PTEs are already read-only + NX.
+        if space.write(base, &data).is_none() {
+            space.unmap_range(base, aligned);
+            return Err(-abi::EFAULT);
+        }
+        space.with_mmap_mut(|book| {
+            book.regions.push(super::mmap::MmapRegion {
+                virt_start: base, len: aligned, inode: 0, file_offset: 0, file_len: 0,
+                writable: false, exec: false, sin_acceso: false, shm_id: 0,
+                v12_snapshot: true,
+            });
+            book.next = book.next.max(base+aligned);
+        });
+        Ok(base)
     })
 }
 
@@ -3080,7 +3135,12 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
     let len_aligned = len.next_multiple_of(4096);
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
-        let end = addr.saturating_add(len_aligned);
+        let end = addr.checked_add(len_aligned).ok_or(-abi::EINVAL)?;
+        if addr % 4096 != 0 && space.with_mmap_mut(|book|
+            book.regions.iter().any(|r| r.v12_snapshot && r.virt_start < end
+                && r.virt_start.saturating_add(r.len) > (addr & !0xfff))) {
+            return Err(-abi::EINVAL);
+        }
         let shm_touch: alloc::vec::Vec<super::mmap::MmapRegion> = space.with_mmap_mut(|book| {
             book.regions
                 .iter()
@@ -5782,7 +5842,7 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
         space.with_mmap_mut(|book|{
             book.regions.push(super::mmap::MmapRegion{
                 virt_start:base,len:aligned,inode:0,file_offset:0,file_len:0,
-                writable:prot&2!=0,exec:prot&4!=0,sin_acceso:false,shm_id:0,
+                writable:prot&2!=0,exec:prot&4!=0,sin_acceso:false,shm_id:0,v12_snapshot:false,
             });
             book.next=book.next.max(base+aligned);
         });
@@ -5950,7 +6010,7 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
         let mut reclaimed=0;
         for va in (addr..end).step_by(4096){
             let region=space.find_mmap_region(va);
-            if region.as_ref().is_some_and(|r|r.inode!=0 || r.shm_id!=0){return Err(-abi::EINVAL)}
+            if region.as_ref().is_some_and(|r|r.inode!=0 || r.shm_id!=0 || r.v12_snapshot){return Err(-abi::EINVAL)}
             if let Some(flags)=space.translate_flags(va){
                 if region.is_none() || flags.contains(x86_64::structures::paging::PageTableFlags::HUGE_PAGE){
                     return Err(-abi::EINVAL)
@@ -5968,7 +6028,7 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
         space.with_mmap_mut(|book|{
             book.regions.push(super::mmap::MmapRegion{
                 virt_start:addr,len,inode:0,file_offset:0,file_len:0,
-                writable:prot&2!=0,exec:prot&4!=0,sin_acceso:prot==0,shm_id:0,
+                writable:prot&2!=0,exec:prot&4!=0,sin_acceso:prot==0,shm_id:0,v12_snapshot:false,
             });
             book.next=book.next.max(end);
         });
