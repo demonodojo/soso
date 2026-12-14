@@ -78,7 +78,12 @@ impl<D: BlockDevice> Sosofs<D> {
         for slot in 0..2 {
             let mut buf: Box<Block> = Box::new([0; BLOCK_SIZE]);
             if dev.read_block(slot, &mut buf).is_err() {
-                continue;
+                // An unreadable slot might contain a migration fence. A
+                // writable mount cannot safely assume it is a legacy slot.
+                return Err(FsError::Io);
+            }
+            if incompatible_superblock_marker(&buf[..]) {
+                return Err(FsError::NoValidSuperblock);
             }
             if let Some(sb) = Superblock::parse(&buf)
                 && best.is_none_or(|b| sb.generation.get() > b.generation.get())

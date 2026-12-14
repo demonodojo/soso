@@ -6,6 +6,17 @@ use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 pub const MAGIC: [u8; 8] = *b"SOSOFS11";
+/// Reserved for the permission-aware format; not mountable yet.
+pub const MAGIC_V12: [u8; 8] = *b"SOSOFS12";
+/// Offline migration fence. Legacy kernels reject this magic.
+pub const MAGIC_MIGRATING: [u8; 8] = *b"SOSOFSMG";
+
+/// Refuse writable mounting when any slot advertises an incompatible format
+/// or migration, even if its checksum is invalid. Never fall back to v11.
+pub fn incompatible_superblock_marker(block: &[u8]) -> bool {
+    block.starts_with(&MAGIC_MIGRATING) || (block.starts_with(b"SOSOFS")
+        && !block.starts_with(&MAGIC))
+}
 /// Generación anterior: `DISK_FLAG_SOSO` / reinstalar, no montar.
 pub const MAGIC_V10: [u8; 8] = *b"SOSOFS10";
 
@@ -200,6 +211,18 @@ pub fn name_hash(name: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_and_future_markers_fence_legacy_fallback() {
+        for magic in [MAGIC_V12, MAGIC_MIGRATING, *b"SOSOFS13", MAGIC_V10] {
+            let mut block = [0; BLOCK_SIZE];
+            block[..8].copy_from_slice(&magic);
+            assert!(incompatible_superblock_marker(&block));
+            assert!(Superblock::parse(&block).is_none());
+        }
+        assert!(!incompatible_superblock_marker(&MAGIC));
+        assert!(!incompatible_superblock_marker(&[0; 8]));
+    }
 
     #[test]
     fn looks_like_sosofs_accepts_v10_and_v11() {
