@@ -176,6 +176,25 @@ impl<D: BlockDevice> Sosofs<D> {
         key: Key,
         payload: &[u8; ITEM_PAYLOAD],
     ) -> Result<(), FsError> {
+        let mut protected = *payload;
+        if self.sb.magic == MAGIC_V12 && key.kind == KIND_INODE {
+            // All ordinary inode mutation paths serialize the legacy prefix.
+            // Retain the complete existing extension; new inodes start locked.
+            let prior = self.find_first(key, key, &mut |_| true)?;
+            if let Some((_, old)) = prior {
+                if InodePermissions::decode(&old).is_none() { return Err(FsError::Corrupt); }
+                protected[24..].copy_from_slice(&old[24..]);
+            } else {
+                let (st, _) = InodeItem::read_from_prefix(&protected).map_err(|_| FsError::Corrupt)?;
+                let perms = InodePermissions { uid: 0, gid: 0,
+                    mode: if st.file_type == FT_DIR { 0o700 } else { 0o600 } };
+                if !perms.encode(&mut protected) { return Err(FsError::Corrupt); }
+            }
+        }
+        self.tree_insert_raw(key, &protected)
+    }
+
+    fn tree_insert_raw(&mut self, key: Key, payload: &[u8; ITEM_PAYLOAD]) -> Result<(), FsError> {
         let root = self.tree_root;
         let level = self.node_level(root)?;
         let cow = self.insert_rec(root, level, key, payload)?;
@@ -391,9 +410,9 @@ impl<D: BlockDevice> Sosofs<D> {
         }
         self.dev.flush().map_err(|_| FsError::Io)?;
 
-        let new_gen = self.sb.generation.get() + 1;
+        let new_gen = self.sb.generation.get().checked_add(1).ok_or(FsError::Corrupt)?;
         let sb = Superblock {
-            magic: MAGIC,
+            magic: self.sb.magic,
             crc: 0.into(),
             generation: new_gen.into(),
             block_count: self.sb.block_count,
@@ -467,6 +486,19 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     // ---- operaciones de alto nivel (una transacción cada una) ----
+
+    /// Trusted offline metadata editor. Kernel access control must precede
+    /// any future userspace exposure.
+    pub(crate) fn set_permissions_offline(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let key = Key::inode(ino);
+        let (_, mut payload) = self.find_first(key, key, &mut |_| true)?.ok_or(FsError::NotFound)?;
+        if InodePermissions::decode(&payload).is_none() || !perms.encode(&mut payload) {
+            return Err(FsError::Corrupt);
+        }
+        let r = self.tree_insert_raw(key, &payload);
+        self.finish(r)
+    }
 
     pub fn mkdir(&mut self, dir: u64, name: &str, mtime: u64) -> Result<u64, FsError> {
         let r = self.mkdir_inner(dir, name, mtime);
