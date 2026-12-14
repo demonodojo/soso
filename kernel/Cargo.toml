@@ -10,7 +10,7 @@ default = ["drv-all"]
 # Only for the disposable secondary-image QEMU migration test.
 v12-test-write = ["drv-virtio-blk"]
 # Read-only root bootstrap fixture; never a production root mount.
-v12-test-root = ["drv-virtio-blk"]
+v12-test-root = ["drv-virtio-blk", "drv-nvme"]
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam
