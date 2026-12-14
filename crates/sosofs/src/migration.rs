@@ -562,6 +562,10 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
     }
+    pub fn read_prefix(&mut self, id: crate::permissions::Identity<'_>, path: &str, max: usize)
+        -> core::result::Result<alloc::vec::Vec<u8>, crate::permissions::AuthorizationError> {
+        self.0.authorized(id, 0o777).read_prefix(path, max)
+    }
     pub fn executable(&mut self, id: crate::permissions::Identity<'_>, path: &str)
         -> core::result::Result<(), crate::permissions::AuthorizationError> {
         self.0.authorized(id, 0o777).executable(path)
@@ -1042,6 +1046,8 @@ mod tests {
             assert!(view.executable(owner, "/original").is_ok());
             assert_eq!(view.read(root, "/original"), Err(AuthorizationError::Denied));
             assert_eq!(view.read(owner, "/original").unwrap(), b"existing content");
+            assert_eq!(view.read_prefix(owner, "/original", 4).unwrap(), b"exis");
+            assert!(view.read_prefix(owner, "/original", 4097).is_err());
         }
         assert_eq!(dst.data(), before.as_slice());
         let mut restricted = RestrictedV12::open(dst, 128).unwrap();
