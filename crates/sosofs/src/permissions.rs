@@ -163,6 +163,17 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::CHANGE_DIRECTORY)?;
         Ok((ino, name))
     }
+    /// Open a regular file while holding the same filesystem borrow as
+    /// path resolution. The returned handle cannot outlive this view or
+    /// be transferred to a different filesystem or identity.
+    pub fn open_file<'h>(&'h mut self, path: &str, mode: FileAccess)
+        -> Result<AuthorizedFile<'h, 'id, D>> {
+        let ino = self.resolve(path)?;
+        if self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
+        self.check(ino, mode.required())?;
+        Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode })
+    }
+
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let ino = self.resolve(path)?;
         self.check(ino, Access::READ)?;
@@ -273,6 +284,76 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if !permits_chmod(self.identity, perms, mode) { return Err(AuthorizationError::Denied); }
         perms.mode = mode;
         Ok(self.fs.set_permissions_offline(ino, perms)?)
+    }
+}
+
+
+/// Explicit rights; no integer bitmask from userspace can manufacture a
+/// handle. Executable data requires both read and execute in this initial
+/// conservative implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAccess { Read, Write, ReadWrite, Execute }
+impl FileAccess {
+    fn required(self) -> Access {
+        match self {
+            Self::Read => Access::READ,
+            Self::Write => Access::WRITE,
+            Self::ReadWrite => Access::READ.union(Access::WRITE),
+            Self::Execute => Access::READ.union(Access::EXECUTE),
+        }
+    }
+}
+
+/// Borrow-scoped open file authorization. Not yet a persistent kernel FD:
+/// there is deliberately no exposed inode number, clone or delegation.
+/// Holding the exclusive borrow prevents unlink/reuse and mount substitution.
+pub struct AuthorizedFile<'a, 'id, D: BlockDevice> {
+    fs: &'a mut Sosofs<D>,
+    ino: u64,
+    identity: Identity<'id>,
+    mode: FileAccess,
+}
+impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
+    fn check(&mut self, access: Access) -> Result<()> {
+        if self.mode.required().0 & access.0 != access.0
+            || self.fs.stat_inode(self.ino)?.file_type != FT_FILE
+            || !permits(self.identity, self.fs.inode_permissions(self.ino)?, access) {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(())
+    }
+
+    /// Return at most the requested bytes, bounded to one page per call.
+    pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<usize> {
+        self.check(Access::READ)?;
+        if out.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        let size = self.fs.stat_inode(self.ino)?.size.get();
+        let n = size.saturating_sub(offset as u64).min(out.len() as u64) as usize;
+        if n != 0 { self.fs.read_file_range(self.ino, offset, n, &mut out[..n])?; }
+        Ok(n)
+    }
+
+    pub fn append(&mut self, data: &[u8], mtime: u64) -> Result<()> {
+        self.check(Access::WRITE)?;
+        if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        Ok(self.fs.append_file(self.ino, data, mtime)?)
+    }
+
+    pub fn truncate(&mut self, size: u64, mtime: u64) -> Result<()> {
+        self.check(Access::WRITE)?;
+        // Do not admit unbounded sparse-file growth through this interface.
+        if size > self.fs.stat_inode(self.ino)?.size.get() {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        Ok(self.fs.truncate_file(self.ino, size, mtime)?)
+    }
+
+    /// A bounded copy for an executable page, not an actual VM mapping.
+    /// No writable mapping or execute permission can be derived from Read.
+    pub fn executable_page(&mut self, offset: usize, out: &mut [u8; 4096]) -> Result<usize> {
+        self.check(Access::READ.union(Access::EXECUTE))?;
+        out.fill(0);
+        self.read_at(offset, out)
     }
 }
 
