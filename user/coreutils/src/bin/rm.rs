@@ -73,17 +73,24 @@ fn es_raiz(path: &str, raiz: Option<u64>) -> bool {
         return false;
     };
     let mut st = abi::Stat::default();
-    sys::stat(path, &mut st) == 0 && st.file_type == abi::FT_DIR && st.ino == raiz
+    sys::lstat(path, &mut st) == 0 && st.file_type == abi::FT_DIR && st.ino == raiz
 }
 
 fn borrar(path: &str, recursivo: bool, raiz: Option<u64>) -> u8 {
+    // Removing a link, including a spelling with a final slash, must never
+    // recursively remove the directory it points to. Preserve "/" itself.
+    let path = if path.starts_with('/') && path.trim_end_matches('/').is_empty() {
+        "/"
+    } else {
+        path.trim_end_matches('/')
+    };
     if es_raiz(path, raiz) {
         println!("rm: {path}: no borro /");
         return 1;
     }
     if recursivo {
         let mut st = abi::Stat::default();
-        let r = sys::stat(path, &mut st);
+        let r = sys::lstat(path, &mut st);
         if r < 0 {
             println!("rm: {path}: {}", errno_str(r));
             return 1;
