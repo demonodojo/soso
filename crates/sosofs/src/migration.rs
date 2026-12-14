@@ -585,6 +585,30 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
     }
+    /// Only read or executable-copy rights can be issued by the inspection
+    /// adapter. It never exposes a raw inode or an AuthorizedFile to callers.
+    pub fn open_read_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
+        id: crate::permissions::Identity<'_>, path: &str, executable: bool)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        use crate::permissions::FileAccess;
+        self.0.open_descriptor(owner, id, path,
+            if executable { FileAccess::Execute } else { FileAccess::Read })
+    }
+    pub fn read_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, fd: u64,
+        id: crate::permissions::Identity<'_>, offset: usize, out: &mut [u8])
+        -> core::result::Result<usize, crate::permissions::AuthorizationError> {
+        self.0.descriptor(owner, fd, id)?.read_at(offset, out)
+    }
+    pub fn read_executable_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
+        fd: u64, id: crate::permissions::Identity<'_>, offset: usize, out: &mut [u8; 4096])
+        -> core::result::Result<usize, crate::permissions::AuthorizationError> {
+        self.0.descriptor(owner, fd, id)?.executable_page(offset, out)
+    }
+    pub fn close_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, fd: u64,
+        id: crate::permissions::Identity<'_>)
+        -> core::result::Result<(), crate::permissions::AuthorizationError> {
+        self.0.close_descriptor(owner, fd, id)
+    }
     pub fn read_prefix(&mut self, id: crate::permissions::Identity<'_>, path: &str, max: usize)
         -> core::result::Result<alloc::vec::Vec<u8>, crate::permissions::AuthorizationError> {
         self.0.authorized(id, 0o777).read_prefix(path, max)
@@ -1267,6 +1291,39 @@ mod tests {
             Err(AuthorizationError::Filesystem(FsError::NoSpace)));
         fs.revoke_descriptors(reused);
         assert!(fs.open_descriptor(reused, identity, "/alias", FileAccess::Read).is_ok());
+    }
+
+    #[test]
+    fn inspection_descriptors_cannot_cross_identity_or_expand_execution_rights() {
+        use crate::permissions::{Identity, DescriptorOwner, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        let mut dst = editor.into_device();
+        let before = dst.data().to_vec();
+        let root = Identity { uid: 0, gid: 0, groups: &[] };
+        let other = Identity { uid: 1000, gid: 1000, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let mut page = [0; 4096];
+        {
+            let mut view = InspectionV12::open(&mut dst, 128).unwrap();
+            let read = view.open_read_descriptor(owner, root, "/alias", false).unwrap();
+            assert_eq!(view.read_descriptor(owner, read, root, 0, &mut page).unwrap(), 16);
+            assert_eq!(view.read_executable_descriptor(owner, read, root, 0, &mut page), Err(AuthorizationError::Denied));
+            assert_eq!(view.read_descriptor(owner, read, other, 0, &mut page), Err(AuthorizationError::Denied));
+            let stale = DescriptorOwner { epoch: 2, ..owner };
+            assert_eq!(view.read_descriptor(stale, read, root, 0, &mut page), Err(AuthorizationError::Denied));
+            let exec = view.open_read_descriptor(owner, root, "/original", true).unwrap();
+            assert_eq!(view.read_executable_descriptor(owner, exec, root, 0, &mut page).unwrap(), 16);
+            assert_eq!(&page[..16], b"existing content");
+            view.close_descriptor(owner, exec, root).unwrap();
+            assert_eq!(view.read_descriptor(owner, exec, root, 0, &mut page), Err(AuthorizationError::Denied));
+        }
+        assert_eq!(dst.data(), before.as_slice());
     }
 
     #[test]
