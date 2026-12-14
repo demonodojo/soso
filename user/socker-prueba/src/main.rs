@@ -73,6 +73,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-red" => seguridad_red(args.get(1)),
         "seguridad-cuota" => seguridad_cuota(),
         "seguridad-dispositivos" => seguridad_dispositivos(),
+        "seguridad-fuzz" => seguridad_fuzz(),
         "seguridad-log-hijo" => if sys::raw4(abi::SYS_WRITE, 3, 0, 0, 0) == -abi::EPERM { 7 } else { 1 },
         "seguridad-cuota-hijo" => if sys::sbrk(16 * 1024 * 1024) == -abi::ENOMEM { 7 } else { 1 },
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
@@ -1221,5 +1222,47 @@ fn seguridad_dispositivos() -> u8 {
         return 1;
     }
     println!("SEC_DEV_OK");
+    0
+}
+
+fn seguridad_fuzz() -> u8 {
+    // Reproducible, bounded adversarial smoke test. Never run against a
+    // real host; this guest is disposable and must be confined.
+    if sys::getpid() != 1 { return 1; }
+    let mut state = 0x4d595df4d0f33173u64;
+    let fd = sys::open("/tmp/sec-fuzz-local", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    let _ = sys::close(fd as u64);
+    for case in 0..128 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let nr = 0x10000 | (state & 0xffff);
+        if sys::raw4(nr, state, !state, 0, 0) != -abi::EPERM {
+            println!("SEC_FUZZ_FALLO syscall case={case}");
+            return 1;
+        }
+        let invalid = u64::MAX - (state & 4095);
+        if sys::raw4(abi::SYS_OPEN, invalid, 16, abi::O_RDONLY, 0) >= 0 {
+            println!("SEC_FUZZ_FALLO pointer case={case}");
+            return 1;
+        }
+        let mut prefix = String::from("/");
+        for i in 0..(1 + state % 12) {
+            prefix.push_str(if (state >> i) & 1 == 0 { "../" } else { "./" });
+        }
+        let own = alloc::format!("{prefix}tmp/sec-fuzz-local");
+        let fd = sys::open(&own, abi::O_RDONLY);
+        if fd < 0 { println!("SEC_FUZZ_FALLO local case={case}"); return 1; }
+        let _ = sys::close(fd as u64);
+        let forbidden = alloc::format!("{prefix}etc/soso-release");
+        let fd = sys::open(&forbidden, abi::O_RDONLY);
+        if fd >= 0 {
+            let _ = sys::close(fd as u64);
+            println!("SEC_FUZZ_FALLO containment case={case}");
+            return 1;
+        }
+    }
+    println!("SEC_FUZZ_OK");
     0
 }

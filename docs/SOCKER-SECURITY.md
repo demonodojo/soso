@@ -102,3 +102,12 @@ Unit regressions use reduced limits, symlinked layout components and a FIFO;
 failed imports must not publish the destination. This does not authenticate
 images, sandbox the Python process or validate the guest installer against
 malicious hand-written manifests. Those remain distinct trust boundaries.
+
+## SEC11a — adversarial regression corpus
+
+The security QEMU filter includes 128 reproducible syscall/pointer/path
+mutations and a deterministic corpus of valid and malformed native and
+Linux ELF fixtures (16 invalid and 2 valid). Each malformed executable must
+fail, valid controls must run, and the disposable guest must remain alive.
+This is a bounded fuzz-style smoke test, not coverage-guided fuzzing; longer
+instrumented parser campaigns and concurrent SMP fuzzing remain pending.

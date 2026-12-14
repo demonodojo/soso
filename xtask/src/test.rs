@@ -1024,6 +1024,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_dispositivos(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: fuzz", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: fuzz", || {
+                ssh_socker_seguridad_fuzz(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3740,6 +3745,51 @@ exit
         if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
     }
     Ok(())
+}
+
+fn ssh_socker_seguridad_fuzz(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("soso-sec-{}-{ssh_port}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let corpus = dir.join("socker-sec-corpus");
+        let status = Command::new("python3").arg("scripts/make-socker-security-fixtures.py")
+            .arg(&corpus).status().map_err(|e| e.to_string())?;
+        if !status.success() { return Err("security ELF fixture generator failed".into()); }
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg("-r").arg(&corpus)
+            .arg("soso@localhost:/tmp/");
+        cliente_ssh(c, "scp security ELF corpus", Duration::from_secs(90))?;
+        let mut guion = String::from("\
+socker rm --forzar sec-fuzz
+socker crear sec-fuzz
+cp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba
+socker run sec-fuzz -- socker-prueba seguridad-fuzz
+");
+        let mut markers = vec![String::from("SEC_FUZZ_OK")];
+        for abi in ["native", "linux"] {
+            let name = format!("{abi}-good");
+            guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
+            let mark = format!("SEC_ELF_GOOD_{abi}");
+            guion.push_str(&format!("socker run sec-fuzz -- /bin/{name} && echo {mark}\n"));
+            markers.push(mark);
+            for i in 0..8 {
+                let name = format!("{abi}-bad-{i}");
+                guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
+                let mark = format!("SEC_ELF_REJECT_{abi}_{i}");
+                guion.push_str(&format!("socker run sec-fuzz -- /bin/{name} || echo {mark}\n"));
+                markers.push(mark);
+            }
+        }
+        guion.push_str("socker rm --forzar sec-fuzz\necho SEC_FUZZ_HOST\nexit\n");
+        markers.push(String::from("SEC_FUZZ_HOST"));
+        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(300))?;
+        for marca in markers {
+            if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
 }
 
 fn ssh_socker_vista(key: &Path, ssh_port: u16) -> Result<(), String> {
