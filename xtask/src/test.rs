@@ -6905,7 +6905,8 @@ fn prepare_v12_root_fixture(root: &Path, dir: &Path) -> (PathBuf, PathBuf) {
     drop(legacy_root);
     let generated_boot = super::build_image_with_extra_features(
         &super::drivers::profile_from_env_or_args(), false, &["v12-test-root"]);
-    let boot = dir.join("root-test-boot.img");
+    // Preserve the firmware suffix: apply_firmware_named selects OVMF from it.
+    let boot = dir.join(generated_boot.file_name().expect("boot image filename"));
     std::fs::copy(generated_boot, &boot).unwrap();
     (boot, root_image)
 }
