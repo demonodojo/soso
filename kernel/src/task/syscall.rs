@@ -417,6 +417,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_DLOPEN => sys_dlopen(a1,a2),
         abi::SYS_DLSYM => sys_dlsym(a1,a2,a3),
         abi::SYS_DLCLOSE => sys_dlclose(a1),
+        abi::SYS_SYMLINK => sys_symlink(a1,a2,a3,a4),
+        abi::SYS_READLINK => sys_readlink(a1,a2,a3,a4),
         abi::SYS_LSTAT => sys_lstat(a1,a2,a3),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
@@ -5260,8 +5262,11 @@ fn linux_writev(f:&mut SyscallFrame,fd:u64,iov:u64,count:u64)->Result<u64,i64>{
 }
 
 fn linux_symlink(target:u64,link:u64)->Result<u64,i64>{
-    let target=user_str(target,user_cstr_len(target)?)?;
-    let real=resolve_user_path_mode(link,user_cstr_len(link)?,false,true)?;
+    sys_symlink(target,user_cstr_len(target)?,link,user_cstr_len(link)?)
+}
+fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>{
+    let target=user_str(target,target_len)?;
+    let real=resolve_user_path_mode(link,link_len,false,true)?;
     puede_escribir(&real)?;
     let (raiz,capas)=raiz_y_capas();
     if let Some(v)=super::capas::a_virtual(&raiz,&real){
@@ -5273,8 +5278,11 @@ fn linux_symlink(target:u64,link:u64)->Result<u64,i64>{
     Ok(0)
 }
 fn linux_readlink(path:u64,out:u64,len:u64)->Result<u64,i64>{
+    sys_readlink(path,user_cstr_len(path)?,out,len)
+}
+fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
     if len==0{return Err(-abi::EINVAL)}
-    let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
+    let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     if with_vfs(||crate::vfs::stat_inode(ino))?.file_type!=sosofs::layout::FT_SYMLINK{return Err(-abi::EINVAL)}
     let target=with_vfs(||crate::vfs::readlink(ino))?;

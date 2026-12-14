@@ -2539,6 +2539,26 @@ socker run --base vacia --imagen l6-layer l6-sibling -- /bin/sibling-test && ech
 socker rm --forzar l6-overlay
 socker rm --forzar l6-sibling
 rm -r /var/imagenes/l6-layer
+socker rm --forzar l6-oci-guest
+socker rm --forzar l6-oci-rel
+socker rm --forzar l6-oci-broken
+rm -r /var/imagenes/l6-oci
+rm -r /tmp/l6-oci
+mkdir /tmp/l6-oci
+mkdir /tmp/l6-oci/rootfs
+mkdir /tmp/l6-oci/rootfs/bin
+cp /tmp/pie-linux-writev /tmp/l6-oci/rootfs/bin/real
+echo 'SOCKER-LINKS v1' > /tmp/l6-oci/socker-links.txt
+echo '62696e2f616c696173 2f62696e2f7265616c' >> /tmp/l6-oci/socker-links.txt
+echo '62696e2f64616e676c696e67 2f6d697373696e67' >> /tmp/l6-oci/socker-links.txt
+echo '62696e2f72656c6174697665 7265616c' >> /tmp/l6-oci/socker-links.txt
+socker imagen instalar /tmp/l6-oci && echo OCI_LINK_INSTALL_PASS
+socker run --base vacia --imagen l6-oci l6-oci-guest -- /bin/alias && echo OCI_LINK_EXEC_PASS
+socker run --base vacia --imagen l6-oci l6-oci-rel -- /bin/relative && echo OCI_REL_LINK_EXEC_PASS
+socker run --base vacia --imagen l6-oci l6-oci-broken -- /bin/dangling || echo OCI_DANGLING_REJECT
+socker rm --forzar l6-oci-guest
+socker rm --forzar l6-oci-rel
+socker rm --forzar l6-oci-broken
 socker rm --forzar l6-volume
 socker rm --forzar l6-reopen
 socker volumen borrar l6-vol
@@ -2561,7 +2581,7 @@ socker volumen borrar l6-vol
 rm /tmp/l6-host-only
 exit
 "#, Duration::from_secs(300))?);
-        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_RM_OK", "SYMLINK_RM_HOST_SURVIVES", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS"] {
+        for marker in ["PIE_SMALL_PASS", "PIE_LARGE_PASS", "PIE_NEEDED_REJECT", "PIE_TEXT_REJECT", "PIE_SYMBOL_REJECT", "DSO_LINK_PASS", "DSO_MISSING_REJECT", "DSO_ISOLATED", "DSO_CONTAINER_PASS", "DSO_GNU_PASS", "DSO_GNU_REJECT", "DSO_UNSEALED_PASS", "DSO_RELRO_REJECT", "DSO_VERSION_PASS", "DSO_VERSION_MALFORMED", "DSO_VERSION_MISMATCH", "DSO_LIFECYCLE_PASS", "DSO_LIFECYCLE_REJECT", "INTERP_PASS", "INTERP_MISSING", "INTERP_FOREIGN", "INTERP_DUPLICATE", "INTERP_ISOLATED", "INTERP_CONTAINER_PASS", "TLS_THREAD_PASS", "TLS_BAD_REJECT", "DL_RUNTIME_PASS", "LINUX_STATIC_PASS", "LINUX_INVALID_REJECT", "LINUX_INTERP_MISSING", "LINUX_INTERP_PASS", "LINUX_GLIBC_BOOTSTRAP", "LINUX_WRITEV_PASS", "LINUX_VEC!", "SYMLINK_SCOPE_OK", "SYMLINK_CONTAINER_PASS", "SYMLINK_RM_OK", "SYMLINK_RM_HOST_SURVIVES", "SYMLINK_REMOVE_OK", "SYMLINK_HOST_SURVIVES", "HOST", "SYMLINK_SEED_OK", "SYMLINK_SEED_PASS", "SYMLINK_LAYER_OK", "SYMLINK_LAYER_PASS", "SYMLINK_SIBLING_OK", "SYMLINK_SIBLING_PASS", "SYMLINK_VOLUME_OK", "SYMLINK_VOLUME_PASS", "SYMLINK_VOLUME_REOPEN_OK", "SYMLINK_VOLUME_REOPEN_PASS", "OCI_LINK_INSTALL_PASS", "OCI_LINK_EXEC_PASS", "OCI_REL_LINK_EXEC_PASS", "OCI_DANGLING_REJECT"] {
             if !out.lines().any(|line| line.trim() == marker) {
                 return Err(format!("falta {marker}: {out}"));
             }

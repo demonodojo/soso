@@ -62,7 +62,7 @@ def ensure_dir(path, root):
     path.mkdir(exist_ok=True)
 
 
-def apply_layer(root, data, media, diff_id):
+def apply_layer(root, data, media, diff_id, links=None):
     if media == LAYER + "+gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
             data = stream.read(MAX_EXPANDED + 1)
@@ -84,17 +84,30 @@ def apply_layer(root, data, media, diff_id):
             if p in seen:
                 raise ValueError("duplicate tar path")
             seen.add(p)
-            if not (member.isdir() or member.isreg()):
+            if not (member.isdir() or member.isreg() or (links is not None and member.issym())):
                 raise ValueError("unsupported link or special file: " + member.name)
             if p[-1].startswith(".wh.") and (not member.isreg() or member.size != 0):
                 raise ValueError("invalid whiteout")
             entries.append((p, member))
+        def forget(p):
+            if links is not None:
+                for key in list(links):
+                    if key[:len(p)] == p:
+                        del links[key]
+        def check_parent(p):
+            if links is not None and any(p[:n] in links for n in range(1,len(p))):
+                raise ValueError("layer path traverses symbolic link")
         # Whiteouts only hide LOWER layers, regardless of tar entry order.
         for p, member in entries:
             if not p[-1].startswith(".wh."):
                 continue
+            check_parent(p)
             parent = root.joinpath(*p[:-1])
             if p[-1] == ".wh..wh..opq":
+                if links is not None:
+                    for key in list(links):
+                        if key[:len(p)-1] == p[:-1] and len(key) >= len(p):
+                            del links[key]
                 if parent.is_dir():
                     for child in parent.iterdir():
                         remove(child)
@@ -102,11 +115,26 @@ def apply_layer(root, data, media, diff_id):
                 target = p[-1][4:]
                 if target in ("", ".", "..", ".socker-ocultos"):
                     raise ValueError("invalid whiteout target")
+                forget(p[:-1]+(target,))
                 remove(parent / target)
         for p, member in entries:
             if p[-1].startswith(".wh."):
                 continue
+            check_parent(p)
             path = root.joinpath(*p)
+            if links is not None:
+                if member.isdir():
+                    links.pop(p,None)
+                else:
+                    forget(p)
+            if member.issym():
+                target=member.linkname
+                if not target or len(target.encode())>4096 or '\x00' in target:
+                    raise ValueError('invalid symbolic link target')
+                ensure_dir(path.parent,root)
+                remove(path)
+                links[p]=target
+                continue
             if member.isdir():
                 ensure_dir(path, root)
             else:
@@ -145,7 +173,38 @@ def metadata(name, config):
                      ["env=" + e for e in env] + ["cwd=" + cwd, ""])
 
 
-def mark_linux_elfs(root, command):
+def resolve_link(root, path, links):
+    pending=list(path)
+    done=[]
+    count=0
+    while pending:
+        comp=pending.pop(0)
+        if comp in ("","."):
+            continue
+        if comp=="..":
+            if done:
+                done.pop()
+            continue
+        done.append(comp)
+        key=tuple(done)
+        if key in links:
+            count+=1
+            if count>40:
+                raise ValueError("symbolic link cycle")
+            target=links[key]
+            done.pop()
+            if target.startswith("/"):
+                done=[]
+            pending=target.split("/")+pending
+        elif pending and not root.joinpath(*done).is_dir():
+            raise ValueError("non-directory link component")
+        if len("/".join(done))>4096 or sum(len(s)+1 for s in pending)>4096:
+            raise ValueError("expanded link path too long")
+    parts("/".join(done))
+    return root.joinpath(*done)
+
+
+def mark_linux_elfs(root, command, links):
     # OCI platform is the explicit opt-in; do not infer ABI for native images.
     # No links or special files have been admitted by apply_layer.
     for path in root.rglob("*"):
@@ -162,7 +221,7 @@ def mark_linux_elfs(root, command):
             if head[16:18] in (b"\x02\x00", b"\x03\x00"):
                 f.seek(7)
                 f.write(b"\x03")
-    entry = root.joinpath(*parts(command[1:]))
+    entry = resolve_link(root, parts(command[1:]), links)
     if not entry.is_file():
         raise ValueError("Linux entrypoint absent")
     with entry.open("rb") as f:
@@ -203,12 +262,19 @@ def convert(layout, dest, tag=None, allow_linux=False):
         stage = Path(tmp) / "image"
         root = stage / "rootfs"
         root.mkdir(parents=True)
+        links = {}
         for desc, diff in zip(layers, rootfs["diff_ids"]):
-            apply_layer(root, blob(layout, desc), desc["mediaType"], diff)
+            apply_layer(root, blob(layout, desc), desc["mediaType"], diff, links)
         if linux:
             settings = config.get("config") or {}
             command = (settings.get("Entrypoint") or []) + (settings.get("Cmd") or [])
-            mark_linux_elfs(root, command[0])
+            mark_linux_elfs(root, command[0], links)
+        if links:
+            # Regular-file transport: guest installer recreates actual inodes.
+            lines=["SOCKER-LINKS v1"]
+            for p,target in sorted(links.items()):
+                lines.append("/".join(p).encode().hex()+" "+target.encode().hex())
+            (stage/"socker-links.txt").write_text("\n".join(lines)+"\n",encoding="ascii")
         (stage / "socker-image.txt").write_text(meta, encoding="utf-8")
         if dest.exists() or dest.is_symlink():
             raise ValueError("destination already exists")
