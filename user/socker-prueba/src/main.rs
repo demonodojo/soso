@@ -1399,6 +1399,7 @@ fn seguridad_integral_b(arg: Option<&String>) -> u8 {
 fn v12_read() -> u8 {
     let path = "/@v12/probe";
     if sys::open("/@v12/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/@v12/created", abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL) != -abi::EROFS
         || sys::open(path, abi::O_WRONLY) != -abi::EROFS
         || sys::open("/@v12/../probe", abi::O_RDONLY) >= 0 { return 1; }
     let fd = sys::open(path, abi::O_RDONLY);
@@ -1476,6 +1477,35 @@ fn v12_append() -> u8 {
     if fd < 0 { return 1; }
     let n = sys::read(fd as u64, &mut data);
     if sys::close(fd as u64) < 0 || n != 18 || &data[..18] != b"v12 probe appended" { return 1; }
+    // Exclusive create is admitted only by the explicit write fixture.
+    let create = append | abi::O_CREAT | abi::O_EXCL;
+    if sys::open(path, create) != -abi::EEXIST
+        || sys::open("/@v12/private", create) != -abi::EEXIST { return 1; }
+    // Fill only the process FD table using legacy descriptors. The new
+    // file must not be published when the FD cannot be admitted.
+    let legacy = sys::open("/etc/socker", abi::O_RDONLY);
+    if legacy < 0 { return 1; }
+    let mut copies = alloc::vec::Vec::new();
+    loop {
+        let copy = sys::raw4(abi::SYS_DUP, legacy as u64, 0, 0, 0);
+        if copy == -abi::EMFILE { break; }
+        if copy < 0 || copies.len() >= 256 { return 1; }
+        copies.push(copy as u64);
+    }
+    if sys::open("/@v12/no-slot", create) != -abi::EMFILE { return 1; }
+    for copy in copies { if sys::close(copy) < 0 { return 1; } }
+    if sys::close(legacy as u64) < 0
+        || sys::open("/@v12/no-slot", abi::O_RDONLY) != -abi::ENOENT { return 1; }
+    let new = sys::open("/@v12/created", create);
+    if new < 0 { println!("V12_CREATE_FAILED {new}"); return 1; }
+    if sys::open("/@v12/created", create) != -abi::EEXIST
+        || sys::read(new as u64, &mut data) >= 0
+        || sys::write_all(new as u64, b"created").is_err()
+        || sys::close(new as u64) < 0 { return 1; }
+    let read = sys::open("/@v12/created", abi::O_RDONLY);
+    if read < 0 || sys::read(read as u64, &mut data) != 7
+        || &data[..7] != b"created" || sys::close(read as u64) < 0 { return 1; }
+    println!("V12_NATIVE_CREATE_OK");
     println!("V12_NATIVE_APPEND_OK");
     0
 }
