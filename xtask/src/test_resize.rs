@@ -52,6 +52,12 @@ pub fn run() {
     if std::env::var("SOSO_TEST_RESIZE_SKIP_PACKAGE").is_ok_and(|v| v == "1") {
         println!("test-resize: omitiendo package-usb-live (SOSO_TEST_RESIZE_SKIP_PACKAGE=1)");
     } else {
+        // Clean CI runners have no synthetic model yet, unlike developer machines.
+        // Match test-install: only synthesize the default fixture, never replace
+        // a caller-provided model directory.
+        if std::env::var_os("SOSO_MODELS_DIR").is_some_and(|p| std::path::PathBuf::from(p) == root.join("target/tiny-model")) {
+            crate::live_models::ensure_tiny(&root);
+        }
         crate::package_live::run();
     }
     let live = crate::package_live::live_image_path();

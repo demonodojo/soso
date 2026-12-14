@@ -66,6 +66,12 @@ fn main(args: &[String]) -> u8 {
             0
         }
         "seguridad-syscalls" => seguridad_syscalls(),
+        "seguridad-cap-hijo" => {
+            for nr in [abi::SYS_HALT, abi::SYS_DISK_READ, abi::SYS_DISK_WRITE, abi::SYS_NETCFG, abi::SYS_UPD_WRITE, abi::SYS_LOG_READ, abi::SYS_GPU_INFO] {
+                if sys::raw4(nr, 0, 0, 0, 0) != -abi::EPERM { return 1; }
+            }
+            7
+        },
         "seguridad-raiz" => seguridad_raiz(),
         "seguridad-enlaces" => seguridad_enlaces(),
         "seguridad-procesos" => seguridad_procesos(),
@@ -1041,6 +1047,7 @@ fn seguridad_syscalls() -> u8 {
         abi::SYS_FSINFO,
         u64::MAX,
     ];
+    // All host capability classes must also be denied to descendants.
     for nr in denied {
         let rc = sys::raw4(nr, 0, 0, 0, 0);
         if rc != -abi::EPERM {
@@ -1056,6 +1063,9 @@ fn seguridad_syscalls() -> u8 {
         return 1;
     }
     let _ = sys::close(fd as u64);
+    let argv = ["/bin/socker-prueba", "seguridad-cap-hijo"];
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) { return 1; }
     println!("SEC_SYSCALL_OK");
     0
 }
@@ -1068,12 +1078,29 @@ fn seguridad_raiz() -> u8 {
         println!("SEC_RAIZ_FALLO configuración={rc}");
         return 1;
     }
+    // A caller cannot configure a new memory budget even without a root.
+    let rc = sys::raw4(abi::SYS_SPAWN_IO, 0, 0, 0, 1);
+    if rc != -abi::EPERM {
+        println!("SEC_RAIZ_FALLO presupuesto={rc}");
+        return 1;
+    }
     // Ordinary descendants inherit the existing security identity.
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
         println!("SEC_RAIZ_FALLO herencia={pid}");
         return 1;
     }
+    // A traversal spelling must still resolve to an ordinary local file.
+    let fd = sys::open("/../../tmp/sec-boundary", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    if sys::write_all(fd as u64, b"local").is_err() { return 1; }
+    let _ = sys::close(fd as u64);
+    let fd = sys::open("/tmp/sec-boundary", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut marker = [0u8; 5];
+    let n = sys::read(fd as u64, &mut marker);
+    let _ = sys::close(fd as u64);
+    if n != 5 || &marker != b"local" { return 1; }
     // /models is now a normal virtual path, not an implicit host mount.
     let dir = "/models";
     if sys::raw4(abi::SYS_MKDIR, dir.as_ptr() as u64, dir.len() as u64, 0, 0) < 0 {
