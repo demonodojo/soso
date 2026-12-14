@@ -113,6 +113,19 @@ impl ReadLease {
     }
 }
 impl ReadLease {
+    pub(crate) fn metadata(&self, owner: DescriptorOwner, credentials: Credentials)
+        -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.metadata().map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = credentials; Err(-abi::ENOSYS) }
+    }
     pub(crate) fn snapshot(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, len: usize) -> Result<alloc::vec::Vec<u8>, i64> {
         if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
