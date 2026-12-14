@@ -1476,7 +1476,7 @@ fn sys_write_plazo(
     let console = super::with_current(|p| p.console);
     let cuota = cuota_actual();
     with_fd(fd, |f| match f {
-        Fd::Virtual{kind,acc,..} if *kind!=3 && *acc!=0=>Ok(len),
+        Fd::Virtual{kind,acc,..} if *kind<=2 && *acc!=0=>Ok(len),
         Fd::Tty => {
             console.write_bytes(&data);
             Ok(len)
@@ -1685,7 +1685,17 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
             match *kind {
                 1=>Ok(0),
                 2=>{dst.as_mut_slice().fill(0);dst.flush()?;Ok(len)},
-                3=>{let mut cursor=pos.lock();let n=dst.len().min(data.len().saturating_sub(*cursor));
+                4|5=>{
+                    if (unsafe{core::arch::x86_64::__cpuid(1)}).ecx & (1<<30)==0{return Err(-abi::EIO)}
+                    for chunk in dst.as_mut_slice().chunks_mut(8){
+                        let mut v=0u64;
+                        if !(0..16).any(|_|unsafe{core::arch::x86_64::_rdrand64_step(&mut v)}==1){return Err(-abi::EAGAIN)}
+                        chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+                    }
+                    dst.flush()?;Ok(len)
+                },
+                8..=10=>Err(-abi::EISDIR),
+                3|6|7=>{let mut cursor=pos.lock();let n=dst.len().min(data.len().saturating_sub(*cursor));
                     if n==0{return Ok(0)}
                     dst.as_mut_slice()[..n].copy_from_slice(&data[*cursor..*cursor+n]);
                     dst.flush()?;*cursor+=n;Ok(n as u64)},
@@ -3605,8 +3615,9 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
         let name=user_str(path_ptr,len)?;
         if let Some((kind,data))=linux_virtual_spec(&name){
             let acc=(flags&3) as u8;
-            if acc==3 || flags & !(3|0x800|0x8000)!=0{return Err(-abi::EINVAL)}
-            if kind==3 && acc!=0{return Err(-abi::EACCES)}
+            if acc==3 || flags & !(3|0x800|0x8000|0x10000)!=0{return Err(-abi::EINVAL)}
+            if flags&0x10000!=0 && kind<8{return Err(-abi::ENOTDIR)}
+            if kind>=3 && acc!=0{return Err(-abi::EACCES)}
             return super::with_current(|p|alloc_fd(p,Fd::Virtual{
                 kind,acc,data:data.into(),pos:alloc::sync::Arc::new(spin::Mutex::new(0)),
             }))
@@ -5227,6 +5238,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         15 => linux_rt_sigreturn(f),
         20 => linux_writev(f,a,b,c),
         21 if b==0 => {
+            let name=user_str(a,user_cstr_len(a)?)?;
+            if linux_virtual_spec(&name).is_some(){return Ok(0)}
             let path=resolver_visible(&resolve_user_path(a,user_cstr_len(a)?)?)?;
             with_vfs(||crate::vfs::resolve(&path))?;
             Ok(0)
@@ -5260,6 +5273,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         158 if a==0x1002 => sys_set_tls(b),
         158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
         202 => sys_linux_futex(f,a,b,c,d),
+        217 => linux_getdents64(a,b,c),
         228 => sys_clock_gettime(a,b),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
@@ -5593,6 +5607,22 @@ fn linux_virtual_spec(path:&str)->Option<(u8,Vec<u8>)>{
     match path{
         "/dev/null"=>Some((1,Vec::new())),
         "/dev/zero"=>Some((2,Vec::new())),
+        "/dev/random"=>Some((4,Vec::new())),
+        "/dev/urandom"=>Some((5,Vec::new())),
+        "/dev"|"/dev/"=>Some((8,Vec::new())),
+        "/proc"|"/proc/"=>Some((9,Vec::new())),
+        "/proc/self"|"/proc/self/"=>Some((10,Vec::new())),
+        "/proc/self/comm"=>{
+            let name=super::with_current(|p|p.name.clone());
+            let name:String=name.rsplit('/').next().unwrap_or("").chars().filter(|c|!c.is_control()).take(15).collect();
+            Some((6,alloc::format!("{name}\n").into_bytes()))
+        }
+        "/proc/self/environ"=>{
+            let env=super::with_current(|p|p.env.clone());
+            let mut data=Vec::new();
+            for v in env.lines(){data.extend_from_slice(v.as_bytes());data.push(0);}
+            Some((7,data))
+        }
         "/proc/self/status"=>{
             let (name,parent)=super::with_current(|p|(p.name.clone(),p.parent));
             let name:String=name.rsplit('/').next().unwrap_or("").chars()
@@ -5606,10 +5636,10 @@ fn linux_virtual_spec(path:&str)->Option<(u8,Vec<u8>)>{
 }
 fn linux_virtual_stat(kind:u8,_len:usize)->[u8;144]{
     let mut bytes=linux_stat_bytes(0x7000_0000+kind as u64,0,0,abi::FT_FILE,1);
-    let mode:u32=if kind==3{0o100444}else{0o020666};
+    let mode:u32=if kind>=8{0o040555}else if matches!(kind,3|6|7){0o100444}else if kind<=2{0o020666}else{0o020444};
     bytes[24..28].copy_from_slice(&mode.to_le_bytes());
-    if kind!=3{
-        let rdev:u64=0x100+if kind==1{3}else{5};
+    if matches!(kind,1|2|4|5){
+        let rdev:u64=0x100+match kind{1=>3,2=>5,4=>8,_=>9};
         bytes[40..48].copy_from_slice(&rdev.to_le_bytes());
     }
     bytes
@@ -5693,4 +5723,59 @@ fn linux_wait4(f:&mut SyscallFrame,pid:i64,status:u64,flags:u64,rusage:u64)->Res
     drop(procs);
     crate::arch::percpu::set_current_pid(0);
     super::schedule()
+}
+
+fn linux_virtual_dir(kind:u8)->&'static [(&'static str,u8,u8)]{
+    // (name, virtual inode kind, Linux DT_*). No host process enumeration.
+    match kind{
+        8=>&[(".",8,4),("..",8,4),("null",1,2),("zero",2,2),("random",4,2),("urandom",5,2)],
+        9=>&[(".",9,4),("..",9,4),("self",10,4)],
+        10=>&[(".",10,4),("..",9,4),("status",3,8),("comm",6,8),("environ",7,8)],
+        _=>&[],
+    }
+}
+fn linux_dirent(dst:&mut [u8],ino:u64,next:u64,kind:u8,name:&[u8])->Option<usize>{
+    let n=(19+name.len()+1).next_multiple_of(8);
+    if n>dst.len(){return None}
+    dst[..n].fill(0);
+    dst[..8].copy_from_slice(&ino.to_le_bytes());
+    dst[8..16].copy_from_slice(&next.to_le_bytes());
+    dst[16..18].copy_from_slice(&(n as u16).to_le_bytes());
+    dst[18]=kind;
+    dst[19..19+name.len()].copy_from_slice(name);
+    Some(n)
+}
+fn linux_getdents64(fd:u64,buf:u64,len:u64)->Result<u64,i64>{
+    let mut dst=user_slice_mut(buf,len.min(MAX_SYSCALL_BUF))?;
+    let n=with_fd(fd,|f|{
+        let mut written=0usize;
+        match f{
+            Fd::Dir{entries,pos}=>{
+                while *pos<entries.len(){
+                    let e=&entries[*pos];
+                    let ty=match e.file_type{abi::FT_DIR=>4,3=>10,_=>8};
+                    let name=e.name_bytes();
+                    let Some(n)=linux_dirent(&mut dst.as_mut_slice()[written..],e.ino,*pos as u64+1,ty,name) else{
+                        if written==0{return Err(-abi::EINVAL)}break
+                    };
+                    *pos+=1;written+=n;
+                }
+            },
+            Fd::Virtual{kind,pos,..} if *kind>=8=>{
+                let entries=linux_virtual_dir(*kind);
+                let mut cursor=pos.lock();
+                while *cursor<entries.len(){
+                    let (name,ino,ty)=entries[*cursor];
+                    let Some(n)=linux_dirent(&mut dst.as_mut_slice()[written..],0x7000_0000+ino as u64,*cursor as u64+1,ty,name.as_bytes()) else{
+                        if written==0{return Err(-abi::EINVAL)}break
+                    };
+                    *cursor+=1;written+=n;
+                }
+            },
+            _=>return Err(-abi::ENOTDIR),
+        }
+        Ok(written as u64)
+    })?;
+    dst.flush()?;
+    Ok(n)
 }
