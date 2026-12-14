@@ -64,6 +64,7 @@ fn main(args: &[String]) -> u8 {
         "v12-read" => v12_read(),
         "v12-exec" => v12_exec(),
         "v12-mmap" => v12_mmap(),
+        "v12-append" => v12_append(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -1452,5 +1453,27 @@ fn v12_mmap() -> u8 {
         || sys::raw4(abi::SYS_MUNMAP, va+1, 4096, 0, 0) >= 0
         || sys::raw4(abi::SYS_MUNMAP, va, 4096, 0, 0) < 0 { return 1; }
     println!("V12_NATIVE_MMAP_OK");
+    0
+}
+
+fn v12_append() -> u8 {
+    let path = "/@v12/probe";
+    let append = abi::O_WRONLY | abi::O_APPEND;
+    if sys::open("/@v12/private", append) != -abi::EACCES
+        || sys::open(path, abi::O_WRONLY | abi::O_TRUNC) != -abi::EROFS
+        || sys::open("/@v12/new", append | abi::O_CREAT) != -abi::EROFS { return 1; }
+    let fd = sys::open(path, append);
+    if fd < 0 { println!("V12_APPEND_OPEN_FAILED {fd}"); return 1; }
+    let fd = fd as u64;
+    let mut data = [0u8; 64];
+    if sys::read(fd, &mut data) >= 0
+        || sys::mmap(0, 1, fd, 0) >= 0
+        || sys::write_all(fd, b" appended").is_err()
+        || sys::close(fd) < 0 { return 1; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let n = sys::read(fd as u64, &mut data);
+    if sys::close(fd as u64) < 0 || n != 18 || &data[..18] != b"v12 probe appended" { return 1; }
+    println!("V12_NATIVE_APPEND_OK");
     0
 }
