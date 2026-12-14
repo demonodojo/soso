@@ -12,6 +12,18 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 OUT = REPO / "target/sal/test"
 ROOT = OUT / "rootfs"
 
+def compilar_hilos():
+    """`sal_os_thread_*` desde C, enlazado como un programa Sal."""
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], cwd=REPO, check=True,
+                             capture_output=True, text=True).stdout.strip()
+    lld = pathlib.Path(sysroot) / "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+    sdk = REPO / "target/sal/sdk"
+    subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-ffreestanding", "-fno-pic",
+                    "-fstack-protector-all", "-O2", "-Wall", "-Werror", "-c",
+                    str(REPO / "tests/sal/hilos.c"), "-o", str(OUT / "hilos.o")], check=True)
+    subprocess.run([str(lld), "-flavor", "gnu", "-static", "--gc-sections", "-T", str(sdk / "link.ld"),
+                    str(OUT / "hilos.o"), str(sdk / "libsal-soso.a"), "-o", str(OUT / "hilos")], check=True)
+
 def preparar():
     OUT.mkdir(parents=True, exist_ok=True)
     if ROOT.exists():
@@ -28,6 +40,8 @@ def preparar():
         shutil.copy2(REPO / "target/sal/native/sal-llc", ROOT / "lib/sal/bin/sal-llc")
     for name in ["runtime.o", "kernels.o", "libsal-soso.a", "link.ld", "manifest.txt"]:
         shutil.copy2(REPO / "target/sal/sdk" / name, ROOT / "lib/sal" / name)
+    compilar_hilos()
+    shutil.copy2(OUT / "hilos", ROOT / "tests/hilos")
     for name in ["hello", "runtime", "sal-contar"]:
         shutil.copy2(REPO / "target/sal" / name, ROOT / "tests" / name)
     if os.environ.get("SOSO_PQC_ONLY") == "1":
@@ -83,6 +97,7 @@ def probar():
             return
         ejecutar("/bin/sal-sonda 42 /tests/hello", ["SAL_OK código 42"])
         ejecutar('/bin/sal-sonda 0 /tests/runtime "dos palabras"', ["SAL_OK código 0", "hola ñ"])
+        ejecutar("/bin/sal-sonda 0 /tests/hilos", ["hilos correctos", "SAL_OK código 0"])
         for path, code, wanted in [("vacio",0,"bytes=0 lineas=0"),("utf8",0,"bytes=13 lineas=1"),
                                   ("nul",1,"UTF-8 sin NUL"),("invalido",1,"UTF-8 sin NUL"),
                                   ("truncado",1,"UTF-8 sin NUL"),("surrogate",1,"UTF-8 sin NUL"),

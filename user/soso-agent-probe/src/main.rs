@@ -77,6 +77,8 @@ fn main(args: &[String]) -> u8 {
         "chorro" => return sondas::canales::chorro(),
         "eco-tcp" => return sondas::canales::eco_tcp(),
         "tocar-guarda" => return sondas::hilos::tocar_guarda(),
+        "panico" => panic!("pánico de prueba a propósito"),
+        "desbordar-pila" => return sondas::hilos::desbordar_pila(),
         "tomar-cerrojo" => {
             return sondas::compartir::tomar_cerrojo(
                 args.get(1).map(|s| s.as_str()).unwrap_or(""),

@@ -343,8 +343,6 @@ pub struct Process {
     /// último Arc si está compartido entre hilos).
     pub space: Option<AddrSpace>,
     pub fds: TablaFds,
-    pub brk: u64,
-    pub brk_min: u64,
     /// Consola a la que van fd 0/1/2 (Fd::Tty).
     pub console: Console,
     /// Directorio de trabajo (ruta absoluta normalizada).
@@ -2232,6 +2230,7 @@ pub fn spawn_console_io_cwd(
     } else {
         (parent_pgid, parent_sid)
     };
+    space.fijar_brk(brk);
     let fds = TablaFds::nueva(stdio_fds.into_fds());
     let mut procs = PROCS.lock();
     if entrar.is_some() && !procs.iter().any(|p| p.pid == contexto
@@ -2261,8 +2260,6 @@ pub fn spawn_console_io_cwd(
         ctx,
         space: Some(space),
         fds,
-        brk,
-        brk_min: brk,
         console,
         cwd,
         raiz,
@@ -2362,7 +2359,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, brk, brk_min, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
+    let (space, console, cwd, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
@@ -2383,8 +2380,6 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             p.publicados_udp.clone(),
             p.vida_red.clone(),
             p.presupuesto_cpu,
-            p.brk,
-            p.brk_min,
             p.name.clone(),
             p.pgid,
             p.sid,
@@ -2434,8 +2429,6 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             ctx,
             space: Some(space),
             fds,
-            brk,
-            brk_min,
             console,
             cwd,
             raiz,
@@ -3829,6 +3822,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
     let space=AddrSpace::new().ok_or(-abi::ENOMEM)?;
     if v12 { space.set_v12_executable(); }
     let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,credentials,fetch).map_err(|_|-8)?;
+    space.fijar_brk(brk);
     if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
     // No thread may run on this address space while it is being replaced.
     let pid=current_pid();
@@ -3857,8 +3851,6 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
     addrspace::activate_kernel();
     let old=p.space.replace(space);
     p.ctx=ctx;
-    p.brk=brk;
-    p.brk_min=brk;
     p.tls_base=tls_base;
     p.name=String::from(name);
     p.env=env;
@@ -3906,7 +3898,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let child=Process{
         credentials:p.credentials.child(),
         pid,parent:me,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space),fds,
-        brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
+        console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
         mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
         ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
@@ -3956,7 +3948,7 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     let child=Process{
         credentials:p.credentials,
         pid:tid,parent:leader.pid,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space.clone()),
-        fds:p.fds.compartir(),brk:p.brk,brk_min:p.brk_min,console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
+        fds:p.fds.compartir(),console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
         mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
         ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),

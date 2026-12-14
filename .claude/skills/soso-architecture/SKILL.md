@@ -184,8 +184,9 @@ RDRAND en ring 0 **sin comprobar CPUID**; no hay fuente propia del kernel.
 
 **Base FS (`tls_base`) y canario de pila**: `entry!` llama a
 `libsoso::tls_init()`, que monta un TCB mínimo —puntero a sí mismo en `fs:0x00`,
-canario en `fs:0x28`— y lo fija con `SYS_SET_TLS`; `task::thread_spawn` lo
-hereda del padre. Hace falta porque el C de `ring` se compila con
+canario en `fs:0x28`, ranura libre de un puntero en `fs:0x30`— y lo fija con
+`SYS_SET_TLS`. El kernel hace heredar la base a los hilos, y
+`libsoso::thread::spawn` pone a cada uno su propio TCB antes de su función. Hace falta porque el C de `ring` se compila con
 `-fstack-protector` y **lee** `%fs:0x28` al entrar en cada función: sin base FS
 eso es la dirección lineal `0x28` y el proceso muere con «page fault de usuario
 en 0x28» dentro de `curve25519.c`. Definir `__stack_chk_fail` no basta —ese
@@ -473,8 +474,18 @@ automático de binarios viejos. Transferencias USB: Normal TRB 17 bits → **no 
 `thread_spawn` crea **procesos** del scheduler que comparten el `AddrSpace`.
 Al salir, el kernel escribe `1` en la palabra `join_uaddr` y hace `futex_wake`
 (`libsoso::thread::JoinHandle::join`). Los hilos ya no pasan por `wait()` del
-padre. `ThreadPool::Drop` sigue poniendo `shutdown` y esperando `vivos`.
+padre. Cada hilo es un solo `mmap` —guarda sin acceso, pila bajo demanda y una
+página con TCB, argumento y palabra de `join`— que `join` devuelve entero;
+soltar el handle sin `join` lo pierde. `spawn_con_pila` elige el tamaño (256 KiB
+por defecto) y `thread::{ranura,fijar_ranura}` es el estado por hilo, sin
+`PT_TLS`. Para C/Sal, `sal-runtime` exporta `sal_os_thread_{spawn,join}`,
+`sal_os_futex_{wait,wake}` y `sal_os_tls_{get,set}`. `ThreadPool::Drop` sigue poniendo `shutdown` y esperando `vivos`.
 Regla: cualquier cosa que lance hilos los apaga antes de morir.
+
+Lo que es del proceso va en `AddrSpace`, no en `Process` (hay uno por hilo): así
+`mmap`, `elf_tls` y, desde 2026-12-14, el `brk` (`AddrSpace::mover_brk`). Con una
+copia por hilo, cuatro hilos que pedían `sbrk` a la vez recibían los mismos
+trozos (issue #95). `munmap` avisa a las demás CPUs si hay más hilos.
 
 ## Self-hosting (ruta A)
 
