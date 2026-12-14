@@ -4748,7 +4748,7 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
 }
 
 fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
-    if newfd > 255 {
+    if newfd >= MAX_FDS as u64 {
         return Err(-abi::EBADF);
     }
     // Cuota C4: el descriptor reemplazado se vuelca dentro del `with_current`
@@ -4760,6 +4760,8 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
+        // dup2(fd, fd) must not close, publish or clone the descriptor.
+        if oldfd == newfd { return Ok(newfd); }
         let cloned = clone_fd(old);
         while p.fds.len() <= newfd as usize {
             p.fds.push(None);
