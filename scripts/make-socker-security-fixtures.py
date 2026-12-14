@@ -55,10 +55,15 @@ def fail_if(op):
     fixes.append(len(code))
     code.extend(bytes(4))
 
+for nr in (102, 104, 107, 108):
+    imm("b8", nr)
+    emit("0f054885c0")  # namespace-local root is still uid/gid zero
+    fail_if("0f85")
+
 imm("b8", 39)     # getpid
 emit("0f054883f801")
 fail_if("0f85")
-for nr in (169, 165, 101, 172, 173, 272, 308):
+for nr in (105, 106, 113, 114, 117, 119, 169, 165, 101, 172, 173, 272, 308, 166, 155, 175, 176, 246, 298, 321, 323, 425, 435, 0xffffffff):
     emit("31ff31f631d24531d24531c04531c9")
     imm("b8", nr)
     emit("0f054883f8da")    # ENOSYS (-38)
