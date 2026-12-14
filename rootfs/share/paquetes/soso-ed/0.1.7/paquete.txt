@@ -1,0 +1,6 @@
+SOSOPKG v1
+nombre=soso-ed
+version=0.1.7
+abi=1
+destino=sistema
+f fcd1c2abf5f029bcf88d865632f4fe37016d6ed912e0bc53527b9da794503288 56672 bin/soso-ed
