@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use espfat_core::{FatError, Sectores, Volumen};
 use gptdisk::{GrowRoot, Guid, Header, Plan};
 use libsoso::abi::{
-    DISK_FLAG_BOOT, DISK_FLAG_EMPTY, DISK_FLAG_SOSO, DISK_KIND_NVME, DISK_KIND_USB, DiskInfo,
+    DISK_FLAG_BOOT, DISK_FLAG_EMPTY, DISK_FLAG_READONLY, DISK_FLAG_SOSO, DISK_KIND_NVME, DISK_KIND_USB, DiskInfo,
     O_RDONLY, UPD_WHICH_MAILBOX,
 };
 use libsoso::linea::Lector;
@@ -296,6 +296,9 @@ fn uso_disco(d: &DiskInfo) -> String {
     if d.kind == DISK_KIND_USB {
         return "USB (solo lectura)".into();
     }
+    if d.flags & DISK_FLAG_READONLY != 0 {
+        return "protegido (solo lectura)".into();
+    }
     if d.flags & DISK_FLAG_EMPTY != 0 {
         return "vacío".into();
     }
@@ -365,6 +368,7 @@ fn nota_destino(d: &DiskInfo) -> &'static str {
     if d.kind != DISK_KIND_NVME {
         return "no se puede instalar (solo NVMe)";
     }
+    if d.flags & DISK_FLAG_READONLY != 0 { return "protegido — no se toca"; }
     let ajenas = foreign_partitions(d);
     if !disk_safe(d) || !ajenas.is_empty() {
         return "ocupado — --force para borrar";
@@ -376,7 +380,7 @@ fn nota_destino(d: &DiskInfo) -> &'static str {
 }
 
 fn disk_safe(d: &DiskInfo) -> bool {
-    d.flags & DISK_FLAG_SOSO != 0 || d.flags & DISK_FLAG_EMPTY != 0
+    d.flags & DISK_FLAG_READONLY == 0 && (d.flags & DISK_FLAG_SOSO != 0 || d.flags & DISK_FLAG_EMPTY != 0)
 }
 
 /// Particiones que delatan otro sistema operativo (swap, LVM, Windows, raíces
@@ -504,6 +508,11 @@ fn cmd_install(dst_id: u32, yes: bool, force: bool) -> u8 {
     }
     if dst.id == src.id {
         println!("soso-install: destino es el disco de arranque");
+        return 1;
+    }
+
+    if dst.flags & DISK_FLAG_READONLY != 0 {
+        println!("soso-install: destino protegido de solo lectura; ni --force permite escribir");
         return 1;
     }
 
