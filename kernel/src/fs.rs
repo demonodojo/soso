@@ -449,6 +449,16 @@ pub fn init() {
                     Err(e) => println!("V12_BOOT_INSPECTION_FAILED: {e}"),
                 }
             }
+            #[cfg(feature = "v12-test-root")]
+            if markers == [FormatMarker::Permissions12; 2]
+                && crate::drivers::virtio_blk::BLK0.get().is_some() {
+                // Release the diagnostic cache before installing the sole
+                // restricted view of the same standalone primary device.
+                drop(cached);
+                if crate::task::v12_io::mount_root_test() { return; }
+                println!("V12_ROOT_TEST_REJECTED");
+                return;
+            }
             println!("V12_ROOT_NOT_MOUNTED: permission-aware root activation disabled");
             return;
         }
