@@ -1096,6 +1096,48 @@ mod tests {
     }
 
     #[test]
+    fn v12_link_creation_and_removal_preserve_ownership_and_sticky_rules() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o644 }).unwrap();
+        let owner = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(other, 0o077);
+            assert_eq!(view.link_file("/original", "/foreign"), Err(AuthorizationError::Denied));
+            assert_eq!(view.link_file("/", "/dirlink"), Err(AuthorizationError::Denied));
+            view.symlink("/mine", "/original", 0).unwrap();
+            assert_eq!(view.readlink("/mine").unwrap(), "/original");
+            assert_eq!(view.read("/mine").unwrap(), b"existing content");
+            assert_eq!(view.replace("/mine", b"no", 0), Err(AuthorizationError::Denied));
+        }
+        let link = editor.fs().lookup(ROOT_INODE, "mine").unwrap();
+        assert_eq!(editor.fs().inode_permissions(link).unwrap().uid, 2000);
+        {
+            let mut view = editor.authorized(owner, 0o077);
+            assert_eq!(view.unlink_file("/mine"), Err(AuthorizationError::Denied));
+            view.link_file("/original", "/owned").unwrap();
+            assert!(view.link_file("/original", "/mine").is_err());
+        }
+        assert_eq!(editor.fs().lookup(ROOT_INODE, "owned").unwrap(), ino);
+        assert_eq!(editor.fs().stat_inode(ino).unwrap().nlink(), 3);
+        {
+            let mut view = editor.authorized(other, 0o077);
+            view.rename_file("/mine", "/moved", 0).unwrap();
+            view.unlink_file("/moved").unwrap();
+            assert_eq!(view.read("/original").unwrap(), b"existing content");
+        }
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.fs().inode_permissions(ino).unwrap().uid, 1000);
+        assert_eq!(editor.fs().stat_inode(ino).unwrap().nlink(), 3);
+    }
+
+    #[test]
     fn invalid_geometry_is_rejected_without_writes() {
         let mut dev = image();
         let mut block = [0; BLOCK_SIZE];
