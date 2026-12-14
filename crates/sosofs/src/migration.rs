@@ -436,7 +436,7 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     let latest = latest_legacy_slot(&headers)?;
     let old = Superblock::parse(&headers[latest]).ok_or(FsError::Corrupt)?;
     if old.generation.get() != source.generation { return Err(FsError::Corrupt); }
-    let original = Sosofs::mount(ReadOnly(target))?;
+    let original = Sosofs::mount(ReadOnly(&mut *target))?;
     let frozen = original.frozen.clone();
     drop(original);
     let (report, mut scratch) = stage(backup, limit, None, policy)?;
