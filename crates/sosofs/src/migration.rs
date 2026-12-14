@@ -565,6 +565,13 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> core::result::Result<u64, crate::permissions::AuthorizationError> {
         self.1.open(&mut self.0, owner, identity, path, mode)
     }
+    /// Exclusive empty regular-file creation with an authenticated writer.
+    /// The caller must enforce mount write policy and reserve its own FD slot.
+    pub fn create_exclusive_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
+        identity: crate::permissions::Identity<'_>, path: &str, requested: u16, umask: u16,
+        mtime: u64) -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.create_exclusive(&mut self.0, owner, identity, path, requested, umask, mtime)
+    }
     pub fn descriptor<'a, 'id>(&'a mut self, owner: crate::permissions::DescriptorOwner,
         id: u64, identity: crate::permissions::Identity<'id>)
         -> core::result::Result<crate::permissions::AuthorizedFile<'a, 'id, D>, crate::permissions::AuthorizationError> {
@@ -1291,6 +1298,56 @@ mod tests {
         }
         let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
         assert_eq!(editor.authorized(owner, 0o077).read("/original").unwrap(), b"existing");
+    }
+
+    #[test]
+    fn v12_exclusive_descriptor_creation_is_owned_and_never_replaces() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image();
+        let original = src.data().to_vec();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        editor.fs().symlink(ROOT_INODE, "dangling", "absent", 0).unwrap();
+        let mut fs = RestrictedV12::open(editor.into_device(), 128).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let foreign = DescriptorOwner { process: 8, ..owner };
+        let confined = DescriptorOwner { namespace: 1, ..owner };
+        assert_eq!(fs.create_exclusive_descriptor(confined, user, "/denied", 0o666, 0o077, 0),
+            Err(AuthorizationError::Denied));
+        assert_eq!(fs.create_exclusive_descriptor(owner, user, "/denied", 0o400, 0o077, 0),
+            Err(AuthorizationError::Denied));
+        for path in ["/original", "/alias", "/symbolic", "/dangling"] {
+            assert_eq!(fs.create_exclusive_descriptor(owner, user, path, 0o666, 0o077, 0),
+                Err(AuthorizationError::Filesystem(FsError::Exists)));
+        }
+        let fd = fs.create_exclusive_descriptor(owner, user, "/created", 0o666, 0o077, 123).unwrap();
+        assert_eq!(fs.create_exclusive_descriptor(foreign, other, "/created", 0o666, 0o077, 0),
+            Err(AuthorizationError::Filesystem(FsError::Exists)));
+        assert!(matches!(fs.descriptor(foreign, fd, other), Err(AuthorizationError::Denied)));
+        assert_eq!(fs.authorized(other, 0o077).read("/created"), Err(AuthorizationError::Denied));
+        fs.descriptor(owner, fd, user).unwrap().append(b"persist", 124).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().read_at(0, &mut [0; 7]), Err(AuthorizationError::Denied));
+        fs.close_descriptor(owner, fd, user).unwrap();
+        let mut ids = alloc::vec::Vec::new();
+        for _ in 0..256 {
+            ids.push(fs.open_descriptor(owner, user, "/created", FileAccess::Read).unwrap());
+        }
+        assert_eq!(fs.create_exclusive_descriptor(owner, user, "/no-slot", 0o666, 0o077, 0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert!(matches!(fs.authorized(user, 0o077).path_metadata("/no-slot", false),
+            Err(AuthorizationError::Filesystem(FsError::NotFound))));
+        for id in ids { fs.close_descriptor(owner, id, user).unwrap(); }
+        let RestrictedV12(inner, _) = fs;
+        let mut fs = RestrictedV12::open(inner.into_device(), 128).unwrap();
+        let (_, st, perms) = fs.authorized(user, 0o077).path_metadata("/created", true).unwrap();
+        assert_eq!(perms, InodePermissions { uid: 1000, gid: 100, mode: 0o600 });
+        assert_eq!(st.mtime.get(), 124);
+        assert_eq!(fs.authorized(user, 0o077).read("/created").unwrap(), b"persist");
+        assert_eq!(src.data(), original.as_slice());
     }
 
     #[test]
