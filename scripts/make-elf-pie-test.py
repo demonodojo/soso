@@ -385,7 +385,21 @@ def linux_static():
     emit("488b442408803800");fail("0f84")
     emit("4889e083e00f");fail("0f85")
     # Linux getpid and unknown syscalls must not enter native ABI.
-    imm("b8",39);emit("0f054885c0");fail("0f8e")
+    # Linux preserves all six argument registers even across a reschedule.
+    # getpid covers immediate SYSRET; sched_yield covers the saved context.
+    regs = (("bf","4881ff",0x11223344), ("be","4881fe",0x22334455),
+            ("ba","4881fa",0x33445566), ("41ba","4981fa",0x44556677),
+            ("41b8","4981f8",0x55667711), ("41b9","4981f9",0x66771122))
+    for nr in (39,24):
+        for mov,cmp,value in regs:
+            imm(mov,value)
+        imm("b8",nr);emit("0f05")
+        if nr==39:
+            emit("4885c0");fail("0f8e")
+        else:
+            emit("4885c0");fail("0f85")
+        for mov,cmp,value in regs:
+            imm(cmp,value);fail("0f85")
     for nr in (999,15):
         imm("b8",nr);emit("31ff31f631d24531d20f054883f8da");fail("0f85")
     # Invalid Linux rt_sigprocmask size must not enter native HALT.

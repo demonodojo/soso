@@ -127,19 +127,25 @@ extern "C" fn syscall_entry() {
         "sti", // con la pila puesta ya pueden entrar ticks
         "call {dispatch}",
         "cli",
-        "add rsp, 5 * 8", // args + nr
+        // Linux x86-64 preserves all argument registers across SYSCALL.
+        // Leave the saved user RSP on the kernel stack until the final load:
+        // using RDX as a stack-switch scratch corrupts libc's live values.
+        "pop r10",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "add rsp, 8", // nr (RAX already holds the result)
         "pop r15",
         "pop r14",
         "pop r13",
         "pop r12",
         "pop rbp",
         "pop rbx",
-        "pop rdx", // rsp de usuario (rdx es clobber del ABI de syscall)
-        "pop r11",
-        "pop rcx",
-        "pop r9",
-        "pop r8",
-        "mov rsp, rdx",
+        "mov r11, [rsp + 8]",
+        "mov rcx, [rsp + 16]",
+        "mov r9, [rsp + 24]",
+        "mov r8, [rsp + 32]",
+        "mov rsp, [rsp]",
         "sysretq",
         scratch = sym USER_RSP_SCRATCH,
         kstack = sym gdt::KSTACK,
@@ -183,19 +189,25 @@ extern "C" fn ap_syscall_entry() {
         "sti",
         "call {dispatch}",
         "cli",
-        "add rsp, 5 * 8",
+        // Linux x86-64 preserves all argument registers across SYSCALL.
+        // Leave the saved user RSP on the kernel stack until the final load:
+        // using RDX as a stack-switch scratch corrupts libc's live values.
+        "pop r10",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "add rsp, 8", // nr (RAX already holds the result)
         "pop r15",
         "pop r14",
         "pop r13",
         "pop r12",
         "pop rbp",
         "pop rbx",
-        "pop rdx",
-        "pop r11",
-        "pop rcx",
-        "pop r9",
-        "pop r8",
-        "mov rsp, rdx",
+        "mov r11, [rsp + 8]",
+        "mov rcx, [rsp + 16]",
+        "mov r9, [rsp + 24]",
+        "mov r8, [rsp + 32]",
+        "mov rsp, [rsp]",
         "sysretq",
         scratch = const crate::arch::percpu::OFF_SYSCALL_SCRATCH,
         kstack = const crate::arch::percpu::OFF_KSTACK_TOP,
@@ -203,8 +215,10 @@ extern "C" fn ap_syscall_entry() {
     )
 }
 
-/// Contexto para reanudar tras una syscall bloqueante: los caller-saved
-/// son clobber del ABI, solo persisten los callee-saved y rip/rsp/rflags.
+/// Contexto para reanudar tras una syscall bloqueante.
+/// Linux x86-64 conserva los registros de argumentos también al replanificar.
+/// RAX queda inicialmente a cero (resultado por defecto); el despertar puede
+/// sustituirlo. RCX/R11 reflejan los clobbers arquitectónicos de SYSCALL.
 fn ctx_from_frame(f: &SyscallFrame) -> Context {
     Context {
         r15: f.r15,
@@ -213,6 +227,14 @@ fn ctx_from_frame(f: &SyscallFrame) -> Context {
         r12: f.r12,
         rbp: f.rbp,
         rbx: f.rbx,
+        rdi: f.rdi,
+        rsi: f.rsi,
+        rdx: f.rdx,
+        r10: f.r10,
+        r8: f.r8,
+        r9: f.r9,
+        rcx: f.rip,
+        r11: f.rflags,
         rip: f.rip,
         rsp: f.user_rsp,
         rflags: f.rflags,
