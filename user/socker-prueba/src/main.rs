@@ -1228,8 +1228,17 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
         copies.push(copy as u64);
     }
     if sys::tcp_listen(18519) != -abi::EMFILE { return 1; }
+    let pipe = || sys::raw4(abi::SYS_PIPE, 0, 0, 0, 0);
+    let pty = || sys::raw4(abi::SYS_PTY_OPEN, 0, 0, 0, 0);
+    for _ in 0..64 {
+        if pipe() != -abi::EMFILE || pty() != -abi::EMFILE { return 1; }
+    }
     let Some(last) = copies.pop() else { return 1; };
     let _ = sys::close(last);
+    if pipe() != -abi::EMFILE { return 1; }
+    let terminal = pty();
+    if terminal < 0 { return 1; }
+    let _ = sys::close((terminal as u64) >> 32);
     let listener = sys::tcp_listen(18519);
     if listener < 0 { println!("SEC_RED_FALLO rollback={listener}"); return 1; }
     let _ = sys::close(listener as u64);
