@@ -74,7 +74,16 @@ def machine(directory):
                                "--output", "SOURCE,FSTYPE,TARGET"]),
             "storage": optional(["lsblk", "--json", "--output",
                                  "NAME,TYPE,TRAN,ROTA,SIZE,MODEL,RO,MOUNTPOINTS"]),
-            "git": optional(["git", "-C", str(ROOT), "rev-parse", "HEAD"])}
+            "git": optional(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
+            "git_status": optional(["git", "-C", str(ROOT), "status", "--porcelain",
+                                    "--untracked-files=no"])}
+
+
+def checked_revision(info):
+    revision = info.get("git")
+    if not revision or info.get("git_status") != "":
+        raise ValueError("hardware evidence requires a known Git revision and clean tracked files")
+    return revision
 
 
 def report_write(path, data):
@@ -94,6 +103,7 @@ def prepare(source, workdir):
         raise ValueError("workdir must be an existing dedicated test directory")
     if shutil.disk_usage(workdir).free < source.stat().st_size * 3:
         raise ValueError("insufficient free space for independent disposable images")
+    revision = checked_revision(machine(workdir))
     run = Path(tempfile.mkdtemp(prefix="sosofs-hw-", dir=workdir))
     original_hash = digest(source)
     backup, target = run / "backup.img", run / "target.img"
@@ -107,10 +117,13 @@ def prepare(source, workdir):
     verified = command(["--verify", backup, target])
     if digest(source) != original_hash or digest(backup) != original_hash:
         raise RuntimeError("source or backup changed")
+    evidence = machine(run)
+    if checked_revision(evidence) != revision:
+        raise RuntimeError("Git revision changed during preparation")
     result = {"source": str(source), "source_sha256": original_hash,
               "candidate_sha256": digest(target), "legacy_check": check,
               "dry_run": dry, "migration": migrated, "verification": verified,
-              "machine": machine(run)}
+              "machine": evidence}
     report_write(run / "prepared.json", result)
     return run
 
@@ -126,6 +139,8 @@ def verify(run, require_reboot=False):
     if len({(p.stat().st_dev, p.stat().st_ino) for p in (source, backup, target)}) != 3:
         raise ValueError("images alias each other")
     current = machine(run)
+    if checked_revision(prepared["machine"]) != checked_revision(current):
+        raise ValueError("Git revision differs from the prepared run")
     old_boot, new_boot = prepared["machine"]["boot_id"], current["boot_id"]
     reboot_observed = bool(old_boot and new_boot and old_boot != new_boot)
     if require_reboot and not reboot_observed:
@@ -141,7 +156,10 @@ def verify(run, require_reboot=False):
         raise RuntimeError("recovered legacy generation or geometry differs")
     if digest(source) != prepared["source_sha256"] or digest(backup) != prepared["source_sha256"]:
         raise RuntimeError("original or backup changed during rollback")
-    report_write(run / "verified.json", {"machine": current, "reboot_observed": reboot_observed,
+    final_machine = machine(run)
+    if checked_revision(final_machine) != checked_revision(current):
+        raise RuntimeError("Git revision changed during verification; no verified evidence published")
+    report_write(run / "verified.json", {"machine": final_machine, "reboot_observed": reboot_observed,
         "verification": verified, "recovery": recovered, "legacy_check": legacy,
         "original_sha256": prepared["source_sha256"], "recovered_sha256": digest(target),
         "note": "Logical rollback preserves allocated blocks; free-block bytes can differ."})
