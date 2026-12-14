@@ -2232,6 +2232,22 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
 }
 
 fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
+    if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let (_, st, _) = lease.metadata(owner, credentials)?;
+            let base = match whence {
+                abi::SEEK_SET => 0,
+                abi::SEEK_CUR => i64::try_from(*pos).map_err(|_| -abi::EINVAL)?,
+                abi::SEEK_END => i64::try_from(st.size.get()).map_err(|_| -abi::EINVAL)?,
+                _ => return Err(-abi::EINVAL),
+            };
+            let next = base.checked_add(off).filter(|n| *n >= 0).ok_or(-abi::EINVAL)?;
+            *pos = next as usize;
+            Ok(next as u64)
+        });
+    }
     with_fd(fd, |f| {
         let (pos, len) = match f {
             Fd::File { inode, pos } => {
@@ -3924,10 +3940,11 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
             }))
         }
     }
-    // Until the Linux fd/stat/mmap ABI is integrated, do not translate away
-    // unsupported Linux flags for the experimental native-only namespace.
+    // Do not translate away Linux flags on protected files. In particular
+    // O_CLOEXEC, write modes and creation are not yet supported here.
     if super::v12_io::mounted() && super::v12_io::path(&user_str(path_ptr,len)?).is_some() {
-        return Err(-abi::ENOSYS);
+        if flags & !0x8000 != 0 { return Err(-abi::ENOSYS); }
+        return sys_open(path_ptr, len, abi::O_RDONLY);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
@@ -5668,6 +5685,20 @@ fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
     linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type,st.nlink()))
 }
 fn linux_fstat(fd:u64,out:u64)->Result<u64,i64>{
+    if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let bytes = with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            let (ino, st, perms) = lease.metadata(owner, credentials)?;
+            let mut bytes = linux_stat_bytes(ino, st.size.get(), st.mtime.get(), st.file_type, st.nlink());
+            bytes[..8].copy_from_slice(&12u64.to_le_bytes()); // separate volume identity
+            bytes[24..28].copy_from_slice(&(0o100000u32 | u32::from(perms.mode)).to_le_bytes());
+            bytes[28..32].copy_from_slice(&perms.uid.to_le_bytes());
+            bytes[32..36].copy_from_slice(&perms.gid.to_le_bytes());
+            Ok(bytes)
+        })?;
+        return linux_copyout(out,&bytes);
+    }
     let bytes=with_fd(fd,|slot|{
         if let Fd::Virtual{kind,data,..}=slot{return Ok(linux_virtual_stat(*kind,data.len()))}
         let ino=inodo_de(slot).ok_or(-abi::EBADF)?;
@@ -5780,6 +5811,11 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
     const FIXED_NOREPLACE:u64=0x100000;
     const ANON:u64=0x20;
     const FIXED:u64=0x10;
+    if fd != u64::MAX && with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        // Only the existing resident private RO/NX snapshot implementation.
+        if addr != 0 || flags != 2 || prot != 1 { return Err(-abi::EACCES); }
+        return sys_mmap(addr,len,fd,off);
+    }
     if flags&FIXED!=0 {
         if flags==2|ANON|FIXED && fd==u64::MAX && off==0 {return linux_fixed_anon(addr,len,prot)}
         if flags==2|FIXED {return linux_mmap(addr,len,prot,2|FIXED_NOREPLACE,fd,off)}

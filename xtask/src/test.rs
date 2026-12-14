@@ -6704,6 +6704,8 @@ pub fn run_sosofs_v12_boot() {
     let fixtures = dir.join("elf");
     assert!(Command::new("python3").arg(root.join("scripts/make-elf-pie-test.py"))
         .arg(&fixtures).status().unwrap().success());
+    assert!(Command::new("python3").arg(root.join("scripts/make-linux-extra-tests.py"))
+        .arg(&fixtures).status().unwrap().success());
     std::fs::create_dir(tree.join("lib")).unwrap();
     for name in ["pie-ok", "pie-linked", "pie-missing", "pie-dlopen"] {
         std::fs::copy(fixtures.join(name), tree.join("bin").join(name)).unwrap();
@@ -6753,6 +6755,12 @@ pub fn run_sosofs_v12_boot() {
     // A real legacy root starts userspace; the same migrated image is
     // attached as a separate read-only test volume, not registered as root.
     let data = super::mkfs_rootfs(true);
+    // Install a standalone Linux ABI test in the disposable legacy root.
+    {
+        let mut legacy = sosofs::Sosofs::mount(FileBlockDevice::open(&data).unwrap()).unwrap();
+        let bin = legacy.resolve("/bin").unwrap();
+        legacy.create_file(bin, "v12-linux-read", &std::fs::read(fixtures.join("pie-v12-linux-read")).unwrap(), 0).unwrap();
+    }
     let serial = dir.join("native-read.log");
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
@@ -6771,9 +6779,9 @@ pub fn run_sosofs_v12_boot() {
         .expect("secondary v12 not mounted");
     esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).expect("legacy userspace not ready");
     let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
-        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\nexit\n", Duration::from_secs(120)).unwrap();
+        "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\n/bin/v12-linux-read\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
-    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
+    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_LINUX_READ_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
         assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
     }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
