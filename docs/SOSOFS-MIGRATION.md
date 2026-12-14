@@ -39,7 +39,7 @@ The default kernel still refuses a v12 root. The test-only build deliberately bo
 cargo xtask prepare-v12-hardware
 ```
 
-This produces a unique directory containing two regular files, `root-test-boot.img` (UEFI test boot image) and `root-migrated.img` (verified standalone root fixture), plus the untouched v11 source. Record SHA-256 and the exact Git revision. The command never writes to a raw device.
+This produces a unique directory containing two regular files, `soso-uefi.img` (UEFI test boot image; `soso-bios.img` if BIOS was selected) and `root-migrated.img` (verified standalone root fixture), plus the untouched v11 source. Record SHA-256 and the exact Git revision. The command never writes to a raw device.
 
 Physical procedure: use a dedicated test computer with all production drives disconnected, an independently backed-up disposable boot medium and an isolated sacrificial NVMe device. Have an operator verify device identities and deploy the fixture using their established offline imaging procedure; this tool does not perform that step. The standalone v12 fixture must be at the beginning of the selected NVMe namespace, not inside a GPT partition. Boot the matching test kernel from separate media, capture the complete serial log, and require `V12_ROOT_TEST_READ_ONLY backend=nvme`, `V12_ROOT_TEST_INIT_STARTED` and `V12_ROOT_RING3_OK` in order. Power off normally and compare a read-only dump of the original fixture length to the original hash. Record hardware/controller/firmware, storage geometry, kernel build, logs and before/after hashes. A failure is not authorization to reformat or recover an installed system.
 
