@@ -179,7 +179,12 @@ fn partition_has_sosofs(backend: LiveBackend, first_lba: u64) -> bool {
     if sector_reader(backend, first_lba, &mut sec).is_err() {
         return false;
     }
-    sec.starts_with(&SOSOFS_MAGIC)
+    if sosofs::layout::incompatible_superblock_marker(&sec) { return false; }
+    let first = sec.starts_with(&SOSOFS_MAGIC);
+    let Some(second) = first_lba.checked_add((block_dev::BLOCK_SIZE / SECTOR) as u64) else { return false; };
+    if sector_reader(backend, second, &mut sec).is_err()
+        || sosofs::layout::incompatible_superblock_marker(&sec) { return false; }
+    first || sec.starts_with(&SOSOFS_MAGIC)
 }
 
 fn sector_reader(backend: LiveBackend, lba: u64, buf: &mut [u8; SECTOR]) -> Result<(), ()> {
