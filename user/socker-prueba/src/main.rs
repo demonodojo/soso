@@ -1216,6 +1216,25 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let r = bind(info.addr);
     if r < 0 { println!("SEC_RED_FALLO own={r}"); return 1; }
     let _ = sys::close(r as u64);
+    // Exhaust descriptors without consuming network slots; a failed listen
+    // must release its port so it can be bound again after freeing one fd.
+    let fd = sys::open("/etc/socker", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut copies = alloc::vec::Vec::new();
+    loop {
+        let copy = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
+        if copy == -abi::EMFILE { break; }
+        if copy < 0 || copies.len() >= 256 { return 1; }
+        copies.push(copy as u64);
+    }
+    if sys::tcp_listen(18519) != -abi::EMFILE { return 1; }
+    let Some(last) = copies.pop() else { return 1; };
+    let _ = sys::close(last);
+    let listener = sys::tcp_listen(18519);
+    if listener < 0 { println!("SEC_RED_FALLO rollback={listener}"); return 1; }
+    let _ = sys::close(listener as u64);
+    for copy in copies { let _ = sys::close(copy); }
+    let _ = sys::close(fd as u64);
     println!("SEC_RED_OK");
     0
 }

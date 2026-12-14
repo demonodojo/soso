@@ -3879,7 +3879,7 @@ fn sys_tcp_listen(port: u64) -> Result<u64, i64> {
         return Err(-abi::EINVAL);
     }
     let slot = crate::net::tcp_listen(port as u16)?;
-    super::with_current(|p| alloc_fd(p, Fd::Tcp { slot }))
+    super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))
 }
 
 /// Un `write` TCP sin un byte encolado en este tiempo devuelve `EAGAIN`.
@@ -4027,7 +4027,7 @@ fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Resu
     let addr = user_slice(addr_ptr, core::mem::size_of::<abi::SockAddr>() as u64)?;
     let remote = unsafe { *(addr.as_ptr() as *const abi::SockAddr) };
     let slot = crate::net::tcp_connect(remote)?;
-    let fd = super::with_current(|p| alloc_fd(p, Fd::Tcp { slot }))?;
+    let fd = super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))?;
     if crate::net::tcp_is_connected(slot) {
         return Ok(fd);
     }
@@ -4058,7 +4058,7 @@ fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Re
     match crate::net::tcp_accept_wake(listener_slot) {
         Ok(None) => return Ok(listener_fd),
         Ok(Some(server_slot)) => {
-            return super::with_current(|p| alloc_fd(p, Fd::Tcp { slot: server_slot }));
+            return super::with_current(|p| alloc_fd(p, Fd::Tcp { slot: server_slot })).inspect_err(|_| crate::net::tcp_close(server_slot));
         }
         Err(e) if e == -abi::EAGAIN => {}
         Err(e) => return Err(e),
