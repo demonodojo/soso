@@ -60,6 +60,147 @@ pub fn preflight<D: BlockDevice>(dev: &mut D) -> Result<MigrationPlan, FsError> 
         next_inode: sb.next_inode.get(), free_blocks: fs.free_blocks() })
 }
 
+
+/// Result of simulating a complete metadata transaction. No staged block
+/// is written to the source device, including either superblock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparationReport {
+    pub source_generation: u64,
+    pub candidate_generation: u64,
+    pub inodes: usize,
+    pub staged_blocks: usize,
+    pub write_operations: usize,
+}
+
+// Bounded scratch overlay. The original device is only ever read.
+// Even the ordinary v11 commit is redirected into this private overlay;
+// its candidate superblock must NEVER be copied to the original device.
+struct Scratch<'a, D> {
+    source: &'a mut D,
+    blocks: alloc::collections::BTreeMap<u64, alloc::boxed::Box<Block>>,
+    limit: usize,
+    writes: usize,
+    fail_after: Option<usize>,
+}
+impl<D: BlockDevice> BlockDevice for Scratch<'_, D> {
+    fn block_count(&self) -> u64 { self.source.block_count() }
+    fn read_block(&mut self, b: u64, buf: &mut Block) -> Result<(), BlockError> {
+        if let Some(data) = self.blocks.get(&b) { buf.copy_from_slice(&data[..]); return Ok(()); }
+        self.source.invalidate_block(b);
+        self.source.read_block(b, buf)
+    }
+    fn write_block(&mut self, b: u64, buf: &Block) -> Result<(), BlockError> {
+        if b >= self.block_count() { return Err(BlockError::OutOfRange); }
+        if self.fail_after.is_some_and(|n| self.writes >= n)
+            || (!self.blocks.contains_key(&b) && self.blocks.len() >= self.limit) {
+            return Err(BlockError::Io);
+        }
+        self.blocks.insert(b, alloc::boxed::Box::new(*buf));
+        self.writes += 1;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), BlockError> { Ok(()) }
+}
+
+// Iterative bounded walk for migration, rather than recursing through
+// potentially malformed child pointers. Require strictly descending levels,
+// allocated nodes, unique blocks and increasing keys.
+fn inode_payloads<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
+    -> Result<alloc::vec::Vec<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
+    use zerocopy::FromBytes;
+    let mut pending = alloc::vec![(fs.tree_root, None::<u8>, None::<Key>)];
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut result = alloc::vec::Vec::new();
+    let mut previous = None::<Key>;
+    while let Some((block, expected, minimum)) = pending.pop() {
+        if !fs.bloque_en_uso(block) || !seen.insert(block) || seen.len() > limit {
+            return Err(FsError::Corrupt);
+        }
+        let node = fs.read_node(block)?;
+        let (hdr, _) = NodeHeader::read_from_prefix(&node[..]).map_err(|_| FsError::Corrupt)?;
+        let level = hdr.level;
+        let n = hdr.nkeys.get() as usize;
+        let (cap, entry) = if level == 0 { (LEAF_CAP, LEAF_ENTRY) } else { (INT_CAP, INT_ENTRY) };
+        if level > 16 || expected.is_some_and(|e| e != level) || n == 0 || n > cap {
+            return Err(FsError::Corrupt);
+        }
+        let mut last = None::<Key>;
+        let mut children = alloc::vec::Vec::new();
+        for i in 0..n {
+            let off = NODE_HEADER_SIZE + i * entry;
+            let (dk, _) = DiskKey::read_from_prefix(&node[off..]).map_err(|_| FsError::Corrupt)?;
+            let key = dk.key();
+            if last.is_some_and(|k| k >= key) || (i == 0 && minimum.is_some_and(|k| k != key)) {
+                return Err(FsError::Corrupt);
+            }
+            last = Some(key);
+            if level != 0 {
+                let child = u64::from_le_bytes(node[off + DiskKey::SIZE..off + INT_ENTRY].try_into().unwrap());
+                children.push((child, Some(level - 1), Some(key)));
+            } else {
+                if previous.is_some_and(|k| k >= key) { return Err(FsError::Corrupt); }
+                previous = Some(key);
+                if key.kind == KIND_INODE {
+                    if key.offset != 0 || key.inode < ROOT_INODE || key.inode >= fs.next_inode
+                        || result.len() >= limit { return Err(FsError::Corrupt); }
+                    let mut payload = [0; ITEM_PAYLOAD];
+                    payload.copy_from_slice(&node[off + DiskKey::SIZE..off + LEAF_ENTRY]);
+                    result.push((key, payload));
+                }
+            }
+        }
+        if seen.len().saturating_add(pending.len()).saturating_add(children.len()) > limit {
+            return Err(FsError::Corrupt);
+        }
+        pending.extend(children.into_iter().rev());
+    }
+    if result.first().is_none_or(|(key, _)| *key != Key::inode(ROOT_INODE)) {
+        return Err(FsError::Corrupt);
+    }
+    Ok(result)
+}
+
+/// Simulate an offline metadata migration with an explicit permission policy.
+/// This is intentionally a dry run: no actual format switch or publication.
+/// The bound limits both metadata walk and scratch space; the caller must
+/// choose an adequate limit for the volume.
+pub fn prepare<D: BlockDevice, F>(dev: &mut D, limit: usize, policy: F)
+    -> Result<PreparationReport, FsError>
+where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
+    prepare_inner(dev, limit, None, policy)
+}
+
+fn prepare_inner<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>, mut policy: F)
+    -> Result<PreparationReport, FsError>
+where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
+    use zerocopy::FromBytes;
+    // Keep this first staging implementation bounded on host and kernel.
+    if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+    let source = preflight(dev)?;
+    let scratch = Scratch { source: dev, blocks: alloc::collections::BTreeMap::new(),
+        limit, writes: 0, fail_after };
+    let mut fs = Sosofs::mount(scratch)?;
+    if fs.generation() != source.generation { return Err(FsError::Corrupt); }
+    let mut expected = inode_payloads(&mut fs, limit)?;
+    for (key, payload) in &mut expected {
+        let (inode, _) = InodeItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+        if !matches!(inode.file_type, FT_FILE | FT_DIR | FT_SYMLINK)
+            || payload[24..40].iter().any(|b| *b != 0) { return Err(FsError::Corrupt); }
+        let perms = policy(key.inode, &inode)?;
+        if !perms.encode(payload) { return Err(FsError::Corrupt); }
+        fs.tree_insert(*key, payload)?;
+    }
+    // Exercise the real CoW bitmap and alternate-superblock commit, entirely
+    // in memory. An error drops the scratch device, never the source.
+    fs.commit()?;
+    let mut candidate = Sosofs::mount(fs.into_device())?;
+    if candidate.generation() != source.generation + 1
+        || inode_payloads(&mut candidate, limit)? != expected { return Err(FsError::Corrupt); }
+    Ok(PreparationReport { source_generation: source.generation,
+        candidate_generation: candidate.generation(), inodes: expected.len(),
+        staged_blocks: candidate.dev.blocks.len(), write_operations: candidate.dev.writes })
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -93,6 +234,57 @@ mod tests {
         assert_eq!(fs.read_file(ino).unwrap(), b"existing content");
         let link = fs.resolve("/symbolic").unwrap();
         assert_eq!(fs.readlink(link).unwrap(), "original");
+    }
+
+    fn policy(_: u64, inode: &InodeItem) -> Result<InodePermissions, FsError> {
+        Ok(InodePermissions { uid: 0, gid: 0, mode: if inode.file_type == FT_DIR { 0o700 } else { 0o600 } })
+    }
+
+    #[test]
+    fn cow_preparation_preserves_source_and_is_repeatable() {
+        let mut dev = image();
+        let before = dev.data().to_vec();
+        let report = prepare(&mut dev, 128, policy).unwrap();
+        assert_eq!(report.inodes, 3); // root, regular inode, symlink
+        assert_eq!(report.candidate_generation, report.source_generation + 1);
+        assert!(report.staged_blocks > 0 && report.write_operations > 0);
+        assert_eq!(prepare(&mut dev, 128, policy).unwrap(), report);
+        assert_eq!(dev.data(), before.as_slice());
+        let mut fs = Sosofs::mount(dev).unwrap();
+        let ino = fs.resolve("/original").unwrap();
+        assert_eq!(fs.resolve("/alias").unwrap(), ino);
+        assert_eq!(fs.stat_inode(ino).unwrap().nlink(), 2);
+        assert_eq!(fs.read_file(ino).unwrap(), b"existing content");
+        let link = fs.resolve("/symbolic").unwrap();
+        assert_eq!(fs.readlink(link).unwrap(), "original");
+    }
+
+    #[test]
+    fn every_staged_write_failure_preserves_legacy_image() {
+        let mut dev = image();
+        let before = dev.data().to_vec();
+        let report = prepare(&mut dev, 128, policy).unwrap();
+        for n in 0..report.write_operations {
+            assert!(prepare_inner(&mut dev, 128, Some(n), policy).is_err(), "write {n}");
+            assert_eq!(dev.data(), before.as_slice(), "write {n}");
+        }
+        assert_eq!(prepare(&mut dev, 128, policy).unwrap(), report);
+    }
+
+    #[test]
+    fn no_free_blocks_and_policy_failure_leave_source_unchanged() {
+        let mut dev = image();
+        let before = dev.data().to_vec();
+        assert_eq!(prepare(&mut dev, 128, |_, _| Err(FsError::Corrupt)), Err(FsError::Corrupt));
+        assert_eq!(dev.data(), before.as_slice());
+        let fs = Sosofs::mount(dev).unwrap();
+        let bitmap = fs.bitmap_start();
+        let mut dev = fs.into_device();
+        // Simulate a fully allocated volume without changing its live tree.
+        dev.write_block(bitmap, &[255; BLOCK_SIZE]).unwrap();
+        let before = dev.data().to_vec();
+        assert_eq!(prepare(&mut dev, 128, policy), Err(FsError::NoSpace));
+        assert_eq!(dev.data(), before.as_slice());
     }
 
     #[test]
