@@ -111,3 +111,18 @@ Linux ELF fixtures (16 invalid and 2 valid). Each malformed executable must
 fail, valid controls must run, and the disposable guest must remain alive.
 This is a bounded fuzz-style smoke test, not coverage-guided fuzzing; longer
 instrumented parser campaigns and concurrent SMP fuzzing remain pending.
+
+## SEC12a — integrated CI gate
+
+Run a dedicated qemu-socker-security CI job on PRs, pushes and schedules,
+with all Socker functional and security checks plus host OCI regressions.
+The integrated guest case keeps A alive with a private file and SHM
+segment, runs B against that namespace, checks a marked Linux executable
+with permitted identity and denied global operations, and verifies both
+container files and a host marker remain distinct. Retain guest logs even
+on failure. Configure branch protection to require this job after it is
+available; the workflow alone does not configure branch protection.
+
+This is a release-blocking candidate suite, not a certification. Do not
+claim adversarial isolation until CI is green and the open race, device,
+resource, network and importer findings are resolved.

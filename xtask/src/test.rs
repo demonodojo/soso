@@ -1029,6 +1029,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_fuzz(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: integral", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: integral", || {
+                ssh_socker_seguridad_integral(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3788,6 +3793,56 @@ socker run sec-fuzz -- socker-prueba seguridad-fuzz
         }
         Ok(())
     })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+fn ssh_socker_seguridad_integral(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("soso-sec-integral-{}-{ssh_port}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let status = Command::new("python3").arg("scripts/make-socker-security-fixtures.py")
+            .arg(&dir).status().map_err(|e| e.to_string())?;
+        if !status.success() { return Err("security ELF fixture generator failed".into()); }
+        let mut c = Command::new("scp");
+        c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("linux-security"))
+            .arg("soso@localhost:/tmp/linux-security");
+        cliente_ssh(c, "scp Linux security fixture", Duration::from_secs(60))?;
+        let first = ssh_guion(key, ssh_port, "\
+socker rm --forzar sec-int-a
+socker rm --forzar sec-int-b
+echo SEC_MARKER_HOST > /tmp/sec-host-marker
+socker crear --mem 24 sec-int-a
+socker crear --mem 24 sec-int-b
+cp /bin/socker-prueba /var/contenedores/sec-int-a/rootfs/bin/socker-prueba
+cp /bin/socker-prueba /var/contenedores/sec-int-b/rootfs/bin/socker-prueba
+cp /tmp/linux-security /var/contenedores/sec-int-b/rootfs/bin/linux-security
+socker run -d sec-int-a -- socker-prueba seguridad-integral-a
+socker-prueba espera 3
+socker logs sec-int-a
+exit
+", Duration::from_secs(120))?;
+        let id = first.lines().find_map(|line| line.trim().strip_prefix("SEC_INTEGRAL_SHM=")
+            .and_then(|v| v.parse::<u64>().ok())).ok_or_else(|| format!("missing live SHM marker: {first:?}"))?;
+        let second = ssh_guion(key, ssh_port, &format!("\
+socker run sec-int-b -- socker-prueba seguridad-integral-b {id}
+socker run sec-int-b -- /bin/linux-security && echo SEC_INTEGRAL_LINUX_OK
+cat /var/contenedores/sec-int-a/rootfs/tmp/sec-marker
+cat /var/contenedores/sec-int-b/rootfs/tmp/sec-marker
+cat /tmp/sec-host-marker
+socker rm --forzar sec-int-a
+socker rm --forzar sec-int-b
+rm /tmp/sec-host-marker
+echo SEC_INTEGRAL_HOST_OK
+exit
+"), Duration::from_secs(120))?;
+        for marca in ["SEC_INTEGRAL_B_OK", "SEC_INTEGRAL_LINUX_OK", "SEC_MARKER_A", "SEC_MARKER_B",
+                      "SEC_MARKER_HOST", "SEC_INTEGRAL_HOST_OK"] {
+            if !second.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {second:?}")); }
+        }
+        Ok(())
+    })();
+    let _ = ssh_guion(key, ssh_port, "socker rm --forzar sec-int-a\nsocker rm --forzar sec-int-b\nrm /tmp/sec-host-marker\nexit\n", Duration::from_secs(45));
     let _ = fs::remove_dir_all(&dir);
     result
 }

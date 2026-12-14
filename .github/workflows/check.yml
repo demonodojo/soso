@@ -56,12 +56,45 @@ jobs:
         continue-on-error: true
         run: cargo xtask sal-build
       - name: cargo xtask test sys init and dynamic ELF
-        run: cargo xtask test -- --guest sys --only init,elf-pie,socker-seguridad
+        run: cargo xtask test -- --guest sys --only init,elf-pie
       - name: Conservar logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: qemu-sys-logs
+          path: |
+            target/test-*-serial.log
+            target/test-*-run.log
+          if-no-files-found: warn
+
+  qemu-socker-security:
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    timeout-minutes: 180
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - name: Dependencias
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc python3
+      - name: Socker functional and isolation regressions (disposable QEMU)
+        env:
+          SOSO_QEMU_ACCEL: tcg
+          SOSO_TEST_JOBS: "1"
+        run: cargo xtask test -- --guest sys --only socker
+      - name: OCI import security regressions
+        run: python3 scripts/test-socker-oci-import.py -v
+      - name: Conservar logs de seguridad
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-socker-security-logs
           path: |
             target/test-*-serial.log
             target/test-*-run.log
