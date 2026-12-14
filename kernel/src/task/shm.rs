@@ -14,8 +14,9 @@ const SHM_MAX_SEGMENTS: usize = 32;
 struct Segment {
     frames: Vec<PhysFrame<Size4KiB>>,
     len: u64,
-    creator: u64,
     creador_as: u64,
+    contenedor: u64,
+    owner_live: bool,
     concedidos: Vec<u64>,
     refs: u32,
 }
@@ -29,13 +30,25 @@ fn align_len(len: u64) -> Result<u64, i64> {
     len.checked_next_multiple_of(4096).ok_or(-soso_abi::EINVAL)
 }
 
-pub fn create(len: u64) -> Result<u64, i64> {
+pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Result<u64, i64> {
     let len = align_len(len)?;
     let pages = (len / 4096) as usize;
+    let mut segs = SEGMENTS.lock();
+    if segs.len() >= SHM_MAX_SEGMENTS && !segs.iter().any(|s| s.is_none()) {
+        return Err(-soso_abi::EMFILE);
+    }
+    let reserved = segs.iter().flatten().filter(|s| s.contenedor == contenedor)
+        .fold(0u64, |sum, s| sum.saturating_add(s.len / 4096));
+    if contenedor != 0 && reserved.saturating_add(pages as u64) > available {
+        return Err(-soso_abi::ENOMEM);
+    }
     let mut frames = Vec::with_capacity(pages);
     let mut fa = mm::FRAME_ALLOC.get().ok_or(-soso_abi::ENOMEM)?.lock();
     for _ in 0..pages {
         let Some(f) = FrameAllocator::<Size4KiB>::allocate_frame(&mut *fa) else {
+            for frame in frames.drain(..) {
+                unsafe { fa.deallocate_frame(frame); }
+            }
             return Err(-soso_abi::ENOMEM);
         };
         frames.push(f);
@@ -47,17 +60,12 @@ pub fn create(len: u64) -> Result<u64, i64> {
             core::ptr::write_bytes(va as *mut u8, 0, 4096);
         }
     }
-    let pid = super::current_pid();
-    let creador_as = super::current_space_id().ok_or(-soso_abi::EINVAL)?;
-    let mut segs = SEGMENTS.lock();
-    if segs.len() >= SHM_MAX_SEGMENTS && !segs.iter().any(|s| s.is_none()) {
-        return Err(-soso_abi::EMFILE);
-    }
     let seg = Segment {
         frames,
         len,
-        creator: pid,
         creador_as,
+        contenedor,
+        owner_live: true,
         concedidos: Vec::new(),
         refs: 1,
     };
@@ -70,31 +78,17 @@ pub fn create(len: u64) -> Result<u64, i64> {
     }
 }
 
-/// Páginas del segmento `id` (`None` si no existe o ya se liberó). La usa
-/// el tope de memoria C1 para cobrar el mapeo antes de hacerlo.
-pub fn paginas(id: u64) -> Option<u64> {
-    if id == 0 {
-        return None;
-    }
-    let idx = (id - 1) as usize;
-    let segs = SEGMENTS.lock();
-    segs.get(idx).and_then(|s| s.as_ref()).map(|s| s.len / 4096)
+fn permitido(seg: &Segment, as_id: u64, contenedor: u64) -> bool {
+    seg.owner_live && seg.contenedor == contenedor
+        && (seg.creador_as == as_id || seg.concedidos.iter().any(|&a| a == as_id))
 }
 
-fn permitido(seg: &Segment, as_id: u64) -> bool {
-    seg.creador_as == as_id || seg.concedidos.iter().any(|&a| a == as_id)
-}
-
-pub fn grant(id: u64, pid: u64) -> Result<(), i64> {
-    if id == 0 {
-        return Err(-soso_abi::EINVAL);
-    }
-    let caller = super::current_space_id().ok_or(-soso_abi::EINVAL)?;
-    let target_as = super::space_id_for_pid(pid).ok_or(-soso_abi::ESRCH)?;
+pub fn grant(id: u64, caller: u64, target_as: u64, contenedor: u64) -> Result<(), i64> {
+    if id == 0 { return Err(-soso_abi::EINVAL); }
     let idx = (id - 1) as usize;
     let mut segs = SEGMENTS.lock();
     let seg = segs.get_mut(idx).and_then(|s| s.as_mut()).ok_or(-soso_abi::EINVAL)?;
-    if seg.creador_as != caller {
+    if !seg.owner_live || seg.contenedor != contenedor || seg.creador_as != caller {
         return Err(-soso_abi::EPERM);
     }
     if !seg.concedidos.iter().any(|&a| a == target_as) {
@@ -103,7 +97,7 @@ pub fn grant(id: u64, pid: u64) -> Result<(), i64> {
     Ok(())
 }
 
-pub fn map(id: u64, space: AddrSpace) -> Result<u64, i64> {
+pub fn map(id: u64, space: AddrSpace, contenedor: u64, available: u64) -> Result<u64, i64> {
     if id == 0 {
         return Err(-soso_abi::EINVAL);
     }
@@ -113,15 +107,16 @@ pub fn map(id: u64, space: AddrSpace) -> Result<u64, i64> {
     let Some(seg) = segs.get_mut(idx).and_then(|s| s.as_mut()) else {
         return Err(-soso_abi::EINVAL);
     };
-    if !permitido(seg, as_id) {
+    if !permitido(seg, as_id, contenedor) {
         return Err(-soso_abi::EPERM);
     }
-    seg.refs = seg.refs.saturating_add(1);
+    if seg.len / 4096 > available { return Err(-soso_abi::ENOMEM); }
+    seg.refs = seg.refs.checked_add(1).ok_or(-soso_abi::ENOMEM)?;
     let len = seg.len;
     let frames = seg.frames.clone();
     drop(segs);
 
-    let virt = space.with_mmap_mut(|book| {
+    let virt_result = space.with_mmap_mut(|book| {
         let virt = mmap::next_addr(&book.regions, 0, len).ok_or(-soso_abi::ENOMEM)?;
         book.regions.push(MmapRegion {
             virt_start: virt,
@@ -135,7 +130,11 @@ pub fn map(id: u64, space: AddrSpace) -> Result<u64, i64> {
             shm_id: id,
         });
         Ok::<u64, i64>(virt)
-    })?;
+    });
+    let virt = match virt_result {
+        Ok(v) => v,
+        Err(e) => { drop_ref(id); return Err(e); }
+    };
 
     let mut off = 0u64;
     for f in frames {
@@ -143,6 +142,9 @@ pub fn map(id: u64, space: AddrSpace) -> Result<u64, i64> {
             .map_page(virt + off, f, UserProt::Rw)
             .is_none()
         {
+            space.unmap_range_keep_frames(virt, off);
+            space.with_mmap_mut(|book| book.regions.retain(|r| r.virt_start != virt));
+            drop_ref(id);
             return Err(-soso_abi::ENOMEM);
         }
         off += 4096;
@@ -180,7 +182,7 @@ fn free_frames(frames: &mut Vec<PhysFrame<Size4KiB>>) {
     }
 }
 
-pub fn free(id: u64, pid: u64) -> Result<(), i64> {
+pub fn free(id: u64, as_id: u64, contenedor: u64) -> Result<(), i64> {
     if id == 0 {
         return Err(-soso_abi::EINVAL);
     }
@@ -192,9 +194,10 @@ pub fn free(id: u64, pid: u64) -> Result<(), i64> {
     let Some(seg) = entry.as_mut() else {
         return Err(-soso_abi::EINVAL);
     };
-    if seg.creator != pid {
+    if !seg.owner_live || seg.creador_as != as_id || seg.contenedor != contenedor {
         return Err(-soso_abi::EPERM);
     }
+    seg.owner_live = false;
     seg.refs = seg.refs.saturating_sub(1);
     if seg.refs == 0 {
         let Some(mut seg) = entry.take() else {
@@ -203,4 +206,19 @@ pub fn free(id: u64, pid: u64) -> Result<(), i64> {
         free_frames(&mut seg.frames);
     }
     Ok(())
+}
+
+/// Drop the creator reference exactly once when its last address-space owner
+/// exits. Existing mappings retain their independent references.
+pub fn owner_gone(as_id: u64) {
+    let mut segs = SEGMENTS.lock();
+    for entry in segs.iter_mut() {
+        let Some(seg) = entry.as_mut() else { continue; };
+        if seg.creador_as != as_id || !seg.owner_live { continue; }
+        seg.owner_live = false;
+        seg.refs = seg.refs.saturating_sub(1);
+        if seg.refs == 0 {
+            if let Some(mut dead) = entry.take() { free_frames(&mut dead.frames); }
+        }
+    }
 }

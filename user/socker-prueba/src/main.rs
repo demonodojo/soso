@@ -69,6 +69,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-raiz" => seguridad_raiz(),
         "seguridad-enlaces" => seguridad_enlaces(),
         "seguridad-procesos" => seguridad_procesos(),
+        "seguridad-shm" => seguridad_shm(),
         "vista" => vista(args.get(1).and_then(|s| s.parse::<i64>().ok())),
         "mem" => mem(),
         "cpu" => cpu(args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3000)),
@@ -1149,5 +1150,25 @@ fn seguridad_procesos() -> u8 {
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) { return 1; }
     println!("SEC_PROC_OK");
+    0
+}
+
+fn seguridad_shm() -> u8 {
+    let raw = |nr, a, b| sys::raw4(nr, a, b, 0, 0);
+    if raw(abi::SYS_SHM_CREATE, 64 * 1024 * 1024, 0) != -abi::ENOMEM { return 1; }
+    let id = raw(abi::SYS_SHM_CREATE, 8192, 0);
+    if id <= 0 { return 1; }
+    let va = raw(abi::SYS_SHM_MAP, id as u64, 0);
+    if va <= 0 { return 1; }
+    if raw(abi::SYS_SHM_FREE, id as u64, 0) != 0 { return 1; }
+    if raw(abi::SYS_SHM_FREE, id as u64, 0) != -abi::EPERM { return 1; }
+    if raw(abi::SYS_MUNMAP, va as u64, 4096) != -abi::EINVAL { return 1; }
+    unsafe {
+        let ptr = va as *mut u8;
+        core::ptr::write_volatile(ptr, 42);
+        if core::ptr::read_volatile(ptr) != 42 { return 1; }
+    }
+    if raw(abi::SYS_MUNMAP, va as u64, 8192) != 0 { return 1; }
+    println!("SEC_SHM_OK");
     0
 }

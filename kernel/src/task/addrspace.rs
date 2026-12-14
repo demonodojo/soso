@@ -135,6 +135,7 @@ impl Drop for AddrSpaceInner {
             let _ = unmap_keep_frames(self.pml4, r.virt_start, r.len);
             super::shm::drop_ref(r.shm_id);
         }
+        super::shm::owner_gone(self.id);
         // El CR3 activo NO debe ser este espacio.
         free_user_tree(self.pml4);
     }

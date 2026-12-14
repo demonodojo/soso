@@ -47,3 +47,14 @@ TTY sentinels from reopening closed or redirected descriptors. Guest
 regressions exercise a closed PTY master, process groups and child wait.
 Full terminal lifecycle, host-delegated descriptors and container-wide
 termination across independent sessions need further review.
+
+## SEC6a — shared memory
+
+SHM segments carry their creator container and address-space identity;
+foreign grants and maps are rejected. Owner references can be released only
+once, and the final address-space destructor releases abandoned ownership.
+Allocation/map failures release partial resources; partial SHM unmap is
+rejected until reference-safe region splitting is implemented. Reserved
+segment pages are bounded at creation. Tests cover quota rejection, repeated
+free, partial unmap and survival of an existing mapping. Full aggregate
+memory accounting and concurrent fault/IPC stress remain pending.
