@@ -1169,6 +1169,8 @@ pub const O_CREAT: u64 = 4;
 pub const O_TRUNC: u64 = 8;
 /// Con `O_CREAT`: falla si el fichero ya existe.
 pub const O_EXCL: u64 = 16;
+/// Explicit read-write access (initially only on the opt-in v12 fixture).
+pub const O_RDWR: u64 = 32;
 
 /// Reloj de pared (epoch Unix).
 pub const CLOCK_REALTIME: u64 = 0;
