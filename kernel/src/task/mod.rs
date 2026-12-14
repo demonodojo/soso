@@ -635,6 +635,15 @@ fn signal_one(procs: &mut Vec<Process>, pid: u64, sig: u8) -> bool {
     if pid == 1 || matches!(def, senal::Defecto::Ignorar | senal::Defecto::Continuar) {
         return true;
     }
+    // Linux default dispositions must respect the signal mask. The
+    // scheduler already resolves pending default actions on unblock.
+    if procs[idx].space.as_ref().is_some_and(|sp|sp.is_linux_abi())
+        && procs[idx].senales.mascara & bit != 0
+        && abi::SENALES_INCAPTURABLES & bit == 0
+    {
+        procs[idx].senales.pendientes |= bit;
+        return true;
+    }
     // Una shell sin manejadores (sosh anterior a los manejadores, tras una OTA
     // de sólo kernel) sigue sobreviviendo al teclado: Ctrl-C la interrumpe con
     // `EINTR` en vez de matarla, y Ctrl-Z y Ctrl-\ no le hacen nada.

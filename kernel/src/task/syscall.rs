@@ -5196,6 +5196,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
             let Ok(delta)=i64::try_from(a-old) else {return Ok(old)};
             if sys_sbrk(delta).is_ok() {Ok(a)} else {Ok(old)}
         }
+        13 => linux_sigaction(a,b,c,d),
+        14 => linux_sigprocmask(a,b,c,d),
         20 => linux_writev(f,a,b,c),
         21 if b==0 => {
             let path=resolver_visible(&resolve_user_path(a,user_cstr_len(a)?)?)?;
@@ -5208,6 +5210,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         39 | 186 => Ok(super::current_vista()),
         59 => linux_execve(a,b,c),
         60 => super::exit_current(a as u8),
+        62 if (a as i64)>0 && a<=i32::MAX as u64 => sys_kill(a as i64,b).map(|_|0),
         74 => sys_fsync(a),
         77 => sys_ftruncate(a,b),
         79 => {
@@ -5223,6 +5226,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         89 => linux_readlink(a,b,c),
         102 | 104 | 107 | 108 => Ok(0), // single-user root identity
         110 => {let parent=super::with_current(|p|p.parent);Ok(super::pid_para_llamante(parent))},
+        127 if b==8 => {let pending=super::with_current(|p|p.senales.pendientes & p.senales.mascara);linux_copyout(a,&(pending>>1).to_le_bytes())},
         158 if a==0x1002 => sys_set_tls(b),
         158 if a==0x1003 => linux_copyout(b,&super::with_current(|p|p.tls_base).to_le_bytes()),
         202 => sys_linux_futex(f,a,b,c,d),
@@ -5472,4 +5476,41 @@ fn linux_execve(path:u64,argv:u64,envp:u64)->Result<u64,i64>{
     if vars.iter().any(|v|!v.contains('=') || v.contains('\n')){return Err(-abi::EINVAL)}
     let env=vars.join("\n");
     super::linux_exec_current(&real,&name,&args,env)
+}
+
+// Linux's sigset has bit (signo-1); Soso internally uses bit signo.
+// Only supported signals are retained; user handler frames are not yet
+// compatible and must never be passed through to the native signal ABI.
+fn linux_sigprocmask(how:u64,set:u64,old:u64,size:u64)->Result<u64,i64>{
+    if size!=8 || (set!=0 && how>2){return Err(-abi::EINVAL)}
+    if old!=0 && !user_range_ok(old,8,true){return Err(-abi::EFAULT)}
+    let previous=if set==0{
+        super::with_current(|p|p.senales.mascara)
+    }else{
+        let bytes=user_slice(set,8)?;
+        let mask=u64::from_le_bytes(bytes[..].try_into().unwrap());
+        sys_sigprocmask(how,(mask<<1)&abi::SENALES_SOPORTADAS)?
+    };
+    if old!=0{linux_copyout(old,&(previous>>1).to_le_bytes())?;}
+    Ok(0)
+}
+
+fn linux_sigaction(sig:u64,act:u64,old:u64,size:u64)->Result<u64,i64>{
+    if size!=8 || !abi::senal_valida(sig){return Err(-abi::EINVAL)}
+    if old!=0 && !user_range_ok(old,32,true){return Err(-abi::EFAULT)}
+    let previous=if act==0{
+        super::with_current(|p|p.senales.acciones[sig as usize])
+    }else{
+        let raw=user_slice(act,32)?;
+        let handler=u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let flags=u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        if handler>abi::SIG_IGN || flags & !0x0400_0000!=0{return Err(-abi::ENOSYS)}
+        sys_sigaction(sig,handler,0,0)?
+    };
+    if old!=0{
+        let mut bytes=[0u8;32];
+        bytes[..8].copy_from_slice(&previous.to_le_bytes());
+        linux_copyout(old,&bytes)?;
+    }
+    Ok(0)
 }
