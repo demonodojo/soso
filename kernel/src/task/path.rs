@@ -34,8 +34,7 @@ pub fn abs_path(cwd: &str, path: &str) -> Result<String, i64> {
 /// La misma reserva única de siempre: la raíz entra en la capacidad inicial.
 /// `PATH_MAX` se mide sobre la parte virtual, que es la que escribe el usuario.
 ///
-/// Excepción: `/models` (sosomfs, otro montaje, varios GiB de pesos) no se
-/// prefija; ver [`sin_raiz`].
+/// No global mounts are implicitly visible inside a container.
 pub fn abs_path_raiz(raiz: &str, cwd: &str, path: &str) -> Result<String, i64> {
     if path.len() > PATH_MAX {
         return Err(-abi::ENAMETOOLONG);
@@ -71,17 +70,11 @@ pub fn abs_path_raiz(raiz: &str, cwd: &str, path: &str) -> Result<String, i64> {
     if out.len() - suelo > PATH_MAX {
         return Err(-abi::ENAMETOOLONG);
     }
-    if suelo > 0 && sin_raiz(&out[suelo..]) {
-        out.replace_range(..suelo, "");
-    }
     Ok(out)
 }
 
-/// Rutas virtuales que **no** se encierran en la raíz del contenedor.
-///
-/// `/models` vive en sosomfs y `vfs.rs` lo enruta por el prefijo de la ruta:
-/// prefijado acabaría en sosofs, dentro del árbol del contenedor, y no
-/// encontraría los pesos. La tabla de excepciones está aquí y sólo aquí.
+/// Reserved global mount path, used to reject host mount/layer declarations.
+/// It is not an exception to the confined path resolver.
 pub fn sin_raiz(virtual_: &str) -> bool {
     virtual_ == "/models" || virtual_.starts_with("/models/")
 }
@@ -149,7 +142,7 @@ pub fn follow_links(raiz:&str,capas:&[String],montajes:&[(String,String)],cwd:&s
         let v=alloc::format!("/{}",done.join("/"));
         if v.len()>PATH_MAX{return Err(-abi::ENAMETOOLONG)}
         let real=if let Some(real)=en_volumen(montajes,&v){Ok(real)}
-            else if raiz.is_empty() || sin_raiz(&v){Ok(v.clone())}
+            else if raiz.is_empty(){Ok(v.clone())}
             else if capas.is_empty(){abs_path_raiz(raiz,"/",&v)}
             else {super::capas::buscar(raiz,capas,&v).map(|(r,_)|r)};
         let ino=real.and_then(|r|crate::vfs::resolve(&r).map_err(super::syscall::fs_errno));

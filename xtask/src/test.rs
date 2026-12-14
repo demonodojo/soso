@@ -989,6 +989,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_syscalls(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: namespace", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: namespace", || {
+                ssh_socker_seguridad_raiz(key, port)
+            });
+        });
         filter.if_step(sid, "socker: vista de pids", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: vista de pids", || {
                 ssh_socker_vista(key, port)
@@ -3570,6 +3575,26 @@ exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
     for marca in ["SEC_SYSCALL_OK", "SEC_HOST_VIVO"] {
+        if !texto.lines().any(|l| l.trim() == marca) {
+            return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn ssh_socker_seguridad_raiz(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = "\
+socker rm --forzar sec-raiz
+socker crear sec-raiz
+cp /bin/socker-prueba /var/contenedores/sec-raiz/rootfs/bin/socker-prueba
+socker run sec-raiz -- socker-prueba seguridad-raiz
+cat /var/contenedores/sec-raiz/rootfs/models/sec-local && echo SEC_LOCAL_VISIBLE
+cat /models/sec-local || echo SEC_GLOBAL_INTACTO
+socker rm --forzar sec-raiz
+exit
+";
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
+    for marca in ["SEC_RAIZ_OK", "localSEC_LOCAL_VISIBLE", "SEC_GLOBAL_INTACTO"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }

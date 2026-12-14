@@ -1859,7 +1859,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     let path = resolve_user_path_mode(path_ptr,path_len,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
     // Capas (C2): con escritura se hace copy-up antes de tocar nada y se
     // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
-    // `/models` no lleva raíz ni capas (excepción C0) y cae en la vía normal.
+    // Global mounts are not implicitly visible inside confined roots.
     let (raiz_c, capas_c) = raiz_y_capas();
     let con_capas = !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some();
     let path = if con_capas && flags & abi::O_WRONLY != 0 && !super::path::sin_raiz(&path) {
@@ -2313,6 +2313,12 @@ fn sys_spawn_io(
     mem_tope_paginas: u64,
     cpu_pct: u64,
 ) -> Result<u64, i64> {
+    // Namespace configuration belongs to the host. A confined child can
+    // spawn ordinary descendants, but cannot select new roots, layers,
+    // volumes, network identities or budgets.
+    if raiz_len != 0 && super::current_contenedor() != 0 {
+        return Err(-abi::EPERM);
+    }
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
     let opts = unsafe { *(opts.as_ptr() as *const abi::SpawnIo) };
     let path = user_str(opts.path_ptr, opts.path_len)?;
