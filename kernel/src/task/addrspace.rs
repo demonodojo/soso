@@ -114,6 +114,7 @@ struct AddrSpaceInner {
     /// retiene en el VFS para que reemplazar el fichero no lo deje sin páginas.
     inodo_elf: AtomicU64,
     linux_abi: AtomicBool,
+    v12_executable: AtomicBool,
     elf_tls: Mutex<Option<super::elf::tls::Layout>>,
     runtime_libraries: Mutex<super::elf::RuntimeLibraries>,
 }
@@ -252,6 +253,7 @@ impl AddrSpace {
                 }),
                 inodo_elf: AtomicU64::new(0),
                 linux_abi: AtomicBool::new(false),
+                v12_executable: AtomicBool::new(false),
                 elf_tls: Mutex::new(None),
                 runtime_libraries: Mutex::new(super::elf::RuntimeLibraries::new()),
                 paginas: AtomicU64::new(0),
@@ -270,6 +272,14 @@ impl AddrSpace {
     }
 
     /// Set only while constructing a new executable address space.
+    pub(crate) fn set_v12_executable(&self) {
+        self.inner.v12_executable.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_v12_executable(&self) -> bool {
+        self.inner.v12_executable.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_linux_abi(&self) {
         self.inner.linux_abi.store(true, Ordering::Release);
     }
