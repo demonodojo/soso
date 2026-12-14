@@ -6699,13 +6699,19 @@ pub fn run_sosofs_v12_boot() {
     let tree = dir.join("tree");
     std::fs::create_dir_all(tree.join("bin")).unwrap();
     std::fs::copy(root.join("rootfs/bin/init"), tree.join("bin/init")).unwrap();
+    std::fs::write(tree.join("probe"), b"v12 probe").unwrap();
+    std::fs::write(tree.join("private"), b"private").unwrap();
     let legacy = dir.join("legacy.img");
     let target = dir.join("migrated.img");
     let mut src = FileBlockDevice::create(&legacy, 4096).unwrap();
     sosofs::builder::build_image(&tree, &mut src).unwrap();
     let mut dst = FileBlockDevice::create(&target, src.block_count()).unwrap();
-    publish_copy(&mut src, &mut dst, 4096, |_, st| {
-        Ok(InodePermissions { uid: 0, gid: 0, mode: if st.file_type == FT_DIR { 0o755 } else { 0o755 } })
+    let mut legacy_fs = sosofs::Sosofs::mount(src).unwrap();
+    let private = legacy_fs.resolve("/private").unwrap();
+    let mut src = legacy_fs.into_device();
+    publish_copy(&mut src, &mut dst, 4096, |ino, _| {
+        Ok(if ino == private { InodePermissions { uid: 1000, gid: 1000, mode: 0o600 } }
+            else { InodePermissions { uid: 0, gid: 0, mode: 0o755 } })
     }).unwrap();
     verify_copy(&mut src, &mut dst, 4096).unwrap();
     drop(dst);
@@ -6731,4 +6737,30 @@ pub fn run_sosofs_v12_boot() {
     refused.expect("kernel did not refuse writable v12 root");
     assert_eq!(std::fs::read(&target).unwrap(), before, "kernel changed v12 disk");
     println!("v12 read-only boot inspection OK; logs: {}", serial.display());
+
+    // A real legacy root starts userspace; the same migrated image is
+    // attached as a separate read-only test volume, not registered as root.
+    let data = super::mkfs_rootfs(true);
+    let serial = dir.join("native-read.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-native-read.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=data0,file={}", data.display())])
+        .args(["-device", "virtio-blk-pci,drive=data0"])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", target.display())])
+        .args(["-device", "virtio-blk-pci,drive=v12"]);
+    super::apply_qemu_nic_with_ports(&mut qemu, 2246, 7786, Some("52:54:00:12:34:46"), None);
+    qemu.args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch native v12 read QEMU"));
+    esperar_en_fichero(&serial, "V12_SECONDARY_READ_ONLY", Duration::from_secs(240))
+        .expect("secondary v12 not mounted");
+    esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).expect("legacy userspace not ready");
+    let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
+        "/bin/socker-prueba v12-read\nexit\n", Duration::from_secs(120)).unwrap();
+    drop(guest);
+    assert!(output.contains("V12_NATIVE_READ_OK"), "{output}");
+    assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
 }

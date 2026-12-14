@@ -472,6 +472,10 @@ pub fn init() {
     #[cfg(not(feature = "drv-virtio-blk"))]
     let root_on_virtio = false;
 
+    #[cfg(feature = "drv-virtio-blk")]
+    if root_on_virtio && FS.get().is_some() && crate::task::v12_io::mount_secondary() {
+        return;
+    }
     if let Some(dev) = pick_models_backend(root_on_virtio) {
         let part_blocks = dev.block_count();
         let cache_blocks = cache_blocks_modelos();
