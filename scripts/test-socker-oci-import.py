@@ -47,10 +47,10 @@ class ImportTests(unittest.TestCase):
         (self.layout / "blobs/sha256" / digest).write_bytes(data)
         return dict(digest="sha256:" + digest, size=len(data), mediaType=media)
 
-    def image(self, layers, os="soso"):
+    def image(self, layers, os="soso", settings=None):
         descs = [self.blob(gzip.compress(layer), oci.LAYER + "+gzip") for layer in layers]
         config = self.blob(dict(os=os, architecture="amd64",
-            config=dict(Entrypoint=["/bin/echo"], Cmd=["hello world"], Env=["A=B"], WorkingDir="/"),
+            config=(dict(Entrypoint=["/bin/echo"], Cmd=["hello world"], Env=["A=B"], WorkingDir="/") if settings is None else settings),
             rootfs=dict(type="layers", diff_ids=["sha256:" + hashlib.sha256(x).hexdigest() for x in layers])), oci.CONFIG)
         manifest = self.blob(dict(schemaVersion=2, config=config, layers=descs), oci.MANIFEST)
         (self.layout / "index.json").write_text(json.dumps(dict(schemaVersion=2, manifests=[manifest])))
@@ -65,6 +65,18 @@ class ImportTests(unittest.TestCase):
         self.assertFalse((root / "d/old").exists())
         self.assertEqual((root / "d/new").read_bytes(), b"z")
         self.assertIn("arg=hello world\n", (self.dest / "socker-image.txt").read_text())
+
+    def test_invalid_config_is_not_published(self):
+        defaults = dict(Entrypoint=["/bin/echo"], Cmd=[], Env=[], WorkingDir="/")
+        for settings in ([], False, "", dict(defaults, Cmd=""),
+                         dict(defaults, Env={}), dict(defaults, WorkingDir=12),
+                         dict(defaults, Env=["A=1", "A=2"]),
+                         dict(defaults, Entrypoint=["/bin/echo", "x\x00y"])):
+            with self.subTest(settings=settings):
+                self.image([tar({"bin/echo": b"native"})], settings=settings)
+                with self.assertRaises(ValueError):
+                    oci.convert(self.layout, self.dest)
+                self.assertFalse(self.dest.exists())
 
     def test_integrity(self):
         desc = self.image([tar({"a": b"x"})])[0]
