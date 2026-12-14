@@ -1,5 +1,5 @@
-//! Read-only preflight for an offline v11 to v12 migration.
-//! No operation in this module can publish new filesystem metadata.
+//! Offline v11 to v12 migration. Regular writable v12 mounting is disabled.
+//! In-place publication is internal and requires an independent durable backup.
 use crate::layout::*;
 use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
@@ -383,6 +383,107 @@ pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut 
     Ok(VerificationReport { generation: sb.generation.get(), inodes: originals.len(), extents, data_blocks })
 }
 
+
+/// Read a block without trusting a prior cached copy.
+fn uncached<D: BlockDevice>(dev: &mut D, block: u64, out: &mut Block) -> Result<(), FsError> {
+    dev.invalidate_block(block);
+    dev.read_block(block, out).map_err(|_| FsError::Io)
+}
+
+fn durable_write<D: BlockDevice>(dev: &mut D, block: u64, data: &Block) -> Result<(), FsError> {
+    dev.write_block(block, data).map_err(|_| FsError::Io)?;
+    dev.flush().map_err(|_| FsError::Io)?;
+    let mut actual = [0; BLOCK_SIZE];
+    uncached(dev, block, &mut actual)?;
+    if actual != *data { return Err(FsError::Corrupt); }
+    Ok(())
+}
+
+fn latest_legacy_slot(headers: &[Block; 2]) -> Result<usize, FsError> {
+    match (Superblock::parse(&headers[0]), Superblock::parse(&headers[1])) {
+        (Some(a), Some(b)) => {
+            if a.generation == b.generation && headers[0][..Superblock::SIZE] != headers[1][..Superblock::SIZE] {
+                return Err(FsError::Corrupt);
+            }
+            Ok(usize::from(b.generation.get() > a.generation.get()))
+        }
+        (Some(_), None) => Ok(0),
+        (None, Some(_)) => Ok(1),
+        (None, None) => Err(FsError::NoValidSuperblock),
+    }
+}
+
+/// Internal offline in-place protocol. NOT wired to the kernel or CLI.
+/// The backup must be a durable, independent, immutable full-device copy,
+/// and target must be exclusively offline. A separate recovery gate is
+/// required before exposing this operation to an administrator.
+pub(crate) fn stage_in_place<B: BlockDevice, T: BlockDevice, F>(
+    backup: &mut B, target: &mut T, limit: usize, policy: F,
+) -> Result<PreparationReport, FsError>
+where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
+    let source = preflight(backup)?;
+    if backup.block_count() != target.block_count() { return Err(FsError::Corrupt); }
+    let mut a = [0; BLOCK_SIZE];
+    let mut b = [0; BLOCK_SIZE];
+    // Require a byte-identical independently stored backup before touching target.
+    for block in 0..backup.block_count() {
+        uncached(backup, block, &mut a)?;
+        uncached(target, block, &mut b)?;
+        if a != b { return Err(FsError::Corrupt); }
+    }
+    let mut headers = [[0; BLOCK_SIZE]; 2];
+    for slot in 0..2 { uncached(backup, slot, &mut headers[slot as usize])?; }
+    let latest = latest_legacy_slot(&headers)?;
+    let old = Superblock::parse(&headers[latest]).ok_or(FsError::Corrupt)?;
+    if old.generation.get() != source.generation { return Err(FsError::Corrupt); }
+    let original = Sosofs::mount(ReadOnly(target))?;
+    let frozen = original.frozen.clone();
+    drop(original);
+    let (report, mut scratch) = stage(backup, limit, None, policy)?;
+    scratch.read_block(report.candidate_generation % 2, &mut a).map_err(|_| FsError::Io)?;
+    let mut candidate = Superblock::parse(&a).ok_or(FsError::Corrupt)?;
+    candidate.magic = MAGIC_V12;
+    let mut published = [0; BLOCK_SIZE];
+    candidate.write_to_block(&mut published);
+    // Verify the exact candidate before any durable mutation. Both private
+    // scratch slots present v12, but only the original target is read here.
+    for slot in 0..2 {
+        scratch.blocks.insert(slot, alloc::boxed::Box::new(published));
+    }
+    verify_copy(target, &mut scratch, limit)?;
+    let bitmap_end = old.bitmap_start.get() + u64::from(old.bitmap_blocks.get());
+    for &block in scratch.blocks.keys().filter(|&&b| b >= 2) {
+        if block >= source.blocks || frozen[(block / 8) as usize] & (1 << (block % 8)) != 0
+            || (block >= old.bitmap_start.get() && block < bitmap_end) {
+            return Err(FsError::Corrupt);
+        }
+    }
+    // Fence the stale slot first. If power fails here, an old kernel can
+    // at worst see the latest intact legacy generation, not a stale one.
+    // Once both fences are durable no legacy parser can mount the target.
+    let mut fence = headers[latest];
+    fence[..8].copy_from_slice(&MAGIC_MIGRATING);
+    durable_write(target, (1 - latest) as u64, &fence)?;
+    durable_write(target, latest as u64, &fence)?;
+
+    // Only blocks free in the original generation may be overwritten.
+    for (&block, data) in &scratch.blocks {
+        if block >= 2 { target.write_block(block, data).map_err(|_| FsError::Io)?; }
+    }
+    target.flush().map_err(|_| FsError::Io)?;
+    for (&block, data) in &scratch.blocks {
+        if block >= 2 {
+            uncached(target, block, &mut a)?;
+            if a != **data { return Err(FsError::Corrupt); }
+        }
+    }
+    durable_write(target, latest as u64, &published)?;
+    durable_write(target, (1 - latest) as u64, &published)?;
+    drop(scratch);
+    verify_copy(backup, target, limit)?;
+    Ok(report)
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -650,6 +751,31 @@ mod tests {
         assert_eq!(candidate.readlink(link).unwrap(), "file-00");
         assert_eq!(candidate.lookup(data, "hard-alias").unwrap(),
             candidate.lookup(data, "file-00").unwrap());
+    }
+
+    #[test]
+    fn in_place_protocol_requires_matching_backup_and_preserves_live_blocks() {
+        let mut backup = image();
+        let before = backup.data().to_vec();
+        let mut target = backup.clone();
+        let mut wrong = backup.clone();
+        wrong.data_mut()[127 * BLOCK_SIZE] ^= 1;
+        let wrong_before = wrong.data().to_vec();
+        assert_eq!(stage_in_place(&mut backup, &mut wrong, 128, policy), Err(FsError::Corrupt));
+        assert_eq!(wrong.data(), wrong_before.as_slice());
+
+        let original = Sosofs::mount(backup.clone()).unwrap();
+        let allocated: alloc::vec::Vec<_> = (2..original.block_count())
+            .filter(|&b| original.bloque_en_uso(b)).collect();
+        let report = stage_in_place(&mut backup, &mut target, 128, policy).unwrap();
+        assert_eq!(verify_copy(&mut backup, &mut target, 128).unwrap().generation,
+            report.candidate_generation);
+        assert_eq!(backup.data(), before.as_slice());
+        for b in allocated {
+            let start = b as usize * BLOCK_SIZE;
+            assert_eq!(&target.data()[start..start + BLOCK_SIZE], &before[start..start + BLOCK_SIZE]);
+        }
+        assert!(Sosofs::mount(target).is_err());
     }
 
     #[test]
