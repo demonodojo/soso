@@ -26,6 +26,12 @@ pub fn format_marker(block: &[u8]) -> FormatMarker {
     else { FormatMarker::Other }
 }
 
+/// Disk installation/reinitialization must not treat a permission-aware,
+/// interrupted or unknown SosoFS format as a disposable legacy image.
+pub fn protects_against_reinitialization(block: &[u8]) -> bool {
+    matches!(format_marker(block), FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)
+}
+
 pub fn incompatible_superblock_marker(block: &[u8]) -> bool {
     block.starts_with(&MAGIC_MIGRATING) || (block.starts_with(b"SOSOFS")
         && !block.starts_with(&MAGIC))
@@ -310,6 +316,11 @@ mod tests {
             assert!(incompatible_superblock_marker(&block));
             assert!(Superblock::parse(&block).is_none());
         }
+        assert!(protects_against_reinitialization(&MAGIC_V12));
+        assert!(protects_against_reinitialization(&MAGIC_MIGRATING));
+        assert!(protects_against_reinitialization(b"SOSOFS99"));
+        assert!(!protects_against_reinitialization(&MAGIC));
+        assert!(!protects_against_reinitialization(&MAGIC_V10));
         assert!(!incompatible_superblock_marker(&MAGIC));
         assert!(!incompatible_superblock_marker(&[0; 8]));
     }
