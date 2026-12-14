@@ -1,5 +1,6 @@
 //! Experimental secondary SosoFS12 volume: native read-only descriptors.
-//! No root registration, raw inode exposure, writable mount or namespace crossing.
+//! No root registration, raw inode exposure or namespace crossing.
+//! Writes exist only in the explicitly enabled disposable-image test build.
 use alloc::sync::Arc;
 use sosofs::permissions::{AuthorizationError, DescriptorOwner, FileAccess};
 use super::Credentials;
@@ -9,21 +10,37 @@ use soso_abi as abi;
 use block_dev::{Block, BlockDevice, BlockError};
 
 #[cfg(feature = "drv-virtio-blk")]
-struct ReadOnlyDisk(crate::fs::VirtioDev1);
+struct SecondaryDisk(crate::fs::VirtioDev1);
 #[cfg(feature = "drv-virtio-blk")]
-impl BlockDevice for ReadOnlyDisk {
+impl BlockDevice for SecondaryDisk {
     fn block_count(&self) -> u64 { self.0.block_count() }
     fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> {
         self.0.read_block(b, out)
     }
-    fn write_block(&mut self, _: u64, _: &Block) -> Result<(), BlockError> { Err(BlockError::Io) }
-    fn flush(&mut self) -> Result<(), BlockError> { Err(BlockError::Io) }
+    fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
+        if !cfg!(feature = "v12-test-write") || failed() { return Err(BlockError::Io); }
+        let result = self.0.write_block(b, data);
+        if result.is_err() { poison(); }
+        result
+    }
+    fn flush(&mut self) -> Result<(), BlockError> {
+        if !cfg!(feature = "v12-test-write") || failed() { return Err(BlockError::Io); }
+        let result = self.0.flush();
+        if result.is_err() { poison(); }
+        result
+    }
 }
 
 #[cfg(feature = "drv-virtio-blk")]
-type Volume = sosofs::migration::RestrictedV12<sosofs::CachedBlockDevice<ReadOnlyDisk>>;
+type Volume = sosofs::migration::RestrictedV12<sosofs::CachedBlockDevice<SecondaryDisk>>;
 #[cfg(feature = "drv-virtio-blk")]
 static VOLUME: spin::Once<spin::Mutex<Volume>> = spin::Once::new();
+
+// A failed write/flush may have published a generation despite an error.
+// Freeze the entire experimental volume until offline recovery/remount.
+static FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn failed() -> bool { FAILED.load(core::sync::atomic::Ordering::Acquire) }
+fn poison() { FAILED.store(true, core::sync::atomic::Ordering::Release); }
 
 pub(crate) const PREFIX: &str = "/@v12";
 pub(crate) fn path(path: &str) -> Option<&str> {
@@ -43,7 +60,7 @@ pub(crate) fn mounted() -> bool {
 pub(crate) fn mount_secondary() -> bool {
     use sosofs::layout::FormatMarker;
     if crate::drivers::virtio_blk::BLK1.get().is_none() { return false; }
-    let mut disk = ReadOnlyDisk(crate::fs::VirtioDev1);
+    let mut disk = SecondaryDisk(crate::fs::VirtioDev1);
     let Ok(markers) = sosofs::migration::probe(&mut disk) else { return false; };
     if !markers.iter().any(|m| matches!(m, FormatMarker::Permissions12 |
         FormatMarker::Migrating | FormatMarker::UnknownSosofs)) { return false; }
@@ -51,7 +68,11 @@ pub(crate) fn mount_secondary() -> bool {
         match sosofs::migration::RestrictedV12::open(sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) {
             Ok(fs) => {
                 VOLUME.call_once(|| spin::Mutex::new(fs));
-                crate::println!("V12_SECONDARY_READ_ONLY");
+                if cfg!(feature = "v12-test-write") {
+                    crate::println!("V12_SECONDARY_TEST_WRITE");
+                } else {
+                    crate::println!("V12_SECONDARY_READ_ONLY");
+                }
             }
             Err(_) => crate::println!("V12_SECONDARY_REJECTED"),
         }
@@ -74,6 +95,7 @@ pub struct ReadLease {
     owner: DescriptorOwner,
     credentials: Credentials,
     id: u64,
+    mode: FileAccess,
 }
 impl ReadLease {
     pub(crate) fn read(&self, owner: DescriptorOwner, credentials: Credentials,
@@ -82,6 +104,7 @@ impl ReadLease {
         #[cfg(feature = "drv-virtio-blk")]
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
             fs.descriptor(owner, self.id, credentials.filesystem_identity())
                 .map_err(errno)?.read_at(offset, out).map_err(errno)
         }
@@ -102,6 +125,7 @@ impl ReadLease {
         #[cfg(feature = "drv-virtio-blk")]
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
             let mut file = fs.descriptor(owner, self.id, credentials.filesystem_identity()).map_err(errno)?;
             for (i, chunk) in bytes.chunks_mut(4096).enumerate() {
                 if file.read_at(offset + i * 4096, chunk).map_err(errno)? != chunk.len() {
@@ -114,6 +138,28 @@ impl ReadLease {
         { let _ = credentials; Err(-abi::ENOSYS) }
     }
 }
+impl ReadLease {
+    pub(crate) fn append(&self, owner: DescriptorOwner, credentials: Credentials,
+        data: &[u8], mtime: u64) -> Result<usize, i64> {
+        if !cfg!(feature = "v12-test-write") { return Err(-abi::EROFS); }
+        if owner != self.owner || owner.namespace != 0 || self.mode != FileAccess::Write {
+            return Err(-abi::EACCES);
+        }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let mut file = fs.descriptor(owner, self.id, credentials.filesystem_identity()).map_err(errno)?;
+            // Each bounded append commits synchronously. Permission denial
+            // and ENOSPC do not poison; a device write/flush error does.
+            if !data.is_empty() { file.append(data, mtime).map_err(errno)?; }
+            Ok(data.len())
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, data, mtime); Err(-abi::ENOSYS) }
+    }
+}
+
 impl Drop for ReadLease {
     fn drop(&mut self) {
         #[cfg(feature = "drv-virtio-blk")]
@@ -126,13 +172,16 @@ impl Drop for ReadLease {
 pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials) = super::current_file_authority()?;
     if owner.namespace != 0 { return Err(-abi::EACCES); }
-    if flags != abi::O_RDONLY { return Err(-abi::EROFS); }
+    let mode = if flags == abi::O_RDONLY { FileAccess::Read }
+        else if cfg!(feature = "v12-test-write") && flags == (abi::O_WRONLY | abi::O_APPEND) {
+            FileAccess::Write
+        } else { return Err(-abi::EROFS); };
     #[cfg(feature = "drv-virtio-blk")]
     {
-        let id = VOLUME.get().ok_or(-abi::EIO)?.lock()
-            .open_descriptor(owner, credentials.filesystem_identity(), path, FileAccess::Read)
-            .map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id }))
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let id = fs.open_descriptor(owner, credentials.filesystem_identity(), path, mode).map_err(errno)?;
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
@@ -143,8 +192,9 @@ pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
 pub(crate) fn load_executable(path: &str, credentials: Credentials) -> Result<alloc::vec::Vec<u8>, i64> {
     #[cfg(feature = "drv-virtio-blk")]
     {
-        VOLUME.get().ok_or(-abi::EIO)?.lock()
-            .authorized(credentials.filesystem_identity(), 0o777)
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        fs.authorized(credentials.filesystem_identity(), 0o777)
             .load_executable(path).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
