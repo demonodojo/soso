@@ -257,6 +257,24 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     }
 
     /// Read the link itself, not the target; only directory search is needed.
+    /// Conservative stat policy: traverse directories with search rights
+    /// and require read permission on the final inode. Never follow final
+    /// symlink for lstat; the raw inode remains internal to this volume.
+    pub fn path_metadata(&mut self, path: &str, follow: bool)
+        -> Result<(u64, crate::layout::InodeItem, InodePermissions)> {
+        let ino = if follow || path == "/" { self.resolve(path)? } else {
+            if !path.starts_with('/') || path.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+            let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+            Self::component(name)?;
+            let dir = self.resolve(if prefix.is_empty() { "/" } else { prefix })?;
+            if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
+            self.check(dir, Access::SEARCH)?;
+            self.fs.lookup(dir, name)?
+        };
+        self.check(ino, Access::READ)?;
+        Ok((ino, self.fs.stat_inode(ino)?, self.fs.inode_permissions(ino)?))
+    }
+
     pub fn readlink(&mut self, path: &str) -> Result<String> {
         if !path.starts_with('/') || path.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
