@@ -1351,6 +1351,62 @@ mod tests {
     }
 
     #[test]
+    fn v12_positioned_write_preserves_links_metadata_and_permissions() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image();
+        let original = src.data().to_vec();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        let perms = InodePermissions { uid: 1000, gid: 100, mode: 0o640 };
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, perms).unwrap();
+        let mut fs = RestrictedV12::open(editor.into_device(), 128).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 100, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let foreign = DescriptorOwner { process: 8, ..owner };
+        assert_eq!(fs.open_descriptor(foreign, other, "/alias", FileAccess::ReadWrite),
+            Err(AuthorizationError::Denied));
+        for mode in [FileAccess::Read, FileAccess::Write] {
+            let fd = fs.open_descriptor(owner, user, "/original", mode).unwrap();
+            assert_eq!(fs.descriptor(owner, fd, user).unwrap().write_at(0, b"x", 99),
+                Err(AuthorizationError::Denied));
+            fs.close_descriptor(owner, fd, user).unwrap();
+        }
+        let fd = fs.open_descriptor(owner, user, "/alias", FileAccess::ReadWrite).unwrap();
+        {
+            let mut file = fs.descriptor(owner, fd, user).unwrap();
+            assert_eq!(file.write_at(17, b"x", 99), Err(AuthorizationError::InvalidPath));
+            assert_eq!(file.write_at(usize::MAX, b"x", 99), Err(AuthorizationError::InvalidPath));
+            assert_eq!(file.write_at(0, &[0; 4097], 99), Err(AuthorizationError::InvalidPath));
+            assert_eq!(file.write_at(0, &[], 99).unwrap(), 0);
+            assert_eq!(file.metadata().unwrap().1.mtime.get(), 17);
+            assert_eq!(file.write_at(9, b"DATA", 101).unwrap(), 4);
+            assert_eq!(file.write_at(16, b"!", 102).unwrap(), 1);
+            let (after_ino, st, after_perms) = file.metadata().unwrap();
+            assert_eq!(after_ino, ino);
+            assert_eq!(st.nlink(), 2);
+            assert_eq!(st.mtime.get(), 102);
+            assert_eq!(after_perms, perms);
+        }
+        assert_eq!(fs.authorized(other, 0o077).read("/original").unwrap(), b"existing DATAent!");
+        fs.authorized(user, 0o077).chmod("/original", 0o440).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().write_at(0, b"x", 103),
+            Err(AuthorizationError::Denied));
+        fs.close_descriptor(owner, fd, user).unwrap();
+        let RestrictedV12(inner, _) = fs;
+        let mut fs = RestrictedV12::open(inner.into_device(), 128).unwrap();
+        assert_eq!(fs.authorized(user, 0o077).read("/alias").unwrap(), b"existing DATAent!");
+        let (_, st, mode) = fs.authorized(user, 0o077).path_metadata("/alias", true).unwrap();
+        assert_eq!(st.nlink(), 2);
+        assert_eq!(st.mtime.get(), 102);
+        assert_eq!(mode, InodePermissions { mode: 0o440, ..perms });
+        assert_eq!(src.data(), original.as_slice());
+    }
+
+    #[test]
     fn v12_persistent_descriptors_deny_foreign_owners_and_stale_handles() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image();
