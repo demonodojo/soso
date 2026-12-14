@@ -174,6 +174,46 @@ impl InodeItem {
     }
 }
 
+/// V12 inode metadata encoding, in the existing fixed-size leaf payload.
+/// Do not write this extension to a mounted v11 filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InodePermissions {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+}
+
+impl InodePermissions {
+    const OFFSET: usize = 24;
+    const END: usize = 40;
+    const TAG: [u8; 4] = *b"PRM1";
+
+    pub fn decode(payload: &[u8; ITEM_PAYLOAD]) -> Option<Self> {
+        let p = &payload[Self::OFFSET..Self::END];
+        if p[..4] != Self::TAG || p[14..16] != [0; 2] { return None; }
+        let uid = u32::from_le_bytes(p[4..8].try_into().ok()?);
+        let gid = u32::from_le_bytes(p[8..12].try_into().ok()?);
+        let mode = u16::from_le_bytes(p[12..14].try_into().ok()?);
+        if uid == u32::MAX || gid == u32::MAX || mode & !0o7777 != 0 { return None; }
+        Some(Self { uid, gid, mode })
+    }
+
+    /// Encode only in a staging payload, leaving the legacy inode bytes intact.
+    /// No filesystem write path calls this until migration is implemented.
+    pub fn encode(self, payload: &mut [u8; ITEM_PAYLOAD]) -> bool {
+        if self.uid == u32::MAX || self.gid == u32::MAX || self.mode & !0o7777 != 0 {
+            return false;
+        }
+        let p = &mut payload[Self::OFFSET..Self::END];
+        p[..4].copy_from_slice(&Self::TAG);
+        p[4..8].copy_from_slice(&self.uid.to_le_bytes());
+        p[8..12].copy_from_slice(&self.gid.to_le_bytes());
+        p[12..14].copy_from_slice(&self.mode.to_le_bytes());
+        p[14..16].fill(0);
+        true
+    }
+}
+
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
 #[repr(C)]
 pub struct DirentItem {
@@ -211,6 +251,43 @@ pub fn name_hash(name: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_extension_preserves_legacy_inode_and_link_count() {
+        let mut inode = InodeItem { file_type: FT_FILE, _pad: [0; 7],
+            size: 123.into(), mtime: 456.into() };
+        inode.set_nlink(3);
+        let mut payload = [0; ITEM_PAYLOAD];
+        let size = core::mem::size_of::<InodeItem>();
+        assert_eq!(size, 24);
+        payload[..size].copy_from_slice(inode.as_bytes());
+        let original = payload;
+        assert!(InodePermissions::decode(&payload).is_none());
+        let perms = InodePermissions { uid: 1000, gid: 100, mode: 0o640 };
+        assert!(perms.encode(&mut payload));
+        assert_eq!(InodePermissions::decode(&payload), Some(perms));
+        assert_eq!(&payload[..size], &original[..size]);
+        assert_eq!(&payload[40..], &original[40..]);
+        let (st, _) = InodeItem::read_from_prefix(&payload).unwrap();
+        assert_eq!(st.nlink(), 3);
+        assert_eq!(st.size.get(), 123);
+    }
+
+    #[test]
+    fn permission_extension_rejects_invalid_metadata() {
+        let mut payload = [0; ITEM_PAYLOAD];
+        for perms in [
+            InodePermissions { uid: u32::MAX, gid: 0, mode: 0o600 },
+            InodePermissions { uid: 0, gid: u32::MAX, mode: 0o600 },
+            InodePermissions { uid: 0, gid: 0, mode: 0x8000 },
+        ] {
+            assert!(!perms.encode(&mut payload));
+            assert_eq!(payload, [0; ITEM_PAYLOAD]);
+        }
+        assert!(InodePermissions { uid: 0, gid: 0, mode: 0o1755 }.encode(&mut payload));
+        payload[39] = 1;
+        assert!(InodePermissions::decode(&payload).is_none());
+    }
 
     #[test]
     fn migration_and_future_markers_fence_legacy_fallback() {
