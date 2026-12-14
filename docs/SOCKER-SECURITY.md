@@ -27,3 +27,14 @@ implicitly shared. Explicit sharing of model data will require a separate
 permission design. Tests cover refusal, ordinary descendants, private model
 paths and absolute symbolic links in that namespace. Concurrent namespace
 mutation, object identity and general link races remain open for SEC4.
+
+## SEC4a — protect namespace anchors
+
+Path mutation checks reject the container root and mounted volume roots
+for confined processes, after virtual path resolution. The metadata
+mutation path also uses the existing authorization check. Regression
+coverage includes root aliases, bounded symbolic link cycles, ordinary
+hard links and host-side root verification. This is not a full concurrent
+path-walk proof: SEC4b must bind authorization and mutation to stable inode
+identities, audit overlay and volume boundaries, and add adversarial SMP
+race tests before claiming containment.
