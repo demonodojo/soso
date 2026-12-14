@@ -420,6 +420,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SYMLINK => sys_symlink(a1,a2,a3,a4),
         abi::SYS_READLINK => sys_readlink(a1,a2,a3,a4),
         abi::SYS_LSTAT => sys_lstat(a1,a2,a3),
+        abi::SYS_LINK => sys_link(a1,a2,a3,a4),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
         abi::SYS_UPD_READ => sys_upd_read(a1, a2, a3, a4),
@@ -5325,8 +5326,11 @@ fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
  // Hard links are restricted to regular files in the same writable namespace.
  // Never link a lower shared layer into the writable layer or across mounts.
 fn linux_link(old:u64,new:u64)->Result<u64,i64>{
-    let old=resolve_user_path_mode(old,user_cstr_len(old)?,false,false)?;
-    let new=resolve_user_path_mode(new,user_cstr_len(new)?,false,true)?;
+    sys_link(old,user_cstr_len(old)?,new,user_cstr_len(new)?)
+}
+fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
+    let old=resolve_user_path_mode(old,old_len,false,false)?;
+    let new=resolve_user_path_mode(new,new_len,false,true)?;
     puede_escribir(&old)?;puede_escribir(&new)?;
     if raiz_de_montaje(&old)!=raiz_de_montaje(&new){return Err(-18)}
     let (raiz,capas)=raiz_y_capas();

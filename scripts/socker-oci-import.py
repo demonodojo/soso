@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import tarfile
@@ -84,7 +85,7 @@ def apply_layer(root, data, media, diff_id, links=None):
             if p in seen:
                 raise ValueError("duplicate tar path")
             seen.add(p)
-            if not (member.isdir() or member.isreg() or (links is not None and member.issym())):
+            if not (member.isdir() or member.isreg() or (links is not None and (member.issym() or member.islnk()))):
                 raise ValueError("unsupported link or special file: " + member.name)
             if p[-1].startswith(".wh.") and (not member.isreg() or member.size != 0):
                 raise ValueError("invalid whiteout")
@@ -127,6 +128,19 @@ def apply_layer(root, data, media, diff_id, links=None):
                     links.pop(p,None)
                 else:
                     forget(p)
+            if member.islnk():
+                target = parts(member.linkname)
+                if (not target or target[:len(p)] == p or p[:len(target)] == target
+                        or target in links):
+                    raise ValueError('invalid hard link target')
+                check_parent(target)
+                source = root.joinpath(*target)
+                if not source.is_file() or source.stat().st_size > 1024 * 1024:
+                    raise ValueError('hard link target must be an existing regular file <= 1 MiB')
+                ensure_dir(path.parent, root)
+                remove(path)
+                os.link(source, path)
+                continue
             if member.issym():
                 target=member.linkname
                 if not target or len(target.encode())>4096 or '\x00' in target:
@@ -142,6 +156,32 @@ def apply_layer(root, data, media, diff_id, links=None):
                 remove(path)
                 with archive.extractfile(member) as src, path.open("xb") as dst:
                     shutil.copyfileobj(src, dst)
+
+
+def write_hardlinks(root, stage):
+    # Recalculate groups from surviving inodes after whiteouts and replacements.
+    groups = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            st = path.stat()
+            if st.st_nlink > 1:
+                groups.setdefault((st.st_dev, st.st_ino), []).append(path)
+    records = []
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        target = group[0].relative_to(root).as_posix()
+        for alias in group[1:]:
+            name = alias.relative_to(root).as_posix()
+            if max(len(name.encode()), len(target.encode())) > 256:
+                raise ValueError("hard link path exceeds guest limit")
+            records.append(name.encode().hex() + " " + target.encode().hex())
+            alias.unlink()
+    if records:
+        payload = "\n".join(["SOCKER-HARDLINKS v1"] + sorted(records)) + "\n"
+        if len(payload) > 16 * 1024 * 1024:
+            raise ValueError("hard link manifest too large")
+        (stage / "socker-hardlinks.txt").write_text(payload, encoding="ascii")
 
 
 def metadata(name, config):
@@ -275,6 +315,7 @@ def convert(layout, dest, tag=None, allow_linux=False):
             for p,target in sorted(links.items()):
                 lines.append("/".join(p).encode().hex()+" "+target.encode().hex())
             (stage/"socker-links.txt").write_text("\n".join(lines)+"\n",encoding="ascii")
+        write_hardlinks(root, stage)
         (stage / "socker-image.txt").write_text(meta, encoding="utf-8")
         if dest.exists() or dest.is_symlink():
             raise ValueError("destination already exists")

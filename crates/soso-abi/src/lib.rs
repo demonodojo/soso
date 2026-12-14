@@ -199,6 +199,7 @@ pub const SYS_DLCLOSE: u64 = 125;
 pub const SYS_SYMLINK: u64 = 126;
 pub const SYS_READLINK: u64 = 127;
 pub const SYS_LSTAT: u64 = 128;
+pub const SYS_LINK: u64 = 129;
 
 /// Entrada/salida de [`SYS_UDP_RECV_FROM`].
 #[derive(Clone, Copy, Default)]
