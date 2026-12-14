@@ -1,4 +1,4 @@
-//! Offline image migration. Never accepts raw devices or overwrites files.
+//! Offline image migration. Never accepts raw devices; in-place mode is explicit.
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use sosofs::layout::{FT_DIR, InodeItem, InodePermissions};
 use sosofs::migration::{preflight, prepare, probe, publish_copy, verify_copy};
@@ -86,6 +86,56 @@ fn copy(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+
+// Offline in-place operations are deliberately restricted to regular,
+// unaliased Unix image files. Advisory locks protect cooperating tools;
+// the administrator must also stop every non-cooperating writer.
+#[cfg(unix)]
+fn in_place(target_path: &Path, backup_path: &Path, recover: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use sosofs::migration::{stage_in_place, recover_in_place};
+    let checked = |path: &Path| -> Result<std::fs::Metadata> {
+        let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !m.is_file() || m.nlink() != 1 || m.len() % BLOCK_SIZE as u64 != 0 {
+            return Err("only unaliased, block-aligned regular image files are supported".into());
+        }
+        Ok(m)
+    };
+    let bm = checked(backup_path)?;
+    let tm = checked(target_path)?;
+    if (bm.dev(), bm.ino()) == (tm.dev(), tm.ino()) {
+        return Err("backup and target must be independent files".into());
+    }
+    let backup = Image::open(backup_path)?;
+    let target_file = OpenOptions::new().read(true).write(true).open(target_path)
+        .map_err(|e| e.to_string())?;
+    let actual_b = backup.file.metadata().map_err(|e| e.to_string())?;
+    let actual_t = target_file.metadata().map_err(|e| e.to_string())?;
+    if !actual_b.is_file() || !actual_t.is_file() || actual_b.nlink() != 1 || actual_t.nlink() != 1
+        || (actual_b.dev(), actual_b.ino(), actual_b.len()) != (bm.dev(), bm.ino(), bm.len())
+        || (actual_t.dev(), actual_t.ino(), actual_t.len()) != (tm.dev(), tm.ino(), tm.len()) {
+        return Err("image identity changed while opening".into());
+    }
+    backup.file.try_lock_shared().map_err(|e| format!("backup lock: {e:?}"))?;
+    target_file.try_lock().map_err(|e| format!("target lock: {e:?}"))?;
+    // Ensure the backup's file contents and directory entry are durable
+    // before the first target mutation. Never write into the backup.
+    backup.file.sync_all().map_err(|e| format!("backup sync: {e}"))?;
+    let parent = backup_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(parent).and_then(|f| f.sync_all()).map_err(|e| format!("backup directory sync: {e}"))?;
+    let mut backup = backup;
+    let mut target = Image { file: target_file, blocks: tm.len() / BLOCK_SIZE as u64, writable: true };
+    if recover {
+        recover_in_place(&mut backup, &mut target, LIMIT).map_err(fs_error)?;
+        println!("original generation restored; retain backup");
+    } else {
+        let report = stage_in_place(&mut backup, &mut target, LIMIT, locked_policy)
+            .map_err(|e| format!("migration stopped: {e:?}; retain backup and inspect/recover offline"))?;
+        println!("{report:?}; experimental v12 image, NOT bootable; retain backup");
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     match args {
         [cmd, src] if cmd == "--probe" => {
@@ -102,12 +152,18 @@ fn run(args: &[String]) -> Result<()> {
         }
         [cmd, src, dst, flag] if cmd == "--copy" && flag == "--locked-policy" =>
             copy(Path::new(src), Path::new(dst)),
+        #[cfg(unix)]
+        [cmd, target, backup, policy, offline] if cmd == "--in-place" && policy == "--locked-policy" && offline == "--offline" =>
+            in_place(Path::new(target), Path::new(backup), false),
+        #[cfg(unix)]
+        [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
+            in_place(Path::new(target), Path::new(backup), true),
         [cmd, src, dst] if cmd == "--verify" => {
             println!("{:?}", verify_copy(&mut Image::open(Path::new(src))?,
                 &mut Image::open(Path::new(dst))?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --probe SRC | --check SRC | --dry-run SRC --locked-policy | --copy SRC DST --locked-policy | --verify SRC DST; offline regular image files only; v12 output is NOT bootable".into()),
+        _ => Err("usage: --probe SRC | --check SRC | --dry-run SRC --locked-policy | --copy SRC DST --locked-policy | --verify SRC DST | --in-place TARGET BACKUP --locked-policy --offline | --recover TARGET BACKUP --offline; offline regular image files only; v12 output is NOT bootable".into()),
     }
 }
 fn main() {
@@ -123,6 +179,38 @@ mod tests {
     use block_dev::FileBlockDevice;
     use sosofs::{builder::build_image, Sosofs};
     use sosofs::layout::ROOT_INODE;
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_requires_independent_backup_and_can_restore() {
+        let dir = std::env::temp_dir().join(format!("sosofs-in-place-cli-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let target = dir.join("target.img");
+        let backup = dir.join("backup.img");
+        let mut dev = FileBlockDevice::create(&target, 128).unwrap();
+        build_image(&tree, &mut dev).unwrap();
+        let mut fs = Sosofs::mount(dev).unwrap();
+        fs.create_file(ROOT_INODE, "hello", b"legacy contents", 0).unwrap();
+        drop(fs);
+        let before = std::fs::read(&target).unwrap();
+        assert!(in_place(&target, &target, false).is_err());
+        std::fs::hard_link(&target, &backup).unwrap();
+        assert!(in_place(&target, &backup, false).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::copy(&target, &backup).unwrap();
+        in_place(&target, &backup, false).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), before);
+        assert!(Sosofs::mount(FileBlockDevice::open(&target).unwrap()).is_err());
+        in_place(&target, &backup, true).unwrap();
+        let mut fs = Sosofs::mount(FileBlockDevice::open(&target).unwrap()).unwrap();
+        let ino = fs.resolve("/hello").unwrap();
+        assert_eq!(fs.read_file(ino).unwrap(), b"legacy contents");
+        drop(fs);
+        assert_eq!(std::fs::read(&backup).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn copy_is_verified_and_never_overwrites_source_or_existing_destination() {
