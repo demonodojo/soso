@@ -7,18 +7,34 @@ pub enum Capability {
     Telemetry, UserAdmin, ProcessAdmin, FsMount, SecurityAdmin,
 }
 
+/// A resource identifier is kernel-issued and includes a generation so that
+/// reuse of a numeric slot does not transfer authorization to a new object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResourceId {
+    pub(super) kind: u32,
+    pub(super) slot: u64,
+    pub(super) generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Global,
+    Resource(ResourceId),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Credentials {
     uid: u32,
     gid: u32,
     effective: u64,
     inheritable: u64,
+    scope: Scope,
 }
 
 impl Credentials {
     const ALL: u64 = (1 << (Capability::SecurityAdmin as u8 + 1)) - 1;
     pub(super) const fn boot() -> Self {
-        Self { uid: 0, gid: 0, effective: Self::ALL, inheritable: Self::ALL }
+        Self { uid: 0, gid: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global }
     }
     pub(super) const fn confined(self) -> Self {
         Self { effective: 0, inheritable: 0, ..self }
@@ -39,7 +55,31 @@ impl Credentials {
             return None;
         }
         // Replace rather than accumulate authority; preserve identity.
-        Some(Self { effective: requested, inheritable: 0, ..recipient })
+        Some(Self { effective: requested, inheritable: 0, scope: Scope::Global, ..recipient })
+    }
+
+    /// A resource grant cannot authorize a global operation. The eventual
+    /// syscall must obtain the resource identity from the kernel object,
+    /// never directly from untrusted arguments.
+    pub(super) const fn delegate_resource(self, issuer_namespace: u64,
+        recipient: Self, recipient_namespace: u64, cap: Capability,
+        resource: ResourceId) -> Option<Self> {
+        if resource.generation == 0 { return None; }
+        match self.delegate(issuer_namespace, recipient, recipient_namespace, 1 << cap as u8) {
+            Some(grant) => Some(Self { scope: Scope::Resource(resource), ..grant }),
+            None => None,
+        }
+    }
+
+    pub(super) const fn allows_resource(self, namespace: u64, cap: Capability,
+        resource: ResourceId) -> bool {
+        if namespace != 0 || self.effective & (1u64 << cap as u8) == 0
+            || resource.generation == 0 { return false; }
+        match self.scope {
+            Scope::Global => true,
+            Scope::Resource(r) => r.kind == resource.kind && r.slot == resource.slot
+                && r.generation == resource.generation,
+        }
     }
 
     /// Irreversible local attenuation: also remove authority from inheritance.
@@ -50,7 +90,7 @@ impl Credentials {
     pub const fn uid(self) -> u32 { self.uid }
     pub const fn gid(self) -> u32 { self.gid }
     pub const fn allows(self, namespace: u64, cap: Capability) -> bool {
-        namespace == 0 && self.effective & (1u64 << cap as u8) != 0
+        namespace == 0 && matches!(self.scope, Scope::Global) && self.effective & (1u64 << cap as u8) != 0
     }
 }
 
@@ -64,13 +104,14 @@ const _: () = {
         uid: 1000, gid: 1000,
         effective: 1 << Capability::SystemUpdate as u8,
         inheritable: 0,
+        scope: Scope::Global,
     };
     assert!(limited.allows(0, Capability::SystemUpdate));
     assert!(!limited.allows(0, Capability::DiskWrite));
     assert!(!limited.allows(0, Capability::ContainerAdmin));
     assert!(!limited.child().allows(0, Capability::SystemUpdate));
     assert!(!limited.allows(1, Capability::SystemUpdate));
-    let ordinary = Credentials { uid: 1000, gid: 1000, effective: 0, inheritable: 0 };
+    let ordinary = Credentials { uid: 1000, gid: 1000, effective: 0, inheritable: 0, scope: Scope::Global };
     assert!(!ordinary.allows(0, Capability::Shutdown));
     let update = 1 << Capability::SystemUpdate as u8;
     let grant = match boot.delegate(0, ordinary, 0, update) {
@@ -79,6 +120,24 @@ const _: () = {
     assert!(grant.uid() == 1000 && grant.gid() == 1000);
     assert!(grant.allows(0, Capability::SystemUpdate));
     assert!(!grant.allows(0, Capability::Shutdown));
+    let resource = ResourceId { kind: 1, slot: 7, generation: 1 };
+    let other = ResourceId { slot: 8, ..resource };
+    let reused = ResourceId { generation: 2, ..resource };
+    let wrong_kind = ResourceId { kind: 2, ..resource };
+    let invalid = ResourceId { generation: 0, ..resource };
+    let scoped = match boot.delegate_resource(0, ordinary, 0, Capability::ContainerAdmin, resource) {
+        Some(g) => g, None => panic!("resource delegation rejected"),
+    };
+    assert!(scoped.allows_resource(0, Capability::ContainerAdmin, resource));
+    assert!(!scoped.allows(0, Capability::ContainerAdmin));
+    assert!(!scoped.allows_resource(0, Capability::ContainerAdmin, other));
+    assert!(!scoped.allows_resource(0, Capability::ContainerAdmin, reused));
+    assert!(!scoped.allows_resource(0, Capability::ContainerAdmin, wrong_kind));
+    assert!(!scoped.allows_resource(1, Capability::ContainerAdmin, resource));
+    assert!(!scoped.allows_resource(0, Capability::DiskRead, resource));
+    assert!(!scoped.child().allows_resource(0, Capability::ContainerAdmin, resource));
+    assert!(boot.delegate_resource(0, ordinary, 0, Capability::ContainerAdmin, invalid).is_none());
+    assert!(scoped.delegate(0, ordinary, 0, update).is_none());
     assert!(!grant.child().allows(0, Capability::SystemUpdate));
     assert!(!grant.revoke(update).allows(0, Capability::SystemUpdate));
     assert!(!boot.revoke(update).child().allows(0, Capability::SystemUpdate));
@@ -89,6 +148,6 @@ const _: () = {
     assert!(boot.delegate(0, ordinary, 0, 1 << Capability::SecurityAdmin as u8).is_none());
     assert!(boot.delegate(0, ordinary, 0, 1 << 63).is_none());
     assert!(boot.delegate(0, ordinary, 0, 0).is_none());
-    assert!(!Credentials { uid: 0, gid: 0, effective: 0, inheritable: 0 }
+    assert!(!Credentials { uid: 0, gid: 0, effective: 0, inheritable: 0, scope: Scope::Global }
         .allows(0, Capability::Shutdown));
 };
