@@ -1104,6 +1104,11 @@ fn seguridad_enlaces() -> u8 {
     let rename = |old: &str, new: &str| {
         sys::raw4(abi::SYS_RENAME, old.as_ptr() as u64, old.len() as u64, new.as_ptr() as u64, new.len() as u64)
     };
+    // Reject malformed names and targets before any namespace mutation.
+    if link("", "/tmp/sec-empty") != -abi::ENOENT { return 1; }
+    if link("a\0b", "/tmp/sec-nul-target") != -abi::EINVAL { return 1; }
+    if link("valid", "/tmp/sec-nul\0name") != -abi::EINVAL { return 1; }
+    if sys::open("/tmp/sec-nul\0name", abi::O_RDONLY) != -abi::EINVAL { return 1; }
     if link("/../../", "/sec-anchor") < 0 { return 1; }
     for anchor in ["/", "/..", "/sec-anchor/"] {
         if unlink(anchor) != -abi::EPERM || rename(anchor, "/tmp/sec-moved") != -abi::EPERM {
