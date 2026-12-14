@@ -89,6 +89,31 @@ impl ReadLease {
         { let _ = (credentials, offset, out); Err(-abi::ENOSYS) }
     }
 }
+impl ReadLease {
+    pub(crate) fn snapshot(&self, owner: DescriptorOwner, credentials: Credentials,
+        offset: usize, len: usize) -> Result<alloc::vec::Vec<u8>, i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if len == 0 || len > 16 * 1024 * 1024 || offset.checked_add(len).is_none() {
+            return Err(-abi::EINVAL);
+        }
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| -abi::ENOMEM)?;
+        bytes.resize(len, 0);
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            let mut file = fs.descriptor(owner, self.id, credentials.filesystem_identity()).map_err(errno)?;
+            for (i, chunk) in bytes.chunks_mut(4096).enumerate() {
+                if file.read_at(offset + i * 4096, chunk).map_err(errno)? != chunk.len() {
+                    return Err(-abi::EINVAL);
+                }
+            }
+            Ok(bytes)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = credentials; Err(-abi::ENOSYS) }
+    }
+}
 impl Drop for ReadLease {
     fn drop(&mut self) {
         #[cfg(feature = "drv-virtio-blk")]
