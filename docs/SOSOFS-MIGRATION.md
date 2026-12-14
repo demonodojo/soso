@@ -28,4 +28,6 @@ python3 scripts/sosofs-hardware-validation.py prepare --source /safe/legacy.img 
 python3 scripts/sosofs-hardware-validation.py verify --run /mnt/scratch/sosofs-hw-... --require-reboot --offline
 ````
 
+Use the same Git revision and a clean tracked working tree for both commands, and do not switch revisions while either command is running. The harness refuses to publish verified evidence if the revision changes; old reports without checkout-status evidence must be prepared anew on disposable copies. This is a provenance check, not an attestation of the compiler, untracked files or device firmware.
+
 Keep prepared.json and verified.json as evidence. Run separately on SATA, NVMe and USB storage where available. A normal reboot checks persisted bytes and logical rollback; it is not evidence of arbitrary power-cut safety or native Soso boot on v12. Controlled unexpected-power tests need an isolated sacrificial device and a separate supervised procedure; never perform them on production storage. The harness does not certify physical independence, power-loss protection or a real hardware pass until an operator executes it and reviews the results. Full v12 user-space boot is still gated on complete DAC integration.
