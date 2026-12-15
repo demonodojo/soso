@@ -272,33 +272,101 @@ fn escalar(s: &str, vars: &Variables) -> Result<String, String> {
     if s.trim_start().starts_with('\'') || !texto.contains('$') {
         return Ok(texto);
     }
+    let buscar = |k: &str| vars.iter().rev()
+        .find(|(nombre, _)| nombre == k)
+        .map(|(_, valor)| valor.as_str());
+    let longitud_clave = |s: &str| {
+        s.bytes().enumerate()
+            .take_while(|(i, b)| *b == b'_' || b.is_ascii_alphabetic()
+                || *i > 0 && b.is_ascii_digit())
+            .count()
+    };
     let mut resto = texto.as_str();
     let mut salida = String::new();
     while let Some((prefijo, cola)) = resto.split_once('$') {
         salida.push_str(prefijo);
-        if let Some(v) = cola.strip_prefix('{') {
+        if let Some(siguiente) = cola.strip_prefix('$') {
+            salida.push('$');
+            resto = siguiente;
+        } else if let Some(v) = cola.strip_prefix('{') {
             let (expr, siguiente) = v.split_once('}').ok_or("falta cerrar la variable")?;
-            let (k, defecto) = expr
-                .split_once(":-")
-                .map_or((expr, None), |(k, v)| (k, Some(v)));
+            let n = longitud_clave(expr);
+            let (k, sufijo) = expr.split_at(n);
             if !clave(k) {
                 return Err("nombre de variable no válido".into());
             }
-            let valor = vars
-                .iter()
-                .rev()
-                .find(|(nombre, _)| nombre == k)
-                .map(|(_, valor)| valor.as_str())
-                .filter(|v| !v.is_empty() || defecto.is_none())
-                .or(defecto)
-                .ok_or_else(|| format!("variable sin definir «{k}»"))?;
-            salida.push_str(valor);
+            // No interpretar parcialmente expansiones anidadas.
+            if sufijo.contains('$') || sufijo.contains('{') {
+                return Err("interpolación anidada no soportada".into());
+            }
+            let valor = buscar(k);
+            let no_vacio = valor.filter(|s| !s.is_empty());
+            let expandido = if sufijo.is_empty() {
+                valor.ok_or_else(|| format!("variable sin definir «{k}»"))?
+            } else if let Some(defecto) = sufijo.strip_prefix(":-") {
+                no_vacio.unwrap_or(defecto)
+            } else if let Some(defecto) = sufijo.strip_prefix('-') {
+                valor.unwrap_or(defecto)
+            } else if let Some(alternativa) = sufijo.strip_prefix(":+") {
+                if no_vacio.is_some() { alternativa } else { "" }
+            } else if let Some(alternativa) = sufijo.strip_prefix('+') {
+                if valor.is_some() { alternativa } else { "" }
+            } else if let Some(mensaje) = sufijo.strip_prefix(":?") {
+                no_vacio.ok_or_else(|| format!("variable requerida «{k}»: {mensaje}"))?
+            } else if let Some(mensaje) = sufijo.strip_prefix('?') {
+                valor.ok_or_else(|| format!("variable requerida «{k}»: {mensaje}"))?
+            } else {
+                return Err(format!("operador de interpolación no soportado: {sufijo}"));
+            };
+            salida.push_str(expandido);
             resto = siguiente;
         } else {
-            salida.push('$');
-            resto = cola.strip_prefix('$').unwrap_or(cola);
+            let n = longitud_clave(cola);
+            if n == 0 {
+                salida.push('$');
+                resto = cola;
+            } else {
+                let (k, siguiente) = cola.split_at(n);
+                salida.push_str(buscar(k).ok_or_else(|| format!("variable sin definir «{k}»"))?);
+                resto = siguiente;
+            }
         }
     }
     salida.push_str(resto);
     Ok(salida)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolacion_compose_operadores_y_escape() {
+        let v = variables("EMPTY=\nNAME=dotenv", "NAME=entorno\n").unwrap();
+        for (entrada, esperado) in [
+            ("$NAME", "entorno"),
+            ("${NAME}", "entorno"),
+            ("${EMPTY:-d}", "d"),
+            ("${EMPTY-d}", ""),
+            ("${MISSING-d}", "d"),
+            ("${NAME:+yes}", "yes"),
+            ("${EMPTY:+yes}", ""),
+            ("${EMPTY+yes}", "yes"),
+            ("${MISSING+yes}", ""),
+            ("${EMPTY?required}", ""),
+            ("${NAME:?required}", "entorno"),
+            ("$$NAME", "$NAME"),
+            ("$$${NAME}", "$entorno"),
+            ("'${NAME}'", "${NAME}"),
+            ("x$NAME/y", "xentorno/y"),
+        ] {
+            assert_eq!(escalar(entrada, &v).unwrap(), esperado, "{entrada}");
+        }
+        for entrada in [
+            "$MISSING", "${MISSING}", "${EMPTY:?required}",
+            "${MISSING?required}", "${NAME/foo}", "${MISSING:-${NAME}}",
+        ] {
+            assert!(escalar(entrada, &v).is_err(), "{entrada}");
+        }
+    }
 }
