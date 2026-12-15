@@ -119,20 +119,27 @@ pub struct Servicio {
 
 fn build(c: &Campo) -> Result<Build, String> {
     let mut contexto = String::from(".");
-    let mut fichero = String::from("Sockerfile");
+    let mut fichero = String::from("Dockerfile");
+    let mut fichero_explicito = false;
     if c.hijos.is_empty() {
         contexto = c.texto()?;
     } else {
         for campo in c.mapa()? {
             match campo.clave {
                 "context" => contexto = campo.texto()?,
-                "sockerfile" => fichero = campo.texto()?,
+                "dockerfile" | "x-soso-sockerfile" => {
+                    if fichero_explicito {
+                        return Err("build: dockerfile y x-soso-sockerfile son excluyentes".into());
+                    }
+                    fichero_explicito = true;
+                    fichero = campo.texto()?;
+                }
                 _ => return Err(campo.desconocido()),
             }
         }
     }
     if contexto.is_empty() || fichero.split('/').any(|p| matches!(p, "" | "." | "..")) {
-        return Err("build necesita un contexto y un Sockerfile relativo a él".into());
+        return Err("build necesita un contexto y un Dockerfile relativo a él".into());
     }
     Ok(Build { contexto, fichero })
 }
@@ -295,7 +302,8 @@ fn servicio(
             }
             "mem_mib" => s.mem_mib = numero(&campo)?,
             "cpu_pct" => s.cpu_pct = numero(&campo)?,
-            "disco_mib" => s.disco_mib = numero(&campo)?,
+            "disco_mib" | "x-soso-disco-mib" => s.disco_mib = numero(&campo)?,
+            k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(campo.desconocido()),
         }
     }
@@ -419,6 +427,7 @@ pub fn parsear_con_entorno(
             "version" => {
                 c.texto()?;
             }
+            k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(c.desconocido()),
         }
     }
@@ -473,6 +482,28 @@ pub fn parsear_con_entorno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_compose_build_y_extensiones() {
+        let yaml = r#"x-documentation: portable
+services:
+  app:
+    build: .
+    x-note: example
+    x-soso-disco-mib: 32
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Worker.Dockerfile
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!(p.servicios[0].build.as_ref().unwrap().fichero, "Dockerfile");
+        assert_eq!(p.servicios[0].disco_mib, 32);
+        assert_eq!(p.servicios[1].build.as_ref().unwrap().fichero, "Worker.Dockerfile");
+        assert!(parsear(&yaml.replace("x-note: example", "privileged: true"), "demo", None).is_err());
+        assert!(parsear(&yaml.replace("x-note: example", "x-soso-unknown: true"), "demo", None).is_err());
+        assert!(parsear(&yaml.replace("Worker.Dockerfile", "../Dockerfile"), "demo", None).is_err());
+    }
 
     #[test]
     fn orden_salud_red_y_proyecto() {
