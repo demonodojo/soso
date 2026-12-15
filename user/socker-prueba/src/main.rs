@@ -1241,6 +1241,20 @@ fn seguridad_enlaces() -> u8 {
     let mut winner = [0u8; 6];
     if sys::read(fd as u64, &mut winner) != 6 || &winner != b"winner"
         || sys::close(fd as u64) < 0 { return 1; }
+    // Dirty writeback from an unlinked inode must never overwrite its successor.
+    let name = "/tmp/sec-stale-writeback";
+    let stale = sys::open(name, flags);
+    if stale < 0 || sys::write_all(stale as u64, b"stale").is_err() || unlink(name) < 0 { return 1; }
+    let fresh = sys::open(name, flags);
+    if fresh < 0 || sys::write_all(fresh as u64, b"fresh").is_err()
+        || sys::close(fresh as u64) < 0 { return 1; }
+    if sys::close(stale as u64) != -abi::ENOENT { return 1; }
+    let fd = sys::open(name, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut actual = [0u8; 5];
+    if sys::read(fd as u64, &mut actual) != 5 || &actual != b"fresh"
+        || sys::close(fd as u64) < 0 { return 1; }
+    if unlink(name) < 0 { return 1; }
     println!("SEC_LINK_OK");
     0
 }
