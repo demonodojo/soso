@@ -5,7 +5,7 @@ mod supervisor;
 use core_::compose::{Proyecto, Servicio};
 use supervisor::{cancelar, estado_salud};
 
-const AYUDA: &str = "uso: socker compose [-f socker-compose.yml] [-p proyecto] ORDEN
+const AYUDA: &str = "uso: socker compose [-f compose.yaml] [-p proyecto] ORDEN
   config                 valida el proyecto y muestra el orden de arranque
   build                  construye las imágenes que falten
   up [-d]                crea recursos y arranca los servicios en segundo plano
@@ -47,11 +47,15 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     if detach && accion != "up" {
         return Err("-d sólo se admite con up".into());
     }
-    let ruta = ruta_absoluta(archivo.unwrap_or("socker-compose.yml"))?;
+    let ruta = match archivo {
+        Some(archivo) => ruta_absoluta(archivo)?,
+        None => buscar_compose()?,
+    };
     if ruta.contains(['\n', '\r', '\0']) {
         return Err("ruta del proyecto no válida".into());
     }
-    let dir = ruta.rsplit_once('/').unwrap().0;
+    let padre = ruta.rsplit_once('/').unwrap().0;
+    let dir = if padre.is_empty() { "/" } else { padre };
     let base = dir
         .rsplit('/')
         .next()
@@ -107,6 +111,26 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         }
     }
     Ok(0)
+}
+
+/// Busca primero en el directorio actual y luego en cada padre.
+fn buscar_compose() -> Result<String, String> {
+    let mut dir = ruta_absoluta(".")?;
+    loop {
+        for fichero in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] {
+            let ruta = format!("{}/{}", dir.trim_end_matches('/'), fichero);
+            if existe(&ruta) {
+                // No ocultar un fichero prioritario inaccesible o inválido.
+                return Ok(ruta);
+            }
+        }
+        if dir == "/" {
+            break;
+        }
+        let padre = dir.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        dir = if padre.is_empty() { "/".into() } else { padre.into() };
+    }
+    Err("no se encontró compose.yaml, compose.yml ni docker-compose.yaml/yml (usa -f)".into())
 }
 
 struct Aplicacion<'a> {
@@ -246,7 +270,7 @@ impl Aplicacion<'_> {
             } else {
                 ruta_absoluta(&format!("{}/{}", self.dir, b.contexto))?
             };
-            let dir = format!("{}/{}", core_::DIR_IMAGENES, s.imagen);
+            let dir = directorio_imagen(&s.imagen)?;
             let origen = format!("{dir}/compose");
             let receta = format!("{contexto}\n{}\n", b.fichero);
             if existe(&dir) {
