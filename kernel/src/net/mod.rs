@@ -1517,7 +1517,9 @@ fn tcp_connect_a(
         return Err(-soso_abi::EAGAIN);
     }
     // Reserva ambos slots antes de crear el par para evitar altas parciales.
-    if n.user_tcp.entries.iter().filter(|e| e.is_none()).take(2).count() < 2 {
+    if n.user_tcp.entries.iter().filter(|e| e.is_none()).take(2).count() < 2
+        || !n.user_tcp.can_allocate(cont_origen, 2)
+        || !n.user_tcp.can_allocate(cont_destino, if cont_origen == cont_destino { 2 } else { 1 }) {
         return Err(-soso_abi::EMFILE);
     }
     let pair_id = loopback::alloc_pair();
