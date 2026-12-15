@@ -626,6 +626,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
         abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
+        abi::SYS_CAP_REVOKE_CHILD => super::revoke_child_capabilities(a1, a2),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
