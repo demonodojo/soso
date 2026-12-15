@@ -880,6 +880,22 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_tls_post_cuantico(key, port)
             });
         });
+        filter.if_step(sid, "tcp-lock: connect timeout and dup2", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "tcp-lock: connect timeout and dup2", || {
+                let out = ssh_guion(key, port,
+                    "init tcp-lock-regression && echo TCP_LOCK_EXIT_OK\nexit\n",
+                    Duration::from_secs(120))?;
+                for marker in ["TCP_LOCK_REGRESSION_OK", "TCP_LOCK_EXIT_OK"] {
+                    if !out.lines().any(|line| line.trim() == marker) {
+                        return Err(format!("TCP lock regression missing {marker}: {out}"));
+                    }
+                }
+                if out.contains("init: FALLO") {
+                    return Err(format!("TCP lock regression failed: {out}"));
+                }
+                Ok(())
+            });
+        });
         filter.if_step(sid, "ping ICMP a 10.0.2.2", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "ping ICMP a 10.0.2.2", || {
                 ssh_ping(key, port)
@@ -2680,12 +2696,35 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 || !manifest.contains("schemaVersion") || !manifest.contains("manifests") {
                 return Err(format!("native OCI manifest inspection failed: {manifest}"))
             }
+            let provenance: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("alpine-l12/socker-oci-provenance.json"))
+                    .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let digest = provenance["layer_digests"][0].as_str().ok_or("missing layer digest")?;
+            let size = provenance["layer_sizes"][0].as_u64().ok_or("missing layer size")?;
+            if !digest.starts_with("sha256:") || digest.len()!=71
+                || !digest[7..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err("invalid layer provenance digest".into());
+            }
+            let blob=ssh_guion(key,ssh_port,&format!(
+                "socker image fetch-blob alpine:3.22 {digest} {size} && echo OCI7_BLOB_OK\nsocker image fetch-blob alpine:3.22 {digest} {size} && echo OCI7_CACHE_HIT\nsocker image fetch-blob alpine:3.22 {digest} {} || echo OCI7_BAD_SIZE_REJECT\nexit\n",size+1),
+                Duration::from_secs(300))?;
+            for marker in ["OCI7_BLOB_OK","OCI7_CACHE_HIT","OCI7_BAD_SIZE_REJECT"] {
+                if !blob.lines().any(|line|line.trim()==marker){
+                    return Err(format!("native blob cache missing {marker}: {blob}"))
+                }
+            }
+            let layers=ssh_guion(key,ssh_port,
+                "socker image fetch-layers --platform linux/amd64 alpine:3.22 && echo OCI7_MANIFEST_LAYERS_OK\nexit\n",
+                Duration::from_secs(300))?;
+            if !layers.lines().any(|line|line.trim()=="OCI7_MANIFEST_LAYERS_OK") {
+                return Err(format!("manifest-driven layer fetch failed: {layers}"))
+            }
             let mut c=Command::new("scp");
             c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
                 .arg("soso@localhost:/tmp/");
             cliente_ssh(c,"scp Alpine rootfs",Duration::from_secs(300))?;
             let alpine=ssh_guion(key,ssh_port,
-                "socker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --base vacia --imagen alpine-l12 l12-echo -- /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --base vacia --imagen alpine-l12 l12-release -- /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --base vacia --imagen alpine-l12 l12-shell -- /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --forzar l12-echo\nsocker rm --forzar l12-release\nsocker rm --forzar l12-shell\nexit\n",
+                "socker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nsocker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --name l12-echo alpine-l12 /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --name l12-release alpine-l12 /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --name l12-shell alpine-l12 /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nexit\n",
                 Duration::from_secs(300))?;
             for marker in ["L12_INSTALL_OK","L12_ALPINE_OK","L12_ECHO_EXIT_OK","L12_RELEASE_OK",
                            "L12_SHELL_OK","L12_SHELL_EXIT_OK"]{
@@ -2708,7 +2747,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             cliente_ssh(c, "scp GNU DSO", Duration::from_secs(60))?;
         }
         let mut out = ssh_guion(key, ssh_port,
-            "mkdir /lib\ncp /tmp/libpie-test.so /lib/libpie-test.so\n/tmp/pie-dlopen && echo DL_RUNTIME_PASS\n/tmp/pie-linked && echo DSO_LINK_PASS\n/tmp/pie-missing || echo DSO_MISSING_REJECT\nsocker rm --forzar pie-dso\nsocker crear --base vacia pie-dso\nmkdir /var/contenedores/pie-dso/rootfs/lib\ncp /tmp/pie-linked /var/contenedores/pie-dso/rootfs/bin/pie-linked\nsocker run pie-dso -- /bin/pie-linked || echo DSO_ISOLATED\ncp /tmp/libpie-test.so /var/contenedores/pie-dso/rootfs/lib/libpie-test.so\nsocker run pie-dso -- /bin/pie-linked && echo DSO_CONTAINER_PASS\nsocker rm --forzar pie-dso\ncp /tmp/libpie-gnu.so /lib/libpie-test.so
+            "mkdir /lib\ncp /tmp/libpie-test.so /lib/libpie-test.so\n/tmp/pie-dlopen && echo DL_RUNTIME_PASS\n/tmp/pie-linked && echo DSO_LINK_PASS\n/tmp/pie-missing || echo DSO_MISSING_REJECT\nsocker rm --forzar pie-dso\nsocker create --name pie-dso scratch /bin/pie-linked\nmkdir /var/contenedores/pie-dso/rootfs/lib\ncp /tmp/pie-linked /var/contenedores/pie-dso/rootfs/bin/pie-linked\nsocker start -a pie-dso || echo DSO_ISOLATED\ncp /tmp/libpie-test.so /var/contenedores/pie-dso/rootfs/lib/libpie-test.so\nsocker start -a pie-dso && echo DSO_CONTAINER_PASS\nsocker rm --forzar pie-dso\ncp /tmp/libpie-gnu.so /lib/libpie-test.so
 /tmp/pie-linked && echo DSO_GNU_PASS
 cp /tmp/libpie-bad-gnu.so /lib/libpie-test.so
 /tmp/pie-linked || echo DSO_GNU_REJECT
@@ -2731,13 +2770,13 @@ cp /tmp/ld-soso-test.so /lib/ld-soso-test.so
 /tmp/pie-interp-linux || echo INTERP_FOREIGN
 /tmp/pie-interp-duplicate || echo INTERP_DUPLICATE
 socker rm --forzar pie-interp
-socker crear --base vacia pie-interp
+socker create --name pie-interp scratch /bin/pie-interp
 mkdir /var/contenedores/pie-interp/rootfs/bin
 mkdir /var/contenedores/pie-interp/rootfs/lib
 cp /tmp/pie-interp /var/contenedores/pie-interp/rootfs/bin/pie-interp
-socker run pie-interp -- /bin/pie-interp || echo INTERP_ISOLATED
+socker start -a pie-interp || echo INTERP_ISOLATED
 cp /tmp/ld-soso-test.so /var/contenedores/pie-interp/rootfs/lib/ld-soso-test.so
-socker run pie-interp -- /bin/pie-interp && echo INTERP_CONTAINER_PASS
+socker start -a pie-interp && echo INTERP_CONTAINER_PASS
 socker rm --forzar pie-interp
 rm /lib/ld-soso-test.so
 /tmp/pie-aslr
@@ -2777,15 +2816,15 @@ rm /lib64/ld-linux-x86-64.so.2
         out.push('\n');
         out.push_str(&ssh_guion(key, ssh_port,
             r#"socker rm --forzar l6-links
-socker crear --base vacia l6-links
+socker create --name l6-links scratch /bin/symlink-test
 mkdir /var/contenedores/l6-links/rootfs/bin
 mkdir /var/contenedores/l6-links/rootfs/tmp
 echo HOST > /tmp/l6-host-only
 echo GUEST > /var/contenedores/l6-links/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink /var/contenedores/l6-links/rootfs/bin/symlink-test
-socker run l6-links -- /bin/symlink-test && echo SYMLINK_CONTAINER_PASS
-cp /tmp/pie-linux-symlink-hardlink /var/contenedores/l6-links/rootfs/bin/hardlink-test
-socker run l6-links -- /bin/hardlink-test && echo HARDLINK_CONTAINER_PASS
+socker start -a l6-links && echo SYMLINK_CONTAINER_PASS
+cp /tmp/pie-linux-symlink-hardlink /var/contenedores/l6-links/rootfs/bin/symlink-test
+socker start -a l6-links && echo HARDLINK_CONTAINER_PASS
 rm -r /var/contenedores/l6-links/rootfs/bin/rm-dirlink/ && echo SYMLINK_RM_OK
 cat /tmp/l6-host-only && echo SYMLINK_RM_HOST_SURVIVES
 socker rm --forzar l6-links && echo SYMLINK_REMOVE_OK
@@ -2802,8 +2841,8 @@ echo UPPER > /var/imagenes/l6-layer/tmp/l6-upper
 /tmp/pie-linux-symlink-seed && echo SYMLINK_SEED_PASS
 cp /tmp/pie-linux-symlink-layer /var/imagenes/l6-layer/bin/layer-test
 cp /tmp/pie-linux-symlink-sibling /var/imagenes/l6-layer/bin/sibling-test
-socker run --base vacia --imagen l6-layer l6-overlay -- /bin/layer-test && echo SYMLINK_LAYER_PASS
-socker run --base vacia --imagen l6-layer l6-sibling -- /bin/sibling-test && echo SYMLINK_SIBLING_PASS
+socker run --name l6-overlay l6-layer /bin/layer-test && echo SYMLINK_LAYER_PASS
+socker run --name l6-sibling l6-layer /bin/sibling-test && echo SYMLINK_SIBLING_PASS
 socker rm --forzar l6-overlay
 socker rm --forzar l6-sibling
 rm -r /var/imagenes/l6-layer
@@ -2821,12 +2860,14 @@ echo '62696e2f616c696173 2f62696e2f7265616c' >> /tmp/l6-oci/socker-links.txt
 echo '62696e2f64616e676c696e67 2f6d697373696e67' >> /tmp/l6-oci/socker-links.txt
 echo '62696e2f72656c6174697665 7265616c' >> /tmp/l6-oci/socker-links.txt
 socker imagen instalar /tmp/l6-oci && echo OCI_LINK_INSTALL_PASS
-socker run --base vacia --imagen l6-oci l6-oci-guest -- /bin/alias && echo OCI_LINK_EXEC_PASS
-socker run --base vacia --imagen l6-oci l6-oci-rel -- /bin/relative && echo OCI_REL_LINK_EXEC_PASS
-socker run --base vacia --imagen l6-oci l6-oci-broken -- /bin/dangling || echo OCI_DANGLING_REJECT
+socker run --name l6-oci-guest l6-oci /bin/alias && echo OCI_LINK_EXEC_PASS
+socker run --name l6-oci-rel l6-oci /bin/relative && echo OCI_REL_LINK_EXEC_PASS
+socker run --name l6-oci-broken l6-oci /bin/dangling || echo OCI_DANGLING_REJECT
 socker rm --forzar l6-oci-guest
 socker rm --forzar l6-oci-rel
 socker rm --forzar l6-oci-broken
+rm -r /var/imagenes/l6-oci-hard
+rm -r /tmp/l6-oci-hard
 mkdir /tmp/l6-oci-hard
 mkdir /tmp/l6-oci-hard/rootfs
 mkdir /tmp/l6-oci-hard/rootfs/bin
@@ -2835,8 +2876,10 @@ cp /tmp/pie-linux-symlink-oci-hardlink /tmp/l6-oci-hard/rootfs/bin/test
 echo 'SOCKER-HARDLINKS v1' > /tmp/l6-oci-hard/socker-hardlinks.txt
 echo '62696e2f68617264 62696e2f7265616c' >> /tmp/l6-oci-hard/socker-hardlinks.txt
 socker imagen instalar /tmp/l6-oci-hard && echo OCI_HARDLINK_INSTALL_PASS
-socker run --base vacia --imagen l6-oci-hard l6-oci-hard-guest -- /bin/test && echo OCI_HARDLINK_EXEC_PASS
+socker run --name l6-oci-hard-guest l6-oci-hard /bin/test && echo OCI_HARDLINK_EXEC_PASS
 socker rm --forzar l6-oci-hard-guest
+rm -r /var/imagenes/l6-oci-bad-hard
+rm -r /tmp/l6-oci-bad-hard
 mkdir /tmp/l6-oci-bad-hard
 mkdir /tmp/l6-oci-bad-hard/rootfs
 echo 'SOCKER-HARDLINKS v1' > /tmp/l6-oci-bad-hard/socker-hardlinks.txt
@@ -2858,18 +2901,18 @@ socker rm --forzar l6-reopen
 socker volumen borrar l6-vol
 socker volumen crear l6-vol
 echo VOLUME > /var/volumenes/l6-vol/datos/marker
-socker crear --base vacia --volumen l6-vol:/datos l6-volume
+socker create --name l6-volume -v l6-vol:/datos scratch /bin/test
 mkdir /var/contenedores/l6-volume/rootfs/bin
 mkdir /var/contenedores/l6-volume/rootfs/tmp
 echo GUEST > /var/contenedores/l6-volume/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink-volume /var/contenedores/l6-volume/rootfs/bin/test
-socker run l6-volume -- /bin/test && echo SYMLINK_VOLUME_PASS
+socker start -a l6-volume && echo SYMLINK_VOLUME_PASS
 socker rm --forzar l6-volume
-socker crear --base vacia --volumen l6-vol:/nuevo l6-reopen
+socker create --name l6-reopen -v l6-vol:/nuevo scratch /bin/test
 mkdir /var/contenedores/l6-reopen/rootfs/bin
 mkdir /var/contenedores/l6-reopen/rootfs/tmp
 cp /tmp/pie-linux-symlink-volume-reopen /var/contenedores/l6-reopen/rootfs/bin/test
-socker run l6-reopen -- /bin/test && echo SYMLINK_VOLUME_REOPEN_PASS
+socker start -a l6-reopen && echo SYMLINK_VOLUME_REOPEN_PASS
 socker rm --forzar l6-reopen
 socker volumen borrar l6-vol
 rm /tmp/l6-host-only
@@ -3736,6 +3779,14 @@ mkdir /tmp/cli2-image/bin
 cp /bin/echo /tmp/cli2-image/bin/echo
 socker imagen instalar /tmp/cli2-image && echo CLI2_INSTALL
 socker run --name=cli2-demo cli2-image /bin/echo CLI2_RUN
+socker start -a cli2-demo
+socker run cli2-image /bin/echo CLI2_AUTO_ONE
+socker run cli2-image /bin/echo CLI2_AUTO_TWO
+socker run cli2-demo /bin/echo CLI2_UNEXPECTED || echo CLI2_NO_LEGACY
+socker run --base minima --name cli2-legacy cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_NO_BASE
+echo CLI2_LIST_BEGIN
+socker ps -aq
+echo CLI2_LIST_END
 socker run --name cli2-demo cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_DUP_REJECT
 socker run --name cli2-other cli2-missing /bin/echo CLI2_UNEXPECTED || echo CLI2_MISSING_REJECT
 ls /var/contenedores/cli2-other || echo CLI2_NO_PARTIAL
@@ -3745,11 +3796,27 @@ rm -r /tmp/cli2-image
 exit
 "#, Duration::from_secs(90))?;
     let lines: Vec<&str> = texto.lines().map(str::trim).collect();
-    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_DUP_REJECT",
+    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_AUTO_ONE", "CLI2_AUTO_TWO",
+                   "CLI2_NO_LEGACY", "CLI2_NO_BASE", "CLI2_DUP_REJECT",
                    "CLI2_MISSING_REJECT", "CLI2_NO_PARTIAL", "CLI2_CLEAN"] {
         if !lines.contains(&marker) {
             return Err(format!("socker run: falta {marker}; {texto:?}"));
         }
+    }
+    if lines.iter().filter(|&&l| l == "CLI2_RUN").count() != 2 {
+        return Err(format!("socker start: run no conserva el comando; {texto:?}"));
+    }
+    let begin = lines.iter().position(|&l| l == "CLI2_LIST_BEGIN");
+    let end = lines.iter().position(|&l| l == "CLI2_LIST_END");
+    match (begin, end) {
+        (Some(a), Some(b)) if a < b => {
+            let names: std::collections::BTreeSet<_> = lines[a+1..b].iter()
+                .filter(|l| l.starts_with("socker-")).collect();
+            if names.len() < 2 {
+                return Err(format!("socker run: faltan nombres automáticos distintos; {texto:?}"));
+            }
+        }
+        _ => return Err(format!("socker run: falta listado; {texto:?}")),
     }
     if lines.contains(&"CLI2_UNEXPECTED") {
         return Err(format!("socker run: ejecutó pese a error; {texto:?}"));
@@ -3759,7 +3826,7 @@ exit
 
 fn ssh_socker_docker_ps(key: &Path, ssh_port: u16) -> Result<(), String> {
     let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli3-stopped
-socker create cli3-stopped && echo CLI3_CREATE
+socker create --name cli3-stopped soso-minimal /bin/echo CLI3_START && echo CLI3_CREATE
 echo CLI3_ACTIVE_BEGIN
 socker ps -q
 echo CLI3_ACTIVE_END
@@ -3770,15 +3837,21 @@ echo CLI3_GROUP_BEGIN
 socker container ls --all --quiet
 echo CLI3_GROUP_END
 socker top cli3-stopped
+socker start -a cli3-stopped
+socker start -a cli3-stopped
+socker start -a cli3-nonexistent || echo CLI3_MISSING_START
 socker ps --unsupported || echo CLI3_BAD_FLAG
 socker rm cli3-stopped && echo CLI3_CLEAN
 exit
 "#, Duration::from_secs(90))?;
     let lines: Vec<&str> = texto.lines().map(str::trim).collect();
-    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN"] {
+    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN", "CLI3_MISSING_START"] {
         if !lines.contains(&marker) {
             return Err(format!("socker ps: falta {marker}; {texto:?}"));
         }
+    }
+    if lines.iter().filter(|&&l| l == "CLI3_START").count() != 2 {
+        return Err(format!("socker start: no conserva el comando; {texto:?}"));
     }
     for (begin, end, expected) in [
         ("CLI3_ACTIVE_BEGIN", "CLI3_ACTIVE_END", false),
@@ -3798,20 +3871,25 @@ exit
 fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar prueba
-socker run prueba -- echo SOCKER_HOLA
-socker run --memory=64m --workdir=/tmp prueba -- echo CLI1_ALIAS_OK
-socker run --memory=7 prueba -- echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
-socker run --privileged prueba -- echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
-socker run prueba -- echo --memory=1g
-socker run prueba -- cat /etc/socker
+socker rm --forzar prueba-hola
+socker rm --forzar prueba-alias
+socker run --name prueba-hola --red compartida soso-minimal echo SOCKER_HOLA
+socker run --name prueba-alias --red compartida --memory=64m --workdir=/tmp soso-minimal echo CLI1_ALIAS_OK
+socker run --memory=7 soso-minimal echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
+socker run --privileged soso-minimal echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
+socker rm prueba-hola
+socker rm prueba-alias
+socker run -d --name prueba --red compartida soso-minimal socker-prueba espera 120
+socker exec prueba echo --memory=1g
+socker exec prueba cat /etc/socker
 cat /etc/socker || echo FUERA_NO_HAY_MARCA
-socker run prueba -- cat /etc/soso-release || echo NO_VE_EL_SISTEMA
-socker run prueba -- cat /../../../etc/soso-release || echo NO_ESCAPA_POR_RUTA
-socker run prueba -- mkdir /solo-dentro
+socker exec prueba cat /etc/soso-release || echo NO_VE_EL_SISTEMA
+socker exec prueba cat /../../../etc/soso-release || echo NO_ESCAPA_POR_RUTA
+socker exec prueba mkdir /solo-dentro
 ls /solo-dentro || echo NO_SE_FILTRA
 ls /var/contenedores/prueba/rootfs/solo-dentro && echo ESTA_EN_SU_ARBOL
-socker run prueba -- soso-llm || echo SIN_PROGRAMA_FUERA
-socker run prueba
+socker exec prueba soso-llm || echo SIN_PROGRAMA_FUERA
+socker exec prueba /bin/sosh
 cd ../../../..
 cat etc/socker && echo CD_NO_ESCAPA
 exit
@@ -3856,9 +3934,9 @@ exit
 fn ssh_socker_seguridad_syscalls(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-syscalls
-socker crear sec-syscalls
+socker create --name sec-syscalls --red compartida soso-minimal socker-prueba seguridad-syscalls
 cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
-socker run sec-syscalls -- socker-prueba seguridad-syscalls
+socker start -a sec-syscalls
 socker rm --forzar sec-syscalls
 /bin/socker-prueba seguridad-cap-drop
 echo SEC_HOST_VIVO
@@ -3876,9 +3954,9 @@ exit
 fn ssh_socker_seguridad_raiz(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-raiz
-socker crear sec-raiz
+socker create --name sec-raiz --red compartida soso-minimal socker-prueba seguridad-raiz
 cp /bin/socker-prueba /var/contenedores/sec-raiz/rootfs/bin/socker-prueba
-socker run sec-raiz -- socker-prueba seguridad-raiz
+socker start -a sec-raiz
 cat /var/contenedores/sec-raiz/rootfs/models/sec-local && echo SEC_LOCAL_VISIBLE
 cat /models/sec-local || echo SEC_GLOBAL_INTACTO
 socker rm --forzar sec-raiz
@@ -3896,9 +3974,9 @@ exit
 fn ssh_socker_seguridad_enlaces(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-enlaces
-socker crear sec-enlaces
+socker create --name sec-enlaces --red compartida soso-minimal socker-prueba seguridad-enlaces
 cp /bin/socker-prueba /var/contenedores/sec-enlaces/rootfs/bin/socker-prueba
-socker run sec-enlaces -- socker-prueba seguridad-enlaces
+socker start -a sec-enlaces
 cat /var/contenedores/sec-enlaces/rootfs/etc/socker && echo SEC_ANCLA_INTACTA
 socker rm --forzar sec-enlaces
 exit
@@ -3915,9 +3993,9 @@ exit
 fn ssh_socker_seguridad_procesos(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-procesos
-socker crear sec-procesos
+socker create --name sec-procesos --red compartida soso-minimal socker-prueba seguridad-procesos
 cp /bin/socker-prueba /var/contenedores/sec-procesos/rootfs/bin/socker-prueba
-socker run sec-procesos -- socker-prueba seguridad-procesos
+socker start -a sec-procesos
 socker rm --forzar sec-procesos
 echo SEC_PROC_HOST
 exit
@@ -3932,9 +4010,9 @@ exit
 fn ssh_socker_seguridad_shm(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-shm
-socker crear --mem 24 sec-shm
+socker create --name sec-shm --red compartida --mem 24 soso-minimal socker-prueba seguridad-shm
 cp /bin/socker-prueba /var/contenedores/sec-shm/rootfs/bin/socker-prueba
-socker run sec-shm -- socker-prueba seguridad-shm
+socker start -a sec-shm
 socker rm --forzar sec-shm
 echo SEC_SHM_HOST
 exit
@@ -3950,13 +4028,13 @@ fn ssh_socker_seguridad_red(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-red-a
 socker rm --forzar sec-red-b
-socker crear sec-red-a
-socker crear sec-red-b
+socker create --name sec-red-a --ip 10.0.2.16 soso-minimal socker-prueba espera 60
+socker create --name sec-red-b --ip 10.0.2.17 soso-minimal socker-prueba seguridad-red 10.0.2.16
 cp /bin/socker-prueba /var/contenedores/sec-red-a/rootfs/bin/socker-prueba
 cp /bin/socker-prueba /var/contenedores/sec-red-b/rootfs/bin/socker-prueba
-socker run -d --ip 10.0.2.16 sec-red-a -- socker-prueba espera 60
+socker start sec-red-a
 socker-prueba espera 1
-socker run --ip 10.0.2.17 sec-red-b -- socker-prueba seguridad-red 10.0.2.16
+socker start -a sec-red-b
 socker rm --forzar sec-red-a
 socker rm --forzar sec-red-b
 echo SEC_RED_HOST
@@ -3972,9 +4050,9 @@ exit
 fn ssh_socker_seguridad_cuota(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-cuota
-socker crear --mem 24 sec-cuota
+socker create --name sec-cuota --red compartida --mem 24 soso-minimal socker-prueba seguridad-cuota
 cp /bin/socker-prueba /var/contenedores/sec-cuota/rootfs/bin/socker-prueba
-socker run sec-cuota -- socker-prueba seguridad-cuota
+socker start -a sec-cuota
 socker rm --forzar sec-cuota
 echo SEC_CUOTA_HOST
 exit
@@ -3989,9 +4067,9 @@ exit
 fn ssh_socker_seguridad_dispositivos(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-dispositivos
-socker crear sec-dispositivos
+socker create --name sec-dispositivos --red compartida soso-minimal socker-prueba seguridad-dispositivos
 cp /bin/socker-prueba /var/contenedores/sec-dispositivos/rootfs/bin/socker-prueba
-socker run sec-dispositivos -- socker-prueba seguridad-dispositivos
+socker start -a sec-dispositivos
 socker rm --forzar sec-dispositivos
 echo SEC_DEV_HOST
 exit
@@ -4017,25 +4095,27 @@ fn ssh_socker_seguridad_fuzz(key: &Path, ssh_port: u16) -> Result<(), String> {
         cliente_ssh(c, "scp security ELF corpus", Duration::from_secs(90))?;
         let mut guion = String::from("\
 socker rm --forzar sec-fuzz
-socker crear sec-fuzz
-cp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba
 ");
         let mut markers = vec![String::from("SEC_FUZZ_OK")];
         for seed in ["4d595df4d0f33173", "0123456789abcdef", "ffffffffffffffff"] {
-            guion.push_str(&format!("socker run sec-fuzz -- socker-prueba seguridad-fuzz {seed}\n"));
+            guion.push_str(&format!("socker create --name sec-fuzz --red compartida soso-minimal socker-prueba seguridad-fuzz {seed}\ncp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba\nsocker start -a sec-fuzz\nsocker rm --forzar sec-fuzz\n"));
             markers.push(format!("SEC_FUZZ_SEED_OK {seed} cases=128"));
         }
         for abi in ["native", "linux"] {
             let name = format!("{abi}-good");
-            guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
+            guion.push_str(&format!("socker create --name sec-fuzz --red compartida scratch /bin/{name} && echo SEC_ELF_CREATED_{name}\ncp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name} && echo SEC_ELF_COPIED_{name}\n"));
+            markers.push(format!("SEC_ELF_CREATED_{name}"));
+            markers.push(format!("SEC_ELF_COPIED_{name}"));
             let mark = format!("SEC_ELF_GOOD_{abi}");
-            guion.push_str(&format!("socker run sec-fuzz -- /bin/{name} && echo {mark}\n"));
+            guion.push_str(&format!("socker start -a sec-fuzz && echo {mark}\nsocker rm --forzar sec-fuzz\n"));
             markers.push(mark);
             for i in 0..8 {
                 let name = format!("{abi}-bad-{i}");
-                guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
+                guion.push_str(&format!("socker create --name sec-fuzz --red compartida scratch /bin/{name} && echo SEC_ELF_CREATED_{name}\ncp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name} && echo SEC_ELF_COPIED_{name}\n"));
+                markers.push(format!("SEC_ELF_CREATED_{name}"));
+                markers.push(format!("SEC_ELF_COPIED_{name}"));
                 let mark = format!("SEC_ELF_REJECT_{abi}_{i}");
-                guion.push_str(&format!("socker run sec-fuzz -- /bin/{name} || echo {mark}\n"));
+                guion.push_str(&format!("socker start -a sec-fuzz || echo {mark}\nsocker rm --forzar sec-fuzz\n"));
                 markers.push(mark);
             }
         }
@@ -4066,12 +4146,9 @@ fn ssh_socker_seguridad_integral(key: &Path, ssh_port: u16) -> Result<(), String
 socker rm --forzar sec-int-a
 socker rm --forzar sec-int-b
 echo SEC_MARKER_HOST > /tmp/sec-host-marker
-socker crear --mem 24 sec-int-a
-socker crear --mem 24 sec-int-b
+socker create --name sec-int-a --red compartida --mem 24 soso-minimal socker-prueba seguridad-integral-a
 cp /bin/socker-prueba /var/contenedores/sec-int-a/rootfs/bin/socker-prueba
-cp /bin/socker-prueba /var/contenedores/sec-int-b/rootfs/bin/socker-prueba
-cp /tmp/linux-security /var/contenedores/sec-int-b/rootfs/bin/linux-security
-socker run -d sec-int-a -- socker-prueba seguridad-integral-a
+socker start sec-int-a
 socker-prueba espera 3
 socker logs sec-int-a
 exit
@@ -4079,8 +4156,14 @@ exit
         let id = first.lines().find_map(|line| line.trim().strip_prefix("SEC_INTEGRAL_SHM=")
             .and_then(|v| v.parse::<u64>().ok())).ok_or_else(|| format!("missing live SHM marker: {first:?}"))?;
         let second = ssh_guion(key, ssh_port, &format!("\
-socker run sec-int-b -- socker-prueba seguridad-integral-b {id}
-socker run sec-int-b -- /bin/linux-security && echo SEC_INTEGRAL_LINUX_OK
+socker create --name sec-int-b --red compartida --mem 24 soso-minimal socker-prueba seguridad-integral-b {id}
+cp /bin/socker-prueba /var/contenedores/sec-int-b/rootfs/bin/socker-prueba
+socker start -a sec-int-b
+socker rm --forzar sec-int-linux
+socker create --name sec-int-linux --red compartida --mem 24 scratch /bin/linux-security
+cp /tmp/linux-security /var/contenedores/sec-int-linux/rootfs/bin/linux-security
+socker start -a sec-int-linux && echo SEC_INTEGRAL_LINUX_OK
+socker rm --forzar sec-int-linux
 cat /var/contenedores/sec-int-a/rootfs/tmp/sec-marker
 cat /var/contenedores/sec-int-b/rootfs/tmp/sec-marker
 cat /tmp/sec-host-marker
@@ -4104,10 +4187,10 @@ exit
 fn ssh_socker_vista(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar vista
-socker crear vista
+socker create --name vista --red compartida soso-minimal socker-prueba vista $$HOSTPID$$
 cp /bin/socker-prueba /var/contenedores/vista/rootfs/bin/socker-prueba
 ps
-socker run vista -- socker-prueba vista $$HOSTPID$$
+socker start -a vista
 exit
 ";
     // El $$HOSTPID$$ se sustituye por el pid de la shell en el guest: se
@@ -4142,9 +4225,9 @@ exit
 fn ssh_socker_tope(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar tope
-socker crear tope
+socker create --name tope --red compartida --mem 24 soso-minimal socker-prueba mem
 cp /bin/socker-prueba /var/contenedores/tope/rootfs/bin/socker-prueba
-socker run --mem 24 tope -- socker-prueba mem
+socker start -a tope
 echo SISTEMA_VIVO
 socker ls
 socker rm tope && echo TOPE_BORRADO
@@ -4167,12 +4250,12 @@ fn ssh_socker_cpu(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar libre
 socker rm --forzar lento
-socker crear libre
-socker crear lento
+socker create --name libre --red compartida soso-minimal socker-prueba cpu 4000
+socker create --name lento --red compartida --cpu 25 soso-minimal socker-prueba cpu 4000
 cp /bin/socker-prueba /var/contenedores/libre/rootfs/bin/socker-prueba
 cp /bin/socker-prueba /var/contenedores/lento/rootfs/bin/socker-prueba
-socker run -d libre -- socker-prueba cpu 4000
-socker run --cpu 25 -d lento -- socker-prueba cpu 4000
+socker start libre
+socker start lento
 socker-prueba espera 8
 socker logs libre
 socker logs lento
@@ -4207,9 +4290,9 @@ exit
 fn ssh_socker_parar(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar grupo
-socker crear grupo
+socker create --name grupo --red compartida soso-minimal socker-prueba nieto
 cp /bin/socker-prueba /var/contenedores/grupo/rootfs/bin/socker-prueba
-socker run -d grupo -- socker-prueba nieto
+socker start grupo
 socker-prueba espera 1
 socker ps grupo
 socker parar grupo
@@ -4253,11 +4336,11 @@ cp /bin/socker-prueba /tmp/img-base/bin/socker-prueba
 echo desde-la-capa > /tmp/img-base/base.txt
 echo borrable-original > /tmp/img-base/borrable.txt
 socker imagen instalar /tmp/img-base
-socker run --imagen img-base capuno -- socker-prueba capas
+socker run --name capuno --red compartida img-base socker-prueba capas
 cat /tmp/img-base/base.txt
 cat /tmp/img-base/borrable.txt
-socker run --imagen img-base capdos -- cat /base.txt
-socker run capdos -- cat /base.txt || echo SEGUNDO_SIN_BASE_SIN_CAPA
+socker run --name capdos --red compartida img-base cat /base.txt
+socker start -a capdos || echo SEGUNDO_SIN_BASE_SIN_CAPA
 ls /var/contenedores/capuno/rootfs/bin/sosh || echo SIN_SOSH_EN_ESCRITURA
 find /var/contenedores/capuno/rootfs
 socker rm --forzar capuno
@@ -4431,9 +4514,99 @@ exit
     Ok(())
 }
 
+/// Synthetic, deterministic USTAR archives exercise the actual guest staging
+/// adapter without a registry or relying on the host tar implementation.
+fn ssh_socker_tar_stage(key: &Path, ssh_port: u16) -> Result<(), String> {
+    use sha2::{Digest,Sha256};
+    fn num(dst:&mut [u8],n:u64){
+        let s=format!("{:0width$o}",n,width=dst.len()-1);
+        let len=dst.len();
+        dst[..len-1].copy_from_slice(s.as_bytes());
+        dst[len-1]=0;
+    }
+    fn entry(out:&mut Vec<u8>,name:&str,kind:u8,target:&str,data:&[u8]){
+        let mut h=[0u8;512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[157..157+target.len()].copy_from_slice(target.as_bytes());
+        num(&mut h[100..108],0o755);
+        num(&mut h[108..116],0);
+        num(&mut h[116..124],0);
+        num(&mut h[124..136],data.len() as u64);
+        num(&mut h[136..148],0);
+        h[156]=kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum=h.iter().map(|&b|b as u64).sum();
+        num(&mut h[148..156],sum);
+        out.extend_from_slice(&h);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512)*512,0);
+    }
+    let mut good=Vec::new();
+    entry(&mut good,"bin/",b'5',"",b"");
+    entry(&mut good,"bin/app",b'0',"",&vec![42;777]);
+    entry(&mut good,"bin/sh",b'2',"app",b"");
+    entry(&mut good,"bin/copy",b'1',"bin/app",b"");
+    entry(&mut good,"bin/.wh.old",b'0',"",b"");
+    good.extend_from_slice(&[0;1024]);
+    let mut bad=Vec::new();
+    entry(&mut bad,"safe",b'0',"",b"staged first");
+    entry(&mut bad,"../escape",b'0',"",b"no");
+    bad.extend_from_slice(&[0;1024]);
+    let temp=std::env::temp_dir().join(format!("socker-tar-{ssh_port}-{}",std::process::id()));
+    fs::create_dir(&temp).map_err(|e|e.to_string())?;
+    let result=(|| {
+        let mut cases=Vec::new();
+        for (i,data) in [good,bad].into_iter().enumerate(){
+            let hex=format!("{:x}",Sha256::digest(&data));
+            let path=format!("/var/imagenes/.blob-cache/sha256/{hex}");
+            let local=temp.join(format!("layer-{i}"));
+            fs::write(&local,&data).map_err(|e|e.to_string())?;
+            let setup=ssh_guion(key,ssh_port,&format!(
+                "mkdir /var/imagenes\nmkdir /var/imagenes/.blob-cache\nmkdir /var/imagenes/.blob-cache/sha256\nmkdir {path} && echo TAR_FIXTURE_DIR\nexit\n"),
+                Duration::from_secs(60))?;
+            if !setup.lines().any(|l|l.trim()=="TAR_FIXTURE_DIR"){return Err(format!("TAR fixture directory: {setup}"));}
+            let mut scp=Command::new("scp");
+            scp.args(opciones_ssh_host(key,ssh_port)).arg(&local)
+                .arg(format!("soso@localhost:{path}/00000000"));
+            cliente_ssh(scp,"scp TAR fixture",Duration::from_secs(60))?;
+            cases.push((hex,path,data.len()));
+        }
+        let (good,gpath,gs)=&cases[0];
+        let (bad,bpath,bs)=&cases[1];
+        let wrong="0".repeat(64);
+        let output=ssh_guion(key,ssh_port,&format!(
+            "socker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_STAGE_OK\nsocker image check-layer sha256:{good} {gs} sha256:{wrong} tar || echo TAR_DIFF_REJECT\nsocker image check-layer sha256:{bad} {bs} sha256:{bad} tar || echo TAR_ESCAPE_REJECT\nsocker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_RETRY_OK\nrm -r {gpath}\nrm -r {bpath}\nexit\n"),
+            Duration::from_secs(120))?;
+        for marker in ["TAR_STAGE_OK","TAR_DIFF_REJECT","TAR_ESCAPE_REJECT","TAR_RETRY_OK"]{
+            if !output.lines().any(|l|l.trim()==marker){return Err(format!("missing {marker}: {output}"));}
+        }
+        if !output.contains("TAR verified files=1 directories=1 links=2 whiteouts=1"){
+            return Err(format!("incorrect staged TAR metadata counts: {output}"));
+        }
+        Ok(())
+    })();
+    let _=fs::remove_dir_all(&temp);
+    result
+}
+
 fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
+    ssh_socker_tar_stage(key, ssh_port)?;
     let texto = ssh_guion(key, ssh_port, r#"socker manifest inspect ../escape || echo OCI6_INVALID_REF_REJECT
 socker manifest inspect || echo OCI6_MISSING_REF_REJECT
+socker image fetch-blob alpine ../escape 0 || echo OCI7_BAD_DIGEST_REJECT
+socker image fetch-layers --platform linux/arm64 alpine || echo OCI7_PLATFORM_REJECT
+socker image fetch-layers ../escape || echo OCI7_REF_REJECT
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 536870913 || echo OCI7_OVERSIZE_REJECT
+mkdir /var/imagenes
+mkdir /var/imagenes/.blob-cache
+mkdir /var/imagenes/.blob-cache/sha256
+mkdir /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 && echo OCI7_EMPTY_HIT
+echo corrupt > /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/00000000
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 || echo OCI7_CORRUPT_REJECT
+rm -r /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 mkdir /tmp/oci2
 mkdir /tmp/oci2/tree
 mkdir /tmp/oci2/tree/rootfs
@@ -4476,6 +4649,7 @@ rm -r /tmp/oci2
 exit
 "#, Duration::from_secs(180))?;
     for marker in ["OCI6_INVALID_REF_REJECT", "OCI6_MISSING_REF_REJECT",
+                   "OCI7_PLATFORM_REJECT", "OCI7_REF_REJECT", "OCI7_BAD_DIGEST_REJECT", "OCI7_OVERSIZE_REJECT", "OCI7_EMPTY_HIT", "OCI7_CORRUPT_REJECT",
                    "OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
                    "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
                    "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
@@ -4494,10 +4668,10 @@ fn ssh_socker_compose(key: &Path, ssh_port: u16) -> Result<(), String> {
         key,
         ssh_port,
         r#"socker volumen crear prueba11
-socker run --volumen prueba11:/datos uno11 -- sosh -c 'echo persistente11 > /datos/marca'
+socker run --name uno11 --red compartida -v prueba11:/datos soso-minimal sosh -c 'echo persistente11 > /datos/marca'
 socker volumen borrar prueba11
 socker rm uno11
-socker run --volumen prueba11:/nuevo dos11 -- cat /nuevo/marca
+socker run --name dos11 --red compartida -v prueba11:/nuevo soso-minimal cat /nuevo/marca
 socker rm dos11
 socker volumen borrar prueba11
 mkdir /tmp/compose-discovery
@@ -4528,10 +4702,10 @@ socker-prueba espera 1
 socker compose ps
 socker exec demo-servidor socker-prueba identidad
 socker compose down
-socker run --volumen demo-datos:/datos lector12 -- cat /datos/direcciones
+socker run --name lector12 --red compartida -v demo-datos:/datos soso-minimal cat /datos/direcciones
 socker rm lector12
 socker volumen borrar demo-datos
-socker crear demo-servidor
+socker create --name demo-servidor soso-minimal
 socker compose down
 socker rm demo-servidor
 echo FIN_C12
@@ -4580,17 +4754,21 @@ echo 'COPY payload /app/payload' >> /tmp/sf-context/Sockerfile
 echo 'RUN echo run-ok > env.txt' >> /tmp/sf-context/Sockerfile
 echo 'CMD cat payload' >> /tmp/sf-context/Sockerfile
 socker build -t sf-smoke /tmp/sf-context
-socker run --imagen sf-smoke sf-container
-socker run sf-container -- cat env.txt
-socker run sf-container -- socker-prueba env GREETING
+socker run --name sf-container --red compartida sf-smoke
+socker run --name sf-smoke-file --red compartida sf-smoke cat env.txt
+socker run --name sf-smoke-env --red compartida sf-smoke socker-prueba env GREETING
 echo 'FROM sf-smoke' > /tmp/sf-context/Derived
 echo 'RUN echo derived-ok >> env.txt' >> /tmp/sf-context/Derived
 socker build -f Derived -t sf-derived /tmp/sf-context
-socker run --imagen sf-derived sf-derived-container
-socker run sf-derived-container -- cat env.txt
-socker run sf-derived-container -- socker-prueba env GREETING
+socker run --name sf-derived-container --red compartida sf-derived
+socker run --name sf-derived-file --red compartida sf-derived cat env.txt
+socker run --name sf-derived-env --red compartida sf-derived socker-prueba env GREETING
 socker rm --forzar sf-container
 socker rm --forzar sf-derived-container
+socker rm --forzar sf-smoke-file
+socker rm --forzar sf-smoke-env
+socker rm --forzar sf-derived-file
+socker rm --forzar sf-derived-env
 rm -r /var/imagenes/sf-smoke
 rm -r /var/imagenes/sf-derived
 rm -r /tmp/sf-context
@@ -4621,7 +4799,7 @@ exit
 fn ssh_socker_logs(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar emisor
-socker run -d emisor -- socker-prueba emite
+socker run -d --name emisor --red compartida soso-minimal socker-prueba emite
 socker logs -f emisor
  echo LOGS_FIN
 socker rm --forzar emisor
@@ -4654,12 +4832,20 @@ fn ssh_socker_red(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar reduno
 socker rm --forzar reddos
-socker run -d reduno -- socker-prueba red-escucha 18500 60
-socker run -d reddos -- socker-prueba red-escucha 18500 60
-socker run reduno -- socker-prueba red
-socker run reddos -- socker-prueba red
-socker run reduno -- socker-prueba red-conecta 18500
-socker run reddos -- socker-prueba red-conecta 18500
+socker run -d --name reduno --red compartida soso-minimal socker-prueba red-escucha 18500 60
+socker run -d --name reddos --red compartida soso-minimal socker-prueba red-escucha 18500 60
+socker rm --forzar redprobeuno
+socker rm --forzar redprobedos
+socker rm --forzar redrejectuno
+socker rm --forzar redrejectdos
+socker run --name redprobeuno --red compartida soso-minimal socker-prueba red
+socker run --name redprobedos --red compartida soso-minimal socker-prueba red
+socker run --name redrejectuno --red compartida soso-minimal socker-prueba red-conecta 18500
+socker run --name redrejectdos --red compartida soso-minimal socker-prueba red-conecta 18500
+socker rm --forzar redprobeuno
+socker rm --forzar redprobedos
+socker rm --forzar redrejectuno
+socker rm --forzar redrejectdos
 socker logs reduno
 socker logs reddos
 socker-prueba red-conecta 18500
@@ -4721,11 +4907,11 @@ fn ssh_socker_redext(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar redextuno
 socker rm --forzar redextdos
-socker run -d --ip 10.0.2.16 redextuno -- socker-prueba redext
-socker run -d --ip 10.0.2.17 redextdos -- socker-prueba redext
+socker run -d --name redextuno --ip 10.0.2.16 soso-minimal socker-prueba redext
+socker run -d --name redextdos --ip 10.0.2.17 soso-minimal socker-prueba redext
 socker-prueba espera 3
+socker exec redextuno socker-prueba redext-conecta 10.0.2.17
 socker-prueba redext-conecta 10.0.2.16
-socker run redextuno -- socker-prueba redext-conecta 10.0.2.17
 socker-prueba espera 2
 socker logs redextuno
 socker logs redextdos
@@ -4771,10 +4957,10 @@ fn ssh_socker_nombre(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar nombruno
 socker rm --forzar nombredos
-socker run -d --ip 10.0.2.16 nombruno -- socker-prueba redext
-socker run -d --ip 10.0.2.17 nombredos -- socker-prueba redext
+socker run -d --name nombruno --ip 10.0.2.16 soso-minimal socker-prueba redext
+socker run -d --name nombredos --ip 10.0.2.17 soso-minimal socker-prueba redext
 socker-prueba espera 3
-socker run nombruno -- socker-prueba redext-nombre nombredos
+socker exec nombruno socker-prueba redext-nombre nombredos
 socker-prueba redext-nombre nombruno
 socker-prueba espera 2
 socker logs nombruno
@@ -4821,7 +5007,7 @@ exit
 ///   una dirección 10/8 con la puerta en su mismo /30.
 /// - Cada uno se conecta a su propia dirección (entrega interna) y hace eco
 ///   (`REDPROPIA_OK`).
-/// - Un `socker run` nuevo sobre el mismo contenedor alcanza su listener por
+/// - Un `socker exec` sobre el contenedor activo alcanza su listener por
 ///   la subred (`CONECTAPROPIA_OK`): la dirección sale del nombre, no del pid.
 /// - El host entra por los puertos publicados 18601/18602
 ///   (`CONECTAHOST_OK`), y **no** por el puerto de dentro en la IP del host
@@ -4858,13 +5044,13 @@ fn ssh_socker_redpropia(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = format!("\
 socker rm --forzar propuno
 socker rm --forzar propdos
-socker run -d --red propia --publicar 18601:18502 propuno -- socker-prueba redpropia
-socker run -d --red propia --publicar 18602:18502 propdos -- socker-prueba redpropia
+socker run -d --name propuno --red propia --publicar 18601:18502 soso-minimal socker-prueba redpropia
+socker run -d --name propdos --red propia --publicar 18602:18502 soso-minimal socker-prueba redpropia
 socker-prueba espera 2
-socker run propuno -- socker-prueba conecta-propia 18502
-socker run propuno -- socker-prueba udp-propia
-socker run propuno -- socker-prueba tcp-externo {tcp_port}
-socker run propuno -- socker-prueba udp-propia {udp_port}
+socker exec propuno socker-prueba conecta-propia 18502
+socker exec propuno socker-prueba udp-propia
+socker exec propuno socker-prueba tcp-externo {tcp_port}
+socker exec propuno socker-prueba udp-propia {udp_port}
 socker-prueba conecta-host 18601
 socker-prueba conecta-host 18602
 socker-prueba conecta-host-rechaza 18502
@@ -4933,22 +5119,24 @@ socker rm --forzar vidalias
 socker rm --forzar vidreuse
 socker rm --forzar vidared2681
 socker rm --forzar vidared3400
-socker run --ip 10.0.2.18 vidalias -- socker-prueba red-huerfano 9
+socker run --name vidalias --ip 10.0.2.18 soso-minimal socker-prueba red-huerfano 9
 socker-prueba resuelve vidalias
-socker run --ip 10.0.2.18 vidreuse -- echo VIDA_ALIAS_INDEBIDO || echo VIDA_ALIAS_OCUPADO
-socker run vidalias -- echo VIDA_OTRA_SEMILLA
+socker run --name vidreuse --ip 10.0.2.18 soso-minimal echo VIDA_ALIAS_INDEBIDO || echo VIDA_ALIAS_OCUPADO
+socker rm --forzar vidreuse
+socker exec vidalias echo VIDA_OTRA_SEMILLA || echo VIDA_ALIAS_SIN_SEMILLA
 socker-prueba resuelve vidalias
 socker-prueba redext-conecta 10.0.2.18
 socker-prueba espera 10
 socker-prueba alias-retirado 10.0.2.18
-socker run vidreuse -- socker-prueba resuelve vidreuse
+socker run --name vidreuse --ip 10.0.2.18 soso-minimal socker-prueba resuelve vidreuse
 socker-prueba resuelve vidalias || echo VIDA_ALIAS_SIN_DNS
-socker run -d --red propia vidared2681 -- socker-prueba espera 60
-socker run --red propia vidared3400 -- echo VIDA_PROPIA_INDEBIDA || echo VIDA_PROPIA_OCUPADA
-socker run vidared2681 -- echo VIDA_PROPIA_OTRA_SEMILLA
+socker run -d --name vidared2681 --red propia soso-minimal socker-prueba espera 60
+socker run --name vidared3400 --red propia soso-minimal echo VIDA_PROPIA_INDEBIDA || echo VIDA_PROPIA_OCUPADA
+socker rm --forzar vidared3400
+socker exec vidared2681 echo VIDA_PROPIA_OTRA_SEMILLA
 socker-prueba resuelve vidared2681
 socker parar --forzar vidared2681
-socker run vidared3400 -- socker-prueba resuelve vidared3400
+socker run --name vidared3400 --red propia soso-minimal socker-prueba resuelve vidared3400
 socker-prueba resuelve vidared2681 || echo VIDA_PROPIA_SIN_DNS
 socker rm --forzar vidalias
 socker rm --forzar vidreuse
@@ -4964,7 +5152,8 @@ exit
         ("socker: no se pudo lanzar echo: dirección en uso", 2),
         ("VIDA_ALIAS_INDEBIDO", 0),
         ("VIDA_ALIAS_OCUPADO", 1),
-        ("VIDA_OTRA_SEMILLA", 1),
+        ("VIDA_OTRA_SEMILLA", 0),
+        ("VIDA_ALIAS_SIN_SEMILLA", 1),
         ("REDEXTCONECTA_RECHAZADO", 1),
         ("VIDARED_ALIAS_RETIRADO", 1),
         ("RESUELVE nombre=vidreuse rc=0 ip=10.0.2.18", 1),
@@ -4986,9 +5175,9 @@ exit
 fn ssh_socker_disco(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar discouno
-socker crear --base vacia discouno
+socker create --name discouno --red compartida --disco 1 scratch socker-prueba disco
 cp /bin/socker-prueba /var/contenedores/discouno/rootfs/bin/socker-prueba
-socker run --disco 1 discouno -- socker-prueba disco
+socker start -a discouno
 stat /var/contenedores/discouno/rootfs/relleno
 socker rm --forzar discouno
 echo DISCO_PASO_OK

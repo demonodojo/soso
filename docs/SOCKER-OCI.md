@@ -17,7 +17,7 @@ en /tmp/demo, en Soso:
 
 ```sh
 socker imagen instalar /tmp/demo
-socker run --base vacia --imagen demo prueba
+socker run --name prueba demo
 ```
 
 La imagen debe declarar os=soso y architecture=amd64, contener ejecutables

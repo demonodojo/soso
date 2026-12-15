@@ -3073,22 +3073,25 @@ extern "C" fn schedule_inner() -> ! {
             } = procs[i].state
             {
                 procs[i].space.as_ref().unwrap().activate();
+                // A shared descriptor table can change while a thread sleeps.
+                // Do not return or close a replacement descriptor on wakeup.
+                if (connect || accept)
+                    && !matches!(procs[i].fds.get(result_fd as usize).and_then(|fd| fd.as_ref()), Some(Fd::Tcp { slot: s }) if *s == slot)
+                {
+                    procs[i].ctx.rax = (-soso_abi::EBADF) as u64;
+                    procs[i].state = State::Runnable;
+                    continue;
+                }
                 let now = crate::arch::pit::uptime_ms();
                 if deadline_ms != 0 && now >= deadline_ms {
                     if connect {
-                        syscall::close_fd_slot(&mut procs[i], result_fd);
+                        syscall::defer_close_tcp_fd(&mut procs[i], result_fd, slot);
                     }
                     procs[i].ctx.rax = (-soso_abi::EAGAIN) as u64;
                     procs[i].state = State::Runnable;
                     continue;
                 }
                 if accept {
-                    // A shared descriptor table can change while a thread sleeps.
-                    if !matches!(procs[i].fds.get(result_fd as usize).and_then(|fd| fd.as_ref()), Some(Fd::Tcp { slot: s }) if *s == slot) {
-                        procs[i].ctx.rax = (-soso_abi::EBADF) as u64;
-                        procs[i].state = State::Runnable;
-                        continue;
-                    }
                     // Do not dequeue a child if it cannot be installed.
                     if procs[i].fds.len() >= MAX_FDS && procs[i].fds.iter().all(|fd| fd.is_some()) {
                         procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
@@ -3122,6 +3125,9 @@ extern "C" fn schedule_inner() -> ! {
                         procs[i].ctx.rax = result_fd;
                         procs[i].state = State::Runnable;
                     } else if crate::net::tcp_connect_failed(slot) {
+                        // The syscall returns no FD on failure. Release its
+                        // hidden FD without taking NET while PROCS is held.
+                        syscall::defer_close_tcp_fd(&mut procs[i], result_fd, slot);
                         procs[i].ctx.rax = (-soso_abi::ECONNREFUSED) as u64;
                         procs[i].state = State::Runnable;
                     }

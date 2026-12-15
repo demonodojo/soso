@@ -42,6 +42,9 @@ fn main(args: &[String]) -> u8 {
     if cmd == "tcp-backlog-server" {
         return tcp_backlog_server();
     }
+    if cmd == "tcp-lock-regression" {
+        return tcp_lock_regression();
+    }
     // Modos de hijo (el propio init se re-spawnea para las pruebas).
     if cmd == "hijo" {
         println!("hijo: hola, me voy con código 7");
@@ -177,6 +180,51 @@ fn tcp_backlog_server() -> u8 {
     }
     let _ = sys::close(listener as u64);
     println!("NET5_EXTERNAL_OK");
+    0
+}
+
+/// Invoked by the QEMU sys shard only: .254 has no peer in its user network.
+/// Repeated timeouts exercise the scheduler's deferred NET cleanup while
+/// the SSH server continues to poll. A failed connect must not leak its FD.
+fn tcp_lock_regression() -> u8 {
+    let Ok((baseline, other)) = sys::pipe() else { return 1; };
+    let _ = sys::close(baseline);
+    let _ = sys::close(other);
+    let unreachable = sys::sock_addr(10, 0, 2, 254, 17427);
+    let mut timeouts = 0;
+    for round in 0..32 {
+        let rc = sys::tcp_connect(&unreachable, 20);
+        check!(rc == -abi::EAGAIN || rc == -abi::ECONNREFUSED,
+            "TCP failed connect round {round} (rc={rc})");
+        if rc == -abi::EAGAIN {
+            timeouts += 1;
+        }
+        let Ok((r, w)) = sys::pipe() else { return 1; };
+        check!(r == baseline, "failed connect releases descriptor round {round}");
+        let _ = sys::close(r);
+        let _ = sys::close(w);
+    }
+    check!(timeouts > 0, "TCP scheduler timeout path exercised");
+    // dup2 must close the overwritten listener outside PROCS. Reuse its
+    // port immediately, and verify that the replacement is a live pipe.
+    for round in 0..32 {
+        let listener = sys::tcp_listen(17427);
+        check!(listener >= 0, "TCP dup2 listen round {round} (rc={listener})");
+        let Ok((r, w)) = sys::pipe() else { return 1; };
+        check!(sys::dup2(r, listener as u64) == listener,
+            "TCP dup2 replaces listener round {round}");
+        let _ = sys::close(r);
+        let mut byte = [0u8; 1];
+        check!(sys::write(w, b"x") == 1
+            && sys::read_timeout(listener as u64, &mut byte, 1000) == 1
+            && byte == *b"x", "TCP dup2 replacement usable round {round}");
+        let _ = sys::close(listener as u64);
+        let _ = sys::close(w);
+        let again = sys::tcp_listen(17427);
+        check!(again >= 0, "TCP dup2 releases port round {round} (rc={again})");
+        let _ = sys::close(again as u64);
+    }
+    println!("TCP_LOCK_REGRESSION_OK");
     0
 }
 

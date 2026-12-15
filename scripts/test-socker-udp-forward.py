@@ -72,7 +72,7 @@ try:
         "ssh", "-T", "-i", str(TARGET / "soso_test_key"), "-p", str(ssh_port),
         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5", "soso@127.0.0.1",
-        "socker run --red propia --publicar-udp 18603:18504 udpentrada -- socker-prueba udp-escucha-propia 30",
+        "socker run --name udpentrada --red propia --publicar-udp 18603:18504 soso-minimal socker-prueba udp-escucha-propia 30",
     ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     time.sleep(2)
     if ssh_proc.poll() is not None:

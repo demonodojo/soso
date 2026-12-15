@@ -226,8 +226,9 @@ Run these commands **inside soso**:
 ```sh
 soso-pkg listar
 soso-pkg buscar
-socker run demo -- echo hola
-socker run --mem 64 --cpu 25 --disco 128 limitado -- echo hola
+socker run --name demo soso-minimal echo hola
+socker run --name limitado --mem 64 --cpu 25 --disco 128 soso-minimal echo hola
+socker start -a demo
 socker ls
 socker rm demo
 socker compose --ayuda

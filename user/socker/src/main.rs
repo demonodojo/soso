@@ -14,6 +14,8 @@ extern crate alloc;
 
 mod compose;
 mod registry;
+mod blob_cache;
+mod tar_extract;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -32,9 +34,11 @@ fn main(args: &[String]) -> u8 {
     };
     let resto: Vec<&str> = it.collect();
     let r = match cmd {
-        "ejecutar" | "run" => con_opciones_docker(&resto, ejecutar),
+        "run" => con_opciones_docker(&resto, ejecutar),
         "exec" => exec_cmd(&resto),
-        "crear" | "create" => con_opciones_docker(&resto, crear_cmd),
+        "create" => con_opciones_docker(&resto, crear_docker),
+        "crear" => con_opciones_docker(&resto, crear_cmd),
+        "start" => start_cmd(&resto),
         "ls" | "listar" => listar(),
         "ps" => ps_docker(&resto),
         "top" if resto.len() == 1 => ps_cmd(&resto),
@@ -80,22 +84,14 @@ fn con_opciones_docker(args: &[&str], orden: fn(&[&str]) -> Result<u8, String>) 
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
-        crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
-        -d lo deja en segundo plano con la salida en estado/log;
-        --mem/--cpu/--disco fijan los topes del contenedor (quedan en el manifiesto);
-        --disco limita lo que ocupa la capa de escritura: al llenarla, las\nescrituras dentro del contenedor reciben ENOSPC;
-        --ip da al contenedor su propia dirección IPv4 en la subred del host:
-        sus servidores escuchan en ella (dos contenedores pueden usar el
-        mismo puerto en IPs distintas) y otro contenedor lo alcanza por ella;
-        --red propia le da una subred virtual suya (10.x.y.z/30, puerta en el
-        kernel): la LAN no la ve, la salida va NATeada por la IP del host y
-        se entra por --publicar HOST:CONT (TCP) o --publicar-udp HOST:CONT;
-        --imagen pone capas de solo lectura (debajo de la raíz escribible);
-        sobre un contenedor existente, --imagen reemplaza sus capas
-        run --name NOMBRE IMAGEN [programa args...] crea siempre un contenedor nuevo
-        desde una referencia OCI local; no reutiliza un nombre existente.
-        Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+  run [-d] [--name NOMBRE] [--memory MEM] [-p HOST:CONT[/tcp|/udp]] [-v VOLUMEN:/ruta] [-e K=V] [-w DIR] IMAGEN [programa args...]
+        crea siempre un contenedor nuevo; nombre automático si no se da --name.
+        IMAGEN es una referencia OCI local, soso-minimal o scratch.
+        --cpu PCT y --disco MiB son extensiones nativas de Soso.
+        Red propia por defecto; no se reutilizan contenedores existentes.
+  create [--name NOMBRE] [opciones de run] IMAGEN [programa args...]
+  start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
+  crear [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
@@ -752,6 +748,9 @@ fn instalar_imagen_referenciada(referencia: &str, fuente: &str) -> Result<u8, St
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
+        ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
+        ["fetch-layers", resto @ ..] => registry::fetch_layers(resto),
+        ["check-layer", resto @ ..] => tar_extract::command(resto),
         ["instalar", fuente] => {
             if !es_dir(fuente) {
                 return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
@@ -1073,22 +1072,47 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     ejecutar_servicio(args, None)
 }
 
+fn crear_docker(args: &[&str]) -> Result<u8, String> {
+    ejecutar_impl(args, None, true)
+}
+
 fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>) -> Result<u8, String> {
+    ejecutar_impl(args, servicio, false)
+}
+
+fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, solo_crear: bool) -> Result<u8, String> {
     let mut o = opciones_impl(args, servicio.is_none())?;
-    let nuevo = o.nombre_docker.is_some();
-    let nombre = if let Some(nombre) = o.nombre_docker {
+    // El contrato público es IMAGE [COMMAND...], incluso sin --name.
+    // Compose conserva su entrada interna basada en el nombre del servicio.
+    let nuevo = servicio.is_none();
+    let automatico;
+    let nombre = if nuevo {
         let imagen = nombre_de(&o)?;
-        // Las referencias OCI no son rutas del host. El parser valida
-        // registro, repositorio, etiqueta y digest antes de resolver el almacén.
         core_::image_ref::ImageRef::parse(imagen)?;
         if o.base.is_some() || !o.imagen.is_empty() {
-            return Err("--name IMAGE no se mezcla con --base ni --imagen".into());
+            return Err("run: usa IMAGE en lugar de --base o --imagen".into());
         }
-        o.imagen.push(normalizar_imagen(imagen)?);
+        // Imágenes integradas de Soso para las pruebas y aplicaciones nativas.
+        match imagen {
+            "soso-minimal" => o.base = Some(Base::Minima),
+            "scratch" => o.base = Some(Base::Vacia),
+            _ => o.imagen.push(normalizar_imagen(imagen)?),
+        }
         if o.red.is_none() && o.ip.is_none() {
             o.red = Some(Red::Propia);
         }
-        nombre
+        if let Some(nombre) = o.nombre_docker {
+            nombre
+        } else {
+            // mkdir exclusivo en crear_topes resuelve cualquier carrera:
+            // nunca se abre un contenedor existente con un nombre generado.
+            let pid = sys::getpid();
+            automatico = (0..1024)
+                .map(|n| format!("socker-{pid}-{n}"))
+                .find(|n| !existe(&core_::dir(n)))
+                .ok_or("no hay nombre automático disponible")?;
+            automatico.as_str()
+        }
     } else {
         nombre_de(&o)?
     };
@@ -1216,14 +1240,93 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
         env.retain(|x| x.split('=').next() != Some(clave));
         env.push(e);
     }
-    // Contenedor marcado en el entorno, como `container=` en Linux.
-    let marca = format!("SOCKER={nombre}");
-    env.push(&marca);
-
-    let raiz = core_::raiz(nombre);
     let cwd_meta = cwd_imagen(&m.capas);
     let cwd = if o.cwd.is_empty() { cwd_meta.as_deref().unwrap_or("") } else { o.cwd };
-    let fds = if o.segundo_plano {
+    if nuevo {
+        // Persist exactly the effective argv, environment and working directory.
+        // This is host-side state, outside the writable container root.
+        if let Err(e) = guardar_arranque(nombre, &argv, &env, cwd) {
+            borrar_arbol(&core_::dir(nombre));
+            return Err(e);
+        }
+    }
+    if solo_crear {
+        println!("{nombre}");
+        return Ok(0);
+    }
+    lanzar_configurado(nombre, &m, &argv, &env, cwd, o.segundo_plano, servicio)
+}
+
+fn guardar_arranque(nombre: &str, argv: &[&str], env: &[&str], cwd: &str) -> Result<(), String> {
+    // NUL-delimited UTF-8 fields: preserve empty arguments, spaces and newlines
+    // without injecting keys into the line-based legacy manifest.
+    let count = argv.len().to_string();
+    let mut datos = Vec::new();
+    for campo in core::iter::once(cwd).chain(core::iter::once(count.as_str()))
+        .chain(argv.iter().copied()).chain(env.iter().copied())
+    {
+        if campo.contains('\0') || datos.len().saturating_add(campo.len()).saturating_add(1) > 1024 * 1024 {
+            return Err("configuración de arranque no representable".into());
+        }
+        datos.extend_from_slice(campo.as_bytes());
+        datos.push(0);
+    }
+    escribir(&format!("{}/inicio", core_::estado(nombre)), &datos)
+}
+
+fn start_cmd(args: &[&str]) -> Result<u8, String> {
+    let (nombre, attach) = match args {
+        [nombre] if !nombre.starts_with('-') => (*nombre, false),
+        ["-a" | "--attach", nombre] => (*nombre, true),
+        _ => return Err("uso: socker start [-a|--attach] NOMBRE".into()),
+    };
+    let m = cargar(nombre)?;
+    let ruta_lock = format!("{}/start.lock", core_::estado(nombre));
+    let fd = sys::open(&ruta_lock, abi::O_WRONLY | abi::O_CREAT);
+    if fd < 0 { return Err(format!("start: cerrojo: {}", errno_str(fd))); }
+    let resultado = (|| {
+        if sys::flock(fd as u64, abi::LOCK_EX | abi::LOCK_NB) < 0 || pid_vivo(nombre).is_some() {
+            return Err(format!("«{nombre}» ya está en marcha o arrancando"));
+        }
+        let ruta = format!("{}/inicio", core_::estado(nombre));
+        if existe(&ruta) {
+            let bytes = leer_limitado(&ruta, 1024 * 1024).ok_or("start: no se pudo leer la configuración")?;
+            if bytes.len() > 1024 * 1024 || bytes.last() != Some(&0) {
+                return Err("start: configuración de arranque inválida".into());
+            }
+            let texto = core::str::from_utf8(&bytes[..bytes.len()-1]).map_err(|_| "start: UTF-8 inválido")?;
+            let mut campos = texto.split('\0');
+            let cwd = campos.next().ok_or("start: falta cwd")?;
+            let count = campos.next().ok_or("start: falta argc")?.parse::<usize>()
+                .map_err(|_| "start: argc inválido")?;
+            let campos: Vec<&str> = campos.collect();
+            if count == 0 || count > campos.len() || campos[0].is_empty() {
+                return Err("start: argv inválido".into());
+            }
+            lanzar_configurado(nombre, &m, &campos[..count], &campos[count..], cwd, !attach, None)
+        } else {
+            // Existing containers predating the saved startup configuration.
+            let mut argv = alloc::vec![m.comando.as_str()];
+            argv.extend(m.args.iter().map(|s| s.as_str()));
+            let env: Vec<&str> = m.env.iter().map(|s| s.as_str()).collect();
+            let cwd = cwd_imagen(&m.capas).unwrap_or_default();
+            lanzar_configurado(nombre, &m, &argv, &env, &cwd, !attach, None)
+        }
+    })();
+    let _ = sys::close(fd as u64);
+    resultado
+}
+
+fn lanzar_configurado(
+    nombre: &str, m: &Manifiesto, argv: &[&str], env: &[&str], cwd: &str,
+    segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
+) -> Result<u8, String> {
+    let marca = format!("SOCKER={nombre}");
+    let mut env = env.to_vec();
+    env.retain(|e| !e.starts_with("SOCKER="));
+    env.push(&marca);
+    let raiz = core_::raiz(nombre);
+    let fds = if segundo_plano {
         let log = core_::fichero_log(nombre);
         let fd = sys::open(&log, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
         if fd < 0 {
@@ -1290,7 +1393,7 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
     }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],
-        &argv,
+        argv,
         &env,
         fds,
         cwd,
@@ -1312,13 +1415,13 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
     let registra_pid = pid_vivo(nombre).is_none();
     if registra_pid {
         if let Err(e) = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes()) {
-            if o.segundo_plano {
+            if segundo_plano {
                 let _ = sys::kill(-(pid as i64), abi::SIGKILL);
                 return Err(e);
             }
         }
     }
-    if o.segundo_plano {
+    if segundo_plano {
         println!("{pid}");
         return Ok(0);
     }

@@ -1581,13 +1581,17 @@ usa el ejemplo incluido en `/share/socker`.
 Cada contenedor tiene su propia raíz `/`. Su capa de escritura se guarda en
 `/var/contenedores/<nombre>/rootfs`. Al borrar el contenedor se eliminan
 esa capa y sus registros. Los volúmenes conservan sus datos y `/models`
-se comparte con el sistema. Las órdenes también admiten los nombres
-`run`, `create`, `ps`, `stop` y `rm`.
+se comparte con el sistema. La interfaz pública usa `run IMAGE [COMMAND...]`, `create`, `start`, `exec`,
+`ps`, `stop` y `rm`. `run` siempre crea un contenedor nuevo; `--name` es
+opcional. Para reutilizar un contenedor parado se usa `start`, sin recrear
+su raíz ni sus datos.
 
 ```text
-socker run demo -- echo hola        # crea «demo» si no existe y ejecuta echo dentro
-socker run demo                     # una sosh dentro del contenedor; «exit» para volver
-socker run -d servidor -- mi-prog   # en segundo plano; imprime el pid
+socker run --name demo soso-minimal echo hola # crea «demo» y ejecuta echo dentro
+socker run --name shell-demo soso-minimal    # una sosh dentro; «exit» para volver
+socker run -d --name servidor soso-minimal mi-prog # en segundo plano; imprime el pid
+socker create --name preparado soso-minimal echo hola
+socker start -a preparado                   # ejecuta el comando guardado
 socker exec servidor -- cat /etc/socker  # orden dentro de un contenedor activo
 socker ls                           # contenedores y si tienen algo en marcha
 socker logs servidor                # salida de un contenedor lanzado con -d
@@ -1596,24 +1600,24 @@ socker ps [demo]                    # procesos: todos (sin nombre) o solo los de
 socker parar servidor               # SIGTERM al grupo (con --forzar, SIGKILL)
 socker borrar demo                  # se niega si hay algo en marcha, salvo --forzar
 socker imagen instalar /tmp/mi-img  # publica la imagen en /var/imagenes/mi-img
-socker run --imagen mi-img demo -- echo hola  # con capa compartida de solo lectura
+socker run --name demo-img mi-img echo hola # con capa compartida de solo lectura
 ```
 
-Opciones de `run`/`crear`: `--base minima` (por defecto: la shell y las
-coreutils copiadas de `/bin`) o `--base vacia` (árbol vacío, para llenarlo
-desde fuera copiando a `/var/contenedores/<nombre>/rootfs`); `--env CLAVE=VALOR`
-(repetible) y `--cwd DIR`. Dentro, `SOCKER=<nombre>` está en el entorno y
+Imágenes integradas de `run`/`create`: `soso-minimal` (la shell y las
+coreutils copiadas de `/bin`) o `scratch` (árbol vacío, para llenarlo
+tras `create` copiando a `/var/contenedores/<nombre>/rootfs`); se admite
+`--env CLAVE=VALOR` (repetible) y `--workdir DIR`. `start` usa los
+argumentos, entorno y directorio guardados al crear el contenedor. Dentro, `SOCKER=<nombre>` está en el entorno y
 `/etc/socker` dice el nombre.
 
 Imágenes (C2): `socker imagen instalar <árbol>` copia ese directorio a
-`/var/imagenes/<nombre>` y `socker run --imagen <capa>` (repetible) pone ese
+`/var/imagenes/<nombre>` y `socker run <imagen>` pone ese
 árbol **debajo** de la raíz escribible del contenedor «en solo lectura». La
 imagen se comparte entre contenedores sin copiarla: lo que se escribe dentro
 aterriza en la capa de escritura de cada contenedor (la primera escritura
 sobre un fichero de la imagen hace una copia al escribir), y borrar un
 fichero de la imagen solo lo oculta dentro de ese contenedor, sin tocar la
-imagen. Con `--imagen`, la capa de escritura nace vacía salvo que se pase
-además `--base`. `socker borrar` borra solo la capa de escritura, nunca la
+imagen. Con una imagen local, la capa de escritura nace vacía. `socker borrar` borra solo la capa de escritura, nunca la
 imagen compartida.
 
 Construcción con `Sockerfile`:
@@ -1621,7 +1625,7 @@ Construcción con `Sockerfile`:
 ```text
 socker build -t mi-app .                 # lee ./Sockerfile y publica /var/imagenes/mi-app
 socker build -f contenedor.socker -t mi-app ./fuentes
-socker run --imagen mi-app app           # usa CMD si no se indica un programa
+socker run --name app mi-app            # usa CMD si no se indica un programa
 ```
 
 El dialecto de soso acepta `FROM`, `COPY`, `RUN`, `ENV`, `WORKDIR` y `CMD`,
@@ -1636,8 +1640,9 @@ Volúmenes persistentes gestionados por socker (C11):
 
 ```text
 socker volumen crear datos
-socker crear --volumen datos:/datos mi-contenedor
-socker ejecutar mi-contenedor -- programa /datos/archivo
+socker create --name mi-contenedor -v datos:/datos soso-minimal programa /datos/archivo
+socker start -a mi-contenedor
+socker rm mi-contenedor
 socker volumen ls
 socker volumen borrar datos
 ```
@@ -1665,7 +1670,8 @@ socker compose up -d
 socker compose ps
 socker compose logs servidor
 socker exec demo-servidor socker-prueba resuelve servidor
-socker run demo-registro -- cat /datos/direcciones
+socker run --name lector-demo -v demo-datos:/datos soso-minimal cat /datos/direcciones
+socker rm lector-demo
 socker compose down
 ```
 
@@ -1817,9 +1823,9 @@ en la subred del host (p. ej. `--ip 10.0.2.16` en QEMU). Sus servidores
 escuchan en ella aunque pidan `0.0.0.0`, así que **dos contenedores pueden
 usar el mismo puerto hacia fuera a la vez** si tienen IPs distintas, y
 otro contenedor (o el host) los alcanza por esa dirección. Dentro,
-`netinfo` enseña la IP propia. Queda en el manifiesto (`ip=`) y se puede
-cambiar en un `run` posterior. La configuración de red predeterminada
-comparte la IP del sistema.
+`netinfo` enseña la IP propia. Queda en el manifiesto (`ip=`) y se
+conserva al usar `start`. La configuración de red predeterminada de
+`run` y `create` es `--red propia`; `--red compartida` usa la IP del sistema.
 
 Los contenedores con `--ip` o `--red propia` se pueden alcanzar por su
 nombre desde soso. Por ejemplo, después de lanzar `servidor`, puedes conectar
@@ -1835,11 +1841,11 @@ puertos TCP o UDP que necesites. Este ejemplo publica el puerto TCP 8080 del
 contenedor como 8081 en la dirección del sistema.
 
 ```sh
-socker run -d --red propia --publicar 8081:8080 servidor -- mi-prog
+socker run -d --name servidor --red propia -p 8081:8080 soso-minimal mi-prog
 ```
 
 Puedes repetir `--publicar` con puertos distintos en ambos extremos. La
-configuración se guarda para los siguientes `socker run servidor`.
+configuración se guarda para los siguientes `socker start servidor`.
 Para UDP, usa `--publicar-udp HOST:CONT`; el proceso debe ligar el puerto
 interno indicado. Las respuestas vuelven al último cliente que haya mandado
 un datagrama a esa publicación.
@@ -1851,8 +1857,7 @@ escritura** del contenedor (la imagen de solo lectura no cuenta). Al
 llenarla, las escrituras dentro del contenedor reciben `ENOSPC` («sin
 eespacio») en vez de seguir creciendo, y el sistema sigue vivo. Sin
 `--disco` no hay límite, como en el host. Queda en el manifiesto
-(`disco_mib=`) y se puede cambiar en un `run` posterior sobre el contenedor
-existente.
+(`disco_mib=`) y se conserva al arrancar de nuevo el contenedor.
 
 Vista de PIDs: dentro del contenedor, el primer proceso es el **PID 1** y
 sus hijos reciben 2, 3, … (`ps` y `getpid` muestran esos números). Un `kill`
@@ -1863,7 +1868,7 @@ otra orden en primer plano mientras el contenedor sigue en segundo plano,
 `socker parar` sigue actuando sobre el grupo en segundo plano.
 
 Un programa que no esté **dentro** del contenedor no se encuentra aunque exista
-en el sistema: `socker run demo -- soso-llm` dice «no existe dentro de» y sale
+en el sistema: `socker run soso-minimal soso-llm` dice «no existe dentro de» y sale
 con 127. Los errores del propio `socker` salen con **125**; el resto de códigos
 son los del programa de dentro.
 
