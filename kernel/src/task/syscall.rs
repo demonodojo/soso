@@ -5196,7 +5196,17 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
     // bucle ocioso, eso dejaba la red muerta (eco y SSH nuevos sin respuesta) y
     // el `init test` congelado justo después de «SYS_DUP2», con la cola TX del
     // SSH a medio drenar — parecía una avería de virtio y era un interbloqueo.
-    let stat = with_fd(fd, |slot| {
+    let stat = if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            let (ino, st, _) = lease.metadata(owner, credentials)?;
+            Ok(abi::Stat {
+                ino, size: st.size.get(), mtime: st.mtime.get(),
+                file_type: st.file_type, _pad: [0; 7],
+            })
+        })?
+    } else { with_fd(fd, |slot| {
         let stat = match slot {
             Fd::File { inode, .. } => {
                 let data = alloc::vec![0u8; super::fcache::largo(*inode).unwrap_or(0)];
@@ -5239,7 +5249,7 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
             _ => return Err(-abi::EBADF),
         };
         Ok(stat)
-    })?;
+    })? };
     let bytes = unsafe {
         core::slice::from_raw_parts(
             (&stat as *const abi::Stat).cast::<u8>(),
