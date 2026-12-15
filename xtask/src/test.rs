@@ -2529,6 +2529,23 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 || !manifest.contains("schemaVersion") || !manifest.contains("manifests") {
                 return Err(format!("native OCI manifest inspection failed: {manifest}"))
             }
+            let provenance: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("alpine-l12/socker-oci-provenance.json"))
+                    .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let digest = provenance["layer_digests"][0].as_str().ok_or("missing layer digest")?;
+            let size = provenance["layer_sizes"][0].as_u64().ok_or("missing layer size")?;
+            if !digest.starts_with("sha256:") || digest.len()!=71
+                || !digest[7..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err("invalid layer provenance digest".into());
+            }
+            let blob=ssh_guion(key,ssh_port,&format!(
+                "socker image fetch-blob alpine:3.22 {digest} {size} && echo OCI7_BLOB_OK\nsocker image fetch-blob alpine:3.22 {digest} {size} && echo OCI7_CACHE_HIT\nsocker image fetch-blob alpine:3.22 {digest} {} || echo OCI7_BAD_SIZE_REJECT\nexit\n",size+1),
+                Duration::from_secs(300))?;
+            for marker in ["OCI7_BLOB_OK","OCI7_CACHE_HIT","OCI7_BAD_SIZE_REJECT"] {
+                if !blob.lines().any(|line|line.trim()==marker){
+                    return Err(format!("native blob cache missing {marker}: {blob}"))
+                }
+            }
             let mut c=Command::new("scp");
             c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
                 .arg("soso@localhost:/tmp/");
@@ -4203,6 +4220,16 @@ exit
 fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
     let texto = ssh_guion(key, ssh_port, r#"socker manifest inspect ../escape || echo OCI6_INVALID_REF_REJECT
 socker manifest inspect || echo OCI6_MISSING_REF_REJECT
+socker image fetch-blob alpine ../escape 0 || echo OCI7_BAD_DIGEST_REJECT
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 536870913 || echo OCI7_OVERSIZE_REJECT
+mkdir /var/imagenes
+mkdir /var/imagenes/.blob-cache
+mkdir /var/imagenes/.blob-cache/sha256
+mkdir /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 && echo OCI7_EMPTY_HIT
+echo corrupt > /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/00000000
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 || echo OCI7_CORRUPT_REJECT
+rm -r /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 mkdir /tmp/oci2
 mkdir /tmp/oci2/tree
 mkdir /tmp/oci2/tree/rootfs
@@ -4245,6 +4272,7 @@ rm -r /tmp/oci2
 exit
 "#, Duration::from_secs(180))?;
     for marker in ["OCI6_INVALID_REF_REJECT", "OCI6_MISSING_REF_REJECT",
+                   "OCI7_BAD_DIGEST_REJECT", "OCI7_OVERSIZE_REJECT", "OCI7_EMPTY_HIT", "OCI7_CORRUPT_REJECT",
                    "OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
                    "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
                    "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
