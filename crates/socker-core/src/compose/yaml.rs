@@ -395,7 +395,7 @@ fn interpolar(texto: &str, vars: &Variables) -> Result<String, String> {
 
 /// Apply one service env_file in order; do not include values in errors.
 pub(super) fn env_file(
-    texto: &str, proyecto: &Variables, salida: &mut Variables,
+    texto: &str, proyecto: &Variables, salida: &mut Variables, raw: bool,
 ) -> Result<(), String> {
     if texto.len() > 1024 * 1024 {
         return Err("env_file demasiado grande".into());
@@ -403,7 +403,7 @@ pub(super) fn env_file(
     for (i, linea) in texto.trim_start_matches('\u{feff}').lines().enumerate() {
         let n = i + 1;
         let error = || format!("env_file línea {n}: asignación no válida o no soportada");
-        let linea = linea.trim();
+        let linea = if raw { linea.trim_start() } else { linea.trim() };
         if linea.is_empty() || linea.starts_with('#') {
             continue;
         }
@@ -412,6 +412,13 @@ pub(super) fn env_file(
         let k = k.trim();
         if !clave(k) || k == "SOCKER" {
             return Err(error());
+        }
+        if raw {
+            if v.contains(['\n', '\r', '\0']) {
+                return Err(error());
+            }
+            poner_variable(salida, k, v.into());
+            continue;
         }
         let v = v.trim_start();
         let fin = separador(v, '#').map_err(|_| error())?.unwrap_or(v.len());
