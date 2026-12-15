@@ -5,7 +5,7 @@ mod supervisor;
 use core_::compose::{Proyecto, Servicio};
 use supervisor::{cancelar, estado_salud};
 
-const AYUDA: &str = "uso: socker compose [-f compose.yaml] [-p proyecto] ORDEN
+const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] ORDEN
   config                 valida el proyecto y muestra el orden de arranque
   build                  construye las imágenes que falten
   up [-d]                crea recursos y arranca los servicios en segundo plano
@@ -16,7 +16,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml] [-p proyecto] ORDEN
   down                   detiene y borra sus contenedores, conserva imágenes y volúmenes";
 
 pub fn orden(args: &[&str]) -> Result<u8, String> {
-    let mut archivo = None;
+    let mut archivos = Vec::new();
     let mut nombre = None;
     let mut posicion = Vec::new();
     let mut detach = false;
@@ -27,9 +27,10 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 println!("{AYUDA}");
                 return Ok(0);
             }
-            "-f" | "--file" if archivo.is_none() => {
-                archivo = Some(it.next().ok_or("falta la ruta de -f")?)
+            "-f" | "--file" => {
+                archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
+            a if a.starts_with("--file=") => archivos.push(&a["--file=".len()..]),
             "-p" | "--project-name" if nombre.is_none() => {
                 nombre = Some(it.next().ok_or("falta el nombre de -p")?)
             }
@@ -47,13 +48,24 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     if detach && accion != "up" {
         return Err("-d sólo se admite con up".into());
     }
-    let ruta = match archivo {
-        Some(archivo) => ruta_absoluta(archivo)?,
-        None => buscar_compose()?,
-    };
-    if ruta.contains(['\n', '\r', '\0']) {
+    let mut rutas = Vec::new();
+    if archivos.is_empty() {
+        rutas.push(buscar_compose()?);
+    } else {
+        for archivo in archivos {
+            if archivo.is_empty() || archivo == "-" {
+                return Err("-f requiere un archivo; stdin aún no soportado".into());
+            }
+            rutas.push(ruta_absoluta(archivo)?);
+        }
+    }
+    if rutas.iter().any(|ruta| ruta.contains(['\n', '\r', '\0', '\t'])) {
         return Err("ruta del proyecto no válida".into());
     }
+    // Preserve the v1 ownership marker for a single file; ordered multi-file
+    // projects use a tab-delimited identity with no ambiguous path characters.
+    let identidad = rutas.join("\t");
+    let ruta = &rutas[0];
     let padre = ruta.rsplit_once('/').unwrap().0;
     let dir = if padre.is_empty() { "/" } else { padre };
     let base = dir
@@ -61,8 +73,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("socker");
-    let bytes = leer(&ruta).ok_or_else(|| format!("no se pudo leer {ruta}"))?;
-    let texto = core::str::from_utf8(&bytes).map_err(|_| "el YAML debe ser UTF-8")?;
+    let mut documentos = Vec::new();
+    for ruta in &rutas {
+        let bytes = leer(ruta).ok_or_else(|| format!("no se pudo leer {ruta}"))?;
+        let texto = String::from_utf8(bytes).map_err(|_| format!("{ruta}: el YAML debe ser UTF-8"))?;
+        documentos.push(texto);
+    }
+    let textos: Vec<&str> = documentos.iter().map(String::as_str).collect();
     let dotenv_ruta = format!("{dir}/.env");
     let dotenv = if existe(&dotenv_ruta) {
         leer(&dotenv_ruta).ok_or_else(|| format!("no se pudo leer {dotenv_ruta}"))?
@@ -81,11 +98,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     }
     let entorno =
         core::str::from_utf8(&entorno[..n as usize]).map_err(|_| "entorno no es UTF-8")?;
-    let p = core_::compose::parsear_con_entorno(texto, base, nombre, dotenv, entorno)
+    let p = core_::compose::parsear_archivos(&textos, base, nombre, dotenv, entorno)
         .map_err(|e| format!("{ruta}: {e}"))?;
     let app = Aplicacion {
         proyecto: &p,
-        ruta: &ruta,
+        rutas: &rutas,
+        identidad: &identidad,
+        entorno,
         dir,
     };
     match accion {
@@ -135,7 +154,9 @@ fn buscar_compose() -> Result<String, String> {
 
 struct Aplicacion<'a> {
     proyecto: &'a Proyecto,
-    ruta: &'a str,
+    rutas: &'a [String],
+    identidad: &'a str,
+    entorno: &'a str,
     dir: &'a str,
 }
 
@@ -190,7 +211,7 @@ impl Aplicacion<'_> {
     fn propietario(&self, s: &Servicio) -> String {
         format!(
             "SOCKER-COMPOSE v1\n{}\n{}\n{}\n",
-            self.ruta, self.proyecto.nombre, s.nombre
+            self.identidad, self.proyecto.nombre, s.nombre
         )
     }
 
