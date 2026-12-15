@@ -349,6 +349,14 @@ fn disco() -> u8 {
         return 1;
     }
     let fd = fd as u64;
+    // The guest configures 1 MiB. Positioned growth must observe that limit
+    // just like sequential writes, even when other CPUs use PROCS.
+    let growth = sys::raw4(abi::SYS_FTRUNCATE, fd, 2 * 1024 * 1024, 0, 0);
+    if growth != -abi::ENOSPC {
+        println!("DISCO_FALLO ftruncate={growth}");
+        let _ = sys::close(fd);
+        return 1;
+    }
     let ceros = [0u8; BLOQUE];
     let mut escrito: u64 = 0;
     let fallo: Option<i64> = loop {
