@@ -1327,9 +1327,18 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
         println!("SEC_RED_FALLO bind={r}");
         return 1;
     }
-    let r = bind(info.addr);
-    if r < 0 { println!("SEC_RED_FALLO own={r}"); return 1; }
-    let _ = sys::close(r as u64);
+    // Both an explicit bind and wildcard bind in an assigned-IP container
+    // must use that exact NIC endpoint (TCP_ADDRS queries actual UDP binding).
+    for requested in [info.addr, [0; 4]] {
+        let r = bind(requested);
+        if r < 0 { println!("SEC_RED_FALLO own={r}"); return 1; }
+        let mut endpoints = [abi::SockAddr::default(); 2];
+        if sys::raw4(abi::SYS_TCP_ADDRS, r as u64, endpoints.as_mut_ptr() as u64, 0, 0) != 0
+            || endpoints[0].addr != info.addr || endpoints[0].port == 0
+            || sys::close(r as u64) < 0 {
+            println!("SEC_UDP_ENDPOINT_FAILED"); return 1;
+        }
+    }
     // Exhaust descriptors without consuming network slots; a failed listen
     // must release its port so it can be bound again after freeing one fd.
     let fd = sys::open("/etc/socker", abi::O_RDONLY);
