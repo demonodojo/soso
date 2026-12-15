@@ -4203,6 +4203,10 @@ echo 'base=vacia' >> /tmp/oci2/tree/socker-image.txt
 echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
 echo 'arg=OCI2_TAG_ONE' >> /tmp/oci2/tree/socker-image.txt
 socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree && echo OCI2_INSTALL1
+echo 'SOCKER v1' > /tmp/oci2/tree/socker-image.txt
+echo 'nombre=oci2' >> /tmp/oci2/tree/socker-image.txt
+echo 'base=vacia' >> /tmp/oci2/tree/socker-image.txt
+echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
 echo 'arg=OCI2_TAG_TWO' >> /tmp/oci2/tree/socker-image.txt
 socker image install localhost:5000/team/oci2:v2 /tmp/oci2/tree && echo OCI2_INSTALL2
 socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree || echo OCI2_DUP_REJECT
