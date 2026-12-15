@@ -72,6 +72,10 @@ fn main(args: &[String]) -> u8 {
             0
         }
         "seguridad-syscalls" => seguridad_syscalls(),
+        "seguridad-cap-drop" => seguridad_cap_drop(),
+        "seguridad-cap-drop-child" => {
+            if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM { 7 } else { 1 }
+        },
         "seguridad-cap-hijo" => {
             for nr in [abi::SYS_HALT, abi::SYS_DISK_READ, abi::SYS_DISK_WRITE, abi::SYS_NETCFG, abi::SYS_UPD_WRITE, abi::SYS_LOG_READ, abi::SYS_GPU_INFO] {
                 if sys::raw4(nr, 0, 0, 0, 0) != -abi::EPERM { return 1; }
@@ -85,7 +89,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-red" => seguridad_red(args.get(1)),
         "seguridad-cuota" => seguridad_cuota(),
         "seguridad-dispositivos" => seguridad_dispositivos(),
-        "seguridad-fuzz" => seguridad_fuzz(),
+        "seguridad-fuzz" => seguridad_fuzz(args.get(1)),
         "seguridad-integral-a" => seguridad_integral_a(),
         "seguridad-integral-b" => seguridad_integral_b(args.get(1)),
         "seguridad-log-hijo" => {
@@ -1004,6 +1008,22 @@ fn nieto() -> u8 {
 
 /// Run only in the disposable QEMU guest. Authorization must precede argument
 /// validation and any device action. A failing regression cannot touch a real host.
+fn seguridad_cap_drop() -> u8 {
+    // Disposable host guest only: this child attenuates itself, never its shell.
+    let log = || sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0);
+    let drop = |mask| sys::raw4(abi::SYS_CAP_DROP, mask, 0, 0, 0);
+    if log() != 0 || drop(1 << 63) != -abi::EINVAL || log() != 0
+        || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM
+        || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM { return 1; }
+    let argv = ["/bin/socker-prueba", "seguridad-cap-drop-child"];
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[],
+        [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if pid <= 0 || !matches!(sys::waitpid(pid as i64, 0),
+        Ok(Some((child, abi::WAIT_EXIT, 7))) if child as u64 == pid as u64) { return 1; }
+    println!("SEC_CAP_DROP_OK");
+    0
+}
+
 fn seguridad_syscalls() -> u8 {
     let denied = [
         abi::SYS_HALT,
@@ -1089,6 +1109,16 @@ fn seguridad_raiz() -> u8 {
     if rc != -abi::EPERM {
         println!("SEC_RAIZ_FALLO presupuesto={rc}");
         return 1;
+    }
+    // A byte-aligned ABI buffer is valid; reject its invalid nested pointer
+    // without misaligned typed access or creating a task.
+    let mut storage = [0u64; core::mem::size_of::<abi::SpawnIo>() / 8 + 1];
+    let ptr = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) };
+    let malformed = abi::SpawnIo { path_ptr: 1, path_len: 1, ..Default::default() };
+    unsafe { core::ptr::write_unaligned(ptr.cast::<abi::SpawnIo>(), malformed); }
+    let rc = sys::raw4(abi::SYS_SPAWN_IO, ptr as u64, 0, 0, 0);
+    if rc != -abi::EFAULT {
+        println!("SEC_RAIZ_FALLO abi_buffer={rc}"); return 1;
     }
     // Ordinary descendants inherit the existing security identity.
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "");
@@ -1179,6 +1209,18 @@ fn seguridad_enlaces() -> u8 {
     let n = sys::read(fd as u64, &mut buf);
     let _ = sys::close(fd as u64);
     if n != 2 || &buf != b"ok" { return 1; }
+    // The exclusive admission must reserve the name even before close.
+    let flags = abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL;
+    let first = sys::open("/tmp/sec-exclusive", flags);
+    if first < 0 { return 1; }
+    if sys::open("/tmp/sec-exclusive", flags) != -abi::EEXIST
+        || sys::write_all(first as u64, b"winner").is_err()
+        || sys::close(first as u64) < 0 { return 1; }
+    let fd = sys::open("/tmp/sec-exclusive", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut winner = [0u8; 6];
+    if sys::read(fd as u64, &mut winner) != 6 || &winner != b"winner"
+        || sys::close(fd as u64) < 0 { return 1; }
     println!("SEC_LINK_OK");
     0
 }
@@ -1209,6 +1251,25 @@ fn seguridad_procesos() -> u8 {
     if r != -abi::ESRCH { return 1; }
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) { return 1; }
+    // The per-container budget must be reusable even when unread data is discarded.
+    for _ in 0..2 {
+        let mut pipes = alloc::vec::Vec::new();
+        for _ in 0..64 {
+            let pair = sys::raw4(abi::SYS_PIPE, 0, 0, 0, 0);
+            if pair < 0 { println!("SEC_PIPE_ADMISSION_FAILED {pair}"); return 1; }
+            let r = pair as u64 & 0xffff_ffff;
+            let w = (pair as u64) >> 32;
+            if sys::write_all(w, b"unread").is_err() { return 1; }
+            pipes.push((r, w));
+        }
+        let extra = sys::raw4(abi::SYS_PIPE, 0, 0, 0, 0);
+        if extra != -abi::ENOSPC {
+            println!("SEC_PIPE_LIMIT_FAILED {extra}"); return 1;
+        }
+        for (r, w) in pipes {
+            if sys::close(r) < 0 || sys::close(w) < 0 { return 1; }
+        }
+    }
     println!("SEC_PROC_OK");
     0
 }
@@ -1242,6 +1303,12 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let Some(foreign) = arg.and_then(|s| parse_ipv4(s)) else { return 1; };
     let mut info = abi::NetInfo::default();
     if sys::netinfo(&mut info) < 0 || info.addr == foreign { return 1; }
+    let ping = |addr: [u8; 4]| sys::raw4(abi::SYS_PING, u32::from_be_bytes(addr) as u64, 1, 0, 0);
+    if ping([127, 0, 0, 1]) != 0 || ping(info.addr) != 0
+        || ping(foreign) != -abi::EPERM || ping([192, 0, 2, 1]) != -abi::EPERM
+        || ping([0; 4]) != -abi::EINVAL {
+        println!("SEC_ICMP_POLICY_FAILED"); return 1;
+    }
     let bind = |addr| {
         let local = abi::SockAddr { addr, port: 0, _pad: 0 };
         sys::raw4(abi::SYS_UDP_BIND, &local as *const _ as u64, 0, 0, 0)
@@ -1283,6 +1350,37 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let _ = sys::close(listener as u64);
     for copy in copies { let _ = sys::close(copy); }
     let _ = sys::close(fd as u64);
+    // UDP admission is per container and released by close.
+    for _ in 0..2 {
+        let mut udp = alloc::vec::Vec::new();
+        for _ in 0..8 {
+            let fd = bind([127, 0, 0, 1]);
+            if fd < 0 { println!("SEC_UDP_ADMISSION_FAILED {fd}"); return 1; }
+            udp.push(fd as u64);
+        }
+        if bind([127, 0, 0, 1]) != -abi::EMFILE { return 1; }
+        for fd in udp { if sys::close(fd) < 0 { return 1; } }
+    }
+    // Local datagrams are intentionally lossy beyond the byte budget.
+    let destination = abi::SockAddr { addr: [127, 0, 0, 1], port: 18520, _pad: 0 };
+    let receiver = sys::raw4(abi::SYS_UDP_BIND, &destination as *const _ as u64, 0, 0, 0);
+    let sender = bind([127, 0, 0, 1]);
+    if receiver < 0 || sender < 0 { return 1; }
+    let payload = alloc::vec![0x5au8; 60_000];
+    for _ in 0..5 {
+        let n = sys::raw4(abi::SYS_UDP_SEND_TO, sender as u64, payload.as_ptr() as u64,
+            payload.len() as u64, &destination as *const _ as u64);
+        if n != payload.len() as i64 { return 1; }
+    }
+    let mut buffer = alloc::vec![0u8; payload.len()];
+    let mut io = abi::UdpRecv::default();
+    let mut receive = || sys::raw4(abi::SYS_UDP_RECV_FROM, receiver as u64,
+        buffer.as_mut_ptr() as u64, buffer.len() as u64, &mut io as *mut _ as u64);
+    for _ in 0..4 {
+        if receive() != payload.len() as i64 { return 1; }
+    }
+    if receive() != -abi::EAGAIN { println!("SEC_UDP_BYTE_LIMIT_FAILED"); return 1; }
+    if sys::close(sender as u64) < 0 || sys::close(receiver as u64) < 0 { return 1; }
     println!("SEC_RED_OK");
     0
 }
@@ -1295,6 +1393,23 @@ fn seguridad_cuota() -> u8 {
         println!("SEC_CUOTA_FALLO pid={pid}");
         return 1;
     }
+    // A huge offset or length must not trigger an uncharged kernel allocation.
+    let fd = sys::open("/tmp/sec-buffer-bound", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let data = b"ok";
+    if sys::write_all(fd, data).is_err() { return 1; }
+    let huge = 1u64 << 40;
+    if sys::raw4(abi::SYS_FTRUNCATE, fd, huge, 0, 0) != -abi::ENOMEM
+        || sys::raw4(abi::SYS_PWRITE, fd, data.as_ptr() as u64, 2, huge) != -abi::ENOMEM
+        || sys::raw4(abi::SYS_SEEK, fd, huge, abi::SEEK_SET, 0) != huge as i64 {
+        println!("SEC_BUFFER_LIMIT_FAILED"); return 1;
+    }
+    let mut bytes = [0u8; 2];
+    if sys::read(fd, &mut bytes) != 0
+        || sys::raw4(abi::SYS_SEEK, fd, 0, abi::SEEK_SET, 0) != 0
+        || sys::read(fd, &mut bytes) != 2 || &bytes != data
+        || sys::close(fd) < 0 { return 1; }
     println!("SEC_CUOTA_OK");
     0
 }
@@ -1312,14 +1427,22 @@ fn seguridad_dispositivos() -> u8 {
     0
 }
 
-fn seguridad_fuzz() -> u8 {
+fn seguridad_fuzz(arg: Option<&String>) -> u8 {
     // Reproducible, bounded adversarial smoke test. Never run against a
     // real host; this guest is disposable and must be confined.
     if sys::getpid() != 1 { return 1; }
-    let mut state = 0x4d595df4d0f33173u64;
+    let seed = match arg {
+        None => 0x4d595df4d0f33173u64,
+        Some(s) => match u64::from_str_radix(s, 16) {
+            Ok(v) if v != 0 => v,
+            _ => return 1,
+        },
+    };
+    println!("SEC_FUZZ_SEED_START {seed:016x}");
+    let mut state = seed;
     let fd = sys::open("/tmp/sec-fuzz-local", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
     if fd < 0 { return 1; }
-    let _ = sys::close(fd as u64);
+    if sys::write_all(fd as u64, b"sec").is_err() || sys::close(fd as u64) < 0 { return 1; }
     for case in 0..128 {
         state ^= state << 13;
         state ^= state >> 7;
@@ -1330,8 +1453,20 @@ fn seguridad_fuzz() -> u8 {
             return 1;
         }
         let invalid = u64::MAX - (state & 4095);
-        if sys::raw4(abi::SYS_OPEN, invalid, 16, abi::O_RDONLY, 0) >= 0 {
-            println!("SEC_FUZZ_FALLO pointer case={case}");
+        let rc = sys::raw4(abi::SYS_OPEN, invalid, 16, abi::O_RDONLY, 0);
+        if rc != -abi::EFAULT {
+            println!("SEC_FUZZ_FALLO pointer seed={seed:016x} case={case} rc={rc}");
+            return 1;
+        }
+        let malformed = [0xffu8, (state & 0x7f) as u8];
+        let rc = sys::raw4(abi::SYS_OPEN, malformed.as_ptr() as u64, 2, abi::O_RDONLY, 0);
+        if rc != -abi::EINVAL {
+            println!("SEC_FUZZ_FALLO utf8 seed={seed:016x} case={case} rc={rc}");
+            return 1;
+        }
+        let rc = sys::raw4(abi::SYS_OPEN, malformed.as_ptr() as u64, 4097 + (state & 4095), abi::O_RDONLY, 0);
+        if rc != -abi::ENAMETOOLONG {
+            println!("SEC_FUZZ_FALLO length seed={seed:016x} case={case} rc={rc}");
             return 1;
         }
         let mut prefix = String::from("/");
@@ -1340,8 +1475,17 @@ fn seguridad_fuzz() -> u8 {
         }
         let own = alloc::format!("{prefix}tmp/sec-fuzz-local");
         let fd = sys::open(&own, abi::O_RDONLY);
-        if fd < 0 { println!("SEC_FUZZ_FALLO local case={case}"); return 1; }
-        let _ = sys::close(fd as u64);
+        if fd < 0 { println!("SEC_FUZZ_FALLO local seed={seed:016x} case={case} rc={fd}"); return 1; }
+        let mut bytes = [0u8; 3];
+        let n = sys::read(fd as u64, &mut bytes);
+        let close = sys::close(fd as u64);
+        if n != 3 || &bytes != b"sec" || close < 0 {
+            println!("SEC_FUZZ_FALLO content seed={seed:016x} case={case}"); return 1;
+        }
+        let rc = sys::raw4(abi::SYS_STAT, own.as_ptr() as u64, own.len() as u64, invalid, 0);
+        if rc != -abi::EFAULT {
+            println!("SEC_FUZZ_FALLO copyout seed={seed:016x} case={case} rc={rc}"); return 1;
+        }
         let forbidden = alloc::format!("{prefix}etc/soso-release");
         let fd = sys::open(&forbidden, abi::O_RDONLY);
         if fd >= 0 {
@@ -1350,6 +1494,16 @@ fn seguridad_fuzz() -> u8 {
             return 1;
         }
     }
+    // Timed-out waits must not remain eligible for a later wake.
+    let words = [0u32; 32];
+    for word in &words {
+        let addr = word as *const u32 as u64;
+        if sys::raw4(abi::SYS_FUTEX, abi::FUTEX_WAIT, addr, 0, 1) != -abi::ETIMEDOUT
+            || sys::raw4(abi::SYS_FUTEX, abi::FUTEX_WAKE, addr, 0, 1) != 0 {
+            println!("SEC_FUTEX_TIMEOUT_FAILED"); return 1;
+        }
+    }
+    println!("SEC_FUZZ_SEED_OK {seed:016x} cases=128");
     println!("SEC_FUZZ_OK");
     0
 }
@@ -1399,6 +1553,8 @@ fn seguridad_integral_b(arg: Option<&String>) -> u8 {
 fn v12_read() -> u8 {
     let path = "/@v12/probe";
     if sys::open("/@v12/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/@v12/created", abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL) != -abi::EROFS
+        || sys::open(path, abi::O_RDWR) != -abi::EROFS
         || sys::open(path, abi::O_WRONLY) != -abi::EROFS
         || sys::open("/@v12/../probe", abi::O_RDONLY) >= 0 { return 1; }
     let fd = sys::open(path, abi::O_RDONLY);
@@ -1476,6 +1632,72 @@ fn v12_append() -> u8 {
     if fd < 0 { return 1; }
     let n = sys::read(fd as u64, &mut data);
     if sys::close(fd as u64) < 0 || n != 18 || &data[..18] != b"v12 probe appended" { return 1; }
+    // Exclusive create is admitted only by the explicit write fixture.
+    let create = append | abi::O_CREAT | abi::O_EXCL;
+    let existing = sys::open(path, create);
+    let private = sys::open("/@v12/private", create);
+    if existing != -abi::EEXIST || private != -abi::EEXIST {
+        println!("V12_CREATE_COLLISION_FAILED {existing} {private}"); return 1;
+    }
+    // Fill only the process FD table using legacy descriptors. The new
+    // file must not be published when the FD cannot be admitted.
+    // /etc/socker is a container-only marker, absent from the host fixture.
+    // build_user writes /etc/soso-release before mkfs_rootfs builds the image.
+    let legacy = sys::open("/etc/soso-release", abi::O_RDONLY);
+    if legacy < 0 { println!("V12_CREATE_LEGACY_OPEN_FAILED {legacy}"); return 1; }
+    let mut copies = alloc::vec::Vec::new();
+    loop {
+        let copy = sys::raw4(abi::SYS_DUP, legacy as u64, 0, 0, 0);
+        if copy == -abi::EMFILE { break; }
+        if copy < 0 || copies.len() >= 256 {
+            println!("V12_CREATE_DUP_FAILED {copy}"); return 1;
+        }
+        copies.push(copy as u64);
+    }
+    let exhausted = sys::open("/@v12/no-slot", create);
+    if exhausted != -abi::EMFILE {
+        println!("V12_CREATE_EXHAUSTION_FAILED {exhausted}"); return 1;
+    }
+    for copy in copies { if sys::close(copy) < 0 { return 1; } }
+    if sys::close(legacy as u64) < 0
+        || sys::open("/@v12/no-slot", abi::O_RDONLY) != -abi::ENOENT { return 1; }
+    let new = sys::open("/@v12/created", create);
+    if new < 0 { println!("V12_CREATE_FAILED {new}"); return 1; }
+    if sys::open("/@v12/created", create) != -abi::EEXIST
+        || sys::read(new as u64, &mut data) >= 0
+        || sys::write_all(new as u64, b"created").is_err()
+        || sys::close(new as u64) < 0 { return 1; }
+    let read = sys::open("/@v12/created", abi::O_RDONLY);
+    if read < 0 || sys::read(read as u64, &mut data) != 7
+        || &data[..7] != b"created" || sys::close(read as u64) < 0 { return 1; }
+    println!("V12_NATIVE_CREATE_OK");
+    // Positioned writes must not silently acquire append semantics.
+    let path = "/@v12/positioned";
+    let fd = sys::open(path, create);
+    if fd < 0 { return 1; }
+    let initial = b"abcdef";
+    if sys::write_all(fd as u64, initial).is_err()
+        || sys::raw4(abi::SYS_PWRITE, fd as u64, initial.as_ptr() as u64, 1, 0) >= 0
+        || sys::close(fd as u64) < 0 { return 1; }
+    if sys::open("/@v12/private", abi::O_RDWR) != -abi::EACCES { return 1; }
+    let fd = sys::open(path, abi::O_RDWR);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let patch = b"XY";
+    let pwrite = |offset| sys::raw4(abi::SYS_PWRITE, fd, patch.as_ptr() as u64, 2, offset);
+    if pwrite(2) != 2 || pwrite(7) >= 0
+        || sys::write_all(fd, b"Z").is_err()
+        || sys::read(fd, &mut data) != 5 || &data[..5] != b"bXYef"
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 4, 0, 0) != 0
+        || sys::raw4(abi::SYS_FSYNC, fd, 0, 0, 0) != 0
+        || sys::close(fd) < 0 { return 1; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 || sys::read(fd as u64, &mut data) != 4 || &data[..4] != b"ZbXY"
+        || sys::raw4(abi::SYS_PWRITE, fd as u64, patch.as_ptr() as u64, 2, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd as u64, 0, 0, 0) >= 0
+        || sys::close(fd as u64) < 0 { return 1; }
+    println!("V12_NATIVE_POSITIONED_OK");
     println!("V12_NATIVE_APPEND_OK");
     0
 }
@@ -1497,6 +1719,7 @@ fn v12_root() -> u8 {
     // No host capabilities, despite UID 0. No legacy root exists.
     if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0) != -abi::EPERM
         || sys::open("/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/probe", abi::O_RDWR) != -abi::EROFS
         || sys::open("/probe", abi::O_WRONLY | abi::O_APPEND) != -abi::EROFS { return 1; }
     let fd = sys::open("/probe", abi::O_RDONLY);
     if fd < 0 { return 1; }

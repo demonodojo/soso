@@ -1,7 +1,6 @@
 //! TCP loopback userspace: `connect(127.0.0.1:port)` empareja con un
 //! `listen(port)` sin pasar por la NIC ni smoltcp.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -80,13 +79,10 @@ impl LoopPair {
 
 struct LoopState {
     pairs: Vec<Option<LoopPair>>,
-    /// listener_slot → cola de slots servidor pendientes de `accept`.
-    pending: BTreeMap<usize, Vec<usize>>,
 }
 
 static LOOP: Mutex<LoopState> = Mutex::new(LoopState {
     pairs: Vec::new(),
-    pending: BTreeMap::new(),
 });
 
 pub fn is_loopback_addr(addr: &[u8; 4]) -> bool {
@@ -102,18 +98,6 @@ pub fn alloc_pair() -> usize {
     let id = st.pairs.len();
     st.pairs.push(Some(LoopPair::new()));
     id
-}
-
-pub fn register_pending(listener_slot: usize, server_slot: usize) {
-    LOOP.lock()
-        .pending
-        .entry(listener_slot)
-        .or_default()
-        .push(server_slot);
-}
-
-pub fn take_pending(listener_slot: usize) -> Option<usize> {
-    LOOP.lock().pending.get_mut(&listener_slot)?.pop()
 }
 
 pub fn bind_client_pid(pair_id: usize, pid: u64) {
@@ -137,13 +121,6 @@ pub fn peer_pid(pair_id: usize, side: LoopSide) -> u64 {
         LoopSide::Client => pair.server_pid,
         LoopSide::Server => pair.client_pid,
     }
-}
-
-pub fn has_pending(listener_slot: usize) -> bool {
-    LOOP.lock()
-        .pending
-        .get(&listener_slot)
-        .is_some_and(|q| !q.is_empty())
 }
 
 pub fn try_read(
