@@ -851,6 +851,11 @@ pub fn tcp_listen_with_backlog(port: u16, backlog: u64) -> i64 {
     syscall4(abi::SYS_TCP_LISTEN, port as u64, backlog, 0, 0)
 }
 
+/// Immediate accept; EAGAIN if there is no queued connection.
+pub fn tcp_try_accept(listener_fd: u64) -> i64 {
+    syscall4(abi::SYS_TCP_ACCEPT, listener_fd, 0, abi::TCP_ACCEPT_NONBLOCK, 0)
+}
+
 pub fn tcp_accept(listener_fd: u64, timeout_ms: u64) -> i64 {
     syscall4(abi::SYS_TCP_ACCEPT, listener_fd, timeout_ms, 0, 0)
 }
