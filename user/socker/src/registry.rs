@@ -71,26 +71,30 @@ fn authority(url: &str) -> Option<&str> {
     url.strip_prefix("https://")?.split('/').next()
 }
 
+fn anonymous_token(image: &ImageRef, url: &str, headers: &[(String, String)]) -> Result<String, String> {
+    let mut challenges = headers.iter()
+        .filter(|(k, v)| k.eq_ignore_ascii_case("www-authenticate")
+            && v.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("bearer")))
+        .map(|(_, v)| v.as_str());
+    let header = challenges.next().ok_or("registry requires unsupported authentication")?;
+    if challenges.next().is_some() { return Err("ambiguous Bearer challenge".into()); }
+    let challenge = BearerChallenge::parse(header)?;
+    let token_url = challenge.anonymous_pull_url(image)?;
+    // Do not turn a malicious registry response into an arbitrary
+    // cross-origin request. Docker Hub has a known separate token host.
+    if authority(&token_url) != authority(url)
+        && !(image.registry == "docker.io" && authority(&token_url) == Some("auth.docker.io")) {
+        return Err("untrusted cross-origin token service".into());
+    }
+    token_from(get(&token_url, None, "application/json", MAX_TOKEN)?)
+}
+
 fn fetch_manifest(image: &ImageRef) -> Result<Vec<u8>, String> {
     let url = registry::manifest_url(image)?;
     soso_http::set_wall_clock(guest_wall_clock);
     let mut response = get(&url, None, registry::MANIFEST_ACCEPT, MAX_MANIFEST)?;
     if response.status == 401 {
-        let mut challenges = response.headers.iter()
-            .filter(|(k, v)| k.eq_ignore_ascii_case("www-authenticate")
-                && v.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("bearer")))
-            .map(|(_, v)| v.as_str());
-        let header = challenges.next().ok_or("registry requires unsupported authentication")?;
-        if challenges.next().is_some() { return Err("ambiguous Bearer challenge".into()); }
-        let challenge = BearerChallenge::parse(header)?;
-        let token_url = challenge.anonymous_pull_url(image)?;
-        // Do not turn a malicious registry response into an arbitrary
-        // cross-origin request. Docker Hub has a known separate token host.
-        if authority(&token_url) != authority(&url)
-            && !(image.registry == "docker.io" && authority(&token_url) == Some("auth.docker.io")) {
-            return Err("untrusted cross-origin token service".into());
-        }
-        let token = token_from(get(&token_url, None, "application/json", MAX_TOKEN)?)?;
+        let token = anonymous_token(image, &url, &response.headers)?;
         response = get(&url, Some(&token), registry::MANIFEST_ACCEPT, MAX_MANIFEST)?;
     }
     if response.status != 200 {
@@ -112,6 +116,65 @@ fn fetch_manifest(image: &ImageRef) -> Result<Vec<u8>, String> {
         return Err("unsupported manifest schema".into());
     }
     Ok(body)
+}
+
+/// Blob redirects may use a signed CDN URL. Never send the registry token
+/// to the CDN. Restrict cross-origin requests to known Docker Hub endpoints.
+fn blob_redirect(image: &ImageRef, origin: &str, current: &str, location: &str) -> Result<String, String> {
+    let next = if location.starts_with('/') && !location.starts_with("//") {
+        format!("https://{}{location}", authority(current).ok_or("invalid redirect origin")?)
+    } else {
+        location.to_string()
+    };
+    let host = authority(&next).ok_or("blob redirect requires HTTPS")?;
+    let hub_cdn = image.registry == "docker.io"
+        && (matches!(host, "production.cloudflare.docker.com" | "production.cloudfront.docker.com")
+            || (host.starts_with("docker-images-prod.") && host.ends_with(".r2.cloudflarestorage.com")));
+    if Some(host) != authority(origin) && !hub_cdn {
+        return Err("untrusted blob redirect origin".into());
+    }
+    Ok(next)
+}
+
+fn stream_blob(image: &ImageRef, digest: &str, size: u64,
+    sink: &mut super::blob_cache::SegmentSink<'_>) -> Result<(), String> {
+    let origin = registry::blob_url(image, digest)?;
+    let mut url = origin.clone();
+    let mut token: Option<String> = None;
+    soso_http::set_wall_clock(guest_wall_clock);
+    for _ in 0..8 {
+        let same_origin = authority(&url) == authority(&origin);
+        let auth = if same_origin { token.as_deref() } else { None };
+        let (status, headers) = soso_http::https_registry_blob(&Net, &url, auth, size, sink)
+            .map_err(|_| "registry blob HTTPS streaming failed")?;
+        match status {
+            200 => return Ok(()),
+            401 if same_origin && token.is_none() => {
+                token = Some(anonymous_token(image, &origin, &headers)?);
+            }
+            301 | 302 | 303 | 307 | 308 => {
+                let mut locations = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("location"));
+                let (_, loc) = locations.next().ok_or("blob redirect missing location")?;
+                if locations.next().is_some() { return Err("ambiguous blob redirect".into()); }
+                url = blob_redirect(image, &origin, &url, loc)?;
+            }
+            _ => return Err(format!("blob request HTTP {status}")),
+        }
+    }
+    Err("too many blob redirects or authentication attempts".into())
+}
+
+/// Native diagnostic command pending full manifest-driven pull.
+pub fn fetch_blob(args: &[&str]) -> Result<u8, String> {
+    let [reference, digest, size] = args else {
+        return Err("uso: socker image fetch-blob IMAGE SHA256 SIZE".into());
+    };
+    let image = ImageRef::parse(reference)?;
+    registry::blob_url(&image, digest)?;
+    let size = size.parse::<u64>().map_err(|_| "invalid blob size")?;
+    super::blob_cache::store(digest, size, |sink| stream_blob(&image, digest, size, sink))?;
+    println!("{digest}");
+    Ok(0)
 }
 
 pub fn command(args: &[&str]) -> Result<u8, String> {
