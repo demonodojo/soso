@@ -2878,7 +2878,7 @@ fn sys_pipe() -> Result<u64, i64> {
         let available = p.fds.iter().filter(|s| s.is_none()).count()
             + MAX_FDS.saturating_sub(p.fds.len());
         if available < 2 { return Err(-abi::EMFILE); }
-        let id = pipe::alloc_pipe();
+        let id = pipe::alloc_pipe(p.contenedor)?;
         pipe::add_reader(id);
         pipe::add_writer(id);
         let read_fd = alloc_fd(p, Fd::PipeRead(id))?;
