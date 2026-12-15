@@ -221,6 +221,30 @@ fn cpus_pct(s: &str) -> Result<u64, String> {
     Ok(pct)
 }
 
+/// Only limits that the existing runtime can actually enforce are accepted.
+fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>), String> {
+    let mut memoria = None;
+    let mut cpu = None;
+    for deploy in c.mapa()? {
+        if deploy.clave != "resources" {
+            return Err(deploy.desconocido());
+        }
+        for resources in deploy.mapa()? {
+            if resources.clave != "limits" {
+                return Err(resources.desconocido());
+            }
+            for limit in resources.mapa()? {
+                match limit.clave {
+                    "memory" => memoria = Some(memoria_mib(&limit.texto()?)?),
+                    "cpus" => cpu = Some(cpus_pct(&limit.texto()?)?),
+                    _ => return Err(limit.desconocido()),
+                }
+            }
+        }
+    }
+    Ok((memoria, cpu))
+}
+
 fn servicio(
     c: &Campo,
     proyecto: &str,
@@ -251,6 +275,7 @@ fn servicio(
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
+    let mut deploy = (None, None);
     for campo in c.mapa()? {
         match campo.clave {
             "container_name" => s.contenedor = campo.texto()?,
@@ -349,6 +374,7 @@ fn servicio(
                 s.red = Red::parse(&campo.texto()?)
                     .ok_or("network_mode requiere propia o compartida")?
             }
+            "deploy" => deploy = limites_deploy(&campo)?,
             "mem_limit" | "mem_mib" => {
                 if memoria_definida {
                     return Err("mem_limit y mem_mib son excluyentes".into());
@@ -375,6 +401,18 @@ fn servicio(
             k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(campo.desconocido()),
         }
+    }
+    if let Some(memoria) = deploy.0 {
+        if memoria_definida && s.mem_mib != memoria {
+            return Err("deploy.resources.limits.memory contradice el límite de memoria del servicio".into());
+        }
+        s.mem_mib = memoria;
+    }
+    if let Some(cpu) = deploy.1 {
+        if cpu_definida && s.cpu_pct != cpu {
+            return Err("deploy.resources.limits.cpus contradice el límite de CPU del servicio".into());
+        }
+        s.cpu_pct = cpu;
     }
     nombre_valido(&s.contenedor)?;
     if s.imagen.is_empty() {
@@ -609,6 +647,38 @@ volumes:
         ] {
             assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
         }
+    }
+
+    #[test]
+    fn deploy_limits_equivalentes_y_estrictos() {
+        let yaml = "services:\n  app:\n    image: minima\n    deploy:\n      resources:\n        limits:\n          cpus: '0.50'\n          memory: 256M\n";
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!((p.servicios[0].mem_mib, p.servicios[0].cpu_pct), (256, 50));
+        for duplicado in [
+            "    mem_limit: 256m\n    cpus: 0.5\n",
+            "    mem_mib: 256\n    cpu_pct: 50\n",
+        ] {
+            assert!(parsear(&format!("{yaml}{duplicado}"), "demo", None).is_ok());
+            let antes = yaml.replace("    deploy:", &format!("{duplicado}    deploy:"));
+            assert!(parsear(&antes, "demo", None).is_ok());
+        }
+        for campo in [
+            "    mem_limit: 128m\n", "    cpus: 0.25\n", "    mem_mib: 0\n",
+            "    cpu_pct: 0\n", "          pids: 20\n",
+            "        reservations:\n          memory: 64m\n",
+            "      replicas: 2\n",
+        ] {
+            assert!(parsear(&format!("{yaml}{campo}"), "demo", None).is_err(), "{campo}");
+        }
+        for (de, a) in [
+            ("256M", "7"), ("256M", "9999999999999999999g"),
+            ("'0.50'", "0.001"), ("'0.50'", "2"), ("'0.50'", "-1"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
+        }
+        let solo_cpu = yaml.replace("          memory: 256M\n", "");
+        let p = parsear(&format!("{solo_cpu}    mem_limit: 128m\n"), "demo", None).unwrap();
+        assert_eq!((p.servicios[0].mem_mib, p.servicios[0].cpu_pct), (128, 50));
     }
 
     #[test]
