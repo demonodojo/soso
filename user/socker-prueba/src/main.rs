@@ -1016,6 +1016,24 @@ fn seguridad_cap_drop() -> u8 {
     if log() != 0 || drop(1 << 63) != -abi::EINVAL || log() != 0
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM { return 1; }
+    // Exercise bounded overwrite and kernel-owned identity. Audit is
+    // separate from the application log and requires SecurityAdmin.
+    for _ in 0..(abi::SECURITY_AUDIT_CAPACITY + 8) {
+        if log() != -abi::EPERM { return 1; }
+    }
+    let mut record = abi::SecurityAuditRecord::default();
+    let read = |index, out: &mut abi::SecurityAuditRecord| sys::raw4(
+        abi::SYS_SECURITY_AUDIT_READ, index, out as *mut _ as u64, 0, 0);
+    if read(abi::SECURITY_AUDIT_CAPACITY as u64, &mut record) != -abi::ENOENT { return 1; }
+    let mut found = false;
+    for index in 0..abi::SECURITY_AUDIT_CAPACITY as u64 {
+        if read(index, &mut record) != 0 { return 1; }
+        if record.pid == sys::getpid() as u64 && record.namespace == 0
+            && record.syscall == abi::SYS_LOG_READ && record.errno == -abi::EPERM
+            && record.linux_abi == 0 && record.sequence != 0 { found = true; break; }
+    }
+    if !found || drop(abi::CAP_SECURITY_ADMIN) != 0
+        || read(0, &mut record) != -abi::EPERM { return 1; }
     let argv = ["/bin/socker-prueba", "seguridad-cap-drop-child"];
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[],
         [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
@@ -1028,6 +1046,7 @@ fn seguridad_cap_drop() -> u8 {
 fn seguridad_syscalls() -> u8 {
     let denied = [
         abi::SYS_HALT,
+        abi::SYS_SECURITY_AUDIT_READ,
         abi::SYS_DISK_LIST,
         abi::SYS_DISK_READ,
         abi::SYS_DISK_WRITE,
