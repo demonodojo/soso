@@ -149,6 +149,30 @@ fn som_errno(e: SomFsError) -> SosoFsError {
     }
 }
 
+/// Snapshot the existing directory selected for an explicitly exported bind
+/// source. Resolve each component from its parent under one filesystem lock;
+/// no symlink or special VFS router is followed. This is NOT a persistent
+/// authorization: bind mounts must later use the admitted inode with an
+/// atomic lookup/mutation API, never re-resolve the original host string.
+#[allow(dead_code)]
+pub(crate) fn bind_source_snapshot(path: &str) -> Result<u64, SosoFsError> {
+    let relative = path.strip_prefix("/var/socker-bind/")
+        .filter(|s| !s.is_empty()).ok_or(SosoFsError::NotFound)?;
+    if path.len() > 256 || path.contains(['\n', '\r', '\0', '\t', '|', ':'])
+        || relative.split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12")) {
+        return Err(SosoFsError::NotFound);
+    }
+    let mut fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
+    let mut ino = sosofs::layout::ROOT_INODE;
+    for name in path[1..].split('/') {
+        ino = fs.lookup(ino, name)?;
+        if fs.stat_inode(ino)?.file_type != FT_DIR {
+            return Err(SosoFsError::NotADir);
+        }
+    }
+    Ok(ino)
+}
+
 pub fn resolve(path: &str) -> Result<u64, SosoFsError> {
     // The old inode router cannot issue authority for protected v12 paths.
     if crate::task::v12_io::reserved(path) { return Err(SosoFsError::NotFound); }
