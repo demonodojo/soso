@@ -5443,6 +5443,13 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
     if prot != 0 && prot & abi::PROT_READ == 0 {
         return Err(-abi::EINVAL);
     }
+    // Validate before the preliminary page-table walk: VirtAddr::new can
+    // panic for non-canonical input, before AddrSpace::set_prot checks it.
+    if addr == 0 || addr.checked_add(len).is_none_or(|end| end > USER_MAX) {
+        return Err(-abi::EINVAL);
+    }
+    if len == 0 { return Ok(0); }
+    let end = addr + len;
     let sin_acceso = prot == 0;
     let writable = prot & abi::PROT_WRITE != 0;
     let exec = prot & abi::PROT_EXEC != 0;
@@ -5457,7 +5464,6 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        let end = addr.saturating_add(len);
         if exec
             && space.with_mmap_mut(|book| {
                 book.regions.iter().any(|r| {
