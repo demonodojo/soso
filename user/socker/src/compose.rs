@@ -270,7 +270,7 @@ impl Aplicacion<'_> {
             } else {
                 ruta_absoluta(&format!("{}/{}", self.dir, b.contexto))?
             };
-            let dir = format!("{}/{}", core_::DIR_IMAGENES, s.imagen);
+            let dir = directorio_imagen(&s.imagen)?;
             let origen = format!("{dir}/compose");
             let receta = format!("{contexto}\n{}\n", b.fichero);
             if existe(&dir) {
