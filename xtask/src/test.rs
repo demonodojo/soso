@@ -345,19 +345,19 @@ impl Report {
         nombre: &str,
         mut f: F,
     ) {
-        const MAX: u32 = 3;
-        for intento in 1..=MAX {
+        let max = if std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") { 1 } else { 3 };
+        for intento in 1..=max {
             match f() {
                 Ok(()) => {
                     self.marca(sid, nombre, true);
                     return;
                 }
-                Err(e) if intento < MAX => {
+                Err(e) if intento < max => {
                     let reinicio = guest_requiere_reinicio(&e);
                     println!(
                         "      [{sid}] (reintento {}/{} de «{nombre}»{}: {e})",
                         intento,
-                        MAX - 1,
+                        max - 1,
                         if reinicio { " tras reinicio" } else { " tras 5 s" },
                     );
                     // Antes de reintentar —y sobre todo antes de reiniciar, que
@@ -377,6 +377,10 @@ impl Report {
                     }
                 }
                 Err(e) => {
+                    if let Ok(Some(status)) = qemu.try_wait() {
+                        println!("      [{sid}] QEMU terminó antes del diagnóstico: {status}");
+                    }
+                    diagnostico_de_fallo(slot, sid, nombre);
                     self.marca(sid, &format!("{nombre}: {e}"), false);
                     *self.fallos.lock().unwrap() += 1;
                     return;
@@ -633,7 +637,9 @@ fn make_slot(shard: ShardId, img: &Path, data: &Path, models: &Path) -> QemuSlot
             ShardId::LlmDense => Some("1".into()),
             _ => None,
         },
-        monitor: None,
+        monitor: if shard == ShardId::Sys && std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") {
+            Some(log_dir.join(format!("test-{id}-{}-mon.sock", std::process::id())))
+        } else { None },
         guest: super::QemuGuestConfig::from_env(),
     }
 }
@@ -872,6 +878,22 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
         filter.if_step(sid, "tls: servicio post-cuántico", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "tls: servicio post-cuántico", || {
                 ssh_tls_post_cuantico(key, port)
+            });
+        });
+        filter.if_step(sid, "tcp-lock: connect timeout and dup2", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "tcp-lock: connect timeout and dup2", || {
+                let out = ssh_guion(key, port,
+                    "init tcp-lock-regression && echo TCP_LOCK_EXIT_OK\nexit\n",
+                    Duration::from_secs(120))?;
+                for marker in ["TCP_LOCK_REGRESSION_OK", "TCP_LOCK_EXIT_OK"] {
+                    if !out.lines().any(|line| line.trim() == marker) {
+                        return Err(format!("TCP lock regression missing {marker}: {out}"));
+                    }
+                }
+                if out.contains("init: FALLO") {
+                    return Err(format!("TCP lock regression failed: {out}"));
+                }
+                Ok(())
             });
         });
         filter.if_step(sid, "ping ICMP a 10.0.2.2", || {
@@ -1414,6 +1436,19 @@ fn guest_requiere_reinicio(err: &str) -> bool {
 /// sesión entre ya es un dato: significa que la red y el planificador funcionan
 /// y que lo parado es el proceso del paso, no el sistema.
 fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
+    // Capture vCPU registers before a fresh SSH attempt changes the state,
+    // and before the retry path truncates the serial log.
+    if let Some(path) = &slot.monitor {
+        let regs = match std::os::unix::net::UnixStream::connect(path) {
+            Ok(mut monitor) => {
+                let _ = monitor.set_write_timeout(Some(Duration::from_secs(2)));
+                volcar_cpus(&mut monitor)
+            }
+            Err(e) => format!("cpus: monitor {path:?}: {e}"),
+        };
+        println!("      [{sid}] estado CPU tras fallar «{nombre}»:\n{regs}");
+        let _ = fs::write(slot.serial.with_extension("cpu.log"), &regs);
+    }
     let key = crate::project_root().join("target/soso_test_key");
     match ssh_guion_inner(
         &key,
@@ -1585,9 +1620,20 @@ pub(crate) fn lanzar_qemu(slot: &QemuSlot) -> std::io::Result<Child> {
         .args(["-display", "none"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .arg("-no-reboot")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stdout(Stdio::null());
+    if slot.id == "sys" && std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") {
+        // Keep the monitor alive on a guest reset/shutdown (including a
+        // triple fault) instead of losing the register state immediately.
+        // isa-debug-exit or a host-side QEMU crash may still terminate QEMU.
+        qemu.arg("-no-shutdown")
+            .args(["-d", "cpu_reset,guest_errors"])
+            .arg("-D")
+            .arg(slot.serial.with_extension("qemu-reset.log"))
+            .stderr(Stdio::from(fs::File::create(slot.serial.with_extension("qemu-stderr.log"))?));
+    } else {
+        qemu.stderr(Stdio::null());
+    }
+    qemu.spawn()
 }
 
 /// Arranque con puertos por defecto (test-usb, lx-e1000e smoke).

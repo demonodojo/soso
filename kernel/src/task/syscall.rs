@@ -1422,12 +1422,19 @@ fn volcar_si_es_el_ultimo(cuota: &CuotaDisco, inode: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Cierra un descriptor concreto (p. ej. `tcp_connect` agotó plazo en el planificador).
-pub fn close_fd_slot(p: &mut super::Process, fd: u64) {
-    let Some(cerrado) = p.fds.get_mut(fd as usize).and_then(|s| s.take()) else {
+/// Detach the failed connect's descriptor while PROCS is held. Do not
+/// acquire NET here: SSH polls under NET and calls into PROCS (ABBA).
+/// The deferred queue retains the socket reference until the next scheduler
+/// pass, outside PROCS. Never close an unrelated replacement descriptor.
+pub(super) fn defer_close_tcp_fd(p: &mut super::Process, fd: u64, expected_slot: usize) {
+    let Some(entry) = p.fds.get_mut(fd as usize) else {
         return;
     };
-    let _ = drop_fd(cerrado);
+    if matches!(entry.as_ref(), Some(Fd::Tcp { slot }) if *slot == expected_slot) {
+        if let Some(closed) = entry.take() {
+            aplazar_cierre(closed);
+        }
+    }
 }
 
 /// Cierra un fd y aplica efectos secundarios (commit, pipes).
@@ -1507,8 +1514,9 @@ fn aplazar_cierre(fd: Fd) {
     });
 }
 
-/// Cierra lo aplazado por [`aplazar_cierre_fds`]. Sin el candado de la red
-/// cogido; con o sin `PROCS` (como [`close_all_fds`]).
+/// Cierra lo aplazado por [`aplazar_cierre_fds`] o un connect fallido.
+/// Debe ejecutarse sin NET ni PROCS: el cierre TCP/UDP toma NET y
+/// SSH toma PROCS mientras mantiene NET.
 pub fn drenar_fds_aplazados() {
     if !HAY_FDS_APLAZADOS.swap(false, core::sync::atomic::Ordering::AcqRel) {
         return;
@@ -5096,10 +5104,10 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     if newfd >= MAX_FDS as u64 {
         return Err(-abi::EBADF);
     }
-    // Cuota C4: el descriptor reemplazado se vuelca dentro del `with_current`
-    // de abajo, así que la foto va antes.
+    // Cuota C4: conservar el volcado de ficheros bajo PROCS, pero los
+    // sockets y el maestro PTY tienen cierres que toman NET/PROCS.
     let cuota = cuota_syscall();
-    super::with_current(|p| {
+    let (result, close_outside) = super::with_current(|p| -> Result<(u64, Option<Fd>), i64> {
         let old = p
             .fds
             .get(oldfd as usize)
@@ -5110,17 +5118,29 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             return Err(-abi::EPERM);
         }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
-        if oldfd == newfd { return Ok(newfd); }
+        if oldfd == newfd { return Ok((newfd, None)); }
         let cloned = clone_fd(old);
         while p.fds.len() <= newfd as usize {
             p.fds.push(None);
         }
+        let mut close_outside = None;
         if let Some(prev) = p.fds.get_mut(newfd as usize).and_then(|s| s.take()) {
-            drop_fd_con(&cuota, prev)?;
+            match prev {
+                fd @ (Fd::Tcp { .. } | Fd::Udp { .. } | Fd::PtyMaster(_)) => {
+                    close_outside = Some(fd);
+                }
+                fd => drop_fd_con(&cuota, fd)?,
+            }
         }
+        // Keep replacement atomic with respect to the shared FD table.
         p.fds[newfd as usize] = Some(cloned);
-        Ok(newfd)
-    })
+        Ok((newfd, close_outside))
+    })?;
+    // PROCS is released. Preserve synchronous close semantics for dup2.
+    if let Some(fd) = close_outside {
+        drop_fd_con(&cuota, fd)?;
+    }
+    Ok(result)
 }
 
 pub(super) fn clone_fd(f: &Fd) -> Fd {

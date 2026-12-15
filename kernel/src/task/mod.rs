@@ -1588,6 +1588,16 @@ fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
 /// grande: un bloque físico contiguo rellenado con una lectura directa del
 /// FS (sin caché de bloques). Si no, página de 4 KiB.
 pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
+    // Syscall user-buffer prefaulting has no hardware exception frame.
+    // Synthesize the requested access bits instead of using stale ISR state.
+    handle_mmap_fault_bits(addr, if is_write { 2 } else { 0 })
+}
+
+/// Resolve a real hardware page fault using its own architectural error code.
+pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
+    // Architectural #PF bits, captured from this interrupt frame, never
+    // from a mutable shared exception diagnostic slot.
+    let is_write = error_bits & 2 != 0;
     const HUGE: u64 = 2 * 1024 * 1024;
     if current_pid() == 0 {
         return false;
@@ -1647,27 +1657,14 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
             return false;
         }
         if is_write && !region.writable {
-            // El código de error real va en el extra guardado por el PFH.
-            // `contains(CAUSED_BY_WRITE)` y el bool que llega aquí no siempre
-            // coinciden: una lectura de `.rodata` perezosa (bits 0x4, sólo
-            // usuario) se rechazaba como escritura y el proceso se quedaba
-            // ahí. El bit 1 del código de la CPU es la fuente.
-            let escritura = crate::arch::interrupts::exc_extra() & 2 != 0;
-            if escritura {
-                mmap_fault_fail(addr, true, "escritura en región RO");
-                return false;
-            }
+            mmap_fault_fail(addr, true, "escritura en región RO");
+            return false;
         }
         if space.is_mapped(addr & !0xfff) {
             // Tras mprotect la PTE puede ser RO mientras la región sigue
             // marcada writable; devolver true aquí reintentaría la store
             // en bucle (colgaba mprotect-test en init).
-            // El bool `is_write` no es el bit 1 del código de error: una
-            // lectura de `.rodata` ya presente (o servida en este mismo
-            // fallo) entraba aquí con wr=1 y se quedaba sin matar al proceso.
-            let extra = crate::arch::interrupts::exc_extra();
-            let escritura = extra & 2 != 0;
-            if extra & 0x10 != 0 {
+            if error_bits & 0x10 != 0 {
                 use x86_64::structures::paging::PageTableFlags;
                 if space
                     .translate_flags(addr & !0xfff)
@@ -1677,7 +1674,7 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
                     return false;
                 }
             }
-            if escritura && !space.range_ok(addr, 1, true) {
+            if is_write && !space.range_ok(addr, 1, true) {
                 mmap_fault_fail(addr, true, "mprotect sin permiso de escritura");
                 return false;
             }
@@ -3120,22 +3117,25 @@ extern "C" fn schedule_inner() -> ! {
             } = procs[i].state
             {
                 procs[i].space.as_ref().unwrap().activate();
+                // A shared descriptor table can change while a thread sleeps.
+                // Do not return or close a replacement descriptor on wakeup.
+                if (connect || accept)
+                    && !matches!(procs[i].fds.get(result_fd as usize).and_then(|fd| fd.as_ref()), Some(Fd::Tcp { slot: s }) if *s == slot)
+                {
+                    procs[i].ctx.rax = (-soso_abi::EBADF) as u64;
+                    procs[i].state = State::Runnable;
+                    continue;
+                }
                 let now = crate::arch::pit::uptime_ms();
                 if deadline_ms != 0 && now >= deadline_ms {
                     if connect {
-                        syscall::close_fd_slot(&mut procs[i], result_fd);
+                        syscall::defer_close_tcp_fd(&mut procs[i], result_fd, slot);
                     }
                     procs[i].ctx.rax = (-soso_abi::EAGAIN) as u64;
                     procs[i].state = State::Runnable;
                     continue;
                 }
                 if accept {
-                    // A shared descriptor table can change while a thread sleeps.
-                    if !matches!(procs[i].fds.get(result_fd as usize).and_then(|fd| fd.as_ref()), Some(Fd::Tcp { slot: s }) if *s == slot) {
-                        procs[i].ctx.rax = (-soso_abi::EBADF) as u64;
-                        procs[i].state = State::Runnable;
-                        continue;
-                    }
                     // Do not dequeue a child if it cannot be installed.
                     if procs[i].fds.len() >= MAX_FDS && procs[i].fds.iter().all(|fd| fd.is_some()) {
                         procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
@@ -3169,6 +3169,9 @@ extern "C" fn schedule_inner() -> ! {
                         procs[i].ctx.rax = result_fd;
                         procs[i].state = State::Runnable;
                     } else if crate::net::tcp_connect_failed(slot) {
+                        // The syscall returns no FD on failure. Release its
+                        // hidden FD without taking NET while PROCS is held.
+                        syscall::defer_close_tcp_fd(&mut procs[i], result_fd, slot);
                         procs[i].ctx.rax = (-soso_abi::ECONNREFUSED) as u64;
                         procs[i].state = State::Runnable;
                     }
