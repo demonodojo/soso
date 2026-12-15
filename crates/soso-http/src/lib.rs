@@ -718,6 +718,68 @@ pub fn https_registry_get<T: TcpTransport>(
     Ok(FullResponse { status, headers, body: sink.body })
 }
 
+/// Decode bounded registry metadata with strict HTTP framing. No content
+/// compression is accepted: the request explicitly asks for identity.
+pub fn registry_body(response: FullResponse, max: usize) -> Result<Vec<u8>, HttpError> {
+    let unique = |key: &str| -> Result<Option<&str>, HttpError> {
+        let mut values = response.headers.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+        let first = values.next();
+        if values.next().is_some() { return Err(HttpError::Parse); }
+        Ok(first)
+    };
+    if unique("content-encoding")?.is_some_and(|v| !v.eq_ignore_ascii_case("identity")) {
+        return Err(HttpError::Parse);
+    }
+    let transfer = unique("transfer-encoding")?;
+    let length = unique("content-length")?;
+    if let Some(transfer) = transfer {
+        if length.is_some() || !transfer.eq_ignore_ascii_case("chunked") {
+            return Err(HttpError::Parse);
+        }
+        return registry_dechunk(&response.body, max);
+    }
+    if let Some(n) = length {
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit())
+            || n.parse::<usize>().ok() != Some(response.body.len()) {
+            return Err(HttpError::Parse);
+        }
+    }
+    if response.body.len() > max {
+        return Err(HttpError::Io("registry response exceeds limit"));
+    }
+    Ok(response.body)
+}
+
+fn registry_dechunk(mut body: &[u8], max: usize) -> Result<Vec<u8>, HttpError> {
+    let mut out = Vec::new();
+    let mut count = 0usize;
+    loop {
+        count += 1;
+        if count > 65_536 { return Err(HttpError::Parse); }
+        let end = body.windows(2).position(|w| w == b"\r\n").ok_or(HttpError::Parse)?;
+        if end > 1024 { return Err(HttpError::Parse); }
+        let size = core::str::from_utf8(&body[..end]).map_err(|_| HttpError::Parse)?;
+        // Extensions and trailers are intentionally unsupported here.
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpError::Parse);
+        }
+        let size = usize::from_str_radix(size, 16).map_err(|_| HttpError::Parse)?;
+        body = &body[end + 2..];
+        if size == 0 {
+            if body != b"\r\n" { return Err(HttpError::Parse); }
+            return Ok(out);
+        }
+        if size > max.saturating_sub(out.len()) {
+            return Err(HttpError::Io("registry response exceeds limit"));
+        }
+        let bytes = body.get(..size).ok_or(HttpError::Parse)?;
+        let tail = body.get(size..).ok_or(HttpError::Parse)?;
+        body = tail.strip_prefix(b"\r\n").ok_or(HttpError::Parse)?;
+        out.extend_from_slice(bytes);
+    }
+}
+
 enum HttpReqKind {
     Full,
     /// Como `Full`, con las cabeceras de un navegador (`https_get_full`).
@@ -1197,6 +1259,33 @@ mod tests {
         let (st, headers) = stream.finish().unwrap();
         assert_eq!(st, 302);
         assert_eq!(header_value(&headers, "location"), Some("https://x/y"));
+    }
+
+    #[test]
+    fn registry_body_rejects_ambiguous_or_incomplete_framing() {
+        let response = |headers: &[(&str, &str)], body: &[u8]| FullResponse {
+            status: 200,
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: body.to_vec(),
+        };
+        let chunked = [("transfer-encoding", "chunked")];
+        assert_eq!(registry_body(response(&chunked, b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"), 3).unwrap(), b"abc");
+        for bad in [b"3\r\nab".as_slice(), b"2\r\nab\r\n", b"2\nab\n0\n\n",
+                    b"0\r\n\r\nextra", b"2;x=y\r\nab\r\n0\r\n\r\n",
+                    b"0\r\nx: y\r\n\r\n"] {
+            assert!(registry_body(response(&chunked, bad), 32).is_err());
+        }
+        assert!(registry_body(response(&chunked, b"4\r\nabcd\r\n0\r\n\r\n"), 3).is_err());
+        for headers in [
+            alloc::vec![("transfer-encoding", "chunked"), ("content-length", "0")],
+            alloc::vec![("content-length", "3"), ("content-length", "3")],
+            alloc::vec![("content-length", "5")],
+            alloc::vec![("content-encoding", "gzip")],
+            alloc::vec![("transfer-encoding", "gzip, chunked")],
+        ] {
+            assert!(registry_body(response(&headers, b"abc"), 32).is_err());
+        }
+        assert_eq!(registry_body(response(&[("content-length", "3")], b"abc"), 3).unwrap(), b"abc");
     }
 
     #[test]
