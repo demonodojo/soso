@@ -157,7 +157,53 @@ fn literal(s: &str) -> Result<String, String> {
     Ok(s.into())
 }
 
+/// Scalar or block mapping in a Compose sequence. Flow mappings remain unsupported.
+pub(super) enum Elemento {
+    Texto(String),
+    Mapa(Vec<(String, String)>),
+}
+
 impl Campo<'_> {
+    pub fn lista_mixta(&self) -> Result<Vec<Elemento>, String> {
+        let Some(primera) = self.hijos.first() else {
+            return Ok(self.lista()?.into_iter().map(Elemento::Texto).collect());
+        };
+        let mut salida = Vec::new();
+        let mut resto = self.hijos;
+        while let Some((l, siguientes)) = resto.split_first() {
+            let valor = l.texto.strip_prefix("- ")
+                .filter(|_| l.sangria == primera.sangria)
+                .ok_or_else(|| format!("línea {}: se esperaba un elemento de lista", l.n))?;
+            let fin = siguientes.iter().position(|v| v.sangria <= l.sangria)
+                .unwrap_or(siguientes.len());
+            let (hijos, cola) = siguientes.split_at(fin);
+            let es_mapa = separador(valor, ':')?.is_some_and(|i| {
+                let v = &valor[i+1..];
+                v.is_empty() || v.starts_with(' ')
+            }) && !valor.starts_with(['"', '\'']);
+            if es_mapa {
+                let mut bloque = Vec::with_capacity(hijos.len() + 1);
+                bloque.push(Linea { texto: valor, sangria: l.sangria + 2, ..*l });
+                bloque.extend_from_slice(hijos);
+                let mut campos = Vec::new();
+                for campo in mapa(&bloque)? {
+                    if !campo.hijos.is_empty() {
+                        return Err(campo.desconocido());
+                    }
+                    campos.push((String::from(campo.clave), campo.texto()?));
+                }
+                salida.push(Elemento::Mapa(campos));
+            } else {
+                if !hijos.is_empty() {
+                    return Err(format!("línea {}: bloque bajo un elemento escalar", l.n));
+                }
+                salida.push(Elemento::Texto(escalar(valor, l.variables)?));
+            }
+            resto = cola;
+        }
+        Ok(salida)
+    }
+
     pub fn texto(&self) -> Result<String, String> {
         escalar(self.valor, self.variables)
             .map_err(|e| format!("línea {} ({}): {e}", self.n, self.clave))
