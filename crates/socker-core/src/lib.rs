@@ -28,6 +28,8 @@ pub const MAGIC2: &str = "SOCKER v2";
 /// Primera línea del manifiesto v3 (C7): añade `red=propia` y `publicar=`.
 /// v1 y v2 se siguen leyendo y, sin red propia, se siguen escribiendo.
 pub const MAGIC3: &str = "SOCKER v3";
+/// v4 requires a reader aware of read-only volume declarations.
+pub const MAGIC4: &str = "SOCKER v4";
 /// Red del contenedor. `Compartida` es la de C3–C6: la NIC y la IP del host,
 /// con bucle local propio y, si hay `ip=`, una dirección alias en la misma
 /// subred. `Propia` (C7) le da una subred virtual suya, fuera de la LAN.
@@ -483,6 +485,8 @@ pub struct Manifiesto {
     pub publicar_udp: Vec<(u16, u16)>,
     /// Volúmenes persistentes gestionados por socker: (nombre, montaje virtual).
     pub volumenes: Vec<(String, String)>,
+    /// Read-only subset, indexed by volume name; all mounts remain in volumenes.
+    volumenes_ro: Vec<String>,
 }
 
 impl Manifiesto {
@@ -502,7 +506,26 @@ impl Manifiesto {
             publicar: Vec::new(),
             publicar_udp: Vec::new(),
             volumenes: Vec::new(),
+            volumenes_ro: Vec::new(),
         }
+    }
+
+    /// Append a validated mount, preserving the existing unique-name and
+    /// non-overlapping-target policy across writable and read-only mounts.
+    pub fn agregar_montaje(&mut self, spec: &str, solo_lectura: bool) -> Result<(), String> {
+        agregar_volumen(&mut self.volumenes, spec)?;
+        if solo_lectura {
+            self.volumenes_ro.push(self.volumenes.last().unwrap().0.clone());
+        }
+        Ok(())
+    }
+
+    pub fn volumen_solo_lectura(&self, nombre: &str) -> bool {
+        self.volumenes_ro.iter().any(|n| n == nombre)
+    }
+
+    pub fn tiene_volumenes_ro(&self) -> bool {
+        !self.volumenes_ro.is_empty()
     }
 
     /// Puerto del host publicado hacia `cont` (C7), si lo hay.
@@ -512,11 +535,12 @@ impl Manifiesto {
 
     pub fn parse(texto: &str) -> Result<Manifiesto, String> {
         let mut lineas = texto.lines();
-        match lineas.next().map(str::trim) {
-            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) => {}
+        let cabecera = lineas.next().map(str::trim);
+        match cabecera {
+            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) | Some(MAGIC4) => {}
             Some(otra) => {
                 return Err(format!(
-                    "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}», «{MAGIC2}» o «{MAGIC3}»)"
+                    "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}», «{MAGIC2}», «{MAGIC3}» o «{MAGIC4}»)"
                 ))
             }
             None => return Err("manifiesto vacío".into()),
@@ -535,6 +559,7 @@ impl Manifiesto {
         let mut publicar: Vec<(u16, u16)> = Vec::new();
         let mut publicar_udp: Vec<(u16, u16)> = Vec::new();
         let mut volumenes: Vec<(String, String)> = Vec::new();
+        let mut volumenes_ro = Vec::new();
         for (n, linea) in lineas.enumerate() {
             let linea = linea.trim();
             if linea.is_empty() || linea.starts_with('#') {
@@ -588,6 +613,15 @@ impl Manifiesto {
                 "publicar" => agregar_publicacion(&mut publicar, v)?,
                 "publicar_udp" => agregar_publicacion(&mut publicar_udp, v)?,
                 "volumen" => agregar_volumen(&mut volumenes, v)?,
+                "volumen_ro" => {
+                    if cabecera != Some(MAGIC4) {
+                        return Err("volumen_ro requiere un manifiesto SOCKER v4".into());
+                    }
+                    agregar_volumen(&mut volumenes, v)?;
+                    volumenes_ro.push(volumenes.last().unwrap().0.clone());
+                }
+                // A security-sensitive format must reject unknown fields.
+                _ if cabecera == Some(MAGIC4) => return Err(format!("clave no admitida en v4: {k}")),
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
@@ -618,6 +652,7 @@ impl Manifiesto {
             publicar,
             publicar_udp,
             volumenes,
+            volumenes_ro,
         })
     }
 
@@ -625,7 +660,9 @@ impl Manifiesto {
         // v3 solo si hay red propia o puertos publicados; v2 si sólo hay
         // capas; si no, el v1 de C0/C1 byte a byte. Un socker viejo ignora
         // las claves que no conoce.
-        let magia = if self.red == Red::Propia || !self.publicar.is_empty() {
+        let magia = if self.tiene_volumenes_ro() {
+            MAGIC4
+        } else if self.red == Red::Propia || !self.publicar.is_empty() {
             MAGIC3
         } else if self.capas.is_empty() {
             MAGIC
@@ -669,7 +706,8 @@ impl Manifiesto {
             s.push_str(&format!("publicar_udp={host}:{cont}\n"));
         }
         for (nombre, destino) in &self.volumenes {
-            s.push_str(&format!("volumen={nombre}:{destino}\n"));
+            let clave = if self.volumen_solo_lectura(nombre) { "volumen_ro" } else { "volumen" };
+            s.push_str(&format!("{clave}={nombre}:{destino}\n"));
         }
         s
     }
@@ -774,6 +812,32 @@ mod tests {
         ] {
             assert!(parsear_sockerfile(texto).is_err(), "{texto}");
         }
+    }
+
+    #[test]
+    fn manifiesto_ro_preserva_modo_y_rechaza_degradacion() {
+        let mut m = Manifiesto::nuevo("demo", Base::Minima);
+        m.agregar_montaje("rw:/data", false).unwrap();
+        let legacy = m.a_texto();
+        assert!(legacy.starts_with("SOCKER v1\n"));
+        assert!(legacy.contains("volumen=rw:/data\n"));
+        m.agregar_montaje("ro:/config", true).unwrap();
+        let t = m.a_texto();
+        assert!(t.starts_with("SOCKER v4\n"));
+        assert!(t.contains("volumen_ro=ro:/config\n"));
+        let p = Manifiesto::parse(&t).unwrap();
+        assert_eq!(p, m);
+        assert!(p.volumen_solo_lectura("ro"));
+        assert!(!p.volumen_solo_lectura("rw"));
+        for bad in [
+            t.replace("SOCKER v4", "SOCKER v3"),
+            format!("{t}volumen=ro:/alias\n"),
+            format!("{t}volumen=other:/config/nested\n"),
+            format!("{t}volumen_readonly=other:/tmp\n"),
+        ] {
+            assert!(Manifiesto::parse(&bad).is_err());
+        }
+        assert_eq!(Manifiesto::parse(&legacy).unwrap().a_texto(), legacy);
     }
 
     #[test]
