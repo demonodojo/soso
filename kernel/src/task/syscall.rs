@@ -526,7 +526,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_UPTIME_MS => Ok(crate::arch::pit::uptime_ms()),
         abi::SYS_TCP_CONNECT => sys_tcp_connect(f, a1, a2),
         abi::SYS_TCP_LISTEN => sys_tcp_listen(a1, a2),
-        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2),
+        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2, a3),
         abi::SYS_READ_TIMEOUT => sys_read_timeout(f, a1, a2, a3, a4),
         abi::SYS_MEMINFO => sys_meminfo(a1),
         abi::SYS_IOSTAT => sys_iostat(a1),
@@ -4230,14 +4230,18 @@ fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Resu
     );
 }
 
-fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Result<u64, i64> {
+fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64, flags: u64) -> Result<u64, i64> {
+    if flags & !abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EINVAL); }
     let listener_slot = with_fd(listener_fd, |fd| {
         Ok(match fd {
             Fd::Tcp { slot } => *slot,
             _ => return Err(-abi::EBADF),
         })
     })?;
-    match crate::net::tcp_accept_wake(listener_slot) {
+    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
+        return Err(-abi::EMFILE);
+    }
+    match crate::net::tcp_accept_wake(listener_slot, super::current_pid()) {
         Ok(None) => return Ok(listener_fd),
         Ok(Some(server_slot)) => {
             return super::with_current(|p| alloc_fd(p, Fd::Tcp { slot: server_slot })).inspect_err(|_| crate::net::tcp_close(server_slot));
@@ -4245,6 +4249,7 @@ fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Re
         Err(e) if e == -abi::EAGAIN => {}
         Err(e) => return Err(e),
     }
+    if flags & abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EAGAIN); }
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
