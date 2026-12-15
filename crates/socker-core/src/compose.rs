@@ -177,6 +177,50 @@ fn numero(c: &Campo) -> Result<u64, String> {
     })
 }
 
+/// El kernel expresa memoria en MiB y CPU en centésimas de un núcleo.
+/// Rechazar valores no representables: nunca quitar o ampliar un límite.
+fn memoria_mib(s: &str) -> Result<u64, String> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    let cantidad = s[..n].parse::<u64>().map_err(|_| "mem_limit no válido")?;
+    let unidad = s[n..].to_ascii_lowercase();
+    let factor = match unidad.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return Err("unidad de mem_limit no admitida".into()),
+    };
+    let bytes = cantidad.checked_mul(factor).ok_or("mem_limit desbordado")?;
+    if bytes != 0 && (bytes < 6 * 1024 * 1024 || bytes % (1024 * 1024) != 0) {
+        return Err("mem_limit debe ser cero o al menos 6 MiB enteros".into());
+    }
+    Ok(bytes / (1024 * 1024))
+}
+
+fn cpus_pct(s: &str) -> Result<u64, String> {
+    let (entera, decimal) = s.split_once('.').unwrap_or((s, ""));
+    if entera.is_empty() || !entera.bytes().all(|b| b.is_ascii_digit())
+        || !decimal.bytes().all(|b| b.is_ascii_digit())
+        || (s.contains('.') && decimal.is_empty()) {
+        return Err("cpus no válido".into());
+    }
+    let entera = entera.parse::<u64>().map_err(|_| "cpus no válido")?;
+    let decimal = decimal.trim_end_matches('0');
+    if entera > 1 || decimal.len() > 2 {
+        return Err("cpus sólo admite centésimas de un núcleo".into());
+    }
+    let frac = match decimal.len() {
+        0 => 0,
+        1 => decimal.parse::<u64>().map_err(|_| "cpus no válido")? * 10,
+        _ => decimal.parse::<u64>().map_err(|_| "cpus no válido")?,
+    };
+    let pct = entera * 100 + frac;
+    if pct > 100 {
+        return Err("cpus superior a un núcleo no soportado".into());
+    }
+    Ok(pct)
+}
+
 fn servicio(
     c: &Campo,
     proyecto: &str,
@@ -205,6 +249,8 @@ fn servicio(
         cpu_pct: 0,
         disco_mib: 0,
     };
+    let mut memoria_definida = false;
+    let mut cpu_definida = false;
     for campo in c.mapa()? {
         match campo.clave {
             "container_name" => s.contenedor = campo.texto()?,
@@ -300,8 +346,28 @@ fn servicio(
                 s.red = Red::parse(&campo.texto()?)
                     .ok_or("network_mode requiere propia o compartida")?
             }
-            "mem_mib" => s.mem_mib = numero(&campo)?,
-            "cpu_pct" => s.cpu_pct = numero(&campo)?,
+            "mem_limit" | "mem_mib" => {
+                if memoria_definida {
+                    return Err("mem_limit y mem_mib son excluyentes".into());
+                }
+                memoria_definida = true;
+                s.mem_mib = if campo.clave == "mem_limit" {
+                    memoria_mib(&campo.texto()?)?
+                } else {
+                    numero(&campo)?
+                };
+            }
+            "cpus" | "cpu_pct" => {
+                if cpu_definida {
+                    return Err("cpus y cpu_pct son excluyentes".into());
+                }
+                cpu_definida = true;
+                s.cpu_pct = if campo.clave == "cpus" {
+                    cpus_pct(&campo.texto()?)?
+                } else {
+                    numero(&campo)?
+                };
+            }
             "disco_mib" | "x-soso-disco-mib" => s.disco_mib = numero(&campo)?,
             k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(campo.desconocido()),
@@ -482,6 +548,25 @@ pub fn parsear_con_entorno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limites_estandar_compose_sin_redondeos() {
+        let yaml = "services:\n  app:\n    image: minima\n    mem_limit: 256m\n    cpus: '0.50'\n";
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!((p.servicios[0].mem_mib, p.servicios[0].cpu_pct), (256, 50));
+        for (de, a) in [
+            ("256m", "7"), ("256m", "9999999999999999999g"),
+            ("'0.50'", "0.001"), ("'0.50'", "1.01"),
+            ("'0.50'", "-0.5"), ("'0.50'", "1e-2"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
+        }
+        assert!(parsear(&format!("{yaml}    mem_mib: 0\n"), "demo", None).is_err());
+        assert!(parsear(&format!("{yaml}    cpu_pct: 0\n"), "demo", None).is_err());
+        assert_eq!(memoria_mib("1g"), Ok(1024));
+        assert_eq!(cpus_pct("1.000"), Ok(100));
+        assert_eq!(cpus_pct("0.01"), Ok(1));
+    }
 
     #[test]
     fn yaml_listas_sin_sangria_y_recursos_null() {
