@@ -145,8 +145,8 @@ pub fn planificar(texto: &str, dotenv: &str, entorno: &str) -> Result<Plan, Stri
             if c.clave == "volumes" {
                 for entrada in c.lista_mixta()? {
                     let s = super::entrada_volumen(entrada)?;
-                    let (_, d) = s.split_once(':').ok_or("volumen no válido")?;
-                    let d = d.strip_suffix(":rw").unwrap_or(d);
+                    let (spec, _) = crate::modo_volumen(&s)?;
+                    let (_, d) = spec.split_once(':').ok_or("volumen no válido")?;
                     if !d.starts_with('/') || !componentes(&d[1..]) {
                         return Err("destino de volumen no válido".into());
                     }
