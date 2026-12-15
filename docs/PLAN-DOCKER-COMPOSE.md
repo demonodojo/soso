@@ -1,0 +1,32 @@
+# Docker Compose compatibility roadmap
+
+Goal: `socker compose` should accept ordinary Docker Compose project files and familiar CLI arguments without requiring a Soso-specific rewrite. Soso extensions must be namespaced (`x-soso-*`); no legacy public CLI syntax is required. Compatibility is not permission to weaken isolation.
+
+## Current baseline (2026-12-15)
+
+The existing parser/runtime covers file discovery, project and service names, local/OCI image references, the supported Dockerfile subset, commands, environment and interpolation, dependency order and health checks, named RW volumes, fixed TCP/UDP ports, isolated networks, basic CPU/memory constraints and a limited restart policy. This is a subset, not Compose Specification conformance. PR #170 adds deploy resource limits; #171 adds supported block long-form ports and named volumes. These are pending integration at the time of writing.
+
+## Implementation sequence
+
+Each item is an independently reviewable PR or a small stack. A checked box means merged **and** validated, not just opened.
+
+- [ ] C1 — Finish #170 and #171; verify host and guest CI. Reuse existing runtime checks; reject unsupported modes.
+- [ ] C2 — Multi-file `-f` in order: merge mappings, replace scalar values, append or merge sequences according to Compose rules (unique resources keyed by target or port tuple, command/entrypoint replacement). Interpolate each file first; resolve relative paths against the first file. Support repeated flags, validation after merge, deterministic output and failure before side effects. Add config/CLI/QEMU fixtures. Explicitly reject unsupported YAML tags such as !reset/!override until implemented.
+- [ ] C3 — YAML anchors, aliases and mapping merge: bounded expansion, duplicate/cycle detection and no arbitrary tags. Cross-document references rejected. Add conformance fixtures including shared x-* extension mappings.
+- [ ] C4 — `env_file` short and list form, then long form (required, format), relative paths, ordered overrides, environment priority, empty/unset distinction, no accidental host environment disclosure. Never log secrets. Host and guest tests.
+- [ ] C5 — Read-only named volumes, then bind mounts: explicit kernel-enforced read-only state, safe canonical path resolution with symlink/race handling, ownership and permission checks, no host-root or sensitive path escapes. Add negative guest tests, including open/write/truncate/rename/link and inherited descriptors. No parser acceptance before enforcement.
+- [ ] C6 — Profiles and explicit service selection, dependency closure, COMPOSE_PROFILES and --profile; validate selected graph and reject unsupported dependencies. Add parser and CLI/QEMU tests.
+- [ ] C7 — Restart policies (no, always, on-failure[:N], unless-stopped), explicit stop semantics, persistent state and bounded retry/backoff; then scaling with stable replica names, port conflict checking and service discovery. Test restart across reboot, failure, and manual stop.
+- [ ] C8 — Secrets/configs: per-service grants, read-only mounts, explicit lifecycle/permissions, no plaintext in logs or inspect. Fail closed for unsupported external providers.
+- [ ] C9 — CLI parity: audit config, up, down, start, stop, restart, ps, logs, exec, run, pull, build, create, rm, top, port, kill, wait and common flags. Add tests for argument placement, exit codes, stdout/stderr and idempotence; document only implemented functionality. Implement missing behavior rather than accepting no-op flags.
+- [ ] C10 — Integration corpus: portable Compose fixtures (web + database + worker, networks, volumes, health checks, config, profiles), compare normalized supported configurations to Docker Compose, run Soso-compatible images under QEMU, verify data persistence and isolation. Track unsupported features in a compatibility matrix.
+
+## Engineering / acceptance rules
+
+- Reference: https://compose-spec.github.io/compose-spec/ ; Docker CLI docs: https://docs.docker.com/reference/cli/docker/compose/
+- Preserve existing containers, volume contents and on-disk formats; any required migration must be non-destructive.
+- Keep no_std core parsing separate from guest filesystem and kernel side effects.
+- Validate the complete effective project before creating resources; avoid silently ignoring security, resource or network constraints.
+- Test valid cases, invalid input, precedence, failure cleanup, compatibility and isolation. Include regression tests on every PR, and QEMU coverage whenever runtime behavior changes.
+- Use stacked PRs for overlapping edits; merge ancestors first and retarget descendants to main. Do not merge implementation changes before required CI passes.
+- Update this roadmap and compatibility documentation when functionality lands; do not claim full Docker Compose or arbitrary Linux image compatibility until demonstrated.
