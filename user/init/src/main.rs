@@ -2743,6 +2743,30 @@ fn suite() -> u8 {
         let _ = sys::close(listener as u64);
     }
 
+    // NET2: explicit backlog, independent per listener, legacy ABI unchanged.
+    {
+        let l1 = sys::tcp_listen_with_backlog(17422, 1);
+        let l2 = sys::tcp_listen_with_backlog(17423, 3);
+        check!(l1 >= 0 && l2 >= 0, "configured backlog listeners");
+        for (port, listener, limit) in [(17422, l1, 1usize), (17423, l2, 3usize)] {
+            let addr = sys::sock_addr(127, 0, 0, 1, port);
+            let mut clients = [0u64; 3];
+            for i in 0..limit {
+                let fd = sys::tcp_connect(&addr, 1000);
+                check!(fd >= 0, "configured backlog connect {port}/{i}");
+                clients[i] = fd as u64;
+            }
+            check!(sys::tcp_connect(&addr, 100) == -abi::EAGAIN, "configured backlog full {port}");
+            for client in clients[..limit].iter().copied() {
+                let fd = sys::tcp_accept(listener as u64, 1000);
+                check!(fd >= 0, "configured backlog accept {port}");
+                let _ = sys::close(fd as u64);
+                let _ = sys::close(client);
+            }
+            let _ = sys::close(listener as u64);
+        }
+    }
+
     // Self-hosting (ruta A): rename, reloj, aleatorio, dup2/fstat, getenv.
     {
         let mut path_buf = [0u8; 64];
