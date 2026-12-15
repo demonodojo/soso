@@ -7,9 +7,12 @@ use supervisor::{cancelar, estado_salud, guardar_deseo};
 use core_::compose::restart::Deseo;
 
 const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] ORDEN
-  config                 valida el proyecto y muestra el orden de arranque
+  config [-q|--services|--volumes|--images]
+                         valida o lista recursos de la configuración
   build [servicio ...]   construye las imágenes que falten
   up [-d] [servicio ...] crea recursos y arranca servicios en segundo plano
+  create [servicio ...]  crea contenedores sin arrancarlos
+  start [servicio ...]   arranca contenedores ya creados
   ps                     muestra contenedores y PID del proyecto
   logs [servicio]         muestra la salida de uno o todos los servicios
   stop                   detiene los servicios sin borrar contenedores
@@ -22,6 +25,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut nombre = None;
     let mut posicion = Vec::new();
     let mut detach = false;
+    let mut consulta_config = None;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
         match arg {
@@ -39,19 +43,25 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 nombre = Some(it.next().ok_or("falta el nombre de -p")?)
             }
             "-d" | "--detach" if !detach => detach = true,
+            a @ ("-q" | "--quiet" | "--services" | "--volumes" | "--images") if consulta_config.is_none() => {
+                consulta_config = Some(a);
+            }
             a if a.starts_with('-') => return Err(format!("opción desconocida o repetida «{a}»")),
             a => posicion.push(a),
         }
     }
     let accion = match posicion.as_slice() {
         [a @ ("config" | "ps" | "logs" | "stop" | "restart" | "down")] => *a,
-        [a @ ("up" | "build"), ..] => *a,
+        [a @ ("up" | "build" | "create" | "start"), ..] => *a,
         ["logs", _] => "logs",
         [a @ ("__vigilar" | "__arrancar"), _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
     if detach && accion != "up" {
         return Err("-d sólo se admite con up".into());
+    }
+    if consulta_config.is_some() && accion != "config" {
+        return Err("opción de consulta sólo admitida con config".into());
     }
     let mut rutas = Vec::new();
     if archivos.is_empty() {
@@ -111,7 +121,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles_cli
     };
     let objetivos: &[&str] = match accion {
-        "up" | "build" => &posicion[1..],
+        "up" | "build" | "create" | "start" => &posicion[1..],
         "__vigilar" | "__arrancar" => &posicion[2..],
         _ => &[],
     };
@@ -130,7 +140,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     };
     match accion {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], accion == "__arrancar")?,
-        "config" => app.config(),
+        "config" => app.config_consulta(consulta_config),
         "ps" | "logs" => app.mostrar(accion, posicion.get(1).copied())?,
         _ => {
             // Evita dos up simultáneos sobre los mismos nombres. El cierre
@@ -209,6 +219,28 @@ fn marca(s: &Servicio) -> String {
 }
 
 impl Aplicacion<'_> {
+    fn config_consulta(&self, consulta: Option<&str>) {
+        match consulta {
+            Some("-q" | "--quiet") => (),
+            Some("--services") => {
+                for s in &self.proyecto.servicios { println!("{}", s.nombre); }
+            }
+            Some("--volumes") => {
+                for v in &self.proyecto.volumenes { println!("{}", v.clave); }
+            }
+            Some("--images") => {
+                let mut vistas = Vec::new();
+                for s in &self.proyecto.servicios {
+                    if !vistas.contains(&s.imagen.as_str()) {
+                        vistas.push(s.imagen.as_str());
+                        println!("{}", s.imagen);
+                    }
+                }
+            }
+            _ => self.config(),
+        }
+    }
+
     fn config(&self) {
         println!("proyecto {}", self.proyecto.nombre);
         for v in &self.proyecto.volumenes {
@@ -432,15 +464,35 @@ impl Aplicacion<'_> {
             return self.construir();
         }
         let servicios = &self.proyecto.servicios;
-        let arranque = matches!(accion, "up" | "restart");
-        // Comprueba todos los nombres antes de parar siquiera el primer grupo.
+        let arranque = matches!(accion, "up" | "restart" | "start");
+        // Comprueba todos los nombres antes de modificar el primer recurso.
         for s in servicios {
-            self.propio(s, arranque)?;
+            let existe = self.propio(s, arranque || accion == "create")?;
+            if accion == "start" && !existe {
+                return Err(format!("{}: contenedor no creado; usa create o up", s.nombre));
+            }
         }
-        if arranque {
+        if matches!(accion, "up" | "restart" | "create") {
             self.preparar()?;
         }
-        if accion != "up" {
+        if accion == "create" {
+            let mut creados: Vec<&Servicio> = Vec::new();
+            for s in servicios {
+                if !self.propio(s, true)? {
+                    if let Err(e) = self.crear(s) {
+                        for previo in creados.into_iter().rev() {
+                            if self.propio(previo, false).unwrap_or(false) {
+                                let _ = borrar(&[&previo.contenedor]);
+                            }
+                        }
+                        return Err(e);
+                    }
+                    creados.push(s);
+                }
+            }
+            return Ok(());
+        }
+        if matches!(accion, "stop" | "restart" | "down") {
             for s in servicios.iter().rev() {
                 if self.propio(s, false)? {
                     detener(s)?;
