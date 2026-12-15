@@ -1210,6 +1210,18 @@ fn seguridad_enlaces() -> u8 {
     let n = sys::read(fd as u64, &mut buf);
     let _ = sys::close(fd as u64);
     if n != 2 || &buf != b"ok" { return 1; }
+    // Positive controls for atomic component inspection: a directory link
+    // followed by a file, and a final link to the same bytes.
+    if link("/tmp", "/sec-probe-dir") < 0 || link("sec-file", "/tmp/sec-probe-final") < 0 { return 1; }
+    for path in ["/sec-probe-dir/sec-file", "/tmp/sec-probe-final"] {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd < 0 { return 1; }
+        let n = sys::read(fd as u64, &mut buf);
+        let _ = sys::close(fd as u64);
+        if n != 2 || &buf != b"ok" { return 1; }
+    }
+    if sys::open("/tmp/sec-probe-final/child", abi::O_RDONLY) != -abi::ENOTDIR { return 1; }
+    if unlink("/sec-probe-dir") < 0 || unlink("/tmp/sec-probe-final") < 0 { return 1; }
     // Both names are validated before a rename can alter either entry.
     if rename(src, "/tmp/sec-invalid\0name") != -abi::EINVAL { return 1; }
     let fd = sys::open(src, abi::O_RDONLY);
