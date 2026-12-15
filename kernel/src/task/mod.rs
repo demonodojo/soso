@@ -1526,7 +1526,10 @@ fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
 /// completo y alineado (VA y offset de fichero), se sirve con una página
 /// grande: un bloque físico contiguo rellenado con una lectura directa del
 /// FS (sin caché de bloques). Si no, página de 4 KiB.
-pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
+pub fn handle_mmap_fault(addr: u64, error_bits: u64) -> bool {
+    // Architectural #PF bits, captured from this interrupt frame, never
+    // from a mutable shared exception diagnostic slot.
+    let is_write = error_bits & 2 != 0;
     const HUGE: u64 = 2 * 1024 * 1024;
     if current_pid() == 0 {
         return false;
@@ -1586,27 +1589,14 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
             return false;
         }
         if is_write && !region.writable {
-            // El código de error real va en el extra guardado por el PFH.
-            // `contains(CAUSED_BY_WRITE)` y el bool que llega aquí no siempre
-            // coinciden: una lectura de `.rodata` perezosa (bits 0x4, sólo
-            // usuario) se rechazaba como escritura y el proceso se quedaba
-            // ahí. El bit 1 del código de la CPU es la fuente.
-            let escritura = crate::arch::interrupts::exc_extra() & 2 != 0;
-            if escritura {
-                mmap_fault_fail(addr, true, "escritura en región RO");
-                return false;
-            }
+            mmap_fault_fail(addr, true, "escritura en región RO");
+            return false;
         }
         if space.is_mapped(addr & !0xfff) {
             // Tras mprotect la PTE puede ser RO mientras la región sigue
             // marcada writable; devolver true aquí reintentaría la store
             // en bucle (colgaba mprotect-test en init).
-            // El bool `is_write` no es el bit 1 del código de error: una
-            // lectura de `.rodata` ya presente (o servida en este mismo
-            // fallo) entraba aquí con wr=1 y se quedaba sin matar al proceso.
-            let extra = crate::arch::interrupts::exc_extra();
-            let escritura = extra & 2 != 0;
-            if extra & 0x10 != 0 {
+            if error_bits & 0x10 != 0 {
                 use x86_64::structures::paging::PageTableFlags;
                 if space
                     .translate_flags(addr & !0xfff)
@@ -1616,7 +1606,7 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
                     return false;
                 }
             }
-            if escritura && !space.range_ok(addr, 1, true) {
+            if is_write && !space.range_ok(addr, 1, true) {
                 mmap_fault_fail(addr, true, "mprotect sin permiso de escritura");
                 return false;
             }
