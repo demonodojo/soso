@@ -63,6 +63,21 @@ pub const DIR_VOLUMENES: &str = "/var/volumenes";
 pub fn volumen(nombre: &str) -> String { format!("{DIR_VOLUMENES}/{nombre}") }
 pub fn datos_volumen(nombre: &str) -> String { format!("{}/{}/datos", DIR_VOLUMENES, nombre) }
 
+/// Decode only named mounts; bind mounts and unknown options fail closed.
+pub fn modo_volumen(spec: &str) -> Result<(&str, bool), String> {
+    let (base, ro) = if let Some(base) = spec.strip_suffix(":ro") {
+        (base, true)
+    } else {
+        (spec.strip_suffix(":rw").unwrap_or(spec), false)
+    };
+    let (nombre, destino) = base.split_once(':').ok_or("se esperaba NOMBRE:/ruta[:ro|rw]")?;
+    nombre_valido(nombre)?;
+    if destino.contains([':', '|']) || destino.trim() != destino {
+        return Err("destino de montaje no válido".into());
+    }
+    Ok((base, ro))
+}
+
 /// Misma validación para la CLI, el manifiesto y Compose.
 pub fn agregar_volumen(volumenes: &mut Vec<(String, String)>, v: &str) -> Result<(), String> {
     let (nombre, destino) = v.split_once(':').ok_or("se esperaba NOMBRE:/ruta")?;
@@ -811,6 +826,16 @@ mod tests {
             "FROM minima\nFROM minima\n",
         ] {
             assert!(parsear_sockerfile(texto).is_err(), "{texto}");
+        }
+    }
+
+    #[test]
+    fn modos_volumen_nominales() {
+        assert_eq!(modo_volumen("data:/app:ro").unwrap(), ("data:/app", true));
+        assert_eq!(modo_volumen("data:/app:rw").unwrap(), ("data:/app", false));
+        assert_eq!(modo_volumen("data:/app").unwrap(), ("data:/app", false));
+        for v in ["/host:/app:ro", "data:/app:shared", "data:/app:ro:rw", "data:/a|b"] {
+            assert!(modo_volumen(v).is_err());
         }
     }
 
