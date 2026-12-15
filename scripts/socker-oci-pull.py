@@ -35,11 +35,25 @@ def registry_reference(reference):
     return reference, None
 
 
-def pull(reference, destination, *, allow_linux=False, authfile=None):
+def pull(reference, destination, *, allow_linux=False, authfile=None,
+         verify_key=None):
     reference, digest = registry_reference(reference)
     destination = Path(destination)
     if destination.exists() or destination.is_symlink():
         raise ValueError("destination already exists")
+    if verify_key is not None:
+        # Never verify a mutable tag and subsequently fetch a different
+        # manifest. The same pinned reference is passed to both tools.
+        if digest is None:
+            raise ValueError("signature verification requires a pinned manifest digest")
+        key = Path(verify_key).resolve(strict=True)
+        if not key.is_file():
+            raise ValueError("verification key must be a local regular file")
+        # No shell, insecure flags, or fallback on verification failure.
+        # cosign uses its own registry authentication environment; the
+        # skopeo authfile is deliberately not copied or exposed to it.
+        subprocess.run(["cosign", "verify", "--key", str(key), reference],
+                       check=True, timeout=120, stdout=subprocess.DEVNULL)
     # Keep temporary downloads away from the destination. The importer
     # publishes the converted tree only after all content checks succeed.
     with tempfile.TemporaryDirectory(prefix=".oci-pull-", dir=destination.parent) as tmp:
@@ -69,10 +83,12 @@ def main():
                         help="select experimental linux/amd64 instead of soso/amd64")
     parser.add_argument("--authfile", type=Path,
                         help="read registry credentials from an existing skopeo auth file")
+    parser.add_argument("--verify-key", type=Path,
+                        help="require cosign signature with this local public key; requires @sha256")
     args = parser.parse_args()
     try:
         digest = pull(args.reference, args.destination, allow_linux=args.allow_linux,
-                      authfile=args.authfile)
+                      authfile=args.authfile, verify_key=args.verify_key)
         print(digest)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
             oci.tarfile.TarError, EOFError) as exc:
