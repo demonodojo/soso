@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Convert a local OCI image layout into a native Socker image (host tool)."""
 import argparse
+import ctypes
+import errno
 import gzip
 import hashlib
 import io
@@ -341,6 +343,23 @@ def mark_linux_elfs(root, command, links):
         raise ValueError("Linux entrypoint must be a marked ELF executable")
 
 
+def publish_no_replace(stage, dest):
+    """Atomic no-clobber publication on Linux; never fall back to rename."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, "atomic no-replace publication unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    # AT_FDCWD and RENAME_NOREPLACE. Both names are on the same filesystem.
+    if rename(-100, os.fsencode(stage), -100, os.fsencode(dest), 1) != 0:
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise ValueError("destination already exists")
+        raise OSError(code, os.strerror(code), str(dest))
+
+
 def convert(layout, dest, tag=None, allow_linux=False, expected_digest=None):
     if expected_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest):
         raise ValueError("invalid expected manifest digest")
@@ -414,9 +433,7 @@ def convert(layout, dest, tag=None, allow_linux=False, expected_digest=None):
                           linux_elf_marked=linux)
         (stage / "socker-oci-provenance.json").write_text(
             json.dumps(provenance, sort_keys=True) + "\n", encoding="utf-8")
-        if dest.exists() or dest.is_symlink():
-            raise ValueError("destination already exists")
-        stage.rename(dest)
+        publish_no_replace(stage, dest)
     return verified_digest
 
 
