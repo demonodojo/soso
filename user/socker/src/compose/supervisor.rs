@@ -60,7 +60,11 @@ impl Aplicacion<'_> {
         for ruta in self.rutas {
             args.extend(["-f", ruta.as_str()]);
         }
+        for perfil in self.perfiles {
+            args.extend(["--profile", *perfil]);
+        }
         args.extend(["-p", self.proyecto.nombre.as_str(), "__vigilar", s.nombre.as_str()]);
+        args.extend(self.objetivos.iter().copied());
         // The supervisor re-parses the same files and interpolation environment.
         // Container environment still comes only from the effective service.
         let entorno: Vec<&str> = self.entorno.lines().filter(|v| v.contains('=')).collect();
