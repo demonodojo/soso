@@ -110,6 +110,10 @@ fn es_dir(ruta: &str) -> bool {
 }
 
 fn leer(ruta: &str) -> Option<Vec<u8>> {
+    leer_limitado(ruta, usize::MAX)
+}
+
+fn leer_limitado(ruta: &str, max: usize) -> Option<Vec<u8>> {
     let fd = sys::open(ruta, abi::O_RDONLY);
     if fd < 0 {
         return None;
@@ -128,7 +132,12 @@ fn leer(ruta: &str) -> Option<Vec<u8>> {
         if n == 0 {
             break;
         }
-        out.extend_from_slice(&buf[..n as usize]);
+        let n = n as usize;
+        if n > max.saturating_sub(out.len()) || out.try_reserve(n).is_err() {
+            let _ = sys::close(fd as u64);
+            return None;
+        }
+        out.extend_from_slice(&buf[..n]);
     }
     let _ = sys::close(fd as u64);
     Some(out)
@@ -598,31 +607,9 @@ fn instalar_enlaces(destino:&str,duros:bool)->Result<(),String>{
     let mut mst=abi::Stat::default();
     let status=sys::lstat(&manifest,&mut mst);
     if status==-abi::ENOENT{return Ok(())}
-    if status<0 || mst.file_type!=abi::FT_FILE || mst.size>16*1024*1024{return Err("invalid link manifest file".into())}
-    let bytes=leer(&manifest).ok_or("cannot read link manifest")?;
-    if bytes.len()>16*1024*1024{return Err("link manifest too large".into())}
-    let txt=core::str::from_utf8(&bytes).map_err(|_|"invalid link manifest")?;
-    let mut lines=txt.lines();
-    if lines.next()!=Some(if duros{"SOCKER-HARDLINKS v1"}else{"SOCKER-LINKS v1"}){return Err("invalid link manifest version".into())}
-    fn unhex(s:&str)->Result<String,String>{
-        if s.len()%2!=0{return Err("invalid hex".into())}
-        let mut b=Vec::new();
-        for p in s.as_bytes().chunks_exact(2){
-            let h=|v:u8|match v{b'0'..=b'9'=>Some(v-b'0'),b'a'..=b'f'=>Some(v-b'a'+10),_=>None};
-            b.push(h(p[0]).ok_or("invalid hex")?*16+h(p[1]).ok_or("invalid hex")?);
-        }
-        String::from_utf8(b).map_err(|_|"invalid UTF-8".into())
-    }
-    let mut entries:alloc::collections::BTreeMap<String,String>=alloc::collections::BTreeMap::new();
-    for line in lines{
-        let (p,t)=line.split_once(' ').ok_or("invalid link record")?;
-        let p=unhex(p)?;let t=unhex(t)?;
-        if p.is_empty() || p.len()>256 || t.is_empty() || t.len()>4096 || t.contains('\0') ||
-           p.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) ||
-           p=="models" || p.starts_with("models/") {return Err("unsafe link record".into())}
-        if duros && (t.len()>256 || t.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) || t=="models" || t.starts_with("models/")){return Err("unsafe hard link target".into())}
-        if entries.insert(p,t).is_some(){return Err("duplicate link record".into())}
-    }
+    if status<0 || mst.file_type!=abi::FT_FILE || mst.size>core_::OCI_LINK_BYTES_MAX as u64{return Err("invalid link manifest file".into())}
+    let bytes=leer_limitado(&manifest,core_::OCI_LINK_BYTES_MAX).ok_or("cannot read bounded link manifest")?;
+    let entries=core_::parse_oci_link_manifest(&bytes,duros)?;
     let root=format!("{destino}/rootfs");
     // All ancestors must be real directories, never a link from this or a
     // previous record. Validate before mutating anything.
@@ -636,9 +623,6 @@ fn instalar_enlaces(destino:&str,duros:bool)->Result<(),String>{
             if comps.peek().is_some(){
                 if sys::lstat(&parent,&mut st)<0 || st.file_type!=abi::FT_DIR{return Err("link parent is not a directory".into())}
             }else if sys::lstat(&parent,&mut st)!=-abi::ENOENT{return Err("link destination exists or is inaccessible".into())}
-        }
-        if entries.keys().any(|q|q!=p && p.strip_prefix(q.as_str()).is_some_and(|s|s.starts_with('/'))){
-            return Err("link ancestor in manifest".into())
         }
     }
     if duros {

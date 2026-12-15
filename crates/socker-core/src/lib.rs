@@ -670,10 +670,75 @@ impl Manifiesto {
     }
 }
 
+
+/// Shared guest-side limits; untrusted transports need not have used the
+/// host OCI converter. Check all records before making filesystem changes.
+pub const OCI_LINK_BYTES_MAX: usize = 16 * 1024 * 1024;
+pub const OCI_LINK_MAX: usize = 16_384;
+pub fn parse_oci_link_manifest(bytes: &[u8], duros: bool)
+    -> Result<alloc::collections::BTreeMap<String,String>, String>
+{
+    if bytes.len() > OCI_LINK_BYTES_MAX { return Err("link manifest too large".into()); }
+    let txt=core::str::from_utf8(bytes).map_err(|_|"invalid link manifest")?;
+    let mut lines=txt.lines();
+    if lines.next()!=Some(if duros{"SOCKER-HARDLINKS v1"}else{"SOCKER-LINKS v1"}){return Err("invalid link manifest version".into())}
+    fn unhex(s:&str)->Result<String,String>{
+        if s.len()%2!=0{return Err("invalid hex".into())}
+        let mut b=Vec::new();
+        for p in s.as_bytes().chunks_exact(2){
+            let h=|v:u8|match v{b'0'..=b'9'=>Some(v-b'0'),b'a'..=b'f'=>Some(v-b'a'+10),_=>None};
+            b.push(h(p[0]).ok_or("invalid hex")?*16+h(p[1]).ok_or("invalid hex")?);
+        }
+        String::from_utf8(b).map_err(|_|"invalid UTF-8".into())
+    }
+    let mut entries:alloc::collections::BTreeMap<String,String>=alloc::collections::BTreeMap::new();
+    for line in lines{
+        if entries.len() >= OCI_LINK_MAX { return Err("too many link records".into()); }
+        if line.len() > (256 + 4096) * 2 + 1 { return Err("link record too long".into()); }
+        let (p,t)=line.split_once(' ').ok_or("invalid link record")?;
+        let p=unhex(p)?;let t=unhex(t)?;
+        if p.is_empty() || p.len()>256 || t.is_empty() || t.len()>4096 || t.contains('\0') ||
+           p.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) ||
+           p=="models" || p.starts_with("models/") {return Err("unsafe link record".into())}
+        if duros && (t.len()>256 || t.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) || t=="models" || t.starts_with("models/")){return Err("unsafe hard link target".into())}
+        if entries.insert(p,t).is_some(){return Err("duplicate link record".into())}
+    }
+    // Only component prefixes can be ancestors. Bounded by path length,
+    // rather than comparing every pair of records.
+    for p in entries.keys() {
+        for (i, _) in p.match_indices('/') {
+            if entries.contains_key(&p[..i]) {
+                return Err("link ancestor in manifest".into());
+            }
+        }
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn oci_link_manifest_bounds_and_ancestors() {
+        let good = b"SOCKER-LINKS v1\n61 2f62696e\n6162 61\n";
+        assert_eq!(parse_oci_link_manifest(good, false).unwrap().len(), 2);
+        for bad in [
+            &b"SOCKER-LINKS v1\n61 62\n612f62 63\n"[..],
+            &b"SOCKER-LINKS v1\n61 62\n61 63\n"[..],
+            &b"SOCKER-LINKS v1\n2e2e2f61 62\n"[..],
+            &b"SOCKER-LINKS v1\n61 00\n"[..],
+            &b"SOCKER-LINKS v2\n61 62\n"[..],
+        ] { assert!(parse_oci_link_manifest(bad, false).is_err()); }
+        assert!(parse_oci_link_manifest(b"SOCKER-HARDLINKS v1\n61 2e2e2f62\n", true).is_err());
+        let mut many = String::from("SOCKER-LINKS v1\n");
+        for i in 0..=OCI_LINK_MAX {
+            for b in alloc::format!("entry{i}").bytes() { many.push_str(&alloc::format!("{b:02x}")); }
+            many.push_str(" 61\n");
+        }
+        assert!(parse_oci_link_manifest(many.as_bytes(), false).is_err());
+    }
 
     #[test]
     fn sockerfile_dialecto_basico() {
