@@ -118,6 +118,7 @@ pub struct Servicio {
     pub mem_mib: u64,
     pub cpu_pct: u64,
     pub disco_mib: u64,
+    pub politica: restart::Politica,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -353,6 +354,7 @@ fn servicio(
         mem_mib: 0,
         cpu_pct: 0,
         disco_mib: 0,
+        politica: restart::Politica::No,
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -394,11 +396,8 @@ fn servicio(
                 }
             }
             "restart" => {
-                s.reiniciar = match campo.texto()?.as_str() {
-                    "always" => true,
-                    "no" => false,
-                    _ => return Err("restart requiere always o no".into()),
-                }
+                s.politica = restart::Politica::parse(&campo.texto()?)?;
+                s.reiniciar = s.politica != restart::Politica::No;
             }
             "healthcheck" => s.salud = Some(salud(&campo)?),
             "depends_on" if campo.es_lista() => s.depende = campo.lista()?,
