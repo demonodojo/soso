@@ -13,6 +13,9 @@
 extern crate alloc;
 
 mod compose;
+mod registry;
+mod blob_cache;
+mod tar_extract;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -53,6 +56,7 @@ fn main(args: &[String]) -> u8 {
             borrar(&args)
         },
         "imagen" | "image" => imagen_cmd(&resto),
+        "manifest" => registry::command(&resto),
         "build" => build_cmd(&resto),
         "compose" => compose::orden(&resto).map_err(|e| format!("compose: {e}")),
         "volumen" | "volume" => volumen_cmd(&resto),
@@ -88,6 +92,7 @@ fn uso() {
   create [--name NOMBRE] [opciones de run] IMAGEN [programa args...]
   start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
   crear [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+  manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
@@ -743,6 +748,9 @@ fn instalar_imagen_referenciada(referencia: &str, fuente: &str) -> Result<u8, St
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
+        ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
+        ["fetch-layers", resto @ ..] => registry::fetch_layers(resto),
+        ["check-layer", resto @ ..] => tar_extract::command(resto),
         ["instalar", fuente] => {
             if !es_dir(fuente) {
                 return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
@@ -1282,7 +1290,7 @@ fn start_cmd(args: &[&str]) -> Result<u8, String> {
         }
         let ruta = format!("{}/inicio", core_::estado(nombre));
         if existe(&ruta) {
-            let bytes = leer(&ruta).ok_or("start: no se pudo leer la configuración")?;
+            let bytes = leer_limitado(&ruta, 1024 * 1024).ok_or("start: no se pudo leer la configuración")?;
             if bytes.len() > 1024 * 1024 || bytes.last() != Some(&0) {
                 return Err("start: configuración de arranque inválida".into());
             }

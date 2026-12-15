@@ -2641,6 +2641,38 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             let status=Command::new("python3").arg("scripts/prepare-alpine-oci-fixture.py").arg(&dir)
                 .status().map_err(|e|e.to_string())?;
             if !status.success(){return Err("Alpine OCI fixture preparation failed".into())}
+            // Exercise the guest's own TLS, Bearer exchange and manifest
+            // digest verification against Docker Hub, not the host helper.
+            let manifest=ssh_guion(key,ssh_port,
+                "socker manifest inspect alpine:3.22 && echo OCI6_NATIVE_MANIFEST_OK\nexit\n",
+                Duration::from_secs(300))?;
+            if !manifest.lines().any(|line|line.trim()=="OCI6_NATIVE_MANIFEST_OK")
+                || !manifest.contains("schemaVersion") || !manifest.contains("manifests") {
+                return Err(format!("native OCI manifest inspection failed: {manifest}"))
+            }
+            let provenance: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("alpine-l12/socker-oci-provenance.json"))
+                    .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let digest = provenance["layer_digests"][0].as_str().ok_or("missing layer digest")?;
+            let size = provenance["layer_sizes"][0].as_u64().ok_or("missing layer size")?;
+            if !digest.starts_with("sha256:") || digest.len()!=71
+                || !digest[7..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err("invalid layer provenance digest".into());
+            }
+            let blob=ssh_guion(key,ssh_port,&format!(
+                "socker image fetch-blob alpine:3.22 {digest} {size} && echo OCI7_BLOB_OK\nsocker image fetch-blob alpine:3.22 {digest} {size} && echo OCI7_CACHE_HIT\nsocker image fetch-blob alpine:3.22 {digest} {} || echo OCI7_BAD_SIZE_REJECT\nexit\n",size+1),
+                Duration::from_secs(300))?;
+            for marker in ["OCI7_BLOB_OK","OCI7_CACHE_HIT","OCI7_BAD_SIZE_REJECT"] {
+                if !blob.lines().any(|line|line.trim()==marker){
+                    return Err(format!("native blob cache missing {marker}: {blob}"))
+                }
+            }
+            let layers=ssh_guion(key,ssh_port,
+                "socker image fetch-layers --platform linux/amd64 alpine:3.22 && echo OCI7_MANIFEST_LAYERS_OK\nexit\n",
+                Duration::from_secs(300))?;
+            if !layers.lines().any(|line|line.trim()=="OCI7_MANIFEST_LAYERS_OK") {
+                return Err(format!("manifest-driven layer fetch failed: {layers}"))
+            }
             let mut c=Command::new("scp");
             c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
                 .arg("soso@localhost:/tmp/");
@@ -4436,8 +4468,100 @@ exit
     Ok(())
 }
 
+/// Synthetic, deterministic USTAR archives exercise the actual guest staging
+/// adapter without a registry or relying on the host tar implementation.
+fn ssh_socker_tar_stage(key: &Path, ssh_port: u16) -> Result<(), String> {
+    use sha2::{Digest,Sha256};
+    fn num(dst:&mut [u8],n:u64){
+        let s=format!("{:0width$o}",n,width=dst.len()-1);
+        let len=dst.len();
+        dst[..len-1].copy_from_slice(s.as_bytes());
+        dst[len-1]=0;
+    }
+    fn entry(out:&mut Vec<u8>,name:&str,kind:u8,target:&str,data:&[u8]){
+        let mut h=[0u8;512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[157..157+target.len()].copy_from_slice(target.as_bytes());
+        num(&mut h[100..108],0o755);
+        num(&mut h[108..116],0);
+        num(&mut h[116..124],0);
+        num(&mut h[124..136],data.len() as u64);
+        num(&mut h[136..148],0);
+        h[156]=kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum=h.iter().map(|&b|b as u64).sum();
+        num(&mut h[148..156],sum);
+        out.extend_from_slice(&h);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512)*512,0);
+    }
+    let mut good=Vec::new();
+    entry(&mut good,"bin/",b'5',"",b"");
+    entry(&mut good,"bin/app",b'0',"",&vec![42;777]);
+    entry(&mut good,"bin/sh",b'2',"app",b"");
+    entry(&mut good,"bin/copy",b'1',"bin/app",b"");
+    entry(&mut good,"bin/.wh.old",b'0',"",b"");
+    good.extend_from_slice(&[0;1024]);
+    let mut bad=Vec::new();
+    entry(&mut bad,"safe",b'0',"",b"staged first");
+    entry(&mut bad,"../escape",b'0',"",b"no");
+    bad.extend_from_slice(&[0;1024]);
+    let temp=std::env::temp_dir().join(format!("socker-tar-{ssh_port}-{}",std::process::id()));
+    fs::create_dir(&temp).map_err(|e|e.to_string())?;
+    let result=(|| {
+        let mut cases=Vec::new();
+        for (i,data) in [good,bad].into_iter().enumerate(){
+            let hex=format!("{:x}",Sha256::digest(&data));
+            let path=format!("/var/imagenes/.blob-cache/sha256/{hex}");
+            let local=temp.join(format!("layer-{i}"));
+            fs::write(&local,&data).map_err(|e|e.to_string())?;
+            let setup=ssh_guion(key,ssh_port,&format!(
+                "mkdir /var/imagenes\nmkdir /var/imagenes/.blob-cache\nmkdir /var/imagenes/.blob-cache/sha256\nmkdir {path} && echo TAR_FIXTURE_DIR\nexit\n"),
+                Duration::from_secs(60))?;
+            if !setup.lines().any(|l|l.trim()=="TAR_FIXTURE_DIR"){return Err(format!("TAR fixture directory: {setup}"));}
+            let mut scp=Command::new("scp");
+            scp.args(opciones_ssh_host(key,ssh_port)).arg(&local)
+                .arg(format!("soso@localhost:{path}/00000000"));
+            cliente_ssh(scp,"scp TAR fixture",Duration::from_secs(60))?;
+            cases.push((hex,path,data.len()));
+        }
+        let (good,gpath,gs)=&cases[0];
+        let (bad,bpath,bs)=&cases[1];
+        let wrong="0".repeat(64);
+        let output=ssh_guion(key,ssh_port,&format!(
+            "socker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_STAGE_OK\nsocker image check-layer sha256:{good} {gs} sha256:{wrong} tar || echo TAR_DIFF_REJECT\nsocker image check-layer sha256:{bad} {bs} sha256:{bad} tar || echo TAR_ESCAPE_REJECT\nsocker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_RETRY_OK\nrm -r {gpath}\nrm -r {bpath}\nexit\n"),
+            Duration::from_secs(120))?;
+        for marker in ["TAR_STAGE_OK","TAR_DIFF_REJECT","TAR_ESCAPE_REJECT","TAR_RETRY_OK"]{
+            if !output.lines().any(|l|l.trim()==marker){return Err(format!("missing {marker}: {output}"));}
+        }
+        if !output.contains("TAR verified files=1 directories=1 links=2 whiteouts=1"){
+            return Err(format!("incorrect staged TAR metadata counts: {output}"));
+        }
+        Ok(())
+    })();
+    let _=fs::remove_dir_all(&temp);
+    result
+}
+
 fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
-    let texto = ssh_guion(key, ssh_port, r#"mkdir /tmp/oci2
+    ssh_socker_tar_stage(key, ssh_port)?;
+    let texto = ssh_guion(key, ssh_port, r#"socker manifest inspect ../escape || echo OCI6_INVALID_REF_REJECT
+socker manifest inspect || echo OCI6_MISSING_REF_REJECT
+socker image fetch-blob alpine ../escape 0 || echo OCI7_BAD_DIGEST_REJECT
+socker image fetch-layers --platform linux/arm64 alpine || echo OCI7_PLATFORM_REJECT
+socker image fetch-layers ../escape || echo OCI7_REF_REJECT
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 536870913 || echo OCI7_OVERSIZE_REJECT
+mkdir /var/imagenes
+mkdir /var/imagenes/.blob-cache
+mkdir /var/imagenes/.blob-cache/sha256
+mkdir /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 && echo OCI7_EMPTY_HIT
+echo corrupt > /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/00000000
+socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 || echo OCI7_CORRUPT_REJECT
+rm -r /var/imagenes/.blob-cache/sha256/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+mkdir /tmp/oci2
 mkdir /tmp/oci2/tree
 mkdir /tmp/oci2/tree/rootfs
 mkdir /tmp/oci2/tree/rootfs/bin
@@ -4478,7 +4602,9 @@ cd /
 rm -r /tmp/oci2
 exit
 "#, Duration::from_secs(180))?;
-    for marker in ["OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
+    for marker in ["OCI6_INVALID_REF_REJECT", "OCI6_MISSING_REF_REJECT",
+                   "OCI7_PLATFORM_REJECT", "OCI7_REF_REJECT", "OCI7_BAD_DIGEST_REJECT", "OCI7_OVERSIZE_REJECT", "OCI7_EMPTY_HIT", "OCI7_CORRUPT_REJECT",
+                   "OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
                    "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
                    "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
         if !texto.lines().any(|l| l.trim() == marker || l.trim().starts_with(&format!("{marker} "))) {
