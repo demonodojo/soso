@@ -2542,14 +2542,6 @@ pub fn exit_current(code: u8) -> ! {
     x86_64::instructions::interrupts::disable();
     addrspace::activate_kernel();
     let space;
-    // Fuera de las colas de futex ANTES de coger `PROCS`. El orden de candados del
-    // futex es WAITERS → PROCS (`wait_or_resume`, `wake`); pedir WAITERS con PROCS
-    // cogido lo invertía, y un hilo que salía mientras otro hacía un futex en otra
-    // CPU dejaba a las dos girando con las interrupciones apagadas y al resto de la
-    // máquina —red incluida— detrás de PROCS: un cuelgue sin pánico ni traza
-    // (ROG 0.3.79 con `ask`; en QEMU con -smp 16). Es seguro hacerlo aquí: sólo el
-    // propio proceso se apunta en esas colas, y está saliendo.
-    futex::forget_pid(current_pid());
     {
         let mut procs = PROCS.lock();
         let pid = current_pid();
@@ -2879,14 +2871,7 @@ extern "C" fn schedule_inner() -> ! {
         // Futex con plazo vencido (T73): se despierta con -ETIMEDOUT, que es
         // lo que distingue «expiró» de «me despertaron» (rax = 0).
         //
-        // **No se toca `WAITERS` aquí.** El orden de candados del futex es
-        // WAITERS → PROCS (lo toman así `wait_or_resume` y `wake`), y aquí ya
-        // tenemos PROCS: pedir WAITERS ahora sería invertirlo, que es
-        // exactamente como se produjo el abrazo mortal entre el candado de red
-        // y el de procesos. No hace falta: `wake` saca el pid de la lista
-        // antes de mirar su estado y sólo cuenta como despertado al que seguía
-        // en `WaitingFutex`, así que una entrada rancia **no se come un
-        // wakeup**; y `futex::forget_pid` la limpia al morir el proceso.
+        // No hay cola auxiliar: cambiar el estado retira la espera.
         for p in procs.iter_mut() {
             if let State::WaitingFutex { deadline_ms, .. } = p.state
                 && deadline_ms != 0

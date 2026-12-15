@@ -1350,6 +1350,15 @@ fn seguridad_fuzz() -> u8 {
             return 1;
         }
     }
+    // Timed-out waits must not remain eligible for a later wake.
+    let words = [0u32; 32];
+    for word in &words {
+        let addr = word as *const u32 as u64;
+        if sys::raw4(abi::SYS_FUTEX, abi::FUTEX_WAIT, addr, 0, 1) != -abi::ETIMEDOUT
+            || sys::raw4(abi::SYS_FUTEX, abi::FUTEX_WAKE, addr, 0, 1) != 0 {
+            println!("SEC_FUTEX_TIMEOUT_FAILED"); return 1;
+        }
+    }
     println!("SEC_FUZZ_OK");
     0
 }
