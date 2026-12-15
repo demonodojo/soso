@@ -919,13 +919,15 @@ fn with_vfs<R>(f: impl FnOnce() -> Result<R, FsError>) -> Result<R, i64> {
 /// la raíz del proceso. Es el único punto por el que pasan las rutas de las
 /// syscalls de ficheros; no resolver rutas de usuario por otro camino.
 fn resolve_user_path(path_ptr:u64,path_len:u64)->Result<String,i64>{
-    resolve_user_path_mode(path_ptr,path_len,true,false)
+    let raw = user_str(path_ptr,path_len)?;
+    resolve_path_snapshot(&raw,true,false)
 }
-fn resolve_user_path_mode(path_ptr:u64,path_len:u64,follow:bool,missing:bool)->Result<String,i64>{
-    let raw=user_str(path_ptr,path_len)?;
-    if super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
+// All routing and authorization checks for a syscall must use the same
+// kernel-owned copy, never fetch a user pointer again after classification.
+fn resolve_path_snapshot(raw:&str,follow:bool,missing:bool)->Result<String,i64>{
+    if super::v12_io::reserved(raw) { return Err(-abi::ENOSYS); }
     let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
-    let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,&raw,follow,missing)?;
+    let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,raw,follow,missing)?;
     if let Some(real)=super::path::en_volumen(&montajes,&v){return Ok(real)}
     super::path::abs_path_raiz(&raiz,"/",&v)
 }
@@ -1983,8 +1985,11 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
-    if super::v12_io::reserved(&raw) {
-        if let Some(path) = super::v12_io::path(&raw) {
+    open_path_snapshot(&raw, flags)
+}
+fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
+    if super::v12_io::reserved(raw) {
+        if let Some(path) = super::v12_io::path(raw) {
             if flags == super::v12_io::EXCLUSIVE_CREATE {
                 let (owner, credentials) = super::current_file_authority()?;
                 // Reserve the process FD capacity before publishing the name.
@@ -2020,7 +2025,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     // Only the final component may be absent; layered creation policy is
     // still enforced below, after following links and selecting the mount.
     let allow_missing = flags & (abi::O_WRONLY | abi::O_CREAT) != 0;
-    let path = resolve_user_path_mode(path_ptr,path_len,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
+    let path = resolve_path_snapshot(raw,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
     // Capas (C2): con escritura se hace copy-up antes de tocar nada y se
     // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
     // Global mounts are not implicitly visible inside confined roots.
@@ -2345,7 +2350,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     if super::v12_io::reserved(&raw) {
         return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, true, out);
     }
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let path = resolve_path_snapshot(&raw,true,false)?;
     // Nada de prestar el búfer del usuario: se comprueba y se copia DENTRO de
     // `with_current`, que sostiene PROCS. `munmap` también necesita PROCS, así que
     // así no puede desmapear el rango entre la comprobación y la copia — y con
@@ -2408,7 +2413,7 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path));
     }
-    let path = resolve_user_path_mode(path_ptr,path_len,false,true)?;
+    let path = resolve_path_snapshot(&raw,false,true)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -2434,7 +2439,7 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Unlink(path));
     }
-    let path = resolve_user_path_mode(path_ptr,path_len,false,false)?;
+    let path = resolve_path_snapshot(&raw,false,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -4022,9 +4027,9 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     if len == 0 {
         return Err(-abi::EINVAL);
     }
+    let name=user_str(path_ptr,len)?;
     // Do not change the legacy native openat compatibility bridge.
     if super::with_current(|p|p.space.as_ref().is_some_and(|sp|sp.is_linux_abi())){
-        let name=user_str(path_ptr,len)?;
         if let Some((kind,data))=linux_virtual_spec(&name){
             let acc=(flags&3) as u8;
             if acc==3 || flags & !(3|0x800|0x8000|0x10000)!=0{return Err(-abi::EINVAL)}
@@ -4037,9 +4042,9 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     }
     // Do not translate away Linux flags on protected files. In particular
     // O_CLOEXEC, write modes and creation are not yet supported here.
-    if super::v12_io::reserved(&user_str(path_ptr,len)?) {
+    if super::v12_io::reserved(&name) {
         if flags & !0x8000 != 0 { return Err(-abi::ENOSYS); }
-        return sys_open(path_ptr, len, abi::O_RDONLY);
+        return open_path_snapshot(&name, abi::O_RDONLY);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
@@ -4059,7 +4064,7 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     if flags & 1024 != 0 {
         soso |= abi::O_APPEND;
     }
-    sys_open(path_ptr, len, soso)
+    open_path_snapshot(&name, soso)
 }
 
 /// `FUTEX_WAIT` (0) y `FUTEX_WAKE` (1) de Linux, con o sin
@@ -4863,8 +4868,8 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<
         let new = super::v12_io::path(&raw_new).ok_or(-18)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Rename(old,new));
     }
-    let old_real = resolve_user_path_mode(old_ptr,old_len,false,false)?;
-    let new_real = resolve_user_path_mode(new_ptr,new_len,false,true)?;
+    let old_real = resolve_path_snapshot(&raw_old,false,false)?;
+    let new_real = resolve_path_snapshot(&raw_new,false,true)?;
     puede_escribir(&old_real)?;
     puede_escribir(&new_real)?;
     if raiz_de_montaje(&old_real) != raiz_de_montaje(&new_real) { return Err(-abi::EINVAL); }
@@ -4930,7 +4935,7 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Truncate(path, size));
     }
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let path = resolve_path_snapshot(&raw,true,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -5744,7 +5749,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         21 if b==0 => {
             let name=user_str(a,user_cstr_len(a)?)?;
             if linux_virtual_spec(&name).is_some(){return Ok(0)}
-            let path=resolver_visible(&resolve_user_path(a,user_cstr_len(a)?)?)?;
+            let path=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
             with_vfs(||crate::vfs::resolve(&path))?;
             Ok(0)
         }
@@ -5840,7 +5845,7 @@ fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
         return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, true, out);
     }
     if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
-    let real=resolver_visible(&resolve_user_path(path,user_cstr_len(path)?)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
     let (ino,st)=with_vfs(||{
         let ino=crate::vfs::resolve(&real)?;
         Ok((ino,crate::vfs::stat_inode(ino)?))
@@ -5904,7 +5909,7 @@ fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>
         return super::v12_io::mutate(super::v12_io::PathMutation::Symlink(
             super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, &target));
     }
-    let real=resolve_user_path_mode(link,link_len,false,true)?;
+    let real=resolve_path_snapshot(&raw,false,true)?;
     puede_escribir(&real)?;
     let (raiz,capas)=raiz_y_capas();
     if let Some(v)=super::capas::a_virtual(&raiz,&real){
@@ -5927,7 +5932,7 @@ fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
         linux_copyout(out, &target.as_bytes()[..n])?;
         return Ok(n as u64);
     }
-    let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&raw,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     if with_vfs(||crate::vfs::stat_inode(ino))?.file_type!=sosofs::layout::FT_SYMLINK{return Err(-abi::EINVAL)}
     let target=with_vfs(||crate::vfs::readlink(ino))?;
@@ -5941,7 +5946,7 @@ fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
         return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, false, out);
     }
     if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
-    let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&name,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
     linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type,st.nlink()))
@@ -5952,7 +5957,7 @@ fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
     if super::v12_io::reserved(&raw) {
         return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, false, out);
     }
-    let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&raw,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
     let stat=abi::Stat{ino,size:st.size.get(),mtime:st.mtime.get(),file_type:st.file_type,_pad:[0;7]};
@@ -5973,8 +5978,8 @@ fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
         let new = super::v12_io::path(&raw_new).ok_or(-18)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Link(old,new));
     }
-    let old=resolve_user_path_mode(old,old_len,false,false)?;
-    let new=resolve_user_path_mode(new,new_len,false,true)?;
+    let old=resolve_path_snapshot(&raw_old,false,false)?;
+    let new=resolve_path_snapshot(&raw_new,false,true)?;
     puede_escribir(&old)?;puede_escribir(&new)?;
     if raiz_de_montaje(&old)!=raiz_de_montaje(&new){return Err(-18)}
     let (raiz,capas)=raiz_y_capas();
@@ -6107,7 +6112,7 @@ fn linux_execve(path:u64,argv:u64,envp:u64)->Result<u64,i64>{
     let name=user_str(path,len)?;
     let real=if super::v12_io::mounted() && super::v12_io::path(&name).is_some() {
         name.clone()
-    } else { resolver_visible(&resolve_user_path(path,len)?)? };
+    } else { resolver_visible(&resolve_path_snapshot(&name,true,false)?)? };
     let mut total=0usize;
     let args=linux_exec_vector(argv,&mut total)?;
     let vars=linux_exec_vector(envp,&mut total)?;

@@ -2646,6 +2646,15 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             let status=Command::new("python3").arg("scripts/prepare-alpine-oci-fixture.py").arg(&dir)
                 .status().map_err(|e|e.to_string())?;
             if !status.success(){return Err("Alpine OCI fixture preparation failed".into())}
+            // Exercise the guest's own TLS, Bearer exchange and manifest
+            // digest verification against Docker Hub, not the host helper.
+            let manifest=ssh_guion(key,ssh_port,
+                "socker manifest inspect alpine:3.22 && echo OCI6_NATIVE_MANIFEST_OK\nexit\n",
+                Duration::from_secs(300))?;
+            if !manifest.lines().any(|line|line.trim()=="OCI6_NATIVE_MANIFEST_OK")
+                || !manifest.contains("schemaVersion") || !manifest.contains("manifests") {
+                return Err(format!("native OCI manifest inspection failed: {manifest}"))
+            }
             let mut c=Command::new("scp");
             c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
                 .arg("soso@localhost:/tmp/");
@@ -4414,7 +4423,9 @@ exit
 }
 
 fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
-    let texto = ssh_guion(key, ssh_port, r#"mkdir /tmp/oci2
+    let texto = ssh_guion(key, ssh_port, r#"socker manifest inspect ../escape || echo OCI6_INVALID_REF_REJECT
+socker manifest inspect || echo OCI6_MISSING_REF_REJECT
+mkdir /tmp/oci2
 mkdir /tmp/oci2/tree
 mkdir /tmp/oci2/tree/rootfs
 mkdir /tmp/oci2/tree/rootfs/bin
@@ -4455,7 +4466,8 @@ cd /
 rm -r /tmp/oci2
 exit
 "#, Duration::from_secs(180))?;
-    for marker in ["OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
+    for marker in ["OCI6_INVALID_REF_REJECT", "OCI6_MISSING_REF_REJECT",
+                   "OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
                    "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
                    "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
         if !texto.lines().any(|l| l.trim() == marker || l.trim().starts_with(&format!("{marker} "))) {

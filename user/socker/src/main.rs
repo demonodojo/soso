@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod compose;
+mod registry;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -51,6 +52,7 @@ fn main(args: &[String]) -> u8 {
             borrar(&args)
         },
         "imagen" | "image" => imagen_cmd(&resto),
+        "manifest" => registry::command(&resto),
         "build" => build_cmd(&resto),
         "compose" => compose::orden(&resto).map_err(|e| format!("compose: {e}")),
         "volumen" | "volume" => volumen_cmd(&resto),
@@ -94,6 +96,7 @@ fn uso() {
         run --name NOMBRE IMAGEN [programa args...] crea siempre un contenedor nuevo
         desde una referencia OCI local; no reutiliza un nombre existente.
         Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+  manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
