@@ -12,3 +12,8 @@ path = "src/main.rs"
 soso-abi = { workspace = true }
 libsoso = { workspace = true }
 socker-core = { path = "../../crates/socker-core" }
+
+soso-http = { path = "../../crates/soso-http" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
