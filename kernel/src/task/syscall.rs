@@ -315,6 +315,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_LSTAT
         | abi::SYS_LINK
         | abi::SYS_CAP_DROP
+        | abi::SYS_RESTRICT_SYSCALLS
         | abi::SYS_VERSION
         | abi::SYS_RENAME
         | abi::SYS_TRUNCATE
@@ -427,7 +428,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     }
     let (linux, contenedor, credentials) = super::with_current(|p|
         (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor, p.credentials));
-    let r = if linux { dispatch_linux(f) } else if host_device_syscall(f.nr)
+    let r = if credentials.syscall_restricted(linux, f.nr) { Err(-abi::EPERM) }
+    else if linux { dispatch_linux(f) } else if host_device_syscall(f.nr)
         .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr)) {
         Err(-abi::EPERM)
@@ -626,6 +628,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
         abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
+        abi::SYS_RESTRICT_SYSCALLS => super::restrict_current_syscalls(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
