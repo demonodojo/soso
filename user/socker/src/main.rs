@@ -730,6 +730,7 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
         ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
+        ["fetch-layers", resto @ ..] => registry::fetch_layers(resto),
         ["instalar", fuente] => {
             if !es_dir(fuente) {
                 return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
