@@ -669,11 +669,61 @@ fn build_get_range(host: &str, path: &str, auth: Option<&str>, start: u64, end: 
     req
 }
 
+fn build_registry_get(host: &str, path: &str, auth: Option<&str>, accept: &str) -> String {
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nUser-Agent: socker\r\n");
+    if let Some(token) = auth {
+        let _ = write!(req, "Authorization: Bearer {token}\r\n");
+    }
+    req.push_str("\r\n");
+    req
+}
+
+fn valid_registry_request(url: &str, auth: Option<&str>, accept: &str) -> Result<(), HttpError> {
+    let (_, host, port, path) = parse_url(url)?;
+    if host.is_empty() || port == 0 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || path.bytes().any(|b| b <= 32 || b >= 127 || b == b'#')
+        || accept.is_empty() || accept.len() > 1024
+        || !accept.bytes().all(|b| (32..127).contains(&b))
+        || auth.is_some_and(|s| s.is_empty() || s.len() > 16384
+            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'='))) {
+        return Err(HttpError::Parse);
+    }
+    Ok(())
+}
+
+struct BoundedSink {
+    body: Vec<u8>,
+    max: usize,
+}
+
+impl BodySink for BoundedSink {
+    fn write_body(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        if data.len() > self.max.saturating_sub(self.body.len()) {
+            return Err(HttpError::Io("registry response exceeds limit"));
+        }
+        self.body.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Registry metadata GET: caller supplies Accept and explicitly handles
+/// redirects. A bounded body prevents unbounded allocation from peers.
+pub fn https_registry_get<T: TcpTransport>(
+    transport: &T, url: &str, auth: Option<&str>, accept: &str, max_body: usize,
+) -> Result<FullResponse, HttpError> {
+    valid_registry_request(url, auth, accept)?;
+    let mut sink = BoundedSink { body: Vec::new(), max: max_body };
+    let (status, headers) = https_request(transport, url, auth,
+        HttpReqKind::Registry { accept: accept.to_string() }, &mut sink, 60_000)?;
+    Ok(FullResponse { status, headers, body: sink.body })
+}
+
 enum HttpReqKind {
     Full,
     /// Como `Full`, con las cabeceras de un navegador (`https_get_full`).
     Web,
     Range { start: u64, end: u64 },
+    Registry { accept: String },
 }
 
 impl HttpReqKind {
@@ -682,6 +732,7 @@ impl HttpReqKind {
             Self::Full => build_get(host, path, auth),
             Self::Web => build_get_web(host, path, auth),
             Self::Range { start, end } => build_get_range(host, path, auth, *start, *end),
+            Self::Registry { accept } => build_registry_get(host, path, auth, accept),
         }
     }
 }
@@ -873,7 +924,8 @@ fn https_request<T: TcpTransport, S: BodySink>(
                 return Err(e);
             }
         }
-        let req = kind.build(host, &path, redirect_auth);
+        let authority = if port == 443 { host.to_string() } else { format!("{host}:{port}") };
+        let req = kind.build(&authority, &path, redirect_auth);
         tls.write(req.as_bytes())?;
         let mut stream = HttpStreamState::new();
         tls.read_plain_to(&mut stream, sink, read_timeout_ms)?;
@@ -881,16 +933,11 @@ fn https_request<T: TcpTransport, S: BodySink>(
         drop(guard);
         transport.close(session_fd);
         let (status, headers) = stream.finish()?;
-        if (300..400).contains(&status) {
+        if (300..400).contains(&status) && !matches!(&kind, HttpReqKind::Registry { .. }) {
             if let Some(loc) = header_value(&headers, "location") {
                 current = resolve_redirect(&current, loc);
-                if auth.is_some() {
-                    let (_, new_host, new_port, _) = parse_url(&current)?;
-                    auth_origin = Some(AuthOrigin {
-                        host: new_host.to_string(),
-                        port: new_port,
-                    });
-                }
+                // The original credential scope never changes on redirect.
+                // A registry may redirect blob requests to a different CDN.
                 continue;
             }
         }
@@ -1150,6 +1197,26 @@ mod tests {
         let (st, headers) = stream.finish().unwrap();
         assert_eq!(st, 302);
         assert_eq!(header_value(&headers, "location"), Some("https://x/y"));
+    }
+
+    #[test]
+    fn registry_request_headers_and_bounds() {
+        let url = "https://registry.example:5000/v2/team/app/manifests/latest";
+        assert!(valid_registry_request(url, Some("abc.def"), "application/json").is_ok());
+        let req = build_registry_get("registry.example:5000", "/v2/", Some("abc.def"), "application/json");
+        assert!(req.contains("Host: registry.example:5000\r\n"));
+        assert!(req.contains("Accept: application/json\r\n"));
+        assert!(req.contains("Authorization: Bearer abc.def\r\n"));
+        for bad in ["http://registry.example/v2/", "https://user@registry.example/v2/",
+                    "https://registry.example/v2/\r\nX: y", "https://registry.example:0/v2/"] {
+            assert!(valid_registry_request(bad, None, "application/json").is_err());
+        }
+        assert!(valid_registry_request(url, Some("x\r\nY: z"), "application/json").is_err());
+        assert!(valid_registry_request(url, None, "x\r\nY: z").is_err());
+        let mut sink = BoundedSink { body: Vec::new(), max: 3 };
+        sink.write_body(b"ab").unwrap();
+        assert!(sink.write_body(b"cd").is_err());
+        assert_eq!(sink.body, b"ab");
     }
 
     #[test]
