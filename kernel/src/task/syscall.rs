@@ -3265,6 +3265,15 @@ fn sys_gpu_info(out: u64) -> Result<u64, i64> {
 
 fn sys_ping(addr_be: u64, timeout_ms: u64) -> Result<u64, i64> {
     let addr = (addr_be as u32).to_be_bytes();
+    // The ICMP implementation uses the host interface directly and holds
+    // NET while polling. It has no container routing or rate accounting.
+    // Keep self/loopback diagnostics without granting that global primitive.
+    let (container, own) = super::with_current(|p| (p.contenedor, p.ip_contenedor));
+    if container != 0 {
+        if addr == [0; 4] || addr == [255; 4] { return Err(-abi::EINVAL); }
+        if addr[0] == 127 || (own != [0; 4] && addr == own) { return Ok(0); }
+        return Err(-abi::EPERM);
+    }
     crate::net::ping(addr, timeout_ms)
 }
 

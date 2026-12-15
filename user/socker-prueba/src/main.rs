@@ -1242,6 +1242,12 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let Some(foreign) = arg.and_then(|s| parse_ipv4(s)) else { return 1; };
     let mut info = abi::NetInfo::default();
     if sys::netinfo(&mut info) < 0 || info.addr == foreign { return 1; }
+    let ping = |addr: [u8; 4]| sys::raw4(abi::SYS_PING, u32::from_be_bytes(addr) as u64, 1, 0, 0);
+    if ping([127, 0, 0, 1]) != 0 || ping(info.addr) != 0
+        || ping(foreign) != -abi::EPERM || ping([192, 0, 2, 1]) != -abi::EPERM
+        || ping([0; 4]) != -abi::EINVAL {
+        println!("SEC_ICMP_POLICY_FAILED"); return 1;
+    }
     let bind = |addr| {
         let local = abi::SockAddr { addr, port: 0, _pad: 0 };
         sys::raw4(abi::SYS_UDP_BIND, &local as *const _ as u64, 0, 0, 0)
