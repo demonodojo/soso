@@ -314,6 +314,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_READLINK
         | abi::SYS_LSTAT
         | abi::SYS_LINK
+        | abi::SYS_CAP_DROP
         | abi::SYS_VERSION
         | abi::SYS_RENAME
         | abi::SYS_TRUNCATE
@@ -624,6 +625,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FS_RESIZE => sys_fs_resize(a1, a2, a3),
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
+        abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),

@@ -72,6 +72,10 @@ fn main(args: &[String]) -> u8 {
             0
         }
         "seguridad-syscalls" => seguridad_syscalls(),
+        "seguridad-cap-drop" => seguridad_cap_drop(),
+        "seguridad-cap-drop-child" => {
+            if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM { 7 } else { 1 }
+        },
         "seguridad-cap-hijo" => {
             for nr in [abi::SYS_HALT, abi::SYS_DISK_READ, abi::SYS_DISK_WRITE, abi::SYS_NETCFG, abi::SYS_UPD_WRITE, abi::SYS_LOG_READ, abi::SYS_GPU_INFO] {
                 if sys::raw4(nr, 0, 0, 0, 0) != -abi::EPERM { return 1; }
@@ -1004,6 +1008,22 @@ fn nieto() -> u8 {
 
 /// Run only in the disposable QEMU guest. Authorization must precede argument
 /// validation and any device action. A failing regression cannot touch a real host.
+fn seguridad_cap_drop() -> u8 {
+    // Disposable host guest only: this child attenuates itself, never its shell.
+    let log = || sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0);
+    let drop = |mask| sys::raw4(abi::SYS_CAP_DROP, mask, 0, 0, 0);
+    if log() != 0 || drop(1 << 63) != -abi::EINVAL || log() != 0
+        || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM
+        || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM { return 1; }
+    let argv = ["/bin/socker-prueba", "seguridad-cap-drop-child"];
+    let pid = sys::spawn_io_raiz(argv[0], &argv, &[],
+        [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if pid <= 0 || !matches!(sys::waitpid(pid as i64, 0),
+        Ok(Some((child, abi::WAIT_EXIT, 7))) if child as u64 == pid as u64) { return 1; }
+    println!("SEC_CAP_DROP_OK");
+    0
+}
+
 fn seguridad_syscalls() -> u8 {
     let denied = [
         abi::SYS_HALT,
