@@ -868,7 +868,7 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
         i += 1;
     }
     let nombre = nombre.ok_or("uso: socker build -t imagen [-f Sockerfile] [contexto]")?;
-    core_::nombre_valido(nombre)?;
+    let destino = directorio_imagen(nombre)?;
     let contexto = ruta_absoluta(contexto.unwrap_or("."))?;
     if !es_dir(&contexto) { return Err(format!("build: el contexto «{contexto}» no es un directorio")); }
     let fichero = fichero.unwrap_or("Sockerfile");
@@ -879,11 +879,12 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
     let bytes = leer(&ruta_fichero).ok_or_else(|| format!("build: no se puede leer {ruta_fichero}"))?;
     let texto = core::str::from_utf8(&bytes).map_err(|_| "build: Sockerfile no es UTF-8")?;
     let instrucciones = core_::parsear_sockerfile(texto)?;
-    let destino = format!("{}/{}", core_::DIR_IMAGENES, nombre);
     if existe(&destino) { return Err(format!("build: ya existe la imagen «{nombre}»")); }
-    mkdir_p(core_::DIR_IMAGENES)?;
-    let temporal = format!("{}/.build-{}-{}", core_::DIR_IMAGENES, nombre, sys::getpid());
-    if existe(&temporal) { borrar_arbol(&temporal); }
+    mkdir_p(destino.rsplit_once('/').ok_or("build: ruta de imagen inválida")?.0)?;
+    let temporal = format!("{}/.build-{}", core_::DIR_IMAGENES, sys::getpid());
+    if sys::mkdir(&temporal) < 0 {
+        return Err("build: no se pudo reclamar un directorio temporal".into());
+    }
     let rootfs = format!("{temporal}/rootfs");
     let resultado = (|| {
         let mut base = None;
@@ -920,7 +921,10 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
                 InstruccionBuild::Cmd(args) => cmd = args,
             }
         }
-        let mut meta = Manifiesto::nuevo(nombre, Base::Vacia);
+        // El nombre del manifiesto sigue siendo un componente seguro, no
+        // la referencia OCI, que contiene separadores de registro y etiqueta.
+        let nombre_meta = if core_::nombre_valido(nombre).is_ok() { nombre } else { "image" };
+        let mut meta = Manifiesto::nuevo(nombre_meta, Base::Vacia);
         meta.comando = cmd.remove(0);
         meta.args = cmd;
         meta.env = env;
@@ -930,7 +934,13 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
         if let Some(receta) = receta_compose {
             escribir(&format!("{temporal}/compose"), receta.as_bytes())?;
         }
-        if sys::rename(&temporal, &destino) < 0 {
+        let lock = format!("{}/.oci-install.lock", core_::DIR_IMAGENES);
+        let fd = sys::open(&lock, abi::O_WRONLY | abi::O_CREAT);
+        if fd < 0 { return Err("build: no se pudo abrir el cerrojo".into()); }
+        let publicado = sys::flock(fd as u64, abi::LOCK_EX) >= 0
+            && !existe(&destino) && sys::rename(&temporal, &destino) >= 0;
+        let _ = sys::close(fd as u64);
+        if !publicado {
             return Err(format!("build: no se pudo publicar la imagen «{nombre}»"));
         }
         Ok::<(), String>(())
