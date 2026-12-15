@@ -84,6 +84,9 @@ fn main(args: &[String]) -> u8 {
         },
         "seguridad-raiz" => seguridad_raiz(),
         "seguridad-enlaces" => seguridad_enlaces(),
+        "compose-ro-host" => compose_ro_host(),
+        "compose-ro-guest" => compose_ro_guest(true),
+        "compose-ro-child" => compose_ro_guest(false),
         "seguridad-procesos" => seguridad_procesos(),
         "seguridad-shm" => seguridad_shm(),
         "seguridad-red" => seguridad_red(args.get(1)),
@@ -1161,6 +1164,71 @@ fn seguridad_raiz() -> u8 {
     let _ = sys::close(fd as u64);
     if n != 5 || &buf != b"local" { return 1; }
     println!("SEC_RAIZ_OK");
+    0
+}
+
+// Exercise the kernel ABI directly; Socker does not yet expose RO mounts.
+fn compose_ro_host() -> u8 {
+    let args = ["/bin/socker-prueba", "compose-ro-guest"];
+    let stdio = [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG];
+    let root = "/var/contenedores/compose-ro-test/rootfs";
+    let block = alloc::format!("{root}\nvol_ro=/data|/var/volumenes/compose-ro-data/datos");
+    let pid = sys::spawn_io_raiz(args[0], &args, &[], stdio, "", &block);
+    if pid < 0 || !matches!(sys::waitpid(pid, 0), Ok(Some((_, abi::WAIT_EXIT, 0)))) {
+        println!("COMPOSE_RO_FAIL spawn={pid}");
+        return 1;
+    }
+    let alias = alloc::format!("{block}\nvol=/alias|/var/volumenes/compose-ro-data/datos");
+    if sys::spawn_io_raiz(args[0], &args, &[], stdio, "", &alias) != -abi::EINVAL {
+        return 1;
+    }
+    let fd = sys::open("/var/volumenes/compose-ro-data/datos/marker", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut buf = [0u8; 8];
+    let n = sys::read(fd as u64, &mut buf);
+    let _ = sys::close(fd as u64);
+    if n != 4 || &buf[..4] != b"safe" { return 1; }
+    println!("COMPOSE_RO_KERNEL_OK");
+    0
+}
+
+fn compose_ro_guest(parent: bool) -> u8 {
+    let marker = "/data/marker";
+    let fd = sys::open(marker, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut buf = [0u8; 8];
+    if sys::read(fd as u64, &mut buf) != 4 || &buf[..4] != b"safe" { return 1; }
+    let dup = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
+    if dup < 0 { return 1; }
+    for f in [fd as u64, dup as u64] {
+        if sys::raw4(abi::SYS_PWRITE, f, b"x".as_ptr() as u64, 1, 0) != -abi::EBADF
+            || sys::raw4(abi::SYS_FTRUNCATE, f, 0, 0, 0) != -abi::EBADF
+            || sys::close(f) < 0 {
+            return 1;
+        }
+    }
+    for (path, flags) in [
+        (marker, abi::O_WRONLY | abi::O_TRUNC),
+        ("/data/new", abi::O_WRONLY | abi::O_CREAT),
+        ("/data/../data/marker", abi::O_WRONLY),
+    ] {
+        if sys::open(path, flags) != -abi::EROFS { return 1; }
+    }
+    let mutate = |nr, path: &str| sys::raw4(nr, path.as_ptr() as u64, path.len() as u64, 0, 0);
+    if mutate(abi::SYS_TRUNCATE, marker) != -abi::EROFS
+        || mutate(abi::SYS_UNLINK, marker) != -abi::EROFS
+        || mutate(abi::SYS_MKDIR, "/data/sub") != -abi::EROFS { return 1; }
+    let pair = |nr, a: &str, b: &str| sys::raw4(nr, a.as_ptr() as u64, a.len() as u64, b.as_ptr() as u64, b.len() as u64);
+    if pair(abi::SYS_RENAME, marker, "/data/moved") != -abi::EROFS
+        || pair(abi::SYS_LINK, marker, "/tmp/ro-hard") != -abi::EROFS
+        || pair(abi::SYS_SYMLINK, marker, "/data/ro-link") != -abi::EROFS { return 1; }
+    if parent {
+        if pair(abi::SYS_SYMLINK, marker, "/ro-alias") < 0
+            || sys::open("/ro-alias", abi::O_WRONLY) != -abi::EROFS { return 1; }
+        let args = ["/bin/socker-prueba", "compose-ro-child"];
+        let pid = sys::spawn_io_raiz(args[0], &args, &[], [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG], "", "");
+        if pid < 0 || !matches!(sys::waitpid(pid, 0), Ok(Some((_, abi::WAIT_EXIT, 0)))) { return 1; }
+    }
     0
 }
 
