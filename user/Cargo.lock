@@ -683,8 +683,12 @@ name = "socker"
 version = "0.1.0"
 dependencies = [
  "libsoso",
+ "serde",
+ "serde_json",
+ "sha2",
  "socker-core",
  "soso-abi",
+ "soso-http",
 ]
 
 [[package]]
