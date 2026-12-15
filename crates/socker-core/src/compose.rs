@@ -596,8 +596,11 @@ volumes:
         assert_eq!(p.volumenes[1].nombre, "volumen-existente");
         assert!(p.volumenes[1].externo);
         assert_eq!(p.servicios[0].volumenes[0].0, "volumen-datos");
+        let ro = parsear(&yaml.replace(":rw", ":ro"), "demo", None).unwrap();
+        assert_eq!(ro.servicios[0].volumenes_ro, ["volumen-datos"]);
+        assert!(p.servicios[0].volumenes_ro.is_empty());
         for (de, a) in [
-            (":rw", ":ro"), ("datos:/datos", "./datos:/datos"),
+            ("datos:/datos", "./datos:/datos"),
             ("driver: local", "driver: nfs"),
             ("name: volumen-existente", "name: ../otro"),
             ("name: volumen-existente", "name: volumen-datos"),
