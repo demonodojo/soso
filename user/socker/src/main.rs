@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod compose;
+mod registry;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -40,6 +41,7 @@ fn main(args: &[String]) -> u8 {
         "logs" => logs(&resto),
         "borrar" | "rm" => borrar(&resto),
         "imagen" | "image" => imagen_cmd(&resto),
+        "manifest" => registry::command(&resto),
         "build" => build_cmd(&resto),
         "compose" => compose::orden(&resto).map_err(|e| format!("compose: {e}")),
         "volumen" | "volume" => volumen_cmd(&resto),
@@ -75,6 +77,7 @@ fn uso() {
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
   crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+  manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
