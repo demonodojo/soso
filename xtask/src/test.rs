@@ -3934,9 +3934,10 @@ fn ssh_socker_seguridad_enlaces(key: &Path, ssh_port: u16) -> Result<(), String>
     let guion = "\
 socker rm --forzar sec-enlaces
 socker volumen crear compose-ro-data
-socker run --name compose-ro-writer --red compartida -v compose-ro-data:/data soso-minimal sosh -c 'echo -n safe > /data/marker'
+socker run --name compose-ro-writer --red compartida -v compose-ro-data:/data soso-minimal sosh -c 'echo safe > /data/marker'
 socker rm compose-ro-writer
 socker create --name compose-ro-test --red compartida soso-minimal
+cp /bin/socker-prueba /var/contenedores/compose-ro-test/rootfs/bin/socker-prueba
 socker-prueba compose-ro-host
 socker rm compose-ro-test
 socker volumen borrar compose-ro-data
