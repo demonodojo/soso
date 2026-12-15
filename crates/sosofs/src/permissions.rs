@@ -447,6 +447,30 @@ impl DescriptorTable {
         view.check(ino, mode.required())?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode })
     }
+    /// Create a new regular file and an append-only write descriptor under
+    /// the same exclusive borrow. Reserve registry admission before disk
+    /// mutation; an existing name (including a dangling symlink) is never
+    /// followed or replaced. The authenticated identity owns the new inode.
+    pub(crate) fn create_exclusive<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>,
+        owner: DescriptorOwner, identity: Identity<'_>, path: &str,
+        requested: u16, umask: u16, mtime: u64) -> Result<u64> {
+        if !Self::valid(owner) { return Err(AuthorizationError::Denied); }
+        if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
+            return Err(FsError::NoSpace.into());
+        }
+        let mut view = AuthorizedV12::new(fs, identity, umask);
+        let (parent, name) = view.parent(path)?;
+        let perms = creation_permissions(identity, view.fs.inode_permissions(parent)?,
+            requested, umask, false).ok_or(AuthorizationError::Denied)?;
+        // The current prototype rechecks rights on every descriptor operation.
+        // Do not publish a file whose resulting permissions deny this writer.
+        if !permits(identity, perms, Access::WRITE) {
+            return Err(AuthorizationError::Denied);
+        }
+        let ino = view.fs.create_owned(parent, name, &[], mtime, perms, false)?;
+        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid,
+            ino, mode: FileAccess::Write })
+    }
     fn entry(&self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<DescriptorEntry> {
         let entry = self.entries.get(&id).copied().ok_or(AuthorizationError::Denied)?;
         if !Self::valid(owner) || entry.owner != owner || entry.uid != identity.uid
