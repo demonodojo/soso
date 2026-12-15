@@ -3933,6 +3933,13 @@ exit
 fn ssh_socker_seguridad_enlaces(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-enlaces
+socker volumen crear compose-ro-data
+socker run --name compose-ro-writer --red compartida -v compose-ro-data:/data soso-minimal sosh -c 'echo -n safe > /data/marker'
+socker rm compose-ro-writer
+socker create --name compose-ro-test --red compartida soso-minimal
+socker-prueba compose-ro-host
+socker rm compose-ro-test
+socker volumen borrar compose-ro-data
 socker create --name sec-enlaces --red compartida soso-minimal socker-prueba seguridad-enlaces
 cp /bin/socker-prueba /var/contenedores/sec-enlaces/rootfs/bin/socker-prueba
 socker start -a sec-enlaces
@@ -3941,7 +3948,7 @@ socker rm --forzar sec-enlaces
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_LINK_OK", "SEC_ANCLA_INTACTA"] {
+    for marca in ["SEC_LINK_OK", "SEC_ANCLA_INTACTA", "COMPOSE_RO_KERNEL_OK"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
