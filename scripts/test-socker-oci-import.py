@@ -92,7 +92,8 @@ class ImportTests(unittest.TestCase):
         (self.layout / "index.json").write_text(json.dumps(index))
 
         def copy(command, **kwargs):
-            self.assertEqual(command[:2], ["skopeo", "copy"])
+            self.assertEqual(command[:6], ["skopeo", "--override-os", "soso",
+                                           "--override-arch", "amd64", "copy"])
             self.assertIn("--src-tls-verify=true", command)
             self.assertIn("--preserve-digests", command)
             self.assertIn("--src-authfile", command)
