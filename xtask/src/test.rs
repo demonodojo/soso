@@ -605,7 +605,8 @@ fn make_slot(shard: ShardId, img: &Path, data: &Path, models: &Path) -> QemuSlot
         id,
         ssh_port: shard.ssh_port(),
         echo_port: shard.echo_port(),
-        llm_host_port: None,
+        // Reuse the optional 7422 forward for the sys-shard backlog fixture.
+        llm_host_port: (shard == ShardId::Sys).then(|| crate::llm_ports::test_shard_llm_host_port(shard.index())),
         mac: shard.mac(),
         serial,
         // El nombre de la copia tiene que conservar el firmware: `apply_firmware`
@@ -854,6 +855,12 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_exec_ordenes(key, port)
             });
         });
+        filter.if_step(sid, "NET5: external TCP backlog", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "NET5: external TCP backlog", || {
+                let forwarded = slot.llm_host_port.ok_or("NET5 missing host forward")?;
+                ssh_tcp_backlog(key, port, forwarded)
+            });
+        });
         filter.if_step(sid, "elf-pie: relocaciones y rechazo", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "elf-pie: relocaciones y rechazo", || {
                 ssh_elf_pie(key, port)
@@ -1072,6 +1079,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
         filter.if_step(sid, "socker: Sockerfile", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Sockerfile", || {
                 ssh_sockerfile(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: OCI references", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: OCI references", || {
+                ssh_socker_oci_refs(key, port)
             });
         });
         filter.if_step(sid, "socker: compose y volumenes", || {
@@ -1684,6 +1696,110 @@ pub(crate) fn esperar_red_guest(serial: &std::path::Path) -> Result<(), String> 
         return Ok(());
     }
     esperar_en_fichero(serial, "net: sin dhcp", Duration::from_secs(30))
+}
+
+/// Hostfwd can complete a host handshake without a guest listener: verify
+/// actual per-connection echoes, not merely TcpStream::connect success.
+fn ssh_tcp_backlog(key: &Path, ssh_port: u16, forwarded: u16) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    // One authenticated exec channel carries both synchronization messages.
+    // Avoid starting another SSH handshake while the listen queue is full.
+    let mut child = Command::new("ssh")
+        .args(["-T", "-i"]).arg(key)
+        .args(["-p", &ssh_port.to_string(), "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+            "soso@localhost", "init tcp-backlog-server"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("NET5 spawn SSH: {e}"))?;
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let mut errors = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in BufReader::new(output).lines() {
+            match line {
+                Ok(line) => {
+                    if line.trim() == "NET5_READY" {
+                        let _ = tx.send(());
+                    }
+                    lines.push(line);
+                }
+                Err(e) => { lines.push(format!("NET5 SSH stdout: {e}")); break; }
+            }
+        }
+        lines.join("\n")
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = errors.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let result = (|| -> Result<(), String> {
+        rx.recv_timeout(Duration::from_secs(90))
+            .map_err(|e| format!("NET5 listener readiness: {e}"))?;
+        let mut clients = Vec::new();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], forwarded));
+        let deadline = Instant::now() + Duration::from_secs(40);
+        for id in 0u8..32 {
+            if Instant::now() >= deadline { return Err("NET5 client setup deadline".into()); }
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+                .map_err(|e| format!("NET5 connect {id}: {e}"))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+            stream.write_all(&[id]).map_err(|e| format!("NET5 early write {id}: {e}"))?;
+            if id % 2 == 0 {
+                stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
+            }
+            clients.push((id, stream));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        input.write_all(b"G").and_then(|_| input.flush())
+            .map_err(|e| format!("NET5 release: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        for (id, mut stream) in clients {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(format!("NET5 echo deadline at {id}")); }
+            stream.set_read_timeout(Some(left.min(Duration::from_secs(15))))
+                .map_err(|e| e.to_string())?;
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).map_err(|e| format!("NET5 echo {id}: {e}"))?;
+            if byte != [id] { return Err(format!("NET5 mismatched echo {id}: {byte:?}")); }
+        }
+        Ok(())
+    })();
+    drop(input);
+    let status = if result.is_err() {
+        let _ = child.kill();
+        child.wait().map_err(|e| e.to_string())
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("NET5 SSH exec did not finish".into());
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("NET5 wait: {e}"));
+                }
+            }
+        }
+    };
+    let output = reader.join().map_err(|_| "NET5 stdout reader panicked")?;
+    let errors = stderr.join().map_err(|_| "NET5 stderr reader panicked")?;
+    result.map_err(|e| format!("{e}; guest stdout: {output:?}; ssh stderr: {errors:?}"))?;
+    let status = status?;
+    if !status.success() || !output.lines().any(|line| line.trim() == "NET5_EXTERNAL_OK") {
+        return Err(format!("NET5 guest exit {status}: {output:?}; ssh stderr: {errors:?}"));
+    }
+    Ok(())
 }
 
 fn echo_tcp(echo_port: u16) -> Result<(), String> {
@@ -3744,11 +3860,12 @@ socker create --name sec-syscalls --red compartida soso-minimal socker-prueba se
 cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
 socker start -a sec-syscalls
 socker rm --forzar sec-syscalls
+/bin/socker-prueba seguridad-cap-drop
 echo SEC_HOST_VIVO
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_SYSCALL_OK", "SEC_HOST_VIVO"] {
+    for marca in ["SEC_SYSCALL_OK", "SEC_CAP_DROP_OK", "SEC_HOST_VIVO"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
@@ -3900,12 +4017,12 @@ fn ssh_socker_seguridad_fuzz(key: &Path, ssh_port: u16) -> Result<(), String> {
         cliente_ssh(c, "scp security ELF corpus", Duration::from_secs(90))?;
         let mut guion = String::from("\
 socker rm --forzar sec-fuzz
-socker create --name sec-fuzz --red compartida soso-minimal socker-prueba seguridad-fuzz
-cp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba
-socker start -a sec-fuzz
-socker rm --forzar sec-fuzz
 ");
         let mut markers = vec![String::from("SEC_FUZZ_OK")];
+        for seed in ["4d595df4d0f33173", "0123456789abcdef", "ffffffffffffffff"] {
+            guion.push_str(&format!("socker create --name sec-fuzz --red compartida soso-minimal socker-prueba seguridad-fuzz {seed}\ncp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba\nsocker start -a sec-fuzz\nsocker rm --forzar sec-fuzz\n"));
+            markers.push(format!("SEC_FUZZ_SEED_OK {seed} cases=128"));
+        }
         for abi in ["native", "linux"] {
             let name = format!("{abi}-good");
             guion.push_str(&format!("socker create --name sec-fuzz --red compartida scratch /bin/{name} && echo SEC_ELF_CREATED_{name}\ncp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name} && echo SEC_ELF_COPIED_{name}\n"));
@@ -3926,7 +4043,7 @@ socker rm --forzar sec-fuzz
         }
         guion.push_str("socker rm --forzar sec-fuzz\necho SEC_FUZZ_HOST\nexit\n");
         markers.push(String::from("SEC_FUZZ_HOST"));
-        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(300))?;
+        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(420))?;
         for marca in markers {
             if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
         }
@@ -3952,12 +4069,8 @@ socker rm --forzar sec-int-a
 socker rm --forzar sec-int-b
 echo SEC_MARKER_HOST > /tmp/sec-host-marker
 socker create --name sec-int-a --red compartida --mem 24 soso-minimal socker-prueba seguridad-integral-a
-socker create --name sec-int-b --red compartida --mem 24 soso-minimal socker-prueba espera 120
 cp /bin/socker-prueba /var/contenedores/sec-int-a/rootfs/bin/socker-prueba
-cp /bin/socker-prueba /var/contenedores/sec-int-b/rootfs/bin/socker-prueba
-cp /tmp/linux-security /var/contenedores/sec-int-b/rootfs/bin/linux-security
 socker start sec-int-a
-socker start sec-int-b
 socker-prueba espera 3
 socker logs sec-int-a
 exit
@@ -3965,8 +4078,14 @@ exit
         let id = first.lines().find_map(|line| line.trim().strip_prefix("SEC_INTEGRAL_SHM=")
             .and_then(|v| v.parse::<u64>().ok())).ok_or_else(|| format!("missing live SHM marker: {first:?}"))?;
         let second = ssh_guion(key, ssh_port, &format!("\
-socker exec sec-int-b socker-prueba seguridad-integral-b {id}
-socker exec sec-int-b /bin/linux-security && echo SEC_INTEGRAL_LINUX_OK
+socker create --name sec-int-b --red compartida --mem 24 soso-minimal socker-prueba seguridad-integral-b {id}
+cp /bin/socker-prueba /var/contenedores/sec-int-b/rootfs/bin/socker-prueba
+socker start -a sec-int-b
+socker rm --forzar sec-int-linux
+socker create --name sec-int-linux --red compartida --mem 24 scratch /bin/linux-security
+cp /tmp/linux-security /var/contenedores/sec-int-linux/rootfs/bin/linux-security
+socker start -a sec-int-linux && echo SEC_INTEGRAL_LINUX_OK
+socker rm --forzar sec-int-linux
 cat /var/contenedores/sec-int-a/rootfs/tmp/sec-marker
 cat /var/contenedores/sec-int-b/rootfs/tmp/sec-marker
 cat /tmp/sec-host-marker
@@ -3996,7 +4115,7 @@ ps
 socker start -a vista
 exit
 ";
-    // El $$HOSTPID$$ se sustituye por el pid de la shell en el guest: se
+    // El $HOSTPID$ se sustituye por el pid de la shell en el guest: se
     // pide con `echo $$`... sosh no expande $$; se usa el pid de `ps`
     // filtrando la shell por su nombre no es fiable. En su lugar, desde el
     // host no se conoce el pid guest: el guion imprime `ps` y la marca
@@ -4217,7 +4336,7 @@ volumes:
   datos: {}"#;
     let mut guion = String::from("mkdir /tmp/c15\ncd /tmp/c15\necho MENSAJE=valor16 > .env\n");
     for linea in yaml.lines() {
-        guion.push_str(&format!("echo '{linea}' >> socker-compose.yml\n"));
+        guion.push_str(&format!("echo '{linea}' >> docker-compose.yml\n"));
     }
     guion.push_str("socker compose up -d\nsocker compose up\nsocker compose ps\nexit\n");
     let inicio = ssh_guion(key, ssh_port, &guion, Duration::from_secs(180))?;
@@ -4317,6 +4436,61 @@ exit
     Ok(())
 }
 
+fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"mkdir /tmp/oci2
+mkdir /tmp/oci2/tree
+mkdir /tmp/oci2/tree/rootfs
+mkdir /tmp/oci2/tree/rootfs/bin
+cp /bin/echo /tmp/oci2/tree/rootfs/bin/echo
+echo 'SOCKER v1' > /tmp/oci2/tree/socker-image.txt
+echo 'nombre=oci2' >> /tmp/oci2/tree/socker-image.txt
+echo 'base=vacia' >> /tmp/oci2/tree/socker-image.txt
+echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
+echo 'arg=OCI2_TAG_ONE' >> /tmp/oci2/tree/socker-image.txt
+socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree && echo OCI2_INSTALL1
+echo 'SOCKER v1' > /tmp/oci2/tree/socker-image.txt
+echo 'nombre=oci2' >> /tmp/oci2/tree/socker-image.txt
+echo 'base=vacia' >> /tmp/oci2/tree/socker-image.txt
+echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
+echo 'arg=OCI2_TAG_TWO' >> /tmp/oci2/tree/socker-image.txt
+socker image install localhost:5000/team/oci2:v2 /tmp/oci2/tree && echo OCI2_INSTALL2
+socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree || echo OCI2_DUP_REJECT
+socker run --name oci2-run1 localhost:5000/team/oci2:v1
+socker run --name oci2-run2 localhost:5000/team/oci2:v2
+socker run --name oci2-missing localhost:5000/team/oci2:missing || echo OCI2_MISSING_REJECT
+cd /tmp/oci2
+echo 'name: oci2' > compose.yaml
+echo 'services:' >> compose.yaml
+echo '  app:' >> compose.yaml
+echo '    image: localhost:5000/team/oci2:v1' >> compose.yaml
+socker compose up -d && echo OCI2_COMPOSE_UP
+socker-prueba espera 1
+socker compose logs
+socker compose down && echo OCI2_COMPOSE_DOWN
+echo 'FROM minima' > Dockerfile
+echo 'CMD /bin/echo OCI2_BUILD_TAG' >> Dockerfile
+socker build -t localhost:5000/team/oci2:built -f Dockerfile . && echo OCI2_BUILD_OK
+socker run --name oci2-built localhost:5000/team/oci2:built
+socker rm oci2-run1
+socker rm oci2-run2
+socker rm oci2-built
+cd /
+rm -r /tmp/oci2
+exit
+"#, Duration::from_secs(180))?;
+    for marker in ["OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
+                   "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
+                   "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
+        if !texto.lines().any(|l| l.trim() == marker || l.trim().starts_with(&format!("{marker} "))) {
+            return Err(format!("OCI references: falta {marker}; {texto:?}"));
+        }
+    }
+    if texto.lines().filter(|l| l.trim() == "OCI2_TAG_ONE").count() < 2 {
+        return Err(format!("OCI references: tag v1 no se preservó en run y Compose; {texto:?}"));
+    }
+    Ok(())
+}
+
 fn ssh_socker_compose(key: &Path, ssh_port: u16) -> Result<(), String> {
     let texto = ssh_guion(
         key,
@@ -4328,6 +4502,25 @@ socker rm uno11
 socker run --name dos11 --red compartida -v prueba11:/nuevo soso-minimal cat /nuevo/marca
 socker rm dos11
 socker volumen borrar prueba11
+mkdir /tmp/compose-discovery
+mkdir /tmp/compose-discovery/child
+cd /tmp/compose-discovery
+echo 'name: fallback' > docker-compose.yml
+echo 'services:' >> docker-compose.yml
+echo '  app:' >> docker-compose.yml
+echo '    image: minima' >> docker-compose.yml
+cd child
+socker compose config
+cd ..
+echo 'name: preferred' > compose.yaml
+echo 'services:' >> compose.yaml
+echo '  app:' >> compose.yaml
+echo '    image: minima' >> compose.yaml
+cd child
+socker compose config
+socker compose -f ../docker-compose.yml config
+cd /
+rm -r /tmp/compose-discovery
 cd /share/socker
 socker compose config
 socker compose up -d
@@ -4349,6 +4542,8 @@ exit
         Duration::from_secs(240),
     )?;
     for marca in [
+        "proyecto fallback",
+        "proyecto preferred",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
@@ -4467,10 +4662,18 @@ socker rm --forzar reduno
 socker rm --forzar reddos
 socker run -d --name reduno --red compartida soso-minimal socker-prueba red-escucha 18500 60
 socker run -d --name reddos --red compartida soso-minimal socker-prueba red-escucha 18500 60
-socker exec reduno socker-prueba red
-socker exec reddos socker-prueba red
-socker exec reduno socker-prueba red-conecta 18500
-socker exec reddos socker-prueba red-conecta 18500
+socker rm --forzar redprobeuno
+socker rm --forzar redprobedos
+socker rm --forzar redrejectuno
+socker rm --forzar redrejectdos
+socker run --name redprobeuno --red compartida soso-minimal socker-prueba red
+socker run --name redprobedos --red compartida soso-minimal socker-prueba red
+socker run --name redrejectuno --red compartida soso-minimal socker-prueba red-conecta 18500
+socker run --name redrejectdos --red compartida soso-minimal socker-prueba red-conecta 18500
+socker rm --forzar redprobeuno
+socker rm --forzar redprobedos
+socker rm --forzar redrejectuno
+socker rm --forzar redrejectdos
 socker logs reduno
 socker logs reddos
 socker-prueba red-conecta 18500
@@ -4535,8 +4738,8 @@ socker rm --forzar redextdos
 socker run -d --name redextuno --ip 10.0.2.16 soso-minimal socker-prueba redext
 socker run -d --name redextdos --ip 10.0.2.17 soso-minimal socker-prueba redext
 socker-prueba espera 3
-socker-prueba redext-conecta 10.0.2.16
 socker exec redextuno socker-prueba redext-conecta 10.0.2.17
+socker-prueba redext-conecta 10.0.2.16
 socker-prueba espera 2
 socker logs redextuno
 socker logs redextdos
@@ -7014,6 +7217,8 @@ pub fn run_sosofs_v12_boot() {
         "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_POSITIONED_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -7022,6 +7227,15 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().read_file(ino).unwrap(), b"v12 probe appended");
     assert_eq!(editor.fs().inode_permissions(ino).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o755 });
+    let created = editor.fs().resolve("/created").unwrap();
+    assert_eq!(editor.fs().read_file(created).unwrap(), b"created");
+    assert_eq!(editor.fs().inode_permissions(created).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    let positioned = editor.fs().resolve("/positioned").unwrap();
+    assert_eq!(editor.fs().read_file(positioned).unwrap(), b"ZbXY");
+    assert_eq!(editor.fs().inode_permissions(positioned).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 
     let (boot, root_image) = prepare_v12_root_fixture(&root, &dir);

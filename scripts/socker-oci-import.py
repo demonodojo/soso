@@ -341,7 +341,9 @@ def mark_linux_elfs(root, command, links):
         raise ValueError("Linux entrypoint must be a marked ELF executable")
 
 
-def convert(layout, dest, tag=None, allow_linux=False):
+def convert(layout, dest, tag=None, allow_linux=False, expected_digest=None):
+    if expected_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest):
+        raise ValueError("invalid expected manifest digest")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", dest.name):
         raise ValueError("invalid Socker image name")
     if dest.exists() or dest.is_symlink():
@@ -352,10 +354,13 @@ def convert(layout, dest, tag=None, allow_linux=False):
     if index.get("schemaVersion") != 2:
         raise ValueError("invalid OCI index")
     candidates = [d for d in index["manifests"] if
-                  tag is None or d.get("annotations", {}).get("org.opencontainers.image.ref.name") == tag]
+                  (tag is None or d.get("annotations", {}).get("org.opencontainers.image.ref.name") == tag)
+                  and (expected_digest is None or d.get("digest") == expected_digest)]
     if len(candidates) != 1 or candidates[0]["mediaType"] != MANIFEST:
         raise ValueError("select exactly one OCI image manifest (nested indexes unsupported)")
-    manifest = json.loads(blob(layout, candidates[0], MAX_METADATA))
+    manifest_bytes = blob(layout, candidates[0], MAX_METADATA)
+    verified_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes)
     if manifest.get("schemaVersion") != 2 or manifest["config"]["mediaType"] != CONFIG:
         raise ValueError("unsupported manifest")
     config = json.loads(blob(layout, manifest["config"], MAX_METADATA))
@@ -399,9 +404,19 @@ def convert(layout, dest, tag=None, allow_linux=False):
             (stage/"socker-links.txt").write_text(payload,encoding="ascii")
         write_hardlinks(root, stage)
         (stage / "socker-image.txt").write_text(meta, encoding="utf-8")
+        # Host provenance only: the flattened/ELF-marked tree is not an OCI
+        # blob. A guest must not trust a copied provenance file as proof.
+        provenance = dict(version=1, manifest_digest=verified_digest,
+                          config_digest=manifest["config"]["digest"],
+                          layer_digests=[d["digest"] for d in layers],
+                          platform=dict(os=platform[0], architecture=platform[1]),
+                          linux_elf_marked=linux)
+        (stage / "socker-oci-provenance.json").write_text(
+            json.dumps(provenance, sort_keys=True) + "\n", encoding="utf-8")
         if dest.exists() or dest.is_symlink():
             raise ValueError("destination already exists")
         stage.rename(dest)
+    return verified_digest
 
 
 def main():
@@ -409,10 +424,11 @@ def main():
     parser.add_argument("layout", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--tag")
+    parser.add_argument("--digest", help="require this exact verified OCI manifest sha256 digest")
     parser.add_argument("--allow-linux", action="store_true", help="experimental marked Linux ELF import")
     args = parser.parse_args()
     try:
-        convert(args.layout, args.destination, args.tag, args.allow_linux)
+        convert(args.layout, args.destination, args.tag, args.allow_linux, args.digest)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, EOFError) as exc:
         parser.exit(1, f"OCI import: {exc}\n")
 
