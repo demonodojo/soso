@@ -3939,6 +3939,11 @@ socker rm compose-ro-writer
 socker create --name compose-ro-test --red compartida soso-minimal
 cp /bin/socker-prueba /var/contenedores/compose-ro-test/rootfs/bin/socker-prueba
 socker-prueba compose-ro-host
+socker create --name compose-ro-cli --red compartida -v compose-ro-data:/data:ro soso-minimal socker-prueba compose-ro-guest
+cp /bin/socker-prueba /var/contenedores/compose-ro-cli/rootfs/bin/socker-prueba
+socker start -a compose-ro-cli
+cat /var/contenedores/compose-ro-cli/contenedor.txt
+socker rm compose-ro-cli
 socker rm compose-ro-test
 socker volumen borrar compose-ro-data
 socker create --name sec-enlaces --red compartida soso-minimal socker-prueba seguridad-enlaces
