@@ -179,7 +179,8 @@ impl Aplicacion<'_> {
                 }
             }
             for (vol, ruta) in &s.volumenes {
-                println!("  {vol}:{ruta}");
+                let modo = if s.volumenes_ro.contains(vol) { ":ro" } else { "" };
+                println!("  {vol}:{ruta}{modo}");
             }
             if !s.depende.is_empty() {
                 println!("  depende de {}", s.depende.join(", "));
@@ -198,7 +199,9 @@ impl Aplicacion<'_> {
     // la configuración efectiva para evitar arrancar con opciones obsoletas.
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
-        for b in format!("{s:?}").bytes() {
+        let debug = format!("{s:?}");
+        let debug = debug.strip_suffix(", volumenes_ro: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
+        for b in debug.bytes() {
             huella = (huella ^ b as u64).wrapping_mul(0x100000001b3);
         }
         format!("{}{huella:016x}\n", self.propietario(s))
@@ -343,6 +346,7 @@ impl Aplicacion<'_> {
             [0; 4],
             capas,
             s.volumenes.clone(),
+            &s.volumenes_ro,
             s.red,
             s.tcp.clone(),
             s.udp.clone(),
