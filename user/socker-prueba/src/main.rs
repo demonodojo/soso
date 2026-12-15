@@ -1187,7 +1187,7 @@ fn compose_ro_host() -> u8 {
     let mut buf = [0u8; 8];
     let n = sys::read(fd as u64, &mut buf);
     let _ = sys::close(fd as u64);
-    if n != 4 || &buf[..4] != b"safe" { return 1; }
+    if n != 5 || &buf[..5] != b"safe\n" { return 1; }
     println!("COMPOSE_RO_KERNEL_OK");
     0
 }
@@ -1197,7 +1197,7 @@ fn compose_ro_guest(parent: bool) -> u8 {
     let fd = sys::open(marker, abi::O_RDONLY);
     if fd < 0 { return 1; }
     let mut buf = [0u8; 8];
-    if sys::read(fd as u64, &mut buf) != 4 || &buf[..4] != b"safe" { return 1; }
+    if sys::read(fd as u64, &mut buf) != 5 || &buf[..5] != b"safe\n" { return 1; }
     let dup = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
     if dup < 0 { return 1; }
     for f in [fd as u64, dup as u64] {
