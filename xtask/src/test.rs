@@ -4173,7 +4173,7 @@ volumes:
   datos: {}"#;
     let mut guion = String::from("mkdir /tmp/c15\ncd /tmp/c15\necho MENSAJE=valor16 > .env\n");
     for linea in yaml.lines() {
-        guion.push_str(&format!("echo '{linea}' >> socker-compose.yml\n"));
+        guion.push_str(&format!("echo '{linea}' >> docker-compose.yml\n"));
     }
     guion.push_str("socker compose up -d\nsocker compose up\nsocker compose ps\nexit\n");
     let inicio = ssh_guion(key, ssh_port, &guion, Duration::from_secs(180))?;
@@ -4284,6 +4284,25 @@ socker rm uno11
 socker run --volumen prueba11:/nuevo dos11 -- cat /nuevo/marca
 socker rm dos11
 socker volumen borrar prueba11
+mkdir /tmp/compose-discovery
+mkdir /tmp/compose-discovery/child
+cd /tmp/compose-discovery
+echo 'name: fallback' > docker-compose.yml
+echo 'services:' >> docker-compose.yml
+echo '  app:' >> docker-compose.yml
+echo '    image: minima' >> docker-compose.yml
+cd child
+socker compose config
+cd ..
+echo 'name: preferred' > compose.yaml
+echo 'services:' >> compose.yaml
+echo '  app:' >> compose.yaml
+echo '    image: minima' >> compose.yaml
+cd child
+socker compose config
+socker compose -f ../docker-compose.yml config
+cd /
+rm -r /tmp/compose-discovery
 cd /share/socker
 socker compose config
 socker compose up -d
@@ -4305,6 +4324,8 @@ exit
         Duration::from_secs(240),
     )?;
     for marca in [
+        "proyecto fallback",
+        "proyecto preferred",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
