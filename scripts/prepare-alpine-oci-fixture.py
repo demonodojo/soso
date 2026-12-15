@@ -16,7 +16,9 @@ def main(directory):
         [sys.executable, str(Path(__file__).with_name("socker-oci-pull.py")),
          IMAGE, str(target), "--allow-linux"],
         check=True, stdout=subprocess.PIPE, text=True, timeout=660)
-    digest = result.stdout.strip()
+    # Skopeo also emits progress on stdout; the helper prints its digest last.
+    lines = result.stdout.strip().splitlines()
+    digest = lines[-1] if lines else ""
     provenance = json.loads((target/"socker-oci-provenance.json").read_text())
     if (provenance["manifest_digest"] != digest or
             not digest.startswith("sha256:") or len(digest) != 71 or
