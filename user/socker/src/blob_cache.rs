@@ -1,0 +1,169 @@
+//! Verified OCI blob cache. Store fixed-size segments so even backends
+//! that buffer a whole open file do not buffer the whole registry blob.
+use super::*;
+use sha2::{Digest, Sha256};
+use soso_http::{BodySink, HttpError};
+
+const CACHE: &str = "/var/imagenes/.blob-cache/sha256";
+const SEGMENT: usize = 1024 * 1024;
+pub const MAX_BLOB: u64 = 512 * 1024 * 1024;
+
+fn hex_digest(digest: &str) -> Result<&str, String> {
+    let hex = digest.strip_prefix("sha256:").ok_or("unsupported blob digest")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid blob digest".into());
+    }
+    Ok(hex)
+}
+
+fn segment_path(dir: &str, index: u64) -> String {
+    format!("{dir}/{index:08x}")
+}
+
+fn require_directory(path: &str) -> Result<(), String> {
+    mkdir_p(path)?;
+    let mut st = abi::Stat::default();
+    if sys::lstat(path, &mut st) < 0 || st.file_type != abi::FT_DIR {
+        return Err("blob cache path is not a directory".into());
+    }
+    Ok(())
+}
+
+pub struct SegmentSink<'a> {
+    dir: &'a str,
+    expected: u64,
+    received: u64,
+    index: u64,
+    pending: Vec<u8>,
+    hash: Sha256,
+}
+
+impl<'a> SegmentSink<'a> {
+    fn new(dir: &'a str, expected: u64) -> Self {
+        Self { dir, expected, received: 0, index: 0,
+            pending: Vec::with_capacity(SEGMENT), hash: Sha256::new() }
+    }
+
+    fn flush_segment(&mut self) -> Result<(), HttpError> {
+        if self.pending.is_empty() { return Ok(()); }
+        escribir(&segment_path(self.dir, self.index), &self.pending)
+            .map_err(|_| HttpError::Io("blob cache write failed"))?;
+        self.index += 1;
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn finish(mut self, digest: &str) -> Result<(), String> {
+        if self.received != self.expected {
+            return Err("incomplete blob".into());
+        }
+        let actual = format!("sha256:{:x}", self.hash.clone().finalize());
+        if actual != digest { return Err("blob SHA-256 mismatch".into()); }
+        self.flush_segment().map_err(|_| "blob cache write failed")?;
+        Ok(())
+    }
+}
+
+impl BodySink for SegmentSink<'_> {
+    fn write_body(&mut self, mut bytes: &[u8]) -> Result<(), HttpError> {
+        let next = self.received.checked_add(bytes.len() as u64).ok_or(HttpError::Parse)?;
+        if next > self.expected { return Err(HttpError::Io("blob exceeds expected size")); }
+        self.hash.update(bytes);
+        while !bytes.is_empty() {
+            let n = (SEGMENT - self.pending.len()).min(bytes.len());
+            self.pending.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            if self.pending.len() == SEGMENT { self.flush_segment()?; }
+        }
+        self.received = next;
+        Ok(())
+    }
+}
+
+/// Recheck bytes on disk rather than trusting a directory name or provenance
+/// file. A cache entry is only usable for the exact expected size and hash.
+fn verify_dir(dir: &str, digest: &str, size: u64) -> Result<(), String> {
+    let mut st = abi::Stat::default();
+    if sys::lstat(dir, &mut st) < 0 || st.file_type != abi::FT_DIR {
+        return Err("blob cache entry is not a directory".into());
+    }
+    let mut hash = Sha256::new();
+    let mut remaining = size;
+    let mut index = 0u64;
+    let mut buffer = alloc::vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let length = remaining.min(SEGMENT as u64);
+        let path = segment_path(dir, index);
+        if sys::lstat(&path, &mut st) < 0 || st.file_type != abi::FT_FILE || st.size != length {
+            return Err("missing or invalid blob segment".into());
+        }
+        let fd = sys::open(&path, abi::O_RDONLY);
+        if fd < 0 { return Err("cannot open blob segment".into()); }
+        let result = (|| {
+            if sys::fstat(fd as u64, &mut st) < 0 || st.file_type != abi::FT_FILE || st.size != length {
+                return Err("invalid opened blob segment");
+            }
+            let mut left = length;
+            while left > 0 {
+                let cap = left.min(buffer.len() as u64) as usize;
+                let n = sys::read(fd as u64, &mut buffer[..cap]);
+                if n == -abi::EINTR { continue; }
+                if n <= 0 || n as usize > cap { return Err("incomplete blob segment"); }
+                hash.update(&buffer[..n as usize]);
+                left -= n as u64;
+            }
+            if sys::read(fd as u64, &mut buffer[..1]) != 0 {
+                return Err("blob segment has extra bytes");
+            }
+            Ok(())
+        })();
+        let _ = sys::close(fd as u64);
+        result?;
+        remaining -= length;
+        index += 1;
+    }
+    if listar_dir(dir).len() as u64 != index || format!("sha256:{:x}", hash.finalize()) != digest {
+        return Err("blob cache integrity failure".into());
+    }
+    Ok(())
+}
+
+/// Serialize publishers, stage under the same filesystem and publish only
+/// after both the stream hash and a bounded re-read of disk bytes match.
+/// This is atomic visibility, not a power-loss durability guarantee.
+pub fn store<F>(digest: &str, size: u64, fill: F) -> Result<(), String>
+where F: FnOnce(&mut SegmentSink<'_>) -> Result<(), String> {
+    let hex = hex_digest(digest)?;
+    if size > MAX_BLOB { return Err("blob exceeds cache size limit".into()); }
+    require_directory(core_::DIR_IMAGENES)?;
+    require_directory("/var/imagenes/.blob-cache")?;
+    require_directory(CACHE)?;
+    let dest = format!("{CACHE}/{hex}");
+    let lock = sys::open("/var/imagenes/.blob-cache/lock", abi::O_WRONLY | abi::O_CREAT);
+    if lock < 0 { return Err("cannot open blob cache lock".into()); }
+    let result = (|| {
+        if sys::flock(lock as u64, abi::LOCK_EX) < 0 {
+            return Err("cannot lock blob cache".into());
+        }
+        let mut st = abi::Stat::default();
+        if sys::lstat(&dest, &mut st) >= 0 {
+            return verify_dir(&dest, digest, size);
+        }
+        let stage = format!("{CACHE}/.stage-{}", sys::getpid());
+        if sys::mkdir(&stage) < 0 { return Err("cannot claim blob staging directory".into()); }
+        let r = (|| {
+            let mut sink = SegmentSink::new(&stage, size);
+            fill(&mut sink)?;
+            sink.finish(digest)?;
+            verify_dir(&stage, digest, size)?;
+            if sys::lstat(&dest, &mut st) >= 0 || sys::rename(&stage, &dest) < 0 {
+                return Err("cannot publish verified blob".into());
+            }
+            Ok(())
+        })();
+        if r.is_err() { borrar_arbol(&stage); }
+        r
+    })();
+    let _ = sys::close(lock as u64);
+    result
+}
