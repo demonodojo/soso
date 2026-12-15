@@ -4,6 +4,7 @@ mod overlay;
 mod perfiles;
 pub mod restart;
 pub mod escalado;
+pub mod recursos;
 
 use crate::{Red, agregar_publicacion, agregar_volumen, ip_de_red, nombre_valido};
 use alloc::{format, string::String, vec, vec::Vec};
