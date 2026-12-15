@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod compose;
 mod registry;
+mod blob_cache;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -728,6 +729,7 @@ fn instalar_imagen_referenciada(referencia: &str, fuente: &str) -> Result<u8, St
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
+        ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
         ["instalar", fuente] => {
             if !es_dir(fuente) {
                 return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
