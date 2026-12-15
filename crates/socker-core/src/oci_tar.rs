@@ -1,4 +1,4 @@
-//! Strict streaming USTAR parser for OCI layers. No filesystem operations.
+//! Strict streaming USTAR, GNU and bounded local PAX parser for OCI layers.
 //! The sink must stage output and never follow archive-provided symlinks.
 //! Whiteouts are events, not files: apply them only to lower layers.
 use alloc::{collections::BTreeMap, format, string::{String, ToString}, vec::Vec};
@@ -10,6 +10,7 @@ pub const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_STORAGE: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_LINKS: usize = 16_384;
+const MAX_EXTENSION: usize = 64 * 1024;
 const MAX_FILE: u64 = crate::oci_layer::MAX_EXPANDED;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +32,13 @@ pub struct Entry {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    // Preserve timestamps for later application. The staging backend does
+    // not apply these attributes yet.
+    pub mtime: String,
+    pub atime: Option<String>,
+    pub ctime: Option<String>,
+    pub uname: Option<String>,
+    pub gname: Option<String>,
 }
 
 pub trait TarSink {
@@ -110,22 +118,112 @@ fn validate_symlink(path: &str, target: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_header(h: &[u8; BLOCK]) -> Result<Entry, String> {
+fn validate_header(h: &[u8; BLOCK]) -> Result<bool, String> {
     let checksum = octal(&h[148..156])?;
     let actual: u64 = h.iter().enumerate().map(|(i,&b)| if (148..156).contains(&i) { 32 } else { b as u64 }).sum();
     if checksum != actual { return Err("TAR header checksum mismatch".into()); }
-    if &h[257..263] != b"ustar\0" || &h[263..265] != b"00" {
-        return Err("unsupported TAR format (USTAR required)".into());
+    match &h[257..265] {
+        b"ustar\0\x30\x30" => Ok(false),
+        b"ustar  \0" => Ok(true),
+        _ => Err("unsupported TAR header format".into()),
     }
-    let name = field(&h[..100])?;
-    let prefix = field(&h[345..500])?;
-    let path = normalize(&if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") })?;
-    let size = octal(&h[124..136])?;
+}
+
+#[derive(Default)]
+struct Overrides {
+    pax: bool,
+    path: Option<String>,
+    link: Option<String>,
+    size: Option<u64>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mtime: Option<String>,
+    atime: Option<String>,
+    ctime: Option<String>,
+    uname: Option<String>,
+    gname: Option<String>,
+}
+impl Overrides {
+    fn pending(&self) -> bool { self.pax || self.path.is_some() || self.link.is_some() }
+}
+
+fn decimal(s: &str) -> Result<u64,String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid PAX decimal number".into());
+    }
+    s.parse().map_err(|_| "PAX number overflow".into())
+}
+fn timestamp(s: &str) -> Result<String,String> {
+    let v=s.strip_prefix('-').unwrap_or(s);
+    let (a,b)=v.split_once('.').unwrap_or((v,""));
+    if s.len()>64 || a.is_empty() || !a.bytes().all(|b|b.is_ascii_digit())
+        || !b.bytes().all(|b|b.is_ascii_digit()) || (v.contains('.') && b.is_empty()) {
+        return Err("invalid PAX timestamp".into());
+    }
+    Ok(s.into())
+}
+fn text_value(s:&str,limit:usize)->Result<String,String>{
+    if s.is_empty()||s.len()>limit||s.bytes().any(|b|b<32||b==127){
+        return Err("invalid PAX text value".into());
+    }
+    Ok(s.into())
+}
+fn parse_pax(mut data:&[u8])->Result<Overrides,String>{
+    let mut result=Overrides {pax:true,..Overrides::default()};
+    let mut keys:Vec<String>=Vec::new();
+    while !data.is_empty(){
+        let space=data.iter().position(|&b|b==b' ').ok_or("invalid PAX length")?;
+        if space==0||space>10{return Err("invalid PAX length".into());}
+        let n=decimal(core::str::from_utf8(&data[..space]).map_err(|_|"invalid PAX length")?)?;
+        let n=usize::try_from(n).map_err(|_|"invalid PAX length")?;
+        if n<=space+2||n>data.len()||data[n-1]!=b'\n'{
+            return Err("truncated or malformed PAX record".into());
+        }
+        let record=core::str::from_utf8(&data[space+1..n-1]).map_err(|_|"non-UTF8 PAX record")?;
+        let (key,value)=record.split_once('=').ok_or("invalid PAX record")?;
+        if keys.len()>=32||keys.iter().any(|k|k==key){return Err("duplicate or excessive PAX keys".into());}
+        keys.push(key.into());
+        match key{
+            "path"=>result.path=Some(text_value(value,MAX_PATH_BYTES)?),
+            "linkpath"=>result.link=Some(text_value(value,MAX_PATH_BYTES)?),
+            "size"=>result.size=Some(decimal(value)?),
+            "uid"=>result.uid=Some(u32::try_from(decimal(value)?).map_err(|_|"PAX uid overflow")?),
+            "gid"=>result.gid=Some(u32::try_from(decimal(value)?).map_err(|_|"PAX gid overflow")?),
+            "mtime"=>result.mtime=Some(timestamp(value)?),
+            "atime"=>result.atime=Some(timestamp(value)?),
+            "ctime"=>result.ctime=Some(timestamp(value)?),
+            "uname"=>result.uname=Some(text_value(value,255)?),
+            "gname"=>result.gname=Some(text_value(value,255)?),
+            // Fail closed on sparse files, xattrs, ACLs, security metadata,
+            // vendor keys and unsupported attributes.
+            _=>return Err(format!("unsupported PAX key: {key}")),
+        }
+        data=&data[n..];
+    }
+    Ok(result)
+}
+
+fn parse_header(h: &[u8; BLOCK], gnu: bool, ext: Overrides) -> Result<Entry, String> {
+    let raw_path = match ext.path {
+        Some(path) => path,
+        None => {
+            let name=field(&h[..100])?;
+            let prefix=if gnu {""} else {field(&h[345..500])?};
+            if prefix.is_empty(){name.into()}else{format!("{prefix}/{name}")}
+        }
+    };
+    let path=normalize(&raw_path)?;
+    let size=match ext.size{Some(v)=>v,None=>octal(&h[124..136])?};
     let mode = u32::try_from(octal(&h[100..108])?).map_err(|_| "invalid TAR mode")?;
-    let uid = u32::try_from(octal(&h[108..116])?).map_err(|_| "invalid TAR uid")?;
-    let gid = u32::try_from(octal(&h[116..124])?).map_err(|_| "invalid TAR gid")?;
+    let uid = match ext.uid{Some(v)=>v,None=>u32::try_from(octal(&h[108..116])?).map_err(|_| "invalid TAR uid")?};
+    let gid = match ext.gid{Some(v)=>v,None=>u32::try_from(octal(&h[116..124])?).map_err(|_| "invalid TAR gid")?};
+    let mtime=match ext.mtime{Some(v)=>v,None=>octal(&h[136..148])?.to_string()};
+    let uname=match ext.uname{Some(v)=>Some(v),None=>{
+        let v=field(&h[265..297])?; if v.is_empty(){None}else{Some(text_value(v,255)?)} }};
+    let gname=match ext.gname{Some(v)=>Some(v),None=>{
+        let v=field(&h[297..329])?; if v.is_empty(){None}else{Some(text_value(v,255)?)} }};
     if mode > 0o7777 || size > MAX_FILE { return Err("invalid TAR file mode or size".into()); }
-    let link = field(&h[157..257])?;
+    let link = match &ext.link { Some(v)=>v.as_str(), None=>field(&h[157..257])? };
     let kind = match h[156] {
         0 | b'0' => {
             if !link.is_empty() { return Err("unexpected TAR link name".into()); }
@@ -170,7 +268,7 @@ fn parse_header(h: &[u8; BLOCK]) -> Result<Entry, String> {
             Kind::Whiteout(target)
         }
     } else { kind };
-    Ok(Entry { path, kind, size, mode, uid, gid })
+    Ok(Entry { path, kind, size, mode, uid, gid, mtime, atime:ext.atime, ctime:ext.ctime, uname, gname })
 }
 
 /// Incremental parser. Memory depends on bounded path metadata plus one
@@ -187,12 +285,17 @@ pub struct Parser {
     links: usize,
     payload: u64,
     seen: BTreeMap<String,bool>,
+    pending: Overrides,
+    extension_kind: Option<u8>,
+    extension: Vec<u8>,
+    extension_count: usize,
 }
 
 impl Parser {
     pub fn new() -> Self {
         Self { block: [0;BLOCK], used: 0, remaining: 0, zero_blocks: 0, entries: 0,
-            components: 0, path_bytes: 0, links: 0, payload: 0, seen: BTreeMap::new() }
+            components: 0, path_bytes: 0, links: 0, payload: 0, seen: BTreeMap::new(),
+            pending:Overrides::default(),extension_kind:None,extension:Vec::new(),extension_count:0 }
     }
 
     fn register(&mut self, e: &Entry) -> Result<(), String> {
@@ -225,16 +328,34 @@ impl Parser {
         Ok(())
     }
 
+    fn finish_extension(&mut self,kind:u8)->Result<(),String>{
+        let data=core::mem::take(&mut self.extension);
+        match kind{
+            b'x'=>{self.pending=parse_pax(&data)?;}
+            b'L'|b'K'=>{
+                if data.last()!=Some(&0){return Err("unterminated GNU long name".into());}
+                let value=text_value(field(&data)?,MAX_PATH_BYTES)?;
+                let dest=if kind==b'L'{&mut self.pending.path}else{&mut self.pending.link};
+                if dest.is_some(){return Err("duplicate GNU long-name extension".into());}
+                *dest=Some(value);
+            }
+            _=>return Err("unsupported TAR extension".into()),
+        }
+        Ok(())
+    }
+
     fn process<S: TarSink>(&mut self, sink: &mut S) -> Result<(), String> {
         if self.remaining > 0 {
             let n = self.remaining.min(BLOCK as u64) as usize;
-            sink.data(&self.block[..n])?;
+            if self.extension_kind.is_some(){self.extension.extend_from_slice(&self.block[..n]);}
+            else{sink.data(&self.block[..n])?;}
             self.remaining -= n as u64;
             if self.remaining == 0 {
                 if self.block[n..].iter().any(|&b| b != 0) {
                     return Err("nonzero TAR payload padding".into());
                 }
-                sink.end()?;
+                if let Some(kind)=self.extension_kind.take(){self.finish_extension(kind)?;}
+                else{sink.end()?;}
             }
             return Ok(());
         }
@@ -243,7 +364,24 @@ impl Parser {
             return Ok(());
         }
         if self.zero_blocks != 0 { return Err("nonzero data after TAR end marker".into()); }
-        let e = parse_header(&self.block)?;
+        let gnu=validate_header(&self.block)?;
+        let ty=self.block[156];
+        if matches!(ty,b'x'|b'L'|b'K'){
+            self.extension_count+=1;
+            if self.extension_count>MAX_ENTRIES*2 || (ty==b'x'&&self.pending.pending())
+                || (ty!=b'x'&&(self.pending.pax||!gnu)) {
+                return Err("ambiguous or excessive TAR extensions".into());
+            }
+            let size=octal(&self.block[124..136])?;
+            let max=if ty==b'x'{MAX_EXTENSION}else{MAX_PATH_BYTES+1};
+            if size==0||size>max as u64{return Err("TAR extension exceeds limit".into());}
+            self.extension_kind=Some(ty);
+            self.remaining=size;
+            return Ok(());
+        }
+        // Global PAX records are deliberately unsupported; their persistent
+        // overrides cannot be silently ignored.
+        let e=parse_header(&self.block,gnu,core::mem::take(&mut self.pending))?;
         self.register(&e)?;
         sink.begin(&e)?;
         self.remaining = e.size;
@@ -266,7 +404,8 @@ impl Parser {
     }
 
     pub fn finish(self) -> Result<(), String> {
-        if self.used != 0 || self.remaining != 0 || self.zero_blocks < 2 {
+        if self.used != 0 || self.remaining != 0 || self.zero_blocks < 2
+            || self.pending.pending() || self.extension_kind.is_some() {
             return Err("truncated TAR archive or missing end marker".into());
         }
         Ok(())
@@ -346,7 +485,7 @@ mod tests {
     fn rejects_escape_duplicates_special_types_and_link_parents(){
         for (p,k,l) in [("../escape",b'0',""),("/etc",b'0',""),("x/../y",b'0',""),
             ("models/x",b'0',""),("a/.socker-ocultos/x",b'0',""),
-            ("x",b'3',""),("x",b'6',""),("x",b'x',""),
+            ("x",b'3',""),("x",b'6',""),("x",b'g',""),
             ("x",b'2',"../escape"),("x",b'1',"../escape"),
             ("x",b'1',"x"),(".wh.models",b'0',""),(".wh...",b'0',""),
             (".wh.file",b'5',""),("a/.wh.x/child",b'0',"")] {
@@ -362,6 +501,95 @@ mod tests {
         }
         let mut a=Vec::new();
         append(&mut a,"./x",b'0',"",b"");append(&mut a,"x",b'0',"",b"");
+        finish(&mut a);assert!(parse(&a).is_err());
+    }
+    fn pax_record(key:&str,value:&str)->Vec<u8>{
+        let body=format!("{key}={value}\n");
+        let mut n=body.len()+2;
+        loop {
+            let record=format!("{n} {body}");
+            if record.len()==n{return record.into_bytes();}
+            n=record.len();
+        }
+    }
+    fn gnu_append(a:&mut Vec<u8>,path:&str,kind:u8,link:&str,data:&[u8]){
+        let mut h=header(path,kind,link,data.len() as u64);
+        h[257..265].copy_from_slice(b"ustar  \0");
+        h[148..156].fill(b' ');
+        let sum=h.iter().map(|&b|b as u64).sum();
+        num(&mut h[148..156],sum);
+        a.extend_from_slice(&h);
+        a.extend_from_slice(data);
+        a.resize((a.len()+BLOCK-1)/BLOCK*BLOCK,0);
+    }
+    #[test]
+    fn pax_overrides_before_path_validation(){
+        let path=format!("dir/{}", "a".repeat(160));
+        let mut p=pax_record("path",&path);
+        p.extend(pax_record("uid","4242"));
+        p.extend(pax_record("gid","123"));
+        p.extend(pax_record("mtime","-1.25"));
+        p.extend(pax_record("atime","2.5"));
+        p.extend(pax_record("size","3"));
+        let mut a=Vec::new();
+        append(&mut a,"PaxHeader",b'x',"",&p);
+        a.extend_from_slice(&header("placeholder",b'0',"",0));
+        a.extend_from_slice(b"abc");
+        a.resize((a.len()+BLOCK-1)/BLOCK*BLOCK,0);
+        finish(&mut a);
+        let s=parse(&a).unwrap();
+        assert_eq!(s.entries.len(),1);
+        assert_eq!(s.entries[0].path,path);
+        assert_eq!(s.entries[0].uid,4242);
+        assert_eq!(s.entries[0].gid,123);
+        assert_eq!(s.entries[0].mtime,"-1.25");
+        assert_eq!(s.entries[0].atime.as_deref(),Some("2.5"));
+        assert_eq!(s.payload,b"abc");
+    }
+    #[test]
+    fn gnu_long_path_and_link_are_bounded_metadata(){
+        let path=format!("dir/{}", "a".repeat(160));
+        let target="b".repeat(160);
+        let mut a=Vec::new();
+        let mut long=path.as_bytes().to_vec();long.push(0);
+        let mut link=target.as_bytes().to_vec();link.push(0);
+        gnu_append(&mut a,"././@LongLink",b'L',"",&long);
+        gnu_append(&mut a,"././@LongLink",b'K',"",&link);
+        gnu_append(&mut a,"placeholder",b'2',"short",b"");
+        finish(&mut a);
+        let s=parse(&a).unwrap();
+        assert_eq!(s.entries.len(),1);
+        assert_eq!(s.entries[0].path,path);
+        assert_eq!(s.entries[0].kind,Kind::Symlink(target));
+    }
+    #[test]
+    fn extension_overrides_cannot_bypass_security(){
+        for p in [
+            pax_record("path","../escape"),
+            pax_record("path","/absolute"),
+            pax_record("path","models/hidden"),
+            pax_record("SCHILY.xattr.security.capability","data"),
+            pax_record("GNU.sparse.size","4096"),
+            [pax_record("path","safe"),pax_record("path","other")].concat(),
+            b"999 path=truncated\n".to_vec(),
+            pax_record("size","99999999999999999999"),
+        ] {
+            let mut a=Vec::new();
+            append(&mut a,"PaxHeader",b'x',"",&p);
+            append(&mut a,"safe",b'0',"",b"");
+            finish(&mut a);
+            assert!(parse(&a).is_err());
+        }
+        let mut a=Vec::new();
+        append(&mut a,"PaxHeader",b'x',"",&pax_record("path","safe"));
+        finish(&mut a);assert!(parse(&a).is_err());
+        let mut a=Vec::new();
+        gnu_append(&mut a,"././@LongLink",b'L',"",b"../escape\0");
+        gnu_append(&mut a,"placeholder",b'0',"",b"");
+        finish(&mut a);assert!(parse(&a).is_err());
+        let mut a=Vec::new();
+        gnu_append(&mut a,"././@LongLink",b'L',"",b"unterminated");
+        gnu_append(&mut a,"placeholder",b'0',"",b"");
         finish(&mut a);assert!(parse(&a).is_err());
     }
     #[test]

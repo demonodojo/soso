@@ -77,7 +77,9 @@ impl TarSink for Extractor<'_> {
             Kind::Symlink(t)|Kind::Hardlink(t)|Kind::Whiteout(t)|Kind::OpaqueDirectory(t)=>t.len(),
             _=>0,
         };
-        self.record_bytes=self.record_bytes.checked_add(e.path.len()+target_bytes+core::mem::size_of::<Entry>())
+        let attr_bytes=e.mtime.len()+[&e.atime,&e.ctime,&e.uname,&e.gname]
+            .iter().map(|v|v.as_ref().map_or(0,|s|s.len())).sum::<usize>();
+        self.record_bytes=self.record_bytes.checked_add(e.path.len()+target_bytes+attr_bytes+core::mem::size_of::<Entry>())
             .ok_or("TAR metadata overflow")?;
         if self.record_bytes>MAX_RECORD_BYTES{return Err("TAR metadata exceeds staging budget".into());}
         self.expected=e.size;
