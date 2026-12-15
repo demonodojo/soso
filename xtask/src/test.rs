@@ -4421,11 +4421,44 @@ echo EXITSTATUS15_BEGIN
 cat /var/contenedores/exitstatus15-app/estado/salida
 echo EXITSTATUS15_END
 socker compose -f exitstatus.yml down
+echo 'name: retry15' > retry.yml
+echo 'services:' >> retry.yml
+echo '  fail:' >> retry.yml
+echo '    image: minima' >> retry.yml
+echo '    restart: on-failure:2' >> retry.yml
+echo '    command: [socker-prueba, hijo]' >> retry.yml
+echo '  success:' >> retry.yml
+echo '    image: minima' >> retry.yml
+echo '    restart: on-failure' >> retry.yml
+echo '    command: [echo, SUCCESS15]' >> retry.yml
+socker compose -f retry.yml up -d
+socker-prueba espera 6
+echo RETRY15_FIRST
+cat /var/contenedores/retry15-fail/estado/salida
+cat /var/contenedores/retry15-success/estado/salida
+echo RETRY15_END
+socker-prueba espera 3
+echo RETRY15_SECOND
+cat /var/contenedores/retry15-fail/estado/salida
+cat /var/contenedores/retry15-success/estado/salida
+echo RETRY15_END
+socker compose -f retry.yml down
 rm -r /tmp/c15
 exit
 "#,
         Duration::from_secs(180),
     )?;
+    let resultados = |inicio: &str| texto.lines().skip_while(|l| l.trim() != inicio)
+        .skip(1).take_while(|l| l.trim() != "RETRY15_END")
+        .filter_map(|l| {
+            let (pid, code) = l.trim().split_once(' ')?;
+            Some((pid.parse::<u64>().ok()?, code.parse::<u8>().ok()?))
+        }).collect::<Vec<_>>();
+    let a = resultados("RETRY15_FIRST");
+    let b = resultados("RETRY15_SECOND");
+    if a.len() != 2 || a != b || a[0].1 != 7 || a[1].1 != 0 {
+        return Err(format!("Compose on-failure bounded retry: {texto:?}"));
+    }
     let salida = texto.lines().skip_while(|l| l.trim() != "EXITSTATUS15_BEGIN")
         .skip(1).take_while(|l| l.trim() != "EXITSTATUS15_END");
     if !salida.into_iter().any(|l| l.trim().split_once(' ').is_some_and(|(pid, code)| {
