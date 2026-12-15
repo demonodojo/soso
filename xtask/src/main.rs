@@ -154,6 +154,9 @@ fn main() {
         "test-usb" => {
             test::run_usb();
         }
+        "prepare-v12-hardware" => {
+            test::prepare_v12_hardware();
+        }
         "test-v12-boot" => {
             test::run_sosofs_v12_boot();
         }
@@ -227,7 +230,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-v12-boot | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-v12-boot | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }

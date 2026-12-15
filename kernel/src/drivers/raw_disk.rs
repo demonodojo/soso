@@ -253,6 +253,12 @@ pub fn write(id: u32, lba: u64, buf: &[u8]) -> Result<(), i64> {
     if is_boot(id) {
         return Err(-soso_abi::EBUSY);
     }
+    // A standalone experimental primary v12 image is not a GPT live disk.
+    // Block raw writes to the selected root NVMe even from a privileged
+    // kernel caller during the read-only physical bootstrap test.
+    if crate::task::v12_io::root_test() && matches!(id, RawId::Nvme0 | RawId::Virtio0) {
+        return Err(-soso_abi::EROFS);
+    }
     if !writable(id) || probe_content(id) & DISK_FLAG_READONLY != 0 {
         return Err(-soso_abi::EROFS);
     }

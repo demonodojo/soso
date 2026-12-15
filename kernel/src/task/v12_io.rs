@@ -12,7 +12,7 @@ use block_dev::{Block, BlockDevice, BlockError};
 #[cfg(feature = "drv-virtio-blk")]
 enum SecondaryDisk {
     Secondary(crate::fs::VirtioDev1),
-    Root(crate::fs::VirtioDev0),
+    Root(crate::fs::RootDev),
 }
 #[cfg(feature = "drv-virtio-blk")]
 impl BlockDevice for SecondaryDisk {
@@ -97,17 +97,23 @@ pub(crate) fn mount_secondary() -> bool {
 /// Compile-time test-only mount of a standalone primary virtio image.
 /// No raw Sosofs handle is ever registered in crate::fs::FS. Always RO.
 #[cfg(feature = "v12-test-root")]
-pub(crate) fn mount_root_test() -> bool {
+pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     if cfg!(feature = "v12-test-write") || VOLUME.get().is_some() { return false; }
     use sosofs::layout::FormatMarker;
-    let mut disk = SecondaryDisk::Root(crate::fs::VirtioDev0);
+    let backend = match &root {
+        crate::fs::RootDev::Virtio(_) => "virtio",
+        crate::fs::RootDev::Nvme => "nvme",
+        #[cfg(feature = "drv-live-disk")]
+        crate::fs::RootDev::Live(_) => return false,
+    };
+    let mut disk = SecondaryDisk::Root(root);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
     let Ok(fs) = sosofs::migration::RestrictedV12::open(
         sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) else { return false; };
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
-    crate::println!("V12_ROOT_TEST_READ_ONLY");
+    crate::println!("V12_ROOT_TEST_READ_ONLY backend={backend}");
     true
 }
 
