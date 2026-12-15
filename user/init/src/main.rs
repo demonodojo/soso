@@ -2795,6 +2795,27 @@ fn suite() -> u8 {
         let _ = sys::close(l);
     }
 
+    // NET4: large listener backlog exceeds the old system-wide 64 slots.
+    {
+        let listener = sys::tcp_listen_with_backlog(17425, 64);
+        check!(listener >= 0, "NET4 listen");
+        let addr = sys::sock_addr(127, 0, 0, 1, 17425);
+        let mut clients = [0u64; 64];
+        for (i, client) in clients.iter_mut().enumerate() {
+            let fd = sys::tcp_connect(&addr, 1000);
+            check!(fd >= 0, "NET4 socket capacity {i}");
+            *client = fd as u64;
+        }
+        check!(sys::tcp_connect(&addr, 100) == -abi::EAGAIN, "NET4 bounded backlog");
+        let _ = sys::close(listener as u64);
+        for client in clients {
+            let _ = sys::close(client);
+        }
+        let l = sys::tcp_listen(17425);
+        check!(l >= 0, "NET4 reclaim slots");
+        let _ = sys::close(l as u64);
+    }
+
     // Self-hosting (ruta A): rename, reloj, aleatorio, dup2/fstat, getenv.
     {
         let mut path_buf = [0u8; 64];

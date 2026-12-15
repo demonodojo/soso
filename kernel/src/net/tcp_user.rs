@@ -12,7 +12,12 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 /// **dos** (cliente y servidor): con 8 sólo cabían 4 conexiones locales. Cada
 /// entrada en uso reserva `TCP_BUF_RX + TCP_BUF_TX` del montón del kernel; las
 /// libres, nada.
-pub const MAX_USER_TCP: usize = 64;
+pub const MAX_USER_TCP: usize = 512;
+const MAX_CONTAINER_TCP: usize = 288;
+const MAX_OUTGOING_TCP: usize = 32;
+const MAX_HALF_OPEN: usize = 16;
+const TCP_SERVER_RX: usize = 64 * 1024;
+const TCP_SERVER_TX: usize = 64 * 1024;
 /// NET1: established and half-open connections share this per-listener limit.
 /// The ABI remains unchanged until configurable backlog support is added.
 pub const DEFAULT_BACKLOG: usize = soso_abi::TCP_BACKLOG_DEFAULT as usize;
@@ -105,6 +110,8 @@ pub struct UserTcp {
     /// Ready children, in completion order, including local connections.
     pub pending: VecDeque<usize>,
     pub backlog: usize,
+    /// Large buffers are reserved for outbound streams.
+    large_buffers: bool,
     /// External handshakes not yet eligible for accept (slot, deadline).
     half_open: Vec<(usize, u64)>,
 }
@@ -120,7 +127,7 @@ impl UserTcp {
 pub struct TcpTable {
     pub entries: Vec<Option<UserTcp>>,
     /// Sockets cerrados que **todavía tienen datos por enviar**. Ver `free`.
-    cerrando: Vec<(SocketHandle, u64)>,
+    cerrando: Vec<(SocketHandle, u64, u64, bool)>,
 }
 
 /// Cuánto se espera a que un socket cerrado termine de vaciarse antes de
@@ -134,6 +141,21 @@ impl TcpTable {
             entries: (0..MAX_USER_TCP).map(|_| None).collect(),
             cerrando: Vec::new(),
         }
+    }
+
+    /// Count live and draining sockets against the same budgets.
+    pub fn can_allocate(&self, contenedor: u64, count: usize) -> bool {
+        let used = self.entries.iter().flatten().count() + self.cerrando.len();
+        if used.saturating_add(count) > MAX_USER_TCP { return false; }
+        if contenedor == 0 { return true; }
+        let owned = self.entries.iter().flatten().filter(|e| e.contenedor == contenedor).count()
+            + self.cerrando.iter().filter(|&&(_, _, owner, _)| owner == contenedor).count();
+        owned.saturating_add(count) <= MAX_CONTAINER_TCP
+    }
+
+    fn can_allocate_large(&self) -> bool {
+        self.entries.iter().flatten().filter(|e| e.large_buffers).count()
+            + self.cerrando.iter().filter(|&&(_, _, _, large)| large).count() < MAX_OUTGOING_TCP
     }
 
     pub fn alloc(
@@ -156,9 +178,11 @@ impl TcpTable {
         contenedor: u64,
         bind_ip: [u8; 4],
     ) -> Result<usize, ()> {
+        let large = role != TcpRole::Listening;
+        if !self.can_allocate(contenedor, 1) || (large && !self.can_allocate_large()) { return Err(()); }
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         crate::mm::heap::punto("tcp-buf");
-        let handle = sockets.add(nuevo_socket());
+        let handle = sockets.add(nuevo_socket(large)?);
         primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
             handle,
@@ -179,6 +203,7 @@ impl TcpTable {
             loop_listener: false,
             pending: VecDeque::new(),
             backlog: DEFAULT_BACKLOG,
+            large_buffers: large,
             half_open: Vec::new(),
         });
         Ok(slot)
@@ -193,6 +218,7 @@ impl TcpTable {
         side: super::loopback::LoopSide,
         contenedor: u64,
     ) -> Result<usize, ()> {
+        if !self.can_allocate(contenedor, 1) { return Err(()); }
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         let handle = sockets.add(tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; TCP_BUF_LOOPBACK]),
@@ -218,6 +244,7 @@ impl TcpTable {
             loop_listener: false,
             pending: VecDeque::new(),
             backlog: DEFAULT_BACKLOG,
+            large_buffers: false,
             half_open: Vec::new(),
         });
         Ok(slot)
@@ -258,7 +285,7 @@ impl TcpTable {
                 sockets.remove(entry.handle);
             } else {
                 let plazo = pit::uptime_ms().saturating_add(DRENAJE_MAX_MS);
-                self.cerrando.push((entry.handle, plazo));
+                self.cerrando.push((entry.handle, plazo, entry.contenedor, entry.large_buffers));
             }
         }
     }
@@ -347,10 +374,11 @@ impl TcpTable {
                 }
             }
         }
-        let free_slot = self.entries.iter().any(|e| e.is_none());
+        let owner = self.entries[slot].as_ref().unwrap().contenedor;
+        let free_slot = self.can_allocate(owner, 1);
         let e = self.entries[slot].as_mut().unwrap();
         let state = sockets.get::<tcp::Socket>(e.handle).state();
-        if e.pending.len() + e.half_open.len() >= e.backlog || !free_slot {
+        if e.pending.len() + e.half_open.len() >= e.backlog || e.half_open.len() >= MAX_HALF_OPEN || !free_slot {
             // No aceptar otro SYN si no hay recursos para su hijo.
             if state == tcp::State::Listen {
                 sockets.get_mut::<tcp::Socket>(e.handle).abort();
@@ -367,7 +395,7 @@ impl TcpTable {
     pub fn purgar_cerrados(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>) {
         let ahora = pit::uptime_ms();
         let mut fuera: Vec<SocketHandle> = Vec::new();
-        self.cerrando.retain(|&(handle, plazo)| {
+        self.cerrando.retain(|&(handle, plazo, _, _)| {
             let s = sockets.get::<tcp::Socket>(handle);
             // `Closed`/`TimeWait` = el otro extremo ya asintió lo que había.
             let terminado = matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait);
@@ -471,6 +499,7 @@ pub fn ceder_establecida(
             .ok_or(-soso_abi::EBADF)?;
         (e.handle, e.port, e.contenedor)
     };
+    if !table.can_allocate(contenedor, 1) { return Err(-soso_abi::EMFILE); }
     let nuevo = table
         .entries
         .iter()
@@ -483,7 +512,7 @@ pub fn ceder_establecida(
 
     // Trasladar el socket conserva tanto el handshake como los buffers.
     // El relevo se arma sólo cuando el backlog tiene sitio.
-    let relevo = sockets.add(nuevo_socket());
+    let relevo = sockets.add(nuevo_socket(false).map_err(|_| -soso_abi::ENOMEM)?);
 
     primera_referencia(nuevo);
     table.entries[nuevo] = Some(UserTcp {
@@ -506,6 +535,7 @@ pub fn ceder_establecida(
         loop_listener: false,
         pending: VecDeque::new(),
             backlog: DEFAULT_BACKLOG,
+            large_buffers: false,
         half_open: Vec::new(),
     });
 
@@ -681,11 +711,15 @@ pub fn try_write(
 }
 
 /// Socket TCP para una conexión hacia fuera (o su listener).
-fn nuevo_socket() -> tcp::Socket<'static> {
-    tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; TCP_BUF_RX]),
-        tcp::SocketBuffer::new(vec![0; TCP_BUF_TX]),
-    )
+fn nuevo_socket(large: bool) -> Result<tcp::Socket<'static>, ()> {
+    fn buffer(size: usize) -> Result<Vec<u8>, ()> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| ())?;
+        data.resize(size, 0);
+        Ok(data)
+    }
+    let (rx, tx) = if large { (TCP_BUF_RX, TCP_BUF_TX) } else { (TCP_SERVER_RX, TCP_SERVER_TX) };
+    Ok(tcp::Socket::new(tcp::SocketBuffer::new(buffer(rx)?), tcp::SocketBuffer::new(buffer(tx)?)))
 }
 
 pub fn poll_entry(
