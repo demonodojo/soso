@@ -605,7 +605,8 @@ fn make_slot(shard: ShardId, img: &Path, data: &Path, models: &Path) -> QemuSlot
         id,
         ssh_port: shard.ssh_port(),
         echo_port: shard.echo_port(),
-        llm_host_port: None,
+        // Reuse the optional 7422 forward for the sys-shard backlog fixture.
+        llm_host_port: (shard == ShardId::Sys).then(|| crate::llm_ports::test_shard_llm_host_port(shard.index())),
         mac: shard.mac(),
         serial,
         // El nombre de la copia tiene que conservar el firmware: `apply_firmware`
@@ -830,6 +831,12 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
         let _ = report.paso(sid, &format!("echo TCP en :{echo}"), || echo_tcp(echo));
         let _ = report.paso_ssh_sys(&mut qemu, slot, sid, "marca /tmp/sosh-ready", || {
             ssh_sosh_ready(key, port)
+        });
+        filter.if_step(sid, "NET5: external TCP backlog", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "NET5: external TCP backlog", || {
+                let forwarded = slot.llm_host_port.ok_or("NET5 missing host forward")?;
+                ssh_tcp_backlog(key, port, forwarded)
+            });
         });
         filter.if_step(sid, "ssh: KEX mlkem768x25519-sha256", || {
             report.paso_ssh_sys(
@@ -1674,6 +1681,56 @@ pub(crate) fn esperar_red_guest(serial: &std::path::Path) -> Result<(), String> 
         return Ok(());
     }
     esperar_en_fichero(serial, "net: sin dhcp", Duration::from_secs(30))
+}
+
+/// Hostfwd can complete a host handshake without a guest listener: verify
+/// actual per-connection echoes, not merely TcpStream::connect success.
+fn ssh_tcp_backlog(key: &Path, ssh_port: u16, forwarded: u16) -> Result<(), String> {
+    ssh_guion(key, ssh_port, "rm /tmp/net5-ready /tmp/net5-go\nexit\n", Duration::from_secs(30))?;
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| ssh_guion(key, ssh_port, "init tcp-backlog-server\nexit\n", Duration::from_secs(120)));
+        let result = (|| -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(35);
+            loop {
+                let output = ssh_guion(key, ssh_port, "cat /tmp/net5-ready\nexit\n", Duration::from_secs(15))?;
+                if output.lines().any(|line| line.trim() == "NET5_READY") { break; }
+                if Instant::now() >= deadline { return Err("NET5 guest listener did not become ready".into()); }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut clients = Vec::new();
+            for id in 0u8..32 {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], forwarded));
+                let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+                    .map_err(|e| format!("NET5 connect {id}: {e}"))?;
+                stream.set_read_timeout(Some(Duration::from_secs(15))).map_err(|e| e.to_string())?;
+                stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+                stream.write_all(&[id]).map_err(|e| format!("NET5 early write {id}: {e}"))?;
+                if id % 2 == 0 { stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?; }
+                clients.push((id, stream));
+                // Keep all connections live while allowing SYN handshakes
+                // to progress within the bounded half-open budget.
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            ssh_guion(key, ssh_port, "echo go > /tmp/net5-go\nexit\n", Duration::from_secs(30))?;
+            for (id, mut stream) in clients {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).map_err(|e| format!("NET5 echo {id}: {e}"))?;
+                if byte != [id] { return Err(format!("NET5 mismatched echo {id}: {byte:?}")); }
+            }
+            Ok(())
+        })();
+        // Release the guest even if a host connection failed.
+        if result.is_err() {
+            let _ = ssh_guion(key, ssh_port, "echo go > /tmp/net5-go\nexit\n", Duration::from_secs(15));
+        }
+        let output = server.join().map_err(|_| "NET5 guest thread panicked")??;
+        result?;
+        if !output.lines().any(|line| line.trim() == "NET5_EXTERNAL_OK") {
+            return Err(format!("NET5 guest did not finish: {output:?}"));
+        }
+        Ok(())
+    })
 }
 
 fn echo_tcp(echo_port: u16) -> Result<(), String> {
