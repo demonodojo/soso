@@ -3566,6 +3566,10 @@ fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar prueba
 socker run prueba -- echo SOCKER_HOLA
+socker run --memory=64m --workdir=/tmp prueba -- echo CLI1_ALIAS_OK
+socker run --memory=7 prueba -- echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
+socker run --privileged prueba -- echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
+socker run prueba -- echo --memory=1g
 socker run prueba -- cat /etc/socker
 cat /etc/socker || echo FUERA_NO_HAY_MARCA
 socker run prueba -- cat /etc/soso-release || echo NO_VE_EL_SISTEMA
@@ -3579,7 +3583,7 @@ cd ../../../..
 cat etc/socker && echo CD_NO_ESCAPA
 exit
 socker ls
-socker rm prueba && echo BORRADO_OK
+socker rm --force prueba && echo BORRADO_OK
 ls /var/contenedores/prueba || echo NO_QUEDA_NADA
 exit
 ";
@@ -3587,6 +3591,10 @@ exit
     let marca = |m: &str| texto.lines().any(|l| l.trim() == m);
     for m in [
         "SOCKER_HOLA",
+        "CLI1_ALIAS_OK",
+        "CLI1_REJECT_MEMORY",
+        "CLI1_REJECT_PRIVILEGE",
+        "--memory=1g",
         "prueba",
         "FUERA_NO_HAY_MARCA",
         "NO_VE_EL_SISTEMA",
