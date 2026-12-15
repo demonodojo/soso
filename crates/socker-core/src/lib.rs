@@ -926,7 +926,7 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
             "--memory" | "-m" => "--memory",
             "--env" | "-e" => "--env",
             "--mem" | "--cpu" | "--disco" | "--base" | "--imagen" | "--ip"
-            | "--red" | "--publicar-udp" => flag,
+            | "--red" | "--publicar-udp" | "--name" => flag,
             _ => {
                 // El parser existente rechazará las opciones no admitidas.
                 out.push(arg.into());
@@ -993,6 +993,11 @@ mod docker_cli_tests {
             "--mem", "512", "--volumen", "datos:/app", "--cwd", "/app",
             "--env", "A=B=C", "--red", "propia", "--publicar-udp", "53:53",
             "demo", "--", "echo", "--memory=1g"]);
+    }
+
+    #[test]
+    fn nombre_docker_en_forma_larga() {
+        assert_eq!(normalizar_opciones_docker(&["--name=demo", "base", "--name=x"]).unwrap(), ["--name", "demo", "base", "--name=x"]);
     }
 
     #[test]
