@@ -77,6 +77,10 @@ fn main(args: &[String]) -> u8 {
             if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM { 7 } else { 1 }
         },
         "seguridad-cap-hijo" => {
+            // Inherits the parent's network-admission restriction.
+            if sys::raw4(abi::SYS_TCP_LISTEN, 18588, 0, 0, 0) != -abi::EPERM
+                || sys::raw4(abi::SYS_RESTRICT_SYSCALLS, 0, 0, 0, 0) != 0
+                || sys::raw4(abi::SYS_TCP_LISTEN, 18588, 0, 0, 0) != -abi::EPERM { return 1; }
             for nr in [abi::SYS_HALT, abi::SYS_DISK_READ, abi::SYS_DISK_WRITE, abi::SYS_NETCFG, abi::SYS_UPD_WRITE, abi::SYS_LOG_READ, abi::SYS_GPU_INFO] {
                 if sys::raw4(nr, 0, 0, 0, 0) != -abi::EPERM { return 1; }
             }
@@ -1090,9 +1094,17 @@ fn seguridad_syscalls() -> u8 {
         return 1;
     }
     let _ = sys::close(fd as u64);
+    // Restriction cannot be widened, and ordinary file access remains usable.
+    let restrict = |mask| sys::raw4(abi::SYS_RESTRICT_SYSCALLS, mask, 0, 0, 0);
+    if restrict(1 << 63) != -abi::EINVAL || restrict(abi::RESTRICT_NETWORK_ADMISSION) != 0
+        || sys::raw4(abi::SYS_TCP_LISTEN, 18588, 0, 0, 0) != -abi::EPERM { return 1; }
     let argv = ["/bin/socker-prueba", "seguridad-cap-hijo"];
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) { return 1; }
+    if restrict(abi::RESTRICT_NEW_TASKS) != 0
+        || sys::raw4(abi::SYS_SPAWN_IO, 0, 0, 0, 0) != -abi::EPERM { return 1; }
+    let fd = sys::open("/etc/socker", abi::O_RDONLY);
+    if fd < 0 || sys::close(fd as u64) < 0 { return 1; }
     println!("SEC_SYSCALL_OK");
     0
 }
