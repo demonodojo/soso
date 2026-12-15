@@ -4476,11 +4476,31 @@ socker exec c15-api cat /datos/sub/prueba
 socker compose down
 socker volumen borrar c15-datos
 ps
+echo 'name: exitstatus15' > exitstatus.yml
+echo 'services:' >> exitstatus.yml
+echo '  app:' >> exitstatus.yml
+echo '    image: minima' >> exitstatus.yml
+echo '    command: [socker-prueba, hijo]' >> exitstatus.yml
+echo '    healthcheck:' >> exitstatus.yml
+echo '      test: [CMD, socker-prueba, hijo]' >> exitstatus.yml
+socker compose -f exitstatus.yml up -d
+socker-prueba espera 2
+echo EXITSTATUS15_BEGIN
+cat /var/contenedores/exitstatus15-app/estado/salida
+echo EXITSTATUS15_END
+socker compose -f exitstatus.yml down
 rm -r /tmp/c15
 exit
 "#,
         Duration::from_secs(180),
     )?;
+    let salida = texto.lines().skip_while(|l| l.trim() != "EXITSTATUS15_BEGIN")
+        .skip(1).take_while(|l| l.trim() != "EXITSTATUS15_END");
+    if !salida.into_iter().any(|l| l.trim().split_once(' ').is_some_and(|(pid, code)| {
+        pid.parse::<u64>().is_ok_and(|p| p > 1) && code == "7"
+    })) {
+        return Err(format!("Compose initial seed exit status missing: {texto:?}"));
+    }
     let pids: Vec<_> = texto
         .lines()
         .filter_map(|l| {

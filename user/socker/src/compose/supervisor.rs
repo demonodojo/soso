@@ -52,9 +52,16 @@ pub(super) fn cancelar(s: &Servicio) -> Result<(), String> {
 }
 
 impl Aplicacion<'_> {
-    pub(super) fn supervisar(&self, s: &Servicio) -> Result<(), String> {
-        if (!s.reiniciar && s.salud.is_none()) || vigilante(s).is_some() {
-            return Ok(());
+    pub(super) fn supervisar(&self, s: &Servicio, iniciar: bool) -> Result<(), String> {
+        if !s.reiniciar && s.salud.is_none() {
+            return if iniciar { arrancar(s) } else { Ok(()) };
+        }
+        if vigilante(s).is_some() {
+            return if iniciar { Err("supervisor ya activo".into()) } else { Ok(()) };
+        }
+        if iniciar {
+            let _ = sys::unlink(&archivo(s, "salida"));
+            println!("{}: arrancando «{}»", s.nombre, s.contenedor);
         }
         let mut args: Vec<&str> = alloc::vec!["/bin/socker", "compose"];
         for ruta in self.rutas {
@@ -63,7 +70,8 @@ impl Aplicacion<'_> {
         for perfil in self.perfiles {
             args.extend(["--profile", *perfil]);
         }
-        args.extend(["-p", self.proyecto.nombre.as_str(), "__vigilar", s.nombre.as_str()]);
+        let accion = if iniciar { "__arrancar" } else { "__vigilar" };
+        args.extend(["-p", self.proyecto.nombre.as_str(), accion, s.nombre.as_str()]);
         args.extend(self.objetivos.iter().copied());
         // The supervisor re-parses the same files and interpolation environment.
         // Container environment still comes only from the effective service.
@@ -81,10 +89,13 @@ impl Aplicacion<'_> {
         let id = pid.to_string();
         escribir(&archivo(s, "vigilar"), id.as_bytes())?;
         let fin = sys::uptime_ms() + 5000;
-        while sys::uptime_ms() < fin && sys::kill(pid, abi::SIGPROBE) >= 0 {
+        while sys::uptime_ms() < fin {
+            // A short-lived service can complete before the parent observes
+            // the acknowledgement. Check it before checking supervisor liveness.
             if leer_texto(s, "listo").as_deref() == Some(&id) {
                 return Ok(());
             }
+            if sys::kill(pid, abi::SIGPROBE) < 0 { break; }
             sys::sleep_ms(20);
         }
         cancelar(s)?;
@@ -117,7 +128,7 @@ impl Aplicacion<'_> {
         Err(format!("la dependencia «{nombre}» no está sana"))
     }
 
-    pub(super) fn vigilar(&self, nombre: &str) -> Result<(), String> {
+    pub(super) fn vigilar(&self, nombre: &str, iniciar: bool) -> Result<(), String> {
         let s = self
             .proyecto
             .servicios
@@ -134,6 +145,17 @@ impl Aplicacion<'_> {
         if !self.propio(s, true)? {
             return Ok(());
         }
+        // The parent holds the Compose lock during initial launch. Only
+        // the acknowledged supervisor may spawn the initial seed; later
+        // restarts acquire the lock themselves.
+        let mut semilla_propia = None;
+        if iniciar {
+            if grupo_vivo(s)?.is_some() || !vigente(s) {
+                return Err("servicio ya activo o arranque cancelado".into());
+            }
+            arrancar(s)?;
+            semilla_propia = pid_registrado(&s.contenedor);
+        }
         escribir(&archivo(s, "listo"), sys::getpid().to_string().as_bytes())?;
         let mut anterior = None;
         let mut inicio = 0;
@@ -143,8 +165,17 @@ impl Aplicacion<'_> {
         let mut reintento = 0;
         let mut estado = "starting";
         while vigente(s) {
-            // Recoger semillas que arrancó el propio vigilante.
-            while let Ok(Some(_)) = sys::waitpid(-1, abi::WNOHANG) {}
+            // Only a terminal event from our own seed is authoritative.
+            // Health probes or an adopted, unrelated process never provide
+            // a restart exit code.
+            while let Ok(Some((pid, clase, codigo))) = sys::waitpid(-1, abi::WNOHANG) {
+                if clase == abi::WAIT_EXIT && semilla_propia == Some(pid as u64) {
+                    semilla_propia = None;
+                    if vigente(s) {
+                        escribir(&archivo(s, "salida"), format!("{pid} {codigo}\n").as_bytes())?;
+                    }
+                }
+            }
             let ahora = sys::uptime_ms();
             let actual = grupo_vivo(s)?;
             if actual != anterior {
@@ -190,8 +221,11 @@ impl Aplicacion<'_> {
                         && self.propio(s, true)?
                         && grupo_vivo(s)?.is_none()
                     {
-                        if let Err(e) = arrancar(s) {
-                            let _ = escribir(&archivo(s, "error-reinicio"), e.as_bytes());
+                        match arrancar(s) {
+                            Ok(()) => semilla_propia = pid_registrado(&s.contenedor),
+                            Err(e) => {
+                                let _ = escribir(&archivo(s, "error-reinicio"), e.as_bytes());
+                            }
                         }
                         espera = (espera * 2).min(30000);
                         reintento = sys::uptime_ms() + espera;
