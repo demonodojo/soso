@@ -80,6 +80,34 @@ impl BodySink for SegmentSink<'_> {
     }
 }
 
+fn exact_segment_count(dir: &str, expected: u64) -> Result<bool, String> {
+    let fd = sys::open(dir, abi::O_RDONLY);
+    if fd < 0 { return Err("cannot enumerate blob cache entry".into()); }
+    let result = (|| {
+        let mut entries = [abi::Dirent::default(); 32];
+        let mut count = 0u64;
+        loop {
+            let n = sys::getdents(fd as u64, &mut entries);
+            if n == -abi::EINTR { continue; }
+            if n < 0 { return Err("cannot enumerate blob segments".into()); }
+            if n == 0 { return Ok(count == expected); }
+            let n = n as usize;
+            if n % abi::DIRENT_SIZE != 0 || n / abi::DIRENT_SIZE > entries.len() {
+                return Err("invalid blob directory enumeration".into());
+            }
+            for entry in &entries[..n / abi::DIRENT_SIZE] {
+                let name = libsoso::str_hasta_nul(entry.name_bytes());
+                if !name.is_empty() && name != "." && name != ".." {
+                    count += 1;
+                    if count > expected { return Ok(false); }
+                }
+            }
+        }
+    })();
+    let _ = sys::close(fd as u64);
+    result
+}
+
 /// Recheck bytes on disk rather than trusting a directory name or provenance
 /// file. A cache entry is only usable for the exact expected size and hash.
 fn verify_dir(dir: &str, digest: &str, size: u64) -> Result<(), String> {
@@ -122,7 +150,7 @@ fn verify_dir(dir: &str, digest: &str, size: u64) -> Result<(), String> {
         remaining -= length;
         index += 1;
     }
-    if listar_dir(dir).len() as u64 != index || format!("sha256:{:x}", hash.finalize()) != digest {
+    if !exact_segment_count(dir, index)? || format!("sha256:{:x}", hash.finalize()) != digest {
         return Err("blob cache integrity failure".into());
     }
     Ok(())
