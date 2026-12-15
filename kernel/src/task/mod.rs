@@ -1526,7 +1526,14 @@ fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
 /// completo y alineado (VA y offset de fichero), se sirve con una página
 /// grande: un bloque físico contiguo rellenado con una lectura directa del
 /// FS (sin caché de bloques). Si no, página de 4 KiB.
-pub fn handle_mmap_fault(addr: u64, error_bits: u64) -> bool {
+pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
+    // Syscall user-buffer prefaulting has no hardware exception frame.
+    // Synthesize the requested access bits instead of using stale ISR state.
+    handle_mmap_fault_bits(addr, if is_write { 2 } else { 0 })
+}
+
+/// Resolve a real hardware page fault using its own architectural error code.
+pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
     // Architectural #PF bits, captured from this interrupt frame, never
     // from a mutable shared exception diagnostic slot.
     let is_write = error_bits & 2 != 0;
