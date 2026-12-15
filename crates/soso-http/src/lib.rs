@@ -1051,6 +1051,7 @@ fn https_request<T: TcpTransport, S: BodySink>(
                     transport.log_red(msg);
                 }
                 drop(tls);
+                guard.disarm();
                 transport.close(session_fd);
                 session_fd = transport
                     .tcp_connect(
@@ -1062,7 +1063,6 @@ fn https_request<T: TcpTransport, S: BodySink>(
                         30_000,
                     )
                     .map_err(|e| map_transport_err(e, HttpError::Io("tcp_connect (reintento TLS)")))?;
-                guard.disarm();
                 guard = FdGuard::new(transport, session_fd);
                 tls = TlsSession::new(transport, session_fd, host, config.clone())?;
                 tls.handshake()?;
