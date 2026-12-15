@@ -135,3 +135,13 @@ matches only the live address-space/address pair and respects its count.
 Wake order is not guaranteed. The existing confined fuzz guest checks
 repeated timeout and wake-after-timeout. SMP and normal thread regressions
 remain required; this is not a full scheduler or resource-accounting proof.
+
+## SEC25a — reproducible syscall boundary corpus
+
+The confined fuzz guest accepts a nonzero hexadecimal seed and reports it
+before execution and after all 128 cases. CI requires completion for three
+fixed seeds, with exact negative errno checks for bad pointers, invalid
+UTF-8, oversized paths and invalid stat copyout, plus a positive file-data
+control. Existing malformed ELF corpus and futex regressions remain active.
+This adds deterministic black-box boundary instrumentation, not compiler
+coverage, sanitizers or a coverage-guided kernel fuzzer.

@@ -3864,9 +3864,12 @@ fn ssh_socker_seguridad_fuzz(key: &Path, ssh_port: u16) -> Result<(), String> {
 socker rm --forzar sec-fuzz
 socker crear sec-fuzz
 cp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba
-socker run sec-fuzz -- socker-prueba seguridad-fuzz
 ");
         let mut markers = vec![String::from("SEC_FUZZ_OK")];
+        for seed in ["4d595df4d0f33173", "0123456789abcdef", "ffffffffffffffff"] {
+            guion.push_str(&format!("socker run sec-fuzz -- socker-prueba seguridad-fuzz {seed}\n"));
+            markers.push(format!("SEC_FUZZ_SEED_OK {seed} cases=128"));
+        }
         for abi in ["native", "linux"] {
             let name = format!("{abi}-good");
             guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
@@ -3883,7 +3886,7 @@ socker run sec-fuzz -- socker-prueba seguridad-fuzz
         }
         guion.push_str("socker rm --forzar sec-fuzz\necho SEC_FUZZ_HOST\nexit\n");
         markers.push(String::from("SEC_FUZZ_HOST"));
-        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(300))?;
+        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(420))?;
         for marca in markers {
             if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
         }

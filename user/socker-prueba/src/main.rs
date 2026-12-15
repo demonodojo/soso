@@ -89,7 +89,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-red" => seguridad_red(args.get(1)),
         "seguridad-cuota" => seguridad_cuota(),
         "seguridad-dispositivos" => seguridad_dispositivos(),
-        "seguridad-fuzz" => seguridad_fuzz(),
+        "seguridad-fuzz" => seguridad_fuzz(args.get(1)),
         "seguridad-integral-a" => seguridad_integral_a(),
         "seguridad-integral-b" => seguridad_integral_b(args.get(1)),
         "seguridad-log-hijo" => {
@@ -1427,14 +1427,22 @@ fn seguridad_dispositivos() -> u8 {
     0
 }
 
-fn seguridad_fuzz() -> u8 {
+fn seguridad_fuzz(arg: Option<&String>) -> u8 {
     // Reproducible, bounded adversarial smoke test. Never run against a
     // real host; this guest is disposable and must be confined.
     if sys::getpid() != 1 { return 1; }
-    let mut state = 0x4d595df4d0f33173u64;
+    let seed = match arg {
+        None => 0x4d595df4d0f33173u64,
+        Some(s) => match u64::from_str_radix(s, 16) {
+            Ok(v) if v != 0 => v,
+            _ => return 1,
+        },
+    };
+    println!("SEC_FUZZ_SEED_START {seed:016x}");
+    let mut state = seed;
     let fd = sys::open("/tmp/sec-fuzz-local", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
     if fd < 0 { return 1; }
-    let _ = sys::close(fd as u64);
+    if sys::write_all(fd as u64, b"sec").is_err() || sys::close(fd as u64) < 0 { return 1; }
     for case in 0..128 {
         state ^= state << 13;
         state ^= state >> 7;
@@ -1445,8 +1453,20 @@ fn seguridad_fuzz() -> u8 {
             return 1;
         }
         let invalid = u64::MAX - (state & 4095);
-        if sys::raw4(abi::SYS_OPEN, invalid, 16, abi::O_RDONLY, 0) >= 0 {
-            println!("SEC_FUZZ_FALLO pointer case={case}");
+        let rc = sys::raw4(abi::SYS_OPEN, invalid, 16, abi::O_RDONLY, 0);
+        if rc != -abi::EFAULT {
+            println!("SEC_FUZZ_FALLO pointer seed={seed:016x} case={case} rc={rc}");
+            return 1;
+        }
+        let malformed = [0xffu8, (state & 0x7f) as u8];
+        let rc = sys::raw4(abi::SYS_OPEN, malformed.as_ptr() as u64, 2, abi::O_RDONLY, 0);
+        if rc != -abi::EINVAL {
+            println!("SEC_FUZZ_FALLO utf8 seed={seed:016x} case={case} rc={rc}");
+            return 1;
+        }
+        let rc = sys::raw4(abi::SYS_OPEN, malformed.as_ptr() as u64, 4097 + (state & 4095), abi::O_RDONLY, 0);
+        if rc != -abi::ENAMETOOLONG {
+            println!("SEC_FUZZ_FALLO length seed={seed:016x} case={case} rc={rc}");
             return 1;
         }
         let mut prefix = String::from("/");
@@ -1455,8 +1475,17 @@ fn seguridad_fuzz() -> u8 {
         }
         let own = alloc::format!("{prefix}tmp/sec-fuzz-local");
         let fd = sys::open(&own, abi::O_RDONLY);
-        if fd < 0 { println!("SEC_FUZZ_FALLO local case={case}"); return 1; }
-        let _ = sys::close(fd as u64);
+        if fd < 0 { println!("SEC_FUZZ_FALLO local seed={seed:016x} case={case} rc={fd}"); return 1; }
+        let mut bytes = [0u8; 3];
+        let n = sys::read(fd as u64, &mut bytes);
+        let close = sys::close(fd as u64);
+        if n != 3 || &bytes != b"sec" || close < 0 {
+            println!("SEC_FUZZ_FALLO content seed={seed:016x} case={case}"); return 1;
+        }
+        let rc = sys::raw4(abi::SYS_STAT, own.as_ptr() as u64, own.len() as u64, invalid, 0);
+        if rc != -abi::EFAULT {
+            println!("SEC_FUZZ_FALLO copyout seed={seed:016x} case={case} rc={rc}"); return 1;
+        }
         let forbidden = alloc::format!("{prefix}etc/soso-release");
         let fd = sys::open(&forbidden, abi::O_RDONLY);
         if fd >= 0 {
@@ -1474,6 +1503,7 @@ fn seguridad_fuzz() -> u8 {
             println!("SEC_FUTEX_TIMEOUT_FAILED"); return 1;
         }
     }
+    println!("SEC_FUZZ_SEED_OK {seed:016x} cases=128");
     println!("SEC_FUZZ_OK");
     0
 }
