@@ -107,9 +107,16 @@ pub(super) fn mapa<'a>(mut bloque: &'a [Linea<'a>]) -> Result<Vec<Campo<'a>>, St
             return Err(format!("línea {n}: clave repetida «{clave}»"));
         }
         let valor = cola.trim_start();
+        // YAML permite secuencias sin sangría adicional bajo una clave.
+        // Sólo consumir los elementos al mismo nivel si la clave no tiene
+        // un valor en línea; la próxima clave hermana cierra la secuencia.
+        let secuencia_sin_sangria = valor.is_empty()
+            && resto.first().is_some_and(|l| l.sangria == sangria && l.texto.starts_with("- "));
         let fin = resto
             .iter()
-            .position(|l| l.sangria <= sangria)
+            .position(|l| l.sangria < sangria
+                || (l.sangria == sangria
+                    && !(secuencia_sin_sangria && l.texto.starts_with("- "))))
             .unwrap_or(resto.len());
         let (hijos, siguientes) = resto.split_at(fin);
         if !valor.is_empty() && !hijos.is_empty() {
@@ -198,7 +205,7 @@ impl Campo<'_> {
     }
 
     pub fn mapa(&self) -> Result<Vec<Campo<'_>>, String> {
-        if !matches!(self.valor, "" | "{}") {
+        if !matches!(self.valor, "" | "{}" | "null" | "Null" | "NULL" | "~") {
             return Err(format!(
                 "línea {}: se esperaba un mapa en bloque en {}",
                 self.n, self.clave
