@@ -104,19 +104,35 @@ fn empujar(out: &mut String, comp: &str, suelo: usize) {
     }
 }
 
+/// Mount admission metadata is inherited with the namespace, never inferred
+/// from userland at write time.
+#[derive(Clone, Debug)]
+pub struct Montaje {
+    pub destino: String,
+    pub origen: String,
+    pub solo_lectura: bool,
+}
+
+impl Montaje {
+    pub fn contiene_real(&self, ruta: &str) -> bool {
+        ruta.strip_prefix(self.origen.as_str())
+            .is_some_and(|s| s.is_empty() || s.starts_with('/'))
+    }
+}
+
 /// Traduce una ruta virtual ya normalizada. Un prefijo parcial de componente
 /// (por ejemplo /datos2 frente a /datos) no pertenece al volumen.
-pub fn en_volumen(montajes: &[(String, String)], ruta: &str) -> Option<String> {
-    montajes.iter().find_map(|(destino, origen)| {
-        let sufijo = ruta.strip_prefix(destino.as_str())?;
-        (sufijo.is_empty() || sufijo.starts_with('/')).then(|| alloc::format!("{origen}{sufijo}"))
+pub fn en_volumen(montajes: &[Montaje], ruta: &str) -> Option<String> {
+    montajes.iter().find_map(|m| {
+        let sufijo = ruta.strip_prefix(m.destino.as_str())?;
+        (sufijo.is_empty() || sufijo.starts_with('/')).then(|| alloc::format!("{}{sufijo}", m.origen))
     })
 }
 
  /// Walk the virtual namespace, following each visible link in context.
  /// Returns a canonical virtual path; a missing final component is allowed
  /// for creation. Mounts and layers are selected anew after each expansion.
-pub fn follow_links(raiz:&str,capas:&[String],montajes:&[(String,String)],cwd:&str,raw:&str,follow_final:bool,allow_missing:bool)->Result<String,i64>{
+pub fn follow_links(raiz:&str,capas:&[String],montajes:&[Montaje],cwd:&str,raw:&str,follow_final:bool,allow_missing:bool)->Result<String,i64>{
     use alloc::collections::VecDeque;
     use alloc::vec::Vec;
     // Preserve the native path-length contract (N-012) before traversal:
