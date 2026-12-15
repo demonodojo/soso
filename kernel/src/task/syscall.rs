@@ -2076,7 +2076,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
         let mut reservado = None;
         if flags & abi::O_CREAT != 0 && flags & abi::O_EXCL != 0 && !exists {
             let mtime = crate::time::wall_secs();
-            let ino = with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?;
+            let ino = with_vfs(|| crate::vfs::create_file_exclusive(dir, &name, &[], mtime))?;
             reservado = Some(ino);
         }
         if exists {
