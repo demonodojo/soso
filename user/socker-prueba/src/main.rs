@@ -1209,6 +1209,13 @@ fn seguridad_enlaces() -> u8 {
     let n = sys::read(fd as u64, &mut buf);
     let _ = sys::close(fd as u64);
     if n != 2 || &buf != b"ok" { return 1; }
+    // Both names are validated before a rename can alter either entry.
+    if rename(src, "/tmp/sec-invalid\0name") != -abi::EINVAL { return 1; }
+    let fd = sys::open(src, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let n = sys::read(fd as u64, &mut buf);
+    let _ = sys::close(fd as u64);
+    if n != 2 || &buf != b"ok" { return 1; }
     // The exclusive admission must reserve the name even before close.
     let flags = abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL;
     let first = sys::open("/tmp/sec-exclusive", flags);
