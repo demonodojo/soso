@@ -73,6 +73,17 @@ fn main(args: &[String]) -> u8 {
         }
         "seguridad-syscalls" => seguridad_syscalls(),
         "seguridad-cap-drop" => seguridad_cap_drop(),
+        "seguridad-cap-revoke-child" => {
+            let deadline = sys::uptime_ms().saturating_add(5_000);
+            loop {
+                let rc = sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0);
+                if rc == -abi::EPERM {
+                    return if sys::raw4(abi::SYS_CAP_REVOKE_CHILD, 0, abi::CAP_LOG_READ, 0, 0) == -abi::EPERM { 7 } else { 1 };
+                }
+                if rc != 0 || sys::uptime_ms() >= deadline { return 1; }
+                sys::sleep_ms(1);
+            }
+        },
         "seguridad-cap-drop-child" => {
             if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM { 7 } else { 1 }
         },
@@ -1013,6 +1024,16 @@ fn seguridad_cap_drop() -> u8 {
     // Disposable host guest only: this child attenuates itself, never its shell.
     let log = || sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0);
     let drop = |mask| sys::raw4(abi::SYS_CAP_DROP, mask, 0, 0, 0);
+    let revoke = |pid, mask| sys::raw4(abi::SYS_CAP_REVOKE_CHILD, pid, mask, 0, 0);
+    if revoke(sys::getpid() as u64, abi::CAP_LOG_READ) != -abi::EPERM
+        || revoke(u64::MAX, abi::CAP_LOG_READ) != -abi::ESRCH { return 1; }
+    let argv = ["/bin/socker-prueba", "seguridad-cap-revoke-child"];
+    let remote = sys::spawn_io_raiz(argv[0], &argv, &[],
+        [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if remote <= 0 || revoke(remote as u64, 1 << 63) != -abi::EINVAL
+        || revoke(remote as u64, abi::CAP_LOG_READ | abi::CAP_SECURITY_ADMIN) != 0
+        || log() != 0 || !matches!(sys::waitpid(remote, 0), Ok(Some((child, abi::WAIT_EXIT, 7))) if child as u64 == remote as u64)
+        || revoke(remote as u64, abi::CAP_LOG_READ) != -abi::ESRCH { return 1; }
     if log() != 0 || drop(1 << 63) != -abi::EINVAL || log() != 0
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM { return 1; }
@@ -1028,6 +1049,7 @@ fn seguridad_cap_drop() -> u8 {
 fn seguridad_syscalls() -> u8 {
     let denied = [
         abi::SYS_HALT,
+        abi::SYS_CAP_REVOKE_CHILD,
         abi::SYS_DISK_LIST,
         abi::SYS_DISK_READ,
         abi::SYS_DISK_WRITE,
