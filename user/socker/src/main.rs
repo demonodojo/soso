@@ -1172,6 +1172,11 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
         manifiesto_cambia = true;
     }
     if !o.volumenes.is_empty() && m.volumenes != o.volumenes {
+        // Until an explicit mode-aware replacement API exists, never drop
+        // or rewrite a read-only mount through the legacy volume list.
+        if m.tiene_volumenes_ro() {
+            return Err("no se pueden sustituir montajes de solo lectura con esta orden".into());
+        }
         if pid_vivo(nombre).is_some() {
             return Err(format!("no se pueden cambiar los volúmenes de «{nombre}» mientras está en marcha"));
         }
@@ -1383,7 +1388,8 @@ fn lanzar_configurado(
         }
     }
     for (nombre_vol, destino) in &m.volumenes {
-        bloque.push_str(&format!("\nvol={destino}|{}", core_::datos_volumen(nombre_vol)));
+        let clave = if m.volumen_solo_lectura(nombre_vol) { "vol_ro" } else { "vol" };
+        bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
     }
     if let Some(s) = servicio.filter(|s| !s.redes.is_empty()) {
         bloque.push_str(&format!("\nservicio={}", s.nombre));
