@@ -2351,6 +2351,16 @@ pub fn udp_local(slot: usize) -> Result<soso_abi::SockAddr, i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let n = net.lock();
     let e = n.user_udp.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+    // For NIC-backed sockets report the real binding, not a second copy
+    // of the requested identity. Local/NAT-only sockets keep their virtual IP.
+    if let Some(h) = e.handle {
+        let endpoint = n.sockets.get::<smoltcp::socket::udp::Socket>(h).endpoint();
+        let addr = match endpoint.addr {
+            Some(IpAddress::Ipv4(v4)) => v4.octets(),
+            None => [0; 4],
+        };
+        return Ok(soso_abi::SockAddr { addr, port: endpoint.port, _pad: 0 });
+    }
     Ok(soso_abi::SockAddr { addr: e.ip, port: e.puerto, _pad: 0 })
 }
 
