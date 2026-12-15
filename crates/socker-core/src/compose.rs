@@ -115,6 +115,7 @@ pub struct Servicio {
     pub mem_mib: u64,
     pub cpu_pct: u64,
     pub disco_mib: u64,
+    pub volumenes_ro: Vec<String>,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -248,6 +249,7 @@ fn servicio(
         mem_mib: 0,
         cpu_pct: 0,
         disco_mib: 0,
+        volumenes_ro: Vec::new(),
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -317,20 +319,14 @@ fn servicio(
             }
             "volumes" => {
                 for entrada in campo.lista()? {
-                    let (clave, ruta) = entrada
-                        .split_once(':')
-                        .ok_or("volumes requiere NOMBRE:/ruta")?;
-                    // El montaje nombrado nativo es de lectura/escritura.
-                    // Nunca degradar :ro o un bind mount a un volumen RW.
-                    let ruta = ruta.strip_suffix(":rw").unwrap_or(ruta);
-                    if ruta.contains(['|', ':']) || ruta.trim() != ruta {
-                        return Err(format!("destino de volumen no admitido «{ruta}»"));
-                    }
+                    let (spec, ro) = crate::modo_volumen(&entrada)?;
+                    let (clave, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
                     let vol = volumenes
                         .iter()
                         .find(|v| v.clave == clave)
                         .ok_or_else(|| format!("volumen «{clave}» sin declarar en volumes"))?;
                     agregar_volumen(&mut s.volumenes, &format!("{}:{ruta}", vol.nombre))?;
+                    if ro { s.volumenes_ro.push(vol.nombre.clone()); }
                 }
             }
             "ports" => {
