@@ -3,7 +3,8 @@
 use super::*;
 mod supervisor;
 use core_::compose::{Proyecto, Servicio};
-use supervisor::{cancelar, estado_salud};
+use supervisor::{cancelar, estado_salud, guardar_deseo};
+use core_::compose::restart::Deseo;
 
 const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] ORDEN
   config                 valida el proyecto y muestra el orden de arranque
@@ -461,11 +462,13 @@ impl Aplicacion<'_> {
                 if !self.propio(s, true)? {
                     self.crear(s)?;
                 } else if let Some(pid) = grupo_vivo(s)? {
+                    guardar_deseo(s, Deseo::EnMarcha)?;
                     self.supervisar(s, false)?;
                     println!("{}: ya en marcha ({pid})", s.nombre);
                     return Ok(());
                 }
                 cancelar(s)?;
+                guardar_deseo(s, Deseo::EnMarcha)?;
                 // Include this service in rollback even if the supervisor
                 // launches successfully but its acknowledgement fails.
                 iniciados.push(s);
@@ -525,6 +528,8 @@ fn grupo_vivo(s: &Servicio) -> Result<Option<i64>, String> {
 }
 
 fn detener(s: &Servicio) -> Result<(), String> {
+    // Record stop intent before withdrawing the supervisor permission.
+    guardar_deseo(s, Deseo::ParadoManual)?;
     cancelar(s)?;
     let Some(pid) = grupo_vivo(s)? else {
         return Ok(());
