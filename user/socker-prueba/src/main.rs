@@ -90,6 +90,7 @@ fn main(args: &[String]) -> u8 {
         "seguridad-cuota" => seguridad_cuota(),
         "seguridad-dispositivos" => seguridad_dispositivos(),
         "seguridad-fuzz" => seguridad_fuzz(args.get(1)),
+        "seguridad-smp" => seguridad_smp(args.get(1)),
         "seguridad-integral-a" => seguridad_integral_a(),
         "seguridad-integral-b" => seguridad_integral_b(args.get(1)),
         "seguridad-log-hijo" => {
@@ -1431,6 +1432,70 @@ fn seguridad_dispositivos() -> u8 {
         return 1;
     }
     println!("SEC_DEV_OK");
+    0
+}
+
+// All workers share the process address space and descriptor table.
+static SMP_START: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SMP_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SMP_OK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+extern "C" fn seguridad_smp_worker(id: u64) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    SMP_READY.fetch_add(1, Ordering::Release);
+    while SMP_START.load(Ordering::Acquire) == 0 { let _ = sys::sched_yield(); }
+    if SMP_START.load(Ordering::Acquire) != 1 { return; }
+    let word = AtomicU32::new(0);
+    let addr = &word as *const AtomicU32 as *const u32;
+    for round in 0..32u8 {
+        if sys::futex_wait_timeout(addr, 0, 1) != -abi::ETIMEDOUT
+            || sys::futex_wake(addr, 1) != 0 { return; }
+        let Ok((r,w)) = sys::pipe() else { return; };
+        let expected = [id as u8, round];
+        let mut got = [0u8; 2];
+        let ok = sys::write_all(w, &expected).is_ok()
+            && sys::read(r, &mut got) == 2 && got == expected;
+        let cr = sys::close(r);
+        let cw = sys::close(w);
+        if !ok || cr < 0 || cw < 0 { return; }
+    }
+    SMP_OK.fetch_add(1, Ordering::Release);
+}
+
+fn seguridad_smp(arg: Option<&String>) -> u8 {
+    use core::sync::atomic::Ordering;
+    let Some(expected) = arg.and_then(|s| s.parse::<i64>().ok()) else { return 1; };
+    let cpus = sys::ncpu();
+    if sys::getpid() != 1 || cpus < 1 || (expected != 0 && cpus != expected) {
+        println!("SEC_SMP_BAD_CPU_COUNT expected={expected} actual={cpus}"); return 1;
+    }
+    let mut handles = alloc::vec::Vec::new();
+    for id in 0..4 {
+        match libsoso::thread::spawn_que_vuelve(seguridad_smp_worker, id, 64 * 1024) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                SMP_START.store(2, Ordering::Release);
+                for h in handles { let _ = h.join(); }
+                println!("SEC_SMP_SPAWN_FAILED {e}"); return 1;
+            }
+        }
+    }
+    let deadline = sys::uptime_ms().saturating_add(10_000);
+    while SMP_READY.load(Ordering::Acquire) != 4 {
+        if sys::uptime_ms() >= deadline {
+            SMP_START.store(2, Ordering::Release);
+            for h in handles { let _ = h.join(); }
+            return 1;
+        }
+        let _ = sys::sched_yield();
+    }
+    SMP_START.store(1, Ordering::Release);
+    let mut joined = true;
+    for h in handles { if h.join().is_err() { joined = false; } }
+    if !joined || SMP_OK.load(Ordering::Acquire) != 4 {
+        println!("SEC_SMP_WORKER_FAILED"); return 1;
+    }
+    println!("SEC_SMP_OK cpus={cpus} workers=4 rounds=32");
     0
 }
 

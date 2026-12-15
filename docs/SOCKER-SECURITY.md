@@ -136,6 +136,16 @@ Wake order is not guaranteed. The existing confined fuzz guest checks
 repeated timeout and wake-after-timeout. SMP and normal thread regressions
 remain required; this is not a full scheduler or resource-accounting proof.
 
+## SEC24a — SMP isolation regressions
+
+A mandatory QEMU matrix exercises 2, 4 and 8 vCPUs. The guest verifies the
+observed CPU count and starts four confined threads together; each performs
+32 timed futex waits and wake-after-timeout checks, and creates, writes,
+reads and closes a private pipe in the shared descriptor table. The host
+requires all joins and completion markers and preserves per-matrix logs.
+This is a bounded concurrent regression, not exhaustive race detection or
+a guarantee that workers ran simultaneously on separate physical cores.
+
 ## SEC25a — reproducible syscall boundary corpus
 
 The confined fuzz guest accepts a nonzero hexadecimal seed and reports it

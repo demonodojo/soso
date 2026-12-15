@@ -1041,6 +1041,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_seguridad_dispositivos(key, port)
             });
         });
+        filter.if_step(sid, "socker-seguridad: smp", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: smp", || {
+                ssh_socker_seguridad_smp(key, port)
+            });
+        });
         filter.if_step(sid, "socker-seguridad: fuzz", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker-seguridad: fuzz", || {
                 ssh_socker_seguridad_fuzz(key, port)
@@ -4031,6 +4036,22 @@ exit
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
     for marca in ["SEC_DEV_OK", "SEC_DEV_HOST"] {
         if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
+    }
+    Ok(())
+}
+
+fn ssh_socker_seguridad_smp(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let expected = std::env::var("SOSO_SECURITY_EXPECT_CPUS")
+        .unwrap_or_else(|_| "0".into()).parse::<u32>()
+        .map_err(|_| "invalid SOSO_SECURITY_EXPECT_CPUS".to_string())?;
+    let guion = format!("socker rm --forzar sec-smp\nsocker crear sec-smp\ncp /bin/socker-prueba /var/contenedores/sec-smp/rootfs/bin/socker-prueba\nsocker run sec-smp -- socker-prueba seguridad-smp {expected}\nsocker rm --forzar sec-smp\necho SEC_SMP_HOST\nexit\n");
+    let out = ssh_guion(key, ssh_port, &guion, Duration::from_secs(180))?;
+    let valid = out.lines().map(str::trim).any(|l| {
+        let Some(n) = l.strip_prefix("SEC_SMP_OK cpus=").and_then(|v| v.strip_suffix(" workers=4 rounds=32")) else { return false; };
+        n.parse::<u32>().is_ok_and(|n| n > 0 && (expected == 0 || n == expected))
+    });
+    if !valid || !out.lines().any(|l| l.trim() == "SEC_SMP_HOST") {
+        return Err(format!("SMP isolation regression: {out}"));
     }
     Ok(())
 }
