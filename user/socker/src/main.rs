@@ -31,14 +31,17 @@ fn main(args: &[String]) -> u8 {
     };
     let resto: Vec<&str> = it.collect();
     let r = match cmd {
-        "ejecutar" | "run" => ejecutar(&resto),
+        "ejecutar" | "run" => con_opciones_docker(&resto, ejecutar),
         "exec" => exec_cmd(&resto),
-        "crear" | "create" => crear_cmd(&resto),
+        "crear" | "create" => con_opciones_docker(&resto, crear_cmd),
         "ls" | "listar" => listar(),
         "ps" => ps_cmd(&resto),
         "parar" | "stop" => parar(&resto),
         "logs" => logs(&resto),
-        "borrar" | "rm" => borrar(&resto),
+        "borrar" | "rm" => {
+            let args: Vec<&str> = resto.iter().map(|&a| if a == "--force" { "--forzar" } else { a }).collect();
+            borrar(&args)
+        },
         "imagen" => imagen_cmd(&resto),
         "build" => build_cmd(&resto),
         "compose" => compose::orden(&resto).map_err(|e| format!("compose: {e}")),
@@ -58,6 +61,12 @@ fn main(args: &[String]) -> u8 {
     }
 }
 
+fn con_opciones_docker(args: &[&str], orden: fn(&[&str]) -> Result<u8, String>) -> Result<u8, String> {
+    let normalizadas = core_::normalizar_opciones_docker(args)?;
+    let refs: Vec<&str> = normalizadas.iter().map(String::as_str).collect();
+    orden(&refs)
+}
+
 fn uso() {
     println!(
         "uso: socker <orden> ...
@@ -74,7 +83,7 @@ fn uso() {
         se entra por --publicar HOST:CONT (TCP) o --publicar-udp HOST:CONT;
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+        Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
@@ -88,7 +97,7 @@ fn uso() {
         SIGTERM (o SIGKILL con --forzar) a **todo el grupo** del contenedor
   logs [-f] <nombre>    salida de un contenedor lanzado con -d;
         -f/--seguir la sigue en vivo hasta que el contenedor pare
-  borrar|rm [--forzar] <nombre>
+  borrar|rm [--forzar|--force|-f] <nombre>
 Los contenedores viven en {}/<nombre>/ (rootfs/, contenedor.txt, estado/).
 Limitaciones: la NIC y el cable son los del host (con --ip, el contenedor
 tiene su dirección en la misma subred); pantalla y /models compartidos. Dentro, el primer proceso
