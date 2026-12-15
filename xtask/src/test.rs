@@ -979,6 +979,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_soso_pkg_sistema_mas_nuevo(key, port)
             });
         });
+        filter.if_step(sid, "socker: Docker ps", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker ps", || {
+                ssh_socker_docker_ps(key, port)
+            });
+        });
         filter.if_step(sid, "socker: raíz propia", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: raíz propia", || {
                 ssh_socker(key, port)
@@ -3562,6 +3567,44 @@ exit
 ///
 /// Las marcas se comprueban **solas en su línea**: el eco de la orden tecleada
 /// también las contiene.
+fn ssh_socker_docker_ps(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli3-stopped
+socker create cli3-stopped && echo CLI3_CREATE
+echo CLI3_ACTIVE_BEGIN
+socker ps -q
+echo CLI3_ACTIVE_END
+echo CLI3_ALL_BEGIN
+socker ps -aq
+echo CLI3_ALL_END
+echo CLI3_GROUP_BEGIN
+socker container ls --all --quiet
+echo CLI3_GROUP_END
+socker top cli3-stopped
+socker ps --unsupported || echo CLI3_BAD_FLAG
+socker rm cli3-stopped && echo CLI3_CLEAN
+exit
+"#, Duration::from_secs(90))?;
+    let lines: Vec<&str> = texto.lines().map(str::trim).collect();
+    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN"] {
+        if !lines.contains(&marker) {
+            return Err(format!("socker ps: falta {marker}; {texto:?}"));
+        }
+    }
+    for (begin, end, expected) in [
+        ("CLI3_ACTIVE_BEGIN", "CLI3_ACTIVE_END", false),
+        ("CLI3_ALL_BEGIN", "CLI3_ALL_END", true),
+        ("CLI3_GROUP_BEGIN", "CLI3_GROUP_END", true),
+    ] {
+        let start = lines.iter().position(|&l| l == begin);
+        let stop = lines.iter().position(|&l| l == end);
+        match (start, stop) {
+            (Some(a), Some(b)) if a < b && lines[a+1..b].contains(&"cli3-stopped") == expected => {},
+            _ => return Err(format!("socker ps: listado incorrecto {begin}; {texto:?}")),
+        }
+    }
+    Ok(())
+}
+
 fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar prueba
