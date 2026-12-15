@@ -409,6 +409,7 @@ def convert(layout, dest, tag=None, allow_linux=False, expected_digest=None):
         provenance = dict(version=1, manifest_digest=verified_digest,
                           config_digest=manifest["config"]["digest"],
                           layer_digests=[d["digest"] for d in layers],
+                          layer_sizes=[d["size"] for d in layers],
                           platform=dict(os=platform[0], architecture=platform[1]),
                           linux_elf_marked=linux)
         (stage / "socker-oci-provenance.json").write_text(
