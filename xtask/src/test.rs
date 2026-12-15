@@ -1064,6 +1064,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_sockerfile(key, port)
             });
         });
+        filter.if_step(sid, "socker: OCI references", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: OCI references", || {
+                ssh_socker_oci_refs(key, port)
+            });
+        });
         filter.if_step(sid, "socker: compose y volumenes", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: compose y volumenes", || {
                 ssh_socker_compose(key, port)
@@ -4182,6 +4187,57 @@ exit
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("falta {marca} en {texto:?}"));
         }
+    }
+    Ok(())
+}
+
+fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"mkdir /tmp/oci2
+mkdir /tmp/oci2/tree
+mkdir /tmp/oci2/tree/rootfs
+mkdir /tmp/oci2/tree/rootfs/bin
+cp /bin/echo /tmp/oci2/tree/rootfs/bin/echo
+echo 'SOCKER v1' > /tmp/oci2/tree/socker-image.txt
+echo 'nombre=oci2' >> /tmp/oci2/tree/socker-image.txt
+echo 'base=vacia' >> /tmp/oci2/tree/socker-image.txt
+echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
+echo 'arg=OCI2_TAG_ONE' >> /tmp/oci2/tree/socker-image.txt
+socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree && echo OCI2_INSTALL1
+echo 'arg=OCI2_TAG_TWO' >> /tmp/oci2/tree/socker-image.txt
+socker image install localhost:5000/team/oci2:v2 /tmp/oci2/tree && echo OCI2_INSTALL2
+socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree || echo OCI2_DUP_REJECT
+socker run --imagen localhost:5000/team/oci2:v1 oci2-run1
+socker run --imagen localhost:5000/team/oci2:v2 oci2-run2
+socker run --imagen localhost:5000/team/oci2:missing oci2-missing || echo OCI2_MISSING_REJECT
+cd /tmp/oci2
+echo 'name: oci2' > compose.yaml
+echo 'services:' >> compose.yaml
+echo '  app:' >> compose.yaml
+echo '    image: localhost:5000/team/oci2:v1' >> compose.yaml
+socker compose up -d && echo OCI2_COMPOSE_UP
+socker-prueba espera 1
+socker compose logs
+socker compose down && echo OCI2_COMPOSE_DOWN
+echo 'FROM minima' > Dockerfile
+echo 'CMD /bin/echo OCI2_BUILD_TAG' >> Dockerfile
+socker build -t localhost:5000/team/oci2:built -f Dockerfile . && echo OCI2_BUILD_OK
+socker run --imagen localhost:5000/team/oci2:built oci2-built
+socker rm oci2-run1
+socker rm oci2-run2
+socker rm oci2-built
+cd /
+rm -r /tmp/oci2
+exit
+"#, Duration::from_secs(180))?;
+    for marker in ["OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
+                   "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
+                   "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
+        if !texto.lines().any(|l| l.trim() == marker || l.trim().starts_with(&format!("{marker} "))) {
+            return Err(format!("OCI references: falta {marker}; {texto:?}"));
+        }
+    }
+    if texto.lines().filter(|l| l.trim() == "OCI2_TAG_ONE").count() < 2 {
+        return Err(format!("OCI references: tag v1 no se preservó en run y Compose; {texto:?}"));
     }
     Ok(())
 }
