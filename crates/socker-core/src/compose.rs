@@ -484,6 +484,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn yaml_listas_sin_sangria_y_recursos_null() {
+        let yaml = r#"services:
+  app:
+    image: minima
+    ports:
+    - "8080:80"
+    - "5353:53/udp"
+    environment:
+    - MODE=prod
+    volumes:
+    - datos:/datos
+    networks:
+    - privada
+networks:
+  privada: null
+volumes:
+  datos: ~
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        let s = &p.servicios[0];
+        assert_eq!(s.tcp, [(8080, 80)]);
+        assert_eq!(s.udp, [(5353, 53)]);
+        assert_eq!(s.entorno, ["MODE=prod"]);
+        assert_eq!(s.redes, ["demo:privada"]);
+        assert_eq!(s.volumenes, [(String::from("demo-datos"), String::from("/datos"))]);
+        assert!(parsear(&yaml.replace("privada: null", "privada: false"), "demo", None).is_err());
+        assert!(parsear(&yaml.replace("    - MODE=prod", "    - privileged: true"), "demo", None).is_err());
+    }
+
+    #[test]
     fn docker_compose_build_y_extensiones() {
         let yaml = r#"x-documentation: portable
 services:
