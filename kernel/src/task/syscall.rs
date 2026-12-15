@@ -1023,9 +1023,9 @@ fn raiz_y_capas() -> (String, Vec<String>) {
 
 fn raiz_de_montaje(real: &str) -> Option<String> {
     super::with_current(|p| p.montajes.iter()
-        .filter(|(_, origen)| real == origen || real.starts_with(&format!("{}/", origen.trim_end_matches('/'))))
-        .max_by_key(|(_, origen)| origen.len())
-        .map(|(_, origen)| origen.clone()))
+        .filter(|m| m.contiene_real(real))
+        .max_by_key(|m| m.origen.len())
+        .map(|m| m.origen.clone()))
 }
 
 /// Ruta real ganadora de `real` (ya con la raíz puesta) por capas, o ENOENT.
@@ -2027,12 +2027,18 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
 /// ahora mismo. Se comprueba **antes** de abrir o resolver el padre: si la
 /// respuesta es que no, tampoco hay que crear el directorio de paso.
 fn puede_escribir(path: &str) -> Result<(), i64> {
+    // Check the canonical real path, not its original user spelling. This
+    // also denies writes through aliases and follows the selected mount.
+    if super::with_current(|p| p.contenedor != 0 && p.montajes.iter()
+        .any(|m| m.solo_lectura && m.contiene_real(path))) {
+        return Err(-abi::EROFS);
+    }
     // Namespace anchors belong to the host, not to the contained process.
     // In particular, resolving virtual "/" must never authorize a directory
     // entry mutation in the parent of the container root or a mounted volume.
     let anchor = super::with_current(|p| {
         p.contenedor != 0 && (p.raiz.as_str() == path
-            || p.montajes.iter().any(|(_, origen)| origen.as_str() == path))
+            || p.montajes.iter().any(|m| m.origen.as_str() == path))
     });
     if anchor {
         return Err(-abi::EPERM);
@@ -2043,7 +2049,7 @@ fn puede_escribir(path: &str) -> Result<(), i64> {
         let within = |root: &str| !root.is_empty() && path.strip_prefix(root)
             .is_some_and(|tail| tail.starts_with('/'));
         p.contenedor == 0 || within(&p.raiz)
-            || p.montajes.iter().any(|(_, origen)| within(origen))
+            || p.montajes.iter().any(|m| !m.solo_lectura && within(&m.origen))
     });
     if !allowed { return Err(-abi::EPERM); }
     crate::drivers::txnlock::comprobar_escritura(super::current_pid(), path)
@@ -2647,7 +2653,7 @@ fn sys_spawn_io(
     let mut entrar = None;
     let mut servicio = String::new();
     let mut redes = Vec::new();
-    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados, publicados_udp, montajes): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>, Vec<(u16, u16)>, Vec<(String, String)>) = if raiz_len == 0 {
+    let (raiz, capas_pedidas, disco_tope_bytes, ip_pedida, nombre_pedido, red_propia, publicados, publicados_udp, montajes): (Option<String>, Vec<String>, u64, [u8; 4], String, bool, Vec<(u16, u16)>, Vec<(u16, u16)>, Vec<super::path::Montaje>) = if raiz_len == 0 {
         (None, Vec::new(), 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), Vec::new())
     } else if raiz_len > 4096 {
         return Err(-abi::ENAMETOOLONG);
@@ -2662,7 +2668,7 @@ fn sys_spawn_io(
         let mut red = false;
         let mut publicados: Vec<(u16, u16)> = Vec::new();
         let mut publicados_udp: Vec<(u16, u16)> = Vec::new();
-        let mut montajes: Vec<(String, String)> = Vec::new();
+        let mut montajes: Vec<super::path::Montaje> = Vec::new();
         for linea in partes {
             let t = linea.trim();
             if t.is_empty() {
@@ -2728,7 +2734,8 @@ fn sys_spawn_io(
                 let (host, cont) = (puerto(h)?, puerto(c)?);
                 if publicados_udp.iter().any(|&(hh, cc)| hh == host || cc == cont) { return Err(-abi::EINVAL); }
                 publicados_udp.push((host, cont));
-            } else if let Some(v) = t.strip_prefix("vol=") {
+            } else if let Some((solo_lectura, v)) = t.strip_prefix("vol=")
+                .map(|v| (false, v)).or_else(|| t.strip_prefix("vol_ro=").map(|v| (true, v))) {
                 let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
                 let normalizada = |p: &str| p.starts_with('/') && !p.ends_with('/') && !p.contains("//")
                     && !p.as_bytes().contains(&0)
@@ -2744,12 +2751,17 @@ fn sys_spawn_io(
                 });
                 if !normalizada(destino) || !normalizada(origen) || destino == "/" || destino == "/models"
                     || destino.starts_with("/models/") || !origen_valido
-                    || montajes.iter().any(|(d, _)| d == destino || destino.starts_with(&format!("{d}/")) || d.starts_with(&format!("{destino}/"))) {
+                    || montajes.iter().any(|m| m.destino == destino
+                        || destino.starts_with(&format!("{}/", m.destino))
+                        || m.destino.starts_with(&format!("{destino}/"))
+                        || (m.origen == origen && (m.solo_lectura || solo_lectura))) {
                     return Err(-abi::EINVAL);
                 }
                 let ino = with_vfs(|| crate::vfs::resolve(origen))?;
                 if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
-                montajes.push((destino.to_string(), origen.to_string()));
+                montajes.push(super::path::Montaje {
+                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura,
+                });
             } else {
                 caps.push(t.to_string());
             }
