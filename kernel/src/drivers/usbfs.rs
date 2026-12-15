@@ -230,6 +230,18 @@ pub fn create_file(dir: u64, name: &str, data: &[u8], mtime: u64) -> Result<u64,
     con(mid, |x| x.fat.escribir_fichero(d, name, data, mtime)).map(|n| ino(mid, n))
 }
 
+pub fn create_file_exclusive(dir: u64, name: &str, data: &[u8], mtime: u64) -> Result<u64, FsError> {
+    let (mid, d) = dir_de(dir)?;
+    con(mid, |x| {
+        match x.fat.buscar_en(d, name) {
+            Ok(_) => return Err(usbfat::Error::Existe),
+            Err(usbfat::Error::NoEncontrado) => {},
+            Err(e) => return Err(e),
+        }
+        x.fat.escribir_fichero(d, name, data, mtime)
+    }).map(|n| ino(mid, n))
+}
+
 pub fn append_file(i: u64, data: &[u8], mtime: u64) -> Result<(), FsError> {
     let (mid, n) = dir_de(i)?;
     con(mid, |x| x.fat.anexar(n, data, mtime))
