@@ -78,6 +78,47 @@ class ImportTests(unittest.TestCase):
                     oci.convert(self.layout, self.dest)
                 self.assertFalse(self.dest.exists())
 
+    def test_manifest_digest_pin_and_provenance(self):
+        layers = self.image([tar({"bin/echo": b"native"})])
+        index = json.loads((self.layout / "index.json").read_text())
+        desc = index["manifests"][0]
+        digest = desc["digest"]
+        desc["annotations"] = {"org.opencontainers.image.ref.name": "release"}
+        (self.layout / "index.json").write_text(json.dumps(index))
+        for tag, pin in [(None, "sha256:" + "0" * 64), ("other", digest),
+                         (None, "sha256:bad")]:
+            with self.subTest(tag=tag, pin=pin), self.assertRaises(ValueError):
+                oci.convert(self.layout, self.dest, tag=tag, expected_digest=pin)
+            self.assertFalse(self.dest.exists())
+        self.assertEqual(oci.convert(self.layout, self.dest, tag="release",
+                                     expected_digest=digest), digest)
+        p = json.loads((self.dest / "socker-oci-provenance.json").read_text())
+        self.assertEqual(p["manifest_digest"], digest)
+        self.assertEqual(p["layer_digests"], [x["digest"] for x in layers])
+        self.assertEqual(p["platform"], {"os": "soso", "architecture": "amd64"})
+        self.assertFalse(p["linux_elf_marked"])
+
+    def test_manifest_digest_cannot_be_forged_in_index(self):
+        self.image([tar({"bin/echo": b"native"})])
+        desc = json.loads((self.layout / "index.json").read_text())["manifests"][0]
+        p = self.layout / "blobs/sha256" / desc["digest"][7:]
+        p.write_bytes(b"x" * desc["size"])
+        with self.assertRaises(ValueError):
+            oci.convert(self.layout, self.dest, expected_digest=desc["digest"])
+        self.assertFalse(self.dest.exists())
+
+    def test_digest_selects_one_manifest(self):
+        self.image([tar({"bin/echo": b"first"})])
+        first = json.loads((self.layout / "index.json").read_text())["manifests"][0]
+        self.image([tar({"bin/echo": b"second"})])
+        second = json.loads((self.layout / "index.json").read_text())["manifests"][0]
+        (self.layout / "index.json").write_text(json.dumps(
+            dict(schemaVersion=2, manifests=[first, second])))
+        with self.assertRaises(ValueError):
+            oci.convert(self.layout, self.dest)
+        oci.convert(self.layout, self.dest, expected_digest=first["digest"])
+        self.assertEqual((self.dest / "rootfs/bin/echo").read_bytes(), b"first")
+
     def test_integrity(self):
         desc = self.image([tar({"a": b"x"})])[0]
         (self.layout / "blobs/sha256" / desc["digest"][7:]).write_bytes(b"bad")
