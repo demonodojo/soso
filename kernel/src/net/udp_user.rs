@@ -92,7 +92,17 @@ impl UdpTable {
     }
 
     fn puerto_ocupado(&self, puerto: u16) -> bool {
-        self.entries.iter().flatten().any(|e| e.puerto == puerto || e.nat.is_some_and(|(_, p)| p == puerto))
+        self.entries.iter().flatten().any(|e| e.puerto == puerto || e.nat.is_some_and(|(_, p)| p == puerto)
+            || e.publicado.is_some_and(|(_, p, _)| p == puerto))
+    }
+
+    /// The external port namespace includes ordinary sockets, NAT, published
+    /// listeners and the kernel DNS socket. Call with NET held.
+    pub fn puerto_externo_ocupado(&self, puerto: u16) -> bool {
+        puerto == 49_152 || self.entries.iter().flatten().any(|e|
+            (e.handle.is_some() && e.puerto == puerto)
+            || e.nat.is_some_and(|(_, p)| p == puerto)
+            || e.publicado.is_some_and(|(_, p, _)| p == puerto))
     }
 
     /// Puerto libre del rango efímero. Se salta el 49152, que es el del DNS
@@ -131,9 +141,7 @@ impl UdpTable {
         } else if solo_local {
             self.entries.iter().flatten().any(|e| e.ip == ip && e.puerto == puerto)
         } else {
-            self.entries.iter().flatten().any(|e| {
-                e.handle.is_some() && e.puerto == puerto || e.nat.is_some_and(|(_, p)| p == puerto)
-            })
+            self.puerto_externo_ocupado(puerto)
         };
         let puerto = if puerto == 0 {
             self.efimero().ok_or(-soso_abi::EADDRINUSE)?

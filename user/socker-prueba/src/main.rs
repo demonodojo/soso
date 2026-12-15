@@ -119,6 +119,7 @@ fn main(args: &[String]) -> u8 {
         "alias-retirado" => alias_retirado(args.get(1)),
         "tcp-externo" => tcp_externo(args.get(1).and_then(|s| s.parse().ok())),
         "udp-propia" => udp_propia(args.get(1).and_then(|s| s.parse().ok())),
+        "udp-bind-check" => udp_bind_check(args.get(1).and_then(|s| s.parse().ok()), args.get(2).is_some_and(|s| s == "busy")),
         "udp-escucha-propia" => udp_escucha_propia(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(15)),
         "env" => env_prueba(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "redpropia" => redpropia(),
@@ -679,6 +680,11 @@ fn redpropia() -> u8 {
         println!("REDPROPIA_FALLO netinfo addr={:?} gw={:?}", info.addr, info.gateway);
         return 1;
     }
+    // Keep an unrelated UDP listener live for the host-port collision test.
+    let udp_addr = sys::sock_addr(0, 0, 0, 0, 18504);
+    let udp = sys::raw4(abi::SYS_UDP_BIND, &udp_addr as *const _ as u64, 0, 0, 0);
+    if udp < 0 { println!("SEC_UDP_HOLDER_FAILED {udp}"); return 1; }
+    println!("SEC_UDP_HOLDER_OK");
     let escucha = sys::tcp_listen(PUERTO);
     println!("REDPROPIA listen={escucha}");
     if escucha < 0 {
@@ -741,6 +747,7 @@ fn redpropia() -> u8 {
         let _ = sys::close(ser);
     }
     let _ = sys::close(escucha);
+    let _ = sys::close(udp as u64);
     fallo
 }
 
@@ -765,6 +772,21 @@ fn tcp_externo(puerto: Option<u16>) -> u8 {
 }
 
 /// Eco UDP por la subred del contenedor o por el NAT hacia el host QEMU.
+fn udp_bind_check(port: Option<u16>, busy: bool) -> u8 {
+    let Some(port) = port else { return 1; };
+    let local = sys::sock_addr(0, 0, 0, 0, port);
+    let fd = sys::raw4(abi::SYS_UDP_BIND, &local as *const _ as u64, 0, 0, 0);
+    if busy {
+        if fd >= 0 { let _ = sys::close(fd as u64); }
+        if fd != -abi::EADDRINUSE { return 1; }
+        println!("SEC_UDP_PORT_BUSY_OK");
+    } else {
+        if fd < 0 || sys::close(fd as u64) < 0 { return 1; }
+        println!("SEC_UDP_PORT_FREE_OK");
+    }
+    0
+}
+
 fn udp_propia(puerto_externo: Option<u16>) -> u8 {
     fn bind(addr: &abi::SockAddr) -> i64 {
         sys::raw4(abi::SYS_UDP_BIND, addr as *const _ as u64, 0, 0, 0)
