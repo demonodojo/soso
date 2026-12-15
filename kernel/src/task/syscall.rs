@@ -740,6 +740,15 @@ fn user_range_ok(ptr: u64, len: u64, need_write: bool) -> bool {
 /// Techo de un búfer de syscall normal (`read`, `write`, `send`…). Es una guarda
 /// de cordura contra longitudes disparatadas, no un límite del hardware.
 const MAX_SYSCALL_BUF: u64 = 16 * 1024 * 1024;
+// Random-access buffers live in the kernel heap, outside user-page quotas.
+// Host retains the existing 256 MiB compiler workload ceiling.
+fn file_buffer_limit() -> usize {
+    if super::current_contenedor() == 0 { 256 * 1024 * 1024 } else { 32 * 1024 * 1024 }
+}
+fn check_file_buffer(end: u64, limit: usize) -> Result<usize, i64> {
+    if end > limit as u64 { return Err(-abi::ENOMEM); }
+    Ok(end as usize)
+}
 
 /// Techo de las syscalls de transferencia masiva (`gpu_map`, `gpu_read`), donde
 /// el tamaño de verdad lo pone el búfer del dispositivo y se comprueba aparte.
@@ -1648,6 +1657,7 @@ fn sys_write_plazo(
     // tomado PROCS): la foto de la cuota no debe cogerse desde dentro.
     let console = super::with_current(|p| p.console);
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::Virtual{kind,acc,..} if *kind<=2 && *acc!=0=>Ok(len),
         Fd::Tty => {
@@ -1661,7 +1671,9 @@ fn sys_write_plazo(
             // metadata». 256 MiB cubre rlibs y rmetas; los modelos de
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
-            if *pos + data.len() > THRESH {
+            let end = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            if buffer_limit < THRESH { check_file_buffer(end as u64, buffer_limit)?; }
+            if end > THRESH {
                 if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
@@ -1673,7 +1685,7 @@ fn sys_write_plazo(
             // hoy en disco; el volcado con corte parcial cubre el caso en
             // que entre tanto otro fichero del contenedor haya crecido.
             {
-                let fin = (*pos + data.len()) as u64;
+                let fin = end as u64;
                 let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
                     .map(|st| st.size.get())
                     .unwrap_or(0);
@@ -1707,6 +1719,9 @@ fn sys_write_plazo(
                 comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             }
             *pos += data.len();
+            let end = buf.len().checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            check_file_buffer(end as u64, buffer_limit)?;
+            buf.try_reserve(data.len()).map_err(|_| -abi::ENOMEM)?;
             buf.extend_from_slice(&data);
             while buf.len() >= STREAM_FLUSH {
                 let chunk: Vec<u8> = buf.drain(..STREAM_FLUSH).collect();
@@ -2272,7 +2287,7 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
             abi::SEEK_END => len as i64,
             _ => return Err(-abi::EINVAL),
         };
-        let nuevo = base + off;
+        let nuevo = base.checked_add(off).ok_or(-abi::EINVAL)?;
         if nuevo < 0 {
             return Err(-abi::EINVAL);
         }
@@ -5241,6 +5256,7 @@ fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
 
 fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
             // Cuota C4: alargar con ftruncate publica ceros al volcar, así
@@ -5251,7 +5267,8 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
                 .map(|st| st.size.get())
                 .unwrap_or(0);
             comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
-            super::fcache::truncar(*inode, len as usize).ok_or(-abi::EIO)?;
+            let len = check_file_buffer(len, buffer_limit)?;
+            super::fcache::truncar(*inode, len).ok_or(-abi::EIO)?;
             Ok(0)
         }
         // Bajo `/var` los ficheros nuevos se escriben en streaming: lo que aún
@@ -5264,7 +5281,9 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
                 .map(|st| st.size.get())
                 .unwrap_or(0);
             comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
-            buf.resize(len as usize, 0);
+            let len = check_file_buffer(len, buffer_limit)?;
+            if len > buf.len() { buf.try_reserve_exact(len - buf.len()).map_err(|_| -abi::ENOMEM)?; }
+            buf.resize(len, 0);
             Ok(0)
         }
         _ => Err(-abi::EBADF),
@@ -5458,6 +5477,9 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
     }
     let data = user_slice(buf, len)?;
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
+    let end = offset.checked_add(len).ok_or(-abi::EINVAL)?;
+    check_file_buffer(end, buffer_limit)?;
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } => {
             // Cuota C4: igual que el `write` secuencial (ver `sys_write`).
@@ -5474,6 +5496,7 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
                 .checked_add(len)
                 .ok_or(-abi::EINVAL)? as usize;
             if end > out.len() {
+                out.try_reserve_exact(end - out.len()).map_err(|_| -abi::ENOMEM)?;
                 out.resize(end, 0);
             }
             out[offset as usize..end].copy_from_slice(&data);
