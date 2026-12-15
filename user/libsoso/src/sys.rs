@@ -843,7 +843,12 @@ pub fn tcp_connect(addr: &abi::SockAddr, timeout_ms: u64) -> i64 {
 }
 
 pub fn tcp_listen(port: u16) -> i64 {
-    syscall4(abi::SYS_TCP_LISTEN, port as u64, 0, 0, 0)
+    tcp_listen_with_backlog(port, 0)
+}
+
+/// Listen with an explicit queue length (zero = kernel default).
+pub fn tcp_listen_with_backlog(port: u16, backlog: u64) -> i64 {
+    syscall4(abi::SYS_TCP_LISTEN, port as u64, backlog, 0, 0)
 }
 
 pub fn tcp_accept(listener_fd: u64, timeout_ms: u64) -> i64 {
