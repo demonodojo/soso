@@ -966,3 +966,117 @@ mod tests {
         assert!(compose::parsear(yaml, "demo", None).is_err());
     }
 }
+
+
+/// Normaliza las opciones Docker que tienen una equivalencia nativa exacta.
+/// No modifica el nombre ni los argumentos del programa; el resto de
+/// opciones se valida en el parser nativo. No concede permisos adicionales.
+pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut it = args.iter().copied();
+    while let Some(arg) = it.next() {
+        if !arg.starts_with('-') || arg == "--" {
+            out.push(arg.into());
+            out.extend(it.map(String::from));
+            break;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg, None),
+        };
+        let destino = match flag {
+            "--workdir" | "-w" | "--cwd" => "--cwd",
+            "--volume" | "-v" | "--volumen" => "--volumen",
+            "--publish" | "-p" | "--publicar" => "--publicar",
+            "--memory" | "-m" => "--memory",
+            "--env" | "-e" => "--env",
+            "--mem" | "--cpu" | "--disco" | "--base" | "--imagen" | "--ip"
+            | "--red" | "--publicar-udp" => flag,
+            _ => {
+                // El parser existente rechazará las opciones no admitidas.
+                out.push(arg.into());
+                continue;
+            }
+        };
+        let value = inline.or_else(|| it.next()).ok_or_else(|| format!("{flag} necesita un valor"))?;
+        match destino {
+            "--memory" => {
+                out.push("--mem".into());
+                out.push(memoria_docker_mib(value)?.to_string());
+            }
+            "--publicar" => {
+                let (port, proto) = value.split_once('/').unwrap_or((value, "tcp"));
+                match proto {
+                    "tcp" => out.push("--publicar".into()),
+                    "udp" => out.push("--publicar-udp".into()),
+                    _ => return Err(format!("protocolo no soportado: {proto}")),
+                }
+                out.push(port.into());
+            }
+            _ => {
+                out.push(destino.into());
+                out.push(value.into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Docker expresa memoria en bytes (sufijos binarios); Socker en MiB.
+/// Rechazar límites no representables en vez de redondearlos o ignorarlos.
+fn memoria_docker_mib(value: &str) -> Result<u64, String> {
+    let n = value.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let cantidad = value[..n].parse::<u64>().map_err(|_| format!("memoria no válida: {value}"))?;
+    let unidad = value[n..].to_ascii_lowercase();
+    let factor = match unidad.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return Err(format!("unidad de memoria no soportada: {value}")),
+    };
+    let bytes = cantidad.checked_mul(factor).ok_or("límite de memoria desbordado")?;
+    if bytes == 0 {
+        return Ok(0);
+    }
+    if bytes < 6 * 1024 * 1024 || bytes % (1024 * 1024) != 0 {
+        return Err("memoria: se necesitan al menos 6 MiB y un múltiplo entero de MiB".into());
+    }
+    Ok(bytes / (1024 * 1024))
+}
+
+#[cfg(test)]
+mod docker_cli_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_y_argumentos_del_programa() {
+        let args = ["--memory=512m", "-v", "datos:/app", "--workdir=/app",
+            "--env", "A=B=C", "--red", "propia", "-p", "53:53/udp", "demo",
+            "--", "echo", "--memory=1g"];
+        assert_eq!(normalizar_opciones_docker(&args).unwrap(), [
+            "--mem", "512", "--volumen", "datos:/app", "--cwd", "/app",
+            "--env", "A=B=C", "--red", "propia", "--publicar-udp", "53:53",
+            "demo", "--", "echo", "--memory=1g"]);
+    }
+
+    #[test]
+    fn memoria_unidades_y_rechazos() {
+        assert_eq!(memoria_docker_mib("1g"), Ok(1024));
+        assert_eq!(memoria_docker_mib("6291456"), Ok(6));
+        assert_eq!(memoria_docker_mib("0"), Ok(0));
+        for value in ["1", "5m", "7.5m", "18446744073709551615g", "7x", ""] {
+            assert!(memoria_docker_mib(value).is_err(), "{value}");
+        }
+        assert!(normalizar_opciones_docker(&["--memory"]).is_err());
+        assert!(normalizar_opciones_docker(&["-p", "1:2/sctp", "demo"]).is_err());
+    }
+
+    #[test]
+    fn conserva_opciones_nativas_y_no_traga_opciones_desconocidas() {
+        let args = ["--mem", "64", "--imagen", "base", "--privileged", "demo"];
+        assert_eq!(normalizar_opciones_docker(&args).unwrap(), args);
+        assert_eq!(normalizar_opciones_docker(&["demo", "--volume=x"]).unwrap(),
+            ["demo", "--volume=x"]);
+    }
+}
