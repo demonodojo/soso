@@ -5019,9 +5019,10 @@ fn ssh_socker_redpropia(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = format!("\
 socker rm --forzar propuno
 socker rm --forzar propdos
-socker run -d --name propuno --red propia --publicar 18601:18502 soso-minimal socker-prueba redpropia
+socker run -d --name propuno --red propia --publicar 18601:18502 --publicar-udp 18603:18504 soso-minimal socker-prueba redpropia
 socker run -d --name propdos --red propia --publicar 18602:18502 soso-minimal socker-prueba redpropia
 socker-prueba espera 2
+socker-prueba udp-bind-check 18603 busy
 socker exec propuno socker-prueba conecta-propia 18502
 socker exec propuno socker-prueba udp-propia
 socker exec propuno socker-prueba tcp-externo {tcp_port}
@@ -5034,6 +5035,7 @@ socker logs propuno
 socker logs propdos
 socker rm --forzar propuno
 socker rm --forzar propdos
+socker-prueba udp-bind-check 18603 free
 echo REDPROPIA_PASO_OK
 exit
 ");
@@ -5047,6 +5049,9 @@ exit
         "CONECTAHOST_OK puerto=18602",
         "CONECTAHOST_RECHAZADO puerto=18502",
         "REDPROPIA_PASO_OK",
+        "SEC_UDP_HOLDER_OK",
+        "SEC_UDP_PORT_BUSY_OK",
+        "SEC_UDP_PORT_FREE_OK",
     ] {
         if cuenta(m) == 0 {
             return Err(format!("socker-redpropia: falta «{m}»; stdout: {texto:?}"));
