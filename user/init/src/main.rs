@@ -154,31 +154,16 @@ fn main(args: &[String]) -> u8 {
     2
 }
 
-// The host opens all connections before writing the release marker.
-// This exercises the real NIC receive path rather than loopback.
+// The host opens all connections before releasing the guest over the same
+// SSH exec channel. No second SSH connection is needed while the TCP queue
+// is under pressure, and no filesystem markers survive a failed attempt.
 fn tcp_backlog_server() -> u8 {
-    const READY: &str = "/tmp/net5-ready";
-    const GO: &str = "/tmp/net5-go";
-    let _ = sys::unlink(READY);
     let listener = sys::tcp_listen_with_backlog(7422, 128);
     check!(listener >= 0, "NET5 external listen");
-    let ready = sys::open(READY, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
-    check!(ready >= 0, "NET5 ready marker");
-    check!(sys::write_all(ready as u64, b"NET5_READY\n").is_ok(), "NET5 publish marker");
-    let _ = sys::close(ready as u64);
-    let deadline = sys::uptime_ms().saturating_add(60_000);
-    loop {
-        let fd = sys::open(GO, abi::O_RDONLY);
-        if fd >= 0 {
-            let _ = sys::close(fd as u64);
-            break;
-        }
-        if sys::uptime_ms() >= deadline {
-            println!("NET5 release marker timeout");
-            return 1;
-        }
-        let _ = sys::sleep_ms(20);
-    }
+    println!("NET5_READY");
+    let mut release = [0u8; 1];
+    let n = sys::read_timeout(0, &mut release, 90_000);
+    check!(n == 1 && release[0] == b'G', "NET5 release byte (rc={n})");
     let mut seen = [false; 32];
     for _ in 0..seen.len() {
         let fd = sys::tcp_accept(listener as u64, 2000);
@@ -191,8 +176,6 @@ fn tcp_backlog_server() -> u8 {
         let _ = sys::close(fd as u64);
     }
     let _ = sys::close(listener as u64);
-    let _ = sys::unlink(READY);
-    let _ = sys::unlink(GO);
     println!("NET5_EXTERNAL_OK");
     0
 }
