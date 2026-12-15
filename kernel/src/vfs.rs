@@ -603,11 +603,16 @@ pub fn publish_file(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<(),S
     }
     if is_sosomfs(ino)||is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
     let mut fs=crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
-    if let Ok(st)=fs.stat_inode(ino){
-        if st.nlink()>1 || st._pad[..4]!=[0;4] {
-            return fs.replace_contents(ino,data,mtime)
-        }
+    // Never publish dirty bytes to a replacement name when the original
+    // inode has disappeared. Normal writeback keeps the original identity.
+    let st = fs.stat_inode(ino)?;
+    if st.file_type != FT_FILE { return Err(SosoFsError::NotAFile); }
+    if st.nlink() > 1 || st._pad[..4] != [0;4] || !EN_USO.lock().contains_key(&ino) {
+        return fs.replace_contents(ino, data, mtime);
     }
+    // Preserve the existing executable snapshot behavior for a live ELF,
+    // but only if the name still denotes the admitted inode.
+    if fs.lookup(dir, name)? != ino { return Err(SosoFsError::NotFound); }
     conservar_si_en_uso(&mut fs,dir,name);
     fs.create_file(dir,name,data,mtime).map(|_|())
 }
