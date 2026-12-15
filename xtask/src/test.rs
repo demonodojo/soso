@@ -6876,6 +6876,7 @@ pub fn run_sosofs_v12_boot() {
         "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -6884,6 +6885,11 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().read_file(ino).unwrap(), b"v12 probe appended");
     assert_eq!(editor.fs().inode_permissions(ino).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o755 });
+    let created = editor.fs().resolve("/created").unwrap();
+    assert_eq!(editor.fs().read_file(created).unwrap(), b"created");
+    assert_eq!(editor.fs().inode_permissions(created).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 
     let (boot, root_image) = prepare_v12_root_fixture(&root, &dir);
