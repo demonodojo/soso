@@ -2729,7 +2729,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 .arg("soso@localhost:/tmp/");
             cliente_ssh(c,"scp Alpine rootfs",Duration::from_secs(300))?;
             let alpine=ssh_guion(key,ssh_port,
-                "socker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nsocker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --name l12-echo alpine-l12 /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --name l12-release alpine-l12 /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --name l12-shell alpine-l12 /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nexit\n",
+                "socker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nsocker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --name l12-echo alpine-l12 /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --name l12-release alpine-l12 /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --name l12-shell alpine-l12 /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nexit\n",
                 Duration::from_secs(300))?;
             for marker in ["L12_INSTALL_OK","L12_ALPINE_OK","L12_ECHO_EXIT_OK","L12_RELEASE_OK",
                            "L12_SHELL_OK","L12_SHELL_EXIT_OK"]{
@@ -2740,6 +2740,45 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             if !alpine.lines().any(|line|line.trim().starts_with("3.22.")){
                 return Err(format!("Alpine release not read: {alpine}"))
             }
+            // Run the same portable Compose syntax tested by socker-core
+            // against a real Alpine OCI userland, not just native binaries.
+            let yaml = include_str!("../../crates/socker-core/tests/fixtures/alpine-compose.yaml");
+            let mut compose = String::from("mkdir /tmp/alpine-compose\ncd /tmp/alpine-compose\n");
+            for linea in yaml.lines() {
+                compose.push_str(&format!("echo '{linea}' >> compose.yaml\n"));
+            }
+            compose.push_str(r#"socker compose config --quiet
+socker compose up -d
+socker-prueba espera 2
+echo ALPINE_COMPOSE_FIRST
+socker compose logs reader
+socker exec alpine-compose-writer /bin/sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
+socker compose down
+socker compose up -d
+socker-prueba espera 2
+echo ALPINE_COMPOSE_SECOND
+socker compose logs reader
+socker compose --profile debug up -d tools
+socker-prueba espera 1
+socker compose --profile debug logs tools
+socker compose --profile debug down
+socker volumen borrar alpine-compose-data
+cd /
+rm -r /tmp/alpine-compose
+rm -r /var/imagenes/alpine-l12
+exit
+"#);
+            let compose = ssh_guion(key, ssh_port, &compose, Duration::from_secs(300))?;
+            let first = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST")
+                .skip(1).take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+                .any(|l| l.trim() == "ALPINE_COMPOSE_PERSIST");
+            let second = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+                .skip(1).any(|l| l.trim() == "ALPINE_COMPOSE_UPDATED");
+            if !first || !second
+                || !compose.lines().any(|l| l.trim() == "ALPINE_COMPOSE_PROFILE") {
+                return Err(format!("Alpine multi-service Compose acceptance: {compose:?}"));
+            }
+
         }
         let mut c = Command::new("scp");
         c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join("libpie-test.so"))
