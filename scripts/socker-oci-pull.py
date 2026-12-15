@@ -24,7 +24,7 @@ def registry_reference(reference):
     if not isinstance(reference, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,511}", reference):
         raise ValueError("invalid registry reference")
-    if "://" in reference or any(p in ("", ".", "..")
+    if ":/" in reference or any(p in ("", ".", "..")
                                 for p in reference.split("/")):
         raise ValueError("invalid registry reference")
     if "@" in reference:
@@ -45,8 +45,8 @@ def pull(reference, destination, *, allow_linux=False, authfile=None):
     with tempfile.TemporaryDirectory(prefix=".oci-pull-", dir=destination.parent) as tmp:
         layout = Path(tmp) / "layout"
         platform = "linux" if allow_linux else "soso"
-        command = ["skopeo", "copy", "--override-os", platform,
-                   "--override-arch", "amd64", "--src-tls-verify=true",
+        command = ["skopeo", "--override-os", platform,
+                   "--override-arch", "amd64", "copy", "--src-tls-verify=true",
                    "--format", "oci"]
         if authfile is not None:
             command.extend(["--src-authfile", str(authfile)])
