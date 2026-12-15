@@ -5,10 +5,10 @@ mod supervisor;
 use core_::compose::{Proyecto, Servicio};
 use supervisor::{cancelar, estado_salud};
 
-const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] ORDEN
+const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] ORDEN
   config                 valida el proyecto y muestra el orden de arranque
-  build                  construye las imágenes que falten
-  up [-d]                crea recursos y arranca los servicios en segundo plano
+  build [servicio ...]   construye las imágenes que falten
+  up [-d] [servicio ...] crea recursos y arranca servicios en segundo plano
   ps                     muestra contenedores y PID del proyecto
   logs [servicio]         muestra la salida de uno o todos los servicios
   stop                   detiene los servicios sin borrar contenedores
@@ -17,6 +17,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] ORD
 
 pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut archivos = Vec::new();
+    let mut perfiles_cli = Vec::new();
     let mut nombre = None;
     let mut posicion = Vec::new();
     let mut detach = false;
@@ -31,6 +32,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
             a if a.starts_with("--file=") => archivos.push(&a["--file=".len()..]),
+            "--profile" => perfiles_cli.push(it.next().ok_or("falta el nombre de --profile")?),
+            a if a.starts_with("--profile=") => perfiles_cli.push(&a["--profile=".len()..]),
             "-p" | "--project-name" if nombre.is_none() => {
                 nombre = Some(it.next().ok_or("falta el nombre de -p")?)
             }
@@ -40,9 +43,10 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         }
     }
     let accion = match posicion.as_slice() {
-        [a @ ("config" | "build" | "ps" | "logs" | "up" | "stop" | "restart" | "down")] => *a,
+        [a @ ("config" | "ps" | "logs" | "stop" | "restart" | "down")] => *a,
+        [a @ ("up" | "build"), ..] => *a,
         ["logs", _] => "logs",
-        ["__vigilar", _] => "__vigilar",
+        ["__vigilar", _, ..] => "__vigilar",
         _ => return Err(AYUDA.into()),
     };
     if detach && accion != "up" {
@@ -98,14 +102,29 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     }
     let entorno =
         core::str::from_utf8(&entorno[..n as usize]).map_err(|_| "entorno no es UTF-8")?;
-    let p = core_::compose::parsear_archivos_con_env_file(
-        &textos, base, nombre, dotenv, entorno, |archivo| leer_env_file(dir, archivo),
+    let perfiles_default;
+    let perfiles = if perfiles_cli.is_empty() {
+        perfiles_default = core_::compose::perfiles_entorno(dotenv, entorno)?;
+        perfiles_default.iter().map(String::as_str).collect::<Vec<_>>()
+    } else {
+        perfiles_cli
+    };
+    let objetivos: &[&str] = match accion {
+        "up" | "build" => &posicion[1..],
+        "__vigilar" => &posicion[2..],
+        _ => &[],
+    };
+    let p = core_::compose::parsear_archivos_seleccionados(
+        &textos, base, nombre, dotenv, entorno, &perfiles, objetivos,
+        |archivo| leer_env_file(dir, archivo),
     ).map_err(|e| format!("{ruta}: {e}"))?;
     let app = Aplicacion {
         proyecto: &p,
         rutas: &rutas,
         identidad: &identidad,
         entorno,
+        perfiles: &perfiles,
+        objetivos,
         dir,
     };
     match accion {
@@ -179,6 +198,8 @@ struct Aplicacion<'a> {
     rutas: &'a [String],
     identidad: &'a str,
     entorno: &'a str,
+    perfiles: &'a [&'a str],
+    objetivos: &'a [&'a str],
     dir: &'a str,
 }
 
