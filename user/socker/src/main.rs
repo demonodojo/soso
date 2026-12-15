@@ -31,7 +31,7 @@ fn main(args: &[String]) -> u8 {
     };
     let resto: Vec<&str> = it.collect();
     let r = match cmd {
-        "ejecutar" | "run" => con_opciones_docker(&resto, ejecutar),
+        "run" => con_opciones_docker(&resto, ejecutar),
         "exec" => exec_cmd(&resto),
         "crear" | "create" => con_opciones_docker(&resto, crear_cmd),
         "ls" | "listar" => listar(),
@@ -78,22 +78,12 @@ fn con_opciones_docker(args: &[&str], orden: fn(&[&str]) -> Result<u8, String>) 
 fn uso() {
     println!(
         "uso: socker <orden> ...
-  ejecutar|run [-d] [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... [--env K=V]... [--cwd DIR] <nombre> [--] [programa args...]
-        crea el contenedor si no existe y lanza el programa dentro (por defecto /bin/sosh);
-        -d lo deja en segundo plano con la salida en estado/log;
-        --mem/--cpu/--disco fijan los topes del contenedor (quedan en el manifiesto);
-        --disco limita lo que ocupa la capa de escritura: al llenarla, las\nescrituras dentro del contenedor reciben ENOSPC;
-        --ip da al contenedor su propia dirección IPv4 en la subred del host:
-        sus servidores escuchan en ella (dos contenedores pueden usar el
-        mismo puerto en IPs distintas) y otro contenedor lo alcanza por ella;
-        --red propia le da una subred virtual suya (10.x.y.z/30, puerta en el
-        kernel): la LAN no la ve, la salida va NATeada por la IP del host y
-        se entra por --publicar HOST:CONT (TCP) o --publicar-udp HOST:CONT;
-        --imagen pone capas de solo lectura (debajo de la raíz escribible);
-        sobre un contenedor existente, --imagen reemplaza sus capas
-        run --name NOMBRE IMAGEN [programa args...] crea siempre un contenedor nuevo
-        desde una imagen local (nombre simple); no reutiliza un nombre existente.
-        Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+  run [-d] [--name NOMBRE] [--memory MEM] [-p HOST:CONT[/tcp|/udp]] [-v VOLUMEN:/ruta] [-e K=V] [-w DIR] IMAGEN [programa args...]
+        crea siempre un contenedor nuevo; nombre automático si no se da --name.
+        IMAGEN es una imagen local (nombre simple), soso-minimal o scratch.
+        --cpu PCT y --disco MiB son extensiones nativas de Soso.
+        Red propia por defecto; no se reutilizan contenedores existentes.
+  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
@@ -1021,20 +1011,37 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
 
 fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>) -> Result<u8, String> {
     let mut o = opciones_impl(args, servicio.is_none())?;
-    let nuevo = o.nombre_docker.is_some();
-    let nombre = if let Some(nombre) = o.nombre_docker {
+    // El contrato público es IMAGE [COMMAND...], incluso sin --name.
+    // Compose conserva su entrada interna basada en el nombre del servicio.
+    let nuevo = servicio.is_none();
+    let automatico;
+    let nombre = if nuevo {
         let imagen = nombre_de(&o)?;
-        // Primer tramo Docker: imágenes locales con nombre simple.
-        // No interpretar rutas del host, ni mezclar las dos gramáticas.
         core_::nombre_valido(imagen)?;
         if o.base.is_some() || !o.imagen.is_empty() {
-            return Err("--name IMAGE no se mezcla con --base ni --imagen".into());
+            return Err("run: usa IMAGE en lugar de --base o --imagen".into());
         }
-        o.imagen.push(normalizar_imagen(imagen)?);
+        // Imágenes integradas de Soso para las pruebas y aplicaciones nativas.
+        match imagen {
+            "soso-minimal" => o.base = Some(Base::Minima),
+            "scratch" => o.base = Some(Base::Vacia),
+            _ => o.imagen.push(normalizar_imagen(imagen)?),
+        }
         if o.red.is_none() && o.ip.is_none() {
             o.red = Some(Red::Propia);
         }
-        nombre
+        if let Some(nombre) = o.nombre_docker {
+            nombre
+        } else {
+            // mkdir exclusivo en crear_topes resuelve cualquier carrera:
+            // nunca se abre un contenedor existente con un nombre generado.
+            let pid = sys::getpid();
+            automatico = (0..1024)
+                .map(|n| format!("socker-{pid}-{n}"))
+                .find(|n| !existe(&core_::dir(n)))
+                .ok_or("no hay nombre automático disponible")?;
+            automatico.as_str()
+        }
     } else {
         nombre_de(&o)?
     };
