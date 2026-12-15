@@ -400,6 +400,49 @@ fn host_device_allowed(credentials: super::Credentials, contenedor: u64, device:
     credentials.allows(contenedor, capability)
 }
 
+// Fixed-size ring: no allocations, user arguments, pathnames or payloads
+// in the denial path. Not shared with the user-writable application log.
+struct SecurityAudit {
+    next: u64,
+    records: [abi::SecurityAuditRecord; abi::SECURITY_AUDIT_CAPACITY],
+}
+static SECURITY_AUDIT: spin::Mutex<SecurityAudit> = spin::Mutex::new(SecurityAudit {
+    next: 0,
+    records: [abi::SecurityAuditRecord {
+        sequence: 0, monotonic_ns: 0, pid: 0, namespace: 0, uid: 0,
+        linux_abi: 0, syscall: 0, errno: 0,
+    }; abi::SECURITY_AUDIT_CAPACITY],
+});
+fn audit_denial(pid: u64, namespace: u64, uid: u32, linux: bool, nr: u64, error: i64) {
+    let now = crate::time::monotonic_ns();
+    let mut audit = SECURITY_AUDIT.lock();
+    let Some(sequence) = audit.next.checked_add(1) else { return; };
+    let slot = (audit.next % abi::SECURITY_AUDIT_CAPACITY as u64) as usize;
+    audit.records[slot] = abi::SecurityAuditRecord {
+        sequence, monotonic_ns: now, pid, namespace, uid: u64::from(uid),
+        linux_abi: u64::from(linux), syscall: nr, errno: error,
+    };
+    audit.next = sequence;
+}
+fn sys_security_audit_read(index: u64, out: u64) -> Result<u64, i64> {
+    if !super::with_current(|p| p.credentials.allows(p.contenedor, super::Capability::SecurityAdmin)) {
+        return Err(-abi::EPERM);
+    }
+    let record = {
+        let audit = SECURITY_AUDIT.lock();
+        if index >= audit.next.min(abi::SECURITY_AUDIT_CAPACITY as u64) { return Err(-abi::ENOENT); }
+        audit.records[((audit.next - 1 - index) % abi::SECURITY_AUDIT_CAPACITY as u64) as usize]
+    };
+    // All fields are fixed-width integers; no implicit padding or user data.
+    let bytes = unsafe { core::slice::from_raw_parts(
+        (&record as *const abi::SecurityAuditRecord).cast::<u8>(),
+        core::mem::size_of::<abi::SecurityAuditRecord>()) };
+    let mut dst = user_slice_mut(out, bytes.len() as u64)?;
+    dst.as_mut_slice().copy_from_slice(bytes);
+    dst.flush()?;
+    Ok(0)
+}
+
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     super::pty::drenar_cierres();
     drenar_fds_aplazados();
@@ -428,10 +471,19 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     }
     let (linux, contenedor, credentials) = super::with_current(|p|
         (p.space.as_ref().is_some_and(|s|s.is_linux_abi()), p.contenedor, p.credentials));
-    let r = if credentials.syscall_restricted(linux, f.nr) { Err(-abi::EPERM) }
-    else if linux { dispatch_linux(f) } else if host_device_syscall(f.nr)
+    let r = if credentials.syscall_restricted(linux, f.nr) {
+        audit_denial(super::current_pid(), contenedor, credentials.uid(), linux, f.nr, -abi::EPERM);
+        Err(-abi::EPERM)
+    } else if linux {
+        if contenedor != 0 && !container_linux_syscall_allowed(f.nr) {
+            audit_denial(super::current_pid(), contenedor, credentials.uid(), true, f.nr, -abi::ENOSYS);
+            Err(-abi::ENOSYS)
+        } else { dispatch_linux(f) }
+    } else if host_device_syscall(f.nr)
         .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
-        || (contenedor != 0 && !container_native_syscall_allowed(f.nr)) {
+        || (contenedor != 0 && !container_native_syscall_allowed(f.nr))
+        || (f.nr == abi::SYS_SECURITY_AUDIT_READ && !credentials.allows(contenedor, super::Capability::SecurityAdmin)) {
+        audit_denial(super::current_pid(), contenedor, credentials.uid(), false, f.nr, -abi::EPERM);
         Err(-abi::EPERM)
     } else { match f.nr {
         abi::SYS_EXIT => {
@@ -627,7 +679,9 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FS_RESIZE => sys_fs_resize(a1, a2, a3),
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
+        abi::SYS_SECURITY_AUDIT_READ => sys_security_audit_read(a1, a2),
         abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
+        abi::SYS_CAP_REVOKE_CHILD => super::revoke_child_capabilities(a1, a2),
         abi::SYS_RESTRICT_SYSCALLS => super::restrict_current_syscalls(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
@@ -5355,7 +5409,7 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
     let cuota = cuota_syscall();
     let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
-        Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
+        Fd::WriteBuf { inode, .. } => {
             // Cuota C4: alargar con ftruncate publica ceros al volcar, así
             // que el crecimiento neto se cobra aquí igual que al escribir.
             // `inode` ni siquiera se usa en esta rama: el tamaño previo es
@@ -5593,7 +5647,10 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
         });
     }
     if len == 0 {
-        return Ok(0);
+        return with_fd(fd, |slot| match slot {
+            Fd::WriteBuf { .. } | Fd::StreamWrite { .. } => Ok(0),
+            _ => Err(-abi::EBADF),
+        });
     }
     let data = user_slice(buf, len)?;
     let cuota = cuota_syscall();
@@ -5620,16 +5677,6 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
                 out.resize(end, 0);
             }
             out[offset as usize..end].copy_from_slice(&data);
-            Ok(len)
-        }
-        Fd::File { inode, .. } => {
-            // Cuota C4: idem `WriteBuf`.
-            let fin = offset.saturating_add(len);
-            let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
-                .map(|st| st.size.get())
-                .unwrap_or(0);
-            comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
-            super::fcache::escribir(*inode, offset as usize, &data).ok_or(-abi::EIO)?;
             Ok(len)
         }
         _ => Err(-abi::EBADF),
