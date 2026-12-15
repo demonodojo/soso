@@ -74,7 +74,10 @@ fn main(args: &[String]) -> u8 {
         "seguridad-syscalls" => seguridad_syscalls(),
         "seguridad-cap-drop" => seguridad_cap_drop(),
         "seguridad-cap-drop-child" => {
-            if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM { 7 } else { 1 }
+            let Some(parent) = args.get(1).and_then(|s| s.parse::<i64>().ok()) else { return 1; };
+            if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM
+                && sys::kill(parent, abi::SIGPROBE) == -abi::EPERM
+                && sys::kill(sys::getpid() as i64, abi::SIGPROBE) >= 0 { 7 } else { 1 }
         },
         "seguridad-cap-hijo" => {
             for nr in [abi::SYS_HALT, abi::SYS_DISK_READ, abi::SYS_DISK_WRITE, abi::SYS_NETCFG, abi::SYS_UPD_WRITE, abi::SYS_LOG_READ, abi::SYS_GPU_INFO] {
@@ -1016,7 +1019,9 @@ fn seguridad_cap_drop() -> u8 {
     if log() != 0 || drop(1 << 63) != -abi::EINVAL || log() != 0
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM { return 1; }
-    let argv = ["/bin/socker-prueba", "seguridad-cap-drop-child"];
+    if drop(abi::CAP_PROCESS_ADMIN) != 0 || sys::kill(sys::getpid() as i64, abi::SIGPROBE) < 0 { return 1; }
+    let parent = alloc::format!("{}", sys::getpid());
+    let argv = ["/bin/socker-prueba", "seguridad-cap-drop-child", parent.as_str()];
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[],
         [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
     if pid <= 0 || !matches!(sys::waitpid(pid as i64, 0),
