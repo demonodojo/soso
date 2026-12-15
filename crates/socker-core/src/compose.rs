@@ -508,7 +508,7 @@ volumes:
         assert_eq!(s.udp, [(5353, 53)]);
         assert_eq!(s.entorno, ["MODE=prod"]);
         assert_eq!(s.redes, ["demo:privada"]);
-        assert_eq!(s.volumenes, [("demo-datos".into(), "/datos".into())]);
+        assert_eq!(s.volumenes, [(String::from("demo-datos"), String::from("/datos"))]);
         assert!(parsear(&yaml.replace("privada: null", "privada: false"), "demo", None).is_err());
         assert!(parsear(&yaml.replace("    - MODE=prod", "    - privileged: true"), "demo", None).is_err());
     }
