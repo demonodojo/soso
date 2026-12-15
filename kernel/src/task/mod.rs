@@ -360,7 +360,7 @@ pub struct Process {
     /// escritura sigue siendo `raiz`. Ver `capas.rs`.
     pub capas: Vec<String>,
     /// Montajes persistentes de socker: (ruta virtual, raíz de volumen real).
-    pub montajes: Vec<(String, String)>,
+    pub montajes: Vec<path::Montaje>,
     /// Contenedor al que pertenece el proceso (socker C1): 0 = sistema.
     /// Lo asigna el primer proceso lanzado con raíz nueva (`spawn_io` con
     /// `raiz`): es el pid real de ese proceso, y de ahí se hereda en spawn
@@ -1887,7 +1887,7 @@ pub fn spawn_console_io_cwd(
     red_propia_pedida: bool,
     publicados_pedidos: &[(u16, u16)],
     publicados_udp_pedidos: &[(u16, u16)],
-    montajes_pedidos: &[(String, String)],
+    montajes_pedidos: &[path::Montaje],
     entrar: Option<(u64, bool)>,
     servicio: &str,
     redes: &[String],
@@ -2341,7 +2341,7 @@ pub fn spawn_console_io_cwd(
 /// Un nombre sin `/` se busca en `PATH` del entorno que heredará el hijo.
 ///
 /// Devuelve la ruta **virtual**; la comprobación se hace en la real (`raiz`).
-fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String], montajes: &[(String, String)]) -> Result<String, i64> {
+fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String], montajes: &[path::Montaje]) -> Result<String, i64> {
     let path_var = env
         .split('\n')
         .find_map(|linea| linea.strip_prefix("PATH="))
