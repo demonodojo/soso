@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod compose;
+pub mod bind;
 pub mod image_ref;
 pub mod registry;
 pub mod oci_manifest;
