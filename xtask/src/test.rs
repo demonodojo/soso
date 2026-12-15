@@ -345,19 +345,19 @@ impl Report {
         nombre: &str,
         mut f: F,
     ) {
-        const MAX: u32 = 3;
-        for intento in 1..=MAX {
+        let max = if std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") { 1 } else { 3 };
+        for intento in 1..=max {
             match f() {
                 Ok(()) => {
                     self.marca(sid, nombre, true);
                     return;
                 }
-                Err(e) if intento < MAX => {
+                Err(e) if intento < max => {
                     let reinicio = guest_requiere_reinicio(&e);
                     println!(
                         "      [{sid}] (reintento {}/{} de «{nombre}»{}: {e})",
                         intento,
-                        MAX - 1,
+                        max - 1,
                         if reinicio { " tras reinicio" } else { " tras 5 s" },
                     );
                     // Antes de reintentar —y sobre todo antes de reiniciar, que
@@ -377,6 +377,7 @@ impl Report {
                     }
                 }
                 Err(e) => {
+                    diagnostico_de_fallo(slot, sid, nombre);
                     self.marca(sid, &format!("{nombre}: {e}"), false);
                     *self.fallos.lock().unwrap() += 1;
                     return;
@@ -632,7 +633,9 @@ fn make_slot(shard: ShardId, img: &Path, data: &Path, models: &Path) -> QemuSlot
             ShardId::LlmDense => Some("1".into()),
             _ => None,
         },
-        monitor: None,
+        monitor: if shard == ShardId::Sys && std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") {
+            Some(log_dir.join(format!("test-{id}-{}-mon.sock", std::process::id())))
+        } else { None },
         guest: super::QemuGuestConfig::from_env(),
     }
 }
@@ -1387,6 +1390,19 @@ fn guest_requiere_reinicio(err: &str) -> bool {
 /// sesión entre ya es un dato: significa que la red y el planificador funcionan
 /// y que lo parado es el proceso del paso, no el sistema.
 fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
+    // Capture vCPU registers before a fresh SSH attempt changes the state,
+    // and before the retry path truncates the serial log.
+    if let Some(path) = &slot.monitor {
+        let regs = match std::os::unix::net::UnixStream::connect(path) {
+            Ok(mut monitor) => {
+                let _ = monitor.set_write_timeout(Some(Duration::from_secs(2)));
+                volcar_cpus(&mut monitor)
+            }
+            Err(e) => format!("cpus: monitor {path:?}: {e}"),
+        };
+        println!("      [{sid}] estado CPU tras fallar «{nombre}»:\n{regs}");
+        let _ = fs::write(slot.serial.with_extension("cpu.log"), &regs);
+    }
     let key = crate::project_root().join("target/soso_test_key");
     match ssh_guion_inner(
         &key,
