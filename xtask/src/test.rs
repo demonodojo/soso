@@ -3619,11 +3619,12 @@ socker crear sec-syscalls
 cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
 socker run sec-syscalls -- socker-prueba seguridad-syscalls
 socker rm --forzar sec-syscalls
+/bin/socker-prueba seguridad-cap-drop
 echo SEC_HOST_VIVO
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_SYSCALL_OK", "SEC_HOST_VIVO"] {
+    for marca in ["SEC_SYSCALL_OK", "SEC_CAP_DROP_OK", "SEC_HOST_VIVO"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }

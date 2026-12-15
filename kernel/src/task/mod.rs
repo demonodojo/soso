@@ -1259,6 +1259,23 @@ pub fn current_credentials() -> Credentials {
     with_current(|p| p.credentials)
 }
 
+/// Attenuation is local to the address space, including every native or
+/// Linux thread. No caller-supplied PID or namespace is accepted.
+pub(super) fn drop_current_capabilities(mask: u64) -> Result<u64, i64> {
+    use soso_abi as abi;
+    if !Credentials::valid_mask(mask) { return Err(-abi::EINVAL); }
+    let pid = current_pid();
+    let mut procs = PROCS.lock();
+    let id = procs.iter().find(|p| p.pid == pid)
+        .and_then(|p| p.space.as_ref()).map(|s| s.id()).ok_or(-abi::ESRCH)?;
+    for p in procs.iter_mut() {
+        if p.space.as_ref().is_some_and(|s| s.id() == id) {
+            p.credentials = p.credentials.revoke(mask);
+        }
+    }
+    Ok(0)
+}
+
 pub fn current_contenedor() -> u64 {
     with_current(|p| p.contenedor)
 }
@@ -2243,6 +2260,17 @@ pub fn spawn_console_io_cwd(
         && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
         return Err(-abi::ESRCH);
     }
+    // A concurrent capability drop must not resurrect the loader's snapshot.
+    if contexto != 0 && !procs.iter().any(|p| p.pid == contexto
+        && p.credentials == credentials_padre && !p.kill_pending
+        && !matches!(p.state, State::Zombie(_))) {
+        return Err(-abi::EPERM);
+    }
+    if parent != 0 && (raiz_pedida.is_some() || entrar.is_some())
+        && !procs.iter().any(|p| p.pid == parent
+            && p.credentials.allows(p.contenedor, Capability::ContainerAdmin)) {
+        return Err(-abi::EPERM);
+    }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
@@ -2426,6 +2454,9 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
         let presupuesto = procs.iter().find(|p| p.pid == parent)
             .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);
         let vista = siguiente_vista_en(&procs, contenedor, pid_vista);
+        // Refresh under PROCS so a concurrent drop cannot escape into a new thread.
+        let credentials = procs.iter().find(|p| p.pid == parent)
+            .map(|p| p.credentials).unwrap_or(credentials.confined());
         procs.push(Process {
             credentials,
             pid: tid,
