@@ -3939,7 +3939,7 @@ socker rm compose-ro-writer
 socker create --name compose-ro-test --red compartida soso-minimal
 cp /bin/socker-prueba /var/contenedores/compose-ro-test/rootfs/bin/socker-prueba
 socker-prueba compose-ro-host
-socker create --name compose-ro-cli --red compartida -v compose-ro-data:/data:ro soso-minimal socker-prueba compose-ro-guest
+socker create --name compose-ro-cli --red compartida -v compose-ro-data:/data:ro soso-minimal socker-prueba compose-ro-cli
 cp /bin/socker-prueba /var/contenedores/compose-ro-cli/rootfs/bin/socker-prueba
 socker start -a compose-ro-cli
 cat /var/contenedores/compose-ro-cli/contenedor.txt
@@ -3954,7 +3954,7 @@ socker rm --forzar sec-enlaces
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_LINK_OK", "SEC_ANCLA_INTACTA", "COMPOSE_RO_KERNEL_OK"] {
+    for marca in ["SEC_LINK_OK", "SEC_ANCLA_INTACTA", "COMPOSE_RO_KERNEL_OK", "COMPOSE_RO_CLI_OK", "SOCKER v4", "volumen_ro=compose-ro-data:/data"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
