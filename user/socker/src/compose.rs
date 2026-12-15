@@ -46,7 +46,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("config" | "ps" | "logs" | "stop" | "restart" | "down")] => *a,
         [a @ ("up" | "build"), ..] => *a,
         ["logs", _] => "logs",
-        ["__vigilar", _, ..] => "__vigilar",
+        [a @ ("__vigilar" | "__arrancar"), _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
     if detach && accion != "up" {
@@ -111,7 +111,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     };
     let objetivos: &[&str] = match accion {
         "up" | "build" => &posicion[1..],
-        "__vigilar" => &posicion[2..],
+        "__vigilar" | "__arrancar" => &posicion[2..],
         _ => &[],
     };
     let p = core_::compose::parsear_archivos_seleccionados(
@@ -128,7 +128,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         dir,
     };
     match accion {
-        "__vigilar" => app.vigilar(posicion[1])?,
+        "__vigilar" | "__arrancar" => app.vigilar(posicion[1], accion == "__arrancar")?,
         "config" => app.config(),
         "ps" | "logs" => app.mostrar(accion, posicion.get(1).copied())?,
         _ => {
@@ -453,14 +453,15 @@ impl Aplicacion<'_> {
                 if !self.propio(s, true)? {
                     self.crear(s)?;
                 } else if let Some(pid) = grupo_vivo(s)? {
-                    self.supervisar(s)?;
+                    self.supervisar(s, false)?;
                     println!("{}: ya en marcha ({pid})", s.nombre);
                     return Ok(());
                 }
                 cancelar(s)?;
-                arrancar(s)?;
+                // Include this service in rollback even if the supervisor
+                // launches successfully but its acknowledgement fails.
                 iniciados.push(s);
-                self.supervisar(s)?;
+                self.supervisar(s, true)?;
                 Ok::<_, String>(())
             })();
             if let Err(e) = resultado {
