@@ -185,7 +185,7 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
             (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes") => {
                 unir_recursos(a, b, &k)?;
             }
-            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "depends_on" | "networks") => {
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "depends_on" | "networks" | "profiles") => {
                 for elemento in b {
                     if !a.contains(&elemento) {
                         a.push(elemento);
