@@ -121,6 +121,7 @@ pub struct Servicio {
     pub cpu_pct: u64,
     pub disco_mib: u64,
     pub politica: restart::Politica,
+    pub volumenes_ro: Vec<String>,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -257,12 +258,13 @@ fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
         return match entrada { Elemento::Texto(s) => Ok(s), _ => unreachable!() };
     };
     let (mut tipo, mut origen, mut destino) = (None, None, None);
+    let mut ro = false;
     for (clave, valor) in campos {
         match clave.as_str() {
             "type" => tipo = Some(valor),
             "source" => origen = Some(valor),
             "target" => destino = Some(valor),
-            "read_only" if valor == "false" => (),
+            "read_only" => ro = valor.parse::<bool>().map_err(|_| "volumes.read_only requiere true o false")?,
             _ => return Err(format!("volumes: opción no soportada «{clave}»")),
         }
     }
@@ -276,7 +278,7 @@ fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
     if destino.contains([':', '|']) {
         return Err("volumes: target no válido".into());
     }
-    Ok(format!("{origen}:{destino}"))
+    Ok(format!("{origen}:{destino}{}", if ro { ":ro" } else { "" }))
 }
 
 fn entrada_puerto(entrada: Elemento) -> Result<String, String> {
@@ -357,6 +359,7 @@ fn servicio(
         cpu_pct: 0,
         disco_mib: 0,
         politica: restart::Politica::No,
+        volumenes_ro: Vec::new(),
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -436,20 +439,14 @@ fn servicio(
             "volumes" => {
                 for entrada in campo.lista_mixta()? {
                     let entrada = entrada_volumen(entrada)?;
-                    let (clave, ruta) = entrada
-                        .split_once(':')
-                        .ok_or("volumes requiere NOMBRE:/ruta")?;
-                    // El montaje nombrado nativo es de lectura/escritura.
-                    // Nunca degradar :ro o un bind mount a un volumen RW.
-                    let ruta = ruta.strip_suffix(":rw").unwrap_or(ruta);
-                    if ruta.contains(['|', ':']) || ruta.trim() != ruta {
-                        return Err(format!("destino de volumen no admitido «{ruta}»"));
-                    }
+                    let (spec, ro) = crate::modo_volumen(&entrada)?;
+                    let (clave, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
                     let vol = volumenes
                         .iter()
                         .find(|v| v.clave == clave)
                         .ok_or_else(|| format!("volumen «{clave}» sin declarar en volumes"))?;
                     agregar_volumen(&mut s.volumenes, &format!("{}:{ruta}", vol.nombre))?;
+                    if ro { s.volumenes_ro.push(vol.nombre.clone()); }
                 }
             }
             "ports" => {
@@ -888,8 +885,11 @@ volumes:
         assert_eq!(p.volumenes[1].nombre, "volumen-existente");
         assert!(p.volumenes[1].externo);
         assert_eq!(p.servicios[0].volumenes[0].0, "volumen-datos");
+        let ro = parsear(&yaml.replace(":rw", ":ro"), "demo", None).unwrap();
+        assert_eq!(ro.servicios[0].volumenes_ro, ["volumen-datos"]);
+        assert!(p.servicios[0].volumenes_ro.is_empty());
         for (de, a) in [
-            (":rw", ":ro"), ("datos:/datos", "./datos:/datos"),
+            ("datos:/datos", "./datos:/datos"),
             ("driver: local", "driver: nfs"),
             ("name: volumen-existente", "name: ../otro"),
             ("name: volumen-existente", "name: volumen-datos"),
@@ -929,6 +929,8 @@ volumes:
             (String::from("demo-datos"), String::from("/datos")),
             (String::from("demo-extra"), String::from("/extra")),
         ]);
+        let ro = parsear(&yaml.replace("read_only: false", "read_only: true"), "demo", None).unwrap();
+        assert_eq!(ro.servicios[0].volumenes_ro, ["demo-datos"]);
         let sin_sangria = yaml.replace("      - ", "    - ")
             .replace("        ", "      ");
         assert!(parsear(&sin_sangria, "demo", None).is_ok());
@@ -937,7 +939,7 @@ volumes:
             ("source: datos", "source: ../datos"),
             ("target: /datos", "target: /datos:rw"),
             ("target: /datos", "target: /extra/sub"),
-            ("read_only: false", "read_only: true"),
+            ("read_only: false", "read_only: maybe"),
             ("read_only: false", "volume:\n          nocopy: true"),
             ("published: \"8080\"", "published: \"8080-8081\""),
             ("published: \"8080\"", "published: 8443"),
