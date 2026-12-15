@@ -108,14 +108,10 @@ fn clave_recurso(elemento: &ElementoPropio, campo: &str) -> Result<String, Strin
         Ok(format!("{host}:{cont}/{proto}"))
     } else {
         let s = super::entrada_volumen(elemento)?;
-        let (origen, ruta) = s.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
-        crate::nombre_valido(origen)?;
-        let ruta = ruta.strip_suffix(":rw").unwrap_or(ruta);
+        let (spec, _) = crate::modo_volumen(&s)?;
+        let (_, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
         // Validate every mount, even one replaced by an overlay.
-        crate::agregar_volumen(&mut Vec::new(), &format!("{origen}:{ruta}"))?;
-        if ruta.contains([':', '|']) || ruta.trim() != ruta {
-            return Err("destino de volumen no admitido".into());
-        }
+        crate::agregar_volumen(&mut Vec::new(), spec)?;
         Ok(ruta.into())
     }
 }
@@ -278,7 +274,9 @@ mod tests {
         assert_eq!(s.volumenes[1].0, "demo-extra");
         let bad = overlay.replace("published: '8080'", "published: '8080'\n        host_ip: 127.0.0.1");
         assert!(parsear_archivos(&[base, &bad], "demo", None, "", "").is_err());
-        let bad = base.replace("datos:/data", "datos:/data:ro");
+        let ro = base.replace("datos:/data", "datos:/data:ro");
+        assert!(parsear_archivos(&[&ro, overlay], "demo", None, "", "").is_ok());
+        let bad = base.replace("datos:/data", "datos:/data:shared");
         assert!(parsear_archivos(&[&bad, overlay], "demo", None, "", "").is_err());
         let bad = overlay.replace("'8443:443'", "'8080:81'");
         assert!(parsear_archivos(&[base, &bad], "demo", None, "", "").is_err());
