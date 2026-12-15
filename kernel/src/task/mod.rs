@@ -1037,53 +1037,54 @@ pub fn senal_a(pid: u64, sig: u64) {
     signal_one(&mut procs, pid, sig as u8);
 }
 
+/// Authorize a live target using kernel identities, never a caller-supplied
+/// UID or namespace. Unprivileged host tasks retain self/thread/child control;
+/// arbitrary host process control requires ProcessAdmin. Containers retain
+/// their existing namespace-local process-group semantics.
+fn may_signal(caller: &Process, target: &Process) -> bool {
+    if caller.credentials.allows(caller.contenedor, Capability::ProcessAdmin) {
+        return true;
+    }
+    if caller.contenedor != target.contenedor { return false; }
+    if caller.contenedor != 0 { return caller.credentials.uid() == target.credentials.uid(); }
+    caller.pid == target.pid
+        || (target.parent == caller.pid && caller.credentials.uid() == target.credentials.uid())
+        || caller.space.as_ref().zip(target.space.as_ref()).is_some_and(|(a,b)| a.id() == b.id())
+}
+
 pub fn kill_target(pid: i64, sig: u64) -> Result<u32, i64> {
-    let Some(sig) = valid_signal(sig) else {
-        return Err(-soso_abi::EINVAL);
-    };
+    let Some(sig) = valid_signal(sig) else { return Err(-soso_abi::EINVAL); };
     let me = current_pid();
     let mut procs = PROCS.lock();
-    let (mi_cont, mi_pgid) = procs
-        .iter()
-        .find(|p| p.pid == me)
-        .map(|p| (p.contenedor, p.pgid))
-        .unwrap_or((0, 0));
-
-    let n = if pid > 0 {
-        match pid_real_de_vista(&procs, mi_cont, pid as u64) {
-            Some(real) => {
-                // Fuera del contenedor del llamante no hay pid: ESRCH.
-                let dentro = mi_cont == 0
-                    || procs.iter().any(|p| p.pid == real && p.contenedor == mi_cont);
-                if dentro {
-                    u32::from(signal_one(&mut procs, real, sig))
-                } else {
-                    0
-                }
-            }
-            None => 0,
-        }
+    let caller = procs.iter().find(|p| p.pid == me).ok_or(-soso_abi::ESRCH)?;
+    let cont = caller.contenedor;
+    let (single, group) = if pid > 0 {
+        (Some(pid_real_de_vista(&procs, cont, pid as u64).ok_or(-soso_abi::ESRCH)?), None)
     } else if pid == 0 {
-        signal_pgid_scoped(&mut procs, mi_pgid, sig, mi_cont)
+        (None, Some(caller.pgid))
     } else {
-        // -pgid de vista: un pgid de fuera del contenedor no alcanza a nadie
-        // (y el propio sí: es lo que usa `socker parar`).
-        let pgid_vista = pid.unsigned_abs();
-        let pgid_real = if mi_cont == 0 {
-            Some(pgid_vista)
-        } else {
-            pid_real_de_vista(&procs, mi_cont, pgid_vista)
-        };
-        match pgid_real {
-            Some(r) => signal_pgid_scoped(&mut procs, r, sig, mi_cont),
-            None => 0,
-        }
+        (None, Some(pid_real_de_vista(&procs, cont, pid.unsigned_abs()).ok_or(-soso_abi::ESRCH)?))
     };
-    if n == 0 {
-        Err(-soso_abi::ESRCH)
-    } else {
-        Ok(n)
+    let mut denied = false;
+    let mut targets = Vec::new();
+    for target in &*procs {
+        if (cont != 0 && target.contenedor != cont) || matches!(target.state, State::Zombie(_)) {
+            continue;
+        }
+        if single != Some(target.pid) && group != Some(target.pgid) { continue; }
+        if may_signal(caller, target) {
+            targets.push(target.pid);
+        } else {
+            denied = true;
+        }
     }
+    let mut n = 0u32;
+    for target in targets {
+        if signal_one(&mut procs, target, sig) { n += 1; }
+    }
+    if n != 0 { Ok(n) }
+    else if denied { Err(-soso_abi::EPERM) }
+    else { Err(-soso_abi::ESRCH) }
 }
 
 pub fn setpgid(pid: u64, pgid: u64) -> Result<(), i64> {
