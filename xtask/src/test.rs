@@ -3735,9 +3735,9 @@ exit
 fn ssh_socker_seguridad_syscalls(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-syscalls
-socker crear sec-syscalls
+socker create --name sec-syscalls --red compartida soso-minimal socker-prueba seguridad-syscalls
 cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
-socker run sec-syscalls -- socker-prueba seguridad-syscalls
+socker start -a sec-syscalls
 socker rm --forzar sec-syscalls
 echo SEC_HOST_VIVO
 exit
@@ -3754,9 +3754,9 @@ exit
 fn ssh_socker_seguridad_raiz(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-raiz
-socker crear sec-raiz
+socker create --name sec-raiz --red compartida soso-minimal socker-prueba seguridad-raiz
 cp /bin/socker-prueba /var/contenedores/sec-raiz/rootfs/bin/socker-prueba
-socker run sec-raiz -- socker-prueba seguridad-raiz
+socker start -a sec-raiz
 cat /var/contenedores/sec-raiz/rootfs/models/sec-local && echo SEC_LOCAL_VISIBLE
 cat /models/sec-local || echo SEC_GLOBAL_INTACTO
 socker rm --forzar sec-raiz
@@ -3774,9 +3774,9 @@ exit
 fn ssh_socker_seguridad_enlaces(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-enlaces
-socker crear sec-enlaces
+socker create --name sec-enlaces --red compartida soso-minimal socker-prueba seguridad-enlaces
 cp /bin/socker-prueba /var/contenedores/sec-enlaces/rootfs/bin/socker-prueba
-socker run sec-enlaces -- socker-prueba seguridad-enlaces
+socker start -a sec-enlaces
 cat /var/contenedores/sec-enlaces/rootfs/etc/socker && echo SEC_ANCLA_INTACTA
 socker rm --forzar sec-enlaces
 exit
@@ -3793,9 +3793,9 @@ exit
 fn ssh_socker_seguridad_procesos(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-procesos
-socker crear sec-procesos
+socker create --name sec-procesos --red compartida soso-minimal socker-prueba seguridad-procesos
 cp /bin/socker-prueba /var/contenedores/sec-procesos/rootfs/bin/socker-prueba
-socker run sec-procesos -- socker-prueba seguridad-procesos
+socker start -a sec-procesos
 socker rm --forzar sec-procesos
 echo SEC_PROC_HOST
 exit
@@ -3810,9 +3810,9 @@ exit
 fn ssh_socker_seguridad_shm(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-shm
-socker crear --mem 24 sec-shm
+socker create --name sec-shm --red compartida --mem 24 soso-minimal socker-prueba seguridad-shm
 cp /bin/socker-prueba /var/contenedores/sec-shm/rootfs/bin/socker-prueba
-socker run sec-shm -- socker-prueba seguridad-shm
+socker start -a sec-shm
 socker rm --forzar sec-shm
 echo SEC_SHM_HOST
 exit
@@ -3828,13 +3828,13 @@ fn ssh_socker_seguridad_red(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-red-a
 socker rm --forzar sec-red-b
-socker crear sec-red-a
-socker crear sec-red-b
+socker create --name sec-red-a --ip 10.0.2.16 soso-minimal socker-prueba espera 60
+socker create --name sec-red-b --ip 10.0.2.17 soso-minimal socker-prueba seguridad-red 10.0.2.16
 cp /bin/socker-prueba /var/contenedores/sec-red-a/rootfs/bin/socker-prueba
 cp /bin/socker-prueba /var/contenedores/sec-red-b/rootfs/bin/socker-prueba
-socker run -d --ip 10.0.2.16 sec-red-a -- socker-prueba espera 60
+socker start sec-red-a
 socker-prueba espera 1
-socker run --ip 10.0.2.17 sec-red-b -- socker-prueba seguridad-red 10.0.2.16
+socker start -a sec-red-b
 socker rm --forzar sec-red-a
 socker rm --forzar sec-red-b
 echo SEC_RED_HOST
@@ -3850,9 +3850,9 @@ exit
 fn ssh_socker_seguridad_cuota(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-cuota
-socker crear --mem 24 sec-cuota
+socker create --name sec-cuota --red compartida --mem 24 soso-minimal socker-prueba seguridad-cuota
 cp /bin/socker-prueba /var/contenedores/sec-cuota/rootfs/bin/socker-prueba
-socker run sec-cuota -- socker-prueba seguridad-cuota
+socker start -a sec-cuota
 socker rm --forzar sec-cuota
 echo SEC_CUOTA_HOST
 exit
@@ -3867,9 +3867,9 @@ exit
 fn ssh_socker_seguridad_dispositivos(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar sec-dispositivos
-socker crear sec-dispositivos
+socker create --name sec-dispositivos --red compartida soso-minimal socker-prueba seguridad-dispositivos
 cp /bin/socker-prueba /var/contenedores/sec-dispositivos/rootfs/bin/socker-prueba
-socker run sec-dispositivos -- socker-prueba seguridad-dispositivos
+socker start -a sec-dispositivos
 socker rm --forzar sec-dispositivos
 echo SEC_DEV_HOST
 exit
@@ -3979,10 +3979,10 @@ exit
 fn ssh_socker_vista(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar vista
-socker crear vista
+socker create --name vista --red compartida soso-minimal socker-prueba vista $HOSTPID$
 cp /bin/socker-prueba /var/contenedores/vista/rootfs/bin/socker-prueba
 ps
-socker run vista -- socker-prueba vista $$HOSTPID$$
+socker start -a vista
 exit
 ";
     // El $$HOSTPID$$ se sustituye por el pid de la shell en el guest: se
@@ -4017,9 +4017,9 @@ exit
 fn ssh_socker_tope(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar tope
-socker crear tope
+socker create --name tope --red compartida --mem 24 soso-minimal socker-prueba mem
 cp /bin/socker-prueba /var/contenedores/tope/rootfs/bin/socker-prueba
-socker run --mem 24 tope -- socker-prueba mem
+socker start -a tope
 echo SISTEMA_VIVO
 socker ls
 socker rm tope && echo TOPE_BORRADO
@@ -4042,12 +4042,12 @@ fn ssh_socker_cpu(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar libre
 socker rm --forzar lento
-socker crear libre
-socker crear lento
+socker create --name libre --red compartida soso-minimal socker-prueba cpu 4000
+socker create --name lento --red compartida --cpu 25 soso-minimal socker-prueba cpu 4000
 cp /bin/socker-prueba /var/contenedores/libre/rootfs/bin/socker-prueba
 cp /bin/socker-prueba /var/contenedores/lento/rootfs/bin/socker-prueba
-socker run -d libre -- socker-prueba cpu 4000
-socker run --cpu 25 -d lento -- socker-prueba cpu 4000
+socker start libre
+socker start lento
 socker-prueba espera 8
 socker logs libre
 socker logs lento
@@ -4082,9 +4082,9 @@ exit
 fn ssh_socker_parar(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar grupo
-socker crear grupo
+socker create --name grupo --red compartida soso-minimal socker-prueba nieto
 cp /bin/socker-prueba /var/contenedores/grupo/rootfs/bin/socker-prueba
-socker run -d grupo -- socker-prueba nieto
+socker start grupo
 socker-prueba espera 1
 socker ps grupo
 socker parar grupo
@@ -4128,11 +4128,11 @@ cp /bin/socker-prueba /tmp/img-base/bin/socker-prueba
 echo desde-la-capa > /tmp/img-base/base.txt
 echo borrable-original > /tmp/img-base/borrable.txt
 socker imagen instalar /tmp/img-base
-socker run --imagen img-base capuno -- socker-prueba capas
+socker run --name capuno --red compartida img-base socker-prueba capas
 cat /tmp/img-base/base.txt
 cat /tmp/img-base/borrable.txt
-socker run --imagen img-base capdos -- cat /base.txt
-socker run capdos -- cat /base.txt || echo SEGUNDO_SIN_BASE_SIN_CAPA
+socker run --name capdos --red compartida img-base cat /base.txt
+socker start -a capdos || echo SEGUNDO_SIN_BASE_SIN_CAPA
 ls /var/contenedores/capuno/rootfs/bin/sosh || echo SIN_SOSH_EN_ESCRITURA
 find /var/contenedores/capuno/rootfs
 socker rm --forzar capuno
@@ -4311,10 +4311,10 @@ fn ssh_socker_compose(key: &Path, ssh_port: u16) -> Result<(), String> {
         key,
         ssh_port,
         r#"socker volumen crear prueba11
-socker run --volumen prueba11:/datos uno11 -- sosh -c 'echo persistente11 > /datos/marca'
+socker run --name uno11 --red compartida -v prueba11:/datos soso-minimal sosh -c 'echo persistente11 > /datos/marca'
 socker volumen borrar prueba11
 socker rm uno11
-socker run --volumen prueba11:/nuevo dos11 -- cat /nuevo/marca
+socker run --name dos11 --red compartida -v prueba11:/nuevo soso-minimal cat /nuevo/marca
 socker rm dos11
 socker volumen borrar prueba11
 cd /share/socker
@@ -4326,10 +4326,10 @@ socker-prueba espera 1
 socker compose ps
 socker exec demo-servidor socker-prueba identidad
 socker compose down
-socker run --volumen demo-datos:/datos lector12 -- cat /datos/direcciones
+socker run --name lector12 --red compartida -v demo-datos:/datos soso-minimal cat /datos/direcciones
 socker rm lector12
 socker volumen borrar demo-datos
-socker crear demo-servidor
+socker create --name demo-servidor soso-minimal
 socker compose down
 socker rm demo-servidor
 echo FIN_C12
@@ -4376,17 +4376,21 @@ echo 'COPY payload /app/payload' >> /tmp/sf-context/Sockerfile
 echo 'RUN echo run-ok > env.txt' >> /tmp/sf-context/Sockerfile
 echo 'CMD cat payload' >> /tmp/sf-context/Sockerfile
 socker build -t sf-smoke /tmp/sf-context
-socker run --imagen sf-smoke sf-container
-socker run sf-container -- cat env.txt
-socker run sf-container -- socker-prueba env GREETING
+socker run --name sf-container --red compartida sf-smoke
+socker run --name sf-smoke-file --red compartida sf-smoke cat env.txt
+socker run --name sf-smoke-env --red compartida sf-smoke socker-prueba env GREETING
 echo 'FROM sf-smoke' > /tmp/sf-context/Derived
 echo 'RUN echo derived-ok >> env.txt' >> /tmp/sf-context/Derived
 socker build -f Derived -t sf-derived /tmp/sf-context
-socker run --imagen sf-derived sf-derived-container
-socker run sf-derived-container -- cat env.txt
-socker run sf-derived-container -- socker-prueba env GREETING
+socker run --name sf-derived-container --red compartida sf-derived
+socker run --name sf-derived-file --red compartida sf-derived cat env.txt
+socker run --name sf-derived-env --red compartida sf-derived socker-prueba env GREETING
 socker rm --forzar sf-container
 socker rm --forzar sf-derived-container
+socker rm --forzar sf-smoke-file
+socker rm --forzar sf-smoke-env
+socker rm --forzar sf-derived-file
+socker rm --forzar sf-derived-env
 rm -r /var/imagenes/sf-smoke
 rm -r /var/imagenes/sf-derived
 rm -r /tmp/sf-context
@@ -4417,7 +4421,7 @@ exit
 fn ssh_socker_logs(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar emisor
-socker run -d emisor -- socker-prueba emite
+socker run -d --name emisor --red compartida soso-minimal socker-prueba emite
 socker logs -f emisor
  echo LOGS_FIN
 socker rm --forzar emisor
@@ -4782,9 +4786,9 @@ exit
 fn ssh_socker_disco(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar discouno
-socker crear --base vacia discouno
+socker create --name discouno --red compartida --disco 1 scratch socker-prueba disco
 cp /bin/socker-prueba /var/contenedores/discouno/rootfs/bin/socker-prueba
-socker run --disco 1 discouno -- socker-prueba disco
+socker start -a discouno
 stat /var/contenedores/discouno/rootfs/relleno
 socker rm --forzar discouno
 echo DISCO_PASO_OK
