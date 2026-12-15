@@ -12,8 +12,28 @@ fn leer_texto(s: &Servicio, clave: &str) -> Option<String> {
     String::from_utf8(leer(&archivo(s, clave))?).ok()
 }
 
+pub(super) fn guardar_deseo(s: &Servicio, deseo: Deseo) -> Result<(), String> {
+    let ruta = archivo(s, "deseo-reinicio");
+    let temporal = format!("{ruta}.{}", sys::getpid());
+    let resultado = (|| {
+        escribir(&temporal, deseo.texto().as_bytes())?;
+        if sys::rename(&temporal, &ruta) < 0 {
+            return Err("no se pudo publicar el estado de reinicio".into());
+        }
+        Ok(())
+    })();
+    if resultado.is_err() { let _ = sys::unlink(&temporal); }
+    resultado
+}
+
+fn deseo(s: &Servicio) -> Result<Deseo, String> {
+    let texto = leer_texto(s, "deseo-reinicio").ok_or("falta estado de reinicio")?;
+    Deseo::parse(&texto)
+}
+
 fn vigente(s: &Servicio) -> bool {
     leer_texto(s, "vigilar").and_then(|v| v.parse().ok()) == Some(sys::getpid())
+        && deseo(s) == Ok(Deseo::EnMarcha)
 }
 
 fn vigilante(s: &Servicio) -> Option<i64> {
@@ -210,7 +230,7 @@ impl Aplicacion<'_> {
                         proxima = sys::uptime_ms() + h.intervalo as i64;
                     }
                 }
-            } else if reintentos.decidir(s.politica, Deseo::EnMarcha, salida) != Decision::Reintentar {
+            } else if reintentos.decidir(s.politica, deseo(s)?, salida) != Decision::Reintentar {
                 // In particular, never infer a failed exit from a missing PID.
                 return Ok(());
             } else if ahora >= reintento {
