@@ -2530,7 +2530,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 .arg("soso@localhost:/tmp/");
             cliente_ssh(c,"scp Alpine rootfs",Duration::from_secs(300))?;
             let alpine=ssh_guion(key,ssh_port,
-                "socker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --base vacia --imagen alpine-l12 l12-echo -- /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --base vacia --imagen alpine-l12 l12-release -- /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --base vacia --imagen alpine-l12 l12-shell -- /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --forzar l12-echo\nsocker rm --forzar l12-release\nsocker rm --forzar l12-shell\nexit\n",
+                "socker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nsocker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --name l12-echo alpine-l12 /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --name l12-release alpine-l12 /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --name l12-shell alpine-l12 /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nexit\n",
                 Duration::from_secs(300))?;
             for marker in ["L12_INSTALL_OK","L12_ALPINE_OK","L12_ECHO_EXIT_OK","L12_RELEASE_OK",
                            "L12_SHELL_OK","L12_SHELL_EXIT_OK"]{
@@ -2647,8 +2647,8 @@ echo UPPER > /var/imagenes/l6-layer/tmp/l6-upper
 /tmp/pie-linux-symlink-seed && echo SYMLINK_SEED_PASS
 cp /tmp/pie-linux-symlink-layer /var/imagenes/l6-layer/bin/layer-test
 cp /tmp/pie-linux-symlink-sibling /var/imagenes/l6-layer/bin/sibling-test
-socker run --base vacia --imagen l6-layer l6-overlay -- /bin/layer-test && echo SYMLINK_LAYER_PASS
-socker run --base vacia --imagen l6-layer l6-sibling -- /bin/sibling-test && echo SYMLINK_SIBLING_PASS
+socker run --name l6-overlay l6-layer /bin/layer-test && echo SYMLINK_LAYER_PASS
+socker run --name l6-sibling l6-layer /bin/sibling-test && echo SYMLINK_SIBLING_PASS
 socker rm --forzar l6-overlay
 socker rm --forzar l6-sibling
 rm -r /var/imagenes/l6-layer
@@ -2666,9 +2666,9 @@ echo '62696e2f616c696173 2f62696e2f7265616c' >> /tmp/l6-oci/socker-links.txt
 echo '62696e2f64616e676c696e67 2f6d697373696e67' >> /tmp/l6-oci/socker-links.txt
 echo '62696e2f72656c6174697665 7265616c' >> /tmp/l6-oci/socker-links.txt
 socker imagen instalar /tmp/l6-oci && echo OCI_LINK_INSTALL_PASS
-socker run --base vacia --imagen l6-oci l6-oci-guest -- /bin/alias && echo OCI_LINK_EXEC_PASS
-socker run --base vacia --imagen l6-oci l6-oci-rel -- /bin/relative && echo OCI_REL_LINK_EXEC_PASS
-socker run --base vacia --imagen l6-oci l6-oci-broken -- /bin/dangling || echo OCI_DANGLING_REJECT
+socker run --name l6-oci-guest l6-oci /bin/alias && echo OCI_LINK_EXEC_PASS
+socker run --name l6-oci-rel l6-oci /bin/relative && echo OCI_REL_LINK_EXEC_PASS
+socker run --name l6-oci-broken l6-oci /bin/dangling || echo OCI_DANGLING_REJECT
 socker rm --forzar l6-oci-guest
 socker rm --forzar l6-oci-rel
 socker rm --forzar l6-oci-broken
@@ -2680,7 +2680,7 @@ cp /tmp/pie-linux-symlink-oci-hardlink /tmp/l6-oci-hard/rootfs/bin/test
 echo 'SOCKER-HARDLINKS v1' > /tmp/l6-oci-hard/socker-hardlinks.txt
 echo '62696e2f68617264 62696e2f7265616c' >> /tmp/l6-oci-hard/socker-hardlinks.txt
 socker imagen instalar /tmp/l6-oci-hard && echo OCI_HARDLINK_INSTALL_PASS
-socker run --base vacia --imagen l6-oci-hard l6-oci-hard-guest -- /bin/test && echo OCI_HARDLINK_EXEC_PASS
+socker run --name l6-oci-hard-guest l6-oci-hard /bin/test && echo OCI_HARDLINK_EXEC_PASS
 socker rm --forzar l6-oci-hard-guest
 mkdir /tmp/l6-oci-bad-hard
 mkdir /tmp/l6-oci-bad-hard/rootfs
