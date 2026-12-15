@@ -135,19 +135,23 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
 
 /// Read only the explicitly requested service environment file with the
 /// caller's filesystem permissions. No host paths are mounted in containers.
-fn leer_env_file(dir: &str, archivo: &str) -> Result<String, String> {
+fn leer_env_file(dir: &str, archivo: &str) -> Result<Option<String>, String> {
     let ruta = if archivo.starts_with('/') {
         ruta_absoluta(archivo)?
     } else {
         ruta_absoluta(&format!("{dir}/{archivo}"))?
     };
     let mut st = abi::Stat::default();
-    if sys::stat(&ruta, &mut st) < 0 || st.file_type != abi::FT_FILE {
+    let rc = sys::stat(&ruta, &mut st);
+    if rc == -abi::ENOENT {
+        return Ok(None);
+    }
+    if rc < 0 || st.file_type != abi::FT_FILE {
         return Err(format!("env_file: no se pudo leer un archivo regular en {ruta}"));
     }
     let bytes = leer_limitado(&ruta, 1024 * 1024)
         .ok_or_else(|| format!("env_file: no se pudo leer {ruta} o supera 1 MiB"))?;
-    String::from_utf8(bytes).map_err(|_| format!("env_file: {ruta} no es UTF-8"))
+    String::from_utf8(bytes).map(Some).map_err(|_| format!("env_file: {ruta} no es UTF-8"))
 }
 
 /// Busca primero en el directorio actual y luego en cada padre.
