@@ -2829,8 +2829,21 @@ fn suite() -> u8 {
             check!(sys::esperar(&mut events, 1000) == Ok(1)
                 && events[0] & abi::ESPERAR_LISTO != 0
                 && events[1] & abi::ESPERAR_LISTO == 0, "listener readable, not writable");
-            let s = sys::tcp_try_accept(l);
-            check!(s >= 0, "nonblocking accept queued child");
+            // Readiness is a snapshot, not a reservation of the NET lock.
+            // Another CPU can hold it before try_accept, yielding EAGAIN
+            // even though the pending child has not been consumed.
+            // Retry only EAGAIN, with a bounded deadline; never use blocking
+            // accept here or silently skip a queued child.
+            let started = sys::uptime_ms();
+            let s = loop {
+                let rc = sys::tcp_try_accept(l);
+                if rc != -abi::EAGAIN || sys::uptime_ms() - started >= 1_000 {
+                    break rc;
+                }
+                let _ = sys::sleep_ms(1);
+            };
+            check!(s >= 0, "nonblocking accept queued child (rc={s}, {} ms)",
+                sys::uptime_ms() - started);
             let _ = sys::close(s as u64);
         }
         check!(sys::esperar(&mut events, 0) == Ok(0), "drained listener not ready");
