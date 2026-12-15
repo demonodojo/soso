@@ -1305,6 +1305,23 @@ fn seguridad_cuota() -> u8 {
         println!("SEC_CUOTA_FALLO pid={pid}");
         return 1;
     }
+    // A huge offset or length must not trigger an uncharged kernel allocation.
+    let fd = sys::open("/tmp/sec-buffer-bound", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let data = b"ok";
+    if sys::write_all(fd, data).is_err() { return 1; }
+    let huge = 1u64 << 40;
+    if sys::raw4(abi::SYS_FTRUNCATE, fd, huge, 0, 0) != -abi::ENOMEM
+        || sys::raw4(abi::SYS_PWRITE, fd, data.as_ptr() as u64, 2, huge) != -abi::ENOMEM
+        || sys::raw4(abi::SYS_SEEK, fd, huge, abi::SEEK_SET, 0) != huge as i64 {
+        println!("SEC_BUFFER_LIMIT_FAILED"); return 1;
+    }
+    let mut bytes = [0u8; 2];
+    if sys::read(fd, &mut bytes) != 0
+        || sys::raw4(abi::SYS_SEEK, fd, 0, abi::SEEK_SET, 0) != 0
+        || sys::read(fd, &mut bytes) != 2 || &bytes != data
+        || sys::close(fd) < 0 { return 1; }
     println!("SEC_CUOTA_OK");
     0
 }
