@@ -320,6 +320,9 @@ fn servicio(
                     let (clave, ruta) = entrada
                         .split_once(':')
                         .ok_or("volumes requiere NOMBRE:/ruta")?;
+                    // El montaje nombrado nativo es de lectura/escritura.
+                    // Nunca degradar :ro o un bind mount a un volumen RW.
+                    let ruta = ruta.strip_suffix(":rw").unwrap_or(ruta);
                     if ruta.contains(['|', ':']) || ruta.trim() != ruta {
                         return Err(format!("destino de volumen no admitido «{ruta}»"));
                     }
@@ -505,20 +508,29 @@ pub fn parsear_con_entorno(
     for v in declaraciones {
         nombre_valido(v.clave)?;
         let mut externo = false;
+        let mut nombre_real = None;
+        let mut driver = None;
         for campo in v.mapa()? {
-            if campo.clave != "external" {
-                return Err(campo.desconocido());
+            match campo.clave {
+                "external" => externo = campo.texto()?.parse()
+                    .map_err(|_| "external requiere true o false")?,
+                "name" => nombre_real = Some(campo.texto()?),
+                "driver" => driver = Some(campo.texto()?),
+                _ => return Err(campo.desconocido()),
             }
-            externo = campo
-                .texto()?
-                .parse()
-                .map_err(|_| "external requiere true o false")?;
         }
-        let real = if externo {
-            v.clave.into()
-        } else {
-            format!("{nombre}-{}", v.clave)
-        };
+        if let Some(d) = driver {
+            if externo || d != "local" {
+                return Err("driver sólo admite local en volúmenes gestionados".into());
+            }
+        }
+        let real = nombre_real.unwrap_or_else(|| {
+            if externo {
+                v.clave.into()
+            } else {
+                format!("{nombre}-{}", v.clave)
+            }
+        });
         nombre_valido(&real)?;
         if volumenes.iter().any(|v: &Volumen| v.nombre == real) {
             return Err(format!("volumen duplicado «{real}»"));
@@ -548,6 +560,39 @@ pub fn parsear_con_entorno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volumen_compose_nombre_externo_y_rw() {
+        let yaml = r#"services:
+  app:
+    image: minima
+    volumes:
+      - datos:/datos:rw
+      - compartido:/externo
+volumes:
+  datos:
+    name: volumen-datos
+    driver: local
+  compartido:
+    external: true
+    name: volumen-existente
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!(p.volumenes[0].nombre, "volumen-datos");
+        assert!(!p.volumenes[0].externo);
+        assert_eq!(p.volumenes[1].nombre, "volumen-existente");
+        assert!(p.volumenes[1].externo);
+        assert_eq!(p.servicios[0].volumenes[0].0, "volumen-datos");
+        for (de, a) in [
+            (":rw", ":ro"), ("datos:/datos", "./datos:/datos"),
+            ("driver: local", "driver: nfs"),
+            ("name: volumen-existente", "name: ../otro"),
+            ("name: volumen-existente", "name: volumen-datos"),
+            ("external: true", "external: true\n    driver: local"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
+        }
+    }
 
     #[test]
     fn limites_estandar_compose_sin_redondeos() {
