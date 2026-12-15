@@ -91,6 +91,8 @@ fn uso() {
         se entra por --publicar HOST:CONT (TCP) o --publicar-udp HOST:CONT;
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
+        run --name NOMBRE IMAGEN [programa args...] crea siempre un contenedor nuevo
+        desde una imagen local (nombre simple); no reutiliza un nombre existente.
         Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
@@ -321,8 +323,12 @@ fn crear_topes(
         }
     }
     let dir = core_::dir(nombre);
-    if existe(&dir) {
-        return Err(format!("ya existe «{nombre}»"));
+    // Reclamar el directorio con mkdir exclusivo, no stat + mkdir_p:
+    // dos run concurrentes con el mismo nombre no deben compartir raíz.
+    mkdir_p(core_::DIR_CONTENEDORES)?;
+    let claim = sys::mkdir(&dir);
+    if claim < 0 {
+        return Err(format!("crear «{nombre}»: {}", errno_str(claim)));
     }
     let r = (|| {
         let raiz = core_::raiz(nombre);
@@ -383,10 +389,15 @@ struct Opciones<'a> {
     /// `logs -f`: seguir la salida en vivo hasta que el contenedor pare.
     seguir: bool,
     nombre: Option<&'a str>,
+    nombre_docker: Option<&'a str>,
     programa: Vec<&'a str>,
 }
 
 fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
+    opciones_impl(args, false)
+}
+
+fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>, String> {
     let mut o = Opciones {
         base: None,
         imagen: Vec::new(),
@@ -404,6 +415,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         forzar: false,
         seguir: false,
         nombre: None,
+        nombre_docker: None,
         programa: Vec::new(),
     };
     let mut i = 0;
@@ -428,6 +440,14 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                 "-f" | "--seguir" | "--follow" => {
                     o.forzar = true;
                     o.seguir = true;
+                }
+                "--name" if run_docker => {
+                    if o.nombre_docker.is_some() {
+                        return Err("--name repetido".into());
+                    }
+                    let name = valor()?;
+                    core_::nombre_valido(name)?;
+                    o.nombre_docker = Some(name);
                 }
                 "--base" => {
                     let v = valor()?;
@@ -984,9 +1004,25 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
 }
 
 fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>) -> Result<u8, String> {
-    let o = opciones(args)?;
-    let nombre = nombre_de(&o)?;
-    let mut m = if existe(&core_::dir(nombre)) {
+    let mut o = opciones_impl(args, servicio.is_none())?;
+    let nuevo = o.nombre_docker.is_some();
+    let nombre = if let Some(nombre) = o.nombre_docker {
+        let imagen = nombre_de(&o)?;
+        // Primer tramo Docker: imágenes locales con nombre simple.
+        // No interpretar rutas del host, ni mezclar las dos gramáticas.
+        core_::nombre_valido(imagen)?;
+        if o.base.is_some() || !o.imagen.is_empty() {
+            return Err("--name IMAGE no se mezcla con --base ni --imagen".into());
+        }
+        o.imagen.push(normalizar_imagen(imagen)?);
+        if o.red.is_none() && o.ip.is_none() {
+            o.red = Some(Red::Propia);
+        }
+        nombre
+    } else {
+        nombre_de(&o)?
+    };
+    let mut m = if !nuevo && existe(&core_::dir(nombre)) {
         if o.base.is_some() {
             let m = cargar(nombre)?;
             if Some(&m.base) != o.base.as_ref() {
