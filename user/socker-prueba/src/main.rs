@@ -1090,6 +1090,16 @@ fn seguridad_raiz() -> u8 {
         println!("SEC_RAIZ_FALLO presupuesto={rc}");
         return 1;
     }
+    // A byte-aligned ABI buffer is valid; reject its invalid nested pointer
+    // without misaligned typed access or creating a task.
+    let mut storage = [0u64; core::mem::size_of::<abi::SpawnIo>() / 8 + 1];
+    let ptr = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) };
+    let malformed = abi::SpawnIo { path_ptr: 1, path_len: 1, ..Default::default() };
+    unsafe { core::ptr::write_unaligned(ptr.cast::<abi::SpawnIo>(), malformed); }
+    let rc = sys::raw4(abi::SYS_SPAWN_IO, ptr as u64, 0, 0, 0);
+    if rc != -abi::EFAULT {
+        println!("SEC_RAIZ_FALLO abi_buffer={rc}"); return 1;
+    }
     // Ordinary descendants inherit the existing security identity.
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
@@ -1357,6 +1367,15 @@ fn seguridad_fuzz() -> u8 {
             return 1;
         }
     }
+    // Timed-out waits must not remain eligible for a later wake.
+    let words = [0u32; 32];
+    for word in &words {
+        let addr = word as *const u32 as u64;
+        if sys::raw4(abi::SYS_FUTEX, abi::FUTEX_WAIT, addr, 0, 1) != -abi::ETIMEDOUT
+            || sys::raw4(abi::SYS_FUTEX, abi::FUTEX_WAKE, addr, 0, 1) != 0 {
+            println!("SEC_FUTEX_TIMEOUT_FAILED"); return 1;
+        }
+    }
     println!("SEC_FUZZ_OK");
     0
 }
@@ -1406,6 +1425,8 @@ fn seguridad_integral_b(arg: Option<&String>) -> u8 {
 fn v12_read() -> u8 {
     let path = "/@v12/probe";
     if sys::open("/@v12/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/@v12/created", abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL) != -abi::EROFS
+        || sys::open(path, abi::O_RDWR) != -abi::EROFS
         || sys::open(path, abi::O_WRONLY) != -abi::EROFS
         || sys::open("/@v12/../probe", abi::O_RDONLY) >= 0 { return 1; }
     let fd = sys::open(path, abi::O_RDONLY);
@@ -1483,6 +1504,72 @@ fn v12_append() -> u8 {
     if fd < 0 { return 1; }
     let n = sys::read(fd as u64, &mut data);
     if sys::close(fd as u64) < 0 || n != 18 || &data[..18] != b"v12 probe appended" { return 1; }
+    // Exclusive create is admitted only by the explicit write fixture.
+    let create = append | abi::O_CREAT | abi::O_EXCL;
+    let existing = sys::open(path, create);
+    let private = sys::open("/@v12/private", create);
+    if existing != -abi::EEXIST || private != -abi::EEXIST {
+        println!("V12_CREATE_COLLISION_FAILED {existing} {private}"); return 1;
+    }
+    // Fill only the process FD table using legacy descriptors. The new
+    // file must not be published when the FD cannot be admitted.
+    // /etc/socker is a container-only marker, absent from the host fixture.
+    // build_user writes /etc/soso-release before mkfs_rootfs builds the image.
+    let legacy = sys::open("/etc/soso-release", abi::O_RDONLY);
+    if legacy < 0 { println!("V12_CREATE_LEGACY_OPEN_FAILED {legacy}"); return 1; }
+    let mut copies = alloc::vec::Vec::new();
+    loop {
+        let copy = sys::raw4(abi::SYS_DUP, legacy as u64, 0, 0, 0);
+        if copy == -abi::EMFILE { break; }
+        if copy < 0 || copies.len() >= 256 {
+            println!("V12_CREATE_DUP_FAILED {copy}"); return 1;
+        }
+        copies.push(copy as u64);
+    }
+    let exhausted = sys::open("/@v12/no-slot", create);
+    if exhausted != -abi::EMFILE {
+        println!("V12_CREATE_EXHAUSTION_FAILED {exhausted}"); return 1;
+    }
+    for copy in copies { if sys::close(copy) < 0 { return 1; } }
+    if sys::close(legacy as u64) < 0
+        || sys::open("/@v12/no-slot", abi::O_RDONLY) != -abi::ENOENT { return 1; }
+    let new = sys::open("/@v12/created", create);
+    if new < 0 { println!("V12_CREATE_FAILED {new}"); return 1; }
+    if sys::open("/@v12/created", create) != -abi::EEXIST
+        || sys::read(new as u64, &mut data) >= 0
+        || sys::write_all(new as u64, b"created").is_err()
+        || sys::close(new as u64) < 0 { return 1; }
+    let read = sys::open("/@v12/created", abi::O_RDONLY);
+    if read < 0 || sys::read(read as u64, &mut data) != 7
+        || &data[..7] != b"created" || sys::close(read as u64) < 0 { return 1; }
+    println!("V12_NATIVE_CREATE_OK");
+    // Positioned writes must not silently acquire append semantics.
+    let path = "/@v12/positioned";
+    let fd = sys::open(path, create);
+    if fd < 0 { return 1; }
+    let initial = b"abcdef";
+    if sys::write_all(fd as u64, initial).is_err()
+        || sys::raw4(abi::SYS_PWRITE, fd as u64, initial.as_ptr() as u64, 1, 0) >= 0
+        || sys::close(fd as u64) < 0 { return 1; }
+    if sys::open("/@v12/private", abi::O_RDWR) != -abi::EACCES { return 1; }
+    let fd = sys::open(path, abi::O_RDWR);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let patch = b"XY";
+    let pwrite = |offset| sys::raw4(abi::SYS_PWRITE, fd, patch.as_ptr() as u64, 2, offset);
+    if pwrite(2) != 2 || pwrite(7) >= 0
+        || sys::write_all(fd, b"Z").is_err()
+        || sys::read(fd, &mut data) != 5 || &data[..5] != b"bXYef"
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 4, 0, 0) != 0
+        || sys::raw4(abi::SYS_FSYNC, fd, 0, 0, 0) != 0
+        || sys::close(fd) < 0 { return 1; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 || sys::read(fd as u64, &mut data) != 4 || &data[..4] != b"ZbXY"
+        || sys::raw4(abi::SYS_PWRITE, fd as u64, patch.as_ptr() as u64, 2, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd as u64, 0, 0, 0) >= 0
+        || sys::close(fd as u64) < 0 { return 1; }
+    println!("V12_NATIVE_POSITIONED_OK");
     println!("V12_NATIVE_APPEND_OK");
     0
 }
@@ -1504,6 +1591,7 @@ fn v12_root() -> u8 {
     // No host capabilities, despite UID 0. No legacy root exists.
     if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0) != -abi::EPERM
         || sys::open("/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/probe", abi::O_RDWR) != -abi::EROFS
         || sys::open("/probe", abi::O_WRONLY | abi::O_APPEND) != -abi::EROFS { return 1; }
     let fd = sys::open("/probe", abi::O_RDONLY);
     if fd < 0 { return 1; }

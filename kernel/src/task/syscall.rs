@@ -1529,8 +1529,16 @@ fn sys_write_plazo(
         let (owner, credentials) = super::current_file_authority()?;
         let data = user_slice(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
-            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
-            Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            if lease.positioned() {
+                let next = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+                let n = lease.write_at(owner, credentials, *pos, &data, crate::time::wall_secs())?;
+                debug_assert_eq!(n, data.len());
+                *pos = next;
+                Ok(n as u64)
+            } else {
+                Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+            }
         });
     }
     // Escritura corta por encima del techo, igual que `sys_read`.
@@ -1965,10 +1973,36 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
 fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
     if super::v12_io::reserved(raw) {
         if let Some(path) = super::v12_io::path(raw) {
+            if flags == super::v12_io::EXCLUSIVE_CREATE {
+                let (owner, credentials) = super::current_file_authority()?;
+                // Reserve the process FD capacity before publishing the name.
+                // Keep the process identity and slot stable across the bounded
+                // transaction; same PROCS -> VOLUME order as v12 write/read.
+                return super::with_current(|p| {
+                    let space = p.space.as_ref().ok_or(-abi::ESRCH)?;
+                    if p.pid != owner.process || p.contenedor != owner.namespace
+                        || space.id() != owner.epoch || p.credentials != credentials {
+                        return Err(-abi::EACCES);
+                    }
+                    let slot = if let Some(i) = p.fds.iter().position(|f| f.is_none()) {
+                        i
+                    } else {
+                        if p.fds.len() >= MAX_FDS { return Err(-abi::EMFILE); }
+                        p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
+                        p.fds.len()
+                    };
+                    let lease = super::v12_io::create_exclusive(path, owner, credentials)?;
+                    let fd = Some(Fd::V12Read { lease, pos: 0 });
+                    if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
+                    Ok(slot as u64)
+                });
+            }
             let lease = super::v12_io::open(path, flags)?;
             return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
         }
     }
+    // This new access mode has not been implemented by the legacy VFS.
+    if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
     // Native Soso O_WRONLY historically creates a missing file on the
     // unlayered filesystem, even without O_CREAT (init, sosh, legacy tools).
     // Only the final component may be absent; layered creation policy is
@@ -2477,7 +2511,9 @@ fn sys_spawn_io(
         return Err(-abi::EPERM);
     }
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
-    let opts = unsafe { *(opts.as_ptr() as *const abi::SpawnIo) };
+    // user_slice returns bytes; its allocation does not promise SpawnIo alignment.
+    // SpawnIo consists entirely of integer fields, so every bit pattern is valid.
+    let opts = unsafe { core::ptr::read_unaligned(opts.as_ptr().cast::<abi::SpawnIo>()) };
     let path = user_str(opts.path_ptr, opts.path_len)?;
     let args = read_spawn_args(
         &path,
@@ -4210,15 +4246,13 @@ fn sys_dns_resolve(host_ptr: u64, host_len: u64, out_ptr: u64) -> Result<u64, i6
 }
 
 fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Result<u64, i64> {
-    let addr = user_slice(addr_ptr, core::mem::size_of::<abi::SockAddr>() as u64)?;
-    let remote = unsafe { *(addr.as_ptr() as *const abi::SockAddr) };
+    let remote = leer_sockaddr(addr_ptr)?;
     let slot = crate::net::tcp_connect(remote)?;
     let fd = super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))?;
     if crate::net::tcp_is_connected(slot) {
         return Ok(fd);
     }
     let plazo = socket_deadline(timeout_ms);
-    drop(addr);
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
@@ -4364,7 +4398,8 @@ fn sys_audio_open(fmt_ptr: u64) -> Result<u64, i64> {
         return Err(-abi::ENOTSUP);
     }
     let fmt = user_slice(fmt_ptr, core::mem::size_of::<abi::AudioFormat>() as u64)?;
-    let fmt = unsafe { *(fmt.as_ptr() as *const abi::AudioFormat) };
+    // The byte buffer need not satisfy AudioFormat's alignment.
+    let fmt = unsafe { core::ptr::read_unaligned(fmt.as_ptr().cast::<abi::AudioFormat>()) };
     crate::drivers::hda::open(fmt.sample_rate, fmt.channels, fmt.bits_per_sample)?;
     Ok(0)
 }
@@ -5245,6 +5280,14 @@ fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
 }
 
 fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            lease.truncate(owner, credentials, len, crate::time::wall_secs())?;
+            Ok(0)
+        });
+    }
     let cuota = cuota_actual();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
@@ -5277,6 +5320,14 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
 }
 
 fn sys_fsync(fd: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            lease.sync(owner, credentials)?;
+            Ok(0)
+        });
+    }
     let cuota = cuota_actual();
     with_fd(fd, |slot| {
         match slot {
@@ -5458,6 +5509,15 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
 }
 
 fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
+        let data = user_slice(buf, len.min(4096))?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            Ok(lease.write_at(owner, credentials, offset, &data, crate::time::wall_secs())? as u64)
+        });
+    }
     if len == 0 {
         return Ok(0);
     }
