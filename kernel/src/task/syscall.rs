@@ -1056,6 +1056,13 @@ fn cuota_actual() -> CuotaDisco {
     super::disco_actual()
 }
 
+/// Syscall entry points run outside PROCS. Wait for the authoritative quota
+/// snapshot instead of treating contention from another CPU as unlimited disk.
+/// Do not call from process teardown or any closure already holding PROCS.
+fn cuota_syscall() -> CuotaDisco {
+    super::with_current(|p| (p.disco_tope_bytes, p.raiz.clone()))
+}
+
 /// Cuota de disco C4: ¿cabe publicar `extra` bytes más en la raíz de la foto
 /// sin pasar su tope? Comparten esta puerta el volcado de caché
 /// (`WriteBuf`), el streaming y la conversión entre ambos: los tres acaban
@@ -1668,7 +1675,7 @@ fn sys_write_plazo(
     // La consola y la cuota C4 se leen fuera de with_fd (que ya tiene
     // tomado PROCS): la foto de la cuota no debe cogerse desde dentro.
     let console = super::with_current(|p| p.console);
-    let cuota = cuota_actual();
+    let cuota = cuota_syscall();
     let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::Virtual{kind,acc,..} if *kind<=2 && *acc!=0=>Ok(len),
@@ -2284,7 +2291,7 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
         }
         Ok::<_, i64>(cerrado)
     })?;
-    drop_fd(cerrado)?;
+    drop_fd_con(&cuota_syscall(), cerrado)?;
     Ok(0)
 }
 
@@ -4954,7 +4961,7 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
             .and_then(|ino| crate::vfs::stat_inode(ino).ok())
             .map(|st| st.size.get())
             .unwrap_or(0);
-        let cuota = cuota_actual();
+        let cuota = cuota_syscall();
         comprobar_cabe_disco(&cuota, size.saturating_sub(previo))?;
     }
     let mtime = crate::time::wall_secs();
@@ -5022,7 +5029,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     }
     // Cuota C4: el descriptor reemplazado se vuelca dentro del `with_current`
     // de abajo, así que la foto va antes.
-    let cuota = cuota_actual();
+    let cuota = cuota_syscall();
     super::with_current(|p| {
         let old = p
             .fds
@@ -5320,7 +5327,7 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
             Ok(0)
         });
     }
-    let cuota = cuota_actual();
+    let cuota = cuota_syscall();
     let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
@@ -5364,7 +5371,7 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
             Ok(0)
         });
     }
-    let cuota = cuota_actual();
+    let cuota = cuota_syscall();
     with_fd(fd, |slot| {
         match slot {
             Fd::WriteBuf { inode, .. } => {
@@ -5558,7 +5565,7 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
         return Ok(0);
     }
     let data = user_slice(buf, len)?;
-    let cuota = cuota_actual();
+    let cuota = cuota_syscall();
     let buffer_limit = file_buffer_limit();
     let end = offset.checked_add(len).ok_or(-abi::EINVAL)?;
     check_file_buffer(end, buffer_limit)?;
