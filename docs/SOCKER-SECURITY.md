@@ -145,3 +145,13 @@ reads and closes a private pipe in the shared descriptor table. The host
 requires all joins and completion markers and preserves per-matrix logs.
 This is a bounded concurrent regression, not exhaustive race detection or
 a guarantee that workers ran simultaneously on separate physical cores.
+
+## SEC25a — reproducible syscall boundary corpus
+
+The confined fuzz guest accepts a nonzero hexadecimal seed and reports it
+before execution and after all 128 cases. CI requires completion for three
+fixed seeds, with exact negative errno checks for bad pointers, invalid
+UTF-8, oversized paths and invalid stat copyout, plus a positive file-data
+control. Existing malformed ELF corpus and futex regressions remain active.
+This adds deterministic black-box boundary instrumentation, not compiler
+coverage, sanitizers or a coverage-guided kernel fuzzer.

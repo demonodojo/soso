@@ -39,6 +39,9 @@ fn main(args: &[String]) -> u8 {
     if cmd == "test" {
         return suite();
     }
+    if cmd == "tcp-backlog-server" {
+        return tcp_backlog_server();
+    }
     // Modos de hijo (el propio init se re-spawnea para las pruebas).
     if cmd == "hijo" {
         println!("hijo: hola, me voy con código 7");
@@ -149,6 +152,32 @@ fn main(args: &[String]) -> u8 {
     }
     println!("init: args desconocidos {args:?} (usa: test)");
     2
+}
+
+// The host opens all connections before releasing the guest over the same
+// SSH exec channel. No second SSH connection is needed while the TCP queue
+// is under pressure, and no filesystem markers survive a failed attempt.
+fn tcp_backlog_server() -> u8 {
+    let listener = sys::tcp_listen_with_backlog(7422, 128);
+    check!(listener >= 0, "NET5 external listen");
+    println!("NET5_READY");
+    let mut release = [0u8; 1];
+    let n = sys::read_timeout(0, &mut release, 90_000);
+    check!(n == 1 && release[0] == b'G', "NET5 release byte (rc={n})");
+    let mut seen = [false; 32];
+    for _ in 0..seen.len() {
+        let fd = sys::tcp_accept(listener as u64, 2000);
+        check!(fd >= 0, "NET5 accept queued external connection (rc={fd})");
+        let mut byte = [0u8; 1];
+        let n = sys::read_timeout(fd as u64, &mut byte, 2000);
+        check!(n == 1 && (byte[0] as usize) < seen.len() && !seen[byte[0] as usize], "NET5 unique early byte");
+        seen[byte[0] as usize] = true;
+        check!(sys::write_all(fd as u64, &byte).is_ok(), "NET5 echo queued data");
+        let _ = sys::close(fd as u64);
+    }
+    let _ = sys::close(listener as u64);
+    println!("NET5_EXTERNAL_OK");
+    0
 }
 
 fn argv_check(argv: &[String]) -> u8 {
@@ -2698,6 +2727,150 @@ fn suite() -> u8 {
             "listen duplicado da EADDRINUSE (rc={l2})"
         );
         let _ = sys::close(l1 as u64);
+    }
+
+    // NET1: multiple connects BEFORE accept, FIFO, saturation, reuse and close.
+    {
+        const PORT: u16 = 17421;
+        let listener = sys::tcp_listen(PORT);
+        check!(listener >= 0, "backlog listen (rc={listener})");
+        let listener = listener as u64;
+        let addr = sys::sock_addr(127, 0, 0, 1, PORT);
+        let mut clients = [0u64; 8];
+        for (i, client) in clients.iter_mut().enumerate() {
+            let fd = sys::tcp_connect(&addr, 5_000);
+            check!(fd >= 0, "backlog connect before accept {i} (rc={fd})");
+            *client = fd as u64;
+            check!(sys::write_all(*client, &[i as u8]).is_ok(), "backlog early data {i}");
+        }
+        let extra = sys::tcp_connect(&addr, 500);
+        check!(extra == -abi::EAGAIN, "backlog saturation (rc={extra})");
+        for (i, client) in clients.iter().copied().enumerate() {
+            let server = sys::tcp_accept(listener, 5_000);
+            check!(server >= 0, "backlog accept {i} (rc={server})");
+            let mut byte = [0u8; 1];
+            let n = sys::read_timeout(server as u64, &mut byte, 2_000);
+            check!(n == 1 && byte[0] == i as u8, "backlog FIFO and early data {i}");
+            let _ = sys::close(server as u64);
+            let _ = sys::close(client);
+        }
+        let client = sys::tcp_connect(&addr, 5_000);
+        check!(client >= 0, "backlog recovers after drain");
+        let _ = sys::close(listener);
+        let mut byte = [0u8; 1];
+        let n = sys::read_timeout(client as u64, &mut byte, 2_000);
+        check!(n == 0, "closing listener closes queued child (rc={n})");
+        let _ = sys::close(client as u64);
+        let listener = sys::tcp_listen(PORT);
+        check!(listener >= 0, "backlog relisten after cleanup");
+        let client = sys::tcp_connect(&addr, 5_000);
+        check!(client >= 0, "backlog connect after relisten");
+        let server = sys::tcp_accept(listener as u64, 5_000);
+        check!(server >= 0, "backlog accept after relisten");
+        let _ = sys::close(client as u64);
+        let _ = sys::close(server as u64);
+        let _ = sys::close(listener as u64);
+    }
+
+    // NET2: explicit backlog, independent per listener, legacy ABI unchanged.
+    {
+        let l1 = sys::tcp_listen_with_backlog(17422, 1);
+        let l2 = sys::tcp_listen_with_backlog(17423, 3);
+        check!(l1 >= 0 && l2 >= 0, "configured backlog listeners");
+        for (port, listener, limit) in [(17422, l1, 1usize), (17423, l2, 3usize)] {
+            let addr = sys::sock_addr(127, 0, 0, 1, port);
+            let mut clients = [0u64; 3];
+            for i in 0..limit {
+                let fd = sys::tcp_connect(&addr, 1000);
+                check!(fd >= 0, "configured backlog connect {port}/{i}");
+                clients[i] = fd as u64;
+            }
+            check!(sys::tcp_connect(&addr, 100) == -abi::EAGAIN, "configured backlog full {port}");
+            for client in clients[..limit].iter().copied() {
+                let fd = sys::tcp_accept(listener as u64, 1000);
+                check!(fd >= 0, "configured backlog accept {port}");
+                let _ = sys::close(fd as u64);
+                let _ = sys::close(client);
+            }
+            let _ = sys::close(listener as u64);
+        }
+    }
+
+    // NET3: readiness is level-triggered until the last pending child is taken.
+    {
+        let l = sys::tcp_listen_with_backlog(17424, 2);
+        check!(l >= 0, "NET3 listen");
+        let l = l as u64;
+        let mut events = [l as u32, l as u32 | abi::ESPERAR_ESCRITURA];
+        check!(sys::esperar(&mut events, 0) == Ok(0), "empty listener not ready");
+        check!(sys::tcp_try_accept(l) == -abi::EAGAIN, "empty nonblocking accept");
+        let addr = sys::sock_addr(127, 0, 0, 1, 17424);
+        let c1 = sys::tcp_connect(&addr, 1000);
+        let c2 = sys::tcp_connect(&addr, 1000);
+        check!(c1 >= 0 && c2 >= 0, "NET3 clients");
+        for _ in 0..2 {
+            events = [l as u32, l as u32 | abi::ESPERAR_ESCRITURA];
+            check!(sys::esperar(&mut events, 1000) == Ok(1)
+                && events[0] & abi::ESPERAR_LISTO != 0
+                && events[1] & abi::ESPERAR_LISTO == 0, "listener readable, not writable");
+            let s = sys::tcp_try_accept(l);
+            check!(s >= 0, "nonblocking accept queued child");
+            let _ = sys::close(s as u64);
+        }
+        check!(sys::esperar(&mut events, 0) == Ok(0), "drained listener not ready");
+        check!(sys::tcp_try_accept(l) == -abi::EAGAIN, "drained nonblocking accept");
+        let _ = sys::close(c1 as u64);
+        let _ = sys::close(c2 as u64);
+        let _ = sys::close(l);
+    }
+
+    // NET4: large listener backlog exceeds the old system-wide 64 slots.
+    {
+        let listener = sys::tcp_listen_with_backlog(17425, 64);
+        check!(listener >= 0, "NET4 listen");
+        let addr = sys::sock_addr(127, 0, 0, 1, 17425);
+        let mut clients = [0u64; 64];
+        for (i, client) in clients.iter_mut().enumerate() {
+            let fd = sys::tcp_connect(&addr, 1000);
+            check!(fd >= 0, "NET4 socket capacity {i}");
+            *client = fd as u64;
+        }
+        check!(sys::tcp_connect(&addr, 100) == -abi::EAGAIN, "NET4 bounded backlog");
+        let _ = sys::close(listener as u64);
+        for client in clients {
+            let _ = sys::close(client);
+        }
+        let l = sys::tcp_listen(17425);
+        check!(l >= 0, "NET4 reclaim slots");
+        let _ = sys::close(l as u64);
+    }
+
+    // NET5: 128 clients connected and writing before the first accept.
+    {
+        const N: usize = 128;
+        let l = sys::tcp_listen_with_backlog(17426, N as u64);
+        check!(l >= 0, "NET5 local listen");
+        let addr = sys::sock_addr(127, 0, 0, 1, 17426);
+        let mut clients = [0u64; N];
+        let start = sys::uptime_ms();
+        for (i, client) in clients.iter_mut().enumerate() {
+            let fd = sys::tcp_connect(&addr, 2000);
+            check!(fd >= 0, "NET5 local connect {i}");
+            *client = fd as u64;
+            check!(sys::write_all(*client, &[i as u8]).is_ok(), "NET5 local early data {i}");
+        }
+        check!(sys::tcp_connect(&addr, 100) == -abi::EAGAIN, "NET5 128 backlog saturation");
+        for (i, client) in clients.iter().copied().enumerate() {
+            let fd = sys::tcp_accept(l as u64, 2000);
+            check!(fd >= 0, "NET5 local accept {i}");
+            let mut byte = [0u8; 1];
+            let n = sys::read_timeout(fd as u64, &mut byte, 2000);
+            check!(n == 1 && byte[0] == i as u8, "NET5 FIFO {i}");
+            let _ = sys::close(fd as u64);
+            let _ = sys::close(client);
+        }
+        println!("NET5_LOCAL_128_OK elapsed_ms={}", sys::uptime_ms() - start);
+        let _ = sys::close(l as u64);
     }
 
     // Self-hosting (ruta A): rename, reloj, aleatorio, dup2/fstat, getenv.

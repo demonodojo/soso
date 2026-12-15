@@ -314,6 +314,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_READLINK
         | abi::SYS_LSTAT
         | abi::SYS_LINK
+        | abi::SYS_CAP_DROP
         | abi::SYS_VERSION
         | abi::SYS_RENAME
         | abi::SYS_TRUNCATE
@@ -525,8 +526,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         ) as u64),
         abi::SYS_UPTIME_MS => Ok(crate::arch::pit::uptime_ms()),
         abi::SYS_TCP_CONNECT => sys_tcp_connect(f, a1, a2),
-        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1),
-        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2),
+        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1, a2),
+        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2, a3),
         abi::SYS_READ_TIMEOUT => sys_read_timeout(f, a1, a2, a3, a4),
         abi::SYS_MEMINFO => sys_meminfo(a1),
         abi::SYS_IOSTAT => sys_iostat(a1),
@@ -624,6 +625,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FS_RESIZE => sys_fs_resize(a1, a2, a3),
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
+        abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
@@ -2076,7 +2078,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
         let mut reservado = None;
         if flags & abi::O_CREAT != 0 && flags & abi::O_EXCL != 0 && !exists {
             let mtime = crate::time::wall_secs();
-            let ino = with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?;
+            let ino = with_vfs(|| crate::vfs::create_file_exclusive(dir, &name, &[], mtime))?;
             reservado = Some(ino);
         }
         if exists {
@@ -2878,7 +2880,7 @@ fn sys_pipe() -> Result<u64, i64> {
         let available = p.fds.iter().filter(|s| s.is_none()).count()
             + MAX_FDS.saturating_sub(p.fds.len());
         if available < 2 { return Err(-abi::EMFILE); }
-        let id = pipe::alloc_pipe();
+        let id = pipe::alloc_pipe(p.contenedor)?;
         pipe::add_reader(id);
         pipe::add_writer(id);
         let read_fd = alloc_fd(p, Fd::PipeRead(id))?;
@@ -3316,6 +3318,15 @@ fn sys_gpu_info(out: u64) -> Result<u64, i64> {
 
 fn sys_ping(addr_be: u64, timeout_ms: u64) -> Result<u64, i64> {
     let addr = (addr_be as u32).to_be_bytes();
+    // The ICMP implementation uses the host interface directly and holds
+    // NET while polling. It has no container routing or rate accounting.
+    // Keep self/loopback diagnostics without granting that global primitive.
+    let (container, own) = super::with_current(|p| (p.contenedor, p.ip_contenedor));
+    if container != 0 {
+        if addr == [0; 4] || addr == [255; 4] { return Err(-abi::EINVAL); }
+        if addr[0] == 127 || (own != [0; 4] && addr == own) { return Ok(0); }
+        return Err(-abi::EPERM);
+    }
     crate::net::ping(addr, timeout_ms)
 }
 
@@ -4105,12 +4116,13 @@ fn sys_futex(
     }
 }
 
-fn sys_tcp_listen(port: u64) -> Result<u64, i64> {
+fn sys_tcp_listen(port: u64, backlog: u64) -> Result<u64, i64> {
     // `port == 0` elige un efímero (`net::tcp_listen`).
     if port > u16::MAX as u64 {
         return Err(-abi::EINVAL);
     }
-    let slot = crate::net::tcp_listen(port as u16)?;
+    let backlog = if backlog == 0 { abi::TCP_BACKLOG_DEFAULT } else { backlog.min(abi::TCP_BACKLOG_MAX) };
+    let slot = crate::net::tcp_listen(port as u16, backlog as usize)?;
     super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))
 }
 
@@ -4278,14 +4290,18 @@ fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Resu
     );
 }
 
-fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Result<u64, i64> {
+fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64, flags: u64) -> Result<u64, i64> {
+    if flags & !abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EINVAL); }
     let listener_slot = with_fd(listener_fd, |fd| {
         Ok(match fd {
             Fd::Tcp { slot } => *slot,
             _ => return Err(-abi::EBADF),
         })
     })?;
-    match crate::net::tcp_accept_wake(listener_slot) {
+    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
+        return Err(-abi::EMFILE);
+    }
+    match crate::net::tcp_accept_wake(listener_slot, super::current_pid()) {
         Ok(None) => return Ok(listener_fd),
         Ok(Some(server_slot)) => {
             return super::with_current(|p| alloc_fd(p, Fd::Tcp { slot: server_slot })).inspect_err(|_| crate::net::tcp_close(server_slot));
@@ -4293,6 +4309,7 @@ fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Re
         Err(e) if e == -abi::EAGAIN => {}
         Err(e) => return Err(e),
     }
+    if flags & abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EAGAIN); }
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {

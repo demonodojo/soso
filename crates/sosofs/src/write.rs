@@ -560,6 +560,25 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Atomically create a new regular file, never replace an existing name.
+    /// Caller holds exclusive access to this filesystem for the entire operation.
+    pub fn create_file_exclusive(&mut self, dir: u64, name: &str, data: &[u8], mtime: u64)
+        -> Result<u64, FsError>
+    {
+        self.check_dir(dir)?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/')
+            || name.as_bytes().contains(&0) || name.len() > NAME_MAX {
+            return Err(FsError::NameTooLong);
+        }
+        match self.lookup(dir, name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
+        }
+        let r = self.create_file_inner(dir, name, data, mtime, FT_FILE);
+        self.finish(r)
+    }
+
     /// Create a link without following or replacing an existing dirent.
     pub fn symlink(&mut self, dir:u64, name:&str, target:&str, mtime:u64) -> Result<u64, FsError> {
         if target.is_empty() || target.len()>SYMLINK_MAX || target.as_bytes().contains(&0) ||
@@ -1039,8 +1058,8 @@ mod tests {
     use crate::layout::ROOT_INODE;
     use block_dev::MemBlockDevice;
 
-    fn vacio() -> Sosofs<MemBlockDevice> {
-        let dir = std::env::temp_dir().join("sosofs-raiz-publicable");
+    fn vacio(suffix: &str) -> Sosofs<MemBlockDevice> {
+        let dir = std::env::temp_dir().join(std::format!("sosofs-raiz-publicable-{}-{suffix}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut dev = MemBlockDevice::new(4096);
@@ -1049,8 +1068,22 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_create_preserves_existing_inode_and_bytes() {
+        let mut fs = vacio("exclusive");
+        let ino = fs.create_file_exclusive(ROOT_INODE, "lock", b"first", 0).unwrap();
+        let generation = fs.generation();
+        assert!(matches!(fs.create_file_exclusive(ROOT_INODE, "lock", b"second", 0), Err(FsError::Exists)));
+        assert_eq!(fs.generation(), generation);
+        assert_eq!(fs.lookup(ROOT_INODE, "lock").unwrap(), ino);
+        assert_eq!(fs.read_file(ino).unwrap(), b"first");
+        fs.symlink(ROOT_INODE, "alias", "lock", 0).unwrap();
+        assert!(matches!(fs.create_file_exclusive(ROOT_INODE, "alias", b"bad", 0), Err(FsError::Exists)));
+        assert_eq!(fs.read_file(ino).unwrap(), b"first");
+    }
+
+    #[test]
     fn no_publica_si_la_raiz_no_esta_asignada() {
-        let mut fs = vacio();
+        let mut fs = vacio("root");
         fs.create_file(ROOT_INODE, "ancla", b"raiz", 0).unwrap();
         let generacion = fs.generation();
         let b = fs.tree_root;
