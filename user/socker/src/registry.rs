@@ -177,6 +177,52 @@ pub fn fetch_blob(args: &[&str]) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Fetch only the manifest-selected configuration and compressed blobs.
+/// The image is NOT installed or runnable until staged layer extraction
+/// and verified publication are implemented.
+pub fn fetch_layers(args: &[&str]) -> Result<u8, String> {
+    use core_::oci_manifest::{self, Platform, Selection};
+    let (reference, platform) = match args {
+        [reference] => (*reference, "linux/amd64"),
+        ["--platform", platform, reference] => (*reference, *platform),
+        _ => return Err("uso: socker image fetch-layers [--platform PLATFORM] IMAGE".into()),
+    };
+    let platform = Platform::parse(platform)?;
+    let image = ImageRef::parse(reference)?;
+    let root = fetch_manifest(&image)?;
+    let plan = match oci_manifest::select(&root, &platform)? {
+        Selection::Image(plan) => plan,
+        Selection::Child(desc) => {
+            let mut child = image.clone();
+            child.tag = None;
+            child.digest = Some(desc.digest.clone());
+            let bytes = fetch_manifest(&child)?;
+            if bytes.len() as u64 != desc.size {
+                return Err("child manifest size mismatch".into());
+            }
+            // Digest is checked inside fetch_manifest using the pinned ref.
+            match oci_manifest::select(&bytes, &platform)? {
+                Selection::Image(plan) => plan,
+                Selection::Child(_) => return Err("nested image index not supported".into()),
+            }
+        }
+    };
+    let config = &plan.config;
+    super::blob_cache::store(&config.digest, config.size, |sink| {
+        stream_blob(&image, &config.digest, config.size, sink)
+    })?;
+    let config_bytes = super::blob_cache::read_metadata(&config.digest, config.size)?;
+    let _diff_ids = oci_manifest::config_diff_ids(&config_bytes, &platform, plan.layers.len())?;
+    for layer in &plan.layers {
+        super::blob_cache::store(&layer.digest, layer.size, |sink| {
+            stream_blob(&image, &layer.digest, layer.size, sink)
+        })?;
+    }
+    println!("verified {} compressed layers for {}/{} (not installed)",
+        plan.layers.len(), platform.os, platform.architecture);
+    Ok(0)
+}
+
 pub fn command(args: &[&str]) -> Result<u8, String> {
     let ["inspect", reference] = args else {
         return Err("uso: socker manifest inspect IMAGE".into());

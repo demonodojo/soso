@@ -111,6 +111,13 @@ fn exact_segment_count(dir: &str, expected: u64) -> Result<bool, String> {
 /// Recheck bytes on disk rather than trusting a directory name or provenance
 /// file. A cache entry is only usable for the exact expected size and hash.
 fn verify_dir(dir: &str, digest: &str, size: u64) -> Result<(), String> {
+    visit_verified(dir, digest, size, |_| Ok(()))
+}
+
+/// The visitor sees bytes before the final hash comparison. It must not
+/// publish results until this function succeeds.
+fn visit_verified<F>(dir: &str, digest: &str, size: u64, mut visit: F) -> Result<(), String>
+where F: FnMut(&[u8]) -> Result<(), &'static str> {
     let mut st = abi::Stat::default();
     if sys::lstat(dir, &mut st) < 0 || st.file_type != abi::FT_DIR {
         return Err("blob cache entry is not a directory".into());
@@ -138,6 +145,7 @@ fn verify_dir(dir: &str, digest: &str, size: u64) -> Result<(), String> {
                 if n == -abi::EINTR { continue; }
                 if n <= 0 || n as usize > cap { return Err("incomplete blob segment"); }
                 hash.update(&buffer[..n as usize]);
+                visit(&buffer[..n as usize])?;
                 left -= n as u64;
             }
             if sys::read(fd as u64, &mut buffer[..1]) != 0 {
@@ -191,6 +199,32 @@ where F: FnOnce(&mut SegmentSink<'_>) -> Result<(), String> {
         })();
         if r.is_err() { borrar_arbol(&stage); }
         r
+    })();
+    let _ = sys::close(lock as u64);
+    result
+}
+
+
+/// Read small metadata only, using the same bounded segment and digest checks
+/// as cache reuse. Do not expose partially verified bytes to callers.
+pub fn read_metadata(digest: &str, size: u64) -> Result<Vec<u8>, String> {
+    let hex = hex_digest(digest)?;
+    if size > core_::oci_manifest::MAX_METADATA {
+        return Err("metadata blob exceeds limit".into());
+    }
+    let dir = format!("{CACHE}/{hex}");
+    let lock = sys::open("/var/imagenes/.blob-cache/lock", abi::O_WRONLY | abi::O_CREAT);
+    if lock < 0 { return Err("cannot open blob cache lock".into()); }
+    let result = (|| {
+        if sys::flock(lock as u64, abi::LOCK_EX) < 0 {
+            return Err("cannot lock blob cache".into());
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        visit_verified(&dir, digest, size, |part| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        })?;
+        Ok(bytes)
     })();
     let _ = sys::close(lock as u64);
     result

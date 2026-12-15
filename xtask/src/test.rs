@@ -2667,6 +2667,12 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                     return Err(format!("native blob cache missing {marker}: {blob}"))
                 }
             }
+            let layers=ssh_guion(key,ssh_port,
+                "socker image fetch-layers --platform linux/amd64 alpine:3.22 && echo OCI7_MANIFEST_LAYERS_OK\nexit\n",
+                Duration::from_secs(300))?;
+            if !layers.lines().any(|line|line.trim()=="OCI7_MANIFEST_LAYERS_OK") {
+                return Err(format!("manifest-driven layer fetch failed: {layers}"))
+            }
             let mut c=Command::new("scp");
             c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
                 .arg("soso@localhost:/tmp/");
@@ -4422,6 +4428,8 @@ fn ssh_socker_oci_refs(key: &Path, ssh_port: u16) -> Result<(), String> {
     let texto = ssh_guion(key, ssh_port, r#"socker manifest inspect ../escape || echo OCI6_INVALID_REF_REJECT
 socker manifest inspect || echo OCI6_MISSING_REF_REJECT
 socker image fetch-blob alpine ../escape 0 || echo OCI7_BAD_DIGEST_REJECT
+socker image fetch-layers --platform linux/arm64 alpine || echo OCI7_PLATFORM_REJECT
+socker image fetch-layers ../escape || echo OCI7_REF_REJECT
 socker image fetch-blob alpine sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 536870913 || echo OCI7_OVERSIZE_REJECT
 mkdir /var/imagenes
 mkdir /var/imagenes/.blob-cache
@@ -4473,7 +4481,7 @@ rm -r /tmp/oci2
 exit
 "#, Duration::from_secs(180))?;
     for marker in ["OCI6_INVALID_REF_REJECT", "OCI6_MISSING_REF_REJECT",
-                   "OCI7_BAD_DIGEST_REJECT", "OCI7_OVERSIZE_REJECT", "OCI7_EMPTY_HIT", "OCI7_CORRUPT_REJECT",
+                   "OCI7_PLATFORM_REJECT", "OCI7_REF_REJECT", "OCI7_BAD_DIGEST_REJECT", "OCI7_OVERSIZE_REJECT", "OCI7_EMPTY_HIT", "OCI7_CORRUPT_REJECT",
                    "OCI2_INSTALL1", "OCI2_INSTALL2", "OCI2_DUP_REJECT",
                    "OCI2_MISSING_REJECT", "OCI2_COMPOSE_UP", "OCI2_COMPOSE_DOWN",
                    "OCI2_BUILD_OK", "OCI2_BUILD_TAG", "OCI2_TAG_TWO"] {
