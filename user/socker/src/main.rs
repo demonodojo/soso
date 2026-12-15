@@ -35,7 +35,15 @@ fn main(args: &[String]) -> u8 {
         "exec" => exec_cmd(&resto),
         "crear" | "create" => con_opciones_docker(&resto, crear_cmd),
         "ls" | "listar" => listar(),
-        "ps" => ps_cmd(&resto),
+        "ps" => ps_docker(&resto),
+        "top" if resto.len() == 1 => ps_cmd(&resto),
+        "top" => Err("uso: socker top CONTENEDOR".into()),
+        "processes" => ps_cmd(&resto),
+        "container" => match resto.split_first() {
+            Some((&"ls", args)) => listar_docker(args),
+            Some((&"top", args)) if args.len() == 1 => ps_cmd(args),
+            _ => Err("uso: socker container ls [-a] [-q] | top CONTENEDOR".into()),
+        },
         "parar" | "stop" => parar(&resto),
         "logs" => logs(&resto),
         "borrar" | "rm" => {
@@ -92,7 +100,10 @@ fn uso() {
   volumen crear|ls|borrar <nombre>  almacenamiento persistente gestionado por socker
   --volumen <nombre>:/ruta          conecta un volumen a un contenedor
   ls                    contenedores y si tienen algo en marcha
-  ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
+  ps [-a|--all] [-q|--quiet]  lista contenedores (activos por defecto)
+  top <nombre>         procesos del contenedor (pids reales)
+  processes [<nombre>] procesos del sistema, o del contenedor
+  ps <nombre>          alias antiguo de top
   parar|stop [--forzar] <nombre>
         SIGTERM (o SIGKILL con --forzar) a **todo el grupo** del contenedor
   logs [-f] <nombre>    salida de un contenedor lanzado con -d;
@@ -1210,6 +1221,46 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
         let _ = sys::unlink(&core_::fichero_pid(nombre));
     }
     Ok(codigo)
+}
+
+fn ps_docker(args: &[&str]) -> Result<u8, String> {
+    // Conserva ps NOMBRE como alias histórico de top; ps sin argumentos
+    // sigue ahora el contrato Docker. processes conserva la vista del host.
+    if args.len() == 1 && !args[0].starts_with('-') {
+        return ps_cmd(args);
+    }
+    listar_docker(args)
+}
+
+fn listar_docker(args: &[&str]) -> Result<u8, String> {
+    let mut all = false;
+    let mut quiet = false;
+    for &arg in args {
+        match arg {
+            "-a" | "--all" => all = true,
+            "-q" | "--quiet" => quiet = true,
+            "-aq" | "-qa" => { all = true; quiet = true; }
+            _ => return Err(format!("ps: opción no soportada: {arg}")),
+        }
+    }
+    let mut nombres = listar_dir(core_::DIR_CONTENEDORES);
+    nombres.sort();
+    if !quiet {
+        println!("NAMES                STATUS           COMMAND");
+    }
+    for nombre in nombres {
+        let Ok(m) = cargar(&nombre) else { continue; };
+        let vivo = pid_vivo(&nombre).is_some();
+        if !vivo && !all { continue; }
+        if quiet {
+            // En Socker el identificador estable disponible es el nombre.
+            println!("{nombre}");
+        } else {
+            let estado = if vivo { "Up" } else { "Exited" };
+            println!("{nombre:<20} {estado:<16} {}", m.comando);
+        }
+    }
+    Ok(0)
 }
 
 fn listar() -> Result<u8, String> {
