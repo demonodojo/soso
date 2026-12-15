@@ -1345,7 +1345,7 @@ fn poll_user_tcp(
     }
 }
 
-pub fn tcp_listen(port: u16) -> Result<usize, i64> {
+pub fn tcp_listen(port: u16, backlog: usize) -> Result<usize, i64> {
     // El contenedor se lee antes del candado de red (orden PROCS → red).
     let contenedor = crate::task::current_contenedor();
     // IP propia (C5): el listen va forzado a ella; sin IP propia, todas.
@@ -1420,6 +1420,7 @@ pub fn tcp_listen(port: u16) -> Result<usize, i64> {
         .map_err(|_| -soso_abi::EMFILE)?;
     if let Some(entry) = user_tcp.entries[slot].as_mut() {
         entry.loop_listener = true;
+        entry.backlog = backlog;
         entry.puerto_ext = puerto_ext;
         entry.solo_local = solo_local;
         entry.red_ip = if red_propia { bind_ip } else { [0; 4] };

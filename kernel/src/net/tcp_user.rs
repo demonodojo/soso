@@ -15,7 +15,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 pub const MAX_USER_TCP: usize = 64;
 /// NET1: established and half-open connections share this per-listener limit.
 /// The ABI remains unchanged until configurable backlog support is added.
-pub const DEFAULT_BACKLOG: usize = 8;
+pub const DEFAULT_BACKLOG: usize = soso_abi::TCP_BACKLOG_DEFAULT as usize;
 const SYN_TIMEOUT_MS: u64 = 15_000;
 
 /// Descriptores que apuntan a cada slot (`dup`, `try_clone`). Va **fuera** del
@@ -104,6 +104,7 @@ pub struct UserTcp {
     pub loop_listener: bool,
     /// Ready children, in completion order, including local connections.
     pub pending: VecDeque<usize>,
+    pub backlog: usize,
     /// External handshakes not yet eligible for accept (slot, deadline).
     half_open: Vec<(usize, u64)>,
 }
@@ -177,6 +178,7 @@ impl TcpTable {
             loop_side: super::loopback::LoopSide::Client,
             loop_listener: false,
             pending: VecDeque::new(),
+            backlog: DEFAULT_BACKLOG,
             half_open: Vec::new(),
         });
         Ok(slot)
@@ -215,6 +217,7 @@ impl TcpTable {
             loop_side: side,
             loop_listener: false,
             pending: VecDeque::new(),
+            backlog: DEFAULT_BACKLOG,
             half_open: Vec::new(),
         });
         Ok(slot)
@@ -280,7 +283,7 @@ impl TcpTable {
             sockets.get::<tcp::Socket>(e.handle).state() == tcp::State::SynReceived
             || tiene_conexion(sockets, e.handle)
         );
-        e.pending.len() + e.half_open.len() + usize::from(active) >= DEFAULT_BACKLOG
+        e.pending.len() + e.half_open.len() + usize::from(active) >= e.backlog
     }
 
     /// Ejecutar con el candado de red tomado, antes de admitir el próximo
@@ -333,7 +336,7 @@ impl TcpTable {
         let state = sockets.get::<tcp::Socket>(e.handle).state();
         let occupied = e.pending.len() + e.half_open.len();
         if state == tcp::State::SynReceived || tiene_conexion(sockets, e.handle) {
-            if occupied < DEFAULT_BACKLOG {
+            if occupied < e.backlog {
                 if let Ok(child) = ceder_establecida(self, sockets, slot) {
                     let listener = self.entries[slot].as_mut().unwrap();
                     if state == tcp::State::SynReceived {
@@ -347,7 +350,7 @@ impl TcpTable {
         let free_slot = self.entries.iter().any(|e| e.is_none());
         let e = self.entries[slot].as_mut().unwrap();
         let state = sockets.get::<tcp::Socket>(e.handle).state();
-        if e.pending.len() + e.half_open.len() >= DEFAULT_BACKLOG || !free_slot {
+        if e.pending.len() + e.half_open.len() >= e.backlog || !free_slot {
             // No aceptar otro SYN si no hay recursos para su hijo.
             if state == tcp::State::Listen {
                 sockets.get_mut::<tcp::Socket>(e.handle).abort();
@@ -502,6 +505,7 @@ pub fn ceder_establecida(
         loop_side: super::loopback::LoopSide::Client,
         loop_listener: false,
         pending: VecDeque::new(),
+            backlog: DEFAULT_BACKLOG,
         half_open: Vec::new(),
     });
 
