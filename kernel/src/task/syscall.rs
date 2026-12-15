@@ -5323,7 +5323,7 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
     let cuota = cuota_actual();
     let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
-        Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
+        Fd::WriteBuf { inode, .. } => {
             // Cuota C4: alargar con ftruncate publica ceros al volcar, así
             // que el crecimiento neto se cobra aquí igual que al escribir.
             // `inode` ni siquiera se usa en esta rama: el tamaño previo es
@@ -5555,7 +5555,10 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
         });
     }
     if len == 0 {
-        return Ok(0);
+        return with_fd(fd, |slot| match slot {
+            Fd::WriteBuf { .. } | Fd::StreamWrite { .. } => Ok(0),
+            _ => Err(-abi::EBADF),
+        });
     }
     let data = user_slice(buf, len)?;
     let cuota = cuota_actual();
@@ -5582,16 +5585,6 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
                 out.resize(end, 0);
             }
             out[offset as usize..end].copy_from_slice(&data);
-            Ok(len)
-        }
-        Fd::File { inode, .. } => {
-            // Cuota C4: idem `WriteBuf`.
-            let fin = offset.saturating_add(len);
-            let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
-                .map(|st| st.size.get())
-                .unwrap_or(0);
-            comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
-            super::fcache::escribir(*inode, offset as usize, &data).ok_or(-abi::EIO)?;
             Ok(len)
         }
         _ => Err(-abi::EBADF),
