@@ -2472,7 +2472,9 @@ fn sys_spawn_io(
         return Err(-abi::EPERM);
     }
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
-    let opts = unsafe { *(opts.as_ptr() as *const abi::SpawnIo) };
+    // user_slice returns bytes; its allocation does not promise SpawnIo alignment.
+    // SpawnIo consists entirely of integer fields, so every bit pattern is valid.
+    let opts = unsafe { core::ptr::read_unaligned(opts.as_ptr().cast::<abi::SpawnIo>()) };
     let path = user_str(opts.path_ptr, opts.path_len)?;
     let args = read_spawn_args(
         &path,
@@ -4205,15 +4207,13 @@ fn sys_dns_resolve(host_ptr: u64, host_len: u64, out_ptr: u64) -> Result<u64, i6
 }
 
 fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Result<u64, i64> {
-    let addr = user_slice(addr_ptr, core::mem::size_of::<abi::SockAddr>() as u64)?;
-    let remote = unsafe { *(addr.as_ptr() as *const abi::SockAddr) };
+    let remote = leer_sockaddr(addr_ptr)?;
     let slot = crate::net::tcp_connect(remote)?;
     let fd = super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))?;
     if crate::net::tcp_is_connected(slot) {
         return Ok(fd);
     }
     let plazo = socket_deadline(timeout_ms);
-    drop(addr);
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
@@ -4359,7 +4359,8 @@ fn sys_audio_open(fmt_ptr: u64) -> Result<u64, i64> {
         return Err(-abi::ENOTSUP);
     }
     let fmt = user_slice(fmt_ptr, core::mem::size_of::<abi::AudioFormat>() as u64)?;
-    let fmt = unsafe { *(fmt.as_ptr() as *const abi::AudioFormat) };
+    // The byte buffer need not satisfy AudioFormat's alignment.
+    let fmt = unsafe { core::ptr::read_unaligned(fmt.as_ptr().cast::<abi::AudioFormat>()) };
     crate::drivers::hda::open(fmt.sample_rate, fmt.channels, fmt.bits_per_sample)?;
     Ok(0)
 }

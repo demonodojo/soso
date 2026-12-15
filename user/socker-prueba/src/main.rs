@@ -1090,6 +1090,16 @@ fn seguridad_raiz() -> u8 {
         println!("SEC_RAIZ_FALLO presupuesto={rc}");
         return 1;
     }
+    // A byte-aligned ABI buffer is valid; reject its invalid nested pointer
+    // without misaligned typed access or creating a task.
+    let mut storage = [0u64; core::mem::size_of::<abi::SpawnIo>() / 8 + 1];
+    let ptr = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) };
+    let malformed = abi::SpawnIo { path_ptr: 1, path_len: 1, ..Default::default() };
+    unsafe { core::ptr::write_unaligned(ptr.cast::<abi::SpawnIo>(), malformed); }
+    let rc = sys::raw4(abi::SYS_SPAWN_IO, ptr as u64, 0, 0, 0);
+    if rc != -abi::EFAULT {
+        println!("SEC_RAIZ_FALLO abi_buffer={rc}"); return 1;
+    }
     // Ordinary descendants inherit the existing security identity.
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], stdio, "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) {
