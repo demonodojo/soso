@@ -979,6 +979,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_soso_pkg_sistema_mas_nuevo(key, port)
             });
         });
+        filter.if_step(sid, "socker: Docker named run", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker named run", || {
+                ssh_socker_docker_run(key, port)
+            });
+        });
         filter.if_step(sid, "socker: Docker ps", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker ps", || {
                 ssh_socker_docker_ps(key, port)
@@ -3567,6 +3572,36 @@ exit
 ///
 /// Las marcas se comprueban **solas en su línea**: el eco de la orden tecleada
 /// también las contiene.
+fn ssh_socker_docker_run(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli2-demo
+rm -r /tmp/cli2-image
+rm -r /var/imagenes/cli2-image
+mkdir /tmp/cli2-image
+mkdir /tmp/cli2-image/bin
+cp /bin/echo /tmp/cli2-image/bin/echo
+socker imagen instalar /tmp/cli2-image && echo CLI2_INSTALL
+socker run --name=cli2-demo cli2-image /bin/echo CLI2_RUN
+socker run --name cli2-demo cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_DUP_REJECT
+socker run --name cli2-other cli2-missing /bin/echo CLI2_UNEXPECTED || echo CLI2_MISSING_REJECT
+ls /var/contenedores/cli2-other || echo CLI2_NO_PARTIAL
+socker rm cli2-demo && echo CLI2_CLEAN
+rm -r /var/imagenes/cli2-image
+rm -r /tmp/cli2-image
+exit
+"#, Duration::from_secs(90))?;
+    let lines: Vec<&str> = texto.lines().map(str::trim).collect();
+    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_DUP_REJECT",
+                   "CLI2_MISSING_REJECT", "CLI2_NO_PARTIAL", "CLI2_CLEAN"] {
+        if !lines.contains(&marker) {
+            return Err(format!("socker run: falta {marker}; {texto:?}"));
+        }
+    }
+    if lines.contains(&"CLI2_UNEXPECTED") {
+        return Err(format!("socker run: ejecutó pese a error; {texto:?}"));
+    }
+    Ok(())
+}
+
 fn ssh_socker_docker_ps(key: &Path, ssh_port: u16) -> Result<(), String> {
     let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli3-stopped
 socker create cli3-stopped && echo CLI3_CREATE
