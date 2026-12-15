@@ -205,6 +205,20 @@ fn tcp_lock_regression() -> u8 {
         let _ = sys::close(w);
     }
     check!(timeouts > 0, "TCP scheduler timeout path exercised");
+    // The signal path also owns PROCS. Use a fresh unreachable address
+    // to exercise interruption rather than a previously failed connection.
+    let interrupted = sys::sock_addr(10, 0, 2, 253, 17427);
+    check!(senal::capturar(abi::SIGALRM).is_ok(), "TCP capture SIGALRM");
+    let _ = senal::alarma(100);
+    let rc = sys::tcp_connect(&interrupted, 5000);
+    let _ = senal::alarma(0);
+    check!(rc == -abi::EINTR && senal::tomar(abi::SIGALRM),
+        "TCP connect interrupted by signal (rc={rc})");
+    let _ = senal::por_defecto(abi::SIGALRM);
+    let Ok((r, w)) = sys::pipe() else { return 1; };
+    check!(r == baseline, "interrupted connect releases descriptor");
+    let _ = sys::close(r);
+    let _ = sys::close(w);
     // dup2 must close the overwritten listener outside PROCS. Reuse its
     // port immediately, and verify that the replacement is a live pipe.
     for round in 0..32 {

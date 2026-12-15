@@ -6,6 +6,7 @@ on:
       - 'kernel/src/arch/interrupts.rs'
       - 'kernel/src/task/mod.rs'
       - 'kernel/src/task/syscall.rs'
+      - 'kernel/src/task/senal.rs'
       - 'user/init/src/main.rs'
       - 'xtask/src/test.rs'
       - '.github/workflows/smp-tls-regression.yml'
