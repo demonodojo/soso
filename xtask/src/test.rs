@@ -3581,6 +3581,13 @@ mkdir /tmp/cli2-image/bin
 cp /bin/echo /tmp/cli2-image/bin/echo
 socker imagen instalar /tmp/cli2-image && echo CLI2_INSTALL
 socker run --name=cli2-demo cli2-image /bin/echo CLI2_RUN
+socker run cli2-image /bin/echo CLI2_AUTO_ONE
+socker run cli2-image /bin/echo CLI2_AUTO_TWO
+socker run cli2-demo /bin/echo CLI2_UNEXPECTED || echo CLI2_NO_LEGACY
+socker run --base minima --name cli2-legacy cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_NO_BASE
+echo CLI2_LIST_BEGIN
+socker ps -aq
+echo CLI2_LIST_END
 socker run --name cli2-demo cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_DUP_REJECT
 socker run --name cli2-other cli2-missing /bin/echo CLI2_UNEXPECTED || echo CLI2_MISSING_REJECT
 ls /var/contenedores/cli2-other || echo CLI2_NO_PARTIAL
@@ -3590,11 +3597,24 @@ rm -r /tmp/cli2-image
 exit
 "#, Duration::from_secs(90))?;
     let lines: Vec<&str> = texto.lines().map(str::trim).collect();
-    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_DUP_REJECT",
+    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_AUTO_ONE", "CLI2_AUTO_TWO",
+                   "CLI2_NO_LEGACY", "CLI2_NO_BASE", "CLI2_DUP_REJECT",
                    "CLI2_MISSING_REJECT", "CLI2_NO_PARTIAL", "CLI2_CLEAN"] {
         if !lines.contains(&marker) {
             return Err(format!("socker run: falta {marker}; {texto:?}"));
         }
+    }
+    let begin = lines.iter().position(|&l| l == "CLI2_LIST_BEGIN");
+    let end = lines.iter().position(|&l| l == "CLI2_LIST_END");
+    match (begin, end) {
+        (Some(a), Some(b)) if a < b => {
+            let names: std::collections::BTreeSet<_> = lines[a+1..b].iter()
+                .filter(|l| l.starts_with("socker-")).collect();
+            if names.len() < 2 {
+                return Err(format!("socker run: faltan nombres automáticos distintos; {texto:?}"));
+            }
+        }
+        _ => return Err(format!("socker run: falta listado; {texto:?}")),
     }
     if lines.contains(&"CLI2_UNEXPECTED") {
         return Err(format!("socker run: ejecutó pese a error; {texto:?}"));
