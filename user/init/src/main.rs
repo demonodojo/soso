@@ -39,6 +39,9 @@ fn main(args: &[String]) -> u8 {
     if cmd == "test" {
         return suite();
     }
+    if cmd == "tcp-backlog-server" {
+        return tcp_backlog_server();
+    }
     // Modos de hijo (el propio init se re-spawnea para las pruebas).
     if cmd == "hijo" {
         println!("hijo: hola, me voy con código 7");
@@ -149,6 +152,49 @@ fn main(args: &[String]) -> u8 {
     }
     println!("init: args desconocidos {args:?} (usa: test)");
     2
+}
+
+// The host opens all connections before writing the release marker.
+// This exercises the real NIC receive path rather than loopback.
+fn tcp_backlog_server() -> u8 {
+    const READY: &str = "/tmp/net5-ready";
+    const GO: &str = "/tmp/net5-go";
+    let _ = sys::unlink(READY);
+    let listener = sys::tcp_listen_with_backlog(7422, 128);
+    check!(listener >= 0, "NET5 external listen");
+    let ready = sys::open(READY, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    check!(ready >= 0, "NET5 ready marker");
+    check!(sys::write_all(ready as u64, b"NET5_READY\n").is_ok(), "NET5 publish marker");
+    let _ = sys::close(ready as u64);
+    let deadline = sys::uptime_ms().saturating_add(60_000);
+    loop {
+        let fd = sys::open(GO, abi::O_RDONLY);
+        if fd >= 0 {
+            let _ = sys::close(fd as u64);
+            break;
+        }
+        if sys::uptime_ms() >= deadline {
+            println!("NET5 release marker timeout");
+            return 1;
+        }
+        let _ = sys::sleep_ms(20);
+    }
+    let mut seen = [false; 32];
+    for _ in 0..seen.len() {
+        let fd = sys::tcp_accept(listener as u64, 2000);
+        check!(fd >= 0, "NET5 accept queued external connection (rc={fd})");
+        let mut byte = [0u8; 1];
+        let n = sys::read_timeout(fd as u64, &mut byte, 2000);
+        check!(n == 1 && (byte[0] as usize) < seen.len() && !seen[byte[0] as usize], "NET5 unique early byte");
+        seen[byte[0] as usize] = true;
+        check!(sys::write_all(fd as u64, &byte).is_ok(), "NET5 echo queued data");
+        let _ = sys::close(fd as u64);
+    }
+    let _ = sys::close(listener as u64);
+    let _ = sys::unlink(READY);
+    let _ = sys::unlink(GO);
+    println!("NET5_EXTERNAL_OK");
+    0
 }
 
 fn argv_check(argv: &[String]) -> u8 {
@@ -2813,6 +2859,34 @@ fn suite() -> u8 {
         }
         let l = sys::tcp_listen(17425);
         check!(l >= 0, "NET4 reclaim slots");
+        let _ = sys::close(l as u64);
+    }
+
+    // NET5: 128 clients connected and writing before the first accept.
+    {
+        const N: usize = 128;
+        let l = sys::tcp_listen_with_backlog(17426, N as u64);
+        check!(l >= 0, "NET5 local listen");
+        let addr = sys::sock_addr(127, 0, 0, 1, 17426);
+        let mut clients = [0u64; N];
+        let start = sys::uptime_ms();
+        for (i, client) in clients.iter_mut().enumerate() {
+            let fd = sys::tcp_connect(&addr, 2000);
+            check!(fd >= 0, "NET5 local connect {i}");
+            *client = fd as u64;
+            check!(sys::write_all(*client, &[i as u8]).is_ok(), "NET5 local early data {i}");
+        }
+        check!(sys::tcp_connect(&addr, 100) == -abi::EAGAIN, "NET5 128 backlog saturation");
+        for (i, client) in clients.iter().copied().enumerate() {
+            let fd = sys::tcp_accept(l as u64, 2000);
+            check!(fd >= 0, "NET5 local accept {i}");
+            let mut byte = [0u8; 1];
+            let n = sys::read_timeout(fd as u64, &mut byte, 2000);
+            check!(n == 1 && byte[0] == i as u8, "NET5 FIFO {i}");
+            let _ = sys::close(fd as u64);
+            let _ = sys::close(client);
+        }
+        println!("NET5_LOCAL_128_OK elapsed_ms={}", sys::uptime_ms() - start);
         let _ = sys::close(l as u64);
     }
 
