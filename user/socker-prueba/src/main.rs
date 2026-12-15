@@ -1179,6 +1179,13 @@ fn seguridad_enlaces() -> u8 {
     let n = sys::read(fd as u64, &mut buf);
     let _ = sys::close(fd as u64);
     if n != 2 || &buf != b"ok" { return 1; }
+    // Both names are validated before a rename can alter either entry.
+    if rename(src, "/tmp/sec-invalid\0name") != -abi::EINVAL { return 1; }
+    let fd = sys::open(src, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let n = sys::read(fd as u64, &mut buf);
+    let _ = sys::close(fd as u64);
+    if n != 2 || &buf != b"ok" { return 1; }
     println!("SEC_LINK_OK");
     0
 }
