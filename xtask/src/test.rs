@@ -4764,6 +4764,15 @@ socker-prueba espera 1
 socker compose -f ../profiles.yml --profile debug logs debug
 socker compose -f ../profiles.yml --profile=debug down
 socker compose -f ../profiles.yml --profile '*' config
+echo COMPOSE_SERVICES_BEGIN
+socker compose -f ../profiles.yml --profile '*' config --services
+echo COMPOSE_SERVICES_END
+socker compose -f ../profiles.yml create
+socker compose -f ../profiles.yml ps
+socker compose -f ../profiles.yml start
+socker-prueba espera 1
+socker compose -f ../profiles.yml logs base
+socker compose -f ../profiles.yml down
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -4793,6 +4802,7 @@ exit
         "app -> overlay12-app",
         "env_file: archivo requerido inexistente: prod.env",
         "other -> profiles12-other",
+        "base  profiles12-base  parado",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
@@ -4803,6 +4813,12 @@ exit
         if !texto.contains(marca) {
             return Err(format!("falta «{marca}» en {texto:?}"));
         }
+    }
+    let servicios: Vec<_> = texto.lines().skip_while(|l| l.trim() != "COMPOSE_SERVICES_BEGIN")
+        .skip(1).take_while(|l| l.trim() != "COMPOSE_SERVICES_END")
+        .map(str::trim).filter(|l| ["base", "debug", "other"].contains(l)).collect();
+    if servicios != ["base", "debug", "other"] {
+        return Err(format!("Compose config --services: {texto:?}"));
     }
     if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
         || !texto.lines().any(|l| l.trim() == "persistente11")
