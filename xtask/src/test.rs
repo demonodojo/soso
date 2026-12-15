@@ -4678,6 +4678,28 @@ socker compose -f ../env-compose.yml logs app
 socker compose -f ../env-compose.yml down
 rm ../prod.env
 socker compose -f ../env-compose.yml config
+echo 'name: profiles12' > ../profiles.yml
+echo 'services:' >> ../profiles.yml
+echo '  base:' >> ../profiles.yml
+echo '    image: minima' >> ../profiles.yml
+echo '    command: [echo, PROFILE_BASE_OK]' >> ../profiles.yml
+echo '  debug:' >> ../profiles.yml
+echo '    image: minima' >> ../profiles.yml
+echo '    profiles: [debug]' >> ../profiles.yml
+echo '    command: [echo, PROFILE_DEBUG_OK]' >> ../profiles.yml
+echo '  other:' >> ../profiles.yml
+echo '    image: minima' >> ../profiles.yml
+echo '    profiles: [debug]' >> ../profiles.yml
+echo '    command: [echo, PROFILE_OTHER_OK]' >> ../profiles.yml
+socker compose -f ../profiles.yml up -d
+socker-prueba espera 1
+socker compose -f ../profiles.yml logs base
+socker compose -f ../profiles.yml down
+socker compose -f ../profiles.yml up -d debug
+socker-prueba espera 1
+socker compose -f ../profiles.yml --profile debug logs debug
+socker compose -f ../profiles.yml --profile=debug down
+socker compose -f ../profiles.yml --profile '*' config
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -4706,6 +4728,7 @@ exit
         "proyecto overlay12",
         "app -> overlay12-app",
         "env_file: archivo requerido inexistente: prod.env",
+        "other -> profiles12-other",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
@@ -4722,6 +4745,9 @@ exit
         || !texto.lines().any(|l| l.trim() == "COMPOSE_OVERLAY_OK")
         || !texto.lines().any(|l| l.trim() == "COMPOSE_ENV_OK")
         || !texto.lines().any(|l| l.trim() == "COMPOSE_ENV_LAST")
+        || !texto.lines().any(|l| l.trim() == "PROFILE_BASE_OK")
+        || !texto.lines().any(|l| l.trim() == "PROFILE_DEBUG_OK")
+        || texto.contains("other: arrancando")
         || texto
             .lines()
             .filter(|l| l.trim().starts_with("RESUELVE nombre=servidor rc=0"))
