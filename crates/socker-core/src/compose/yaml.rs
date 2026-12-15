@@ -325,6 +325,10 @@ fn escalar(s: &str, vars: &Variables) -> Result<String, String> {
     if s.trim_start().starts_with('\'') || !texto.contains('$') {
         return Ok(texto);
     }
+    interpolar(&texto, vars)
+}
+
+fn interpolar(texto: &str, vars: &Variables) -> Result<String, String> {
     let buscar = |k: &str| vars.iter().rev()
         .find(|(nombre, _)| nombre == k)
         .map(|(_, valor)| valor.as_str());
@@ -334,7 +338,7 @@ fn escalar(s: &str, vars: &Variables) -> Result<String, String> {
                 || *i > 0 && b.is_ascii_digit())
             .count()
     };
-    let mut resto = texto.as_str();
+    let mut resto = texto;
     let mut salida = String::new();
     while let Some((prefijo, cola)) = resto.split_once('$') {
         salida.push_str(prefijo);
@@ -387,6 +391,59 @@ fn escalar(s: &str, vars: &Variables) -> Result<String, String> {
     }
     salida.push_str(resto);
     Ok(salida)
+}
+
+/// Apply one service env_file in order; do not include values in errors.
+pub(super) fn env_file(
+    texto: &str, proyecto: &Variables, salida: &mut Variables,
+) -> Result<(), String> {
+    if texto.len() > 1024 * 1024 {
+        return Err("env_file demasiado grande".into());
+    }
+    for (i, linea) in texto.trim_start_matches('\u{feff}').lines().enumerate() {
+        let n = i + 1;
+        let error = || format!("env_file línea {n}: asignación no válida o no soportada");
+        let linea = linea.trim();
+        if linea.is_empty() || linea.starts_with('#') {
+            continue;
+        }
+        let (k, v) = linea.strip_prefix("export ").unwrap_or(linea)
+            .split_once('=').ok_or_else(error)?;
+        let k = k.trim();
+        if !clave(k) || k == "SOCKER" {
+            return Err(error());
+        }
+        let v = v.trim_start();
+        let fin = separador(v, '#').map_err(|_| error())?.unwrap_or(v.len());
+        let v = v[..fin].trim_end();
+        let valor = if v.starts_with('\'') {
+            literal(v).map_err(|_| error())?
+        } else {
+            // Previous file assignments are available for interpolation;
+            // the project interpolation environment has priority.
+            let mut vars = salida.clone();
+            vars.extend(proyecto.iter().cloned());
+            let texto = if v.starts_with('"') {
+                literal(v).map_err(|_| error())?
+            } else {
+                String::from(v)
+            };
+            interpolar(&texto, &vars).map_err(|_| error())?
+        };
+        if valor.contains(['\n', '\r', '\0']) {
+            return Err(error());
+        }
+        poner_variable(salida, k, valor);
+    }
+    Ok(())
+}
+
+pub(super) fn poner_variable(vars: &mut Variables, k: &str, valor: String) {
+    if let Some((_, v)) = vars.iter_mut().find(|(nombre, _)| nombre == k) {
+        *v = valor;
+    } else {
+        vars.push((k.into(), valor));
+    }
 }
 
 #[cfg(test)]

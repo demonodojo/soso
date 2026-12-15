@@ -299,6 +299,8 @@ fn servicio(
     proyecto: &str,
     volumenes: &[Volumen],
     redes: &[&str],
+    variables: &yaml::Variables,
+    leer_env: &mut impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Servicio, String> {
     nombre_valido(c.clave)?;
     let mut s = Servicio {
@@ -325,6 +327,7 @@ fn servicio(
     let mut memoria_definida = false;
     let mut cpu_definida = false;
     let mut deploy = (None, None);
+    let mut archivos_env = Vec::new();
     for campo in c.mapa()? {
         match campo.clave {
             "container_name" => s.contenedor = campo.texto()?,
@@ -344,6 +347,12 @@ fn servicio(
                 }
             }
             "environment" => s.entorno = entorno(&campo)?,
+            "env_file" => {
+                archivos_env = if campo.es_lista() { campo.lista()? } else { vec![campo.texto()?] };
+                if archivos_env.iter().any(|ruta| ruta.is_empty() || ruta.contains(['\n', '\r', '\0', '\t'])) {
+                    return Err("ruta env_file no válida".into());
+                }
+            }
             "working_dir" => {
                 s.cwd = campo.texto()?;
                 if !crate::ruta_absoluta_simple(&s.cwd) {
@@ -453,6 +462,19 @@ fn servicio(
             _ => return Err(campo.desconocido()),
         }
     }
+    if !archivos_env.is_empty() {
+        let mut valores = Vec::new();
+        for ruta in archivos_env {
+            let texto = leer_env(&ruta)?;
+            yaml::env_file(&texto, variables, &mut valores)?;
+        }
+        // Explicit environment wins independently of YAML declaration order.
+        for par in &s.entorno {
+            let (k, v) = par.split_once('=').ok_or("environment requiere CLAVE=VALOR")?;
+            yaml::poner_variable(&mut valores, k, v.into());
+        }
+        s.entorno = valores.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    }
     if let Some(memoria) = deploy.0 {
         if memoria_definida && s.mem_mib != memoria {
             return Err("deploy.resources.limits.memory contradice el límite de memoria del servicio".into());
@@ -558,13 +580,28 @@ pub fn parsear_archivos(
     dotenv: &str,
     entorno: &str,
 ) -> Result<Proyecto, String> {
+    parsear_archivos_con_env_file(textos, directorio, proyecto, dotenv, entorno, |_| {
+        Err("env_file requiere un lector de archivos".into())
+    })
+}
+
+/// Resolve env_file through an explicit caller-supplied reader (no I/O in core).
+pub fn parsear_archivos_con_env_file(
+    textos: &[&str],
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+    mut leer_env: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Proyecto, String> {
     match textos {
         [] => Err("falta un archivo Compose".into()),
-        [texto] => parsear_con_entorno(texto, directorio, proyecto, dotenv, entorno),
+        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, &mut leer_env),
         _ => {
             let unido = overlay::combinar(textos, dotenv, entorno)?;
-            // Values are already interpolated and quoted by the overlay.
-            parsear_con_entorno(&unido, directorio, proyecto, "", "")
+            // Overlay values are already quoted, but env_file values still
+            // need the original project interpolation variables.
+            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, &mut leer_env)
         }
     }
 }
@@ -580,6 +617,19 @@ pub fn parsear_con_entorno(
     proyecto: Option<&str>,
     dotenv: &str,
     entorno: &str,
+) -> Result<Proyecto, String> {
+    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &mut |_| {
+        Err("env_file requiere un lector de archivos".into())
+    })
+}
+
+fn parsear_impl(
+    texto: &str,
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+    leer_env: &mut impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Proyecto, String> {
     let variables = yaml::variables(dotenv, entorno)?;
     let expandido = yaml::expandir_anclas(texto)?;
@@ -653,7 +703,7 @@ pub fn parsear_con_entorno(
     }
     let mut lista = Vec::new();
     for c in servicios.ok_or("falta services")? {
-        let s = servicio(&c, &nombre, &volumenes, &redes)
+        let s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
             .map_err(|e| format!("servicio «{}»: {e}", c.clave))?;
         lista.push(s);
     }
@@ -670,6 +720,36 @@ pub fn parsear_con_entorno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_file_orden_precedencia_y_aislamiento() {
+        let base = "services:\n  app:\n    image: minima\n    environment:\n      MODE: explicit\n      EMPTY: ''\n    env_file: base.env\n  other:\n    image: minima\n";
+        let overlay = "services:\n  app:\n    env_file: [prod.env, final.env]\n";
+        let mut vistos = Vec::new();
+        let p = parsear_archivos_con_env_file(&[base, overlay], "demo", None, "GLOBAL=project\n", "PRIVATE=host\n", |ruta| {
+            vistos.push(String::from(ruta));
+            Ok(match ruta {
+                "base.env" => "MODE=base\nA=one\nEMPTY=nonempty\nLITERAL='$GLOBAL'\n",
+                "prod.env" => "MODE=prod\nA=two\nB=$A-$GLOBAL\n",
+                "final.env" => "EMPTY=still-nonempty\nC=\"a # b\"\n",
+                _ => return Err("archivo inexistente".into()),
+            }.into())
+        }).unwrap();
+        assert_eq!(vistos, ["base.env", "prod.env", "final.env"]);
+        assert_eq!(p.servicios[0].entorno, ["MODE=explicit", "A=two", "EMPTY=", "LITERAL=$GLOBAL", "B=two-project", "C=a # b"]);
+        assert!(p.servicios[1].entorno.is_empty());
+    }
+
+    #[test]
+    fn env_file_falla_sin_divulgar_valores() {
+        let yaml = "services:\n  app:\n    image: minima\n    env_file: secret.env\n";
+        assert!(parsear(yaml, "demo", None).is_err());
+        assert!(parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Err("archivo inexistente".into())).is_err());
+        for texto in ["SOCKER=secret", "KEY", "A=${MISSING:?secret}", "A=\"secret", "A=\"secret\\nnewline\""] {
+            let error = parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Ok(texto.into())).err().unwrap();
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
 
     #[test]
     fn compose_referencias_oci() {
