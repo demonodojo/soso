@@ -1375,6 +1375,14 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
         if copy < 0 || copies.len() >= 256 { return 1; }
         copies.push(copy as u64);
     }
+    // A full descriptor table must not publish a file or allocate a cache
+    // reference for each rejected open. Check the name after freeing a slot.
+    let rejected = "/tmp/sec-fd-full";
+    let create = abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL;
+    for _ in 0..16 {
+        if sys::open("/etc/socker", abi::O_RDONLY) != -abi::EMFILE
+            || sys::open(rejected, create) != -abi::EMFILE { return 1; }
+    }
     if sys::tcp_listen(18519) != -abi::EMFILE { return 1; }
     let pipe = || sys::raw4(abi::SYS_PIPE, 0, 0, 0, 0);
     let pty = || sys::raw4(abi::SYS_PTY_OPEN, 0, 0, 0, 0);
@@ -1383,6 +1391,10 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     }
     let Some(last) = copies.pop() else { return 1; };
     let _ = sys::close(last);
+    if sys::open(rejected, abi::O_RDONLY) != -abi::ENOENT { return 1; }
+    let fresh = sys::open(rejected, create);
+    if fresh < 0 || sys::close(fresh as u64) < 0 { return 1; }
+    if sys::raw4(abi::SYS_UNLINK, rejected.as_ptr() as u64, rejected.len() as u64, 0, 0) < 0 { return 1; }
     if pipe() != -abi::EMFILE { return 1; }
     let terminal = pty();
     if terminal < 0 { return 1; }
