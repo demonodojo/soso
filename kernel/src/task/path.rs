@@ -145,23 +145,22 @@ pub fn follow_links(raiz:&str,capas:&[String],montajes:&[(String,String)],cwd:&s
             else if raiz.is_empty(){Ok(v.clone())}
             else if capas.is_empty(){abs_path_raiz(raiz,"/",&v)}
             else {super::capas::buscar(raiz,capas,&v).map(|(r,_)|r)};
-        let ino=real.and_then(|r|crate::vfs::resolve(&r).map_err(super::syscall::fs_errno));
-        let ino=match ino{
-            Ok(i)=>i,
-            Err(e) if e == -abi::ENOENT && pending.is_empty() && allow_missing=>return Ok(v),
-            Err(e)=>return Err(e),
+        let follow = follow_final || !pending.is_empty() || raw.ends_with('/');
+        let probe = real.and_then(|r| crate::vfs::probe_component(&r, follow).map_err(super::syscall::fs_errno));
+        let (kind, target) = match probe {
+            Ok(value) => value,
+            Err(e) if e == -abi::ENOENT && pending.is_empty() && allow_missing => return Ok(v),
+            Err(e) => return Err(e),
         };
-        let st=crate::vfs::stat_inode(ino).map_err(super::syscall::fs_errno)?;
-        if st.file_type==sosofs::layout::FT_SYMLINK && (follow_final || !pending.is_empty() || raw.ends_with('/')){
+        if let Some(target) = target {
             links+=1;if links>40{return Err(-40)}
-            let target=crate::vfs::readlink(ino).map_err(super::syscall::fs_errno)?;
             if target.is_empty() { return Err(-abi::ENOENT); }
             if target.as_bytes().contains(&0) { return Err(-abi::EINVAL); }
             done.pop();
             if target.starts_with('/'){done.clear()}
             if target.len()+pending.iter().map(|s|s.len()+1).sum::<usize>()>4096{return Err(-abi::ENAMETOOLONG)}
             for part in target.split('/').rev().filter(|s|!s.is_empty()){pending.push_front(String::from(part))}
-        } else if (!pending.is_empty() || raw.ends_with('/')) && st.file_type!=sosofs::layout::FT_DIR {
+        } else if (!pending.is_empty() || raw.ends_with('/')) && kind!=sosofs::layout::FT_DIR {
             return Err(-abi::ENOTDIR)
         }
     }
