@@ -10,16 +10,25 @@ IMAGE = "docker.io/library/alpine:3.22"
 
 def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    layout = directory/"alpine-layout"
     target = directory/"alpine-l12"
-    subprocess.run(["skopeo", "--override-os", "linux", "--override-arch", "amd64",
-                    "copy", "--format", "oci", "docker://"+IMAGE,
-                    "oci:"+str(layout)+":alpine"], check=True)
-    index = json.loads((layout/"index.json").read_text())
-    manifest = index["manifests"][0]["digest"]
-    print("Alpine OCI manifest:", manifest, flush=True)
-    subprocess.run([sys.executable, str(Path(__file__).with_name("socker-oci-import.py")),
-                    str(layout), str(target), "--tag", "alpine", "--allow-linux"], check=True)
+    # Exercise the actual registry helper in the existing networked CI job.
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("socker-oci-pull.py")),
+         IMAGE, str(target), "--allow-linux"],
+        check=True, stdout=subprocess.PIPE, text=True, timeout=660)
+    # Skopeo also emits progress on stdout; the helper prints its digest last.
+    lines = result.stdout.strip().splitlines()
+    digest = lines[-1] if lines else ""
+    provenance = json.loads((target/"socker-oci-provenance.json").read_text())
+    if (provenance["manifest_digest"] != digest or
+            not digest.startswith("sha256:") or len(digest) != 71 or
+            any(c not in "0123456789abcdef" for c in digest[7:]) or
+            provenance["platform"] != {"os": "linux", "architecture": "amd64"} or
+            not provenance["linux_elf_marked"]):
+        raise ValueError("registry import provenance mismatch")
+    if list(directory.glob(".oci-pull-*")):
+        raise ValueError("registry pull left a staging directory")
+    print("Alpine OCI manifest:", digest, flush=True)
     # Verify this is the distribution image and not a synthetic ELF fixture.
     root = target/"rootfs"
     if not (root/"etc/alpine-release").read_text().strip().startswith("3.22."):
