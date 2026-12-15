@@ -3677,20 +3677,25 @@ exit
 fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar prueba
-socker run prueba -- echo SOCKER_HOLA
-socker run --memory=64m --workdir=/tmp prueba -- echo CLI1_ALIAS_OK
-socker run --memory=7 prueba -- echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
-socker run --privileged prueba -- echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
-socker run prueba -- echo --memory=1g
-socker run prueba -- cat /etc/socker
+socker rm --forzar prueba-hola
+socker rm --forzar prueba-alias
+socker run --name prueba-hola --red compartida soso-minimal echo SOCKER_HOLA
+socker run --name prueba-alias --red compartida --memory=64m --workdir=/tmp soso-minimal echo CLI1_ALIAS_OK
+socker run --memory=7 soso-minimal echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
+socker run --privileged soso-minimal echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
+socker rm prueba-hola
+socker rm prueba-alias
+socker run -d --name prueba --red compartida soso-minimal socker-prueba espera 120
+socker exec prueba echo --memory=1g
+socker exec prueba cat /etc/socker
 cat /etc/socker || echo FUERA_NO_HAY_MARCA
-socker run prueba -- cat /etc/soso-release || echo NO_VE_EL_SISTEMA
-socker run prueba -- cat /../../../etc/soso-release || echo NO_ESCAPA_POR_RUTA
-socker run prueba -- mkdir /solo-dentro
+socker exec prueba cat /etc/soso-release || echo NO_VE_EL_SISTEMA
+socker exec prueba cat /../../../etc/soso-release || echo NO_ESCAPA_POR_RUTA
+socker exec prueba mkdir /solo-dentro
 ls /solo-dentro || echo NO_SE_FILTRA
 ls /var/contenedores/prueba/rootfs/solo-dentro && echo ESTA_EN_SU_ARBOL
-socker run prueba -- soso-llm || echo SIN_PROGRAMA_FUERA
-socker run prueba
+socker exec prueba soso-llm || echo SIN_PROGRAMA_FUERA
+socker exec prueba /bin/sosh
 cd ../../../..
 cat etc/socker && echo CD_NO_ESCAPA
 exit
@@ -3895,22 +3900,27 @@ fn ssh_socker_seguridad_fuzz(key: &Path, ssh_port: u16) -> Result<(), String> {
         cliente_ssh(c, "scp security ELF corpus", Duration::from_secs(90))?;
         let mut guion = String::from("\
 socker rm --forzar sec-fuzz
-socker crear sec-fuzz
+socker create --name sec-fuzz --red compartida soso-minimal socker-prueba seguridad-fuzz
 cp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba
-socker run sec-fuzz -- socker-prueba seguridad-fuzz
+socker start -a sec-fuzz
+socker rm --forzar sec-fuzz
 ");
         let mut markers = vec![String::from("SEC_FUZZ_OK")];
         for abi in ["native", "linux"] {
             let name = format!("{abi}-good");
-            guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
+            guion.push_str(&format!("socker create --name sec-fuzz --red compartida scratch /bin/{name} && echo SEC_ELF_CREATED_{name}\ncp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name} && echo SEC_ELF_COPIED_{name}\n"));
+            markers.push(format!("SEC_ELF_CREATED_{name}"));
+            markers.push(format!("SEC_ELF_COPIED_{name}"));
             let mark = format!("SEC_ELF_GOOD_{abi}");
-            guion.push_str(&format!("socker run sec-fuzz -- /bin/{name} && echo {mark}\n"));
+            guion.push_str(&format!("socker start -a sec-fuzz && echo {mark}\nsocker rm --forzar sec-fuzz\n"));
             markers.push(mark);
             for i in 0..8 {
                 let name = format!("{abi}-bad-{i}");
-                guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
+                guion.push_str(&format!("socker create --name sec-fuzz --red compartida scratch /bin/{name} && echo SEC_ELF_CREATED_{name}\ncp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name} && echo SEC_ELF_COPIED_{name}\n"));
+                markers.push(format!("SEC_ELF_CREATED_{name}"));
+                markers.push(format!("SEC_ELF_COPIED_{name}"));
                 let mark = format!("SEC_ELF_REJECT_{abi}_{i}");
-                guion.push_str(&format!("socker run sec-fuzz -- /bin/{name} || echo {mark}\n"));
+                guion.push_str(&format!("socker start -a sec-fuzz || echo {mark}\nsocker rm --forzar sec-fuzz\n"));
                 markers.push(mark);
             }
         }
@@ -3941,12 +3951,13 @@ fn ssh_socker_seguridad_integral(key: &Path, ssh_port: u16) -> Result<(), String
 socker rm --forzar sec-int-a
 socker rm --forzar sec-int-b
 echo SEC_MARKER_HOST > /tmp/sec-host-marker
-socker crear --mem 24 sec-int-a
-socker crear --mem 24 sec-int-b
+socker create --name sec-int-a --red compartida --mem 24 soso-minimal socker-prueba seguridad-integral-a
+socker create --name sec-int-b --red compartida --mem 24 soso-minimal socker-prueba espera 120
 cp /bin/socker-prueba /var/contenedores/sec-int-a/rootfs/bin/socker-prueba
 cp /bin/socker-prueba /var/contenedores/sec-int-b/rootfs/bin/socker-prueba
 cp /tmp/linux-security /var/contenedores/sec-int-b/rootfs/bin/linux-security
-socker run -d sec-int-a -- socker-prueba seguridad-integral-a
+socker start sec-int-a
+socker start sec-int-b
 socker-prueba espera 3
 socker logs sec-int-a
 exit
@@ -3954,8 +3965,8 @@ exit
         let id = first.lines().find_map(|line| line.trim().strip_prefix("SEC_INTEGRAL_SHM=")
             .and_then(|v| v.parse::<u64>().ok())).ok_or_else(|| format!("missing live SHM marker: {first:?}"))?;
         let second = ssh_guion(key, ssh_port, &format!("\
-socker run sec-int-b -- socker-prueba seguridad-integral-b {id}
-socker run sec-int-b -- /bin/linux-security && echo SEC_INTEGRAL_LINUX_OK
+socker exec sec-int-b socker-prueba seguridad-integral-b {id}
+socker exec sec-int-b /bin/linux-security && echo SEC_INTEGRAL_LINUX_OK
 cat /var/contenedores/sec-int-a/rootfs/tmp/sec-marker
 cat /var/contenedores/sec-int-b/rootfs/tmp/sec-marker
 cat /tmp/sec-host-marker
@@ -4454,12 +4465,12 @@ fn ssh_socker_red(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar reduno
 socker rm --forzar reddos
-socker run -d reduno -- socker-prueba red-escucha 18500 60
-socker run -d reddos -- socker-prueba red-escucha 18500 60
-socker run reduno -- socker-prueba red
-socker run reddos -- socker-prueba red
-socker run reduno -- socker-prueba red-conecta 18500
-socker run reddos -- socker-prueba red-conecta 18500
+socker run -d --name reduno --red compartida soso-minimal socker-prueba red-escucha 18500 60
+socker run -d --name reddos --red compartida soso-minimal socker-prueba red-escucha 18500 60
+socker exec reduno socker-prueba red
+socker exec reddos socker-prueba red
+socker exec reduno socker-prueba red-conecta 18500
+socker exec reddos socker-prueba red-conecta 18500
 socker logs reduno
 socker logs reddos
 socker-prueba red-conecta 18500
@@ -4521,11 +4532,11 @@ fn ssh_socker_redext(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar redextuno
 socker rm --forzar redextdos
-socker run -d --ip 10.0.2.16 redextuno -- socker-prueba redext
-socker run -d --ip 10.0.2.17 redextdos -- socker-prueba redext
+socker run -d --name redextuno --ip 10.0.2.16 soso-minimal socker-prueba redext
+socker run -d --name redextdos --ip 10.0.2.17 soso-minimal socker-prueba redext
 socker-prueba espera 3
 socker-prueba redext-conecta 10.0.2.16
-socker run redextuno -- socker-prueba redext-conecta 10.0.2.17
+socker exec redextuno socker-prueba redext-conecta 10.0.2.17
 socker-prueba espera 2
 socker logs redextuno
 socker logs redextdos
@@ -4571,10 +4582,10 @@ fn ssh_socker_nombre(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar nombruno
 socker rm --forzar nombredos
-socker run -d --ip 10.0.2.16 nombruno -- socker-prueba redext
-socker run -d --ip 10.0.2.17 nombredos -- socker-prueba redext
+socker run -d --name nombruno --ip 10.0.2.16 soso-minimal socker-prueba redext
+socker run -d --name nombredos --ip 10.0.2.17 soso-minimal socker-prueba redext
 socker-prueba espera 3
-socker run nombruno -- socker-prueba redext-nombre nombredos
+socker exec nombruno socker-prueba redext-nombre nombredos
 socker-prueba redext-nombre nombruno
 socker-prueba espera 2
 socker logs nombruno
@@ -4621,7 +4632,7 @@ exit
 ///   una dirección 10/8 con la puerta en su mismo /30.
 /// - Cada uno se conecta a su propia dirección (entrega interna) y hace eco
 ///   (`REDPROPIA_OK`).
-/// - Un `socker run` nuevo sobre el mismo contenedor alcanza su listener por
+/// - Un `socker exec` sobre el contenedor activo alcanza su listener por
 ///   la subred (`CONECTAPROPIA_OK`): la dirección sale del nombre, no del pid.
 /// - El host entra por los puertos publicados 18601/18602
 ///   (`CONECTAHOST_OK`), y **no** por el puerto de dentro en la IP del host
@@ -4658,13 +4669,13 @@ fn ssh_socker_redpropia(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = format!("\
 socker rm --forzar propuno
 socker rm --forzar propdos
-socker run -d --red propia --publicar 18601:18502 propuno -- socker-prueba redpropia
-socker run -d --red propia --publicar 18602:18502 propdos -- socker-prueba redpropia
+socker run -d --name propuno --red propia --publicar 18601:18502 soso-minimal socker-prueba redpropia
+socker run -d --name propdos --red propia --publicar 18602:18502 soso-minimal socker-prueba redpropia
 socker-prueba espera 2
-socker run propuno -- socker-prueba conecta-propia 18502
-socker run propuno -- socker-prueba udp-propia
-socker run propuno -- socker-prueba tcp-externo {tcp_port}
-socker run propuno -- socker-prueba udp-propia {udp_port}
+socker exec propuno socker-prueba conecta-propia 18502
+socker exec propuno socker-prueba udp-propia
+socker exec propuno socker-prueba tcp-externo {tcp_port}
+socker exec propuno socker-prueba udp-propia {udp_port}
 socker-prueba conecta-host 18601
 socker-prueba conecta-host 18602
 socker-prueba conecta-host-rechaza 18502
@@ -4733,22 +4744,24 @@ socker rm --forzar vidalias
 socker rm --forzar vidreuse
 socker rm --forzar vidared2681
 socker rm --forzar vidared3400
-socker run --ip 10.0.2.18 vidalias -- socker-prueba red-huerfano 9
+socker run --name vidalias --ip 10.0.2.18 soso-minimal socker-prueba red-huerfano 9
 socker-prueba resuelve vidalias
-socker run --ip 10.0.2.18 vidreuse -- echo VIDA_ALIAS_INDEBIDO || echo VIDA_ALIAS_OCUPADO
-socker run vidalias -- echo VIDA_OTRA_SEMILLA
+socker run --name vidreuse --ip 10.0.2.18 soso-minimal echo VIDA_ALIAS_INDEBIDO || echo VIDA_ALIAS_OCUPADO
+socker rm --forzar vidreuse
+socker exec vidalias echo VIDA_OTRA_SEMILLA || echo VIDA_ALIAS_SIN_SEMILLA
 socker-prueba resuelve vidalias
 socker-prueba redext-conecta 10.0.2.18
 socker-prueba espera 10
 socker-prueba alias-retirado 10.0.2.18
-socker run vidreuse -- socker-prueba resuelve vidreuse
+socker run --name vidreuse --ip 10.0.2.18 soso-minimal socker-prueba resuelve vidreuse
 socker-prueba resuelve vidalias || echo VIDA_ALIAS_SIN_DNS
-socker run -d --red propia vidared2681 -- socker-prueba espera 60
-socker run --red propia vidared3400 -- echo VIDA_PROPIA_INDEBIDA || echo VIDA_PROPIA_OCUPADA
-socker run vidared2681 -- echo VIDA_PROPIA_OTRA_SEMILLA
+socker run -d --name vidared2681 --red propia soso-minimal socker-prueba espera 60
+socker run --name vidared3400 --red propia soso-minimal echo VIDA_PROPIA_INDEBIDA || echo VIDA_PROPIA_OCUPADA
+socker rm --forzar vidared3400
+socker exec vidared2681 echo VIDA_PROPIA_OTRA_SEMILLA
 socker-prueba resuelve vidared2681
 socker parar --forzar vidared2681
-socker run vidared3400 -- socker-prueba resuelve vidared3400
+socker run --name vidared3400 --red propia soso-minimal socker-prueba resuelve vidared3400
 socker-prueba resuelve vidared2681 || echo VIDA_PROPIA_SIN_DNS
 socker rm --forzar vidalias
 socker rm --forzar vidreuse
@@ -4764,7 +4777,8 @@ exit
         ("socker: no se pudo lanzar echo: dirección en uso", 2),
         ("VIDA_ALIAS_INDEBIDO", 0),
         ("VIDA_ALIAS_OCUPADO", 1),
-        ("VIDA_OTRA_SEMILLA", 1),
+        ("VIDA_OTRA_SEMILLA", 0),
+        ("VIDA_ALIAS_SIN_SEMILLA", 1),
         ("REDEXTCONECTA_RECHAZADO", 1),
         ("VIDARED_ALIAS_RETIRADO", 1),
         ("RESUELVE nombre=vidreuse rc=0 ip=10.0.2.18", 1),
