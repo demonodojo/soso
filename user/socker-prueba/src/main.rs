@@ -1283,6 +1283,37 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let _ = sys::close(listener as u64);
     for copy in copies { let _ = sys::close(copy); }
     let _ = sys::close(fd as u64);
+    // UDP admission is per container and released by close.
+    for _ in 0..2 {
+        let mut udp = alloc::vec::Vec::new();
+        for _ in 0..8 {
+            let fd = bind([127, 0, 0, 1]);
+            if fd < 0 { println!("SEC_UDP_ADMISSION_FAILED {fd}"); return 1; }
+            udp.push(fd as u64);
+        }
+        if bind([127, 0, 0, 1]) != -abi::EMFILE { return 1; }
+        for fd in udp { if sys::close(fd) < 0 { return 1; } }
+    }
+    // Local datagrams are intentionally lossy beyond the byte budget.
+    let destination = abi::SockAddr { addr: [127, 0, 0, 1], port: 18520, _pad: 0 };
+    let receiver = sys::raw4(abi::SYS_UDP_BIND, &destination as *const _ as u64, 0, 0, 0);
+    let sender = bind([127, 0, 0, 1]);
+    if receiver < 0 || sender < 0 { return 1; }
+    let payload = alloc::vec![0x5au8; 60_000];
+    for _ in 0..5 {
+        let n = sys::raw4(abi::SYS_UDP_SEND_TO, sender as u64, payload.as_ptr() as u64,
+            payload.len() as u64, &destination as *const _ as u64);
+        if n != payload.len() as i64 { return 1; }
+    }
+    let mut buffer = alloc::vec![0u8; payload.len()];
+    let mut io = abi::UdpRecv::default();
+    let mut receive = || sys::raw4(abi::SYS_UDP_RECV_FROM, receiver as u64,
+        buffer.as_mut_ptr() as u64, buffer.len() as u64, &mut io as *mut _ as u64);
+    for _ in 0..4 {
+        if receive() != payload.len() as i64 { return 1; }
+    }
+    if receive() != -abi::EAGAIN { println!("SEC_UDP_BYTE_LIMIT_FAILED"); return 1; }
+    if sys::close(sender as u64) < 0 || sys::close(receiver as u64) < 0 { return 1; }
     println!("SEC_RED_OK");
     0
 }
