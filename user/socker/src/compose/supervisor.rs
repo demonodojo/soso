@@ -56,23 +56,21 @@ impl Aplicacion<'_> {
         if (!s.reiniciar && s.salud.is_none()) || vigilante(s).is_some() {
             return Ok(());
         }
-        let args = [
-            "/bin/socker",
-            "compose",
-            "-f",
-            self.ruta,
-            "-p",
-            &self.proyecto.nombre,
-            "__vigilar",
-            &s.nombre,
-        ];
+        let mut args: Vec<&str> = alloc::vec!["/bin/socker", "compose"];
+        for ruta in self.rutas {
+            args.extend(["-f", ruta.as_str()]);
+        }
+        args.extend(["-p", self.proyecto.nombre.as_str(), "__vigilar", s.nombre.as_str()]);
+        // The supervisor re-parses the same files and interpolation environment.
+        // Container environment still comes only from the effective service.
+        let entorno: Vec<&str> = self.entorno.lines().filter(|v| v.contains('=')).collect();
         let fds = [
             abi::FD_CLOSED,
             abi::FD_CLOSED,
             abi::FD_SERIAL_TTY,
             abi::FD_KERNEL_LOG,
         ];
-        let pid = sys::spawn_io_full(args[0], &args, &[], fds);
+        let pid = sys::spawn_io_full(args[0], &args, &entorno, fds);
         if pid < 0 {
             return Err(format!("supervisor: {}", errno_str(pid)));
         }

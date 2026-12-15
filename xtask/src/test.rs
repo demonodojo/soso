@@ -4713,6 +4713,15 @@ echo '    image: minima' >> compose.yaml
 cd child
 socker compose config
 socker compose -f ../docker-compose.yml config
+echo 'name: overlay12' > ../override.yml
+echo 'services:' >> ../override.yml
+echo '  app:' >> ../override.yml
+echo '    command: [echo, COMPOSE_OVERLAY_OK]' >> ../override.yml
+socker compose -f ../compose.yaml --file=../override.yml config
+socker compose -f ../compose.yaml -f ../override.yml up
+socker-prueba espera 1
+socker compose -f ../compose.yaml -f ../override.yml logs app
+socker compose -f ../compose.yaml -f ../override.yml down
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -4738,6 +4747,8 @@ exit
     for marca in [
         "proyecto fallback",
         "proyecto preferred",
+        "proyecto overlay12",
+        "app -> overlay12-app",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
@@ -4751,6 +4762,7 @@ exit
     }
     if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
         || !texto.lines().any(|l| l.trim() == "persistente11")
+        || !texto.lines().any(|l| l.trim() == "COMPOSE_OVERLAY_OK")
         || texto
             .lines()
             .filter(|l| l.trim().starts_with("RESUELVE nombre=servidor rc=0"))
