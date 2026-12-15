@@ -2299,9 +2299,15 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     // la subred virtual y sale por el NAT de `udp_send_to`.
     let solo_local = red_propia && addr_efectiva == ip_propia;
     let NetStack { sockets, user_udp, .. } = &mut *n;
+    let publication = if solo_local {
+        publicados_udp.iter().find(|(_, cont_port)| *cont_port == local.port).map(|&(host, _)| host)
+    } else { None };
+    if publication.is_some_and(|port| user_udp.puerto_externo_ocupado(port)) {
+        return Err(-soso_abi::EADDRINUSE);
+    }
     let slot = user_udp.bind(sockets, addr_efectiva, local.port, contenedor, solo_local)?;
     if solo_local {
-        if let Some(&(host_port, _)) = publicados_udp.iter().find(|(_, cont_port)| *cont_port == local.port) {
+        if let Some(host_port) = publication {
             let rx = smoltcp::socket::udp::PacketBuffer::new(
                 alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64], alloc::vec![0u8; 64 * 1024]);
             let tx = smoltcp::socket::udp::PacketBuffer::new(
