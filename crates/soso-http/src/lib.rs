@@ -408,6 +408,10 @@ impl<'a, T: TcpTransport> TlsSession<'a, T> {
 
 /// Destino del cuerpo HTTP: en RAM (respuestas pequeñas) o disco (descargas grandes).
 pub trait BodySink {
+    /// Called once per response, before any body bytes are delivered.
+    fn response_head(&mut self, _status: u16, _headers: &[(String, String)]) -> Result<(), HttpError> {
+        Ok(())
+    }
     fn write_body(&mut self, chunk: &[u8]) -> Result<(), HttpError>;
 }
 
@@ -470,17 +474,21 @@ impl HttpStreamState {
     fn feed<S: BodySink>(&mut self, chunk: &[u8], sink: &mut S) -> Result<(), HttpError> {
         if !self.headers_done {
             self.header_buf.extend_from_slice(chunk);
-            if self.header_buf.len() > MAX_HTTP_HEADER {
-                return Err(HttpError::Parse);
-            }
             let Some(sep) = self
                 .header_buf
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
             else {
+                if self.header_buf.len() > MAX_HTTP_HEADER {
+                    return Err(HttpError::Parse);
+                }
                 return Ok(());
             };
+            if sep > MAX_HTTP_HEADER {
+                return Err(HttpError::Parse);
+            }
             let (status, headers) = parse_response_head(&self.header_buf[..sep])?;
+            sink.response_head(status, &headers)?;
             self.status = Some(status);
             self.headers = headers.clone();
             self.discard_body = (300..400).contains(&status);
@@ -499,7 +507,7 @@ impl HttpStreamState {
             return Ok(());
         }
         if !self.discard_body {
-            self.body_received += chunk.len();
+            self.body_received = self.body_received.checked_add(chunk.len()).ok_or(HttpError::Parse)?;
             sink.write_body(chunk)?;
         }
         Ok(())
@@ -716,6 +724,81 @@ pub fn https_registry_get<T: TcpTransport>(
     let (status, headers) = https_request(transport, url, auth,
         HttpReqKind::Registry { accept: accept.to_string() }, &mut sink, 60_000)?;
     Ok(FullResponse { status, headers, body: sink.body })
+}
+
+/// Stream a registry blob without buffering its contents. Only successful
+/// identity responses with an exact Content-Length are delivered to the sink.
+/// Redirects and authentication failures return headers, never body bytes.
+/// Chunked blobs are intentionally rejected until streaming dechunking exists.
+pub fn https_registry_blob<T: TcpTransport, S: BodySink>(
+    transport: &T, url: &str, auth: Option<&str>, expected: u64, sink: &mut S,
+) -> Result<(u16, Vec<(String, String)>), HttpError> {
+    let accept = "application/octet-stream";
+    valid_registry_request(url, auth, accept)?;
+    let mut stream = RegistryBlobSink { inner: sink, expected, received: 0, success: false, discarded: 0 };
+    let (status, headers) = https_request(transport, url, auth,
+        HttpReqKind::Registry { accept: accept.to_string() }, &mut stream, 60_000)?;
+    if status == 200 && (!stream.success || stream.received != expected) {
+        return Err(HttpError::Io(BODY_INCOMPLETE_MSG));
+    }
+    Ok((status, headers))
+}
+
+struct RegistryBlobSink<'a, S: BodySink> {
+    inner: &'a mut S,
+    expected: u64,
+    received: u64,
+    success: bool,
+    discarded: usize,
+}
+
+impl<S: BodySink> BodySink for RegistryBlobSink<'_, S> {
+    fn response_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError> {
+        self.success = status == 200;
+        if !self.success {
+            return Ok(());
+        }
+        let mut length = None;
+        let mut encoding = false;
+        for (k, v) in headers {
+            match k.as_str() {
+                "content-length" => {
+                    if length.is_some() || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(HttpError::Parse);
+                    }
+                    length = Some(v.parse::<u64>().map_err(|_| HttpError::Parse)?);
+                }
+                "transfer-encoding" => return Err(HttpError::Parse),
+                "content-encoding" => {
+                    if encoding || !v.eq_ignore_ascii_case("identity") {
+                        return Err(HttpError::Parse);
+                    }
+                    encoding = true;
+                }
+                _ => {}
+            }
+        }
+        if length != Some(self.expected) {
+            return Err(HttpError::Io("registry blob content length mismatch"));
+        }
+        self.inner.response_head(status, headers)
+    }
+    fn write_body(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
+        if !self.success {
+            self.discarded = self.discarded.checked_add(chunk.len()).ok_or(HttpError::Parse)?;
+            if self.discarded > 64 * 1024 {
+                return Err(HttpError::Io("registry error body exceeds limit"));
+            }
+            return Ok(());
+        }
+        let next = self.received.checked_add(chunk.len() as u64).ok_or(HttpError::Parse)?;
+        if next > self.expected {
+            return Err(HttpError::Io("registry blob exceeds expected size"));
+        }
+        self.inner.write_body(chunk)?;
+        self.received = next;
+        Ok(())
+    }
 }
 
 /// Decode bounded registry metadata with strict HTTP framing. No content
@@ -979,6 +1062,7 @@ fn https_request<T: TcpTransport, S: BodySink>(
                         30_000,
                     )
                     .map_err(|e| map_transport_err(e, HttpError::Io("tcp_connect (reintento TLS)")))?;
+                guard.disarm();
                 guard = FdGuard::new(transport, session_fd);
                 tls = TlsSession::new(transport, session_fd, host, config.clone())?;
                 tls.handshake()?;
@@ -1259,6 +1343,48 @@ mod tests {
         let (st, headers) = stream.finish().unwrap();
         assert_eq!(st, 302);
         assert_eq!(header_value(&headers, "location"), Some("https://x/y"));
+    }
+
+    #[test]
+    fn registry_blob_stream_checks_head_before_writing() {
+        let mut out = Vec::new();
+        let mut inner = VecSink(&mut out);
+        let mut sink = RegistryBlobSink { inner: &mut inner, expected: 5, received: 0,
+            success: false, discarded: 0 };
+        let mut stream = HttpStreamState::new();
+        stream.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe", &mut sink).unwrap();
+        stream.feed(b"llo", &mut sink).unwrap();
+        assert_eq!(stream.finish().unwrap().0, 200);
+        assert_eq!(sink.received, 5);
+        assert!(sink.write_body(b"x").is_err());
+        assert_eq!(out, b"hello");
+        for header in ["Content-Length: 6", "Content-Length: 5\r\nContent-Length: 5",
+                       "Transfer-Encoding: chunked", "Content-Length: 5\r\nContent-Encoding: gzip"] {
+            let mut out = Vec::new();
+            let mut inner = VecSink(&mut out);
+            let mut sink = RegistryBlobSink { inner: &mut inner, expected: 5, received: 0,
+                success: false, discarded: 0 };
+            let mut stream = HttpStreamState::new();
+            let resp = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\nhello");
+            assert!(stream.feed(resp.as_bytes(), &mut sink).is_err());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn registry_blob_does_not_stream_error_or_redirect_bodies() {
+        for status in [401, 403, 307] {
+            let mut out = Vec::new();
+            let mut inner = VecSink(&mut out);
+            let mut sink = RegistryBlobSink { inner: &mut inner, expected: 5, received: 0,
+                success: false, discarded: 0 };
+            let mut stream = HttpStreamState::new();
+            let resp = format!("HTTP/1.1 {status} Error\r\nContent-Length: 5\r\n\r\nerror");
+            stream.feed(resp.as_bytes(), &mut sink).unwrap();
+            assert_eq!(stream.finish().unwrap().0, status);
+            assert_eq!(sink.received, 0);
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
