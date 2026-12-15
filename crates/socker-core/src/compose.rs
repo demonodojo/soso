@@ -634,6 +634,15 @@ pub fn parsear_archivos_con_env_file(
     parsear_archivos_seleccionados(textos, directorio, proyecto, dotenv, entorno, &[], &[], leer_env)
 }
 
+/// COMPOSE_PROFILES follows the same project .env/host precedence as
+/// interpolation; explicit CLI profiles replace the default list.
+pub fn perfiles_entorno(dotenv: &str, entorno: &str) -> Result<Vec<String>, String> {
+    let vars = yaml::variables(dotenv, entorno)?;
+    let valor = vars.iter().rev().find(|(k, _)| k == "COMPOSE_PROFILES")
+        .map(|(_, v)| v.as_str()).unwrap_or("");
+    Ok(valor.split(',').map(str::trim).filter(|v| !v.is_empty()).map(String::from).collect())
+}
+
 /// Select active profiles, or explicitly targeted services plus dependencies.
 /// Inactive service env_file entries are not read.
 #[allow(clippy::too_many_arguments)]
