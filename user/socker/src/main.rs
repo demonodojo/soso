@@ -33,7 +33,9 @@ fn main(args: &[String]) -> u8 {
     let r = match cmd {
         "run" => con_opciones_docker(&resto, ejecutar),
         "exec" => exec_cmd(&resto),
-        "crear" | "create" => con_opciones_docker(&resto, crear_cmd),
+        "create" => con_opciones_docker(&resto, crear_docker),
+        "crear" => con_opciones_docker(&resto, crear_cmd),
+        "start" => start_cmd(&resto),
         "ls" | "listar" => listar(),
         "ps" => ps_docker(&resto),
         "top" if resto.len() == 1 => ps_cmd(&resto),
@@ -83,7 +85,9 @@ fn uso() {
         IMAGEN es una imagen local (nombre simple), soso-minimal o scratch.
         --cpu PCT y --disco MiB son extensiones nativas de Soso.
         Red propia por defecto; no se reutilizan contenedores existentes.
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+  create [--name NOMBRE] [opciones de run] IMAGEN [programa args...]
+  start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
+  crear [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
@@ -1009,7 +1013,15 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
     ejecutar_servicio(args, None)
 }
 
+fn crear_docker(args: &[&str]) -> Result<u8, String> {
+    ejecutar_impl(args, None, true)
+}
+
 fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>) -> Result<u8, String> {
+    ejecutar_impl(args, servicio, false)
+}
+
+fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, solo_crear: bool) -> Result<u8, String> {
     let mut o = opciones_impl(args, servicio.is_none())?;
     // El contrato público es IMAGE [COMMAND...], incluso sin --name.
     // Compose conserva su entrada interna basada en el nombre del servicio.
@@ -1169,14 +1181,93 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
         env.retain(|x| x.split('=').next() != Some(clave));
         env.push(e);
     }
-    // Contenedor marcado en el entorno, como `container=` en Linux.
-    let marca = format!("SOCKER={nombre}");
-    env.push(&marca);
-
-    let raiz = core_::raiz(nombre);
     let cwd_meta = cwd_imagen(&m.capas);
     let cwd = if o.cwd.is_empty() { cwd_meta.as_deref().unwrap_or("") } else { o.cwd };
-    let fds = if o.segundo_plano {
+    if nuevo {
+        // Persist exactly the effective argv, environment and working directory.
+        // This is host-side state, outside the writable container root.
+        if let Err(e) = guardar_arranque(nombre, &argv, &env, cwd) {
+            borrar_arbol(&core_::dir(nombre));
+            return Err(e);
+        }
+    }
+    if solo_crear {
+        println!("{nombre}");
+        return Ok(0);
+    }
+    lanzar_configurado(nombre, &m, &argv, &env, cwd, o.segundo_plano, servicio)
+}
+
+fn guardar_arranque(nombre: &str, argv: &[&str], env: &[&str], cwd: &str) -> Result<(), String> {
+    // NUL-delimited UTF-8 fields: preserve empty arguments, spaces and newlines
+    // without injecting keys into the line-based legacy manifest.
+    let count = argv.len().to_string();
+    let mut datos = Vec::new();
+    for campo in core::iter::once(cwd).chain(core::iter::once(count.as_str()))
+        .chain(argv.iter().copied()).chain(env.iter().copied())
+    {
+        if campo.contains('\0') || datos.len().saturating_add(campo.len()).saturating_add(1) > 1024 * 1024 {
+            return Err("configuración de arranque no representable".into());
+        }
+        datos.extend_from_slice(campo.as_bytes());
+        datos.push(0);
+    }
+    escribir(&format!("{}/inicio", core_::estado(nombre)), &datos)
+}
+
+fn start_cmd(args: &[&str]) -> Result<u8, String> {
+    let (nombre, attach) = match args {
+        [nombre] if !nombre.starts_with('-') => (*nombre, false),
+        ["-a" | "--attach", nombre] => (*nombre, true),
+        _ => return Err("uso: socker start [-a|--attach] NOMBRE".into()),
+    };
+    let m = cargar(nombre)?;
+    let ruta_lock = format!("{}/start.lock", core_::estado(nombre));
+    let fd = sys::open(&ruta_lock, abi::O_WRONLY | abi::O_CREAT);
+    if fd < 0 { return Err(format!("start: cerrojo: {}", errno_str(fd))); }
+    let resultado = (|| {
+        if sys::flock(fd as u64, abi::LOCK_EX | abi::LOCK_NB) < 0 || pid_vivo(nombre).is_some() {
+            return Err(format!("«{nombre}» ya está en marcha o arrancando"));
+        }
+        let ruta = format!("{}/inicio", core_::estado(nombre));
+        if existe(&ruta) {
+            let bytes = leer(&ruta).ok_or("start: no se pudo leer la configuración")?;
+            if bytes.len() > 1024 * 1024 || bytes.last() != Some(&0) {
+                return Err("start: configuración de arranque inválida".into());
+            }
+            let texto = core::str::from_utf8(&bytes[..bytes.len()-1]).map_err(|_| "start: UTF-8 inválido")?;
+            let mut campos = texto.split('\0');
+            let cwd = campos.next().ok_or("start: falta cwd")?;
+            let count = campos.next().ok_or("start: falta argc")?.parse::<usize>()
+                .map_err(|_| "start: argc inválido")?;
+            let campos: Vec<&str> = campos.collect();
+            if count == 0 || count > campos.len() || campos[0].is_empty() {
+                return Err("start: argv inválido".into());
+            }
+            lanzar_configurado(nombre, &m, &campos[..count], &campos[count..], cwd, !attach, None)
+        } else {
+            // Existing containers predating the saved startup configuration.
+            let mut argv = alloc::vec![m.comando.as_str()];
+            argv.extend(m.args.iter().map(|s| s.as_str()));
+            let env: Vec<&str> = m.env.iter().map(|s| s.as_str()).collect();
+            let cwd = cwd_imagen(&m.capas).unwrap_or_default();
+            lanzar_configurado(nombre, &m, &argv, &env, &cwd, !attach, None)
+        }
+    })();
+    let _ = sys::close(fd as u64);
+    resultado
+}
+
+fn lanzar_configurado(
+    nombre: &str, m: &Manifiesto, argv: &[&str], env: &[&str], cwd: &str,
+    segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
+) -> Result<u8, String> {
+    let marca = format!("SOCKER={nombre}");
+    let mut env = env.to_vec();
+    env.retain(|e| !e.starts_with("SOCKER="));
+    env.push(&marca);
+    let raiz = core_::raiz(nombre);
+    let fds = if segundo_plano {
         let log = core_::fichero_log(nombre);
         let fd = sys::open(&log, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
         if fd < 0 {
@@ -1243,7 +1334,7 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
     }
     let pid = sys::spawn_io_raiz_topes_capas(
         argv[0],
-        &argv,
+        argv,
         &env,
         fds,
         cwd,
@@ -1265,13 +1356,13 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
     let registra_pid = pid_vivo(nombre).is_none();
     if registra_pid {
         if let Err(e) = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes()) {
-            if o.segundo_plano {
+            if segundo_plano {
                 let _ = sys::kill(-(pid as i64), abi::SIGKILL);
                 return Err(e);
             }
         }
     }
-    if o.segundo_plano {
+    if segundo_plano {
         println!("{pid}");
         return Ok(0);
     }
