@@ -1,0 +1,58 @@
+name: Socker coverage-guided fuzz
+
+on:
+  pull_request:
+    paths:
+      - 'fuzz/**'
+      - 'crates/socker-core/**'
+      - '.github/workflows/security-fuzz.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '35 3 * * 2'
+
+permissions:
+  contents: read
+
+jobs:
+  socker-parsers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned repository nightly
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install fuzz runner
+        run: cargo install cargo-fuzz --locked --version 0.12.0
+      - name: Seed valid and malformed parser inputs
+        run: |
+          mkdir -p fuzz/corpus/socker_parsers
+          python3 - <<'PY'
+          from pathlib import Path
+          import io, json, tarfile
+          corpus = Path("fuzz/corpus/socker_parsers")
+          (corpus / "image").write_text("docker.io/library/alpine:latest")
+          (corpus / "compose").write_text("services:\n  app:\n    image: alpine\n")
+          (corpus / "traversal").write_text("../outside")
+          (corpus / "manifest").write_text(json.dumps({
+              "schemaVersion": 2,
+              "mediaType": "application/vnd.oci.image.manifest.v1+json",
+              "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                         "digest": "sha256:" + "a"*64, "size": 1},
+              "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar",
+                          "digest": "sha256:" + "b"*64, "size": 1}]
+          }))
+          with tarfile.open(corpus / "archive", "w", format=tarfile.USTAR_FORMAT) as tar:
+              entry = tarfile.TarInfo("etc/probe")
+              entry.size = 3
+              tar.addfile(entry, io.BytesIO(b"abc"))
+          PY
+      - name: AddressSanitizer and coverage-guided parser smoke
+        run: cargo fuzz run socker_parsers -- -seed=20261215 -max_total_time=90 -max_len=65536 -timeout=5 -rss_limit_mb=2048
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: socker-fuzz-failure
+          path: |
+            fuzz/artifacts/
+            fuzz/corpus/
+          if-no-files-found: warn
