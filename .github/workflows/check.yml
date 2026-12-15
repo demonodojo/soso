@@ -100,6 +100,39 @@ jobs:
             target/test-*-run.log
           if-no-files-found: warn
 
+  qemu-socker-smp:
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cpus: [2, 4, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - name: Dependencias
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc
+      - name: Concurrent confined futex and descriptor regression
+        env:
+          SOSO_QEMU_ACCEL: tcg
+          SOSO_TEST_JOBS: "1"
+          SOSO_QEMU_SMP: "${{ matrix.cpus }}"
+          SOSO_SECURITY_EXPECT_CPUS: "${{ matrix.cpus }}"
+        run: cargo xtask test -- --guest sys --only "socker-seguridad: smp"
+      - name: Conservar logs SMP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-socker-smp-${{ matrix.cpus }}-logs
+          path: |
+            target/test-*-serial.log
+            target/test-*-run.log
+          if-no-files-found: warn
+
   qemu-shards:
     if: >-
       github.event_name == 'pull_request' ||
