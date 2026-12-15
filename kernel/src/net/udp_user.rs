@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp;
-use smoltcp::wire::{IpAddress, IpEndpoint};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
 /// Sockets UDP de userspace en todo el sistema.
 pub const MAX_USER_UDP: usize = 32;
@@ -148,7 +148,14 @@ impl UdpTable {
             let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; RX_BYTES]);
             let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; TX_BYTES]);
             let h = sockets.add(udp::Socket::new(rx, tx));
-            if sockets.get_mut::<udp::Socket>(h).bind(puerto).is_err() {
+            // The authorised address must reach the NIC socket, not just
+            // the userspace table. Wildcard binds alone may receive on all IPs.
+            let endpoint = if ip == [0; 4] {
+                IpListenEndpoint::from(puerto)
+            } else {
+                IpListenEndpoint::from((IpAddress::Ipv4(Ipv4Address::from(ip)), puerto))
+            };
+            if sockets.get_mut::<udp::Socket>(h).bind(endpoint).is_err() {
                 sockets.remove(h);
                 return Err(-soso_abi::EADDRINUSE);
             }
