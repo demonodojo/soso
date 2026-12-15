@@ -2767,6 +2767,34 @@ fn suite() -> u8 {
         }
     }
 
+    // NET3: readiness is level-triggered until the last pending child is taken.
+    {
+        let l = sys::tcp_listen_with_backlog(17424, 2);
+        check!(l >= 0, "NET3 listen");
+        let l = l as u64;
+        let mut events = [l as u32, l as u32 | abi::ESPERAR_ESCRITURA];
+        check!(sys::esperar(&mut events, 0) == Ok(0), "empty listener not ready");
+        check!(sys::tcp_try_accept(l) == -abi::EAGAIN, "empty nonblocking accept");
+        let addr = sys::sock_addr(127, 0, 0, 1, 17424);
+        let c1 = sys::tcp_connect(&addr, 1000);
+        let c2 = sys::tcp_connect(&addr, 1000);
+        check!(c1 >= 0 && c2 >= 0, "NET3 clients");
+        for _ in 0..2 {
+            events = [l as u32, l as u32 | abi::ESPERAR_ESCRITURA];
+            check!(sys::esperar(&mut events, 1000) == Ok(1)
+                && events[0] & abi::ESPERAR_LISTO != 0
+                && events[1] & abi::ESPERAR_LISTO == 0, "listener readable, not writable");
+            let s = sys::tcp_try_accept(l);
+            check!(s >= 0, "nonblocking accept queued child");
+            let _ = sys::close(s as u64);
+        }
+        check!(sys::esperar(&mut events, 0) == Ok(0), "drained listener not ready");
+        check!(sys::tcp_try_accept(l) == -abi::EAGAIN, "drained nonblocking accept");
+        let _ = sys::close(c1 as u64);
+        let _ = sys::close(c2 as u64);
+        let _ = sys::close(l);
+    }
+
     // Self-hosting (ruta A): rename, reloj, aleatorio, dup2/fstat, getenv.
     {
         let mut path_buf = [0u8; 64];

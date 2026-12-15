@@ -1896,8 +1896,7 @@ pub fn tcp_connect_failed(slot: usize) -> bool {
 }
 
 /// Resultado de accept al despertar un waiter: `None` = mismo fd; `Some(slot)` = fd nuevo.
-pub fn tcp_accept_wake(listener_slot: usize) -> Result<Option<usize>, i64> {
-    let pid = crate::task::current_pid();
+pub fn tcp_accept_wake(listener_slot: usize, pid: u64) -> Result<Option<usize>, i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     // Puede correr con PROCS tomado: no esperar por el candado de red.
     let Some(mut n) = net.try_lock() else { return Err(-soso_abi::EAGAIN) };
