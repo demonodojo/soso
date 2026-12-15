@@ -1,5 +1,6 @@
 //! C12. Configuración de Socker Compose y planificación sin E/S.
 mod yaml;
+mod overlay;
 
 use crate::{Red, agregar_publicacion, agregar_volumen, ip_de_red, nombre_valido};
 use alloc::{format, string::String, vec, vec::Vec};
@@ -546,6 +547,26 @@ fn ordenar(mut pendientes: Vec<Servicio>) -> Result<Vec<Servicio>, String> {
         orden.push(pendientes.remove(i));
     }
     Ok(orden)
+}
+
+/// Merge an ordered set of Compose documents before validating the project.
+/// Unsupported merge operations fail explicitly instead of dropping entries.
+pub fn parsear_archivos(
+    textos: &[&str],
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+) -> Result<Proyecto, String> {
+    match textos {
+        [] => Err("falta un archivo Compose".into()),
+        [texto] => parsear_con_entorno(texto, directorio, proyecto, dotenv, entorno),
+        _ => {
+            let unido = overlay::combinar(textos, dotenv, entorno)?;
+            // Values are already interpolated and quoted by the overlay.
+            parsear_con_entorno(&unido, directorio, proyecto, "", "")
+        }
+    }
 }
 
 /// El nombre explícito (-p) prevalece sobre name y el directorio del fichero.
