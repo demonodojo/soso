@@ -510,7 +510,11 @@ pub const SYS_UPTIME_MS: u64 = 28;
 pub const SYS_TCP_CONNECT: u64 = 29;
 /// `listen(port)`: con `port == 0` el kernel elige un puerto efímero libre
 /// (consúltalo con [`SYS_TCP_ADDRS`]); un kernel anterior devuelve `-EINVAL`.
+/// Second argument: requested backlog; zero preserves the historical default.
+/// Values above TCP_BACKLOG_MAX are clamped; global resource limits still apply.
 pub const SYS_TCP_LISTEN: u64 = 30;
+pub const TCP_BACKLOG_DEFAULT: u64 = 8;
+pub const TCP_BACKLOG_MAX: u64 = 128;
 pub const SYS_TCP_ACCEPT: u64 = 31;
 /// `read(fd, buf, len)` con límite de espera en ms (0 = bloqueante indefinido).
 pub const SYS_READ_TIMEOUT: u64 = 32;
