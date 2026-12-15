@@ -15,6 +15,7 @@ extern crate alloc;
 mod compose;
 mod registry;
 mod blob_cache;
+mod tar_extract;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -731,6 +732,7 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
         ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
         ["fetch-layers", resto @ ..] => registry::fetch_layers(resto),
+        ["check-layer", resto @ ..] => tar_extract::command(resto),
         ["instalar", fuente] => {
             if !es_dir(fuente) {
                 return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
