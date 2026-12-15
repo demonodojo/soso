@@ -3,7 +3,7 @@ mod yaml;
 
 use crate::{Red, agregar_publicacion, agregar_volumen, ip_de_red, nombre_valido};
 use alloc::{format, string::String, vec, vec::Vec};
-use yaml::Campo;
+use yaml::{Campo, Elemento};
 
 pub struct Proyecto {
     pub nombre: String,
@@ -245,6 +245,54 @@ fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>), String> {
     Ok((memoria, cpu))
 }
 
+/// Normalize the supported long syntax to the same validated short syntax.
+fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
+    let Elemento::Mapa(campos) = entrada else {
+        return match entrada { Elemento::Texto(s) => Ok(s), _ => unreachable!() };
+    };
+    let (mut tipo, mut origen, mut destino) = (None, None, None);
+    for (clave, valor) in campos {
+        match clave.as_str() {
+            "type" => tipo = Some(valor),
+            "source" => origen = Some(valor),
+            "target" => destino = Some(valor),
+            "read_only" if valor == "false" => (),
+            _ => return Err(format!("volumes: opción no soportada «{clave}»")),
+        }
+    }
+    if tipo.as_deref() != Some("volume") {
+        return Err("volumes: sólo se admite type: volume".into());
+    }
+    let origen = origen.ok_or("volumes: falta source")?;
+    nombre_valido(&origen)?;
+    let destino = destino.ok_or("volumes: falta target")?;
+    // A long-form target is a path, not a short-form access-mode suffix.
+    if destino.contains([':', '|']) {
+        return Err("volumes: target no válido".into());
+    }
+    Ok(format!("{origen}:{destino}"))
+}
+
+fn entrada_puerto(entrada: Elemento) -> Result<String, String> {
+    let Elemento::Mapa(campos) = entrada else {
+        return match entrada { Elemento::Texto(s) => Ok(s), _ => unreachable!() };
+    };
+    let (mut publicado, mut destino) = (None, None);
+    let mut protocolo = String::from("tcp");
+    for (clave, valor) in campos {
+        match clave.as_str() {
+            "published" => publicado = Some(valor),
+            "target" => destino = Some(valor),
+            "protocol" if matches!(valor.as_str(), "tcp" | "udp") => protocolo = valor,
+            _ => return Err(format!("ports: opción no soportada «{clave}»")),
+        }
+    }
+    let publicado = publicado.ok_or("ports: falta published fijo")?;
+    let destino = destino.ok_or("ports: falta target")?;
+    let (host, cont) = crate::parsear_publicar(&format!("{publicado}:{destino}"))?;
+    Ok(format!("{host}:{cont}/{protocolo}"))
+}
+
 fn servicio(
     c: &Campo,
     proyecto: &str,
@@ -341,7 +389,8 @@ fn servicio(
                 }
             }
             "volumes" => {
-                for entrada in campo.lista()? {
+                for entrada in campo.lista_mixta()? {
+                    let entrada = entrada_volumen(entrada)?;
                     let (clave, ruta) = entrada
                         .split_once(':')
                         .ok_or("volumes requiere NOMBRE:/ruta")?;
@@ -359,7 +408,8 @@ fn servicio(
                 }
             }
             "ports" => {
-                for entrada in campo.lista()? {
+                for entrada in campo.lista_mixta()? {
+                    let entrada = entrada_puerto(entrada)?;
                     if let Some(par) = entrada.strip_suffix("/udp") {
                         agregar_publicacion(&mut s.udp, par)?;
                     } else {
@@ -644,6 +694,58 @@ volumes:
             ("name: volumen-existente", "name: ../otro"),
             ("name: volumen-existente", "name: volumen-datos"),
             ("external: true", "external: true\n    driver: local"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
+        }
+    }
+
+    #[test]
+    fn compose_sintaxis_larga_volumenes_y_puertos() {
+        let yaml = r#"services:
+  app:
+    image: minima
+    volumes:
+      - type: volume
+        source: datos
+        target: /datos
+        read_only: false
+      - extra:/extra
+    ports:
+      - target: 80
+        published: "8080"
+      - "8443:443"
+      - protocol: udp
+        target: 53
+        published: "${DNS:-5353}"
+volumes:
+  datos: {}
+  extra: {}
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        let s = &p.servicios[0];
+        assert_eq!(s.tcp, [(8080, 80), (8443, 443)]);
+        assert_eq!(s.udp, [(5353, 53)]);
+        assert_eq!(s.volumenes, [
+            (String::from("demo-datos"), String::from("/datos")),
+            (String::from("demo-extra"), String::from("/extra")),
+        ]);
+        let sin_sangria = yaml.replace("      - ", "    - ")
+            .replace("        ", "      ");
+        assert!(parsear(&sin_sangria, "demo", None).is_ok());
+        for (de, a) in [
+            ("type: volume", "type: bind"),
+            ("source: datos", "source: ../datos"),
+            ("target: /datos", "target: /datos:rw"),
+            ("target: /datos", "target: /extra/sub"),
+            ("read_only: false", "read_only: true"),
+            ("read_only: false", "volume:\n          nocopy: true"),
+            ("published: \"8080\"", "published: \"8080-8081\""),
+            ("published: \"8080\"", "published: 8443"),
+            ("published: \"8080\"", "published: 0"),
+            ("published: \"8080\"", "host_ip: 127.0.0.1"),
+            ("published: \"8080\"", "published: 8080\n        host_ip: 127.0.0.1"),
+            ("published: \"8080\"", "published: 8080\n        target: 81"),
+            ("protocol: udp", "protocol: sctp"),
         ] {
             assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
         }
