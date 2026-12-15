@@ -1,0 +1,52 @@
+name: SMP TLS and thread regressions
+
+on:
+  pull_request:
+    paths:
+      - 'kernel/src/arch/interrupts.rs'
+      - 'kernel/src/task/mod.rs'
+      - 'xtask/src/test.rs'
+      - '.github/workflows/smp-tls-regression.yml'
+  workflow_dispatch:
+
+jobs:
+  reproduce-107:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        cpus: [2, 4]
+    env:
+      SOSO_QEMU_SMP: ${{ matrix.cpus }}
+      SOSO_QEMU_ACCEL: tcg
+      SOSO_TEST_JOBS: "1"
+      SOSO_TEST_STRICT_SMP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 gcc openssl
+      - name: Repeat the failing TLS step on fresh guests and check thread isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/smp-107
+          for n in 1 2 3 4 5; do
+            echo "SMP ${SOSO_QEMU_SMP}, repetition $n"
+            rc=0
+            cargo xtask test -- --guest sys --only 'init,tls: servicio,probe: hilos' 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
+            cp -f target/test-sys-serial.log "target/smp-107/serial-$n.log" 2>/dev/null || true
+            cp -f target/test-sys-serial.cpu.log "target/smp-107/cpu-$n.log" 2>/dev/null || true
+            if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smp-107-${{ matrix.cpus }}-cpus
+          path: |
+            target/smp-107/
+            target/panico-*.log
+          if-no-files-found: warn
