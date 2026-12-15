@@ -226,7 +226,7 @@ impl Aplicacion<'_> {
                 println!("  networks {}", s.redes.join(", "));
             }
             if s.reiniciar {
-                println!("  restart always");
+                println!("  restart {}", s.politica.texto());
             }
             if let Some(h) = &s.salud {
                 println!(
@@ -262,7 +262,15 @@ impl Aplicacion<'_> {
     // la configuración efectiva para evitar arrancar con opciones obsoletas.
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
-        for b in format!("{s:?}").bytes() {
+        let debug = format!("{s:?}");
+        // Preserve the fingerprint of legacy no/always services; the new
+        // policy field is last and other policies must change the fingerprint.
+        let debug = match s.politica {
+            core_::compose::restart::Politica::No => debug.strip_suffix(", politica: No }").map(|v| format!("{v} }}")).unwrap_or(debug),
+            core_::compose::restart::Politica::Always => debug.strip_suffix(", politica: Always }").map(|v| format!("{v} }}")).unwrap_or(debug),
+            _ => debug,
+        };
+        for b in debug.bytes() {
             huella = (huella ^ b as u64).wrapping_mul(0x100000001b3);
         }
         format!("{}{huella:016x}\n", self.propietario(s))
