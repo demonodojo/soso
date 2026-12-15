@@ -68,6 +68,8 @@ unsafe fn escribir64(phys: u64, v: u64) {
 pub fn init() {
     let estado = ESTADO.call_once(detectar_y_apagar);
     println!("iommu: {}", estado.texto());
+    // Active firmware translation is not proof of device isolation.
+    println!("iommu: container device delegation disabled");
 }
 
 fn detectar_y_apagar() -> Estado {

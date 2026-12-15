@@ -36,6 +36,9 @@ pub enum IvrsError {
     Firma,
     /// El campo `length` de la cabecera no cabe en el slice recibido.
     LongitudIncoherente,
+    BloqueInvalido,
+    Capacidad,
+    MmioInvalido,
 }
 
 fn u16_le(b: &[u8], off: usize) -> u16 {
@@ -64,8 +67,7 @@ const IVHD_INICIO: usize = 48;
 /// así que se deduplica por `mmio_phys` quedándose con el primero visto —
 /// igual que Linux, que procesa un único tipo de IVHD por arranque.
 ///
-/// Si hay más IOMMU que hueco en `out`, se escriben los que quepan; el valor
-/// devuelto nunca supera `out.len()`.
+/// Reject incomplete inventories; on error the caller must discard output.
 pub fn parse(tabla: &[u8], out: &mut [Iommu]) -> Result<usize, IvrsError> {
     if tabla.len() < 36 {
         return Err(IvrsError::Corta);
@@ -80,13 +82,14 @@ pub fn parse(tabla: &[u8], out: &mut [Iommu]) -> Result<usize, IvrsError> {
 
     let mut n = 0usize;
     let mut off = IVHD_INICIO;
-    while off + IVHD_MIN <= len {
+    while off < len {
+        if len - off < IVHD_MIN { return Err(IvrsError::BloqueInvalido); }
         let ivhd_type = tabla[off];
         let blen = u16_le(tabla, off + 2) as usize;
         // Un bloque que no avanza dejaría el recorrido girando para siempre:
         // una tabla corrupta no puede colgar el arranque.
         if blen < IVHD_MIN || off + blen > len {
-            break;
+            return Err(IvrsError::BloqueInvalido);
         }
         // Sólo los tipos conocidos tienen esta distribución de campos.
         if matches!(ivhd_type, 0x10 | 0x11 | 0x40) {
@@ -97,10 +100,26 @@ pub fn parse(tabla: &[u8], out: &mut [Iommu]) -> Result<usize, IvrsError> {
                 mmio_phys: u64_le(tabla, off + 8),
                 pci_seg: u16_le(tabla, off + 16),
             };
-            let repetido = out[..n].iter().any(|i| i.mmio_phys == iommu.mmio_phys);
-            if !repetido && iommu.mmio_phys != 0 {
+            if iommu.mmio_phys == 0 || iommu.mmio_phys & 0xfff != 0
+                || iommu.mmio_phys.checked_add(0x4000).is_none() {
+                return Err(IvrsError::MmioInvalido);
+            }
+            let mut repetido = false;
+            for previous in &out[..n] {
+                if previous.mmio_phys == iommu.mmio_phys {
+                    if previous.devid != iommu.devid || previous.pci_seg != iommu.pci_seg {
+                        return Err(IvrsError::MmioInvalido);
+                    }
+                    repetido = true;
+                } else if (previous.devid == iommu.devid && previous.pci_seg == iommu.pci_seg)
+                    || (previous.mmio_phys < iommu.mmio_phys + 0x4000
+                        && iommu.mmio_phys < previous.mmio_phys + 0x4000) {
+                    return Err(IvrsError::MmioInvalido);
+                }
+            }
+            if !repetido {
                 if n == out.len() {
-                    return Ok(n);
+                    return Err(IvrsError::Capacidad);
                 }
                 out[n] = iommu;
                 n += 1;
@@ -248,7 +267,7 @@ mod tests {
             mmio_phys: 0,
             pci_seg: 0,
         }; 4];
-        assert_eq!(parse(&t, &mut out).unwrap(), 0);
+        assert_eq!(parse(&t, &mut out), Err(IvrsError::BloqueInvalido));
     }
 
     #[test]
@@ -263,7 +282,7 @@ mod tests {
             mmio_phys: 0,
             pci_seg: 0,
         }; 4];
-        assert_eq!(parse(&t, &mut out).unwrap(), 0);
+        assert_eq!(parse(&t, &mut out), Err(IvrsError::BloqueInvalido));
     }
 
     #[test]
@@ -299,7 +318,30 @@ mod tests {
             mmio_phys: 0,
             pci_seg: 0,
         }; 2];
-        assert_eq!(parse(&t, &mut out).unwrap(), 2);
+        assert_eq!(parse(&t, &mut out), Err(IvrsError::Capacidad));
+    }
+
+    #[test]
+    fn mmio_invalido_o_solapado_se_rechaza() {
+        let mut out = [Iommu { ivhd_type: 0, devid: 0, cap_ptr: 0,
+            mmio_phys: 0, pci_seg: 0 }; 4];
+        for base in [0, 0xfeb8_0001, u64::MAX & !0xfff] {
+            assert_eq!(parse(&ivrs(&[(0x10, 2, 0x40, base)]), &mut out),
+                Err(IvrsError::MmioInvalido));
+        }
+        for other in [0xfeb8_0000, 0xfeb8_1000] {
+            assert_eq!(parse(&ivrs(&[(0x10, 2, 0x40, 0xfeb8_0000),
+                (0x10, 3, 0x40, other)]), &mut out), Err(IvrsError::MmioInvalido));
+        }
+    }
+
+    #[test]
+    fn inventario_parcial_no_es_exito() {
+        let mut t = ivrs(&[(0x10, 2, 0x40, 0xfeb8_0000), (0x10, 3, 0x40, 0xfec0_0000)]);
+        t[IVHD_INICIO + 24 + 2] = 0;
+        let mut out = [Iommu { ivhd_type: 0, devid: 0, cap_ptr: 0,
+            mmio_phys: 0, pci_seg: 0 }; 4];
+        assert_eq!(parse(&t, &mut out), Err(IvrsError::BloqueInvalido));
     }
 
     #[test]
