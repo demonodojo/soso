@@ -31,13 +31,33 @@ pub struct Credentials {
     effective: u64,
     inheritable: u64,
     scope: Scope,
+    restrictions: u64,
 }
 
 impl Credentials {
     const ALL: u64 = (1 << (Capability::SecurityAdmin as u8 + 1)) - 1;
     pub(super) const fn valid_mask(mask: u64) -> bool { mask & !Self::ALL == 0 }
+    pub(super) const fn restrict(self, mask: u64) -> Self {
+        Self { restrictions: self.restrictions | mask, ..self }
+    }
+    pub(super) const fn syscall_restricted(self, linux: bool, nr: u64) -> bool {
+        use soso_abi as abi;
+        if linux {
+            // Linux networking is not implemented by the confined ABI today;
+            // preserve the same policy for future socket admission handlers.
+            return (self.restrictions & abi::RESTRICT_NEW_TASKS != 0
+                && matches!(nr, 56 | 57 | 58 | 435))
+                || (self.restrictions & abi::RESTRICT_NETWORK_ADMISSION != 0
+                && matches!(nr, 41 | 42 | 43 | 49 | 50 | 53 | 288));
+        }
+        (self.restrictions & abi::RESTRICT_NEW_TASKS != 0
+            && matches!(nr, abi::SYS_SPAWN | abi::SYS_SPAWN_IO | abi::SYS_THREAD_SPAWN))
+            || (self.restrictions & abi::RESTRICT_NETWORK_ADMISSION != 0
+            && matches!(nr, abi::SYS_TCP_CONNECT | abi::SYS_TCP_LISTEN | abi::SYS_TCP_ACCEPT
+                | abi::SYS_UDP_BIND | abi::SYS_DNS_RESOLVE | abi::SYS_PING))
+    }
     pub(super) const fn boot() -> Self {
-        Self { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global }
+        Self { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global, restrictions: 0 }
     }
     pub(super) const fn confined(self) -> Self {
         Self { effective: 0, inheritable: 0, ..self }
@@ -107,7 +127,7 @@ impl Credentials {
             i += 1;
         }
         Some(Self { uid, gid, groups: stored, group_count: groups.len() as u8,
-            effective: 0, inheritable: 0, scope: Scope::Global })
+            effective: 0, inheritable: 0, scope: Scope::Global, restrictions: 0 })
     }
 
     pub const fn in_group(self, gid: u32) -> bool {
@@ -157,6 +177,14 @@ const _: () = {
     assert!(Credentials::ALL == soso_abi::CAP_ALL);
     assert!(!Credentials::valid_mask(1 << 63));
     let boot = Credentials::boot();
+    let restricted = boot.restrict(soso_abi::RESTRICT_NEW_TASKS);
+    assert!(restricted.syscall_restricted(false, soso_abi::SYS_SPAWN));
+    assert!(restricted.child().syscall_restricted(true, 56));
+    assert!(restricted.confined().syscall_restricted(true, 57));
+    assert!(!restricted.syscall_restricted(false, soso_abi::SYS_READ));
+    assert!(restricted.restrict(0).syscall_restricted(false, soso_abi::SYS_SPAWN));
+    assert!(restricted.restrict(soso_abi::RESTRICT_NETWORK_ADMISSION)
+        .syscall_restricted(false, soso_abi::SYS_TCP_CONNECT));
     assert!(boot.allows(0, Capability::ContainerAdmin));
     assert!(!boot.allows(1, Capability::ContainerAdmin));
     assert!(!boot.confined().allows(0, Capability::ContainerAdmin));
@@ -167,13 +195,14 @@ const _: () = {
         effective: 1 << Capability::SystemUpdate as u8,
         inheritable: 0,
         scope: Scope::Global,
+        restrictions: 0,
     };
     assert!(limited.allows(0, Capability::SystemUpdate));
     assert!(!limited.allows(0, Capability::DiskWrite));
     assert!(!limited.allows(0, Capability::ContainerAdmin));
     assert!(!limited.child().allows(0, Capability::SystemUpdate));
     assert!(!limited.allows(1, Capability::SystemUpdate));
-    let ordinary = Credentials { uid: 1000, gid: 1000, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global };
+    let ordinary = Credentials { uid: 1000, gid: 1000, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global, restrictions: 0 };
     assert!(!ordinary.allows(0, Capability::Shutdown));
     let account = match Credentials::ordinary(1000, 100, &[20, 30]) {
         Some(c) => c, None => panic!("valid groups rejected"),
@@ -223,6 +252,6 @@ const _: () = {
     assert!(boot.delegate(0, ordinary, 0, 1 << Capability::SecurityAdmin as u8).is_none());
     assert!(boot.delegate(0, ordinary, 0, 1 << 63).is_none());
     assert!(boot.delegate(0, ordinary, 0, 0).is_none());
-    assert!(!Credentials { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global }
+    assert!(!Credentials { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: 0, inheritable: 0, scope: Scope::Global, restrictions: 0 }
         .allows(0, Capability::Shutdown));
 };

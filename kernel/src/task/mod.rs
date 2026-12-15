@@ -1277,6 +1277,23 @@ pub(super) fn drop_current_capabilities(mask: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// Apply an additive restriction to all threads of the current address
+/// space. Existing spawn/exec credential revalidation detects races.
+pub(super) fn restrict_current_syscalls(mask: u64) -> Result<u64, i64> {
+    use soso_abi as abi;
+    if mask & !abi::RESTRICT_ALL != 0 { return Err(-abi::EINVAL); }
+    let pid = current_pid();
+    let mut procs = PROCS.lock();
+    let id = procs.iter().find(|p| p.pid == pid)
+        .and_then(|p| p.space.as_ref()).map(|s| s.id()).ok_or(-abi::ESRCH)?;
+    for p in procs.iter_mut() {
+        if p.space.as_ref().is_some_and(|s| s.id() == id) {
+            p.credentials = p.credentials.restrict(mask);
+        }
+    }
+    Ok(0)
+}
+
 pub fn current_contenedor() -> u64 {
     with_current(|p| p.contenedor)
 }
