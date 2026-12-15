@@ -1263,7 +1263,7 @@ pub fn poll() {
         ..
     } = &mut *n;
 
-    iface.poll(now(), dev, sockets);
+    poll_with_backlog(iface, dev, sockets, user_tcp, *configured);
     if vigilar {
         crate::mm::heap::punto("poll-rx");
     }
@@ -1299,13 +1299,37 @@ pub fn poll() {
     // Respuestas que llegaron al NAT de UDP (C7): pasan a la cola del socket
     // local del contenedor antes de que le pregunte nadie.
     user_udp.drenar_nat(sockets);
-    iface.poll(now(), dev, sockets);
+    poll_with_backlog(iface, dev, sockets, user_tcp, *configured);
     // Después del último `poll`: lo que quedara por enviar ya salió.
     user_tcp.purgar_cerrados(sockets);
     vigilar_perdidas(&mut n);
     if vigilar {
         crate::mm::heap::punto("poll-sale");
     }
+}
+
+// smoltcp::poll consumes all ingress packets before returning. Move each
+// new handshake to a child before it can refuse the next SYN in the batch.
+fn poll_with_backlog(
+    iface: &mut Interface,
+    dev: &mut NicDev,
+    sockets: &mut SocketSet<'static>,
+    user_tcp: &mut tcp_user::TcpTable,
+    configured: bool,
+) {
+    use smoltcp::iface::{PollIngressSingleResult, PollResult};
+    let timestamp = now();
+    iface.poll_maintenance(timestamp);
+    user_tcp.advance_listeners(sockets, configured);
+    loop {
+        match iface.poll_ingress_single(timestamp, dev, sockets) {
+            PollIngressSingleResult::None => break,
+            PollIngressSingleResult::PacketProcessed => {},
+            PollIngressSingleResult::SocketStateChanged => user_tcp.advance_listeners(sockets, configured),
+        }
+    }
+    while iface.poll_egress(timestamp, dev, sockets) != PollResult::None {}
+    user_tcp.advance_listeners(sockets, configured);
 }
 
 fn poll_user_tcp(
@@ -1487,6 +1511,10 @@ fn tcp_connect_a(
     cont_origen: u64,
     origen_ip: [u8; 4],
 ) -> Result<usize, i64> {
+    // El mismo límite se aplica a conexiones locales y de la NIC.
+    if n.user_tcp.backlog_full(&n.sockets, listener_slot) {
+        return Err(-soso_abi::EAGAIN);
+    }
     // Reserva ambos slots antes de crear el par para evitar altas parciales.
     if n.user_tcp.entries.iter().filter(|e| e.is_none()).take(2).count() < 2 {
         return Err(-soso_abi::EMFILE);
@@ -1536,7 +1564,7 @@ fn tcp_connect_a(
         e.bind_ip = ip_interna;
         e.remote = Some(ser_ep);
     }
-    loopback::register_pending(listener_slot, server_slot);
+    n.user_tcp.entries[listener_slot].as_mut().unwrap().pending.push_back(server_slot);
     loopback::bind_client_pid(pair_id, crate::task::current_pid());
     Ok(client_slot)
 }
@@ -1625,24 +1653,6 @@ pub fn tcp_loopback_fijar_servidor(slot: usize, pid: u64) {
     }
 }
 
-/// Acepta una conexión loopback pendiente. Devuelve el slot del lado servidor.
-pub fn tcp_accept_loopback(listener_slot: usize) -> Result<usize, i64> {
-    let slot = loopback::take_pending(listener_slot).ok_or(-soso_abi::EAGAIN)?;
-    let pair = {
-        let net = NET.get().ok_or(-soso_abi::EIO)?;
-        let n = net.lock();
-        n.user_tcp
-            .entries
-            .get(slot)
-            .and_then(|e| e.as_ref())
-            .and_then(|e| e.loop_pair)
-    };
-    if let Some(pair_id) = pair {
-        loopback::bind_server_pid(pair_id, crate::task::current_pid());
-    }
-    Ok(slot)
-}
-
 pub fn tcp_peer_pid(slot: usize) -> Result<u64, i64> {
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let n = net.lock();
@@ -1663,37 +1673,27 @@ pub fn tcp_peer_pid(slot: usize) -> Result<u64, i64> {
     Ok(peer)
 }
 
-/// Un listener de userspace atiende **las dos** procedencias: el loopback del
-/// propio guest (`ask` conecta a 127.0.0.1) y las conexiones externas que
-/// entran por la NIC. Antes sólo miraba el loopback, así que ningún servidor
-/// HTTP de userspace era alcanzable desde fuera (T54).
-pub fn tcp_accept(listener_slot: usize) -> Result<usize, i64> {
-    let net = NET.get().ok_or(-soso_abi::EIO)?;
-    let mut n = net.lock();
-    let entry = n
-        .user_tcp
-        .entries
-        .get(listener_slot)
-        .and_then(|e| e.as_ref())
-        .ok_or(-soso_abi::EBADF)?;
-    let loop_listener = entry.loop_listener;
-    let role = entry.role;
-    let handle = entry.handle;
-    // El loopback va primero: es el camino de `ask`, no puede regresionar.
-    if loop_listener && loopback::has_pending(listener_slot) {
-        drop(n);
-        return tcp_accept_loopback(listener_slot);
-    }
-    if role != tcp_user::TcpRole::Listening && role != tcp_user::TcpRole::Connected {
+/// Acepta el primer hijo listo, sin cambiar el descriptor de escucha.
+fn tcp_accept_locked(n: &mut NetStack, listener_slot: usize, pid: u64) -> Result<usize, i64> {
+    let entry = n.user_tcp.entries.get(listener_slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+    if !entry.loop_listener || entry.closed {
         return Err(-soso_abi::EINVAL);
     }
-    if tcp_user::tiene_conexion(&n.sockets, handle) {
-        let NetStack {
-            sockets, user_tcp, ..
-        } = &mut *n;
-        return tcp_user::ceder_establecida(user_tcp, sockets, listener_slot);
+    let NetStack { sockets, user_tcp, configured, .. } = n;
+    user_tcp.advance_listener(sockets, listener_slot, *configured);
+    let slot = user_tcp.entries[listener_slot].as_mut().unwrap().pending.pop_front().ok_or(-soso_abi::EAGAIN)?;
+    if let Some(pair) = user_tcp.entries[slot].as_ref().and_then(|e| e.loop_pair) {
+        loopback::bind_server_pid(pair, pid);
     }
-    Err(-soso_abi::EAGAIN)
+    // Al sacar un hijo vuelve a haber hueco; rearma sin esperar otro accept.
+    user_tcp.advance_listener(sockets, listener_slot, *configured);
+    Ok(slot)
+}
+
+pub fn tcp_accept(listener_slot: usize) -> Result<usize, i64> {
+    let pid = crate::task::current_pid();
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    tcp_accept_locked(&mut net.lock(), listener_slot, pid)
 }
 
 pub fn tcp_try_read(
@@ -1896,12 +1896,11 @@ pub fn tcp_connect_failed(slot: usize) -> bool {
 
 /// Resultado de accept al despertar un waiter: `None` = mismo fd; `Some(slot)` = fd nuevo.
 pub fn tcp_accept_wake(listener_slot: usize) -> Result<Option<usize>, i64> {
-    if !tcp_listener_ready(listener_slot) {
-        return Err(-soso_abi::EAGAIN);
-    }
-    // `tcp_accept` decide ya entre loopback y externa, y las dos devuelven un
-    // slot nuevo: el listener se queda escuchando en ambos casos.
-    tcp_accept(listener_slot).map(Some)
+    let pid = crate::task::current_pid();
+    let net = NET.get().ok_or(-soso_abi::EIO)?;
+    // Puede correr con PROCS tomado: no esperar por el candado de red.
+    let Some(mut n) = net.try_lock() else { return Err(-soso_abi::EAGAIN) };
+    tcp_accept_locked(&mut n, listener_slot, pid).map(Some)
 }
 
 pub use ping::ping;
@@ -2222,7 +2221,7 @@ pub fn tcp_legible(slot: usize) -> bool {
         return true;
     }
     if entry.loop_listener || entry.role == tcp_user::TcpRole::Listening {
-        return (entry.loop_listener && loopback::has_pending(slot))
+        return !entry.pending.is_empty()
             || tcp_user::tiene_conexion(&n.sockets, entry.handle);
     }
     if entry.loopback {
@@ -2245,10 +2244,8 @@ pub fn tcp_listener_ready(slot: usize) -> bool {
     // Loopback **o** conexión externa establecida: un listener de userspace
     // sirve a las dos (T54). Un slot puramente de loopback no tiene socket
     // smoltcp en uso; `tiene_conexion` no lo toma por una conexión real.
-    if entry.loop_listener && loopback::has_pending(slot) {
-        return true;
-    }
-    tcp_user::tiene_conexion(&n.sockets, entry.handle)
+    entry.loop_listener && !entry.closed && (!entry.pending.is_empty()
+        || tcp_user::tiene_conexion(&n.sockets, entry.handle))
 }
 
 // ---- UDP de userspace ----

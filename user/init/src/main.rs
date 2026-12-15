@@ -2700,6 +2700,49 @@ fn suite() -> u8 {
         let _ = sys::close(l1 as u64);
     }
 
+    // NET1: multiple connects BEFORE accept, FIFO, saturation, reuse and close.
+    {
+        const PORT: u16 = 17421;
+        let listener = sys::tcp_listen(PORT);
+        check!(listener >= 0, "backlog listen (rc={listener})");
+        let listener = listener as u64;
+        let addr = sys::sock_addr(127, 0, 0, 1, PORT);
+        let mut clients = [0u64; 8];
+        for (i, client) in clients.iter_mut().enumerate() {
+            let fd = sys::tcp_connect(&addr, 5_000);
+            check!(fd >= 0, "backlog connect before accept {i} (rc={fd})");
+            *client = fd as u64;
+            check!(sys::write_all(*client, &[i as u8]).is_ok(), "backlog early data {i}");
+        }
+        let extra = sys::tcp_connect(&addr, 500);
+        check!(extra == -abi::EAGAIN, "backlog saturation (rc={extra})");
+        for (i, client) in clients.iter().copied().enumerate() {
+            let server = sys::tcp_accept(listener, 5_000);
+            check!(server >= 0, "backlog accept {i} (rc={server})");
+            let mut byte = [0u8; 1];
+            let n = sys::read_timeout(server as u64, &mut byte, 2_000);
+            check!(n == 1 && byte[0] == i as u8, "backlog FIFO and early data {i}");
+            let _ = sys::close(server as u64);
+            let _ = sys::close(client);
+        }
+        let client = sys::tcp_connect(&addr, 5_000);
+        check!(client >= 0, "backlog recovers after drain");
+        let _ = sys::close(listener);
+        let mut byte = [0u8; 1];
+        let n = sys::read_timeout(client as u64, &mut byte, 2_000);
+        check!(n == 0, "closing listener closes queued child (rc={n})");
+        let _ = sys::close(client as u64);
+        let listener = sys::tcp_listen(PORT);
+        check!(listener >= 0, "backlog relisten after cleanup");
+        let client = sys::tcp_connect(&addr, 5_000);
+        check!(client >= 0, "backlog connect after relisten");
+        let server = sys::tcp_accept(listener as u64, 5_000);
+        check!(server >= 0, "backlog accept after relisten");
+        let _ = sys::close(client as u64);
+        let _ = sys::close(server as u64);
+        let _ = sys::close(listener as u64);
+    }
+
     // Self-hosting (ruta A): rename, reloj, aleatorio, dup2/fstat, getenv.
     {
         let mut path_buf = [0u8; 64];
