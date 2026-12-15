@@ -40,6 +40,8 @@ jobs:
             cargo xtask test -- --guest sys --only 'init,tls: servicio,probe: hilos' 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
             cp -f target/test-sys-serial.log "target/smp-107/serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.cpu.log "target/smp-107/cpu-$n.log" 2>/dev/null || true
+            cp -f target/test-sys-serial.qemu-reset.log "target/smp-107/qemu-reset-$n.log" 2>/dev/null || true
+            cp -f target/test-sys-serial.qemu-stderr.log "target/smp-107/qemu-stderr-$n.log" 2>/dev/null || true
             if [ "$rc" -ne 0 ]; then exit "$rc"; fi
           done
       - uses: actions/upload-artifact@v4
