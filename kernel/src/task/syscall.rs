@@ -1343,8 +1343,14 @@ fn volcar_si_es_el_ultimo(cuota: &CuotaDisco, inode: u64) -> Result<(), i64> {
                         datos.truncate(hueco.min(datos.len()));
                     }
                 }
-                with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime))?;
-                super::fcache::limpio(inode);
+                let result = with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime));
+                if result.is_ok() { super::fcache::limpio(inode); }
+                if let Err(e) = result {
+                    // The FD was already removed. Release its cache reference
+                    // even if the original inode no longer exists.
+                    super::fcache::cerrar(inode);
+                    return Err(e);
+                }
             }
         }
     }
