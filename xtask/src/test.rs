@@ -4109,13 +4109,13 @@ exit
 fn ssh_socker_vista(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar vista
-socker create --name vista --red compartida soso-minimal socker-prueba vista $HOSTPID$
+socker create --name vista --red compartida soso-minimal socker-prueba vista $$HOSTPID$$
 cp /bin/socker-prueba /var/contenedores/vista/rootfs/bin/socker-prueba
 ps
 socker start -a vista
 exit
 ";
-    // El $HOSTPID$ se sustituye por el pid de la shell en el guest: se
+    // El $$HOSTPID$$ se sustituye por el pid de la shell en el guest: se
     // pide con `echo $$`... sosh no expande $$; se usa el pid de `ps`
     // filtrando la shell por su nombre no es fiable. En su lugar, desde el
     // host no se conoce el pid guest: el guion imprime `ps` y la marca
