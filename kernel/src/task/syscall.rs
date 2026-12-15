@@ -1988,6 +1988,12 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     open_path_snapshot(&raw, flags)
 }
 fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
+    // Reject an already-full table before allocating cache data, copying up
+    // a layer or publishing a create. Final FD admission remains authoritative;
+    // a concurrent thread may still consume the last slot after this check.
+    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
+        return Err(-abi::EMFILE);
+    }
     if super::v12_io::reserved(raw) {
         if let Some(path) = super::v12_io::path(raw) {
             if flags == super::v12_io::EXCLUSIVE_CREATE {
@@ -5199,11 +5205,11 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
     let stat = with_fd(fd, |slot| {
         let stat = match slot {
             Fd::File { inode, .. } => {
-                let data = alloc::vec![0u8; super::fcache::largo(*inode).unwrap_or(0)];
+                let size = super::fcache::largo(*inode).unwrap_or(0);
                 let st = with_vfs(|| crate::vfs::stat_inode(*inode))?;
                 abi::Stat {
                     ino: *inode,
-                    size: data.len() as u64,
+                    size: size as u64,
                     mtime: st.mtime.get(),
                     file_type: st.file_type,
                     _pad: [0; 7],
