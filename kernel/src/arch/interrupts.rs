@@ -356,10 +356,6 @@ static EXC_EXTRA: AtomicU64 = AtomicU64::new(0);
 static EXC_CS: AtomicU64 = AtomicU64::new(0);
 static EXC_ERR: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn exc_extra() -> u64 {
-    EXC_EXTRA.load(Ordering::Relaxed)
-}
-
 fn stash_exc(rip: u64, rsp: u64, extra: u64) {
     EXC_RIP.store(rip, Ordering::Relaxed);
     EXC_RSP.store(rsp, Ordering::Relaxed);
@@ -423,12 +419,12 @@ pub extern "sysv64" fn con_rsp_alineado(
     )
 }
 
-extern "sysv64" fn mmap_fault_shim(addr: u64, is_write: u64) -> u64 {
+extern "sysv64" fn mmap_fault_shim(addr: u64, error_bits: u64) -> u64 {
     // El fault interrumpe al usuario en una instrucción arbitraria: sus
     // XMM están vivos y el camino del kernel (memcpy/fs) los clobbea.
     let mut fpu = crate::arch::fpu::FpuArea::empty();
     unsafe { crate::arch::fpu::save(&mut fpu) };
-    let r = crate::task::handle_mmap_fault(addr, is_write != 0) as u64;
+    let r = crate::task::handle_mmap_fault(addr, error_bits) as u64;
     unsafe { crate::arch::fpu::restore(&fpu) };
     r
 }
@@ -482,13 +478,9 @@ extern "x86-interrupt" fn page_fault_handler(
     crate::arch::cpu_hardening::clac_en_entrada_isr();
     let addr = x86_64::registers::control::Cr2::read_raw();
     if desde_usuario(&stack_frame) {
-        let is_write = error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
-        stash_exc(
-            stack_frame.instruction_pointer.as_u64(),
-            stack_frame.stack_pointer.as_u64(),
-            error_code.bits(),
-        );
-        if con_rsp_alineado(mmap_fault_shim, addr, is_write as u64) != 0 {
+        // Pass this CPU's hardware error code directly through the aligned
+        // trampoline. Another CPU may fault while this one is resolving a PTE.
+        if con_rsp_alineado(mmap_fault_shim, addr, error_code.bits()) != 0 {
             return;
         }
         // Sin el `rip` el mensaje dice **qué** dirección tocó pero no **quién**,
