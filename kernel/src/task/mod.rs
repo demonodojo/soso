@@ -3070,17 +3070,24 @@ extern "C" fn schedule_inner() -> ! {
                     continue;
                 }
                 if accept {
-                    match crate::net::tcp_accept_wake(slot) {
+                    // A shared descriptor table can change while a thread sleeps.
+                    if !matches!(procs[i].fds.get(result_fd as usize).and_then(|fd| fd.as_ref()), Some(Fd::Tcp { slot: s }) if *s == slot) {
+                        procs[i].ctx.rax = (-soso_abi::EBADF) as u64;
+                        procs[i].state = State::Runnable;
+                        continue;
+                    }
+                    // Do not dequeue a child if it cannot be installed.
+                    if procs[i].fds.len() >= MAX_FDS && procs[i].fds.iter().all(|fd| fd.is_some()) {
+                        procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
+                        procs[i].state = State::Runnable;
+                        continue;
+                    }
+                    match crate::net::tcp_accept_wake(slot, procs[i].pid) {
                         Ok(None) => {
                             procs[i].ctx.rax = result_fd;
                             procs[i].state = State::Runnable;
                         }
                         Ok(Some(server_slot)) => {
-                            // Aceptada desde aquí, `current_pid()` no es quien
-                            // acepta: sin esto el cliente no sabía con quién
-                            // hablaba (`tcp_peer_pid` = EAGAIN) y no podía
-                            // concederle su memoria compartida.
-                            crate::net::tcp_loopback_fijar_servidor(server_slot, procs[i].pid);
                             if let Some(fd) =
                                 syscall::alloc_fd_for_process(&mut procs[i], Fd::Tcp { slot: server_slot })
                             {
@@ -3091,7 +3098,11 @@ extern "C" fn schedule_inner() -> ! {
                                 procs[i].state = State::Runnable;
                             }
                         }
-                        Err(_) => {}
+                        Err(e) if e == -soso_abi::EAGAIN => {}
+                        Err(e) => {
+                            procs[i].ctx.rax = e as u64;
+                            procs[i].state = State::Runnable;
+                        }
                     }
                 } else if connect {
                     if crate::net::tcp_is_connected(slot) {
