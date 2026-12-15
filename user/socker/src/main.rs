@@ -299,6 +299,7 @@ fn crear_topes(
     ip: [u8; 4],
     capas: Vec<String>,
     volumenes: Vec<(String, String)>,
+    volumenes_ro: &[String],
     red: Red,
     publicar: Vec<(u16, u16)>,
     publicar_udp: Vec<(u16, u16)>,
@@ -353,7 +354,10 @@ fn crear_topes(
         m.disco_mib = disco_mib;
         m.ip = ip;
         m.capas = capas;
-        m.volumenes = volumenes;
+        for (nombre, destino) in volumenes {
+            let ro = volumenes_ro.contains(&nombre);
+            m.agregar_montaje(&format!("{nombre}:{destino}"), ro)?;
+        }
         m.red = red;
         m.publicar = publicar;
         m.publicar_udp = publicar_udp;
@@ -374,6 +378,7 @@ struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
     volumenes: Vec<(String, String)>,
+    volumenes_ro: Vec<String>,
     mem_mib: Option<u64>,
     cpu_pct: Option<u64>,
     disco_mib: Option<u64>,
@@ -401,6 +406,7 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
         base: None,
         imagen: Vec::new(),
         volumenes: Vec::new(),
+        volumenes_ro: Vec::new(),
         mem_mib: None,
         cpu_pct: None,
         disco_mib: None,
@@ -456,8 +462,12 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
                 }
-                "--volumen" => core_::agregar_volumen(&mut o.volumenes, valor()?)
-                    .map_err(|e| format!("--volumen: {e}"))?,
+                "--volumen" => {
+                    let (spec, ro) = core_::modo_volumen(valor()?)?;
+                    core_::agregar_volumen(&mut o.volumenes, spec)
+                        .map_err(|e| format!("--volumen: {e}"))?;
+                    if ro { o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone()); }
+                }
                 "--env" | "-e" => {
                     let v = valor()?;
                     if !v.contains('=') {
@@ -1010,6 +1020,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.ip.unwrap_or([0; 4]),
         o.imagen.clone(),
         o.volumenes.clone(),
+        &o.volumenes_ro,
         red,
         o.publicar.clone(),
         o.publicar_udp.clone(),
@@ -1141,6 +1152,7 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             o.ip.unwrap_or([0; 4]),
             o.imagen.clone(),
             o.volumenes.clone(),
+            &o.volumenes_ro,
             red_de(&o, Red::Compartida)?,
             o.publicar.clone(),
             o.publicar_udp.clone(),
@@ -1171,10 +1183,11 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
         m.publicar_udp = o.publicar_udp.clone();
         manifiesto_cambia = true;
     }
-    if !o.volumenes.is_empty() && m.volumenes != o.volumenes {
+    if !o.volumenes.is_empty() && (m.volumenes != o.volumenes
+        || o.volumenes.iter().any(|(n, _)| m.volumen_solo_lectura(n) != o.volumenes_ro.contains(n))) {
         // Until an explicit mode-aware replacement API exists, never drop
         // or rewrite a read-only mount through the legacy volume list.
-        if m.tiene_volumenes_ro() {
+        if m.tiene_volumenes_ro() || !o.volumenes_ro.is_empty() {
             return Err("no se pueden sustituir montajes de solo lectura con esta orden".into());
         }
         if pid_vivo(nombre).is_some() {
