@@ -14,6 +14,11 @@ spec = importlib.util.spec_from_file_location("oci", Path(__file__).with_name("s
 oci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oci)
 
+pull_spec = importlib.util.spec_from_file_location(
+    "pull_oci", Path(__file__).with_name("socker-oci-pull.py"))
+registry = importlib.util.module_from_spec(pull_spec)
+pull_spec.loader.exec_module(registry)
+
 
 def tar(files):
     out = io.BytesIO()
@@ -77,6 +82,63 @@ class ImportTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     oci.convert(self.layout, self.dest)
                 self.assertFalse(self.dest.exists())
+
+    def test_registry_pull_stages_and_verifies(self):
+        self.image([tar({"bin/echo": b"native"})])
+        index = json.loads((self.layout / "index.json").read_text())
+        desc = index["manifests"][0]
+        digest = desc["digest"]
+        desc["annotations"] = {"org.opencontainers.image.ref.name": "socker"}
+        (self.layout / "index.json").write_text(json.dumps(index))
+
+        def copy(command, **kwargs):
+            self.assertEqual(command[:2], ["skopeo", "copy"])
+            self.assertIn("--src-tls-verify=true", command)
+            self.assertIn("--preserve-digests", command)
+            self.assertIn("--src-authfile", command)
+            self.assertIn("docker://registry.example/team/app@" + digest, command)
+            self.assertEqual(kwargs, {"check": True, "timeout": 600})
+            destination = command[-1].removeprefix("oci:").removesuffix(":socker")
+            registry.oci.shutil.copytree(self.layout, destination)
+
+        with mock.patch.object(registry.subprocess, "run", side_effect=copy):
+            result = registry.pull("registry.example/team/app@" + digest,
+                                   self.dest, authfile=self.base / "auth.json")
+        self.assertEqual(result, digest)
+        self.assertEqual((self.dest / "rootfs/bin/echo").read_bytes(), b"native")
+        self.assertFalse(list(self.base.glob(".oci-pull-*")))
+
+    def test_registry_pull_rejects_bad_reference_and_failed_copy(self):
+        for reference in ["--help", "docker://alpine", "oci:/tmp/layout", "../app",
+                          "app@sha256:bad", "app\nother", "host//app"]:
+            with self.subTest(reference=reference), mock.patch.object(
+                    registry.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    registry.pull(reference, self.dest)
+                run.assert_not_called()
+        with mock.patch.object(registry.subprocess, "run", side_effect=
+                registry.subprocess.CalledProcessError(1, ["skopeo"])):
+            with self.assertRaises(registry.subprocess.CalledProcessError):
+                registry.pull("alpine:3.22", self.dest, allow_linux=True)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(list(self.base.glob(".oci-pull-*")))
+
+    def test_registry_pull_digest_mismatch_is_not_published(self):
+        self.image([tar({"bin/echo": b"native"})])
+        index = json.loads((self.layout / "index.json").read_text())
+        index["manifests"][0]["annotations"] = {
+            "org.opencontainers.image.ref.name": "socker"}
+        (self.layout / "index.json").write_text(json.dumps(index))
+
+        def copy(command, **kwargs):
+            registry.oci.shutil.copytree(self.layout,
+                command[-1].removeprefix("oci:").removesuffix(":socker"))
+
+        with mock.patch.object(registry.subprocess, "run", side_effect=copy):
+            with self.assertRaises(ValueError):
+                registry.pull("alpine@sha256:" + "0" * 64, self.dest)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(list(self.base.glob(".oci-pull-*")))
 
     def test_manifest_digest_pin_and_provenance(self):
         layers = self.image([tar({"bin/echo": b"native"})])
