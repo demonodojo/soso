@@ -86,6 +86,11 @@ fn main(args: &[String]) -> u8 {
         "seguridad-enlaces" => seguridad_enlaces(),
         "compose-ro-host" => compose_ro_host(),
         "compose-ro-guest" => compose_ro_guest(true),
+        "compose-ro-cli" => {
+            let rc = compose_ro_guest(true);
+            if rc == 0 { println!("COMPOSE_RO_CLI_OK"); }
+            rc
+        },
         "compose-ro-child" => compose_ro_guest(false),
         "seguridad-procesos" => seguridad_procesos(),
         "seguridad-shm" => seguridad_shm(),
