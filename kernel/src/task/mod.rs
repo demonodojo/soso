@@ -1276,6 +1276,32 @@ pub(super) fn drop_current_capabilities(mask: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// Narrow remote attenuation, not delegation. Resolve the live direct
+/// child and its address-space identity under the same process lock.
+pub(super) fn revoke_child_capabilities(pid: u64, mask: u64) -> Result<u64, i64> {
+    use soso_abi as abi;
+    let me = current_pid();
+    let mut procs = PROCS.lock();
+    let caller = procs.iter().find(|p| p.pid == me).ok_or(-abi::ESRCH)?;
+    if !caller.credentials.allows(caller.contenedor, Capability::SecurityAdmin) {
+        return Err(-abi::EPERM);
+    }
+    if !Credentials::valid_mask(mask) || mask == 0 { return Err(-abi::EINVAL); }
+    let child = procs.iter().find(|p| p.pid == pid && !matches!(p.state, State::Zombie(_)))
+        .ok_or(-abi::ESRCH)?;
+    if child.parent != me || child.contenedor != 0 || child.is_thread || child.pid == me {
+        return Err(-abi::EPERM);
+    }
+    let id = child.space.as_ref().map(|s| s.id()).ok_or(-abi::ESRCH)?;
+    if caller.space.as_ref().is_some_and(|s| s.id() == id) { return Err(-abi::EPERM); }
+    for p in procs.iter_mut() {
+        if p.space.as_ref().is_some_and(|s| s.id() == id) {
+            p.credentials = p.credentials.revoke(mask);
+        }
+    }
+    Ok(0)
+}
+
 pub fn current_contenedor() -> u64 {
     with_current(|p| p.contenedor)
 }
