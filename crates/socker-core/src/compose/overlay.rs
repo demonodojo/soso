@@ -71,15 +71,99 @@ fn mapa(campos: Vec<Campo<'_>>, nivel: usize) -> Result<Vec<(String, Nodo)>, Str
     Ok(salida)
 }
 
+fn ambiente(n: Nodo) -> Result<Nodo, String> {
+    match n {
+        Nodo::Lista(l) => {
+            let mut salida = Vec::new();
+            for elemento in l {
+                let ElementoPropio::Texto(s) = elemento else {
+                    return Err("environment requiere CLAVE=VALOR".into());
+                };
+                let (k, v) = s.split_once('=').ok_or("environment requiere CLAVE=VALOR")?;
+                if !crate::clave_valida(k) || k == "SOCKER" || salida.iter().any(|(nombre, _): &(String, Nodo)| nombre == k) {
+                    return Err("variable no válida, reservada o repetida".into());
+                }
+                salida.push((k.into(), Nodo::Escalar(v.into())));
+            }
+            Ok(Nodo::Mapa(salida))
+        }
+        n @ Nodo::Mapa(_) => Ok(n),
+        _ => Err("environment requiere mapa o lista".into()),
+    }
+}
+
+fn clave_recurso(elemento: &ElementoPropio, campo: &str) -> Result<String, String> {
+    let elemento = match elemento {
+        ElementoPropio::Texto(s) => Elemento::Texto(s.clone()),
+        ElementoPropio::Mapa(m) => Elemento::Mapa(m.clone()),
+    };
+    if campo == "ports" {
+        let s = super::entrada_puerto(elemento)?;
+        let (par, proto) = if let Some(p) = s.strip_suffix("/udp") {
+            (p, "udp")
+        } else {
+            (s.strip_suffix("/tcp").unwrap_or(&s), "tcp")
+        };
+        let (host, cont) = crate::parsear_publicar(par)?;
+        Ok(format!("{host}:{cont}/{proto}"))
+    } else {
+        let s = super::entrada_volumen(elemento)?;
+        let (origen, ruta) = s.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
+        crate::nombre_valido(origen)?;
+        let ruta = ruta.strip_suffix(":rw").unwrap_or(ruta);
+        // Validate every mount, even one replaced by an overlay.
+        crate::agregar_volumen(&mut Vec::new(), &format!("{origen}:{ruta}"))?;
+        if ruta.contains([':', '|']) || ruta.trim() != ruta {
+            return Err("destino de volumen no admitido".into());
+        }
+        Ok(ruta.into())
+    }
+}
+
+fn unir_recursos(a: &mut Vec<ElementoPropio>, b: Vec<ElementoPropio>, campo: &str) -> Result<(), String> {
+    let claves = |lista: &[ElementoPropio]| -> Result<Vec<String>, String> {
+        let mut salida = Vec::new();
+        for elemento in lista {
+            let k = clave_recurso(elemento, campo)?;
+            if salida.contains(&k) {
+                return Err(format!("recurso repetido en {campo}"));
+            }
+            salida.push(k);
+        }
+        Ok(salida)
+    };
+    let mut existentes = claves(a)?;
+    let nuevas = claves(&b)?;
+    for (elemento, k) in b.into_iter().zip(nuevas) {
+        if let Some(i) = existentes.iter().position(|v| v == &k) {
+            a[i] = elemento;
+        } else {
+            existentes.push(k);
+            a.push(elemento);
+        }
+    }
+    Ok(())
+}
+
 fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> Result<(), String> {
     for (k, nuevo) in b {
         let path = format!("{ruta}/{k}");
+        let servicio = ruta.starts_with("/services/") && ruta.matches('/').count() == 2;
+        let nuevo = if servicio && k == "environment" { ambiente(nuevo)? } else { nuevo };
         let Some((_, viejo)) = a.iter_mut().find(|(nombre, _)| nombre == &k) else {
+            // New service mappings must also be normalized for later overlays.
+            let nuevo = match nuevo {
+                Nodo::Mapa(m) => {
+                    let mut normalizado = Vec::new();
+                    fusionar(&mut normalizado, m, &path)?;
+                    Nodo::Mapa(normalizado)
+                }
+                n => n,
+            };
             a.push((k, nuevo));
             continue;
         };
         // Compose replaces command and healthcheck.test instead of appending.
-        let servicio = ruta.starts_with("/services/") && ruta.matches('/').count() == 2;
         let healthcheck = ruta.starts_with("/services/") && ruta.ends_with("/healthcheck")
             && ruta.matches('/').count() == 3;
         if (servicio && k == "command") || (healthcheck && k == "test") {
@@ -89,10 +173,15 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
         match (viejo, nuevo) {
             (Nodo::Mapa(a), Nodo::Mapa(b)) => fusionar(a, b, &path)?,
             (Nodo::Escalar(a), Nodo::Escalar(b)) => *a = b,
-            (Nodo::Lista(a), Nodo::Lista(b)) if *a == b => {
-                // Identical lists need no merge for unique resources, but
-                // other sequences can have append semantics. Fail closed.
-                return Err(format!("fusión de secuencias aún no soportada: {path}"));
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes") => {
+                unir_recursos(a, b, &k)?;
+            }
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "depends_on" | "networks") => {
+                for elemento in b {
+                    if !a.contains(&elemento) {
+                        a.push(elemento);
+                    }
+                }
             }
             _ => return Err(format!("fusión de tipos o secuencias aún no soportada: {path}")),
         }
@@ -167,6 +256,25 @@ mod tests {
     }
 
     #[test]
+    fn merge_unique_resources_and_environment_forms() {
+        let base = "services:\n  app:\n    image: minima\n    environment: [A=one, B=keep]\n    ports: [8080:80, 5353:53/udp]\n    volumes: [datos:/data, extra:/extra]\nvolumes:\n  datos: {}\n  extra: {}\n  other: {}\n";
+        let overlay = "services:\n  app:\n    environment:\n      A: two\n      C: new\n    ports:\n      - target: 80\n        published: '8080'\n      - '8443:443'\n    volumes:\n      - type: volume\n        source: other\n        target: /data\n";
+        let p = parsear_archivos(&[base, overlay], "demo", None, "", "").unwrap();
+        let s = &p.servicios[0];
+        assert_eq!(s.entorno, ["A=two", "B=keep", "C=new"]);
+        assert_eq!(s.tcp, [(8080,80), (8443,443)]);
+        assert_eq!(s.udp, [(5353,53)]);
+        assert_eq!(s.volumenes[0].0, "demo-other");
+        assert_eq!(s.volumenes[1].0, "demo-extra");
+        let bad = overlay.replace("published: '8080'", "published: '8080'\n        host_ip: 127.0.0.1");
+        assert!(parsear_archivos(&[base, &bad], "demo", None, "", "").is_err());
+        let bad = base.replace("datos:/data", "datos:/data:ro");
+        assert!(parsear_archivos(&[&bad, overlay], "demo", None, "", "").is_err());
+        let bad = overlay.replace("'8443:443'", "'8080:81'");
+        assert!(parsear_archivos(&[base, &bad], "demo", None, "", "").is_err());
+    }
+
+    #[test]
     fn merge_does_not_skip_interpolation_or_unsupported_options() {
         let base = "services:\n  app:\n    image: $MISSING\n";
         let overlay = "services:\n  app:\n    image: minima\n";
@@ -175,7 +283,8 @@ mod tests {
         assert!(parsear_archivos(&[base, overlay], "demo", None, "", "").is_err());
         let base = "services:\n  app:\n    image: minima\n    ports: [8080:80]\n";
         let overlay = "services:\n  app:\n    ports: [8081:81]\n";
-        assert!(parsear_archivos(&[base, overlay], "demo", None, "", "").is_err());
+        let p = parsear_archivos(&[base, overlay], "demo", None, "", "").unwrap();
+        assert_eq!(p.servicios[0].tcp, [(8080, 80), (8081, 81)]);
         assert!(parsear_archivos(&[], "demo", None, "", "").is_err());
     }
 }
