@@ -4722,6 +4722,26 @@ socker compose -f ../compose.yaml -f ../override.yml up
 socker-prueba espera 1
 socker compose -f ../compose.yaml -f ../override.yml logs app
 socker compose -f ../compose.yaml -f ../override.yml down
+echo 'name: env12' > ../env-compose.yml
+echo 'x-common: &common' >> ../env-compose.yml
+echo '  image: minima' >> ../env-compose.yml
+echo '  env_file: [base.env, prod.env]' >> ../env-compose.yml
+echo 'services:' >> ../env-compose.yml
+echo '  app:' >> ../env-compose.yml
+echo '    <<: *common' >> ../env-compose.yml
+echo '    environment:' >> ../env-compose.yml
+echo '      MODE: COMPOSE_ENV_OK' >> ../env-compose.yml
+echo '    command: [sosh, -c, "echo $MODE; echo $OTHER"]' >> ../env-compose.yml
+echo 'MODE=base' > ../base.env
+echo 'OTHER=base' >> ../base.env
+echo 'MODE=prod' > ../prod.env
+echo 'OTHER=COMPOSE_ENV_LAST' >> ../prod.env
+socker compose -f ../env-compose.yml up -d
+socker-prueba espera 1
+socker compose -f ../env-compose.yml logs app
+socker compose -f ../env-compose.yml down
+rm ../prod.env
+socker compose -f ../env-compose.yml config
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -4749,6 +4769,7 @@ exit
         "proyecto preferred",
         "proyecto overlay12",
         "app -> overlay12-app",
+        "env_file: no se pudo leer un archivo regular en /tmp/compose-discovery/prod.env",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
@@ -4763,6 +4784,8 @@ exit
     if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
         || !texto.lines().any(|l| l.trim() == "persistente11")
         || !texto.lines().any(|l| l.trim() == "COMPOSE_OVERLAY_OK")
+        || !texto.lines().any(|l| l.trim() == "COMPOSE_ENV_OK")
+        || !texto.lines().any(|l| l.trim() == "COMPOSE_ENV_LAST")
         || texto
             .lines()
             .filter(|l| l.trim().starts_with("RESUELVE nombre=servidor rc=0"))
