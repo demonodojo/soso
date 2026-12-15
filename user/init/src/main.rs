@@ -2655,31 +2655,47 @@ fn suite() -> u8 {
             let trozo = [0x5au8; 4096];
             let t0 = sys::uptime_ms();
             let mut total = 0usize;
-            let mut rc = 0i64;
-            while total < 1 << 20 {
-                rc = write_timeout(server2 as u64, &trozo, 0);
-                if rc <= 0 {
-                    break;
+            let mut saturated = false;
+            while total < 1 << 20 && sys::uptime_ms() - t0 < 5_000 {
+                let t = sys::uptime_ms();
+                let mut rc = write_timeout(server2 as u64, &trozo, 0);
+                check!(sys::uptime_ms() - t < 5_000, "write_timeout(0) no bloquea");
+                if rc == -abi::EAGAIN {
+                    // En SMP try_lock de red puede fallar incluso con el
+                    // buffer vacío. Confirma la saturación con un plazo real;
+                    // si se consigue escribir, todavía queda espacio.
+                    let t1 = sys::uptime_ms();
+                    rc = write_timeout(server2 as u64, &trozo, 200);
+                    let espera = sys::uptime_ms() - t1;
+                    if rc == -abi::EAGAIN {
+                        check!(total > 0 && (150..5_000).contains(&espera),
+                            "write_timeout(200) espera su plazo y da EAGAIN (rc={rc}, {espera} ms, {total} bytes)");
+                        saturated = true;
+                        break;
+                    }
                 }
+                check!(rc > 0 && rc as usize <= trozo.len(), "llenar socket (rc={rc})");
                 total += rc as usize;
             }
-            check!(
-                rc == -(abi::EAGAIN as i64) && total > 0,
-                "write_timeout(0) con el socket lleno da EAGAIN (rc={rc}, {total} bytes)"
-            );
+            check!(saturated, "saturación TCP confirmada dentro del límite ({total} bytes)");
             let t1 = sys::uptime_ms();
-            let rc = write_timeout(server2 as u64, &trozo, 200);
-            let espera = sys::uptime_ms() - t1;
-            check!(
-                rc == -(abi::EAGAIN as i64) && (150..5_000).contains(&espera),
-                "write_timeout(200) espera su plazo y da EAGAIN (rc={rc}, {espera} ms)"
-            );
+            let rc = write_timeout(server2 as u64, &trozo, 0);
+            check!(rc == -abi::EAGAIN && sys::uptime_ms() - t1 < 5_000,
+                "write_timeout(0) con el socket lleno da EAGAIN (rc={rc}, {total} bytes)");
             check!(t1 - t0 < 5_000, "llenar el socket sin bloquear ({} ms)", t1 - t0);
-            // Al leer el otro extremo vuelve a caber.
+            // Al leer el otro extremo vuelve a caber. La contención de
+            // try_lock también puede provocar un EAGAIN transitorio aquí.
             let mut basura = [0u8; 4096];
             let n = sys::read_timeout(client2 as u64, &mut basura, 1_000);
             check!(n > 0, "leer del par lleno (n={n})");
-            let rc = write_timeout(server2 as u64, &trozo[..16], 0);
+            let t2 = sys::uptime_ms();
+            let rc = loop {
+                let rc = write_timeout(server2 as u64, &trozo[..16], 0);
+                if rc != -abi::EAGAIN || sys::uptime_ms() - t2 >= 1_000 {
+                    break rc;
+                }
+                let _ = sys::sleep_ms(1);
+            };
             check!(rc == 16, "tras leer, write_timeout vuelve a escribir (rc={rc})");
         }
         let _ = sys::close(client2 as u64);
