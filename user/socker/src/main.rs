@@ -50,7 +50,7 @@ fn main(args: &[String]) -> u8 {
             let args: Vec<&str> = resto.iter().map(|&a| if a == "--force" { "--forzar" } else { a }).collect();
             borrar(&args)
         },
-        "imagen" => imagen_cmd(&resto),
+        "imagen" | "image" => imagen_cmd(&resto),
         "build" => build_cmd(&resto),
         "compose" => compose::orden(&resto).map_err(|e| format!("compose: {e}")),
         "volumen" | "volume" => volumen_cmd(&resto),
@@ -92,9 +92,9 @@ fn uso() {
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
         run --name NOMBRE IMAGEN [programa args...] crea siempre un contenedor nuevo
-        desde una imagen local (nombre simple); no reutiliza un nombre existente.
+        desde una referencia OCI local; no reutiliza un nombre existente.
         Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
-  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
+  image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
   compose [-f fichero] [-p proyecto] config|build|up|ps|logs|stop|restart|down
@@ -534,14 +534,18 @@ fn normalizar_imagen(v: &str) -> Result<String, String> {
     if v.starts_with('/') {
         core_::capa_valida(v).map_err(|e| format!("--imagen: {e}"))
     } else {
-        core_::nombre_valido(v).map_err(|e| format!("--imagen: {e}"))?;
-        let anidada = format!("{}/{v}/rootfs", core_::DIR_IMAGENES);
-        if es_dir(&anidada) {
+        let dir = directorio_imagen(v)?;
+        let anidada = format!("{dir}/rootfs");
+        if dir.starts_with(&format!("{}/.oci/", core_::DIR_IMAGENES)) || es_dir(&anidada) {
             Ok(anidada)
         } else {
-            Ok(format!("{}/{}", core_::DIR_IMAGENES, v))
+            Ok(dir)
         }
     }
+}
+
+fn directorio_imagen(referencia: &str) -> Result<String, String> {
+    core_::image_ref::ImageRef::parse(referencia)?.local_tag_dir()
 }
 
 fn meta_imagen(capa: &str) -> Option<(Manifiesto, String)> {
@@ -690,8 +694,61 @@ fn instalar_enlaces(destino:&str,duros:bool)->Result<(),String>{
     Ok(())
 }
 
+/// Instala el árbol convertido por el importador OCI bajo una referencia
+/// explícita. No se afirma que el contenido corresponda a un digest remoto.
+fn instalar_imagen_referenciada(referencia: &str, fuente: &str) -> Result<u8, String> {
+    let referencia = core_::image_ref::ImageRef::parse(referencia)?;
+    let destino = referencia.local_tag_dir()?;
+    let fuente = ruta_absoluta(fuente)?;
+    // No copiar un árbol que contenga el propio destino temporal.
+    if fuente == "/" || fuente == core_::DIR_IMAGENES
+        || core_::DIR_IMAGENES.starts_with(&format!("{fuente}/"))
+        || fuente.starts_with(&format!("{}/", core_::DIR_IMAGENES)) {
+        return Err("image install: usa un árbol de transporte fuera del almacén".into());
+    }
+    if !es_dir(&format!("{fuente}/rootfs")) {
+        return Err("image install: falta rootfs del árbol OCI convertido".into());
+    }
+    let bytes = leer(&format!("{fuente}/socker-image.txt")).ok_or("falta socker-image.txt")?;
+    let meta = core::str::from_utf8(&bytes).map_err(|_| "metadata OCI no UTF-8")?;
+    Manifiesto::parse(meta)?;
+    mkdir_p(core_::DIR_IMAGENES)?;
+    let lock = format!("{}/.oci-install.lock", core_::DIR_IMAGENES);
+    let fd = sys::open(&lock, abi::O_WRONLY | abi::O_CREAT);
+    if fd < 0 { return Err(format!("image install: lock: {}", errno_str(fd))); }
+    let resultado = (|| {
+        if sys::flock(fd as u64, abi::LOCK_EX) < 0 {
+            return Err("image install: no se pudo adquirir el cerrojo".into());
+        }
+        if existe(&destino) {
+            return Err(format!("image install: ya existe {}", referencia.canonical()));
+        }
+        let padre = destino.rsplit_once('/').ok_or("ruta de imagen inválida")?.0;
+        mkdir_p(padre)?;
+        let temporal = format!("{}/.oci-stage-{}", core_::DIR_IMAGENES, sys::getpid());
+        if sys::mkdir(&temporal) < 0 {
+            return Err("image install: no se pudo reclamar un directorio temporal".into());
+        }
+        let r = copiar_arbol(&fuente, &temporal)
+            .and_then(|_| instalar_enlaces(&temporal, true))
+            .and_then(|_| instalar_enlaces(&temporal, false))
+            .and_then(|_| {
+                if existe(&destino) || sys::rename(&temporal, &destino) < 0 {
+                    Err("image install: no se pudo publicar la imagen".into())
+                } else { Ok(()) }
+            });
+        if r.is_err() { borrar_arbol(&temporal); }
+        r
+    })();
+    let _ = sys::close(fd as u64);
+    resultado?;
+    println!("{}", referencia.canonical());
+    Ok(0)
+}
+
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
+        ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
         ["instalar", fuente] => {
             if !es_dir(fuente) {
                 return Err(format!("«{fuente}» no es un directorio (árbol de la imagen)"));
@@ -712,7 +769,7 @@ fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
             println!("socker: imagen «{nombre}» instalada en {destino}");
             Ok(0)
         }
-        _ => Err("uso: socker imagen instalar <fuente>".into()),
+        _ => Err("uso: socker image install REFERENCIA DIRECTORIO_OCI".into()),
     }
 }
 
@@ -835,7 +892,7 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
         i += 1;
     }
     let nombre = nombre.ok_or("uso: socker build -t imagen [-f Sockerfile] [contexto]")?;
-    core_::nombre_valido(nombre)?;
+    let destino = directorio_imagen(nombre)?;
     let contexto = ruta_absoluta(contexto.unwrap_or("."))?;
     if !es_dir(&contexto) { return Err(format!("build: el contexto «{contexto}» no es un directorio")); }
     let fichero = fichero.unwrap_or("Sockerfile");
@@ -846,11 +903,12 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
     let bytes = leer(&ruta_fichero).ok_or_else(|| format!("build: no se puede leer {ruta_fichero}"))?;
     let texto = core::str::from_utf8(&bytes).map_err(|_| "build: Sockerfile no es UTF-8")?;
     let instrucciones = core_::parsear_sockerfile(texto)?;
-    let destino = format!("{}/{}", core_::DIR_IMAGENES, nombre);
     if existe(&destino) { return Err(format!("build: ya existe la imagen «{nombre}»")); }
-    mkdir_p(core_::DIR_IMAGENES)?;
-    let temporal = format!("{}/.build-{}-{}", core_::DIR_IMAGENES, nombre, sys::getpid());
-    if existe(&temporal) { borrar_arbol(&temporal); }
+    mkdir_p(destino.rsplit_once('/').ok_or("build: ruta de imagen inválida")?.0)?;
+    let temporal = format!("{}/.build-{}", core_::DIR_IMAGENES, sys::getpid());
+    if sys::mkdir(&temporal) < 0 {
+        return Err("build: no se pudo reclamar un directorio temporal".into());
+    }
     let rootfs = format!("{temporal}/rootfs");
     let resultado = (|| {
         let mut base = None;
@@ -887,7 +945,10 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
                 InstruccionBuild::Cmd(args) => cmd = args,
             }
         }
-        let mut meta = Manifiesto::nuevo(nombre, Base::Vacia);
+        // El nombre del manifiesto sigue siendo un componente seguro, no
+        // la referencia OCI, que contiene separadores de registro y etiqueta.
+        let nombre_meta = if core_::nombre_valido(nombre).is_ok() { nombre } else { "image" };
+        let mut meta = Manifiesto::nuevo(nombre_meta, Base::Vacia);
         meta.comando = cmd.remove(0);
         meta.args = cmd;
         meta.env = env;
@@ -897,7 +958,13 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
         if let Some(receta) = receta_compose {
             escribir(&format!("{temporal}/compose"), receta.as_bytes())?;
         }
-        if sys::rename(&temporal, &destino) < 0 {
+        let lock = format!("{}/.oci-install.lock", core_::DIR_IMAGENES);
+        let fd = sys::open(&lock, abi::O_WRONLY | abi::O_CREAT);
+        if fd < 0 { return Err("build: no se pudo abrir el cerrojo".into()); }
+        let publicado = sys::flock(fd as u64, abi::LOCK_EX) >= 0
+            && !existe(&destino) && sys::rename(&temporal, &destino) >= 0;
+        let _ = sys::close(fd as u64);
+        if !publicado {
             return Err(format!("build: no se pudo publicar la imagen «{nombre}»"));
         }
         Ok::<(), String>(())
@@ -1008,9 +1075,9 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
     let nuevo = o.nombre_docker.is_some();
     let nombre = if let Some(nombre) = o.nombre_docker {
         let imagen = nombre_de(&o)?;
-        // Primer tramo Docker: imágenes locales con nombre simple.
-        // No interpretar rutas del host, ni mezclar las dos gramáticas.
-        core_::nombre_valido(imagen)?;
+        // Las referencias OCI no son rutas del host. El parser valida
+        // registro, repositorio, etiqueta y digest antes de resolver el almacén.
+        core_::image_ref::ImageRef::parse(imagen)?;
         if o.base.is_some() || !o.imagen.is_empty() {
             return Err("--name IMAGE no se mezcla con --base ni --imagen".into());
         }

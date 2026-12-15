@@ -256,7 +256,7 @@ fn servicio(
             "container_name" => s.contenedor = campo.texto()?,
             "image" => {
                 s.imagen = campo.texto()?;
-                nombre_valido(&s.imagen)?;
+                crate::image_ref::ImageRef::parse(&s.imagen)?;
             }
             "build" => s.build = Some(build(&campo)?),
             "command" => {
@@ -560,6 +560,23 @@ pub fn parsear_con_entorno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_referencias_oci() {
+        for imagen in ["nginx:alpine", "docker.io/library/postgres:17",
+                       "ghcr.io/team/app:v2", "localhost:5000/app:RC_1"] {
+            let yaml = format!("services:\n  app:\n    image: {imagen}\n");
+            let p = parsear(&yaml, "demo", None).unwrap();
+            assert_eq!(p.servicios[0].imagen, imagen);
+        }
+        let digest = format!("alpine@sha256:{}", "a".repeat(64));
+        let yaml = format!("services:\n  app:\n    image: {digest}\n");
+        assert_eq!(parsear(&yaml, "demo", None).unwrap().servicios[0].imagen, digest);
+        for imagen in ["../alpine", "/bin", "foo:bad:tag", "host:0/repo", "foo@sha256:123"] {
+            let yaml = format!("services:\n  app:\n    image: {imagen}\n");
+            assert!(parsear(&yaml, "demo", None).is_err(), "{imagen}");
+        }
+    }
 
     #[test]
     fn volumen_compose_nombre_externo_y_rw() {
