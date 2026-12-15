@@ -582,7 +582,8 @@ pub fn parsear_con_entorno(
     entorno: &str,
 ) -> Result<Proyecto, String> {
     let variables = yaml::variables(dotenv, entorno)?;
-    let lineas = yaml::lineas(texto, &variables)?;
+    let expandido = yaml::expandir_anclas(texto)?;
+    let lineas = yaml::lineas(&expandido, &variables)?;
     let mut redes = Vec::new();
     let campos = yaml::mapa(&lineas)?;
     let mut nombre = String::from(directorio);
