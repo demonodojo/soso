@@ -1209,6 +1209,25 @@ fn seguridad_procesos() -> u8 {
     if r != -abi::ESRCH { return 1; }
     let pid = sys::spawn_io_raiz(argv[0], &argv, &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
     if pid != 2 || !matches!(sys::waitpid(pid as i64, 0), Ok(Some((2, abi::WAIT_EXIT, 7)))) { return 1; }
+    // The per-container budget must be reusable even when unread data is discarded.
+    for _ in 0..2 {
+        let mut pipes = alloc::vec::Vec::new();
+        for _ in 0..64 {
+            let pair = sys::raw4(abi::SYS_PIPE, 0, 0, 0, 0);
+            if pair < 0 { println!("SEC_PIPE_ADMISSION_FAILED {pair}"); return 1; }
+            let r = pair as u64 & 0xffff_ffff;
+            let w = (pair as u64) >> 32;
+            if sys::write_all(w, b"unread").is_err() { return 1; }
+            pipes.push((r, w));
+        }
+        let extra = sys::raw4(abi::SYS_PIPE, 0, 0, 0, 0);
+        if extra != -abi::ENOSPC {
+            println!("SEC_PIPE_LIMIT_FAILED {extra}"); return 1;
+        }
+        for (r, w) in pipes {
+            if sys::close(r) < 0 || sys::close(w) < 0 { return 1; }
+        }
+    }
     println!("SEC_PROC_OK");
     0
 }
