@@ -122,7 +122,8 @@ jobs:
           SOSO_TEST_JOBS: "1"
           SOSO_QEMU_SMP: "${{ matrix.cpus }}"
           SOSO_SECURITY_EXPECT_CPUS: "${{ matrix.cpus }}"
-        run: cargo xtask test -- --guest sys --only "socker-seguridad: smp"
+        run: |
+          cargo xtask test -- --guest sys --only "socker-seguridad: smp"
       - name: Conservar logs SMP
         if: always()
         uses: actions/upload-artifact@v4
