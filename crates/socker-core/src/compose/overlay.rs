@@ -149,7 +149,15 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
     for (k, nuevo) in b {
         let path = format!("{ruta}/{k}");
         let servicio = ruta.starts_with("/services/") && ruta.matches('/').count() == 2;
-        let nuevo = if servicio && k == "environment" { ambiente(nuevo)? } else { nuevo };
+        let nuevo = if servicio && k == "environment" {
+            ambiente(nuevo)?
+        } else if servicio && k == "env_file" {
+            match nuevo {
+                Nodo::Escalar(s) => Nodo::Lista(alloc::vec![ElementoPropio::Texto(s)]),
+                n @ Nodo::Lista(_) => n,
+                _ => return Err("env_file requiere ruta o lista".into()),
+            }
+        } else { nuevo };
         let Some((_, viejo)) = a.iter_mut().find(|(nombre, _)| nombre == &k) else {
             // New service mappings must also be normalized for later overlays.
             let nuevo = match nuevo {
@@ -173,6 +181,7 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
         match (viejo, nuevo) {
             (Nodo::Mapa(a), Nodo::Mapa(b)) => fusionar(a, b, &path)?,
             (Nodo::Escalar(a), Nodo::Escalar(b)) => *a = b,
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && k == "env_file" => a.extend(b),
             (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes") => {
                 unir_recursos(a, b, &k)?;
             }
