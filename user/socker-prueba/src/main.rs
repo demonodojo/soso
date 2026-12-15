@@ -1501,6 +1501,26 @@ fn seguridad_fuzz(arg: Option<&String>) -> u8 {
             return 1;
         }
     }
+    // Reject invalid ranges before inspecting page tables; verify an ordinary
+    // anonymous mapping remains usable after the negative controls.
+    for (addr, len) in [(0u64, 4096u64), (0x0000_8000_0000_0000, 4096), (u64::MAX - 4095, 8192)] {
+        if sys::raw4(abi::SYS_MPROTECT, addr, len, abi::PROT_READ, 0) != -abi::EINVAL {
+            println!("SEC_MPROTECT_RANGE_FAILED"); return 1;
+        }
+    }
+    let va = sys::mmap(0, 4096, u64::MAX, 0);
+    if va <= 0 { return 1; }
+    let va = va as u64;
+    let rw = abi::PROT_READ | abi::PROT_WRITE;
+    if sys::raw4(abi::SYS_MPROTECT, va, 4096, rw | abi::PROT_EXEC, 0) != -abi::EINVAL
+        || sys::raw4(abi::SYS_MPROTECT, va, 4096, abi::PROT_READ, 0) != 0
+        || sys::raw4(abi::SYS_MPROTECT, va, 4096, rw, 0) != 0 { return 1; }
+    unsafe {
+        let p = va as *mut u8;
+        core::ptr::write_volatile(p, 0x5a);
+        if core::ptr::read_volatile(p) != 0x5a { return 1; }
+    }
+    if sys::raw4(abi::SYS_MUNMAP, va, 4096, 0, 0) != 0 { return 1; }
     // Timed-out waits must not remain eligible for a later wake.
     let words = [0u32; 32];
     for word in &words {
