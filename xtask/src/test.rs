@@ -4050,7 +4050,8 @@ fn ssh_socker_seguridad_smp(key: &Path, ssh_port: u16) -> Result<(), String> {
         let Some(n) = l.strip_prefix("SEC_SMP_OK cpus=").and_then(|v| v.strip_suffix(" workers=4 rounds=32")) else { return false; };
         n.parse::<u32>().is_ok_and(|n| n > 0 && (expected == 0 || n == expected))
     });
-    if !valid || !out.lines().any(|l| l.trim() == "SEC_SMP_HOST") {
+    if !valid || !out.lines().any(|l| l.trim() == "SEC_SMP_HOST")
+        || !out.lines().any(|l| l.trim() == "SEC_SMP_VFS_UDP_OK workers=4 rounds=8") {
         return Err(format!("SMP isolation regression: {out}"));
     }
     Ok(())
