@@ -1,5 +1,7 @@
 //! Subconjunto YAML de Compose. Cada campo toma prestado su bloque de líneas.
-//! Sin recursión ni resolución de referencias o etiquetas.
+//! Las anclas se normalizan antes de interpretar el subconjunto de Compose.
+mod anclas;
+pub(super) use anclas::expandir as expandir_anclas;
 use alloc::{format, string::String, vec::Vec};
 
 #[derive(Clone, Copy)]
@@ -78,7 +80,11 @@ pub(super) struct Campo<'a> {
     pub n: usize,
 }
 
-pub(super) fn mapa<'a>(mut bloque: &'a [Linea<'a>]) -> Result<Vec<Campo<'a>>, String> {
+pub(super) fn mapa<'a>(bloque: &'a [Linea<'a>]) -> Result<Vec<Campo<'a>>, String> {
+    mapa_impl(bloque, false)
+}
+
+fn mapa_impl<'a>(mut bloque: &'a [Linea<'a>], anclas: bool) -> Result<Vec<Campo<'a>>, String> {
     let mut campos: Vec<Campo> = Vec::new();
     let Some(inicio) = bloque.first() else {
         return Ok(campos);
@@ -110,7 +116,8 @@ pub(super) fn mapa<'a>(mut bloque: &'a [Linea<'a>]) -> Result<Vec<Campo<'a>>, St
         // YAML permite secuencias sin sangría adicional bajo una clave.
         // Sólo consumir los elementos al mismo nivel si la clave no tiene
         // un valor en línea; la próxima clave hermana cierra la secuencia.
-        let secuencia_sin_sangria = valor.is_empty()
+        let cabecera_ancla = anclas && valor.starts_with('&') && valor.split_whitespace().count() == 1;
+        let secuencia_sin_sangria = (valor.is_empty() || cabecera_ancla)
             && resto.first().is_some_and(|l| l.sangria == sangria && l.texto.starts_with("- "));
         let fin = resto
             .iter()
@@ -119,7 +126,7 @@ pub(super) fn mapa<'a>(mut bloque: &'a [Linea<'a>]) -> Result<Vec<Campo<'a>>, St
                     && !(secuencia_sin_sangria && l.texto.starts_with("- "))))
             .unwrap_or(resto.len());
         let (hijos, siguientes) = resto.split_at(fin);
-        if !valor.is_empty() && !hijos.is_empty() {
+        if !valor.is_empty() && !cabecera_ancla && !hijos.is_empty() {
             return Err(format!("línea {n}: valor y bloque simultáneos"));
         }
         campos.push(Campo {

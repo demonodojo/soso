@@ -228,7 +228,8 @@ pub(super) fn combinar(textos: &[&str], dotenv: &str, entorno: &str) -> Result<S
     let mut resultado = Vec::new();
     for (i, documento) in textos.iter().enumerate() {
         let parcial = (|| {
-            let lineas = yaml::lineas(documento, &variables)?;
+            let expandido = yaml::expandir_anclas(documento)?;
+            let lineas = yaml::lineas(&expandido, &variables)?;
             let campos = mapa(yaml::mapa(&lineas)?, 0)?;
             fusionar(&mut resultado, campos, "")
         })();
