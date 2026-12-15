@@ -4442,12 +4442,23 @@ echo RETRY15_SECOND
 cat /var/contenedores/retry15-fail/estado/salida
 cat /var/contenedores/retry15-success/estado/salida
 echo RETRY15_END
+echo RESTART_INTENT_RUNNING
+cat /var/contenedores/retry15-fail/estado/deseo-reinicio
+socker compose -f retry.yml stop
+echo RESTART_INTENT_STOPPED
+cat /var/contenedores/retry15-fail/estado/deseo-reinicio
 socker compose -f retry.yml down
 rm -r /tmp/c15
 exit
 "#,
         Duration::from_secs(180),
     )?;
+    for (marker, expected) in [("RESTART_INTENT_RUNNING", "running"), ("RESTART_INTENT_STOPPED", "stopped")] {
+        if !texto.lines().skip_while(|l| l.trim() != marker).skip(1)
+            .take(3).any(|l| l.trim() == expected) {
+            return Err(format!("Compose restart intent {marker}: {texto:?}"));
+        }
+    }
     let resultados = |inicio: &str| texto.lines().skip_while(|l| l.trim() != inicio)
         .skip(1).take_while(|l| l.trim() != "RETRY15_END")
         .filter_map(|l| {
