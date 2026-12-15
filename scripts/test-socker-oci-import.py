@@ -109,6 +109,46 @@ class ImportTests(unittest.TestCase):
         self.assertEqual((self.dest / "rootfs/bin/echo").read_bytes(), b"native")
         self.assertFalse(list(self.base.glob(".oci-pull-*")))
 
+    def test_signature_policy_requires_digest_and_fails_before_download(self):
+        key = self.base / "trusted.pub"
+        key.write_text("test key fixture")
+        reference = "registry.example/team/app@sha256:" + "a" * 64
+        with mock.patch.object(registry.subprocess, "run") as run:
+            with self.assertRaises(ValueError):
+                registry.pull("registry.example/team/app:latest", self.dest, verify_key=key)
+            run.assert_not_called()
+        with mock.patch.object(registry.subprocess, "run", side_effect=
+                registry.subprocess.CalledProcessError(1, ["cosign"])) as run:
+            with self.assertRaises(registry.subprocess.CalledProcessError):
+                registry.pull(reference, self.dest, verify_key=key)
+            run.assert_called_once_with(["cosign", "verify", "--key", str(key.resolve()), reference],
+                check=True, timeout=120, stdout=registry.subprocess.DEVNULL)
+        self.assertFalse(self.dest.exists())
+
+    def test_signature_success_still_requires_verified_manifest(self):
+        self.image([tar({"bin/echo": b"native"})])
+        index = json.loads((self.layout / "index.json").read_text())
+        desc = index["manifests"][0]
+        desc["annotations"] = {"org.opencontainers.image.ref.name": "socker"}
+        (self.layout / "index.json").write_text(json.dumps(index))
+        key = self.base / "trusted.pub"
+        key.write_text("test key fixture")
+        reference = "registry.example/team/app@" + desc["digest"]
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command)
+            if command[0] == "skopeo":
+                self.assertIn("--preserve-digests", command)
+                self.assertIn("docker://" + reference, command)
+                registry.oci.shutil.copytree(self.layout,
+                    command[-1].removeprefix("oci:").removesuffix(":socker"))
+
+        with mock.patch.object(registry.subprocess, "run", side_effect=run):
+            self.assertEqual(registry.pull(reference, self.dest, verify_key=key), desc["digest"])
+        self.assertEqual([cmd[0] for cmd in commands], ["cosign", "skopeo"])
+        self.assertEqual(commands[0][-1], reference)
+
     def test_registry_pull_rejects_bad_reference_and_failed_copy(self):
         for reference in ["--help", "docker://alpine", "oci:/tmp/layout", "../app",
                           "app@sha256:bad", "app\nother", "host//app"]:
