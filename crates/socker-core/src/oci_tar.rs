@@ -503,6 +503,95 @@ mod tests {
         append(&mut a,"./x",b'0',"",b"");append(&mut a,"x",b'0',"",b"");
         finish(&mut a);assert!(parse(&a).is_err());
     }
+    fn pax_record(key:&str,value:&str)->Vec<u8>{
+        let body=format!("{key}={value}\n");
+        let mut n=body.len()+2;
+        loop {
+            let record=format!("{n} {body}");
+            if record.len()==n{return record.into_bytes();}
+            n=record.len();
+        }
+    }
+    fn gnu_append(a:&mut Vec<u8>,path:&str,kind:u8,link:&str,data:&[u8]){
+        let mut h=header(path,kind,link,data.len() as u64);
+        h[257..265].copy_from_slice(b"ustar  \0");
+        h[148..156].fill(b' ');
+        let sum=h.iter().map(|&b|b as u64).sum();
+        num(&mut h[148..156],sum);
+        a.extend_from_slice(&h);
+        a.extend_from_slice(data);
+        a.resize((a.len()+BLOCK-1)/BLOCK*BLOCK,0);
+    }
+    #[test]
+    fn pax_overrides_before_path_validation(){
+        let path=format!("dir/{}", "a".repeat(160));
+        let mut p=pax_record("path",&path);
+        p.extend(pax_record("uid","4242"));
+        p.extend(pax_record("gid","123"));
+        p.extend(pax_record("mtime","-1.25"));
+        p.extend(pax_record("atime","2.5"));
+        p.extend(pax_record("size","3"));
+        let mut a=Vec::new();
+        append(&mut a,"PaxHeader",b'x',"",&p);
+        a.extend_from_slice(&header("placeholder",b'0',"",0));
+        a.extend_from_slice(b"abc");
+        a.resize((a.len()+BLOCK-1)/BLOCK*BLOCK,0);
+        finish(&mut a);
+        let s=parse(&a).unwrap();
+        assert_eq!(s.entries.len(),1);
+        assert_eq!(s.entries[0].path,path);
+        assert_eq!(s.entries[0].uid,4242);
+        assert_eq!(s.entries[0].gid,123);
+        assert_eq!(s.entries[0].mtime,"-1.25");
+        assert_eq!(s.entries[0].atime.as_deref(),Some("2.5"));
+        assert_eq!(s.payload,b"abc");
+    }
+    #[test]
+    fn gnu_long_path_and_link_are_bounded_metadata(){
+        let path=format!("dir/{}", "a".repeat(160));
+        let target="b".repeat(160);
+        let mut a=Vec::new();
+        let mut long=path.as_bytes().to_vec();long.push(0);
+        let mut link=target.as_bytes().to_vec();link.push(0);
+        gnu_append(&mut a,"././@LongLink",b'L',"",&long);
+        gnu_append(&mut a,"././@LongLink",b'K',"",&link);
+        gnu_append(&mut a,"placeholder",b'2',"short",b"");
+        finish(&mut a);
+        let s=parse(&a).unwrap();
+        assert_eq!(s.entries.len(),1);
+        assert_eq!(s.entries[0].path,path);
+        assert_eq!(s.entries[0].kind,Kind::Symlink(target));
+    }
+    #[test]
+    fn extension_overrides_cannot_bypass_security(){
+        for p in [
+            pax_record("path","../escape"),
+            pax_record("path","/absolute"),
+            pax_record("path","models/hidden"),
+            pax_record("SCHILY.xattr.security.capability","data"),
+            pax_record("GNU.sparse.size","4096"),
+            [pax_record("path","safe"),pax_record("path","other")].concat(),
+            b"999 path=truncated\n".to_vec(),
+            pax_record("size","99999999999999999999"),
+        ] {
+            let mut a=Vec::new();
+            append(&mut a,"PaxHeader",b'x',"",&p);
+            append(&mut a,"safe",b'0',"",b"");
+            finish(&mut a);
+            assert!(parse(&a).is_err());
+        }
+        let mut a=Vec::new();
+        append(&mut a,"PaxHeader",b'x',"",&pax_record("path","safe"));
+        finish(&mut a);assert!(parse(&a).is_err());
+        let mut a=Vec::new();
+        gnu_append(&mut a,"././@LongLink",b'L',"",b"../escape\0");
+        gnu_append(&mut a,"placeholder",b'0',"",b"");
+        finish(&mut a);assert!(parse(&a).is_err());
+        let mut a=Vec::new();
+        gnu_append(&mut a,"././@LongLink",b'L',"",b"unterminated");
+        gnu_append(&mut a,"placeholder",b'0',"",b"");
+        finish(&mut a);assert!(parse(&a).is_err());
+    }
     #[test]
     fn rejects_corruption_truncation_and_trailing_content(){
         let mut a=Vec::new();append(&mut a,"x",b'0',"",b"hello");finish(&mut a);
