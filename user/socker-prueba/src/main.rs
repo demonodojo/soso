@@ -1729,6 +1729,12 @@ fn v12_read() -> u8 {
     let fd = sys::open(path, abi::O_RDONLY);
     if fd < 0 { println!("V12_OPEN_FAILED {fd}"); return 1; }
     let fd = fd as u64;
+    let mut stat = abi::Stat::default();
+    let fstat = |out: &mut abi::Stat| sys::raw4(abi::SYS_FSTAT, fd, out as *mut _ as u64, 0, 0);
+    if fstat(&mut stat) != 0 || stat.size != 9 || stat.file_type != abi::FT_FILE
+        || sys::raw4(abi::SYS_FSTAT, fd, u64::MAX, 0, 0) != -abi::EFAULT {
+        println!("V12_NATIVE_FSTAT_FAILED"); return 1;
+    }
     let mut data = [0u8; 64];
     if sys::read(fd, &mut data) != 9 || &data[..9] != b"v12 probe"
         || sys::read(fd, &mut data) != 0
