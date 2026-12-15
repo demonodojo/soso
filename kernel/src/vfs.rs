@@ -441,6 +441,17 @@ pub fn create_file(dir: u64, name: &str, data: &[u8], mtime: u64) -> Result<u64,
     fs.create_file(dir, name, data, mtime)
 }
 
+/// Name admission and creation use the same backend lock, unlike lookup + create_file.
+pub fn create_file_exclusive(dir: u64, name: &str, data: &[u8], mtime: u64) -> Result<u64, SosoFsError> {
+    #[cfg(feature = "drv-usb")]
+    if crate::drivers::usbfs::es(dir) {
+        return crate::drivers::usbfs::create_file_exclusive(dir, name, data, mtime);
+    }
+    if is_sosomfs(dir) { return Err(SosoFsError::Io); }
+    let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
+    fs.lock().create_file_exclusive(dir, name, data, mtime)
+}
+
 pub fn append_file(ino: u64, data: &[u8], mtime: u64) -> Result<(), SosoFsError> {
     #[cfg(feature = "drv-usb")]
     if crate::drivers::usbfs::es(ino) {

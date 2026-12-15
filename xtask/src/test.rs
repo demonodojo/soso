@@ -605,7 +605,8 @@ fn make_slot(shard: ShardId, img: &Path, data: &Path, models: &Path) -> QemuSlot
         id,
         ssh_port: shard.ssh_port(),
         echo_port: shard.echo_port(),
-        llm_host_port: None,
+        // Reuse the optional 7422 forward for the sys-shard backlog fixture.
+        llm_host_port: (shard == ShardId::Sys).then(|| crate::llm_ports::test_shard_llm_host_port(shard.index())),
         mac: shard.mac(),
         serial,
         // El nombre de la copia tiene que conservar el firmware: `apply_firmware`
@@ -854,6 +855,12 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_exec_ordenes(key, port)
             });
         });
+        filter.if_step(sid, "NET5: external TCP backlog", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "NET5: external TCP backlog", || {
+                let forwarded = slot.llm_host_port.ok_or("NET5 missing host forward")?;
+                ssh_tcp_backlog(key, port, forwarded)
+            });
+        });
         filter.if_step(sid, "elf-pie: relocaciones y rechazo", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "elf-pie: relocaciones y rechazo", || {
                 ssh_elf_pie(key, port)
@@ -977,6 +984,16 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
         filter.if_step(sid, "soso-pkg: gana la versión más nueva", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "soso-pkg: gana la versión más nueva", || {
                 ssh_soso_pkg_sistema_mas_nuevo(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: Docker named run", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker named run", || {
+                ssh_socker_docker_run(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: Docker ps", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker ps", || {
+                ssh_socker_docker_ps(key, port)
             });
         });
         filter.if_step(sid, "socker: raíz propia", || {
@@ -1679,6 +1696,110 @@ pub(crate) fn esperar_red_guest(serial: &std::path::Path) -> Result<(), String> 
         return Ok(());
     }
     esperar_en_fichero(serial, "net: sin dhcp", Duration::from_secs(30))
+}
+
+/// Hostfwd can complete a host handshake without a guest listener: verify
+/// actual per-connection echoes, not merely TcpStream::connect success.
+fn ssh_tcp_backlog(key: &Path, ssh_port: u16, forwarded: u16) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    // One authenticated exec channel carries both synchronization messages.
+    // Avoid starting another SSH handshake while the listen queue is full.
+    let mut child = Command::new("ssh")
+        .args(["-T", "-i"]).arg(key)
+        .args(["-p", &ssh_port.to_string(), "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+            "soso@localhost", "init tcp-backlog-server"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("NET5 spawn SSH: {e}"))?;
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let mut errors = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in BufReader::new(output).lines() {
+            match line {
+                Ok(line) => {
+                    if line.trim() == "NET5_READY" {
+                        let _ = tx.send(());
+                    }
+                    lines.push(line);
+                }
+                Err(e) => { lines.push(format!("NET5 SSH stdout: {e}")); break; }
+            }
+        }
+        lines.join("\n")
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = errors.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let result = (|| -> Result<(), String> {
+        rx.recv_timeout(Duration::from_secs(90))
+            .map_err(|e| format!("NET5 listener readiness: {e}"))?;
+        let mut clients = Vec::new();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], forwarded));
+        let deadline = Instant::now() + Duration::from_secs(40);
+        for id in 0u8..32 {
+            if Instant::now() >= deadline { return Err("NET5 client setup deadline".into()); }
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+                .map_err(|e| format!("NET5 connect {id}: {e}"))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+            stream.write_all(&[id]).map_err(|e| format!("NET5 early write {id}: {e}"))?;
+            if id % 2 == 0 {
+                stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
+            }
+            clients.push((id, stream));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        input.write_all(b"G").and_then(|_| input.flush())
+            .map_err(|e| format!("NET5 release: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        for (id, mut stream) in clients {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(format!("NET5 echo deadline at {id}")); }
+            stream.set_read_timeout(Some(left.min(Duration::from_secs(15))))
+                .map_err(|e| e.to_string())?;
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).map_err(|e| format!("NET5 echo {id}: {e}"))?;
+            if byte != [id] { return Err(format!("NET5 mismatched echo {id}: {byte:?}")); }
+        }
+        Ok(())
+    })();
+    drop(input);
+    let status = if result.is_err() {
+        let _ = child.kill();
+        child.wait().map_err(|e| e.to_string())
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("NET5 SSH exec did not finish".into());
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("NET5 wait: {e}"));
+                }
+            }
+        }
+    };
+    let output = reader.join().map_err(|_| "NET5 stdout reader panicked")?;
+    let errors = stderr.join().map_err(|_| "NET5 stderr reader panicked")?;
+    result.map_err(|e| format!("{e}; guest stdout: {output:?}; ssh stderr: {errors:?}"))?;
+    let status = status?;
+    if !status.success() || !output.lines().any(|line| line.trim() == "NET5_EXTERNAL_OK") {
+        return Err(format!("NET5 guest exit {status}: {output:?}; ssh stderr: {errors:?}"));
+    }
+    Ok(())
 }
 
 fn echo_tcp(echo_port: u16) -> Result<(), String> {
@@ -3593,10 +3714,82 @@ exit
 ///
 /// Las marcas se comprueban **solas en su línea**: el eco de la orden tecleada
 /// también las contiene.
+fn ssh_socker_docker_run(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli2-demo
+rm -r /tmp/cli2-image
+rm -r /var/imagenes/cli2-image
+mkdir /tmp/cli2-image
+mkdir /tmp/cli2-image/bin
+cp /bin/echo /tmp/cli2-image/bin/echo
+socker imagen instalar /tmp/cli2-image && echo CLI2_INSTALL
+socker run --name=cli2-demo cli2-image /bin/echo CLI2_RUN
+socker run --name cli2-demo cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_DUP_REJECT
+socker run --name cli2-other cli2-missing /bin/echo CLI2_UNEXPECTED || echo CLI2_MISSING_REJECT
+ls /var/contenedores/cli2-other || echo CLI2_NO_PARTIAL
+socker rm cli2-demo && echo CLI2_CLEAN
+rm -r /var/imagenes/cli2-image
+rm -r /tmp/cli2-image
+exit
+"#, Duration::from_secs(90))?;
+    let lines: Vec<&str> = texto.lines().map(str::trim).collect();
+    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_DUP_REJECT",
+                   "CLI2_MISSING_REJECT", "CLI2_NO_PARTIAL", "CLI2_CLEAN"] {
+        if !lines.contains(&marker) {
+            return Err(format!("socker run: falta {marker}; {texto:?}"));
+        }
+    }
+    if lines.contains(&"CLI2_UNEXPECTED") {
+        return Err(format!("socker run: ejecutó pese a error; {texto:?}"));
+    }
+    Ok(())
+}
+
+fn ssh_socker_docker_ps(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli3-stopped
+socker create cli3-stopped && echo CLI3_CREATE
+echo CLI3_ACTIVE_BEGIN
+socker ps -q
+echo CLI3_ACTIVE_END
+echo CLI3_ALL_BEGIN
+socker ps -aq
+echo CLI3_ALL_END
+echo CLI3_GROUP_BEGIN
+socker container ls --all --quiet
+echo CLI3_GROUP_END
+socker top cli3-stopped
+socker ps --unsupported || echo CLI3_BAD_FLAG
+socker rm cli3-stopped && echo CLI3_CLEAN
+exit
+"#, Duration::from_secs(90))?;
+    let lines: Vec<&str> = texto.lines().map(str::trim).collect();
+    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN"] {
+        if !lines.contains(&marker) {
+            return Err(format!("socker ps: falta {marker}; {texto:?}"));
+        }
+    }
+    for (begin, end, expected) in [
+        ("CLI3_ACTIVE_BEGIN", "CLI3_ACTIVE_END", false),
+        ("CLI3_ALL_BEGIN", "CLI3_ALL_END", true),
+        ("CLI3_GROUP_BEGIN", "CLI3_GROUP_END", true),
+    ] {
+        let start = lines.iter().position(|&l| l == begin);
+        let stop = lines.iter().position(|&l| l == end);
+        match (start, stop) {
+            (Some(a), Some(b)) if a < b && lines[a+1..b].contains(&"cli3-stopped") == expected => {},
+            _ => return Err(format!("socker ps: listado incorrecto {begin}; {texto:?}")),
+        }
+    }
+    Ok(())
+}
+
 fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar prueba
 socker run prueba -- echo SOCKER_HOLA
+socker run --memory=64m --workdir=/tmp prueba -- echo CLI1_ALIAS_OK
+socker run --memory=7 prueba -- echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
+socker run --privileged prueba -- echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
+socker run prueba -- echo --memory=1g
 socker run prueba -- cat /etc/socker
 cat /etc/socker || echo FUERA_NO_HAY_MARCA
 socker run prueba -- cat /etc/soso-release || echo NO_VE_EL_SISTEMA
@@ -3610,7 +3803,7 @@ cd ../../../..
 cat etc/socker && echo CD_NO_ESCAPA
 exit
 socker ls
-socker rm prueba && echo BORRADO_OK
+socker rm --force prueba && echo BORRADO_OK
 ls /var/contenedores/prueba || echo NO_QUEDA_NADA
 exit
 ";
@@ -3618,6 +3811,10 @@ exit
     let marca = |m: &str| texto.lines().any(|l| l.trim() == m);
     for m in [
         "SOCKER_HOLA",
+        "CLI1_ALIAS_OK",
+        "CLI1_REJECT_MEMORY",
+        "CLI1_REJECT_PRIVILEGE",
+        "--memory=1g",
         "prueba",
         "FUERA_NO_HAY_MARCA",
         "NO_VE_EL_SISTEMA",
@@ -3650,11 +3847,12 @@ socker crear sec-syscalls
 cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
 socker run sec-syscalls -- socker-prueba seguridad-syscalls
 socker rm --forzar sec-syscalls
+/bin/socker-prueba seguridad-cap-drop
 echo SEC_HOST_VIVO
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_SYSCALL_OK", "SEC_HOST_VIVO"] {
+    for marca in ["SEC_SYSCALL_OK", "SEC_CAP_DROP_OK", "SEC_HOST_VIVO"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
@@ -3808,9 +4006,12 @@ fn ssh_socker_seguridad_fuzz(key: &Path, ssh_port: u16) -> Result<(), String> {
 socker rm --forzar sec-fuzz
 socker crear sec-fuzz
 cp /bin/socker-prueba /var/contenedores/sec-fuzz/rootfs/bin/socker-prueba
-socker run sec-fuzz -- socker-prueba seguridad-fuzz
 ");
         let mut markers = vec![String::from("SEC_FUZZ_OK")];
+        for seed in ["4d595df4d0f33173", "0123456789abcdef", "ffffffffffffffff"] {
+            guion.push_str(&format!("socker run sec-fuzz -- socker-prueba seguridad-fuzz {seed}\n"));
+            markers.push(format!("SEC_FUZZ_SEED_OK {seed} cases=128"));
+        }
         for abi in ["native", "linux"] {
             let name = format!("{abi}-good");
             guion.push_str(&format!("cp /tmp/socker-sec-corpus/{name} /var/contenedores/sec-fuzz/rootfs/bin/{name}\n"));
@@ -3827,7 +4028,7 @@ socker run sec-fuzz -- socker-prueba seguridad-fuzz
         }
         guion.push_str("socker rm --forzar sec-fuzz\necho SEC_FUZZ_HOST\nexit\n");
         markers.push(String::from("SEC_FUZZ_HOST"));
-        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(300))?;
+        let texto = ssh_guion(key, ssh_port, &guion, Duration::from_secs(420))?;
         for marca in markers {
             if !texto.lines().any(|l| l.trim() == marca) { return Err(format!("socker-seguridad: falta {marca}: {texto:?}")); }
         }
@@ -4248,9 +4449,9 @@ echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
 echo 'arg=OCI2_TAG_TWO' >> /tmp/oci2/tree/socker-image.txt
 socker image install localhost:5000/team/oci2:v2 /tmp/oci2/tree && echo OCI2_INSTALL2
 socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree || echo OCI2_DUP_REJECT
-socker run --imagen localhost:5000/team/oci2:v1 oci2-run1
-socker run --imagen localhost:5000/team/oci2:v2 oci2-run2
-socker run --imagen localhost:5000/team/oci2:missing oci2-missing || echo OCI2_MISSING_REJECT
+socker run --name oci2-run1 localhost:5000/team/oci2:v1
+socker run --name oci2-run2 localhost:5000/team/oci2:v2
+socker run --name oci2-missing localhost:5000/team/oci2:missing || echo OCI2_MISSING_REJECT
 cd /tmp/oci2
 echo 'name: oci2' > compose.yaml
 echo 'services:' >> compose.yaml
@@ -4263,7 +4464,7 @@ socker compose down && echo OCI2_COMPOSE_DOWN
 echo 'FROM minima' > Dockerfile
 echo 'CMD /bin/echo OCI2_BUILD_TAG' >> Dockerfile
 socker build -t localhost:5000/team/oci2:built -f Dockerfile . && echo OCI2_BUILD_OK
-socker run --imagen localhost:5000/team/oci2:built oci2-built
+socker run --name oci2-built localhost:5000/team/oci2:built
 socker rm oci2-run1
 socker rm oci2-run2
 socker rm oci2-built
@@ -6997,6 +7198,8 @@ pub fn run_sosofs_v12_boot() {
         "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_POSITIONED_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -7005,6 +7208,15 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().read_file(ino).unwrap(), b"v12 probe appended");
     assert_eq!(editor.fs().inode_permissions(ino).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o755 });
+    let created = editor.fs().resolve("/created").unwrap();
+    assert_eq!(editor.fs().read_file(created).unwrap(), b"created");
+    assert_eq!(editor.fs().inode_permissions(created).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    let positioned = editor.fs().resolve("/positioned").unwrap();
+    assert_eq!(editor.fs().read_file(positioned).unwrap(), b"ZbXY");
+    assert_eq!(editor.fs().inode_permissions(positioned).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 
     let (boot, root_image) = prepare_v12_root_fixture(&root, &dir);

@@ -33,14 +33,25 @@ fn main(args: &[String]) -> u8 {
     };
     let resto: Vec<&str> = it.collect();
     let r = match cmd {
-        "ejecutar" | "run" => ejecutar(&resto),
+        "ejecutar" | "run" => con_opciones_docker(&resto, ejecutar),
         "exec" => exec_cmd(&resto),
-        "crear" | "create" => crear_cmd(&resto),
+        "crear" | "create" => con_opciones_docker(&resto, crear_cmd),
         "ls" | "listar" => listar(),
-        "ps" => ps_cmd(&resto),
+        "ps" => ps_docker(&resto),
+        "top" if resto.len() == 1 => ps_cmd(&resto),
+        "top" => Err("uso: socker top CONTENEDOR".into()),
+        "processes" => ps_cmd(&resto),
+        "container" => match resto.split_first() {
+            Some((&"ls", args)) => listar_docker(args),
+            Some((&"top", args)) if args.len() == 1 => ps_cmd(args),
+            _ => Err("uso: socker container ls [-a] [-q] | top CONTENEDOR".into()),
+        },
         "parar" | "stop" => parar(&resto),
         "logs" => logs(&resto),
-        "borrar" | "rm" => borrar(&resto),
+        "borrar" | "rm" => {
+            let args: Vec<&str> = resto.iter().map(|&a| if a == "--force" { "--forzar" } else { a }).collect();
+            borrar(&args)
+        },
         "imagen" | "image" => imagen_cmd(&resto),
         "manifest" => registry::command(&resto),
         "build" => build_cmd(&resto),
@@ -61,6 +72,12 @@ fn main(args: &[String]) -> u8 {
     }
 }
 
+fn con_opciones_docker(args: &[&str], orden: fn(&[&str]) -> Result<u8, String>) -> Result<u8, String> {
+    let normalizadas = core_::normalizar_opciones_docker(args)?;
+    let refs: Vec<&str> = normalizadas.iter().map(String::as_str).collect();
+    orden(&refs)
+}
+
 fn uso() {
     println!(
         "uso: socker <orden> ...
@@ -77,7 +94,9 @@ fn uso() {
         se entra por --publicar HOST:CONT (TCP) o --publicar-udp HOST:CONT;
         --imagen pone capas de solo lectura (debajo de la raíz escribible);
         sobre un contenedor existente, --imagen reemplaza sus capas
-  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
+        run --name NOMBRE IMAGEN [programa args...] crea siempre un contenedor nuevo
+        desde una referencia OCI local; no reutiliza un nombre existente.
+        Alias Docker: --memory/-m (MiB exactos), --workdir/-w, --volume/-v,\n        --publish/-p HOST:CONT[/tcp|/udp]; se mantiene el nombre posicional.\n  crear|create [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
@@ -87,12 +106,15 @@ fn uso() {
   volumen crear|ls|borrar <nombre>  almacenamiento persistente gestionado por socker
   --volumen <nombre>:/ruta          conecta un volumen a un contenedor
   ls                    contenedores y si tienen algo en marcha
-  ps [<nombre>]         procesos del sistema, o los de un contenedor (pids reales)
+  ps [-a|--all] [-q|--quiet]  lista contenedores (activos por defecto)
+  top <nombre>         procesos del contenedor (pids reales)
+  processes [<nombre>] procesos del sistema, o del contenedor
+  ps <nombre>          alias antiguo de top
   parar|stop [--forzar] <nombre>
         SIGTERM (o SIGKILL con --forzar) a **todo el grupo** del contenedor
   logs [-f] <nombre>    salida de un contenedor lanzado con -d;
         -f/--seguir la sigue en vivo hasta que el contenedor pare
-  borrar|rm [--forzar] <nombre>
+  borrar|rm [--forzar|--force|-f] <nombre>
 Los contenedores viven en {}/<nombre>/ (rootfs/, contenedor.txt, estado/).
 Limitaciones: la NIC y el cable son los del host (con --ip, el contenedor
 tiene su dirección en la misma subred); pantalla y /models compartidos. Dentro, el primer proceso
@@ -114,6 +136,10 @@ fn es_dir(ruta: &str) -> bool {
 }
 
 fn leer(ruta: &str) -> Option<Vec<u8>> {
+    leer_limitado(ruta, usize::MAX)
+}
+
+fn leer_limitado(ruta: &str, max: usize) -> Option<Vec<u8>> {
     let fd = sys::open(ruta, abi::O_RDONLY);
     if fd < 0 {
         return None;
@@ -132,7 +158,12 @@ fn leer(ruta: &str) -> Option<Vec<u8>> {
         if n == 0 {
             break;
         }
-        out.extend_from_slice(&buf[..n as usize]);
+        let n = n as usize;
+        if n > max.saturating_sub(out.len()) || out.try_reserve(n).is_err() {
+            let _ = sys::close(fd as u64);
+            return None;
+        }
+        out.extend_from_slice(&buf[..n]);
     }
     let _ = sys::close(fd as u64);
     Some(out)
@@ -296,8 +327,12 @@ fn crear_topes(
         }
     }
     let dir = core_::dir(nombre);
-    if existe(&dir) {
-        return Err(format!("ya existe «{nombre}»"));
+    // Reclamar el directorio con mkdir exclusivo, no stat + mkdir_p:
+    // dos run concurrentes con el mismo nombre no deben compartir raíz.
+    mkdir_p(core_::DIR_CONTENEDORES)?;
+    let claim = sys::mkdir(&dir);
+    if claim < 0 {
+        return Err(format!("crear «{nombre}»: {}", errno_str(claim)));
     }
     let r = (|| {
         let raiz = core_::raiz(nombre);
@@ -358,10 +393,15 @@ struct Opciones<'a> {
     /// `logs -f`: seguir la salida en vivo hasta que el contenedor pare.
     seguir: bool,
     nombre: Option<&'a str>,
+    nombre_docker: Option<&'a str>,
     programa: Vec<&'a str>,
 }
 
 fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
+    opciones_impl(args, false)
+}
+
+fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>, String> {
     let mut o = Opciones {
         base: None,
         imagen: Vec::new(),
@@ -379,6 +419,7 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
         forzar: false,
         seguir: false,
         nombre: None,
+        nombre_docker: None,
         programa: Vec::new(),
     };
     let mut i = 0;
@@ -403,6 +444,14 @@ fn opciones<'a>(args: &[&'a str]) -> Result<Opciones<'a>, String> {
                 "-f" | "--seguir" | "--follow" => {
                     o.forzar = true;
                     o.seguir = true;
+                }
+                "--name" if run_docker => {
+                    if o.nombre_docker.is_some() {
+                        return Err("--name repetido".into());
+                    }
+                    let name = valor()?;
+                    core_::nombre_valido(name)?;
+                    o.nombre_docker = Some(name);
                 }
                 "--base" => {
                     let v = valor()?;
@@ -606,31 +655,9 @@ fn instalar_enlaces(destino:&str,duros:bool)->Result<(),String>{
     let mut mst=abi::Stat::default();
     let status=sys::lstat(&manifest,&mut mst);
     if status==-abi::ENOENT{return Ok(())}
-    if status<0 || mst.file_type!=abi::FT_FILE || mst.size>16*1024*1024{return Err("invalid link manifest file".into())}
-    let bytes=leer(&manifest).ok_or("cannot read link manifest")?;
-    if bytes.len()>16*1024*1024{return Err("link manifest too large".into())}
-    let txt=core::str::from_utf8(&bytes).map_err(|_|"invalid link manifest")?;
-    let mut lines=txt.lines();
-    if lines.next()!=Some(if duros{"SOCKER-HARDLINKS v1"}else{"SOCKER-LINKS v1"}){return Err("invalid link manifest version".into())}
-    fn unhex(s:&str)->Result<String,String>{
-        if s.len()%2!=0{return Err("invalid hex".into())}
-        let mut b=Vec::new();
-        for p in s.as_bytes().chunks_exact(2){
-            let h=|v:u8|match v{b'0'..=b'9'=>Some(v-b'0'),b'a'..=b'f'=>Some(v-b'a'+10),_=>None};
-            b.push(h(p[0]).ok_or("invalid hex")?*16+h(p[1]).ok_or("invalid hex")?);
-        }
-        String::from_utf8(b).map_err(|_|"invalid UTF-8".into())
-    }
-    let mut entries:alloc::collections::BTreeMap<String,String>=alloc::collections::BTreeMap::new();
-    for line in lines{
-        let (p,t)=line.split_once(' ').ok_or("invalid link record")?;
-        let p=unhex(p)?;let t=unhex(t)?;
-        if p.is_empty() || p.len()>256 || t.is_empty() || t.len()>4096 || t.contains('\0') ||
-           p.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) ||
-           p=="models" || p.starts_with("models/") {return Err("unsafe link record".into())}
-        if duros && (t.len()>256 || t.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) || t=="models" || t.starts_with("models/")){return Err("unsafe hard link target".into())}
-        if entries.insert(p,t).is_some(){return Err("duplicate link record".into())}
-    }
+    if status<0 || mst.file_type!=abi::FT_FILE || mst.size>core_::OCI_LINK_BYTES_MAX as u64{return Err("invalid link manifest file".into())}
+    let bytes=leer_limitado(&manifest,core_::OCI_LINK_BYTES_MAX).ok_or("cannot read bounded link manifest")?;
+    let entries=core_::parse_oci_link_manifest(&bytes,duros)?;
     let root=format!("{destino}/rootfs");
     // All ancestors must be real directories, never a link from this or a
     // previous record. Validate before mutating anything.
@@ -644,9 +671,6 @@ fn instalar_enlaces(destino:&str,duros:bool)->Result<(),String>{
             if comps.peek().is_some(){
                 if sys::lstat(&parent,&mut st)<0 || st.file_type!=abi::FT_DIR{return Err("link parent is not a directory".into())}
             }else if sys::lstat(&parent,&mut st)!=-abi::ENOENT{return Err("link destination exists or is inaccessible".into())}
-        }
-        if entries.keys().any(|q|q!=p && p.strip_prefix(q.as_str()).is_some_and(|s|s.starts_with('/'))){
-            return Err("link ancestor in manifest".into())
         }
     }
     if duros {
@@ -1052,9 +1076,25 @@ fn ejecutar(args: &[&str]) -> Result<u8, String> {
 }
 
 fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>) -> Result<u8, String> {
-    let o = opciones(args)?;
-    let nombre = nombre_de(&o)?;
-    let mut m = if existe(&core_::dir(nombre)) {
+    let mut o = opciones_impl(args, servicio.is_none())?;
+    let nuevo = o.nombre_docker.is_some();
+    let nombre = if let Some(nombre) = o.nombre_docker {
+        let imagen = nombre_de(&o)?;
+        // Las referencias OCI no son rutas del host. El parser valida
+        // registro, repositorio, etiqueta y digest antes de resolver el almacén.
+        core_::image_ref::ImageRef::parse(imagen)?;
+        if o.base.is_some() || !o.imagen.is_empty() {
+            return Err("--name IMAGE no se mezcla con --base ni --imagen".into());
+        }
+        o.imagen.push(normalizar_imagen(imagen)?);
+        if o.red.is_none() && o.ip.is_none() {
+            o.red = Some(Red::Propia);
+        }
+        nombre
+    } else {
+        nombre_de(&o)?
+    };
+    let mut m = if !nuevo && existe(&core_::dir(nombre)) {
         if o.base.is_some() {
             let m = cargar(nombre)?;
             if Some(&m.base) != o.base.as_ref() {
@@ -1289,6 +1329,46 @@ fn ejecutar_servicio(args: &[&str], servicio: Option<&core_::compose::Servicio>)
         let _ = sys::unlink(&core_::fichero_pid(nombre));
     }
     Ok(codigo)
+}
+
+fn ps_docker(args: &[&str]) -> Result<u8, String> {
+    // Conserva ps NOMBRE como alias histórico de top; ps sin argumentos
+    // sigue ahora el contrato Docker. processes conserva la vista del host.
+    if args.len() == 1 && !args[0].starts_with('-') {
+        return ps_cmd(args);
+    }
+    listar_docker(args)
+}
+
+fn listar_docker(args: &[&str]) -> Result<u8, String> {
+    let mut all = false;
+    let mut quiet = false;
+    for &arg in args {
+        match arg {
+            "-a" | "--all" => all = true,
+            "-q" | "--quiet" => quiet = true,
+            "-aq" | "-qa" => { all = true; quiet = true; }
+            _ => return Err(format!("ps: opción no soportada: {arg}")),
+        }
+    }
+    let mut nombres = listar_dir(core_::DIR_CONTENEDORES);
+    nombres.sort();
+    if !quiet {
+        println!("NAMES                STATUS           COMMAND");
+    }
+    for nombre in nombres {
+        let Ok(m) = cargar(&nombre) else { continue; };
+        let vivo = pid_vivo(&nombre).is_some();
+        if !vivo && !all { continue; }
+        if quiet {
+            // En Socker el identificador estable disponible es el nombre.
+            println!("{nombre}");
+        } else {
+            let estado = if vivo { "Up" } else { "Exited" };
+            println!("{nombre:<20} {estado:<16} {}", m.comando);
+        }
+    }
+    Ok(0)
 }
 
 fn listar() -> Result<u8, String> {

@@ -674,10 +674,75 @@ impl Manifiesto {
     }
 }
 
+
+/// Shared guest-side limits; untrusted transports need not have used the
+/// host OCI converter. Check all records before making filesystem changes.
+pub const OCI_LINK_BYTES_MAX: usize = 16 * 1024 * 1024;
+pub const OCI_LINK_MAX: usize = 16_384;
+pub fn parse_oci_link_manifest(bytes: &[u8], duros: bool)
+    -> Result<alloc::collections::BTreeMap<String,String>, String>
+{
+    if bytes.len() > OCI_LINK_BYTES_MAX { return Err("link manifest too large".into()); }
+    let txt=core::str::from_utf8(bytes).map_err(|_|"invalid link manifest")?;
+    let mut lines=txt.lines();
+    if lines.next()!=Some(if duros{"SOCKER-HARDLINKS v1"}else{"SOCKER-LINKS v1"}){return Err("invalid link manifest version".into())}
+    fn unhex(s:&str)->Result<String,String>{
+        if s.len()%2!=0{return Err("invalid hex".into())}
+        let mut b=Vec::new();
+        for p in s.as_bytes().chunks_exact(2){
+            let h=|v:u8|match v{b'0'..=b'9'=>Some(v-b'0'),b'a'..=b'f'=>Some(v-b'a'+10),_=>None};
+            b.push(h(p[0]).ok_or("invalid hex")?*16+h(p[1]).ok_or("invalid hex")?);
+        }
+        String::from_utf8(b).map_err(|_|"invalid UTF-8".into())
+    }
+    let mut entries:alloc::collections::BTreeMap<String,String>=alloc::collections::BTreeMap::new();
+    for line in lines{
+        if entries.len() >= OCI_LINK_MAX { return Err("too many link records".into()); }
+        if line.len() > (256 + 4096) * 2 + 1 { return Err("link record too long".into()); }
+        let (p,t)=line.split_once(' ').ok_or("invalid link record")?;
+        let p=unhex(p)?;let t=unhex(t)?;
+        if p.is_empty() || p.len()>256 || t.is_empty() || t.len()>4096 || t.contains('\0') ||
+           p.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) ||
+           p=="models" || p.starts_with("models/") {return Err("unsafe link record".into())}
+        if duros && (t.len()>256 || t.split('/').any(|c|c.is_empty()||c=="."||c==".."||c==".socker-ocultos"||c.chars().any(|v|v.is_control())) || t=="models" || t.starts_with("models/")){return Err("unsafe hard link target".into())}
+        if entries.insert(p,t).is_some(){return Err("duplicate link record".into())}
+    }
+    // Only component prefixes can be ancestors. Bounded by path length,
+    // rather than comparing every pair of records.
+    for p in entries.keys() {
+        for (i, _) in p.match_indices('/') {
+            if entries.contains_key(&p[..i]) {
+                return Err("link ancestor in manifest".into());
+            }
+        }
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn oci_link_manifest_bounds_and_ancestors() {
+        let good = b"SOCKER-LINKS v1\n61 2f62696e\n6162 61\n";
+        assert_eq!(parse_oci_link_manifest(good, false).unwrap().len(), 2);
+        for bad in [
+            &b"SOCKER-LINKS v1\n61 62\n612f62 63\n"[..],
+            &b"SOCKER-LINKS v1\n61 62\n61 63\n"[..],
+            &b"SOCKER-LINKS v1\n2e2e2f61 62\n"[..],
+            &b"SOCKER-LINKS v1\n61 00\n"[..],
+            &b"SOCKER-LINKS v2\n61 62\n"[..],
+        ] { assert!(parse_oci_link_manifest(bad, false).is_err()); }
+        assert!(parse_oci_link_manifest(b"SOCKER-HARDLINKS v1\n61 2e2e2f62\n", true).is_err());
+        let mut many = String::from("SOCKER-LINKS v1\n");
+        for i in 0..=OCI_LINK_MAX {
+            for b in alloc::format!("entry{i}").bytes() { many.push_str(&alloc::format!("{b:02x}")); }
+            many.push_str(" 61\n");
+        }
+        assert!(parse_oci_link_manifest(many.as_bytes(), false).is_err());
+    }
 
     #[test]
     fn sockerfile_dialecto_basico() {
@@ -903,5 +968,124 @@ mod tests {
         assert_eq!(p.servicios[0].imagen, "otra");
         assert_eq!(p.servicios[0].entorno, ["TEXTO=hola"]);
         assert!(compose::parsear(yaml, "demo", None).is_err());
+    }
+}
+
+
+/// Normaliza las opciones Docker que tienen una equivalencia nativa exacta.
+/// No modifica el nombre ni los argumentos del programa; el resto de
+/// opciones se valida en el parser nativo. No concede permisos adicionales.
+pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut it = args.iter().copied();
+    while let Some(arg) = it.next() {
+        if !arg.starts_with('-') || arg == "--" {
+            out.push(arg.into());
+            out.extend(it.map(String::from));
+            break;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg, None),
+        };
+        let destino = match flag {
+            "--workdir" | "-w" | "--cwd" => "--cwd",
+            "--volume" | "-v" | "--volumen" => "--volumen",
+            "--publish" | "-p" | "--publicar" => "--publicar",
+            "--memory" | "-m" => "--memory",
+            "--env" | "-e" => "--env",
+            "--mem" | "--cpu" | "--disco" | "--base" | "--imagen" | "--ip"
+            | "--red" | "--publicar-udp" | "--name" => flag,
+            _ => {
+                // El parser existente rechazará las opciones no admitidas.
+                out.push(arg.into());
+                continue;
+            }
+        };
+        let value = inline.or_else(|| it.next()).ok_or_else(|| format!("{flag} necesita un valor"))?;
+        match destino {
+            "--memory" => {
+                out.push("--mem".into());
+                out.push(memoria_docker_mib(value)?.to_string());
+            }
+            "--publicar" => {
+                let (port, proto) = value.split_once('/').unwrap_or((value, "tcp"));
+                match proto {
+                    "tcp" => out.push("--publicar".into()),
+                    "udp" => out.push("--publicar-udp".into()),
+                    _ => return Err(format!("protocolo no soportado: {proto}")),
+                }
+                out.push(port.into());
+            }
+            _ => {
+                out.push(destino.into());
+                out.push(value.into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Docker expresa memoria en bytes (sufijos binarios); Socker en MiB.
+/// Rechazar límites no representables en vez de redondearlos o ignorarlos.
+fn memoria_docker_mib(value: &str) -> Result<u64, String> {
+    let n = value.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let cantidad = value[..n].parse::<u64>().map_err(|_| format!("memoria no válida: {value}"))?;
+    let unidad = value[n..].to_ascii_lowercase();
+    let factor = match unidad.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return Err(format!("unidad de memoria no soportada: {value}")),
+    };
+    let bytes = cantidad.checked_mul(factor).ok_or("límite de memoria desbordado")?;
+    if bytes == 0 {
+        return Ok(0);
+    }
+    if bytes < 6 * 1024 * 1024 || bytes % (1024 * 1024) != 0 {
+        return Err("memoria: se necesitan al menos 6 MiB y un múltiplo entero de MiB".into());
+    }
+    Ok(bytes / (1024 * 1024))
+}
+
+#[cfg(test)]
+mod docker_cli_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_y_argumentos_del_programa() {
+        let args = ["--memory=512m", "-v", "datos:/app", "--workdir=/app",
+            "--env", "A=B=C", "--red", "propia", "-p", "53:53/udp", "demo",
+            "--", "echo", "--memory=1g"];
+        assert_eq!(normalizar_opciones_docker(&args).unwrap(), [
+            "--mem", "512", "--volumen", "datos:/app", "--cwd", "/app",
+            "--env", "A=B=C", "--red", "propia", "--publicar-udp", "53:53",
+            "demo", "--", "echo", "--memory=1g"]);
+    }
+
+    #[test]
+    fn nombre_docker_en_forma_larga() {
+        assert_eq!(normalizar_opciones_docker(&["--name=demo", "base", "--name=x"]).unwrap(), ["--name", "demo", "base", "--name=x"]);
+    }
+
+    #[test]
+    fn memoria_unidades_y_rechazos() {
+        assert_eq!(memoria_docker_mib("1g"), Ok(1024));
+        assert_eq!(memoria_docker_mib("6291456"), Ok(6));
+        assert_eq!(memoria_docker_mib("0"), Ok(0));
+        for value in ["1", "5m", "7.5m", "18446744073709551615g", "7x", ""] {
+            assert!(memoria_docker_mib(value).is_err(), "{value}");
+        }
+        assert!(normalizar_opciones_docker(&["--memory"]).is_err());
+        assert!(normalizar_opciones_docker(&["-p", "1:2/sctp", "demo"]).is_err());
+    }
+
+    #[test]
+    fn conserva_opciones_nativas_y_no_traga_opciones_desconocidas() {
+        let args = ["--mem", "64", "--imagen", "base", "--privileged", "demo"];
+        assert_eq!(normalizar_opciones_docker(&args).unwrap(), args);
+        assert_eq!(normalizar_opciones_docker(&["demo", "--volume=x"]).unwrap(),
+            ["demo", "--volume=x"]);
     }
 }
