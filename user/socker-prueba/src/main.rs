@@ -73,6 +73,17 @@ fn main(args: &[String]) -> u8 {
         }
         "seguridad-syscalls" => seguridad_syscalls(),
         "seguridad-cap-drop" => seguridad_cap_drop(),
+        "seguridad-cap-revoke-child" => {
+            let deadline = sys::uptime_ms().saturating_add(5_000);
+            loop {
+                let rc = sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0);
+                if rc == -abi::EPERM {
+                    return if sys::raw4(abi::SYS_CAP_REVOKE_CHILD, 0, abi::CAP_LOG_READ, 0, 0) == -abi::EPERM { 7 } else { 1 };
+                }
+                if rc != 0 || sys::uptime_ms() >= deadline { return 1; }
+                sys::sleep_ms(1);
+            }
+        },
         "seguridad-cap-drop-child" => {
             let Some(parent) = args.get(1).and_then(|s| s.parse::<i64>().ok()) else { return 1; };
             if sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0) == -abi::EPERM
@@ -1050,9 +1061,37 @@ fn seguridad_cap_drop() -> u8 {
     // Disposable host guest only: this child attenuates itself, never its shell.
     let log = || sys::raw4(abi::SYS_LOG_READ, 0, 0, 0, 0);
     let drop = |mask| sys::raw4(abi::SYS_CAP_DROP, mask, 0, 0, 0);
+    let revoke = |pid, mask| sys::raw4(abi::SYS_CAP_REVOKE_CHILD, pid, mask, 0, 0);
+    if revoke(sys::getpid() as u64, abi::CAP_LOG_READ) != -abi::EPERM
+        || revoke(u64::MAX, abi::CAP_LOG_READ) != -abi::ESRCH { return 1; }
+    let argv = ["/bin/socker-prueba", "seguridad-cap-revoke-child"];
+    let remote = sys::spawn_io_raiz(argv[0], &argv, &[],
+        [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG], "", "");
+    if remote <= 0 || revoke(remote as u64, 1 << 63) != -abi::EINVAL
+        || revoke(remote as u64, abi::CAP_LOG_READ | abi::CAP_SECURITY_ADMIN) != 0
+        || log() != 0 || !matches!(sys::waitpid(remote, 0), Ok(Some((child, abi::WAIT_EXIT, 7))) if child as u64 == remote as u64)
+        || revoke(remote as u64, abi::CAP_LOG_READ) != -abi::ESRCH { return 1; }
     if log() != 0 || drop(1 << 63) != -abi::EINVAL || log() != 0
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM
         || drop(abi::CAP_LOG_READ) != 0 || log() != -abi::EPERM { return 1; }
+    // Exercise bounded overwrite and kernel-owned identity. Audit is
+    // separate from the application log and requires SecurityAdmin.
+    for _ in 0..(abi::SECURITY_AUDIT_CAPACITY + 8) {
+        if log() != -abi::EPERM { return 1; }
+    }
+    let mut record = abi::SecurityAuditRecord::default();
+    let read = |index, out: &mut abi::SecurityAuditRecord| sys::raw4(
+        abi::SYS_SECURITY_AUDIT_READ, index, out as *mut _ as u64, 0, 0);
+    if read(abi::SECURITY_AUDIT_CAPACITY as u64, &mut record) != -abi::ENOENT { return 1; }
+    let mut found = false;
+    for index in 0..abi::SECURITY_AUDIT_CAPACITY as u64 {
+        if read(index, &mut record) != 0 { return 1; }
+        if record.pid == sys::getpid() as u64 && record.namespace == 0
+            && record.syscall == abi::SYS_LOG_READ && record.errno == -abi::EPERM
+            && record.linux_abi == 0 && record.sequence != 0 { found = true; break; }
+    }
+    if !found || drop(abi::CAP_SECURITY_ADMIN) != 0
+        || read(0, &mut record) != -abi::EPERM { return 1; }
     if drop(abi::CAP_PROCESS_ADMIN) != 0 || sys::kill(sys::getpid() as i64, abi::SIGPROBE) < 0 { return 1; }
     let parent = alloc::format!("{}", sys::getpid());
     let argv = ["/bin/socker-prueba", "seguridad-cap-drop-child", parent.as_str()];
@@ -1067,6 +1106,8 @@ fn seguridad_cap_drop() -> u8 {
 fn seguridad_syscalls() -> u8 {
     let denied = [
         abi::SYS_HALT,
+        abi::SYS_SECURITY_AUDIT_READ,
+        abi::SYS_CAP_REVOKE_CHILD,
         abi::SYS_DISK_LIST,
         abi::SYS_DISK_READ,
         abi::SYS_DISK_WRITE,
@@ -1269,6 +1310,23 @@ fn seguridad_enlaces() -> u8 {
     }
     if sys::open("/tmp/sec-probe-final/child", abi::O_RDONLY) != -abi::ENOTDIR { return 1; }
     if unlink("/sec-probe-dir") < 0 || unlink("/tmp/sec-probe-final") < 0 { return 1; }
+    // A cached read-only descriptor must not acquire write rights through
+    // positioned writes, truncate, or a duplicate. Keep a writable control.
+    let ro = sys::open(src, abi::O_RDONLY);
+    if ro < 0 { return 1; }
+    let dup = sys::raw4(abi::SYS_DUP, ro as u64, 0, 0, 0);
+    if dup < 0 { return 1; }
+    for fd in [ro as u64, dup as u64] {
+        if sys::raw4(abi::SYS_PWRITE, fd, b"x".as_ptr() as u64, 1, 0) != -abi::EBADF
+            || sys::raw4(abi::SYS_PWRITE, fd, 0, 0, 0) != -abi::EBADF
+            || sys::raw4(abi::SYS_FTRUNCATE, fd, 0, 0, 0) != -abi::EBADF
+            || sys::close(fd) < 0 { return 1; }
+    }
+    let writable = sys::open(src, abi::O_WRONLY);
+    if writable < 0
+        || sys::raw4(abi::SYS_PWRITE, writable as u64, b"o".as_ptr() as u64, 1, 0) != 1
+        || sys::raw4(abi::SYS_FTRUNCATE, writable as u64, 2, 0, 0) != 0
+        || sys::close(writable as u64) < 0 { return 1; }
     // Both names are validated before a rename can alter either entry.
     if rename(src, "/tmp/sec-invalid\0name") != -abi::EINVAL { return 1; }
     let fd = sys::open(src, abi::O_RDONLY);

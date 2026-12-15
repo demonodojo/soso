@@ -211,6 +211,25 @@ pub const SYS_RESTRICT_SYSCALLS: u64 = 131;
 pub const RESTRICT_NEW_TASKS: u64 = 1 << 0;
 pub const RESTRICT_NETWORK_ADMISSION: u64 = 1 << 1;
 pub const RESTRICT_ALL: u64 = RESTRICT_NEW_TASKS | RESTRICT_NETWORK_ADMISSION;
+/// Read a recent kernel security denial by index (0 = newest).
+/// Requires CAP_SECURITY_ADMIN; returns ENOENT beyond the retained window.
+pub const SYS_SECURITY_AUDIT_READ: u64 = 132;
+pub const SECURITY_AUDIT_CAPACITY: usize = 64;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SecurityAuditRecord {
+    pub sequence: u64,
+    pub monotonic_ns: u64,
+    pub pid: u64,
+    pub namespace: u64,
+    pub uid: u64,
+    pub linux_abi: u64,
+    pub syscall: u64,
+    pub errno: i64,
+}
+/// Revoke capabilities of a live direct host child and all its threads.
+/// Requires SecurityAdmin. PIDs are kernel-issued and never reused in a boot.
+pub const SYS_CAP_REVOKE_CHILD: u64 = 133;
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
