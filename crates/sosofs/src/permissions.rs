@@ -357,6 +357,9 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok(())
     }
 
+    /// Revalidate the complete rights of this descriptor without mutation.
+    pub fn validate(&mut self) -> Result<()> { self.check(self.mode.required()) }
+
     /// Metadata is exposed only through a currently authorized read handle.
     /// The inode number is a volume-local stat identity, not a VFS handle.
     pub fn metadata(&mut self) -> Result<(u64, crate::layout::InodeItem, InodePermissions)> {
@@ -378,6 +381,31 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         self.check(Access::WRITE)?;
         if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         Ok(self.fs.append_file(self.ino, data, mtime)?)
+    }
+
+    /// Bounded positioned write through an explicitly read-write handle.
+    /// Use the existing atomic CoW replacement path, preserving inode
+    /// identity, hardlinks and permission metadata. Never allow holes.
+    /// The small-file limit bounds temporary memory and transaction cost.
+    pub fn write_at(&mut self, offset: usize, data: &[u8], mtime: u64) -> Result<usize> {
+        const MAX_FILE: usize = 1024 * 1024;
+        if self.mode != FileAccess::ReadWrite { return Err(AuthorizationError::Denied); }
+        self.check(Access::READ.union(Access::WRITE))?;
+        let size = usize::try_from(self.fs.stat_inode(self.ino)?.size.get())
+            .map_err(|_| AuthorizationError::InvalidPath)?;
+        let end = offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
+        if data.len() > 4096 || offset > size || size > MAX_FILE || end > MAX_FILE {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        if data.is_empty() { return Ok(0); }
+        let length = size.max(end);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| FsError::NoSpace)?;
+        bytes.resize(length, 0);
+        if size != 0 { self.fs.read_file_range(self.ino, 0, size, &mut bytes[..size])?; }
+        bytes[offset..end].copy_from_slice(data);
+        self.fs.replace_contents(self.ino, &bytes, mtime)?;
+        Ok(data.len())
     }
 
     pub fn truncate(&mut self, size: u64, mtime: u64) -> Result<()> {

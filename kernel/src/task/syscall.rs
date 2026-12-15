@@ -314,6 +314,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_READLINK
         | abi::SYS_LSTAT
         | abi::SYS_LINK
+        | abi::SYS_CAP_DROP
         | abi::SYS_VERSION
         | abi::SYS_RENAME
         | abi::SYS_TRUNCATE
@@ -525,8 +526,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         ) as u64),
         abi::SYS_UPTIME_MS => Ok(crate::arch::pit::uptime_ms()),
         abi::SYS_TCP_CONNECT => sys_tcp_connect(f, a1, a2),
-        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1),
-        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2),
+        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1, a2),
+        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2, a3),
         abi::SYS_READ_TIMEOUT => sys_read_timeout(f, a1, a2, a3, a4),
         abi::SYS_MEMINFO => sys_meminfo(a1),
         abi::SYS_IOSTAT => sys_iostat(a1),
@@ -624,6 +625,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FS_RESIZE => sys_fs_resize(a1, a2, a3),
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
+        abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
@@ -740,6 +742,15 @@ fn user_range_ok(ptr: u64, len: u64, need_write: bool) -> bool {
 /// Techo de un búfer de syscall normal (`read`, `write`, `send`…). Es una guarda
 /// de cordura contra longitudes disparatadas, no un límite del hardware.
 const MAX_SYSCALL_BUF: u64 = 16 * 1024 * 1024;
+// Random-access buffers live in the kernel heap, outside user-page quotas.
+// Host retains the existing 256 MiB compiler workload ceiling.
+fn file_buffer_limit() -> usize {
+    if super::current_contenedor() == 0 { 256 * 1024 * 1024 } else { 32 * 1024 * 1024 }
+}
+fn check_file_buffer(end: u64, limit: usize) -> Result<usize, i64> {
+    if end > limit as u64 { return Err(-abi::ENOMEM); }
+    Ok(end as usize)
+}
 
 /// Techo de las syscalls de transferencia masiva (`gpu_map`, `gpu_read`), donde
 /// el tamaño de verdad lo pone el búfer del dispositivo y se comprueba aparte.
@@ -908,13 +919,15 @@ fn with_vfs<R>(f: impl FnOnce() -> Result<R, FsError>) -> Result<R, i64> {
 /// la raíz del proceso. Es el único punto por el que pasan las rutas de las
 /// syscalls de ficheros; no resolver rutas de usuario por otro camino.
 fn resolve_user_path(path_ptr:u64,path_len:u64)->Result<String,i64>{
-    resolve_user_path_mode(path_ptr,path_len,true,false)
+    let raw = user_str(path_ptr,path_len)?;
+    resolve_path_snapshot(&raw,true,false)
 }
-fn resolve_user_path_mode(path_ptr:u64,path_len:u64,follow:bool,missing:bool)->Result<String,i64>{
-    let raw=user_str(path_ptr,path_len)?;
-    if super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
+// All routing and authorization checks for a syscall must use the same
+// kernel-owned copy, never fetch a user pointer again after classification.
+fn resolve_path_snapshot(raw:&str,follow:bool,missing:bool)->Result<String,i64>{
+    if super::v12_io::reserved(raw) { return Err(-abi::ENOSYS); }
     let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
-    let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,&raw,follow,missing)?;
+    let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,raw,follow,missing)?;
     if let Some(real)=super::path::en_volumen(&montajes,&v){return Ok(real)}
     super::path::abs_path_raiz(&raiz,"/",&v)
 }
@@ -1527,8 +1540,16 @@ fn sys_write_plazo(
         let (owner, credentials) = super::current_file_authority()?;
         let data = user_slice(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
-            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
-            Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            if lease.positioned() {
+                let next = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+                let n = lease.write_at(owner, credentials, *pos, &data, crate::time::wall_secs())?;
+                debug_assert_eq!(n, data.len());
+                *pos = next;
+                Ok(n as u64)
+            } else {
+                Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+            }
         });
     }
     // Escritura corta por encima del techo, igual que `sys_read`.
@@ -1648,6 +1669,7 @@ fn sys_write_plazo(
     // tomado PROCS): la foto de la cuota no debe cogerse desde dentro.
     let console = super::with_current(|p| p.console);
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::Virtual{kind,acc,..} if *kind<=2 && *acc!=0=>Ok(len),
         Fd::Tty => {
@@ -1661,7 +1683,9 @@ fn sys_write_plazo(
             // metadata». 256 MiB cubre rlibs y rmetas; los modelos de
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
-            if *pos + data.len() > THRESH {
+            let end = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            if buffer_limit < THRESH { check_file_buffer(end as u64, buffer_limit)?; }
+            if end > THRESH {
                 if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
@@ -1673,7 +1697,7 @@ fn sys_write_plazo(
             // hoy en disco; el volcado con corte parcial cubre el caso en
             // que entre tanto otro fichero del contenedor haya crecido.
             {
-                let fin = (*pos + data.len()) as u64;
+                let fin = end as u64;
                 let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
                     .map(|st| st.size.get())
                     .unwrap_or(0);
@@ -1707,6 +1731,9 @@ fn sys_write_plazo(
                 comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             }
             *pos += data.len();
+            let end = buf.len().checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            check_file_buffer(end as u64, buffer_limit)?;
+            buf.try_reserve(data.len()).map_err(|_| -abi::ENOMEM)?;
             buf.extend_from_slice(&data);
             while buf.len() >= STREAM_FLUSH {
                 let chunk: Vec<u8> = buf.drain(..STREAM_FLUSH).collect();
@@ -1958,18 +1985,47 @@ fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
-    if super::v12_io::reserved(&raw) {
-        if let Some(path) = super::v12_io::path(&raw) {
+    open_path_snapshot(&raw, flags)
+}
+fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
+    if super::v12_io::reserved(raw) {
+        if let Some(path) = super::v12_io::path(raw) {
+            if flags == super::v12_io::EXCLUSIVE_CREATE {
+                let (owner, credentials) = super::current_file_authority()?;
+                // Reserve the process FD capacity before publishing the name.
+                // Keep the process identity and slot stable across the bounded
+                // transaction; same PROCS -> VOLUME order as v12 write/read.
+                return super::with_current(|p| {
+                    let space = p.space.as_ref().ok_or(-abi::ESRCH)?;
+                    if p.pid != owner.process || p.contenedor != owner.namespace
+                        || space.id() != owner.epoch || p.credentials != credentials {
+                        return Err(-abi::EACCES);
+                    }
+                    let slot = if let Some(i) = p.fds.iter().position(|f| f.is_none()) {
+                        i
+                    } else {
+                        if p.fds.len() >= MAX_FDS { return Err(-abi::EMFILE); }
+                        p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
+                        p.fds.len()
+                    };
+                    let lease = super::v12_io::create_exclusive(path, owner, credentials)?;
+                    let fd = Some(Fd::V12Read { lease, pos: 0 });
+                    if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
+                    Ok(slot as u64)
+                });
+            }
             let lease = super::v12_io::open(path, flags)?;
             return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
         }
     }
+    // This new access mode has not been implemented by the legacy VFS.
+    if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
     // Native Soso O_WRONLY historically creates a missing file on the
     // unlayered filesystem, even without O_CREAT (init, sosh, legacy tools).
     // Only the final component may be absent; layered creation policy is
     // still enforced below, after following links and selecting the mount.
     let allow_missing = flags & (abi::O_WRONLY | abi::O_CREAT) != 0;
-    let path = resolve_user_path_mode(path_ptr,path_len,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
+    let path = resolve_path_snapshot(raw,flags & (abi::O_CREAT|abi::O_EXCL)!=(abi::O_CREAT|abi::O_EXCL),allow_missing)?;
     // Capas (C2): con escritura se hace copy-up antes de tocar nada y se
     // trabaja en la capa de escritura; en lectura se abre la ruta ganadora.
     // Global mounts are not implicitly visible inside confined roots.
@@ -2027,7 +2083,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
         let mut reservado = None;
         if flags & abi::O_CREAT != 0 && flags & abi::O_EXCL != 0 && !exists {
             let mtime = crate::time::wall_secs();
-            let ino = with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?;
+            let ino = with_vfs(|| crate::vfs::create_file_exclusive(dir, &name, &[], mtime))?;
             reservado = Some(ino);
         }
         if exists {
@@ -2272,7 +2328,7 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
             abi::SEEK_END => len as i64,
             _ => return Err(-abi::EINVAL),
         };
-        let nuevo = base + off;
+        let nuevo = base.checked_add(off).ok_or(-abi::EINVAL)?;
         if nuevo < 0 {
             return Err(-abi::EINVAL);
         }
@@ -2294,7 +2350,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     if super::v12_io::reserved(&raw) {
         return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, true, out);
     }
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let path = resolve_path_snapshot(&raw,true,false)?;
     // Nada de prestar el búfer del usuario: se comprueba y se copia DENTRO de
     // `with_current`, que sostiene PROCS. `munmap` también necesita PROCS, así que
     // así no puede desmapear el rango entre la comprobación y la copia — y con
@@ -2357,7 +2413,7 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path));
     }
-    let path = resolve_user_path_mode(path_ptr,path_len,false,true)?;
+    let path = resolve_path_snapshot(&raw,false,true)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -2383,7 +2439,7 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Unlink(path));
     }
-    let path = resolve_user_path_mode(path_ptr,path_len,false,false)?;
+    let path = resolve_path_snapshot(&raw,false,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -2472,7 +2528,9 @@ fn sys_spawn_io(
         return Err(-abi::EPERM);
     }
     let opts = user_slice(opts_ptr, core::mem::size_of::<abi::SpawnIo>() as u64)?;
-    let opts = unsafe { *(opts.as_ptr() as *const abi::SpawnIo) };
+    // user_slice returns bytes; its allocation does not promise SpawnIo alignment.
+    // SpawnIo consists entirely of integer fields, so every bit pattern is valid.
+    let opts = unsafe { core::ptr::read_unaligned(opts.as_ptr().cast::<abi::SpawnIo>()) };
     let path = user_str(opts.path_ptr, opts.path_len)?;
     let args = read_spawn_args(
         &path,
@@ -2827,7 +2885,7 @@ fn sys_pipe() -> Result<u64, i64> {
         let available = p.fds.iter().filter(|s| s.is_none()).count()
             + MAX_FDS.saturating_sub(p.fds.len());
         if available < 2 { return Err(-abi::EMFILE); }
-        let id = pipe::alloc_pipe();
+        let id = pipe::alloc_pipe(p.contenedor)?;
         pipe::add_reader(id);
         pipe::add_writer(id);
         let read_fd = alloc_fd(p, Fd::PipeRead(id))?;
@@ -3265,6 +3323,15 @@ fn sys_gpu_info(out: u64) -> Result<u64, i64> {
 
 fn sys_ping(addr_be: u64, timeout_ms: u64) -> Result<u64, i64> {
     let addr = (addr_be as u32).to_be_bytes();
+    // The ICMP implementation uses the host interface directly and holds
+    // NET while polling. It has no container routing or rate accounting.
+    // Keep self/loopback diagnostics without granting that global primitive.
+    let (container, own) = super::with_current(|p| (p.contenedor, p.ip_contenedor));
+    if container != 0 {
+        if addr == [0; 4] || addr == [255; 4] { return Err(-abi::EINVAL); }
+        if addr[0] == 127 || (own != [0; 4] && addr == own) { return Ok(0); }
+        return Err(-abi::EPERM);
+    }
     crate::net::ping(addr, timeout_ms)
 }
 
@@ -3960,9 +4027,9 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     if len == 0 {
         return Err(-abi::EINVAL);
     }
+    let name=user_str(path_ptr,len)?;
     // Do not change the legacy native openat compatibility bridge.
     if super::with_current(|p|p.space.as_ref().is_some_and(|sp|sp.is_linux_abi())){
-        let name=user_str(path_ptr,len)?;
         if let Some((kind,data))=linux_virtual_spec(&name){
             let acc=(flags&3) as u8;
             if acc==3 || flags & !(3|0x800|0x8000|0x10000)!=0{return Err(-abi::EINVAL)}
@@ -3975,9 +4042,9 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     }
     // Do not translate away Linux flags on protected files. In particular
     // O_CLOEXEC, write modes and creation are not yet supported here.
-    if super::v12_io::reserved(&user_str(path_ptr,len)?) {
+    if super::v12_io::reserved(&name) {
         if flags & !0x8000 != 0 { return Err(-abi::ENOSYS); }
-        return sys_open(path_ptr, len, abi::O_RDONLY);
+        return open_path_snapshot(&name, abi::O_RDONLY);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
@@ -3997,7 +4064,7 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     if flags & 1024 != 0 {
         soso |= abi::O_APPEND;
     }
-    sys_open(path_ptr, len, soso)
+    open_path_snapshot(&name, soso)
 }
 
 /// `FUTEX_WAIT` (0) y `FUTEX_WAKE` (1) de Linux, con o sin
@@ -4054,12 +4121,13 @@ fn sys_futex(
     }
 }
 
-fn sys_tcp_listen(port: u64) -> Result<u64, i64> {
+fn sys_tcp_listen(port: u64, backlog: u64) -> Result<u64, i64> {
     // `port == 0` elige un efímero (`net::tcp_listen`).
     if port > u16::MAX as u64 {
         return Err(-abi::EINVAL);
     }
-    let slot = crate::net::tcp_listen(port as u16)?;
+    let backlog = if backlog == 0 { abi::TCP_BACKLOG_DEFAULT } else { backlog.min(abi::TCP_BACKLOG_MAX) };
+    let slot = crate::net::tcp_listen(port as u16, backlog as usize)?;
     super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))
 }
 
@@ -4205,15 +4273,13 @@ fn sys_dns_resolve(host_ptr: u64, host_len: u64, out_ptr: u64) -> Result<u64, i6
 }
 
 fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Result<u64, i64> {
-    let addr = user_slice(addr_ptr, core::mem::size_of::<abi::SockAddr>() as u64)?;
-    let remote = unsafe { *(addr.as_ptr() as *const abi::SockAddr) };
+    let remote = leer_sockaddr(addr_ptr)?;
     let slot = crate::net::tcp_connect(remote)?;
     let fd = super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))?;
     if crate::net::tcp_is_connected(slot) {
         return Ok(fd);
     }
     let plazo = socket_deadline(timeout_ms);
-    drop(addr);
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
@@ -4229,14 +4295,18 @@ fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Resu
     );
 }
 
-fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Result<u64, i64> {
+fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64, flags: u64) -> Result<u64, i64> {
+    if flags & !abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EINVAL); }
     let listener_slot = with_fd(listener_fd, |fd| {
         Ok(match fd {
             Fd::Tcp { slot } => *slot,
             _ => return Err(-abi::EBADF),
         })
     })?;
-    match crate::net::tcp_accept_wake(listener_slot) {
+    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
+        return Err(-abi::EMFILE);
+    }
+    match crate::net::tcp_accept_wake(listener_slot, super::current_pid()) {
         Ok(None) => return Ok(listener_fd),
         Ok(Some(server_slot)) => {
             return super::with_current(|p| alloc_fd(p, Fd::Tcp { slot: server_slot })).inspect_err(|_| crate::net::tcp_close(server_slot));
@@ -4244,6 +4314,7 @@ fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Re
         Err(e) if e == -abi::EAGAIN => {}
         Err(e) => return Err(e),
     }
+    if flags & abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EAGAIN); }
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
@@ -4359,7 +4430,8 @@ fn sys_audio_open(fmt_ptr: u64) -> Result<u64, i64> {
         return Err(-abi::ENOTSUP);
     }
     let fmt = user_slice(fmt_ptr, core::mem::size_of::<abi::AudioFormat>() as u64)?;
-    let fmt = unsafe { *(fmt.as_ptr() as *const abi::AudioFormat) };
+    // The byte buffer need not satisfy AudioFormat's alignment.
+    let fmt = unsafe { core::ptr::read_unaligned(fmt.as_ptr().cast::<abi::AudioFormat>()) };
     crate::drivers::hda::open(fmt.sample_rate, fmt.channels, fmt.bits_per_sample)?;
     Ok(0)
 }
@@ -4796,8 +4868,8 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<
         let new = super::v12_io::path(&raw_new).ok_or(-18)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Rename(old,new));
     }
-    let old_real = resolve_user_path_mode(old_ptr,old_len,false,false)?;
-    let new_real = resolve_user_path_mode(new_ptr,new_len,false,true)?;
+    let old_real = resolve_path_snapshot(&raw_old,false,false)?;
+    let new_real = resolve_path_snapshot(&raw_new,false,true)?;
     puede_escribir(&old_real)?;
     puede_escribir(&new_real)?;
     if raiz_de_montaje(&old_real) != raiz_de_montaje(&new_real) { return Err(-abi::EINVAL); }
@@ -4863,7 +4935,7 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Truncate(path, size));
     }
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let path = resolve_path_snapshot(&raw,true,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -5240,7 +5312,16 @@ fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
 }
 
 fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            lease.truncate(owner, credentials, len, crate::time::wall_secs())?;
+            Ok(0)
+        });
+    }
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
             // Cuota C4: alargar con ftruncate publica ceros al volcar, así
@@ -5251,7 +5332,8 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
                 .map(|st| st.size.get())
                 .unwrap_or(0);
             comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
-            super::fcache::truncar(*inode, len as usize).ok_or(-abi::EIO)?;
+            let len = check_file_buffer(len, buffer_limit)?;
+            super::fcache::truncar(*inode, len).ok_or(-abi::EIO)?;
             Ok(0)
         }
         // Bajo `/var` los ficheros nuevos se escriben en streaming: lo que aún
@@ -5264,7 +5346,9 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
                 .map(|st| st.size.get())
                 .unwrap_or(0);
             comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
-            buf.resize(len as usize, 0);
+            let len = check_file_buffer(len, buffer_limit)?;
+            if len > buf.len() { buf.try_reserve_exact(len - buf.len()).map_err(|_| -abi::ENOMEM)?; }
+            buf.resize(len, 0);
             Ok(0)
         }
         _ => Err(-abi::EBADF),
@@ -5272,6 +5356,14 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
 }
 
 fn sys_fsync(fd: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            lease.sync(owner, credentials)?;
+            Ok(0)
+        });
+    }
     let cuota = cuota_actual();
     with_fd(fd, |slot| {
         match slot {
@@ -5453,11 +5545,23 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
 }
 
 fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
+    if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
+        let data = user_slice(buf, len.min(4096))?;
+        return with_fd(fd, |slot| {
+            let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
+            Ok(lease.write_at(owner, credentials, offset, &data, crate::time::wall_secs())? as u64)
+        });
+    }
     if len == 0 {
         return Ok(0);
     }
     let data = user_slice(buf, len)?;
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
+    let end = offset.checked_add(len).ok_or(-abi::EINVAL)?;
+    check_file_buffer(end, buffer_limit)?;
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } => {
             // Cuota C4: igual que el `write` secuencial (ver `sys_write`).
@@ -5474,6 +5578,7 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
                 .checked_add(len)
                 .ok_or(-abi::EINVAL)? as usize;
             if end > out.len() {
+                out.try_reserve_exact(end - out.len()).map_err(|_| -abi::ENOMEM)?;
                 out.resize(end, 0);
             }
             out[offset as usize..end].copy_from_slice(&data);
@@ -5644,7 +5749,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         21 if b==0 => {
             let name=user_str(a,user_cstr_len(a)?)?;
             if linux_virtual_spec(&name).is_some(){return Ok(0)}
-            let path=resolver_visible(&resolve_user_path(a,user_cstr_len(a)?)?)?;
+            let path=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
             with_vfs(||crate::vfs::resolve(&path))?;
             Ok(0)
         }
@@ -5740,7 +5845,7 @@ fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
         return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, true, out);
     }
     if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
-    let real=resolver_visible(&resolve_user_path(path,user_cstr_len(path)?)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
     let (ino,st)=with_vfs(||{
         let ino=crate::vfs::resolve(&real)?;
         Ok((ino,crate::vfs::stat_inode(ino)?))
@@ -5804,7 +5909,7 @@ fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>
         return super::v12_io::mutate(super::v12_io::PathMutation::Symlink(
             super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, &target));
     }
-    let real=resolve_user_path_mode(link,link_len,false,true)?;
+    let real=resolve_path_snapshot(&raw,false,true)?;
     puede_escribir(&real)?;
     let (raiz,capas)=raiz_y_capas();
     if let Some(v)=super::capas::a_virtual(&raiz,&real){
@@ -5827,7 +5932,7 @@ fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
         linux_copyout(out, &target.as_bytes()[..n])?;
         return Ok(n as u64);
     }
-    let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&raw,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     if with_vfs(||crate::vfs::stat_inode(ino))?.file_type!=sosofs::layout::FT_SYMLINK{return Err(-abi::EINVAL)}
     let target=with_vfs(||crate::vfs::readlink(ino))?;
@@ -5841,7 +5946,7 @@ fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
         return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, false, out);
     }
     if let Some((kind,data))=linux_virtual_spec(&name){return linux_copyout(out,&linux_virtual_stat(kind,data.len()))}
-    let real=resolver_visible(&resolve_user_path_mode(path,user_cstr_len(path)?,false,false)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&name,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
     linux_copyout(out,&linux_stat_bytes(ino,st.size.get(),st.mtime.get(),st.file_type,st.nlink()))
@@ -5852,7 +5957,7 @@ fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
     if super::v12_io::reserved(&raw) {
         return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, false, out);
     }
-    let real=resolver_visible(&resolve_user_path_mode(path,path_len,false,false)?)?;
+    let real=resolver_visible(&resolve_path_snapshot(&raw,false,false)?)?;
     let ino=with_vfs(||crate::vfs::resolve(&real))?;
     let st=with_vfs(||crate::vfs::stat_inode(ino))?;
     let stat=abi::Stat{ino,size:st.size.get(),mtime:st.mtime.get(),file_type:st.file_type,_pad:[0;7]};
@@ -5873,8 +5978,8 @@ fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
         let new = super::v12_io::path(&raw_new).ok_or(-18)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Link(old,new));
     }
-    let old=resolve_user_path_mode(old,old_len,false,false)?;
-    let new=resolve_user_path_mode(new,new_len,false,true)?;
+    let old=resolve_path_snapshot(&raw_old,false,false)?;
+    let new=resolve_path_snapshot(&raw_new,false,true)?;
     puede_escribir(&old)?;puede_escribir(&new)?;
     if raiz_de_montaje(&old)!=raiz_de_montaje(&new){return Err(-18)}
     let (raiz,capas)=raiz_y_capas();
@@ -6007,7 +6112,7 @@ fn linux_execve(path:u64,argv:u64,envp:u64)->Result<u64,i64>{
     let name=user_str(path,len)?;
     let real=if super::v12_io::mounted() && super::v12_io::path(&name).is_some() {
         name.clone()
-    } else { resolver_visible(&resolve_user_path(path,len)?)? };
+    } else { resolver_visible(&resolve_path_snapshot(&name,true,false)?)? };
     let mut total=0usize;
     let args=linux_exec_vector(argv,&mut total)?;
     let vars=linux_exec_vector(envp,&mut total)?;
