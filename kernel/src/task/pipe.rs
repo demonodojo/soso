@@ -6,8 +6,12 @@ use spin::Mutex;
 pub type PipeId = usize;
 
 const PIPE_CAP: usize = 4096;
+// Bound kernel-resident pipe buffers independently of user-page accounting.
+const CONTAINER_PIPE_MAX: usize = 64;
+const GLOBAL_PIPE_MAX: usize = 1024;
 
 pub struct Pipe {
+    owner: u64,
     buf: [u8; PIPE_CAP],
     head: usize,
     len: usize,
@@ -19,8 +23,9 @@ pub struct Pipe {
 static PIPES: Mutex<Vec<Option<Pipe>>> = Mutex::new(Vec::new());
 
 impl Pipe {
-    fn new() -> Self {
+    fn new(owner: u64) -> Self {
         Self {
+            owner,
             buf: [0; PIPE_CAP],
             head: 0,
             len: 0,
@@ -59,15 +64,21 @@ impl Pipe {
     }
 }
 
-pub fn alloc_pipe() -> PipeId {
+pub fn alloc_pipe(owner: u64) -> Result<PipeId, i64> {
+    use soso_abi as abi;
     let mut pipes = PIPES.lock();
+    if owner != 0 && pipes.iter().flatten().filter(|p| p.owner == owner).count() >= CONTAINER_PIPE_MAX {
+        return Err(-abi::ENOSPC);
+    }
     if let Some(i) = pipes.iter().position(|p| p.is_none()) {
-        pipes[i] = Some(Pipe::new());
-        i
+        pipes[i] = Some(Pipe::new(owner));
+        Ok(i)
     } else {
+        if pipes.len() >= GLOBAL_PIPE_MAX { return Err(-abi::ENOSPC); }
+        pipes.try_reserve_exact(1).map_err(|_| -abi::ENOMEM)?;
         let id = pipes.len();
-        pipes.push(Some(Pipe::new()));
-        id
+        pipes.push(Some(Pipe::new(owner)));
+        Ok(id)
     }
 }
 
@@ -87,7 +98,7 @@ pub fn close_reader(id: PipeId) {
     let mut pipes = PIPES.lock();
     if let Some(p) = pipes.get_mut(id).and_then(|s| s.as_mut()) {
         p.readers = p.readers.saturating_sub(1);
-        if p.readers == 0 && p.writers == 0 && p.len == 0 {
+        if p.readers == 0 && p.writers == 0 {
             pipes[id] = None;
         }
     }
@@ -100,7 +111,7 @@ pub fn close_writer(id: PipeId) {
         if p.writers == 0 {
             p.write_closed = true;
         }
-        if p.readers == 0 && p.writers == 0 && p.len == 0 {
+        if p.readers == 0 && p.writers == 0 {
             pipes[id] = None;
         }
     }
