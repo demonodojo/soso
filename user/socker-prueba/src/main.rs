@@ -1480,20 +1480,30 @@ fn v12_append() -> u8 {
     if sys::close(fd as u64) < 0 || n != 18 || &data[..18] != b"v12 probe appended" { return 1; }
     // Exclusive create is admitted only by the explicit write fixture.
     let create = append | abi::O_CREAT | abi::O_EXCL;
-    if sys::open(path, create) != -abi::EEXIST
-        || sys::open("/@v12/private", create) != -abi::EEXIST { return 1; }
+    let existing = sys::open(path, create);
+    let private = sys::open("/@v12/private", create);
+    if existing != -abi::EEXIST || private != -abi::EEXIST {
+        println!("V12_CREATE_COLLISION_FAILED {existing} {private}"); return 1;
+    }
     // Fill only the process FD table using legacy descriptors. The new
     // file must not be published when the FD cannot be admitted.
-    let legacy = sys::open("/etc/socker", abi::O_RDONLY);
-    if legacy < 0 { return 1; }
+    // /etc/socker is a container-only marker, absent from the host fixture.
+    // build_user writes /etc/soso-release before mkfs_rootfs builds the image.
+    let legacy = sys::open("/etc/soso-release", abi::O_RDONLY);
+    if legacy < 0 { println!("V12_CREATE_LEGACY_OPEN_FAILED {legacy}"); return 1; }
     let mut copies = alloc::vec::Vec::new();
     loop {
         let copy = sys::raw4(abi::SYS_DUP, legacy as u64, 0, 0, 0);
         if copy == -abi::EMFILE { break; }
-        if copy < 0 || copies.len() >= 256 { return 1; }
+        if copy < 0 || copies.len() >= 256 {
+            println!("V12_CREATE_DUP_FAILED {copy}"); return 1;
+        }
         copies.push(copy as u64);
     }
-    if sys::open("/@v12/no-slot", create) != -abi::EMFILE { return 1; }
+    let exhausted = sys::open("/@v12/no-slot", create);
+    if exhausted != -abi::EMFILE {
+        println!("V12_CREATE_EXHAUSTION_FAILED {exhausted}"); return 1;
+    }
     for copy in copies { if sys::close(copy) < 0 { return 1; } }
     if sys::close(legacy as u64) < 0
         || sys::open("/@v12/no-slot", abi::O_RDONLY) != -abi::ENOENT { return 1; }
