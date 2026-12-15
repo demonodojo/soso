@@ -1,6 +1,7 @@
 //! C12. Configuración de Socker Compose y planificación sin E/S.
 mod yaml;
 mod overlay;
+mod perfiles;
 
 use crate::{Red, agregar_publicacion, agregar_volumen, ip_de_red, nombre_valido};
 use alloc::{format, string::String, vec, vec::Vec};
@@ -374,6 +375,8 @@ fn servicio(
                     return Err("command sin programa".into());
                 }
             }
+            // Selection is performed before service materialization.
+            "profiles" => (),
             "environment" => s.entorno = entorno(&campo)?,
             "env_file" => {
                 let elementos = if campo.es_lista() {
@@ -626,16 +629,32 @@ pub fn parsear_archivos_con_env_file(
     proyecto: Option<&str>,
     dotenv: &str,
     entorno: &str,
+    leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Proyecto, String> {
+    parsear_archivos_seleccionados(textos, directorio, proyecto, dotenv, entorno, &[], &[], leer_env)
+}
+
+/// Select active profiles, or explicitly targeted services plus dependencies.
+/// Inactive service env_file entries are not read.
+#[allow(clippy::too_many_arguments)]
+pub fn parsear_archivos_seleccionados(
+    textos: &[&str],
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+    perfiles: &[&str],
+    objetivos: &[&str],
     mut leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     match textos {
         [] => Err("falta un archivo Compose".into()),
-        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, &mut leer_env),
+        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, perfiles, objetivos, &mut leer_env),
         _ => {
             let unido = overlay::combinar(textos, dotenv, entorno)?;
             // Overlay values are already quoted, but env_file values still
             // need the original project interpolation variables.
-            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, &mut leer_env)
+            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, perfiles, objetivos, &mut leer_env)
         }
     }
 }
@@ -652,17 +671,20 @@ pub fn parsear_con_entorno(
     dotenv: &str,
     entorno: &str,
 ) -> Result<Proyecto, String> {
-    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &mut |_| {
+    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &[], &[], &mut |_| {
         Err("env_file requiere un lector de archivos".into())
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parsear_impl(
     texto: &str,
     directorio: &str,
     proyecto: Option<&str>,
     dotenv: &str,
     entorno: &str,
+    perfiles: &[&str],
+    objetivos: &[&str],
     leer_env: &mut impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     let variables = yaml::variables(dotenv, entorno)?;
@@ -735,14 +757,25 @@ fn parsear_impl(
             externo,
         });
     }
+    let servicios = servicios.ok_or("falta services")?;
+    if servicios.is_empty() {
+        return Err("services está vacío".into());
+    }
+    let seleccion = perfiles::seleccionar(&servicios, perfiles, objetivos)?;
+    let parcial = seleccion.len() != servicios.len();
     let mut lista = Vec::new();
-    for c in servicios.ok_or("falta services")? {
+    for c in seleccion {
         let s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
             .map_err(|e| format!("servicio «{}»: {e}", c.clave))?;
         lista.push(s);
     }
     if lista.is_empty() {
-        return Err("services está vacío".into());
+        return Err("no hay servicios activos; selecciona un perfil".into());
+    }
+    // Do not create/check volumes used exclusively by inactive services.
+    // Preserve historical behavior for a complete unfiltered project.
+    if parcial {
+        volumenes.retain(|v| lista.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
     }
     Ok(Proyecto {
         nombre,
