@@ -8,6 +8,8 @@
 
 #![no_std]
 
+pub mod idmap;
+
 // ---- números de syscall ----
 
 /// Versión de la ABI de syscalls que publica este kernel.
