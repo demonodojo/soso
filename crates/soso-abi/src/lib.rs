@@ -203,6 +203,12 @@ pub const SYS_LINK: u64 = 129;
 /// Irreversibly remove capability bits from the calling process and all
 /// tasks sharing its address space. Already admitted syscalls may finish.
 pub const SYS_CAP_DROP: u64 = 130;
+/// Monotonic syscall restrictions for the current address space and future
+/// descendants. Does not revoke already opened descriptors or admitted calls.
+pub const SYS_RESTRICT_SYSCALLS: u64 = 131;
+pub const RESTRICT_NEW_TASKS: u64 = 1 << 0;
+pub const RESTRICT_NETWORK_ADMISSION: u64 = 1 << 1;
+pub const RESTRICT_ALL: u64 = RESTRICT_NEW_TASKS | RESTRICT_NETWORK_ADMISSION;
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
