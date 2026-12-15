@@ -1440,11 +1440,55 @@ static SMP_START: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 static SMP_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static SMP_OK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+// Keep the contested name alive until every worker has attempted O_EXCL.
+static SMP_FILE_WINNERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const SMP_CONTESTED: &str = "/tmp/sec-smp-exclusive";
+fn smp_vfs_udp(id: u64, round: u8) -> bool {
+    let path = alloc::format!("/tmp/sec-smp-{id}-{round}");
+    let flags = abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL;
+    let fd = sys::open(&path, flags);
+    if fd < 0 { return false; }
+    let bytes = [id as u8, round];
+    let wrote = sys::write_all(fd as u64, &bytes).is_ok();
+    let closed = sys::close(fd as u64) == 0;
+    if !wrote || !closed { return false; }
+    let fd = sys::open(&path, abi::O_RDONLY);
+    if fd < 0 { return false; }
+    let mut actual = [0u8; 2];
+    let ok = sys::read(fd as u64, &mut actual) == 2 && actual == bytes;
+    let closed = sys::close(fd as u64) == 0;
+    if !ok || !closed || sys::raw4(abi::SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0, 0) != 0
+        || sys::open(&path, abi::O_RDONLY) != -abi::ENOENT { return false; }
+
+    let address = sys::sock_addr(127, 0, 0, 1, 18640 + id as u16);
+    let sock = sys::raw4(abi::SYS_UDP_BIND, &address as *const _ as u64, 0, 0, 0);
+    if sock < 0 { return false; }
+    let sent = sys::raw4(abi::SYS_UDP_SEND_TO, sock as u64, bytes.as_ptr() as u64,
+        bytes.len() as u64, &address as *const _ as u64);
+    let mut io = abi::UdpRecv::default();
+    let received = sys::raw4(abi::SYS_UDP_RECV_FROM, sock as u64,
+        actual.as_mut_ptr() as u64, actual.len() as u64, &mut io as *mut _ as u64);
+    let closed = sys::close(sock as u64) == 0;
+    sent == 2 && received == 2 && actual == bytes && closed
+}
+
 extern "C" fn seguridad_smp_worker(id: u64) {
     use core::sync::atomic::{AtomicU32, Ordering};
     SMP_READY.fetch_add(1, Ordering::Release);
     while SMP_START.load(Ordering::Acquire) == 0 { let _ = sys::sched_yield(); }
     if SMP_START.load(Ordering::Acquire) != 1 { return; }
+    let contested = sys::open(SMP_CONTESTED, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+    if contested >= 0 {
+        SMP_FILE_WINNERS.fetch_add(1, Ordering::AcqRel);
+        if sys::write_all(contested as u64, &[id as u8]).is_err()
+            || sys::close(contested as u64) != 0 { return; }
+    } else if contested != -abi::EEXIST { return; }
+    for round in 0..8 {
+        if !smp_vfs_udp(id, round) {
+            println!("SEC_SMP_VFS_UDP_FAILED worker={id} round={round}");
+            return;
+        }
+    }
     let word = AtomicU32::new(0);
     let addr = &word as *const AtomicU32 as *const u32;
     for round in 0..32u8 {
@@ -1495,6 +1539,18 @@ fn seguridad_smp(arg: Option<&String>) -> u8 {
     if !joined || SMP_OK.load(Ordering::Acquire) != 4 {
         println!("SEC_SMP_WORKER_FAILED"); return 1;
     }
+    if SMP_FILE_WINNERS.load(Ordering::Acquire) != 1 {
+        println!("SEC_SMP_EXCLUSIVE_FAILED"); return 1;
+    }
+    let fd = sys::open(SMP_CONTESTED, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut winner = [0xffu8; 1];
+    if sys::read(fd as u64, &mut winner) != 1 || winner[0] >= 4
+        || sys::close(fd as u64) != 0
+        || sys::raw4(abi::SYS_UNLINK, SMP_CONTESTED.as_ptr() as u64, SMP_CONTESTED.len() as u64, 0, 0) != 0 {
+        return 1;
+    }
+    println!("SEC_SMP_VFS_UDP_OK workers=4 rounds=8");
     println!("SEC_SMP_OK cpus={cpus} workers=4 rounds=32");
     0
 }
