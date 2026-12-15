@@ -13,6 +13,7 @@ pub mod compose;
 pub mod image_ref;
 pub mod registry;
 pub mod oci_manifest;
+pub mod oci_layer;
 
 use alloc::format;
 use alloc::string::{String, ToString};
