@@ -35,6 +35,7 @@ pub struct Credentials {
 
 impl Credentials {
     const ALL: u64 = (1 << (Capability::SecurityAdmin as u8 + 1)) - 1;
+    pub(super) const fn valid_mask(mask: u64) -> bool { mask & !Self::ALL == 0 }
     pub(super) const fn boot() -> Self {
         Self { uid: 0, gid: 0, groups: [0; 16], group_count: 0, effective: Self::ALL, inheritable: Self::ALL, scope: Scope::Global }
     }
@@ -135,6 +136,26 @@ impl Credentials {
 
 // These assertions compile in the kernel build, independent of a test harness.
 const _: () = {
+    assert!(soso_abi::CAP_CONTAINER_ADMIN == 1u64 << Capability::ContainerAdmin as u8);
+    assert!(soso_abi::CAP_GPU == 1u64 << Capability::Gpu as u8);
+    assert!(soso_abi::CAP_AUDIO == 1u64 << Capability::Audio as u8);
+    assert!(soso_abi::CAP_DISPLAY_INPUT == 1u64 << Capability::DisplayInput as u8);
+    assert!(soso_abi::CAP_WIFI == 1u64 << Capability::Wifi as u8);
+    assert!(soso_abi::CAP_DISK_READ == 1u64 << Capability::DiskRead as u8);
+    assert!(soso_abi::CAP_DISK_WRITE == 1u64 << Capability::DiskWrite as u8);
+    assert!(soso_abi::CAP_SYSTEM_UPDATE == 1u64 << Capability::SystemUpdate as u8);
+    assert!(soso_abi::CAP_SHUTDOWN == 1u64 << Capability::Shutdown as u8);
+    assert!(soso_abi::CAP_MODEL_STORE == 1u64 << Capability::ModelStore as u8);
+    assert!(soso_abi::CAP_NET_ADMIN == 1u64 << Capability::NetAdmin as u8);
+    assert!(soso_abi::CAP_LOG_READ == 1u64 << Capability::LogRead as u8);
+    assert!(soso_abi::CAP_LOG_WRITE == 1u64 << Capability::LogWrite as u8);
+    assert!(soso_abi::CAP_TELEMETRY == 1u64 << Capability::Telemetry as u8);
+    assert!(soso_abi::CAP_USER_ADMIN == 1u64 << Capability::UserAdmin as u8);
+    assert!(soso_abi::CAP_PROCESS_ADMIN == 1u64 << Capability::ProcessAdmin as u8);
+    assert!(soso_abi::CAP_FS_MOUNT == 1u64 << Capability::FsMount as u8);
+    assert!(soso_abi::CAP_SECURITY_ADMIN == 1u64 << Capability::SecurityAdmin as u8);
+    assert!(Credentials::ALL == soso_abi::CAP_ALL);
+    assert!(!Credentials::valid_mask(1 << 63));
     let boot = Credentials::boot();
     assert!(boot.allows(0, Capability::ContainerAdmin));
     assert!(!boot.allows(1, Capability::ContainerAdmin));

@@ -126,3 +126,12 @@ available; the workflow alone does not configure branch protection.
 This is a release-blocking candidate suite, not a certification. Do not
 claim adversarial isolation until CI is green and the open race, device,
 resource, network and importer findings are resolved.
+
+## SEC16 — bounded futex state
+
+Use the process state under PROCS as the sole futex wait registry. Timeouts,
+exit and state transitions no longer leave auxiliary heap entries; wake
+matches only the live address-space/address pair and respects its count.
+Wake order is not guaranteed. The existing confined fuzz guest checks
+repeated timeout and wake-after-timeout. SMP and normal thread regressions
+remain required; this is not a full scheduler or resource-accounting proof.

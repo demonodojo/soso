@@ -215,6 +215,59 @@ impl ReadLease {
     }
 }
 
+impl ReadLease {
+    pub(crate) fn positioned(&self) -> bool { self.mode == FileAccess::ReadWrite }
+
+    pub(crate) fn write_at(&self, owner: DescriptorOwner, credentials: Credentials,
+        offset: usize, data: &[u8], mtime: u64) -> Result<usize, i64> {
+        if !writes_allowed() { return Err(-abi::EROFS); }
+        if owner != self.owner || owner.namespace != 0 || !self.positioned() {
+            return Err(-abi::EACCES);
+        }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.write_at(offset, data, mtime).map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, offset, data, mtime); Err(-abi::ENOSYS) }
+    }
+
+    pub(crate) fn truncate(&self, owner: DescriptorOwner, credentials: Credentials,
+        len: u64, mtime: u64) -> Result<(), i64> {
+        if !writes_allowed() { return Err(-abi::EROFS); }
+        if owner != self.owner || owner.namespace != 0 || !self.positioned() {
+            return Err(-abi::EACCES);
+        }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.truncate(len, mtime).map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, len, mtime); Err(-abi::ENOSYS) }
+    }
+
+    pub(crate) fn sync(&self, owner: DescriptorOwner, credentials: Credentials) -> Result<(), i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            // All v12 mutations commit synchronously; acknowledge only a live
+            // authorized descriptor on an unpoisoned mount.
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.validate().map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = credentials; Err(-abi::ENOSYS) }
+    }
+}
+
 impl Drop for ReadLease {
     fn drop(&mut self) {
         #[cfg(feature = "drv-virtio-blk")]
@@ -224,10 +277,33 @@ impl Drop for ReadLease {
     }
 }
 
+pub(crate) const EXCLUSIVE_CREATE: u64 =
+    abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL;
+
+/// Caller has revalidated kernel-owned identity and reserved FD capacity.
+/// Lock order is PROCS -> VOLUME, as for existing v12 descriptor I/O;
+/// never acquire PROCS from the volume or a lease destructor.
+pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: Credentials)
+    -> Result<Arc<ReadLease>, i64> {
+    if !writes_allowed() { return Err(-abi::EROFS); }
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let id = fs.create_exclusive_descriptor(owner, credentials.filesystem_identity(),
+            path, 0o666, 0o077, crate::time::wall_secs()).map_err(errno)?;
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write }))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+}
+
 pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials) = super::current_file_authority()?;
     if owner.namespace != 0 { return Err(-abi::EACCES); }
     let mode = if flags == abi::O_RDONLY { FileAccess::Read }
+        else if writes_allowed() && flags == abi::O_RDWR { FileAccess::ReadWrite }
         else if writes_allowed() && flags == (abi::O_WRONLY | abi::O_APPEND) {
             FileAccess::Write
         } else { return Err(-abi::EROFS); };

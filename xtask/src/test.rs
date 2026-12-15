@@ -979,6 +979,16 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_soso_pkg_sistema_mas_nuevo(key, port)
             });
         });
+        filter.if_step(sid, "socker: Docker named run", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker named run", || {
+                ssh_socker_docker_run(key, port)
+            });
+        });
+        filter.if_step(sid, "socker: Docker ps", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: Docker ps", || {
+                ssh_socker_docker_ps(key, port)
+            });
+        });
         filter.if_step(sid, "socker: raíz propia", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: raíz propia", || {
                 ssh_socker(key, port)
@@ -3567,10 +3577,82 @@ exit
 ///
 /// Las marcas se comprueban **solas en su línea**: el eco de la orden tecleada
 /// también las contiene.
+fn ssh_socker_docker_run(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli2-demo
+rm -r /tmp/cli2-image
+rm -r /var/imagenes/cli2-image
+mkdir /tmp/cli2-image
+mkdir /tmp/cli2-image/bin
+cp /bin/echo /tmp/cli2-image/bin/echo
+socker imagen instalar /tmp/cli2-image && echo CLI2_INSTALL
+socker run --name=cli2-demo cli2-image /bin/echo CLI2_RUN
+socker run --name cli2-demo cli2-image /bin/echo CLI2_UNEXPECTED || echo CLI2_DUP_REJECT
+socker run --name cli2-other cli2-missing /bin/echo CLI2_UNEXPECTED || echo CLI2_MISSING_REJECT
+ls /var/contenedores/cli2-other || echo CLI2_NO_PARTIAL
+socker rm cli2-demo && echo CLI2_CLEAN
+rm -r /var/imagenes/cli2-image
+rm -r /tmp/cli2-image
+exit
+"#, Duration::from_secs(90))?;
+    let lines: Vec<&str> = texto.lines().map(str::trim).collect();
+    for marker in ["CLI2_INSTALL", "CLI2_RUN", "CLI2_DUP_REJECT",
+                   "CLI2_MISSING_REJECT", "CLI2_NO_PARTIAL", "CLI2_CLEAN"] {
+        if !lines.contains(&marker) {
+            return Err(format!("socker run: falta {marker}; {texto:?}"));
+        }
+    }
+    if lines.contains(&"CLI2_UNEXPECTED") {
+        return Err(format!("socker run: ejecutó pese a error; {texto:?}"));
+    }
+    Ok(())
+}
+
+fn ssh_socker_docker_ps(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli3-stopped
+socker create cli3-stopped && echo CLI3_CREATE
+echo CLI3_ACTIVE_BEGIN
+socker ps -q
+echo CLI3_ACTIVE_END
+echo CLI3_ALL_BEGIN
+socker ps -aq
+echo CLI3_ALL_END
+echo CLI3_GROUP_BEGIN
+socker container ls --all --quiet
+echo CLI3_GROUP_END
+socker top cli3-stopped
+socker ps --unsupported || echo CLI3_BAD_FLAG
+socker rm cli3-stopped && echo CLI3_CLEAN
+exit
+"#, Duration::from_secs(90))?;
+    let lines: Vec<&str> = texto.lines().map(str::trim).collect();
+    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN"] {
+        if !lines.contains(&marker) {
+            return Err(format!("socker ps: falta {marker}; {texto:?}"));
+        }
+    }
+    for (begin, end, expected) in [
+        ("CLI3_ACTIVE_BEGIN", "CLI3_ACTIVE_END", false),
+        ("CLI3_ALL_BEGIN", "CLI3_ALL_END", true),
+        ("CLI3_GROUP_BEGIN", "CLI3_GROUP_END", true),
+    ] {
+        let start = lines.iter().position(|&l| l == begin);
+        let stop = lines.iter().position(|&l| l == end);
+        match (start, stop) {
+            (Some(a), Some(b)) if a < b && lines[a+1..b].contains(&"cli3-stopped") == expected => {},
+            _ => return Err(format!("socker ps: listado incorrecto {begin}; {texto:?}")),
+        }
+    }
+    Ok(())
+}
+
 fn ssh_socker(key: &Path, ssh_port: u16) -> Result<(), String> {
     let guion = "\
 socker rm --forzar prueba
 socker run prueba -- echo SOCKER_HOLA
+socker run --memory=64m --workdir=/tmp prueba -- echo CLI1_ALIAS_OK
+socker run --memory=7 prueba -- echo CLI1_BAD_MEMORY || echo CLI1_REJECT_MEMORY
+socker run --privileged prueba -- echo CLI1_BAD_PRIVILEGE || echo CLI1_REJECT_PRIVILEGE
+socker run prueba -- echo --memory=1g
 socker run prueba -- cat /etc/socker
 cat /etc/socker || echo FUERA_NO_HAY_MARCA
 socker run prueba -- cat /etc/soso-release || echo NO_VE_EL_SISTEMA
@@ -3584,7 +3666,7 @@ cd ../../../..
 cat etc/socker && echo CD_NO_ESCAPA
 exit
 socker ls
-socker rm prueba && echo BORRADO_OK
+socker rm --force prueba && echo BORRADO_OK
 ls /var/contenedores/prueba || echo NO_QUEDA_NADA
 exit
 ";
@@ -3592,6 +3674,10 @@ exit
     let marca = |m: &str| texto.lines().any(|l| l.trim() == m);
     for m in [
         "SOCKER_HOLA",
+        "CLI1_ALIAS_OK",
+        "CLI1_REJECT_MEMORY",
+        "CLI1_REJECT_PRIVILEGE",
+        "--memory=1g",
         "prueba",
         "FUERA_NO_HAY_MARCA",
         "NO_VE_EL_SISTEMA",
@@ -3624,11 +3710,12 @@ socker crear sec-syscalls
 cp /bin/socker-prueba /var/contenedores/sec-syscalls/rootfs/bin/socker-prueba
 socker run sec-syscalls -- socker-prueba seguridad-syscalls
 socker rm --forzar sec-syscalls
+/bin/socker-prueba seguridad-cap-drop
 echo SEC_HOST_VIVO
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(120))?;
-    for marca in ["SEC_SYSCALL_OK", "SEC_HOST_VIVO"] {
+    for marca in ["SEC_SYSCALL_OK", "SEC_CAP_DROP_OK", "SEC_HOST_VIVO"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("socker-seguridad: falta {marca}: {texto:?}"));
         }
@@ -4210,9 +4297,9 @@ echo 'comando=/bin/echo' >> /tmp/oci2/tree/socker-image.txt
 echo 'arg=OCI2_TAG_TWO' >> /tmp/oci2/tree/socker-image.txt
 socker image install localhost:5000/team/oci2:v2 /tmp/oci2/tree && echo OCI2_INSTALL2
 socker image install localhost:5000/team/oci2:v1 /tmp/oci2/tree || echo OCI2_DUP_REJECT
-socker run --imagen localhost:5000/team/oci2:v1 oci2-run1
-socker run --imagen localhost:5000/team/oci2:v2 oci2-run2
-socker run --imagen localhost:5000/team/oci2:missing oci2-missing || echo OCI2_MISSING_REJECT
+socker run --name oci2-run1 localhost:5000/team/oci2:v1
+socker run --name oci2-run2 localhost:5000/team/oci2:v2
+socker run --name oci2-missing localhost:5000/team/oci2:missing || echo OCI2_MISSING_REJECT
 cd /tmp/oci2
 echo 'name: oci2' > compose.yaml
 echo 'services:' >> compose.yaml
@@ -4225,7 +4312,7 @@ socker compose down && echo OCI2_COMPOSE_DOWN
 echo 'FROM minima' > Dockerfile
 echo 'CMD /bin/echo OCI2_BUILD_TAG' >> Dockerfile
 socker build -t localhost:5000/team/oci2:built -f Dockerfile . && echo OCI2_BUILD_OK
-socker run --imagen localhost:5000/team/oci2:built oci2-built
+socker run --name oci2-built localhost:5000/team/oci2:built
 socker rm oci2-run1
 socker rm oci2-run2
 socker rm oci2-built
@@ -6957,6 +7044,8 @@ pub fn run_sosofs_v12_boot() {
         "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_POSITIONED_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -6965,6 +7054,15 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().read_file(ino).unwrap(), b"v12 probe appended");
     assert_eq!(editor.fs().inode_permissions(ino).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o755 });
+    let created = editor.fs().resolve("/created").unwrap();
+    assert_eq!(editor.fs().read_file(created).unwrap(), b"created");
+    assert_eq!(editor.fs().inode_permissions(created).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    let positioned = editor.fs().resolve("/positioned").unwrap();
+    assert_eq!(editor.fs().read_file(positioned).unwrap(), b"ZbXY");
+    assert_eq!(editor.fs().inode_permissions(positioned).unwrap(),
+        InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 
     let (boot, root_image) = prepare_v12_root_fixture(&root, &dir);
