@@ -1,6 +1,7 @@
 //! Sockets TCP de userspace sobre smoltcp.
 
 use crate::arch::pit;
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::iface::{Interface, SocketHandle};
@@ -12,6 +13,10 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 /// entrada en uso reserva `TCP_BUF_RX + TCP_BUF_TX` del montón del kernel; las
 /// libres, nada.
 pub const MAX_USER_TCP: usize = 64;
+/// NET1: established and half-open connections share this per-listener limit.
+/// The ABI remains unchanged until configurable backlog support is added.
+pub const DEFAULT_BACKLOG: usize = 8;
+const SYN_TIMEOUT_MS: u64 = 15_000;
 
 /// Descriptores que apuntan a cada slot (`dup`, `try_clone`). Va **fuera** del
 /// candado de la red: `dup2` corre con `PROCS` cogido y pedir aquí la red
@@ -97,6 +102,10 @@ pub struct UserTcp {
     pub loop_side: super::loopback::LoopSide,
     /// Listener loopback: no pasa a Connected al aceptar.
     pub loop_listener: bool,
+    /// Ready children, in completion order, including local connections.
+    pub pending: VecDeque<usize>,
+    /// External handshakes not yet eligible for accept (slot, deadline).
+    half_open: Vec<(usize, u64)>,
 }
 
 impl UserTcp {
@@ -167,6 +176,8 @@ impl TcpTable {
             loop_pair: None,
             loop_side: super::loopback::LoopSide::Client,
             loop_listener: false,
+            pending: VecDeque::new(),
+            half_open: Vec::new(),
         });
         Ok(slot)
     }
@@ -203,6 +214,8 @@ impl TcpTable {
             loop_pair: Some(pair_id),
             loop_side: side,
             loop_listener: false,
+            pending: VecDeque::new(),
+            half_open: Vec::new(),
         });
         Ok(slot)
     }
@@ -213,9 +226,8 @@ impl TcpTable {
             // Liberarla antes de reutilizar su índice evita entregar tráfico
             // del servicio anterior a otro contenedor tras un reinicio.
             if entry.loop_listener {
-                while let Some(pendiente) = super::loopback::take_pending(slot) {
-                    REFERENCIAS[pendiente].store(0, core::sync::atomic::Ordering::Release);
-                    self.free(sockets, pendiente);
+                for pendiente in entry.pending.iter().copied().chain(entry.half_open.iter().map(|&(slot, _)| slot)) {
+                    self.discard_pending(sockets, pendiente);
                 }
             }
             if entry.loopback {
@@ -245,6 +257,106 @@ impl TcpTable {
                 let plazo = pit::uptime_ms().saturating_add(DRENAJE_MAX_MS);
                 self.cerrando.push((entry.handle, plazo));
             }
+        }
+    }
+
+    /// Un hijo sin descriptor aún pertenece exclusivamente al listener.
+    /// No hay datos de respuesta que drenar; abortar también el handshake.
+    fn discard_pending(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>, slot: usize) {
+        REFERENCIAS[slot].store(0, core::sync::atomic::Ordering::Release);
+        if let Some(entry) = self.entries[slot].as_ref() {
+            if !entry.loopback {
+                sockets.get_mut::<tcp::Socket>(entry.handle).abort();
+            }
+        }
+        self.free(sockets, slot);
+    }
+
+    /// La escucha activa puede haber recibido un SYN antes de poder trasladarlo
+    /// a un slot hijo. También cuenta contra el límite, incluso sin slot libre.
+    pub fn backlog_full(&self, sockets: &smoltcp::iface::SocketSet<'static>, slot: usize) -> bool {
+        let Some(e) = self.entries.get(slot).and_then(|e| e.as_ref()) else { return true };
+        let active = !e.solo_local && (
+            sockets.get::<tcp::Socket>(e.handle).state() == tcp::State::SynReceived
+            || tiene_conexion(sockets, e.handle)
+        );
+        e.pending.len() + e.half_open.len() + usize::from(active) >= DEFAULT_BACKLOG
+    }
+
+    /// Ejecutar con el candado de red tomado, antes de admitir el próximo
+    /// paquete. Un SYN consume un hijo, no el descriptor del listener.
+    pub fn advance_listeners(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>, configured: bool) {
+        for slot in 0..self.entries.len() {
+            if self.entries[slot].as_ref().is_some_and(|e| e.loop_listener && !e.closed) {
+                self.advance_listener(sockets, slot, configured);
+            }
+        }
+    }
+
+    pub fn advance_listener(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>, slot: usize, configured: bool) {
+        let now = pit::uptime_ms();
+        // Los hijos establecidos se encolan en el orden de finalización del
+        // handshake; un SYN que no termina nunca no bloquea a los demás.
+        let mut i = 0;
+        while i < self.entries[slot].as_ref().unwrap().half_open.len() {
+            let (child, deadline) = self.entries[slot].as_ref().unwrap().half_open[i];
+            let state = sockets.get::<tcp::Socket>(self.entries[child].as_ref().unwrap().handle).state();
+            if state == tcp::State::SynReceived && now < deadline {
+                i += 1;
+                continue;
+            }
+            self.entries[slot].as_mut().unwrap().half_open.remove(i);
+            let handle = self.entries[child].as_ref().unwrap().handle;
+            if tiene_conexion(sockets, handle) {
+                self.entries[slot].as_mut().unwrap().pending.push_back(child);
+            } else {
+                self.discard_pending(sockets, child);
+            }
+        }
+        // Un RST de un cliente externo que aún no tiene fd no debe llenar
+        // permanentemente el backlog. CloseWait conserva la petición.
+        let mut i = 0;
+        while i < self.entries[slot].as_ref().unwrap().pending.len() {
+            let child = self.entries[slot].as_ref().unwrap().pending[i];
+            let e = self.entries[child].as_ref().unwrap();
+            if e.loopback || tiene_conexion(sockets, e.handle) {
+                i += 1;
+            } else {
+                self.entries[slot].as_mut().unwrap().pending.remove(i);
+                self.discard_pending(sockets, child);
+            }
+        }
+        let e = self.entries[slot].as_ref().unwrap();
+        if e.solo_local || !configured {
+            return;
+        }
+        let state = sockets.get::<tcp::Socket>(e.handle).state();
+        let occupied = e.pending.len() + e.half_open.len();
+        if state == tcp::State::SynReceived || tiene_conexion(sockets, e.handle) {
+            if occupied < DEFAULT_BACKLOG {
+                if let Ok(child) = ceder_establecida(self, sockets, slot) {
+                    let listener = self.entries[slot].as_mut().unwrap();
+                    if state == tcp::State::SynReceived {
+                        listener.half_open.push((child, now.saturating_add(SYN_TIMEOUT_MS)));
+                    } else {
+                        listener.pending.push_back(child);
+                    }
+                }
+            }
+        }
+        let free_slot = self.entries.iter().any(|e| e.is_none());
+        let e = self.entries[slot].as_mut().unwrap();
+        let state = sockets.get::<tcp::Socket>(e.handle).state();
+        if e.pending.len() + e.half_open.len() >= DEFAULT_BACKLOG || !free_slot {
+            // No aceptar otro SYN si no hay recursos para su hijo.
+            if state == tcp::State::Listen {
+                sockets.get_mut::<tcp::Socket>(e.handle).abort();
+            }
+        } else if matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
+            if state == tcp::State::TimeWait {
+                sockets.get_mut::<tcp::Socket>(e.handle).abort();
+            }
+            let _ = listen_start(sockets, e);
         }
     }
 
@@ -366,8 +478,8 @@ pub fn ceder_establecida(
         (s.remote_endpoint(), s.state())
     };
 
-    // El socket de relevo se crea antes de tocar el listener: si no hubiera
-    // sitio, el listener se queda exactamente como estaba.
+    // Trasladar el socket conserva tanto el handshake como los buffers.
+    // El relevo se arma sólo cuando el backlog tiene sitio.
     let relevo = sockets.add(nuevo_socket());
 
     primera_referencia(nuevo);
@@ -389,6 +501,8 @@ pub fn ceder_establecida(
         loop_pair: None,
         loop_side: super::loopback::LoopSide::Client,
         loop_listener: false,
+        pending: VecDeque::new(),
+        half_open: Vec::new(),
     });
 
     if let Some(l) = table.entries[listener_slot].as_mut() {
@@ -398,9 +512,7 @@ pub fn ceder_establecida(
         // rearmar la escucha.
         l.role = TcpRole::Listening;
         l.ultimo_estado = tcp::State::Closed;
-        if listen_start(sockets, l).is_err() {
-            crate::klogln!("tcp: no pude rearmar la escucha en {port}");
-        }
+        // advance_listener rearma el relevo si queda capacidad.
     }
     Ok(nuevo)
 }
@@ -600,21 +712,9 @@ pub fn poll_entry(
                     entry.bind_ip = ip;
                 }
             }
-            if !s.is_open() {
-                let _ = s.listen(endpoint_escucha(entry));
-            } else if s.state() == tcp::State::Established {
-                entry.role = TcpRole::Connected;
-            }
-            // Un listener cuyo socket muere sin que nadie lo aceptara tiene que
-            // volver a escuchar, o el puerto queda mudo para siempre.
-            let estado = sockets.get::<tcp::Socket>(entry.handle).state();
-            if matches!(estado, tcp::State::Closed | tcp::State::TimeWait) {
-                let s = sockets.get_mut::<tcp::Socket>(entry.handle);
-                if !s.is_open() {
-                    let _ = s.listen(endpoint_escucha(entry));
-                }
-            }
-            entry.ultimo_estado = estado;
+            // El listener nunca cambia de rol: el hijo conserva el socket.
+            // advance_listener se ocupa de la cola y del rearme.
+            entry.ultimo_estado = s.state();
         }
         TcpRole::Connecting => {
             if !entry.connect_started {
