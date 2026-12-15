@@ -515,7 +515,9 @@ pub const SYS_TCP_CONNECT: u64 = 29;
 pub const SYS_TCP_LISTEN: u64 = 30;
 pub const TCP_BACKLOG_DEFAULT: u64 = 8;
 pub const TCP_BACKLOG_MAX: u64 = 128;
+/// Third argument: TCP_ACCEPT_NONBLOCK requests an immediate result.
 pub const SYS_TCP_ACCEPT: u64 = 31;
+pub const TCP_ACCEPT_NONBLOCK: u64 = 1;
 /// `read(fd, buf, len)` con límite de espera en ms (0 = bloqueante indefinido).
 pub const SYS_READ_TIMEOUT: u64 = 32;
 
