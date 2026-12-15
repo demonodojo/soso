@@ -71,6 +71,33 @@ class ImportTests(unittest.TestCase):
         self.assertEqual((root / "d/new").read_bytes(), b"z")
         self.assertIn("arg=hello world\n", (self.dest / "socker-image.txt").read_text())
 
+    def test_atomic_publication_does_not_replace_racing_directory(self):
+        self.image([tar({"bin/echo": b"native"})])
+        original = oci.publish_no_replace
+
+        def race(stage, dest):
+            dest.mkdir()
+            before = dest.stat().st_ino
+            with self.assertRaises(ValueError):
+                original(stage, dest)
+            self.assertEqual(dest.stat().st_ino, before)
+            raise ValueError("destination already exists")
+
+        with mock.patch.object(oci, "publish_no_replace", side_effect=race):
+            with self.assertRaises(ValueError):
+                oci.convert(self.layout, self.dest)
+        self.assertTrue(self.dest.is_dir())
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertFalse(list(self.base.glob(".oci-*")))
+
+    def test_publication_unavailable_fails_closed(self):
+        self.image([tar({"bin/echo": b"native"})])
+        with mock.patch.object(oci.ctypes, "CDLL", return_value=object()):
+            with self.assertRaises(OSError):
+                oci.convert(self.layout, self.dest)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(list(self.base.glob(".oci-*")))
+
     def test_invalid_config_is_not_published(self):
         defaults = dict(Entrypoint=["/bin/echo"], Cmd=[], Env=[], WorkingDir="/")
         for settings in ([], False, "", dict(defaults, Cmd=""),
