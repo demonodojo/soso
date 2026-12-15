@@ -4725,7 +4725,11 @@ socker compose -f ../compose.yaml -f ../override.yml down
 echo 'name: env12' > ../env-compose.yml
 echo 'x-common: &common' >> ../env-compose.yml
 echo '  image: minima' >> ../env-compose.yml
-echo '  env_file: [base.env, prod.env]' >> ../env-compose.yml
+echo '  env_file:' >> ../env-compose.yml
+echo '    - base.env' >> ../env-compose.yml
+echo '    - path: optional.env' >> ../env-compose.yml
+echo '      required: false' >> ../env-compose.yml
+echo '    - path: prod.env' >> ../env-compose.yml
 echo 'services:' >> ../env-compose.yml
 echo '  app:' >> ../env-compose.yml
 echo '    <<: *common' >> ../env-compose.yml
@@ -4769,7 +4773,7 @@ exit
         "proyecto preferred",
         "proyecto overlay12",
         "app -> overlay12-app",
-        "env_file: no se pudo leer un archivo regular en /tmp/compose-discovery/prod.env",
+        "env_file: archivo requerido inexistente: prod.env",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",

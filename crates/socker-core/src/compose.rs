@@ -294,13 +294,41 @@ fn entrada_puerto(entrada: Elemento) -> Result<String, String> {
     Ok(format!("{host}:{cont}/{protocolo}"))
 }
 
+struct ArchivoEnv {
+    ruta: String,
+    requerido: bool,
+    raw: bool,
+}
+
+fn archivo_env(elemento: Elemento) -> Result<ArchivoEnv, String> {
+    let (mut ruta, mut requerido, mut raw) = (None, true, false);
+    match elemento {
+        Elemento::Texto(s) => ruta = Some(s),
+        Elemento::Mapa(campos) => {
+            for (k, v) in campos {
+                match k.as_str() {
+                    "path" => ruta = Some(v),
+                    "required" => requerido = v.parse().map_err(|_| "env_file.required requiere true o false")?,
+                    "format" if v == "raw" => raw = true,
+                    _ => return Err(format!("env_file: opción no soportada «{k}»")),
+                }
+            }
+        }
+    }
+    let ruta = ruta.ok_or("env_file: falta path")?;
+    if ruta.is_empty() || ruta.contains(['\n', '\r', '\0', '\t']) {
+        return Err("ruta env_file no válida".into());
+    }
+    Ok(ArchivoEnv { ruta, requerido, raw })
+}
+
 fn servicio(
     c: &Campo,
     proyecto: &str,
     volumenes: &[Volumen],
     redes: &[&str],
     variables: &yaml::Variables,
-    leer_env: &mut impl FnMut(&str) -> Result<String, String>,
+    leer_env: &mut impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Servicio, String> {
     nombre_valido(c.clave)?;
     let mut s = Servicio {
@@ -348,10 +376,12 @@ fn servicio(
             }
             "environment" => s.entorno = entorno(&campo)?,
             "env_file" => {
-                archivos_env = if campo.es_lista() { campo.lista()? } else { vec![campo.texto()?] };
-                if archivos_env.iter().any(|ruta| ruta.is_empty() || ruta.contains(['\n', '\r', '\0', '\t'])) {
-                    return Err("ruta env_file no válida".into());
-                }
+                let elementos = if campo.es_lista() {
+                    campo.lista_mixta()?
+                } else {
+                    vec![Elemento::Texto(campo.texto()?)]
+                };
+                archivos_env = elementos.into_iter().map(archivo_env).collect::<Result<Vec<_>, _>>()?;
             }
             "working_dir" => {
                 s.cwd = campo.texto()?;
@@ -464,9 +494,12 @@ fn servicio(
     }
     if !archivos_env.is_empty() {
         let mut valores = Vec::new();
-        for ruta in archivos_env {
-            let texto = leer_env(&ruta)?;
-            yaml::env_file(&texto, variables, &mut valores)?;
+        for archivo in archivos_env {
+            match leer_env(&archivo.ruta)? {
+                Some(texto) => yaml::env_file(&texto, variables, &mut valores, archivo.raw)?,
+                None if !archivo.requerido => (),
+                None => return Err(format!("env_file: archivo requerido inexistente: {}", archivo.ruta)),
+            }
         }
         // Explicit environment wins independently of YAML declaration order.
         for par in &s.entorno {
@@ -586,13 +619,14 @@ pub fn parsear_archivos(
 }
 
 /// Resolve env_file through an explicit caller-supplied reader (no I/O in core).
+/// Only Ok(None) denotes a missing file; permission and I/O errors must be Err.
 pub fn parsear_archivos_con_env_file(
     textos: &[&str],
     directorio: &str,
     proyecto: Option<&str>,
     dotenv: &str,
     entorno: &str,
-    mut leer_env: impl FnMut(&str) -> Result<String, String>,
+    mut leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     match textos {
         [] => Err("falta un archivo Compose".into()),
@@ -629,7 +663,7 @@ fn parsear_impl(
     proyecto: Option<&str>,
     dotenv: &str,
     entorno: &str,
-    leer_env: &mut impl FnMut(&str) -> Result<String, String>,
+    leer_env: &mut impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     let variables = yaml::variables(dotenv, entorno)?;
     let expandido = yaml::expandir_anclas(texto)?;
@@ -728,16 +762,36 @@ mod tests {
         let mut vistos = Vec::new();
         let p = parsear_archivos_con_env_file(&[base, overlay], "demo", None, "GLOBAL=project\n", "PRIVATE=host\n", |ruta| {
             vistos.push(String::from(ruta));
-            Ok(match ruta {
+            Ok(Some(match ruta {
                 "base.env" => "MODE=base\nA=one\nEMPTY=nonempty\nLITERAL='$GLOBAL'\n",
                 "prod.env" => "MODE=prod\nA=two\nB=$A-$GLOBAL\n",
                 "final.env" => "EMPTY=still-nonempty\nC=\"a # b\"\n",
                 _ => return Err("archivo inexistente".into()),
-            }.into())
+            }.into()))
         }).unwrap();
         assert_eq!(vistos, ["base.env", "prod.env", "final.env"]);
         assert_eq!(p.servicios[0].entorno, ["MODE=explicit", "A=two", "EMPTY=", "LITERAL=$GLOBAL", "B=two-project", "C=a # b"]);
         assert!(p.servicios[1].entorno.is_empty());
+    }
+
+    #[test]
+    fn env_file_largo_raw_y_opcional() {
+        let yaml = "services:\n  app:\n    image: minima\n    env_file:\n      - path: absent.env\n        required: false\n      - path: raw.env\n        format: raw\n      - last.env\n";
+        let p = parsear_archivos_con_env_file(&[yaml], "demo", None, "", "SECRET=host\n", |ruta| {
+            match ruta {
+                "absent.env" => Ok(None),
+                "raw.env" => Ok(Some("RAW=\"\x24SECRET\" # kept\nEMPTY=\nSPACES=  keep  \n".into())),
+                "last.env" => Ok(Some("OTHER=normal # ignored\n".into())),
+                _ => Err("unexpected file".into()),
+            }
+        }).unwrap();
+        assert_eq!(p.servicios[0].entorno, ["RAW=\"\x24SECRET\" # kept", "EMPTY=", "SPACES=  keep  ", "OTHER=normal"]);
+        assert!(parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Err("permission denied".into())).is_err());
+        let required = yaml.replace("required: false", "required: true");
+        assert!(parsear_archivos_con_env_file(&[&required], "demo", None, "", "", |_| Ok(None)).is_err());
+        for malformed in [yaml.replace("format: raw", "format: other"), yaml.replace("required: false", "required: maybe"), yaml.replace("path: raw.env", "unknown: raw.env")] {
+            assert!(parsear_archivos_con_env_file(&[&malformed], "demo", None, "", "", |_| Ok(None)).is_err());
+        }
     }
 
     #[test]
@@ -746,7 +800,7 @@ mod tests {
         assert!(parsear(yaml, "demo", None).is_err());
         assert!(parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Err("archivo inexistente".into())).is_err());
         for texto in ["SOCKER=secret", "KEY", "A=${MISSING:?secret}", "A=\"secret", "A=\"secret\\nnewline\""] {
-            let error = parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Ok(texto.into())).err().unwrap();
+            let error = parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Ok(Some(texto.into()))).err().unwrap();
             assert!(!error.contains("secret"), "{error}");
         }
     }
