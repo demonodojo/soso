@@ -1259,6 +1259,23 @@ pub fn current_credentials() -> Credentials {
     with_current(|p| p.credentials)
 }
 
+/// Attenuation is local to the address space, including every native or
+/// Linux thread. No caller-supplied PID or namespace is accepted.
+pub(super) fn drop_current_capabilities(mask: u64) -> Result<u64, i64> {
+    use soso_abi as abi;
+    if !Credentials::valid_mask(mask) { return Err(-abi::EINVAL); }
+    let pid = current_pid();
+    let mut procs = PROCS.lock();
+    let id = procs.iter().find(|p| p.pid == pid)
+        .and_then(|p| p.space.as_ref()).map(|s| s.id()).ok_or(-abi::ESRCH)?;
+    for p in procs.iter_mut() {
+        if p.space.as_ref().is_some_and(|s| s.id() == id) {
+            p.credentials = p.credentials.revoke(mask);
+        }
+    }
+    Ok(0)
+}
+
 pub fn current_contenedor() -> u64 {
     with_current(|p| p.contenedor)
 }
@@ -2243,6 +2260,17 @@ pub fn spawn_console_io_cwd(
         && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
         return Err(-abi::ESRCH);
     }
+    // A concurrent capability drop must not resurrect the loader's snapshot.
+    if contexto != 0 && !procs.iter().any(|p| p.pid == contexto
+        && p.credentials == credentials_padre && !p.kill_pending
+        && !matches!(p.state, State::Zombie(_))) {
+        return Err(-abi::EPERM);
+    }
+    if parent != 0 && (raiz_pedida.is_some() || entrar.is_some())
+        && !procs.iter().any(|p| p.pid == parent
+            && p.credentials.allows(p.contenedor, Capability::ContainerAdmin)) {
+        return Err(-abi::EPERM);
+    }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
@@ -2426,6 +2454,9 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
         let presupuesto = procs.iter().find(|p| p.pid == parent)
             .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);
         let vista = siguiente_vista_en(&procs, contenedor, pid_vista);
+        // Refresh under PROCS so a concurrent drop cannot escape into a new thread.
+        let credentials = procs.iter().find(|p| p.pid == parent)
+            .map(|p| p.credentials).unwrap_or(credentials.confined());
         procs.push(Process {
             credentials,
             pid: tid,
@@ -3055,17 +3086,24 @@ extern "C" fn schedule_inner() -> ! {
                     continue;
                 }
                 if accept {
-                    match crate::net::tcp_accept_wake(slot) {
+                    // A shared descriptor table can change while a thread sleeps.
+                    if !matches!(procs[i].fds.get(result_fd as usize).and_then(|fd| fd.as_ref()), Some(Fd::Tcp { slot: s }) if *s == slot) {
+                        procs[i].ctx.rax = (-soso_abi::EBADF) as u64;
+                        procs[i].state = State::Runnable;
+                        continue;
+                    }
+                    // Do not dequeue a child if it cannot be installed.
+                    if procs[i].fds.len() >= MAX_FDS && procs[i].fds.iter().all(|fd| fd.is_some()) {
+                        procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
+                        procs[i].state = State::Runnable;
+                        continue;
+                    }
+                    match crate::net::tcp_accept_wake(slot, procs[i].pid) {
                         Ok(None) => {
                             procs[i].ctx.rax = result_fd;
                             procs[i].state = State::Runnable;
                         }
                         Ok(Some(server_slot)) => {
-                            // Aceptada desde aquí, `current_pid()` no es quien
-                            // acepta: sin esto el cliente no sabía con quién
-                            // hablaba (`tcp_peer_pid` = EAGAIN) y no podía
-                            // concederle su memoria compartida.
-                            crate::net::tcp_loopback_fijar_servidor(server_slot, procs[i].pid);
                             if let Some(fd) =
                                 syscall::alloc_fd_for_process(&mut procs[i], Fd::Tcp { slot: server_slot })
                             {
@@ -3076,7 +3114,11 @@ extern "C" fn schedule_inner() -> ! {
                                 procs[i].state = State::Runnable;
                             }
                         }
-                        Err(_) => {}
+                        Err(e) if e == -soso_abi::EAGAIN => {}
+                        Err(e) => {
+                            procs[i].ctx.rax = e as u64;
+                            procs[i].state = State::Runnable;
+                        }
                     }
                 } else if connect {
                     if crate::net::tcp_is_connected(slot) {

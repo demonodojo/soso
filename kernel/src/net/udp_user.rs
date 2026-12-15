@@ -15,6 +15,9 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 /// Sockets UDP de userspace en todo el sistema.
 pub const MAX_USER_UDP: usize = 32;
+const MAX_CONTAINER_UDP: usize = 8;
+// UDP is lossy: the local receive queue must bound bytes as well as packets.
+const LOCAL_QUEUE_BYTES: usize = 256 * 1024;
 
 /// Descriptores por slot (`dup`, `try_clone`), fuera del candado de la red
 /// por lo mismo que los de TCP.
@@ -51,6 +54,20 @@ pub struct UserUdp {
     pub contenedor: u64,
     /// Datagramas locales pendientes: (remitente, datos).
     pub cola: VecDeque<(soso_abi::SockAddr, Vec<u8>)>,
+}
+
+impl UserUdp {
+    fn enqueue(&mut self, origen: soso_abi::SockAddr, datos: &[u8]) {
+        if self.cola.len() >= PAQUETES { return; }
+        let used: usize = self.cola.iter().map(|(_, data)| data.len()).sum();
+        if datos.len() > LOCAL_QUEUE_BYTES.saturating_sub(used) { return; }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(datos.len()).is_err() || self.cola.try_reserve(1).is_err() {
+            return;
+        }
+        copy.extend_from_slice(datos);
+        self.cola.push_back((origen, copy));
+    }
 }
 
 pub struct UdpTable {
@@ -102,6 +119,9 @@ impl UdpTable {
         contenedor: u64,
         solo_local: bool,
     ) -> Result<usize, i64> {
+        if contenedor != 0 && self.entries.iter().flatten().filter(|e| e.contenedor == contenedor).count() >= MAX_CONTAINER_UDP {
+            return Err(-soso_abi::EMFILE);
+        }
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(-soso_abi::EMFILE)?;
         // En bucle local el puerto sólo compite dentro del contenedor
         // (socker C3); hacia fuera (0.0.0.0 o la IP de la interfaz) la
@@ -192,18 +212,16 @@ impl UdpTable {
     /// el remitente real para que `recv_from` lo devuelva tal cual.
     pub fn drenar_nat(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>) {
         for e in self.entries.iter_mut().flatten() {
-            if let Some((h, _, ref mut peer)) = e.publicado {
+            if let Some((h, _, _)) = e.publicado {
                 let s = sockets.get_mut::<udp::Socket>(h);
                 while let Ok((datos, meta)) = s.recv() {
-                    *peer = Some(meta.endpoint);
-                    if e.cola.len() < PAQUETES {
-                        let origen = soso_abi::SockAddr {
-                            addr: match meta.endpoint.addr { IpAddress::Ipv4(v4) => v4.octets() },
-                            port: meta.endpoint.port,
-                            _pad: 0,
-                        };
-                        e.cola.push_back((origen, datos.to_vec()));
-                    }
+                    if let Some((_, _, peer)) = e.publicado.as_mut() { *peer = Some(meta.endpoint); }
+                    let origen = soso_abi::SockAddr {
+                        addr: match meta.endpoint.addr { IpAddress::Ipv4(v4) => v4.octets() },
+                        port: meta.endpoint.port,
+                        _pad: 0,
+                    };
+                    e.enqueue(origen, datos);
                 }
             }
             let Some((h, _)) = e.nat else { continue };
@@ -219,7 +237,7 @@ impl UdpTable {
                     port: meta.endpoint.port,
                     _pad: 0,
                 };
-                e.cola.push_back((origen, datos.to_vec()));
+                e.enqueue(origen, datos);
             }
         }
     }
@@ -238,9 +256,7 @@ impl UdpTable {
         }) else {
             return false;
         };
-        if e.cola.len() < PAQUETES {
-            e.cola.push_back((origen, datos.to_vec()));
-        }
+        e.enqueue(origen, datos);
         true
     }
 }

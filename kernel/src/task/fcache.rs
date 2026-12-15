@@ -82,7 +82,8 @@ pub fn largo(ino: u64) -> Option<usize> {
 pub fn leer(ino: u64, pos: usize, dst: &mut [u8]) -> Option<usize> {
     let c = CACHE.lock();
     let e = c.get(&ino)?;
-    let n = dst.len().min(e.data.len().saturating_sub(pos));
+    if pos >= e.data.len() { return Some(0); }
+    let n = dst.len().min(e.data.len() - pos);
     dst[..n].copy_from_slice(&e.data[pos..pos + n]);
     Some(n)
 }
@@ -107,6 +108,7 @@ pub fn escribir(ino: u64, pos: usize, datos: &[u8]) -> Option<usize> {
     let e = c.get_mut(&ino)?;
     let fin = pos.checked_add(datos.len())?;
     if fin > e.data.len() {
+        e.data.try_reserve_exact(fin - e.data.len()).ok()?;
         e.data.resize(fin, 0);
     }
     e.data[pos..fin].copy_from_slice(datos);
@@ -118,6 +120,9 @@ pub fn escribir(ino: u64, pos: usize, datos: &[u8]) -> Option<usize> {
 pub fn truncar(ino: u64, len: usize) -> Option<()> {
     let mut c = CACHE.lock();
     let e = c.get_mut(&ino)?;
+    if len > e.data.len() {
+        e.data.try_reserve_exact(len - e.data.len()).ok()?;
+    }
     e.data.resize(len, 0);
     e.sucio = true;
     Some(())

@@ -119,20 +119,27 @@ pub struct Servicio {
 
 fn build(c: &Campo) -> Result<Build, String> {
     let mut contexto = String::from(".");
-    let mut fichero = String::from("Sockerfile");
+    let mut fichero = String::from("Dockerfile");
+    let mut fichero_explicito = false;
     if c.hijos.is_empty() {
         contexto = c.texto()?;
     } else {
         for campo in c.mapa()? {
             match campo.clave {
                 "context" => contexto = campo.texto()?,
-                "sockerfile" => fichero = campo.texto()?,
+                "dockerfile" | "x-soso-sockerfile" => {
+                    if fichero_explicito {
+                        return Err("build: dockerfile y x-soso-sockerfile son excluyentes".into());
+                    }
+                    fichero_explicito = true;
+                    fichero = campo.texto()?;
+                }
                 _ => return Err(campo.desconocido()),
             }
         }
     }
     if contexto.is_empty() || fichero.split('/').any(|p| matches!(p, "" | "." | "..")) {
-        return Err("build necesita un contexto y un Sockerfile relativo a él".into());
+        return Err("build necesita un contexto y un Dockerfile relativo a él".into());
     }
     Ok(Build { contexto, fichero })
 }
@@ -170,6 +177,50 @@ fn numero(c: &Campo) -> Result<u64, String> {
     })
 }
 
+/// El kernel expresa memoria en MiB y CPU en centésimas de un núcleo.
+/// Rechazar valores no representables: nunca quitar o ampliar un límite.
+fn memoria_mib(s: &str) -> Result<u64, String> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    let cantidad = s[..n].parse::<u64>().map_err(|_| "mem_limit no válido")?;
+    let unidad = s[n..].to_ascii_lowercase();
+    let factor = match unidad.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return Err("unidad de mem_limit no admitida".into()),
+    };
+    let bytes = cantidad.checked_mul(factor).ok_or("mem_limit desbordado")?;
+    if bytes != 0 && (bytes < 6 * 1024 * 1024 || bytes % (1024 * 1024) != 0) {
+        return Err("mem_limit debe ser cero o al menos 6 MiB enteros".into());
+    }
+    Ok(bytes / (1024 * 1024))
+}
+
+fn cpus_pct(s: &str) -> Result<u64, String> {
+    let (entera, decimal) = s.split_once('.').unwrap_or((s, ""));
+    if entera.is_empty() || !entera.bytes().all(|b| b.is_ascii_digit())
+        || !decimal.bytes().all(|b| b.is_ascii_digit())
+        || (s.contains('.') && decimal.is_empty()) {
+        return Err("cpus no válido".into());
+    }
+    let entera = entera.parse::<u64>().map_err(|_| "cpus no válido")?;
+    let decimal = decimal.trim_end_matches('0');
+    if entera > 1 || decimal.len() > 2 {
+        return Err("cpus sólo admite centésimas de un núcleo".into());
+    }
+    let frac = match decimal.len() {
+        0 => 0,
+        1 => decimal.parse::<u64>().map_err(|_| "cpus no válido")? * 10,
+        _ => decimal.parse::<u64>().map_err(|_| "cpus no válido")?,
+    };
+    let pct = entera * 100 + frac;
+    if pct > 100 {
+        return Err("cpus superior a un núcleo no soportado".into());
+    }
+    Ok(pct)
+}
+
 fn servicio(
     c: &Campo,
     proyecto: &str,
@@ -198,12 +249,14 @@ fn servicio(
         cpu_pct: 0,
         disco_mib: 0,
     };
+    let mut memoria_definida = false;
+    let mut cpu_definida = false;
     for campo in c.mapa()? {
         match campo.clave {
             "container_name" => s.contenedor = campo.texto()?,
             "image" => {
                 s.imagen = campo.texto()?;
-                nombre_valido(&s.imagen)?;
+                crate::image_ref::ImageRef::parse(&s.imagen)?;
             }
             "build" => s.build = Some(build(&campo)?),
             "command" => {
@@ -267,6 +320,9 @@ fn servicio(
                     let (clave, ruta) = entrada
                         .split_once(':')
                         .ok_or("volumes requiere NOMBRE:/ruta")?;
+                    // El montaje nombrado nativo es de lectura/escritura.
+                    // Nunca degradar :ro o un bind mount a un volumen RW.
+                    let ruta = ruta.strip_suffix(":rw").unwrap_or(ruta);
                     if ruta.contains(['|', ':']) || ruta.trim() != ruta {
                         return Err(format!("destino de volumen no admitido «{ruta}»"));
                     }
@@ -293,9 +349,30 @@ fn servicio(
                 s.red = Red::parse(&campo.texto()?)
                     .ok_or("network_mode requiere propia o compartida")?
             }
-            "mem_mib" => s.mem_mib = numero(&campo)?,
-            "cpu_pct" => s.cpu_pct = numero(&campo)?,
-            "disco_mib" => s.disco_mib = numero(&campo)?,
+            "mem_limit" | "mem_mib" => {
+                if memoria_definida {
+                    return Err("mem_limit y mem_mib son excluyentes".into());
+                }
+                memoria_definida = true;
+                s.mem_mib = if campo.clave == "mem_limit" {
+                    memoria_mib(&campo.texto()?)?
+                } else {
+                    numero(&campo)?
+                };
+            }
+            "cpus" | "cpu_pct" => {
+                if cpu_definida {
+                    return Err("cpus y cpu_pct son excluyentes".into());
+                }
+                cpu_definida = true;
+                s.cpu_pct = if campo.clave == "cpus" {
+                    cpus_pct(&campo.texto()?)?
+                } else {
+                    numero(&campo)?
+                };
+            }
+            "disco_mib" | "x-soso-disco-mib" => s.disco_mib = numero(&campo)?,
+            k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(campo.desconocido()),
         }
     }
@@ -419,6 +496,7 @@ pub fn parsear_con_entorno(
             "version" => {
                 c.texto()?;
             }
+            k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(c.desconocido()),
         }
     }
@@ -430,20 +508,29 @@ pub fn parsear_con_entorno(
     for v in declaraciones {
         nombre_valido(v.clave)?;
         let mut externo = false;
+        let mut nombre_real = None;
+        let mut driver = None;
         for campo in v.mapa()? {
-            if campo.clave != "external" {
-                return Err(campo.desconocido());
+            match campo.clave {
+                "external" => externo = campo.texto()?.parse()
+                    .map_err(|_| "external requiere true o false")?,
+                "name" => nombre_real = Some(campo.texto()?),
+                "driver" => driver = Some(campo.texto()?),
+                _ => return Err(campo.desconocido()),
             }
-            externo = campo
-                .texto()?
-                .parse()
-                .map_err(|_| "external requiere true o false")?;
         }
-        let real = if externo {
-            v.clave.into()
-        } else {
-            format!("{nombre}-{}", v.clave)
-        };
+        if let Some(d) = driver {
+            if externo || d != "local" {
+                return Err("driver sólo admite local en volúmenes gestionados".into());
+            }
+        }
+        let real = nombre_real.unwrap_or_else(|| {
+            if externo {
+                v.clave.into()
+            } else {
+                format!("{nombre}-{}", v.clave)
+            }
+        });
         nombre_valido(&real)?;
         if volumenes.iter().any(|v: &Volumen| v.nombre == real) {
             return Err(format!("volumen duplicado «{real}»"));
@@ -473,6 +560,127 @@ pub fn parsear_con_entorno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_referencias_oci() {
+        for imagen in ["nginx:alpine", "docker.io/library/postgres:17",
+                       "ghcr.io/team/app:v2", "localhost:5000/app:RC_1"] {
+            let yaml = format!("services:\n  app:\n    image: {imagen}\n");
+            let p = parsear(&yaml, "demo", None).unwrap();
+            assert_eq!(p.servicios[0].imagen, imagen);
+        }
+        let digest = format!("alpine@sha256:{}", "a".repeat(64));
+        let yaml = format!("services:\n  app:\n    image: {digest}\n");
+        assert_eq!(parsear(&yaml, "demo", None).unwrap().servicios[0].imagen, digest);
+        for imagen in ["../alpine", "/bin", "foo:bad:tag", "host:0/repo", "foo@sha256:123"] {
+            let yaml = format!("services:\n  app:\n    image: {imagen}\n");
+            assert!(parsear(&yaml, "demo", None).is_err(), "{imagen}");
+        }
+    }
+
+    #[test]
+    fn volumen_compose_nombre_externo_y_rw() {
+        let yaml = r#"services:
+  app:
+    image: minima
+    volumes:
+      - datos:/datos:rw
+      - compartido:/externo
+volumes:
+  datos:
+    name: volumen-datos
+    driver: local
+  compartido:
+    external: true
+    name: volumen-existente
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!(p.volumenes[0].nombre, "volumen-datos");
+        assert!(!p.volumenes[0].externo);
+        assert_eq!(p.volumenes[1].nombre, "volumen-existente");
+        assert!(p.volumenes[1].externo);
+        assert_eq!(p.servicios[0].volumenes[0].0, "volumen-datos");
+        for (de, a) in [
+            (":rw", ":ro"), ("datos:/datos", "./datos:/datos"),
+            ("driver: local", "driver: nfs"),
+            ("name: volumen-existente", "name: ../otro"),
+            ("name: volumen-existente", "name: volumen-datos"),
+            ("external: true", "external: true\n    driver: local"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
+        }
+    }
+
+    #[test]
+    fn limites_estandar_compose_sin_redondeos() {
+        let yaml = "services:\n  app:\n    image: minima\n    mem_limit: 256m\n    cpus: '0.50'\n";
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!((p.servicios[0].mem_mib, p.servicios[0].cpu_pct), (256, 50));
+        for (de, a) in [
+            ("256m", "7"), ("256m", "9999999999999999999g"),
+            ("'0.50'", "0.001"), ("'0.50'", "1.01"),
+            ("'0.50'", "-0.5"), ("'0.50'", "1e-2"),
+        ] {
+            assert!(parsear(&yaml.replace(de, a), "demo", None).is_err(), "{a}");
+        }
+        assert!(parsear(&format!("{yaml}    mem_mib: 0\n"), "demo", None).is_err());
+        assert!(parsear(&format!("{yaml}    cpu_pct: 0\n"), "demo", None).is_err());
+        assert_eq!(memoria_mib("1g"), Ok(1024));
+        assert_eq!(cpus_pct("1.000"), Ok(100));
+        assert_eq!(cpus_pct("0.01"), Ok(1));
+    }
+
+    #[test]
+    fn yaml_listas_sin_sangria_y_recursos_null() {
+        let yaml = r#"services:
+  app:
+    image: minima
+    ports:
+    - "8080:80"
+    - "5353:53/udp"
+    environment:
+    - MODE=prod
+    volumes:
+    - datos:/datos
+    networks:
+    - privada
+networks:
+  privada: null
+volumes:
+  datos: ~
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        let s = &p.servicios[0];
+        assert_eq!(s.tcp, [(8080, 80)]);
+        assert_eq!(s.udp, [(5353, 53)]);
+        assert_eq!(s.entorno, ["MODE=prod"]);
+        assert_eq!(s.redes, ["demo:privada"]);
+        assert_eq!(s.volumenes, [(String::from("demo-datos"), String::from("/datos"))]);
+        assert!(parsear(&yaml.replace("privada: null", "privada: false"), "demo", None).is_err());
+        assert!(parsear(&yaml.replace("    - MODE=prod", "    - privileged: true"), "demo", None).is_err());
+    }
+
+    #[test]
+    fn docker_compose_build_y_extensiones() {
+        let yaml = r#"x-documentation: portable
+services:
+  app:
+    build: .
+    x-note: example
+    x-soso-disco-mib: 32
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Worker.Dockerfile
+"#;
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!(p.servicios[0].build.as_ref().unwrap().fichero, "Dockerfile");
+        assert_eq!(p.servicios[0].disco_mib, 32);
+        assert_eq!(p.servicios[1].build.as_ref().unwrap().fichero, "Worker.Dockerfile");
+        assert!(parsear(&yaml.replace("x-note: example", "privileged: true"), "demo", None).is_err());
+        assert!(parsear(&yaml.replace("x-note: example", "x-soso-unknown: true"), "demo", None).is_err());
+        assert!(parsear(&yaml.replace("Worker.Dockerfile", "../Dockerfile"), "demo", None).is_err());
+    }
 
     #[test]
     fn orden_salud_red_y_proyecto() {

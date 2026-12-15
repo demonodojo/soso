@@ -314,6 +314,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_READLINK
         | abi::SYS_LSTAT
         | abi::SYS_LINK
+        | abi::SYS_CAP_DROP
         | abi::SYS_VERSION
         | abi::SYS_RENAME
         | abi::SYS_TRUNCATE
@@ -525,8 +526,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         ) as u64),
         abi::SYS_UPTIME_MS => Ok(crate::arch::pit::uptime_ms()),
         abi::SYS_TCP_CONNECT => sys_tcp_connect(f, a1, a2),
-        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1),
-        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2),
+        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1, a2),
+        abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2, a3),
         abi::SYS_READ_TIMEOUT => sys_read_timeout(f, a1, a2, a3, a4),
         abi::SYS_MEMINFO => sys_meminfo(a1),
         abi::SYS_IOSTAT => sys_iostat(a1),
@@ -624,6 +625,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FS_RESIZE => sys_fs_resize(a1, a2, a3),
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
         abi::SYS_LOG_READ => sys_log_read(a1, a2, a3),
+        abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
@@ -740,6 +742,15 @@ fn user_range_ok(ptr: u64, len: u64, need_write: bool) -> bool {
 /// Techo de un búfer de syscall normal (`read`, `write`, `send`…). Es una guarda
 /// de cordura contra longitudes disparatadas, no un límite del hardware.
 const MAX_SYSCALL_BUF: u64 = 16 * 1024 * 1024;
+// Random-access buffers live in the kernel heap, outside user-page quotas.
+// Host retains the existing 256 MiB compiler workload ceiling.
+fn file_buffer_limit() -> usize {
+    if super::current_contenedor() == 0 { 256 * 1024 * 1024 } else { 32 * 1024 * 1024 }
+}
+fn check_file_buffer(end: u64, limit: usize) -> Result<usize, i64> {
+    if end > limit as u64 { return Err(-abi::ENOMEM); }
+    Ok(end as usize)
+}
 
 /// Techo de las syscalls de transferencia masiva (`gpu_map`, `gpu_read`), donde
 /// el tamaño de verdad lo pone el búfer del dispositivo y se comprueba aparte.
@@ -1658,6 +1669,7 @@ fn sys_write_plazo(
     // tomado PROCS): la foto de la cuota no debe cogerse desde dentro.
     let console = super::with_current(|p| p.console);
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::Virtual{kind,acc,..} if *kind<=2 && *acc!=0=>Ok(len),
         Fd::Tty => {
@@ -1671,7 +1683,9 @@ fn sys_write_plazo(
             // metadata». 256 MiB cubre rlibs y rmetas; los modelos de
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
-            if *pos + data.len() > THRESH {
+            let end = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            if buffer_limit < THRESH { check_file_buffer(end as u64, buffer_limit)?; }
+            if end > THRESH {
                 if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
@@ -1683,7 +1697,7 @@ fn sys_write_plazo(
             // hoy en disco; el volcado con corte parcial cubre el caso en
             // que entre tanto otro fichero del contenedor haya crecido.
             {
-                let fin = (*pos + data.len()) as u64;
+                let fin = end as u64;
                 let previo = with_vfs(|| crate::vfs::stat_inode(*inode))
                     .map(|st| st.size.get())
                     .unwrap_or(0);
@@ -1717,6 +1731,9 @@ fn sys_write_plazo(
                 comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             }
             *pos += data.len();
+            let end = buf.len().checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            check_file_buffer(end as u64, buffer_limit)?;
+            buf.try_reserve(data.len()).map_err(|_| -abi::ENOMEM)?;
             buf.extend_from_slice(&data);
             while buf.len() >= STREAM_FLUSH {
                 let chunk: Vec<u8> = buf.drain(..STREAM_FLUSH).collect();
@@ -2066,7 +2083,7 @@ fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
         let mut reservado = None;
         if flags & abi::O_CREAT != 0 && flags & abi::O_EXCL != 0 && !exists {
             let mtime = crate::time::wall_secs();
-            let ino = with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?;
+            let ino = with_vfs(|| crate::vfs::create_file_exclusive(dir, &name, &[], mtime))?;
             reservado = Some(ino);
         }
         if exists {
@@ -2311,7 +2328,7 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
             abi::SEEK_END => len as i64,
             _ => return Err(-abi::EINVAL),
         };
-        let nuevo = base + off;
+        let nuevo = base.checked_add(off).ok_or(-abi::EINVAL)?;
         if nuevo < 0 {
             return Err(-abi::EINVAL);
         }
@@ -2868,7 +2885,7 @@ fn sys_pipe() -> Result<u64, i64> {
         let available = p.fds.iter().filter(|s| s.is_none()).count()
             + MAX_FDS.saturating_sub(p.fds.len());
         if available < 2 { return Err(-abi::EMFILE); }
-        let id = pipe::alloc_pipe();
+        let id = pipe::alloc_pipe(p.contenedor)?;
         pipe::add_reader(id);
         pipe::add_writer(id);
         let read_fd = alloc_fd(p, Fd::PipeRead(id))?;
@@ -3306,6 +3323,15 @@ fn sys_gpu_info(out: u64) -> Result<u64, i64> {
 
 fn sys_ping(addr_be: u64, timeout_ms: u64) -> Result<u64, i64> {
     let addr = (addr_be as u32).to_be_bytes();
+    // The ICMP implementation uses the host interface directly and holds
+    // NET while polling. It has no container routing or rate accounting.
+    // Keep self/loopback diagnostics without granting that global primitive.
+    let (container, own) = super::with_current(|p| (p.contenedor, p.ip_contenedor));
+    if container != 0 {
+        if addr == [0; 4] || addr == [255; 4] { return Err(-abi::EINVAL); }
+        if addr[0] == 127 || (own != [0; 4] && addr == own) { return Ok(0); }
+        return Err(-abi::EPERM);
+    }
     crate::net::ping(addr, timeout_ms)
 }
 
@@ -4095,12 +4121,13 @@ fn sys_futex(
     }
 }
 
-fn sys_tcp_listen(port: u64) -> Result<u64, i64> {
+fn sys_tcp_listen(port: u64, backlog: u64) -> Result<u64, i64> {
     // `port == 0` elige un efímero (`net::tcp_listen`).
     if port > u16::MAX as u64 {
         return Err(-abi::EINVAL);
     }
-    let slot = crate::net::tcp_listen(port as u16)?;
+    let backlog = if backlog == 0 { abi::TCP_BACKLOG_DEFAULT } else { backlog.min(abi::TCP_BACKLOG_MAX) };
+    let slot = crate::net::tcp_listen(port as u16, backlog as usize)?;
     super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))
 }
 
@@ -4268,14 +4295,18 @@ fn sys_tcp_connect(f: &mut SyscallFrame, addr_ptr: u64, timeout_ms: u64) -> Resu
     );
 }
 
-fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Result<u64, i64> {
+fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64, flags: u64) -> Result<u64, i64> {
+    if flags & !abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EINVAL); }
     let listener_slot = with_fd(listener_fd, |fd| {
         Ok(match fd {
             Fd::Tcp { slot } => *slot,
             _ => return Err(-abi::EBADF),
         })
     })?;
-    match crate::net::tcp_accept_wake(listener_slot) {
+    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
+        return Err(-abi::EMFILE);
+    }
+    match crate::net::tcp_accept_wake(listener_slot, super::current_pid()) {
         Ok(None) => return Ok(listener_fd),
         Ok(Some(server_slot)) => {
             return super::with_current(|p| alloc_fd(p, Fd::Tcp { slot: server_slot })).inspect_err(|_| crate::net::tcp_close(server_slot));
@@ -4283,6 +4314,7 @@ fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64) -> Re
         Err(e) if e == -abi::EAGAIN => {}
         Err(e) => return Err(e),
     }
+    if flags & abi::TCP_ACCEPT_NONBLOCK != 0 { return Err(-abi::EAGAIN); }
     super::block_current(
         ctx_from_frame(f),
         State::WaitingSocket {
@@ -5289,6 +5321,7 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
         });
     }
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } | Fd::File { inode, .. } => {
             // Cuota C4: alargar con ftruncate publica ceros al volcar, así
@@ -5299,7 +5332,8 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
                 .map(|st| st.size.get())
                 .unwrap_or(0);
             comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
-            super::fcache::truncar(*inode, len as usize).ok_or(-abi::EIO)?;
+            let len = check_file_buffer(len, buffer_limit)?;
+            super::fcache::truncar(*inode, len).ok_or(-abi::EIO)?;
             Ok(0)
         }
         // Bajo `/var` los ficheros nuevos se escriben en streaming: lo que aún
@@ -5312,7 +5346,9 @@ fn sys_ftruncate(fd: u64, len: u64) -> Result<u64, i64> {
                 .map(|st| st.size.get())
                 .unwrap_or(0);
             comprobar_cabe_disco(&cuota, len.saturating_sub(previo))?;
-            buf.resize(len as usize, 0);
+            let len = check_file_buffer(len, buffer_limit)?;
+            if len > buf.len() { buf.try_reserve_exact(len - buf.len()).map_err(|_| -abi::ENOMEM)?; }
+            buf.resize(len, 0);
             Ok(0)
         }
         _ => Err(-abi::EBADF),
@@ -5523,6 +5559,9 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
     }
     let data = user_slice(buf, len)?;
     let cuota = cuota_actual();
+    let buffer_limit = file_buffer_limit();
+    let end = offset.checked_add(len).ok_or(-abi::EINVAL)?;
+    check_file_buffer(end, buffer_limit)?;
     with_fd(fd, |f| match f {
         Fd::WriteBuf { inode, .. } => {
             // Cuota C4: igual que el `write` secuencial (ver `sys_write`).
@@ -5539,6 +5578,7 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
                 .checked_add(len)
                 .ok_or(-abi::EINVAL)? as usize;
             if end > out.len() {
+                out.try_reserve_exact(end - out.len()).map_err(|_| -abi::ENOMEM)?;
                 out.resize(end, 0);
             }
             out[offset as usize..end].copy_from_slice(&data);

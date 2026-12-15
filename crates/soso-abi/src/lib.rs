@@ -200,6 +200,28 @@ pub const SYS_SYMLINK: u64 = 126;
 pub const SYS_READLINK: u64 = 127;
 pub const SYS_LSTAT: u64 = 128;
 pub const SYS_LINK: u64 = 129;
+/// Irreversibly remove capability bits from the calling process and all
+/// tasks sharing its address space. Already admitted syscalls may finish.
+pub const SYS_CAP_DROP: u64 = 130;
+pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
+pub const CAP_GPU: u64 = 1 << 1;
+pub const CAP_AUDIO: u64 = 1 << 2;
+pub const CAP_DISPLAY_INPUT: u64 = 1 << 3;
+pub const CAP_WIFI: u64 = 1 << 4;
+pub const CAP_DISK_READ: u64 = 1 << 5;
+pub const CAP_DISK_WRITE: u64 = 1 << 6;
+pub const CAP_SYSTEM_UPDATE: u64 = 1 << 7;
+pub const CAP_SHUTDOWN: u64 = 1 << 8;
+pub const CAP_MODEL_STORE: u64 = 1 << 9;
+pub const CAP_NET_ADMIN: u64 = 1 << 10;
+pub const CAP_LOG_READ: u64 = 1 << 11;
+pub const CAP_LOG_WRITE: u64 = 1 << 12;
+pub const CAP_TELEMETRY: u64 = 1 << 13;
+pub const CAP_USER_ADMIN: u64 = 1 << 14;
+pub const CAP_PROCESS_ADMIN: u64 = 1 << 15;
+pub const CAP_FS_MOUNT: u64 = 1 << 16;
+pub const CAP_SECURITY_ADMIN: u64 = 1 << 17;
+pub const CAP_ALL: u64 = (1 << 18) - 1;
 
 /// Entrada/salida de [`SYS_UDP_RECV_FROM`].
 #[derive(Clone, Copy, Default)]
@@ -510,8 +532,14 @@ pub const SYS_UPTIME_MS: u64 = 28;
 pub const SYS_TCP_CONNECT: u64 = 29;
 /// `listen(port)`: con `port == 0` el kernel elige un puerto efímero libre
 /// (consúltalo con [`SYS_TCP_ADDRS`]); un kernel anterior devuelve `-EINVAL`.
+/// Second argument: requested backlog; zero preserves the historical default.
+/// Values above TCP_BACKLOG_MAX are clamped; global resource limits still apply.
 pub const SYS_TCP_LISTEN: u64 = 30;
+pub const TCP_BACKLOG_DEFAULT: u64 = 8;
+pub const TCP_BACKLOG_MAX: u64 = 128;
+/// Third argument: TCP_ACCEPT_NONBLOCK requests an immediate result.
 pub const SYS_TCP_ACCEPT: u64 = 31;
+pub const TCP_ACCEPT_NONBLOCK: u64 = 1;
 /// `read(fd, buf, len)` con límite de espera en ms (0 = bloqueante indefinido).
 pub const SYS_READ_TIMEOUT: u64 = 32;
 
