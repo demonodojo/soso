@@ -42,6 +42,9 @@ fn main(args: &[String]) -> u8 {
     if cmd == "tcp-backlog-server" {
         return tcp_backlog_server();
     }
+    if cmd == "tcp-lock-regression" {
+        return tcp_lock_regression();
+    }
     // Modos de hijo (el propio init se re-spawnea para las pruebas).
     if cmd == "hijo" {
         println!("hijo: hola, me voy con código 7");
@@ -177,6 +180,65 @@ fn tcp_backlog_server() -> u8 {
     }
     let _ = sys::close(listener as u64);
     println!("NET5_EXTERNAL_OK");
+    0
+}
+
+/// Invoked by the QEMU sys shard only: .254 has no peer in its user network.
+/// Repeated timeouts exercise the scheduler's deferred NET cleanup while
+/// the SSH server continues to poll. A failed connect must not leak its FD.
+fn tcp_lock_regression() -> u8 {
+    let Ok((baseline, other)) = sys::pipe() else { return 1; };
+    let _ = sys::close(baseline);
+    let _ = sys::close(other);
+    let unreachable = sys::sock_addr(10, 0, 2, 254, 17427);
+    let mut timeouts = 0;
+    for round in 0..32 {
+        let rc = sys::tcp_connect(&unreachable, 20);
+        check!(rc == -abi::EAGAIN || rc == -abi::ECONNREFUSED,
+            "TCP failed connect round {round} (rc={rc})");
+        if rc == -abi::EAGAIN {
+            timeouts += 1;
+        }
+        let Ok((r, w)) = sys::pipe() else { return 1; };
+        check!(r == baseline, "failed connect releases descriptor round {round}");
+        let _ = sys::close(r);
+        let _ = sys::close(w);
+    }
+    check!(timeouts > 0, "TCP scheduler timeout path exercised");
+    // The signal path also owns PROCS. Use a fresh unreachable address
+    // to exercise interruption rather than a previously failed connection.
+    let interrupted = sys::sock_addr(10, 0, 2, 253, 17427);
+    check!(senal::capturar(abi::SIGALRM).is_ok(), "TCP capture SIGALRM");
+    let _ = senal::alarma(100);
+    let rc = sys::tcp_connect(&interrupted, 5000);
+    let _ = senal::alarma(0);
+    check!(rc == -abi::EINTR && senal::tomar(abi::SIGALRM),
+        "TCP connect interrupted by signal (rc={rc})");
+    let _ = senal::por_defecto(abi::SIGALRM);
+    let Ok((r, w)) = sys::pipe() else { return 1; };
+    check!(r == baseline, "interrupted connect releases descriptor");
+    let _ = sys::close(r);
+    let _ = sys::close(w);
+    // dup2 must close the overwritten listener outside PROCS. Reuse its
+    // port immediately, and verify that the replacement is a live pipe.
+    for round in 0..32 {
+        let listener = sys::tcp_listen(17427);
+        check!(listener >= 0, "TCP dup2 listen round {round} (rc={listener})");
+        let Ok((r, w)) = sys::pipe() else { return 1; };
+        check!(sys::dup2(r, listener as u64) == listener,
+            "TCP dup2 replaces listener round {round}");
+        let _ = sys::close(r);
+        let mut byte = [0u8; 1];
+        check!(sys::write(w, b"x") == 1
+            && sys::read_timeout(listener as u64, &mut byte, 1000) == 1
+            && byte == *b"x", "TCP dup2 replacement usable round {round}");
+        let _ = sys::close(listener as u64);
+        let _ = sys::close(w);
+        let again = sys::tcp_listen(17427);
+        check!(again >= 0, "TCP dup2 releases port round {round} (rc={again})");
+        let _ = sys::close(again as u64);
+    }
+    println!("TCP_LOCK_REGRESSION_OK");
     0
 }
 
@@ -2684,31 +2746,47 @@ fn suite() -> u8 {
             let trozo = [0x5au8; 4096];
             let t0 = sys::uptime_ms();
             let mut total = 0usize;
-            let mut rc = 0i64;
-            while total < 1 << 20 {
-                rc = write_timeout(server2 as u64, &trozo, 0);
-                if rc <= 0 {
-                    break;
+            let mut saturated = false;
+            while total < 1 << 20 && sys::uptime_ms() - t0 < 5_000 {
+                let t = sys::uptime_ms();
+                let mut rc = write_timeout(server2 as u64, &trozo, 0);
+                check!(sys::uptime_ms() - t < 5_000, "write_timeout(0) no bloquea");
+                if rc == -abi::EAGAIN {
+                    // En SMP try_lock de red puede fallar incluso con el
+                    // buffer vacío. Confirma la saturación con un plazo real;
+                    // si se consigue escribir, todavía queda espacio.
+                    let t1 = sys::uptime_ms();
+                    rc = write_timeout(server2 as u64, &trozo, 200);
+                    let espera = sys::uptime_ms() - t1;
+                    if rc == -abi::EAGAIN {
+                        check!(total > 0 && (150..5_000).contains(&espera),
+                            "write_timeout(200) espera su plazo y da EAGAIN (rc={rc}, {espera} ms, {total} bytes)");
+                        saturated = true;
+                        break;
+                    }
                 }
+                check!(rc > 0 && rc as usize <= trozo.len(), "llenar socket (rc={rc})");
                 total += rc as usize;
             }
-            check!(
-                rc == -(abi::EAGAIN as i64) && total > 0,
-                "write_timeout(0) con el socket lleno da EAGAIN (rc={rc}, {total} bytes)"
-            );
+            check!(saturated, "saturación TCP confirmada dentro del límite ({total} bytes)");
             let t1 = sys::uptime_ms();
-            let rc = write_timeout(server2 as u64, &trozo, 200);
-            let espera = sys::uptime_ms() - t1;
-            check!(
-                rc == -(abi::EAGAIN as i64) && (150..5_000).contains(&espera),
-                "write_timeout(200) espera su plazo y da EAGAIN (rc={rc}, {espera} ms)"
-            );
+            let rc = write_timeout(server2 as u64, &trozo, 0);
+            check!(rc == -abi::EAGAIN && sys::uptime_ms() - t1 < 5_000,
+                "write_timeout(0) con el socket lleno da EAGAIN (rc={rc}, {total} bytes)");
             check!(t1 - t0 < 5_000, "llenar el socket sin bloquear ({} ms)", t1 - t0);
-            // Al leer el otro extremo vuelve a caber.
+            // Al leer el otro extremo vuelve a caber. La contención de
+            // try_lock también puede provocar un EAGAIN transitorio aquí.
             let mut basura = [0u8; 4096];
             let n = sys::read_timeout(client2 as u64, &mut basura, 1_000);
             check!(n > 0, "leer del par lleno (n={n})");
-            let rc = write_timeout(server2 as u64, &trozo[..16], 0);
+            let t2 = sys::uptime_ms();
+            let rc = loop {
+                let rc = write_timeout(server2 as u64, &trozo[..16], 0);
+                if rc != -abi::EAGAIN || sys::uptime_ms() - t2 >= 1_000 {
+                    break rc;
+                }
+                let _ = sys::sleep_ms(1);
+            };
             check!(rc == 16, "tras leer, write_timeout vuelve a escribir (rc={rc})");
         }
         let _ = sys::close(client2 as u64);
@@ -2813,8 +2891,21 @@ fn suite() -> u8 {
             check!(sys::esperar(&mut events, 1000) == Ok(1)
                 && events[0] & abi::ESPERAR_LISTO != 0
                 && events[1] & abi::ESPERAR_LISTO == 0, "listener readable, not writable");
-            let s = sys::tcp_try_accept(l);
-            check!(s >= 0, "nonblocking accept queued child");
+            // Readiness is a snapshot, not a reservation of the NET lock.
+            // Another CPU can hold it before try_accept, yielding EAGAIN
+            // even though the pending child has not been consumed.
+            // Retry only EAGAIN, with a bounded deadline; never use blocking
+            // accept here or silently skip a queued child.
+            let started = sys::uptime_ms();
+            let s = loop {
+                let rc = sys::tcp_try_accept(l);
+                if rc != -abi::EAGAIN || sys::uptime_ms() - started >= 1_000 {
+                    break rc;
+                }
+                let _ = sys::sleep_ms(1);
+            };
+            check!(s >= 0, "nonblocking accept queued child (rc={s}, {} ms)",
+                sys::uptime_ms() - started);
             let _ = sys::close(s as u64);
         }
         check!(sys::esperar(&mut events, 0) == Ok(0), "drained listener not ready");

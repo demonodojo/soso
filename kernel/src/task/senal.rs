@@ -284,10 +284,12 @@ pub fn interrumpir_bloqueo(p: &mut Process) {
         | State::WaitingFlock { .. }
         | State::WaitingChild { .. } => true,
         State::WaitingSocket {
-            connect, result_fd, ..
+            connect, result_fd, slot, ..
         } => {
             if connect {
-                super::syscall::close_fd_slot(p, result_fd);
+                // Signal delivery can run under PROCS and even under NET
+                // (SSH). Detach only the pending connect's own descriptor.
+                super::syscall::defer_close_tcp_fd(p, result_fd, slot);
             }
             true
         }
