@@ -2553,7 +2553,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             cliente_ssh(c, "scp GNU DSO", Duration::from_secs(60))?;
         }
         let mut out = ssh_guion(key, ssh_port,
-            "mkdir /lib\ncp /tmp/libpie-test.so /lib/libpie-test.so\n/tmp/pie-dlopen && echo DL_RUNTIME_PASS\n/tmp/pie-linked && echo DSO_LINK_PASS\n/tmp/pie-missing || echo DSO_MISSING_REJECT\nsocker rm --forzar pie-dso\nsocker crear --base vacia pie-dso\nmkdir /var/contenedores/pie-dso/rootfs/lib\ncp /tmp/pie-linked /var/contenedores/pie-dso/rootfs/bin/pie-linked\nsocker run pie-dso -- /bin/pie-linked || echo DSO_ISOLATED\ncp /tmp/libpie-test.so /var/contenedores/pie-dso/rootfs/lib/libpie-test.so\nsocker run pie-dso -- /bin/pie-linked && echo DSO_CONTAINER_PASS\nsocker rm --forzar pie-dso\ncp /tmp/libpie-gnu.so /lib/libpie-test.so
+            "mkdir /lib\ncp /tmp/libpie-test.so /lib/libpie-test.so\n/tmp/pie-dlopen && echo DL_RUNTIME_PASS\n/tmp/pie-linked && echo DSO_LINK_PASS\n/tmp/pie-missing || echo DSO_MISSING_REJECT\nsocker rm --forzar pie-dso\nsocker create --name pie-dso scratch /bin/pie-linked\nmkdir /var/contenedores/pie-dso/rootfs/lib\ncp /tmp/pie-linked /var/contenedores/pie-dso/rootfs/bin/pie-linked\nsocker start -a pie-dso || echo DSO_ISOLATED\ncp /tmp/libpie-test.so /var/contenedores/pie-dso/rootfs/lib/libpie-test.so\nsocker start -a pie-dso && echo DSO_CONTAINER_PASS\nsocker rm --forzar pie-dso\ncp /tmp/libpie-gnu.so /lib/libpie-test.so
 /tmp/pie-linked && echo DSO_GNU_PASS
 cp /tmp/libpie-bad-gnu.so /lib/libpie-test.so
 /tmp/pie-linked || echo DSO_GNU_REJECT
@@ -2576,13 +2576,13 @@ cp /tmp/ld-soso-test.so /lib/ld-soso-test.so
 /tmp/pie-interp-linux || echo INTERP_FOREIGN
 /tmp/pie-interp-duplicate || echo INTERP_DUPLICATE
 socker rm --forzar pie-interp
-socker crear --base vacia pie-interp
+socker create --name pie-interp scratch /bin/pie-interp
 mkdir /var/contenedores/pie-interp/rootfs/bin
 mkdir /var/contenedores/pie-interp/rootfs/lib
 cp /tmp/pie-interp /var/contenedores/pie-interp/rootfs/bin/pie-interp
-socker run pie-interp -- /bin/pie-interp || echo INTERP_ISOLATED
+socker start -a pie-interp || echo INTERP_ISOLATED
 cp /tmp/ld-soso-test.so /var/contenedores/pie-interp/rootfs/lib/ld-soso-test.so
-socker run pie-interp -- /bin/pie-interp && echo INTERP_CONTAINER_PASS
+socker start -a pie-interp && echo INTERP_CONTAINER_PASS
 socker rm --forzar pie-interp
 rm /lib/ld-soso-test.so
 /tmp/pie-aslr
@@ -2622,15 +2622,15 @@ rm /lib64/ld-linux-x86-64.so.2
         out.push('\n');
         out.push_str(&ssh_guion(key, ssh_port,
             r#"socker rm --forzar l6-links
-socker crear --base vacia l6-links
+socker create --name l6-links scratch /bin/symlink-test
 mkdir /var/contenedores/l6-links/rootfs/bin
 mkdir /var/contenedores/l6-links/rootfs/tmp
 echo HOST > /tmp/l6-host-only
 echo GUEST > /var/contenedores/l6-links/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink /var/contenedores/l6-links/rootfs/bin/symlink-test
-socker run l6-links -- /bin/symlink-test && echo SYMLINK_CONTAINER_PASS
-cp /tmp/pie-linux-symlink-hardlink /var/contenedores/l6-links/rootfs/bin/hardlink-test
-socker run l6-links -- /bin/hardlink-test && echo HARDLINK_CONTAINER_PASS
+socker start -a l6-links && echo SYMLINK_CONTAINER_PASS
+cp /tmp/pie-linux-symlink-hardlink /var/contenedores/l6-links/rootfs/bin/symlink-test
+socker start -a l6-links && echo HARDLINK_CONTAINER_PASS
 rm -r /var/contenedores/l6-links/rootfs/bin/rm-dirlink/ && echo SYMLINK_RM_OK
 cat /tmp/l6-host-only && echo SYMLINK_RM_HOST_SURVIVES
 socker rm --forzar l6-links && echo SYMLINK_REMOVE_OK
@@ -2672,6 +2672,8 @@ socker run --name l6-oci-broken l6-oci /bin/dangling || echo OCI_DANGLING_REJECT
 socker rm --forzar l6-oci-guest
 socker rm --forzar l6-oci-rel
 socker rm --forzar l6-oci-broken
+rm -r /var/imagenes/l6-oci-hard
+rm -r /tmp/l6-oci-hard
 mkdir /tmp/l6-oci-hard
 mkdir /tmp/l6-oci-hard/rootfs
 mkdir /tmp/l6-oci-hard/rootfs/bin
@@ -2682,6 +2684,8 @@ echo '62696e2f68617264 62696e2f7265616c' >> /tmp/l6-oci-hard/socker-hardlinks.tx
 socker imagen instalar /tmp/l6-oci-hard && echo OCI_HARDLINK_INSTALL_PASS
 socker run --name l6-oci-hard-guest l6-oci-hard /bin/test && echo OCI_HARDLINK_EXEC_PASS
 socker rm --forzar l6-oci-hard-guest
+rm -r /var/imagenes/l6-oci-bad-hard
+rm -r /tmp/l6-oci-bad-hard
 mkdir /tmp/l6-oci-bad-hard
 mkdir /tmp/l6-oci-bad-hard/rootfs
 echo 'SOCKER-HARDLINKS v1' > /tmp/l6-oci-bad-hard/socker-hardlinks.txt
@@ -2703,18 +2707,18 @@ socker rm --forzar l6-reopen
 socker volumen borrar l6-vol
 socker volumen crear l6-vol
 echo VOLUME > /var/volumenes/l6-vol/datos/marker
-socker crear --base vacia --volumen l6-vol:/datos l6-volume
+socker create --name l6-volume -v l6-vol:/datos scratch /bin/test
 mkdir /var/contenedores/l6-volume/rootfs/bin
 mkdir /var/contenedores/l6-volume/rootfs/tmp
 echo GUEST > /var/contenedores/l6-volume/rootfs/tmp/l6-guest
 cp /tmp/pie-linux-symlink-volume /var/contenedores/l6-volume/rootfs/bin/test
-socker run l6-volume -- /bin/test && echo SYMLINK_VOLUME_PASS
+socker start -a l6-volume && echo SYMLINK_VOLUME_PASS
 socker rm --forzar l6-volume
-socker crear --base vacia --volumen l6-vol:/nuevo l6-reopen
+socker create --name l6-reopen -v l6-vol:/nuevo scratch /bin/test
 mkdir /var/contenedores/l6-reopen/rootfs/bin
 mkdir /var/contenedores/l6-reopen/rootfs/tmp
 cp /tmp/pie-linux-symlink-volume-reopen /var/contenedores/l6-reopen/rootfs/bin/test
-socker run l6-reopen -- /bin/test && echo SYMLINK_VOLUME_REOPEN_PASS
+socker start -a l6-reopen && echo SYMLINK_VOLUME_REOPEN_PASS
 socker rm --forzar l6-reopen
 socker volumen borrar l6-vol
 rm /tmp/l6-host-only
@@ -3581,6 +3585,7 @@ mkdir /tmp/cli2-image/bin
 cp /bin/echo /tmp/cli2-image/bin/echo
 socker imagen instalar /tmp/cli2-image && echo CLI2_INSTALL
 socker run --name=cli2-demo cli2-image /bin/echo CLI2_RUN
+socker start -a cli2-demo
 socker run cli2-image /bin/echo CLI2_AUTO_ONE
 socker run cli2-image /bin/echo CLI2_AUTO_TWO
 socker run cli2-demo /bin/echo CLI2_UNEXPECTED || echo CLI2_NO_LEGACY
@@ -3604,6 +3609,9 @@ exit
             return Err(format!("socker run: falta {marker}; {texto:?}"));
         }
     }
+    if lines.iter().filter(|&&l| l == "CLI2_RUN").count() != 2 {
+        return Err(format!("socker start: run no conserva el comando; {texto:?}"));
+    }
     let begin = lines.iter().position(|&l| l == "CLI2_LIST_BEGIN");
     let end = lines.iter().position(|&l| l == "CLI2_LIST_END");
     match (begin, end) {
@@ -3624,7 +3632,7 @@ exit
 
 fn ssh_socker_docker_ps(key: &Path, ssh_port: u16) -> Result<(), String> {
     let texto = ssh_guion(key, ssh_port, r#"socker rm --forzar cli3-stopped
-socker create cli3-stopped && echo CLI3_CREATE
+socker create --name cli3-stopped soso-minimal /bin/echo CLI3_START && echo CLI3_CREATE
 echo CLI3_ACTIVE_BEGIN
 socker ps -q
 echo CLI3_ACTIVE_END
@@ -3635,15 +3643,21 @@ echo CLI3_GROUP_BEGIN
 socker container ls --all --quiet
 echo CLI3_GROUP_END
 socker top cli3-stopped
+socker start -a cli3-stopped
+socker start -a cli3-stopped
+socker start -a cli3-nonexistent || echo CLI3_MISSING_START
 socker ps --unsupported || echo CLI3_BAD_FLAG
 socker rm cli3-stopped && echo CLI3_CLEAN
 exit
 "#, Duration::from_secs(90))?;
     let lines: Vec<&str> = texto.lines().map(str::trim).collect();
-    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN"] {
+    for marker in ["CLI3_CREATE", "CLI3_BAD_FLAG", "CLI3_CLEAN", "CLI3_MISSING_START"] {
         if !lines.contains(&marker) {
             return Err(format!("socker ps: falta {marker}; {texto:?}"));
         }
+    }
+    if lines.iter().filter(|&&l| l == "CLI3_START").count() != 2 {
+        return Err(format!("socker start: no conserva el comando; {texto:?}"));
     }
     for (begin, end, expected) in [
         ("CLI3_ACTIVE_BEGIN", "CLI3_ACTIVE_END", false),
