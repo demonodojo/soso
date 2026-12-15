@@ -276,7 +276,8 @@ impl Aplicacion<'_> {
                 }
             }
             for (vol, ruta) in &s.volumenes {
-                println!("  {vol}:{ruta}");
+                let modo = if s.volumenes_ro.contains(vol) { ":ro" } else { "" };
+                println!("  {vol}:{ruta}{modo}");
             }
             if !s.depende.is_empty() {
                 println!("  depende de {}", s.depende.join(", "));
@@ -296,6 +297,7 @@ impl Aplicacion<'_> {
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
         let debug = format!("{s:?}");
+        let debug = debug.strip_suffix(", volumenes_ro: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         // Preserve the fingerprint of legacy no/always services; the new
         // policy field is last and other policies must change the fingerprint.
         let debug = match s.politica {
@@ -448,6 +450,7 @@ impl Aplicacion<'_> {
             [0; 4],
             capas,
             s.volumenes.clone(),
+            &s.volumenes_ro,
             s.red,
             s.tcp.clone(),
             s.udp.clone(),
