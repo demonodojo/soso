@@ -1,0 +1,124 @@
+//! Validate desired replica sets before any runtime reconciliation.
+//! Stable first replica preserves existing Socker container names; future
+//! lifecycle reconciliation must discover owned instances, not delete names
+//! merely because they share a prefix.
+use super::Proyecto;
+use alloc::{format, string::String, vec::Vec};
+
+const MAX_REPLICAS: u32 = 64;
+const MAX_INSTANCIAS: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instancia {
+    pub servicio: String,
+    pub contenedor: String,
+    pub replica: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Escala {
+    pub servicio: String,
+    pub replicas: u32,
+}
+
+impl Escala {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (s, n) = spec.split_once('=').ok_or("scale requiere SERVICIO=N")?;
+        crate::nombre_valido(s)?;
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("scale requiere un entero no negativo".into());
+        }
+        let replicas = n.parse::<u32>().map_err(|_| "scale fuera de rango")?;
+        if replicas > MAX_REPLICAS {
+            return Err("scale supera el límite de réplicas".into());
+        }
+        Ok(Self { servicio: s.into(), replicas })
+    }
+}
+
+/// CLI overrides declared counts; callers must retain the effective count
+/// until the actual instances are reconciled. This is a pure planner, not a
+/// promise that DNS, health dependencies or deletion are implemented.
+pub fn planificar(proyecto: &Proyecto, declaradas: &[Escala], cli: &[Escala]) -> Result<Vec<Instancia>, String> {
+    for conjunto in [declaradas, cli] {
+        let mut vistos = Vec::new();
+        for e in conjunto {
+            if e.replicas > MAX_REPLICAS || vistos.contains(&e.servicio.as_str())
+                || !proyecto.servicios.iter().any(|s| s.nombre == e.servicio) {
+                return Err("scale: servicio desconocido, repetido o límite excedido".into());
+            }
+            vistos.push(e.servicio.as_str());
+        }
+    }
+    let cuenta = |nombre: &str| cli.iter().chain(declaradas).find(|e| e.servicio == nombre)
+        .map_or(1, |e| e.replicas);
+    let mut instancias = Vec::new();
+    let mut nombres = Vec::new();
+    let mut ips = Vec::new();
+    for s in &proyecto.servicios {
+        let n = cuenta(&s.nombre);
+        if n > 1 {
+            if s.contenedor != format!("{}-{}", proyecto.nombre, s.nombre) {
+                return Err(format!("scale no admite container_name fijo en {}", s.nombre));
+            }
+            if !s.tcp.is_empty() || !s.udp.is_empty() {
+                return Err(format!("scale no admite puertos publicados fijos en {}", s.nombre));
+            }
+        }
+        if n != 0 && s.depende.iter().any(|d| cuenta(d) == 0) {
+            return Err(format!("{} depende de un servicio escalado a cero", s.nombre));
+        }
+        for i in 1..=n {
+            if instancias.len() >= MAX_INSTANCIAS {
+                return Err("demasiadas instancias Compose".into());
+            }
+            let nombre = if i == 1 { s.contenedor.clone() } else { format!("{}-{i}", s.contenedor) };
+            crate::nombre_valido(&nombre)?;
+            if nombres.contains(&nombre) {
+                return Err(format!("scale: nombre de contenedor duplicado {nombre}"));
+            }
+            nombres.push(nombre.clone());
+            if s.red == crate::Red::Propia {
+                let ip = crate::ip_de_red(&nombre);
+                if ips.contains(&ip) {
+                    return Err("scale: colisión de subred de contenedor".into());
+                }
+                ips.push(ip);
+            }
+            instancias.push(Instancia { servicio: s.nombre.clone(), contenedor: nombre, replica: i });
+        }
+    }
+    Ok(instancias)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::parsear;
+
+    #[test]
+    fn scale_precedencia_nombres_estables_y_cero() {
+        let p = parsear("services:\n  worker:\n    image: minima\n  extra:\n    image: minima\n", "demo", None).unwrap();
+        let base = [Escala::parse("worker=2").unwrap()];
+        let cli = [Escala::parse("worker=3").unwrap(), Escala::parse("extra=0").unwrap()];
+        let plan = planificar(&p, &base, &cli).unwrap();
+        assert_eq!(plan.iter().map(|i| i.contenedor.as_str()).collect::<Vec<_>>(), ["demo-worker", "demo-worker-2", "demo-worker-3"]);
+        assert_eq!(plan[2].replica, 3);
+        assert!(planificar(&p, &[], &[Escala::parse("missing=2").unwrap()]).is_err());
+        assert!(planificar(&p, &[], &[base[0].clone(), base[0].clone()]).is_err());
+    }
+
+    #[test]
+    fn scale_rechaza_puertos_nombres_y_dependencias_invalidas() {
+        let e = [Escala::parse("app=2").unwrap()];
+        for campo in ["    container_name: custom\n", "    ports: ['8080:80']\n"] {
+            let p = parsear(&format!("services:\n  app:\n    image: minima\n{campo}"), "demo", None).unwrap();
+            assert!(planificar(&p, &[], &e).is_err());
+        }
+        let p = parsear("services:\n  app:\n    image: minima\n    depends_on: [db]\n  db:\n    image: minima\n", "demo", None).unwrap();
+        assert!(planificar(&p, &[], &[Escala::parse("db=0").unwrap()]).is_err());
+        for v in ["worker=-1", "worker=65", "worker=+1", "worker=1.5", "=2", "worker"] {
+            assert!(Escala::parse(v).is_err());
+        }
+    }
+}
