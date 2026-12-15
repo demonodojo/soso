@@ -224,6 +224,34 @@ pub fn fs_disponible() -> bool {
     }
 }
 
+/// Inspect a path component and, when requested, copy its link target under
+/// the same legacy SosoFS lock. This does not pin ancestors or serialize the
+/// subsequent VFS operation; callers must not treat it as an authorization lease.
+pub fn probe_component(path: &str, follow: bool) -> Result<(u8, Option<String>), SosoFsError> {
+    if crate::task::v12_io::reserved(path) {
+        return Err(SosoFsError::NotFound);
+    }
+    #[cfg(feature = "drv-usb")]
+    let external = crate::drivers::usbfs::es_ruta(path) || is_models_path(path);
+    #[cfg(not(feature = "drv-usb"))]
+    let external = is_models_path(path);
+    if external {
+        let ino = resolve(path)?;
+        let kind = stat_inode(ino)?.file_type;
+        let target = if follow && kind == sosofs::layout::FT_SYMLINK {
+            Some(readlink(ino)?)
+        } else { None };
+        return Ok((kind, target));
+    }
+    let mut fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
+    let ino = fs.resolve(path)?;
+    let kind = fs.stat_inode(ino)?.file_type;
+    let target = if follow && kind == sosofs::layout::FT_SYMLINK {
+        Some(fs.readlink(ino)?)
+    } else { None };
+    Ok((kind, target))
+}
+
 pub fn stat_inode(ino: u64) -> Result<InodeItem, SosoFsError> {
     #[cfg(feature = "drv-usb")]
     if crate::drivers::usbfs::es(ino) {
