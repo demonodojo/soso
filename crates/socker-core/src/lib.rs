@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod compose;
 pub mod image_ref;
+pub mod registry;
 
 use alloc::format;
 use alloc::string::{String, ToString};
