@@ -377,6 +377,9 @@ impl Report {
                     }
                 }
                 Err(e) => {
+                    if let Ok(Some(status)) = qemu.try_wait() {
+                        println!("      [{sid}] QEMU terminó antes del diagnóstico: {status}");
+                    }
                     diagnostico_de_fallo(slot, sid, nombre);
                     self.marca(sid, &format!("{nombre}: {e}"), false);
                     *self.fallos.lock().unwrap() += 1;
@@ -1574,9 +1577,20 @@ pub(crate) fn lanzar_qemu(slot: &QemuSlot) -> std::io::Result<Child> {
         .args(["-display", "none"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .arg("-no-reboot")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stdout(Stdio::null());
+    if slot.id == "sys" && std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") {
+        // Keep the monitor alive on a guest reset/shutdown (including a
+        // triple fault) instead of losing the register state immediately.
+        // isa-debug-exit or a host-side QEMU crash may still terminate QEMU.
+        qemu.arg("-no-shutdown")
+            .args(["-d", "cpu_reset,guest_errors"])
+            .arg("-D")
+            .arg(slot.serial.with_extension("qemu-reset.log"))
+            .stderr(Stdio::from(fs::File::create(slot.serial.with_extension("qemu-stderr.log"))?));
+    } else {
+        qemu.stderr(Stdio::null());
+    }
+    qemu.spawn()
 }
 
 /// Arranque con puertos por defecto (test-usb, lx-e1000e smoke).
