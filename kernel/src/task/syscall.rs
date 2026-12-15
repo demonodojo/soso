@@ -525,7 +525,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         ) as u64),
         abi::SYS_UPTIME_MS => Ok(crate::arch::pit::uptime_ms()),
         abi::SYS_TCP_CONNECT => sys_tcp_connect(f, a1, a2),
-        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1),
+        abi::SYS_TCP_LISTEN => sys_tcp_listen(a1, a2),
         abi::SYS_TCP_ACCEPT => sys_tcp_accept(f, a1, a2),
         abi::SYS_READ_TIMEOUT => sys_read_timeout(f, a1, a2, a3, a4),
         abi::SYS_MEMINFO => sys_meminfo(a1),
@@ -4054,12 +4054,13 @@ fn sys_futex(
     }
 }
 
-fn sys_tcp_listen(port: u64) -> Result<u64, i64> {
+fn sys_tcp_listen(port: u64, backlog: u64) -> Result<u64, i64> {
     // `port == 0` elige un efímero (`net::tcp_listen`).
     if port > u16::MAX as u64 {
         return Err(-abi::EINVAL);
     }
-    let slot = crate::net::tcp_listen(port as u16)?;
+    let backlog = if backlog == 0 { abi::TCP_BACKLOG_DEFAULT } else { backlog.min(abi::TCP_BACKLOG_MAX) };
+    let slot = crate::net::tcp_listen(port as u16, backlog as usize)?;
     super::with_current(|p| alloc_fd(p, Fd::Tcp { slot })).inspect_err(|_| crate::net::tcp_close(slot))
 }
 
