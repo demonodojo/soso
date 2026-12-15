@@ -1209,6 +1209,23 @@ fn seguridad_enlaces() -> u8 {
     let n = sys::read(fd as u64, &mut buf);
     let _ = sys::close(fd as u64);
     if n != 2 || &buf != b"ok" { return 1; }
+    // A cached read-only descriptor must not acquire write rights through
+    // positioned writes, truncate, or a duplicate. Keep a writable control.
+    let ro = sys::open(src, abi::O_RDONLY);
+    if ro < 0 { return 1; }
+    let dup = sys::raw4(abi::SYS_DUP, ro as u64, 0, 0, 0);
+    if dup < 0 { return 1; }
+    for fd in [ro as u64, dup as u64] {
+        if sys::raw4(abi::SYS_PWRITE, fd, b"x".as_ptr() as u64, 1, 0) != -abi::EBADF
+            || sys::raw4(abi::SYS_PWRITE, fd, 0, 0, 0) != -abi::EBADF
+            || sys::raw4(abi::SYS_FTRUNCATE, fd, 0, 0, 0) != -abi::EBADF
+            || sys::close(fd) < 0 { return 1; }
+    }
+    let writable = sys::open(src, abi::O_WRONLY);
+    if writable < 0
+        || sys::raw4(abi::SYS_PWRITE, writable as u64, b"o".as_ptr() as u64, 1, 0) != 1
+        || sys::raw4(abi::SYS_FTRUNCATE, writable as u64, 2, 0, 0) != 0
+        || sys::close(writable as u64) < 0 { return 1; }
     // Both names are validated before a rename can alter either entry.
     if rename(src, "/tmp/sec-invalid\0name") != -abi::EINVAL { return 1; }
     let fd = sys::open(src, abi::O_RDONLY);
