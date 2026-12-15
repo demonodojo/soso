@@ -74,10 +74,15 @@ pub(crate) fn mount_secondary() -> bool {
     use sosofs::layout::FormatMarker;
     if crate::drivers::virtio_blk::BLK1.get().is_none() { return false; }
     let mut disk = SecondaryDisk::Secondary(crate::fs::VirtioDev1);
-    let Ok(markers) = sosofs::migration::probe(&mut disk) else { return false; };
-    if !markers.iter().any(|m| matches!(m, FormatMarker::Permissions12 |
-        FormatMarker::Migrating | FormatMarker::UnknownSosofs)) { return false; }
+    let probe = sosofs::migration::probe(&mut disk);
+    if sosofs::migration::permits_other_filesystem(&probe) { return false; }
+    // A failed read or any SosoFS marker is not a license to try a writable
+    // models mount. Reserve the anchor even when the candidate cannot mount.
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
+    let Ok(markers) = probe else {
+        crate::println!("V12_SECONDARY_PROBE_FAILED");
+        return true;
+    };
     if markers == [FormatMarker::Permissions12; 2] {
         match sosofs::migration::RestrictedV12::open(sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) {
             Ok(fs) => {

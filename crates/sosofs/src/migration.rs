@@ -37,6 +37,13 @@ pub fn probe<D: BlockDevice>(dev: &mut D) -> Result<[FormatMarker; 2], FsError> 
     Ok(markers)
 }
 
+/// Only two successfully read, unrecognized markers permit a caller to
+/// try a different filesystem driver. A read failure is not evidence that
+/// the device is unrelated to SosoFS, even if the first slot was readable.
+pub fn permits_other_filesystem(probe_result: &core::result::Result<[FormatMarker; 2], FsError>) -> bool {
+    matches!(probe_result, Ok([FormatMarker::Other, FormatMarker::Other]))
+}
+
 /// Validate superblock geometry before allocating the legacy bitmap.
 /// This is a preliminary check, not a full fsck or a migration-space guarantee.
 pub fn preflight<D: BlockDevice>(dev: &mut D) -> Result<MigrationPlan, FsError> {
@@ -870,6 +877,54 @@ mod tests {
             assert_eq!(probe(&mut dev).unwrap(), [kind, FormatMarker::Legacy11]);
             assert_eq!(dev.data(), before.as_slice());
             assert!(preflight(&mut dev).is_err());
+        }
+    }
+
+    #[test]
+    fn other_filesystem_fallback_requires_two_readable_unrecognized_slots() {
+        let kinds = [FormatMarker::Other, FormatMarker::Legacy10, FormatMarker::Legacy11, FormatMarker::Permissions12,
+            FormatMarker::Migrating, FormatMarker::UnknownSosofs];
+        for first in kinds {
+            for second in kinds {
+                assert_eq!(permits_other_filesystem(&Ok([first, second])),
+                    first == FormatMarker::Other && second == FormatMarker::Other);
+            }
+        }
+        let mut blank = MemBlockDevice::new(4);
+        let before = blank.data().to_vec();
+        assert!(permits_other_filesystem(&probe(&mut blank)));
+        assert_eq!(blank.data(), before.as_slice());
+
+        struct FailingRead {
+            inner: MemBlockDevice,
+            slot: u64,
+        }
+        impl BlockDevice for FailingRead {
+            fn block_count(&self) -> u64 { self.inner.block_count() }
+            fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> {
+                if b == self.slot { return Err(BlockError::Io); }
+                self.inner.read_block(b, out)
+            }
+            fn write_block(&mut self, _: u64, _: &Block) -> Result<(), BlockError> {
+                panic!("format probe attempted a write")
+            }
+            fn flush(&mut self) -> Result<(), BlockError> {
+                panic!("format probe attempted a flush")
+            }
+        }
+        for slot in 0..2 {
+            for marked in [false, true] {
+                let mut disk = FailingRead { inner: MemBlockDevice::new(4), slot };
+                if marked {
+                    let offset = (1 - slot as usize) * BLOCK_SIZE;
+                    disk.inner.data_mut()[offset..offset + 8].copy_from_slice(&MAGIC_V12);
+                }
+                let before = disk.inner.data().to_vec();
+                let result = probe(&mut disk);
+                assert_eq!(result, Err(FsError::Io));
+                assert!(!permits_other_filesystem(&result));
+                assert_eq!(disk.inner.data(), before.as_slice());
+            }
         }
     }
 
