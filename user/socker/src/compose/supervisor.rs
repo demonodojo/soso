@@ -2,6 +2,7 @@
 //! La orden de parada retira su permiso antes de matar el grupo de servicio.
 use super::*;
 use core_::compose::Salud;
+use core_::compose::restart::{Decision, Deseo, Reintentos, Salida};
 
 fn archivo(s: &Servicio, clave: &str) -> String {
     format!("{}/{}", core_::estado(&s.contenedor), clave)
@@ -161,7 +162,8 @@ impl Aplicacion<'_> {
         let mut inicio = 0;
         let mut proxima = 0;
         let mut fallos = 0u32;
-        let mut espera = 500;
+        let mut reintentos = Reintentos::default();
+        let mut salida = Salida::Desconocida;
         let mut reintento = 0;
         let mut estado = "starting";
         while vigente(s) {
@@ -171,6 +173,7 @@ impl Aplicacion<'_> {
             while let Ok(Some((pid, clase, codigo))) = sys::waitpid(-1, abi::WNOHANG) {
                 if clase == abi::WAIT_EXIT && semilla_propia == Some(pid as u64) {
                     semilla_propia = None;
+                    salida = Salida::Codigo(codigo as u8);
                     if vigente(s) {
                         escribir(&archivo(s, "salida"), format!("{pid} {codigo}\n").as_bytes())?;
                     }
@@ -184,12 +187,10 @@ impl Aplicacion<'_> {
                 proxima = ahora;
                 fallos = 0;
                 estado = "starting";
-                reintento = ahora + espera;
+                reintento = ahora + 500;
             }
             if let Some(pid) = actual {
-                if ahora - inicio >= 10000 {
-                    espera = 500;
-                }
+                reintentos.observar_ejecucion((ahora - inicio).max(0) as u64);
                 if let Some(h) = &s.salud {
                     if ahora >= proxima {
                         let ok = sondear(s, pid, h);
@@ -209,7 +210,8 @@ impl Aplicacion<'_> {
                         proxima = sys::uptime_ms() + h.intervalo as i64;
                     }
                 }
-            } else if !s.reiniciar {
+            } else if reintentos.decidir(s.politica, Deseo::EnMarcha, salida) != Decision::Reintentar {
+                // In particular, never infer a failed exit from a missing PID.
                 return Ok(());
             } else if ahora >= reintento {
                 // Nunca esperar al cerrojo que tiene stop mientras espera
@@ -221,14 +223,19 @@ impl Aplicacion<'_> {
                         && self.propio(s, true)?
                         && grupo_vivo(s)?.is_none()
                     {
+                        let espera = reintentos.consumir();
                         match arrancar(s) {
-                            Ok(()) => semilla_propia = pid_registrado(&s.contenedor),
+                            Ok(()) => {
+                                semilla_propia = pid_registrado(&s.contenedor);
+                                salida = Salida::Desconocida;
+                            }
                             Err(e) => {
                                 let _ = escribir(&archivo(s, "error-reinicio"), e.as_bytes());
+                                // A launch failure consumes a retry but does
+                                // not fabricate an exit code for a process.
                             }
                         }
-                        espera = (espera * 2).min(30000);
-                        reintento = sys::uptime_ms() + espera;
+                        reintento = sys::uptime_ms() + espera as i64;
                     }
                     sys::close(fd as u64);
                 }
