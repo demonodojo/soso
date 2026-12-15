@@ -424,7 +424,7 @@ extern "sysv64" fn mmap_fault_shim(addr: u64, error_bits: u64) -> u64 {
     // XMM están vivos y el camino del kernel (memcpy/fs) los clobbea.
     let mut fpu = crate::arch::fpu::FpuArea::empty();
     unsafe { crate::arch::fpu::save(&mut fpu) };
-    let r = crate::task::handle_mmap_fault(addr, error_bits) as u64;
+    let r = crate::task::handle_mmap_fault_bits(addr, error_bits) as u64;
     unsafe { crate::arch::fpu::restore(&fpu) };
     r
 }
