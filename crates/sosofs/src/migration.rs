@@ -1713,6 +1713,57 @@ mod tests {
     }
 
     #[test]
+    fn v12_directory_descriptors_page_and_revalidate_permissions() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/dir", b"", 0, 0o755, true).unwrap();
+            for i in 0..70 {
+                view.create(&alloc::format!("/dir/f{i}"), b"", 0, 0o600, false).unwrap();
+            }
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let foreign = DescriptorOwner { process: 8, ..owner };
+        let fd = fs.open_descriptor(owner, user, "/dir", FileAccess::Directory).unwrap();
+        assert!(fs.open_descriptor(owner, user, "/dir/f0", FileAccess::Directory).is_err());
+        assert!(fs.descriptor(foreign, fd, user).is_err());
+        assert!(fs.descriptor(owner, fd, other).is_err());
+        assert!(fs.duplicate_descriptor(owner, fd, user, FileAccess::Read).is_err());
+        {
+            let mut d = fs.descriptor(owner, fd, user).unwrap();
+            let mut page = [0; 8];
+            assert!(d.read_at(0, &mut page).is_err());
+            assert!(d.append(b"x", 0).is_err());
+            assert!(d.directory_page(0, 65).is_err());
+            let mut names = d.directory_page(0, 64).unwrap();
+            assert_eq!(names.len(), 64);
+            names.extend(d.directory_page(64, 64).unwrap());
+            assert_eq!(names.len(), 70);
+            names.sort_by(|a,b| a.0.cmp(&b.0));
+            names.dedup_by(|a,b| a.0 == b.0);
+            assert_eq!(names.len(), 70);
+            assert!(names.iter().all(|(_,_,kind)| *kind == FT_FILE));
+            assert!(d.directory_page(70, 64).unwrap().is_empty());
+        }
+        let empty = fs.open_descriptor(owner, user, "/empty", FileAccess::Directory).unwrap();
+        fs.authorized(user, 0o022).remove_directory("/empty").unwrap();
+        assert!(fs.descriptor(owner, empty, user).unwrap().directory_page(0, 1).is_err());
+        fs.authorized(user, 0o022).chmod("/dir", 0o000).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().directory_page(0, 1), Err(AuthorizationError::Denied));
+        fs.close_descriptor(owner, fd, user).unwrap();
+        fs.close_descriptor(owner, empty, user).unwrap();
+    }
+
+    #[test]
     fn v12_persistent_descriptors_deny_foreign_owners_and_stale_handles() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image();
