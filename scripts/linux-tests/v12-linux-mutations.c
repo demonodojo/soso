@@ -35,7 +35,20 @@ void _start(void) {
         || sc(268,-100,(I)at2,0750)!=0
         || sc5(260,-100,(I)at2,-1,0,0)!=0
         || sc(263,-100,(I)at2,0x200)!=0
-        || sc(258,7,(I)at,0700)>=0) finish(7);
+        || sc(258,9999,(I)"relative",0700)>=0) finish(7);
+    I fd=sc(257,-100,(I)"/@v12",0x10000);
+    if (fd<0 || sc(258,fd,(I)"dirfd-a",0700)!=0
+        || sc5(264,fd,(I)"dirfd-a",fd,(I)"dirfd-b",0)!=0
+        || sc(268,fd,(I)"dirfd-b",0750)!=0
+        || sc5(260,fd,(I)"dirfd-b",-1,0,0)!=0
+        || sc(263,fd,(I)"dirfd-b",0x200)!=0) finish(8);
+    if (sc(258,fd,(I)"dirfd-stale",0700)!=0) finish(9);
+    I stale=sc(257,fd,(I)"dirfd-stale",0x10000);
+    if (stale<0 || sc(263,fd,(I)"dirfd-stale",0x200)!=0
+        || sc(258,fd,(I)"dirfd-stale",0700)!=0
+        || sc(258,stale,(I)"must-not-exist",0700)>=0
+        || sc(263,fd,(I)"dirfd-stale",0x200)!=0
+        || sc(3,stale,0,0)!=0 || sc(3,fd,0,0)!=0) finish(10);
     static const char ok[]="V12_LINUX_MUTATIONS_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1);
     finish(0);
