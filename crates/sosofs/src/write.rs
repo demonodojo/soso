@@ -828,6 +828,75 @@ impl<D: BlockDevice> Sosofs<D> {
         Ok(())
     }
 
+    /// Rewrite only the extents touched by a positioned write (at most one
+    /// page of input). No full-file allocation; no holes. Existing data and
+    /// permission metadata are published together in one CoW transaction.
+    pub(crate) fn write_v12_at(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
+        -> Result<usize, FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        if data.len() > BLOCK_SIZE { return Err(FsError::NoSpace); }
+        let result = self.write_v12_at_inner(ino, offset, data, mtime);
+        self.finish(result)
+    }
+
+    fn write_v12_at_inner(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
+        -> Result<usize, FsError> {
+        let mut st = self.stat_inode(ino)?;
+        if st.file_type != FT_FILE { return Err(FsError::NotAFile); }
+        let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+        let end = offset.checked_add(data.len()).ok_or(FsError::NoSpace)?;
+        if offset > size { return Err(FsError::Corrupt); }
+        if data.is_empty() { return Ok(0); }
+        let (min, max) = Key::range(ino, KIND_EXTENT);
+        let mut extents = Vec::new();
+        self.scan_range(min, max, &mut extents)?;
+        let mut base = offset;
+        let mut old_end = offset;
+        let mut touched = Vec::new();
+        let mut expected = 0usize;
+        for (key, payload) in extents {
+            let (ext, _) = ExtentItem::read_from_prefix(&payload).map_err(|_| FsError::Corrupt)?;
+            let pos = usize::try_from(key.offset).map_err(|_| FsError::Corrupt)?;
+            let count = u64::from(ext.block_count.get());
+            let start = ext.start_block.get();
+            if pos != expected || pos >= size || count == 0 || count > EXTENT_MAX_BLOCKS
+                || start < 2 || start.checked_add(count).is_none_or(|b| b > self.block_count()) {
+                return Err(FsError::Corrupt);
+            }
+            let physical_end = pos.checked_add(count as usize * BLOCK_SIZE).ok_or(FsError::Corrupt)?;
+            expected = physical_end;
+            // Include the last partial extent when appending at EOF, so
+            // the next extent key always starts on a block boundary.
+            if physical_end > offset && pos < end {
+                base = base.min(pos);
+                old_end = old_end.max(physical_end.min(size));
+                touched.push((key, start, count));
+            }
+        }
+        if expected < size || base % BLOCK_SIZE != 0 { return Err(FsError::Corrupt); }
+        let length = end.max(old_end).checked_sub(base).ok_or(FsError::Corrupt)?;
+        // At most two boundary extents plus one page of input.
+        if length > (2 * EXTENT_MAX_BLOCKS as usize + 1) * BLOCK_SIZE {
+            return Err(FsError::Corrupt);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| FsError::NoSpace)?;
+        bytes.resize(length, 0);
+        if old_end > base {
+            self.read_file_range(ino, base, old_end - base, &mut bytes[..old_end - base])?;
+        }
+        bytes[offset - base..end - base].copy_from_slice(data);
+        for (key, start, count) in touched {
+            for b in start..start + count { self.free_block(b); }
+            self.tree_delete(key)?;
+        }
+        self.write_extents_at(ino, base, &bytes)?;
+        st.size = (size.max(end) as u64).into();
+        st.mtime = mtime.into();
+        self.put_inode(ino, &st)?;
+        Ok(data.len())
+    }
+
     /// Replace contents in place, preserving inode identity and link count.
     pub fn replace_contents(&mut self,ino:u64,data:&[u8],mtime:u64)->Result<(),FsError>{
         let r=self.replace_contents_inner(ino,data,mtime);
