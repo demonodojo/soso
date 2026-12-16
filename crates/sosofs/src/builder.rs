@@ -19,6 +19,9 @@ pub enum BuildError {
     Device,
     DiskFull,
     NameTooLong(String),
+    /// A layer's mount path is invalid, its parent is not a directory of
+    /// the base tree, or something already exists there.
+    Layer(String),
 }
 
 impl From<std::io::Error> for BuildError {
@@ -27,6 +30,7 @@ impl From<std::io::Error> for BuildError {
     }
 }
 
+#[derive(Debug)]
 pub struct BuildStats {
     pub inodes: u64,
     pub blocks_used: u64,
@@ -38,18 +42,38 @@ struct Builder<'d, D: BlockDevice> {
     next_block: u64,
     next_inode: u64,
     items: BTreeMap<Key, [u8; ITEM_PAYLOAD]>,
+    /// Every entry of the image by relative path ("" is the root), so a
+    /// layer can find its parent directory and detect collisions.
+    paths: BTreeMap<String, (u64, bool)>,
 }
 
 pub fn build_image<D: BlockDevice>(src: &Path, dev: &mut D) -> Result<BuildStats, BuildError> {
+    build_image_with_layers(src, &[], dev)
+}
+
+/// Like [`build_image`], plus extra host directories mounted at relative
+/// paths of the image (`("share/fixtures", dir)`). Lets generated content
+/// live outside the source tree. The parent must be a directory of the base
+/// tree (or of an earlier layer) and the mount path must not exist yet.
+pub fn build_image_with_layers<D: BlockDevice>(
+    src: &Path,
+    layers: &[(&str, &Path)],
+    dev: &mut D,
+) -> Result<BuildStats, BuildError> {
     let mut b = Builder {
         dev,
         next_block: 2, // tras los superbloques A/B
         next_inode: ROOT_INODE,
         items: BTreeMap::new(),
+        paths: BTreeMap::new(),
     };
 
     let root = b.alloc_inode();
-    b.add_dir_tree(src, root)?;
+    b.paths.insert(String::new(), (root, true));
+    b.add_dir_tree(src, root, "")?;
+    for (mount, dir) in layers {
+        b.add_layer(mount, dir)?;
+    }
 
     let tree_root = b.write_tree()?;
     let (bitmap_start, bitmap_blocks) = b.write_bitmap()?;
@@ -126,7 +150,31 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             .map_or(0, |d| d.as_secs())
     }
 
-    fn add_dir_tree(&mut self, dir: &Path, ino: u64) -> Result<(), BuildError> {
+    fn add_layer(&mut self, mount: &str, dir: &Path) -> Result<(), BuildError> {
+        let bad = || BuildError::Layer(format!("{mount}: invalid mount path"));
+        if mount.is_empty() || mount.starts_with('/') || mount.ends_with('/') {
+            return Err(bad());
+        }
+        if mount.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            return Err(bad());
+        }
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(BuildError::Layer(format!("{mount}: {} is not a directory", dir.display())));
+        }
+        let (parent, name) = mount.rsplit_once('/').unwrap_or(("", mount));
+        let Some(&(parent_ino, true)) = self.paths.get(parent) else {
+            return Err(BuildError::Layer(format!("{mount}: parent «{parent}» is not a directory of the image")));
+        };
+        if self.paths.contains_key(mount) {
+            return Err(BuildError::Layer(format!("{mount}: already exists in the image")));
+        }
+        let child = self.alloc_inode();
+        self.put_dirent(parent_ino, name, child)?;
+        self.paths.insert(mount.to_string(), (child, true));
+        self.add_dir_tree(dir, child, mount)
+    }
+
+    fn add_dir_tree(&mut self, dir: &Path, ino: u64, rel: &str) -> Result<(), BuildError> {
         let md = std::fs::metadata(dir)?;
         let inode = InodeItem {
             file_type: FT_DIR,
@@ -148,8 +196,10 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             }
             let child = self.alloc_inode();
             self.put_dirent(ino, &nombre, child)?;
+            let ruta = if rel.is_empty() { nombre.clone() } else { format!("{rel}/{nombre}") };
+            self.paths.insert(ruta.clone(), (child, tipo.is_dir()));
             if tipo.is_dir() {
-                self.add_dir_tree(&entrada.path(), child)?;
+                self.add_dir_tree(&entrada.path(), child, &ruta)?;
             } else if tipo.is_file() {
                 self.add_file(&entrada.path(), child)?;
             } else {
@@ -298,5 +348,60 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             self.dev.write_block(start + b, &buf).map_err(|_| BuildError::Device)?;
         }
         Ok((start, bitmap_blocks))
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use crate::Sosofs;
+    use block_dev::MemBlockDevice;
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("sosofs-layer-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn layer_is_mounted_without_touching_the_base_tree() {
+        let base = tmp("base");
+        std::fs::create_dir_all(base.join("share/otro")).unwrap();
+        std::fs::write(base.join("share/otro/a"), b"base").unwrap();
+        let capa = tmp("capa");
+        std::fs::create_dir_all(capa.join("v1/bin")).unwrap();
+        std::fs::write(capa.join("v1/bin/demo"), b"capa").unwrap();
+        let mut dev = MemBlockDevice::new(256);
+        build_image_with_layers(&base, &[("share/prueba", capa.as_path())], &mut dev).unwrap();
+        assert!(!base.join("share/prueba").exists(), "the base tree must stay untouched");
+        let mut fs = Sosofs::mount(dev).unwrap();
+        let ino = fs.resolve("/share/prueba/v1/bin/demo").unwrap();
+        assert_eq!(fs.read_file(ino).unwrap(), b"capa");
+        let ino = fs.resolve("/share/otro/a").unwrap();
+        assert_eq!(fs.read_file(ino).unwrap(), b"base");
+        let share = fs.resolve("/share").unwrap();
+        let names: Vec<_> = fs.read_dir(share).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["otro", "prueba"]);
+        for d in [base, capa] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn layer_rejects_collisions_and_bad_paths() {
+        let base = tmp("base");
+        std::fs::create_dir_all(base.join("share/prueba")).unwrap();
+        std::fs::write(base.join("fichero"), b"x").unwrap();
+        let capa = tmp("capa");
+        for mount in ["share/prueba", "/share/x", "share/", "", "share/../x", "falta/x", "fichero/x"] {
+            let mut dev = MemBlockDevice::new(256);
+            let r = build_image_with_layers(&base, &[(mount, capa.as_path())], &mut dev);
+            assert!(matches!(r, Err(BuildError::Layer(_))), "{mount}: {r:?}");
+        }
+        let mut dev = MemBlockDevice::new(256);
+        let r = build_image_with_layers(&base, &[("share/a", capa.as_path()), ("share/a", capa.as_path())], &mut dev);
+        assert!(matches!(r, Err(BuildError::Layer(_))));
+        for d in [base, capa] { std::fs::remove_dir_all(d).unwrap(); }
     }
 }

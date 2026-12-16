@@ -1059,6 +1059,9 @@ pub(crate) fn build_user() -> bool {
     if let Err(e) = pkg_pack::materializar_opencode_sal_en_rootfs(&root) {
         eprintln!("aviso: opencode-sal no empaquetado: {e}");
     }
+    if let Err(e) = pkg_pack::fixture_opencode_sal(&root, &capa_paquetes_prueba(&root)) {
+        eprintln!("xtask: aviso: fixture opencode-sal: {e}");
+    }
     if let Err(e) = pkg_pack::materializar_soso_web_en_rootfs(&root) {
         eprintln!("xtask: aviso: paquete soso-web: {e}");
     }
@@ -1068,8 +1071,26 @@ pub(crate) fn build_user() -> bool {
     cambiado
 }
 
-/// Fixture `/share/paquetes-prueba/{v1,v2}` para `cargo xtask test` (soso-pkg).
+/// Capa con los fixtures de paquetes, montada en `/share/paquetes-prueba`
+/// de la imagen (`mkfs-soso --capa`). Vive en `target/` para que las
+/// pruebas no escriban en directorios del repositorio.
+pub(crate) fn capa_paquetes_prueba(root: &Path) -> PathBuf {
+    root.join("target/capas/paquetes-prueba")
+}
+
+/// Fixture `/share/paquetes-prueba/{v1,v2,origen-a,origen-b}` para
+/// `cargo xtask test` (soso-pkg), regenerado entero en cada build.
 fn write_paquete_prueba(root: &Path) {
+    // Ubicación antigua, dentro del repositorio: ya no se genera ahí y
+    // chocaría con la capa al montar la imagen.
+    let vieja = root.join("rootfs/share/paquetes-prueba");
+    if vieja.exists() {
+        eprintln!("xtask: retiro {} (los fixtures van ahora en target/capas)", vieja.display());
+        let _ = std::fs::remove_dir_all(&vieja);
+    }
+    let base = capa_paquetes_prueba(root);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::create_dir_all(&base);
     use soso_update_core::hex_sha256;
     let elf = root.join("target/user/x86_64-soso-user/release/pkg-demo");
     let Ok(data) = std::fs::read(&elf) else {
@@ -1077,7 +1098,6 @@ fn write_paquete_prueba(root: &Path) {
         return;
     };
     let hash = hex_sha256(&data);
-    let base = root.join("rootfs/share/paquetes-prueba");
     for (ver, dir) in [("1.0.0", "v1"), ("1.1.0", "v2")] {
         let dst = base.join(dir);
         let _ = std::fs::create_dir_all(dst.join("bin"));
@@ -1253,10 +1273,11 @@ pub(crate) fn mkfs_rootfs_with_profile(
     drivers::filter_rootfs_firmware(&root.join("rootfs"), profile);
     sembrar_fixtures_cli(&root);
     let path = root.join("target/soso-data.img");
+    let capa = capa_paquetes_prueba(&root);
     let vieja = path
         .metadata()
         .and_then(|m| m.modified())
-        .map(|img| newest_mtime(&root.join("rootfs")) > img)
+        .map(|img| newest_mtime(&root.join("rootfs")).max(newest_mtime(&capa)) > img)
         .unwrap_or(true);
     if path.exists() && !force && !vieja {
         return path;
@@ -1278,6 +1299,7 @@ pub(crate) fn mkfs_rootfs_with_profile(
     let status = cmd
         .current_dir(&root)
         .args(["run", "-q", "-p", "mkfs-soso", "--"])
+        .args(capa.is_dir().then(|| format!("--capa=share/paquetes-prueba={}", capa.display())))
         .arg(root.join("rootfs"))
         .arg(&path)
         .arg(pack_mib.to_string())
