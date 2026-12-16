@@ -278,13 +278,44 @@ fn cargar(nombre: &str) -> Result<Manifiesto, String> {
     Ok(m)
 }
 
-fn pid_registrado(nombre: &str) -> Option<u64> {
-    let texto = leer(&core_::fichero_pid(nombre))?;
-    core::str::from_utf8(&texto).ok()?.trim().parse().ok()
+fn boot_id() -> Result<u64, String> {
+    let id = sys::raw4(abi::SYS_BOOT_ID, 0, 0, 0, 0);
+    if id <= 0 { return Err("identidad de arranque no disponible; no se usarán PID persistentes".into()); }
+    Ok(id as u64)
 }
 
-/// PID del proceso principal si sigue vivo. Los PID de soso no se reutilizan
-/// (contador monotónico), así que un `estado/pid` viejo no apunta a otro.
+fn escribir_estado_atomico(ruta: &str, datos: &[u8]) -> Result<(), String> {
+    let temporal = format!("{ruta}.{}.{}", boot_id()?, sys::getpid());
+    // An exclusive create must not follow a preexisting symbolic link.
+    let fd = sys::open(&temporal, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+    if fd < 0 { return Err(format!("estado: {}", errno_str(fd))); }
+    let escritura = sys::write_all(fd as u64, datos);
+    let sync = if escritura.is_ok() { sys::raw4(abi::SYS_FSYNC, fd as u64, 0, 0, 0) } else { -abi::EIO };
+    let cierre = sys::close(fd as u64);
+    if escritura.is_err() || sync < 0 || cierre < 0 || sys::rename(&temporal, ruta) < 0 {
+        let _ = sys::unlink(&temporal);
+        return Err("no se pudo publicar el estado de arranque".into());
+    }
+    Ok(())
+}
+
+fn leer_pid_arranque(ruta: &str) -> Option<u64> {
+    let boot = boot_id().ok()?;
+    let texto = leer_limitado(ruta, 128)?;
+    core_::compose::restart::PidArranque::parse(core::str::from_utf8(&texto).ok()?)
+        .ok()?.vigente(boot)
+}
+
+fn registrar_pid_arranque(ruta: &str, pid: u64) -> Result<(), String> {
+    let registro = core_::compose::restart::PidArranque { boot: boot_id()?, pid };
+    escribir_estado_atomico(ruta, registro.texto().as_bytes())
+}
+
+fn pid_registrado(nombre: &str) -> Option<u64> {
+    leer_pid_arranque(&core_::fichero_pid(nombre))
+}
+
+/// PID del proceso principal si sigue vivo en este mismo arranque.
 fn pid_vivo(nombre: &str) -> Option<u64> {
     let pid = pid_registrado(nombre)?;
     (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
@@ -1342,6 +1373,8 @@ fn lanzar_configurado(
     nombre: &str, m: &Manifiesto, argv: &[&str], env: &[&str], cwd: &str,
     segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
 ) -> Result<u8, String> {
+    // Never launch a process that we cannot safely identify later.
+    boot_id()?;
     let marca = format!("SOCKER={nombre}");
     let mut env = env.to_vec();
     env.retain(|e| !e.starts_with("SOCKER="));
@@ -1449,11 +1482,10 @@ fn lanzar_configurado(
     // Conserva el PID que usan `parar`, `ps` y `logs -f` para esa semilla.
     let registra_pid = pid_vivo(nombre).is_none();
     if registra_pid {
-        if let Err(e) = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes()) {
-            if segundo_plano {
-                let _ = sys::kill(-(pid as i64), abi::SIGKILL);
-                return Err(e);
-            }
+        if let Err(e) = registrar_pid_arranque(&core_::fichero_pid(nombre), pid) {
+            let _ = sys::kill(-(pid as i64), abi::SIGKILL);
+            let _ = sys::waitpid(pid as i64, 0);
+            return Err(e);
         }
     }
     if segundo_plano {
