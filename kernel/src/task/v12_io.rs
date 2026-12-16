@@ -217,6 +217,22 @@ impl ReadLease {
 
 impl ReadLease {
     pub(crate) fn positioned(&self) -> bool { self.mode == FileAccess::ReadWrite }
+    pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
+
+    pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
+        skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if !self.directory() { return Err(-abi::ENOTDIR); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.directory_page(skip, max).map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, skip, max); Err(-abi::ENOSYS) }
+    }
 
     pub(crate) fn write_at(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, data: &[u8], mtime: u64) -> Result<usize, i64> {
@@ -299,10 +315,12 @@ pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: 
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
 }
 
+pub(crate) const DIRECTORY_OPEN: u64 = 1 << 63; // internal kernel flag only
+
 pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials) = super::current_file_authority()?;
     if owner.namespace != 0 { return Err(-abi::EACCES); }
-    let mode = if flags == abi::O_RDONLY { FileAccess::Read }
+    let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN { FileAccess::Read }
         else if writes_allowed() && flags == abi::O_RDWR { FileAccess::ReadWrite }
         else if writes_allowed() && flags == (abi::O_WRONLY | abi::O_APPEND) {
             FileAccess::Write
@@ -311,6 +329,13 @@ pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
+        let mode = if mode == FileAccess::Read {
+            let (_, st, _) = fs.authorized(credentials.filesystem_identity(), 0o077)
+                .path_metadata(path, true).map_err(errno)?;
+            if st.file_type == sosofs::layout::FT_DIR { FileAccess::Directory }
+            else if flags == DIRECTORY_OPEN { return Err(-abi::ENOTDIR); }
+            else { mode }
+        } else { mode };
         let id = fs.open_descriptor(owner, credentials.filesystem_identity(), path, mode).map_err(errno)?;
         Ok(Arc::new(ReadLease { owner, credentials, id, mode }))
     }
