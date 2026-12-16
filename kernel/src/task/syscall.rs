@@ -4220,7 +4220,10 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
     // `mov $0xffffff9c, %edi` deja AT_FDCWD en 32 bits, sin extensión de signo.
     const AT_FDCWD32: u64 = 0xffff_ff9c;
     const AT_FDCWD64: u64 = -100i64 as u64;
-    if dirfd != AT_FDCWD32 && dirfd != AT_FDCWD64 {
+    let len = user_cstr_len(path_ptr)?;
+    if len == 0 { return Err(-abi::EINVAL); }
+    let raw = user_str(path_ptr,len)?;
+    if dirfd != AT_FDCWD32 && dirfd != AT_FDCWD64 && !raw.starts_with('/') {
         // Only a live v12 directory lease may authorize relative openat.
         // Unsupported legacy dirfds retain their old ENOSYS behavior.
         let lease = with_fd(dirfd, |fd| match fd {
@@ -4228,19 +4231,14 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
             _ => Err(-abi::ENOSYS),
         })?;
         if flags & !(0x8000 | 0x10000) != 0 { return Err(-abi::ENOSYS); }
-        let name = user_str(path_ptr, user_cstr_len(path_ptr)?)?;
+        let name = raw;
         let (owner, credentials) = super::current_file_authority()?;
         let lease = lease.open_relative(owner, credentials, &name, flags & 0x10000 != 0)?;
         return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
     }
-    let len = user_cstr_len(path_ptr)?;
-    if len == 0 {
-        return Err(-abi::EINVAL);
-    }
-    let name=user_str(path_ptr,len)?;
-    let name = v12_route(&name);
+    let name = v12_route(&raw);
     // Do not change the legacy native openat compatibility bridge.
-    if super::with_current(|p|p.space.as_ref().is_some_and(|sp|sp.is_linux_abi())){
+    if name.anchor.is_none() && super::with_current(|p|p.space.as_ref().is_some_and(|sp|sp.is_linux_abi())){
         if let Some((kind,data))=linux_virtual_spec(&name){
             let acc=(flags&3) as u8;
             if acc==3 || flags & !(3|0x800|0x8000|0x10000)!=0{return Err(-abi::EINVAL)}
@@ -6303,7 +6301,7 @@ fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>
     let raw = user_str(link,link_len)?;
     let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
-        return super::v12_io::mutate_path(raw.request().ok_or(-abi::EINVAL)?, |path| super::v12_io::PathMutation::Symlink(path, &target));
+        return super::v12_io::symlink_request(raw.request().ok_or(-abi::EINVAL)?, &target);
     }
     let real=resolve_path_snapshot(&raw,false,true)?;
     puede_escribir(&real)?;
