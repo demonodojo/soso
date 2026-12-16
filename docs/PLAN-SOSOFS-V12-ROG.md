@@ -78,10 +78,24 @@ v12, rechazo de anclas sustituidas, dup/dup2 del mismo propietario con
 cursor compartido, y denegación de lecturas/escrituras crudas de la raíz
 v12. El caché no sustituye la comprobación CRC de nodos v12. Se mantienen
 las comprobaciones de sólo lectura y el rechazo de namespaces no soportados.
-**Abierto:** ancla cwd estable ante rename, delegación/inherencia de FD
-entre procesos, namespaces v12 con raíz confinada y capas/montajes, auditoría
-de todos los caminos legacy/Compose de SEC29 y aceptación SMP de ambos ABI.
-No ampliar el acceso de contenedores a v12 hasta cubrir esas pruebas.
+**Avance adicional en #222:** cwd y dirfd v12 se anclan al inodo, no al
+nombre: la resolución recupera la ruta tras rename y rechaza el borrado
+seguido de recreación. Las operaciones relativas resuelven el ancla y
+autorizan bajo el bloqueo del volumen. Se añade fchdir Linux, y fork Linux
+delega explícitamente descriptores con el mismo UID/GID y namespace,
+revalida DAC, conserva la identidad y comparte el cursor. La identidad
+de tabla de FD es común a los hilos; se mantiene la época del espacio de
+direcciones. Los fixtures cubren ambos ABI para navegación y Linux para
+fork. La vista confinada de sólo lectura en RestrictedV12 limita enlaces
+absolutos y .. a su raíz y rechaza mutaciones. El spawn entre namespaces
+rechaza importar FD de ficheros como stdio, con regresión Compose RO.
+
+**Abierto:** conectar las vistas confinadas al namespace real de socker,
+incluidas raíces escribibles, capas y montajes; comprobar su ciclo de vida
+y enlaces duros cruzados. Completar spawn nativo relativo y cwd solicitado,
+política de delegación exec/stdio, auditoría legacy/Compose de SEC26–29 y
+aceptación SMP de ambos ABI. La vista confinada de biblioteca no equivale
+a soporte de contenedores v12. No ampliar acceso hasta cubrir esas pruebas.
 
 
 ### V2 — v12 escribible en el kernel (todavía tras una feature)
@@ -189,9 +203,24 @@ Lo que tiene que hacer y cómo se acepta:
 - **Fsck y verificador v12:** implementación compartida y pruebas añadidas;
   pendiente ejecución CI y contraste sobre imágenes de QEMU.
 
-**Cierre V2 pendiente:** resultados de CI, cortes inyectados en QEMU en
-cada barrera/ranura, pruebas de fragmentación y de volúmenes instalados.
-No se declara V1/V2 aceptada sin estas evidencias.
+**Avance adicional en #222:** `cargo xtask test-v12-crash` añade una
+matriz QEMU sobre copias desechables: VirtIO con 2 CPUs y NVMe con 4 CPUs,
+ambas ranuras del superbloque, trazado de cada escritura/flush de un
+rename con reemplazo y parada del guest antes de cada operación.
+Se remonta offline, exige una generación completa anterior o nueva,
+conserva el enlace duro y verifica CRC, referencias y bloques.
+La matriz forma parte del workflow de migración, sin sustituir sus pruebas
+anteriores. Es inyección de parada en QEMU, no prueba de corte eléctrico
+físico ni de escritura parcial del hardware. Los tests host cubren además
+otras mutaciones y escrituras parciales. Se añade una imagen sintética de
+18.021 inodos reales, que supera el límite anterior de 16.384, para probar
+montaje streaming, integridad y escritura.
+
+**Cierre V2 pendiente:** ejecutar y aprobar el CI, ampliar cobertura de
+cortes QEMU más allá de rename con reemplazo, y validar fragmentación y
+volúmenes representativos del instalado. El test de 18.021 inodos es host,
+no una medición de memoria/tiempo en el kernel real. No se declara V1/V2
+aceptada sin estas evidencias. No se activa v12 por defecto.
 
 ### V3 — La distribución entera sobre v12, en QEMU
 
