@@ -22,7 +22,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   kill [-s SEÑAL] [servicio ...] envía una señal a los grupos seleccionados
   logs [-f] [--index N] [--no-log-prefix] [servicio ...] muestra la salida de los servicios (follow: un servicio)
   exec [--index N] servicio CMD ... ejecuta una orden en una réplica
-  run --rm [--no-deps] servicio [CMD ...] ejecuta un contenedor temporal en primer plano
+  run [--rm] [--name NOMBRE] [--no-deps] servicio [CMD ...] ejecuta un contenedor temporal en primer plano
   stop [servicio ...]    detiene los servicios sin borrar contenedores
   restart [servicio ...] reinicia los servicios seleccionados
   recover [servicio ...] recupera contenedores autorizados de otro arranque
@@ -49,6 +49,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut senal = None;
     let mut borrar_volumenes = false;
     let mut run_rm = false;
+    let mut run_name = None;
     let mut no_deps = false;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
@@ -81,6 +82,11 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 missing = true;
             }
             "--policy=missing" if posicion.first() == Some(&"pull") && !missing => missing = true,
+            a if (a == "--name" || a.starts_with("--name=")) && posicion.first() == Some(&"run") && run_name.is_none() => {
+                let name = a.strip_prefix("--name=").or_else(|| it.next()).ok_or("falta --name")?;
+                core_::nombre_valido(name)?;
+                run_name = Some(name);
+            }
             "--rm" if posicion.first() == Some(&"run") && !run_rm => run_rm = true,
             "--no-deps" if posicion.first() == Some(&"run") && !no_deps => no_deps = true,
             "--scale" => escalas.push(Escala::parse(it.next().ok_or("falta SERVICIO=N de --scale")?)?),
@@ -134,9 +140,6 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
-    if accion == "run" && !run_rm {
-        return Err("run: por ahora se requiere --rm; no se guardan contenedores temporales para start".into());
-    }
     if !escalas.is_empty() && !matches!(accion, "up" | "create") {
         return Err("--scale sólo se admite con up o create".into());
     }
@@ -323,7 +326,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             }
             return Ok(codigo);
         }
-        "run" => return app.run_temporal(posicion[1], &posicion[2..], no_deps),
+        "run" => return app.run_temporal(posicion[1], &posicion[2..], no_deps, run_rm, run_name),
         "port" => {
             let puerto = posicion[2].parse::<u16>().ok().filter(|n| *n > 0).ok_or("puerto no válido")?;
             app.port(posicion[1], replica_exec.unwrap_or(1), protocolo.unwrap_or("tcp"), puerto)?;
@@ -877,13 +880,19 @@ impl Aplicacion<'_> {
         Ok(())
     }
 
-    fn run_temporal(&self, nombre: &str, comando: &[&str], no_deps: bool) -> Result<u8, String> {
+    fn run_temporal(&self, nombre: &str, comando: &[&str], no_deps: bool, rm: bool, name: Option<&str>) -> Result<u8, String> {
         let mut s = self.proyecto.servicios.iter().find(|s| s.nombre == nombre)
             .ok_or("servicio desconocido")?.clone();
         let iniciar_deps = !no_deps && !s.depende.is_empty();
         // Never publish the service's ports or use its service alias. A one-off
         // belongs to the same private networks but is not a service replica.
-        let id = format!("run-{}-{}", boot_id()?, sys::getpid());
+        let id = match name {
+            Some(n) => String::from(n),
+            None => format!("run-{}-{}", boot_id()?, sys::getpid()),
+        };
+        if self.proyecto.servicios.iter().any(|other| escalado::indice(&other.contenedor, &id).is_some()) {
+            return Err("run: nombre reservado para una réplica".into());
+        }
         core_::nombre_valido(&id)?;
         s.contenedor = id.clone();
         s.nombre = id;
@@ -899,12 +908,21 @@ impl Aplicacion<'_> {
         if fd < 0 { return Err("no se pudo abrir cerrojo Compose".into()); }
         let creado = (|| {
             if sys::flock(fd as u64, abi::LOCK_EX) < 0 { return Err("no se pudo bloquear Compose".into()); }
+            if existe(&core_::dir(&s.contenedor)) {
+                return Err("run: nombre ocupado".into());
+            }
             if iniciar_deps {
                 self.aplicar("deps", 0, false)?;
             } else {
                 self.preparar()?;
             }
-            self.crear_raiz(&s)
+            self.crear_raiz(&s)?;
+            let marker = format!("{}/compose-run", core_::estado(&s.contenedor));
+            if let Err(e) = escribir(&marker, b"one-off v1\n") {
+                borrar_arbol(&core_::dir(&s.contenedor));
+                return Err(e);
+            }
+            Ok::<(), String>(())
         })();
         let _ = sys::close(fd as u64);
         creado?;
@@ -927,7 +945,11 @@ impl Aplicacion<'_> {
         // Retire any surviving descendants before removing the writable tree.
         // On cleanup failure, retain the tree rather than deleting live files.
         detener(&s)?;
-        borrar(&[&s.contenedor])?;
+        if rm || resultado.is_err() {
+            borrar(&[&s.contenedor])?;
+        } else {
+            println!("run: contenedor parado {}", s.contenedor);
+        }
         resultado
     }
 

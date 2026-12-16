@@ -1070,7 +1070,7 @@ fn recuperar_compose() {
         }
         let pid = sys::spawn_io_full("/bin/socker",
             &["/bin/socker", "compose", "--boot-sha256", hash, "-f", path, "recover"],
-            &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG, abi::FD_KERNEL_LOG]);
+            &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_SERIAL_TTY, abi::FD_KERNEL_LOG]);
         if pid < 0 { println!("init: error de recuperación Compose ({pid})"); }
     }
 }

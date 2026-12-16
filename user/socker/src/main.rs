@@ -1355,7 +1355,14 @@ fn start_cmd(args: &[&str]) -> Result<u8, String> {
         _ => return Err("uso: socker start [-a|--attach] NOMBRE".into()),
     };
     let m = cargar(nombre)?;
-    let ruta_lock = format!("{}/start.lock", core_::estado(nombre));
+    let estado = core_::estado(nombre);
+    if existe(&format!("{estado}/compose-run")) {
+        return Err("contenedor de ejecución única; usa compose run para otra ejecución".into());
+    }
+    if existe(&format!("{estado}/compose")) {
+        return Err("usa compose start para conservar redes, permisos y supervisión".into());
+    }
+    let ruta_lock = format!("{estado}/start.lock");
     let fd = sys::open(&ruta_lock, abi::O_WRONLY | abi::O_CREAT);
     if fd < 0 { return Err(format!("start: cerrojo: {}", errno_str(fd))); }
     let resultado = (|| {

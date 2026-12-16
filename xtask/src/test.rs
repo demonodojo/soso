@@ -5087,6 +5087,9 @@ echo 'services:' > ../entry-extra.yml
 echo '  task:' >> ../entry-extra.yml
 echo '    entrypoint: [echo]' >> ../entry-extra.yml
 socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm task
+socker compose -p entry12 -f ../entry.yml run --name entry-once task
+socker start entry-once || echo RUN_START_REJECT
+socker rm entry-once && echo RUN_RETAINED_OK
 echo 'name: wait12' > ../wait.yml
 echo 'services:' >> ../wait.yml
 echo '  job:' >> ../wait.yml
@@ -5220,6 +5223,8 @@ exit
         "AFTER_JOB_OK",
         "RUN_AFTER_JOB_OK",
         "RUN_DEP_WAIT_OK",
+        "RUN_START_REJECT",
+        "RUN_RETAINED_OK",
         "RUN_NO_ADOPTION_OK",
         "PULL_LOCAL_OK",
         "PULL_POLICY_REJECTED",
