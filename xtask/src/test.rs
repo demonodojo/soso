@@ -7720,6 +7720,32 @@ pub fn run_sosofs_v12_boot() {
     let private = editor.fs().resolve("/private").unwrap();
     assert_eq!(editor.fs().read_file(private).unwrap(), b"private");
     assert_eq!(editor.fs().inode_permissions(private).unwrap(), InodePermissions { uid: 1000, gid: 1000, mode: 0o600 });
+    drop(editor);
+    // Exercise the same transaction sequence against the NVMe controller
+    // path, using a fresh image; the original fixture must stay untouched.
+    let nvme_root = dir.join("root-write-nvme.img");
+    std::fs::copy(&root_image, &nvme_root).unwrap();
+    let serial = dir.join("root-write-nvme.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-root-write-nvme.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", nvme_root.display())])
+        .args(["-device", "nvme,serial=soso-v12-write-test,drive=v12"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch writable primary NVMe v12 QEMU"));
+    let mounted = esperar_en_fichero(&serial, "V12_ROOT_TEST_WRITE backend=nvme", Duration::from_secs(240));
+    let ring3 = esperar_en_fichero(&serial, "V12_ROOT_WRITE_RING3_OK", Duration::from_secs(60));
+    drop(guest);
+    mounted.expect("writable NVMe v12 not mounted");
+    ring3.expect("writable NVMe root ring3 fixture failed");
+    let mut editor = sosofs::migration::OfflineV12::open(FileBlockDevice::open(&nvme_root).unwrap(), 4096).unwrap();
+    let result = editor.fs().resolve("/state/result").unwrap();
+    assert_eq!(editor.fs().read_file(result).unwrap(), b"root v12 durable\0\0\0\0");
+    assert_eq!(editor.fs().inode_permissions(result).unwrap(), InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/state/temporary"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "original primary v12 image changed");
 
 }
