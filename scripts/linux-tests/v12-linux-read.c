@@ -37,6 +37,25 @@ void _start(void) {
         || sc(76,(I)"/@v12/probe",0,0,0,0,0)!=-30
         || sc(82,(I)"/@v12/probe",(I)"/@v12/replaced",0,0,0,0)!=-30)
         finish(7);
+    I dir=open_ro("/@v12",0x10000);
+    if (dir<0 || open_ro("/@v12/probe",0x10000)!=-20
+        || sc(5,dir,(I)stat,0,0,0,0)!=0 || stat[25]!=0x41) finish(8);
+    unsigned char entries[512];
+    int seen=0;
+    for (int page=0;page<16;page++) {
+        I n=sc(217,dir,(I)entries,sizeof(entries),0,0,0);
+        if (n<0) finish(9);
+        if (!n) break;
+        for (I off=0;off<n;) {
+            unsigned len=entries[off+16]|((unsigned)entries[off+17]<<8);
+            if (len<24 || off+len>n) finish(10);
+            if (len>=25 && entries[off+18]==8 && same((char*)entries+off+19,"probe",6)) seen=1;
+            off+=len;
+        }
+    }
+    if (!seen || sc(8,dir,0,0,0,0,0)!=0
+        || sc(217,dir,(I)entries,sizeof(entries),0,0,0)<=0
+        || sc(3,dir,0,0,0,0,0)!=0) finish(11);
     static const char ok[]="V12_LINUX_READ_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1,0,0,0);
     finish(0);
