@@ -1126,6 +1126,71 @@ mod tests {
     }
 
     #[test]
+    fn v12_directory_removal_and_atomic_file_replacement() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+            view.create("/nonempty", b"", 0, 0o755, true).unwrap();
+            view.create("/nonempty/child", b"child", 0, 0o644, false).unwrap();
+            view.symlink("/dirlink", "/empty", 0).unwrap();
+            view.create("/source", b"new", 0, 0o644, false).unwrap();
+            view.link_file("/source", "/same").unwrap();
+            view.create("/destination", b"old", 0, 0o644, false).unwrap();
+            view.link_file("/destination", "/saved").unwrap();
+        }
+        {
+            let mut view = editor.authorized(other, 0o022);
+            view.create("/foreign", b"foreign", 0, 0o644, false).unwrap();
+            assert_eq!(view.remove_directory("/empty"), Err(AuthorizationError::Denied));
+            assert_eq!(view.rename_replace_file("/foreign", "/destination", 1), Err(AuthorizationError::Denied));
+        }
+        let generation = editor.fs().generation();
+        {
+            let mut view = editor.authorized(user, 0o022);
+            assert_eq!(view.remove_directory("/dirlink"), Err(AuthorizationError::Denied));
+            assert_eq!(view.remove_directory("/nonempty"), Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
+            assert_eq!(view.remove_directory("/"), Err(AuthorizationError::InvalidPath));
+            assert_eq!(view.rename_replace_file("/source", "/foreign", 1), Err(AuthorizationError::Denied));
+            assert_eq!(view.rename_replace_file("/source", "/empty", 1), Err(AuthorizationError::Denied));
+            view.rename_replace_file("/source", "/same", 1).unwrap();
+        }
+        assert_eq!(editor.fs().generation(), generation);
+        let source = editor.fs().resolve("/source").unwrap();
+        let old = editor.fs().resolve("/destination").unwrap();
+        let before = editor.fs().generation();
+        editor.authorized(user, 0o022).rename_replace_file("/source", "/destination", 2).unwrap();
+        assert_eq!(editor.fs().generation(), before + 1);
+        assert_eq!(editor.fs().resolve("/destination").unwrap(), source);
+        assert_eq!(editor.fs().resolve("/saved").unwrap(), old);
+        assert_eq!(editor.fs().stat_inode(old).unwrap().nlink(), 1);
+        assert_eq!(editor.fs().inode_permissions(source).unwrap().uid, 1000);
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.remove_directory("/empty").unwrap();
+            view.unlink_file("/nonempty/child").unwrap();
+            view.remove_directory("/nonempty").unwrap();
+            view.rename_replace_file("/dirlink", "/same", 3).unwrap();
+        }
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        let mut view = editor.authorized(user, 0o022);
+        assert_eq!(view.read("/destination").unwrap(), b"new");
+        assert_eq!(view.read("/saved").unwrap(), b"old");
+        assert_eq!(view.read("/foreign").unwrap(), b"foreign");
+        assert_eq!(view.readlink("/same").unwrap(), "/empty");
+        for path in ["/source", "/empty", "/nonempty", "/dirlink"] {
+            assert!(matches!(view.path_metadata(path, false), Err(AuthorizationError::Filesystem(FsError::NotFound))));
+        }
+    }
+
+    #[test]
     fn v12_authorized_operations_enforce_identity_and_atomic_creation() {
         use crate::permissions::{Identity, AuthorizationError};
         let mut src = image();
