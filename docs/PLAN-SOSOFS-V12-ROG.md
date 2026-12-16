@@ -4,6 +4,13 @@ Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
 Seguimiento: #222 fusionado; #229 incorpora trabajo adicional de V1–V4,
 sin certificar las fases ni habilitar v12 por defecto.
 
+**Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
+coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
+`GPT_MODELS = 2`, índices de tabla base cero: particiones 2 y 3).
+No se ha inspeccionado el disco físico de la ROG. Identificar la partición
+por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
+cualquier migración; no copiar literalmente números del plan.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
@@ -248,6 +255,16 @@ de nombre/tamaño inválidas y bits reservados ausentes.
 linkat, symlinkat, readlinkat y newfstatat con anclas y scope revalidados
 bajo el bloqueo v12. Se reserva el descriptor antes de crear. No se
 admiten todavía todas las combinaciones POSIX de apertura/creación.
+
+**Segundo bloque #229:** apertura y creación ordinaria con O_CREAT,
+O_EXCL y O_TRUNC explícitos, escritor posicional sin permiso de lectura,
+RDWR+APPEND con cursor actualizado bajo el bloqueo del volumen, fstat/seek
+con derechos del descriptor y creación implícita nativa en raíz candidata.
+Las operaciones que modifican el namespace reservan primero el FD y no
+reemplazan symlinks colgantes. Se rechaza convertir un descriptor append
+en escritor posicional al duplicarlo. Regresiones host y de ambos ABI
+incorporadas; no ejecutadas. Siguen fuera O_CLOEXEC, otros flags POSIX y
+pwrite sobre un descriptor append; no se pretende compatibilidad POSIX total.
 
 **Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
 fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
