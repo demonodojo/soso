@@ -1,0 +1,60 @@
+use socker_core::compose::{parsear_archivos_seleccionados, Proyecto};
+use std::process::Command;
+
+const STACK: &str = include_str!("fixtures/stack.yaml");
+
+fn stack(profiles: &[&str]) -> Proyecto {
+    parsear_archivos_seleccionados(&[STACK], "ignored", None, "", "", profiles, &[], |_| Ok(None)).unwrap()
+}
+
+#[test]
+fn web_worker_and_database() {
+    let base = stack(&[]);
+    assert_eq!(base.servicios.len(), 2);
+    let p = stack(&["jobs"]);
+    assert_eq!(p.servicios.len(), 3);
+    let web = p.servicios.iter().find(|s| s.nombre == "web").unwrap();
+    let worker = p.servicios.iter().find(|s| s.nombre == "worker").unwrap();
+    assert_eq!(web.tcp, [(18080, 8080)]);
+    assert_eq!(web.esperar_salud, ["db"]);
+    assert_eq!(worker.volumenes_ro, ["stack-data"]);
+    assert_eq!(worker.redes, ["stack:backend"]);
+}
+
+// docker compose config is offline. No daemon, image pull or guest required.
+#[test]
+#[ignore = "requires Docker Compose v2"]
+fn docker_normalized_stack() {
+    for profiles in [&[][..], &["jobs"][..]] {
+        let p = stack(profiles);
+        let mut cmd = Command::new("docker");
+        cmd.env_remove("COMPOSE_PROFILES").env_remove("COMPOSE_PROJECT_NAME")
+            .args(["compose", "-p", "stack", "-f", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stack.yaml")]);
+        for profile in profiles { cmd.args(["--profile", *profile]); }
+        let out = cmd.args(["config", "--format", "json"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let model: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let services = model["services"].as_object().unwrap();
+        assert_eq!(services.len(), p.servicios.len());
+        for s in &p.servicios {
+            let d = services.get(s.nombre.as_str()).unwrap();
+            assert_eq!(d["image"].as_str(), Some(s.imagen.as_str()));
+            assert_eq!(d["command"], serde_json::json!(&s.comando));
+            let networks = d["networks"].as_object().unwrap();
+            assert_eq!(networks.len(), s.redes.len());
+            for n in &s.redes { assert!(networks.contains_key(n.split_once(':').unwrap().1)); }
+            for dep in &s.depende {
+                let condition = if s.esperar_salud.contains(dep) { "service_healthy" } else { "service_started" };
+                assert_eq!(d["depends_on"][dep.as_str()]["condition"], condition);
+            }
+            for (i, (volume, target)) in s.volumenes.iter().enumerate() {
+                let mount = &d["volumes"][i];
+                assert_eq!(mount["source"], volume.strip_prefix("stack-").unwrap());
+                assert_eq!(mount["target"].as_str(), Some(target.as_str()));
+                assert_eq!(mount["read_only"].as_bool().unwrap_or(false), s.volumenes_ro.contains(volume));
+            }
+        }
+        assert_eq!(services["web"]["ports"][0]["published"], "18080");
+        assert_eq!(services["web"]["ports"][0]["target"], 8080);
+    }
+}

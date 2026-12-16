@@ -42,3 +42,29 @@ A checked box means merged **and** validated, not just opened.
 - Test valid cases, invalid input, precedence, failure cleanup, compatibility and isolation. Include regression tests on every PR, and QEMU coverage whenever runtime behavior changes.
 - Use stacked PRs for overlapping edits; merge ancestors first and retarget descendants to main. Do not merge implementation changes before required CI passes.
 - Update this roadmap and compatibility documentation when functionality lands; do not claim full Docker Compose or arbitrary Linux image compatibility until demonstrated.
+
+## Compatibility matrix after #226 (implementation, pending validation)
+
+| Area | Available for testing | Remaining limits |
+| --- | --- | --- |
+| C1–C4 | Deploy limits, supported long port/volume forms, ordered files, anchors, env files | Restricted YAML and resource options. Unsupported tags fail validation. |
+| C5 | Named volumes with read-only mode | No host binds. Require path confinement and descriptor tests before admission. |
+| C6 | Profiles, explicit targets and dependency closure | Inactive required dependencies fail selection. |
+| C7 | Restart supervision, scale, manual recovery, exit records | No unattended boot execution. Validate with a real cold restart. |
+| C8 | Offline declaration and grant planner | Runtime rejects secrets/configs. File-scoped kernel permissions and lifecycle still required. |
+| C9 | Existing lifecycle commands plus wait, indexed logs and partial pull | No automatic OCI publication, merged log timeline or retained one-off containers. |
+| C10 | Alpine guest fixture and portable stack comparison | Docker reference and guest runs pending. |
+
+### Lifecycle and image behavior
+
+- `wait SERVICE [SERVICE ...]` selects existing owned replicas, without implicitly waiting on dependencies. It waits outside the project lock and returns the first nonzero status in selection order after all complete. Missing or stale exit records are errors.
+- `depends_on.condition: service_completed_successfully` requires all replicas of a one-shot dependency to exit zero. The startup lock prevents concurrent retry, so restart policies other than `no` are rejected on these dependencies. Each dependency has a 60-second startup budget across replicas.
+- `logs --index 2 --no-log-prefix worker` selects one replica and suppresses the header. Follow still requires one replica.
+- `pull --policy missing [SERVICE ...]` skips installed images and the internal minima base. Missing images populate the verified blob cache and return an error because layers cannot yet be published as runnable images. Build services require explicit build. No replacement policy is enabled.
+
+### Reproducing the reference comparison
+
+Run `cargo test -p socker-core --test compose_stack` for the host fixture.
+With Docker Compose v2 installed, run
+`cargo test -p socker-core --test compose_stack docker_normalized_stack -- --ignored`.
+The reference test compares the default and jobs profile models without starting containers. It checks commands, images, network membership, dependency conditions, published ports and volume grants. Soso scopes physical volume names with a hyphen, so comparison uses the logical source key.

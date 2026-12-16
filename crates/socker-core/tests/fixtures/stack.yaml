@@ -1,0 +1,31 @@
+name: stack
+x-common: &common
+  image: alpine:3.20
+  networks: [backend]
+services:
+  db:
+    <<: *common
+    command: [sleep, "120"]
+    volumes: [data:/data]
+    healthcheck:
+      test: [CMD, test, -d, /data]
+      interval: 2s
+      timeout: 1s
+      retries: 3
+  web:
+    <<: *common
+    command: [httpd, -f, -p, "8080"]
+    ports: ["18080:8080"]
+    depends_on:
+      db:
+        condition: service_healthy
+  worker:
+    <<: *common
+    command: [ls, /data]
+    volumes: [data:/data:ro]
+    profiles: [jobs]
+    depends_on: [db]
+networks:
+  backend: {}
+volumes:
+  data: {}
