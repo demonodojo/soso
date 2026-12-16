@@ -72,6 +72,65 @@ impl Deseo {
     }
 }
 
+/// A persisted PID is only meaningful in its originating kernel boot.
+/// Legacy bare PID files are intentionally not accepted as authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidArranque {
+    pub boot: u64,
+    pub pid: u64,
+}
+
+impl PidArranque {
+    pub fn texto(self) -> String {
+        format!("SOCKER-PID v1\n{} {}\n", self.boot, self.pid)
+    }
+
+    pub fn parse(texto: &str) -> Result<Self, String> {
+        let resto = texto.strip_prefix("SOCKER-PID v1\n").and_then(|s| s.strip_suffix('\n'))
+            .ok_or("registro PID sin identidad de arranque")?;
+        let (boot, pid) = resto.split_once(' ').ok_or("registro PID no válido")?;
+        let boot = entero_positivo(boot)?;
+        let pid = entero_positivo(pid)?;
+        if pid < 2 { return Err("PID reservado".into()); }
+        Ok(Self { boot, pid })
+    }
+
+    pub fn vigente(self, boot: u64) -> Option<u64> {
+        (boot != 0 && self.boot == boot).then_some(self.pid)
+    }
+}
+
+fn entero_positivo(s: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("identidad no válida".into());
+    }
+    s.parse::<u64>().ok().filter(|n| *n > 0 && *n <= i64::MAX as u64)
+        .ok_or_else(|| "identidad fuera de rango".into())
+}
+
+/// Record intent together with the boot in which the user established it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intento {
+    pub boot: u64,
+    pub deseo: Deseo,
+}
+
+impl Intento {
+    pub fn texto(self) -> String {
+        format!("SOCKER-INTENT v1\n{}\n{}", self.boot, self.deseo.texto())
+    }
+
+    pub fn parse(texto: &str) -> Result<Self, String> {
+        let resto = texto.strip_prefix("SOCKER-INTENT v1\n").ok_or("intención sin identidad de arranque")?;
+        let (boot, deseo) = resto.split_once('\n').ok_or("intención no válida")?;
+        Ok(Self { boot: entero_positivo(boot)?, deseo: Deseo::parse(deseo)? })
+    }
+
+    pub fn recuperar(self, boot: u64, politica: Politica) -> bool {
+        boot != 0 && self.boot != boot && Reintentos::recuperar_en_arranque(politica, self.deseo)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Detener,
@@ -185,6 +244,25 @@ mod tests {
             assert_eq!(Deseo::parse(d.texto()), Ok(d));
         }
         assert!(Deseo::parse("unknown\n").is_err());
+    }
+
+    #[test]
+    fn registros_de_arranque_no_reutilizan_pids() {
+        let p = PidArranque { boot: 42, pid: 19 };
+        assert_eq!(PidArranque::parse(&p.texto()), Ok(p));
+        assert_eq!(p.vigente(42), Some(19));
+        assert_eq!(p.vigente(43), None);
+        for invalido in ["19\n", "SOCKER-PID v1\n0 19\n", "SOCKER-PID v1\n42 1\n",
+            "SOCKER-PID v1\n42 -19\n", "SOCKER-PID v1\n42 19\nextra\n"] {
+            assert!(PidArranque::parse(invalido).is_err());
+        }
+        let i = Intento { boot: 42, deseo: Deseo::ParadoManual };
+        assert_eq!(Intento::parse(&i.texto()), Ok(i));
+        assert!(!i.recuperar(42, Politica::Always));
+        assert!(i.recuperar(43, Politica::Always));
+        assert!(!i.recuperar(43, Politica::UnlessStopped));
+        assert!(!i.recuperar(43, Politica::OnFailure { max_retries: None }));
+        assert!(Intento::parse("running\n").is_err());
     }
 
     #[test]
