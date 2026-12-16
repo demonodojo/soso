@@ -17,7 +17,7 @@ pub const BOOTREC_MAGIC: &str = "SOSOTXN arranque";
 /// Formato 2 (U5a): añade el punto retenido y la decisión de rescate. Los
 /// registros de formato 1 **siguen leyéndose**; simplemente no traen punto, y
 /// quien los lea tiene que saberlo en vez de suponer que hay vuelta atrás.
-pub const BOOTREC_FORMATO: u16 = 2;
+pub const BOOTREC_FORMATO: u16 = 3;
 /// Tamaño del fichero completo en la ESP.
 pub const BOOTREC_SIZE: usize = SLOT_SIZE * SLOTS;
 
@@ -94,6 +94,8 @@ pub struct BootRecord {
     /// formato 1: no es que no haya vuelta atrás, es que ese registro no sabe
     /// de puntos, y confundirlo con «no hay» sería inventarse una garantía.
     pub punto: Option<TxnId>,
+    /// Suelo de release explícito; ausente en registros anteriores a v3.
+    pub version_minima: Option<String>,
     /// Formato con el que se leyó.
     pub formato: u16,
 }
@@ -103,6 +105,7 @@ pub enum BootRecError {
     Registro(RecordError),
     IdInvalido,
     DecisionInvalida,
+    SueloInvalido,
 }
 
 impl From<RecordError> for BootRecError {
@@ -121,7 +124,8 @@ impl BootRecord {
             version_anterior: anterior.into(),
             dir: id.dir(),
             punto: None,
-            formato: BOOTREC_FORMATO,
+            version_minima: None,
+            formato: 2,
         }
     }
 
@@ -143,7 +147,13 @@ impl BootRecord {
         if let Some(p) = self.punto {
             body.push_str(&format!("punto={}\n", p.to_hex()));
         }
-        record::frame_slot(BOOTREC_MAGIC, BOOTREC_FORMATO, self.seq, &body, SLOT_SIZE)
+        if let Some(floor) = &self.version_minima {
+            if crate::semver::parse_floor(floor).is_none() {
+                return Err(BootRecError::SueloInvalido);
+            }
+            body.push_str(&format!("version_minima={}\n", floor));
+        }
+        record::frame_slot(BOOTREC_MAGIC, if self.version_minima.is_some() { 3 } else { 2 }, self.seq, &body, SLOT_SIZE)
             .map_err(BootRecError::Registro)
     }
 
@@ -159,14 +169,95 @@ impl BootRecord {
 
     /// Divide los 4 KiB del fichero en ranuras y elige la buena.
     pub fn pick(fichero: &[u8]) -> Result<Self, BootRecError> {
-        let slots: Vec<&[u8]> = fichero.chunks(SLOT_SIZE).take(SLOTS).collect();
-        let (_, f) = record::pick(BOOTREC_MAGIC, BOOTREC_FORMATO, &slots)?;
-        Self::from_framed(&f)
+        if fichero.len() != BOOTREC_SIZE {
+            return Err(RecordError::CampoInvalido("tamaño").into());
+        }
+        let slots: Vec<&[u8]> = fichero.chunks_exact(SLOT_SIZE).collect();
+        // Inspect CRC-valid future records too: never silently fall back to
+        // an older format after a newer writer has published a decision.
+        let (_, f) = record::pick(BOOTREC_MAGIC, u16::MAX, &slots)?;
+        if f.formato > BOOTREC_FORMATO {
+            return Err(RecordError::FormatoDesconocido(f.formato).into());
+        }
+        let selected = Self::from_framed(&f)?;
+        for raw in slots {
+            if let Ok(other) = record::parse(BOOTREC_MAGIC, u16::MAX, raw) {
+                if other.seq == f.seq && other != f {
+                    return Err(RecordError::CampoInvalido("seq").into());
+                }
+                if other.formato > BOOTREC_FORMATO {
+                    return Err(RecordError::FormatoDesconocido(other.formato).into());
+                }
+                let previous = Self::from_framed(&other)?;
+                if let Some(floor) = previous.version_minima.as_deref() {
+                    if !selected.version_minima.as_deref()
+                        .is_some_and(|current| crate::semver::meets_floor(current, floor)) {
+                        return Err(BootRecError::SueloInvalido);
+                    }
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Validate a single-slot publication against the currently durable record.
+    /// Must be called under the writer's serialization lock before any I/O.
+    pub fn validar_publicacion(fichero: &[u8], offset: usize, bytes: &[u8])
+        -> Result<Self, BootRecError>
+    {
+        if bytes.len() != SLOT_SIZE {
+            return Err(RecordError::CampoInvalido("tamaño").into());
+        }
+        let next = Self::parse(bytes)?;
+        if offset != next.ranura() * SLOT_SIZE {
+            return Err(RecordError::CampoInvalido("ranura").into());
+        }
+        match Self::pick(fichero) {
+            Ok(current) => {
+                if current.seq.checked_add(1) != Some(next.seq) {
+                    return Err(RecordError::CampoInvalido("seq").into());
+                }
+                // A floor change is a distinct publication on a stable,
+                // accredited record, not a side effect of arming an OTA.
+                if current.version_minima != next.version_minima {
+                    let floor = next.version_minima.as_deref()
+                        .ok_or(BootRecError::SueloInvalido)?;
+                    let expected = current.preparar_suelo(current.version_efectiva(), floor)?;
+                    if expected != next {
+                        return Err(BootRecError::SueloInvalido);
+                    }
+                }
+                if let Some(floor) = current.version_minima.as_deref() {
+                    if !next.version_minima.as_deref().is_some_and(
+                        |v| crate::semver::meets_floor(v, floor))
+                    {
+                        return Err(BootRecError::SueloInvalido);
+                    }
+                }
+            }
+            Err(BootRecError::Registro(RecordError::Vacia)) if next.seq == 1 && next.version_minima.is_none() => {}
+            Err(e) => return Err(e),
+        }
+        if !next.permite_version(next.version_efectiva())
+            || (matches!(next.decision, Decision::Armado | Decision::Probando)
+                && (!next.permite_version(&next.version_nueva)
+                    || !next.permite_version(&next.version_anterior)))
+        {
+            return Err(BootRecError::SueloInvalido);
+        }
+        Ok(next)
     }
 
     fn from_framed(f: &Framed) -> Result<Self, BootRecError> {
         let id = TxnId::from_hex(f.requerido("id")?).ok_or(BootRecError::IdInvalido)?;
+        let version_minima = match f.campo("version_minima") {
+            Some(v) if f.formato >= 3 && crate::semver::parse_floor(v).is_some() => Some(v.into()),
+            Some(_) => return Err(BootRecError::SueloInvalido),
+            None if f.formato < 3 => None,
+            None => return Err(BootRecError::SueloInvalido),
+        };
         Ok(Self {
+            version_minima,
             decision: Decision::parse(f.requerido("decision")?)
                 .ok_or(BootRecError::DecisionInvalida)?,
             id,
@@ -177,6 +268,41 @@ impl BootRecord {
             punto: f.campo("punto").and_then(TxnId::from_hex),
             formato: f.formato,
         })
+    }
+
+    /// Comprueba una versión candidata contra el suelo registrado.
+    pub fn permite_version(&self, version: &str) -> bool {
+        self.version_minima.as_deref().is_none_or(|floor| crate::semver::meets_floor(version, floor))
+    }
+
+    /// Conserva o eleva el suelo; nunca lo reduce.
+    pub fn elevar_suelo(&mut self, floor: &str) -> Result<(), BootRecError> {
+        if crate::semver::parse_floor(floor).is_none() || !self.permite_version(floor) {
+            return Err(BootRecError::SueloInvalido);
+        }
+        self.version_minima = Some(floor.into());
+        self.formato = BOOTREC_FORMATO;
+        Ok(())
+    }
+
+    /// Prepare a floor publication on an already accredited release.
+    /// No pending transaction may be changed by this operation.
+    /// The caller must independently verify the running kernel/shim and
+    /// authorize the frontier release; this function does not certify them.
+    pub fn preparar_suelo(&self, running: &str, floor: &str) -> Result<Self, BootRecError> {
+        if !matches!(self.decision, Decision::Idle | Decision::Confirmado | Decision::Revertido)
+            || running != self.version_efectiva()
+            || !crate::semver::meets_floor(running, floor)
+        {
+            return Err(BootRecError::SueloInvalido);
+        }
+        let mut next = self.clone();
+        next.elevar_suelo(floor)?;
+        if next.version_minima != self.version_minima {
+            next.seq = self.seq.checked_add(1)
+                .ok_or(RecordError::Desbordado)?;
+        }
+        Ok(next)
     }
 
     /// Versión que debe anunciar `/etc/soso-release` según esta decisión.

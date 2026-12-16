@@ -9,6 +9,8 @@ static KERNEL: Once<Option<Slot>> = Once::new();
 static META: Once<Option<Slot>> = Once::new();
 static TXN: Once<Option<Slot>> = Once::new();
 static MODE: Once<Option<Slot>> = Once::new();
+// Serialize the read/validate/write/flush sequence for boot decisions.
+static TXN_WRITE: spin::Mutex<()> = spin::Mutex::new(());
 
 pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
@@ -143,9 +145,25 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
     }
     let slot = slot_for(which)?;
     let cap = max_size(which)?;
-    let end = offset as usize + data.len();
+    let end = usize::try_from(offset).ok().and_then(|off| off.checked_add(data.len()))
+        .ok_or(-abi::EINVAL)?;
     if end > cap {
         return Err(-abi::EINVAL);
+    }
+    let _txn_guard = if which == abi::UPD_WHICH_TXN {
+        Some(TXN_WRITE.lock())
+    } else {
+        None
+    };
+    if which == abi::UPD_WHICH_TXN {
+        if !crate::drivers::live_disk::backend_supports_durable_flush() {
+            return Err(-abi::ENOTSUP);
+        }
+        let mut current = alloc::vec![0u8; soso_update_core::UPD_BOOTREC_SIZE];
+        read(which, 0, &mut current)?;
+        soso_update_core::txn::bootrec::BootRecord::validar_publicacion(
+            &current, offset as usize, data,
+        ).map_err(|_| -abi::EINVAL)?;
     }
     let ok = crate::drivers::logbuf::run_without_capture(|| {
         let mut lba = slot.data_lba + offset / SECTOR as u64;
@@ -154,6 +172,11 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
                 return false;
             }
             lba += 1;
+        }
+        // A successful publication must survive loss of power, not merely
+        // reach the controller's volatile write cache.
+        if which == abi::UPD_WHICH_TXN {
+            return crate::drivers::live_disk::disk_flush().is_ok();
         }
         true
     });

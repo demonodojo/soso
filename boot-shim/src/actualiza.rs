@@ -15,6 +15,39 @@ use uefi::{cstr16, CStr16};
 const BUZON: &CStr16 = cstr16!("SOSOUPD.TXT");
 const SLOT: &CStr16 = cstr16!("SOSOKRN.BIN");
 const META: &CStr16 = cstr16!("SOSOKRN.MET");
+const TXN: &CStr16 = cstr16!("SOSOTXN.BIN");
+
+/// Missing legacy ESP records are allowed only when the file is absent.
+/// A present, invalid record cannot authorize changes to the kernel.
+fn registro() -> Result<Option<soso_update_core::txn::bootrec::BootRecord>, String> {
+    use soso_update_core::txn::bootrec::{BootRecord, BootRecError, BOOTREC_SIZE};
+    let mut fs = boot::get_image_file_system(boot::image_handle())
+        .map_err(|_| "ESP inaccesible".to_string())?;
+    let mut root = fs.open_volume().map_err(|_| "ESP inaccesible".to_string())?;
+    let handle = match root.open(TXN, FileMode::Read, FileAttribute::empty()) {
+        Ok(h) => h,
+        Err(e) if e.status() == uefi::Status::NOT_FOUND => return Ok(None),
+        Err(_) => return Err("registro de arranque inaccesible".into()),
+    };
+    let mut f = handle.into_regular_file().ok_or_else(|| "registro no regular".to_string())?;
+    let mut raw = alloc::vec![0u8; BOOTREC_SIZE];
+    let mut off = 0;
+    while off < raw.len() {
+        let n = f.read(&mut raw[off..]).map_err(|_| "registro ilegible".to_string())?;
+        if n == 0 { return Err("registro incompleto".into()); }
+        off += n;
+    }
+    let mut extra = [0u8; 1];
+    if f.read(&mut extra).map_err(|_| "registro ilegible".to_string())? != 0 {
+        return Err("registro demasiado grande".into());
+    }
+    match BootRecord::pick(&raw) {
+        Ok(r) => Ok(Some(r)),
+        Err(BootRecError::Registro(soso_update_core::RecordError::Vacia)) => Ok(None),
+        Err(e) => Err(format!("registro inválido: {e:?}")),
+    }
+}
+
 const KERNEL: &CStr16 = cstr16!("kernel-x86_64");
 
 /// Atiende el buzón de actualización. Devuelve una línea para el log.
@@ -105,6 +138,16 @@ fn recuperar_interrumpido() -> Option<String> {
 }
 
 fn aplicar_kernel(size: u64, hash_hex: &str, version: &str) -> Result<(), String> {
+    let registro_actual = registro()?;
+    if let Some(rec) = &registro_actual {
+        if rec.version_minima.is_some() && (!rec.permite_version(version)
+            || !rec.permite_version(&rec.version_anterior)
+            || version != rec.version_nueva
+            || rec.decision != soso_update_core::txn::bootrec::Decision::Armado)
+        {
+            return Err("kernel incompatible con el registro de arranque".into());
+        }
+    }
     if size == 0 || size as usize > UPD_KERNEL_SLOT_SIZE {
         return Err(format!("tamaño de kernel inválido: {size}"));
     }
@@ -121,6 +164,11 @@ fn aplicar_kernel(size: u64, hash_hex: &str, version: &str) -> Result<(), String
     let mut meta = KernelMeta::staged(version, size, hash_hex);
     meta.backup_size = backup_size;
     meta.backup_hash = backup_hash.clone();
+    if let Some(rec) = &registro_actual {
+        if rec.version_minima.is_some() {
+            meta.backup_version = rec.version_anterior.clone();
+        }
+    }
     // El hueco pasa de kernel nuevo a backup. No marcar Applying hasta que
     // la copia esté en disco: un corte a medias dejaría el slot ilegible y
     // `needs_recovery` intentaría restaurar basura.
@@ -158,6 +206,11 @@ fn revertir_kernel(version: &str) -> Result<(), String> {
 }
 
 fn revertir_desde_meta(meta: &KernelMeta) -> Result<(), String> {
+    if let Some(rec) = registro()? {
+        if !meta.backup_permitido(&rec) {
+            return Err("copia de kernel incompatible o sin versión de origen; rescate manual necesario".into());
+        }
+    }
     if meta.backup_size > 0 && meta.backup_hash.len() == 64 {
         let slot = leer_fichero_bytes(SLOT, UPD_KERNEL_SLOT_SIZE)
             .ok_or_else(|| "no pude leer SOSOKRN.BIN".to_string())?;

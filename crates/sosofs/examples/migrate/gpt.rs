@@ -49,6 +49,18 @@ fn read_table<R: Read + Seek>(disk: &mut R, sectors: u64, lba: u64)
 /// Soso is accepted; the SosoFS migration layer separately checks its format.
 pub(super) fn partition_bounds<R: Read + Seek>(disk: &mut R, bytes: u64, number: usize)
     -> Result<(u64, u64)> {
+    let linux = Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap();
+    bounds_typed(disk, bytes, number, linux, true)
+}
+
+/// Installed Soso images use partition 1 for the ESP.
+pub(super) fn esp_bounds<R: Read + Seek>(disk: &mut R, bytes: u64) -> Result<(u64, u64)> {
+    let esp = Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").unwrap();
+    bounds_typed(disk, bytes, 1, esp, false)
+}
+
+fn bounds_typed<R: Read + Seek>(disk: &mut R, bytes: u64, number: usize,
+    kind: Guid, block_aligned: bool) -> Result<(u64, u64)> {
     if bytes % SECTOR as u64 != 0 || bytes / (SECTOR as u64) < 68 || number == 0 {
         return Err("invalid disk size or partition number".into());
     }
@@ -76,15 +88,14 @@ pub(super) fn partition_bounds<R: Read + Seek>(disk: &mut R, bytes: u64, number:
         ranges.push((first, last, id));
     }
     let e = gpt::entry(&entries, &a, number - 1).ok_or("missing GPT entry")?;
-    let linux = Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap();
-    if !gpt::entry_used(e) || gpt::entry_type(e) != linux {
-        return Err("selected partition is not a Linux filesystem data partition".into());
+    if !gpt::entry_used(e) || gpt::entry_type(e) != kind {
+        return Err("selected partition has the wrong GPT type".into());
     }
     let first = gpt::entry_first_lba(e);
     let len = gpt::entry_last_lba(e) - first + 1;
     let offset = first.checked_mul(SECTOR as u64).ok_or("partition offset overflow")?;
     let length = len.checked_mul(SECTOR as u64).ok_or("partition size overflow")?;
-    if offset % block_dev::BLOCK_SIZE as u64 != 0 || length % block_dev::BLOCK_SIZE as u64 != 0 {
+    if block_aligned && (offset % block_dev::BLOCK_SIZE as u64 != 0 || length % block_dev::BLOCK_SIZE as u64 != 0) {
         return Err("SosoFS partition must be block-aligned".into());
     }
     Ok((offset, length))
@@ -145,4 +156,26 @@ mod tests {
         bad[2 * SECTOR + 1] ^= 1;
         assert!(partition_bounds(&mut Cursor::new(bad), len, 3).is_err());
     }
+}
+
+
+#[cfg(test)]
+pub(super) fn fixture_with_esp() -> (Vec<u8>, usize) {
+    let mut image = fixture(false);
+    let primary = Header::parse(&image[SECTOR..2*SECTOR]).unwrap();
+    let mut entries = image[2*SECTOR..2*SECTOR+primary.entries_bytes()].to_vec();
+    let esp = gpt::entry_mut(&mut entries, &primary, 0).unwrap();
+    esp[..16].copy_from_slice(&Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").unwrap().0);
+    esp[16..32].copy_from_slice(&[0x91; 16]);
+    gpt::set_entry_first_lba(esp, 1088);
+    gpt::set_entry_last_lba(esp, 2047);
+    let backup = Header { my_lba: primary.alternate_lba, alternate_lba: 1,
+        entries_lba: primary.alternate_lba - primary.entries_sectors(), ..primary };
+    for h in [primary, backup] {
+        let offset = h.my_lba as usize * SECTOR;
+        image[offset..offset+SECTOR].copy_from_slice(&h.render(&entries));
+        let offset = h.entries_lba as usize * SECTOR;
+        image[offset..offset+entries.len()].copy_from_slice(&entries);
+    }
+    (image, 1088 * SECTOR)
 }

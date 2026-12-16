@@ -79,6 +79,9 @@ fn pedir_rescate() -> Result<String, String> {
         Plan::No(Sin::FormatoAntiguo) => {
             return Err("el registro de arranque no sabe de copias guardadas (formato antiguo)".into())
         }
+        Plan::No(Sin::BajoSuelo) => {
+            return Err("la copia es anterior al suelo de compatibilidad".into())
+        }
         Plan::No(Sin::SinPunto) => {
             return Err("no consta ninguna copia guardada a la que volver".into())
         }

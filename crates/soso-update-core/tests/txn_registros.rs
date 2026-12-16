@@ -298,3 +298,132 @@ fn id_es_el_hash_del_manifiesto_no_la_version() {
     assert_eq!(a.dir().len(), 16);
     assert_eq!(TxnId::from_hex("no-es-hex"), None);
 }
+
+#[test]
+fn suelo_roundtrip_y_monotonia() {
+    let mut r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 11);
+    assert!(r.version_minima.is_none());
+    r.elevar_suelo("0.5.0").unwrap();
+    assert_eq!(BootRecord::parse(&r.format().unwrap()).unwrap(), r);
+    assert!(!r.permite_version("0.4.9"));
+    assert!(r.permite_version("0.5.0"));
+    assert!(r.elevar_suelo("0.4.9").is_err());
+    assert!(r.elevar_suelo("0.5.0-rc1").is_err());
+    assert_eq!(r.version_minima.as_deref(), Some("0.5.0"));
+    r.elevar_suelo("0.6.0").unwrap();
+    assert_eq!(r.version_minima.as_deref(), Some("0.6.0"));
+}
+
+#[test]
+fn rescate_respeta_suelo_y_lo_conserva() {
+    use soso_update_core::txn::rescate::{planear, Plan, Sin};
+    let mut r = BootRecord::nuevo(Decision::Confirmado, id(), "0.6.0", "0.5.0", 11)
+        .con_punto(id());
+    r.elevar_suelo("0.5.0").unwrap();
+    match planear(&r) {
+        Plan::Pedir { registro, .. } => assert_eq!(registro.version_minima, r.version_minima),
+        other => panic!("rescate inesperado: {other:?}"),
+    }
+    r.elevar_suelo("0.6.0").unwrap();
+    assert_eq!(planear(&r), Plan::No(Sin::BajoSuelo));
+}
+
+#[test]
+fn suelo_no_desaparece_entre_ranuras() {
+    let mut viejo = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    viejo.elevar_suelo("0.5.0").unwrap();
+    let mut fichero = vec![0u8; BOOTREC_SIZE];
+    let off = viejo.ranura() * SLOT_SIZE;
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&viejo.format().unwrap());
+    let mut nuevo = BootRecord::nuevo(Decision::Armado, id(), "0.6.0", "0.5.0", 9);
+    let off = nuevo.ranura() * SLOT_SIZE;
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&nuevo.format().unwrap());
+    assert_eq!(BootRecord::pick(&fichero), Err(BootRecError::SueloInvalido));
+    nuevo.elevar_suelo("0.4.0").unwrap();
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&nuevo.format().unwrap());
+    assert_eq!(BootRecord::pick(&fichero), Err(BootRecError::SueloInvalido));
+    nuevo.elevar_suelo("0.5.0").unwrap();
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&nuevo.format().unwrap());
+    assert_eq!(BootRecord::pick(&fichero).unwrap(), nuevo);
+    fichero[off+30] ^= 1;
+    assert_eq!(BootRecord::pick(&fichero).unwrap(), viejo);
+}
+
+#[test]
+fn registro_futuro_valido_no_autoriza_fallback() {
+    let mut fichero = vec![0u8; BOOTREC_SIZE];
+    let viejo = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    fichero[..SLOT_SIZE].copy_from_slice(&viejo.format().unwrap());
+    let futuro = record::frame_slot(MAGIC, 99, 9, "", SLOT_SIZE).unwrap();
+    fichero[SLOT_SIZE..2*SLOT_SIZE].copy_from_slice(&futuro);
+    assert_eq!(BootRecord::pick(&fichero),
+        Err(BootRecError::Registro(RecordError::FormatoDesconocido(99))));
+    assert!(BootRecord::pick(&fichero[..SLOT_SIZE]).is_err());
+}
+
+#[test]
+fn preparar_suelo_exige_release_estable_y_no_reduce() {
+    let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 11);
+    assert!(r.preparar_suelo("0.4.0", "0.4.0").is_err());
+    assert!(r.preparar_suelo("0.5.0", "0.6.0").is_err());
+    let next = r.preparar_suelo("0.5.0", "0.5.0").unwrap();
+    assert_eq!(next.seq, 12);
+    assert_eq!(next.version_minima.as_deref(), Some("0.5.0"));
+    assert_eq!(next.preparar_suelo("0.5.0", "0.5.0").unwrap(), next);
+    assert!(next.preparar_suelo("0.5.0", "0.4.0").is_err());
+    for decision in [Decision::Armado, Decision::Probando, Decision::Revertir,
+        Decision::Rescatar, Decision::RestauradoAPrueba] {
+        let pending = BootRecord::nuevo(decision, id(), "0.5.0", "0.5.0", 11);
+        assert!(pending.preparar_suelo("0.5.0", "0.5.0").is_err());
+    }
+    let mut exhausted = r.clone();
+    exhausted.seq = u64::MAX;
+    assert!(exhausted.preparar_suelo("0.5.0", "0.5.0").is_err());
+}
+
+#[test]
+fn publicacion_valida_sucesor_y_preserva_suelo() {
+    let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    let mut fichero = vec![0u8; BOOTREC_SIZE];
+    let off = r.ranura() * SLOT_SIZE;
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&r.format().unwrap());
+    let next = r.preparar_suelo("0.5.0", "0.5.0").unwrap();
+    let off = next.ranura() * SLOT_SIZE;
+    let bytes = next.format().unwrap();
+    assert_eq!(BootRecord::validar_publicacion(&fichero, off, &bytes).unwrap(), next);
+    assert!(BootRecord::validar_publicacion(&fichero, 0, &bytes).is_err());
+    assert!(BootRecord::validar_publicacion(&fichero, off, &bytes[..512]).is_err());
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&bytes);
+    assert!(BootRecord::validar_publicacion(&fichero, off, &bytes).is_err());
+    let mut ota = BootRecord::nuevo(Decision::Armado, id(), "0.6.0", "0.5.0", 10);
+    let off = ota.ranura() * SLOT_SIZE;
+    assert!(BootRecord::validar_publicacion(&fichero, off, &ota.format().unwrap()).is_err());
+    ota.elevar_suelo("0.5.0").unwrap();
+    assert!(BootRecord::validar_publicacion(&fichero, off, &ota.format().unwrap()).is_ok());
+    ota.version_nueva = "0.4.9".into();
+    assert!(BootRecord::validar_publicacion(&fichero, off, &ota.format().unwrap()).is_err());
+    let mut skipped = ota.clone();
+    skipped.seq = 13;
+    skipped.version_nueva = "0.6.0".into();
+    assert!(BootRecord::validar_publicacion(&fichero, skipped.ranura()*SLOT_SIZE, &skipped.format().unwrap()).is_err());
+}
+
+#[test]
+fn elevar_suelo_no_puede_cambiar_una_transaccion() {
+    let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    let mut raw = vec![0u8; BOOTREC_SIZE];
+    let off = r.ranura() * SLOT_SIZE;
+    raw[off..off+SLOT_SIZE].copy_from_slice(&r.format().unwrap());
+    let mut next = r.preparar_suelo("0.5.0", "0.5.0").unwrap();
+    let off = next.ranura() * SLOT_SIZE;
+    assert!(BootRecord::validar_publicacion(&raw, off, &next.format().unwrap()).is_ok());
+    next.version_nueva = "0.6.0".into();
+    assert!(BootRecord::validar_publicacion(&raw, off, &next.format().unwrap()).is_err());
+    next.version_nueva = "0.5.0".into();
+    next.decision = Decision::Armado;
+    assert!(BootRecord::validar_publicacion(&raw, off, &next.format().unwrap()).is_err());
+    let mut first = BootRecord::nuevo(Decision::Idle, id(), "0.5.0", "0.5.0", 1);
+    first.elevar_suelo("0.5.0").unwrap();
+    assert!(BootRecord::validar_publicacion(&vec![0; BOOTREC_SIZE],
+        first.ranura()*SLOT_SIZE, &first.format().unwrap()).is_err());
+}

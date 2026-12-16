@@ -1,8 +1,8 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222 fusionado; #229 incorpora trabajo adicional de V1–V4,
-sin certificar las fases ni habilitar v12 por defecto.
+Seguimiento: #222 y #229 fusionados; #230 concentra la integración pendiente
+V1–V4, sin certificar las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
 coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
@@ -306,7 +306,9 @@ componentes.
   Tests sintéticos verifican copia, migración, rechazo de GPT dañada,
   recuperación y bytes intactos fuera de la partición. Se rechazan dispositivos
   físicos. Recuperación endurecida contra generaciones v12 posteriores a
-  la candidata. Pendiente integración test-install y acceso a disco real.
+  la candidata. #230 incorpora el ciclo de migración, verificación, fsck y
+  recuperación en `test-install` sobre una copia de la imagen instalada;
+  pendiente ejecución y acceso a disco real.
 - **Release frontera N.** Es la primera release cuyo kernel, `soso-update`,
   boot-shim y rescate *leen* v12 y siguen arrancando v11. Debe estar instalada y
   acreditada en la ROG **antes** de migrar. Después de migrar, la vuelta atrás
@@ -317,6 +319,26 @@ componentes.
   - El rescate del boot-shim no se queda en una ranura anterior a N.
   - `ABI_VERSION` **no sube** por esto, porque se compara por igualdad exacta.
     El suelo es un dato aparte.
+  **Avance #230:** comparación estricta de versiones de release y pruebas de
+  rechazo de versiones ambiguas o inferiores en `soso-update-core::semver`.
+  Se añade formato 3 de BootRecord, conservación del suelo en las transiciones
+  OTA y de rescate, comprobaciones del kernel y shim, y metadatos de versión
+  del backup del kernel. Las publicaciones del kernel validan secuencia y
+  suelo, se serializan y exigen flush. La opción experimental
+  `--partition 2 --require-floor N --in-place TARGET BACKUP POLICY --offline`
+  verifica la ESP bajo bloqueo exclusivo antes de escribir la raíz; rechaza
+  registros ausentes, pendientes, dañados o con suelo insuficiente.
+  Para imágenes regulares desechables, la operación explícita
+  `--partition 2 --publish-floor IMAGE RUNNING N --frontier-certified --offline`
+  verifica la release de la raíz v11 y el registro estable, publica una sola
+  ranura sin cambiar la transacción, sincroniza y verifica por relectura.
+  La declaración `--frontier-certified` es una precondición del operador,
+  no una certificación generada por el programa. No inicializa registros vacíos
+  ni escribe dispositivos físicos. Debe conservarse la copia offline previa
+  a la publicación: recuperar sólo la raíz no reduce el suelo de la ESP.
+  Pendientes la acreditación real de la release frontera, publicación desde
+  el sistema instalado, arranque instalado en v12 y ejecución de las pruebas. No habilitar migración
+  de producción por ello.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
 - **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12

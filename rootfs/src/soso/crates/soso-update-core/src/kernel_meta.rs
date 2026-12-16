@@ -54,6 +54,8 @@ pub struct KernelMeta {
     pub new_hash: String,
     pub backup_size: u64,
     pub backup_hash: String,
+    /// Release of the backed-up kernel, absent in legacy metadata.
+    pub backup_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +102,7 @@ impl KernelMeta {
         let mut new_hash = String::new();
         let mut backup_size = 0u64;
         let mut backup_hash = String::new();
+        let mut backup_version = String::new();
 
         for line in text.lines() {
             let line = line.trim();
@@ -123,6 +126,11 @@ impl KernelMeta {
                 new_hash = v.into();
             } else if let Some(v) = line.strip_prefix("backup_size=") {
                 backup_size = v.parse().map_err(|_| MetaError::MissingField)?;
+            } else if let Some(v) = line.strip_prefix("backup_version=") {
+                if !backup_version.is_empty() || crate::semver::parse_floor(v).is_none() {
+                    return Err(MetaError::MissingField);
+                }
+                backup_version = v.into();
             } else if let Some(v) = line.strip_prefix("backup_hash=") {
                 backup_hash = v.into();
             }
@@ -137,6 +145,7 @@ impl KernelMeta {
             new_hash,
             backup_size,
             backup_hash,
+            backup_version,
         })
     }
 
@@ -157,6 +166,9 @@ impl KernelMeta {
         }
         if !self.backup_hash.is_empty() {
             body.push_str(&format!("backup_hash={}\n", self.backup_hash));
+        }
+        if !self.backup_version.is_empty() {
+            body.push_str(&format!("backup_version={}\n", self.backup_version));
         }
         let mut out = body.into_bytes();
         if out.len() > KERNEL_META_SIZE {
@@ -179,6 +191,18 @@ impl KernelMeta {
             return Err(MetaError::BadHash);
         }
         Ok(())
+    }
+
+    /// Under a release floor, the backup must match the transaction's
+    /// previous release and have a verified size/hash before restoration.
+    pub fn backup_permitido(&self, rec: &crate::txn::bootrec::BootRecord) -> bool {
+        if rec.version_minima.is_none() {
+            return true;
+        }
+        self.backup_size > 0
+            && decode_hex_sha256(&self.backup_hash).is_some()
+            && self.backup_version == rec.version_anterior
+            && rec.permite_version(&self.backup_version)
     }
 
     /// Comprueba el backup y devuelve los bytes exactos a restaurar.
@@ -219,6 +243,7 @@ mod tests {
             new_hash: "a".repeat(64),
             backup_size: 900_000,
             backup_hash: "b".repeat(64),
+            backup_version: String::new(),
         };
         let bytes = m.format();
         let text = core::str::from_utf8(&bytes).unwrap();
@@ -237,6 +262,7 @@ mod tests {
             new_hash: String::new(),
             backup_size: data.len() as u64,
             backup_hash: "c".repeat(64),
+            backup_version: String::new(),
         };
         assert_eq!(m.verify_backup(data), Err(MetaError::BackupHashMismatch));
     }
@@ -253,7 +279,37 @@ mod tests {
             new_hash: String::new(),
             backup_size: 512,
             backup_hash: hash,
+            backup_version: String::new(),
         };
         assert_eq!(m.verify_backup(&data).unwrap().len(), 512);
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    use crate::txn::{TxnId, bootrec::{BootRecord, Decision}};
+
+    #[test]
+    fn backup_release_roundtrip_and_floor() {
+        let data = b"previous kernel";
+        let mut meta = KernelMeta::staged("0.6.0", 1, &"a".repeat(64));
+        (meta.backup_size, meta.backup_hash) = backup_digest(data);
+        let mut rec = BootRecord::nuevo(Decision::Probando,
+            TxnId::from_manifest(b"test"), "0.6.0", "0.5.0", 1);
+        rec.elevar_suelo("0.5.0").unwrap();
+        assert!(!meta.backup_permitido(&rec));
+        meta.backup_version = "0.5.0".into();
+        let raw = meta.format();
+        let parsed = KernelMeta::parse(core::str::from_utf8(&raw).unwrap()).unwrap();
+        assert_eq!(parsed, meta);
+        assert!(parsed.backup_permitido(&rec));
+        assert_eq!(parsed.verify_backup(data).unwrap(), data);
+        assert!(parsed.verify_backup(b"corrupt kernel!").is_err());
+        meta.backup_version = "0.6.0".into();
+        assert!(!meta.backup_permitido(&rec));
+        meta.backup_version = "0.5.0".into();
+        rec.elevar_suelo("0.6.0").unwrap();
+        assert!(!meta.backup_permitido(&rec));
     }
 }

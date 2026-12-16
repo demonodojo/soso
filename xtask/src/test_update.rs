@@ -1568,6 +1568,8 @@ fn inyectar_corte_backup(live: &Path) -> Result<(), String> {
         new_hash: String::new(),
         backup_size,
         backup_hash,
+        // Legacy metadata: the backed-up kernel's release is unknown.
+        backup_version: String::new(),
     };
     let mut meta_bytes = meta.format();
     meta_bytes.resize(KERNEL_META_SIZE, b'\n');

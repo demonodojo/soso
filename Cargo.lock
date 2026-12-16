@@ -1749,7 +1749,9 @@ version = "0.1.0"
 dependencies = [
  "block-dev",
  "crc",
+ "espfat-core",
  "gptdisk",
+ "soso-update-core",
  "zerocopy",
 ]
 

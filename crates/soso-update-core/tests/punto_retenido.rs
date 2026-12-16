@@ -121,7 +121,9 @@ fn el_formato_nuevo_lleva_el_punto_y_sobrevive_al_roundtrip() {
     let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.3.0", "0.2.9", 3).con_punto(id());
     let leido = BootRecord::parse(&r.format().unwrap()).unwrap();
     assert_eq!(leido, r);
-    assert_eq!(leido.formato, BOOTREC_FORMATO);
+    // Without a release floor the record keeps format 2; format 3 requires
+    // `version_minima`.
+    assert_eq!(leido.formato, 2);
     assert_eq!(leido.punto, Some(id()));
     assert!(leido.conoce_puntos());
 }

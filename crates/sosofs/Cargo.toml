@@ -15,6 +15,8 @@ crc = "3"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
+espfat-core = { path = "../espfat-core" }
+soso-update-core = { path = "../soso-update-core" }
 gptdisk = { path = "../gptdisk" }
 
 [[example]]
