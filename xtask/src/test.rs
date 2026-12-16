@@ -7940,6 +7940,13 @@ pub fn run_sosofs_v12_namespace() {
     std::fs::create_dir(&dir).unwrap();
     super::build_user();
     let (_,template)=prepare_v12_root_fixture(&root,&dir);
+    for (name, read_only) in [("linux-rw", false), ("linux-ro", true)] {
+        let mut gcc = Command::new("gcc");
+        gcc.args(["-nostdlib", "-static", "-fno-pie", "-no-pie", "-fno-stack-protector", "-O2"]);
+        if read_only { gcc.arg("-DREAD_ONLY"); }
+        assert!(gcc.arg(root.join("scripts/linux-tests/v12-linux-namespace.c"))
+            .arg("-o").arg(dir.join(name)).status().unwrap().success());
+    }
     let id=Identity{uid:0,gid:0,groups:&[]};
     let mut fs=OfflineV12::open(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
     {
@@ -7948,6 +7955,10 @@ pub fn run_sosofs_v12_namespace() {
         view.create("/jail",b"",0,0o755,true).unwrap();
         view.create("/jail/bin",b"",0,0o755,true).unwrap();
         view.create("/jail/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        for name in ["linux-rw", "linux-ro"] {
+            view.create(&format!("/jail/bin/{name}"), &std::fs::read(dir.join(name)).unwrap(),
+                0, 0o755, false).unwrap();
+        }
         view.create("/jail/inside",b"inside",0,0o644,false).unwrap();
         view.create("/outside",b"secret",0,0o644,false).unwrap();
         view.link_file("/outside","/jail/shared").unwrap();
@@ -7976,16 +7987,20 @@ pub fn run_sosofs_v12_namespace() {
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
-        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
         let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         assert_eq!(report.unreferenced_blocks,0);
-        assert_eq!(report.inodes,initial.inodes+2);
+        assert_eq!(report.inodes,initial.inodes+4);
         let mut fs=OfflineV12::open(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         let mut view=fs.authorized(id,0o022);
         assert_eq!(view.read("/outside").unwrap(),b"secret");
         assert_eq!(view.read("/jail/shared").unwrap(),b"secret");
         assert_eq!(view.read("/jail/child/result").unwrap(),b"inside");
         assert!(view.path_metadata("/jail/no",false).is_err());
+        assert_eq!(view.read("/jail/linux-moved/result").unwrap(), b"linux!");
+        assert!(view.path_metadata("/jail/linux-child",false).is_err());
+        assert!(view.path_metadata("/jail/linux-denied",false).is_err());
+        assert_eq!(view.read("/jail/inside").unwrap(), b"inside");
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
 }
