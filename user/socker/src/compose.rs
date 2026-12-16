@@ -14,9 +14,11 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   create [servicio ...]  crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
   ps                     muestra contenedores y PID del proyecto
-  logs [servicio]         muestra la salida de uno o todos los servicios
-  stop                   detiene los servicios sin borrar contenedores
-  restart                detiene y vuelve a arrancar el proyecto
+  logs [servicio ...]    muestra la salida de los servicios
+  exec servicio CMD ...  ejecuta una orden en un contenedor existente
+  stop [servicio ...]    detiene los servicios sin borrar contenedores
+  restart [servicio ...] reinicia los servicios seleccionados
+  rm [servicio ...]      borra sólo contenedores parados
   down                   detiene y borra sus contenedores, conserva imágenes y volúmenes";
 
 pub fn orden(args: &[&str]) -> Result<u8, String> {
@@ -28,6 +30,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut consulta_config = None;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
+        // After the exec service, every token belongs to the guest command.
+        // Never reinterpret guest --help, -f, --profile or -p as Compose flags.
+        if posicion.first() == Some(&"exec") && posicion.len() >= 2 {
+            posicion.push(arg);
+            posicion.extend(it);
+            break;
+        }
         match arg {
             "-h" | "--help" | "--ayuda" | "help" => {
                 println!("{AYUDA}");
@@ -51,9 +60,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         }
     }
     let accion = match posicion.as_slice() {
-        [a @ ("config" | "ps" | "logs" | "stop" | "restart" | "down")] => *a,
-        [a @ ("up" | "build" | "create" | "start"), ..] => *a,
-        ["logs", _] => "logs",
+        [a @ ("config" | "down")] => *a,
+        [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "rm"), ..] => *a,
+        ["exec", _, _, ..] => "exec",
         [a @ ("__vigilar" | "__arrancar"), _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
@@ -121,7 +130,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles_cli
     };
     let objetivos: &[&str] = match accion {
-        "up" | "build" | "create" | "start" => &posicion[1..],
+        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "rm" => &posicion[1..],
+        "exec" => &posicion[1..2],
         "__vigilar" | "__arrancar" => &posicion[2..],
         _ => &[],
     };
@@ -141,7 +151,15 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     match accion {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], accion == "__arrancar")?,
         "config" => app.config_consulta(consulta_config),
-        "ps" | "logs" => app.mostrar(accion, posicion.get(1).copied())?,
+        "ps" | "logs" => app.mostrar(accion, objetivos)?,
+        "exec" => {
+            let servicio = app.proyecto.servicios.iter().find(|s| s.nombre == posicion[1])
+                .ok_or("servicio desconocido")?;
+            if !app.propio(servicio, false)? { return Err("servicio no creado".into()); }
+            let mut args = alloc::vec![servicio.contenedor.as_str()];
+            args.extend_from_slice(&posicion[2..]);
+            return exec_cmd(&args);
+        }
         _ => {
             // Evita dos up simultáneos sobre los mismos nombres. El cierre
             // del descriptor (también al morir el proceso) suelta el cerrojo.
@@ -332,13 +350,13 @@ impl Aplicacion<'_> {
         Ok(true)
     }
 
-    fn mostrar(&self, accion: &str, filtro: Option<&str>) -> Result<(), String> {
+    fn mostrar(&self, accion: &str, filtro: &[&str]) -> Result<(), String> {
         let mut encontrado = false;
         if accion == "ps" {
             println!("SERVICIO  CONTENEDOR  ESTADO");
         }
         for s in &self.proyecto.servicios {
-            if filtro.is_some_and(|f| f != s.nombre) {
+            if !filtro.is_empty() && !filtro.contains(&s.nombre.as_str()) {
                 continue;
             }
             encontrado = true;
@@ -466,21 +484,39 @@ impl Aplicacion<'_> {
         if accion == "build" {
             return self.construir();
         }
-        let servicios = &self.proyecto.servicios;
+        // The parser loads dependency closure for validation, but operations
+        // on existing resources must not stop/restart/remove dependencies.
+        let servicios: Vec<&Servicio> = self.proyecto.servicios.iter()
+            .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start")
+                || self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str()))
+            .collect();
         let arranque = matches!(accion, "up" | "restart" | "start");
         // Comprueba todos los nombres antes de modificar el primer recurso.
-        for s in servicios {
+        for &s in &servicios {
             let existe = self.propio(s, arranque || accion == "create")?;
-            if accion == "start" && !existe {
+            if accion == "rm" && existe && grupo_vivo(s)?.is_some() {
+                return Err(format!("{}: detén el servicio antes de rm", s.nombre));
+            }
+            if matches!(accion, "start" | "restart") && !existe {
                 return Err(format!("{}: contenedor no creado; usa create o up", s.nombre));
             }
         }
-        if matches!(accion, "up" | "restart" | "create") {
+        if matches!(accion, "up" | "create") {
             self.preparar()?;
+        }
+        if accion == "rm" {
+            // Validate all selected services before removing any.
+            for &s in servicios.iter().rev() {
+                if self.propio(s, false)? {
+                    detener(s)?;
+                    borrar(&[&s.contenedor])?;
+                }
+            }
+            return Ok(());
         }
         if accion == "create" {
             let mut creados: Vec<&Servicio> = Vec::new();
-            for s in servicios {
+            for &s in &servicios {
                 if !self.propio(s, true)? {
                     if let Err(e) = self.crear(s) {
                         for previo in creados.into_iter().rev() {
@@ -496,7 +532,7 @@ impl Aplicacion<'_> {
             return Ok(());
         }
         if matches!(accion, "stop" | "restart" | "down") {
-            for s in servicios.iter().rev() {
+            for &s in servicios.iter().rev() {
                 if self.propio(s, false)? {
                     detener(s)?;
                     if accion == "down" {
@@ -509,8 +545,9 @@ impl Aplicacion<'_> {
             return Ok(());
         }
         let mut iniciados = Vec::new();
-        for s in servicios {
+        for &s in &servicios {
             let resultado = (|| {
+                // Explicit start/restart may check but must not start unrelated services.
                 for dep in &s.esperar_salud {
                     self.esperar_salud(dep)?;
                 }
