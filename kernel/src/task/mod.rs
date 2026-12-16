@@ -351,6 +351,8 @@ pub struct Process {
     pub cwd: String,
     /// Stable v12 directory inode. The string above is only a path hint.
     pub cwd_v12: Option<u64>,
+    /// Immutable v12 root capability; no untrusted raw inode admission.
+    pub v12_scope: v12_io::Scope,
     /// Raíz del proceso (socker, `docs/PLAN-CONTENEDORES.md`): ruta real,
     /// normalizada y sin `/` final. Vacía = la raíz del sistema (no reserva).
     /// Toda ruta de usuario pasa por `path::abs_path_raiz`, que la antepone.
@@ -1258,6 +1260,14 @@ pub(crate) fn current_file_authority() -> Result<(sosofs::permissions::Descripto
     }, p.credentials))
 }
 
+pub(crate) fn current_v12_authority() -> Result<(sosofs::permissions::DescriptorOwner,Credentials,v12_io::Scope),i64> {
+    with_current(|p| {
+        let epoch=p.space.as_ref().ok_or(-soso_abi::ESRCH)?.id();
+        if p.v12_scope.is_some()!=(p.contenedor!=0) {return Err(-soso_abi::EACCES);}
+        Ok((sosofs::permissions::DescriptorOwner{process:p.fds.id(),epoch,namespace:p.contenedor},p.credentials,p.v12_scope))
+    })
+}
+
 pub fn current_credentials() -> Credentials {
     with_current(|p| p.credentials)
 }
@@ -1947,7 +1957,7 @@ pub fn spawn_console_io_cwd(
     let contexto = entrar.map_or(parent, |(semilla, _)| semilla);
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, cwd_v12_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
+    let (inherited, cwd_padre, cwd_v12_padre, scope_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
         let procs = PROCS.lock();
         let origen = procs.iter().find(|p| p.pid == contexto);
         if entrar.is_some() && !origen.is_some_and(|p| {
@@ -1963,6 +1973,7 @@ pub fn spawn_console_io_cwd(
                     env,
                     p.cwd.clone(),
                     p.cwd_v12,
+                    p.v12_scope,
                     p.raiz.clone(),
                     p.capas.clone(),
                     p.montajes.clone(),
@@ -1980,7 +1991,7 @@ pub fn spawn_console_io_cwd(
                     p.credentials,
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), None, String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None, if parent == 0 { Credentials::boot() } else { Credentials::boot().confined() }))
+            .unwrap_or_else(|| (String::new(), String::from("/"), None, None, String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None, if parent == 0 { Credentials::boot() } else { Credentials::boot().confined() }))
     };
     // The test bootstrap is deliberately unprivileged (UID zero alone
     // grants no bypass). Normal production boot credentials are unchanged.
@@ -2007,8 +2018,18 @@ pub fn spawn_console_io_cwd(
         capas_padre.clone()
     };
     let montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
+    let mut v12_scope=scope_padre;
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
+        Some(pedida) if v12_io::root_test() => {
+            if contenedor_padre!=0 || !pedida.starts_with('/') || !capas.is_empty() || !montajes.is_empty()
+                || disco_tope_bytes!=0 {return Err(-abi::ENOSYS);}
+            if pedida=="/" {return Err(-abi::EINVAL);}
+            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,false)?;
+            if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
+            v12_scope=Some(scope);
+            canonical
+        }
         Some(pedida) => {
             let virtual_ = path::abs_path(&cwd_padre, pedida)?;
             if path::sin_raiz(&virtual_) {
@@ -2027,7 +2048,7 @@ pub fn spawn_console_io_cwd(
             }
         }
     };
-    let nueva_raiz = raiz != raiz_padre;
+    let nueva_raiz = raiz != raiz_padre || v12_scope!=scope_padre;
     let env_block = if env.is_empty() {
         if inherited.is_empty() {
             String::from("HOME=/\nPATH=/bin:/sbin")
@@ -2040,20 +2061,20 @@ pub fn spawn_console_io_cwd(
     let v12_data = if v12_io::mounted() {
         // Relative explicit executable names are resolved against the
         // inherited directory inode under the same VFS lock as the read.
-        let joined = if !path.starts_with('/') && v12_io::root_test() && cwd_v12_padre.is_none() {
+        let joined = if !path.starts_with('/') && v12_io::root_test() && (cwd_v12_padre.is_none() || nueva_raiz) {
             Some(alloc::format!("/{path}"))
         } else {None};
-        let request = if !path.starts_with('/') && cwd_v12_padre.is_some() {
+        let request = if !path.starts_with('/') && cwd_v12_padre.is_some() && !nueva_raiz {
             Some(v12_io::PathRequest::Relative {ino:cwd_v12_padre.unwrap(),
                 hint:v12_io::path(&cwd_padre).ok_or(-abi::EINVAL)?,tail:path})
         } else {v12_io::path(joined.as_deref().unwrap_or(path)).map(v12_io::PathRequest::Absolute)};
         if let Some(request) = request {
-            if (parent == 0 && !root_bootstrap) || parent != current_pid() || contenedor_padre != 0
-                || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()
+            if (parent == 0 && !root_bootstrap) || parent != current_pid()
+                || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
                 || !capas.is_empty() || !montajes.is_empty() {
                 return Err(-abi::EACCES);
             }
-            Some(v12_io::load_executable_request(request, credentials_padre.child())?)
+            Some(v12_io::load_executable_request(request, credentials_padre.child(),v12_scope)?)
         } else { None }
     } else { None };
     let (ino, file_size) = if let Some(data) = v12_data.as_ref() {
@@ -2098,17 +2119,17 @@ pub fn spawn_console_io_cwd(
     let base_cwd = if nueva_raiz { "/" } else { cwd_padre.as_str() };
     let (cwd,cwd_v12) = match cwd_pedido {
         None => (String::from(base_cwd),if nueva_raiz {None} else {cwd_v12_padre}),
-        Some(p) if contenedor_padre==0 && !nueva_raiz && raiz.is_empty()
+        Some(p) if (v12_scope.is_some() || (contenedor_padre==0 && !nueva_raiz && raiz.is_empty()))
             && capas.is_empty() && montajes.is_empty() && v12_io::mounted()
             && (v12_io::reserved(p) || (!p.starts_with('/') && v12_io::reserved(base_cwd))) => {
             let joined=alloc::format!("{}/{}",base_cwd.trim_end_matches('/'),p);
-            let request=if !p.starts_with('/') && cwd_v12_padre.is_some() {
+            let request=if !p.starts_with('/') && cwd_v12_padre.is_some() && !nueva_raiz {
                 v12_io::PathRequest::Relative {ino:cwd_v12_padre.unwrap(),
                     hint:v12_io::path(base_cwd).ok_or(-abi::EINVAL)?,tail:p}
             } else {
                 v12_io::PathRequest::Absolute(v12_io::path(if p.starts_with('/') {p} else {&joined}).ok_or(-abi::EINVAL)?)
             };
-            let (ino,canonical)=v12_io::directory_path_as(request,credentials_padre.child())?;
+            let (ino,canonical)=v12_io::directory_path_as(request,credentials_padre.child(),v12_scope)?;
             (canonical,Some(ino))
         }
         Some(p) => {
@@ -2160,7 +2181,7 @@ pub fn spawn_console_io_cwd(
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
         if v12_data.is_some() {
-            return v12_io::load_executable(&abs, credentials_padre.child()).map_err(|_| "v12 DSO denied or absent");
+            return v12_io::load_executable(&abs, credentials_padre.child(),v12_scope).map_err(|_| "v12 DSO denied or absent");
         }
         let abs=path::follow_links(&raiz,&capas,&montajes,"/",&abs,true,false).map_err(|_|"DSO link resolution")?;
         let real = if let Some(real) = path::en_volumen(&montajes, &abs) {
@@ -2368,6 +2389,7 @@ pub fn spawn_console_io_cwd(
         console,
         cwd,
         cwd_v12,
+        v12_scope,
         raiz,
         capas,
         montajes,
@@ -2465,13 +2487,14 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, cwd_v12, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
+    let (space, console, cwd, cwd_v12, v12_scope, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
             p.console,
             p.cwd.clone(),
             p.cwd_v12,
+            p.v12_scope,
             p.raiz.clone(),
             p.capas.clone(),
             p.montajes.clone(),
@@ -2542,6 +2565,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             console,
             cwd,
             cwd_v12,
+            v12_scope,
             raiz,
             capas,
             montajes,
@@ -3898,20 +3922,20 @@ pub fn dump_user_stack_n(rsp: u64, n: usize) {
 // changing the current process. Keep identity, fds, namespace and quotas.
 pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,request:Option<v12_io::PathRequest<'_>>)->Result<u64,i64>{
     use soso_abi as abi;
-    let (raiz,capas,montajes,limit,old_id,credentials,namespace)=with_current(|p|{
+    let (raiz,capas,montajes,limit,old_id,credentials,namespace,v12_scope)=with_current(|p|{
         if p.is_thread{return Err(-abi::EBUSY)}
         Ok((p.raiz.clone(),p.capas.clone(),p.montajes.clone(),
-            p.mem_tope_paginas,p.space.as_ref().ok_or(-abi::ENOMEM)?.id(),p.credentials,p.contenedor))
+            p.mem_tope_paginas,p.space.as_ref().ok_or(-abi::ENOMEM)?.id(),p.credentials,p.contenedor,p.v12_scope))
     })?;
     if PROCS.lock().iter().filter(|p|p.space.as_ref().is_some_and(|s|s.id()==old_id)).count()!=1{
         return Err(-abi::EBUSY)
     }
     let v12 = request.is_some();
     let data = if v12 {
-        if namespace != 0 || !raiz.is_empty() || !capas.is_empty() || !montajes.is_empty() {
+        if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty())) || !capas.is_empty() || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
-        let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials)?;
+        let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?;
         if elf::has_interp(&bytes) { return Err(-abi::ENOSYS); }
         bytes
     } else {
@@ -4068,7 +4092,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let child=Process{
         credentials:p.credentials.child(),
         pid,parent:me,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space),fds,
-        console:p.console,cwd:p.cwd.clone(),cwd_v12:p.cwd_v12,raiz:p.raiz.clone(),
+        console:p.console,cwd:p.cwd.clone(),cwd_v12:p.cwd_v12,v12_scope:p.v12_scope,raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
         mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
         ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
@@ -4118,7 +4142,7 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     let child=Process{
         credentials:p.credentials,
         pid:tid,parent:leader.pid,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space.clone()),
-        fds:p.fds.compartir(),console:p.console,cwd:p.cwd.clone(),cwd_v12:p.cwd_v12,raiz:p.raiz.clone(),
+        fds:p.fds.compartir(),console:p.console,cwd:p.cwd.clone(),cwd_v12:p.cwd_v12,v12_scope:p.v12_scope,raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
         mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
         ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
