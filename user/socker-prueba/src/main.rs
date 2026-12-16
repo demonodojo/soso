@@ -69,6 +69,7 @@ fn main(args: &[String]) -> u8 {
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
         "v12-root-write" => v12_root_write(),
+        "v12-root-crash" => v12_root_crash(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -2191,5 +2192,15 @@ fn v12_root_write() -> u8 {
         || sys::raw4(abi::SYS_CHOWN_ADMIN,result.as_ptr() as u64,result.len() as u64,1000,0)!=-abi::EPERM
         || sys::raw4(abi::SYS_CHMOD,result.as_ptr() as u64,result.len() as u64,0o600,0)!=0 { return 1; }
     println!("V12_ROOT_WRITE_RING3_OK");
+    0
+}
+
+fn v12_root_crash() -> u8 {
+    let source = "/cut-source";
+    let dest = "/cut-dest";
+    let result = sys::raw4(abi::SYS_RENAME,source.as_ptr() as u64,source.len() as u64,
+        dest.as_ptr() as u64,dest.len() as u64);
+    if result != 0 { return 1; }
+    println!("V12_CUT_COMPLETE");
     0
 }
