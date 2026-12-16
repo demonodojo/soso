@@ -160,6 +160,22 @@ fn main(args: &[String]) -> u8 {
         "conecta-host" => conecta_host(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18601), false),
         "conecta-host-rechaza" => conecta_host(args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(18502), true),
         "resuelve" => resuelve(args.get(1)),
+        "resuelve-replicas" => {
+            if args.len() != 4 { return 2; }
+            let mut a = [0u8; 4];
+            let mut b = [0u8; 4];
+            if sys::dns_resolve(&args[2], &mut a).is_err() || sys::dns_resolve(&args[3], &mut b).is_err()
+                || a == b || a == [0; 4] || b == [0; 4] { return 1; }
+            let mut vistos = [false; 2];
+            for _ in 0..8 {
+                let mut ip = [0u8; 4];
+                if sys::dns_resolve(&args[1], &mut ip).is_err() { return 1; }
+                if ip == a { vistos[0] = true; }
+                else if ip == b { vistos[1] = true; }
+                else { return 1; }
+            }
+            if vistos == [true, true] { println!("SCALE_DNS_OK"); 0 } else { 1 }
+        }
         "hijo" => 7,
         "duerme" => {
             sys::sleep_ms(60_000);
