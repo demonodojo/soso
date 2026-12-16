@@ -1,8 +1,8 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222 fusionado; #229 incorpora trabajo adicional de V1–V4,
-sin certificar las fases ni habilitar v12 por defecto.
+Seguimiento: #222 y #229 fusionados; #230 concentra la integración pendiente
+V1–V4, sin certificar las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
 coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
@@ -317,6 +317,10 @@ componentes.
   - El rescate del boot-shim no se queda en una ranura anterior a N.
   - `ABI_VERSION` **no sube** por esto, porque se compara por igualdad exacta.
     El suelo es un dato aparte.
+  **Avance #230:** comparación estricta de versiones de release y pruebas de
+  rechazo de versiones ambiguas o inferiores en `soso-update-core::semver`.
+  Es un componente preparatorio: todavía no persiste el suelo ni lo aplica
+  a las decisiones de actualización o rescate. No habilitar migración por ello.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
 - **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12
