@@ -71,6 +71,19 @@ Requisitos según `container-security-roadmap.md`:
 Se acepta cuando todos están cerrados con sus pruebas de ambos ABI, también con
 2 y 4 CPUs.
 
+**Revisión PR #222 (2026-12-16):** #154, #157, #174 y #182 figuran
+fusionados. No equivale a certificar SEC26–29. En esta rama se añaden
+mutaciones relativas a dirfd con validación de ambas anclas bajo el bloqueo
+v12, rechazo de anclas sustituidas, dup/dup2 del mismo propietario con
+cursor compartido, y denegación de lecturas/escrituras crudas de la raíz
+v12. El caché no sustituye la comprobación CRC de nodos v12. Se mantienen
+las comprobaciones de sólo lectura y el rechazo de namespaces no soportados.
+**Abierto:** ancla cwd estable ante rename, delegación/inherencia de FD
+entre procesos, namespaces v12 con raíz confinada y capas/montajes, auditoría
+de todos los caminos legacy/Compose de SEC29 y aceptación SMP de ambos ABI.
+No ampliar el acceso de contenedores a v12 hasta cubrir esas pruebas.
+
+
 ### V2 — v12 escribible en el kernel (todavía tras una feature)
 
 Lo que tiene que hacer y cómo se acepta:
@@ -133,26 +146,52 @@ Lo que tiene que hacer y cómo se acepta:
     original y la ruta bajo el mismo bloqueo, y falla si cambia el ancla.
     Pendientes mutaciones relativas a dirfd, fchdir, cwd por identidad
     estable y namespaces. Pruebas host y QEMU añadidas.
-  - Raíz escribible experimental: feature independiente
-    `v12-test-root-write`, sólo VirtIO, sin registrar FS legacy y con
+  - Raíz escribible experimental inicial: feature independiente
+    `v12-test-root-write`, inicialmente VirtIO, sin registrar FS legacy y con
     init de pruebas sin capacidades. La prueba QEMU usa una copia
     desechable y verifica creación, rename, rutas relativas, truncate
     con ceros, fsync, permisos, denegación de disco crudo y remontaje.
-    No se habilita NVMe (flush de RootDev todavía vacío), live ni la
+    En esa primera iteración no se habilitaba NVMe, live ni la
     distribución/raíz de producción. Pendiente resultado CI y validación
     de fallos de energía reales.
+  - Avance posterior: mutaciones Linux relativas a dirfd (incluidos dos
+    anclajes para renameat), apertura Linux en lectura/escritura, append
+    y creación exclusiva con modo explícito, pread/pwrite y ftruncate.
+    Las combinaciones no soportadas de flags siguen denegadas. chmod/chown
+    nativos y transferencia de propietario separada (SYS_CHOWN_ADMIN,
+    CAP_USER_ADMIN global, no por UID 0); chown Linux sigue restringido.
+  - NVMe: RootDev y ModelsDev llaman al comando de flush del namespace;
+    la raíz de prueba escribe también en NVMe. Prueba QEMU en copia
+    desechable con 4 CPUs y remontaje. Fencing v12 tras error de E/S:
+    ni rollback ni commit posterior reanudan una generación ambigua;
+    sólo un remontaje fresco. Tests host de cortes en cada escritura y
+    flush de las mutaciones generales, además de los renames.
+  - `--fsck-v12` y verificador compartido con RestrictedV12: comprueba
+    árbol, referencias, alcance desde raíz, nlink, geometría/CRC de extents,
+    solapamientos y bloques sin referencia. No repara. Prueba de estrés
+    y comparación de informes host/vista restringida. Reserva fallible
+    de bitmaps. El trabajo completo sigue limitado y necesita medir
+    memoria/tiempo en el rootfs instalado.
+  - `v12-root` independiente, desactivada por defecto, abre la raíz
+    autónoma sin FS legacy e intenta el init normal con credenciales
+    sin capacidades; no activa live/GPT/OTA ni una release de producción.
+    V3 debe validar servicios y admisión de capacidades; V4 prepara
+    el camino de instalación y recuperación.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
   coherente.
-- **Feature nueva `v12-root`,** desactivada por defecto. Sustituye a
-  `v12-test-root` en el camino real y sigue sin abrir la raíz antigua.
-- **Montar volúmenes grandes:** el kernel abre v12 con
-  `migration::KERNEL_LIMIT` (16 384 inodos, recorridos enteros al montar).
-  Una raíz real lo supera, así que hay que sustituir ese recorrido completo
-  por una validación perezosa o por tandas antes de montar la raíz de la ROG.
-- **Fsck y verificador v12:** el kernel y la herramienta de host coinciden
-  inodo a inodo después de las pruebas de estrés.
+- **Feature nueva `v12-root`:** implementada como candidata autónoma,
+  desactivada por defecto. Aceptación de la distribución pendiente V3.
+- **Montar volúmenes grandes:** se ha sustituido la tabla retenida en RAM
+  por recorrido en streaming, con presupuesto 1 048 576. Pendientes
+  pruebas representativas de volumen instalado y recursos del kernel.
+- **Fsck y verificador v12:** implementación compartida y pruebas añadidas;
+  pendiente ejecución CI y contraste sobre imágenes de QEMU.
+
+**Cierre V2 pendiente:** resultados de CI, cortes inyectados en QEMU en
+cada barrera/ranura, pruebas de fragmentación y de volúmenes instalados.
+No se declara V1/V2 aceptada sin estas evidencias.
 
 ### V3 — La distribución entera sobre v12, en QEMU
 
