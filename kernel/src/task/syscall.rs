@@ -1123,6 +1123,7 @@ pub(crate) fn alloc_fd_for_process(p: &mut super::Process, fd: Fd) -> Option<u64
 }
 
 fn fd_ok_for_stdin(fd: &Fd) -> bool {
+    if let Fd::V12Read {lease,..}=fd {return lease.readable();}
     matches!(
         fd,
         Fd::Tty | Fd::File { .. } | Fd::LazyFile { .. } | Fd::PipeRead(_) | Fd::Tcp { .. }
@@ -1130,6 +1131,7 @@ fn fd_ok_for_stdin(fd: &Fd) -> bool {
 }
 
 fn fd_ok_for_stdout(fd: &Fd) -> bool {
+    if let Fd::V12Read {lease,..}=fd {return lease.writable();}
     matches!(
         fd,
         Fd::Tty
@@ -1300,6 +1302,29 @@ impl ChildStdio {
         }
     }
 
+    pub(crate) fn reissue_v12(&mut self, source: Option<(&super::Process, u64)>,
+        target: sosofs::permissions::DescriptorOwner, credentials: super::Credentials) -> Result<(),i64> {
+        let mut replacements = alloc::vec::Vec::new();
+        let mut issued: alloc::collections::BTreeMap<usize,alloc::sync::Arc<super::v12_io::ReadLease>> =
+            alloc::collections::BTreeMap::new();
+        for (index,slot) in self.fds.iter().enumerate() {
+            if let Some(Fd::V12Read {lease,pos}) = slot {
+                let (p,epoch)=source.ok_or(-abi::EACCES)?;
+                let owner=sosofs::permissions::DescriptorOwner {process:p.fds.id(),epoch,namespace:p.contenedor};
+                let key=alloc::sync::Arc::as_ptr(lease) as usize;
+                let next=if let Some(existing)=issued.get(&key) {existing.clone()}
+                    else {
+                        let next=lease.delegate(owner,p.credentials,target,credentials)?;
+                        issued.insert(key,next.clone());
+                        next
+                    };
+                replacements.push((index,Fd::V12Read{lease:next,pos:pos.clone()}));
+            }
+        }
+        for (index,fd) in replacements {self.fds[index]=Some(fd);}
+        Ok(())
+    }
+
     pub fn into_fds(mut self) -> alloc::vec::Vec<Option<Fd>> {
         self.committed = true;
         self.taken.clear();
@@ -1403,6 +1428,13 @@ pub fn build_child_fds(stdio: [u64; 4], crossing_namespace: bool) -> Result<Chil
                 continue;
             }
             let parent_slot = spec as usize;
+            // A v12 reference is not itself a transferable capability. Keep
+            // the parent's entry until child admission reissues it; failed
+            // spawn must never consume the parent's authorized descriptor.
+            if let Some(Fd::V12Read {lease,pos}) = p.fds.get(parent_slot).and_then(|s|s.as_ref()) {
+                out[slot]=Some(Fd::V12Read{lease:lease.clone(),pos:pos.clone()});
+                continue;
+            }
             // Mismo fd del padre en dos ranuras (`2>&1`): el original se
             // mueve a la primera y las demás reciben un duplicado. Con un
             // `take()` más, la segunda se quedaba cerrada.
