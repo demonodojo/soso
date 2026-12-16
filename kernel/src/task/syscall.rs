@@ -604,6 +604,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         }
         abi::SYS_SOM_SCRATCH_FREE => crate::som_import::scratch_free().map(|_| 0),
         abi::SYS_GETPID => Ok(super::current_vista()),
+        abi::SYS_BOOT_ID => sys_boot_id(),
         abi::SYS_KILL => sys_kill(a1 as i64, a2),
         abi::SYS_SETPGID => sys_setpgid(a1, a2),
         abi::SYS_SETSID => sys_setsid(),
@@ -5517,6 +5518,32 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
 
 fn sys_sched_yield(f: &SyscallFrame) -> Result<u64, i64> {
     super::block_current(ctx_from_frame(f), State::Runnable);
+}
+
+// PID and task counters restart from 1 at boot. An immutable positive
+// nonce allows persistent managers to reject stale numeric process IDs.
+// A failed entropy source must fail closed rather than use a timestamp.
+static BOOT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn sys_boot_id() -> Result<u64, i64> {
+    use core::sync::atomic::Ordering::{Acquire, AcqRel};
+    let existente = BOOT_ID.load(Acquire);
+    if existente != 0 { return Ok(existente); }
+    if unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 30) == 0 {
+        return Err(-abi::ENOSYS);
+    }
+    for _ in 0..16 {
+        let mut v = 0u64;
+        if unsafe { core::arch::x86_64::_rdrand64_step(&mut v) } == 0 { continue; }
+        v &= i64::MAX as u64;
+        if v == 0 { continue; }
+        return Ok(match BOOT_ID.compare_exchange(0, v, AcqRel, Acquire) {
+            Ok(_) => v,
+            Err(winner) => winner,
+        });
+    }
+    let existente = BOOT_ID.load(Acquire);
+    if existente != 0 { Ok(existente) } else { Err(-abi::EIO) }
 }
 
 fn sys_getrandom(buf: u64, len: u64, _flags: u64) -> Result<u64, i64> {
