@@ -804,6 +804,12 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> core::result::Result<u64, crate::permissions::AuthorizationError> {
         self.1.duplicate(&mut self.0, owner, id, identity, mode)
     }
+    pub fn delegate_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
+        identity: crate::permissions::Identity<'_>, target: crate::permissions::DescriptorOwner,
+        target_identity: crate::permissions::Identity<'_>)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.delegate(&mut self.0, owner, id, identity, target, target_identity)
+    }
     pub fn close_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
         identity: crate::permissions::Identity<'_>)
         -> core::result::Result<(), crate::permissions::AuthorizationError> {
