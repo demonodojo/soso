@@ -169,7 +169,7 @@ fn parse_entry(table: &[u8], index: usize, backend: LiveBackend) -> Option<LiveP
     Some(LivePart {
         backend,
         first_lba: first,
-        sectors: last - first + 1,
+        sectors: last.checked_sub(first)?.checked_add(1)?,
         guid: gptdisk::Guid(guid),
     })
 }
@@ -279,12 +279,20 @@ fn nvme_write_sector(slot: u8, gpt_lba: u64, buf: &[u8; SECTOR]) -> Result<(), B
 }
 
 impl LivePart {
+    fn checked_lba(&self, lba: u64, len: usize) -> Result<u64, BlockError> {
+        if len % SECTOR != 0 { return Err(BlockError::OutOfRange); }
+        gptdisk::checked_partition_lba(self.first_lba, self.sectors, lba, (len / SECTOR) as u64)
+            .ok_or(BlockError::OutOfRange)
+    }
+
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        range_reader(self.backend, self.first_lba + lba, buf).map_err(|_| BlockError::Io)
+        let start = self.checked_lba(lba, buf.len())?;
+        range_reader(self.backend, start, buf).map_err(|_| BlockError::Io)
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        range_writer(self.backend, self.first_lba + lba, buf).map_err(|_| BlockError::Io)
+        let start = self.checked_lba(lba, buf.len())?;
+        range_writer(self.backend, start, buf).map_err(|_| BlockError::Io)
     }
 }
 
@@ -488,18 +496,22 @@ impl BlockDevice for LiveModelsDev {
 /// Antes eran ocho: ocho peticiones al dispositivo y ocho `copy_from_slice` de
 /// rebote por cada bloque del FS. Sobre USB eso son ocho CBW/datos/CSW.
 fn read_block_512(part: &LivePart, block: u64, buf: &mut Block) -> Result<(), BlockError> {
-    part.read_sectors(block * (BLOCK_SIZE / SECTOR) as u64, buf)
+    let lba = block.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+    part.read_sectors(lba, buf)
 }
 
 fn read_blocks_512(part: &LivePart, start: u64, buf: &mut [u8]) -> Result<(), BlockError> {
     if buf.len() % BLOCK_SIZE != 0 {
         return Err(BlockError::OutOfRange);
     }
-    part.read_sectors(start * (BLOCK_SIZE / SECTOR) as u64, buf)
+    let lba = start.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+    part.read_sectors(lba, buf)
 }
 
 fn write_block_512(part: &LivePart, block: u64, buf: &Block) -> Result<(), BlockError> {
-    let base = block * (BLOCK_SIZE / SECTOR) as u64;
+    let base = block.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+    // Reject the complete block before writing its first sector.
+    part.checked_lba(base, BLOCK_SIZE)?;
     for i in 0..(BLOCK_SIZE / SECTOR) {
         let mut sec = [0u8; SECTOR];
         sec.copy_from_slice(&buf[i * SECTOR..(i + 1) * SECTOR]);
@@ -509,12 +521,13 @@ fn write_block_512(part: &LivePart, block: u64, buf: &Block) -> Result<(), Block
 }
 
 fn write_sector(part: &LivePart, lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
+    let lba = part.checked_lba(lba, SECTOR)?;
     match part.backend {
-        LiveBackend::Virtio0 => crate::drivers::virtio_blk::write_sector(part.first_lba + lba, buf)
+        LiveBackend::Virtio0 => crate::drivers::virtio_blk::write_sector(lba, buf)
             .map_err(|_| BlockError::Io),
-        LiveBackend::Usb => crate::drivers::usb_storage::write_sector(part.first_lba + lba, buf)
+        LiveBackend::Usb => crate::drivers::usb_storage::write_sector(lba, buf)
             .map_err(|_| BlockError::Io),
-        LiveBackend::Nvme(slot) => nvme_write_sector(slot, part.first_lba + lba, buf),
+        LiveBackend::Nvme(slot) => nvme_write_sector(slot, lba, buf),
     }
 }
 

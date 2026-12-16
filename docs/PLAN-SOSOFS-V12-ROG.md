@@ -1,6 +1,15 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
+Seguimiento: #222 fusionado; #229 incorpora trabajo adicional de V1–V4,
+sin certificar las fases ni habilitar v12 por defecto.
+
+**Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
+coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
+`GPT_MODELS = 2`, índices de tabla base cero: particiones 2 y 3).
+No se ha inspeccionado el disco físico de la ROG. Identificar la partición
+por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
+cualquier migración; no copiar literalmente números del plan.
 
 ## Objetivo y lo que no entra
 
@@ -103,9 +112,13 @@ aislamiento y persistencia en imágenes desechables (VirtIO/2 CPU y
 NVMe/4 CPU); el fixture de namespace es nativo, no una prueba completa
 de Compose ni del ABI Linux confinado.
 
+**Avance #229:** fixture Linux confinado RW/RO en la suite de namespaces,
+con apertura por dirfd tras rename, enlaces duros/simbólicos, metadatos y
+rechazo de mutaciones RO. Se comprueba persistencia offline. Pendiente CI.
+
 **Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
 completa de socker/Compose sobre v12. Estas configuraciones no soportadas
-se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y pruebas
+se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las nuevas pruebas
 de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
 
 
@@ -238,6 +251,21 @@ arranque y comprueba integridad y persistencia offline. También se impide
 el desbordamiento del contador de inodos y se endurece fsck ante entradas
 de nombre/tamaño inválidas y bits reservados ausentes.
 
+**Avance #229:** openat relativo escribible (flags explícitamente soportados),
+linkat, symlinkat, readlinkat y newfstatat con anclas y scope revalidados
+bajo el bloqueo v12. Se reserva el descriptor antes de crear. No se
+admiten todavía todas las combinaciones POSIX de apertura/creación.
+
+**Segundo bloque #229:** apertura y creación ordinaria con O_CREAT,
+O_EXCL y O_TRUNC explícitos, escritor posicional sin permiso de lectura,
+RDWR+APPEND con cursor actualizado bajo el bloqueo del volumen, fstat/seek
+con derechos del descriptor y creación implícita nativa en raíz candidata.
+Las operaciones que modifican el namespace reservan primero el FD y no
+reemplazan symlinks colgantes. Se rechaza convertir un descriptor append
+en escritor posicional al duplicarlo. Regresiones host y de ambos ABI
+incorporadas; no ejecutadas. Siguen fuera O_CLOEXEC, otros flags POSIX y
+pwrite sobre un descriptor append; no se pretende compatibilidad POSIX total.
+
 **Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
 fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
 resultados de ejecución de las nuevas suites todavía. No se declara
@@ -253,6 +281,13 @@ V1/V2 aceptada sin estas evidencias ni se activa v12 por defecto.
    desactivada, compilar en el guest (cargo) y SSH con la clave de pruebas.
 4. Se compara el rendimiento de disco con v11 usando el TSC, no el PIT ni tok/s.
 
+**Avance #229:** `cargo xtask test --v12-root` prepara una copia migrada
+con política de producción, usa el kernel candidato y los shards normales,
+y comprueba la integridad offline de las imágenes tras el guest. Es un
+arnés de validación, no evidencia de que init o todos los servicios funcionen.
+Pendientes resultados, integración de las operaciones/servicios que fallen
+y comparación de rendimiento.
+
 Se acepta cuando la suite queda verde en v12 dos veces seguidas y en v11 sigue
 verde.
 
@@ -265,6 +300,13 @@ componentes.
   partición GPT dada por número sobre un disco desmontado, desde el live o desde
   Linux. Comprueban el GUID de tipo y los límites de la partición. Se prueba en
   QEMU con la imagen de `test-install`.
+  **Avance #229:** `--partition N` selecciona una región de un fichero GPT
+  offline, con CRC de las dos cabeceras/tablas, concordancia, tipo, límites,
+  alineación, ausencia de solapamiento y backup de partición independiente.
+  Tests sintéticos verifican copia, migración, rechazo de GPT dañada,
+  recuperación y bytes intactos fuera de la partición. Se rechazan dispositivos
+  físicos. Recuperación endurecida contra generaciones v12 posteriores a
+  la candidata. Pendiente integración test-install y acceso a disco real.
 - **Release frontera N.** Es la primera release cuyo kernel, `soso-update`,
   boot-shim y rescate *leen* v12 y siguen arrancando v11. Debe estar instalada y
   acreditada en la ROG **antes** de migrar. Después de migrar, la vuelta atrás

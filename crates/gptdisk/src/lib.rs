@@ -16,6 +16,29 @@
 use core::fmt;
 
 pub const SECTOR: usize = 512;
+
+/// Translate a partition-relative sector request without permitting overflow
+/// or access to adjacent partitions. The entire request must fit before IO.
+pub fn checked_partition_lba(first: u64, sectors: u64, relative: u64, count: u64) -> Option<u64> {
+    let end = relative.checked_add(count)?;
+    if end > sectors || sectors == 0 { return None; }
+    first.checked_add(sectors - 1)?;
+    let start = first.checked_add(relative)?;
+    if count != 0 { start.checked_add(count - 1)?; }
+    Some(start)
+}
+
+#[cfg(test)]
+#[test]
+fn partition_io_never_escapes_or_wraps() {
+    assert_eq!(checked_partition_lba(2048, 1024, 0, 8), Some(2048));
+    assert_eq!(checked_partition_lba(2048, 1024, 1016, 8), Some(3064));
+    assert_eq!(checked_partition_lba(2048, 1024, 1017, 8), None);
+    assert_eq!(checked_partition_lba(2048, 1024, 1024, 1), None);
+    assert_eq!(checked_partition_lba(2048, 1024, u64::MAX, 2), None);
+    assert_eq!(checked_partition_lba(u64::MAX - 2, 8, 0, 1), None);
+    assert_eq!(checked_partition_lba(0, 0, 0, 0), None);
+}
 pub const SIGNATURE: &[u8; 8] = b"EFI PART";
 /// Tamaño mínimo de cabecera que exige la UEFI spec (2.8, tabla 5-5).
 pub const MIN_HEADER_SIZE: u32 = 92;

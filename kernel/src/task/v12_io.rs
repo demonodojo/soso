@@ -254,9 +254,9 @@ impl ReadLease {
 }
 impl ReadLease {
     pub(crate) fn append(&self, owner: DescriptorOwner, credentials: Credentials,
-        data: &[u8], mtime: u64) -> Result<usize, i64> {
+        data: &[u8], mtime: u64) -> Result<(usize, usize), i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || self.mode != FileAccess::Write {
+        if owner != self.owner || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWriteAppend) {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -266,8 +266,11 @@ impl ReadLease {
             let mut file = fs.descriptor(owner, self.id, credentials.filesystem_identity()).map_err(errno)?;
             // Each bounded append commits synchronously. Permission denial
             // and ENOSPC do not poison; a device write/flush error does.
+            let (_, st, _) = file.metadata().map_err(errno)?;
+            let end = usize::try_from(st.size.get()).ok()
+                .and_then(|size| size.checked_add(data.len())).ok_or(-abi::EINVAL)?;
             if !data.is_empty() { file.append(data, mtime).map_err(errno)?; }
-            Ok(data.len())
+            Ok((data.len(), end))
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (credentials, data, mtime); Err(-abi::ENOSYS) }
@@ -275,9 +278,9 @@ impl ReadLease {
 }
 
 impl ReadLease {
-    pub(crate) fn readable(&self) -> bool { matches!(self.mode,FileAccess::Read|FileAccess::ReadWrite) }
-    pub(crate) fn writable(&self) -> bool { matches!(self.mode,FileAccess::Write|FileAccess::ReadWrite) }
-    pub(crate) fn positioned(&self) -> bool { self.mode == FileAccess::ReadWrite }
+    pub(crate) fn readable(&self) -> bool { matches!(self.mode, FileAccess::Read | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) }
+    pub(crate) fn writable(&self) -> bool { matches!(self.mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) }
+    pub(crate) fn positioned(&self) -> bool { matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) }
     pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
 
     pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
@@ -315,7 +318,7 @@ impl ReadLease {
     pub(crate) fn truncate(&self, owner: DescriptorOwner, credentials: Credentials,
         len: u64, mtime: u64) -> Result<(), i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWrite) {
+        if owner != self.owner || !self.writable() {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -400,37 +403,59 @@ pub(crate) const EXCLUSIVE_CREATE: u64 =
 /// Caller has revalidated kernel-owned identity and reserved FD capacity.
 /// Lock order is PROCS -> VOLUME, as for existing v12 descriptor I/O;
 /// never acquire PROCS from the volume or a lease destructor.
-pub(crate) fn create_exclusive(path: PathRequest<'_>, owner: DescriptorOwner, credentials: Credentials, requested: u16,scope:Scope)
-    -> Result<Arc<ReadLease>, i64> {
-    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
-    if scope.is_some()!=(owner.namespace!=0) {return Err(-abi::EACCES);}
+/// Open with possible creation or truncation, while the caller holds its
+/// reserved descriptor slot. No legacy fallback and no mode downgrade.
+pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credentials: Credentials,
+    flags: u64, requested: u16, scope: Scope) -> Result<Arc<ReadLease>, i64> {
+    let mode = write_mode(flags)?;
+    if !writes_allowed() || scope.is_some_and(|s| s.read_only()) { return Err(-abi::EROFS); }
+    if scope.is_some() != (owner.namespace != 0) { return Err(-abi::EACCES); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
-        let id = fs.create_scoped_descriptor(owner, credentials.filesystem_identity(),
-            &path, requested, 0o077, crate::time::wall_secs(),scope).map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write, directory_path: None,scope }))
+        let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
+        let id = fs.open_mutating_scoped_descriptor(owner, credentials.filesystem_identity(),
+            &path, mode, flags & abi::O_CREAT != 0, flags & abi::O_EXCL != 0,
+            flags & abi::O_TRUNC != 0, requested, 0o077, crate::time::wall_secs(), scope)
+            .map_err(errno)?;
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, credentials, requested); Err(-abi::ENOSYS) }
+    { let _ = (path, credentials, requested, mode); Err(-abi::ENOSYS) }
+}
+
+fn write_mode(flags: u64) -> Result<FileAccess, i64> {
+    let known = abi::O_WRONLY | abi::O_RDWR | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC;
+    if flags & !known != 0 || flags & abi::O_EXCL != 0 && flags & abi::O_CREAT == 0 {
+        return Err(-abi::EINVAL);
+    }
+    match (flags & (abi::O_WRONLY | abi::O_RDWR), flags & abi::O_APPEND != 0) {
+        (abi::O_WRONLY, false) => Ok(FileAccess::WritePositioned),
+        (abi::O_WRONLY, true) => Ok(FileAccess::Write),
+        (abi::O_RDWR, false) => Ok(FileAccess::ReadWrite),
+        (abi::O_RDWR, true) => Ok(FileAccess::ReadWriteAppend),
+        _ => Err(-abi::EINVAL),
+    }
 }
 
 pub(crate) const DIRECTORY_OPEN: u64 = 1 << 63; // internal kernel flag only
 
-pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
+pub(crate) fn open_at(path: AtPath<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
-    let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN { FileAccess::Read }
-        else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == abi::O_RDWR { FileAccess::ReadWrite }
-        else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == (abi::O_WRONLY | abi::O_APPEND) {
-            FileAccess::Write
-        } else { return Err(-abi::EROFS); };
+    let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN {
+        FileAccess::Read
+    } else {
+        if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 { return Err(-abi::EINVAL); }
+        let mode = write_mode(flags)?;
+        if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+        mode
+    };
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         let mode = if mode == FileAccess::Read {
             let (_, st, _) = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?
                 .path_metadata(&path, true).map_err(errno)?;
@@ -596,26 +621,32 @@ impl ReadLease {
     }
 }
 
-pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool)
+pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool) -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
+    path_metadata_at(AtPath::Request(path), follow)
+}
+pub(crate) fn path_metadata_at(path: AtPath<'_>, follow: bool)
     -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?.path_metadata(&path, follow).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, follow, credentials); Err(-abi::ENOSYS) }
 }
 pub(crate) fn readlink(path: PathRequest<'_>) -> Result<alloc::string::String, i64> {
+    readlink_at(AtPath::Request(path))
+}
+pub(crate) fn readlink_at(path: AtPath<'_>) -> Result<alloc::string::String, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?.readlink(&path).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
@@ -652,13 +683,16 @@ pub(crate) fn mutate_path(path: PathRequest<'_>,
 }
 
 pub(crate) fn symlink_request(path: PathRequest<'_>, target: &str) -> Result<u64,i64> {
+    symlink_request_at(AtPath::Request(path), target)
+}
+pub(crate) fn symlink_request_at(path: AtPath<'_>, target: &str) -> Result<u64,i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         mutate_locked(&mut fs, credentials,scope, PathMutation::Symlink(&path, target))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
@@ -669,6 +703,22 @@ pub(crate) enum AtPath<'a> {
     Request(PathRequest<'a>),
     DirFd(&'a ReadLease, &'a str),
 }
+
+#[cfg(feature = "drv-virtio-blk")]
+fn resolve_at(fs: &mut Volume, owner: DescriptorOwner, credentials: Credentials,
+    request: AtPath<'_>, scope: Scope) -> Result<alloc::string::String, i64> {
+    match request {
+        AtPath::Request(path) => resolve_request(fs, credentials, path, scope),
+        AtPath::DirFd(lease, tail) => {
+            if lease.scope != scope { return Err(-abi::EACCES); }
+            lease.relative_locked(fs, owner, credentials, tail)
+        }
+    }
+}
+
+pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
+    open_at(AtPath::Request(path), flags)
+}
 pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Result<u64, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
@@ -676,12 +726,8 @@ pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Resul
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let mut resolve = |request| match request {
-            AtPath::Request(path) => resolve_request(&mut fs, credentials, path,scope),
-            AtPath::DirFd(lease, tail) => lease.relative_locked(&mut fs, owner, credentials, tail),
-        };
-        let old = resolve(old)?;
-        let new = resolve(new)?;
+        let old = resolve_at(&mut fs, owner, credentials, old, scope)?;
+        let new = resolve_at(&mut fs, owner, credentials, new, scope)?;
         let op = if link { PathMutation::Link(&old, &new) }
             else { PathMutation::Rename(&old, &new) };
         mutate_locked(&mut fs, credentials,scope, op)

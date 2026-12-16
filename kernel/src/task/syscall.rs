@@ -1726,7 +1726,9 @@ fn sys_write_plazo(
                 *pos = next;
                 Ok(n as u64)
             } else {
-                Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+                let (n, end) = lease.append(owner, credentials, &data, crate::time::wall_secs())?;
+                if n != 0 { *pos = end; }
+                Ok(n as u64)
             }
         });
     }
@@ -2178,7 +2180,43 @@ fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
 
 fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64> {
     let routed = v12_route(raw);
+    // Native callers on the opt-in v12 root keep Soso's historical
+    // implicit create-on-write behavior. Linux openat reaches the routed
+    // path directly with explicit Linux create flags.
+    let flags = if super::v12_io::root_test() && super::v12_io::reserved(&routed)
+        && flags & abi::O_WRONLY != 0 && flags & abi::O_RDWR == 0 {
+        flags | abi::O_CREAT
+    } else { flags };
     open_routed_path(&routed, flags, requested)
+}
+
+fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16) -> Result<u64,i64> {
+    if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 && flags != super::v12_io::DIRECTORY_OPEN {
+        let (owner, credentials) = super::current_file_authority()?;
+        // Reserve the process FD capacity before publishing the name.
+        // Keep the process identity and slot stable across the bounded
+        // transaction; same PROCS -> VOLUME order as v12 write/read.
+        return super::with_current(|p| {
+            let space = p.space.as_ref().ok_or(-abi::ESRCH)?;
+            if p.fds.id() != owner.process || p.contenedor != owner.namespace
+                || space.id() != owner.epoch || p.credentials != credentials {
+                return Err(-abi::EACCES);
+            }
+            let slot = if let Some(i) = p.fds.iter().position(|f| f.is_none()) {
+                i
+            } else {
+                if p.fds.len() >= MAX_FDS { return Err(-abi::EMFILE); }
+                p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
+                p.fds.len()
+            };
+            let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope)?;
+            let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) });
+            if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
+            Ok(slot as u64)
+        });
+    }
+    let lease = super::v12_io::open_at(path, flags)?;
+    return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
 }
 
 fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u64,i64> {
@@ -2190,34 +2228,10 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
         return Err(-abi::EMFILE);
     }
     if super::v12_io::reserved(raw) {
-        if let Some(path) = routed.request() {
-            if flags == super::v12_io::EXCLUSIVE_CREATE {
-                let (owner, credentials) = super::current_file_authority()?;
-                // Reserve the process FD capacity before publishing the name.
-                // Keep the process identity and slot stable across the bounded
-                // transaction; same PROCS -> VOLUME order as v12 write/read.
-                return super::with_current(|p| {
-                    let space = p.space.as_ref().ok_or(-abi::ESRCH)?;
-                    if p.fds.id() != owner.process || p.contenedor != owner.namespace
-                        || space.id() != owner.epoch || p.credentials != credentials {
-                        return Err(-abi::EACCES);
-                    }
-                    let slot = if let Some(i) = p.fds.iter().position(|f| f.is_none()) {
-                        i
-                    } else {
-                        if p.fds.len() >= MAX_FDS { return Err(-abi::EMFILE); }
-                        p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
-                        p.fds.len()
-                    };
-                    let lease = super::v12_io::create_exclusive(path, owner, credentials, requested,p.v12_scope)?;
-                    let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) });
-                    if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
-                    Ok(slot as u64)
-                });
-            }
-            let lease = super::v12_io::open(path, flags)?;
-            return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
-        }
+        // A reserved v12 path must never fall back to legacy VFS, even if
+        // routing could not supply an authenticated request.
+        let path = routed.request().ok_or(-abi::EINVAL)?;
+        return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested);
     }
     // This new access mode has not been implemented by the legacy VFS.
     if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
@@ -4275,6 +4289,29 @@ fn user_cstr_len(ptr: u64) -> Result<u64, i64> {
     Err(-abi::ENAMETOOLONG)
 }
 
+fn linux_v12_open_flags(flags: u64, requested: u64) -> Result<u64,i64> {
+    let flags = flags & !0x8000; // O_LARGEFILE
+    if flags == 0x10000 { return Ok(super::v12_io::DIRECTORY_OPEN); }
+    if flags & !(3 | 0x40 | 0x80 | 0x200 | 0x400) != 0 { return Err(-abi::ENOSYS); }
+    let mut native = match flags & 3 {
+        0 if flags == 0 => return Ok(abi::O_RDONLY),
+        1 => abi::O_WRONLY,
+        2 => abi::O_RDWR,
+        _ => return Err(-abi::ENOSYS),
+    };
+    if flags & 0x40 != 0 {
+        if requested > 0o777 { return Err(-abi::EINVAL); }
+        native |= abi::O_CREAT;
+    }
+    if flags & 0x80 != 0 {
+        if flags & 0x40 == 0 { return Err(-abi::EINVAL); }
+        native |= abi::O_EXCL;
+    }
+    if flags & 0x200 != 0 { native |= abi::O_TRUNC; }
+    if flags & 0x400 != 0 { native |= abi::O_APPEND; }
+    Ok(native)
+}
+
 fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Result<u64, i64> {
     // `mov $0xffffff9c, %edi` deja AT_FDCWD en 32 bits, sin extensión de signo.
     const AT_FDCWD32: u64 = 0xffff_ff9c;
@@ -4285,15 +4322,10 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
     if dirfd != AT_FDCWD32 && dirfd != AT_FDCWD64 && !raw.starts_with('/') {
         // Only a live v12 directory lease may authorize relative openat.
         // Unsupported legacy dirfds retain their old ENOSYS behavior.
-        let lease = with_fd(dirfd, |fd| match fd {
-            Fd::V12Read { lease, .. } => Ok(lease.clone()),
-            _ => Err(-abi::ENOSYS),
-        })?;
-        if flags & !(0x8000 | 0x10000) != 0 { return Err(-abi::ENOSYS); }
-        let name = raw;
-        let (owner, credentials) = super::current_file_authority()?;
-        let lease = lease.open_relative(owner, credentials, &name, flags & 0x10000 != 0)?;
-        return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
+        let lease = v12_dir_lease(dirfd)?;
+        let flags = linux_v12_open_flags(flags, requested)?;
+        return open_v12_at(super::v12_io::AtPath::DirFd(&lease, &raw), flags,
+            (requested & 0o777) as u16);
     }
     let name = v12_route(&raw);
     // Do not change the legacy native openat compatibility bridge.
@@ -4311,14 +4343,7 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
     // Translate only supported flag combinations, never downgrade
     // a requested mutation to an innocuous read. O_LARGEFILE is harmless.
     if super::v12_io::reserved(&name) {
-        let flags = match flags & !0x8000 {
-            0 => abi::O_RDONLY,
-            0x10000 => super::v12_io::DIRECTORY_OPEN,
-            2 => abi::O_RDWR,
-            0x401 => abi::O_WRONLY | abi::O_APPEND,
-            0x4c1 if requested <= 0o777 => super::v12_io::EXCLUSIVE_CREATE,
-            _ => return Err(-abi::ENOSYS),
-        };
+        let flags = linux_v12_open_flags(flags, requested)?;
         return open_routed_path(&name, flags, (requested & 0o777) as u16);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
@@ -6162,10 +6187,10 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         264 => linux_v12_rename_at(a,b,c,d),
         268 if c <= 0o7777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Chmod(path,c as u16)),
         316 if e == 0 => linux_v12_rename_at(a,b,c,d),
-        262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
-        265 if (a==0xffff_ff9c || a==(-100i64 as u64)) && (c==0xffff_ff9c || c==(-100i64 as u64)) && e==0 => linux_link(b,d),
-        266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
-        267 if a==0xffff_ff9c || a==(-100i64 as u64) => linux_readlink(b,c,d),
+        262 if d == 0 || d == 0x100 => linux_stat_at(a,b,c,d == 0),
+        265 if e == 0 => linux_link_at(a,b,c,d),
+        266 => linux_symlink_at(a,b,c),
+        267 => linux_readlink_at(a,b,c,d),
         318 if c==0 => sys_getrandom(a,b,c),
         _ => Err(-abi::ENOSYS),
     }
@@ -6223,6 +6248,10 @@ fn linux_v12_mutation_at(fd: u64, ptr: u64,
 }
 
 fn linux_v12_rename_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64,i64> {
+    linux_v12_pair_at(oldfd, old, newfd, new, false)
+}
+
+fn linux_v12_pair_at(oldfd: u64, old: u64, newfd: u64, new: u64, link: bool) -> Result<u64,i64> {
     let old = user_str(old,user_cstr_len(old)?)?;
     let new = user_str(new,user_cstr_len(new)?)?;
     let (cwd, anchor) = super::with_current(|p| (p.cwd.clone(), p.cwd_v12));
@@ -6238,7 +6267,41 @@ fn linux_v12_rename_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64
         else { super::v12_io::AtPath::Request(old_route.request().ok_or(-18)?) };
     let new = if let Some(lease) = new_lease.as_deref() { super::v12_io::AtPath::DirFd(lease, &new) }
         else { super::v12_io::AtPath::Request(new_route.request().ok_or(-18)?) };
-    super::v12_io::mutate_pair(old,new,false)
+    super::v12_io::mutate_pair(old,new,link)
+}
+
+fn linux_stat_at(fd: u64, ptr: u64, out: u64, follow: bool) -> Result<u64,i64> {
+    let raw = user_str(ptr, user_cstr_len(ptr)?)?;
+    if linux_at_cwd(fd) || raw.starts_with('/') {
+        return if follow { linux_stat_path(ptr,out) } else { linux_lstat(ptr,out) };
+    }
+    let lease = v12_dir_lease(fd)?;
+    v12_linux_stat_at(super::v12_io::AtPath::DirFd(&lease,&raw),follow,out)
+}
+
+fn linux_link_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64,i64> {
+    if linux_at_cwd(oldfd) && linux_at_cwd(newfd) { return linux_link(old,new); }
+    linux_v12_pair_at(oldfd, old, newfd, new, true)
+}
+
+fn linux_symlink_at(target: u64, fd: u64, link: u64) -> Result<u64,i64> {
+    let raw = user_str(link,user_cstr_len(link)?)?;
+    if linux_at_cwd(fd) || raw.starts_with('/') { return linux_symlink(target,link); }
+    let target = user_str(target,user_cstr_len(target)?)?;
+    if target.is_empty() { return Err(-abi::ENOENT); }
+    let lease = v12_dir_lease(fd)?;
+    super::v12_io::symlink_request_at(super::v12_io::AtPath::DirFd(&lease,&raw),&target)
+}
+
+fn linux_readlink_at(fd: u64, ptr: u64, out: u64, len: u64) -> Result<u64,i64> {
+    let raw = user_str(ptr,user_cstr_len(ptr)?)?;
+    if linux_at_cwd(fd) || raw.starts_with('/') { return linux_readlink(ptr,out,len); }
+    if len == 0 { return Err(-abi::EINVAL); }
+    let lease = v12_dir_lease(fd)?;
+    let target = super::v12_io::readlink_at(super::v12_io::AtPath::DirFd(&lease,&raw))?;
+    let n = (target.len() as u64).min(len) as usize;
+    linux_copyout(out,&target.as_bytes()[..n])?;
+    Ok(n as u64)
 }
 
 fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
@@ -6310,7 +6373,10 @@ fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8,nlink:u32)->[u8;144]{
     out
 }
 fn v12_linux_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64) -> Result<u64,i64> {
-    let (ino, st, perms) = super::v12_io::path_metadata(path, follow)?;
+    v12_linux_stat_at(super::v12_io::AtPath::Request(path), follow, out)
+}
+fn v12_linux_stat_at(path: super::v12_io::AtPath<'_>, follow: bool, out: u64) -> Result<u64,i64> {
+    let (ino, st, perms) = super::v12_io::path_metadata_at(path, follow)?;
     let mut bytes = linux_stat_bytes(ino, st.size.get(), st.mtime.get(), st.file_type, st.nlink());
     let kind = match st.file_type {
         sosofs::layout::FT_DIR => 0o040000u32,

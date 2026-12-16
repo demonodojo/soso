@@ -90,6 +90,18 @@ pub fn space_info() -> Result<soso_abi::FsSpaceInfo, i64> {
     Err(-soso_abi::ENOSYS)
 }
 
+/// The legacy resize protocol can move model partitions before growing
+/// the root metadata. Do not start or resume it against v12, an interrupted
+/// migration or an unreadable root. A v12-specific protocol is still needed.
+#[cfg(feature = "drv-live-disk")]
+fn legacy_root_resize_allowed() -> bool {
+    use sosofs::layout::FormatMarker;
+    let Some(mut root) = live_disk::root_dev() else { return false; };
+    let Ok(markers) = sosofs::migration::probe(&mut root) else { return false; };
+    markers.iter().any(|m| *m == FormatMarker::Legacy11)
+        && markers.iter().all(|m| matches!(m, FormatMarker::Legacy11 | FormatMarker::Other))
+}
+
 /// Recuperación en disco **antes** de montar root/modelos (slide + GPT).
 #[cfg(feature = "drv-live-disk")]
 pub fn recover_before_mount() -> bool {
@@ -116,6 +128,10 @@ pub fn recover_before_mount() -> bool {
     }
     if !journal.valid_phase() {
         println!("fs-resize: journal corrupto — no se montará live");
+        return false;
+    }
+    if !legacy_root_resize_allowed() {
+        println!("fs-resize: recovery rechazado — raíz no legacy o no legible");
         return false;
     }
     if !live_disk::backend_supports_durable_flush() {
@@ -224,8 +240,8 @@ pub fn grow_root(delta_blocks: u64) -> Result<u64, i64> {
         .checked_mul((BLOCK_SIZE / SECTOR) as u64)
         .ok_or(-soso_abi::EINVAL)?;
 
-    preflight_resize(delta_blocks, delta_sectors)?;
     let _guard = ResizeGuard::acquire()?;
+    preflight_resize(delta_blocks, delta_sectors)?;
 
     println!(
         "fs-resize: rootfs +{} MiB ({} bloques) desde modelos",
@@ -286,6 +302,10 @@ pub fn grow_root(_delta_blocks: u64) -> Result<u64, i64> {
 fn preflight_resize(delta_blocks: u64, delta_sectors: u64) -> Result<(), i64> {
     use crate::drivers::espfat;
     const JOURNAL_SIZE: usize = 4096;
+    if fs::FS.get().is_none() || !legacy_root_resize_allowed() {
+        println!("fs-resize: rechazado — requiere una raíz legacy montada");
+        return Err(-soso_abi::ENOTSUP);
+    }
     if espfat::locate(b"SOSORES ", b"TXT", JOURNAL_SIZE).is_none() {
         println!("fs-resize: rechazado — journal SOSORES.TXT ausente");
         return Err(-soso_abi::EIO);

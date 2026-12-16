@@ -110,6 +110,7 @@ impl ShardId {
 struct TestFilter {
     shards: Vec<ShardId>,
     skip_host: bool,
+    v12_root: bool,
     only: Vec<String>,
 }
 
@@ -117,12 +118,14 @@ impl TestFilter {
     fn from_args(args: &[String]) -> Self {
         let mut shards = Vec::new();
         let mut skip_host = false;
+        let mut v12_root = false;
         let mut only = Vec::new();
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
                 "--" => {}
                 "--guest" | "--no-host" => skip_host = true,
+                "--v12-root" => v12_root = true,
                 "--only" => {
                     i += 1;
                     if i < args.len() {
@@ -147,6 +150,7 @@ impl TestFilter {
         Self {
             shards,
             skip_host,
+            v12_root,
             only,
         }
     }
@@ -445,12 +449,24 @@ fn run_with_filter(filter: &TestFilter) {
 
         scope.spawn(super::build_user);
 
-        let kernel = scope.spawn(super::build_image);
+        let kernel = scope.spawn(|| {
+            if filter.v12_root {
+                super::build_image_with_extra_features(
+                    &super::drivers::profile_from_env_or_args(), false, &["v12-root"])
+            } else {
+                super::build_image()
+            }
+        });
 
         kernel.join().unwrap()
     });
 
-    let data = super::mkfs_rootfs(true);
+    let legacy_data = super::mkfs_rootfs(true);
+    let data = if filter.v12_root {
+        prepare_distribution_v12(&root, &legacy_data)
+    } else {
+        legacy_data
+    };
     let models = super::mkfs_models(true);
     let key = root.join("target/soso_test_key");
 
@@ -467,6 +483,31 @@ fn run_with_filter(filter: &TestFilter) {
     run_shards_parallel(&report, jobs, &img, &data, &models, &key, filter);
 
     exit_resumen(if report.fallos() == 0 { 0 } else { 1 });
+}
+
+/// Build the normal test root with the production migration policy. Never
+/// migrate the canonical v11 fixture in place or touch an installed disk.
+fn prepare_distribution_v12(root: &Path, legacy: &Path) -> PathBuf {
+    use block_dev::{BlockDevice, FileBlockDevice};
+    use sosofs::migration::{publish_copy, verify_copy, check_v12, OFFLINE_LIMIT};
+    use sosofs::policy::{classify, ProductionPolicy};
+    let dir = root.join(format!("target/test-v12-distribution-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("unique distribution migration directory");
+    let destination = dir.join("root-v12.img");
+    let mut source = FileBlockDevice::open(legacy).expect("open disposable v11 fixture");
+    let facts = classify(&mut source, OFFLINE_LIMIT).expect("classify distribution root");
+    let policy = ProductionPolicy::default();
+    let mut target = FileBlockDevice::create(&destination, source.block_count())
+        .expect("create disposable v12 fixture");
+    publish_copy(&mut source, &mut target, OFFLINE_LIMIT,
+        |ino, st| policy.permissions(&facts, ino, st)).expect("migrate distribution root");
+    verify_copy(&mut source, &mut target, OFFLINE_LIMIT).expect("verify distribution migration");
+    drop(target);
+    let report = check_v12(FileBlockDevice::open(&destination).unwrap(), OFFLINE_LIMIT)
+        .expect("check distribution v12 before starting guest");
+    assert_eq!(report.unreferenced_blocks, 0);
+    println!("V12_DISTRIBUTION_READY inodes={} image={}", report.inodes, destination.display());
+    destination
 }
 
 fn run_host_tests(root: &Path, report: &Arc<Report>) {
@@ -583,6 +624,18 @@ fn run_shards_parallel(
                 let _permit = pool.acquire();
                 let slot = make_slot(shard, &img, &data, &models);
                 run_shard(shard, &slot, &key, &report, &filter);
+                if filter.v12_root {
+                    let _ = report.paso(shard.name(), "v12: integrity after guest shutdown", || {
+                        use block_dev::FileBlockDevice;
+                        use sosofs::migration::{check_v12, OFFLINE_LIMIT};
+                        let dev = FileBlockDevice::open(&slot.data).map_err(|e| format!("{e:?}"))?;
+                        let integrity = check_v12(dev, OFFLINE_LIMIT).map_err(|e| format!("{e:?}"))?;
+                        if integrity.unreferenced_blocks != 0 {
+                            return Err(format!("{} unreferenced blocks", integrity.unreferenced_blocks));
+                        }
+                        Ok(())
+                    });
+                }
             });
         }
     });
@@ -7940,6 +7993,21 @@ pub fn run_sosofs_v12_namespace() {
     std::fs::create_dir(&dir).unwrap();
     super::build_user();
     let (_,template)=prepare_v12_root_fixture(&root,&dir);
+    for (name, read_only) in [("linux-rw", false), ("linux-ro", true)] {
+        let mut gcc = Command::new("gcc");
+        gcc.args(["-nostdlib", "-static", "-ffreestanding", "-fno-pie", "-no-pie",
+            "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-Wl,--build-id=none", "-O2"]);
+        if read_only { gcc.arg("-DREAD_ONLY"); }
+        let target = dir.join(name);
+        assert!(gcc.arg(root.join("scripts/linux-tests/v12-linux-namespace.c"))
+            .arg("-o").arg(&target).status().unwrap().success());
+        // Match scripts/make-linux-extra-tests.py: mark the ELF Linux ABI.
+        let mut bytes = std::fs::read(&target).unwrap();
+        assert_eq!(&bytes[..7], b"\x7fELF\x02\x01\x01");
+        assert_eq!(&bytes[18..20], b"\x3e\x00");
+        bytes[7] = 3;
+        std::fs::write(&target, bytes).unwrap();
+    }
     let id=Identity{uid:0,gid:0,groups:&[]};
     let mut fs=OfflineV12::open(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
     {
@@ -7948,6 +8016,10 @@ pub fn run_sosofs_v12_namespace() {
         view.create("/jail",b"",0,0o755,true).unwrap();
         view.create("/jail/bin",b"",0,0o755,true).unwrap();
         view.create("/jail/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        for name in ["linux-rw", "linux-ro"] {
+            view.create(&format!("/jail/bin/{name}"), &std::fs::read(dir.join(name)).unwrap(),
+                0, 0o755, false).unwrap();
+        }
         view.create("/jail/inside",b"inside",0,0o644,false).unwrap();
         view.create("/outside",b"secret",0,0o644,false).unwrap();
         view.link_file("/outside","/jail/shared").unwrap();
@@ -7976,16 +8048,20 @@ pub fn run_sosofs_v12_namespace() {
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
-        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
         let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         assert_eq!(report.unreferenced_blocks,0);
-        assert_eq!(report.inodes,initial.inodes+2);
+        assert_eq!(report.inodes,initial.inodes+4);
         let mut fs=OfflineV12::open(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         let mut view=fs.authorized(id,0o022);
         assert_eq!(view.read("/outside").unwrap(),b"secret");
         assert_eq!(view.read("/jail/shared").unwrap(),b"secret");
         assert_eq!(view.read("/jail/child/result").unwrap(),b"inside");
         assert!(view.path_metadata("/jail/no",false).is_err());
+        assert_eq!(view.read("/jail/linux-moved/result").unwrap(), b"linux!");
+        assert!(view.path_metadata("/jail/linux-child",false).is_err());
+        assert!(view.path_metadata("/jail/linux-denied",false).is_err());
+        assert_eq!(view.read("/jail/inside").unwrap(), b"inside");
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
 }

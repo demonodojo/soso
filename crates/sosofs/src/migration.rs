@@ -729,17 +729,42 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
         uncached(target, block, &mut b)?;
         if a != b { return Err(FsError::Corrupt); }
     }
-    // The operator must identify the target; do not overwrite an unrelated
-    // valid legacy generation, or an unsupported format marker.
+    // Do not turn recovery into an implicit downgrade after a writable
+    // v12 mount. Superblock::parse accepts only legacy magic; inspect a
+    // valid v12 header with the same CRC coverage explicitly.
+    let candidate = source.generation.checked_add(1).ok_or(FsError::Corrupt)?;
+    let mut recognized = false;
     for slot in 0..2 {
         uncached(target, slot, &mut a)?;
-        if let Some(sb) = Superblock::parse(&a) {
-            if a != headers[slot as usize] && a != headers[latest]
-                || sb.generation.get() > source.generation { return Err(FsError::Corrupt); }
-        } else if matches!(format_marker(&a), FormatMarker::Legacy10 | FormatMarker::UnknownSosofs) {
-            return Err(FsError::Corrupt);
+        match format_marker(&a) {
+            FormatMarker::Legacy11 => {
+                if let Some(sb) = Superblock::parse(&a) {
+                    if a != headers[slot as usize] && a != headers[latest]
+                        || sb.generation.get() > source.generation { return Err(FsError::Corrupt); }
+                    recognized = true;
+                }
+            }
+            FormatMarker::Permissions12 => {
+                a[..8].copy_from_slice(&MAGIC);
+                if let Some(sb) = Superblock::parse(&a) {
+                    if sb.generation.get() != candidate || sb.block_count.get() != source.blocks
+                        || sb.next_inode.get() != source.next_inode { return Err(FsError::Corrupt); }
+                    recognized = true;
+                }
+            }
+            FormatMarker::Migrating => {
+                a[..8].copy_from_slice(&MAGIC);
+                if a == headers[slot as usize] || a == headers[latest] {
+                    recognized = true;
+                }
+            }
+            FormatMarker::Legacy10 | FormatMarker::UnknownSosofs => return Err(FsError::Corrupt),
+            FormatMarker::Other => {}
         }
     }
+    // A torn slot may be unrecognizable, but not both slots. Merely
+    // matching some old allocated blocks does not identify a target.
+    if !recognized { return Err(FsError::Corrupt); }
     // Restore the newest valid header first. The legacy kernel must never
     // see only a stale valid generation, including during recovery itself.
     durable_write(target, latest as u64, &headers[latest])?;
@@ -803,6 +828,16 @@ impl<D: BlockDevice> RestrictedV12<D> {
         scope:Option<crate::permissions::NamespaceRoot>)
         -> core::result::Result<u64,crate::permissions::AuthorizationError> {
         self.1.create_exclusive_scoped(&mut self.0,owner,id,path,requested,umask,mtime,scope)
+    }
+    /// Atomically authorize an existing or newly created regular file and
+    /// apply optional truncate before publishing the descriptor.
+    pub fn open_mutating_scoped_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
+        identity: crate::permissions::Identity<'_>, path: &str, mode: crate::permissions::FileAccess,
+        create: bool, exclusive: bool, truncate: bool, requested: u16, umask: u16, mtime: u64,
+        scope: Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.open_mutating_scoped(&mut self.0, owner, identity, path, mode,
+            create, exclusive, truncate, requested, umask, mtime, scope)
     }
     pub fn confined_read_only<'a, 'id>(&'a mut self,
         setup: crate::permissions::Identity<'_>, identity: crate::permissions::Identity<'id>, host_root: &str)
@@ -1367,6 +1402,34 @@ mod tests {
             assert_eq!(preflight(&mut restored).unwrap().generation, generation);
         }
         assert_eq!(backup.data(), before.as_slice());
+    }
+
+    #[test]
+    fn recovery_refuses_newer_v12_generation_even_if_legacy_blocks_match() {
+        let mut backup = image();
+        let mut target = backup.clone();
+        let report = stage_in_place(&mut backup, &mut target, 128, policy).unwrap();
+        let mut block = [0; BLOCK_SIZE];
+        target.read_block(0, &mut block).unwrap();
+        block[..8].copy_from_slice(&MAGIC);
+        let mut sb = Superblock::parse(&block).unwrap();
+        sb.magic = MAGIC_V12;
+        sb.generation = (report.candidate_generation + 1).into();
+        sb.write_to_block(&mut block);
+        target.write_block(0, &block).unwrap();
+        let before = target.data().to_vec();
+        assert_eq!(recover_in_place(&mut backup, &mut target, 128), Err(FsError::Corrupt));
+        assert_eq!(target.data(), before.as_slice());
+
+        // Even a target with matching old data is not a valid recovery
+        // destination if both format markers have been replaced.
+        let mut target = backup.clone();
+        let zero = [0; BLOCK_SIZE];
+        target.write_block(0, &zero).unwrap();
+        target.write_block(1, &zero).unwrap();
+        let before = target.data().to_vec();
+        assert_eq!(recover_in_place(&mut backup, &mut target, 128), Err(FsError::Corrupt));
+        assert_eq!(target.data(), before.as_slice());
     }
 
     #[test]
@@ -2117,6 +2180,56 @@ mod tests {
         assert_eq!(editor.fs().free_blocks(), free);
         let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
         assert_eq!(editor.authorized(user, 0o022).read("/log").unwrap(), alloc::vec![b'x'; 257]);
+    }
+
+    #[test]
+    fn v12_mutating_open_preserves_inode_and_denies_unauthorized_truncate() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let foreign = DescriptorOwner { process: 8, ..owner };
+        let mut fs = RestrictedV12::open(editor.into_device(), 128).unwrap();
+        let mode = FileAccess::WritePositioned;
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/scratch", mode,
+            true, false, false, 0o600, 0o077, 1, None).unwrap();
+        let ino;
+        {
+            let mut file = fs.descriptor(owner, fd, user).unwrap();
+            assert_eq!(file.write_at(0, b"abcdef", 2).unwrap(), 6);
+            assert_eq!(file.read_at(0, &mut [0; 6]), Err(AuthorizationError::Denied));
+            ino = file.metadata().unwrap().0;
+        }
+        fs.close_descriptor(owner, fd, user).unwrap();
+        fs.authorized(user, 0o077).link_file("/scratch", "/scratch-link").unwrap();
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/scratch-link", mode,
+            true, false, false, 0o600, 0o077, 3, None).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().metadata().unwrap().0, ino);
+        fs.descriptor(owner, fd, user).unwrap().write_at(0, b"XY", 4).unwrap();
+        fs.close_descriptor(owner, fd, user).unwrap();
+        assert_eq!(fs.authorized(user, 0o077).read("/scratch").unwrap(), b"XYcdef");
+        assert_eq!(fs.open_mutating_scoped_descriptor(foreign, other, "/scratch", mode,
+            true, false, true, 0o600, 0o077, 5, None), Err(AuthorizationError::Denied));
+        assert_eq!(fs.open_mutating_scoped_descriptor(owner, user, "/scratch", mode,
+            true, true, true, 0o600, 0o077, 5, None), Err(FsError::Exists.into()));
+        assert_eq!(fs.authorized(user, 0o077).read("/scratch").unwrap(), b"XYcdef");
+        fs.authorized(user, 0o077).symlink("/dangling", "/missing", 6).unwrap();
+        assert_eq!(fs.open_mutating_scoped_descriptor(owner, user, "/dangling", mode,
+            true, false, false, 0o600, 0o077, 7, None), Err(FsError::Exists.into()));
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/scratch", FileAccess::ReadWrite,
+            false, false, true, 0o600, 0o077, 8, None).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().metadata().unwrap().0, ino);
+        fs.descriptor(owner, fd, user).unwrap().write_at(0, b"z", 9).unwrap();
+        fs.close_descriptor(owner, fd, user).unwrap();
+        let RestrictedV12(inner, _) = fs;
+        let mut fs = RestrictedV12::open(inner.into_device(), 128).unwrap();
+        assert_eq!(fs.authorized(user, 0o077).read("/scratch-link").unwrap(), b"z");
+        assert_eq!(fs.authorized(user, 0o077).path_metadata("/scratch", true).unwrap().1.nlink(), 2);
     }
 
     #[test]
