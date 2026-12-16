@@ -1353,9 +1353,16 @@ fn lanzar_configurado(
         if fd < 0 {
             return Err(format!("{log}: {}", errno_str(fd)));
         }
-        // Un solo fd de fichero para la salida: el kernel *mueve* el fd del
-        // padre al hijo, y darle el mismo a dos ranuras no vale.
-        [abi::FD_CLOSED, fd as u64, abi::FD_CLOSED, abi::FD_KERNEL_LOG]
+        // WriteBuf duplicates currently have independent offsets: using a
+        // second handle to the same inode could overwrite stdout. Store
+        // stderr separately and drain both streams in logs.
+        let error = format!("{}/stderr", core_::estado(nombre));
+        let errfd = sys::open(&error, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if errfd < 0 {
+            let _ = sys::close(fd as u64);
+            return Err(format!("{error}: {}", errno_str(errfd)));
+        }
+        [abi::FD_CLOSED, fd as u64, errfd as u64, abi::FD_KERNEL_LOG]
     } else {
         // tty heredada si lo es; si no (tubería, fichero), se le pasa el fd.
         terminal()
@@ -1425,6 +1432,10 @@ fn lanzar_configurado(
         m.cpu_pct,
     );
     if pid < 0 {
+        if segundo_plano {
+            let _ = sys::close(fds[1]);
+            let _ = sys::close(fds[2]);
+        }
         if pid == -abi::ENOENT {
             println!("socker: «{}» no existe dentro de «{nombre}»", argv[0]);
             return Ok(127);
@@ -1612,44 +1623,51 @@ fn logs(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
     let nombre = nombre_de(&o)?;
     cargar(nombre)?;
-    let ruta = core_::fichero_log(nombre);
+    let rutas = [core_::fichero_log(nombre), format!("{}/stderr", core_::estado(nombre))];
     if !o.seguir {
-        if let Some(d) = leer(&ruta) {
-            let _ = sys::write_all(1, &d);
+        // Older containers may not have a stderr file.
+        for ruta in &rutas {
+            if let Some(d) = leer(ruta) {
+                sys::write_all(1, &d).map_err(|_| "no se pudieron escribir los logs")?;
+            }
         }
         return Ok(0);
     }
-    // `-f`: el fd abierto ve el contenido que el escritor tiene en la caché
-    // del kernel (`Fd::File` lee de `fcache`), así que se sondea el mismo fd
-    // en vez de reabrir (reabrir leería sólo lo ya volcado a disco, que con
-    // `WriteBuf` es nada hasta el `close` del escritor). Se sale cuando el
-    // proceso muere, tras drenar lo que quede.
-    let fd = sys::open(&ruta, abi::O_RDONLY);
-    if fd < 0 {
-        return Err(format!("{ruta}: {}", errno_str(fd)));
-    }
-    let mut buf = [0u8; 4096];
-    let mut vivo = pid_vivo(nombre).is_some();
-    loop {
-        let n = sys::read(fd as u64, &mut buf);
-        if n > 0 {
-            let _ = sys::write_all(1, &buf[..n as usize]);
+    let mut fds = Vec::new();
+    for ruta in &rutas {
+        let fd = sys::open(ruta, abi::O_RDONLY);
+        if fd == -abi::ENOENT && ruta == &rutas[1] {
             continue;
         }
-        if n < 0 && n != -abi::EINTR {
-            let _ = sys::close(fd as u64);
-            return Err(format!("leyendo {ruta}: {}", errno_str(n)));
+        if fd < 0 {
+            for fd in fds { let _ = sys::close(fd); }
+            return Err(format!("{ruta}: {}", errno_str(fd)));
         }
-        // Sin datos nuevos: si el contenedor sigue en marcha, esperar; si
-        // ya murió, el drenado está hecho (la última lectura dio 0).
-        vivo = vivo && pid_vivo(nombre).is_some();
-        if !vivo {
-            break;
-        }
-        let _ = sys::sleep_ms(100);
+        fds.push(fd as u64);
     }
-    let _ = sys::close(fd as u64);
-    Ok(0)
+    let resultado = (|| {
+        let mut buf = [0u8; 4096];
+        let mut vivo = pid_vivo(nombre).is_some();
+        loop {
+            let mut datos = false;
+            for &fd in &fds {
+                let n = sys::read(fd, &mut buf);
+                if n > 0 {
+                    sys::write_all(1, &buf[..n as usize]).map_err(|_| "no se pudieron escribir los logs")?;
+                    datos = true;
+                } else if n < 0 && n != -abi::EINTR {
+                    return Err(format!("leyendo logs: {}", errno_str(n)));
+                }
+            }
+            if datos { continue; }
+            vivo = vivo && pid_vivo(nombre).is_some();
+            if !vivo { break; }
+            let _ = sys::sleep_ms(100);
+        }
+        Ok(0)
+    })();
+    for fd in fds { let _ = sys::close(fd); }
+    resultado
 }
 
 fn borrar(args: &[&str]) -> Result<u8, String> {
