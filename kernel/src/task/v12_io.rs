@@ -254,9 +254,9 @@ impl ReadLease {
 }
 impl ReadLease {
     pub(crate) fn append(&self, owner: DescriptorOwner, credentials: Credentials,
-        data: &[u8], mtime: u64) -> Result<usize, i64> {
+        data: &[u8], mtime: u64) -> Result<(usize, usize), i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || self.mode != FileAccess::Write {
+        if owner != self.owner || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWriteAppend) {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -266,8 +266,11 @@ impl ReadLease {
             let mut file = fs.descriptor(owner, self.id, credentials.filesystem_identity()).map_err(errno)?;
             // Each bounded append commits synchronously. Permission denial
             // and ENOSPC do not poison; a device write/flush error does.
+            let (_, st, _) = file.metadata().map_err(errno)?;
+            let end = usize::try_from(st.size.get()).ok()
+                .and_then(|size| size.checked_add(data.len())).ok_or(-abi::EINVAL)?;
             if !data.is_empty() { file.append(data, mtime).map_err(errno)?; }
-            Ok(data.len())
+            Ok((data.len(), end))
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (credentials, data, mtime); Err(-abi::ENOSYS) }
@@ -275,8 +278,8 @@ impl ReadLease {
 }
 
 impl ReadLease {
-    pub(crate) fn readable(&self) -> bool { matches!(self.mode,FileAccess::Read|FileAccess::ReadWrite) }
-    pub(crate) fn writable(&self) -> bool { matches!(self.mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite) }
+    pub(crate) fn readable(&self) -> bool { matches!(self.mode, FileAccess::Read | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) }
+    pub(crate) fn writable(&self) -> bool { matches!(self.mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) }
     pub(crate) fn positioned(&self) -> bool { matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) }
     pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
 
@@ -431,6 +434,7 @@ fn write_mode(flags: u64) -> Result<FileAccess, i64> {
         (abi::O_WRONLY, false) => Ok(FileAccess::WritePositioned),
         (abi::O_WRONLY, true) => Ok(FileAccess::Write),
         (abi::O_RDWR, false) => Ok(FileAccess::ReadWrite),
+        (abi::O_RDWR, true) => Ok(FileAccess::ReadWriteAppend),
         _ => Err(-abi::EINVAL),
     }
 }
