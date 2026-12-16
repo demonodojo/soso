@@ -186,7 +186,7 @@ impl BlockDevice for RootDev {
             #[cfg(feature = "drv-virtio-blk")]
             RootDev::Virtio(v) => v.flush(),
             #[cfg(feature = "drv-nvme")]
-            RootDev::Nvme => Ok(()),
+            RootDev::Nvme => crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io),
             #[cfg(feature = "drv-live-disk")]
             RootDev::Live(l) => l.flush(),
         }
@@ -276,7 +276,7 @@ impl BlockDevice for ModelsDev {
     fn flush(&mut self) -> Result<(), BlockError> {
         match self {
             #[cfg(feature = "drv-nvme")]
-            ModelsDev::Nvme(_) => Ok(()),
+            ModelsDev::Nvme(slot) => crate::drivers::nvme::flush_slot(*slot).map_err(|_| BlockError::Io),
             #[cfg(feature = "drv-virtio-blk")]
             ModelsDev::Virtio(v) => v.flush(),
             #[cfg(feature = "drv-live-disk")]
