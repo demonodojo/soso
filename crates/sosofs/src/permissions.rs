@@ -972,6 +972,9 @@ impl DescriptorTable {
         let required = mode.required();
         if (entry.mode == FileAccess::Directory) != (mode == FileAccess::Directory)
             || entry.mode.required().0 & required.0 != required.0
+            // Attenuating permissions must not turn an append-only lease
+            // into a positioned writer merely because both require WRITE.
+            || (mode == FileAccess::WritePositioned && !matches!(entry.mode, FileAccess::WritePositioned | FileAccess::ReadWrite))
             || fs.stat_inode(entry.ino)?.file_type != (if mode == FileAccess::Directory { FT_DIR } else { FT_FILE })
             || !permits(identity, fs.inode_permissions(entry.ino)?, required) {
             return Err(AuthorizationError::Denied);
