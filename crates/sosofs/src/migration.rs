@@ -192,7 +192,7 @@ fn walk_inode_payloads<D: BlockDevice>(
                         || inodes >= limit { return Err(FsError::Corrupt); }
                     if inodes == 0 && key != Key::inode(ROOT_INODE) { return Err(FsError::Corrupt); }
                     inodes += 1;
-                    let payload: &[u8; ITEM_PAYLOAD] = node[off + DiskKey::SIZE..off + LEAF_ENTRY]
+                    let payload: &[u8; ITEM_PAYLOAD] = (&node[off + DiskKey::SIZE..off + LEAF_ENTRY])
                         .try_into().map_err(|_| FsError::Corrupt)?;
                     visit(key, payload)?;
                 }
@@ -634,6 +634,9 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
     }
+    pub fn open_streaming(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
+        Ok(Self(RestrictedV12::open_streaming(ReadOnly(dev), limit)?))
+    }
     /// Only read or executable-copy rights can be issued by the inspection
     /// adapter. It never exposes a raw inode or an AuthorizedFile to callers.
     pub fn open_read_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
@@ -744,6 +747,7 @@ mod tests {
         let v = verify_copy(&mut dev, &mut dst, OFFLINE_LIMIT).unwrap();
         assert!(v.inodes > 6_000);
         assert!(matches!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT), Err(FsError::NoSpace)));
+        assert!(RestrictedV12::open_streaming(dst.clone(), KERNEL_STREAM_LIMIT).is_ok());
         assert!(OfflineV12::open(dst, OFFLINE_LIMIT).is_ok());
     }
 
