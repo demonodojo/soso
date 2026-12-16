@@ -1644,6 +1644,7 @@ fn sys_write_plazo(
         let data = user_slice(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let mut pos = pos.lock();
             if lease.positioned() {
                 let next = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
                 let n = lease.write_at(owner, credentials, *pos, &data, crate::time::wall_secs())?;
@@ -1860,6 +1861,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         let mut dst = user_slice_mut(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let mut pos = pos.lock();
             let n = lease.read(owner, credentials, *pos, dst.as_mut_slice())?;
             dst.flush()?;
             *pos = pos.checked_add(n).ok_or(-abi::EINVAL)?;
@@ -2130,13 +2132,13 @@ fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64
                         p.fds.len()
                     };
                     let lease = super::v12_io::create_exclusive(path, owner, credentials, requested)?;
-                    let fd = Some(Fd::V12Read { lease, pos: 0 });
+                    let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) });
                     if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
                     Ok(slot as u64)
                 });
             }
             let lease = super::v12_io::open(path, flags)?;
-            return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
+            return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
         }
     }
     // This new access mode has not been implemented by the legacy VFS.
@@ -2415,6 +2417,7 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
             let (_, st, _) = lease.metadata(owner, credentials)?;
+            let mut pos = pos.lock();
             if lease.directory() {
                 if whence != abi::SEEK_SET || off != 0 { return Err(-abi::EINVAL); }
                 *pos = 0;
@@ -2519,6 +2522,7 @@ fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
             let Fd::V12Read { lease, pos } = f else { return Err(-abi::EBADF); };
             let max = (dst.len() / abi::DIRENT_SIZE).min(64);
             if max == 0 { return Err(-abi::EINVAL); }
+            let mut pos = pos.lock();
             let entries = lease.directory_page(owner, credentials, *pos, max)?;
             let mut written = 0;
             for (name, ino, file_type) in entries {
@@ -4202,7 +4206,7 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
         let name = user_str(path_ptr, user_cstr_len(path_ptr)?)?;
         let (owner, credentials) = super::current_file_authority()?;
         let lease = lease.open_relative(owner, credentials, &name, flags & 0x10000 != 0)?;
-        return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
+        return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
     }
     let len = user_cstr_len(path_ptr)?;
     if len == 0 {
@@ -5195,7 +5199,13 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
-        if matches!(old, Fd::V12Read { .. }) { return Err(-abi::EPERM); }
+        if let Fd::V12Read { lease, .. } = old {
+            let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
+            let owner = sosofs::permissions::DescriptorOwner { process: p.pid, epoch, namespace: p.contenedor };
+            // Same-process dup shares the open-description cursor and
+            // registry entry. Never transfer authority to another task.
+            lease.sync(owner, p.credentials)?;
+        }
         if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
@@ -5222,7 +5232,13 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .get(oldfd as usize)
             .and_then(|s| s.as_ref())
             .ok_or(-abi::EBADF)?;
-        if matches!(old, Fd::V12Read { .. }) { return Err(-abi::EPERM); }
+        if let Fd::V12Read { lease, .. } = old {
+            let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
+            let owner = sosofs::permissions::DescriptorOwner { process: p.pid, epoch, namespace: p.contenedor };
+            // Same-process dup shares the open-description cursor and
+            // registry entry. Never transfer authority to another task.
+            lease.sync(owner, p.credentials)?;
+        }
         if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
             return Err(-abi::EPERM);
         }
@@ -5255,7 +5271,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
 pub(super) fn clone_fd(f: &Fd) -> Fd {
     match f {
         // Internal copies do not grant rights to another task incarnation.
-        Fd::V12Read { lease, pos } => Fd::V12Read { lease: lease.clone(), pos: *pos },
+        Fd::V12Read { lease, pos } => Fd::V12Read { lease: lease.clone(), pos: pos.clone() },
         Fd::Virtual{kind,acc,data,pos}=>Fd::Virtual{kind:*kind,acc:*acc,data:data.clone(),pos:pos.clone()},
         Fd::File { inode, pos } => {
             // El hijo comparte el contenido con el padre: una referencia más,
@@ -6685,6 +6701,7 @@ fn linux_getdents64(fd:u64,buf:u64,len:u64)->Result<u64,i64>{
         let (owner, credentials) = super::current_file_authority()?;
         let n = with_fd(fd, |f| {
             let Fd::V12Read { lease, pos } = f else { return Err(-abi::EBADF); };
+            let mut pos = pos.lock();
             let entries = lease.directory_page(owner, credentials, *pos, 64)?;
             let mut written = 0usize;
             for (name, ino, kind) in entries {
