@@ -2043,6 +2043,62 @@ mod tests {
     }
 
     #[test]
+    fn v12_enospc_rolls_back_and_reuses_space_after_remount() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let chunk = alloc::vec![0x5a; 8 * BLOCK_SIZE];
+        let mut names = Vec::new();
+        editor.authorized(user, 0o022).create("/anchor", b"keep", 0, 0o600, false).unwrap();
+        for i in 0..512 {
+            let name = alloc::format!("/fill{i}");
+            let generation = editor.fs().generation();
+            match editor.authorized(user, 0o022).create(&name, &chunk, 0, 0o600, false) {
+                Ok(_) => names.push(name),
+                Err(AuthorizationError::Filesystem(FsError::NoSpace)) => {
+                    assert_eq!(editor.fs().generation(), generation);
+                    assert!(editor.authorized(user, 0o022).path_metadata(&name, false).is_err());
+                    break;
+                }
+                Err(e) => panic!("unexpected allocation failure: {e:?}"),
+            }
+        }
+        assert!(!names.is_empty() && names.len() < 512);
+        let generation = editor.fs().generation();
+        let mut editor = OfflineV12::open(editor.into_device(), 512).unwrap();
+        assert_eq!(editor.fs().generation(), generation);
+        assert_eq!(editor.authorized(user, 0o022).read("/anchor").unwrap(), b"keep");
+        for name in &names {
+            assert_eq!(editor.authorized(user, 0o022).read(name).unwrap(), chunk);
+        }
+        // Free alternating allocations, then exercise the dense writer
+        // using the resulting fragmented free space.
+        for name in names.iter().step_by(2) {
+            editor.authorized(user, 0o022).unlink_file(name).unwrap();
+        }
+        {
+            let mut view = editor.authorized(user, 0o022);
+            let mut fd = view.open_file("/anchor", FileAccess::ReadWrite).unwrap();
+            fd.truncate((16 * BLOCK_SIZE + 17) as u64, 1).unwrap();
+            fd.write_at(BLOCK_SIZE - 2, b"cross", 2).unwrap();
+            fd.truncate((9 * BLOCK_SIZE + 11) as u64, 3).unwrap();
+        }
+        let mut expected = alloc::vec![0; 9 * BLOCK_SIZE + 11];
+        expected[..4].copy_from_slice(b"keep");
+        expected[BLOCK_SIZE - 2..BLOCK_SIZE + 3].copy_from_slice(b"cross");
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        assert_eq!(fs.authorized(user, 0o022).read("/anchor").unwrap(), expected);
+        for name in names.iter().skip(1).step_by(2) {
+            assert_eq!(fs.authorized(user, 0o022).read(name).unwrap(), chunk);
+        }
+        assert_eq!(fs.verify_integrity(4096).unwrap().unreferenced_blocks, 0);
+    }
+
+    #[test]
     fn v12_repeated_append_reclaims_old_extents() {
         use crate::permissions::{Identity, FileAccess};
         let mut src = image();
