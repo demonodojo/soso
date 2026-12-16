@@ -5053,9 +5053,13 @@ echo '    image: minima' >> ../scale.yml
 echo '    command: [socker-prueba, espera, 60]' >> ../scale.yml
 echo '    deploy:' >> ../scale.yml
 echo '      replicas: 2' >> ../scale.yml
+socker compose -f ../scale.yml pull --policy missing worker && echo PULL_LOCAL_OK
+socker compose -f ../scale.yml pull --policy always worker || echo PULL_POLICY_REJECTED
 socker compose -f ../scale.yml create
 socker compose -f ../scale.yml start
 socker compose -f ../scale.yml ps worker
+socker compose -f ../scale.yml logs --index=2 --no-log-prefix worker && echo LOG_REPLICA_OK
+socker compose -f ../scale.yml logs --index 3 worker || echo LOG_MISSING_OK
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba identidad && echo SCALE_EXEC_OK
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba resuelve-replicas worker scale12-worker scale12-worker-2
 socker-prueba resuelve worker || echo SCALE_DNS_HOST_REJECTED
@@ -5147,6 +5151,10 @@ exit
         "WAIT_REPLICAS_OK",
         "WAIT_REPEAT_OK",
         "AFTER_JOB_OK",
+        "PULL_LOCAL_OK",
+        "PULL_POLICY_REJECTED",
+        "LOG_REPLICA_OK",
+        "LOG_MISSING_OK",
         "SCALE_EXEC_OK",
         "SCALE_DNS_OK",
         "SCALE_DNS_HOST_REJECTED",

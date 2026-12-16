@@ -10,6 +10,7 @@ use core_::compose::escalado::{self, Escala};
 const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] [--env-file ARCHIVO ...] ORDEN
   config [-q|--services|--volumes|--images]
                          valida o lista recursos de la configuración
+  pull --policy missing [servicio ...] verifica imágenes locales y descarga capas ausentes sin instalar
   build [servicio ...]   construye las imágenes que falten
   up [-d] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
   create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
@@ -19,7 +20,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   top [servicio ...]     muestra procesos de las réplicas existentes
   port [--index N] [--protocol tcp|udp] servicio PUERTO muestra puerto publicado
   kill [-s SEÑAL] [servicio ...] envía una señal a los grupos seleccionados
-  logs [-f] [servicio ...] muestra la salida de los servicios (follow: un servicio)
+  logs [-f] [--index N] [--no-log-prefix] [servicio ...] muestra la salida de los servicios (follow: un servicio)
   exec [--index N] servicio CMD ... ejecuta una orden en una réplica
   run --rm [--no-deps] servicio [CMD ...] ejecuta un contenedor temporal en primer plano
   stop [servicio ...]    detiene los servicios sin borrar contenedores
@@ -37,6 +38,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut detach = false;
     let mut consulta_config = None;
     let mut follow = false;
+    let mut sin_prefijo = false;
+    let mut missing = false;
     let mut escalas = Vec::new();
     let mut replica_exec = None;
     let mut protocolo = None;
@@ -66,6 +69,12 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
             a if a.starts_with("--file=") => archivos.push(&a["--file=".len()..]),
+            "--no-log-prefix" if posicion.first() == Some(&"logs") && !sin_prefijo => sin_prefijo = true,
+            "--policy" if posicion.first() == Some(&"pull") && !missing => {
+                if it.next() != Some("missing") { return Err("pull sólo admite --policy missing".into()); }
+                missing = true;
+            }
+            "--policy=missing" if posicion.first() == Some(&"pull") && !missing => missing = true,
             "--rm" if posicion.first() == Some(&"run") && !run_rm => run_rm = true,
             "--no-deps" if posicion.first() == Some(&"run") && !no_deps => no_deps = true,
             "--scale" => escalas.push(Escala::parse(it.next().ok_or("falta SERVICIO=N de --scale")?)?),
@@ -104,7 +113,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     }
     let accion = match posicion.as_slice() {
         [a @ ("config" | "down")] => *a,
-        [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill"), ..] => *a,
+        [a @ ("up" | "pull" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill"), ..] => *a,
         ["wait", _, ..] => "wait",
         ["port", _, _] => "port",
         ["exec", _, _, ..] => "exec",
@@ -112,17 +121,23 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
+    if accion == "pull" && !missing {
+        return Err("pull requiere --policy missing; no se pueden reemplazar imágenes instaladas".into());
+    }
     if accion == "run" && !run_rm {
         return Err("run: por ahora se requiere --rm; no se guardan contenedores temporales para start".into());
     }
     if !escalas.is_empty() && !matches!(accion, "up" | "create") {
         return Err("--scale sólo se admite con up o create".into());
     }
-    if replica_exec.is_some() && !matches!(accion, "exec" | "port") { return Err("--index sólo se admite con exec o port".into()); }
+    if replica_exec.is_some() && !matches!(accion, "exec" | "port" | "logs") { return Err("--index sólo se admite con exec, logs o port".into()); }
     if protocolo.is_some() && accion != "port" { return Err("--protocol sólo se admite con port".into()); }
     if senal.is_some() && accion != "kill" { return Err("--signal sólo se admite con kill".into()); }
     if borrar_volumenes && accion != "down" { return Err("-v sólo se admite con down".into()); }
     let senal = if accion == "kill" { parsear_senal(senal.unwrap_or("KILL"))? } else { 0 };
+    if accion == "logs" && replica_exec.is_some() && posicion.len() != 2 {
+        return Err("logs --index requiere exactamente un servicio".into());
+    }
     if follow && (accion != "logs" || posicion.len() != 2) {
         return Err("logs -f requiere exactamente un servicio".into());
     }
@@ -214,7 +229,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles_cli
     };
     let objetivos: &[&str] = match accion {
-        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill" | "wait" => &posicion[1..],
+        "up" | "pull" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill" | "wait" => &posicion[1..],
         "exec" | "port" | "run" => &posicion[1..2],
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
@@ -240,7 +255,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     match accion {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], posicion[2], accion == "__arrancar")?,
         "config" => app.config_consulta(consulta_config),
-        "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some())?,
+        "pull" => app.descargar_ausentes()?,
+        "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some(), replica_exec, sin_prefijo)?,
         "top" => app.top()?,
         // Never hold the mutation lock while a supervisor may need it to retry.
         "wait" => {
@@ -528,13 +544,33 @@ impl Aplicacion<'_> {
         Ok(salida)
     }
 
-    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool, quiet: bool) -> Result<(), String> {
+    fn descargar_ausentes(&self) -> Result<(), String> {
+        let mut pendientes = Vec::new();
+        for s in &self.proyecto.servicios {
+            if !self.objetivos.is_empty() && !self.objetivos.contains(&s.nombre.as_str()) { continue; }
+            if s.build.is_some() {
+                return Err(format!("{}: usa compose build para imágenes construibles", s.nombre));
+            }
+            if s.imagen == "minima" || es_dir(&normalizar_imagen(&s.imagen)?) { continue; }
+            if !pendientes.contains(&s.imagen.as_str()) { pendientes.push(s.imagen.as_str()); }
+        }
+        if pendientes.is_empty() { return Ok(()); }
+        for referencia in pendientes {
+            registry::fetch_layers(&[referencia])?;
+        }
+        Err("pull: capas verificadas en caché, falta instalar las imágenes antes de up".into())
+    }
+
+    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool, quiet: bool, indice: Option<u32>, sin_prefijo: bool) -> Result<(), String> {
         let mut encontrado = false;
         if accion == "ps" && !quiet {
             println!("SERVICIO  CONTENEDOR  ESTADO");
         }
         let existentes = self.existentes(true)?;
-        if follow && existentes.iter().filter(|s| filtro.contains(&s.nombre.as_str())).count() != 1 {
+        if accion == "logs" && replica_exec.is_some() && posicion.len() != 2 {
+        return Err("logs --index requiere exactamente un servicio".into());
+    }
+    if follow && existentes.iter().filter(|s| filtro.contains(&s.nombre.as_str())).count() != 1 {
             return Err("logs -f sólo soporta un servicio de una réplica".into());
         }
         for s in &existentes {
@@ -549,7 +585,7 @@ impl Aplicacion<'_> {
             }
             if accion == "logs" {
                 if existe {
-                    println!("--- {} ---", s.nombre);
+                    if !sin_prefijo { println!("--- {} ---", s.nombre); }
                     if follow { logs(&["-f", &s.contenedor])?; }
                     else { logs(&[&s.contenedor])?; }
                 }
