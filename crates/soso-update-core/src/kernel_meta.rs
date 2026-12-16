@@ -284,3 +284,32 @@ mod tests {
         assert_eq!(m.verify_backup(&data).unwrap().len(), 512);
     }
 }
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    use crate::txn::{TxnId, bootrec::{BootRecord, Decision}};
+
+    #[test]
+    fn backup_release_roundtrip_and_floor() {
+        let data = b"previous kernel";
+        let mut meta = KernelMeta::staged("0.6.0", 1, &"a".repeat(64));
+        (meta.backup_size, meta.backup_hash) = backup_digest(data);
+        let mut rec = BootRecord::nuevo(Decision::Probando,
+            TxnId::from_manifest(b"test"), "0.6.0", "0.5.0", 1);
+        rec.elevar_suelo("0.5.0").unwrap();
+        assert!(!meta.backup_permitido(&rec));
+        meta.backup_version = "0.5.0".into();
+        let raw = meta.format();
+        let parsed = KernelMeta::parse(core::str::from_utf8(&raw).unwrap()).unwrap();
+        assert_eq!(parsed, meta);
+        assert!(parsed.backup_permitido(&rec));
+        assert_eq!(parsed.verify_backup(data).unwrap(), data);
+        assert!(parsed.verify_backup(b"corrupt kernel!").is_err());
+        meta.backup_version = "0.6.0".into();
+        assert!(!meta.backup_permitido(&rec));
+        meta.backup_version = "0.5.0".into();
+        rec.elevar_suelo("0.6.0").unwrap();
+        assert!(!meta.backup_permitido(&rec));
+    }
+}
