@@ -632,6 +632,21 @@ pub(crate) fn mutate_path(path: PathRequest<'_>,
     { let _ = (path, op, credentials); Err(-abi::ENOSYS) }
 }
 
+pub(crate) fn symlink_request(path: PathRequest<'_>, target: &str) -> Result<u64,i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    if !writes_allowed() { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let path = resolve_request(&mut fs, credentials, path)?;
+        mutate_locked(&mut fs, credentials, PathMutation::Symlink(&path, target))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, target, credentials); Err(-abi::ENOSYS) }
+}
+
 pub(crate) enum AtPath<'a> {
     Request(PathRequest<'a>),
     DirFd(&'a ReadLease, &'a str),
