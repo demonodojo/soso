@@ -200,7 +200,9 @@ impl<D: BlockDevice> Sosofs<D> {
         // Lo que **no** se ahorra: si el bloque viene corrupto, se saca de la
         // caché antes de devolver el error. Si no, la siguiente lectura sería
         // un acierto y se daría por buena sin mirar.
-        if !self.dev.last_read_cached() {
+        // A v12 cache hit is not proof that this block was previously read
+        // as a tree node (it might have been read as data or a bitmap).
+        if self.sb.magic == MAGIC_V12 || !self.dev.last_read_cached() {
             if crate::crc32c(&buf[4..]) != hdr.crc.get() {
                 self.dev.invalidate_block(block);
                 return Err(FsError::BadChecksum { block });
