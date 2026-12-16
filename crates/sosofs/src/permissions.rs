@@ -729,6 +729,9 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         result.try_reserve_exact(rows.len()).map_err(|_| FsError::NoSpace)?;
         for payload in rows {
             let (entry, _) = DirentItem::read_from_prefix(&payload).map_err(|_| FsError::Corrupt)?;
+            if entry.name_len == 0 || usize::from(entry.name_len) > crate::layout::NAME_MAX {
+                return Err(FsError::Corrupt.into());
+            }
             let name = core::str::from_utf8(entry.name_bytes()).map_err(|_| FsError::Corrupt)?;
             if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.as_bytes().contains(&0) { return Err(FsError::Corrupt.into()); }
             let ino = entry.child.get();
