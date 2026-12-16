@@ -6070,6 +6070,12 @@ fn linux_v12_rename_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64
         if !super::v12_io::reserved(&routed) { return Err(-18); }
         Ok((String::from(super::v12_io::path(&routed).ok_or(-18)?), None))
     };
+    if (linux_at_cwd(oldfd) || old.starts_with('/'))
+        && (linux_at_cwd(newfd) || new.starts_with('/'))
+        && !super::v12_io::reserved(&v12_route_from(&old, &cwd))
+        && !super::v12_io::reserved(&v12_route_from(&new, &cwd)) {
+        return Err(-abi::ENOSYS);
+    }
     let (old, a) = resolve(oldfd, &old)?;
     let (new, b) = resolve(newfd, &new)?;
     super::v12_io::rename_relative((&old, a.as_deref()), (&new, b.as_deref()))
