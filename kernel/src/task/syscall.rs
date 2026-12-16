@@ -6165,10 +6165,10 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         264 => linux_v12_rename_at(a,b,c,d),
         268 if c <= 0o7777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Chmod(path,c as u16)),
         316 if e == 0 => linux_v12_rename_at(a,b,c,d),
-        262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
-        265 if (a==0xffff_ff9c || a==(-100i64 as u64)) && (c==0xffff_ff9c || c==(-100i64 as u64)) && e==0 => linux_link(b,d),
-        266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
-        267 if a==0xffff_ff9c || a==(-100i64 as u64) => linux_readlink(b,c,d),
+        262 if d == 0 || d == 0x100 => linux_stat_at(a,b,c,d == 0),
+        265 if e == 0 => linux_link_at(a,b,c,d),
+        266 => linux_symlink_at(a,b,c),
+        267 => linux_readlink_at(a,b,c,d),
         318 if c==0 => sys_getrandom(a,b,c),
         _ => Err(-abi::ENOSYS),
     }
@@ -6226,6 +6226,10 @@ fn linux_v12_mutation_at(fd: u64, ptr: u64,
 }
 
 fn linux_v12_rename_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64,i64> {
+    linux_v12_pair_at(oldfd, old, newfd, new, false)
+}
+
+fn linux_v12_pair_at(oldfd: u64, old: u64, newfd: u64, new: u64, link: bool) -> Result<u64,i64> {
     let old = user_str(old,user_cstr_len(old)?)?;
     let new = user_str(new,user_cstr_len(new)?)?;
     let (cwd, anchor) = super::with_current(|p| (p.cwd.clone(), p.cwd_v12));
@@ -6241,7 +6245,41 @@ fn linux_v12_rename_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64
         else { super::v12_io::AtPath::Request(old_route.request().ok_or(-18)?) };
     let new = if let Some(lease) = new_lease.as_deref() { super::v12_io::AtPath::DirFd(lease, &new) }
         else { super::v12_io::AtPath::Request(new_route.request().ok_or(-18)?) };
-    super::v12_io::mutate_pair(old,new,false)
+    super::v12_io::mutate_pair(old,new,link)
+}
+
+fn linux_stat_at(fd: u64, ptr: u64, out: u64, follow: bool) -> Result<u64,i64> {
+    let raw = user_str(ptr, user_cstr_len(ptr)?)?;
+    if linux_at_cwd(fd) || raw.starts_with('/') {
+        return if follow { linux_stat_path(ptr,out) } else { linux_lstat(ptr,out) };
+    }
+    let lease = v12_dir_lease(fd)?;
+    v12_linux_stat_at(super::v12_io::AtPath::DirFd(&lease,&raw),follow,out)
+}
+
+fn linux_link_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64,i64> {
+    if linux_at_cwd(oldfd) && linux_at_cwd(newfd) { return linux_link(old,new); }
+    linux_v12_pair_at(oldfd, old, newfd, new, true)
+}
+
+fn linux_symlink_at(target: u64, fd: u64, link: u64) -> Result<u64,i64> {
+    let raw = user_str(link,user_cstr_len(link)?)?;
+    if linux_at_cwd(fd) || raw.starts_with('/') { return linux_symlink(target,link); }
+    let target = user_str(target,user_cstr_len(target)?)?;
+    if target.is_empty() { return Err(-abi::ENOENT); }
+    let lease = v12_dir_lease(fd)?;
+    super::v12_io::symlink_request_at(super::v12_io::AtPath::DirFd(&lease,&raw),&target)
+}
+
+fn linux_readlink_at(fd: u64, ptr: u64, out: u64, len: u64) -> Result<u64,i64> {
+    let raw = user_str(ptr,user_cstr_len(ptr)?)?;
+    if linux_at_cwd(fd) || raw.starts_with('/') { return linux_readlink(ptr,out,len); }
+    if len == 0 { return Err(-abi::EINVAL); }
+    let lease = v12_dir_lease(fd)?;
+    let target = super::v12_io::readlink_at(super::v12_io::AtPath::DirFd(&lease,&raw))?;
+    let n = (target.len() as u64).min(len) as usize;
+    linux_copyout(out,&target.as_bytes()[..n])?;
+    Ok(n as u64)
 }
 
 fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
@@ -6313,7 +6351,10 @@ fn linux_stat_bytes(ino:u64,size:u64,mtime:u64,kind:u8,nlink:u32)->[u8;144]{
     out
 }
 fn v12_linux_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64) -> Result<u64,i64> {
-    let (ino, st, perms) = super::v12_io::path_metadata(path, follow)?;
+    v12_linux_stat_at(super::v12_io::AtPath::Request(path), follow, out)
+}
+fn v12_linux_stat_at(path: super::v12_io::AtPath<'_>, follow: bool, out: u64) -> Result<u64,i64> {
+    let (ino, st, perms) = super::v12_io::path_metadata_at(path, follow)?;
     let mut bytes = linux_stat_bytes(ino, st.size.get(), st.mtime.get(), st.file_type, st.nlink());
     let kind = match st.file_type {
         sosofs::layout::FT_DIR => 0o040000u32,
