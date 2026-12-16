@@ -4053,7 +4053,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         || allocate_identity(&AtomicU64::new(0)).is_some() {
         return Err("descriptor incarnation allocator wrapped");
     }
-    let mut fs = sosofs::migration::InspectionV12::open(dev, 16_384)
+    let mut fs = sosofs::migration::InspectionV12::open_streaming(dev, sosofs::migration::KERNEL_STREAM_LIMIT)
         .map_err(|_| "invalid or oversized v12 tree")?;
     let credentials = Credentials::boot();
     let id = credentials.filesystem_identity();
