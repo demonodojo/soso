@@ -45,6 +45,7 @@ impl<D: BlockDevice> Sosofs<D> {
 
     /// Asigna `n` bloques consecutivos libres en AMBOS bitmaps.
     fn alloc_run(&mut self, n: u64) -> Result<u64, FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
         let total = self.sb.block_count.get();
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
@@ -385,6 +386,13 @@ impl<D: BlockDevice> Sosofs<D> {
 
     /// Publica la transacción: bitmap CoW + superbloque en el slot alterno.
     pub fn commit(&mut self) -> Result<(), FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
+        let result = self.commit_inner();
+        if self.sb.magic == MAGIC_V12 && result == Err(FsError::Io) { self.write_fenced = true; }
+        result
+    }
+
+    fn commit_inner(&mut self) -> Result<(), FsError> {
         if !self.dirty {
             return Ok(());
         }
@@ -446,6 +454,9 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Los bloques nuevos quedan libres. Commit atómico en el slot alterno del
     /// superbloque, igual que sosomfs `commit_grow`.
     pub fn grow_to(&mut self, new_block_count: u64) -> Result<(), FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
+        // v12 resize needs its own transactional geometry publication.
+        if self.sb.magic == MAGIC_V12 { return Err(FsError::Corrupt); }
         let current = self.sb.block_count.get();
         if new_block_count <= current {
             return Ok(());
@@ -479,6 +490,7 @@ impl<D: BlockDevice> Sosofs<D> {
                 }
             },
             Err(e) => {
+                if self.sb.magic == MAGIC_V12 && e == FsError::Io { self.write_fenced = true; }
                 self.rollback();
                 Err(e)
             }
@@ -613,6 +625,76 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Replace a non-directory destination and move a name in one CoW
+    /// transaction. The caller must authorize both parents and victims
+    /// under the same exclusive borrow. Legacy rename is unchanged.
+    pub(crate) fn rename_replace_owned(
+        &mut self, old_dir: u64, old_name: &str,
+        new_dir: u64, new_name: &str, mtime: u64,
+    ) -> Result<(), FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let source = self.lookup(old_dir, old_name)?;
+        if !matches!(self.stat_inode(source)?.file_type, FT_FILE | FT_SYMLINK) {
+            return Err(FsError::NotAFile);
+        }
+        let victim = match self.lookup(new_dir, new_name) {
+            Ok(ino) => {
+                if !matches!(self.stat_inode(ino)?.file_type, FT_FILE | FT_SYMLINK) {
+                    return Err(FsError::NotAFile);
+                }
+                // POSIX rename of two names for the same inode is a no-op.
+                if ino == source { return Ok(()); }
+                Some(ino)
+            }
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            if victim.is_some() { self.unlink_inner(new_dir, new_name)?; }
+            self.rename_inner(old_dir, old_name, new_dir, new_name, mtime)
+        })();
+        self.finish(result)
+    }
+
+    /// Directory move/replacement in one transaction. The authorized
+    /// caller supplies the actual resolved destination ancestry, not a
+    /// textual prefix (symlinks may change the destination).
+    pub(crate) fn rename_directory_owned(
+        &mut self, old_dir: u64, old_name: &str,
+        new_dir: u64, new_name: &str, ancestry: &[u64], scope_root:u64, mtime: u64,
+    ) -> Result<(), FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let source = self.lookup(old_dir, old_name)?;
+        if source == ROOT_INODE || self.stat_inode(source)?.file_type != FT_DIR {
+            return Err(FsError::NotADir);
+        }
+        if source==scope_root || ancestry.first() != Some(&scope_root) || ancestry.last() != Some(&new_dir)
+            || ancestry.contains(&source) {
+            return Err(FsError::Corrupt);
+        }
+        let victim = match self.lookup(new_dir, new_name) {
+            Ok(ino) => {
+                if ino == source {
+                    return if old_dir == new_dir && old_name == new_name {
+                        Ok(())
+                    } else { Err(FsError::Corrupt) };
+                }
+                if ino == ROOT_INODE || self.stat_inode(ino)?.file_type != FT_DIR {
+                    return Err(FsError::NotADir);
+                }
+                Some(ino)
+            }
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            // unlink_inner refuses a nonempty directory before changing it.
+            if victim.is_some() { self.unlink_inner(new_dir, new_name)?; }
+            self.rename_inner(old_dir, old_name, new_dir, new_name, mtime)
+        })();
+        self.finish(result)
+    }
+
     /// Trunca un fichero a `new_size` bytes.
     pub fn truncate_file(&mut self, ino: u64, new_size: u64, mtime: u64) -> Result<(), FsError> {
         let r = self.truncate_inner(ino, new_size, mtime);
@@ -633,7 +715,8 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn insert_dirent(&mut self, dir: u64, name: &str, child: u64) -> Result<(), FsError> {
-        if name.len() > NAME_MAX || name.is_empty() {
+        if name.len() > NAME_MAX || name.is_empty() || name == "." || name == ".."
+            || name.contains('/') || name.as_bytes().contains(&0) {
             return Err(FsError::NameTooLong);
         }
         let mut de =
@@ -675,11 +758,13 @@ impl<D: BlockDevice> Sosofs<D> {
 
     fn mkdir_inner(&mut self, dir: u64, name: &str, mtime: u64) -> Result<u64, FsError> {
         self.check_dir(dir)?;
-        if self.lookup(dir, name).is_ok() {
-            return Err(FsError::Exists);
+        match self.lookup(dir, name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
         }
         let ino = self.next_inode;
-        self.next_inode += 1;
+        self.next_inode = self.next_inode.checked_add(1).ok_or(FsError::NoSpace)?;
         let inode =
             InodeItem { file_type: FT_DIR, _pad: [0; 7], size: 0.into(), mtime: mtime.into() };
         let mut payload = [0u8; ITEM_PAYLOAD];
@@ -698,15 +783,19 @@ impl<D: BlockDevice> Sosofs<D> {
         kind: u8,
     ) -> Result<u64, FsError> {
         self.check_dir(dir)?;
-        if let Ok(existing) = self.lookup(dir, name) {
-            if kind==FT_SYMLINK { return Err(FsError::Exists); }
-            if self.stat_inode(existing)?.file_type == FT_DIR {
-                return Err(FsError::NotAFile);
+        match self.lookup(dir, name) {
+            Ok(existing) => {
+                if kind == FT_SYMLINK { return Err(FsError::Exists); }
+                if self.stat_inode(existing)?.file_type == FT_DIR {
+                    return Err(FsError::NotAFile);
+                }
+                self.unlink_inner(dir, name)?;
             }
-            self.unlink_inner(dir, name)?; // sobreescritura
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
         }
         let ino = self.next_inode;
-        self.next_inode += 1;
+        self.next_inode = self.next_inode.checked_add(1).ok_or(FsError::NoSpace)?;
         let inode = InodeItem {
             file_type: kind,
             _pad: [0; 7],
@@ -723,6 +812,14 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn write_new_extents(&mut self,ino:u64,data:&[u8])->Result<(),FsError>{
+        self.write_extents_at(ino, 0, data)
+    }
+
+    /// Write dense data at an aligned file offset, splitting when the
+    /// allocator cannot find a contiguous extent of the requested size.
+    fn write_extents_at(&mut self, ino: u64, base: usize, data: &[u8]) -> Result<(), FsError> {
+        if base % BLOCK_SIZE != 0 { return Err(FsError::Corrupt); }
+        base.checked_add(data.len()).ok_or(FsError::NoSpace)?;
         let mut off = 0usize;
         while off < data.len() {
             let restante = data.len() - off;
@@ -743,11 +840,80 @@ impl<D: BlockDevice> Sosofs<D> {
             };
             let mut payload = [0u8; ITEM_PAYLOAD];
             payload[..core::mem::size_of::<ExtentItem>()].copy_from_slice(ext.as_bytes());
-            self.tree_insert(Key { inode: ino, kind: KIND_EXTENT, offset: off as u64 }, &payload)?;
+            self.tree_insert(Key { inode: ino, kind: KIND_EXTENT, offset: (base + off) as u64 }, &payload)?;
             off += chunk_len;
         }
 
         Ok(())
+    }
+
+    /// Rewrite only the extents touched by a positioned write (at most one
+    /// page of input). No full-file allocation; no holes. Existing data and
+    /// permission metadata are published together in one CoW transaction.
+    pub(crate) fn write_v12_at(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
+        -> Result<usize, FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        if data.len() > BLOCK_SIZE { return Err(FsError::NoSpace); }
+        let result = self.write_v12_at_inner(ino, offset, data, mtime);
+        self.finish(result)
+    }
+
+    fn write_v12_at_inner(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
+        -> Result<usize, FsError> {
+        let mut st = self.stat_inode(ino)?;
+        if st.file_type != FT_FILE { return Err(FsError::NotAFile); }
+        let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+        let end = offset.checked_add(data.len()).ok_or(FsError::NoSpace)?;
+        if offset > size { return Err(FsError::Corrupt); }
+        if data.is_empty() { return Ok(0); }
+        let (min, max) = Key::range(ino, KIND_EXTENT);
+        let mut extents = Vec::new();
+        self.scan_range(min, max, &mut extents)?;
+        let mut base = offset;
+        let mut old_end = offset;
+        let mut touched = Vec::new();
+        let mut expected = 0usize;
+        for (key, payload) in extents {
+            let (ext, _) = ExtentItem::read_from_prefix(&payload).map_err(|_| FsError::Corrupt)?;
+            let pos = usize::try_from(key.offset).map_err(|_| FsError::Corrupt)?;
+            let count = u64::from(ext.block_count.get());
+            let start = ext.start_block.get();
+            if pos != expected || pos >= size || count == 0 || count > EXTENT_MAX_BLOCKS
+                || start < 2 || start.checked_add(count).is_none_or(|b| b > self.block_count()) {
+                return Err(FsError::Corrupt);
+            }
+            let physical_end = pos.checked_add(count as usize * BLOCK_SIZE).ok_or(FsError::Corrupt)?;
+            expected = physical_end;
+            // Include the last partial extent when appending at EOF, so
+            // the next extent key always starts on a block boundary.
+            if physical_end > offset && pos < end {
+                base = base.min(pos);
+                old_end = old_end.max(physical_end.min(size));
+                touched.push((key, start, count));
+            }
+        }
+        if expected < size || base % BLOCK_SIZE != 0 { return Err(FsError::Corrupt); }
+        let length = end.max(old_end).checked_sub(base).ok_or(FsError::Corrupt)?;
+        // At most two boundary extents plus one page of input.
+        if length > (2 * EXTENT_MAX_BLOCKS as usize + 1) * BLOCK_SIZE {
+            return Err(FsError::Corrupt);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| FsError::NoSpace)?;
+        bytes.resize(length, 0);
+        if old_end > base {
+            self.read_file_range(ino, base, old_end - base, &mut bytes[..old_end - base])?;
+        }
+        bytes[offset - base..end - base].copy_from_slice(data);
+        for (key, start, count) in touched {
+            for b in start..start + count { self.free_block(b); }
+            self.tree_delete(key)?;
+        }
+        self.write_extents_at(ino, base, &bytes)?;
+        st.size = (size.max(end) as u64).into();
+        st.mtime = mtime.into();
+        self.put_inode(ino, &st)?;
+        Ok(data.len())
     }
 
     /// Replace contents in place, preserving inode identity and link count.
@@ -803,8 +969,8 @@ impl<D: BlockDevice> Sosofs<D> {
         if st.file_type != FT_FILE {
             return Err(FsError::NotAFile);
         }
-        let size = st.size.get() as usize;
-        let new_size = size + data.len();
+        let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+        let new_size = size.checked_add(data.len()).ok_or(FsError::NoSpace)?;
 
         // La clave de un extent es un offset de fichero **alineado a bloque**:
         // así los emite `create_file_inner` y así los interpreta
@@ -835,12 +1001,26 @@ impl<D: BlockDevice> Sosofs<D> {
         // Lo que ya había en ese último extent se reescribe junto con lo nuevo.
         let previo = size - base;
         let mut buf = Vec::new();
-        buf.try_reserve(previo + data.len()).map_err(|_| FsError::NoSpace)?;
+        buf.try_reserve(previo.checked_add(data.len()).ok_or(FsError::NoSpace)?)
+            .map_err(|_| FsError::NoSpace)?;
         if previo > 0 {
             buf.resize(previo, 0);
             self.read_file_range(ino, base, previo, &mut buf)?;
         }
         buf.extend_from_slice(data);
+        // The last extent is replaced, not retained as an unreachable
+        // allocation. Frozen blocks stay protected until publication.
+        if let Some((key, payload)) = extents.last() {
+            let (ext, _) = ExtentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+            let start = ext.start_block.get();
+            let count = u64::from(ext.block_count.get());
+            if count == 0 || count > EXTENT_MAX_BLOCKS || start < 2
+                || start.checked_add(count).is_none_or(|end| end > self.block_count()) {
+                return Err(FsError::Corrupt);
+            }
+            for b in start..start + count { self.free_block(b); }
+            self.tree_delete(*key)?;
+        }
 
         let mut payload_inode = [0u8; ITEM_PAYLOAD];
         let inode = InodeItem {
@@ -852,38 +1032,7 @@ impl<D: BlockDevice> Sosofs<D> {
         payload_inode[..core::mem::size_of::<InodeItem>()].copy_from_slice(inode.as_bytes());
         self.tree_insert(Key::inode(ino), &payload_inode)?;
 
-        let mut off = base;
-        let mut chunk_off = 0usize;
-        while chunk_off < buf.len() {
-            let restante = buf.len() - chunk_off;
-            let want = (restante.div_ceil(BLOCK_SIZE) as u64).min(EXTENT_MAX_BLOCKS);
-            let (start, got) = self.alloc_extent(want)?;
-            let chunk_len = restante.min(got as usize * BLOCK_SIZE);
-            let mut padded = vec![0u8; got as usize * BLOCK_SIZE];
-            padded[..chunk_len].copy_from_slice(&buf[chunk_off..chunk_off + chunk_len]);
-            for (j, bloque) in padded.chunks(BLOCK_SIZE).enumerate() {
-                self.dev
-                    .write_block(start + j as u64, bloque.try_into().unwrap())
-                    .map_err(|_| FsError::Io)?;
-            }
-            let ext = ExtentItem {
-                start_block: start.into(),
-                block_count: (got as u32).into(),
-                crc: crate::crc32c(&padded).into(),
-            };
-            let mut payload = [0u8; ITEM_PAYLOAD];
-            payload[..core::mem::size_of::<ExtentItem>()].copy_from_slice(ext.as_bytes());
-            self.tree_insert(
-                Key {
-                    inode: ino,
-                    kind: KIND_EXTENT,
-                    offset: off as u64,
-                },
-                &payload,
-            )?;
-            off += chunk_len;
-            chunk_off += chunk_len;
-        }
+        self.write_extents_at(ino, base, &buf)?;
         Ok(ino)
     }
 
@@ -938,8 +1087,10 @@ impl<D: BlockDevice> Sosofs<D> {
         if new_name.is_empty() || old_name.is_empty() {
             return Err(FsError::NameTooLong);
         }
-        if self.lookup(new_dir, new_name).is_ok() {
-            return Err(FsError::Exists);
+        match self.lookup(new_dir, new_name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
         }
         let ino = self.lookup(old_dir, old_name)?;
         let old_key = self.dirent_key(old_dir, old_name)?;
@@ -991,37 +1142,18 @@ impl<D: BlockDevice> Sosofs<D> {
                 self.tree_delete(*key)?;
             } else if ext_end > new_size_usize {
                 let keep = new_size_usize - off;
-                let want = (keep.div_ceil(BLOCK_SIZE) as u64).min(EXTENT_MAX_BLOCKS);
-                let (start, got) = self.alloc_extent(want)?;
-                let chunk_len = keep.min(got as usize * BLOCK_SIZE);
-                let mut padded = vec![0u8; got as usize * BLOCK_SIZE];
-                if chunk_len > 0 {
-                    self.read_file_range(ino, off, chunk_len, &mut padded[..chunk_len])?;
-                }
-                for (j, bloque) in padded.chunks(BLOCK_SIZE).enumerate() {
-                    self.dev
-                        .write_block(start + j as u64, bloque.try_into().unwrap())
-                        .map_err(|_| FsError::Io)?;
-                }
+                // Read the entire surviving prefix before dropping the old
+                // extent. A fragmented allocation may need several extents;
+                // never publish just the first allocation with the full size.
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(keep).map_err(|_| FsError::NoSpace)?;
+                bytes.resize(keep, 0);
+                self.read_file_range(ino, off, keep, &mut bytes)?;
                 for i in 0..ext.block_count.get() as u64 {
                     self.free_block(ext.start_block.get() + i);
                 }
                 self.tree_delete(*key)?;
-                let ext_new = ExtentItem {
-                    start_block: start.into(),
-                    block_count: (got as u32).into(),
-                    crc: crate::crc32c(&padded).into(),
-                };
-                let mut pl = [0u8; ITEM_PAYLOAD];
-                pl[..core::mem::size_of::<ExtentItem>()].copy_from_slice(ext_new.as_bytes());
-                self.tree_insert(
-                    Key {
-                        inode: ino,
-                        kind: KIND_EXTENT,
-                        offset: off as u64,
-                    },
-                    &pl,
-                )?;
+                self.write_extents_at(ino, off, &bytes)?;
             }
         }
         let inode = InodeItem {
@@ -1079,6 +1211,21 @@ mod tests {
         fs.symlink(ROOT_INODE, "alias", "lock", 0).unwrap();
         assert!(matches!(fs.create_file_exclusive(ROOT_INODE, "alias", b"bad", 0), Err(FsError::Exists)));
         assert_eq!(fs.read_file(ino).unwrap(), b"first");
+    }
+
+    #[test]
+    fn invalid_dirent_names_do_not_publish_or_remove_source() {
+        let mut fs = vacio("invalid-names");
+        let ino = fs.create_file(ROOT_INODE, "source", b"keep", 0).unwrap();
+        let generation = fs.generation();
+        for name in [".", "..", "a/b", "a\0b", ""] {
+            assert!(fs.mkdir(ROOT_INODE, name, 0).is_err());
+            assert!(fs.create_file(ROOT_INODE, name, b"bad", 0).is_err());
+            assert!(fs.rename(ROOT_INODE, "source", ROOT_INODE, name, 0).is_err());
+            assert_eq!(fs.generation(), generation);
+            assert_eq!(fs.lookup(ROOT_INODE, "source").unwrap(), ino);
+            assert_eq!(fs.read_file(ino).unwrap(), b"keep");
+        }
     }
 
     #[test]

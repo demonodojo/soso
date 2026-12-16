@@ -69,6 +69,9 @@ pub struct Sosofs<D: BlockDevice> {
     /// reutilizarse hasta después del próximo commit (regla de oro CoW).
     pub(crate) frozen: alloc::vec::Vec<u8>,
     pub(crate) dirty: bool,
+    /// A v12 I/O failure may have published a generation. Never retry
+    /// using the old frozen bitmap; require a fresh mount.
+    pub(crate) write_fenced: bool,
     pub(crate) alloc_hint: u64,
 }
 
@@ -112,7 +115,10 @@ impl<D: BlockDevice> Sosofs<D> {
             || sb.next_inode.get() <= ROOT_INODE { return Err(FsError::Corrupt); }
 
         // Cargar el bitmap de la generación comprometida.
-        let mut bitmap = alloc::vec![0u8; (sb.bitmap_blocks.get() as usize) * BLOCK_SIZE];
+        let bitmap_len = (sb.bitmap_blocks.get() as usize) * BLOCK_SIZE;
+        let mut bitmap = Vec::new();
+        bitmap.try_reserve_exact(bitmap_len).map_err(|_| FsError::NoSpace)?;
+        bitmap.resize(bitmap_len, 0);
         for i in 0..sb.bitmap_blocks.get() as u64 {
             let buf: &mut Block = (&mut bitmap
                 [i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE])
@@ -121,14 +127,18 @@ impl<D: BlockDevice> Sosofs<D> {
             dev.read_block(sb.bitmap_start.get() + i, buf).map_err(|_| FsError::Io)?;
         }
 
+        let mut frozen = Vec::new();
+        frozen.try_reserve_exact(bitmap_len).map_err(|_| FsError::NoSpace)?;
+        frozen.extend_from_slice(&bitmap);
         Ok(Self {
             tree_root: sb.tree_root.get(),
             nodos_leidos: 0,
             nodos_libres: Vec::new(),
             next_inode: sb.next_inode.get(),
-            frozen: bitmap.clone(),
+            frozen,
             bitmap,
             dirty: false,
+            write_fenced: false,
             alloc_hint: 2,
             dev,
             sb,
@@ -173,6 +183,7 @@ impl<D: BlockDevice> Sosofs<D> {
     // ---- árbol ----
 
     pub(crate) fn read_node(&mut self, block: u64) -> Result<Box<Block>, FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
         self.nodos_leidos = self.nodos_leidos.wrapping_add(1);
         let mut buf: Box<Block> = self.tomar_nodo();
         self.dev.read_block(block, &mut buf).map_err(|_| FsError::Io)?;
@@ -189,7 +200,9 @@ impl<D: BlockDevice> Sosofs<D> {
         // Lo que **no** se ahorra: si el bloque viene corrupto, se saca de la
         // caché antes de devolver el error. Si no, la siguiente lectura sería
         // un acierto y se daría por buena sin mirar.
-        if !self.dev.last_read_cached() {
+        // A v12 cache hit is not proof that this block was previously read
+        // as a tree node (it might have been read as data or a bitmap).
+        if self.sb.magic == MAGIC_V12 || !self.dev.last_read_cached() {
             if crate::crc32c(&buf[4..]) != hdr.crc.get() {
                 self.dev.invalidate_block(block);
                 return Err(FsError::BadChecksum { block });
@@ -307,6 +320,15 @@ impl<D: BlockDevice> Sosofs<D> {
         max: Key,
         pred: &mut dyn FnMut(&[u8; ITEM_PAYLOAD]) -> bool,
     ) -> Result<Option<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
+        self.find_first_keyed(min, max, &mut |_, payload| pred(payload))
+    }
+
+    /// Key-aware scan without retaining the tree's items. The caller can
+    /// bound work by returning true and then rejecting the sentinel hit.
+    pub(crate) fn find_first_keyed(
+        &mut self, min: Key, max: Key,
+        pred: &mut dyn FnMut(Key, &[u8; ITEM_PAYLOAD]) -> bool,
+    ) -> Result<Option<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
         let root = self.tree_root;
         self.find_node(root, min, max, pred)
     }
@@ -316,7 +338,7 @@ impl<D: BlockDevice> Sosofs<D> {
         block: u64,
         min: Key,
         max: Key,
-        pred: &mut dyn FnMut(&[u8; ITEM_PAYLOAD]) -> bool,
+        pred: &mut dyn FnMut(Key, &[u8; ITEM_PAYLOAD]) -> bool,
     ) -> Result<Option<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
         let node = self.read_node(block)?;
         let (hdr, _) = NodeHeader::read_from_prefix(&node[..]).map_err(|_| FsError::Corrupt)?;
@@ -333,7 +355,7 @@ impl<D: BlockDevice> Sosofs<D> {
                 if key >= min && key <= max {
                     let mut payload = [0u8; ITEM_PAYLOAD];
                     payload.copy_from_slice(&node[off + DiskKey::SIZE..off + LEAF_ENTRY]);
-                    if pred(&payload) {
+                    if pred(key, &payload) {
                         self.soltar_nodo(node);
                         return Ok(Some((key, payload)));
                     }
@@ -575,6 +597,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.scan_range(min, max, &mut extents)?;
 
         let mut written = 0usize;
+        let mut expected = 0usize;
         let end = offset + len;
         for (key, payload) in &extents {
             let (ext, _) = ExtentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
@@ -582,8 +605,17 @@ impl<D: BlockDevice> Sosofs<D> {
             if nblocks == 0 || nblocks as u64 > EXTENT_MAX_BLOCKS {
                 return Err(FsError::Corrupt);
             }
-            let ext_start = key.offset as usize;
-            let ext_end = ext_start + nblocks * BLOCK_SIZE;
+            let ext_start = usize::try_from(key.offset).map_err(|_| FsError::Corrupt)?;
+            let ext_end = ext_start.checked_add(nblocks * BLOCK_SIZE).ok_or(FsError::Corrupt)?;
+            if self.sb.magic == MAGIC_V12 {
+                let physical = ext.start_block.get();
+                if ext_start != expected || ext_start >= size || physical < 2
+                    || physical.checked_add(nblocks as u64).is_none_or(|b| b > self.block_count())
+                    || !(physical..physical + nblocks as u64).all(|b| self.bloque_en_uso(b)) {
+                    return Err(FsError::Corrupt);
+                }
+                expected = ext_end;
+            }
             if ext_end <= offset || ext_start >= end {
                 continue;
             }
@@ -623,7 +655,7 @@ impl<D: BlockDevice> Sosofs<D> {
                 written += n;
             }
         }
-        if written != len {
+        if written != len || (self.sb.magic == MAGIC_V12 && expected < size) {
             return Err(FsError::Corrupt);
         }
         Ok(())

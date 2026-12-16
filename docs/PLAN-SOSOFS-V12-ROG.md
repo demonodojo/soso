@@ -71,6 +71,44 @@ Requisitos según `container-security-roadmap.md`:
 Se acepta cuando todos están cerrados con sus pruebas de ambos ABI, también con
 2 y 4 CPUs.
 
+**Revisión PR #222 (2026-12-16):** #154, #157, #174 y #182 figuran
+fusionados. No equivale a certificar SEC26–29. En esta rama se añaden
+mutaciones relativas a dirfd con validación de ambas anclas bajo el bloqueo
+v12, rechazo de anclas sustituidas, dup/dup2 del mismo propietario con
+cursor compartido, y denegación de lecturas/escrituras crudas de la raíz
+v12. El caché no sustituye la comprobación CRC de nodos v12. Se mantienen
+las comprobaciones de sólo lectura y el rechazo de namespaces no soportados.
+**Avance adicional en #222:** cwd y dirfd v12 se anclan al inodo, no al
+nombre: la resolución recupera la ruta tras rename y rechaza el borrado
+seguido de recreación. Las operaciones relativas resuelven el ancla y
+autorizan bajo el bloqueo del volumen. Se añade fchdir Linux, y fork Linux
+delega explícitamente descriptores con el mismo UID/GID y namespace,
+revalida DAC, conserva la identidad y comparte el cursor. La identidad
+de tabla de FD es común a los hilos; se mantiene la época del espacio de
+direcciones. Los fixtures cubren ambos ABI para navegación y Linux para
+fork. La vista confinada de sólo lectura en RestrictedV12 limita enlaces
+absolutos y .. a su raíz y rechaza mutaciones. El spawn entre namespaces
+rechaza importar FD de ficheros como stdio, con regresión Compose RO.
+
+**Avance adicional:** namespaces de una raíz v12 escribible o RO integrados
+en el kernel mediante una capacidad de raíz ligada al inodo, heredada
+por spawn/fork/exec. Los descriptores se revalidan al delegar y tras mover
+el inodo o crear enlaces fuera del árbol autorizado. La comprobación de
+referencias tiene presupuesto acotado y falla cerrado; no es un índice
+persistente optimizado. Spawn relativo y cwd explícito, delegación de stdio
+dentro del mismo namespace y reemisión atómica en exec implementados.
+La mutación utime pasa por la misma puerta de escritura y DAC.
+`cargo xtask test-v12-namespace` añade procesos reales RW/RO y verifica
+aislamiento y persistencia en imágenes desechables (VirtIO/2 CPU y
+NVMe/4 CPU); el fixture de namespace es nativo, no una prueba completa
+de Compose ni del ABI Linux confinado.
+
+**Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
+completa de socker/Compose sobre v12. Estas configuraciones no soportadas
+se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y pruebas
+de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
+
+
 ### V2 — v12 escribible en el kernel (todavía tras una feature)
 
 Lo que tiene que hacer y cómo se acepta:
@@ -78,18 +116,132 @@ Lo que tiene que hacer y cómo se acepta:
 - **Mutaciones generales de inodo:** create, unlink, rename (incluido el
   reemplazo), mkdir y rmdir, symlink, link, truncate, chmod y chown. Todas
   autorizadas por DAC y con commit CoW atómico.
+  - Avance parcial: la vista autorizada v12 admite `remove_directory`
+    (sólo vacío, sin seguir el enlace final) y `rename_replace_file`
+    (ficheros/enlaces, comprobación sticky de ambos padres y un único commit
+    CoW). La API previa sin reemplazo se conserva. Pendientes: integración
+    VFS de ambos ABI, cambio de UID autorizado y activación de la raíz.
+  - `rename_directory` mueve subárboles y reemplaza directorios vacíos
+    en un commit; rechaza ciclos por ascendencia resuelta (también a través
+    de enlaces). `change_group` admite sólo grupos autenticados del dueño,
+    elimina bits set-ID y no concede privilegios implícitos al UID 0.
+  - Pruebas de host para ambos renames con cortes en cada escritura y flush,
+    incluyendo escrituras parciales; se exige remontar la generación anterior
+    o la nueva completa. Pendientes CI, cortes QEMU y hardware real.
+    No cambia el formato por defecto.
+  - Escrituras posicionadas v12: se reescriben sólo los extents afectados,
+    sin el límite anterior de 1 MiB por fichero; el tamaño de cada llamada
+    sigue acotado a 4 KiB y no se permiten huecos. El crecimiento por
+    truncate materializa ceros, limitado a 1 MiB por transacción.
+    Se corrigen la fuga de bloques al hacer append y la pérdida del
+    prefijo al truncar sobre un asignador fragmentado.
+    Pruebas de archivos >2 MiB, límites de extent, enlaces, remontaje,
+    extensión con ceros y reutilización del espacio. Pendientes CI,
+    integración VFS y pruebas de estrés/fragmentación adicionales.
+  - Integración parcial en el kernel: rename y borrado nativos seleccionan
+    el tipo de inodo bajo el bloqueo del volumen. En Linux se añaden
+    rmdir, chmod, chown restringido, truncate y las variantes *at con
+    AT_FDCWD, rutas absolutas y flags soportados. No hay transferencia
+    de UID ni privilegios implícitos; el chown sólo permite conservar UID
+    y elegir grupos autenticados. Las operaciones nuevas no recurren al
+    VFS legacy y sólo escriben en la imagen secundaria de prueba.
+    Los fixtures de ambos ABI en test-v12-boot verifican operaciones,
+    denegaciones, rutas cruzadas, montaje de sólo lectura y persistencia.
+    Pendientes CI, descriptores de directorio, rutas relativas y namespaces,
+    permisos de montaje de producción y la activación de la raíz.
+  - Descriptores de directorio v12: apertura de sólo lectura, enumeración
+    nativa getdents y Linux getdents64, O_DIRECTORY, fstat y rebobinado.
+    Cada página (máximo 64 entradas) revalida identidad y permisos;
+    no hay conversión de inodos v12 a handles legacy. Cursor ordinal
+    sobre el árbol actual, no snapshot; todavía no hay dirfd relativo,
+    entradas sintéticas punto/punto-punto ni namespaces de contenedores.
+  - Validación de montaje en streaming: no se retiene el conjunto de
+    inodos ni el de nodos visitados, y se exige orden global estricto,
+    mínimos de hijos y niveles decrecientes. Se eleva el presupuesto de
+    trabajo experimental del kernel a 1.048.576 nodos/inodos, no ilimitado;
+    se conserva el API acotado anterior para compatibilidad. Quedan
+    pendientes la validación en CI de volúmenes grandes, los límites del
+    bitmap y las pruebas de memoria/tiempo en hardware real.
+  - Navegación v12: chdir devuelve la ruta canónica tras comprobar SEARCH
+    en cada componente, incluidas las transiciones por enlaces y puntos.
+    Se enrutan rutas relativas de ambos ABI desde un cwd v12; nunca se
+    vuelve al VFS legacy al escapar del volumen. El cwd sigue siendo una
+    ruta revalidada, no un inodo POSIX retenido tras rename. Linux openat
+    de sólo lectura admite dirfd v12 autenticado; comprueba el inodo
+    original y la ruta bajo el mismo bloqueo, y falla si cambia el ancla.
+    Pendientes mutaciones relativas a dirfd, fchdir, cwd por identidad
+    estable y namespaces. Pruebas host y QEMU añadidas.
+  - Raíz escribible experimental inicial: feature independiente
+    `v12-test-root-write`, inicialmente VirtIO, sin registrar FS legacy y con
+    init de pruebas sin capacidades. La prueba QEMU usa una copia
+    desechable y verifica creación, rename, rutas relativas, truncate
+    con ceros, fsync, permisos, denegación de disco crudo y remontaje.
+    En esa primera iteración no se habilitaba NVMe, live ni la
+    distribución/raíz de producción. Pendiente resultado CI y validación
+    de fallos de energía reales.
+  - Avance posterior: mutaciones Linux relativas a dirfd (incluidos dos
+    anclajes para renameat), apertura Linux en lectura/escritura, append
+    y creación exclusiva con modo explícito, pread/pwrite y ftruncate.
+    Las combinaciones no soportadas de flags siguen denegadas. chmod/chown
+    nativos y transferencia de propietario separada (SYS_CHOWN_ADMIN,
+    CAP_USER_ADMIN global, no por UID 0); chown Linux sigue restringido.
+  - NVMe: RootDev y ModelsDev llaman al comando de flush del namespace;
+    la raíz de prueba escribe también en NVMe. Prueba QEMU en copia
+    desechable con 4 CPUs y remontaje. Fencing v12 tras error de E/S:
+    ni rollback ni commit posterior reanudan una generación ambigua;
+    sólo un remontaje fresco. Tests host de cortes en cada escritura y
+    flush de las mutaciones generales, además de los renames.
+  - `--fsck-v12` y verificador compartido con RestrictedV12: comprueba
+    árbol, referencias, alcance desde raíz, nlink, geometría/CRC de extents,
+    solapamientos y bloques sin referencia. No repara. Prueba de estrés
+    y comparación de informes host/vista restringida. Reserva fallible
+    de bitmaps. El trabajo completo sigue limitado y necesita medir
+    memoria/tiempo en el rootfs instalado.
+  - `v12-root` independiente, desactivada por defecto, abre la raíz
+    autónoma sin FS legacy e intenta el init normal con credenciales
+    sin capacidades; no activa live/GPT/OTA ni una release de producción.
+    V3 debe validar servicios y admisión de capacidades; V4 prepara
+    el camino de instalación y recuperación.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
   coherente.
-- **Feature nueva `v12-root`,** desactivada por defecto. Sustituye a
-  `v12-test-root` en el camino real y sigue sin abrir la raíz antigua.
-- **Montar volúmenes grandes:** el kernel abre v12 con
-  `migration::KERNEL_LIMIT` (16 384 inodos, recorridos enteros al montar).
-  Una raíz real lo supera, así que hay que sustituir ese recorrido completo
-  por una validación perezosa o por tandas antes de montar la raíz de la ROG.
-- **Fsck y verificador v12:** el kernel y la herramienta de host coinciden
-  inodo a inodo después de las pruebas de estrés.
+- **Feature nueva `v12-root`:** implementada como candidata autónoma,
+  desactivada por defecto. Aceptación de la distribución pendiente V3.
+- **Montar volúmenes grandes:** se ha sustituido la tabla retenida en RAM
+  por recorrido en streaming, con presupuesto 1 048 576. Pendientes
+  pruebas representativas de volumen instalado y recursos del kernel.
+- **Fsck y verificador v12:** implementación compartida y pruebas añadidas;
+  pendiente ejecución CI y contraste sobre imágenes de QEMU.
+
+**Avance adicional en #222:** `cargo xtask test-v12-crash` añade una
+matriz QEMU sobre copias desechables: VirtIO con 2 CPUs y NVMe con 4 CPUs,
+ambas ranuras del superbloque, trazado de cada escritura/flush de un
+rename con reemplazo y parada del guest antes de cada operación.
+Se remonta offline, exige una generación completa anterior o nueva,
+conserva el enlace duro y verifica CRC, referencias y bloques.
+La matriz forma parte del workflow de migración, sin sustituir sus pruebas
+anteriores. Es inyección de parada en QEMU, no prueba de corte eléctrico
+físico ni de escritura parcial del hardware. Los tests host cubren además
+otras mutaciones y escrituras parciales. Se añade una imagen sintética de
+18.021 inodos reales, que supera el límite anterior de 16.384, para probar
+montaje streaming, integridad y escritura.
+
+**Avance adicional:** matriz QEMU ampliada a 14 mutaciones (56 combinaciones
+operación/controlador/ranura antes de recorrer los cortes individuales):
+rename de fichero y directorio con reemplazo, creación exclusiva, unlink,
+mkdir, rmdir, symlink, link, chmod, chown de grupo, pwrite, truncate en ambos
+sentidos y append. Se divide en cuatro shards en CI. El comando
+`cargo xtask test-v12-large` arranca el kernel sobre una raíz sintética
+de más de 18.000 inodos, lee y enumera, modifica, registra duración del
+arranque y comprueba integridad y persistencia offline. También se impide
+el desbordamiento del contador de inodos y se endurece fsck ante entradas
+de nombre/tamaño inválidas y bits reservados ausentes.
+
+**Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
+fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
+resultados de ejecución de las nuevas suites todavía. No se declara
+V1/V2 aceptada sin estas evidencias ni se activa v12 por defecto.
 
 ### V3 — La distribución entera sobre v12, en QEMU
 

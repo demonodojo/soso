@@ -6,17 +6,17 @@ static I sc(I nr,I a,I b,I c) {
 }
 static void fail(void) { sc(60,1,0,0); for (;;) {} }
 void _start(void) {
-    static const char *args[]={"/@v12/bin/linux-static",0};
+    static const char *args[]={"/@v12/bin/linux-exec-inherited",0};
     static const char *env[]={0};
     char buf[9];
     I fd=sc(257,-100,(I)"/@v12/probe",0);
     if(fd<0) fail();
     if(sc(59,(I)"/@v12/bin/linux-noexec",(I)args,(I)env)!=-13) fail();
     if(sc(59,(I)"/@v12/bin/linux-interp",(I)args,(I)env)!=-38) fail();
-    if(sc(0,fd,(I)buf,9)!=9 || buf[0]!='v') fail();
+    if(sc(0,fd,(I)buf,4)!=4 || buf[0]!='v' || sc(33,fd,9,0)!=9) fail();
     static const char marker[]="V12_LINUX_EXEC_READY\n";
     sc(1,1,(I)marker,sizeof(marker)-1);
-    // Successful exec never returns. The new image prints LINUX_OK.
+    // Successful exec never returns; the new image reads from inherited fd 9.
     sc(59,(I)args[0],(I)args,(I)env);
     fail();
 }

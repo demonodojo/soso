@@ -186,7 +186,7 @@ impl BlockDevice for RootDev {
             #[cfg(feature = "drv-virtio-blk")]
             RootDev::Virtio(v) => v.flush(),
             #[cfg(feature = "drv-nvme")]
-            RootDev::Nvme => Ok(()),
+            RootDev::Nvme => crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io),
             #[cfg(feature = "drv-live-disk")]
             RootDev::Live(l) => l.flush(),
         }
@@ -276,7 +276,7 @@ impl BlockDevice for ModelsDev {
     fn flush(&mut self) -> Result<(), BlockError> {
         match self {
             #[cfg(feature = "drv-nvme")]
-            ModelsDev::Nvme(_) => Ok(()),
+            ModelsDev::Nvme(slot) => crate::drivers::nvme::flush_slot(*slot).map_err(|_| BlockError::Io),
             #[cfg(feature = "drv-virtio-blk")]
             ModelsDev::Virtio(v) => v.flush(),
             #[cfg(feature = "drv-live-disk")]
@@ -449,10 +449,11 @@ pub fn init() {
                     Err(e) => println!("V12_BOOT_INSPECTION_FAILED: {e}"),
                 }
             }
-            #[cfg(feature = "v12-test-root")]
+            #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
             if markers == [FormatMarker::Permissions12; 2] {
                 // Transfer the same probed backend; do not rediscover a
-                // possibly different device. Test mount remains read-only.
+                // possibly different device. Only the distinct disposable
+                // VirtIO write-test build may mount it writable.
                 if crate::task::v12_io::mount_root_test(cached.into_inner()) { return; }
                 println!("V12_ROOT_TEST_REJECTED");
                 return;

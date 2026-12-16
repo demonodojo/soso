@@ -7691,6 +7691,7 @@ pub fn run_sosofs_v12_boot() {
     }
     std::fs::copy(fixtures.join("pie-ok"), tree.join("bin/pie-noexec")).unwrap();
     std::fs::copy(fixtures.join("pie-linux-static"), tree.join("bin/linux-static")).unwrap();
+    std::fs::copy(fixtures.join("pie-v12-linux-exec-target"), tree.join("bin/linux-exec-inherited")).unwrap();
     std::fs::copy(fixtures.join("pie-linux-static"), tree.join("bin/linux-noexec")).unwrap();
     std::fs::copy(fixtures.join("pie-linux-interp"), tree.join("bin/linux-interp")).unwrap();
     std::fs::copy(fixtures.join("libpie-test.so"), tree.join("lib/libpie-test.so")).unwrap();
@@ -7744,6 +7745,7 @@ pub fn run_sosofs_v12_boot() {
         let bin = legacy.resolve("/bin").unwrap();
         legacy.create_file(bin, "v12-linux-read", &std::fs::read(fixtures.join("pie-v12-linux-read")).unwrap(), 0).unwrap();
         legacy.create_file(bin, "v12-linux-exec", &std::fs::read(fixtures.join("pie-v12-linux-exec")).unwrap(), 0).unwrap();
+        legacy.create_file(bin, "v12-linux-mutations", &std::fs::read(fixtures.join("pie-v12-linux-mutations")).unwrap(), 0).unwrap();
     }
     let serial = dir.join("native-read.log");
     let mut qemu = Command::new("qemu-system-x86_64");
@@ -7765,7 +7767,7 @@ pub fn run_sosofs_v12_boot() {
     let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
         "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\n/bin/socker-prueba v12-paths\n/bin/v12-linux-read\n/bin/v12-linux-exec\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
-    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_NATIVE_PATH_OK", "V12_LINUX_READ_OK", "V12_LINUX_EXEC_READY", "LINUX_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
+    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_NATIVE_PATH_OK", "V12_LINUX_READ_OK", "V12_LINUX_EXEC_READY", "V12_LINUX_EXEC_INHERITED_OK", "LINUX_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
         assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
     }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
@@ -7793,11 +7795,13 @@ pub fn run_sosofs_v12_boot() {
         .expect("test write volume not mounted");
     esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).unwrap();
     let output = ssh_guion(&root.join("target/soso_test_key"), 2247,
-        "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
+        "/bin/socker-prueba v12-append\n/bin/socker-prueba v12-mutations\n/bin/v12-linux-mutations\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_POSITIONED_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_MUTATIONS_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_LINUX_MUTATIONS_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -7815,6 +7819,11 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().inode_permissions(positioned).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o600 });
     assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
+    for path in ["/native-tree", "/native-empty", "/linux-tree", "/linux-empty"] {
+        assert!(matches!(editor.fs().resolve(path), Err(sosofs::FsError::NotFound)), "{path}");
+    }
+    let private = editor.fs().resolve("/private").unwrap();
+    assert_eq!(editor.fs().inode_permissions(private).unwrap(), InodePermissions { uid: 1000, gid: 1000, mode: 0o600 });
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 
     let (boot, root_image) = prepare_v12_root_fixture(&root, &dir);
@@ -7857,6 +7866,343 @@ pub fn run_sosofs_v12_boot() {
     mounted.expect("NVMe v12 not mounted");
     ring3.expect("NVMe ring3 fixture failed");
     assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "NVMe v12 fixture changed");
+
+    // Writable primary root is a different explicitly enabled build,
+    // attached only to a disposable copy over VirtIO.
+    let write_root = dir.join("root-write-test.img");
+    std::fs::copy(&root_image, &write_root).unwrap();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-root-write"]);
+    let serial = dir.join("root-write-ring3.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-root-write.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", write_root.display())])
+        .args(["-device", "virtio-blk-pci,drive=v12"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch writable primary v12 QEMU"));
+    let mounted = esperar_en_fichero(&serial, "V12_ROOT_TEST_WRITE backend=virtio", Duration::from_secs(240));
+    let ring3 = esperar_en_fichero(&serial, "V12_ROOT_WRITE_RING3_OK", Duration::from_secs(60));
+    drop(guest);
+    mounted.expect("writable primary v12 not mounted");
+    ring3.expect("writable root ring3 fixture failed");
+    let mut editor = sosofs::migration::OfflineV12::open(FileBlockDevice::open(&write_root).unwrap(), 4096).unwrap();
+    let result = editor.fs().resolve("/state/result").unwrap();
+    assert_eq!(editor.fs().read_file(result).unwrap(), b"root v12 durable\0\0\0\0");
+    assert_eq!(editor.fs().inode_permissions(result).unwrap(), InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/state/temporary"), Err(sosofs::FsError::NotFound)));
+    let private = editor.fs().resolve("/private").unwrap();
+    assert_eq!(editor.fs().read_file(private).unwrap(), b"private");
+    assert_eq!(editor.fs().inode_permissions(private).unwrap(), InodePermissions { uid: 1000, gid: 1000, mode: 0o600 });
+    drop(editor);
+    // Exercise the same transaction sequence against the NVMe controller
+    // path, using a fresh image; the original fixture must stay untouched.
+    let nvme_root = dir.join("root-write-nvme.img");
+    std::fs::copy(&root_image, &nvme_root).unwrap();
+    let serial = dir.join("root-write-nvme.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-root-write-nvme.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", nvme_root.display())])
+        .args(["-device", "nvme,serial=soso-v12-write-test,drive=v12"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch writable primary NVMe v12 QEMU"));
+    let mounted = esperar_en_fichero(&serial, "V12_ROOT_TEST_WRITE backend=nvme", Duration::from_secs(240));
+    let ring3 = esperar_en_fichero(&serial, "V12_ROOT_WRITE_RING3_OK", Duration::from_secs(60));
+    drop(guest);
+    mounted.expect("writable NVMe v12 not mounted");
+    ring3.expect("writable NVMe root ring3 fixture failed");
+    let mut editor = sosofs::migration::OfflineV12::open(FileBlockDevice::open(&nvme_root).unwrap(), 4096).unwrap();
+    let result = editor.fs().resolve("/state/result").unwrap();
+    assert_eq!(editor.fs().read_file(result).unwrap(), b"root v12 durable\0\0\0\0");
+    assert_eq!(editor.fs().inode_permissions(result).unwrap(), InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/state/temporary"), Err(sosofs::FsError::NotFound)));
+    assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "original primary v12 image changed");
+
+}
+
+/// Exercise real scoped processes, not merely a library view. Both
+/// controllers boot the same independently migrated fixture.
+pub fn run_sosofs_v12_namespace() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{OfflineV12,check_v12};
+    use sosofs::permissions::Identity;
+    let root=super::project_root();
+    let dir=root.join(format!("target/test-v12-namespace-{}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    super::build_user();
+    let (_,template)=prepare_v12_root_fixture(&root,&dir);
+    let id=Identity{uid:0,gid:0,groups:&[]};
+    let mut fs=OfflineV12::open(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
+    {
+        let mut view=fs.authorized(id,0o022);
+        let executable=view.read("/bin/init").unwrap();
+        view.create("/jail",b"",0,0o755,true).unwrap();
+        view.create("/jail/bin",b"",0,0o755,true).unwrap();
+        view.create("/jail/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        view.create("/jail/inside",b"inside",0,0o644,false).unwrap();
+        view.create("/outside",b"secret",0,0o644,false).unwrap();
+        view.link_file("/outside","/jail/shared").unwrap();
+        view.symlink("/jail/absolute","/inside",0).unwrap();
+        view.symlink("/jail/escape","../outside",0).unwrap();
+    }
+    drop(fs);
+    let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
+    let boot=super::build_image_with_extra_features(&super::drivers::profile_from_env_or_args(),
+        false,&["v12-test-namespace"]);
+    for (backend,cpus) in [("virtio","2"),("nvme","4")] {
+        let image=dir.join(format!("{backend}.img"));
+        let serial=dir.join(format!("{backend}.log"));
+        std::fs::copy(&template,&image).unwrap();
+        let mut qemu=Command::new("qemu-system-x86_64");
+        qemu.args(["-machine","q35","-cpu","max","-m","1024","-smp",cpus]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu,&boot,&format!("OVMF_VARS-v12-namespace-{backend}.fd"));
+        qemu.args(["-drive",&format!("format=raw,file={}",boot.display())])
+            .args(["-drive",&format!("format=raw,if=none,id=v12,file={}",image.display())])
+            .args(["-device",if backend=="nvme" {"nvme,serial=soso-namespace,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest=QemuVivo(qemu.spawn().unwrap());
+        let result=esperar_en_fichero(&serial,"V12_NAMESPACE_HOST_OK",Duration::from_secs(240));
+        drop(guest);
+        result.unwrap();
+        let log=std::fs::read_to_string(&serial).unwrap();
+        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
+        assert_eq!(report.unreferenced_blocks,0);
+        assert_eq!(report.inodes,initial.inodes+2);
+        let mut fs=OfflineV12::open(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
+        let mut view=fs.authorized(id,0o022);
+        assert_eq!(view.read("/outside").unwrap(),b"secret");
+        assert_eq!(view.read("/jail/shared").unwrap(),b"secret");
+        assert_eq!(view.read("/jail/child/result").unwrap(),b"inside");
+        assert!(view.path_metadata("/jail/no",false).is_err());
+    }
+    assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
+}
+
+/// Real guest kernel test on a synthetic root with over 18k actual
+/// inodes and a fresh writable copy on each controller. This is separate
+/// from the host streaming test and never touches an installed disk.
+pub fn run_sosofs_v12_large() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{publish_copy, verify_copy, check_v12, OFFLINE_LIMIT, OfflineV12};
+    use sosofs::layout::{FT_DIR, InodePermissions};
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-large-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    super::build_user();
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("bin")).unwrap();
+    std::fs::copy(root.join("rootfs/bin/socker-prueba"), tree.join("bin/init")).unwrap();
+    std::fs::write(tree.join("probe"), b"v12 probe").unwrap();
+    std::fs::write(tree.join("private"), b"private").unwrap();
+    std::fs::write(tree.join(".v12-large"), b"large").unwrap();
+    for group in 0..20 {
+        let sub = tree.join(format!("d{group}"));
+        std::fs::create_dir(&sub).unwrap();
+        for index in 0..900 {
+            std::fs::write(sub.join(format!("f{index}")), b"").unwrap();
+        }
+    }
+    let mut legacy = FileBlockDevice::create(&dir.join("legacy.img"), 32_768).unwrap();
+    sosofs::builder::build_image(&tree, &mut legacy).unwrap();
+    let mut source = sosofs::Sosofs::mount(legacy).unwrap();
+    let private = source.resolve("/private").unwrap();
+    let init = source.resolve("/bin/init").unwrap();
+    legacy = source.into_device();
+    let template = dir.join("large-v12.img");
+    let mut migrated = FileBlockDevice::create(&template, 32_768).unwrap();
+    publish_copy(&mut legacy,&mut migrated,OFFLINE_LIMIT, |ino, st|
+        Ok(if ino==private {InodePermissions{uid:1000,gid:1000,mode:0o600}}
+            else {InodePermissions{uid:0,gid:0,mode:if st.file_type==FT_DIR || ino==init {0o755} else {0o644}}})).unwrap();
+    verify_copy(&mut legacy,&mut migrated,OFFLINE_LIMIT).unwrap();
+    drop(migrated); drop(legacy);
+    let initial = check_v12(FileBlockDevice::open(&template).unwrap(),OFFLINE_LIMIT).unwrap();
+    assert!(initial.inodes > 18_000);
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-root-write"]);
+    for (backend, cpus) in [("virtio","2"),("nvme","4")] {
+        let image = dir.join(format!("{backend}.img"));
+        let serial = dir.join(format!("{backend}.log"));
+        std::fs::copy(&template,&image).unwrap();
+        let start = std::time::Instant::now();
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-machine","q35","-cpu","max","-m","1024","-smp",cpus]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu,&boot,&format!("OVMF_VARS-v12-large-{backend}.fd"));
+        qemu.args(["-drive",&format!("format=raw,file={}",boot.display())])
+            .args(["-drive",&format!("format=raw,if=none,id=v12,file={}",image.display())])
+            .args(["-device",if backend=="nvme" {"nvme,serial=soso-large,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest = QemuVivo(qemu.spawn().expect("launch large v12 root"));
+        let mounted = esperar_en_fichero(&serial,&format!("V12_ROOT_TEST_WRITE backend={backend}"),Duration::from_secs(240));
+        let elapsed = start.elapsed();
+        let large = esperar_en_fichero(&serial,"V12_LARGE_ROOT_OK",Duration::from_secs(120));
+        let done = esperar_en_fichero(&serial,"V12_ROOT_WRITE_RING3_OK",Duration::from_secs(120));
+        drop(guest);
+        mounted.unwrap(); large.unwrap(); done.unwrap();
+        println!("V12_LARGE_MOUNT backend={backend} cpus={cpus} inodes={} boot_ms={}",initial.inodes,elapsed.as_millis());
+        let report = check_v12(FileBlockDevice::open(&image).unwrap(),OFFLINE_LIMIT).unwrap();
+        assert_eq!(report.unreferenced_blocks,0);
+        assert_eq!(report.inodes,initial.inodes+2);
+        let mut editor = OfflineV12::open(FileBlockDevice::open(&image).unwrap(),OFFLINE_LIMIT).unwrap();
+        let ino = editor.fs().resolve("/state/result").unwrap();
+        assert_eq!(editor.fs().read_file(ino).unwrap(),b"root v12 durable\0\0\0\0");
+    }
+    assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),OFFLINE_LIMIT).unwrap(),initial);
+}
+
+/// Stop a disposable VM before every write/flush of a general mutation
+/// transaction, for both superblock slots and both emulated controllers.
+/// This checks guest interruption, not the physical device's power-loss
+/// behavior (the host filesystem may still persist completed requests).
+pub fn run_sosofs_v12_crash() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{OfflineV12, check_v12};
+    use sosofs::permissions::Identity;
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-crash-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("unique crash fixture");
+    super::build_user();
+    let (_, template) = prepare_v12_root_fixture(&root, &dir);
+    let unchanged = std::fs::read(&template).unwrap();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-crash"]);
+    let identity = Identity { uid: 0, gid: 0, groups: &[] };
+    // Optional sharding for CI: four independent jobs, all operations
+    // covered by default when called directly.
+    let shard = std::env::var("SOSO_V12_CRASH_SHARD").ok().map(|s| {
+        let n: usize = s.parse().expect("numeric crash shard");
+        assert!(n < 4);
+        n
+    });
+    for op in 0..14usize {
+      if shard.is_some_and(|s| op % 4 != s) { continue; }
+      for (backend, cpus) in [("virtio", "2"), ("nvme", "4")] {
+        for slot in 0..2u64 {
+            let trial = |cut: u64| -> Vec<(String, u64)> {
+                let name = format!("{op:02}-{backend}-{slot}-{cut}");
+                let image = dir.join(format!("{name}.img"));
+                let serial = dir.join(format!("{name}.log"));
+                std::fs::copy(&template, &image).unwrap();
+                let mut fs = OfflineV12::open(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
+                {
+                    let mut view = fs.authorized(identity, 0o077);
+                    view.create("/.v12-cut", format!("{cut:020}").as_bytes(), 0, 0o600, false).unwrap();
+                    view.create("/.v12-op", format!("{op:02}").as_bytes(), 0, 0o600, false).unwrap();
+                    view.create("/cut-source", b"new", 0, 0o600, false).unwrap();
+                    view.create("/cut-dest", b"old", 0, 0o600, false).unwrap();
+                    view.link_file("/cut-dest", "/cut-saved").unwrap();
+                    view.create("/cut-dir", b"", 0, 0o700, true).unwrap();
+                    view.create("/cut-dir/child", b"child", 0, 0o600, false).unwrap();
+                    view.create("/cut-empty", b"", 0, 0o700, true).unwrap();
+                }
+                if op == 8 {
+                    let ino = fs.fs().resolve("/cut-source").unwrap();
+                    fs.set_permissions(ino, sosofs::layout::InodePermissions { uid: 0, gid: 100, mode: 0o600 }).unwrap();
+                }
+                if (fs.fs().generation() + 1) % 2 != slot {
+                    fs.authorized(identity, 0o077).create("/parity", b"", 0, 0o600, false).unwrap();
+                }
+                let before = fs.fs().generation();
+                assert_eq!((before + 1) % 2, slot);
+                drop(fs);
+                let mut qemu = Command::new("qemu-system-x86_64");
+                qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", cpus]);
+                super::apply_qemu_accel(&mut qemu);
+                super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-v12-cut-{name}.fd"));
+                qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+                    .args(["-drive", &format!("format=raw,if=none,id=v12,cache=writeback,file={}", image.display())])
+                    .args(["-device", if backend == "nvme" { "nvme,serial=soso-cut,drive=v12" }
+                        else { "virtio-blk-pci,drive=v12" }])
+                    .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+                    .stdout(Stdio::null()).stderr(Stdio::null());
+                let guest = QemuVivo(qemu.spawn().expect("launch v12 cut QEMU"));
+                let marker = if cut == u64::MAX { String::from("V12_CUT_COMPLETE") }
+                    else { format!("V12_CUT_STOP {cut}") };
+                let observed = esperar_en_fichero(&serial, &marker, Duration::from_secs(240));
+                drop(guest);
+                observed.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let log = std::fs::read_to_string(&serial).unwrap();
+                let trace: Vec<(String, u64)> = log.lines().filter_map(|line| {
+                    let (_, entry) = line.split_once("V12_CUT_OP ")?;
+                    let mut fields = entry.split_whitespace();
+                    let _index: u64 = fields.next()?.parse().ok()?;
+                    let kind = fields.next()?.to_string();
+                    let block = fields.next()?.parse().ok()?;
+                    Some((kind, block))
+                }).collect();
+                let report = check_v12(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
+                assert_eq!(report.unreferenced_blocks, 0, "{name}");
+                assert!(report.generation == before || report.generation == before + 1, "{name}");
+                let mut fs = OfflineV12::open(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
+                let mut view = fs.authorized(identity, 0o077);
+                assert_eq!(view.read("/cut-saved").unwrap(), b"old", "{name}");
+                let committed = report.generation == before + 1;
+                if op != 0 { assert_eq!(view.read("/cut-dest").unwrap(), b"old", "{name}"); }
+                match op {
+                    0 => {
+                        assert_eq!(view.read("/cut-source").ok(), (!committed).then(|| b"new".to_vec()));
+                        assert_eq!(view.read("/cut-dest").unwrap(), if committed { b"new" } else { b"old" });
+                    }
+                    1 => assert_eq!(view.read("/cut-new").ok(), committed.then(Vec::new)),
+                    2 => assert_eq!(view.read("/cut-source").is_err(), committed),
+                    3 => assert_eq!(view.list("/cut-newdir").is_ok(), committed),
+                    4 => assert_eq!(view.list("/cut-empty").is_err(), committed),
+                    5 => assert_eq!(view.readlink("/cut-sym").ok(), committed.then(|| String::from("/cut-source"))),
+                    6 => {
+                        assert_eq!(view.read("/cut-hard").ok(), committed.then(|| b"new".to_vec()));
+                        if committed {
+                            let a = view.path_metadata("/cut-source",true).unwrap().0;
+                            let b = view.path_metadata("/cut-hard",true).unwrap().0;
+                            assert_eq!(a,b);
+                        }
+                    }
+                    7 => assert_eq!(view.path_metadata("/cut-source",true).unwrap().2.mode, if committed {0o640} else {0o600}),
+                    8 => assert_eq!(view.path_metadata("/cut-source",true).unwrap().2.gid, if committed {0} else {100}),
+                    9 => assert_eq!(view.read("/cut-source").unwrap(), if committed {b"nXw"} else {b"new"}),
+                    10 => {
+                        let bytes = view.read("/cut-source").unwrap();
+                        assert_eq!(&bytes[..3], b"new");
+                        assert_eq!(bytes.len(), if committed {5000} else {3});
+                        assert!(bytes[3..].iter().all(|&b| b==0));
+                    }
+                    11 => {
+                        assert_eq!(view.read("/cut-dir/child").ok(), (!committed).then(|| b"child".to_vec()));
+                        assert_eq!(view.read("/cut-empty/child").ok(), committed.then(|| b"child".to_vec()));
+                    }
+                    12 => assert_eq!(view.read("/cut-source").unwrap(), if committed {&b"n"[..]} else {&b"new"[..]}),
+                    13 => assert_eq!(view.read("/cut-source").unwrap(), if committed {&b"newappend"[..]} else {&b"new"[..]}),
+                    _ => unreachable!(),
+                }
+                if cut == u64::MAX { assert_eq!(report.generation, before + 1, "{name}"); }
+                drop(view);
+                drop(fs);
+                std::fs::remove_file(&image).unwrap();
+                trace
+            };
+            let baseline = trial(u64::MAX);
+            assert!(baseline.len() >= 4 && baseline.len() <= 128, "{baseline:?}");
+            assert_eq!(baseline.iter().filter(|(kind, _)| kind == "flush").count(), 2);
+            assert_eq!(baseline[baseline.len()-2], (String::from("write"), slot));
+            assert_eq!(baseline.last().unwrap().0, "flush");
+            for cut in 0..baseline.len() {
+                let trace = trial(cut as u64);
+                assert_eq!(trace, baseline[..=cut], "{backend} slot {slot} cut {cut}");
+            }
+        }
+    }
+    }
+    assert_eq!(std::fs::read(&template).unwrap(), unchanged, "original fixture changed");
 }
 
 /// Create two regular images only. No raw device deployment or hardware action.

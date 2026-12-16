@@ -2,7 +2,8 @@
 //! No production root registration, raw inode exposure or namespace crossing.
 //! Writes exist only in the explicitly enabled disposable-image test build.
 use alloc::sync::Arc;
-use sosofs::permissions::{AuthorizationError, DescriptorOwner, FileAccess};
+use sosofs::permissions::{AuthorizationError, DescriptorOwner, FileAccess, NamespaceRoot};
+pub(crate) type Scope = Option<NamespaceRoot>;
 use super::Credentials;
 use soso_abi as abi;
 
@@ -22,15 +23,29 @@ impl BlockDevice for SecondaryDisk {
     }
     fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
         if !writes_allowed() || failed() { return Err(BlockError::Io); }
-        let Self::Secondary(disk) = self else { return Err(BlockError::Io); };
-        let result = disk.write_block(b, data);
+        #[cfg(feature = "v12-test-crash")]
+        crash_barrier("write", b);
+        let result = match self {
+            Self::Secondary(disk) if !root_test() => disk.write_block(b, data),
+            #[cfg(feature = "drv-nvme")]
+            Self::Root(disk @ crate::fs::RootDev::Nvme) if primary_writable() => disk.write_block(b, data),
+            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if primary_writable() => disk.write_block(b, data),
+            _ => return Err(BlockError::Io),
+        };
         if result.is_err() { poison(); }
         result
     }
     fn flush(&mut self) -> Result<(), BlockError> {
         if !writes_allowed() || failed() { return Err(BlockError::Io); }
-        let Self::Secondary(disk) = self else { return Err(BlockError::Io); };
-        let result = disk.flush();
+        #[cfg(feature = "v12-test-crash")]
+        crash_barrier("flush", 0);
+        let result = match self {
+            Self::Secondary(disk) if !root_test() => disk.flush(),
+            #[cfg(feature = "drv-nvme")]
+            Self::Root(disk @ crate::fs::RootDev::Nvme) if primary_writable() => disk.flush(),
+            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if primary_writable() => disk.flush(),
+            _ => return Err(BlockError::Io),
+        };
         if result.is_err() { poison(); }
         result
     }
@@ -47,10 +62,36 @@ static FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 fn failed() -> bool { FAILED.load(core::sync::atomic::Ordering::Acquire) }
 fn poison() { FAILED.store(true, core::sync::atomic::Ordering::Release); }
 
+// Only the explicitly built disposable QEMU crash fixture can arm this.
+#[cfg(feature = "v12-test-crash")]
+static CUT_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(feature = "v12-test-crash")]
+static CUT_OP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "v12-test-crash")]
+fn crash_barrier(kind: &str, block: u64) {
+    use core::sync::atomic::Ordering;
+    if !root_test() { return; }
+    let index = CUT_OP.fetch_add(1, Ordering::SeqCst);
+    crate::println!("V12_CUT_OP {index} {kind} {block}");
+    if index == CUT_AT.load(Ordering::Acquire) {
+        // Stop BEFORE the selected request. The host kills the entire VM
+        // after observing this marker. No shutdown or guest flush follows.
+        x86_64::instructions::interrupts::disable();
+        crate::println!("V12_CUT_STOP {index}");
+        loop { x86_64::instructions::hlt(); }
+    }
+}
+
 pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
-fn writes_allowed() -> bool { cfg!(feature = "v12-test-write") && !root_test() }
+pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
+pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
+fn primary_writable() -> bool { root_write_test() || root_candidate() }
+fn writes_allowed() -> bool {
+    if root_test() { primary_writable() } else { cfg!(feature = "v12-test-write") }
+}
 pub(crate) fn path(path: &str) -> Option<&str> {
     if root_test() { return path.starts_with('/').then_some(path); }
     if path == PREFIX { Some("/") } else { path.strip_prefix(PREFIX).filter(|tail| tail.starts_with('/')) }
@@ -84,7 +125,7 @@ pub(crate) fn mount_secondary() -> bool {
         return true;
     };
     if markers == [FormatMarker::Permissions12; 2] {
-        match sosofs::migration::RestrictedV12::open(sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) {
+        match sosofs::migration::RestrictedV12::open_streaming(sosofs::CachedBlockDevice::with_capacity(disk, 64), sosofs::migration::KERNEL_STREAM_LIMIT) {
             Ok(fs) => {
                 VOLUME.call_once(|| spin::Mutex::new(fs));
                 if cfg!(feature = "v12-test-write") {
@@ -100,10 +141,13 @@ pub(crate) fn mount_secondary() -> bool {
 }
 
 /// Compile-time test-only mount of a standalone primary virtio image.
-/// No raw Sosofs handle is ever registered in crate::fs::FS. Always RO.
-#[cfg(feature = "v12-test-root")]
+/// No raw Sosofs handle is ever registered in crate::fs::FS. Writable only
+/// in the separate disposable-root test build.
+#[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
 pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
-    if cfg!(feature = "v12-test-write") || VOLUME.get().is_some() { return false; }
+    if cfg!(feature = "v12-test-write")
+        || (cfg!(feature = "v12-root") && cfg!(feature = "v12-test-root"))
+        || VOLUME.get().is_some() { return false; }
     use sosofs::layout::FormatMarker;
     let backend = match &root {
         crate::fs::RootDev::Virtio(_) => "virtio",
@@ -111,14 +155,27 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
         #[cfg(feature = "drv-live-disk")]
         crate::fs::RootDev::Live(_) => return false,
     };
+    // Both VirtIO and NVMe now submit real flushes. Live media remain
+    // excluded; the writable primary is still a disposable-image test.
     let mut disk = SecondaryDisk::Root(root);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
-    let Ok(fs) = sosofs::migration::RestrictedV12::open(
-        sosofs::CachedBlockDevice::with_capacity(disk, 64), 16_384) else { return false; };
+    let Ok(mut fs) = sosofs::migration::RestrictedV12::open_streaming(
+        sosofs::CachedBlockDevice::with_capacity(disk, 64), sosofs::migration::KERNEL_STREAM_LIMIT) else { return false; };
+    #[cfg(feature = "v12-test-crash")]
+    {
+        let identity = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+        let Ok(raw) = fs.authorized(identity, 0o077).read_prefix("/.v12-cut", 21) else { return false; };
+        let Ok(raw) = core::str::from_utf8(&raw) else { return false; };
+        if raw.len() != 20 || !raw.bytes().all(|b| b.is_ascii_digit()) { return false; }
+        let Ok(index) = raw.parse::<u64>() else { return false; };
+        CUT_AT.store(index, core::sync::atomic::Ordering::Release);
+    }
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
-    crate::println!("V12_ROOT_TEST_READ_ONLY backend={backend}");
+    if root_candidate() { crate::println!("V12_ROOT_CANDIDATE_WRITE backend={backend}"); }
+    else if root_write_test() { crate::println!("V12_ROOT_TEST_WRITE backend={backend}"); }
+    else { crate::println!("V12_ROOT_TEST_READ_ONLY backend={backend}"); }
     true
 }
 
@@ -138,6 +195,8 @@ pub struct ReadLease {
     credentials: Credentials,
     id: u64,
     mode: FileAccess,
+    directory_path: Option<alloc::string::String>,
+    scope: Scope,
 }
 impl ReadLease {
     pub(crate) fn read(&self, owner: DescriptorOwner, credentials: Credentials,
@@ -157,7 +216,7 @@ impl ReadLease {
 impl ReadLease {
     pub(crate) fn metadata(&self, owner: DescriptorOwner, credentials: Credentials)
         -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
-        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if owner != self.owner { return Err(-abi::EACCES); }
         #[cfg(feature = "drv-virtio-blk")]
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -170,7 +229,7 @@ impl ReadLease {
     }
     pub(crate) fn snapshot(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, len: usize) -> Result<alloc::vec::Vec<u8>, i64> {
-        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if owner != self.owner { return Err(-abi::EACCES); }
         if len == 0 || len > 16 * 1024 * 1024 || offset.checked_add(len).is_none() {
             return Err(-abi::EINVAL);
         }
@@ -197,7 +256,7 @@ impl ReadLease {
     pub(crate) fn append(&self, owner: DescriptorOwner, credentials: Credentials,
         data: &[u8], mtime: u64) -> Result<usize, i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || owner.namespace != 0 || self.mode != FileAccess::Write {
+        if owner != self.owner || self.mode != FileAccess::Write {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -216,12 +275,30 @@ impl ReadLease {
 }
 
 impl ReadLease {
+    pub(crate) fn readable(&self) -> bool { matches!(self.mode,FileAccess::Read|FileAccess::ReadWrite) }
+    pub(crate) fn writable(&self) -> bool { matches!(self.mode,FileAccess::Write|FileAccess::ReadWrite) }
     pub(crate) fn positioned(&self) -> bool { self.mode == FileAccess::ReadWrite }
+    pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
+
+    pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
+        skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
+        if owner != self.owner { return Err(-abi::EACCES); }
+        if !self.directory() { return Err(-abi::ENOTDIR); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.directory_page(skip, max).map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, skip, max); Err(-abi::ENOSYS) }
+    }
 
     pub(crate) fn write_at(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, data: &[u8], mtime: u64) -> Result<usize, i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || owner.namespace != 0 || !self.positioned() {
+        if owner != self.owner || !self.positioned() {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -238,7 +315,7 @@ impl ReadLease {
     pub(crate) fn truncate(&self, owner: DescriptorOwner, credentials: Credentials,
         len: u64, mtime: u64) -> Result<(), i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || owner.namespace != 0 || !self.positioned() {
+        if owner != self.owner || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWrite) {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -252,8 +329,25 @@ impl ReadLease {
         { let _ = (credentials, len, mtime); Err(-abi::ENOSYS) }
     }
 
+    /// The kernel invokes this only while building a child FD table under
+    /// PROCS. Source and target are derived from live task state.
+    pub(crate) fn delegate(&self, owner: DescriptorOwner, credentials: Credentials,
+        target: DescriptorOwner, target_credentials: Credentials) -> Result<Arc<Self>, i64> {
+        if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let id = fs.delegate_descriptor(owner, self.id, credentials.filesystem_identity(),
+                target, target_credentials.filesystem_identity()).map_err(errno)?;
+            Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
+                mode: self.mode, directory_path: self.directory_path.clone(), scope:self.scope }))
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
+    }
     pub(crate) fn sync(&self, owner: DescriptorOwner, credentials: Credentials) -> Result<(), i64> {
-        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if owner != self.owner { return Err(-abi::EACCES); }
         #[cfg(feature = "drv-virtio-blk")]
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -277,116 +371,365 @@ impl Drop for ReadLease {
     }
 }
 
+/// A relative path captures the actual directory identity at syscall
+/// entry, not a string that a concurrent rename can retarget.
+#[derive(Clone, Copy)]
+pub(crate) enum PathRequest<'a> {
+    Absolute(&'a str),
+    Relative { ino: u64, hint: &'a str, tail: &'a str },
+}
+#[cfg(feature = "drv-virtio-blk")]
+fn resolve_request(fs: &mut Volume, credentials: Credentials, request: PathRequest<'_>,scope:Scope)
+    -> Result<alloc::string::String, i64> {
+    match request {
+        PathRequest::Absolute(path) => Ok(alloc::string::String::from(path)),
+        PathRequest::Relative { ino, hint, tail } => {
+            if tail.is_empty() || tail.starts_with('/') { return Err(-abi::EINVAL); }
+            let base = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?
+                .directory_path_for_inode(ino, hint).map_err(errno)?;
+            let joined = alloc::format!("{}/{}", base.trim_end_matches('/'), tail);
+            if joined.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
+            Ok(joined)
+        }
+    }
+}
+
 pub(crate) const EXCLUSIVE_CREATE: u64 =
     abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL;
 
 /// Caller has revalidated kernel-owned identity and reserved FD capacity.
 /// Lock order is PROCS -> VOLUME, as for existing v12 descriptor I/O;
 /// never acquire PROCS from the volume or a lease destructor.
-pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: Credentials)
+pub(crate) fn create_exclusive(path: PathRequest<'_>, owner: DescriptorOwner, credentials: Credentials, requested: u16,scope:Scope)
     -> Result<Arc<ReadLease>, i64> {
-    if !writes_allowed() { return Err(-abi::EROFS); }
-    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+    if scope.is_some()!=(owner.namespace!=0) {return Err(-abi::EACCES);}
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let id = fs.create_exclusive_descriptor(owner, credentials.filesystem_identity(),
-            path, 0o666, 0o077, crate::time::wall_secs()).map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write }))
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let id = fs.create_scoped_descriptor(owner, credentials.filesystem_identity(),
+            &path, requested, 0o077, crate::time::wall_secs(),scope).map_err(errno)?;
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write, directory_path: None,scope }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+    { let _ = (path, credentials, requested); Err(-abi::ENOSYS) }
 }
 
-pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
-    let (owner, credentials) = super::current_file_authority()?;
-    if owner.namespace != 0 { return Err(-abi::EACCES); }
-    let mode = if flags == abi::O_RDONLY { FileAccess::Read }
-        else if writes_allowed() && flags == abi::O_RDWR { FileAccess::ReadWrite }
-        else if writes_allowed() && flags == (abi::O_WRONLY | abi::O_APPEND) {
+pub(crate) const DIRECTORY_OPEN: u64 = 1 << 63; // internal kernel flag only
+
+pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN { FileAccess::Read }
+        else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == abi::O_RDWR { FileAccess::ReadWrite }
+        else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == (abi::O_WRONLY | abi::O_APPEND) {
             FileAccess::Write
         } else { return Err(-abi::EROFS); };
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let id = fs.open_descriptor(owner, credentials.filesystem_identity(), path, mode).map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode }))
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let mode = if mode == FileAccess::Read {
+            let (_, st, _) = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?
+                .path_metadata(&path, true).map_err(errno)?;
+            if st.file_type == sosofs::layout::FT_DIR { FileAccess::Directory }
+            else if flags == DIRECTORY_OPEN { return Err(-abi::ENOTDIR); }
+            else { mode }
+        } else { mode };
+        open_locked(&mut fs, &path, owner, credentials, mode,scope)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+    { let _ = (path, credentials, mode); Err(-abi::ENOSYS) }
 }
+
+#[cfg(feature = "drv-virtio-blk")]
+fn open_locked(fs: &mut Volume, path: &str, owner: DescriptorOwner, credentials: Credentials,
+    mode: FileAccess,scope:Scope) -> Result<Arc<ReadLease>, i64> {
+    let identity = credentials.filesystem_identity();
+    let directory_path = if mode == FileAccess::Directory {
+        Some(fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.directory_path(path).map_err(errno)?)
+    } else { None };
+    let id = fs.open_scoped_descriptor(owner, identity, path, mode,scope).map_err(errno)?;
+    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope }))
+}
+
+impl ReadLease {
+    #[cfg(feature = "drv-virtio-blk")]
+    fn relative_locked(&self, fs: &mut Volume, owner: DescriptorOwner, credentials: Credentials,
+        relative: &str) -> Result<alloc::string::String, i64> {
+        if owner != self.owner { return Err(-abi::EACCES); }
+        if relative.is_empty() || relative.starts_with('/') || relative.len() > 4096 {
+            return Err(-abi::EINVAL);
+        }
+        let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
+        let identity = credentials.filesystem_identity();
+        let (anchor, _, _) = fs.descriptor(owner, self.id, identity)
+            .map_err(errno)?.metadata().map_err(errno)?;
+        let base = fs.authorized_scoped(identity, 0o077,self.scope).map_err(errno)?
+            .directory_path_for_inode(anchor, base).map_err(errno)?;
+        let path = alloc::format!("{}/{}", base.trim_end_matches('/'), relative);
+        if path.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
+        Ok(path)
+    }
+
+    /// Open relative to the original inode, even after rename.
+    /// A removed anchor or one outside the permitted tree fails closed.
+    pub(crate) fn open_relative(&self, owner: DescriptorOwner, credentials: Credentials,
+        relative: &str, directory_only: bool) -> Result<Arc<ReadLease>, i64> {
+        if owner != self.owner { return Err(-abi::EACCES); }
+        if relative.is_empty() || relative.starts_with('/') || relative.len() > 4096 { return Err(-abi::EINVAL); }
+        let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let identity = credentials.filesystem_identity();
+            let path = self.relative_locked(&mut fs, owner, credentials, relative)?;
+            let scope=self.scope;
+            let (_, st, _) = fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.path_metadata(&path, true).map_err(errno)?;
+            let mode = if st.file_type == sosofs::layout::FT_DIR { FileAccess::Directory }
+                else if directory_only { return Err(-abi::ENOTDIR); }
+                else { FileAccess::Read };
+            open_locked(&mut fs, &path, owner, credentials, mode,scope)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, base, directory_only); Err(-abi::ENOSYS) }
+    }
+}
+
+
 
 /// Eager executable/DSO snapshot; caller supplies only kernel-derived
 /// credentials, after enforcing the host-only execution boundary.
-pub(crate) fn load_executable(path: &str, credentials: Credentials) -> Result<alloc::vec::Vec<u8>, i64> {
+pub(crate) fn load_executable(path: &str, credentials: Credentials,scope:Scope) -> Result<alloc::vec::Vec<u8>, i64> {
+    load_executable_request(PathRequest::Absolute(path), credentials,scope)
+}
+pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Credentials,scope:Scope) -> Result<alloc::vec::Vec<u8>, i64> {
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        fs.authorized(credentials.filesystem_identity(), 0o777)
-            .load_executable(path).map_err(errno)
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        fs.authorized_scoped(credentials.filesystem_identity(), 0o777,scope).map_err(errno)?
+            .load_executable(&path).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
 }
 
-pub(crate) fn path_metadata(path: &str, follow: bool)
-    -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
-    let (owner, credentials) = super::current_file_authority()?;
-    if owner.namespace != 0 { return Err(-abi::EACCES); }
+/// Root selection is allowed only on the primary v12 volume. The caller
+/// must have ContainerAdmin and must reject unsupported overlay/mount policy.
+pub(crate) fn admit_namespace(path:&str,credentials:Credentials,read_only:bool)
+    -> Result<(NamespaceRoot,alloc::string::String),i64> {
+    if !root_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {return Err(-abi::EACCES);}
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() {return Err(-abi::EIO);}
+        fs.namespace_root(credentials.filesystem_identity(),path,read_only).map_err(errno)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    {let _=(path,read_only);Err(-abi::ENOSYS)}
+}
+
+fn external_path(inner: alloc::string::String) -> alloc::string::String {
+    if root_test() { inner }
+    else if inner == "/" { alloc::string::String::from(PREFIX) }
+    else { alloc::format!("{PREFIX}{inner}") }
+}
+
+/// Resolve and capture the stable inode under the same volume lock.
+pub(crate) fn directory_path(path: PathRequest<'_>) -> Result<(u64, alloc::string::String), i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    directory_path_as(path,credentials,scope)
+}
+pub(crate) fn directory_path_as(path: PathRequest<'_>, credentials: Credentials,scope:Scope)
+    -> Result<(u64,alloc::string::String),i64> {
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        fs.authorized(credentials.filesystem_identity(), 0o077).path_metadata(path, follow).map_err(errno)
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let (ino, inner) = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?
+            .directory_identity(&path).map_err(errno)?;
+        Ok((ino, external_path(inner)))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+}
+
+pub(crate) fn cwd_path(ino: u64, hint: &str) -> Result<alloc::string::String, i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let inner = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?
+            .directory_path_for_inode(ino, hint).map_err(errno)?;
+        Ok(external_path(inner))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (ino, hint, credentials); Err(-abi::ENOSYS) }
+}
+
+impl ReadLease {
+    pub(crate) fn chdir(&self, owner: DescriptorOwner, credentials: Credentials)
+        -> Result<(u64, alloc::string::String), i64> {
+        if owner != self.owner || !self.directory() {
+            return Err(-abi::EACCES);
+        }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let identity = credentials.filesystem_identity();
+            let (ino, _, _) = fs.descriptor(owner, self.id, identity)
+                .map_err(errno)?.metadata().map_err(errno)?;
+            let hint = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
+            let inner = fs.authorized_scoped(identity, 0o077,self.scope).map_err(errno)?.directory_path_for_inode(ino, hint).map_err(errno)?;
+            Ok((ino, external_path(inner)))
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = credentials; Err(-abi::ENOSYS) }
+    }
+}
+
+pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool)
+    -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?.path_metadata(&path, follow).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, follow, credentials); Err(-abi::ENOSYS) }
 }
-pub(crate) fn readlink(path: &str) -> Result<alloc::string::String, i64> {
-    let (owner, credentials) = super::current_file_authority()?;
-    if owner.namespace != 0 { return Err(-abi::EACCES); }
+pub(crate) fn readlink(path: PathRequest<'_>) -> Result<alloc::string::String, i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        fs.authorized(credentials.filesystem_identity(), 0o077).readlink(path).map_err(errno)
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?.readlink(&path).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
 }
 
 pub(crate) enum PathMutation<'a> {
-    Mkdir(&'a str),
+    Mkdir(&'a str, u16),
+    RemoveEntry(&'a str),
     Unlink(&'a str),
+    Rmdir(&'a str),
+    Chmod(&'a str, u16),
+    Utime(&'a str, u64),
+    Chown(&'a str, Option<u32>, Option<u32>),
+    ChownAdmin(&'a str, Option<u32>, Option<u32>),
     Rename(&'a str, &'a str),
     Link(&'a str, &'a str),
     Symlink(&'a str, &'a str),
     Truncate(&'a str, u64),
 }
-pub(crate) fn mutate(op: PathMutation<'_>) -> Result<u64, i64> {
-    let (owner, credentials) = super::current_file_authority()?;
-    if owner.namespace != 0 { return Err(-abi::EACCES); }
-    if !writes_allowed() { return Err(-abi::EROFS); }
+pub(crate) fn mutate_path(path: PathRequest<'_>,
+    op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let mut view = fs.authorized(credentials.filesystem_identity(), 0o077);
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        mutate_locked(&mut fs, credentials,scope, op(&path))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, op, credentials); Err(-abi::ENOSYS) }
+}
+
+pub(crate) fn symlink_request(path: PathRequest<'_>, target: &str) -> Result<u64,i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        mutate_locked(&mut fs, credentials,scope, PathMutation::Symlink(&path, target))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, target, credentials); Err(-abi::ENOSYS) }
+}
+
+pub(crate) enum AtPath<'a> {
+    Request(PathRequest<'a>),
+    DirFd(&'a ReadLease, &'a str),
+}
+pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Result<u64, i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let mut resolve = |request| match request {
+            AtPath::Request(path) => resolve_request(&mut fs, credentials, path,scope),
+            AtPath::DirFd(lease, tail) => lease.relative_locked(&mut fs, owner, credentials, tail),
+        };
+        let old = resolve(old)?;
+        let new = resolve(new)?;
+        let op = if link { PathMutation::Link(&old, &new) }
+            else { PathMutation::Rename(&old, &new) };
+        mutate_locked(&mut fs, credentials,scope, op)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (old, new, link, credentials); Err(-abi::ENOSYS) }
+}
+
+#[cfg(feature = "drv-virtio-blk")]
+fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: PathMutation<'_>) -> Result<u64, i64> {
+        let mut view = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?;
         let now = crate::time::wall_secs();
         match op {
-            PathMutation::Mkdir(path) => view.create(path, &[], now, 0o777, true),
+            PathMutation::Mkdir(path, mode) => view.create(path, &[], now, mode, true),
+            PathMutation::RemoveEntry(path) => view.remove_entry(path),
             PathMutation::Unlink(path) => view.unlink_file(path),
-            PathMutation::Rename(old, new) => view.rename_file(old, new, now),
+            PathMutation::Rmdir(path) => view.remove_directory(path),
+            PathMutation::Chmod(path, mode) => view.chmod(path, mode),
+            PathMutation::Utime(path, mtime) => view.set_mtime(path, mtime),
+            PathMutation::Chown(path, uid, gid) => view.change_owner(path, uid, gid),
+            PathMutation::ChownAdmin(path, uid, gid) => {
+                if scope.is_some() || !credentials.allows(0, super::credentials::Capability::UserAdmin) {
+                    return Err(-abi::EPERM);
+                }
+                view.transfer_owner_as_admin(path, uid, gid)
+            },
+            PathMutation::Rename(old, new) => view.rename_entry(old, new, now),
             PathMutation::Link(old, new) => view.link_file(old, new),
             PathMutation::Symlink(path, target) => view.symlink(path, target, now),
             PathMutation::Truncate(path, len) => view.open_file(path, FileAccess::Write)
                 .and_then(|mut file| file.truncate(len, now)),
         }.map_err(errno)?;
         Ok(0)
+}
+
+pub(crate) fn mutate_relative(lease: &ReadLease, relative: &str,
+    op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
+    let (owner, credentials,scope) = super::current_v12_authority()?;
+    if owner != lease.owner || scope!=lease.scope { return Err(-abi::EACCES); }
+    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let path = lease.relative_locked(&mut fs, owner, credentials, relative)?;
+        mutate_locked(&mut fs, credentials,scope, op(&path))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (op, credentials); Err(-abi::ENOSYS) }
+    { let _ = (relative, op, credentials); Err(-abi::ENOSYS) }
 }
+

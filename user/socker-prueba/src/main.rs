@@ -66,7 +66,17 @@ fn main(args: &[String]) -> u8 {
         "v12-mmap" => v12_mmap(),
         "v12-append" => v12_append(),
         "v12-paths" => v12_paths(),
+        "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
+        "v12-root-write" => v12_root_write(),
+        "v12-root-crash" => v12_root_crash(),
+        "v12-root-namespace" => v12_root_namespace(),
+        "v12-namespace-rw" => v12_namespace_guest(false),
+        "v12-namespace-ro" => v12_namespace_guest(true),
+        "v12-namespace-stdio" => {
+            let mut buf=[0;6];
+            if sys::read(0,&mut buf)==6 && &buf==b"inside" {0} else {1}
+        },
         "logs-mixed" => {
             println!("LOG_MIXED_STDOUT");
             if sys::write_all(2, b"LOG_MIXED_STDERR\n").is_err() { return 1; }
@@ -1299,6 +1309,14 @@ fn compose_ro_host() -> u8 {
     if sys::spawn_io_raiz(args[0], &args, &[], stdio, "", &alias) != -abi::EINVAL {
         return 1;
     }
+    // Opening the source from the host is legitimate, but importing that
+    // writable description as stdout would bypass the child's RO mount.
+    let writer = sys::open("/var/volumenes/compose-ro-data/datos/marker",
+        abi::O_WRONLY | abi::O_APPEND);
+    if writer < 0 { return 1; }
+    let redirected = [abi::FD_INHERIT_TTY, writer as u64, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG];
+    let rc = sys::spawn_io_raiz(args[0], &args, &[], redirected, "", &block);
+    if rc != -abi::EACCES || sys::close(writer as u64) < 0 { return 1; }
     let fd = sys::open("/var/volumenes/compose-ro-data/datos/marker", abi::O_RDONLY);
     if fd < 0 { return 1; }
     let mut buf = [0u8; 8];
@@ -1332,7 +1350,8 @@ fn compose_ro_guest(parent: bool) -> u8 {
         if sys::open(path, flags) != -abi::EROFS { return 1; }
     }
     let mutate = |nr, path: &str| sys::raw4(nr, path.as_ptr() as u64, path.len() as u64, 0, 0);
-    if mutate(abi::SYS_TRUNCATE, marker) != -abi::EROFS
+    if mutate(abi::SYS_UTIME, marker) != -abi::EROFS
+        || mutate(abi::SYS_TRUNCATE, marker) != -abi::EROFS
         || mutate(abi::SYS_UNLINK, marker) != -abi::EROFS
         || mutate(abi::SYS_MKDIR, "/data/sub") != -abi::EROFS { return 1; }
     let pair = |nr, a: &str, b: &str| sys::raw4(nr, a.as_ptr() as u64, a.len() as u64, b.as_ptr() as u64, b.len() as u64);
@@ -1966,10 +1985,18 @@ fn v12_read() -> u8 {
     let mut data = [0u8; 64];
     if sys::read(fd, &mut data) != 9 || &data[..9] != b"v12 probe"
         || sys::read(fd, &mut data) != 0
-        || sys::raw4(abi::SYS_DUP, fd, 0, 0, 0) != -abi::EPERM
         || sys::mmap(0, 4096, fd, 0) >= 0
         || sys::raw4(abi::SYS_WRITE, fd, data.as_ptr() as u64, 1, 0) >= 0
         || sys::close(fd) < 0 || sys::read(fd, &mut data) != -abi::EBADF { return 1; }
+    // Duplicates share the open-description position and retain the lease
+    // until the final close, but do not grant any additional rights.
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let dup = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
+    if dup < 0 || sys::read(fd as u64, &mut data[..4]) != 4
+        || &data[..4] != b"v12 " || sys::close(fd as u64)<0
+        || sys::read(dup as u64, &mut data[..5]) != 5
+        || &data[..5] != b"probe" || sys::close(dup as u64)<0 { return 1; }
     // More opens than registry capacity: each close must release its lease.
     for _ in 0..260 {
         let fd = sys::open(path, abi::O_RDONLY);
@@ -2091,7 +2118,7 @@ fn v12_append() -> u8 {
     if pwrite(2) != 2 || pwrite(7) >= 0
         || sys::write_all(fd, b"Z").is_err()
         || sys::read(fd, &mut data) != 5 || &data[..5] != b"bXYef"
-        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) != 0
         || sys::raw4(abi::SYS_FTRUNCATE, fd, 4, 0, 0) != 0
         || sys::raw4(abi::SYS_FSYNC, fd, 0, 0, 0) != 0
         || sys::close(fd) < 0 { return 1; }
@@ -2105,6 +2132,46 @@ fn v12_append() -> u8 {
     0
 }
 
+fn v12_mutations() -> u8 {
+    let path_call = |nr, p: &str| sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,0,0);
+    let rename = |old: &str, new: &str| sys::raw4(abi::SYS_RENAME,
+        old.as_ptr() as u64,old.len() as u64,new.as_ptr() as u64,new.len() as u64);
+    let create = abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL;
+    for p in ["/@v12/native-tree", "/@v12/native-tree/sub", "/@v12/native-empty"] {
+        if path_call(abi::SYS_MKDIR,p) != 0 { return 1; }
+    }
+    for (p, bytes) in [("/@v12/native-tree/sub/data", &b"new"[..]),
+        ("/@v12/native-tree/sub/dest", &b"old"[..])] {
+        let fd = sys::open(p,create);
+        if fd < 0 || sys::write_all(fd as u64,bytes).is_err() || sys::close(fd as u64)<0 { return 1; }
+    }
+    if rename("/@v12/native-tree","/@v12/native-tree/sub/cycle") >= 0
+        || rename("/@v12/native-tree","/native-escape") != -18
+        || path_call(abi::SYS_UNLINK,"/@v12/native-tree") != -abi::ENOTEMPTY
+        || rename("/@v12/native-tree/sub/data","/@v12/native-tree/sub/dest") != 0
+        || rename("/@v12/native-tree","/@v12/native-empty") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/native-empty/sub/dest") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/native-empty/sub") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/native-empty") != 0 { return 1; }
+    // cwd must track the original directory through rename, not a new
+    // directory created under its old spelling.
+    if path_call(abi::SYS_MKDIR,"/@v12/cwd-old") != 0
+        || path_call(abi::SYS_CHDIR,"/@v12/cwd-old") != 0
+        || rename("/@v12/cwd-old","/@v12/cwd-moved") != 0
+        || path_call(abi::SYS_MKDIR,"/@v12/cwd-old") != 0
+        || path_call(abi::SYS_MKDIR,"child") != 0 { return 1; }
+    let mut cwd = [0u8; 128];
+    if sys::raw4(abi::SYS_GETCWD,cwd.as_mut_ptr() as u64,cwd.len() as u64,0,0)<0
+        || &cwd[..15] != b"/@v12/cwd-moved" { return 1; }
+    if path_call(abi::SYS_UNLINK,"/@v12/cwd-old") != 0
+        || path_call(abi::SYS_UNLINK,"child") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/cwd-moved") != 0
+        || path_call(abi::SYS_MKDIR,"must-not-rebind") >= 0
+        || path_call(abi::SYS_CHDIR,"/") != 0 { return 1; }
+    println!("V12_NATIVE_MUTATIONS_OK");
+    0
+}
+
 fn v12_paths() -> u8 {
     let mut st = abi::Stat::default();
     let stat = |path: &str, st: &mut abi::Stat| sys::raw4(abi::SYS_STAT,
@@ -2114,6 +2181,24 @@ fn v12_paths() -> u8 {
         || stat("/@v12", &mut st) != 0 || st.file_type != abi::FT_DIR { return 1; }
     let path = "/@v12/new";
     if sys::raw4(abi::SYS_MKDIR,path.as_ptr() as u64,path.len() as u64,0,0) != -abi::EROFS { return 1; }
+    let fd = sys::open("/@v12", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let mut entry = abi::Dirent::default();
+    let mut seen = false;
+    let mut count = 0;
+    loop {
+        let n = sys::raw4(abi::SYS_GETDENTS, fd, &mut entry as *mut _ as u64, abi::DIRENT_SIZE as u64, 0);
+        if n == 0 { break; }
+        if n != abi::DIRENT_SIZE as i64 || count >= 64 { return 1; }
+        if entry.name_bytes() == b"probe" && entry.file_type == abi::FT_FILE { seen = true; }
+        count += 1;
+    }
+    if !seen || sys::close(fd) < 0 { return 1; }
+    let chdir = |p: &str| sys::raw4(abi::SYS_CHDIR,p.as_ptr() as u64,p.len() as u64,0,0);
+    if chdir("/@v12/bin") != 0 || stat("../probe", &mut st) != 0 || st.size != 9
+        || chdir("../..") >= 0 || chdir("..") != 0 || stat("./probe", &mut st) != 0
+        || chdir("/") != 0 { return 1; }
     println!("V12_NATIVE_PATH_OK");
     0
 }
@@ -2133,6 +2218,159 @@ fn v12_root() -> u8 {
     0
 }
 
+fn v12_root_write() -> u8 {
+    // Primary v12, with no legacy filesystem and no host capabilities.
+    if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0) != -abi::EPERM
+        || sys::open("/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/private", abi::O_RDWR) != -abi::EACCES { return 1; }
+    let mkdir = |p: &str| sys::raw4(abi::SYS_MKDIR,p.as_ptr() as u64,p.len() as u64,0,0);
+    let chdir = |p: &str| sys::raw4(abi::SYS_CHDIR,p.as_ptr() as u64,p.len() as u64,0,0);
+    let rename = |old: &str,new: &str| sys::raw4(abi::SYS_RENAME,
+        old.as_ptr() as u64,old.len() as u64,new.as_ptr() as u64,new.len() as u64);
+    if mkdir("/state") != 0 || chdir("/state") != 0 { return 1; }
+    let flags = abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL;
+    let fd = sys::open("temporary", flags);
+    if fd < 0 || sys::write_all(fd as u64,b"root v12 durable").is_err()
+        || sys::close(fd as u64)<0 || rename("temporary","result") != 0 { return 1; }
+    let fd = sys::open("./result",abi::O_RDWR);
+    if fd < 0 || sys::raw4(abi::SYS_FTRUNCATE,fd as u64,20,0,0) != 0
+        || sys::raw4(abi::SYS_FSYNC,fd as u64,0,0,0) != 0
+        || sys::close(fd as u64)<0 { return 1; }
+    let mut bytes=[0xff;20];
+    let fd=sys::open("result",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut bytes)!=20 || &bytes[..16]!=b"root v12 durable"
+        || bytes[16..].iter().any(|&b|b!=0) || sys::close(fd as u64)<0 { return 1; }
+    let result = "result";
+    if sys::raw4(abi::SYS_CHMOD,result.as_ptr() as u64,result.len() as u64,0o640,0)!=0
+        || sys::raw4(abi::SYS_CHOWN,result.as_ptr() as u64,result.len() as u64,u64::MAX,0)!=0
+        || sys::raw4(abi::SYS_CHOWN,result.as_ptr() as u64,result.len() as u64,1000,0)>=0
+        || sys::raw4(abi::SYS_CHOWN_ADMIN,result.as_ptr() as u64,result.len() as u64,1000,0)!=-abi::EPERM
+        || sys::raw4(abi::SYS_CHMOD,result.as_ptr() as u64,result.len() as u64,0o600,0)!=0 { return 1; }
+    let marker = sys::open("/.v12-large",abi::O_RDONLY);
+    if marker >= 0 {
+        let mut data = [0;5];
+        if sys::read(marker as u64,&mut data)!=5 || &data!=b"large" || sys::close(marker as u64)<0 { return 1; }
+        let fd = sys::open("/d19/f899",abi::O_RDONLY);
+        if fd<0 || sys::read(fd as u64,&mut data)!=0 || sys::close(fd as u64)<0 { return 1; }
+        let dir = sys::open("/d19",abi::O_RDONLY);
+        if dir<0 { return 1; }
+        let mut entry = abi::Dirent::default();
+        let mut count=0;
+        loop {
+            let n=sys::raw4(abi::SYS_GETDENTS,dir as u64,&mut entry as *mut _ as u64,abi::DIRENT_SIZE as u64,0);
+            if n==0 {break;}
+            if n!=abi::DIRENT_SIZE as i64 || count>=900 {return 1;}
+            count+=1;
+        }
+        if count!=900 || sys::close(dir as u64)<0 {return 1;}
+        println!("V12_LARGE_ROOT_OK");
+    } else if marker != -abi::ENOENT { return 1; }
+    println!("V12_ROOT_WRITE_RING3_OK");
+    0
+}
+
+fn v12_root_crash() -> u8 {
+    // All cases publish exactly one transaction; the host controls the
+    // selected operation through an immutable fixture file.
+    let fd = sys::open("/.v12-op", abi::O_RDONLY);
+    let mut op = [0u8; 2];
+    if fd < 0 || sys::read(fd as u64, &mut op) != 2 || sys::close(fd as u64)<0 { return 1; }
+    let one = |nr, p: &str, arg| sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,arg,0);
+    let pair = |nr, a: &str, b: &str| sys::raw4(nr,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    let result = match &op {
+        b"00" => pair(abi::SYS_RENAME,"/cut-source","/cut-dest"),
+        b"01" => {
+            let fd = sys::open("/cut-new", abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL);
+            if fd < 0 { fd } else { sys::close(fd as u64) }
+        }
+        b"02" => one(abi::SYS_UNLINK,"/cut-source",0),
+        b"03" => one(abi::SYS_MKDIR,"/cut-newdir",0),
+        b"04" => one(abi::SYS_UNLINK,"/cut-empty",0),
+        b"05" => pair(abi::SYS_SYMLINK,"/cut-source","/cut-sym"),
+        b"06" => pair(abi::SYS_LINK,"/cut-source","/cut-hard"),
+        b"07" => one(abi::SYS_CHMOD,"/cut-source",0o640),
+        b"08" => sys::raw4(abi::SYS_CHOWN,"/cut-source".as_ptr() as u64,
+            "/cut-source".len() as u64, 0, 0),
+        b"09" => {
+            let fd = sys::open("/cut-source", abi::O_RDWR);
+            if fd < 0 { fd } else {
+                let n = sys::raw4(abi::SYS_PWRITE,fd as u64,b"X".as_ptr() as u64,1,1);
+                if n != 1 || sys::close(fd as u64)<0 { -1 } else { 0 }
+            }
+        }
+        b"10" => one(abi::SYS_TRUNCATE,"/cut-source",5000),
+        b"11" => pair(abi::SYS_RENAME,"/cut-dir","/cut-empty"),
+        b"12" => one(abi::SYS_TRUNCATE,"/cut-source",1),
+        b"13" => {
+            let fd = sys::open("/cut-source", abi::O_WRONLY | abi::O_APPEND);
+            if fd < 0 { fd } else {
+                let n = sys::write_all(fd as u64,b"append");
+                if n.is_err() || sys::close(fd as u64)<0 { -1 } else { 0 }
+            }
+        }
+        _ => return 1,
+    };
+    if result != 0 { return 1; }
+    println!("V12_CUT_COMPLETE");
+    0
+}
+
+fn v12_root_namespace()->u8 {
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let path="/bin/socker-prueba";
+    for (root,mode) in [("/jail","v12-namespace-rw"),("ro:/jail","v12-namespace-ro")] {
+        let pid=sys::spawn_io_raiz(path,&[path,mode],&[],stdio,"",root);
+        if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
+            println!("V12_NAMESPACE_FAIL {mode} pid={pid}");
+            return 1;
+        }
+    }
+    let fd=sys::open("/jail/child/result",abi::O_RDONLY);
+    let mut buf=[0;6];
+    if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"inside" || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open("/outside",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"secret" || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_NAMESPACE_HOST_OK");
+    0
+}
+
+fn v12_namespace_guest(ro:bool)->u8 {
+    let one=|nr,p:&str,arg|sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,arg,0);
+    let pair=|nr,a:&str,b:&str|sys::raw4(nr,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    for p in ["/outside","/../outside","/escape","/shared","/private"] {
+        if sys::open(p,abi::O_RDONLY)>=0 {return 1;}
+    }
+    if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0)!=-abi::EPERM {return 1;}
+    let mut buf=[0;6];
+    let fd=sys::open("/absolute",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"inside" || sys::close(fd as u64)<0 {return 1;}
+    if ro {
+        if sys::open("/inside",abi::O_RDWR)!=-abi::EROFS
+            || one(abi::SYS_MKDIR,"/no",0)!=-abi::EROFS
+            || one(abi::SYS_CHMOD,"/inside",0o777)!=-abi::EROFS
+            || one(abi::SYS_UTIME,"/inside",123)!=-abi::EROFS
+            || one(abi::SYS_TRUNCATE,"/inside",0)!=-abi::EROFS
+            || one(abi::SYS_UNLINK,"/inside",0)!=-abi::EROFS
+            || pair(abi::SYS_RENAME,"/inside","/no")!=-abi::EROFS
+            || pair(abi::SYS_LINK,"/inside","/no")!=-abi::EROFS
+            || pair(abi::SYS_SYMLINK,"/inside","/no")!=-abi::EROFS {return 1;}
+        println!("V12_NAMESPACE_RO_OK");
+        return 0;
+    }
+    if one(abi::SYS_MKDIR,"/child",0)!=0 || one(abi::SYS_CHDIR,"/child",0)!=0
+        || pair(abi::SYS_LINK,"/shared","/child/forbidden")>=0 {return 1;}
+    let fd=sys::open("result",abi::O_WRONLY|abi::O_APPEND|abi::O_CREAT|abi::O_EXCL);
+    if fd<0 || sys::write_all(fd as u64,b"inside").is_err() || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open("/inside",abi::O_RDONLY);
+    if fd<0 {return 1;}
+    let path="../bin/socker-prueba";
+    let pid=sys::spawn_io_raiz(path,&[path,"v12-namespace-stdio"],&[],
+        [fd as u64,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG],".","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))))
+        || sys::read(fd as u64,&mut buf)!=0 || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_NAMESPACE_RW_OK");
+    0
+}
 
 // Host-side regression fixture: a stale boot record deliberately points at a
 // live, unrelated container. Never let a recovery operation signal that PID.

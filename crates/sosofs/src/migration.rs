@@ -6,6 +6,8 @@ use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 
 /// Bound for volumes opened by the kernel: inode walk at mount time.
 pub const KERNEL_LIMIT: usize = 16_384;
+/// Work budget for streaming kernel validation, not a retained inode table.
+pub const KERNEL_STREAM_LIMIT: usize = 1 << 20;
 /// Bound for offline host tools: inodes walked and blocks staged in memory
 /// (each staged block costs 4 KiB of RAM, so at most 4 GiB). An installed
 /// rootfs with toolchains needs far more than the kernel bound.
@@ -134,15 +136,48 @@ impl<D: BlockDevice> BlockDevice for Scratch<'_, D> {
 // allocated nodes, unique blocks and increasing keys.
 fn inode_payloads<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
     -> Result<alloc::vec::Vec<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
+    let mut result = alloc::vec::Vec::new();
+    walk_inode_payloads(fs, limit, |key, payload| {
+        result.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+        result.push((key, *payload));
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// Stream inode payloads in verified tree order. A repeated node either
+/// has the wrong expected level/minimum, or repeats a leaf key. Strict
+/// global leaf ordering and decreasing child levels reject both aliases
+/// and cycles without retaining a set of every visited block.
+fn walk_inode_payloads<D: BlockDevice>(
+    fs: &mut Sosofs<D>, limit: usize,
+    mut visit: impl FnMut(Key, &[u8; ITEM_PAYLOAD]) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    walk_tree(fs, limit, |record| match record {
+        TreeRecord::Item(key, payload) if key.kind == KIND_INODE => visit(key, payload),
+        _ => Ok(()),
+    })
+}
+
+enum TreeRecord<'a> {
+    Node(u64),
+    Item(Key, &'a [u8; ITEM_PAYLOAD]),
+}
+
+fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
+    mut visit: impl for<'a> FnMut(TreeRecord<'a>) -> Result<(), FsError>,
+) -> Result<(), FsError> {
     use zerocopy::FromBytes;
     let mut pending = alloc::vec![(fs.tree_root, None::<u8>, None::<Key>)];
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut result = alloc::vec::Vec::new();
+    let mut visited = 0usize;
+    let mut inodes = 0usize;
     let mut previous = None::<Key>;
     while let Some((block, expected, minimum)) = pending.pop() {
-        if !fs.bloque_en_uso(block) || !seen.insert(block) || seen.len() > limit {
+        visited = visited.checked_add(1).ok_or(FsError::Corrupt)?;
+        if !fs.bloque_en_uso(block) || visited > limit {
             return Err(FsError::Corrupt);
         }
+        visit(TreeRecord::Node(block))?;
         let node = fs.read_node(block)?;
         let (hdr, _) = NodeHeader::read_from_prefix(&node[..]).map_err(|_| FsError::Corrupt)?;
         let level = hdr.level;
@@ -169,22 +204,186 @@ fn inode_payloads<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
                 previous = Some(key);
                 if key.kind == KIND_INODE {
                     if key.offset != 0 || key.inode < ROOT_INODE || key.inode >= fs.next_inode
-                        || result.len() >= limit { return Err(FsError::Corrupt); }
-                    let mut payload = [0; ITEM_PAYLOAD];
-                    payload.copy_from_slice(&node[off + DiskKey::SIZE..off + LEAF_ENTRY]);
-                    result.push((key, payload));
+                        || inodes >= limit { return Err(FsError::Corrupt); }
+                    if inodes == 0 && key != Key::inode(ROOT_INODE) { return Err(FsError::Corrupt); }
+                    inodes += 1;
                 }
+                let payload: &[u8; ITEM_PAYLOAD] = (&node[off + DiskKey::SIZE..off + LEAF_ENTRY])
+                    .try_into().map_err(|_| FsError::Corrupt)?;
+                visit(TreeRecord::Item(key, payload))?;
             }
         }
-        if seen.len().saturating_add(pending.len()).saturating_add(children.len()) > limit {
+        if visited.saturating_add(pending.len()).saturating_add(children.len()) > limit {
             return Err(FsError::Corrupt);
         }
         pending.extend(children.into_iter().rev());
     }
-    if result.first().is_none_or(|(key, _)| *key != Key::inode(ROOT_INODE)) {
-        return Err(FsError::Corrupt);
+    if inodes == 0 { return Err(FsError::Corrupt); }
+    Ok(())
+}
+
+/// Report for an explicitly requested, read-only consistency pass. The
+/// work limit bounds tree nodes and retained leaf items; this is not the
+/// ordinary fast mount. Leaked allocations are reported separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegrityReport {
+    pub generation: u64,
+    pub inodes: usize,
+    pub dirents: usize,
+    pub extents: usize,
+    pub data_blocks: u64,
+    pub unreferenced_blocks: u64,
+}
+
+fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<IntegrityReport, FsError> {
+    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::vec::Vec;
+    use zerocopy::FromBytes;
+    if limit == 0 || limit > OFFLINE_LIMIT || fs.sb.magic != MAGIC_V12
+        || fs.dirty || fs.write_fenced { return Err(FsError::Corrupt); }
+    let mut claimed = Vec::new();
+    claimed.try_reserve_exact(fs.bitmap.len()).map_err(|_| FsError::NoSpace)?;
+    claimed.resize(fs.bitmap.len(), 0u8);
+    let mut nodes = Vec::new();
+    let mut items = Vec::new();
+    walk_tree(fs, limit, |record| {
+        match record {
+            TreeRecord::Node(block) => {
+                nodes.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                nodes.push(block);
+            }
+            TreeRecord::Item(key, payload) => {
+                if items.len() >= limit { return Err(FsError::NoSpace); }
+                items.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                items.push((key, *payload));
+            }
+        }
+        Ok(())
+    })?;
+    let mut mark = |block: u64| -> Result<(), FsError> {
+        if block >= fs.block_count() || (block >= 2 && !fs.bloque_en_uso(block)) {
+            return Err(FsError::Corrupt);
+        }
+        let byte = claimed.get_mut((block / 8) as usize).ok_or(FsError::Corrupt)?;
+        let bit = 1u8 << (block % 8);
+        if *byte & bit != 0 { return Err(FsError::Corrupt); }
+        *byte |= bit;
+        Ok(())
+    };
+    // Mark metadata and data before reading any extent.
+    if fs.bitmap.first().is_none_or(|b| b & 3 != 3) { return Err(FsError::Corrupt); }
+    mark(0)?; mark(1)?;
+    for b in fs.bitmap_start()..fs.bitmap_start() + u64::from(fs.bitmap_blocks()) { mark(b)?; }
+    for b in nodes { mark(b)?; }
+    let mut inodes = BTreeMap::new();
+    for (key, payload) in &items {
+        if key.kind == KIND_INODE {
+            let (inode, _) = InodeItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+            if InodePermissions::decode(payload).is_none()
+                || !matches!(inode.file_type, FT_FILE | FT_DIR | FT_SYMLINK)
+                || (inode.file_type == FT_DIR && inode.size.get() != 0)
+                || inodes.insert(key.inode, inode).is_some() { return Err(FsError::Corrupt); }
+        }
     }
-    Ok(result)
+    if inodes.get(&ROOT_INODE).is_none_or(|i| i.file_type != FT_DIR) { return Err(FsError::Corrupt); }
+    let mut refs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut parents: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    let mut extent_ends: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut data = Vec::new();
+    let mut report = IntegrityReport { generation: fs.generation(), inodes: inodes.len(),
+        dirents: 0, extents: 0, data_blocks: 0, unreferenced_blocks: 0 };
+    for (key, payload) in &items {
+        let inode = inodes.get(&key.inode).ok_or(FsError::Corrupt)?;
+        match key.kind {
+            KIND_INODE => {},
+            KIND_DIRENT => {
+                if inode.file_type != FT_DIR { return Err(FsError::Corrupt); }
+                let (entry, _) = DirentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+                if entry.name_len as usize > NAME_MAX { return Err(FsError::Corrupt); }
+                let name = core::str::from_utf8(entry.name_bytes()).map_err(|_| FsError::Corrupt)?;
+                if name.is_empty() || name == "." || name == ".." || name.contains('/')
+                    || name.as_bytes().contains(&0) || !names.insert((key.inode, name.as_bytes().to_vec())) {
+                    return Err(FsError::Corrupt);
+                }
+                let child = entry.child.get();
+                let target = inodes.get(&child).ok_or(FsError::Corrupt)?;
+                if child == ROOT_INODE { return Err(FsError::Corrupt); }
+                let count = refs.entry(child).or_insert(0);
+                *count = count.checked_add(1).ok_or(FsError::Corrupt)?;
+                if target.file_type == FT_DIR && parents.insert(child, key.inode).is_some() {
+                    return Err(FsError::Corrupt);
+                }
+                report.dirents += 1;
+            }
+            KIND_EXTENT => {
+                if inode.file_type == FT_DIR { return Err(FsError::Corrupt); }
+                let (ext, _) = ExtentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+                let count = u64::from(ext.block_count.get());
+                let start = ext.start_block.get();
+                let end = extent_ends.entry(key.inode).or_insert(0);
+                if count == 0 || count > EXTENT_MAX_BLOCKS || start < 2
+                    || key.offset != *end || key.offset >= inode.size.get() {
+                    return Err(FsError::Corrupt);
+                }
+                *end = end.checked_add(count * BLOCK_SIZE as u64).ok_or(FsError::Corrupt)?;
+                for b in start..start.checked_add(count).ok_or(FsError::Corrupt)? { mark(b)?; }
+                data.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                data.push(ext);
+                report.extents += 1;
+                report.data_blocks += count;
+            }
+            _ => return Err(FsError::Corrupt),
+        }
+    }
+    drop(mark);
+    // Every non-root directory has exactly one parent and must reach root.
+    // The memoized set keeps the traversal linear in the directory graph.
+    let mut rooted = BTreeSet::new();
+    rooted.insert(ROOT_INODE);
+    for (&ino, inode) in &inodes {
+        let count = refs.get(&ino).copied().unwrap_or(0);
+        if inode.file_type == FT_DIR {
+            if ino != ROOT_INODE && count != 1 { return Err(FsError::Corrupt); }
+            let mut chain = BTreeSet::new();
+            let mut current = ino;
+            while !rooted.contains(&current) {
+                if !chain.insert(current) { return Err(FsError::Corrupt); }
+                current = *parents.get(&current).ok_or(FsError::Corrupt)?;
+            }
+            rooted.extend(chain);
+        } else {
+            if count == 0 || count != inode.nlink() { return Err(FsError::Corrupt); }
+            let end = extent_ends.get(&ino).copied().unwrap_or(0);
+            let expected = inode.size.get().div_ceil(BLOCK_SIZE as u64)
+                .checked_mul(BLOCK_SIZE as u64).ok_or(FsError::Corrupt)?;
+            if end != expected { return Err(FsError::Corrupt); }
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE).map_err(|_| FsError::NoSpace)?;
+    for ext in data {
+        let n = ext.block_count.get() as usize;
+        bytes.resize(n * BLOCK_SIZE, 0);
+        for (i, chunk) in bytes.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+            let out: &mut Block = chunk.try_into().map_err(|_| FsError::Corrupt)?;
+            fs.dev.read_block(ext.start_block.get() + i as u64, out).map_err(|_| FsError::Io)?;
+        }
+        if crate::crc32c(&bytes) != ext.crc.get() { return Err(FsError::BadChecksum { block: ext.start_block.get() }); }
+    }
+    for b in 2..fs.block_count() {
+        if fs.bloque_en_uso(b) && claimed[(b / 8) as usize] & (1u8 << (b % 8)) == 0 {
+            report.unreferenced_blocks += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// Read-only verification of the committed generation, including data CRCs.
+/// The input is consumed, but no repair or mutation is performed.
+pub fn check_v12<D: BlockDevice>(dev: D, limit: usize) -> Result<IntegrityReport, FsError> {
+    let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
+    verify_integrity(&mut fs, limit)
 }
 
 /// Simulate an offline metadata migration with an explicit permission policy.
@@ -557,15 +756,58 @@ pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>, crate::permissions::Descript
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
         if limit == 0 || limit > KERNEL_LIMIT { return Err(FsError::NoSpace); }
+        Self::open_streaming(dev, limit)
+    }
+
+    /// Larger experimental volumes: validate every inode without retaining
+    /// its payload or a visited-node table. Keep an explicit work budget.
+    pub fn open_streaming(dev: D, limit: usize) -> Result<Self, FsError> {
+        if limit == 0 || limit > KERNEL_STREAM_LIMIT { return Err(FsError::NoSpace); }
         let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
-        for (_, payload) in inode_payloads(&mut fs, limit)? {
-            if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
-        }
+        walk_inode_payloads(&mut fs, limit, |_, payload| {
+            InodePermissions::decode(payload).ok_or(FsError::Corrupt)?;
+            Ok(())
+        })?;
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
+    }
+    pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
+        verify_integrity(&mut self.0, limit)
     }
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
+    }
+    /// Internal foundation for a confined mount view. No descriptor or
+    /// namespace ID is accepted from userspace. The caller selects the
+    /// host root and identities from its trusted mount configuration.
+    pub fn namespace_root(&mut self,setup:crate::permissions::Identity<'_>,host_root:&str,read_only:bool)
+        -> core::result::Result<(crate::permissions::NamespaceRoot,alloc::string::String),crate::permissions::AuthorizationError> {
+        crate::permissions::AuthorizedV12::namespace_root(&mut self.0,setup,host_root,read_only)
+    }
+    pub fn authorized_scoped<'a,'id>(&'a mut self,id:crate::permissions::Identity<'id>,umask:u16,
+        scope:Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<crate::permissions::AuthorizedV12<'a,'id,D>,crate::permissions::AuthorizationError> {
+        match scope {
+            Some(root)=>crate::permissions::AuthorizedV12::scoped(&mut self.0,id,umask,root),
+            None=>Ok(self.authorized(id,umask)),
+        }
+    }
+    pub fn open_scoped_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        id:crate::permissions::Identity<'_>,path:&str,mode:crate::permissions::FileAccess,
+        scope:Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_scoped(&mut self.0,owner,id,path,mode,scope)
+    }
+    pub fn create_scoped_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        id:crate::permissions::Identity<'_>,path:&str,requested:u16,umask:u16,mtime:u64,
+        scope:Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.create_exclusive_scoped(&mut self.0,owner,id,path,requested,umask,mtime,scope)
+    }
+    pub fn confined_read_only<'a, 'id>(&'a mut self,
+        setup: crate::permissions::Identity<'_>, identity: crate::permissions::Identity<'id>, host_root: &str)
+        -> core::result::Result<crate::permissions::AuthorizedV12<'a, 'id, D>, crate::permissions::AuthorizationError> {
+        crate::permissions::AuthorizedV12::confined_read_only(&mut self.0, setup, identity, host_root)
     }
     pub fn open_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
         identity: crate::permissions::Identity<'_>, path: &str, mode: crate::permissions::FileAccess)
@@ -589,6 +831,12 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> core::result::Result<u64, crate::permissions::AuthorizationError> {
         self.1.duplicate(&mut self.0, owner, id, identity, mode)
     }
+    pub fn delegate_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
+        identity: crate::permissions::Identity<'_>, target: crate::permissions::DescriptorOwner,
+        target_identity: crate::permissions::Identity<'_>)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.delegate(&mut self.0, owner, id, identity, target, target_identity)
+    }
     pub fn close_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
         identity: crate::permissions::Identity<'_>)
         -> core::result::Result<(), crate::permissions::AuthorizationError> {
@@ -605,6 +853,9 @@ pub struct InspectionV12<'a, D: BlockDevice>(RestrictedV12<ReadOnly<'a, D>>);
 impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
+    }
+    pub fn open_streaming(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
+        Ok(Self(RestrictedV12::open_streaming(ReadOnly(dev), limit)?))
     }
     /// Only read or executable-copy rights can be issued by the inspection
     /// adapter. It never exposes a raw inode or an AuthorizedFile to callers.
@@ -716,7 +967,41 @@ mod tests {
         let v = verify_copy(&mut dev, &mut dst, OFFLINE_LIMIT).unwrap();
         assert!(v.inodes > 6_000);
         assert!(matches!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT), Err(FsError::NoSpace)));
+        assert!(RestrictedV12::open_streaming(dst.clone(), KERNEL_STREAM_LIMIT).is_ok());
         assert!(OfflineV12::open(dst, OFFLINE_LIMIT).is_ok());
+    }
+
+    #[test]
+    fn streaming_kernel_mount_accepts_over_16384_actual_inodes() {
+        let dir = std::env::temp_dir().join(format!("sosofs-large-v12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for group in 0..20 {
+            let sub = dir.join(format!("d{group}"));
+            std::fs::create_dir(&sub).unwrap();
+            for index in 0..900 {
+                std::fs::write(sub.join(format!("f{index}")), b"").unwrap();
+            }
+        }
+        let mut src = MemBlockDevice::new(16_384);
+        build_image(&dir, &mut src).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let perms = |_: u64, inode: &InodeItem| Ok(InodePermissions { uid: 0, gid: 0,
+            mode: if inode.file_type == FT_DIR { 0o755 } else { 0o644 } });
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, OFFLINE_LIMIT, perms).unwrap();
+        drop(src);
+        assert!(RestrictedV12::open(dst.clone(), KERNEL_LIMIT).is_err());
+        let report = check_v12(dst.clone(), OFFLINE_LIMIT).unwrap();
+        assert_eq!(report.inodes, 18_021);
+        let mut restricted = RestrictedV12::open_streaming(dst, KERNEL_STREAM_LIMIT).unwrap();
+        let root = crate::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+        let mut view = restricted.authorized(root, 0o077);
+        assert!(view.read("/d19/f899").unwrap().is_empty());
+        view.create("/new", b"after mount", 0, 0o600, false).unwrap();
+        drop(view);
+        let after = restricted.verify_integrity(OFFLINE_LIMIT).unwrap();
+        assert_eq!(after.inodes, report.inodes + 1);
     }
 
     #[test]
@@ -1126,6 +1411,334 @@ mod tests {
     }
 
     #[test]
+    fn v12_directory_move_preserves_subtree_and_rejects_cycles() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            for path in ["/tree", "/tree/child", "/parent", "/parent/empty", "/busy"] {
+                view.create(path, b"", 0, 0o755, true).unwrap();
+            }
+            view.create("/tree/child/data", b"preserve", 0, 0o644, false).unwrap();
+            view.create("/busy/file", b"busy", 0, 0o644, false).unwrap();
+            view.symlink("/shortcut", "/tree/child", 0).unwrap();
+        }
+        editor.authorized(other, 0o022).create("/foreign-dir", b"", 0, 0o755, true).unwrap();
+        let ino = editor.fs().resolve("/tree").unwrap();
+        let child = editor.fs().resolve("/tree/child/data").unwrap();
+        let generation = editor.fs().generation();
+        {
+            let mut view = editor.authorized(user, 0o022);
+            for target in ["/tree/child/nested", "/shortcut/nested"] {
+                assert_eq!(view.rename_directory("/tree", target, 1), Err(AuthorizationError::InvalidPath));
+            }
+            assert_eq!(view.rename_directory("/tree", "/busy", 1), Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
+            assert_eq!(view.rename_directory("/tree", "/foreign-dir", 1), Err(AuthorizationError::Denied));
+            assert_eq!(view.rename_directory("/tree", "/shortcut", 1), Err(AuthorizationError::Denied));
+            view.rename_directory("/tree", "/tree", 1).unwrap();
+        }
+        assert_eq!(editor.fs().generation(), generation);
+        editor.authorized(user, 0o022).rename_directory("/tree", "/parent/empty", 2).unwrap();
+        assert_eq!(editor.fs().generation(), generation + 1);
+        assert_eq!(editor.fs().resolve("/parent/empty").unwrap(), ino);
+        assert_eq!(editor.fs().resolve("/parent/empty/child/data").unwrap(), child);
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        let mut view = editor.authorized(user, 0o022);
+        assert_eq!(view.read("/parent/empty/child/data").unwrap(), b"preserve");
+        assert_eq!(view.read("/busy/file").unwrap(), b"busy");
+        assert!(matches!(view.path_metadata("/tree", false), Err(AuthorizationError::Filesystem(FsError::NotFound))));
+        assert_eq!(view.path_metadata("/parent/empty", true).unwrap().2.uid, 1000);
+    }
+
+    #[test]
+    fn v12_group_change_is_owner_and_membership_bound() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o6640 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[300] };
+        let root = Identity { uid: 0, gid: 0, groups: &[300] };
+        let other = Identity { uid: 2000, gid: 300, groups: &[] };
+        let generation = editor.fs().generation();
+        assert_eq!(editor.authorized(root, 0).change_group("/original", 300), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(other, 0).change_group("/original", 300), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(user, 0).change_group("/alias", 400), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(user, 0).change_group("/alias", u32::MAX), Err(AuthorizationError::Denied));
+        editor.authorized(user, 0).change_group("/alias", 100).unwrap();
+        assert_eq!(editor.fs().generation(), generation);
+        editor.authorized(user, 0).change_group("/alias", 300).unwrap();
+        assert_eq!(editor.fs().generation(), generation + 1);
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.fs().inode_permissions(ino).unwrap(), InodePermissions { uid: 1000, gid: 300, mode: 0o640 });
+        assert_eq!(editor.authorized(other, 0).read("/original").unwrap(), b"existing content");
+        assert_eq!(editor.authorized(user, 0).read("/alias").unwrap(), b"existing content");
+    }
+
+    #[test]
+    fn v12_fsck_matches_restricted_view_after_mutation_stress() {
+        use crate::permissions::{Identity, FileAccess};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        for i in 0..64 {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/scratch", b"hello", i, 0o644, false).unwrap();
+            view.link_file("/scratch", "/alias-stress").unwrap();
+            {
+                let mut file = view.open_file("/scratch", FileAccess::ReadWrite).unwrap();
+                file.write_at(2, b"XYZ", i).unwrap();
+                file.truncate(5000, i).unwrap();
+                file.truncate(5, i).unwrap();
+            }
+            view.rename_entry("/scratch", "/renamed", i).unwrap();
+            view.unlink_file("/alias-stress").unwrap();
+            view.unlink_file("/renamed").unwrap();
+        }
+        let disk = editor.into_device();
+        let report = check_v12(disk.clone(), 4096).unwrap();
+        let mut fs = RestrictedV12::open_streaming(disk, 4096).unwrap();
+        assert_eq!(fs.verify_integrity(4096).unwrap(), report);
+        assert_eq!(report.unreferenced_blocks, 0);
+    }
+
+    #[test]
+    fn v12_io_failure_fences_until_fresh_mount() {
+        use crate::permissions::Identity;
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let disk = CrashDisk { durable: editor.into_device(),
+            pending: alloc::collections::BTreeMap::new(), ops: 0, cut: 0, torn: false };
+        let mut editor = OfflineV12::open(disk, 128).unwrap();
+        assert!(editor.authorized(user, 0o022).create("/failure", b"x", 0, 0o644, false).is_err());
+        assert_eq!(editor.fs().commit(), Err(FsError::Io));
+        assert!(editor.authorized(user, 0o022).create("/retry", b"x", 0, 0o644, false).is_err());
+        let disk = editor.into_device();
+        assert!(check_v12(disk.durable, 1024).is_ok());
+    }
+
+    #[test]
+    fn v12_general_mutations_survive_every_host_write_and_flush_cut() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[200] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/file", b"before", 0, 0o644, false).unwrap();
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+        }
+        let generation = editor.fs().generation();
+        let before = editor.into_device();
+        for op in 0..10 {
+            let attempt = |disk: CrashDisk| {
+                let mut editor = OfflineV12::open(disk, 128).unwrap();
+                let result: core::result::Result<(), AuthorizationError> = (|| {
+                    let mut view = editor.authorized(user, 0o022);
+                    match op {
+                        0 => view.create("/new", b"data", 1, 0o644, false),
+                        1 => view.unlink_file("/file"),
+                        2 => view.create("/newdir", b"", 1, 0o755, true),
+                        3 => view.remove_directory("/empty"),
+                        4 => view.symlink("/sym", "/file", 1),
+                        5 => view.link_file("/file", "/hard"),
+                        6 => view.chmod("/file", 0o600),
+                        7 => view.change_group("/file", 200),
+                        8 => view.open_file("/file", FileAccess::ReadWrite)?.write_at(1, b"XYZ", 1).map(|_| ()),
+                        _ => view.open_file("/file", FileAccess::ReadWrite)?.truncate(5000, 1),
+                    }
+                })();
+                (result, editor.into_device())
+            };
+            let make = |cut, torn| CrashDisk { durable: before.clone(),
+                pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn };
+            let (ok, complete) = attempt(make(usize::MAX, false));
+            ok.unwrap();
+            let final_report = check_v12(complete.durable.clone(), 1024).unwrap();
+            assert_eq!(final_report.generation, generation + 1);
+            for torn in [false, true] {
+                for cut in 0..complete.ops {
+                    let (result, disk) = attempt(make(cut, torn));
+                    assert!(result.is_err(), "op {op}, cut {cut}");
+                    let report = check_v12(disk.durable.clone(), 1024).unwrap();
+                    assert!(report.generation == generation || report == final_report, "op {op}, cut {cut}");
+                    let mut recovered = OfflineV12::open(disk.durable, 128).unwrap();
+                    let committed = report.generation == generation + 1;
+                    let mut view = recovered.authorized(user, 0o022);
+                    match op {
+                        0 => assert_eq!(view.read("/new").ok(), committed.then(|| b"data".to_vec())),
+                        1 => assert_eq!(view.read("/file").is_err(), committed),
+                        2 => assert_eq!(view.list("/newdir").is_ok(), committed),
+                        3 => assert_eq!(view.list("/empty").is_err(), committed),
+                        4 => assert_eq!(view.readlink("/sym").ok(), committed.then(|| alloc::string::String::from("/file"))),
+                        5 => assert_eq!(view.read("/hard").ok(), committed.then(|| b"before".to_vec())),
+                        6 => assert_eq!(view.path_metadata("/file", true).unwrap().2.mode, if committed { 0o600 } else { 0o644 }),
+                        7 => assert_eq!(view.path_metadata("/file", true).unwrap().2.gid, if committed { 200 } else { 100 }),
+                        8 => assert_eq!(view.read("/file").unwrap(), if committed { b"bXYZre" } else { b"before" }),
+                        _ => {
+                            let data = view.read("/file").unwrap();
+                            assert_eq!(&data[..6], b"before");
+                            assert_eq!(data.len(), if committed { 5000 } else { 6 });
+                            assert!(data[6..].iter().all(|&b| b == 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v12_rename_replacement_survives_each_write_and_flush_cut() {
+        use crate::permissions::Identity;
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/source", b"new", 0, 0o644, false).unwrap();
+            view.create("/destination", b"old", 0, 0o644, false).unwrap();
+            view.link_file("/destination", "/saved").unwrap();
+            view.create("/tree", b"", 0, 0o755, true).unwrap();
+            view.create("/tree/data", b"subtree", 0, 0o644, false).unwrap();
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+        }
+        let generation = editor.fs().generation();
+        let before = editor.into_device();
+        for directory in [false, true] {
+            let attempt = |disk: CrashDisk| {
+                let mut fs = OfflineV12::open(disk, 128).unwrap();
+                let result = if directory {
+                    fs.authorized(user, 0o022).rename_directory("/tree", "/empty", 7)
+                } else {
+                    fs.authorized(user, 0o022).rename_replace_file("/source", "/destination", 7)
+                };
+                (result, fs.into_device())
+            };
+            let (ok, complete) = attempt(CrashDisk { durable: before.clone(),
+                pending: alloc::collections::BTreeMap::new(), ops: 0, cut: usize::MAX, torn: false });
+            ok.unwrap();
+            assert!(complete.pending.is_empty());
+            assert!(complete.ops > 0);
+            let operations = complete.ops;
+            for torn in [false, true] {
+                for cut in 0..operations {
+                    let (result, disk) = attempt(CrashDisk { durable: before.clone(),
+                        pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn });
+                    assert!(result.is_err(), "cut {cut}, directory {directory}");
+                    assert!(Sosofs::mount(disk.durable.clone()).is_err());
+                    let mut fs = OfflineV12::open(disk.durable, 128).unwrap();
+                    let observed = fs.fs().generation();
+                    assert!(observed == generation || observed == generation + 1);
+                    let mut view = fs.authorized(user, 0o022);
+                    assert_eq!(view.read("/saved").unwrap(), b"old");
+                    if directory {
+                        if observed == generation {
+                            assert_eq!(view.read("/tree/data").unwrap(), b"subtree");
+                            assert!(view.list("/empty").unwrap().is_empty());
+                        } else {
+                            assert_eq!(view.read("/empty/data").unwrap(), b"subtree");
+                            assert!(view.list("/tree").is_err());
+                        }
+                    } else if observed == generation {
+                        assert_eq!(view.read("/source").unwrap(), b"new");
+                        assert_eq!(view.read("/destination").unwrap(), b"old");
+                    } else {
+                        assert!(view.read("/source").is_err());
+                        assert_eq!(view.read("/destination").unwrap(), b"new");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v12_directory_removal_and_atomic_file_replacement() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+            view.create("/nonempty", b"", 0, 0o755, true).unwrap();
+            view.create("/nonempty/child", b"child", 0, 0o644, false).unwrap();
+            view.symlink("/dirlink", "/empty", 0).unwrap();
+            view.create("/source", b"new", 0, 0o644, false).unwrap();
+            view.link_file("/source", "/same").unwrap();
+            view.create("/destination", b"old", 0, 0o644, false).unwrap();
+            view.link_file("/destination", "/saved").unwrap();
+        }
+        {
+            let mut view = editor.authorized(other, 0o022);
+            view.create("/foreign", b"foreign", 0, 0o644, false).unwrap();
+            assert_eq!(view.remove_directory("/empty"), Err(AuthorizationError::Denied));
+            assert_eq!(view.rename_replace_file("/foreign", "/destination", 1), Err(AuthorizationError::Denied));
+        }
+        let generation = editor.fs().generation();
+        {
+            let mut view = editor.authorized(user, 0o022);
+            assert_eq!(view.remove_directory("/dirlink"), Err(AuthorizationError::Denied));
+            assert_eq!(view.remove_directory("/nonempty"), Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
+            assert_eq!(view.remove_directory("/"), Err(AuthorizationError::InvalidPath));
+            assert_eq!(view.rename_replace_file("/source", "/foreign", 1), Err(AuthorizationError::Denied));
+            assert_eq!(view.rename_replace_file("/source", "/empty", 1), Err(AuthorizationError::Denied));
+            view.rename_replace_file("/source", "/same", 1).unwrap();
+        }
+        assert_eq!(editor.fs().generation(), generation);
+        let source = editor.fs().resolve("/source").unwrap();
+        let old = editor.fs().resolve("/destination").unwrap();
+        let before = editor.fs().generation();
+        editor.authorized(user, 0o022).rename_replace_file("/source", "/destination", 2).unwrap();
+        assert_eq!(editor.fs().generation(), before + 1);
+        assert_eq!(editor.fs().resolve("/destination").unwrap(), source);
+        assert_eq!(editor.fs().resolve("/saved").unwrap(), old);
+        assert_eq!(editor.fs().stat_inode(old).unwrap().nlink(), 1);
+        assert_eq!(editor.fs().inode_permissions(source).unwrap().uid, 1000);
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.remove_directory("/empty").unwrap();
+            view.unlink_file("/nonempty/child").unwrap();
+            view.remove_directory("/nonempty").unwrap();
+            view.rename_replace_file("/dirlink", "/same", 3).unwrap();
+        }
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        let mut view = editor.authorized(user, 0o022);
+        assert_eq!(view.read("/destination").unwrap(), b"new");
+        assert_eq!(view.read("/saved").unwrap(), b"old");
+        assert_eq!(view.read("/foreign").unwrap(), b"foreign");
+        assert_eq!(view.readlink("/same").unwrap(), "/empty");
+        for path in ["/source", "/empty", "/nonempty", "/dirlink"] {
+            assert!(matches!(view.path_metadata(path, false), Err(AuthorizationError::Filesystem(FsError::NotFound))));
+        }
+    }
+
+    #[test]
     fn v12_authorized_operations_enforce_identity_and_atomic_creation() {
         use crate::permissions::{Identity, AuthorizationError};
         let mut src = image();
@@ -1318,7 +1931,8 @@ mod tests {
             assert_eq!(file.read_at(0, &mut page), Err(AuthorizationError::Denied));
             file.append(b"!", 0).unwrap();
             file.truncate(8, 0).unwrap();
-            assert_eq!(file.truncate(9, 0), Err(AuthorizationError::InvalidPath));
+            file.truncate(9, 0).unwrap();
+            file.truncate(8, 0).unwrap();
         }
         {
             let mut view = editor.authorized(owner, 0o077);
@@ -1384,6 +1998,128 @@ mod tests {
     }
 
     #[test]
+    fn v12_large_positioned_writes_and_zero_extension_preserve_data() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image_with_blocks(2048);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 2048, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 2048).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let mut expected = (0..(2 * 1024 * 1024 + 19)).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut view = editor.authorized(user, 0o022);
+        view.create("/large", &expected, 0, 0o644, false).unwrap();
+        view.link_file("/large", "/large-alias").unwrap();
+        {
+            let mut file = view.open_file("/large", FileAccess::ReadWrite).unwrap();
+            let boundary = EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE;
+            for offset in [0, boundary - 7, 1024 * 1024 + 3, expected.len() - 3] {
+                let payload = b"positioned-data!";
+                let end = offset + payload.len();
+                expected.resize(expected.len().max(end), 0);
+                expected[offset..end].copy_from_slice(payload);
+                assert_eq!(file.write_at(offset, payload, 1).unwrap(), payload.len());
+            }
+            assert_eq!(file.write_at(expected.len() + 1, b"x", 1), Err(AuthorizationError::InvalidPath));
+            let new_size = expected.len() + 5003;
+            file.truncate(new_size as u64, 2).unwrap();
+            expected.resize(new_size, 0);
+            assert_eq!(file.truncate(new_size as u64 + 1024 * 1024 + 1, 3), Err(AuthorizationError::InvalidPath));
+            let shorter = boundary + 123;
+            file.truncate(shorter as u64, 4).unwrap();
+            expected.truncate(shorter);
+            file.truncate((shorter + 8193) as u64, 5).unwrap();
+            expected.resize(shorter + 8193, 0);
+        }
+        assert_eq!(view.read("/large-alias").unwrap(), expected);
+        drop(view);
+        let mut editor = OfflineV12::open(editor.into_device(), 2048).unwrap();
+        let mut view = editor.authorized(user, 0o022);
+        assert_eq!(view.read("/large").unwrap(), expected);
+        let (_, st, perms) = view.path_metadata("/large-alias", true).unwrap();
+        assert_eq!(st.nlink(), 2);
+        assert_eq!(perms.uid, 1000);
+        assert_eq!(st.mtime.get(), 5);
+    }
+
+    #[test]
+    fn v12_enospc_rolls_back_and_reuses_space_after_remount() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let chunk = alloc::vec![0x5a; 8 * BLOCK_SIZE];
+        let mut names = Vec::new();
+        editor.authorized(user, 0o022).create("/anchor", b"keep", 0, 0o600, false).unwrap();
+        for i in 0..512 {
+            let name = alloc::format!("/fill{i}");
+            let generation = editor.fs().generation();
+            match editor.authorized(user, 0o022).create(&name, &chunk, 0, 0o600, false) {
+                Ok(_) => names.push(name),
+                Err(AuthorizationError::Filesystem(FsError::NoSpace)) => {
+                    assert_eq!(editor.fs().generation(), generation);
+                    assert!(editor.authorized(user, 0o022).path_metadata(&name, false).is_err());
+                    break;
+                }
+                Err(e) => panic!("unexpected allocation failure: {e:?}"),
+            }
+        }
+        assert!(!names.is_empty() && names.len() < 512);
+        let generation = editor.fs().generation();
+        let mut editor = OfflineV12::open(editor.into_device(), 512).unwrap();
+        assert_eq!(editor.fs().generation(), generation);
+        assert_eq!(editor.authorized(user, 0o022).read("/anchor").unwrap(), b"keep");
+        for name in &names {
+            assert_eq!(editor.authorized(user, 0o022).read(name).unwrap(), chunk);
+        }
+        // Free alternating allocations, then exercise the dense writer
+        // using the resulting fragmented free space.
+        for name in names.iter().step_by(2) {
+            editor.authorized(user, 0o022).unlink_file(name).unwrap();
+        }
+        {
+            let mut view = editor.authorized(user, 0o022);
+            let mut fd = view.open_file("/anchor", FileAccess::ReadWrite).unwrap();
+            fd.truncate((16 * BLOCK_SIZE + 17) as u64, 1).unwrap();
+            fd.write_at(BLOCK_SIZE - 2, b"cross", 2).unwrap();
+            fd.truncate((9 * BLOCK_SIZE + 11) as u64, 3).unwrap();
+        }
+        let mut expected = alloc::vec![0; 9 * BLOCK_SIZE + 11];
+        expected[..4].copy_from_slice(b"keep");
+        expected[BLOCK_SIZE - 2..BLOCK_SIZE + 3].copy_from_slice(b"cross");
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        assert_eq!(fs.authorized(user, 0o022).read("/anchor").unwrap(), expected);
+        for name in names.iter().skip(1).step_by(2) {
+            assert_eq!(fs.authorized(user, 0o022).read(name).unwrap(), chunk);
+        }
+        assert_eq!(fs.verify_integrity(4096).unwrap().unreferenced_blocks, 0);
+    }
+
+    #[test]
+    fn v12_repeated_append_reclaims_old_extents() {
+        use crate::permissions::{Identity, FileAccess};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        editor.authorized(user, 0o022).create("/log", b"x", 0, 0o644, false).unwrap();
+        let free = editor.fs().free_blocks();
+        {
+            let mut view = editor.authorized(user, 0o022);
+            let mut file = view.open_file("/log", FileAccess::Write).unwrap();
+            for _ in 0..256 { file.append(b"x", 1).unwrap(); }
+        }
+        assert_eq!(editor.fs().free_blocks(), free);
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.authorized(user, 0o022).read("/log").unwrap(), alloc::vec![b'x'; 257]);
+    }
+
+    #[test]
     fn v12_positioned_write_preserves_links_metadata_and_permissions() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image();
@@ -1440,6 +2176,239 @@ mod tests {
     }
 
     #[test]
+    fn v12_canonical_directory_paths_check_search_before_dot_components() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        let mut view = editor.authorized(user, 0o022);
+        view.create("/dir", b"", 0, 0o755, true).unwrap();
+        view.create("/dir/sub", b"", 0, 0o711, true).unwrap();
+        view.create("/secret", b"", 0, 0o700, true).unwrap();
+        view.symlink("/shortcut", "/dir/sub", 0).unwrap();
+        assert_eq!(view.directory_path("/shortcut/..").unwrap(), "/dir");
+        assert_eq!(view.directory_path("/dir//sub/./").unwrap(), "/dir/sub");
+        assert_eq!(view.directory_path("/dir/sub/../..").unwrap(), "/");
+        assert_eq!(view.directory_path("/dir/../.."), Err(AuthorizationError::InvalidPath));
+        assert!(view.directory_path("/original/").is_err());
+        drop(view);
+        let mut view = editor.authorized(other, 0o022);
+        assert_eq!(view.directory_path("/dir/sub").unwrap(), "/dir/sub");
+        assert_eq!(view.directory_path("/secret/.."), Err(AuthorizationError::Denied));
+    }
+
+    #[test]
+    fn v12_writable_namespace_handles_reject_cross_root_links_and_moves() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let user=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(user,0o022);
+            view.create("/jail",b"",0,0o755,true).unwrap();
+            view.create("/jail/inside",b"x",0,0o600,false).unwrap();
+            view.create("/outside",b"outside",0,0o600,false).unwrap();
+            view.link_file("/outside","/jail/shared").unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (rw,_)=fs.namespace_root(user,"/jail",false).unwrap();
+        let (ro,_)=fs.namespace_root(user,"/jail",true).unwrap();
+        let owner=DescriptorOwner{process:7,epoch:1,namespace:42};
+        {
+            let mut view=fs.authorized_scoped(user,0o022,Some(rw)).unwrap();
+            assert!(view.read("/shared").is_err());
+            assert!(view.path_metadata("/shared", true).is_err());
+            assert!(view.path_metadata("/shared", false).is_err());
+            assert!(view.executable("/shared").is_err());
+            assert!(view.open_file("/shared", FileAccess::Read).is_err());
+            assert!(view.replace("/shared",b"bad",0).is_err());
+            assert!(view.link_file("/shared","/bad").is_err());
+            assert!(view.unlink_file("/shared").is_err());
+            assert!(view.chmod("/",0o777).is_err());
+            view.create("/sub",b"",0,0o755,true).unwrap();
+            view.rename_directory("/sub","/moved",0).unwrap();
+            view.create("/moved/new",b"new",0,0o600,false).unwrap();
+        }
+        assert!(fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(ro)).is_err());
+        assert!(fs.create_scoped_descriptor(owner,user,"/new",0o600,0,0,Some(ro)).is_err());
+        let fd=fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(rw)).unwrap();
+        assert!(fs.descriptor(DescriptorOwner{namespace:43,..owner},fd,user).is_err());
+        fs.authorized(user,0o022).link_file("/jail/inside","/outside-alias").unwrap();
+        assert!(fs.descriptor(owner,fd,user).unwrap().write_at(0,b"z",0).is_err());
+        fs.authorized(user,0o022).unlink_file("/outside-alias").unwrap();
+        fs.descriptor(owner,fd,user).unwrap().write_at(0,b"y",0).unwrap();
+        fs.authorized(user,0o022).rename_file("/jail/inside","/moved-out",0).unwrap();
+        assert!(fs.descriptor(owner,fd,user).unwrap().write_at(0,b"z",0).is_err());
+        fs.close_descriptor(owner,fd,user).unwrap();
+        // Renaming the namespace root must not replace its identity.
+        fs.authorized(user,0o022).rename_directory("/jail","/renamed",0).unwrap();
+        fs.authorized(user,0o022).create("/jail",b"",0,0o755,true).unwrap();
+        assert_eq!(fs.authorized_scoped(user,0o022,Some(rw)).unwrap().read("/moved/new").unwrap(),b"new");
+        assert_eq!(fs.authorized(user,0o022).read("/outside").unwrap(),b"outside");
+        assert_eq!(fs.authorized(user,0o022).read("/moved-out").unwrap(),b"y");
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_confined_view_denies_escape_and_every_mutation() {
+        use crate::permissions::{Identity, FileAccess};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/jail", b"", 0, 0o755, true).unwrap();
+            view.create("/jail/sub", b"", 0, 0o755, true).unwrap();
+            view.create("/jail/inside", b"inside", 0, 0o700, false).unwrap();
+            // New files never get execute bits; grant it explicitly.
+            view.chmod("/jail/inside", 0o700).unwrap();
+            view.create("/outside", b"outside", 0, 0o700, false).unwrap();
+            view.symlink("/jail/absolute", "/inside", 0).unwrap();
+            view.symlink("/jail/escape", "../outside", 0).unwrap();
+            view.symlink("/jail/hostpath", "/outside", 0).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let before = fs.verify_integrity(1024).unwrap();
+        {
+            let outside = fs.authorized(user, 0o022).path_metadata("/outside", true).unwrap().0;
+            let mut scoped = fs.confined_read_only(user, user, "/jail").unwrap();
+            assert_eq!(scoped.read("/absolute").unwrap(), b"inside");
+            assert_eq!(scoped.directory_path("/sub/..").unwrap(), "/");
+            for path in ["/outside", "/escape", "/hostpath", "/../outside", "/sub/../../outside"] {
+                assert!(scoped.read(path).is_err(), "{path}");
+            }
+            assert!(scoped.directory_path_for_inode(outside, "/").is_err());
+            assert!(scoped.open_file("/inside", FileAccess::ReadWrite).is_err());
+            assert!(scoped.open_file("/inside", FileAccess::Write).is_err());
+            let mut fd = scoped.open_file("/inside", FileAccess::Read).unwrap();
+            assert!(fd.append(b"x", 0).is_err());
+            assert!(fd.truncate(0, 0).is_err());
+            drop(fd);
+            assert!(scoped.create("/new", b"x", 0, 0o644, false).is_err());
+            assert!(scoped.create("/newdir", b"", 0, 0o755, true).is_err());
+            assert!(scoped.replace("/inside", b"x", 0).is_err());
+            assert!(scoped.unlink_file("/inside").is_err());
+            assert!(scoped.remove_directory("/sub").is_err());
+            assert!(scoped.rename_entry("/inside", "/new", 0).is_err());
+            assert!(scoped.link_file("/inside", "/new").is_err());
+            assert!(scoped.symlink("/new", "/inside", 0).is_err());
+            assert!(scoped.chmod("/inside", 0o777).is_err());
+            assert!(scoped.change_owner("/inside", None, Some(100)).is_err());
+            assert!(scoped.transfer_owner_as_admin("/inside", Some(2000), None).is_err());
+            assert!(scoped.set_mtime("/inside", 123).is_err());
+            assert!(scoped.remove_entry("/inside").is_err());
+            assert!(scoped.rename_file("/inside", "/new", 0).is_err());
+            assert!(scoped.rename_replace_file("/inside", "/new", 0).is_err());
+            assert!(scoped.rename_directory("/sub", "/newdir", 0).is_err());
+            assert!(scoped.change_group("/inside", 100).is_err());
+            assert_eq!(scoped.load_executable("/inside").unwrap(), b"inside");
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap(), before);
+        assert!(fs.confined_read_only(user, user, "/").is_err());
+    }
+
+    #[test]
+    fn v12_directory_anchor_survives_rename_and_delegation_checks_owner() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 100, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/anchor", b"", 0, 0o755, true).unwrap();
+            view.create("/anchor/inside", b"x", 0, 0o600, false).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let parent = DescriptorOwner { process: 11, epoch: 1, namespace: 0 };
+        let child = DescriptorOwner { process: 12, epoch: 2, namespace: 0 };
+        let foreign = DescriptorOwner { namespace: 1, ..child };
+        let id = fs.open_descriptor(parent, user, "/anchor", FileAccess::Directory).unwrap();
+        let ino = fs.descriptor(parent, id, user).unwrap().metadata().unwrap().0;
+        assert!(fs.delegate_descriptor(parent, id, user, foreign, user).is_err());
+        assert!(fs.delegate_descriptor(parent, id, user, child, other).is_err());
+        assert!(fs.delegate_descriptor(parent, id, user, DescriptorOwner { epoch: 1, ..child }, user).is_err());
+        let delegated = fs.delegate_descriptor(parent, id, user, child, user).unwrap();
+        assert!(fs.descriptor(parent, delegated, user).is_err());
+        assert!(fs.descriptor(child, id, user).is_err());
+        {
+            let mut view = fs.authorized(user, 0o022);
+            view.rename_directory("/anchor", "/moved", 1).unwrap();
+            view.create("/anchor", b"", 1, 0o755, true).unwrap();
+            assert_eq!(view.directory_path_for_inode(ino, "/anchor").unwrap(), "/moved");
+        }
+        fs.close_descriptor(parent, id, user).unwrap();
+        assert_eq!(fs.descriptor(child, delegated, user).unwrap().directory_page(0, 1).unwrap()[0].0, "inside");
+        fs.authorized(user, 0o022).chmod("/moved", 0o000).unwrap();
+        assert!(fs.descriptor(child, delegated, user).unwrap().directory_page(0, 1).is_err());
+        fs.close_descriptor(child, delegated, user).unwrap();
+    }
+
+    #[test]
+    fn v12_directory_descriptors_page_and_revalidate_permissions() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/dir", b"", 0, 0o755, true).unwrap();
+            for i in 0..70 {
+                view.create(&alloc::format!("/dir/f{i}"), b"", 0, 0o600, false).unwrap();
+            }
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let foreign = DescriptorOwner { process: 8, ..owner };
+        let fd = fs.open_descriptor(owner, user, "/dir", FileAccess::Directory).unwrap();
+        assert!(fs.open_descriptor(owner, user, "/dir/f0", FileAccess::Directory).is_err());
+        assert!(fs.descriptor(foreign, fd, user).is_err());
+        assert!(fs.descriptor(owner, fd, other).is_err());
+        assert!(fs.duplicate_descriptor(owner, fd, user, FileAccess::Read).is_err());
+        {
+            let mut d = fs.descriptor(owner, fd, user).unwrap();
+            let mut page = [0; 8];
+            assert!(d.read_at(0, &mut page).is_err());
+            assert!(d.append(b"x", 0).is_err());
+            assert!(d.directory_page(0, 65).is_err());
+            let mut names = d.directory_page(0, 64).unwrap();
+            assert_eq!(names.len(), 64);
+            names.extend(d.directory_page(64, 64).unwrap());
+            assert_eq!(names.len(), 70);
+            names.sort_by(|a,b| a.0.cmp(&b.0));
+            names.dedup_by(|a,b| a.0 == b.0);
+            assert_eq!(names.len(), 70);
+            assert!(names.iter().all(|(_,_,kind)| *kind == FT_FILE));
+            assert!(d.directory_page(70, 64).unwrap().is_empty());
+        }
+        let empty = fs.open_descriptor(owner, user, "/empty", FileAccess::Directory).unwrap();
+        fs.authorized(user, 0o022).remove_directory("/empty").unwrap();
+        assert!(fs.descriptor(owner, empty, user).unwrap().directory_page(0, 1).is_err());
+        fs.authorized(user, 0o022).chmod("/dir", 0o000).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().directory_page(0, 1), Err(AuthorizationError::Denied));
+        fs.close_descriptor(owner, fd, user).unwrap();
+        fs.close_descriptor(owner, empty, user).unwrap();
+    }
+
+    #[test]
     fn v12_persistent_descriptors_deny_foreign_owners_and_stale_handles() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image();
@@ -1464,6 +2433,10 @@ mod tests {
         }
         assert!(matches!(fs.descriptor(owner, fd, other_id), Err(AuthorizationError::Denied)));
         assert_eq!(fs.duplicate_descriptor(owner, fd, identity, FileAccess::Execute), Err(AuthorizationError::Denied));
+        let exec_fd = fs.delegate_descriptor(owner, fd, identity, reused, identity).unwrap();
+        assert!(fs.descriptor(owner, exec_fd, identity).is_err());
+        assert!(fs.descriptor(reused, fd, identity).is_err());
+        fs.close_descriptor(reused, exec_fd, identity).unwrap();
         let read = fs.duplicate_descriptor(owner, fd, identity, FileAccess::Read).unwrap();
         assert_eq!(fs.descriptor(owner, read, identity).unwrap().append(b"x", 0), Err(AuthorizationError::Denied));
         let mut buf = [0; 16];

@@ -276,11 +276,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::fatlog::flush_checkpoint();
     task::init();
 
-    #[cfg(feature = "v12-test-root")]
+    #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
     if task::v12_io::root_test() {
-        // This fixture proves real ring-3 execution on the primary v12
-        // image without a legacy root. Production init is not enabled.
-        match task::spawn("/bin/init", "v12-root", 0) {
+        // The candidate boots the actual init entry point, but remains
+        // unprivileged until V3 defines and validates service capability
+        // admission. No installed GPT/live or OTA route is enabled here.
+        let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
+            else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
+            else if task::v12_io::root_candidate() { "" }
+            else if task::v12_io::root_write_test() { "v12-root-write" }
+            else { "v12-root" };
+        match task::spawn("/bin/init", arg, 0) {
             Ok(pid) => {
                 println!("V12_ROOT_TEST_INIT_STARTED {pid}");
                 task::schedule();

@@ -239,6 +239,11 @@ pub fn read(id: u32, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
         return Err(-soso_abi::EINVAL);
     }
     let id = RawId::from_u32(id).ok_or(-soso_abi::EINVAL)?;
+    // Raw reads would bypass v12 DAC, including private file contents.
+    // Offline rescue is a separate boot, with no mounted v12 root.
+    if crate::task::v12_io::root_test() && matches!(id, RawId::Nvme0 | RawId::Virtio0) {
+        return Err(-soso_abi::EACCES);
+    }
     for (i, part) in buf.chunks_mut(MAX_XFER).enumerate() {
         read_range(id, lba + (i * MAX_XFER / SECTOR) as u64, part)?;
     }
