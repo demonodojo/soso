@@ -7767,10 +7767,19 @@ pub fn run_sosofs_v12_crash() {
     let boot = super::build_image_with_extra_features(
         &super::drivers::profile_from_env_or_args(), false, &["v12-test-crash"]);
     let identity = Identity { uid: 0, gid: 0, groups: &[] };
-    for (backend, cpus) in [("virtio", "2"), ("nvme", "4")] {
+    // Optional sharding for CI: four independent jobs, all operations
+    // covered by default when called directly.
+    let shard = std::env::var("SOSO_V12_CRASH_SHARD").ok().map(|s| {
+        let n: usize = s.parse().expect("numeric crash shard");
+        assert!(n < 4);
+        n
+    });
+    for op in 0..14usize {
+      if shard.is_some_and(|s| op % 4 != s) { continue; }
+      for (backend, cpus) in [("virtio", "2"), ("nvme", "4")] {
         for slot in 0..2u64 {
             let trial = |cut: u64| -> Vec<(String, u64)> {
-                let name = format!("{backend}-{slot}-{cut}");
+                let name = format!("{op:02}-{backend}-{slot}-{cut}");
                 let image = dir.join(format!("{name}.img"));
                 let serial = dir.join(format!("{name}.log"));
                 std::fs::copy(&template, &image).unwrap();
@@ -7778,9 +7787,17 @@ pub fn run_sosofs_v12_crash() {
                 {
                     let mut view = fs.authorized(identity, 0o077);
                     view.create("/.v12-cut", format!("{cut:020}").as_bytes(), 0, 0o600, false).unwrap();
+                    view.create("/.v12-op", format!("{op:02}").as_bytes(), 0, 0o600, false).unwrap();
                     view.create("/cut-source", b"new", 0, 0o600, false).unwrap();
                     view.create("/cut-dest", b"old", 0, 0o600, false).unwrap();
                     view.link_file("/cut-dest", "/cut-saved").unwrap();
+                    view.create("/cut-dir", b"", 0, 0o700, true).unwrap();
+                    view.create("/cut-dir/child", b"child", 0, 0o600, false).unwrap();
+                    view.create("/cut-empty", b"", 0, 0o700, true).unwrap();
+                }
+                if op == 8 {
+                    let ino = fs.fs().resolve("/cut-source").unwrap();
+                    fs.set_permissions(ino, sosofs::layout::InodePermissions { uid: 0, gid: 100, mode: 0o600 }).unwrap();
                 }
                 if (fs.fs().generation() + 1) % 2 != slot {
                     fs.authorized(identity, 0o077).create("/parity", b"", 0, 0o600, false).unwrap();
@@ -7819,12 +7836,42 @@ pub fn run_sosofs_v12_crash() {
                 let mut fs = OfflineV12::open(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
                 let mut view = fs.authorized(identity, 0o077);
                 assert_eq!(view.read("/cut-saved").unwrap(), b"old", "{name}");
-                if report.generation == before {
-                    assert_eq!(view.read("/cut-source").unwrap(), b"new", "{name}");
-                    assert_eq!(view.read("/cut-dest").unwrap(), b"old", "{name}");
-                } else {
-                    assert!(view.read("/cut-source").is_err(), "{name}");
-                    assert_eq!(view.read("/cut-dest").unwrap(), b"new", "{name}");
+                let committed = report.generation == before + 1;
+                if op != 0 { assert_eq!(view.read("/cut-dest").unwrap(), b"old", "{name}"); }
+                match op {
+                    0 => {
+                        assert_eq!(view.read("/cut-source").ok(), (!committed).then(|| b"new".to_vec()));
+                        assert_eq!(view.read("/cut-dest").unwrap(), if committed { b"new" } else { b"old" });
+                    }
+                    1 => assert_eq!(view.read("/cut-new").ok(), committed.then(Vec::new)),
+                    2 => assert_eq!(view.read("/cut-source").is_err(), committed),
+                    3 => assert_eq!(view.list("/cut-newdir").is_ok(), committed),
+                    4 => assert_eq!(view.list("/cut-empty").is_err(), committed),
+                    5 => assert_eq!(view.readlink("/cut-sym").ok(), committed.then(|| String::from("/cut-source"))),
+                    6 => {
+                        assert_eq!(view.read("/cut-hard").ok(), committed.then(|| b"new".to_vec()));
+                        if committed {
+                            let a = view.path_metadata("/cut-source",true).unwrap().0;
+                            let b = view.path_metadata("/cut-hard",true).unwrap().0;
+                            assert_eq!(a,b);
+                        }
+                    }
+                    7 => assert_eq!(view.path_metadata("/cut-source",true).unwrap().2.mode, if committed {0o640} else {0o600}),
+                    8 => assert_eq!(view.path_metadata("/cut-source",true).unwrap().2.gid, if committed {0} else {100}),
+                    9 => assert_eq!(view.read("/cut-source").unwrap(), if committed {b"nXw"} else {b"new"}),
+                    10 => {
+                        let bytes = view.read("/cut-source").unwrap();
+                        assert_eq!(&bytes[..3], b"new");
+                        assert_eq!(bytes.len(), if committed {5000} else {3});
+                        assert!(bytes[3..].iter().all(|&b| b==0));
+                    }
+                    11 => {
+                        assert_eq!(view.read("/cut-dir/child").ok(), (!committed).then(|| b"child".to_vec()));
+                        assert_eq!(view.read("/cut-empty/child").ok(), committed.then(|| b"child".to_vec()));
+                    }
+                    12 => assert_eq!(view.read("/cut-source").unwrap(), if committed {&b"n"[..]} else {&b"new"[..]}),
+                    13 => assert_eq!(view.read("/cut-source").unwrap(), if committed {&b"newappend"[..]} else {&b"new"[..]}),
+                    _ => unreachable!(),
                 }
                 if cut == u64::MAX { assert_eq!(report.generation, before + 1, "{name}"); }
                 drop(view);
@@ -7842,6 +7889,7 @@ pub fn run_sosofs_v12_crash() {
                 assert_eq!(trace, baseline[..=cut], "{backend} slot {slot} cut {cut}");
             }
         }
+    }
     }
     assert_eq!(std::fs::read(&template).unwrap(), unchanged, "original fixture changed");
 }
