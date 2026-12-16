@@ -63,6 +63,11 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 if !(1..=escalado::MAX_REPLICAS).contains(&n) { return Err("--index fuera de rango".into()); }
                 replica_exec = Some(n);
             }
+            a if a.starts_with("--index=") && replica_exec.is_none() => {
+                let n = a["--index=".len()..].parse::<u32>().map_err(|_| "--index no válido")?;
+                if !(1..=escalado::MAX_REPLICAS).contains(&n) { return Err("--index fuera de rango".into()); }
+                replica_exec = Some(n);
+            }
             "--env-file" => archivos_env.push(it.next().ok_or("falta la ruta de --env-file")?),
             a if a.starts_with("--env-file=") => archivos_env.push(&a["--env-file=".len()..]),
             "--profile" => perfiles_cli.push(it.next().ok_or("falta el nombre de --profile")?),
