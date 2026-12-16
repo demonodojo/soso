@@ -6,7 +6,7 @@ use core_::compose::{Proyecto, Servicio};
 use supervisor::{cancelar, estado_salud, guardar_deseo};
 use core_::compose::restart::Deseo;
 
-const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] ORDEN
+const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] [--env-file ARCHIVO ...] ORDEN
   config [-q|--services|--volumes|--images]
                          valida o lista recursos de la configuración
   build [servicio ...]   construye las imágenes que falten
@@ -24,6 +24,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
 pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut archivos = Vec::new();
     let mut perfiles_cli = Vec::new();
+    let mut archivos_env = Vec::new();
     let mut nombre = None;
     let mut posicion = Vec::new();
     let mut detach = false;
@@ -43,16 +44,22 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 println!("{AYUDA}");
                 return Ok(0);
             }
-            "-f" | "--follow" if posicion.first() == Some(&"logs") && !follow => follow = true,
+            "-f" | "--follow" if posicion.first() == Some(&"logs") => {
+                if follow { return Err("logs -f repetido".into()); }
+                follow = true;
+            }
             "-f" | "--file" => {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
             a if a.starts_with("--file=") => archivos.push(&a["--file=".len()..]),
+            "--env-file" => archivos_env.push(it.next().ok_or("falta la ruta de --env-file")?),
+            a if a.starts_with("--env-file=") => archivos_env.push(&a["--env-file=".len()..]),
             "--profile" => perfiles_cli.push(it.next().ok_or("falta el nombre de --profile")?),
             a if a.starts_with("--profile=") => perfiles_cli.push(&a["--profile=".len()..]),
             "-p" | "--project-name" if nombre.is_none() => {
                 nombre = Some(it.next().ok_or("falta el nombre de -p")?)
             }
+            a if a.starts_with("--project-name=") && nombre.is_none() => nombre = Some(&a["--project-name=".len()..]),
             "-d" | "--detach" if !detach => detach = true,
             a @ ("-q" | "--quiet" | "--services" | "--volumes" | "--images") if consulta_config.is_none() => {
                 consulta_config = Some(a);
@@ -109,13 +116,36 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         documentos.push(texto);
     }
     let textos: Vec<&str> = documentos.iter().map(String::as_str).collect();
-    let dotenv_ruta = format!("{dir}/.env");
-    let dotenv = if existe(&dotenv_ruta) {
-        leer(&dotenv_ruta).ok_or_else(|| format!("no se pudo leer {dotenv_ruta}"))?
+    // Explicit --env-file paths are relative to the invocation directory,
+    // not to the first Compose file. Keep their absolute paths for supervision.
+    let mut dotenv_rutas = Vec::new();
+    for archivo in archivos_env {
+        if archivo.is_empty() || archivo == "-" {
+            return Err("--env-file requiere un archivo; stdin no soportado".into());
+        }
+        let ruta = ruta_absoluta(archivo)?;
+        if ruta.contains(['\n', '\r', '\0', '\t']) {
+            return Err("ruta --env-file no válida".into());
+        }
+        dotenv_rutas.push(ruta);
+    }
+    let mut dotenv = String::new();
+    if dotenv_rutas.is_empty() {
+        if let Some(texto) = leer_env_file(dir, ".env")? {
+            dotenv = texto;
+        }
     } else {
-        Vec::new()
-    };
-    let dotenv = core::str::from_utf8(&dotenv).map_err(|_| ".env debe ser UTF-8")?;
+        for ruta in &dotenv_rutas {
+            let texto = leer_env_file(dir, ruta)?
+                .ok_or_else(|| format!("--env-file: no existe {ruta}"))?;
+            if dotenv.len().saturating_add(texto.len()).saturating_add(1) > 1024 * 1024 {
+                return Err("archivos --env-file superan 1 MiB en total".into());
+            }
+            dotenv.push_str(&texto);
+            dotenv.push('\n');
+        }
+    }
+    let dotenv = dotenv.as_str();
     let mut entorno = alloc::vec![0u8; 1024];
     let mut n = sys::getenv("", &mut entorno);
     if n > entorno.len() as i64 {
@@ -147,6 +177,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let app = Aplicacion {
         proyecto: &p,
         rutas: &rutas,
+        dotenv_rutas: &dotenv_rutas,
         identidad: &identidad,
         entorno,
         perfiles: &perfiles,
@@ -230,6 +261,7 @@ fn buscar_compose() -> Result<String, String> {
 struct Aplicacion<'a> {
     proyecto: &'a Proyecto,
     rutas: &'a [String],
+    dotenv_rutas: &'a [String],
     identidad: &'a str,
     entorno: &'a str,
     perfiles: &'a [&'a str],
