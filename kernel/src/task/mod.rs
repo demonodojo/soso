@@ -1252,7 +1252,7 @@ pub(crate) fn current_file_authority() -> Result<(sosofs::permissions::Descripto
     let epoch = p.space.as_ref().ok_or(-soso_abi::ESRCH)?.id();
     if p.pid == 0 || epoch == 0 { return Err(-soso_abi::ESRCH); }
     Ok((sosofs::permissions::DescriptorOwner {
-        process: p.pid, epoch, namespace: p.contenedor,
+        process: p.fds.id(), epoch, namespace: p.contenedor,
     }, p.credentials))
 }
 
@@ -3962,7 +3962,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     }
     // Existing native regular-file dup copies offsets, so do not claim
     // Linux open-description sharing for those descriptors yet.
-    if p.fds.iter().flatten().any(|f|!matches!(f,Fd::Tty|Fd::Log|Fd::PipeRead(_)|Fd::PipeWrite(_)|Fd::Virtual{..})){
+    if p.fds.iter().flatten().any(|f|!matches!(f,Fd::Tty|Fd::Log|Fd::PipeRead(_)|Fd::PipeWrite(_)|Fd::Virtual{..}|Fd::V12Read{..})){
         return Err(-abi::ENOSYS)
     }
     if !container_task_room(&procs,p.contenedor){return Err(-abi::EAGAIN)}
@@ -3972,7 +3972,34 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     if space.paginas()>available{return Err(-abi::ENOMEM)}
     let pid=allocate_pid()?;
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
-    let fds=TablaFds::nueva(p.fds.iter().map(|f|f.as_ref().map(syscall::clone_fd)).collect());
+    // Reserve a new table identity before issuing any delegated lease.
+    // First admit every distinct v12 open description, then clone legacy
+    // pipe references. On error all newly issued leases are dropped.
+    let mut fds=TablaFds::nueva(core::iter::repeat_with(|| None).take(p.fds.len()).collect());
+    let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
+        epoch: parent_space.id(), namespace: p.contenedor };
+    let target = sosofs::permissions::DescriptorOwner { process: fds.id(),
+        epoch: space.id(), namespace: p.contenedor };
+    let credentials = p.credentials.child();
+    let mut delegated: alloc::collections::BTreeMap<usize, alloc::sync::Arc<v12_io::ReadLease>> = alloc::collections::BTreeMap::new();
+    for (i, slot) in p.fds.iter().enumerate() {
+        if let Some(Fd::V12Read { lease, pos }) = slot {
+            let key = alloc::sync::Arc::as_ptr(lease) as usize;
+            let child_lease = if let Some(existing) = delegated.get(&key) {
+                alloc::sync::Arc::clone(existing)
+            } else {
+                let child = lease.delegate(owner, p.credentials, target, credentials)?;
+                delegated.insert(key, child.clone());
+                child
+            };
+            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone() });
+        }
+    }
+    for (i, slot) in p.fds.iter().enumerate() {
+        if !matches!(slot, Some(Fd::V12Read { .. })) {
+            fds[i] = slot.as_ref().map(syscall::clone_fd);
+        }
+    }
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
     unsafe{crate::arch::fpu::save(&mut fpu)};
     let child=Process{
