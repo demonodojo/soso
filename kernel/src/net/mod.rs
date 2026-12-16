@@ -262,7 +262,8 @@ fn indice_alias_compose(nombre: &str, proyecto: &str, servicio: &str) -> Option<
 
 fn replicas_mismo_servicio(red: &RedContenedor, nombre: &str, propio: bool, servicio: &str, redes: &[String]) -> bool {
     if !propio || !red.propio || servicio != red.servicio || redes.is_empty()
-        || redes.len() != red.redes.len() || !redes.iter().all(|r| red.redes.contains(r)) {
+        || redes.len() != red.redes.len() || !redes.iter().all(|r| red.redes.contains(r))
+        || !red.redes.iter().all(|r| redes.contains(r)) {
         return false;
     }
     let Some((proyecto, _)) = redes[0].split_once(':') else { return false; };
