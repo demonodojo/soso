@@ -1997,7 +1997,9 @@ pub fn spawn_console_io_cwd(
     // grants no bypass). Normal production boot credentials are unchanged.
     let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
     let credentials_padre = if root_bootstrap {
-        Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?
+        if cfg!(feature="v12-test-namespace") {
+            Credentials::boot().revoke(!(1u64<<Capability::ContainerAdmin as u8))
+        } else {Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?}
     } else { credentials_padre };
     // Defense in depth for callers other than SYS_SPAWN_IO.
     if contenedor_padre != 0 && raiz_pedida.is_some() && entrar.is_none() {
@@ -2022,10 +2024,11 @@ pub fn spawn_console_io_cwd(
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
         Some(pedida) if v12_io::root_test() => {
+            let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
             if contenedor_padre!=0 || !pedida.starts_with('/') || !capas.is_empty() || !montajes.is_empty()
                 || disco_tope_bytes!=0 {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
-            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,false)?;
+            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only)?;
             if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
             v12_scope=Some(scope);
             canonical
