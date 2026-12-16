@@ -11,6 +11,8 @@ default = ["drv-all"]
 v12-test-write = ["drv-virtio-blk"]
 # Read-only root bootstrap fixture; never a production root mount.
 v12-test-root = ["drv-virtio-blk", "drv-nvme"]
+# Disposable primary VirtIO fixture only; never enable in release profiles.
+v12-test-root-write = ["v12-test-root"]
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam
