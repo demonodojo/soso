@@ -1745,6 +1745,32 @@ mod tests {
     }
 
     #[test]
+    fn v12_canonical_directory_paths_check_search_before_dot_components() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        let mut view = editor.authorized(user, 0o022);
+        view.create("/dir", b"", 0, 0o755, true).unwrap();
+        view.create("/dir/sub", b"", 0, 0o711, true).unwrap();
+        view.create("/secret", b"", 0, 0o700, true).unwrap();
+        view.symlink("/shortcut", "/dir/sub", 0).unwrap();
+        assert_eq!(view.directory_path("/shortcut/..").unwrap(), "/dir");
+        assert_eq!(view.directory_path("/dir//sub/./").unwrap(), "/dir/sub");
+        assert_eq!(view.directory_path("/dir/sub/../..").unwrap(), "/");
+        assert_eq!(view.directory_path("/dir/../.."), Err(AuthorizationError::InvalidPath));
+        assert!(view.directory_path("/original/").is_err());
+        drop(view);
+        let mut view = editor.authorized(other, 0o022);
+        assert_eq!(view.directory_path("/dir/sub").unwrap(), "/dir/sub");
+        assert_eq!(view.directory_path("/secret/.."), Err(AuthorizationError::Denied));
+    }
+
+    #[test]
     fn v12_directory_descriptors_page_and_revalidate_permissions() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image_with_blocks(512);
