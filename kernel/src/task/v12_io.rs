@@ -325,6 +325,23 @@ impl ReadLease {
         { let _ = (credentials, len, mtime); Err(-abi::ENOSYS) }
     }
 
+    /// The kernel invokes this only while building a child FD table under
+    /// PROCS. Source and target are derived from live task state.
+    pub(crate) fn delegate(&self, owner: DescriptorOwner, credentials: Credentials,
+        target: DescriptorOwner, target_credentials: Credentials) -> Result<Arc<Self>, i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let id = fs.delegate_descriptor(owner, self.id, credentials.filesystem_identity(),
+                target, target_credentials.filesystem_identity()).map_err(errno)?;
+            Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
+                mode: self.mode, directory_path: self.directory_path.clone() }))
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
+    }
     pub(crate) fn sync(&self, owner: DescriptorOwner, credentials: Credentials) -> Result<(), i64> {
         if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
         #[cfg(feature = "drv-virtio-blk")]
@@ -422,17 +439,15 @@ impl ReadLease {
         let identity = credentials.filesystem_identity();
         let (anchor, _, _) = fs.descriptor(owner, self.id, identity)
             .map_err(errno)?.metadata().map_err(errno)?;
-        let (current, _, _) = fs.authorized(identity, 0o077)
-            .path_metadata(base, true).map_err(errno)?;
-        if anchor != current { return Err(-abi::ENOENT); }
+        let base = fs.authorized(identity, 0o077)
+            .directory_path_for_inode(anchor, base).map_err(errno)?;
         let path = alloc::format!("{}/{}", base.trim_end_matches('/'), relative);
         if path.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
         Ok(path)
     }
 
-    /// Open a relative path from a directory lease, with no path rebind:
-    /// the saved canonical spelling must still resolve to the original
-    /// directory inode. A renamed or removed anchor fails closed.
+    /// Open relative to the original inode, even after rename.
+    /// A removed anchor or one outside the permitted tree fails closed.
     pub(crate) fn open_relative(&self, owner: DescriptorOwner, credentials: Credentials,
         relative: &str, directory_only: bool) -> Result<Arc<ReadLease>, i64> {
         if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
