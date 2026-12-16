@@ -169,9 +169,35 @@ impl BootRecord {
 
     /// Divide los 4 KiB del fichero en ranuras y elige la buena.
     pub fn pick(fichero: &[u8]) -> Result<Self, BootRecError> {
-        let slots: Vec<&[u8]> = fichero.chunks(SLOT_SIZE).take(SLOTS).collect();
-        let (_, f) = record::pick(BOOTREC_MAGIC, BOOTREC_FORMATO, &slots)?;
-        Self::from_framed(&f)
+        if fichero.len() != BOOTREC_SIZE {
+            return Err(RecordError::CampoInvalido("tamaño").into());
+        }
+        let slots: Vec<&[u8]> = fichero.chunks_exact(SLOT_SIZE).collect();
+        // Inspect CRC-valid future records too: never silently fall back to
+        // an older format after a newer writer has published a decision.
+        let (_, f) = record::pick(BOOTREC_MAGIC, u16::MAX, &slots)?;
+        if f.formato > BOOTREC_FORMATO {
+            return Err(RecordError::FormatoDesconocido(f.formato).into());
+        }
+        let selected = Self::from_framed(&f)?;
+        for raw in slots {
+            if let Ok(other) = record::parse(BOOTREC_MAGIC, u16::MAX, raw) {
+                if other.seq == f.seq && other != f {
+                    return Err(RecordError::CampoInvalido("seq").into());
+                }
+                if other.formato > BOOTREC_FORMATO {
+                    return Err(RecordError::FormatoDesconocido(other.formato).into());
+                }
+                let previous = Self::from_framed(&other)?;
+                if let Some(floor) = previous.version_minima.as_deref() {
+                    if !selected.version_minima.as_deref()
+                        .is_some_and(|current| crate::semver::meets_floor(current, floor)) {
+                        return Err(BootRecError::SueloInvalido);
+                    }
+                }
+            }
+        }
+        Ok(selected)
     }
 
     fn from_framed(f: &Framed) -> Result<Self, BootRecError> {
@@ -179,7 +205,8 @@ impl BootRecord {
         let version_minima = match f.campo("version_minima") {
             Some(v) if f.formato >= 3 && crate::semver::parse_floor(v).is_some() => Some(v.into()),
             Some(_) => return Err(BootRecError::SueloInvalido),
-            None => None,
+            None if f.formato < 3 => None,
+            None => return Err(BootRecError::SueloInvalido),
         };
         Ok(Self {
             version_minima,
