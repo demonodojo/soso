@@ -138,6 +138,7 @@ pub struct ReadLease {
     credentials: Credentials,
     id: u64,
     mode: FileAccess,
+    directory_path: Option<alloc::string::String>,
 }
 impl ReadLease {
     pub(crate) fn read(&self, owner: DescriptorOwner, credentials: Credentials,
@@ -309,7 +310,7 @@ pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: 
         if failed() { return Err(-abi::EIO); }
         let id = fs.create_exclusive_descriptor(owner, credentials.filesystem_identity(),
             path, 0o666, 0o077, crate::time::wall_secs()).map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write }))
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write, directory_path: None }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
@@ -336,12 +337,54 @@ pub(crate) fn open(path: &str, flags: u64) -> Result<Arc<ReadLease>, i64> {
             else if flags == DIRECTORY_OPEN { return Err(-abi::ENOTDIR); }
             else { mode }
         } else { mode };
-        let id = fs.open_descriptor(owner, credentials.filesystem_identity(), path, mode).map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode }))
+        open_locked(&mut fs, path, owner, credentials, mode)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+    { let _ = (path, credentials, mode); Err(-abi::ENOSYS) }
 }
+
+#[cfg(feature = "drv-virtio-blk")]
+fn open_locked(fs: &mut Volume, path: &str, owner: DescriptorOwner, credentials: Credentials,
+    mode: FileAccess) -> Result<Arc<ReadLease>, i64> {
+    let identity = credentials.filesystem_identity();
+    let directory_path = if mode == FileAccess::Directory {
+        Some(fs.authorized(identity, 0o077).directory_path(path).map_err(errno)?)
+    } else { None };
+    let id = fs.open_descriptor(owner, identity, path, mode).map_err(errno)?;
+    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path }))
+}
+
+impl ReadLease {
+    /// Open a relative path from a directory lease, with no path rebind:
+    /// the saved canonical spelling must still resolve to the original
+    /// directory inode. A renamed or removed anchor fails closed.
+    pub(crate) fn open_relative(&self, owner: DescriptorOwner, credentials: Credentials,
+        relative: &str, directory_only: bool) -> Result<Arc<ReadLease>, i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if relative.is_empty() || relative.starts_with('/') || relative.len() > 4096 { return Err(-abi::EINVAL); }
+        let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let identity = credentials.filesystem_identity();
+            let (anchor, _, _) = fs.descriptor(owner, self.id, identity)
+                .map_err(errno)?.metadata().map_err(errno)?;
+            let (current, _, _) = fs.authorized(identity, 0o077).path_metadata(base, true).map_err(errno)?;
+            if anchor != current { return Err(-abi::ENOENT); }
+            let path = alloc::format!("{}/{}", base.trim_end_matches('/'), relative);
+            let (_, st, _) = fs.authorized(identity, 0o077).path_metadata(&path, true).map_err(errno)?;
+            let mode = if st.file_type == sosofs::layout::FT_DIR { FileAccess::Directory }
+                else if directory_only { return Err(-abi::ENOTDIR); }
+                else { FileAccess::Read };
+            open_locked(&mut fs, &path, owner, credentials, mode)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, base, directory_only); Err(-abi::ENOSYS) }
+    }
+}
+
+
 
 /// Eager executable/DSO snapshot; caller supplies only kernel-derived
 /// credentials, after enforcing the host-only execution boundary.
