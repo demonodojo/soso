@@ -349,6 +349,8 @@ pub struct Process {
     ///
     /// Es la ruta **virtual**: dentro de un contenedor, relativa a `raiz`.
     pub cwd: String,
+    /// Stable v12 directory inode. The string above is only a path hint.
+    pub cwd_v12: Option<u64>,
     /// Raíz del proceso (socker, `docs/PLAN-CONTENEDORES.md`): ruta real,
     /// normalizada y sin `/` final. Vacía = la raíz del sistema (no reserva).
     /// Toda ruta de usuario pasa por `path::abs_path_raiz`, que la antepone.
@@ -1945,7 +1947,7 @@ pub fn spawn_console_io_cwd(
     let contexto = entrar.map_or(parent, |(semilla, _)| semilla);
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
-    let (inherited, cwd_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
+    let (inherited, cwd_padre, cwd_v12_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
         let procs = PROCS.lock();
         let origen = procs.iter().find(|p| p.pid == contexto);
         if entrar.is_some() && !origen.is_some_and(|p| {
@@ -1960,6 +1962,7 @@ pub fn spawn_console_io_cwd(
                 (
                     env,
                     p.cwd.clone(),
+                    p.cwd_v12,
                     p.raiz.clone(),
                     p.capas.clone(),
                     p.montajes.clone(),
@@ -1977,10 +1980,11 @@ pub fn spawn_console_io_cwd(
                     p.credentials,
                 )
             })
-            .unwrap_or_else(|| (String::new(), String::from("/"), String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None, if parent == 0 { Credentials::boot() } else { Credentials::boot().confined() }))
+            .unwrap_or_else(|| (String::new(), String::from("/"), None, String::new(), Vec::new(), Vec::new(), 0, 0, 0, 0, 0, [0; 4], String::new(), false, Vec::new(), Vec::new(), None, if parent == 0 { Credentials::boot() } else { Credentials::boot().confined() }))
     };
     // The test bootstrap is deliberately unprivileged (UID zero alone
     // grants no bypass). Normal production boot credentials are unchanged.
+    if cwd_v12_padre.is_some() && !path.starts_with('/') { return Err(-abi::ENOSYS); }
     let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
     let credentials_padre = if root_bootstrap {
         Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?
@@ -2108,6 +2112,7 @@ pub fn spawn_console_io_cwd(
             abs
         }
     };
+    let cwd_v12 = if nueva_raiz || cwd_pedido.is_some() { None } else { cwd_v12_padre };
     let (parent_pgid, parent_sid, parent_console) = {
         let procs = PROCS.lock();
         procs
@@ -2337,6 +2342,7 @@ pub fn spawn_console_io_cwd(
         fds,
         console,
         cwd,
+        cwd_v12,
         raiz,
         capas,
         montajes,
@@ -2434,12 +2440,13 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     if parent == 0 {
         return Err(-abi::EINVAL);
     }
-    let (space, console, cwd, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
+    let (space, console, cwd, cwd_v12, raiz, capas, montajes, contenedor, pid_vista, mem_tope, cpu, disco_tope, ip_cont, nombre_cont, red_padre, publicados_padre, publicados_udp_padre, vida_red, presupuesto, name, pgid, sid, env, tls_base, fds, senales, credentials) = with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?.clone();
         Ok::<_, i64>((
             space,
             p.console,
             p.cwd.clone(),
+            p.cwd_v12,
             p.raiz.clone(),
             p.capas.clone(),
             p.montajes.clone(),
@@ -2509,6 +2516,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
             fds,
             console,
             cwd,
+            cwd_v12,
             raiz,
             capas,
             montajes,
@@ -3863,7 +3871,7 @@ pub fn dump_user_stack_n(rsp: u64, n: usize) {
 
 // Atomic single-threaded Linux exec. Prepare a complete new image before
 // changing the current process. Keep identity, fds, namespace and quotas.
-pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)->Result<u64,i64>{
+pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,request:Option<v12_io::PathRequest<'_>>)->Result<u64,i64>{
     use soso_abi as abi;
     let (raiz,capas,montajes,limit,old_id,credentials,namespace)=with_current(|p|{
         if p.is_thread{return Err(-abi::EBUSY)}
@@ -3873,12 +3881,12 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String)-
     if PROCS.lock().iter().filter(|p|p.space.as_ref().is_some_and(|s|s.id()==old_id)).count()!=1{
         return Err(-abi::EBUSY)
     }
-    let v12 = v12_io::mounted() && v12_io::path(real).is_some();
+    let v12 = request.is_some();
     let data = if v12 {
         if namespace != 0 || !raiz.is_empty() || !capas.is_empty() || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
-        let bytes = v12_io::load_executable(v12_io::path(real).ok_or(-abi::EINVAL)?, credentials)?;
+        let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials)?;
         if elf::has_interp(&bytes) { return Err(-abi::ENOSYS); }
         bytes
     } else {
@@ -4005,7 +4013,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let child=Process{
         credentials:p.credentials.child(),
         pid,parent:me,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space),fds,
-        console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
+        console:p.console,cwd:p.cwd.clone(),cwd_v12:p.cwd_v12,raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
         mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
         ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
@@ -4055,7 +4063,7 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
     let child=Process{
         credentials:p.credentials,
         pid:tid,parent:leader.pid,name:p.name.clone(),state:State::Runnable,ctx,space:Some(space.clone()),
-        fds:p.fds.compartir(),console:p.console,cwd:p.cwd.clone(),raiz:p.raiz.clone(),
+        fds:p.fds.compartir(),console:p.console,cwd:p.cwd.clone(),cwd_v12:p.cwd_v12,raiz:p.raiz.clone(),
         capas:p.capas.clone(),montajes:p.montajes.clone(),contenedor:p.contenedor,pid_vista:vista,
         mem_tope_paginas:p.mem_tope_paginas,cpu_pct:p.cpu_pct,disco_tope_bytes:p.disco_tope_bytes,
         ip_contenedor:p.ip_contenedor,nombre_contenedor:p.nombre_contenedor.clone(),
