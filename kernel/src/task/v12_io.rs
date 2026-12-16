@@ -628,6 +628,7 @@ pub(crate) enum PathMutation<'a> {
     Unlink(&'a str),
     Rmdir(&'a str),
     Chmod(&'a str, u16),
+    Utime(&'a str, u64),
     Chown(&'a str, Option<u32>, Option<u32>),
     ChownAdmin(&'a str, Option<u32>, Option<u32>),
     Rename(&'a str, &'a str),
@@ -699,6 +700,7 @@ fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: Path
             PathMutation::Unlink(path) => view.unlink_file(path),
             PathMutation::Rmdir(path) => view.remove_directory(path),
             PathMutation::Chmod(path, mode) => view.chmod(path, mode),
+            PathMutation::Utime(path, mtime) => view.set_mtime(path, mtime),
             PathMutation::Chown(path, uid, gid) => view.change_owner(path, uid, gid),
             PathMutation::ChownAdmin(path, uid, gid) => {
                 if scope.is_some() || !credentials.allows(0, super::credentials::Capability::UserAdmin) {
