@@ -7515,6 +7515,7 @@ pub fn run_sosofs_v12_boot() {
     }
     std::fs::copy(fixtures.join("pie-ok"), tree.join("bin/pie-noexec")).unwrap();
     std::fs::copy(fixtures.join("pie-linux-static"), tree.join("bin/linux-static")).unwrap();
+    std::fs::copy(fixtures.join("pie-v12-linux-exec-target"), tree.join("bin/linux-exec-inherited")).unwrap();
     std::fs::copy(fixtures.join("pie-linux-static"), tree.join("bin/linux-noexec")).unwrap();
     std::fs::copy(fixtures.join("pie-linux-interp"), tree.join("bin/linux-interp")).unwrap();
     std::fs::copy(fixtures.join("libpie-test.so"), tree.join("lib/libpie-test.so")).unwrap();
@@ -7590,7 +7591,7 @@ pub fn run_sosofs_v12_boot() {
     let output = ssh_guion(&root.join("target/soso_test_key"), 2246,
         "/bin/socker-prueba v12-read\n/bin/socker-prueba v12-exec\n/bin/socker-prueba v12-mmap\n/bin/socker-prueba v12-paths\n/bin/v12-linux-read\n/bin/v12-linux-exec\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
-    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_NATIVE_PATH_OK", "V12_LINUX_READ_OK", "V12_LINUX_EXEC_READY", "LINUX_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
+    for marker in ["V12_NATIVE_READ_OK", "V12_NATIVE_EXEC_OK", "V12_NATIVE_MMAP_OK", "V12_NATIVE_PATH_OK", "V12_LINUX_READ_OK", "V12_LINUX_EXEC_READY", "V12_LINUX_EXEC_INHERITED_OK", "LINUX_OK", "PIE_OK", "DSO_OK", "DL_OK"] {
         assert!(output.lines().any(|l| l.trim() == marker), "missing {marker}: {output}");
     }
     assert_eq!(std::fs::read(&target).unwrap(), before, "native syscalls changed v12 disk");
