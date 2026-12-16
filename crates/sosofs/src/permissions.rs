@@ -74,6 +74,62 @@ type Result<T> = core::result::Result<T, AuthorizationError>;
 /// the same borrow. Follow symlinks within this filesystem only, checking
 /// every traversed directory, including dot components. Never ascend above root.
 /// Trusted caller supplies authenticated identity, never from a path.
+/// Opaque mount-local root capability. Only trusted setup code may obtain
+/// one; never deserialize a root inode from a userspace argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceRoot { ino: u64, read_only: bool }
+impl NamespaceRoot {
+    pub fn read_only(self) -> bool { self.read_only }
+}
+
+/// Verify that every namespace-visible reference to an inode stays under
+/// the selected root. This is deliberately conservative: a shared hardlink
+/// spanning roots is not a writable or readable namespace capability.
+/// Bounded slow path, until v12 gains a persistent reverse-dirent index.
+fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) -> Result<()> {
+    use crate::layout::{Key,KIND_DIRENT,DirentItem};
+    use zerocopy::FromBytes;
+    if root==ROOT_INODE { return Ok(()); }
+    if fs.stat_inode(root)?.file_type!=FT_DIR { return Err(AuthorizationError::Denied); }
+    if ino==root { return Ok(()); }
+    let st=fs.stat_inode(ino)?;
+    let mut budget=1usize<<20;
+    fn parents<D:BlockDevice>(fs:&mut Sosofs<D>,child:u64,budget:&mut usize) -> Result<Vec<u64>> {
+        let mut result=Vec::new();
+        let mut invalid=false;
+        fs.find_first_keyed(Key::MIN,Key::MAX,&mut |key,payload| {
+            if *budget==0 {return true;}
+            *budget-=1;
+            if key.kind!=KIND_DIRENT {return false;}
+            let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {invalid=true;return true;};
+            if entry.child.get()==child {
+                if result.len()>=4096 || result.try_reserve(1).is_err() {invalid=true;return true;}
+                result.push(key.inode);
+            }
+            false
+        })?;
+        if invalid || *budget==0 {return Err(AuthorizationError::Denied);}
+        Ok(result)
+    }
+    let references=parents(fs,ino,&mut budget)?;
+    let expected=if st.file_type==FT_DIR {1} else {st.nlink() as usize};
+    if references.is_empty() || references.len()!=expected {return Err(AuthorizationError::Denied);}
+    let mut verified=alloc::collections::BTreeSet::new();
+    verified.insert(root);
+    for mut parent in references {
+        let mut chain=alloc::collections::BTreeSet::new();
+        while !verified.contains(&parent) {
+            if parent==ROOT_INODE || chain.len()>=256 || !chain.insert(parent)
+                || fs.stat_inode(parent)?.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
+            let next=parents(fs,parent,&mut budget)?;
+            if next.len()!=1 {return Err(AuthorizationError::Denied);}
+            parent=next[0];
+        }
+        verified.extend(chain);
+    }
+    Ok(())
+}
+
 pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
     identity: Identity<'id>,
@@ -85,28 +141,37 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub(crate) fn new(fs: &'a mut Sosofs<D>, identity: Identity<'id>, umask: u16) -> Self {
         Self { fs, identity, umask, root: ROOT_INODE, read_only: false }
     }
-    /// Trusted mount setup. Resolve the host root under the setup identity,
-    /// then use an independent authenticated request identity. Scoped
-    /// views are read-only until cross-root inode sharing is accounted for.
+    pub(crate) fn namespace_root(fs: &mut Sosofs<D>, setup: Identity<'_>,
+        host_root:&str, read_only:bool) -> Result<(NamespaceRoot,String)> {
+        let mut host=AuthorizedV12::new(fs,setup,0o077);
+        let (ino,canonical)=host.directory_identity(host_root)?;
+        if ino==ROOT_INODE {return Err(AuthorizationError::Denied);}
+        Ok((NamespaceRoot{ino,read_only},canonical))
+    }
+    pub(crate) fn scoped(fs:&'a mut Sosofs<D>,identity:Identity<'id>,umask:u16,
+        root:NamespaceRoot) -> Result<Self> {
+        let mut view=Self{fs,identity,umask,root:root.ino,read_only:root.read_only};
+        if view.fs.stat_inode(root.ino)?.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
+        view.check(root.ino,Access::SEARCH)?;
+        Ok(view)
+    }
     pub(crate) fn confined_read_only(fs: &'a mut Sosofs<D>, setup: Identity<'_>,
         identity: Identity<'id>, host_root: &str) -> Result<Self> {
-        let root = {
-            let mut host = AuthorizedV12::new(&mut *fs, setup, 0o077);
-            let root = host.resolve(host_root)?;
-            if root == ROOT_INODE || host.fs.stat_inode(root)?.file_type != FT_DIR {
-                return Err(AuthorizationError::Denied);
-            }
-            host.check(root, Access::SEARCH)?;
-            root
-        };
-        let mut view = Self { fs, identity, umask: 0o077, root, read_only: true };
-        view.check(root, Access::SEARCH)?;
-        Ok(view)
+        let (root,_)=Self::namespace_root(&mut *fs,setup,host_root,true)?;
+        Self::scoped(fs,identity,0o077,root)
+    }
+    fn scope(&self)->Option<NamespaceRoot> {
+        (self.root!=ROOT_INODE).then_some(NamespaceRoot{ino:self.root,read_only:self.read_only})
+    }
+    fn check_scope(&mut self,ino:u64)->Result<()> {
+        check_scope_inode(self.fs,self.root,ino)
     }
     fn require_writable(&self) -> Result<()> {
         if self.read_only { Err(AuthorizationError::Denied) } else { Ok(()) }
     }
     fn check(&mut self, ino: u64, access: Access) -> Result<()> {
+        self.check_scope(ino)?;
+        if self.read_only && access.0 & Access::WRITE.0 != 0 {return Err(AuthorizationError::Denied);}
         if !permits(self.identity, self.fs.inode_permissions(ino)?, access) {
             return Err(AuthorizationError::Denied);
         }
@@ -162,6 +227,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
                 FT_SYMLINK => {
                     // Validate the link's own metadata, but like POSIX do
                     // not treat its mode as authority over the target.
+                    self.check_scope(ino)?;
                     self.fs.inode_permissions(ino)?;
                     followed += 1;
                     if followed > 40 { return Err(FsError::SymlinkLoop.into()); }
@@ -273,7 +339,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let ino = self.resolve(path)?;
         if mode == FileAccess::Directory || self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, mode.required())?;
-        Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode })
+        let scope=self.scope();
+        Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode, scope })
     }
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
@@ -335,6 +402,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// read the source. Never create directory hardlinks or replace names.
     pub fn link_file(&mut self, old: &str, new: &str) -> Result<()> {
         let ino = self.resolve(old)?;
+        self.check_scope(ino)?;
         if self.fs.stat_inode(ino)?.file_type != FT_FILE
             || self.fs.inode_permissions(ino)?.uid != self.identity.uid {
             return Err(AuthorizationError::Denied);
@@ -386,6 +454,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
         self.check(dir, Access::SEARCH)?;
         let ino = self.fs.lookup(dir, name)?;
+        self.check_scope(ino)?;
         self.fs.inode_permissions(ino)?;
         Ok(self.fs.readlink(ino)?)
     }
@@ -393,6 +462,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn unlink_file(&mut self, path: &str) -> Result<()> {
         let (parent, name) = self.parent(path)?;
         let ino = self.fs.lookup(parent, name)?;
+        self.check_scope(ino)?;
         if !matches!(self.fs.stat_inode(ino)?.file_type, FT_FILE | FT_SYMLINK)
             || !permits_remove(self.identity, self.fs.inode_permissions(parent)?, self.fs.inode_permissions(ino)?) {
             return Err(AuthorizationError::Denied);
@@ -428,6 +498,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn remove_directory(&mut self, path: &str) -> Result<()> {
         let (parent, name) = self.parent(path)?;
         let ino = self.fs.lookup(parent, name)?;
+        self.check_scope(ino)?;
         if self.fs.stat_inode(ino)?.file_type != FT_DIR
             || !permits_remove(self.identity, self.fs.inode_permissions(parent)?,
                 self.fs.inode_permissions(ino)?) {
@@ -443,6 +514,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let (from, old_name) = self.parent(old)?;
         let (to, new_name) = self.parent(new)?;
         let source = self.fs.lookup(from, old_name)?;
+        self.check_scope(source)?;
         if !matches!(self.fs.stat_inode(source)?.file_type, FT_FILE | FT_SYMLINK)
             || !permits_remove(self.identity, self.fs.inode_permissions(from)?,
                 self.fs.inode_permissions(source)?) {
@@ -450,6 +522,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         }
         match self.fs.lookup(to, new_name) {
             Ok(victim) => {
+                self.check_scope(victim)?;
                 if !matches!(self.fs.stat_inode(victim)?.file_type, FT_FILE | FT_SYMLINK)
                     || !permits_remove(self.identity, self.fs.inode_permissions(to)?,
                         self.fs.inode_permissions(victim)?) {
@@ -468,6 +541,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let (from, old_name) = self.parent(old)?;
         let (to, new_name, ancestry) = self.parent_with_ancestry(new)?;
         let source = self.fs.lookup(from, old_name)?;
+        self.check_scope(source)?;
         if source == ROOT_INODE || self.fs.stat_inode(source)?.file_type != FT_DIR
             || !permits_remove(self.identity, self.fs.inode_permissions(from)?,
                 self.fs.inode_permissions(source)?) {
@@ -476,6 +550,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if ancestry.contains(&source) { return Err(AuthorizationError::InvalidPath); }
         match self.fs.lookup(to, new_name) {
             Ok(victim) => {
+                self.check_scope(victim)?;
                 if victim == ROOT_INODE || self.fs.stat_inode(victim)?.file_type != FT_DIR
                     || !permits_remove(self.identity, self.fs.inode_permissions(to)?,
                         self.fs.inode_permissions(victim)?) {
@@ -485,13 +560,14 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             Err(FsError::NotFound) => {},
             Err(e) => return Err(e.into()),
         }
-        Ok(self.fs.rename_directory_owned(from, old_name, to, new_name, &ancestry, mtime)?)
+        Ok(self.fs.rename_directory_owned(from, old_name, to, new_name, &ancestry, self.root, mtime)?)
     }
 
     pub fn rename_file(&mut self, old: &str, new: &str, mtime: u64) -> Result<()> {
         let (from, old_name) = self.parent(old)?;
         let (to, new_name) = self.parent(new)?;
         let ino = self.fs.lookup(from, old_name)?;
+        self.check_scope(ino)?;
         if !matches!(self.fs.stat_inode(ino)?.file_type, FT_FILE | FT_SYMLINK)
             || !permits_remove(self.identity, self.fs.inode_permissions(from)?, self.fs.inode_permissions(ino)?) {
             return Err(AuthorizationError::Denied);
@@ -517,6 +593,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn change_owner(&mut self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
         self.require_writable()?;
         let ino = self.resolve(path)?;
+        self.check_scope(ino)?;
+        if self.root!=ROOT_INODE && ino==self.root {return Err(AuthorizationError::Denied);}
         let mut perms = self.fs.inode_permissions(ino)?;
         if self.identity.uid != perms.uid || self.identity.uid == u32::MAX
             || uid.is_some_and(|uid| uid != perms.uid) {
@@ -540,7 +618,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.require_writable()?;
         if uid == Some(u32::MAX) || gid == Some(u32::MAX) { return Err(AuthorizationError::InvalidPath); }
         let ino = self.resolve(path)?;
-        if ino == ROOT_INODE { return Err(AuthorizationError::Denied); }
+        if ino == ROOT_INODE || self.root!=ROOT_INODE { return Err(AuthorizationError::Denied); }
         let mut perms = self.fs.inode_permissions(ino)?;
         let new_uid = uid.unwrap_or(perms.uid);
         let new_gid = gid.unwrap_or(perms.gid);
@@ -554,6 +632,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn chmod(&mut self, path: &str, mode: u16) -> Result<()> {
         self.require_writable()?;
         let ino = self.resolve(path)?;
+        self.check_scope(ino)?;
+        if self.root!=ROOT_INODE && ino==self.root {return Err(AuthorizationError::Denied);}
         let mut perms = self.fs.inode_permissions(ino)?;
         if !permits_chmod(self.identity, perms, mode) { return Err(AuthorizationError::Denied); }
         perms.mode = mode;
@@ -587,9 +667,14 @@ pub struct AuthorizedFile<'a, 'id, D: BlockDevice> {
     ino: u64,
     identity: Identity<'id>,
     mode: FileAccess,
+    scope: Option<NamespaceRoot>,
 }
 impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     fn check(&mut self, access: Access) -> Result<()> {
+        if let Some(scope)=self.scope {
+            check_scope_inode(self.fs,scope.ino,self.ino)?;
+            if scope.read_only && access.0 & Access::WRITE.0 != 0 {return Err(AuthorizationError::Denied);}
+        }
         if self.mode.required().0 & access.0 != access.0
             || self.fs.stat_inode(self.ino)?.file_type != (if self.mode == FileAccess::Directory { FT_DIR } else { FT_FILE })
             || !permits(self.identity, self.fs.inode_permissions(self.ino)?, access) {
@@ -718,6 +803,7 @@ struct DescriptorEntry {
     gid: u32,
     ino: u64,
     mode: FileAccess,
+    scope: Option<NamespaceRoot>,
 }
 
 /// Mount-local, bounded descriptor registry. IDs are never reused during
@@ -732,7 +818,7 @@ impl DescriptorTable {
         Self { entries: alloc::collections::BTreeMap::new(), next: 1 }
     }
     fn valid(owner: DescriptorOwner) -> bool {
-        owner.process != 0 && owner.epoch != 0 && owner.namespace == 0
+        owner.process != 0 && owner.epoch != 0
     }
     fn insert(&mut self, entry: DescriptorEntry) -> Result<u64> {
         if self.entries.len() >= Self::LIMIT { return Err(FsError::NoSpace.into()); }
@@ -743,13 +829,22 @@ impl DescriptorTable {
     }
     pub(crate) fn open<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
         identity: Identity<'_>, path: &str, mode: FileAccess) -> Result<u64> {
-        if !Self::valid(owner) { return Err(AuthorizationError::Denied); }
-        let mut view = AuthorizedV12::new(fs, identity, 0o777);
+        self.open_scoped(fs,owner,identity,path,mode,None)
+    }
+    pub(crate) fn open_scoped<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,identity:Identity<'_>,path:&str,mode:FileAccess,
+        scope:Option<NamespaceRoot>) -> Result<u64> {
+        if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
+        let mut view=match scope {
+            Some(root)=>AuthorizedV12::scoped(fs,identity,0o777,root)?,
+            None=>AuthorizedV12::new(fs,identity,0o777),
+        };
+        if matches!(mode,FileAccess::Write|FileAccess::ReadWrite) {view.require_writable()?;}
         let ino = view.resolve(path)?;
         let expected = if mode == FileAccess::Directory { FT_DIR } else { FT_FILE };
         if view.fs.stat_inode(ino)?.file_type != expected { return Err(AuthorizationError::Denied); }
         view.check(ino, mode.required())?;
-        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode })
+        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
     }
     /// Create a new regular file and an append-only write descriptor under
     /// the same exclusive borrow. Reserve registry admission before disk
@@ -758,11 +853,19 @@ impl DescriptorTable {
     pub(crate) fn create_exclusive<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>,
         owner: DescriptorOwner, identity: Identity<'_>, path: &str,
         requested: u16, umask: u16, mtime: u64) -> Result<u64> {
-        if !Self::valid(owner) { return Err(AuthorizationError::Denied); }
+        self.create_exclusive_scoped(fs,owner,identity,path,requested,umask,mtime,None)
+    }
+    pub(crate) fn create_exclusive_scoped<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,identity:Identity<'_>,path:&str,requested:u16,umask:u16,mtime:u64,
+        scope:Option<NamespaceRoot>)->Result<u64> {
+        if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
         if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
-        let mut view = AuthorizedV12::new(fs, identity, umask);
+        let mut view=match scope {
+            Some(root)=>AuthorizedV12::scoped(fs,identity,umask,root)?,
+            None=>AuthorizedV12::new(fs,identity,umask),
+        };
         let (parent, name) = view.parent(path)?;
         let perms = creation_permissions(identity, view.fs.inode_permissions(parent)?,
             requested, umask, false).ok_or(AuthorizationError::Denied)?;
@@ -773,7 +876,7 @@ impl DescriptorTable {
         }
         let ino = view.fs.create_owned(parent, name, &[], mtime, perms, false)?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid,
-            ino, mode: FileAccess::Write })
+            ino, mode: FileAccess::Write, scope })
     }
     fn entry(&self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<DescriptorEntry> {
         let entry = self.entries.get(&id).copied().ok_or(AuthorizationError::Denied)?;
@@ -786,11 +889,12 @@ impl DescriptorTable {
         let entry = self.entry(owner, id, identity)?;
         // An unlinked inode fails closed: this prototype does not retain
         // deleted inode contents. Never substitute a newly created path.
-        Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode })
+        Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode, scope:entry.scope })
     }
     pub(crate) fn duplicate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
         id: u64, identity: Identity<'_>, mode: FileAccess) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
+        if let Some(scope)=entry.scope {check_scope_inode(fs,scope.ino,entry.ino)?;}
         let required = mode.required();
         if (entry.mode == FileAccess::Directory) != (mode == FileAccess::Directory)
             || entry.mode.required().0 & required.0 != required.0
@@ -806,6 +910,7 @@ impl DescriptorTable {
         owner: DescriptorOwner, id: u64, identity: Identity<'_>,
         target: DescriptorOwner, target_identity: Identity<'_>) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
+        if let Some(scope)=entry.scope {check_scope_inode(fs,scope.ino,entry.ino)?;}
         if !Self::valid(target) || target.namespace != owner.namespace
             || target.epoch == owner.epoch
             || target_identity.uid != identity.uid || target_identity.gid != identity.gid
