@@ -5975,6 +5975,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         13 => linux_sigaction(a,b,c,d),
         14 => linux_sigprocmask(a,b,c,d),
         15 => linux_rt_sigreturn(f),
+        17 => linux_v12_pread(a,b,c,d),
+        18 if with_fd(a, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? => sys_pwrite(a,b,c,d),
         20 => linux_writev(f,a,b,c),
         21 if b==0 => {
             let name=v12_route(&user_str(a,user_cstr_len(a)?)?);
@@ -6055,6 +6057,18 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
 
 // New Linux mutation handlers are deliberately restricted to the reserved
 // experimental v12 volume. Do not silently route them through legacy VFS.
+fn linux_v12_pread(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64,i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
+    let mut dst = user_slice_mut(buf, len.min(4096))?;
+    let n = with_fd(fd, |slot| {
+        let Fd::V12Read { lease, .. } = slot else { return Err(-abi::ENOSYS); };
+        lease.read(owner, credentials, offset, dst.as_mut_slice())
+    })?;
+    dst.flush()?;
+    Ok(n as u64)
+}
+
 fn linux_v12_mutation(ptr: u64, op: impl for<'a> FnOnce(&'a str) -> super::v12_io::PathMutation<'a>) -> Result<u64,i64> {
     linux_v12_mutation_at(-100i64 as u64, ptr, op)
 }
