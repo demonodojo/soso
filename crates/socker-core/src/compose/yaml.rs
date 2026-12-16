@@ -395,7 +395,7 @@ fn interpolar(texto: &str, vars: &Variables) -> Result<String, String> {
 
 /// Apply one service env_file in order; do not include values in errors.
 pub(super) fn env_file(
-    texto: &str, proyecto: &Variables, salida: &mut Variables, raw: bool,
+    texto: &str, proyecto: &Variables, salida: &mut Variables, unset: &mut Vec<String>, raw: bool,
 ) -> Result<(), String> {
     if texto.len() > 1024 * 1024 {
         return Err("env_file demasiado grande".into());
@@ -407,12 +407,22 @@ pub(super) fn env_file(
         if linea.is_empty() || linea.starts_with('#') {
             continue;
         }
-        let (k, v) = linea.strip_prefix("export ").unwrap_or(linea)
-            .split_once('=').ok_or_else(error)?;
+        let asignacion = if raw { linea } else { linea.strip_prefix("export ").unwrap_or(linea) };
+        let Some((k, v)) = asignacion.split_once('=') else {
+            let k = if raw { asignacion.trim() } else {
+                let fin = separador(asignacion, '#').map_err(|_| error())?.unwrap_or(asignacion.len());
+                asignacion[..fin].trim()
+            };
+            if !clave(k) || k == "SOCKER" { return Err(error()); }
+            salida.retain(|(nombre, _)| nombre != k);
+            if !unset.iter().any(|nombre| nombre == k) { unset.push(k.into()); }
+            continue;
+        };
         let k = k.trim();
         if !clave(k) || k == "SOCKER" {
             return Err(error());
         }
+        unset.retain(|nombre| nombre != k);
         if raw {
             if v.contains(['\n', '\r', '\0']) {
                 return Err(error());
