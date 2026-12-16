@@ -5153,6 +5153,22 @@ socker ps -a -q
 echo SCALE_ZERO_END
 socker compose -f ../scale.yml down
 socker rm scale12-worker-3
+echo 'name: targeted12' > ../targeted.yml
+echo 'services:' >> ../targeted.yml
+echo '  worker:' >> ../targeted.yml
+echo '    image: minima' >> ../targeted.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../targeted.yml
+echo '  client:' >> ../targeted.yml
+echo '    image: minima' >> ../targeted.yml
+echo '    depends_on: [worker]' >> ../targeted.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../targeted.yml
+socker compose -f ../targeted.yml up -d --scale worker=2 worker
+socker compose -f ../targeted.yml create client && echo TARGETED_CREATE_OK
+socker compose -f ../targeted.yml up -d client && echo TARGETED_UP_OK
+socker compose -f ../targeted.yml exec --index 2 worker socker-prueba identidad && echo TARGETED_DEP_PRESERVED
+socker compose -f ../targeted.yml up -d --scale worker=1 client && echo TARGETED_SCALE_OK
+socker compose -f ../targeted.yml exec --index 2 worker socker-prueba identidad || echo TARGETED_DEP_REDUCED
+socker compose -f ../targeted.yml down
 echo 'name: lifecycle12' > ../lifecycle.yml
 echo 'services:' >> ../lifecycle.yml
 echo '  app:' >> ../lifecycle.yml
@@ -5241,6 +5257,11 @@ exit
         "LOG_REPLICA_OK",
         "LOG_MISSING_OK",
         "SCALE_EXEC_OK",
+        "TARGETED_CREATE_OK",
+        "TARGETED_UP_OK",
+        "TARGETED_DEP_PRESERVED",
+        "TARGETED_SCALE_OK",
+        "TARGETED_DEP_REDUCED",
         "SCALE_DNS_OK",
         "SCALE_DNS_HOST_REJECTED",
         "SCALE_PEER_REJECTED",

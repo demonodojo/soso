@@ -295,6 +295,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         boot_hash,
         proyecto: &p,
         deseadas: &deseadas,
+        escalas: &escalas,
         rutas: &rutas,
         dotenv_rutas: &dotenv_rutas,
         identidad: &identidad,
@@ -446,6 +447,7 @@ struct Aplicacion<'a> {
     boot_hash: Option<&'a str>,
     proyecto: &'a Proyecto,
     deseadas: &'a [Servicio],
+    escalas: &'a [Escala],
     rutas: &'a [String],
     dotenv_rutas: &'a [String],
     identidad: &'a str,
@@ -984,7 +986,10 @@ impl Aplicacion<'_> {
             servicios = elegidos;
         }
         let sobrantes: Vec<&Servicio> = if matches!(accion, "up" | "create") {
-            existentes.iter().filter(|s| !self.deseadas.iter().any(|d| d.contenedor == s.contenedor && d.nombre == s.nombre)).collect()
+            existentes.iter()
+                .filter(|s| escalado::permite_reduccion(&s.nombre, self.objetivos, self.escalas))
+                .filter(|s| !self.deseadas.iter().any(|d| d.contenedor == s.contenedor && d.nombre == s.nombre))
+                .collect()
         } else { Vec::new() };
         if accion == "create" && !sobrantes.is_empty() {
             return Err("create no retira réplicas existentes; usa up --scale para reducir".into());
