@@ -61,7 +61,8 @@ A checked box means merged **and** validated, not just opened.
 
 ### Reproducing the reference comparison
 
-Run `cargo test -p socker-core --test compose_stack` for the host fixture.
+The host batch in `cargo xtask check` runs `socker-core` with its std feature. Linux GitHub Actions also runs the ignored Docker reference test. A missing Compose plugin fails that step. Local checks remain independent of Docker.
+Run `cargo test -p socker-core --features std --test compose_stack` for the host fixture.
 With Docker Compose v2 installed, run
 `cargo test -p socker-core --test compose_stack docker_normalized_stack -- --ignored`.
 The reference test compares the default and jobs profile models without starting containers. It checks commands, images, network membership, dependency conditions, published ports and volume grants. Soso scopes physical volume names with a hyphen, so comparison uses the logical source key.

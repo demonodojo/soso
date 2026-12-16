@@ -30,6 +30,8 @@ fn docker_normalized_stack() {
         let p = stack(profiles);
         let mut cmd = Command::new("docker");
         cmd.env_remove("COMPOSE_PROFILES").env_remove("COMPOSE_PROJECT_NAME")
+            .env_remove("COMPOSE_FILE").env_remove("COMPOSE_ENV_FILES")
+            .env("COMPOSE_DISABLE_ENV_FILE", "1")
             .args(["compose", "-p", "stack", "-f", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stack.yaml")]);
         for profile in profiles { cmd.args(["--profile", *profile]); }
         let out = cmd.args(["config", "--format", "json"]).output().unwrap();
@@ -44,6 +46,9 @@ fn docker_normalized_stack() {
             let networks = d["networks"].as_object().unwrap();
             assert_eq!(networks.len(), s.redes.len());
             for n in &s.redes { assert!(networks.contains_key(n.split_once(':').unwrap().1)); }
+            assert_eq!(d["depends_on"].as_object().map_or(0, |deps| deps.len()), s.depende.len());
+            assert_eq!(d["volumes"].as_array().map_or(0, Vec::len), s.volumenes.len());
+            assert_eq!(d["ports"].as_array().map_or(0, Vec::len), s.tcp.len() + s.udp.len());
             for dep in &s.depende {
                 let condition = if s.esperar_salud.contains(dep) { "service_healthy" } else { "service_started" };
                 assert_eq!(d["depends_on"][dep.as_str()]["condition"], condition);
@@ -55,8 +60,18 @@ fn docker_normalized_stack() {
                 assert_eq!(mount["read_only"].as_bool().unwrap_or(false), s.volumenes_ro.contains(volume));
             }
         }
-        assert_eq!(services["web"]["ports"][0]["published"], "18080");
-        assert_eq!(services["web"]["ports"][0]["target"], 8080);
+        let web = p.servicios.iter().find(|s| s.nombre == "web").unwrap();
+        let port = &services["web"]["ports"][0];
+        assert_eq!(port["published"].as_str().unwrap(), web.tcp[0].0.to_string());
+        assert_eq!(port["target"].as_u64(), Some(u64::from(web.tcp[0].1)));
+        assert_eq!(port["protocol"], "tcp");
+        let db = p.servicios.iter().find(|s| s.nombre == "db").unwrap();
+        let health = db.salud.as_ref().unwrap();
+        let check = &services["db"]["healthcheck"];
+        let mut probe = vec!["CMD"];
+        probe.extend(health.comando.iter().map(String::as_str));
+        assert_eq!(check["test"], serde_json::json!(probe));
+        assert_eq!(check["retries"].as_u64(), Some(u64::from(health.intentos)));
     }
 }
 
