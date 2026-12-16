@@ -63,6 +63,45 @@ mod tests {
         raw
     }
     #[test]
+    fn esp_gate_reads_contiguous_record_without_mutation() {
+        use std::io::Cursor;
+        let (mut disk, base) = gpt::fixture_with_esp();
+        // Small synthetic FAT16 volume: reserved=1, FAT=4, root=1,
+        // one sector per cluster. Clusters 2..9 store SOSOTXN.BIN.
+        let bpb = &mut disk[base..base+SECTOR];
+        bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+        bpb[13] = 1;
+        bpb[14..16].copy_from_slice(&1u16.to_le_bytes());
+        bpb[16] = 1;
+        bpb[17..19].copy_from_slice(&16u16.to_le_bytes());
+        bpb[19..21].copy_from_slice(&960u16.to_le_bytes());
+        bpb[22..24].copy_from_slice(&4u16.to_le_bytes());
+        bpb[510..512].copy_from_slice(&[0x55, 0xaa]);
+        for cluster in 2u16..=9 {
+            let at = base + SECTOR + usize::from(cluster) * 2;
+            let next = if cluster == 9 { 0xffff } else { cluster + 1 };
+            disk[at..at+2].copy_from_slice(&next.to_le_bytes());
+        }
+        let root = base + 5*SECTOR;
+        disk[root..root+11].copy_from_slice(b"SOSOTXN BIN");
+        disk[root+11] = 0x20;
+        disk[root+26..root+28].copy_from_slice(&2u16.to_le_bytes());
+        disk[root+28..root+32].copy_from_slice(&(BOOTREC_SIZE as u32).to_le_bytes());
+        let start = base + 6*SECTOR;
+        let len = disk.len() as u64;
+        assert!(check_esp(&mut Cursor::new(&disk), len, "0.5.0").is_err());
+        disk[start..start+BOOTREC_SIZE].copy_from_slice(&record(Decision::Confirmado, Some("0.5.0")));
+        let before = disk.clone();
+        let mut reader = Cursor::new(disk);
+        assert!(check_esp(&mut reader, len, "0.5.0").is_ok());
+        assert!(check_esp(&mut reader, len, "0.6.0").is_err());
+        assert_eq!(reader.into_inner(), before);
+        let mut bad = before;
+        bad[base+19..base+21].copy_from_slice(&961u16.to_le_bytes());
+        assert!(check_esp(&mut Cursor::new(bad), len, "0.5.0").is_err());
+    }
+
+    #[test]
     fn rejects_missing_low_or_pending_floor() {
         assert!(check_record(&record(Decision::Confirmado, None), "0.5.0").is_err());
         assert!(check_record(&record(Decision::Confirmado, Some("0.4.0")), "0.5.0").is_err());
