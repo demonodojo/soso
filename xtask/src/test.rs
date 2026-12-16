@@ -7750,6 +7750,102 @@ pub fn run_sosofs_v12_boot() {
 
 }
 
+/// Stop a disposable VM before every write/flush of a single replacement
+/// transaction, for both superblock slots and both emulated controllers.
+/// This checks guest interruption, not the physical device's power-loss
+/// behavior (the host filesystem may still persist completed requests).
+pub fn run_sosofs_v12_crash() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{OfflineV12, check_v12};
+    use sosofs::permissions::Identity;
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-crash-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("unique crash fixture");
+    super::build_user();
+    let (_, template) = prepare_v12_root_fixture(&root, &dir);
+    let unchanged = std::fs::read(&template).unwrap();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-crash"]);
+    let identity = Identity { uid: 0, gid: 0, groups: &[] };
+    for (backend, cpus) in [("virtio", "2"), ("nvme", "4")] {
+        for slot in 0..2u64 {
+            let trial = |cut: u64| -> Vec<(String, u64)> {
+                let name = format!("{backend}-{slot}-{cut}");
+                let image = dir.join(format!("{name}.img"));
+                let serial = dir.join(format!("{name}.log"));
+                std::fs::copy(&template, &image).unwrap();
+                let mut fs = OfflineV12::open(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
+                {
+                    let mut view = fs.authorized(identity, 0o077);
+                    view.create("/.v12-cut", format!("{cut:020}").as_bytes(), 0, 0o600, false).unwrap();
+                    view.create("/cut-source", b"new", 0, 0o600, false).unwrap();
+                    view.create("/cut-dest", b"old", 0, 0o600, false).unwrap();
+                    view.link_file("/cut-dest", "/cut-saved").unwrap();
+                }
+                if (fs.fs().generation() + 1) % 2 != slot {
+                    fs.authorized(identity, 0o077).create("/parity", b"", 0, 0o600, false).unwrap();
+                }
+                let before = fs.fs().generation();
+                assert_eq!((before + 1) % 2, slot);
+                drop(fs);
+                let mut qemu = Command::new("qemu-system-x86_64");
+                qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", cpus]);
+                super::apply_qemu_accel(&mut qemu);
+                super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-v12-cut-{name}.fd"));
+                qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+                    .args(["-drive", &format!("format=raw,if=none,id=v12,cache=writeback,file={}", image.display())])
+                    .args(["-device", if backend == "nvme" { "nvme,serial=soso-cut,drive=v12" }
+                        else { "virtio-blk-pci,drive=v12" }])
+                    .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+                    .stdout(Stdio::null()).stderr(Stdio::null());
+                let guest = QemuVivo(qemu.spawn().expect("launch v12 cut QEMU"));
+                let marker = if cut == u64::MAX { String::from("V12_CUT_COMPLETE") }
+                    else { format!("V12_CUT_STOP {cut}") };
+                let observed = esperar_en_fichero(&serial, &marker, Duration::from_secs(240));
+                drop(guest);
+                observed.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let log = std::fs::read_to_string(&serial).unwrap();
+                let trace: Vec<(String, u64)> = log.lines().filter_map(|line| {
+                    let (_, entry) = line.split_once("V12_CUT_OP ")?;
+                    let mut fields = entry.split_whitespace();
+                    let _index: u64 = fields.next()?.parse().ok()?;
+                    let kind = fields.next()?.to_string();
+                    let block = fields.next()?.parse().ok()?;
+                    Some((kind, block))
+                }).collect();
+                let report = check_v12(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
+                assert_eq!(report.unreferenced_blocks, 0, "{name}");
+                assert!(report.generation == before || report.generation == before + 1, "{name}");
+                let mut fs = OfflineV12::open(FileBlockDevice::open(&image).unwrap(), 4096).unwrap();
+                let mut view = fs.authorized(identity, 0o077);
+                assert_eq!(view.read("/cut-saved").unwrap(), b"old", "{name}");
+                if report.generation == before {
+                    assert_eq!(view.read("/cut-source").unwrap(), b"new", "{name}");
+                    assert_eq!(view.read("/cut-dest").unwrap(), b"old", "{name}");
+                } else {
+                    assert!(view.read("/cut-source").is_err(), "{name}");
+                    assert_eq!(view.read("/cut-dest").unwrap(), b"new", "{name}");
+                }
+                if cut == u64::MAX { assert_eq!(report.generation, before + 1, "{name}"); }
+                drop(view);
+                drop(fs);
+                std::fs::remove_file(&image).unwrap();
+                trace
+            };
+            let baseline = trial(u64::MAX);
+            assert!(baseline.len() >= 4 && baseline.len() <= 128, "{baseline:?}");
+            assert_eq!(baseline.iter().filter(|(kind, _)| kind == "flush").count(), 2);
+            assert_eq!(baseline[baseline.len()-2], (String::from("write"), slot));
+            assert_eq!(baseline.last().unwrap().0, "flush");
+            for cut in 0..baseline.len() {
+                let trace = trial(cut as u64);
+                assert_eq!(trace, baseline[..=cut], "{backend} slot {slot} cut {cut}");
+            }
+        }
+    }
+    assert_eq!(std::fs::read(&template).unwrap(), unchanged, "original fixture changed");
+}
+
 /// Create two regular images only. No raw device deployment or hardware action.
 fn prepare_v12_root_fixture(root: &Path, dir: &Path) -> (PathBuf, PathBuf) {
     use block_dev::FileBlockDevice;
