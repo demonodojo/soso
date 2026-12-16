@@ -2224,6 +2224,10 @@ mod tests {
         {
             let mut view=fs.authorized_scoped(user,0o022,Some(rw)).unwrap();
             assert!(view.read("/shared").is_err());
+            assert!(view.path_metadata("/shared", true).is_err());
+            assert!(view.path_metadata("/shared", false).is_err());
+            assert!(view.executable("/shared").is_err());
+            assert!(view.open_file("/shared", FileAccess::Read).is_err());
             assert!(view.replace("/shared",b"bad",0).is_err());
             assert!(view.link_file("/shared","/bad").is_err());
             assert!(view.unlink_file("/shared").is_err());
@@ -2299,6 +2303,12 @@ mod tests {
             assert!(scoped.chmod("/inside", 0o777).is_err());
             assert!(scoped.change_owner("/inside", None, Some(100)).is_err());
             assert!(scoped.transfer_owner_as_admin("/inside", Some(2000), None).is_err());
+            assert!(scoped.set_mtime("/inside", 123).is_err());
+            assert!(scoped.remove_entry("/inside").is_err());
+            assert!(scoped.rename_file("/inside", "/new", 0).is_err());
+            assert!(scoped.rename_replace_file("/inside", "/new", 0).is_err());
+            assert!(scoped.rename_directory("/sub", "/newdir", 0).is_err());
+            assert!(scoped.change_group("/inside", 100).is_err());
             assert_eq!(scoped.load_executable("/inside").unwrap(), b"inside");
         }
         assert_eq!(fs.verify_integrity(1024).unwrap(), before);
