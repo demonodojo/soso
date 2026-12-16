@@ -78,6 +78,12 @@ Lo que tiene que hacer y cómo se acepta:
 - **Mutaciones generales de inodo:** create, unlink, rename (incluido el
   reemplazo), mkdir y rmdir, symlink, link, truncate, chmod y chown. Todas
   autorizadas por DAC y con commit CoW atómico.
+  - Avance parcial: la vista autorizada v12 admite `remove_directory`
+    (sólo vacío, sin seguir el enlace final) y `rename_replace_file`
+    (ficheros/enlaces, comprobación sticky de ambos padres y un único commit
+    CoW). La API previa sin reemplazo se conserva. Pendientes: integración
+    VFS de ambos ABI, rename de directorios, chown, pruebas de corte de
+    corriente y activación de la raíz. No cambia el formato por defecto.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
