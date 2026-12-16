@@ -2,7 +2,7 @@
 //! La orden de parada retira su permiso antes de matar el grupo de servicio.
 use super::*;
 use core_::compose::Salud;
-use core_::compose::restart::{Decision, Deseo, Reintentos, Salida};
+use core_::compose::restart::{Decision, Deseo, Intento, Reintentos, Salida};
 
 fn archivo(s: &Servicio, clave: &str) -> String {
     format!("{}/{}", core_::estado(&s.contenedor), clave)
@@ -13,31 +13,32 @@ fn leer_texto(s: &Servicio, clave: &str) -> Option<String> {
 }
 
 pub(super) fn guardar_deseo(s: &Servicio, deseo: Deseo) -> Result<(), String> {
+    let intento = Intento { boot: boot_id()?, deseo };
+    escribir_estado_atomico(&archivo(s, "deseo-reinicio"), intento.texto().as_bytes())
+}
+
+pub(super) fn intento(s: &Servicio) -> Result<Option<Intento>, String> {
     let ruta = archivo(s, "deseo-reinicio");
-    let temporal = format!("{ruta}.{}", sys::getpid());
-    let resultado = (|| {
-        escribir(&temporal, deseo.texto().as_bytes())?;
-        if sys::rename(&temporal, &ruta) < 0 {
-            return Err("no se pudo publicar el estado de reinicio".into());
-        }
-        Ok(())
-    })();
-    if resultado.is_err() { let _ = sys::unlink(&temporal); }
-    resultado
+    if !existe(&ruta) { return Ok(None); }
+    let texto = leer_texto(s, "deseo-reinicio").ok_or("no se pudo leer intención de reinicio")?;
+    // Legacy intent lacks boot identity. It is not a recovery authorization.
+    if Deseo::parse(&texto).is_ok() { return Ok(None); }
+    Intento::parse(&texto).map(Some)
 }
 
 fn deseo(s: &Servicio) -> Result<Deseo, String> {
-    let texto = leer_texto(s, "deseo-reinicio").ok_or("falta estado de reinicio")?;
-    Deseo::parse(&texto)
+    let i = intento(s)?.ok_or("falta estado de reinicio con identidad de arranque")?;
+    if i.boot != boot_id()? { return Err("intención de otro arranque".into()); }
+    Ok(i.deseo)
 }
 
 fn vigente(s: &Servicio) -> bool {
-    leer_texto(s, "vigilar").and_then(|v| v.parse().ok()) == Some(sys::getpid())
+    leer_pid_arranque(&archivo(s, "vigilar")) == Some(sys::getpid() as u64)
         && deseo(s) == Ok(Deseo::EnMarcha)
 }
 
 fn vigilante(s: &Servicio) -> Option<i64> {
-    let pid: i64 = leer_texto(s, "vigilar")?.parse().ok()?;
+    let pid = leer_pid_arranque(&archivo(s, "vigilar"))? as i64;
     (pid > 1 && sys::kill(pid, abi::SIGPROBE) >= 0).then_some(pid)
 }
 
@@ -88,11 +89,14 @@ impl Aplicacion<'_> {
         for ruta in self.rutas {
             args.extend(["-f", ruta.as_str()]);
         }
+        for ruta in self.dotenv_rutas {
+            args.extend(["--env-file", ruta.as_str()]);
+        }
         for perfil in self.perfiles {
             args.extend(["--profile", *perfil]);
         }
         let accion = if iniciar { "__arrancar" } else { "__vigilar" };
-        args.extend(["-p", self.proyecto.nombre.as_str(), accion, s.nombre.as_str()]);
+        args.extend(["-p", self.proyecto.nombre.as_str(), accion, s.nombre.as_str(), s.contenedor.as_str()]);
         args.extend(self.objetivos.iter().copied());
         // The supervisor re-parses the same files and interpolation environment.
         // Container environment still comes only from the effective service.
@@ -108,7 +112,10 @@ impl Aplicacion<'_> {
             return Err(format!("supervisor: {}", errno_str(pid)));
         }
         let id = pid.to_string();
-        escribir(&archivo(s, "vigilar"), id.as_bytes())?;
+        if let Err(e) = registrar_pid_arranque(&archivo(s, "vigilar"), pid as u64) {
+            let _ = sys::kill(pid, abi::SIGKILL);
+            return Err(e);
+        }
         let fin = sys::uptime_ms() + 5000;
         while sys::uptime_ms() < fin {
             // A short-lived service can complete before the parent observes
@@ -123,13 +130,19 @@ impl Aplicacion<'_> {
         Err("no arrancó el supervisor".into())
     }
 
-    pub(super) fn esperar_salud(&self, nombre: &str) -> Result<(), String> {
-        let s = self
-            .proyecto
-            .servicios
-            .iter()
-            .find(|s| s.nombre == nombre)
-            .ok_or("dependencia desconocida")?;
+    pub(super) fn esperar_salud(&self, nombre: &str, instancias: &[Servicio]) -> Result<(), String> {
+        let mut existe = false;
+        for s in instancias.iter().filter(|s| s.nombre == nombre) {
+            existe = true;
+            self.esperar_salud_instancia(s)?;
+        }
+        if !existe { return Err("dependencia sin réplicas".into()); }
+        Ok(())
+    }
+
+    fn esperar_salud_instancia(&self, s: &Servicio) -> Result<(), String> {
+        if !self.propio(s, false)? { return Err("dependencia no creada".into()); }
+        let nombre = &s.contenedor;
         let h = s.salud.as_ref().ok_or("dependencia sin healthcheck")?;
         let plazo = h
             .inicio
@@ -137,7 +150,18 @@ impl Aplicacion<'_> {
             .saturating_add(5000);
         let inicio = sys::uptime_ms();
         while ((sys::uptime_ms() - inicio) as u64) < plazo {
-            let Some(pid) = grupo_vivo(s)? else { break };
+            let Some(pid) = grupo_vivo(s)? else {
+                // Initial startup may race the seed's registration or a
+                // restart. Report its actual terminal state if available.
+                if let Some(salida) = leer_texto(s, "salida") {
+                    return Err(format!("la dependencia «{nombre}» terminó ({})", salida.trim()));
+                }
+                if vigilante(s).is_some() {
+                    sys::sleep_ms(50);
+                    continue;
+                }
+                break;
+            };
             match estado_salud(s, pid).as_str() {
                 "healthy" => return Ok(()),
                 "starting" => {
@@ -149,13 +173,11 @@ impl Aplicacion<'_> {
         Err(format!("la dependencia «{nombre}» no está sana"))
     }
 
-    pub(super) fn vigilar(&self, nombre: &str, iniciar: bool) -> Result<(), String> {
-        let s = self
-            .proyecto
-            .servicios
-            .iter()
-            .find(|s| s.nombre == nombre)
-            .ok_or("servicio desconocido")?;
+    pub(super) fn vigilar(&self, nombre: &str, contenedor: &str, iniciar: bool) -> Result<(), String> {
+        let instancia = self.existentes(false)?.into_iter()
+            .find(|s| s.nombre == nombre && s.contenedor == contenedor)
+            .ok_or("réplica desconocida o sin propiedad")?;
+        let s = &instancia;
         let fin = sys::uptime_ms() + 2000;
         while !vigente(s) {
             if sys::uptime_ms() >= fin {
@@ -184,7 +206,7 @@ impl Aplicacion<'_> {
         let mut fallos = 0u32;
         let mut reintentos = Reintentos::default();
         let mut salida = Salida::Desconocida;
-        let mut reintento = 0;
+        let mut reintento = sys::uptime_ms() + reintentos.demora_actual() as i64;
         let mut estado = "starting";
         while vigente(s) {
             // Only a terminal event from our own seed is authoritative.
@@ -207,7 +229,9 @@ impl Aplicacion<'_> {
                 proxima = ahora;
                 fallos = 0;
                 estado = "starting";
-                reintento = ahora + 500;
+                if actual.is_none() {
+                    reintento = ahora + reintentos.demora_actual() as i64;
+                }
             }
             if let Some(pid) = actual {
                 reintentos.observar_ejecucion((ahora - inicio).max(0) as u64);
@@ -243,7 +267,7 @@ impl Aplicacion<'_> {
                         && self.propio(s, true)?
                         && grupo_vivo(s)?.is_none()
                     {
-                        let espera = reintentos.consumir();
+                        let _ = reintentos.consumir();
                         match arrancar(s) {
                             Ok(()) => {
                                 semilla_propia = pid_registrado(&s.contenedor);
@@ -255,7 +279,7 @@ impl Aplicacion<'_> {
                                 // not fabricate an exit code for a process.
                             }
                         }
-                        reintento = sys::uptime_ms() + espera as i64;
+                        reintento = sys::uptime_ms() + reintentos.demora_actual() as i64;
                     }
                     sys::close(fd as u64);
                 }

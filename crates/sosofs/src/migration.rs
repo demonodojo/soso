@@ -303,7 +303,7 @@ fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<
                 if entry.name_len as usize > NAME_MAX { return Err(FsError::Corrupt); }
                 let name = core::str::from_utf8(entry.name_bytes()).map_err(|_| FsError::Corrupt)?;
                 if name.is_empty() || name == "." || name == ".." || name.contains('/')
-                    || name.as_bytes().contains(&0) || !names.insert((key.inode, name)) {
+                    || name.as_bytes().contains(&0) || !names.insert((key.inode, name.as_bytes().to_vec())) {
                     return Err(FsError::Corrupt);
                 }
                 let child = entry.child.get();
@@ -2270,6 +2270,8 @@ mod tests {
             view.create("/jail", b"", 0, 0o755, true).unwrap();
             view.create("/jail/sub", b"", 0, 0o755, true).unwrap();
             view.create("/jail/inside", b"inside", 0, 0o700, false).unwrap();
+            // New files never get execute bits; grant it explicitly.
+            view.chmod("/jail/inside", 0o700).unwrap();
             view.create("/outside", b"outside", 0, 0o700, false).unwrap();
             view.symlink("/jail/absolute", "/inside", 0).unwrap();
             view.symlink("/jail/escape", "../outside", 0).unwrap();
