@@ -1278,6 +1278,14 @@ fn compose_ro_host() -> u8 {
     if sys::spawn_io_raiz(args[0], &args, &[], stdio, "", &alias) != -abi::EINVAL {
         return 1;
     }
+    // Opening the source from the host is legitimate, but importing that
+    // writable description as stdout would bypass the child's RO mount.
+    let writer = sys::open("/var/volumenes/compose-ro-data/datos/marker",
+        abi::O_WRONLY | abi::O_APPEND);
+    if writer < 0 { return 1; }
+    let redirected = [abi::FD_INHERIT_TTY, writer as u64, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG];
+    let rc = sys::spawn_io_raiz(args[0], &args, &[], redirected, "", &block);
+    if rc != -abi::EACCES || sys::close(writer as u64) < 0 { return 1; }
     let fd = sys::open("/var/volumenes/compose-ro-data/datos/marker", abi::O_RDONLY);
     if fd < 0 { return 1; }
     let mut buf = [0u8; 8];
