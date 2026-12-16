@@ -31,6 +31,12 @@ void _start(void) {
     I va=sc(9,0,9,1,2,fd,0);
     if (va<=0 || sc(3,fd,0,0,0,0,0)!=0 || !same((char*)va,"v12 probe",9)
         || sc(10,va,4096,5,0,0,0)>=0 || sc(11,va,4096,0,0,0,0)!=0) finish(6);
+    if (sc(84,(I)"/@v12/bin",0,0,0,0,0)!=-30
+        || sc(90,(I)"/@v12/probe",0600,0,0,0,0)!=-30
+        || sc(92,(I)"/@v12/probe",-1,0,0,0,0)!=-30
+        || sc(76,(I)"/@v12/probe",0,0,0,0,0)!=-30
+        || sc(82,(I)"/@v12/probe",(I)"/@v12/replaced",0,0,0,0)!=-30)
+        finish(7);
     static const char ok[]="V12_LINUX_READ_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1,0,0,0);
     finish(0);
