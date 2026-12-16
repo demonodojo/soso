@@ -70,6 +70,19 @@ void _start(void) {
         || !same(buf,"v12 probe",9) || sc(3,fd,0,0,0,0,0)!=0
         || sc(80,(I)"../..",0,0,0,0,0)>=0
         || sc(80,(I)"/",0,0,0,0,0)!=0) finish(14);
+    // Parent and child have distinct lease authorities but one offset.
+    fd=open_ro("/@v12/probe",0);
+    if (fd<0 || sc(0,fd,(I)buf,4,0,0,0)!=4) finish(15);
+    I pid=sc(57,0,0,0,0,0,0);
+    if (pid<0) finish(16);
+    if (pid==0) {
+        if (sc(0,fd,(I)buf,5,0,0,0)!=5 || !same(buf,"probe",5)
+            || sc(3,fd,0,0,0,0,0)!=0) finish(17);
+        finish(0);
+    }
+    int status=-1;
+    if (sc(61,pid,(I)&status,0,0,0,0)!=pid || status!=0
+        || sc(0,fd,(I)buf,1,0,0,0)!=0 || sc(3,fd,0,0,0,0,0)!=0) finish(18);
     static const char ok[]="V12_LINUX_READ_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1,0,0,0);
     finish(0);
