@@ -118,24 +118,6 @@ fn fetch_manifest(image: &ImageRef) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// Blob redirects may use a signed CDN URL. Never send the registry token
-/// to the CDN. Restrict cross-origin requests to known Docker Hub endpoints.
-fn blob_redirect(image: &ImageRef, origin: &str, current: &str, location: &str) -> Result<String, String> {
-    let next = if location.starts_with('/') && !location.starts_with("//") {
-        format!("https://{}{location}", authority(current).ok_or("invalid redirect origin")?)
-    } else {
-        location.to_string()
-    };
-    let host = authority(&next).ok_or("blob redirect requires HTTPS")?;
-    let hub_cdn = image.registry == "docker.io"
-        && (matches!(host, "production.cloudflare.docker.com" | "production.cloudfront.docker.com")
-            || (host.starts_with("docker-images-prod.") && host.ends_with(".r2.cloudflarestorage.com")));
-    if Some(host) != authority(origin) && !hub_cdn {
-        return Err("untrusted blob redirect origin".into());
-    }
-    Ok(next)
-}
-
 fn stream_blob(image: &ImageRef, digest: &str, size: u64,
     sink: &mut super::blob_cache::SegmentSink<'_>) -> Result<(), String> {
     let origin = registry::blob_url(image, digest)?;
@@ -143,7 +125,7 @@ fn stream_blob(image: &ImageRef, digest: &str, size: u64,
     let mut token: Option<String> = None;
     soso_http::set_wall_clock(guest_wall_clock);
     for _ in 0..8 {
-        let same_origin = authority(&url) == authority(&origin);
+        let same_origin = registry::same_https_origin(&url, &origin);
         let auth = if same_origin { token.as_deref() } else { None };
         let (status, headers) = soso_http::https_registry_blob(&Net, &url, auth, size, sink)
             .map_err(|_| "registry blob HTTPS streaming failed")?;
@@ -156,7 +138,7 @@ fn stream_blob(image: &ImageRef, digest: &str, size: u64,
                 let mut locations = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("location"));
                 let (_, loc) = locations.next().ok_or("blob redirect missing location")?;
                 if locations.next().is_some() { return Err("ambiguous blob redirect".into()); }
-                url = blob_redirect(image, &origin, &url, loc)?;
+                url = registry::blob_redirect(image, &origin, &url, loc)?;
             }
             _ => return Err(format!("blob request HTTP {status}")),
         }
