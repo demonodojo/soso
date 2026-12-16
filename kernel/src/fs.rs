@@ -452,7 +452,8 @@ pub fn init() {
             #[cfg(feature = "v12-test-root")]
             if markers == [FormatMarker::Permissions12; 2] {
                 // Transfer the same probed backend; do not rediscover a
-                // possibly different device. Test mount remains read-only.
+                // possibly different device. Only the distinct disposable
+                // VirtIO write-test build may mount it writable.
                 if crate::task::v12_io::mount_root_test(cached.into_inner()) { return; }
                 println!("V12_ROOT_TEST_REJECTED");
                 return;
