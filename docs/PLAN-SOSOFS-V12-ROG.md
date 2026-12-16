@@ -100,6 +100,17 @@ Lo que tiene que hacer y cómo se acepta:
     Pruebas de archivos >2 MiB, límites de extent, enlaces, remontaje,
     extensión con ceros y reutilización del espacio. Pendientes CI,
     integración VFS y pruebas de estrés/fragmentación adicionales.
+  - Integración parcial en el kernel: rename y borrado nativos seleccionan
+    el tipo de inodo bajo el bloqueo del volumen. En Linux se añaden
+    rmdir, chmod, chown restringido, truncate y las variantes *at con
+    AT_FDCWD, rutas absolutas y flags soportados. No hay transferencia
+    de UID ni privilegios implícitos; el chown sólo permite conservar UID
+    y elegir grupos autenticados. Las operaciones nuevas no recurren al
+    VFS legacy y sólo escriben en la imagen secundaria de prueba.
+    Los fixtures de ambos ABI en test-v12-boot verifican operaciones,
+    denegaciones, rutas cruzadas, montaje de sólo lectura y persistencia.
+    Pendientes CI, descriptores de directorio, rutas relativas y namespaces,
+    permisos de montaje de producción y la activación de la raíz.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
