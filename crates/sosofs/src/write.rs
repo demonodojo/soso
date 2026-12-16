@@ -45,6 +45,7 @@ impl<D: BlockDevice> Sosofs<D> {
 
     /// Asigna `n` bloques consecutivos libres en AMBOS bitmaps.
     fn alloc_run(&mut self, n: u64) -> Result<u64, FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
         let total = self.sb.block_count.get();
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
@@ -385,6 +386,13 @@ impl<D: BlockDevice> Sosofs<D> {
 
     /// Publica la transacción: bitmap CoW + superbloque en el slot alterno.
     pub fn commit(&mut self) -> Result<(), FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
+        let result = self.commit_inner();
+        if self.sb.magic == MAGIC_V12 && result == Err(FsError::Io) { self.write_fenced = true; }
+        result
+    }
+
+    fn commit_inner(&mut self) -> Result<(), FsError> {
         if !self.dirty {
             return Ok(());
         }
@@ -446,6 +454,9 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Los bloques nuevos quedan libres. Commit atómico en el slot alterno del
     /// superbloque, igual que sosomfs `commit_grow`.
     pub fn grow_to(&mut self, new_block_count: u64) -> Result<(), FsError> {
+        if self.write_fenced { return Err(FsError::Io); }
+        // v12 resize needs its own transactional geometry publication.
+        if self.sb.magic == MAGIC_V12 { return Err(FsError::Corrupt); }
         let current = self.sb.block_count.get();
         if new_block_count <= current {
             return Ok(());
@@ -479,6 +490,7 @@ impl<D: BlockDevice> Sosofs<D> {
                 }
             },
             Err(e) => {
+                if self.sb.magic == MAGIC_V12 && e == FsError::Io { self.write_fenced = true; }
                 self.rollback();
                 Err(e)
             }
