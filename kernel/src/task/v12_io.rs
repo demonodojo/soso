@@ -22,6 +22,8 @@ impl BlockDevice for SecondaryDisk {
     }
     fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
         if !writes_allowed() || failed() { return Err(BlockError::Io); }
+        #[cfg(feature = "v12-test-crash")]
+        crash_barrier("write", b);
         let result = match self {
             Self::Secondary(disk) if !root_test() => disk.write_block(b, data),
             #[cfg(feature = "drv-nvme")]
@@ -34,6 +36,8 @@ impl BlockDevice for SecondaryDisk {
     }
     fn flush(&mut self) -> Result<(), BlockError> {
         if !writes_allowed() || failed() { return Err(BlockError::Io); }
+        #[cfg(feature = "v12-test-crash")]
+        crash_barrier("flush", 0);
         let result = match self {
             Self::Secondary(disk) if !root_test() => disk.flush(),
             #[cfg(feature = "drv-nvme")]
@@ -56,6 +60,27 @@ static VOLUME: spin::Once<spin::Mutex<Volume>> = spin::Once::new();
 static FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn failed() -> bool { FAILED.load(core::sync::atomic::Ordering::Acquire) }
 fn poison() { FAILED.store(true, core::sync::atomic::Ordering::Release); }
+
+// Only the explicitly built disposable QEMU crash fixture can arm this.
+#[cfg(feature = "v12-test-crash")]
+static CUT_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(feature = "v12-test-crash")]
+static CUT_OP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "v12-test-crash")]
+fn crash_barrier(kind: &str, block: u64) {
+    use core::sync::atomic::Ordering;
+    if !root_test() { return; }
+    let index = CUT_OP.fetch_add(1, Ordering::SeqCst);
+    crate::println!("V12_CUT_OP {index} {kind} {block}");
+    if index == CUT_AT.load(Ordering::Acquire) {
+        // Stop BEFORE the selected request. The host kills the entire VM
+        // after observing this marker. No shutdown or guest flush follows.
+        x86_64::instructions::interrupts::disable();
+        crate::println!("V12_CUT_STOP {index}");
+        loop { x86_64::instructions::hlt(); }
+    }
+}
 
 pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -133,8 +158,17 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     // excluded; the writable primary is still a disposable-image test.
     let mut disk = SecondaryDisk::Root(root);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
-    let Ok(fs) = sosofs::migration::RestrictedV12::open_streaming(
+    let Ok(mut fs) = sosofs::migration::RestrictedV12::open_streaming(
         sosofs::CachedBlockDevice::with_capacity(disk, 64), sosofs::migration::KERNEL_STREAM_LIMIT) else { return false; };
+    #[cfg(feature = "v12-test-crash")]
+    {
+        let identity = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+        let Ok(raw) = fs.authorized(identity, 0o077).read_prefix("/.v12-cut", 21) else { return false; };
+        let Ok(raw) = core::str::from_utf8(&raw) else { return false; };
+        if raw.len() != 20 || !raw.bytes().all(|b| b.is_ascii_digit()) { return false; }
+        let Ok(index) = raw.parse::<u64>() else { return false; };
+        CUT_AT.store(index, core::sync::atomic::Ordering::Release);
+    }
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
