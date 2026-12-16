@@ -644,6 +644,45 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(result)
     }
 
+    /// Directory move/replacement in one transaction. The authorized
+    /// caller supplies the actual resolved destination ancestry, not a
+    /// textual prefix (symlinks may change the destination).
+    pub(crate) fn rename_directory_owned(
+        &mut self, old_dir: u64, old_name: &str,
+        new_dir: u64, new_name: &str, ancestry: &[u64], mtime: u64,
+    ) -> Result<(), FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let source = self.lookup(old_dir, old_name)?;
+        if source == ROOT_INODE || self.stat_inode(source)?.file_type != FT_DIR {
+            return Err(FsError::NotADir);
+        }
+        if ancestry.first() != Some(&ROOT_INODE) || ancestry.last() != Some(&new_dir)
+            || ancestry.contains(&source) {
+            return Err(FsError::Corrupt);
+        }
+        let victim = match self.lookup(new_dir, new_name) {
+            Ok(ino) => {
+                if ino == source {
+                    return if old_dir == new_dir && old_name == new_name {
+                        Ok(())
+                    } else { Err(FsError::Corrupt) };
+                }
+                if ino == ROOT_INODE || self.stat_inode(ino)?.file_type != FT_DIR {
+                    return Err(FsError::NotADir);
+                }
+                Some(ino)
+            }
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            // unlink_inner refuses a nonempty directory before changing it.
+            if victim.is_some() { self.unlink_inner(new_dir, new_name)?; }
+            self.rename_inner(old_dir, old_name, new_dir, new_name, mtime)
+        })();
+        self.finish(result)
+    }
+
     /// Trunca un fichero a `new_size` bytes.
     pub fn truncate_file(&mut self, ino: u64, new_size: u64, mtime: u64) -> Result<(), FsError> {
         let r = self.truncate_inner(ino, new_size, mtime);
