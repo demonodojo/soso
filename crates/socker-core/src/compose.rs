@@ -122,6 +122,8 @@ pub struct Servicio {
     pub disco_mib: u64,
     pub politica: restart::Politica,
     pub volumenes_ro: Vec<String>,
+    /// Variables explicitly removed, including defaults inherited from the image.
+    pub entorno_unset: Vec<String>,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -151,28 +153,45 @@ fn build(c: &Campo) -> Result<Build, String> {
     Ok(Build { contexto, fichero })
 }
 
-fn entorno(c: &Campo) -> Result<Vec<String>, String> {
-    let mut valores = Vec::new();
+fn entorno(c: &Campo, variables: &yaml::Variables) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut pares = Vec::new();
     if c.es_lista() {
-        valores = c.lista()?;
+        for par in c.lista()? {
+            let (k, v) = match par.split_once('=') {
+                Some((k, v)) => (String::from(k), Some(String::from(v))),
+                None => (par, None),
+            };
+            pares.push((k, v));
+        }
     } else {
         for variable in c.mapa()? {
-            valores.push(format!("{}={}", variable.clave, variable.texto()?));
+            let v = if matches!(variable.valor, "" | "null" | "Null" | "NULL" | "~") && variable.hijos.is_empty() {
+                None
+            } else {
+                Some(variable.texto()?)
+            };
+            pares.push((String::from(variable.clave), v));
         }
     }
     let mut claves = Vec::new();
-    for par in &valores {
-        let (clave, _) = par
-            .split_once('=')
-            .ok_or("environment requiere CLAVE=VALOR")?;
-        if !crate::clave_valida(clave) || clave == "SOCKER" || claves.contains(&clave) {
-            return Err(format!(
-                "variable no válida, reservada o repetida «{clave}»"
-            ));
+    let mut valores = Vec::new();
+    let mut unset = Vec::new();
+    for (k, v) in pares {
+        if !crate::clave_valida(&k) || k == "SOCKER" || claves.contains(&k) {
+            return Err("variable no válida, reservada o repetida".into());
         }
-        claves.push(clave);
+        let v = v.or_else(|| variables.iter().rev().find(|(nombre, _)| nombre == &k).map(|(_, v)| v.clone()));
+        if let Some(v) = v {
+            if v.contains(['\n', '\r', '\0']) {
+                return Err("valor de environment no representable".into());
+            }
+            valores.push(format!("{k}={v}"));
+        } else {
+            unset.push(k.clone());
+        }
+        claves.push(k);
     }
-    Ok(valores)
+    Ok((valores, unset))
 }
 
 fn numero(c: &Campo) -> Result<u64, String> {
@@ -360,6 +379,7 @@ fn servicio(
         disco_mib: 0,
         politica: restart::Politica::No,
         volumenes_ro: Vec::new(),
+        entorno_unset: Vec::new(),
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -385,7 +405,7 @@ fn servicio(
             }
             // Selection is performed before service materialization.
             "profiles" => (),
-            "environment" => s.entorno = entorno(&campo)?,
+            "environment" => (s.entorno, s.entorno_unset) = entorno(&campo, variables)?,
             "env_file" => {
                 let elementos = if campo.es_lista() {
                     campo.lista_mixta()?
@@ -496,9 +516,10 @@ fn servicio(
     }
     if !archivos_env.is_empty() {
         let mut valores = Vec::new();
+        let mut unset = Vec::new();
         for archivo in archivos_env {
             match leer_env(&archivo.ruta)? {
-                Some(texto) => yaml::env_file(&texto, variables, &mut valores, archivo.raw)?,
+                Some(texto) => yaml::env_file(&texto, variables, &mut valores, &mut unset, archivo.raw)?,
                 None if !archivo.requerido => (),
                 None => return Err(format!("env_file: archivo requerido inexistente: {}", archivo.ruta)),
             }
@@ -506,8 +527,14 @@ fn servicio(
         // Explicit environment wins independently of YAML declaration order.
         for par in &s.entorno {
             let (k, v) = par.split_once('=').ok_or("environment requiere CLAVE=VALOR")?;
+            unset.retain(|nombre| nombre != k);
             yaml::poner_variable(&mut valores, k, v.into());
         }
+        for k in &s.entorno_unset {
+            valores.retain(|(nombre, _)| nombre != k);
+            if !unset.contains(k) { unset.push(k.clone()); }
+        }
+        s.entorno_unset = unset;
         s.entorno = valores.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
     }
     if let Some(memoria) = deploy.0 {
@@ -816,6 +843,29 @@ mod tests {
     }
 
     #[test]
+    fn environment_unset_y_passthrough_sin_fugas() {
+        let base = "services:\n  app:\n    image: minima\n    env_file: [one.env, two.env]\n    environment:\n      INHERIT:\n      DROP: null\n      EMPTY: ''\n      RESTORE: final\n  other:\n    image: minima\n";
+        let overlay = "services:\n  app:\n    environment: [EXTRA, MISSING, EMPTY=]\n";
+        let p = parsear_archivos_con_env_file(&[base, overlay], "demo", None, "INHERIT=project\n", "INHERIT=host\nEXTRA=explicit\nPRIVATE=not-exported\n", |ruta| {
+            Ok(Some(match ruta {
+                "one.env" => "OLD=value\nDROP=from-file\nRESTORE=from-file\n",
+                "two.env" => "OLD\nRESTORE\nFILE_EMPTY=\n",
+                _ => return Err("unexpected file".into()),
+            }.into()))
+        }).unwrap();
+        let s = &p.servicios[0];
+        for v in ["INHERIT=host", "EXTRA=explicit", "EMPTY=", "RESTORE=final", "FILE_EMPTY="] {
+            assert!(s.entorno.iter().any(|e| e == v), "{v}");
+        }
+        assert!(s.entorno_unset.iter().any(|k| k == "OLD"));
+        assert!(s.entorno_unset.iter().any(|k| k == "DROP"));
+        assert!(s.entorno_unset.iter().any(|k| k == "MISSING"));
+        assert!(!s.entorno_unset.iter().any(|k| k == "RESTORE"));
+        assert!(!s.entorno.iter().any(|v| v.starts_with("PRIVATE=")));
+        assert!(p.servicios[1].entorno.is_empty());
+    }
+
+    #[test]
     fn env_file_largo_raw_y_opcional() {
         let yaml = "services:\n  app:\n    image: minima\n    env_file:\n      - path: absent.env\n        required: false\n      - path: raw.env\n        format: raw\n      - last.env\n";
         let p = parsear_archivos_con_env_file(&[yaml], "demo", None, "", "SECRET=host\n", |ruta| {
@@ -840,7 +890,7 @@ mod tests {
         let yaml = "services:\n  app:\n    image: minima\n    env_file: secret.env\n";
         assert!(parsear(yaml, "demo", None).is_err());
         assert!(parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Err("archivo inexistente".into())).is_err());
-        for texto in ["SOCKER=secret", "KEY", "A=${MISSING:?secret}", "A=\"secret", "A=\"secret\\nnewline\""] {
+        for texto in ["SOCKER=secret", "BAD KEY", "A=${MISSING:?secret}", "A=\"secret", "A=\"secret\\nnewline\""] {
             let error = parsear_archivos_con_env_file(&[yaml], "demo", None, "", "", |_| Ok(Some(texto.into()))).err().unwrap();
             assert!(!error.contains("secret"), "{error}");
         }
