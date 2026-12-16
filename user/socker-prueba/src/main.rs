@@ -2219,10 +2219,46 @@ fn v12_root_write() -> u8 {
 }
 
 fn v12_root_crash() -> u8 {
-    let source = "/cut-source";
-    let dest = "/cut-dest";
-    let result = sys::raw4(abi::SYS_RENAME,source.as_ptr() as u64,source.len() as u64,
-        dest.as_ptr() as u64,dest.len() as u64);
+    // All cases publish exactly one transaction; the host controls the
+    // selected operation through an immutable fixture file.
+    let fd = sys::open("/.v12-op", abi::O_RDONLY);
+    let mut op = [0u8; 2];
+    if fd < 0 || sys::read(fd as u64, &mut op) != 2 || sys::close(fd as u64)<0 { return 1; }
+    let one = |nr, p: &str, arg| sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,arg,0);
+    let pair = |nr, a: &str, b: &str| sys::raw4(nr,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    let result = match &op {
+        b"00" => pair(abi::SYS_RENAME,"/cut-source","/cut-dest"),
+        b"01" => {
+            let fd = sys::open("/cut-new", abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL);
+            if fd < 0 { fd } else { sys::close(fd as u64) }
+        }
+        b"02" => one(abi::SYS_UNLINK,"/cut-source",0),
+        b"03" => one(abi::SYS_MKDIR,"/cut-newdir",0),
+        b"04" => one(abi::SYS_UNLINK,"/cut-empty",0),
+        b"05" => pair(abi::SYS_SYMLINK,"/cut-source","/cut-sym"),
+        b"06" => pair(abi::SYS_LINK,"/cut-source","/cut-hard"),
+        b"07" => one(abi::SYS_CHMOD,"/cut-source",0o640),
+        b"08" => sys::raw4(abi::SYS_CHOWN,"/cut-source".as_ptr() as u64,
+            "/cut-source".len() as u64, 0, 0),
+        b"09" => {
+            let fd = sys::open("/cut-source", abi::O_RDWR);
+            if fd < 0 { fd } else {
+                let n = sys::raw4(abi::SYS_PWRITE,fd as u64,b"X".as_ptr() as u64,1,1);
+                if n != 1 || sys::close(fd as u64)<0 { -1 } else { 0 }
+            }
+        }
+        b"10" => one(abi::SYS_TRUNCATE,"/cut-source",5000),
+        b"11" => pair(abi::SYS_RENAME,"/cut-dir","/cut-empty"),
+        b"12" => one(abi::SYS_TRUNCATE,"/cut-source",1),
+        b"13" => {
+            let fd = sys::open("/cut-source", abi::O_WRONLY | abi::O_APPEND);
+            if fd < 0 { fd } else {
+                let n = sys::write_all(fd as u64,b"append");
+                if n.is_err() || sys::close(fd as u64)<0 { -1 } else { 0 }
+            }
+        }
+        _ => return 1,
+    };
     if result != 0 { return 1; }
     println!("V12_CUT_COMPLETE");
     0
