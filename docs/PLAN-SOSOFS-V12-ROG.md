@@ -111,6 +111,19 @@ Lo que tiene que hacer y cómo se acepta:
     denegaciones, rutas cruzadas, montaje de sólo lectura y persistencia.
     Pendientes CI, descriptores de directorio, rutas relativas y namespaces,
     permisos de montaje de producción y la activación de la raíz.
+  - Descriptores de directorio v12: apertura de sólo lectura, enumeración
+    nativa getdents y Linux getdents64, O_DIRECTORY, fstat y rebobinado.
+    Cada página (máximo 64 entradas) revalida identidad y permisos;
+    no hay conversión de inodos v12 a handles legacy. Cursor ordinal
+    sobre el árbol actual, no snapshot; todavía no hay dirfd relativo,
+    entradas sintéticas punto/punto-punto ni namespaces de contenedores.
+  - Validación de montaje en streaming: no se retiene el conjunto de
+    inodos ni el de nodos visitados, y se exige orden global estricto,
+    mínimos de hijos y niveles decrecientes. Se eleva el presupuesto de
+    trabajo experimental del kernel a 1.048.576 nodos/inodos, no ilimitado;
+    se conserva el API acotado anterior para compatibilidad. Quedan
+    pendientes la validación en CI de volúmenes grandes, los límites del
+    bitmap y las pruebas de memoria/tiempo en hardware real.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
