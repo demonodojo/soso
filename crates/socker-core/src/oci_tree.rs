@@ -141,7 +141,7 @@ pub fn metadata(bytes: &[u8]) -> Result<String, String> {
     let mut args = argv.into_iter();
     m.comando = args.next().ok_or("image requires a default command")?;
     m.args = args.collect();
-    m.env = c.env.unwrap_or_default();
+    if let Some(env) = c.env.filter(|env| !env.is_empty()) { m.env = env; }
     let cwd = c.working_dir.filter(|p| !p.is_empty()).unwrap_or_else(|| "/".into());
     if !crate::ruta_absoluta_simple(&cwd) || !crate::ruta_absoluta_simple(&m.comando)
         || m.comando == "/" || [&m.comando, &cwd].into_iter().chain(&m.args).chain(&m.env)

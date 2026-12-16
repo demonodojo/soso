@@ -1190,6 +1190,23 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             o.publicar_udp.clone(),
         )?
     };
+    // A Compose ownership marker alone cannot authorize a modified host
+    // manifest. Check the exact object that is about to be passed to spawn.
+    if let Some(s) = servicio.filter(|s| s.imagen == "minima") {
+        let mut expected = Manifiesto::nuevo(nombre, Base::Minima);
+        expected.red = s.red;
+        expected.mem_mib = s.mem_mib;
+        expected.cpu_pct = s.cpu_pct;
+        expected.disco_mib = s.disco_mib;
+        expected.publicar = s.tcp.clone();
+        expected.publicar_udp = s.udp.clone();
+        for (src, dest) in &s.volumenes {
+            expected.agregar_montaje(&format!("{src}:{dest}"), s.volumenes_ro.contains(src))?;
+        }
+        if expected.a_texto() != m.a_texto() {
+            return Err("el manifiesto local no coincide con el servicio Compose".into());
+        }
+    }
     // Red propia (C7) sobre un contenedor existente: se puede activar o
     // reemplazar la lista de puertos publicados, pero no mezclar con --ip.
     let red = red_de(&o, m.red)?;

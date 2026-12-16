@@ -4653,7 +4653,8 @@ socker-prueba compose-stale-state
 echo RECOVER_BEFORE
 socker compose -f recover.yml ps
 echo RECOVER_END
-socker compose -f recover.yml recover
+socker compose --boot-sha256 0000000000000000000000000000000000000000000000000000000000000000 -f recover.yml recover || echo RECOVERY_HASH_REJECTED
+socker compose --boot-sha256 8ba14db84792b2ec61cda1b3b9469c490aaff443b23438f01dbc87becae029be -f recover.yml recover && echo RECOVERY_HASH_OK
 echo RECOVER_FIRST
 socker compose -f recover.yml ps
 echo RECOVER_END
@@ -4669,7 +4670,7 @@ exit
 "#,
         Duration::from_secs(180),
     )?;
-    for marker in ["COMPOSE_STALE_STATE_OK", "RECOVERY_WITNESS_ALIVE"] {
+    for marker in ["COMPOSE_STALE_STATE_OK", "RECOVERY_WITNESS_ALIVE", "RECOVERY_HASH_OK", "RECOVERY_HASH_REJECTED"] {
         if !texto.lines().any(|l| l.trim() == marker) {
             return Err(format!("boot recovery missing {marker}: {texto:?}"));
         }

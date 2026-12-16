@@ -30,6 +30,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   down [-v|--volumes]    detiene y borra sus contenedores; -v elimina volúmenes propios";
 
 pub fn orden(args: &[&str]) -> Result<u8, String> {
+    let mut boot_hash = None;
     let mut archivos = Vec::new();
     let mut perfiles_cli = Vec::new();
     let mut archivos_env = Vec::new();
@@ -64,6 +65,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             "-f" | "--follow" if posicion.first() == Some(&"logs") => {
                 if follow { return Err("logs -f repetido".into()); }
                 follow = true;
+            }
+            "--boot-sha256" if boot_hash.is_none() => {
+                boot_hash = Some(it.next().ok_or("falta hash de autorización")?);
             }
             "-f" | "--file" => {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
@@ -145,6 +149,11 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         && !(accion == "ps" && matches!(consulta_config, Some("-q" | "--quiet"))) {
         return Err("opción de consulta no admitida con esta orden".into());
     }
+    if boot_hash.is_some() && (!matches!(accion, "recover" | "__arrancar" | "__vigilar")
+        || archivos.len() != 1 || !archivos_env.is_empty() || !perfiles_cli.is_empty()
+        || (accion == "recover" && (nombre.is_some() || posicion.len() != 1))) {
+        return Err("recuperación automática requiere un proyecto autónomo".into());
+    }
     let mut rutas = Vec::new();
     if archivos.is_empty() {
         rutas.push(buscar_compose()?);
@@ -173,6 +182,12 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut documentos = Vec::new();
     for ruta in &rutas {
         let bytes = leer(ruta).ok_or_else(|| format!("no se pudo leer {ruta}"))?;
+        if let Some(expected) = boot_hash {
+            use sha2::{Digest, Sha256};
+            if format!("{:x}", Sha256::digest(&bytes)) != expected {
+                return Err("Compose: YAML de arranque no autorizado".into());
+            }
+        }
         let texto = String::from_utf8(bytes).map_err(|_| format!("{ruta}: el YAML debe ser UTF-8"))?;
         documentos.push(texto);
     }
@@ -191,7 +206,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         dotenv_rutas.push(ruta);
     }
     let mut dotenv = String::new();
-    if dotenv_rutas.is_empty() {
+    if boot_hash.is_some() {
+        // Ambient files are outside the approved digest.
+    } else if dotenv_rutas.is_empty() {
         if let Some(texto) = leer_env_file(dir, ".env")? {
             dotenv = texto;
         }
@@ -218,6 +235,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     }
     let entorno =
         core::str::from_utf8(&entorno[..n as usize]).map_err(|_| "entorno no es UTF-8")?;
+    let entorno = if boot_hash.is_some() { "" } else { entorno };
     let perfiles_default;
     let perfiles = if consulta_config == Some("--profiles") {
         alloc::vec!["*"]
@@ -235,8 +253,14 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     };
     let mut p = core_::compose::parsear_archivos_seleccionados(
         &textos, base, nombre, dotenv, entorno, &perfiles, objetivos,
-        |archivo| leer_env_file(dir, archivo),
+        |archivo| if boot_hash.is_some() { Err("env_file no autorizado al arrancar".into()) }
+            else { leer_env_file(dir, archivo) },
     ).map_err(|e| format!("{ruta}: {e}"))?;
+    if boot_hash.is_some() && p.servicios.iter().any(|s| s.build.is_some()
+        || s.imagen != "minima" || s.comando.is_empty() || !s.archivos_ro.is_empty()
+        || !s.binds.is_empty() || s.red != Red::Propia) {
+        return Err("arranque automático requiere minima, comando explícito y red privada sin exportaciones".into());
+    }
     if no_deps {
         p.servicios.retain(|s| s.nombre == posicion[1]);
         p.volumenes.retain(|v| p.servicios.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
@@ -254,6 +278,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         escalado::materializar(&p, &escalas)?
     } else { Vec::new() };
     let app = Aplicacion {
+        boot_hash,
         proyecto: &p,
         deseadas: &deseadas,
         rutas: &rutas,
@@ -403,6 +428,7 @@ fn buscar_compose() -> Result<String, String> {
 }
 
 struct Aplicacion<'a> {
+    boot_hash: Option<&'a str>,
     proyecto: &'a Proyecto,
     deseadas: &'a [Servicio],
     rutas: &'a [String],

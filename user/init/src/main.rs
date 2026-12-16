@@ -1053,6 +1053,28 @@ fn esperar_sosh_lista(pid: i64) -> bool {
     false
 }
 
+// The guest cannot add projects by editing a startup file. Configured
+// recovery is asynchronous and never gates the shell or OTA confirmation.
+fn recuperar_compose() {
+    for line in include_str!("compose-boot.list").lines().map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#')).take(32) {
+        let mut words = line.split_ascii_whitespace();
+        let (Some(hash), Some(path), None) = (words.next(), words.next(), words.next()) else {
+            println!("init: entrada Compose inválida");
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !path.starts_with('/') || path[1..].split('/').any(|p| matches!(p, "" | "." | "..")) {
+            println!("init: autorización Compose inválida");
+            continue;
+        }
+        let pid = sys::spawn_io_full("/bin/socker",
+            &["/bin/socker", "compose", "--boot-sha256", hash, "-f", path, "recover"],
+            &[], [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG, abi::FD_KERNEL_LOG]);
+        if pid < 0 { println!("init: error de recuperación Compose ({pid})"); }
+    }
+}
+
 /// Bucle de PID 1: sosh en marcha siempre. Si la shell sale limpia
 /// (exit 0), init termina y el kernel vuelve a su shell de emergencia.
 fn lanzar_shell() -> u8 {
@@ -1063,6 +1085,7 @@ fn lanzar_shell() -> u8 {
     let _ = sys::mkdir("/tmp");
     let _ = sys::unlink("/tmp/sosh-ready");
     lanzar_soso_tls();
+    recuperar_compose();
     let mut pid = sys::spawn("/bin/sosh", "");
     if pid < 0 {
         println!("init: no puedo lanzar /bin/sosh (errno {pid})");

@@ -89,6 +89,7 @@ impl Aplicacion<'_> {
             println!("{}: arrancando «{}»", s.nombre, s.contenedor);
         }
         let mut args: Vec<&str> = alloc::vec!["/bin/socker", "compose"];
+        if let Some(hash) = self.boot_hash { args.extend(["--boot-sha256", hash]); }
         for ruta in self.rutas {
             args.extend(["-f", ruta.as_str()]);
         }
