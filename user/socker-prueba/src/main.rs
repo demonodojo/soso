@@ -1944,10 +1944,18 @@ fn v12_read() -> u8 {
     let mut data = [0u8; 64];
     if sys::read(fd, &mut data) != 9 || &data[..9] != b"v12 probe"
         || sys::read(fd, &mut data) != 0
-        || sys::raw4(abi::SYS_DUP, fd, 0, 0, 0) != -abi::EPERM
         || sys::mmap(0, 4096, fd, 0) >= 0
         || sys::raw4(abi::SYS_WRITE, fd, data.as_ptr() as u64, 1, 0) >= 0
         || sys::close(fd) < 0 || sys::read(fd, &mut data) != -abi::EBADF { return 1; }
+    // Duplicates share the open-description position and retain the lease
+    // until the final close, but do not grant any additional rights.
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let dup = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
+    if dup < 0 || sys::read(fd as u64, &mut data[..4]) != 4
+        || &data[..4] != b"v12 " || sys::close(fd as u64)<0
+        || sys::read(dup as u64, &mut data[..5]) != 5
+        || &data[..5] != b"probe" || sys::close(dup as u64)<0 { return 1; }
     // More opens than registry capacity: each close must release its lease.
     for _ in 0..260 {
         let fd = sys::open(path, abi::O_RDONLY);
