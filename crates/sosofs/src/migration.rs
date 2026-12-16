@@ -6,6 +6,8 @@ use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 
 /// Bound for volumes opened by the kernel: inode walk at mount time.
 pub const KERNEL_LIMIT: usize = 16_384;
+/// Work budget for streaming kernel validation, not a retained inode table.
+pub const KERNEL_STREAM_LIMIT: usize = 1 << 20;
 /// Bound for offline host tools: inodes walked and blocks staged in memory
 /// (each staged block costs 4 KiB of RAM, so at most 4 GiB). An installed
 /// rootfs with toolchains needs far more than the kernel bound.
@@ -134,13 +136,31 @@ impl<D: BlockDevice> BlockDevice for Scratch<'_, D> {
 // allocated nodes, unique blocks and increasing keys.
 fn inode_payloads<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
     -> Result<alloc::vec::Vec<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
+    let mut result = alloc::vec::Vec::new();
+    walk_inode_payloads(fs, limit, |key, payload| {
+        result.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+        result.push((key, *payload));
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// Stream inode payloads in verified tree order. A repeated node either
+/// has the wrong expected level/minimum, or repeats a leaf key. Strict
+/// global leaf ordering and decreasing child levels reject both aliases
+/// and cycles without retaining a set of every visited block.
+fn walk_inode_payloads<D: BlockDevice>(
+    fs: &mut Sosofs<D>, limit: usize,
+    mut visit: impl FnMut(Key, &[u8; ITEM_PAYLOAD]) -> Result<(), FsError>,
+) -> Result<(), FsError> {
     use zerocopy::FromBytes;
     let mut pending = alloc::vec![(fs.tree_root, None::<u8>, None::<Key>)];
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut result = alloc::vec::Vec::new();
+    let mut visited = 0usize;
+    let mut inodes = 0usize;
     let mut previous = None::<Key>;
     while let Some((block, expected, minimum)) = pending.pop() {
-        if !fs.bloque_en_uso(block) || !seen.insert(block) || seen.len() > limit {
+        visited = visited.checked_add(1).ok_or(FsError::Corrupt)?;
+        if !fs.bloque_en_uso(block) || visited > limit {
             return Err(FsError::Corrupt);
         }
         let node = fs.read_node(block)?;
@@ -169,22 +189,22 @@ fn inode_payloads<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
                 previous = Some(key);
                 if key.kind == KIND_INODE {
                     if key.offset != 0 || key.inode < ROOT_INODE || key.inode >= fs.next_inode
-                        || result.len() >= limit { return Err(FsError::Corrupt); }
-                    let mut payload = [0; ITEM_PAYLOAD];
-                    payload.copy_from_slice(&node[off + DiskKey::SIZE..off + LEAF_ENTRY]);
-                    result.push((key, payload));
+                        || inodes >= limit { return Err(FsError::Corrupt); }
+                    if inodes == 0 && key != Key::inode(ROOT_INODE) { return Err(FsError::Corrupt); }
+                    inodes += 1;
+                    let payload: &[u8; ITEM_PAYLOAD] = node[off + DiskKey::SIZE..off + LEAF_ENTRY]
+                        .try_into().map_err(|_| FsError::Corrupt)?;
+                    visit(key, payload)?;
                 }
             }
         }
-        if seen.len().saturating_add(pending.len()).saturating_add(children.len()) > limit {
+        if visited.saturating_add(pending.len()).saturating_add(children.len()) > limit {
             return Err(FsError::Corrupt);
         }
         pending.extend(children.into_iter().rev());
     }
-    if result.first().is_none_or(|(key, _)| *key != Key::inode(ROOT_INODE)) {
-        return Err(FsError::Corrupt);
-    }
-    Ok(result)
+    if inodes == 0 { return Err(FsError::Corrupt); }
+    Ok(())
 }
 
 /// Simulate an offline metadata migration with an explicit permission policy.
@@ -557,10 +577,18 @@ pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>, crate::permissions::Descript
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
         if limit == 0 || limit > KERNEL_LIMIT { return Err(FsError::NoSpace); }
+        Self::open_streaming(dev, limit)
+    }
+
+    /// Larger experimental volumes: validate every inode without retaining
+    /// its payload or a visited-node table. Keep an explicit work budget.
+    pub fn open_streaming(dev: D, limit: usize) -> Result<Self, FsError> {
+        if limit == 0 || limit > KERNEL_STREAM_LIMIT { return Err(FsError::NoSpace); }
         let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
-        for (_, payload) in inode_payloads(&mut fs, limit)? {
-            if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
-        }
+        walk_inode_payloads(&mut fs, limit, |_, payload| {
+            InodePermissions::decode(payload).ok_or(FsError::Corrupt)?;
+            Ok(())
+        })?;
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
     }
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
