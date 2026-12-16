@@ -73,7 +73,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [test-install, test-resize, test-v12-boot, test-v12-crash]
+        include:
+          - {suite: test-install, shard: none}
+          - {suite: test-resize, shard: none}
+          - {suite: test-v12-boot, shard: none}
+          - {suite: test-v12-large, shard: none}
+          - {suite: test-v12-crash, shard: "0"}
+          - {suite: test-v12-crash, shard: "1"}
+          - {suite: test-v12-crash, shard: "2"}
+          - {suite: test-v12-crash, shard: "3"}
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -91,16 +99,21 @@ jobs:
         env:
           SOSO_TEST_JOBS: "1"
           SOSO_QEMU_ACCEL: tcg
-        run: cargo xtask ${{ matrix.suite }}
+        run: |
+          if [ "${{ matrix.shard }}" != "none" ]; then
+            export SOSO_V12_CRASH_SHARD="${{ matrix.shard }}"
+          fi
+          cargo xtask ${{ matrix.suite }}
       - name: Preserve logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sosofs-${{ matrix.suite }}-logs
+          name: sosofs-${{ matrix.suite }}-${{ matrix.shard }}-logs
           path: |
             target/test-install/*.log
             target/test-resize/*.log
             target/test-v12-boot-*/*.log
             target/test-v12-crash-*/*.log
+            target/test-v12-large-*/*.log
             target/*.log
           if-no-files-found: warn
