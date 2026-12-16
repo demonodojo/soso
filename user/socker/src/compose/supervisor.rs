@@ -75,14 +75,17 @@ pub(super) fn cancelar(s: &Servicio) -> Result<(), String> {
 
 impl Aplicacion<'_> {
     pub(super) fn supervisar(&self, s: &Servicio, iniciar: bool) -> Result<(), String> {
-        if !s.reiniciar && s.salud.is_none() {
-            return if iniciar { arrancar(s) } else { Ok(()) };
-        }
+        // All new Compose launches need an authoritative parent to reap
+        // their exit status, even without healthchecks or restart policies.
+        // An existing unsupervised process cannot be adopted for wait status.
+        if !iniciar && !s.reiniciar && s.salud.is_none() { return Ok(()); }
         if vigilante(s).is_some() {
             return if iniciar { Err("supervisor ya activo".into()) } else { Ok(()) };
         }
         if iniciar {
             let _ = sys::unlink(&archivo(s, "salida"));
+            let _ = sys::unlink(&archivo(s, "salida-final"));
+            let _ = sys::unlink(&archivo(s, "listo"));
             println!("{}: arrancando «{}»", s.nombre, s.contenedor);
         }
         let mut args: Vec<&str> = alloc::vec!["/bin/socker", "compose"];
@@ -128,6 +131,28 @@ impl Aplicacion<'_> {
         }
         cancelar(s)?;
         Err("no arrancó el supervisor".into())
+    }
+
+    /// Wait for a terminal, authoritative status for this exact boot and
+    /// seed. A missing PID or an adopted process is not a successful exit.
+    pub(super) fn esperar_terminacion(&self, s: &Servicio) -> Result<u8, String> {
+        loop {
+            if !self.propio(s, false)? { return Err("wait: el contenedor desapareció".into()); }
+            if grupo_vivo(s)?.is_some() || vigilante(s).is_some() {
+                sys::sleep_ms(100);
+                continue;
+            }
+            let Some(pid) = pid_registrado(&s.contenedor) else {
+                return Err(format!("wait: {} sin PID de este arranque", s.contenedor));
+            };
+            let texto = leer_texto(s, "salida-final").ok_or("wait: salida final desconocida")?;
+            let (registro, codigo) = texto.rsplit_once(' ').ok_or("wait: salida final inválida")?;
+            let (boot, p) = registro.split_once(' ').ok_or("wait: salida final inválida")?;
+            if boot.parse::<u64>().ok() != Some(boot_id()?) || p.parse::<u64>().ok() != Some(pid) {
+                return Err("wait: salida de otro proceso o arranque".into());
+            }
+            return codigo.trim_end().parse::<u8>().map_err(|_| "wait: código inválido".into());
+        }
     }
 
     pub(super) fn esperar_salud(&self, nombre: &str, instancias: &[Servicio]) -> Result<(), String> {
@@ -255,7 +280,12 @@ impl Aplicacion<'_> {
                     }
                 }
             } else if reintentos.decidir(s.politica, deseo(s)?, salida) != Decision::Reintentar {
-                // In particular, never infer a failed exit from a missing PID.
+                // Publish only the terminal status of a seed we actually
+                // reaped, and only after restart policy has declined retry.
+                if let (Salida::Codigo(c), Some(pid)) = (salida, pid_registrado(&s.contenedor)) {
+                    escribir_estado_atomico(&archivo(s, "salida-final"),
+                        format!("{} {pid} {c}\n", boot_id()?).as_bytes())?;
+                }
                 return Ok(());
             } else if ahora >= reintento {
                 // Nunca esperar al cerrojo que tiene stop mientras espera
