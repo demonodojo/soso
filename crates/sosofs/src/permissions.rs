@@ -629,6 +629,18 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(self.fs.set_permissions_offline(ino, perms)?)
     }
 
+    /// Explicit timestamps require ownership and a writable scope.
+    pub fn set_mtime(&mut self, path: &str, mtime: u64) -> Result<()> {
+        self.require_writable()?;
+        let ino = self.resolve(path)?;
+        self.check_scope(ino)?;
+        if self.root != ROOT_INODE && ino == self.root { return Err(AuthorizationError::Denied); }
+        if self.identity.uid != self.fs.inode_permissions(ino)?.uid || self.identity.uid == u32::MAX {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(self.fs.set_mtime(ino, mtime)?)
+    }
+
     pub fn chmod(&mut self, path: &str, mode: u16) -> Result<()> {
         self.require_writable()?;
         let ino = self.resolve(path)?;
