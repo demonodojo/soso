@@ -2134,7 +2134,7 @@ pub fn spawn_console_io_cwd(
             }
         });
     }
-    let stdio_fds = syscall::build_child_fds(stdio)?;
+    let stdio_fds = syscall::build_child_fds(stdio, nueva_raiz || entrar.is_some())?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
