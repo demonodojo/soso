@@ -2178,6 +2178,13 @@ fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
 
 fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64> {
     let routed = v12_route(raw);
+    // Native callers on the opt-in v12 root keep Soso's historical
+    // implicit create-on-write behavior. Linux openat reaches the routed
+    // path directly with explicit Linux create flags.
+    let flags = if super::v12_io::root_test() && super::v12_io::reserved(&routed)
+        && flags & abi::O_WRONLY != 0 && flags & abi::O_RDWR == 0 {
+        flags | abi::O_CREAT
+    } else { flags };
     open_routed_path(&routed, flags, requested)
 }
 
