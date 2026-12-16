@@ -400,7 +400,7 @@ pub(crate) const EXCLUSIVE_CREATE: u64 =
 /// Caller has revalidated kernel-owned identity and reserved FD capacity.
 /// Lock order is PROCS -> VOLUME, as for existing v12 descriptor I/O;
 /// never acquire PROCS from the volume or a lease destructor.
-pub(crate) fn create_exclusive(path: PathRequest<'_>, owner: DescriptorOwner, credentials: Credentials, requested: u16,scope:Scope)
+pub(crate) fn create_exclusive(path: AtPath<'_>, owner: DescriptorOwner, credentials: Credentials, requested: u16,scope:Scope)
     -> Result<Arc<ReadLease>, i64> {
     if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
     if scope.is_some()!=(owner.namespace!=0) {return Err(-abi::EACCES);}
@@ -408,7 +408,7 @@ pub(crate) fn create_exclusive(path: PathRequest<'_>, owner: DescriptorOwner, cr
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         let id = fs.create_scoped_descriptor(owner, credentials.filesystem_identity(),
             &path, requested, 0o077, crate::time::wall_secs(),scope).map_err(errno)?;
         Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write, directory_path: None,scope }))
@@ -419,7 +419,7 @@ pub(crate) fn create_exclusive(path: PathRequest<'_>, owner: DescriptorOwner, cr
 
 pub(crate) const DIRECTORY_OPEN: u64 = 1 << 63; // internal kernel flag only
 
-pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
+pub(crate) fn open_at(path: AtPath<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN { FileAccess::Read }
         else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == abi::O_RDWR { FileAccess::ReadWrite }
@@ -430,7 +430,7 @@ pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, 
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         let mode = if mode == FileAccess::Read {
             let (_, st, _) = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?
                 .path_metadata(&path, true).map_err(errno)?;
@@ -669,6 +669,22 @@ pub(crate) enum AtPath<'a> {
     Request(PathRequest<'a>),
     DirFd(&'a ReadLease, &'a str),
 }
+
+#[cfg(feature = "drv-virtio-blk")]
+fn resolve_at(fs: &mut Volume, owner: DescriptorOwner, credentials: Credentials,
+    request: AtPath<'_>, scope: Scope) -> Result<alloc::string::String, i64> {
+    match request {
+        AtPath::Request(path) => resolve_request(fs, credentials, path, scope),
+        AtPath::DirFd(lease, tail) => {
+            if lease.scope != scope { return Err(-abi::EACCES); }
+            lease.relative_locked(fs, owner, credentials, tail)
+        }
+    }
+}
+
+pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
+    open_at(AtPath::Request(path), flags)
+}
 pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Result<u64, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
@@ -676,12 +692,8 @@ pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Resul
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let mut resolve = |request| match request {
-            AtPath::Request(path) => resolve_request(&mut fs, credentials, path,scope),
-            AtPath::DirFd(lease, tail) => lease.relative_locked(&mut fs, owner, credentials, tail),
-        };
-        let old = resolve(old)?;
-        let new = resolve(new)?;
+        let old = resolve_at(&mut fs, owner, credentials, old, scope)?;
+        let new = resolve_at(&mut fs, owner, credentials, new, scope)?;
         let op = if link { PathMutation::Link(&old, &new) }
             else { PathMutation::Rename(&old, &new) };
         mutate_locked(&mut fs, credentials,scope, op)
