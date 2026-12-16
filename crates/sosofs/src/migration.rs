@@ -2143,6 +2143,57 @@ mod tests {
     }
 
     #[test]
+    fn v12_writable_namespace_handles_reject_cross_root_links_and_moves() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let user=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(user,0o022);
+            view.create("/jail",b"",0,0o755,true).unwrap();
+            view.create("/jail/inside",b"x",0,0o600,false).unwrap();
+            view.create("/outside",b"outside",0,0o600,false).unwrap();
+            view.link_file("/outside","/jail/shared").unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (rw,_)=fs.namespace_root(user,"/jail",false).unwrap();
+        let (ro,_)=fs.namespace_root(user,"/jail",true).unwrap();
+        let owner=DescriptorOwner{process:7,epoch:1,namespace:42};
+        {
+            let mut view=fs.authorized_scoped(user,0o022,Some(rw)).unwrap();
+            assert!(view.read("/shared").is_err());
+            assert!(view.replace("/shared",b"bad",0).is_err());
+            assert!(view.link_file("/shared","/bad").is_err());
+            assert!(view.unlink_file("/shared").is_err());
+            assert!(view.chmod("/",0o777).is_err());
+            view.create("/sub",b"",0,0o755,true).unwrap();
+            view.rename_directory("/sub","/moved",0).unwrap();
+            view.create("/moved/new",b"new",0,0o600,false).unwrap();
+        }
+        assert!(fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(ro)).is_err());
+        assert!(fs.create_scoped_descriptor(owner,user,"/new",0o600,0,0,Some(ro)).is_err());
+        let fd=fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(rw)).unwrap();
+        assert!(fs.descriptor(DescriptorOwner{namespace:43,..owner},fd,user).is_err());
+        fs.authorized(user,0o022).link_file("/jail/inside","/outside-alias").unwrap();
+        assert!(fs.descriptor(owner,fd,user).unwrap().write_at(0,b"z",0).is_err());
+        fs.authorized(user,0o022).unlink_file("/outside-alias").unwrap();
+        fs.descriptor(owner,fd,user).unwrap().write_at(0,b"y",0).unwrap();
+        fs.authorized(user,0o022).rename_file("/jail/inside","/moved-out",0).unwrap();
+        assert!(fs.descriptor(owner,fd,user).unwrap().write_at(0,b"z",0).is_err());
+        fs.close_descriptor(owner,fd,user).unwrap();
+        // Renaming the namespace root must not replace its identity.
+        fs.authorized(user,0o022).rename_directory("/jail","/renamed",0).unwrap();
+        fs.authorized(user,0o022).create("/jail",b"",0,0o755,true).unwrap();
+        assert_eq!(fs.authorized_scoped(user,0o022,Some(rw)).unwrap().read("/moved/new").unwrap(),b"new");
+        assert_eq!(fs.authorized(user,0o022).read("/outside").unwrap(),b"outside");
+        assert_eq!(fs.authorized(user,0o022).read("/moved-out").unwrap(),b"y");
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_confined_view_denies_escape_and_every_mutation() {
         use crate::permissions::{Identity, FileAccess};
         let mut src = image_with_blocks(512);
