@@ -22,15 +22,21 @@ impl BlockDevice for SecondaryDisk {
     }
     fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
         if !writes_allowed() || failed() { return Err(BlockError::Io); }
-        let Self::Secondary(disk) = self else { return Err(BlockError::Io); };
-        let result = disk.write_block(b, data);
+        let result = match self {
+            Self::Secondary(disk) if !root_test() => disk.write_block(b, data),
+            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if root_write_test() => disk.write_block(b, data),
+            _ => return Err(BlockError::Io),
+        };
         if result.is_err() { poison(); }
         result
     }
     fn flush(&mut self) -> Result<(), BlockError> {
         if !writes_allowed() || failed() { return Err(BlockError::Io); }
-        let Self::Secondary(disk) = self else { return Err(BlockError::Io); };
-        let result = disk.flush();
+        let result = match self {
+            Self::Secondary(disk) if !root_test() => disk.flush(),
+            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if root_write_test() => disk.flush(),
+            _ => return Err(BlockError::Io),
+        };
         if result.is_err() { poison(); }
         result
     }
@@ -50,7 +56,10 @@ fn poison() { FAILED.store(true, core::sync::atomic::Ordering::Release); }
 pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
-fn writes_allowed() -> bool { cfg!(feature = "v12-test-write") && !root_test() }
+pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
+fn writes_allowed() -> bool {
+    if root_test() { root_write_test() } else { cfg!(feature = "v12-test-write") }
+}
 pub(crate) fn path(path: &str) -> Option<&str> {
     if root_test() { return path.starts_with('/').then_some(path); }
     if path == PREFIX { Some("/") } else { path.strip_prefix(PREFIX).filter(|tail| tail.starts_with('/')) }
@@ -100,7 +109,8 @@ pub(crate) fn mount_secondary() -> bool {
 }
 
 /// Compile-time test-only mount of a standalone primary virtio image.
-/// No raw Sosofs handle is ever registered in crate::fs::FS. Always RO.
+/// No raw Sosofs handle is ever registered in crate::fs::FS. Writable only
+/// in the separate VirtIO-only disposable-root test build.
 #[cfg(feature = "v12-test-root")]
 pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     if cfg!(feature = "v12-test-write") || VOLUME.get().is_some() { return false; }
@@ -111,6 +121,9 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
         #[cfg(feature = "drv-live-disk")]
         crate::fs::RootDev::Live(_) => return false,
     };
+    // NVMe's current RootDev flush is a no-op; never admit it to a
+    // writable v12 test. Live media were already rejected above.
+    if cfg!(feature = "v12-test-root-write") && backend != "virtio" { return false; }
     let mut disk = SecondaryDisk::Root(root);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
     let Ok(fs) = sosofs::migration::RestrictedV12::open_streaming(
@@ -118,7 +131,8 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
-    crate::println!("V12_ROOT_TEST_READ_ONLY backend={backend}");
+    if root_write_test() { crate::println!("V12_ROOT_TEST_WRITE backend={backend}"); }
+    else { crate::println!("V12_ROOT_TEST_READ_ONLY backend={backend}"); }
     true
 }
 
