@@ -705,7 +705,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         // `llvm_err` con «Function not implemented» antes de encolar
         // el WorkItem. Los argumentos de Linux son
         // (dirfd, ruta C, flags, mode); soso abre con (ptr, len, flags).
-        257 => sys_linux_openat(a1, a2, a3),
+        257 => sys_linux_openat(a1, a2, a3, 0o666),
         _ => Err(-abi::ENOSYS),
     }};
     let ret = match r {
@@ -2097,6 +2097,10 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     open_path_snapshot(&raw, flags)
 }
 fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
+    open_path_with_mode(raw, flags, 0o666)
+}
+
+fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64> {
     let routed = v12_route(raw);
     let raw = routed.as_str();
     // Reject an already-full table before allocating cache data, copying up
@@ -2125,7 +2129,7 @@ fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
                         p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
                         p.fds.len()
                     };
-                    let lease = super::v12_io::create_exclusive(path, owner, credentials)?;
+                    let lease = super::v12_io::create_exclusive(path, owner, credentials, requested)?;
                     let fd = Some(Fd::V12Read { lease, pos: 0 });
                     if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
                     Ok(slot as u64)
@@ -4183,7 +4187,7 @@ fn user_cstr_len(ptr: u64) -> Result<u64, i64> {
     Err(-abi::ENAMETOOLONG)
 }
 
-fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
+fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Result<u64, i64> {
     // `mov $0xffffff9c, %edi` deja AT_FDCWD en 32 bits, sin extensión de signo.
     const AT_FDCWD32: u64 = 0xffff_ff9c;
     const AT_FDCWD64: u64 = -100i64 as u64;
@@ -4218,12 +4222,18 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
             }))
         }
     }
-    // Do not translate away Linux flags on protected files. In particular
-    // O_CLOEXEC, write modes and creation are not yet supported here.
+    // Translate only supported flag combinations, never downgrade
+    // a requested mutation to an innocuous read. O_LARGEFILE is harmless.
     if super::v12_io::reserved(&name) {
-        if flags & !(0x8000 | 0x10000) != 0 { return Err(-abi::ENOSYS); }
-        let flags = if flags & 0x10000 != 0 { super::v12_io::DIRECTORY_OPEN } else { abi::O_RDONLY };
-        return open_path_snapshot(&name, flags);
+        let flags = match flags & !0x8000 {
+            0 => abi::O_RDONLY,
+            0x10000 => super::v12_io::DIRECTORY_OPEN,
+            2 => abi::O_RDWR,
+            0x401 => abi::O_WRONLY | abi::O_APPEND,
+            0x4c1 if requested <= 0o777 => super::v12_io::EXCLUSIVE_CREATE,
+            _ => return Err(-abi::ENOSYS),
+        };
+        return open_path_with_mode(&name, flags, (requested & 0o777) as u16);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
@@ -5930,7 +5940,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
     match f.nr {
         0 => sys_read(f,a,b,c),
         1 => sys_write(f,a,b,c),
-        2 => sys_linux_openat(-100i64 as u64,a,b),
+        2 => sys_linux_openat(-100i64 as u64,a,b,c),
         3 => sys_close(a),
         4 => linux_stat_path(a,b),
         5 => linux_fstat(a,b),
@@ -6010,7 +6020,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         },
         228 => sys_clock_gettime(a,b),
         231 => super::exit_group(a as u8),
-        257 => sys_linux_openat(a,b,c),
+        257 => sys_linux_openat(a,b,c,d),
         258 if c <= 0o777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Mkdir(path,c as u16)),
         260 if e == 0 => linux_v12_chown_at(a,b,c,d),
         263 if c == 0 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Unlink(path)),
