@@ -26,6 +26,8 @@ void _start(void) {
         || sc(268,dir,(I)"inside",0777)!=-30
         || sc(263,dir,(I)"inside",0)!=-30
         || sc5(264,dir,(I)"inside",dir,(I)"linux-denied",0)!=-30
+        || sc5(265,dir,(I)"inside",dir,(I)"linux-denied",0)!=-30
+        || sc(266,(I)"inside",dir,(I)"linux-denied")!=-30
         || sc(76,(I)"/inside",0,0)!=-30) finish(5);
 #else
     if (sc(258,dir,(I)"linux-child",0700)!=0) finish(6);
@@ -42,6 +44,21 @@ void _start(void) {
     fd=openat(-100,"result",2,0);
     if (fd<0 || sc(3,fd,0,0)!=0 || openat(dir,"linux-child/result",0,0)>=0
         || sc(263,dir,(I)"linux-child",0x200)!=0 || sc(3,child,0,0)!=0) finish(12);
+#endif
+    unsigned char stat[144];
+    if (sc5(262,dir,(I)"absolute",(I)stat,0x100,0)!=0
+        || (stat[25]&0xf0)!=0xa0
+        || sc5(262,dir,(I)"absolute",(I)stat,0,0)!=0
+        || (stat[25]&0xf0)!=0x80
+        || sc5(267,dir,(I)"absolute",(I)buf,sizeof(buf),0)!=6
+        || buf[0]!='/' || buf[5]!='d') finish(14);
+#ifndef READ_ONLY
+    if (sc5(265,dir,(I)"linux-moved/result",dir,(I)"linux-alias",0)!=0
+        || sc(266,(I)"linux-alias",dir,(I)"linux-sym")!=0
+        || sc5(267,dir,(I)"linux-sym",(I)buf,sizeof(buf),0)!=6
+        || buf[0]!='l'
+        || sc(263,dir,(I)"linux-sym",0)!=0
+        || sc(263,dir,(I)"linux-alias",0)!=0) finish(15);
 #endif
     if (sc(3,dir,0,0)!=0) finish(13);
     finish(0);
