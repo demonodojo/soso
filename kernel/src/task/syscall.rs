@@ -6007,13 +6007,13 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         228 => sys_clock_gettime(a,b),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
-        258 if linux_at_cwd(a) && c <= 0o777 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Mkdir(path,c as u16)),
-        260 if linux_at_cwd(a) && e == 0 => linux_v12_chown(b,c,d),
-        263 if linux_at_cwd(a) && c == 0 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Unlink(path)),
-        263 if linux_at_cwd(a) && c == 0x200 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Rmdir(path)),
-        264 if linux_at_cwd(a) && linux_at_cwd(c) => linux_v12_rename(b,d),
-        268 if linux_at_cwd(a) && c <= 0o7777 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Chmod(path,c as u16)),
-        316 if linux_at_cwd(a) && linux_at_cwd(c) && e == 0 => linux_v12_rename(b,d),
+        258 if c <= 0o777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Mkdir(path,c as u16)),
+        260 if e == 0 => linux_v12_chown_at(a,b,c,d),
+        263 if c == 0 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Unlink(path)),
+        263 if c == 0x200 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Rmdir(path)),
+        264 => linux_v12_rename_at(a,b,c,d),
+        268 if c <= 0o7777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Chmod(path,c as u16)),
+        316 if e == 0 => linux_v12_rename_at(a,b,c,d),
         262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
         265 if (a==0xffff_ff9c || a==(-100i64 as u64)) && (c==0xffff_ff9c || c==(-100i64 as u64)) && e==0 => linux_link(b,d),
         266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
@@ -6026,30 +6026,49 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
 // New Linux mutation handlers are deliberately restricted to the reserved
 // experimental v12 volume. Do not silently route them through legacy VFS.
 fn linux_v12_mutation(ptr: u64, op: impl for<'a> FnOnce(&'a str) -> super::v12_io::PathMutation<'a>) -> Result<u64,i64> {
-    let raw = user_str(ptr, user_cstr_len(ptr)?)?;
-    let raw = v12_route(&raw);
-    if !super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
-    let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
-    super::v12_io::mutate(op(path))
+    linux_v12_mutation_at(-100i64 as u64, ptr, op)
 }
 
 fn linux_at_cwd(fd: u64) -> bool {
     fd == 0xffff_ff9c || fd == (-100i64 as u64)
 }
 
-fn linux_v12_rename(old: u64, new: u64) -> Result<u64,i64> {
+fn v12_dir_lease(fd: u64) -> Result<alloc::sync::Arc<super::v12_io::ReadLease>, i64> {
+    with_fd(fd, |slot| match slot {
+        Fd::V12Read { lease, .. } if lease.directory() => Ok(lease.clone()),
+        Fd::V12Read { .. } => Err(-abi::ENOTDIR),
+        _ => Err(-abi::ENOSYS),
+    })
+}
+
+fn linux_v12_mutation_at(fd: u64, ptr: u64,
+    op: impl for<'a> FnOnce(&'a str) -> super::v12_io::PathMutation<'a>) -> Result<u64,i64> {
+    let raw = user_str(ptr, user_cstr_len(ptr)?)?;
+    if !linux_at_cwd(fd) && !raw.starts_with('/') {
+        let lease = v12_dir_lease(fd)?;
+        return super::v12_io::mutate_relative(&lease, &raw, op);
+    }
+    let raw = v12_route(&raw);
+    if !super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
+    let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+    super::v12_io::mutate(op(path))
+}
+
+fn linux_v12_rename_at(oldfd: u64, old: u64, newfd: u64, new: u64) -> Result<u64,i64> {
     let old = user_str(old,user_cstr_len(old)?)?;
     let new = user_str(new,user_cstr_len(new)?)?;
     let cwd = super::with_current(|p| p.cwd.clone());
-    let old = v12_route_from(&old, &cwd);
-    let new = v12_route_from(&new, &cwd);
-    let a = super::v12_io::reserved(&old);
-    let b = super::v12_io::reserved(&new);
-    if !a && !b { return Err(-abi::ENOSYS); }
-    if !a || !b { return Err(-18); } // EXDEV
-    super::v12_io::mutate(super::v12_io::PathMutation::Rename(
-        super::v12_io::path(&old).ok_or(-abi::EINVAL)?,
-        super::v12_io::path(&new).ok_or(-abi::EINVAL)?))
+    let resolve = |fd, raw: &str| -> Result<(String, Option<alloc::sync::Arc<super::v12_io::ReadLease>>), i64> {
+        if !linux_at_cwd(fd) && !raw.starts_with('/') {
+            return Ok((String::from(raw), Some(v12_dir_lease(fd)?)));
+        }
+        let routed = v12_route_from(raw, &cwd);
+        if !super::v12_io::reserved(&routed) { return Err(-18); }
+        Ok((String::from(super::v12_io::path(&routed).ok_or(-18)?), None))
+    };
+    let (old, a) = resolve(oldfd, &old)?;
+    let (new, b) = resolve(newfd, &new)?;
+    super::v12_io::rename_relative((&old, a.as_deref()), (&new, b.as_deref()))
 }
 
 fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
@@ -6074,13 +6093,17 @@ fn linux_mkdir_v12_or_legacy(ptr: u64, mode: u64) -> Result<u64,i64> {
 }
 
 fn linux_v12_chown(ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> {
+    linux_v12_chown_at(-100i64 as u64, ptr, uid, gid)
+}
+
+fn linux_v12_chown_at(fd: u64, ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> {
     fn field(value: u64) -> Result<Option<u32>, i64> {
         if value == u64::MAX || value == u32::MAX as u64 { return Ok(None); }
         Ok(Some(u32::try_from(value).map_err(|_| -abi::EINVAL)?))
     }
     let uid = field(uid)?;
     let gid = field(gid)?;
-    linux_v12_mutation(ptr, |path| super::v12_io::PathMutation::Chown(path,uid,gid))
+    linux_v12_mutation_at(fd, ptr, |path| super::v12_io::PathMutation::Chown(path,uid,gid))
 }
 
  // Linux x86-64 stat is a 144-byte wire structure, not Soso's Stat.
