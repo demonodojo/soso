@@ -10,6 +10,11 @@ on:
       - 'kernel/src/drivers/raw_disk.rs'
       - 'kernel/src/drivers/live_disk.rs'
       - 'kernel/src/fs.rs'
+      - 'kernel/src/task/v12_io.rs'
+      - 'kernel/src/task/syscall.rs'
+      - 'kernel/Cargo.toml'
+      - 'user/socker-prueba/**'
+      - 'scripts/linux-tests/v12-*.c'
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
@@ -30,6 +35,11 @@ on:
       - 'tools/mkfs-soso/**'
       - 'kernel/src/drivers/**'
       - 'kernel/src/fs.rs'
+      - 'kernel/src/task/v12_io.rs'
+      - 'kernel/src/task/syscall.rs'
+      - 'kernel/Cargo.toml'
+      - 'user/socker-prueba/**'
+      - 'scripts/linux-tests/v12-*.c'
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
@@ -63,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [test-install, test-resize, test-v12-boot]
+        suite: [test-install, test-resize, test-v12-boot, test-v12-crash]
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -91,5 +101,6 @@ jobs:
             target/test-install/*.log
             target/test-resize/*.log
             target/test-v12-boot-*/*.log
+            target/test-v12-crash-*/*.log
             target/*.log
           if-no-files-found: warn
