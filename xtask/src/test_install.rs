@@ -197,6 +197,16 @@ pub fn run() {
         }
     }
 
+    if fallos == 0 {
+        match comprobar_migracion_gpt(&root, &dir, &target) {
+            Ok(()) => marca("GPT instalada: migración v12, fsck y recuperación offline", true),
+            Err(e) => {
+                marca(&format!("GPT instalada: migración v12 — {e}"), false);
+                fallos += 1;
+            }
+        }
+    }
+
     if fallos > 0 {
         eprintln!("\ntest-install: {fallos} comprobación(es) fallaron");
         std::process::exit(1);
@@ -968,4 +978,48 @@ Number  Start (sector)    End (sector)  Size       Code  Name\n\
         assert!(ultima_llega_al_final(tabla, 2688990 + 34).is_ok());
         assert!(ultima_llega_al_final(tabla, 2688990 + 100).is_err());
     }
+}
+
+
+/// Exercise the public migration CLI on a disposable copy of the actual
+/// installer output, never the running guest or the original installation.
+fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let copy = dir.join("nvme-v12-migration.img");
+    let backup = dir.join("nvme-v11-root.img");
+    crate::copy_sparse(target, &copy);
+    let (first, last) = crate::package_live::partition_range(&copy, 2)
+        .ok_or("no root partition in installed image")?;
+    let offset = first.checked_mul(512).ok_or("partition offset overflow")?;
+    let len = last.checked_sub(first).and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(512)).ok_or("partition length overflow")?;
+    let mut source = std::fs::File::open(&copy).map_err(|e| e.to_string())?;
+    source.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut out = std::fs::File::create(&backup).map_err(|e| e.to_string())?;
+    if std::io::copy(&mut (&mut source).take(len), &mut out).map_err(|e| e.to_string())? != len {
+        return Err("short root backup".into());
+    }
+    out.sync_all().map_err(|e| e.to_string())?;
+    drop(out);
+    drop(source);
+    let cli = |args: &[&str]| -> Result<(), String> {
+        let status = Command::new("cargo").current_dir(root)
+            .args(["run", "-p", "sosofs", "--features", "std", "--example", "migrate", "--", "--partition", "2"])
+            .args(args).status().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err(format!("migration CLI {args:?}: {status}")) }
+    };
+    let disk = copy.to_str().ok_or("invalid disk path")?;
+    let saved = backup.to_str().ok_or("invalid backup path")?;
+    cli(&["--in-place", disk, saved, "--production-policy", "--offline"])?;
+    cli(&["--verify", saved, disk])?;
+    cli(&["--fsck-v12", disk])?;
+    cli(&["--recover", disk, saved, "--offline"])?;
+    // Compare the entire restored partition and all neighboring bytes.
+    // cmp streams the sparse images instead of allocating them in RAM.
+    let status = Command::new("cmp").arg("--").arg(target).arg(&copy)
+        .status().map_err(|e| e.to_string())?;
+    if !status.success() { return Err("recovered disk differs from installed original".into()); }
+    std::fs::remove_file(&copy).map_err(|e| e.to_string())?;
+    std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
+    Ok(())
 }
