@@ -14,14 +14,17 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   up [-d] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
   create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
-  ps                     muestra contenedores y PID del proyecto
+  ps [-q] [servicio ...] muestra contenedores y PID del proyecto
+  top [servicio ...]     muestra procesos de las réplicas existentes
+  port [--index N] [--protocol tcp|udp] servicio PUERTO muestra puerto publicado
+  kill [-s SEÑAL] [servicio ...] envía una señal a los grupos seleccionados
   logs [-f] [servicio ...] muestra la salida de los servicios (follow: un servicio)
   exec [--index N] servicio CMD ... ejecuta una orden en una réplica
   stop [servicio ...]    detiene los servicios sin borrar contenedores
   restart [servicio ...] reinicia los servicios seleccionados
   recover [servicio ...] recupera contenedores autorizados de otro arranque
   rm [servicio ...]      borra sólo contenedores parados
-  down                   detiene y borra sus contenedores, conserva imágenes y volúmenes";
+  down [-v|--volumes]    detiene y borra sus contenedores; -v elimina volúmenes propios";
 
 pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut archivos = Vec::new();
@@ -34,6 +37,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut follow = false;
     let mut escalas = Vec::new();
     let mut replica_exec = None;
+    let mut protocolo = None;
+    let mut senal = None;
+    let mut borrar_volumenes = false;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
         // After the exec service, every token belongs to the guest command.
@@ -69,6 +75,11 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 if !(1..=escalado::MAX_REPLICAS).contains(&n) { return Err("--index fuera de rango".into()); }
                 replica_exec = Some(n);
             }
+            "--protocol" if protocolo.is_none() => protocolo = Some(it.next().ok_or("falta --protocol")?),
+            a if a.starts_with("--protocol=") && protocolo.is_none() => protocolo = Some(&a["--protocol=".len()..]),
+            "-s" | "--signal" if senal.is_none() => senal = Some(it.next().ok_or("falta señal")?),
+            a if a.starts_with("--signal=") && senal.is_none() => senal = Some(&a["--signal=".len()..]),
+            "-v" | "--volumes" if posicion.first() == Some(&"down") && !borrar_volumenes => borrar_volumenes = true,
             "--env-file" => archivos_env.push(it.next().ok_or("falta la ruta de --env-file")?),
             a if a.starts_with("--env-file=") => archivos_env.push(&a["--env-file=".len()..]),
             "--profile" => perfiles_cli.push(it.next().ok_or("falta el nombre de --profile")?),
@@ -87,7 +98,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     }
     let accion = match posicion.as_slice() {
         [a @ ("config" | "down")] => *a,
-        [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm"), ..] => *a,
+        [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill"), ..] => *a,
+        ["port", _, _] => "port",
         ["exec", _, _, ..] => "exec",
         [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
@@ -95,15 +107,20 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     if !escalas.is_empty() && !matches!(accion, "up" | "create") {
         return Err("--scale sólo se admite con up o create".into());
     }
-    if replica_exec.is_some() && accion != "exec" { return Err("--index sólo se admite con exec".into()); }
+    if replica_exec.is_some() && !matches!(accion, "exec" | "port") { return Err("--index sólo se admite con exec o port".into()); }
+    if protocolo.is_some() && accion != "port" { return Err("--protocol sólo se admite con port".into()); }
+    if senal.is_some() && accion != "kill" { return Err("--signal sólo se admite con kill".into()); }
+    if borrar_volumenes && accion != "down" { return Err("-v sólo se admite con down".into()); }
+    let senal = if accion == "kill" { parsear_senal(senal.unwrap_or("KILL"))? } else { 0 };
     if follow && (accion != "logs" || posicion.len() != 2) {
         return Err("logs -f requiere exactamente un servicio".into());
     }
     if detach && accion != "up" {
         return Err("-d sólo se admite con up".into());
     }
-    if consulta_config.is_some() && accion != "config" {
-        return Err("opción de consulta sólo admitida con config".into());
+    if consulta_config.is_some() && accion != "config"
+        && !(accion == "ps" && matches!(consulta_config, Some("-q" | "--quiet"))) {
+        return Err("opción de consulta no admitida con esta orden".into());
     }
     let mut rutas = Vec::new();
     if archivos.is_empty() {
@@ -186,8 +203,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles_cli
     };
     let objetivos: &[&str] = match accion {
-        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" => &posicion[1..],
-        "exec" => &posicion[1..2],
+        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill" => &posicion[1..],
+        "exec" | "port" => &posicion[1..2],
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
     };
@@ -212,7 +229,12 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     match accion {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], posicion[2], accion == "__arrancar")?,
         "config" => app.config_consulta(consulta_config),
-        "ps" | "logs" => app.mostrar(accion, objetivos, follow)?,
+        "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some())?,
+        "top" => app.top()?,
+        "port" => {
+            let puerto = posicion[2].parse::<u16>().ok().filter(|n| *n > 0).ok_or("puerto no válido")?;
+            app.port(posicion[1], replica_exec.unwrap_or(1), protocolo.unwrap_or("tcp"), puerto)?;
+        }
         "exec" => {
             let servicio = app.existentes(false)?.into_iter()
                 .find(|s| s.nombre == posicion[1] && s.replica == replica_exec.unwrap_or(1))
@@ -234,13 +256,29 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             let resultado = if rc < 0 {
                 Err(format!("no se pudo bloquear Compose: {}", errno_str(rc)))
             } else {
-                app.aplicar(accion)
+                app.aplicar(accion, senal, borrar_volumenes)
             };
             let _ = sys::close(fd as u64);
             resultado?;
         }
     }
     Ok(0)
+}
+
+fn parsear_senal(s: &str) -> Result<u64, String> {
+    let texto = s.strip_prefix("SIG").unwrap_or(s);
+    match texto {
+        "KILL" | "9" => Ok(abi::SIGKILL),
+        "TERM" | "15" => Ok(abi::SIGTERM),
+        "INT" | "2" => Ok(abi::SIGINT),
+        "HUP" | "1" => Ok(abi::SIGHUP),
+        "QUIT" | "3" => Ok(abi::SIGQUIT),
+        "USR1" | "10" => Ok(abi::SIGUSR1),
+        "USR2" | "12" => Ok(abi::SIGUSR2),
+        "STOP" | "19" => Ok(abi::SIGSTOP),
+        "CONT" | "18" => Ok(abi::SIGCONT),
+        _ => Err("señal no admitida".into()),
+    }
 }
 
 /// Read only the explicitly requested service environment file with the
@@ -382,6 +420,8 @@ impl Aplicacion<'_> {
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
         let debug = format!("{s:?}");
+        // container_name explicitness only affects planning, never launch.
+        let debug = debug.rsplit_once(", nombre_explicito: ").map(|(v, _)| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", replica: 1 }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", replicas: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", entorno_unset: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
@@ -430,7 +470,7 @@ impl Aplicacion<'_> {
             for nombre in &nombres {
                 let Some(i) = escalado::indice(&plantilla.contenedor, nombre) else { continue; };
                 // Custom container_name cannot have additional replicas.
-                if i > 1 && plantilla.contenedor != format!("{}-{}", self.proyecto.nombre, plantilla.nombre) {
+                if i > 1 && (plantilla.nombre_explicito || plantilla.contenedor != format!("{}-{}", self.proyecto.nombre, plantilla.nombre)) {
                     continue;
                 }
                 let mut s = plantilla.clone();
@@ -457,9 +497,9 @@ impl Aplicacion<'_> {
         Ok(salida)
     }
 
-    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool) -> Result<(), String> {
+    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool, quiet: bool) -> Result<(), String> {
         let mut encontrado = false;
-        if accion == "ps" {
+        if accion == "ps" && !quiet {
             println!("SERVICIO  CONTENEDOR  ESTADO");
         }
         let existentes = self.existentes(true)?;
@@ -472,6 +512,10 @@ impl Aplicacion<'_> {
             }
             encontrado = true;
             let existe = self.propio(s, false)?;
+            if quiet {
+                if existe { println!("{}", s.contenedor); }
+                continue;
+            }
             if accion == "logs" {
                 if existe {
                     println!("--- {} ---", s.nombre);
@@ -497,6 +541,55 @@ impl Aplicacion<'_> {
             return Err("servicio desconocido".into());
         }
         Ok(())
+    }
+
+    fn port(&self, servicio: &str, replica: u32, protocolo: &str, puerto: u16) -> Result<(), String> {
+        let s = self.existentes(false)?.into_iter().find(|s| s.nombre == servicio && s.replica == replica)
+            .ok_or("réplica no creada")?;
+        self.propio(&s, false)?;
+        let m = cargar(&s.contenedor)?;
+        let lista = match protocolo {
+            "tcp" => &m.publicar,
+            "udp" => &m.publicar_udp,
+            _ => return Err("--protocol requiere tcp o udp".into()),
+        };
+        let host = lista.iter().find(|(_, cont)| *cont == puerto).ok_or("puerto no publicado")?.0;
+        println!("0.0.0.0:{host}");
+        Ok(())
+    }
+
+    fn top(&self) -> Result<(), String> {
+        let instancias = self.existentes(false)?;
+        for s in instancias.iter().filter(|s| self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str())) {
+            self.propio(s, false)?;
+            println!("--- {} ---", s.contenedor);
+            ps_cmd(&[&s.contenedor])?;
+        }
+        Ok(())
+    }
+
+    /// Check all managed volumes before removing any service. External volumes
+    /// and volumes belonging to another project are never deleted.
+    fn volumenes_para_borrar(&self, servicios: &[&Servicio]) -> Result<Vec<String>, String> {
+        let mut salida = Vec::new();
+        for v in &self.proyecto.volumenes {
+            if v.externo || !existe(&core_::volumen(&v.nombre)) { continue; }
+            let marca = format!("{}/compose", core_::volumen(&v.nombre));
+            if !es_dir(&core_::datos_volumen(&v.nombre))
+                || leer(&marca).as_deref() != Some(self.proyecto.nombre.as_bytes()) {
+                return Err(format!("volumen «{}» sin propiedad del proyecto", v.nombre));
+            }
+            for cont in listar_dir(core_::DIR_CONTENEDORES) {
+                if !existe(&core_::manifiesto(&cont)) { continue; }
+                let m = cargar(&cont)?;
+                if m.volumenes.iter().any(|(n, _)| n == &v.nombre)
+                    && !servicios.iter().any(|s| s.contenedor == cont) {
+                    return Err(format!("volumen «{}» conectado a un contenedor fuera de down", v.nombre));
+                }
+            }
+            salida.push(v.nombre.clone());
+        }
+        Ok(salida)
     }
 
     fn construir(&self) -> Result<(), String> {
@@ -592,7 +685,7 @@ impl Aplicacion<'_> {
         Ok(())
     }
 
-    fn aplicar(&self, accion: &str) -> Result<(), String> {
+    fn aplicar(&self, accion: &str, senal: u64, borrar_volumenes: bool) -> Result<(), String> {
         if accion == "build" {
             return self.construir();
         }
@@ -602,7 +695,7 @@ impl Aplicacion<'_> {
         let existentes = self.existentes(!matches!(accion, "up" | "create" | "recover"))?;
         let origen = if matches!(accion, "up" | "create") { self.deseadas } else { existentes.as_slice() };
         let mut servicios: Vec<&Servicio> = origen.iter()
-            .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start" | "recover")
+            .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start" | "recover" | "kill")
                 || self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str()))
             .collect();
         if accion == "recover" {
@@ -630,6 +723,23 @@ impl Aplicacion<'_> {
             if matches!(accion, "start" | "restart" | "recover") && !existe {
                 return Err(format!("{}: contenedor no creado; usa create o up", s.nombre));
             }
+        }
+        let volumenes_borrar = if borrar_volumenes { self.volumenes_para_borrar(&servicios)? } else { Vec::new() };
+        if accion == "kill" {
+            // Terminal manual signals must withdraw restart permission first.
+            for &s in servicios.iter().rev() {
+                if self.propio(s, false)? {
+                    if matches!(senal, abi::SIGKILL | abi::SIGTERM) {
+                        guardar_deseo(s, Deseo::ParadoManual)?;
+                        cancelar(s)?;
+                    }
+                    if let Some(pid) = grupo_vivo(s)? {
+                        let rc = sys::kill(-pid, senal);
+                        if rc < 0 && rc != -abi::ESRCH { return Err(format!("kill: {}", errno_str(rc))); }
+                    }
+                }
+            }
+            return Ok(());
         }
         if matches!(accion, "up" | "create") {
             self.preparar()?;
@@ -672,6 +782,16 @@ impl Aplicacion<'_> {
             }
         }
         if !arranque {
+            for nombre in &volumenes_borrar {
+                // Recheck the ownership marker at deletion, and use the
+                // normal volume removal path to recheck all references.
+                let marca = format!("{}/compose", core_::volumen(nombre));
+                if leer(&marca).as_deref() != Some(self.proyecto.nombre.as_bytes()) {
+                    return Err("cambió la propiedad del volumen".into());
+                }
+                volumen_cmd(&["rm", nombre.as_str()])?;
+                if existe(&core_::volumen(nombre)) { return Err("no se pudo borrar el volumen".into()); }
+            }
             return Ok(());
         }
         let mut iniciados = Vec::new();
