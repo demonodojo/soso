@@ -276,8 +276,8 @@ impl ReadLease {
 
 impl ReadLease {
     pub(crate) fn readable(&self) -> bool { matches!(self.mode,FileAccess::Read|FileAccess::ReadWrite) }
-    pub(crate) fn writable(&self) -> bool { matches!(self.mode,FileAccess::Write|FileAccess::ReadWrite) }
-    pub(crate) fn positioned(&self) -> bool { self.mode == FileAccess::ReadWrite }
+    pub(crate) fn writable(&self) -> bool { matches!(self.mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite) }
+    pub(crate) fn positioned(&self) -> bool { matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) }
     pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
 
     pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
@@ -315,7 +315,7 @@ impl ReadLease {
     pub(crate) fn truncate(&self, owner: DescriptorOwner, credentials: Credentials,
         len: u64, mtime: u64) -> Result<(), i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWrite) {
+        if owner != self.owner || !self.writable() {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
@@ -400,32 +400,53 @@ pub(crate) const EXCLUSIVE_CREATE: u64 =
 /// Caller has revalidated kernel-owned identity and reserved FD capacity.
 /// Lock order is PROCS -> VOLUME, as for existing v12 descriptor I/O;
 /// never acquire PROCS from the volume or a lease destructor.
-pub(crate) fn create_exclusive(path: AtPath<'_>, owner: DescriptorOwner, credentials: Credentials, requested: u16,scope:Scope)
-    -> Result<Arc<ReadLease>, i64> {
-    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
-    if scope.is_some()!=(owner.namespace!=0) {return Err(-abi::EACCES);}
+/// Open with possible creation or truncation, while the caller holds its
+/// reserved descriptor slot. No legacy fallback and no mode downgrade.
+pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credentials: Credentials,
+    flags: u64, requested: u16, scope: Scope) -> Result<Arc<ReadLease>, i64> {
+    let mode = write_mode(flags)?;
+    if !writes_allowed() || scope.is_some_and(|s| s.read_only()) { return Err(-abi::EROFS); }
+    if scope.is_some() != (owner.namespace != 0) { return Err(-abi::EACCES); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
-        let id = fs.create_scoped_descriptor(owner, credentials.filesystem_identity(),
-            &path, requested, 0o077, crate::time::wall_secs(),scope).map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write, directory_path: None,scope }))
+        let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
+        let id = fs.open_mutating_scoped_descriptor(owner, credentials.filesystem_identity(),
+            &path, mode, flags & abi::O_CREAT != 0, flags & abi::O_EXCL != 0,
+            flags & abi::O_TRUNC != 0, requested, 0o077, crate::time::wall_secs(), scope)
+            .map_err(errno)?;
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, credentials, requested); Err(-abi::ENOSYS) }
+    { let _ = (path, credentials, requested, mode); Err(-abi::ENOSYS) }
+}
+
+fn write_mode(flags: u64) -> Result<FileAccess, i64> {
+    let known = abi::O_WRONLY | abi::O_RDWR | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC;
+    if flags & !known != 0 || flags & abi::O_EXCL != 0 && flags & abi::O_CREAT == 0 {
+        return Err(-abi::EINVAL);
+    }
+    match (flags & (abi::O_WRONLY | abi::O_RDWR), flags & abi::O_APPEND != 0) {
+        (abi::O_WRONLY, false) => Ok(FileAccess::WritePositioned),
+        (abi::O_WRONLY, true) => Ok(FileAccess::Write),
+        (abi::O_RDWR, false) => Ok(FileAccess::ReadWrite),
+        _ => Err(-abi::EINVAL),
+    }
 }
 
 pub(crate) const DIRECTORY_OPEN: u64 = 1 << 63; // internal kernel flag only
 
 pub(crate) fn open_at(path: AtPath<'_>, flags: u64) -> Result<Arc<ReadLease>, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
-    let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN { FileAccess::Read }
-        else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == abi::O_RDWR { FileAccess::ReadWrite }
-        else if writes_allowed() && !scope.is_some_and(|s|s.read_only()) && flags == (abi::O_WRONLY | abi::O_APPEND) {
-            FileAccess::Write
-        } else { return Err(-abi::EROFS); };
+    let mode = if flags == abi::O_RDONLY || flags == DIRECTORY_OPEN {
+        FileAccess::Read
+    } else {
+        if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 { return Err(-abi::EINVAL); }
+        let mode = write_mode(flags)?;
+        if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+        mode
+    };
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
