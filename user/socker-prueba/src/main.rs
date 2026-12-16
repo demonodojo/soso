@@ -2214,6 +2214,25 @@ fn v12_root_write() -> u8 {
         || sys::raw4(abi::SYS_CHOWN,result.as_ptr() as u64,result.len() as u64,1000,0)>=0
         || sys::raw4(abi::SYS_CHOWN_ADMIN,result.as_ptr() as u64,result.len() as u64,1000,0)!=-abi::EPERM
         || sys::raw4(abi::SYS_CHMOD,result.as_ptr() as u64,result.len() as u64,0o600,0)!=0 { return 1; }
+    let marker = sys::open("/.v12-large",abi::O_RDONLY);
+    if marker >= 0 {
+        let mut data = [0;5];
+        if sys::read(marker as u64,&mut data)!=5 || &data!=b"large" || sys::close(marker as u64)<0 { return 1; }
+        let fd = sys::open("/d19/f899",abi::O_RDONLY);
+        if fd<0 || sys::read(fd as u64,&mut data)!=0 || sys::close(fd as u64)<0 { return 1; }
+        let dir = sys::open("/d19",abi::O_RDONLY);
+        if dir<0 { return 1; }
+        let mut entry = abi::Dirent::default();
+        let mut count=0;
+        loop {
+            let n=sys::raw4(abi::SYS_GETDENTS,dir as u64,&mut entry as *mut _ as u64,abi::DIRENT_SIZE as u64,0);
+            if n==0 {break;}
+            if n!=abi::DIRENT_SIZE as i64 || count>=900 {return 1;}
+            count+=1;
+        }
+        if count!=900 || sys::close(dir as u64)<0 {return 1;}
+        println!("V12_LARGE_ROOT_OK");
+    } else if marker != -abi::ENOENT { return 1; }
     println!("V12_ROOT_WRITE_RING3_OK");
     0
 }
