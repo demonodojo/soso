@@ -2325,6 +2325,14 @@ fn v12_root_namespace()->u8 {
             return 1;
         }
     }
+    for (root, path) in [("/jail", "/bin/linux-rw"), ("ro:/jail", "/bin/linux-ro")] {
+        let pid = sys::spawn_io_raiz(path, &[path], &[], stdio, "", root);
+        if pid < 0 || !matches!(sys::waitpid(pid,0), Ok(Some((_,abi::WAIT_EXIT,0)))) {
+            println!("V12_NAMESPACE_LINUX_FAIL {path} pid={pid}");
+            return 1;
+        }
+    }
+    println!("V12_NAMESPACE_LINUX_OK");
     let fd=sys::open("/jail/child/result",abi::O_RDONLY);
     let mut buf=[0;6];
     if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"inside" || sys::close(fd as u64)<0 {return 1;}
