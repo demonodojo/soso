@@ -449,7 +449,7 @@ pub fn init() {
                     Err(e) => println!("V12_BOOT_INSPECTION_FAILED: {e}"),
                 }
             }
-            #[cfg(feature = "v12-test-root")]
+            #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
             if markers == [FormatMarker::Permissions12; 2] {
                 // Transfer the same probed backend; do not rediscover a
                 // possibly different device. Only the distinct disposable
