@@ -307,6 +307,30 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         }
         Ok(self.fs.unlink(parent, name)?)
     }
+    /// Native unlink historically accepts empty directories as well as
+    /// files. Keep that contract without following the final symlink.
+    pub fn remove_entry(&mut self, path: &str) -> Result<()> {
+        let (parent, name) = self.parent(path)?;
+        let ino = self.fs.lookup(parent, name)?;
+        match self.fs.stat_inode(ino)?.file_type {
+            FT_DIR => self.remove_directory(path),
+            FT_FILE | FT_SYMLINK => self.unlink_file(path),
+            _ => Err(AuthorizationError::Denied),
+        }
+    }
+
+    /// Choose the rename transaction by the source inode, not by a
+    /// user-supplied type or a separate unlocked stat.
+    pub fn rename_entry(&mut self, old: &str, new: &str, mtime: u64) -> Result<()> {
+        let (parent, name) = self.parent(old)?;
+        let ino = self.fs.lookup(parent, name)?;
+        match self.fs.stat_inode(ino)?.file_type {
+            FT_DIR => self.rename_directory(old, new, mtime),
+            FT_FILE | FT_SYMLINK => self.rename_replace_file(old, new, mtime),
+            _ => Err(AuthorizationError::Denied),
+        }
+    }
+
     /// Remove only an empty directory, without following a final symlink.
     /// The filesystem checks emptiness inside the same transaction.
     pub fn remove_directory(&mut self, path: &str) -> Result<()> {
@@ -392,10 +416,21 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// one of their authenticated groups. No UID transfer or UID-0 bypass.
     /// Drop set-ID bits on a group change; do not introduce new privileges.
     pub fn change_group(&mut self, path: &str, gid: u32) -> Result<()> {
+        self.change_owner(path, None, Some(gid))
+    }
+
+    /// Restricted chown: an explicit UID must equal the current owner.
+    /// No transfer of ownership, even for numeric root. A missing field
+    /// leaves it unchanged (Linux chown's -1 sentinel).
+    pub fn change_owner(&mut self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
         let ino = self.resolve(path)?;
         let mut perms = self.fs.inode_permissions(ino)?;
         if self.identity.uid != perms.uid || self.identity.uid == u32::MAX
-            || gid == u32::MAX || !self.identity.in_group(gid) {
+            || uid.is_some_and(|uid| uid != perms.uid) {
+            return Err(AuthorizationError::Denied);
+        }
+        let Some(gid) = gid else { return Ok(()); };
+        if gid == u32::MAX || !self.identity.in_group(gid) {
             return Err(AuthorizationError::Denied);
         }
         if perms.gid == gid { return Ok(()); }
