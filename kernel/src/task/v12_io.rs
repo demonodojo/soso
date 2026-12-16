@@ -357,6 +357,25 @@ pub(crate) fn load_executable(path: &str, credentials: Credentials) -> Result<al
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
 }
 
+/// Resolve a kernel-owned path to its actual directory spelling under
+/// the volume lock. A path-based cwd is intentionally rechecked on use.
+pub(crate) fn directory_path(path: &str) -> Result<alloc::string::String, i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let inner = fs.authorized(credentials.filesystem_identity(), 0o077)
+            .directory_path(path).map_err(errno)?;
+        if root_test() { Ok(inner) }
+        else if inner == "/" { Ok(alloc::string::String::from(PREFIX)) }
+        else { Ok(alloc::format!("{PREFIX}{inner}")) }
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+}
+
 pub(crate) fn path_metadata(path: &str, follow: bool)
     -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
     let (owner, credentials) = super::current_file_authority()?;
