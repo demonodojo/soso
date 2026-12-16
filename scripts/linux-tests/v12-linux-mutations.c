@@ -46,10 +46,15 @@ void _start(void) {
     I movedfd=sc(257,fd,(I)"dirfd-anchor",0x10000);
     if (movedfd<0 || sc5(264,fd,(I)"dirfd-anchor",fd,(I)"dirfd-moved",0)!=0
         || sc(258,fd,(I)"dirfd-anchor",0700)!=0
+        || sc(81,movedfd,0,0)!=0
         || sc(258,movedfd,(I)"inside",0700)!=0
+        || sc(83,(I)"cwd-child",0700,0)!=0
         || sc(263,fd,(I)"dirfd-anchor",0x200)!=0
         || sc(263,movedfd,(I)"inside",0x200)!=0
+        || sc(84,(I)"cwd-child",0,0)!=0
         || sc(263,fd,(I)"dirfd-moved",0x200)!=0
+        || sc(83,(I)"must-not-rebind",0700,0)>=0
+        || sc(80,(I)"/",0,0)!=0
         || sc(3,movedfd,0,0)!=0) finish(13);
     if (sc(258,fd,(I)"dirfd-stale",0700)!=0) finish(9);
     I stale=sc(257,fd,(I)"dirfd-stale",0x10000);
