@@ -12,6 +12,8 @@ const LIMIT: usize = sosofs::migration::OFFLINE_LIMIT;
 type Result<T> = std::result::Result<T, String>;
 #[path = "migrate/gpt.rs"]
 mod gpt;
+#[path = "migrate/floor.rs"]
+mod floor;
 
 struct Image { file: File, offset: u64, blocks: u64, writable: bool }
 impl Image {
@@ -159,6 +161,11 @@ fn in_place(target_path: &Path, backup_path: &Path, migrate: Option<Policy>) -> 
 
 #[cfg(unix)]
 fn in_place_selected(target_path: &Path, backup_path: &Path, migrate: Option<Policy>, partition: Option<usize>) -> Result<()> {
+    in_place_checked(target_path, backup_path, migrate, partition, None)
+}
+
+#[cfg(unix)]
+fn in_place_checked(target_path: &Path, backup_path: &Path, migrate: Option<Policy>, partition: Option<usize>, required_floor: Option<&str>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     use sosofs::migration::{stage_in_place, recover_in_place};
     let checked = |path: &Path| -> Result<std::fs::Metadata> {
@@ -194,6 +201,12 @@ fn in_place_selected(target_path: &Path, backup_path: &Path, migrate: Option<Pol
     let mut target = Image { file: target_file, offset: 0, blocks: tm.len() / BLOCK_SIZE as u64, writable: true };
     // Validate the GPT only after obtaining the exclusive disk-image lock.
     // The backup is always a standalone, exact-size partition image.
+    if let Some(required) = required_floor {
+        if partition != Some(2) || migrate.is_none() {
+            return Err("--require-floor is only for migration of installed root partition 2".into());
+        }
+        floor::check_esp(&mut target.file, tm.len(), required)?;
+    }
     target.select_partition(partition)?;
     if partition.is_some() && target.blocks != backup.blocks {
         return Err("backup must be an exact-size standalone partition image".into());
@@ -221,6 +234,18 @@ fn run(args: &[String]) -> Result<()> {
         }
         _ => (None, args),
     };
+    if let [flag, required, rest @ ..] = args {
+        if flag == "--require-floor" {
+            #[cfg(unix)]
+            if let [cmd, target, backup, policy @ .., offline] = rest {
+                if cmd == "--in-place" && offline == "--offline" {
+                    return in_place_checked(Path::new(target), Path::new(backup),
+                        Some(parse_policy(policy)?), partition, Some(required));
+                }
+            }
+            return Err("--require-floor VERSION requires --partition 2 --in-place ... --offline".into());
+        }
+    }
     match args {
         [cmd, src] if cmd == "--probe" => {
             println!("{:?}", probe(&mut Image::open_selected(Path::new(src), partition)?).map_err(fs_error)?);
@@ -259,7 +284,7 @@ fn run(args: &[String]) -> Result<()> {
                 &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: [--partition N] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
+        _ => Err("usage: [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {

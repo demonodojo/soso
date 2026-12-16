@@ -1,0 +1,73 @@
+//! Read-only compatibility gate for installed GPT image migration.
+//! The operator must independently certify the frontier kernel and shim.
+//! This module never writes the ESP or asserts that a release is certified.
+use super::{gpt, Result};
+use espfat_core::{FatError, Sectores, Volumen, SECTOR};
+use soso_update_core::semver::meets_floor;
+use soso_update_core::txn::bootrec::{BootRecord, Decision, BOOTREC_SIZE};
+use std::io::{Read, Seek, SeekFrom};
+
+struct Esp<'a, R> { disk: &'a mut R, base: u64, len: u64 }
+impl<R: Read + Seek> Sectores for Esp<'_, R> {
+    fn leer(&mut self, lba: u64, buf: &mut [u8]) -> std::result::Result<(), FatError> {
+        let off = lba.checked_mul(SECTOR as u64).ok_or(FatError::Io)?;
+        if buf.len() % SECTOR != 0 || off.checked_add(buf.len() as u64).is_none_or(|end| end > self.len) {
+            return Err(FatError::Io);
+        }
+        let absolute = self.base.checked_add(off).ok_or(FatError::Io)?;
+        self.disk.seek(SeekFrom::Start(absolute))
+            .and_then(|_| self.disk.read_exact(buf)).map_err(|_| FatError::Io)
+    }
+    fn escribir(&mut self, _: u64, _: &[u8]) -> std::result::Result<(), FatError> {
+        Err(FatError::Io)
+    }
+}
+
+fn check_record(raw: &[u8], required: &str) -> Result<()> {
+    let rec = BootRecord::pick(raw).map_err(|e| format!("invalid ESP boot record: {e:?}"))?;
+    if !matches!(rec.decision, Decision::Idle | Decision::Confirmado | Decision::Revertido)
+        || rec.seq == u64::MAX
+        || !rec.version_minima.as_deref().is_some_and(|floor| meets_floor(floor, required))
+        || !rec.permite_version(rec.version_efectiva())
+    {
+        return Err("ESP requires a stable release and a persistent compatible floor".into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_esp<R: Read + Seek>(disk: &mut R, bytes: u64, required: &str) -> Result<()> {
+    let (base, len) = gpt::esp_bounds(disk, bytes)?;
+    let mut volume = Volumen::abrir(Esp { disk, base, len }).map_err(|e| format!("ESP: {e:?}"))?;
+    if u64::from(volume.params().total_sectors) > len / SECTOR as u64 {
+        return Err("FAT geometry exceeds the ESP partition".into());
+    }
+    let slot = volume.localizar(b"SOSOTXN ", b"BIN", BOOTREC_SIZE)
+        .map_err(|e| format!("ESP SOSOTXN.BIN: {e:?}"))?;
+    let mut raw = vec![0u8; BOOTREC_SIZE];
+    volume.dispositivo().leer(slot.data_lba, &mut raw)
+        .map_err(|e| format!("ESP record read: {e:?}"))?;
+    check_record(&raw, required)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soso_update_core::txn::TxnId;
+    fn record(decision: Decision, floor: Option<&str>) -> Vec<u8> {
+        let mut rec = BootRecord::nuevo(decision, TxnId::from_manifest(b"test"), "0.6.0", "0.5.0", 1);
+        if let Some(floor) = floor { rec.elevar_suelo(floor).unwrap(); }
+        let mut raw = vec![0; BOOTREC_SIZE];
+        let bytes = rec.format().unwrap();
+        let offset = rec.ranura() * bytes.len();
+        raw[offset..offset+bytes.len()].copy_from_slice(&bytes);
+        raw
+    }
+    #[test]
+    fn rejects_missing_low_or_pending_floor() {
+        assert!(check_record(&record(Decision::Confirmado, None), "0.5.0").is_err());
+        assert!(check_record(&record(Decision::Confirmado, Some("0.4.0")), "0.5.0").is_err());
+        assert!(check_record(&record(Decision::Armado, Some("0.5.0")), "0.5.0").is_err());
+        assert!(check_record(&record(Decision::Confirmado, Some("0.5.0")), "0.5.0").is_ok());
+        assert!(check_record(&record(Decision::Confirmado, Some("0.5.0")), "0.5.0-rc").is_err());
+    }
+}

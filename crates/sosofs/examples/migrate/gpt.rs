@@ -49,6 +49,18 @@ fn read_table<R: Read + Seek>(disk: &mut R, sectors: u64, lba: u64)
 /// Soso is accepted; the SosoFS migration layer separately checks its format.
 pub(super) fn partition_bounds<R: Read + Seek>(disk: &mut R, bytes: u64, number: usize)
     -> Result<(u64, u64)> {
+    let linux = Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap();
+    bounds_typed(disk, bytes, number, linux, true)
+}
+
+/// Installed Soso images use partition 1 for the ESP.
+pub(super) fn esp_bounds<R: Read + Seek>(disk: &mut R, bytes: u64) -> Result<(u64, u64)> {
+    let esp = Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").unwrap();
+    bounds_typed(disk, bytes, 1, esp, false)
+}
+
+fn bounds_typed<R: Read + Seek>(disk: &mut R, bytes: u64, number: usize,
+    kind: Guid, block_aligned: bool) -> Result<(u64, u64)> {
     if bytes % SECTOR as u64 != 0 || bytes / (SECTOR as u64) < 68 || number == 0 {
         return Err("invalid disk size or partition number".into());
     }
@@ -76,15 +88,14 @@ pub(super) fn partition_bounds<R: Read + Seek>(disk: &mut R, bytes: u64, number:
         ranges.push((first, last, id));
     }
     let e = gpt::entry(&entries, &a, number - 1).ok_or("missing GPT entry")?;
-    let linux = Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap();
-    if !gpt::entry_used(e) || gpt::entry_type(e) != linux {
-        return Err("selected partition is not a Linux filesystem data partition".into());
+    if !gpt::entry_used(e) || gpt::entry_type(e) != kind {
+        return Err("selected partition has the wrong GPT type".into());
     }
     let first = gpt::entry_first_lba(e);
     let len = gpt::entry_last_lba(e) - first + 1;
     let offset = first.checked_mul(SECTOR as u64).ok_or("partition offset overflow")?;
     let length = len.checked_mul(SECTOR as u64).ok_or("partition size overflow")?;
-    if offset % block_dev::BLOCK_SIZE as u64 != 0 || length % block_dev::BLOCK_SIZE as u64 != 0 {
+    if block_aligned && (offset % block_dev::BLOCK_SIZE as u64 != 0 || length % block_dev::BLOCK_SIZE as u64 != 0) {
         return Err("SosoFS partition must be block-aligned".into());
     }
     Ok((offset, length))
