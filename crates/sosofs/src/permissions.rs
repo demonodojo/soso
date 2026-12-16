@@ -341,7 +341,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// be transferred to a different filesystem or identity.
     pub fn open_file<'h>(&'h mut self, path: &str, mode: FileAccess)
         -> Result<AuthorizedFile<'h, 'id, D>> {
-        if matches!(mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite) { self.require_writable()?; }
+        if matches!(mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) { self.require_writable()?; }
         let ino = self.resolve(path)?;
         if mode == FileAccess::Directory || self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, mode.required())?;
@@ -664,13 +664,13 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
 /// handle. Executable data requires both read and execute in this initial
 /// conservative implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileAccess { Read, Write, WritePositioned, ReadWrite, Execute, Directory }
+pub enum FileAccess { Read, Write, WritePositioned, ReadWrite, ReadWriteAppend, Execute, Directory }
 impl FileAccess {
     fn required(self) -> Access {
         match self {
             Self::Read => Access::READ,
             Self::Write | Self::WritePositioned => Access::WRITE,
-            Self::ReadWrite => Access::READ.union(Access::WRITE),
+            Self::ReadWrite | Self::ReadWriteAppend => Access::READ.union(Access::WRITE),
             Self::Execute => Access::READ.union(Access::EXECUTE),
             Self::Directory => Access::LIST_DIRECTORY,
         }
@@ -860,7 +860,7 @@ impl DescriptorTable {
             Some(root)=>AuthorizedV12::scoped(fs,identity,0o777,root)?,
             None=>AuthorizedV12::new(fs,identity,0o777),
         };
-        if matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite) {view.require_writable()?;}
+        if matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {view.require_writable()?;}
         let ino = view.resolve(path)?;
         let expected = if mode == FileAccess::Directory { FT_DIR } else { FT_FILE };
         if view.fs.stat_inode(ino)?.file_type != expected { return Err(AuthorizationError::Denied); }
@@ -907,7 +907,7 @@ impl DescriptorTable {
         create: bool, exclusive: bool, truncate: bool, requested: u16, umask: u16,
         mtime: u64, scope: Option<NamespaceRoot>) -> Result<u64> {
         if !Self::valid(owner) || scope.is_some() != (owner.namespace != 0)
-            || !matches!(mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite)
+            || !matches!(mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite | FileAccess::ReadWriteAppend)
             || (exclusive && !create) {
             return Err(AuthorizationError::Denied);
         }
@@ -974,7 +974,7 @@ impl DescriptorTable {
             || entry.mode.required().0 & required.0 != required.0
             // Attenuating permissions must not turn an append-only lease
             // into a positioned writer merely because both require WRITE.
-            || (mode == FileAccess::WritePositioned && !matches!(entry.mode, FileAccess::WritePositioned | FileAccess::ReadWrite))
+            || (matches!(mode, FileAccess::WritePositioned | FileAccess::ReadWrite) && !matches!(entry.mode, FileAccess::WritePositioned | FileAccess::ReadWrite))
             || fs.stat_inode(entry.ino)?.file_type != (if mode == FileAccess::Directory { FT_DIR } else { FT_FILE })
             || !permits(identity, fs.inode_permissions(entry.ino)?, required) {
             return Err(AuthorizationError::Denied);
