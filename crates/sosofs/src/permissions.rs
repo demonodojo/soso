@@ -296,6 +296,45 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         }
         Ok(self.fs.unlink(parent, name)?)
     }
+    /// Remove only an empty directory, without following a final symlink.
+    /// The filesystem checks emptiness inside the same transaction.
+    pub fn remove_directory(&mut self, path: &str) -> Result<()> {
+        let (parent, name) = self.parent(path)?;
+        let ino = self.fs.lookup(parent, name)?;
+        if self.fs.stat_inode(ino)?.file_type != FT_DIR
+            || !permits_remove(self.identity, self.fs.inode_permissions(parent)?,
+                self.fs.inode_permissions(ino)?) {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(self.fs.unlink(parent, name)?)
+    }
+
+    /// Atomic replacement for regular files and symlinks. Check sticky
+    /// directory restrictions on BOTH names; never follow either final link.
+    /// The existing no-clobber rename_file API remains available.
+    pub fn rename_replace_file(&mut self, old: &str, new: &str, mtime: u64) -> Result<()> {
+        let (from, old_name) = self.parent(old)?;
+        let (to, new_name) = self.parent(new)?;
+        let source = self.fs.lookup(from, old_name)?;
+        if !matches!(self.fs.stat_inode(source)?.file_type, FT_FILE | FT_SYMLINK)
+            || !permits_remove(self.identity, self.fs.inode_permissions(from)?,
+                self.fs.inode_permissions(source)?) {
+            return Err(AuthorizationError::Denied);
+        }
+        match self.fs.lookup(to, new_name) {
+            Ok(victim) => {
+                if !matches!(self.fs.stat_inode(victim)?.file_type, FT_FILE | FT_SYMLINK)
+                    || !permits_remove(self.identity, self.fs.inode_permissions(to)?,
+                        self.fs.inode_permissions(victim)?) {
+                    return Err(AuthorizationError::Denied);
+                }
+            }
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self.fs.rename_replace_owned(from, old_name, to, new_name, mtime)?)
+    }
+
     pub fn rename_file(&mut self, old: &str, new: &str, mtime: u64) -> Result<()> {
         let (from, old_name) = self.parent(old)?;
         let (to, new_name) = self.parent(new)?;
