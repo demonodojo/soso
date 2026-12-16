@@ -74,7 +74,7 @@ pub fn planificar(proyecto: &Proyecto, declaradas: &[Escala], cli: &[Escala]) ->
             if s.red != crate::Red::Propia {
                 return Err(format!("scale requiere red propia en {}", s.nombre));
             }
-            if s.contenedor != format!("{}-{}", proyecto.nombre, s.nombre) {
+            if s.nombre_explicito || s.contenedor != format!("{}-{}", proyecto.nombre, s.nombre) {
                 return Err(format!("scale no admite container_name fijo en {}", s.nombre));
             }
             if !s.tcp.is_empty() || !s.udp.is_empty() {
@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn scale_rechaza_puertos_nombres_y_dependencias_invalidas() {
         let e = [Escala::parse("app=2").unwrap()];
-        for campo in ["    container_name: custom\n", "    ports: ['8080:80']\n"] {
+        for campo in ["    container_name: custom\n", "    container_name: demo-app\n", "    ports: ['8080:80']\n"] {
             let p = parsear(&format!("services:\n  app:\n    image: minima\n{campo}"), "demo", None).unwrap();
             assert!(planificar(&p, &[], &e).is_err());
         }
