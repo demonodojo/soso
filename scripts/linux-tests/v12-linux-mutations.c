@@ -42,6 +42,15 @@ void _start(void) {
         || sc(268,fd,(I)"dirfd-b",0750)!=0
         || sc5(260,fd,(I)"dirfd-b",-1,0,0)!=0
         || sc(263,fd,(I)"dirfd-b",0x200)!=0) finish(8);
+    if (sc(258,fd,(I)"dirfd-anchor",0700)!=0) finish(9);
+    I movedfd=sc(257,fd,(I)"dirfd-anchor",0x10000);
+    if (movedfd<0 || sc5(264,fd,(I)"dirfd-anchor",fd,(I)"dirfd-moved",0)!=0
+        || sc(258,fd,(I)"dirfd-anchor",0700)!=0
+        || sc(258,movedfd,(I)"inside",0700)!=0
+        || sc(263,fd,(I)"dirfd-anchor",0x200)!=0
+        || sc(263,movedfd,(I)"inside",0x200)!=0
+        || sc(263,fd,(I)"dirfd-moved",0x200)!=0
+        || sc(3,movedfd,0,0)!=0) finish(13);
     if (sc(258,fd,(I)"dirfd-stale",0700)!=0) finish(9);
     I stale=sc(257,fd,(I)"dirfd-stale",0x10000);
     if (stale<0 || sc(263,fd,(I)"dirfd-stale",0x200)!=0
