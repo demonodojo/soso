@@ -72,7 +72,7 @@ type Result<T> = core::result::Result<T, AuthorizationError>;
 /// Permission-checked view of v12, with an exclusive filesystem borrow.
 /// No raw inode handles escape; every operation resolves and checks under
 /// the same borrow. Follow symlinks within this filesystem only, checking
-/// every traversed directory. Explicit dot components remain unsupported.
+/// every traversed directory, including dot components. Never ascend above root.
 /// Trusted caller supplies authenticated identity, never from a path.
 pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
@@ -99,19 +99,24 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     fn resolve(&mut self, path: &str) -> Result<u64> {
         self.resolve_with_ancestry(path).map(|(ino, _)| ino)
     }
-    // Return the resolved directory chain after following symlinks and
-    // processing their dot components. Used for cycle-safe directory moves.
     fn resolve_with_ancestry(&mut self, path: &str) -> Result<(u64, Vec<u64>)> {
+        self.resolve_canonical(path).map(|(ino, parents, _)| (ino, parents))
+    }
+    // Keep actual traversed names and inodes together; do not normalize
+    // away dot components before checking search permission.
+    fn resolve_canonical(&mut self, path: &str) -> Result<(u64, Vec<u64>, Vec<String>)> {
         if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
             return Err(AuthorizationError::InvalidPath);
         }
-        if path == "/" { return Ok((ROOT_INODE, alloc::vec![ROOT_INODE])); }
+        if path == "/" { return Ok((ROOT_INODE, alloc::vec![ROOT_INODE], Vec::new())); }
         let mut pending = alloc::collections::VecDeque::new();
-        for name in path[1..].split('/') {
-            Self::component(name)?;
+        for name in path[1..].split('/').filter(|name| !name.is_empty()) {
+            if name != "." && name != ".." { Self::component(name)?; }
             pending.push_back(String::from(name));
         }
+        if path.ends_with('/') { pending.push_back(String::from(".")); }
         let mut parents = alloc::vec![ROOT_INODE];
+        let mut names = Vec::new();
         let mut followed = 0usize;
         let mut steps = 0usize;
         while let Some(name) = pending.pop_front() {
@@ -125,6 +130,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             if name == ".." {
                 if parents.len() == 1 { return Err(AuthorizationError::InvalidPath); }
                 parents.pop();
+                names.pop();
                 continue;
             }
             Self::component(&name)?;
@@ -140,7 +146,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
                     if target.is_empty() || target.len() > 4096 {
                         return Err(AuthorizationError::InvalidPath);
                     }
-                    if target.starts_with('/') { parents.truncate(1); }
+                    if target.starts_with('/') { parents.truncate(1); names.clear(); }
                     // Preserve trailing-directory semantics with a dot check.
                     if target.ends_with('/') { pending.push_front(String::from(".")); }
                     for part in target.split('/').rev().filter(|s| !s.is_empty()) {
@@ -154,13 +160,25 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
                 FT_DIR => {
                     if parents.contains(&ino) { return Err(FsError::Corrupt.into()); }
                     parents.push(ino);
+                    names.push(name);
                 }
-                FT_FILE if pending.is_empty() => return Ok((ino, parents)),
+                FT_FILE if pending.is_empty() => { names.push(name); return Ok((ino, parents, names)); },
                 _ => return Err(AuthorizationError::Denied),
             }
         }
         let ino = parents.last().copied().ok_or(AuthorizationError::InvalidPath)?;
-        Ok((ino, parents))
+        Ok((ino, parents, names))
+    }
+
+    /// Canonical path for chdir. Search (not list/read) is sufficient.
+    /// The kernel stores the path, not an unrestricted raw inode handle.
+    pub fn directory_path(&mut self, path: &str) -> Result<String> {
+        let (ino, _, names) = self.resolve_canonical(path)?;
+        if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
+        self.check(ino, Access::SEARCH)?;
+        let result = alloc::format!("/{}", names.join("/"));
+        if result.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        Ok(result)
     }
     fn parent<'p>(&mut self, path: &'p str) -> Result<(u64, &'p str)> {
         self.parent_with_ancestry(path).map(|(ino, name, _)| (ino, name))
