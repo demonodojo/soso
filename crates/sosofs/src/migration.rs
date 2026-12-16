@@ -2183,6 +2183,56 @@ mod tests {
     }
 
     #[test]
+    fn v12_mutating_open_preserves_inode_and_denies_unauthorized_truncate() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let foreign = DescriptorOwner { process: 8, ..owner };
+        let mut fs = RestrictedV12::open(editor.into_device(), 128).unwrap();
+        let mode = FileAccess::WritePositioned;
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/scratch", mode,
+            true, false, false, 0o600, 0o077, 1, None).unwrap();
+        let ino;
+        {
+            let mut file = fs.descriptor(owner, fd, user).unwrap();
+            assert_eq!(file.write_at(0, b"abcdef", 2).unwrap(), 6);
+            assert_eq!(file.read_at(0, &mut [0; 6]), Err(AuthorizationError::Denied));
+            ino = file.metadata().unwrap().0;
+        }
+        fs.close_descriptor(owner, fd, user).unwrap();
+        fs.authorized(user, 0o077).link_file("/scratch", "/scratch-link").unwrap();
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/scratch-link", mode,
+            true, false, false, 0o600, 0o077, 3, None).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().metadata().unwrap().0, ino);
+        fs.descriptor(owner, fd, user).unwrap().write_at(0, b"XY", 4).unwrap();
+        fs.close_descriptor(owner, fd, user).unwrap();
+        assert_eq!(fs.authorized(user, 0o077).read("/scratch").unwrap(), b"XYcdef");
+        assert_eq!(fs.open_mutating_scoped_descriptor(foreign, other, "/scratch", mode,
+            true, false, true, 0o600, 0o077, 5, None), Err(AuthorizationError::Denied));
+        assert_eq!(fs.open_mutating_scoped_descriptor(owner, user, "/scratch", mode,
+            true, true, true, 0o600, 0o077, 5, None), Err(FsError::Exists.into()));
+        assert_eq!(fs.authorized(user, 0o077).read("/scratch").unwrap(), b"XYcdef");
+        fs.authorized(user, 0o077).symlink("/dangling", "/missing", 6).unwrap();
+        assert_eq!(fs.open_mutating_scoped_descriptor(owner, user, "/dangling", mode,
+            true, false, false, 0o600, 0o077, 7, None), Err(FsError::Exists.into()));
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/scratch", FileAccess::ReadWrite,
+            false, false, true, 0o600, 0o077, 8, None).unwrap();
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap().metadata().unwrap().0, ino);
+        fs.descriptor(owner, fd, user).unwrap().write_at(0, b"z", 9).unwrap();
+        fs.close_descriptor(owner, fd, user).unwrap();
+        let RestrictedV12(inner, _) = fs;
+        let mut fs = RestrictedV12::open(inner.into_device(), 128).unwrap();
+        assert_eq!(fs.authorized(user, 0o077).read("/scratch-link").unwrap(), b"z");
+        assert_eq!(fs.authorized(user, 0o077).path_metadata("/scratch", true).unwrap().1.nlink(), 2);
+    }
+
+    #[test]
     fn v12_positioned_write_preserves_links_metadata_and_permissions() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image();
