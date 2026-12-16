@@ -2086,6 +2086,99 @@ mod tests {
     }
 
     #[test]
+    fn v12_confined_view_denies_escape_and_every_mutation() {
+        use crate::permissions::{Identity, FileAccess};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/jail", b"", 0, 0o755, true).unwrap();
+            view.create("/jail/sub", b"", 0, 0o755, true).unwrap();
+            view.create("/jail/inside", b"inside", 0, 0o700, false).unwrap();
+            view.create("/outside", b"outside", 0, 0o700, false).unwrap();
+            view.symlink("/jail/absolute", "/inside", 0).unwrap();
+            view.symlink("/jail/escape", "../outside", 0).unwrap();
+            view.symlink("/jail/hostpath", "/outside", 0).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let before = fs.verify_integrity(1024).unwrap();
+        {
+            let outside = fs.authorized(user, 0o022).path_metadata("/outside", true).unwrap().0;
+            let mut scoped = fs.confined_read_only(user, user, "/jail").unwrap();
+            assert_eq!(scoped.read("/absolute").unwrap(), b"inside");
+            assert_eq!(scoped.directory_path("/sub/..").unwrap(), "/");
+            for path in ["/outside", "/escape", "/hostpath", "/../outside", "/sub/../../outside"] {
+                assert!(scoped.read(path).is_err(), "{path}");
+            }
+            assert!(scoped.directory_path_for_inode(outside, "/").is_err());
+            assert!(scoped.open_file("/inside", FileAccess::ReadWrite).is_err());
+            assert!(scoped.open_file("/inside", FileAccess::Write).is_err());
+            let mut fd = scoped.open_file("/inside", FileAccess::Read).unwrap();
+            assert!(fd.append(b"x", 0).is_err());
+            assert!(fd.truncate(0, 0).is_err());
+            drop(fd);
+            assert!(scoped.create("/new", b"x", 0, 0o644, false).is_err());
+            assert!(scoped.create("/newdir", b"", 0, 0o755, true).is_err());
+            assert!(scoped.replace("/inside", b"x", 0).is_err());
+            assert!(scoped.unlink_file("/inside").is_err());
+            assert!(scoped.remove_directory("/sub").is_err());
+            assert!(scoped.rename_entry("/inside", "/new", 0).is_err());
+            assert!(scoped.link_file("/inside", "/new").is_err());
+            assert!(scoped.symlink("/new", "/inside", 0).is_err());
+            assert!(scoped.chmod("/inside", 0o777).is_err());
+            assert!(scoped.change_owner("/inside", None, Some(100)).is_err());
+            assert!(scoped.transfer_owner_as_admin("/inside", Some(2000), None).is_err());
+            assert_eq!(scoped.load_executable("/inside").unwrap(), b"inside");
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap(), before);
+        assert!(fs.confined_read_only(user, user, "/").is_err());
+    }
+
+    #[test]
+    fn v12_directory_anchor_survives_rename_and_delegation_checks_owner() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 100, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/anchor", b"", 0, 0o755, true).unwrap();
+            view.create("/anchor/inside", b"x", 0, 0o600, false).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let parent = DescriptorOwner { process: 11, epoch: 1, namespace: 0 };
+        let child = DescriptorOwner { process: 12, epoch: 2, namespace: 0 };
+        let foreign = DescriptorOwner { namespace: 1, ..child };
+        let id = fs.open_descriptor(parent, user, "/anchor", FileAccess::Directory).unwrap();
+        let ino = fs.descriptor(parent, id, user).unwrap().metadata().unwrap().0;
+        assert!(fs.delegate_descriptor(parent, id, user, foreign, user).is_err());
+        assert!(fs.delegate_descriptor(parent, id, user, child, other).is_err());
+        assert!(fs.delegate_descriptor(parent, id, user, DescriptorOwner { epoch: 1, ..child }, user).is_err());
+        let delegated = fs.delegate_descriptor(parent, id, user, child, user).unwrap();
+        assert!(fs.descriptor(parent, delegated, user).is_err());
+        assert!(fs.descriptor(child, id, user).is_err());
+        {
+            let mut view = fs.authorized(user, 0o022);
+            view.rename_directory("/anchor", "/moved", 1).unwrap();
+            view.create("/anchor", b"", 1, 0o755, true).unwrap();
+            assert_eq!(view.directory_path_for_inode(ino, "/anchor").unwrap(), "/moved");
+        }
+        fs.close_descriptor(parent, id, user).unwrap();
+        assert_eq!(fs.descriptor(child, delegated, user).unwrap().directory_page(0, 1).unwrap()[0].0, "inside");
+        fs.authorized(user, 0o022).chmod("/moved", 0o000).unwrap();
+        assert!(fs.descriptor(child, delegated, user).unwrap().directory_page(0, 1).is_err());
+        fs.close_descriptor(child, delegated, user).unwrap();
+    }
+
+    #[test]
     fn v12_directory_descriptors_page_and_revalidate_permissions() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let mut src = image_with_blocks(512);
