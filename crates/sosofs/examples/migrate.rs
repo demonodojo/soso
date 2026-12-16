@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 const LIMIT: usize = sosofs::migration::OFFLINE_LIMIT;
 type Result<T> = std::result::Result<T, String>;
+#[path = "migrate/gpt.rs"]
+mod gpt;
 
-struct Image { file: File, blocks: u64, writable: bool }
+struct Image { file: File, offset: u64, blocks: u64, writable: bool }
 impl Image {
     fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| e.to_string())?;
@@ -19,20 +21,37 @@ impl Image {
         if !meta.is_file() || meta.len() % BLOCK_SIZE as u64 != 0 {
             return Err("only block-aligned regular image files are supported".into());
         }
-        Ok(Self { file, blocks: meta.len() / BLOCK_SIZE as u64, writable: false })
+        Ok(Self { file, offset: 0, blocks: meta.len() / BLOCK_SIZE as u64, writable: false })
+    }
+
+    fn select_partition(&mut self, number: Option<usize>) -> Result<()> {
+        if let Some(number) = number {
+            if self.offset != 0 { return Err("partition already selected".into()); }
+            let (offset, length) = gpt::partition_bounds(&mut self.file,
+                self.blocks * BLOCK_SIZE as u64, number)?;
+            self.offset = offset;
+            self.blocks = length / BLOCK_SIZE as u64;
+        }
+        Ok(())
+    }
+
+    fn open_selected(path: &Path, number: Option<usize>) -> Result<Self> {
+        let mut image = Self::open(path)?;
+        image.select_partition(number)?;
+        Ok(image)
     }
 }
 impl BlockDevice for Image {
     fn block_count(&self) -> u64 { self.blocks }
     fn read_block(&mut self, b: u64, out: &mut Block) -> std::result::Result<(), BlockError> {
         if b >= self.blocks { return Err(BlockError::OutOfRange); }
-        self.file.seek(SeekFrom::Start(b * BLOCK_SIZE as u64))
+        self.file.seek(SeekFrom::Start(self.offset + b * BLOCK_SIZE as u64))
             .and_then(|_| self.file.read_exact(out)).map_err(|_| BlockError::Io)
     }
     fn write_block(&mut self, b: u64, data: &Block) -> std::result::Result<(), BlockError> {
         if !self.writable { return Err(BlockError::Io); }
         if b >= self.blocks { return Err(BlockError::OutOfRange); }
-        self.file.seek(SeekFrom::Start(b * BLOCK_SIZE as u64))
+        self.file.seek(SeekFrom::Start(self.offset + b * BLOCK_SIZE as u64))
             .and_then(|_| self.file.write_all(data)).map_err(|_| BlockError::Io)
     }
     fn flush(&mut self) -> std::result::Result<(), BlockError> {
@@ -89,8 +108,13 @@ impl Drop for Temp {
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
 }
 
+#[cfg(test)]
 fn copy(src: &Path, dst: &Path, policy: Policy) -> Result<()> {
-    let mut source = Image::open(src)?;
+    copy_selected(src, dst, policy, None)
+}
+
+fn copy_selected(src: &Path, dst: &Path, policy: Policy, partition: Option<usize>) -> Result<()> {
+    let mut source = Image::open_selected(src, partition)?;
     let policy = policy_fn(policy, &mut source)?;
     if std::fs::symlink_metadata(dst).is_ok() { return Err("destination already exists".into()); }
     let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -109,7 +133,7 @@ fn copy(src: &Path, dst: &Path, policy: Policy) -> Result<()> {
     }
     let (temp, file) = temporary.ok_or("cannot create unique staging file")?;
     file.set_len(source.blocks * BLOCK_SIZE as u64).map_err(|e| e.to_string())?;
-    let mut target = Image { file, blocks: source.blocks, writable: true };
+    let mut target = Image { file, offset: 0, blocks: source.blocks, writable: true };
     let report = publish_copy(&mut source, &mut target, LIMIT, policy).map_err(fs_error)?;
     let verified = verify_copy(&mut source, &mut target, LIMIT).map_err(fs_error)?;
     target.file.sync_all().map_err(|e| e.to_string())?;
@@ -128,8 +152,13 @@ fn copy(src: &Path, dst: &Path, policy: Policy) -> Result<()> {
 // Offline in-place operations are deliberately restricted to regular,
 // unaliased Unix image files. Advisory locks protect cooperating tools;
 // the administrator must also stop every non-cooperating writer.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn in_place(target_path: &Path, backup_path: &Path, migrate: Option<Policy>) -> Result<()> {
+    in_place_selected(target_path, backup_path, migrate, None)
+}
+
+#[cfg(unix)]
+fn in_place_selected(target_path: &Path, backup_path: &Path, migrate: Option<Policy>, partition: Option<usize>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     use sosofs::migration::{stage_in_place, recover_in_place};
     let checked = |path: &Path| -> Result<std::fs::Metadata> {
@@ -162,7 +191,13 @@ fn in_place(target_path: &Path, backup_path: &Path, migrate: Option<Policy>) -> 
     let parent = backup_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     File::open(parent).and_then(|f| f.sync_all()).map_err(|e| format!("backup directory sync: {e}"))?;
     let mut backup = backup;
-    let mut target = Image { file: target_file, blocks: tm.len() / BLOCK_SIZE as u64, writable: true };
+    let mut target = Image { file: target_file, offset: 0, blocks: tm.len() / BLOCK_SIZE as u64, writable: true };
+    // Validate the GPT only after obtaining the exclusive disk-image lock.
+    // The backup is always a standalone, exact-size partition image.
+    target.select_partition(partition)?;
+    if partition.is_some() && target.blocks != backup.blocks {
+        return Err("backup must be an exact-size standalone partition image".into());
+    }
     let Some(policy) = migrate else {
         recover_in_place(&mut backup, &mut target, LIMIT).map_err(fs_error)?;
         println!("original generation restored; retain backup");
@@ -178,32 +213,40 @@ fn in_place(target_path: &Path, backup_path: &Path, migrate: Option<Policy>) -> 
 }
 
 fn run(args: &[String]) -> Result<()> {
+    let (partition, args) = match args {
+        [flag, number, rest @ ..] if flag == "--partition" => {
+            let n = number.parse::<usize>().map_err(|_| "invalid GPT partition number")?;
+            if n == 0 { return Err("GPT partition numbers start at one".into()); }
+            (Some(n), rest)
+        }
+        _ => (None, args),
+    };
     match args {
         [cmd, src] if cmd == "--probe" => {
-            println!("{:?}", probe(&mut Image::open(Path::new(src))?).map_err(fs_error)?);
+            println!("{:?}", probe(&mut Image::open_selected(Path::new(src), partition)?).map_err(fs_error)?);
             Ok(())
         }
         [cmd, src] if cmd == "--check" => {
-            println!("{:?}", preflight(&mut Image::open(Path::new(src))?).map_err(fs_error)?);
+            println!("{:?}", preflight(&mut Image::open_selected(Path::new(src), partition)?).map_err(fs_error)?);
             Ok(())
         }
         [cmd, src, policy @ ..] if cmd == "--dry-run" => {
             let policy = parse_policy(policy)?;
-            let mut image = Image::open(Path::new(src))?;
+            let mut image = Image::open_selected(Path::new(src), partition)?;
             let policy = policy_fn(policy, &mut image)?;
             println!("{:?}", prepare(&mut image, LIMIT, policy).map_err(fs_error)?);
             Ok(())
         }
         [cmd, src, dst, policy @ ..] if cmd == "--copy" =>
-            copy(Path::new(src), Path::new(dst), parse_policy(policy)?),
+            copy_selected(Path::new(src), Path::new(dst), parse_policy(policy)?, partition),
         #[cfg(unix)]
         [cmd, target, backup, rest @ .., offline] if cmd == "--in-place" && offline == "--offline" =>
-            in_place(Path::new(target), Path::new(backup), Some(parse_policy(rest)?)),
+            in_place_selected(Path::new(target), Path::new(backup), Some(parse_policy(rest)?), partition),
         #[cfg(unix)]
         [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
-            in_place(Path::new(target), Path::new(backup), None),
+            in_place_selected(Path::new(target), Path::new(backup), None, partition),
         [cmd, src] if cmd == "--fsck-v12" => {
-            let image = Image::open(Path::new(src))?;
+            let image = Image::open_selected(Path::new(src), partition)?;
             let report = sosofs::migration::check_v12(image, LIMIT).map_err(fs_error)?;
             println!("{report:?}");
             if report.unreferenced_blocks != 0 {
@@ -213,10 +256,10 @@ fn run(args: &[String]) -> Result<()> {
         }
         [cmd, src, dst] if cmd == "--verify" => {
             println!("{:?}", verify_copy(&mut Image::open(Path::new(src))?,
-                &mut Image::open(Path::new(dst))?, LIMIT).map_err(fs_error)?);
+                &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; v12 output is NOT bootable".into()),
+        _ => Err("usage: [--partition N] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {
