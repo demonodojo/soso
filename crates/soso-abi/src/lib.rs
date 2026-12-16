@@ -230,6 +230,11 @@ pub struct SecurityAuditRecord {
 /// Revoke capabilities of a live direct host child and all its threads.
 /// Requires SecurityAdmin. PIDs are kernel-issued and never reused in a boot.
 pub const SYS_CAP_REVOKE_CHILD: u64 = 133;
+/// Permission-aware SosoFS v12 metadata operations, no legacy fallback.
+pub const SYS_CHMOD: u64 = 134;
+pub const SYS_CHOWN: u64 = 135;
+/// Explicit host account-admin transfer; requires CAP_USER_ADMIN.
+pub const SYS_CHOWN_ADMIN: u64 = 136;
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
