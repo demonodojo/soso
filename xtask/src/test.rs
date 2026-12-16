@@ -4815,7 +4815,10 @@ echo '  app:' >> ../env-compose.yml
 echo '    <<: *common' >> ../env-compose.yml
 echo '    environment:' >> ../env-compose.yml
 echo '      MODE: COMPOSE_ENV_OK' >> ../env-compose.yml
-echo '    command: [sosh, -c, "echo $$MODE; echo $$OTHER"]' >> ../env-compose.yml
+echo '    command: [socker-prueba, env, MODE]' >> ../env-compose.yml
+echo '  segundo:' >> ../env-compose.yml
+echo '    <<: *common' >> ../env-compose.yml
+echo '    command: [socker-prueba, env, OTHER]' >> ../env-compose.yml
 echo 'MODE=base' > ../base.env
 echo 'OTHER=base' >> ../base.env
 echo 'MODE=prod' > ../prod.env
@@ -4823,6 +4826,7 @@ echo 'OTHER=COMPOSE_ENV_LAST' >> ../prod.env
 socker compose -f ../env-compose.yml up -d
 socker-prueba espera 1
 socker compose -f ../env-compose.yml logs app
+socker compose -f ../env-compose.yml logs segundo
 socker compose -f ../env-compose.yml down
 rm ../prod.env
 socker compose -f ../env-compose.yml config
@@ -4907,8 +4911,8 @@ exit
     if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
         || !texto.lines().any(|l| l.trim() == "persistente11")
         || !texto.lines().any(|l| l.trim() == "COMPOSE_OVERLAY_OK")
-        || !texto.lines().any(|l| l.trim() == "COMPOSE_ENV_OK")
-        || !texto.lines().any(|l| l.trim() == "COMPOSE_ENV_LAST")
+        || !texto.lines().any(|l| l.trim() == "ENV MODE=COMPOSE_ENV_OK")
+        || !texto.lines().any(|l| l.trim() == "ENV OTHER=COMPOSE_ENV_LAST")
         || !texto.lines().any(|l| l.trim() == "PROFILE_BASE_OK")
         || !texto.lines().any(|l| l.trim() == "PROFILE_DEBUG_OK")
         || texto.contains("other: arrancando")
