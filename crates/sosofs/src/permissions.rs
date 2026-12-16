@@ -388,6 +388,22 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         }
         Ok(self.fs.rename(from, old_name, to, new_name, mtime)?)
     }
+    /// Unprivileged ownership update: only the inode owner may select
+    /// one of their authenticated groups. No UID transfer or UID-0 bypass.
+    /// Drop set-ID bits on a group change; do not introduce new privileges.
+    pub fn change_group(&mut self, path: &str, gid: u32) -> Result<()> {
+        let ino = self.resolve(path)?;
+        let mut perms = self.fs.inode_permissions(ino)?;
+        if self.identity.uid != perms.uid || self.identity.uid == u32::MAX
+            || gid == u32::MAX || !self.identity.in_group(gid) {
+            return Err(AuthorizationError::Denied);
+        }
+        if perms.gid == gid { return Ok(()); }
+        perms.gid = gid;
+        perms.mode &= !0o6000;
+        Ok(self.fs.set_permissions_offline(ino, perms)?)
+    }
+
     pub fn chmod(&mut self, path: &str, mode: u16) -> Result<()> {
         let ino = self.resolve(path)?;
         let mut perms = self.fs.inode_permissions(ino)?;
