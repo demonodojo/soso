@@ -2182,7 +2182,7 @@ fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64
 }
 
 fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16) -> Result<u64,i64> {
-    if flags == super::v12_io::EXCLUSIVE_CREATE {
+    if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 && flags != super::v12_io::DIRECTORY_OPEN {
         let (owner, credentials) = super::current_file_authority()?;
         // Reserve the process FD capacity before publishing the name.
         // Keep the process identity and slot stable across the bounded
@@ -2200,7 +2200,7 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16) -> R
                 p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
                 p.fds.len()
             };
-            let lease = super::v12_io::create_exclusive(path, owner, credentials, requested,p.v12_scope)?;
+            let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope)?;
             let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) });
             if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
             Ok(slot as u64)
@@ -4281,14 +4281,26 @@ fn user_cstr_len(ptr: u64) -> Result<u64, i64> {
 }
 
 fn linux_v12_open_flags(flags: u64, requested: u64) -> Result<u64,i64> {
-    Ok(match flags & !0x8000 {
-        0 => abi::O_RDONLY,
-        0x10000 => super::v12_io::DIRECTORY_OPEN,
-        2 => abi::O_RDWR,
-        0x401 => abi::O_WRONLY | abi::O_APPEND,
-        0x4c1 if requested <= 0o777 => super::v12_io::EXCLUSIVE_CREATE,
+    let flags = flags & !0x8000; // O_LARGEFILE
+    if flags == 0x10000 { return Ok(super::v12_io::DIRECTORY_OPEN); }
+    if flags & !(3 | 0x40 | 0x80 | 0x200 | 0x400) != 0 { return Err(-abi::ENOSYS); }
+    let mut native = match flags & 3 {
+        0 if flags == 0 => return Ok(abi::O_RDONLY),
+        1 => abi::O_WRONLY,
+        2 if flags & 0x400 == 0 => abi::O_RDWR,
         _ => return Err(-abi::ENOSYS),
-    })
+    };
+    if flags & 0x40 != 0 {
+        if requested > 0o777 { return Err(-abi::EINVAL); }
+        native |= abi::O_CREAT;
+    }
+    if flags & 0x80 != 0 {
+        if flags & 0x40 == 0 { return Err(-abi::EINVAL); }
+        native |= abi::O_EXCL;
+    }
+    if flags & 0x200 != 0 { native |= abi::O_TRUNC; }
+    if flags & 0x400 != 0 { native |= abi::O_APPEND; }
+    Ok(native)
 }
 
 fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Result<u64, i64> {
