@@ -272,7 +272,7 @@ impl ReadLease {
     pub(crate) fn truncate(&self, owner: DescriptorOwner, credentials: Credentials,
         len: u64, mtime: u64) -> Result<(), i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
-        if owner != self.owner || owner.namespace != 0 || !self.positioned() {
+        if owner != self.owner || owner.namespace != 0 || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWrite) {
             return Err(-abi::EACCES);
         }
         #[cfg(feature = "drv-virtio-blk")]
