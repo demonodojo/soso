@@ -829,6 +829,16 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> core::result::Result<u64,crate::permissions::AuthorizationError> {
         self.1.create_exclusive_scoped(&mut self.0,owner,id,path,requested,umask,mtime,scope)
     }
+    /// Atomically authorize an existing or newly created regular file and
+    /// apply optional truncate before publishing the descriptor.
+    pub fn open_mutating_scoped_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
+        identity: crate::permissions::Identity<'_>, path: &str, mode: crate::permissions::FileAccess,
+        create: bool, exclusive: bool, truncate: bool, requested: u16, umask: u16, mtime: u64,
+        scope: Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.open_mutating_scoped(&mut self.0, owner, identity, path, mode,
+            create, exclusive, truncate, requested, umask, mtime, scope)
+    }
     pub fn confined_read_only<'a, 'id>(&'a mut self,
         setup: crate::permissions::Identity<'_>, identity: crate::permissions::Identity<'id>, host_root: &str)
         -> core::result::Result<crate::permissions::AuthorizedV12<'a, 'id, D>, crate::permissions::AuthorizationError> {
