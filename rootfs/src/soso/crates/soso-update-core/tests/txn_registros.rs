@@ -407,3 +407,23 @@ fn publicacion_valida_sucesor_y_preserva_suelo() {
     skipped.version_nueva = "0.6.0".into();
     assert!(BootRecord::validar_publicacion(&fichero, skipped.ranura()*SLOT_SIZE, &skipped.format().unwrap()).is_err());
 }
+
+#[test]
+fn elevar_suelo_no_puede_cambiar_una_transaccion() {
+    let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    let mut raw = vec![0u8; BOOTREC_SIZE];
+    let off = r.ranura() * SLOT_SIZE;
+    raw[off..off+SLOT_SIZE].copy_from_slice(&r.format().unwrap());
+    let mut next = r.preparar_suelo("0.5.0", "0.5.0").unwrap();
+    let off = next.ranura() * SLOT_SIZE;
+    assert!(BootRecord::validar_publicacion(&raw, off, &next.format().unwrap()).is_ok());
+    next.version_nueva = "0.6.0".into();
+    assert!(BootRecord::validar_publicacion(&raw, off, &next.format().unwrap()).is_err());
+    next.version_nueva = "0.5.0".into();
+    next.decision = Decision::Armado;
+    assert!(BootRecord::validar_publicacion(&raw, off, &next.format().unwrap()).is_err());
+    let mut first = BootRecord::nuevo(Decision::Idle, id(), "0.5.0", "0.5.0", 1);
+    first.elevar_suelo("0.5.0").unwrap();
+    assert!(BootRecord::validar_publicacion(&vec![0; BOOTREC_SIZE],
+        first.ranura()*SLOT_SIZE, &first.format().unwrap()).is_err());
+}

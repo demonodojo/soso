@@ -217,6 +217,16 @@ impl BootRecord {
                 if current.seq.checked_add(1) != Some(next.seq) {
                     return Err(RecordError::CampoInvalido("seq").into());
                 }
+                // A floor change is a distinct publication on a stable,
+                // accredited record, not a side effect of arming an OTA.
+                if current.version_minima != next.version_minima {
+                    let floor = next.version_minima.as_deref()
+                        .ok_or(BootRecError::SueloInvalido)?;
+                    let expected = current.preparar_suelo(current.version_efectiva(), floor)?;
+                    if expected != next {
+                        return Err(BootRecError::SueloInvalido);
+                    }
+                }
                 if let Some(floor) = current.version_minima.as_deref() {
                     if !next.version_minima.as_deref().is_some_and(
                         |v| crate::semver::meets_floor(v, floor))
@@ -225,7 +235,7 @@ impl BootRecord {
                     }
                 }
             }
-            Err(BootRecError::Registro(RecordError::Vacia)) if next.seq == 1 => {}
+            Err(BootRecError::Registro(RecordError::Vacia)) if next.seq == 1 && next.version_minima.is_none() => {}
             Err(e) => return Err(e),
         }
         if !next.permite_version(next.version_efectiva())
