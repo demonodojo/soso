@@ -3930,11 +3930,41 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         return Err(-abi::ENOMEM)
     }
     let p=&mut procs[idx];
-    // v12 leases are bound to the old address-space incarnation. Remove
-    // them on successful exec only; a failed exec leaves the table intact.
+    // Prepare all replacement leases before altering the old table or
+    // address space. A failed authorization/allocation leaves exec atomic.
+    // The old epoch is revoked by dropping its last references after switch.
+    let replacements = (|| -> Result<Vec<(usize,Fd)>,i64> {
+        let owner = sosofs::permissions::DescriptorOwner { process:p.fds.id(),epoch:old_id,namespace };
+        let target = sosofs::permissions::DescriptorOwner { epoch:space.id(),..owner };
+        let mut leases: alloc::collections::BTreeMap<usize,alloc::sync::Arc<v12_io::ReadLease>> =
+            alloc::collections::BTreeMap::new();
+        let mut out = Vec::new();
+        out.try_reserve(p.fds.len()).map_err(|_|-abi::ENOMEM)?;
+        for (index,slot) in p.fds.iter().enumerate() {
+            if let Some(Fd::V12Read{lease,pos}) = slot {
+                let key = alloc::sync::Arc::as_ptr(lease) as usize;
+                let next = if let Some(existing) = leases.get(&key) { existing.clone() }
+                    else {
+                        let next = lease.delegate(owner,credentials,target,credentials)?;
+                        leases.insert(key,next.clone());
+                        next
+                    };
+                out.push((index,Fd::V12Read{lease:next,pos:pos.clone()}));
+            }
+        }
+        Ok(out)
+    })();
+    let replacements = match replacements {
+        Ok(replacements) => replacements,
+        Err(e) => {
+            drop(procs);
+            x86_64::instructions::interrupts::enable();
+            return Err(e);
+        }
+    };
     let mut stale_v12 = Vec::new();
-    for slot in p.fds.iter_mut() {
-        if matches!(slot, Some(Fd::V12Read { .. })) { stale_v12.extend(slot.take()); }
+    for (index,fd) in replacements {
+        stale_v12.extend(p.fds[index].replace(fd));
     }
     addrspace::activate_kernel();
     let old=p.space.replace(space);
