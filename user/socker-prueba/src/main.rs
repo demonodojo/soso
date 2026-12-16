@@ -2176,6 +2176,12 @@ fn v12_root_write() -> u8 {
     let fd=sys::open("result",abi::O_RDONLY);
     if fd<0 || sys::read(fd as u64,&mut bytes)!=20 || &bytes[..16]!=b"root v12 durable"
         || bytes[16..].iter().any(|&b|b!=0) || sys::close(fd as u64)<0 { return 1; }
+    let result = "result";
+    if sys::raw4(abi::SYS_CHMOD,result.as_ptr() as u64,result.len() as u64,0o640,0)!=0
+        || sys::raw4(abi::SYS_CHOWN,result.as_ptr() as u64,result.len() as u64,u64::MAX,0)!=0
+        || sys::raw4(abi::SYS_CHOWN,result.as_ptr() as u64,result.len() as u64,1000,0)>=0
+        || sys::raw4(abi::SYS_CHOWN_ADMIN,result.as_ptr() as u64,result.len() as u64,1000,0)!=-abi::EPERM
+        || sys::raw4(abi::SYS_CHMOD,result.as_ptr() as u64,result.len() as u64,0o600,0)!=0 { return 1; }
     println!("V12_ROOT_WRITE_RING3_OK");
     0
 }
