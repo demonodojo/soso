@@ -5032,6 +5032,34 @@ socker compose -f ../profiles.yml start
 socker-prueba espera 1
 socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
+mkdir /var/socker-bind
+mkdir /var/socker-bind/exports12
+mkdir /var/socker-projects
+mkdir /var/socker-projects/exports12
+echo safe > /var/socker-bind/exports12/marker
+echo safe > /var/socker-projects/exports12/token
+echo safe > /var/socker-projects/exports12/settings
+echo 'name: exports12' > /var/socker-projects/exports12/compose.yaml
+echo 'services:' >> /var/socker-projects/exports12/compose.yaml
+echo '  app:' >> /var/socker-projects/exports12/compose.yaml
+echo '    image: minima' >> /var/socker-projects/exports12/compose.yaml
+echo '    volumes: [/var/socker-bind/exports12:/data:ro]' >> /var/socker-projects/exports12/compose.yaml
+echo '    secrets: [token]' >> /var/socker-projects/exports12/compose.yaml
+echo '    configs: [settings]' >> /var/socker-projects/exports12/compose.yaml
+echo '    command: [socker-prueba, espera, 60]' >> /var/socker-projects/exports12/compose.yaml
+echo 'secrets:' >> /var/socker-projects/exports12/compose.yaml
+echo '  token:' >> /var/socker-projects/exports12/compose.yaml
+echo '    file: ./token' >> /var/socker-projects/exports12/compose.yaml
+echo 'configs:' >> /var/socker-projects/exports12/compose.yaml
+echo '  settings:' >> /var/socker-projects/exports12/compose.yaml
+echo '    file: ./settings' >> /var/socker-projects/exports12/compose.yaml
+socker compose -f /var/socker-projects/exports12/compose.yaml up -d
+socker compose -f /var/socker-projects/exports12/compose.yaml exec app socker-prueba compose-exports
+rm /var/socker-projects/exports12/token || echo COMPOSE_TOKEN_PINNED
+socker compose -f /var/socker-projects/exports12/compose.yaml down
+rm /var/socker-projects/exports12/token && echo COMPOSE_TOKEN_RELEASED
+rm -r /var/socker-projects/exports12
+rm -r /var/socker-bind/exports12
 echo 'name: wait12' > ../wait.yml
 echo 'services:' >> ../wait.yml
 echo '  job:' >> ../wait.yml
@@ -5154,6 +5182,9 @@ exit
         "ENV PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST",
         "PROJECT_ENV_MISSING",
         "worker  scale12-worker-2  en marcha",
+        "COMPOSE_EXPORTS_OK",
+        "COMPOSE_TOKEN_PINNED",
+        "COMPOSE_TOKEN_RELEASED",
         "WAIT_ABSENT_OK",
         "WAIT_REPLICAS_OK",
         "WAIT_REPEAT_OK",

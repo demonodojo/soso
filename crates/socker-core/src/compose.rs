@@ -130,6 +130,8 @@ pub struct Servicio {
     /// Runtime instance index; templates and the historical first replica use 1.
     pub replica: u32,
     pub esperar_exito: Vec<String>,
+    pub binds: Vec<crate::bind::Bind>,
+    pub archivos_ro: Vec<(String, String)>,
     pub nombre_explicito: bool,
 }
 
@@ -284,6 +286,14 @@ fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>, Option<u32>), 
 }
 
 /// Normalize the supported long syntax to the same validated short syntax.
+fn montaje(s: &str) -> Result<(&str, bool), String> {
+    if !s.starts_with('/') { return crate::modo_volumen(s); }
+    let spec = s.strip_suffix(":ro").ok_or("bind requiere :ro")?;
+    let (src, dst) = spec.split_once(':').ok_or("bind sin destino")?;
+    crate::bind::Bind::validar(src, dst, true)?;
+    Ok((spec, true))
+}
+
 fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
     let Elemento::Mapa(campos) = entrada else {
         return match entrada { Elemento::Texto(s) => Ok(s), _ => unreachable!() };
@@ -299,12 +309,13 @@ fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
             _ => return Err(format!("volumes: opción no soportada «{clave}»")),
         }
     }
-    if tipo.as_deref() != Some("volume") {
-        return Err("volumes: sólo se admite type: volume".into());
-    }
     let origen = origen.ok_or("volumes: falta source")?;
-    nombre_valido(&origen)?;
     let destino = destino.ok_or("volumes: falta target")?;
+    match tipo.as_deref() {
+        Some("volume") => nombre_valido(&origen)?,
+        Some("bind") if ro => { crate::bind::Bind::validar(&origen, &destino, true)?; }
+        _ => return Err("volumes requiere volume o bind de solo lectura".into()),
+    }
     // A long-form target is a path, not a short-form access-mode suffix.
     if destino.contains([':', '|']) {
         return Err("volumes: target no válido".into());
@@ -395,6 +406,8 @@ fn servicio(
         entorno_unset: Vec::new(),
         replicas: None,
         replica: 1,
+        binds: Vec::new(),
+        archivos_ro: Vec::new(),
         nombre_explicito: false,
     };
     let mut memoria_definida = false;
@@ -423,7 +436,7 @@ fn servicio(
                 }
             }
             // Selection is performed before service materialization.
-            "profiles" => (),
+            "profiles" | "secrets" | "configs" => (),
             "environment" => (s.entorno, s.entorno_unset) = entorno(&campo, variables)?,
             "env_file" => {
                 let elementos = if campo.es_lista() {
@@ -479,8 +492,12 @@ fn servicio(
             "volumes" => {
                 for entrada in campo.lista_mixta()? {
                     let entrada = entrada_volumen(entrada)?;
-                    let (spec, ro) = crate::modo_volumen(&entrada)?;
+                    let (spec, ro) = montaje(&entrada)?;
                     let (clave, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
+                    if clave.starts_with('/') {
+                        s.binds.push(crate::bind::Bind::validar(clave, ruta, ro)?);
+                        continue;
+                    }
                     let vol = volumenes
                         .iter()
                         .find(|v| v.clave == clave)
@@ -597,6 +614,7 @@ fn servicio(
     if s.cpu_pct > 100 {
         return Err("cpu_pct fuera de 0-100".into());
     }
+    crate::bind::validar_conjunto(&s.binds, &s.volumenes)?;
     Ok(s)
 }
 
@@ -778,6 +796,7 @@ fn parsear_impl(
                 }
             }
             "volumes" => declaraciones = c.mapa()?,
+            "secrets" | "configs" => (),
             "version" => {
                 c.texto()?;
             }
@@ -830,12 +849,19 @@ fn parsear_impl(
     if servicios.is_empty() {
         return Err("services está vacío".into());
     }
+    let plan = recursos::desde_campos(&campos)?;
     let seleccion = perfiles::seleccionar(&servicios, perfiles, objetivos)?;
     let parcial = seleccion.len() != servicios.len();
     let mut lista = Vec::new();
     for c in seleccion {
-        let s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
+        let mut s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
             .map_err(|e| format!("servicio «{}»: {e}", c.clave))?;
+        for g in plan.grants.iter().filter(|g| g.servicio == s.nombre) {
+            if g.modo != 0o444 { return Err("el sistema clásico sólo admite mode 0444".into()); }
+            let r = plan.recursos.iter().find(|r| r.tipo == g.tipo && r.nombre == g.recurso)
+                .ok_or("recurso no declarado")?;
+            s.archivos_ro.push((r.archivo.trim_start_matches("./").into(), g.destino.clone()));
+        }
         lista.push(s);
     }
     if lista.is_empty() {

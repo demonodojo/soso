@@ -103,7 +103,18 @@ fn clave_recurso(elemento: &ElementoPropio, campo: &str) -> Result<String, Strin
         ElementoPropio::Texto(s) => Elemento::Texto(s.clone()),
         ElementoPropio::Mapa(m) => Elemento::Mapa(m.clone()),
     };
-    if campo == "ports" {
+    if matches!(campo, "secrets" | "configs") {
+        use super::recursos::{Tipo, destino};
+        let tipo = if campo == "secrets" { Tipo::Secreto } else { Tipo::Config };
+        let (source, target) = match &elemento {
+            Elemento::Texto(s) => (s.as_str(), None),
+            Elemento::Mapa(m) => {
+                let get = |key: &str| m.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+                (get("source").ok_or("grant sin source")?, get("target"))
+            }
+        };
+        destino(tipo, source, target)
+    } else if campo == "ports" {
         let s = super::entrada_puerto(elemento)?;
         let (par, proto) = if let Some(p) = s.strip_suffix("/udp") {
             (p, "udp")
@@ -114,10 +125,10 @@ fn clave_recurso(elemento: &ElementoPropio, campo: &str) -> Result<String, Strin
         Ok(format!("{host}:{cont}/{proto}"))
     } else {
         let s = super::entrada_volumen(elemento)?;
-        let (spec, _) = crate::modo_volumen(&s)?;
+        let (spec, _) = super::montaje(&s)?;
         let (_, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
         // Validate every mount, even one replaced by an overlay.
-        crate::agregar_volumen(&mut Vec::new(), spec)?;
+        if !spec.starts_with('/') { crate::agregar_volumen(&mut Vec::new(), spec)?; }
         Ok(ruta.into())
     }
 }
@@ -189,7 +200,7 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
             (Nodo::Mapa(a), Nodo::Mapa(b)) => fusionar(a, b, &path)?,
             (Nodo::Escalar(a), Nodo::Escalar(b)) => *a = b,
             (Nodo::Lista(a), Nodo::Lista(b)) if servicio && k == "env_file" => a.extend(b),
-            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes") => {
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes" | "secrets" | "configs") => {
                 unir_recursos(a, b, &k)?;
             }
             (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "depends_on" | "networks" | "profiles") => {

@@ -1448,6 +1448,14 @@ fn lanzar_configurado(
         let clave = if m.volumen_solo_lectura(nombre_vol) { "vol_ro" } else { "vol" };
         bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
     }
+    if let Some(s) = servicio {
+        for b in &s.binds {
+            bloque.push_str(&format!("\nbind_ro={}|{}", b.destino, b.origen));
+        }
+        for (src, dest) in &s.archivos_ro {
+            bloque.push_str(&format!("\nfile_ro={dest}|{src}"));
+        }
+    }
     if let Some(s) = servicio.filter(|s| !s.redes.is_empty()) {
         // Canonical replicas share a service alias only within their
         // project and identical private networks; the kernel validates it.

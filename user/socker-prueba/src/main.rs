@@ -120,6 +120,20 @@ fn main(args: &[String]) -> u8 {
         "seguridad-raiz" => seguridad_raiz(),
         "seguridad-enlaces" => seguridad_enlaces(),
         "compose-stale-state" => compose_stale_state(),
+        "compose-exports" => {
+            if compose_ro_guest(true) != 0 { return 1; }
+            for path in ["/run/secrets/token", "/settings"] {
+                let fd = sys::open(path, abi::O_RDONLY);
+                let mut buf = [0; 8];
+                if fd < 0 || sys::read(fd as u64, &mut buf) != 5 || &buf[..5] != b"safe\n"
+                    || sys::close(fd as u64) < 0
+                    || sys::open(path, abi::O_WRONLY | abi::O_TRUNC) != -abi::EROFS
+                    || sys::unlink(path) != -abi::EROFS { return 1; }
+            }
+            if sys::open("/run/secrets/other", abi::O_RDONLY) >= 0 { return 1; }
+            println!("COMPOSE_EXPORTS_OK");
+            0
+        }
         "compose-ro-host" => compose_ro_host(),
         "compose-ro-guest" => compose_ro_guest(true),
         "compose-ro-cli" => {

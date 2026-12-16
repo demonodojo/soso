@@ -241,6 +241,15 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         p.servicios.retain(|s| s.nombre == posicion[1]);
         p.volumenes.retain(|v| p.servicios.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
     }
+    for s in &mut p.servicios {
+        for (src, _) in &mut s.archivos_ro {
+            *src = format!("{dir}/{src}");
+        }
+        if matches!(accion, "config" | "up" | "create" | "run" | "start" | "restart" | "recover" | "__arrancar" | "__vigilar") {
+            for b in &s.binds { validar_exportacion(&b.origen, false)?; }
+            for (src, _) in &s.archivos_ro { validar_exportacion(src, true)?; }
+        }
+    }
     let deseadas = if (accion == "run" && !no_deps) || matches!(accion, "up" | "create" | "config") {
         escalado::materializar(&p, &escalas)?
     } else { Vec::new() };
@@ -312,6 +321,28 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         }
     }
     Ok(0)
+}
+
+// Early diagnostics only. The kernel repeats the walk and pins the
+// complete source chain under its filesystem lock at spawn time.
+fn validar_exportacion(src: &str, file: bool) -> Result<(), String> {
+    let root = if file { "/var/socker-projects/" } else { "/var/socker-bind/" };
+    if !src.starts_with(root) || src.len() > 256 || src.trim() != src
+        || src.contains(['\0', '\r', '\n', '\t', '|', ':'])
+        || src[1..].split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12")) {
+        return Err(format!("Compose requiere un origen exportado bajo {root}"));
+    }
+    let mut st = abi::Stat::default();
+    for (i, _) in src.match_indices('/').skip(1) {
+        if sys::lstat(&src[..i], &mut st) < 0 || st.file_type != abi::FT_DIR {
+            return Err("directorio de exportación ausente o indirecto".into());
+        }
+    }
+    let required = if file { abi::FT_FILE } else { abi::FT_DIR };
+    if sys::lstat(src, &mut st) < 0 || st.file_type != required {
+        return Err("origen de exportación ausente o de tipo incorrecto".into());
+    }
+    Ok(())
 }
 
 fn parsear_senal(s: &str) -> Result<u64, String> {
@@ -474,6 +505,8 @@ impl Aplicacion<'_> {
         let debug = format!("{s:?}");
         // container_name explicitness only affects planning, never launch.
         let debug = debug.rsplit_once(", nombre_explicito: ").map(|(v, _)| format!("{v} }}")).unwrap_or(debug);
+        let debug = debug.strip_suffix(", archivos_ro: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
+        let debug = debug.strip_suffix(", binds: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", esperar_exito: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", replica: 1 }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", replicas: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
@@ -752,7 +785,23 @@ impl Aplicacion<'_> {
             s.tcp.clone(),
             s.udp.clone(),
         )?;
-        Ok(())
+        // These are empty mount points in a newly claimed upper tree.
+        // Payloads never enter the writable layer or persistent metadata.
+        let root = core_::raiz(&s.contenedor);
+        let result = (|| {
+            for b in &s.binds { mkdir_p(&format!("{root}{}", b.destino))?; }
+            for (_, dest) in &s.archivos_ro {
+                let parent = dest.rsplit_once('/').ok_or("destino no válido")?.0;
+                mkdir_p(&format!("{root}{parent}"))?;
+                let fd = sys::open(&format!("{root}{dest}"), abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+                if fd < 0 || sys::close(fd as u64) < 0 {
+                    return Err(String::from("no se pudo reservar el destino de recurso"));
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() { borrar_arbol(&core_::dir(&s.contenedor)); }
+        result
     }
 
     fn crear(&self, s: &Servicio) -> Result<(), String> {

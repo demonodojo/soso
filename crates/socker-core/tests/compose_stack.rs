@@ -59,3 +59,42 @@ fn docker_normalized_stack() {
         assert_eq!(services["web"]["ports"][0]["target"], 8080);
     }
 }
+
+#[test]
+fn explicit_exports_are_read_only_and_service_scoped() {
+    use socker_core::compose::parsear;
+    let yaml = r#"services:
+  app:
+    image: minima
+    volumes:
+      - type: bind
+        source: /var/socker-bind/data
+        target: /data
+        read_only: true
+    secrets: [token]
+    configs: [settings]
+  peer:
+    image: minima
+secrets:
+  token:
+    file: ./private/token
+configs:
+  settings:
+    file: settings.txt
+"#;
+    let p = parsear(yaml, "demo", None).unwrap();
+    let app = p.servicios.iter().find(|s| s.nombre == "app").unwrap();
+    assert_eq!(app.archivos_ro[0], ("private/token".into(), "/run/secrets/token".into()));
+    assert_eq!(app.archivos_ro[1].1, "/settings");
+    assert!(app.binds[0].solo_lectura);
+    assert!(p.servicios.iter().find(|s| s.nombre == "peer").unwrap().archivos_ro.is_empty());
+    for (old, new) in [
+        ("read_only: true", "read_only: false"),
+        ("/var/socker-bind/data", "/etc"),
+        ("target: /data", "target: /run"),
+        ("./private/token", "../token"),
+        ("file: settings.txt", "external: true"),
+    ] {
+        assert!(parsear(&yaml.replace(old, new), "demo", None).is_err(), "{new}");
+    }
+}
