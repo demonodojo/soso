@@ -70,6 +70,13 @@ fn main(args: &[String]) -> u8 {
         "v12-root" => v12_root(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
+        "v12-root-namespace" => v12_root_namespace(),
+        "v12-namespace-rw" => v12_namespace_guest(false),
+        "v12-namespace-ro" => v12_namespace_guest(true),
+        "v12-namespace-stdio" => {
+            let mut buf=[0;6];
+            if sys::read(0,&mut buf)==6 && &buf==b"inside" {0} else {1}
+        },
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -2280,5 +2287,61 @@ fn v12_root_crash() -> u8 {
     };
     if result != 0 { return 1; }
     println!("V12_CUT_COMPLETE");
+    0
+}
+
+fn v12_root_namespace()->u8 {
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let path="/bin/socker-prueba";
+    for (root,mode) in [("/jail","v12-namespace-rw"),("ro:/jail","v12-namespace-ro")] {
+        let pid=sys::spawn_io_raiz(path,&[path,mode],&[],stdio,"",root);
+        if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
+            println!("V12_NAMESPACE_FAIL {mode} pid={pid}");
+            return 1;
+        }
+    }
+    let fd=sys::open("/jail/child/result",abi::O_RDONLY);
+    let mut buf=[0;6];
+    if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"inside" || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open("/outside",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"secret" || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_NAMESPACE_HOST_OK");
+    0
+}
+
+fn v12_namespace_guest(ro:bool)->u8 {
+    let one=|nr,p:&str,arg|sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,arg,0);
+    let pair=|nr,a:&str,b:&str|sys::raw4(nr,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    for p in ["/outside","/../outside","/escape","/shared","/private"] {
+        if sys::open(p,abi::O_RDONLY)>=0 {return 1;}
+    }
+    if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0)!=-abi::EPERM {return 1;}
+    let mut buf=[0;6];
+    let fd=sys::open("/absolute",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"inside" || sys::close(fd as u64)<0 {return 1;}
+    if ro {
+        if sys::open("/inside",abi::O_RDWR)!=-abi::EROFS
+            || one(abi::SYS_MKDIR,"/no",0)!=-abi::EROFS
+            || one(abi::SYS_CHMOD,"/inside",0o777)!=-abi::EROFS
+            || one(abi::SYS_TRUNCATE,"/inside",0)!=-abi::EROFS
+            || one(abi::SYS_UNLINK,"/inside",0)!=-abi::EROFS
+            || pair(abi::SYS_RENAME,"/inside","/no")!=-abi::EROFS
+            || pair(abi::SYS_LINK,"/inside","/no")!=-abi::EROFS
+            || pair(abi::SYS_SYMLINK,"/inside","/no")!=-abi::EROFS {return 1;}
+        println!("V12_NAMESPACE_RO_OK");
+        return 0;
+    }
+    if one(abi::SYS_MKDIR,"/child",0)!=0 || one(abi::SYS_CHDIR,"/child",0)!=0
+        || pair(abi::SYS_LINK,"/shared","/child/forbidden")>=0 {return 1;}
+    let fd=sys::open("result",abi::O_WRONLY|abi::O_APPEND|abi::O_CREAT|abi::O_EXCL);
+    if fd<0 || sys::write_all(fd as u64,b"inside").is_err() || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open("/inside",abi::O_RDONLY);
+    if fd<0 {return 1;}
+    let path="../bin/socker-prueba";
+    let pid=sys::spawn_io_raiz(path,&[path,"v12-namespace-stdio"],&[],
+        [fd as u64,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG],".","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))))
+        || sys::read(fd as u64,&mut buf)!=0 || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_NAMESPACE_RW_OK");
     0
 }
