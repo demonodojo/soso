@@ -13,6 +13,8 @@ v12-test-write = ["drv-virtio-blk"]
 v12-test-root = ["drv-virtio-blk", "drv-nvme"]
 # Disposable primary fixture (VirtIO/NVMe); never enable in release profiles.
 v12-test-root-write = ["v12-test-root"]
+# QEMU-only stop-before-I/O matrix; never in a production image.
+v12-test-crash = ["v12-test-root-write"]
 # Explicit candidate root path for distribution bring-up (V3). Off by default;
 # only standalone v12 root, no legacy mount, no installed GPT/live activation.
 v12-root = ["drv-virtio-blk", "drv-nvme"]
