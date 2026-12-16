@@ -2178,7 +2178,10 @@ pub fn spawn_console_io_cwd(
             }
         });
     }
-    let mut stdio_fds = syscall::build_child_fds(stdio, nueva_raiz || entrar.is_some())?;
+    let cruce = if nueva_raiz || entrar.is_some() {
+        syscall::CruceRaiz::Si { ro: inodos_solo_lectura(&montajes) }
+    } else { syscall::CruceRaiz::No };
+    let mut stdio_fds = syscall::build_child_fds(stdio, &cruce)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
@@ -2438,6 +2441,32 @@ pub fn spawn_console_io_cwd(
 /// Un nombre sin `/` se busca en `PATH` del entorno que heredará el hijo.
 ///
 /// Devuelve la ruta **virtual**; la comprobación se hace en la real (`raiz`).
+/// Every inode under the read-only volumes in `montajes`, so an inherited
+/// writer into one of them can be refused. `None` if a volume cannot be
+/// enumerated within the budget: the caller then refuses every writer.
+fn inodos_solo_lectura(montajes: &[path::Montaje]) -> Option<alloc::collections::BTreeSet<u64>> {
+    const TOPE: usize = 16_384;
+    let mut vistos = alloc::collections::BTreeSet::new();
+    for m in montajes.iter().filter(|m| m.solo_lectura) {
+        let raiz = crate::vfs::resolve(&m.origen).ok()?;
+        let mut pendientes = alloc::vec![raiz];
+        while let Some(dir) = pendientes.pop() {
+            if !vistos.insert(dir) { continue; }
+            if vistos.len() > TOPE { return None; }
+            for (_, ino) in crate::vfs::read_dir(dir).ok()? {
+                let st = crate::vfs::stat_inode(ino).ok()?;
+                if st.file_type == sosofs::layout::FT_DIR {
+                    pendientes.push(ino);
+                } else {
+                    vistos.insert(ino);
+                    if vistos.len() > TOPE { return None; }
+                }
+            }
+        }
+    }
+    Some(vistos)
+}
+
 fn buscar_en_path(name: &str, env: &str, raiz: &str, capas: &[String], montajes: &[path::Montaje]) -> Result<String, i64> {
     let path_var = env
         .split('\n')
