@@ -95,7 +95,7 @@ impl Aplicacion<'_> {
             args.extend(["--profile", *perfil]);
         }
         let accion = if iniciar { "__arrancar" } else { "__vigilar" };
-        args.extend(["-p", self.proyecto.nombre.as_str(), accion, s.nombre.as_str()]);
+        args.extend(["-p", self.proyecto.nombre.as_str(), accion, s.nombre.as_str(), s.contenedor.as_str()]);
         args.extend(self.objetivos.iter().copied());
         // The supervisor re-parses the same files and interpolation environment.
         // Container environment still comes only from the effective service.
@@ -126,13 +126,18 @@ impl Aplicacion<'_> {
         Err("no arrancó el supervisor".into())
     }
 
-    pub(super) fn esperar_salud(&self, nombre: &str) -> Result<(), String> {
-        let s = self
-            .proyecto
-            .servicios
-            .iter()
-            .find(|s| s.nombre == nombre)
-            .ok_or("dependencia desconocida")?;
+    pub(super) fn esperar_salud(&self, nombre: &str, instancias: &[Servicio]) -> Result<(), String> {
+        let mut existe = false;
+        for s in instancias.iter().filter(|s| s.nombre == nombre) {
+            existe = true;
+            self.esperar_salud_instancia(s)?;
+        }
+        if !existe { return Err("dependencia sin réplicas".into()); }
+        Ok(())
+    }
+
+    fn esperar_salud_instancia(&self, s: &Servicio) -> Result<(), String> {
+        let nombre = &s.contenedor;
         let h = s.salud.as_ref().ok_or("dependencia sin healthcheck")?;
         let plazo = h
             .inicio
@@ -163,13 +168,11 @@ impl Aplicacion<'_> {
         Err(format!("la dependencia «{nombre}» no está sana"))
     }
 
-    pub(super) fn vigilar(&self, nombre: &str, iniciar: bool) -> Result<(), String> {
-        let s = self
-            .proyecto
-            .servicios
-            .iter()
-            .find(|s| s.nombre == nombre)
-            .ok_or("servicio desconocido")?;
+    pub(super) fn vigilar(&self, nombre: &str, contenedor: &str, iniciar: bool) -> Result<(), String> {
+        let instancia = self.existentes(false)?.into_iter()
+            .find(|s| s.nombre == nombre && s.contenedor == contenedor)
+            .ok_or("réplica desconocida o sin propiedad")?;
+        let s = &instancia;
         let fin = sys::uptime_ms() + 2000;
         while !vigente(s) {
             if sys::uptime_ms() >= fin {
