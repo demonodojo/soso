@@ -33,6 +33,9 @@ jobs:
       - name: cargo xtask check
         run: cargo xtask check
 
+      - name: Container hardware evidence validator unit tests
+        run: python3 scripts/test-container-hardware-evidence.py -v
+
   qemu-sys:
     if: >-
       github.event_name == 'pull_request' ||
