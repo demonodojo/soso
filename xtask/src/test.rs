@@ -4918,6 +4918,30 @@ socker compose -f ../profiles.yml start
 socker-prueba espera 1
 socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
+echo 'name: scale12' > ../scale.yml
+echo 'services:' >> ../scale.yml
+echo '  worker:' >> ../scale.yml
+echo '    image: minima' >> ../scale.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../scale.yml
+echo '    deploy:' >> ../scale.yml
+echo '      replicas: 2' >> ../scale.yml
+socker compose -f ../scale.yml create
+socker compose -f ../scale.yml start
+socker compose -f ../scale.yml ps worker
+socker compose -f ../scale.yml exec --index 2 worker socker-prueba identidad && echo SCALE_EXEC_OK
+socker create --name scale12-worker-3 soso-minimal
+socker compose -f ../scale.yml up -d --scale worker=3 || echo SCALE_FOREIGN_REJECTED
+socker compose -f ../scale.yml up -d --scale=worker=1
+echo SCALE_ONE_BEGIN
+socker compose -f ../scale.yml ps
+socker ps -a -q
+echo SCALE_ONE_END
+socker compose -f ../scale.yml up -d --scale worker=0
+echo SCALE_ZERO_BEGIN
+socker ps -a -q
+echo SCALE_ZERO_END
+socker compose -f ../scale.yml down
+socker rm scale12-worker-3
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -4948,6 +4972,9 @@ exit
         "env_file: archivo requerido inexistente: prod.env",
         "ENV PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST",
         "PROJECT_ENV_MISSING",
+        "worker  scale12-worker-2  en marcha",
+        "SCALE_EXEC_OK",
+        "SCALE_FOREIGN_REJECTED",
         "other -> profiles12-other",
         "base  profiles12-base  parado",
         "debug  profiles12-debug  sin crear",
@@ -4960,6 +4987,14 @@ exit
     ] {
         if !texto.contains(marca) {
             return Err(format!("falta «{marca}» en {texto:?}"));
+        }
+    }
+    for (inicio, fin, primera) in [("SCALE_ONE_BEGIN", "SCALE_ONE_END", true), ("SCALE_ZERO_BEGIN", "SCALE_ZERO_END", false)] {
+        let nombres: Vec<_> = texto.lines().skip_while(|l| l.trim() != inicio).skip(1)
+            .take_while(|l| l.trim() != fin).map(str::trim).collect();
+        if nombres.contains(&"scale12-worker") != primera
+            || nombres.contains(&"scale12-worker-2") || !nombres.contains(&"scale12-worker-3") {
+            return Err(format!("Compose scale ownership/reconciliation {inicio}: {texto:?}"));
         }
     }
     let servicios: Vec<_> = texto.lines().skip_while(|l| l.trim() != "COMPOSE_SERVICES_BEGIN")
