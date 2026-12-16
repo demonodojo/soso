@@ -306,7 +306,9 @@ componentes.
   Tests sintéticos verifican copia, migración, rechazo de GPT dañada,
   recuperación y bytes intactos fuera de la partición. Se rechazan dispositivos
   físicos. Recuperación endurecida contra generaciones v12 posteriores a
-  la candidata. Pendiente integración test-install y acceso a disco real.
+  la candidata. #230 incorpora el ciclo de migración, verificación, fsck y
+  recuperación en `test-install` sobre una copia de la imagen instalada;
+  pendiente ejecución y acceso a disco real.
 - **Release frontera N.** Es la primera release cuyo kernel, `soso-update`,
   boot-shim y rescate *leen* v12 y siguen arrancando v11. Debe estar instalada y
   acreditada en la ROG **antes** de migrar. Después de migrar, la vuelta atrás
@@ -321,9 +323,14 @@ componentes.
   rechazo de versiones ambiguas o inferiores en `soso-update-core::semver`.
   Se añade formato 3 de BootRecord, conservación del suelo en las transiciones
   OTA y de rescate, comprobaciones del kernel y shim, y metadatos de versión
-  del backup del kernel. Quedan pendientes el establecimiento durable del
-  suelo antes de migrar, la acreditación de la release frontera, comprobar
-  todos los caminos de arranque y ejecutar las pruebas. No habilitar migración
+  del backup del kernel. Las publicaciones del kernel validan secuencia y
+  suelo, se serializan y exigen flush. La opción experimental
+  `--partition 2 --require-floor N --in-place TARGET BACKUP POLICY --offline`
+  verifica la ESP bajo bloqueo exclusivo antes de escribir la raíz; rechaza
+  registros ausentes, pendientes, dañados o con suelo insuficiente. No publica
+  el suelo ni certifica el kernel o shim. Quedan pendientes la publicación
+  inicial autorizada, la acreditación de la release frontera, el arranque
+  instalado en v12 y la ejecución de todas las pruebas. No habilitar migración
   de producción por ello.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
