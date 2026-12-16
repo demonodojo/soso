@@ -729,17 +729,42 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
         uncached(target, block, &mut b)?;
         if a != b { return Err(FsError::Corrupt); }
     }
-    // The operator must identify the target; do not overwrite an unrelated
-    // valid legacy generation, or an unsupported format marker.
+    // Do not turn recovery into an implicit downgrade after a writable
+    // v12 mount. Superblock::parse accepts only legacy magic; inspect a
+    // valid v12 header with the same CRC coverage explicitly.
+    let candidate = source.generation.checked_add(1).ok_or(FsError::Corrupt)?;
+    let mut recognized = false;
     for slot in 0..2 {
         uncached(target, slot, &mut a)?;
-        if let Some(sb) = Superblock::parse(&a) {
-            if a != headers[slot as usize] && a != headers[latest]
-                || sb.generation.get() > source.generation { return Err(FsError::Corrupt); }
-        } else if matches!(format_marker(&a), FormatMarker::Legacy10 | FormatMarker::UnknownSosofs) {
-            return Err(FsError::Corrupt);
+        match format_marker(&a) {
+            FormatMarker::Legacy11 => {
+                if let Some(sb) = Superblock::parse(&a) {
+                    if a != headers[slot as usize] && a != headers[latest]
+                        || sb.generation.get() > source.generation { return Err(FsError::Corrupt); }
+                    recognized = true;
+                }
+            }
+            FormatMarker::Permissions12 => {
+                a[..8].copy_from_slice(&MAGIC);
+                if let Some(sb) = Superblock::parse(&a) {
+                    if sb.generation.get() != candidate || sb.block_count.get() != source.blocks
+                        || sb.next_inode.get() != source.next_inode { return Err(FsError::Corrupt); }
+                    recognized = true;
+                }
+            }
+            FormatMarker::Migrating => {
+                a[..8].copy_from_slice(&MAGIC);
+                if a == headers[slot as usize] || a == headers[latest] {
+                    recognized = true;
+                }
+            }
+            FormatMarker::Legacy10 | FormatMarker::UnknownSosofs => return Err(FsError::Corrupt),
+            FormatMarker::Other => {}
         }
     }
+    // A torn slot may be unrecognizable, but not both slots. Merely
+    // matching some old allocated blocks does not identify a target.
+    if !recognized { return Err(FsError::Corrupt); }
     // Restore the newest valid header first. The legacy kernel must never
     // see only a stale valid generation, including during recovery itself.
     durable_write(target, latest as u64, &headers[latest])?;
@@ -1367,6 +1392,34 @@ mod tests {
             assert_eq!(preflight(&mut restored).unwrap().generation, generation);
         }
         assert_eq!(backup.data(), before.as_slice());
+    }
+
+    #[test]
+    fn recovery_refuses_newer_v12_generation_even_if_legacy_blocks_match() {
+        let mut backup = image();
+        let mut target = backup.clone();
+        let report = stage_in_place(&mut backup, &mut target, 128, policy).unwrap();
+        let mut block = [0; BLOCK_SIZE];
+        target.read_block(0, &mut block).unwrap();
+        block[..8].copy_from_slice(&MAGIC);
+        let mut sb = Superblock::parse(&block).unwrap();
+        sb.magic = MAGIC_V12;
+        sb.generation = (report.candidate_generation + 1).into();
+        sb.write_to_block(&mut block);
+        target.write_block(0, &block).unwrap();
+        let before = target.data().to_vec();
+        assert_eq!(recover_in_place(&mut backup, &mut target, 128), Err(FsError::Corrupt));
+        assert_eq!(target.data(), before.as_slice());
+
+        // Even a target with matching old data is not a valid recovery
+        // destination if both format markers have been replaced.
+        let mut target = backup.clone();
+        let zero = [0; BLOCK_SIZE];
+        target.write_block(0, &zero).unwrap();
+        target.write_block(1, &zero).unwrap();
+        let before = target.data().to_vec();
+        assert_eq!(recover_in_place(&mut backup, &mut target, 128), Err(FsError::Corrupt));
+        assert_eq!(target.data(), before.as_slice());
     }
 
     #[test]
