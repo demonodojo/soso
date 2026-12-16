@@ -360,3 +360,23 @@ fn registro_futuro_valido_no_autoriza_fallback() {
         Err(BootRecError::Registro(RecordError::FormatoDesconocido(99))));
     assert!(BootRecord::pick(&fichero[..SLOT_SIZE]).is_err());
 }
+
+#[test]
+fn preparar_suelo_exige_release_estable_y_no_reduce() {
+    let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 11);
+    assert!(r.preparar_suelo("0.4.0", "0.4.0").is_err());
+    assert!(r.preparar_suelo("0.5.0", "0.6.0").is_err());
+    let next = r.preparar_suelo("0.5.0", "0.5.0").unwrap();
+    assert_eq!(next.seq, 12);
+    assert_eq!(next.version_minima.as_deref(), Some("0.5.0"));
+    assert_eq!(next.preparar_suelo("0.5.0", "0.5.0").unwrap(), next);
+    assert!(next.preparar_suelo("0.5.0", "0.4.0").is_err());
+    for decision in [Decision::Armado, Decision::Probando, Decision::Revertir,
+        Decision::Rescatar, Decision::RestauradoAPrueba] {
+        let pending = BootRecord::nuevo(decision, id(), "0.5.0", "0.5.0", 11);
+        assert!(pending.preparar_suelo("0.5.0", "0.5.0").is_err());
+    }
+    let mut exhausted = r.clone();
+    exhausted.seq = u64::MAX;
+    assert!(exhausted.preparar_suelo("0.5.0", "0.5.0").is_err());
+}
