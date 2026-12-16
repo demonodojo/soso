@@ -380,3 +380,30 @@ fn preparar_suelo_exige_release_estable_y_no_reduce() {
     exhausted.seq = u64::MAX;
     assert!(exhausted.preparar_suelo("0.5.0", "0.5.0").is_err());
 }
+
+#[test]
+fn publicacion_valida_sucesor_y_preserva_suelo() {
+    let r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    let mut fichero = vec![0u8; BOOTREC_SIZE];
+    let off = r.ranura() * SLOT_SIZE;
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&r.format().unwrap());
+    let next = r.preparar_suelo("0.5.0", "0.5.0").unwrap();
+    let off = next.ranura() * SLOT_SIZE;
+    let bytes = next.format().unwrap();
+    assert_eq!(BootRecord::validar_publicacion(&fichero, off, &bytes).unwrap(), next);
+    assert!(BootRecord::validar_publicacion(&fichero, 0, &bytes).is_err());
+    assert!(BootRecord::validar_publicacion(&fichero, off, &bytes[..512]).is_err());
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&bytes);
+    assert!(BootRecord::validar_publicacion(&fichero, off, &bytes).is_err());
+    let mut ota = BootRecord::nuevo(Decision::Armado, id(), "0.6.0", "0.5.0", 10);
+    let off = ota.ranura() * SLOT_SIZE;
+    assert!(BootRecord::validar_publicacion(&fichero, off, &ota.format().unwrap()).is_err());
+    ota.elevar_suelo("0.5.0").unwrap();
+    assert!(BootRecord::validar_publicacion(&fichero, off, &ota.format().unwrap()).is_ok());
+    ota.version_nueva = "0.4.9".into();
+    assert!(BootRecord::validar_publicacion(&fichero, off, &ota.format().unwrap()).is_err());
+    let mut skipped = ota.clone();
+    skipped.seq = 13;
+    skipped.version_nueva = "0.6.0".into();
+    assert!(BootRecord::validar_publicacion(&fichero, skipped.ranura()*SLOT_SIZE, &skipped.format().unwrap()).is_err());
+}
