@@ -114,6 +114,7 @@ pub fn materializar(proyecto: &Proyecto, cli: &[Escala]) -> Result<Vec<super::Se
             .ok_or("servicio desconocido")?.clone();
         s.contenedor = i.contenedor;
         s.replicas = None;
+        s.replica = i.replica;
         Ok(s)
     }).collect()
 }
