@@ -1984,7 +1984,6 @@ pub fn spawn_console_io_cwd(
     };
     // The test bootstrap is deliberately unprivileged (UID zero alone
     // grants no bypass). Normal production boot credentials are unchanged.
-    if cwd_v12_padre.is_some() && !path.starts_with('/') { return Err(-abi::ENOSYS); }
     let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
     let credentials_padre = if root_bootstrap {
         Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?
@@ -2039,13 +2038,22 @@ pub fn spawn_console_io_cwd(
         String::from(env)
     };
     let v12_data = if v12_io::mounted() {
-        if let Some(inner) = v12_io::path(path) {
+        // Relative explicit executable names are resolved against the
+        // inherited directory inode under the same VFS lock as the read.
+        let joined = if !path.starts_with('/') && v12_io::root_test() && cwd_v12_padre.is_none() {
+            Some(alloc::format!("/{path}"))
+        } else {None};
+        let request = if !path.starts_with('/') && cwd_v12_padre.is_some() {
+            Some(v12_io::PathRequest::Relative {ino:cwd_v12_padre.unwrap(),
+                hint:v12_io::path(&cwd_padre).ok_or(-abi::EINVAL)?,tail:path})
+        } else {v12_io::path(joined.as_deref().unwrap_or(path)).map(v12_io::PathRequest::Absolute)};
+        if let Some(request) = request {
             if (parent == 0 && !root_bootstrap) || parent != current_pid() || contenedor_padre != 0
                 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()
                 || !capas.is_empty() || !montajes.is_empty() {
                 return Err(-abi::EACCES);
             }
-            Some(v12_io::load_executable(inner, credentials_padre.child())?)
+            Some(v12_io::load_executable_request(request, credentials_padre.child())?)
         } else { None }
     } else { None };
     let (ino, file_size) = if let Some(data) = v12_data.as_ref() {
@@ -2088,8 +2096,21 @@ pub fn spawn_console_io_cwd(
     // estaba sería la clase de sorpresa que se paga tarde. Con raíz nueva, el
     // cwd del padre no significa nada dentro: la base es la `/` del hijo.
     let base_cwd = if nueva_raiz { "/" } else { cwd_padre.as_str() };
-    let cwd = match cwd_pedido {
-        None => String::from(base_cwd),
+    let (cwd,cwd_v12) = match cwd_pedido {
+        None => (String::from(base_cwd),if nueva_raiz {None} else {cwd_v12_padre}),
+        Some(p) if contenedor_padre==0 && !nueva_raiz && raiz.is_empty()
+            && capas.is_empty() && montajes.is_empty() && v12_io::mounted()
+            && (v12_io::reserved(p) || (!p.starts_with('/') && v12_io::reserved(base_cwd))) => {
+            let joined=alloc::format!("{}/{}",base_cwd.trim_end_matches('/'),p);
+            let request=if !p.starts_with('/') && cwd_v12_padre.is_some() {
+                v12_io::PathRequest::Relative {ino:cwd_v12_padre.unwrap(),
+                    hint:v12_io::path(base_cwd).ok_or(-abi::EINVAL)?,tail:p}
+            } else {
+                v12_io::PathRequest::Absolute(v12_io::path(if p.starts_with('/') {p} else {&joined}).ok_or(-abi::EINVAL)?)
+            };
+            let (ino,canonical)=v12_io::directory_path_as(request,credentials_padre.child())?;
+            (canonical,Some(ino))
+        }
         Some(p) => {
             // `abs_path` es el mismo normalizador que usa `resolve_user_path`:
             // una ruta relativa se resuelve contra el cwd del **padre**, que es
@@ -2109,10 +2130,9 @@ pub fn spawn_console_io_cwd(
             if st.file_type != sosofs::layout::FT_DIR {
                 return Err(-abi::ENOTDIR);
             }
-            abs
+            (abs,None)
         }
     };
-    let cwd_v12 = if nueva_raiz || cwd_pedido.is_some() { None } else { cwd_v12_padre };
     let (parent_pgid, parent_sid, parent_console) = {
         let procs = PROCS.lock();
         procs
@@ -2134,7 +2154,7 @@ pub fn spawn_console_io_cwd(
             }
         });
     }
-    let stdio_fds = syscall::build_child_fds(stdio, nueva_raiz || entrar.is_some())?;
+    let mut stdio_fds = syscall::build_child_fds(stdio, nueva_raiz || entrar.is_some())?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
@@ -2300,7 +2320,7 @@ pub fn spawn_console_io_cwd(
         (parent_pgid, parent_sid)
     };
     space.fijar_brk(brk);
-    let fds = TablaFds::nueva(stdio_fds.into_fds());
+    let mut fds = TablaFds::nueva(Vec::new());
     let mut procs = PROCS.lock();
     if entrar.is_some() && !procs.iter().any(|p| p.pid == contexto
         && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
@@ -2321,6 +2341,11 @@ pub fn spawn_console_io_cwd(
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
+    let child_credentials=if contenedor!=0 {credentials_padre.confined()} else {credentials_padre.child()};
+    let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
+    let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
+    stdio_fds.reissue_v12(source,target,child_credentials)?;
+    *fds=stdio_fds.into_fds();
     recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
     let presupuesto_cpu = if contenedor != 0 && !nueva_raiz {
         procs.iter().find(|p| p.contenedor == contenedor).map(|p| p.presupuesto_cpu)
