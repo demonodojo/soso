@@ -78,10 +78,33 @@ pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
     identity: Identity<'id>,
     umask: u16,
+    root: u64,
+    read_only: bool,
 }
 impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub(crate) fn new(fs: &'a mut Sosofs<D>, identity: Identity<'id>, umask: u16) -> Self {
-        Self { fs, identity, umask }
+        Self { fs, identity, umask, root: ROOT_INODE, read_only: false }
+    }
+    /// Trusted mount setup. Resolve the host root under the setup identity,
+    /// then use an independent authenticated request identity. Scoped
+    /// views are read-only until cross-root inode sharing is accounted for.
+    pub(crate) fn confined_read_only(fs: &'a mut Sosofs<D>, setup: Identity<'_>,
+        identity: Identity<'id>, host_root: &str) -> Result<Self> {
+        let root = {
+            let mut host = AuthorizedV12::new(&mut *fs, setup, 0o077);
+            let root = host.resolve(host_root)?;
+            if root == ROOT_INODE || host.fs.stat_inode(root)?.file_type != FT_DIR {
+                return Err(AuthorizationError::Denied);
+            }
+            host.check(root, Access::SEARCH)?;
+            root
+        };
+        let mut view = Self { fs, identity, umask: 0o077, root, read_only: true };
+        view.check(root, Access::SEARCH)?;
+        Ok(view)
+    }
+    fn require_writable(&self) -> Result<()> {
+        if self.read_only { Err(AuthorizationError::Denied) } else { Ok(()) }
     }
     fn check(&mut self, ino: u64, access: Access) -> Result<()> {
         if !permits(self.identity, self.fs.inode_permissions(ino)?, access) {
@@ -108,14 +131,14 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
             return Err(AuthorizationError::InvalidPath);
         }
-        if path == "/" { return Ok((ROOT_INODE, alloc::vec![ROOT_INODE], Vec::new())); }
+        if path == "/" { return Ok((self.root, alloc::vec![self.root], Vec::new())); }
         let mut pending = alloc::collections::VecDeque::new();
         for name in path[1..].split('/').filter(|name| !name.is_empty()) {
             if name != "." && name != ".." { Self::component(name)?; }
             pending.push_back(String::from(name));
         }
         if path.ends_with('/') { pending.push_back(String::from(".")); }
-        let mut parents = alloc::vec![ROOT_INODE];
+        let mut parents = alloc::vec![self.root];
         let mut names = Vec::new();
         let mut followed = 0usize;
         let mut steps = 0usize;
@@ -180,10 +203,55 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if result.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         Ok(result)
     }
+    /// Recover a directory's canonical path after a rename, preserving
+    /// identity instead of reopening whatever now occupies the old name.
+    /// No reverse index exists on disk yet; bound the slow-path scan.
+    pub fn directory_path_for_inode(&mut self, ino: u64, hint: &str) -> Result<String> {
+        use crate::layout::{Key, KIND_DIRENT, DirentItem};
+        use zerocopy::FromBytes;
+        if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
+        if let Ok((current, _, _)) = self.resolve_canonical(hint) {
+            if current == ino { return self.directory_path(hint); }
+        }
+        let mut budget = 1usize << 20;
+        let mut child = ino;
+        let mut parts = Vec::new();
+        let mut seen = alloc::collections::BTreeSet::new();
+        while child != self.root {
+            if !seen.insert(child) || parts.len() >= 256 { return Err(FsError::Corrupt.into()); }
+            let mut parent = None;
+            let mut invalid = false;
+            self.fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
+                if budget == 0 { return true; }
+                budget -= 1;
+                if key.kind != KIND_DIRENT { return false; }
+                let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else { invalid = true; return true; };
+                if entry.child.get() != child { return false; }
+                if parent.is_some() { invalid = true; return true; }
+                let Ok(name) = core::str::from_utf8(entry.name_bytes()) else { invalid = true; return true; };
+                if Self::component(name).is_err() { invalid = true; return true; }
+                parent = Some((key.inode, String::from(name)));
+                false
+            })?;
+            if invalid { return Err(FsError::Corrupt.into()); }
+            if budget == 0 { return Err(AuthorizationError::InvalidPath); }
+            let (dir, name) = parent.ok_or(FsError::NotFound)?;
+            if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(FsError::Corrupt.into()); }
+            parts.push(name);
+            child = dir;
+        }
+        parts.reverse();
+        let path = alloc::format!("/{}", parts.join("/"));
+        let (resolved, _, _) = self.resolve_canonical(&path)?;
+        if resolved != ino { return Err(FsError::Corrupt.into()); }
+        self.directory_path(&path)
+    }
+
     fn parent<'p>(&mut self, path: &'p str) -> Result<(u64, &'p str)> {
         self.parent_with_ancestry(path).map(|(ino, name, _)| (ino, name))
     }
     fn parent_with_ancestry<'p>(&mut self, path: &'p str) -> Result<(u64, &'p str, Vec<u64>)> {
+        self.require_writable()?;
         if !path.starts_with('/') || path.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
         Self::component(name)?;
@@ -197,6 +265,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// be transferred to a different filesystem or identity.
     pub fn open_file<'h>(&'h mut self, path: &str, mode: FileAccess)
         -> Result<AuthorizedFile<'h, 'id, D>> {
+        if matches!(mode, FileAccess::Write | FileAccess::ReadWrite) { self.require_writable()?; }
         let ino = self.resolve(path)?;
         if mode == FileAccess::Directory || self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, mode.required())?;
@@ -246,6 +315,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::EXECUTE)
     }
     pub fn replace(&mut self, path: &str, data: &[u8], mtime: u64) -> Result<()> {
+        self.require_writable()?;
         let ino = self.resolve(path)?;
         self.check(ino, Access::WRITE)?;
         Ok(self.fs.replace_contents(ino, data, mtime)?)
@@ -441,6 +511,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// No transfer of ownership, even for numeric root. A missing field
     /// leaves it unchanged (Linux chown's -1 sentinel).
     pub fn change_owner(&mut self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        self.require_writable()?;
         let ino = self.resolve(path)?;
         let mut perms = self.fs.inode_permissions(ino)?;
         if self.identity.uid != perms.uid || self.identity.uid == u32::MAX
@@ -462,6 +533,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// method. UID zero alone never authorizes it. Keep ancestor search
     /// checks and drop set-ID bits on any ownership transfer.
     pub fn transfer_owner_as_admin(&mut self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        self.require_writable()?;
         if uid == Some(u32::MAX) || gid == Some(u32::MAX) { return Err(AuthorizationError::InvalidPath); }
         let ino = self.resolve(path)?;
         if ino == ROOT_INODE { return Err(AuthorizationError::Denied); }
@@ -476,6 +548,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     }
 
     pub fn chmod(&mut self, path: &str, mode: u16) -> Result<()> {
+        self.require_writable()?;
         let ino = self.resolve(path)?;
         let mut perms = self.fs.inode_permissions(ino)?;
         if !permits_chmod(self.identity, perms, mode) { return Err(AuthorizationError::Denied); }
