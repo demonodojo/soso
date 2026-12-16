@@ -78,6 +78,7 @@ jobs:
           - {suite: test-resize, shard: none}
           - {suite: test-v12-boot, shard: none}
           - {suite: test-v12-large, shard: none}
+          - {suite: test-v12-namespace, shard: none}
           - {suite: test-v12-crash, shard: "0"}
           - {suite: test-v12-crash, shard: "1"}
           - {suite: test-v12-crash, shard: "2"}
@@ -115,5 +116,6 @@ jobs:
             target/test-v12-boot-*/*.log
             target/test-v12-crash-*/*.log
             target/test-v12-large-*/*.log
+            target/test-v12-namespace-*/*.log
             target/*.log
           if-no-files-found: warn
