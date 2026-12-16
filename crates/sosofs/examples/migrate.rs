@@ -202,12 +202,21 @@ fn run(args: &[String]) -> Result<()> {
         #[cfg(unix)]
         [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
             in_place(Path::new(target), Path::new(backup), None),
+        [cmd, src] if cmd == "--fsck-v12" => {
+            let image = Image::open(Path::new(src))?;
+            let report = sosofs::migration::check_v12(image, LIMIT).map_err(fs_error)?;
+            println!("{report:?}");
+            if report.unreferenced_blocks != 0 {
+                return Err("unreferenced allocated blocks; no repair attempted".into());
+            }
+            Ok(())
+        }
         [cmd, src, dst] if cmd == "--verify" => {
             println!("{:?}", verify_copy(&mut Image::open(Path::new(src))?,
                 &mut Image::open(Path::new(dst))?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --probe SRC | --check SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; v12 output is NOT bootable".into()),
+        _ => Err("usage: --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; v12 output is NOT bootable".into()),
     }
 }
 fn main() {
