@@ -21,17 +21,20 @@ Unix regular image files only. Create an independent, durable full copy of the e
 Use only an offline, disposable regular whole-disk image, never a physical
 device. Stop every writer and retain a separate full-disk backup as well as an
 independent, exact-size standalone backup of the selected v11 partition.
-Partition numbers are one-based; the selected GPT entry must be an aligned
+Partition numbers are one-based. The current standard Soso installer uses
+partition 2 for root and partition 3 for models; verify the actual disk
+layout rather than relying on these numbers or the historical ROG plan.
+The selected GPT entry must be an aligned
 Linux filesystem-data partition containing SosoFS. Both GPT headers and entry
 arrays must agree and pass CRC, geometry and overlap validation. No partition
 table or neighboring partition is changed.
 
 ```sh
-cargo run -p sosofs --features std --example migrate -- --partition 3 --probe disk.img
-cargo run -p sosofs --features std --example migrate -- --partition 3 --dry-run disk.img --production-policy
-cargo run -p sosofs --features std --example migrate -- --partition 3 --in-place disk.img p3-v11.img --production-policy --offline
-cargo run -p sosofs --features std --example migrate -- --partition 3 --verify p3-v11.img disk.img
-cargo run -p sosofs --features std --example migrate -- --partition 3 --fsck-v12 disk.img
+cargo run -p sosofs --features std --example migrate -- --partition 2 --probe disk.img
+cargo run -p sosofs --features std --example migrate -- --partition 2 --dry-run disk.img --production-policy
+cargo run -p sosofs --features std --example migrate -- --partition 2 --in-place disk.img root-v11.img --production-policy --offline
+cargo run -p sosofs --features std --example migrate -- --partition 2 --verify root-v11.img disk.img
+cargo run -p sosofs --features std --example migrate -- --partition 2 --fsck-v12 disk.img
 ```
 
 With `--partition N`, copy selects the source partition and produces a
