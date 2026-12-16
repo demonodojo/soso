@@ -60,3 +60,4 @@ node_modules/
 # campaign-N.json sí se versionan, que son lo que hace falta para repetirlas). Las ejecuciones 1–8 ya estaban versionadas.
 /tests/self-improvement/campana/ejecucion-9/
 /tests/self-improvement/campana/ejecucion-[1-9][0-9]*/
+/rootfs/share/paquetes-prueba/

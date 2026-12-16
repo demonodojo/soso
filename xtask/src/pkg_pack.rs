@@ -586,6 +586,34 @@ pub fn materializar_opencode_sal_en_rootfs(root: &Path) -> Result<(), String> {
     materializar_opencode_sal(root, &cat, false)
 }
 
+/// Fixture `/share/paquetes-prueba/opencode-sal` en la capa `capa`: los
+/// ficheros sueltos del catálogo versionado (sin `paquete.pack`), que es lo
+/// que `soso-pkg` ensambla en QEMU. Sale del catálogo y no de `../opencode-sal`
+/// para que funcione también sin ese repositorio (CI).
+pub fn fixture_opencode_sal(root: &Path, capa: &Path) -> Result<(), String> {
+    let cat = root
+        .join("rootfs/share/paquetes/opencode-sal")
+        .join(OPENCODE_SAL_VERSION);
+    let dst = capa.join("opencode-sal");
+    fn copiar(src: &Path, dst: &Path, raiz: bool) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for e in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            let (p, q) = (e.path(), dst.join(e.file_name()));
+            if raiz && e.file_name() == "paquete.pack" {
+                continue;
+            }
+            if p.is_dir() {
+                copiar(&p, &q, false)?;
+            } else {
+                fs::copy(&p, &q).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+        }
+        Ok(())
+    }
+    copiar(&cat, &dst, true)
+}
+
 fn materializar_opencode_sal(
     root: &Path,
     catalog_dir: &Path,
@@ -636,22 +664,6 @@ fn materializar_opencode_sal(
         let start = f.offset as usize;
         let end = start + f.size as usize;
         let dest = catalog_dir.join(&f.path);
-        if let Some(p) = dest.parent() {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        fs::write(&dest, &pack[start..end]).map_err(|e| e.to_string())?;
-    }
-    let prueba = root.join("rootfs/share/paquetes-prueba/opencode-sal");
-    if prueba.exists() {
-        fs::remove_dir_all(&prueba).ok();
-    }
-    fs::create_dir_all(&prueba).map_err(|e| e.to_string())?;
-    fs::write(prueba.join("paquete.txt"), &man_text).map_err(|e| e.to_string())?;
-    // En QEMU, `soso-pkg` ensambla desde ficheros sueltos (como v1/v2 del demo).
-    for f in &man.files {
-        let start = f.offset as usize;
-        let end = start + f.size as usize;
-        let dest = prueba.join(&f.path);
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }

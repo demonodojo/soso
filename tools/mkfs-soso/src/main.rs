@@ -1,6 +1,10 @@
 //! mkfs-soso: crea una imagen sosofs a partir de un directorio.
 //!
-//! Uso: mkfs-soso <directorio> <imagen> [tamaño_MiB] [clave_pública_autorizada]
+//! Uso: mkfs-soso [--capa RUTA=DIR]... <directorio> <imagen> [tamaño_MiB] [clave_pública_autorizada]
+//!
+//! `--capa share/paquetes-prueba=target/capas/paquetes-prueba` monta un
+//! directorio del host en esa ruta de la imagen sin copiarlo al árbol base:
+//! así lo generado (fixtures de pruebas) vive fuera del repositorio.
 //!
 //! Antes de construir la imagen inyecta en `<directorio>/etc`:
 //! - `ssh_host_key`: semilla ed25519 de 32 bytes (persistente: solo se
@@ -15,9 +19,27 @@ use std::path::Path;
 use std::process::exit;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut capas: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    let mut it = std::env::args();
+    args.extend(it.next());
+    while let Some(a) = it.next() {
+        let spec = if a == "--capa" {
+            it.next()
+        } else if let Some(v) = a.strip_prefix("--capa=") {
+            Some(v.to_string())
+        } else {
+            args.push(a);
+            continue;
+        };
+        let Some((ruta, dir)) = spec.as_deref().and_then(|s| s.split_once('=')) else {
+            eprintln!("mkfs-soso: --capa espera RUTA=DIR");
+            exit(2);
+        };
+        capas.push((ruta.to_string(), dir.into()));
+    }
     if args.len() < 3 {
-        eprintln!("uso: mkfs-soso <directorio> <imagen> [tamaño_MiB] [clave_pública]");
+        eprintln!("uso: mkfs-soso [--capa RUTA=DIR]... <directorio> <imagen> [tamaño_MiB] [clave_pública]");
         exit(2);
     }
     let src = Path::new(&args[1]);
@@ -31,7 +53,8 @@ fn main() {
         eprintln!("mkfs-soso: no se pudo crear {}: {e}", img.display());
         exit(1);
     });
-    match sosofs::builder::build_image(src, &mut dev) {
+    let capas: Vec<(&str, &Path)> = capas.iter().map(|(r, d)| (r.as_str(), d.as_path())).collect();
+    match sosofs::builder::build_image_with_layers(src, &capas, &mut dev) {
         Ok(stats) => {
             println!(
                 "sosofs: {} inodes, {}/{} bloques usados ({} MiB) -> {}",
