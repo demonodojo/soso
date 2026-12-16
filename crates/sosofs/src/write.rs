@@ -661,14 +661,14 @@ impl<D: BlockDevice> Sosofs<D> {
     /// textual prefix (symlinks may change the destination).
     pub(crate) fn rename_directory_owned(
         &mut self, old_dir: u64, old_name: &str,
-        new_dir: u64, new_name: &str, ancestry: &[u64], mtime: u64,
+        new_dir: u64, new_name: &str, ancestry: &[u64], scope_root:u64, mtime: u64,
     ) -> Result<(), FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
         let source = self.lookup(old_dir, old_name)?;
         if source == ROOT_INODE || self.stat_inode(source)?.file_type != FT_DIR {
             return Err(FsError::NotADir);
         }
-        if ancestry.first() != Some(&ROOT_INODE) || ancestry.last() != Some(&new_dir)
+        if source==scope_root || ancestry.first() != Some(&scope_root) || ancestry.last() != Some(&new_dir)
             || ancestry.contains(&source) {
             return Err(FsError::Corrupt);
         }
