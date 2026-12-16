@@ -1,6 +1,6 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
-Estado: propuesta (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
+Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
 
 ## Objetivo y lo que no entra
 
@@ -27,25 +27,34 @@ está, la migración automática no existe y el live USB no se migra.
 
 ## Fases
 
-### V0 — Decisiones previas (cortas, pero bloquean)
+### V0 — Decisiones previas (tomadas el 2026-12-15)
 
-1. **Política de propiedad en producción.** Hay que decidir qué UID/GID y modo
-   recibe cada fichero del rootfs migrado: qué es de root, qué es de
-   `demonodojo`, cuáles se pueden ejecutar y qué pasa con `/home` y `/var`.
-   Hoy sólo hay `--locked-policy`, que es de demostración: pierde el permiso de
-   ejecución y no crea usuarios. Esto sale como un fichero de política
-   versionado con tests de que se aplica.
-2. **Base de usuarios.** Depende de SEC36, o de un subconjunto mínimo de SEC36
-   que baste para una sola persona más root.
-3. **En sitio o reinstalando.** Hay dos caminos:
-   - **A.** Migrar p3 en sitio, con `--in-place` generalizado a particiones.
-   - **B.** Reinstalar en v12 desde el live y restaurar los datos.
+1. **Política de propiedad: el sistema es de root y los `/home` de sus dueños.**
+   v11 no guarda modos, así que la política (`sosofs::policy`) los deduce:
+   - directorios 0755; enlaces simbólicos 0777;
+   - ficheros que empiezan por ELF o `#!` 0755; el resto 0644;
+   - secretos (`/etc/ssh_host_key`, `/etc/ssh_host_mldsa`, `/etc/wifi.conf`)
+     0600 y de root;
+   - `/home/<nombre>` y lo que cuelga de él pasa a ser de quien diga
+     `--home nombre:uid:gid`, con el propio home en 0700.
 
-   Se recomienda **A** con B de reserva. A conserva todo el sistema y ya tiene
-   la recuperación (`--recover`) hecha para imágenes.
-4. **Segundo NVMe en la ROG.** Hay que confirmar si la ROG tiene una segunda
-   ranura M.2 o si hace falta otra máquina de pruebas para las pasadas de V5.
-   El procedimiento físico exige desconectar los discos de producción.
+   Un enlace duro compartido entre un home y el sistema, o entre dos homes,
+   se queda de root. Uso: `migrate --dry-run|--copy|--in-place …
+   --production-policy [--home nombre:uid:gid]…`. **Hecho.**
+2. **Base de usuarios.** Hoy no existe: todo corre con uid 0 y todas las
+   capacidades, y el rootfs no tiene `/home`. Mientras no llegue SEC36, la
+   migración deja todo en root, que es compatible con las sesiones actuales.
+   Los `--home` sirven para cuando haya usuarios.
+3. **Camino: en sitio**, con la reinstalación (camino B) como reserva.
+4. **NVMe de sacrificio: no hay ninguno.** V5 queda **bloqueada** hasta
+   conseguir uno. Nada de V5 se hace sobre el disco de producción de la ROG.
+
+**Hallazgos de V0:**
+- `stage` limita a 16 384 tanto los inodos como los bloques que prepara en
+  memoria. Con el rootfs de QEMU (`soso-data.img`) ya prepara 13 314 bloques
+  para 4 435 inodos. El de la ROG, con toolchains y cachés, casi seguro lo
+  supera, así que V4 tiene que subir el tope o preparar por tandas. Antes hay
+  que medir la ROG: `find / | wc -l` y el espacio usado de p3.
 
 ### V1 — Seguridad del VFS previa a activar (roadmap SEC)
 

@@ -2,6 +2,7 @@
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use sosofs::layout::{FT_DIR, InodeItem, InodePermissions};
 use sosofs::migration::{preflight, prepare, probe, publish_copy, verify_copy};
+use sosofs::policy::{classify, HomeOwner, ProductionPolicy};
 use sosofs::FsError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -47,13 +48,50 @@ fn locked_policy(_: u64, inode: &InodeItem) -> std::result::Result<InodePermissi
 }
 fn fs_error(e: FsError) -> String { format!("{e:?}") }
 
+/// Which permission policy the operator chose. `Locked` is the demonstration
+/// policy; `Production` derives owners and modes from paths and contents.
+enum Policy { Locked, Production(ProductionPolicy) }
+
+/// Parse `--locked-policy` or `--production-policy [--home NAME:UID:GID]...`.
+fn parse_policy(args: &[String]) -> Result<Policy> {
+    match args {
+        [flag] if flag == "--locked-policy" => Ok(Policy::Locked),
+        [flag, rest @ ..] if flag == "--production-policy" => {
+            if rest.len() % 2 != 0 { return Err("--home needs NAME:UID:GID".into()); }
+            let mut homes: Vec<HomeOwner> = Vec::new();
+            for pair in rest.chunks(2) {
+                if pair[0] != "--home" { return Err(format!("unexpected argument {}", pair[0])); }
+                let h = HomeOwner::parse(&pair[1]).ok_or_else(|| format!("invalid --home {}", pair[1]))?;
+                if homes.iter().any(|o| o.name == h.name) { return Err(format!("duplicate --home {}", h.name)); }
+                homes.push(h);
+            }
+            Ok(Policy::Production(ProductionPolicy { homes }))
+        }
+        _ => Err("expected --locked-policy or --production-policy [--home NAME:UID:GID]...".into()),
+    }
+}
+
+/// Build the per-inode callback. The production policy first walks the
+/// source read-only to learn paths and executability.
+fn policy_fn<D: BlockDevice>(policy: Policy, source: &mut D)
+    -> Result<Box<dyn FnMut(u64, &InodeItem) -> std::result::Result<InodePermissions, FsError>>> {
+    Ok(match policy {
+        Policy::Locked => Box::new(locked_policy),
+        Policy::Production(p) => {
+            let facts = classify(source, LIMIT).map_err(fs_error)?;
+            Box::new(move |ino, item| p.permissions(&facts, ino, item))
+        }
+    })
+}
+
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
 }
 
-fn copy(src: &Path, dst: &Path) -> Result<()> {
+fn copy(src: &Path, dst: &Path, policy: Policy) -> Result<()> {
     let mut source = Image::open(src)?;
+    let policy = policy_fn(policy, &mut source)?;
     if std::fs::symlink_metadata(dst).is_ok() { return Err("destination already exists".into()); }
     let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut temporary = None;
@@ -72,7 +110,7 @@ fn copy(src: &Path, dst: &Path) -> Result<()> {
     let (temp, file) = temporary.ok_or("cannot create unique staging file")?;
     file.set_len(source.blocks * BLOCK_SIZE as u64).map_err(|e| e.to_string())?;
     let mut target = Image { file, blocks: source.blocks, writable: true };
-    let report = publish_copy(&mut source, &mut target, LIMIT, locked_policy).map_err(fs_error)?;
+    let report = publish_copy(&mut source, &mut target, LIMIT, policy).map_err(fs_error)?;
     let verified = verify_copy(&mut source, &mut target, LIMIT).map_err(fs_error)?;
     target.file.sync_all().map_err(|e| e.to_string())?;
     drop(target);
@@ -91,7 +129,7 @@ fn copy(src: &Path, dst: &Path) -> Result<()> {
 // unaliased Unix image files. Advisory locks protect cooperating tools;
 // the administrator must also stop every non-cooperating writer.
 #[cfg(unix)]
-fn in_place(target_path: &Path, backup_path: &Path, recover: bool) -> Result<()> {
+fn in_place(target_path: &Path, backup_path: &Path, migrate: Option<Policy>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     use sosofs::migration::{stage_in_place, recover_in_place};
     let checked = |path: &Path| -> Result<std::fs::Metadata> {
@@ -125,11 +163,14 @@ fn in_place(target_path: &Path, backup_path: &Path, recover: bool) -> Result<()>
     File::open(parent).and_then(|f| f.sync_all()).map_err(|e| format!("backup directory sync: {e}"))?;
     let mut backup = backup;
     let mut target = Image { file: target_file, blocks: tm.len() / BLOCK_SIZE as u64, writable: true };
-    if recover {
+    let Some(policy) = migrate else {
         recover_in_place(&mut backup, &mut target, LIMIT).map_err(fs_error)?;
         println!("original generation restored; retain backup");
-    } else {
-        let report = stage_in_place(&mut backup, &mut target, LIMIT, locked_policy)
+        return Ok(());
+    };
+    {
+        let policy = policy_fn(policy, &mut backup)?;
+        let report = stage_in_place(&mut backup, &mut target, LIMIT, policy)
             .map_err(|e| format!("migration stopped: {e:?}; retain backup and inspect/recover offline"))?;
         println!("{report:?}; experimental v12 image, NOT bootable; retain backup");
     }
@@ -146,24 +187,27 @@ fn run(args: &[String]) -> Result<()> {
             println!("{:?}", preflight(&mut Image::open(Path::new(src))?).map_err(fs_error)?);
             Ok(())
         }
-        [cmd, src, flag] if cmd == "--dry-run" && flag == "--locked-policy" => {
-            println!("{:?}", prepare(&mut Image::open(Path::new(src))?, LIMIT, locked_policy).map_err(fs_error)?);
+        [cmd, src, policy @ ..] if cmd == "--dry-run" => {
+            let policy = parse_policy(policy)?;
+            let mut image = Image::open(Path::new(src))?;
+            let policy = policy_fn(policy, &mut image)?;
+            println!("{:?}", prepare(&mut image, LIMIT, policy).map_err(fs_error)?);
             Ok(())
         }
-        [cmd, src, dst, flag] if cmd == "--copy" && flag == "--locked-policy" =>
-            copy(Path::new(src), Path::new(dst)),
+        [cmd, src, dst, policy @ ..] if cmd == "--copy" =>
+            copy(Path::new(src), Path::new(dst), parse_policy(policy)?),
         #[cfg(unix)]
-        [cmd, target, backup, policy, offline] if cmd == "--in-place" && policy == "--locked-policy" && offline == "--offline" =>
-            in_place(Path::new(target), Path::new(backup), false),
+        [cmd, target, backup, rest @ .., offline] if cmd == "--in-place" && offline == "--offline" =>
+            in_place(Path::new(target), Path::new(backup), Some(parse_policy(rest)?)),
         #[cfg(unix)]
         [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
-            in_place(Path::new(target), Path::new(backup), true),
+            in_place(Path::new(target), Path::new(backup), None),
         [cmd, src, dst] if cmd == "--verify" => {
             println!("{:?}", verify_copy(&mut Image::open(Path::new(src))?,
                 &mut Image::open(Path::new(dst))?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --probe SRC | --check SRC | --dry-run SRC --locked-policy | --copy SRC DST --locked-policy | --verify SRC DST | --in-place TARGET BACKUP --locked-policy --offline | --recover TARGET BACKUP --offline; offline regular image files only; v12 output is NOT bootable".into()),
+        _ => Err("usage: --probe SRC | --check SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; v12 output is NOT bootable".into()),
     }
 }
 fn main() {
@@ -195,15 +239,15 @@ mod tests {
         fs.create_file(ROOT_INODE, "hello", b"legacy contents", 0).unwrap();
         drop(fs);
         let before = std::fs::read(&target).unwrap();
-        assert!(in_place(&target, &target, false).is_err());
+        assert!(in_place(&target, &target, Some(Policy::Locked)).is_err());
         std::fs::hard_link(&target, &backup).unwrap();
-        assert!(in_place(&target, &backup, false).is_err());
+        assert!(in_place(&target, &backup, Some(Policy::Locked)).is_err());
         std::fs::remove_file(&backup).unwrap();
         std::fs::copy(&target, &backup).unwrap();
-        in_place(&target, &backup, false).unwrap();
+        in_place(&target, &backup, Some(Policy::Locked)).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), before);
         assert!(Sosofs::mount(FileBlockDevice::open(&target).unwrap()).is_err());
-        in_place(&target, &backup, true).unwrap();
+        in_place(&target, &backup, None).unwrap();
         let mut fs = Sosofs::mount(FileBlockDevice::open(&target).unwrap()).unwrap();
         let ino = fs.resolve("/hello").unwrap();
         assert_eq!(fs.read_file(ino).unwrap(), b"legacy contents");
@@ -226,10 +270,10 @@ mod tests {
         fs.create_file(ROOT_INODE, "hello", b"legacy contents", 0).unwrap();
         drop(fs);
         let before = std::fs::read(&src).unwrap();
-        assert!(copy(&src, &src).is_err());
-        copy(&src, &dst).unwrap();
+        assert!(copy(&src, &src, Policy::Locked).is_err());
+        copy(&src, &dst, Policy::Locked).unwrap();
         let after = std::fs::read(&dst).unwrap();
-        assert!(copy(&src, &dst).is_err());
+        assert!(copy(&src, &dst, Policy::Locked).is_err());
         assert_eq!(std::fs::read(&src).unwrap(), before);
         assert_eq!(std::fs::read(&dst).unwrap(), after);
         assert!(verify_copy(&mut Image::open(&src).unwrap(), &mut Image::open(&dst).unwrap(), LIMIT).is_ok());
@@ -252,9 +296,54 @@ mod tests {
         drop(dev);
         let damaged = std::fs::read(&src).unwrap();
         let rejected = dir.join("rejected.img");
-        assert!(copy(&src, &rejected).is_err());
+        assert!(copy(&src, &rejected, Policy::Locked).is_err());
         assert!(!rejected.exists());
         assert_eq!(std::fs::read(&src).unwrap(), damaged);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_policy_accepts_only_well_formed_homes() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(matches!(parse_policy(&v(&["--locked-policy"])), Ok(Policy::Locked)));
+        match parse_policy(&v(&["--production-policy", "--home", "ana:1000:100"])) {
+            Ok(Policy::Production(p)) => assert_eq!(p.homes.len(), 1),
+            _ => panic!("production policy not parsed"),
+        }
+        assert!(matches!(parse_policy(&v(&["--production-policy"])), Ok(Policy::Production(_))));
+        for bad in [&["--production-policy", "--home"][..], &["--production-policy", "--home", "ana:0:0"],
+            &["--production-policy", "--home", "a:1:1", "--home", "a:2:2"], &["--production-policy", "--x", "a:1:1"],
+            &[], &["--locked-policy", "--home", "a:1:1"]] {
+            assert!(parse_policy(&v(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_with_production_policy_marks_executables() {
+        let dir = std::env::temp_dir().join(format!("sosofs-in-place-prod-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let target = dir.join("target.img");
+        let backup = dir.join("backup.img");
+        let mut dev = FileBlockDevice::create(&target, 128).unwrap();
+        build_image(&tree, &mut dev).unwrap();
+        let mut fs = Sosofs::mount(dev).unwrap();
+        fs.create_file(ROOT_INODE, "prog", b"\x7fELFbody", 0).unwrap();
+        fs.create_file(ROOT_INODE, "data", b"plain", 0).unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        std::fs::copy(&target, &backup).unwrap();
+        in_place(&target, &backup, Some(parse_policy(&["--production-policy".to_string()]).unwrap())).unwrap();
+        let mut v12 = sosofs::migration::OfflineV12::open(FileBlockDevice::open(&target).unwrap(), LIMIT).unwrap();
+        let fs = v12.fs();
+        let prog = fs.resolve("/prog").unwrap();
+        let data = fs.resolve("/data").unwrap();
+        assert_eq!(fs.inode_permissions(prog).unwrap().mode, 0o755);
+        assert_eq!(fs.inode_permissions(data).unwrap().mode, 0o644);
+        drop(v12);
+        in_place(&target, &backup, None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

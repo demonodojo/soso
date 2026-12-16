@@ -21,6 +21,7 @@ extern crate alloc;
 pub mod layout;
 pub mod permissions;
 pub mod migration;
+pub mod policy;
 pub mod uso;
 
 mod cache;
