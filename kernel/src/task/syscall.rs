@@ -4184,7 +4184,17 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     const AT_FDCWD32: u64 = 0xffff_ff9c;
     const AT_FDCWD64: u64 = -100i64 as u64;
     if dirfd != AT_FDCWD32 && dirfd != AT_FDCWD64 {
-        return Err(-abi::ENOSYS);
+        // Only a live v12 directory lease may authorize relative openat.
+        // Unsupported legacy dirfds retain their old ENOSYS behavior.
+        let lease = with_fd(dirfd, |fd| match fd {
+            Fd::V12Read { lease, .. } => Ok(lease.clone()),
+            _ => Err(-abi::ENOSYS),
+        })?;
+        if flags & !(0x8000 | 0x10000) != 0 { return Err(-abi::ENOSYS); }
+        let name = user_str(path_ptr, user_cstr_len(path_ptr)?)?;
+        let (owner, credentials) = super::current_file_authority()?;
+        let lease = lease.open_relative(owner, credentials, &name, flags & 0x10000 != 0)?;
+        return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: 0 }));
     }
     let len = user_cstr_len(path_ptr)?;
     if len == 0 {
