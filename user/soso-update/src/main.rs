@@ -603,6 +603,10 @@ fn humano(bytes: u64) -> String {
 /// vivos.
 fn cmd_revertir(args: &[String]) -> u8 {
     let si = args.iter().any(|a| a == "--yes" || a == "--si");
+    let anterior = match leer_bootrec_para_mutacion() {
+        Ok(r) => r,
+        Err(e) => { println!("soso-update: {e}"); return 1; }
+    };
     let puntos = puntos_guardados();
     let Some(punto) = elegir_punto(puntos) else {
         println!("soso-update: no hay ninguna vuelta atrás guardada");
@@ -614,6 +618,10 @@ fn cmd_revertir(args: &[String]) -> u8 {
     let actual = read_release()
         .map(|r| r.version)
         .unwrap_or_else(|| "desconocida".into());
+    if anterior.as_ref().is_some_and(|r| !r.permite_version(&punto.version) || !r.permite_version(&actual)) {
+        println!("soso-update: vuelta atrás incompatible con el suelo de versión");
+        return 1;
+    }
     println!("vuelta atrás: {actual} → {}", punto.version);
     println!("  operación {}", punto.id.dir());
     println!("  {} ficheros a restaurar", punto.entradas.len());
@@ -641,14 +649,17 @@ fn cmd_revertir(args: &[String]) -> u8 {
         }
     }
 
-    let rec = BootRecord::nuevo(
+    let mut rec = BootRecord::nuevo(
         Decision::Rescatar,
         punto.id,
         &actual,
         &punto.version,
-        siguiente_seq_bootrec(),
+        anterior.as_ref().map(|r| r.seq + 1).unwrap_or(1),
     )
     .con_punto(punto.id);
+    if let Some(floor) = anterior.as_ref().and_then(|r| r.version_minima.as_deref()) {
+        if rec.elevar_suelo(floor).is_err() { return 1; }
+    }
     if let Err(e) = publicar_bootrec(&rec) {
         println!("soso-update: {e}");
         return 1;
@@ -1818,6 +1829,11 @@ fn armar(
         .map(|r| r.version.clone())
         .unwrap_or_else(|| "desconocida".into());
 
+    let anterior = leer_bootrec_para_mutacion()?;
+    if anterior.as_ref().is_some_and(|r| !r.permite_version(&man.version_raw) || !r.permite_version(&version_anterior)) {
+        return Err("actualización incompatible con el suelo de versión");
+    }
+
     // `/etc/soso-release` es un fichero administrado más: así la versión se
     // aplica y se deshace con el resto, en vez de escribirla alguien aparte.
     let release = texto_release(man, opts.sin_kernel);
@@ -1880,8 +1896,7 @@ fn armar(
     }
 
     // Punto de compromiso: sólo ahora se publica el registro de arranque.
-    let anterior = leer_bootrec_actual();
-    let rec = BootRecord::nuevo(
+    let mut rec = BootRecord::nuevo(
         Decision::Armado,
         id,
         &man.version_raw,
@@ -1889,6 +1904,9 @@ fn armar(
         anterior.as_ref().map(|r| r.seq + 1).unwrap_or(1),
     )
     .con_punto(id);
+    if let Some(floor) = anterior.as_ref().and_then(|r| r.version_minima.as_deref()) {
+        rec.elevar_suelo(floor).map_err(|_| "suelo de versión inválido")?;
+    }
     publicar_bootrec(&rec)?;
 
     j.seq += 1;
@@ -1938,8 +1956,19 @@ fn leer_bootrec_actual() -> Option<BootRecord> {
     (n > 0).then(|| BootRecord::pick(&buf[..n as usize]).ok()).flatten()
 }
 
-fn siguiente_seq_bootrec() -> u64 {
-    leer_bootrec_actual().map(|r| r.seq + 1).unwrap_or(1)
+fn leer_bootrec_para_mutacion() -> Result<Option<BootRecord>, &'static str> {
+    let mut buf = alloc::vec![0u8; soso_update_core::UPD_BOOTREC_SIZE];
+    let n = sys::upd_read(soso_abi::UPD_WHICH_TXN, 0, &mut buf);
+    if n != buf.len() as _ {
+        return Err("registro de arranque incompleto o inaccesible");
+    }
+    match BootRecord::pick(&buf) {
+        Ok(r) if r.seq < u64::MAX => Ok(Some(r)),
+        Err(soso_update_core::txn::bootrec::BootRecError::Registro(
+            soso_update_core::RecordError::Vacia,
+        )) => Ok(None),
+        _ => Err("registro de arranque inválido; no se puede actualizar"),
+    }
 }
 
 /// Escribe el registro en la ranura que le toca por secuencia.
@@ -2089,6 +2118,11 @@ fn cmd_recuperar(args: &[String]) -> u8 {
             return 1;
         }
     };
+    if !rec.permite_version(&punto.version) || !rec.permite_version(&rec.version_anterior)
+        || (rec.version_minima.is_some() && punto.version != rec.version_anterior) || rec.seq == u64::MAX {
+        println!("soso-update: punto incompatible con el registro de arranque");
+        return 1;
+    }
     println!("  vuelta atrás guardada: {} ({} ficheros)", punto.version, punto.entradas.len());
 
     let mut sis = SistemaAjeno {
@@ -2115,7 +2149,7 @@ fn cmd_recuperar(args: &[String]) -> u8 {
     // 3) Se **pide**, no se restaura desde aquí. Quien escribe en ese sosofs
     //    tiene que ser su propio kernel: es el único que puede excluir a otros
     //    escritores y llevar el diario. Aquí sólo se deja la decisión.
-    let nuevo = BootRecord::nuevo(
+    let mut nuevo = BootRecord::nuevo(
         Decision::Rescatar,
         rec.id,
         rec.version_efectiva(),
@@ -2123,6 +2157,9 @@ fn cmd_recuperar(args: &[String]) -> u8 {
         rec.seq + 1,
     )
     .con_punto(punto_id);
+    if let Some(floor) = &rec.version_minima {
+        if nuevo.elevar_suelo(floor).is_err() { return 1; }
+    }
     let bytes = match nuevo.format() {
         Ok(b) => b,
         Err(e) => {
@@ -2183,7 +2220,7 @@ fn restaurar_ahora(
         }
     }
 
-    let nuevo = BootRecord::nuevo(
+    let mut nuevo = BootRecord::nuevo(
         Decision::Revertido,
         rec.id,
         rec.version_efectiva(),
@@ -2191,6 +2228,9 @@ fn restaurar_ahora(
         rec.seq + 1,
     )
     .con_punto(punto_id);
+    if let Some(floor) = &rec.version_minima {
+        if nuevo.elevar_suelo(floor).is_err() { return 1; }
+    }
     let Ok(bytes) = nuevo.format() else {
         println!("soso-update: no pude formar su registro de arranque");
         return 1;
