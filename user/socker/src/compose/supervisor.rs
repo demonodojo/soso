@@ -88,6 +88,9 @@ impl Aplicacion<'_> {
         for ruta in self.rutas {
             args.extend(["-f", ruta.as_str()]);
         }
+        for ruta in self.dotenv_rutas {
+            args.extend(["--env-file", ruta.as_str()]);
+        }
         for perfil in self.perfiles {
             args.extend(["--profile", *perfil]);
         }
