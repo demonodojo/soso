@@ -10,7 +10,7 @@ use core_::compose::escalado::{self, Escala};
 const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] [--env-file ARCHIVO ...] ORDEN
   config [-q|--profiles|--services|--volumes|--images]
                          valida o lista recursos de la configuración
-  pull --policy missing [servicio ...] verifica imágenes locales y descarga capas ausentes sin instalar
+  pull [--policy missing] [servicio ...] instala las imágenes OCI ausentes
   build [servicio ...]   construye las imágenes que falten
   up [-d] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
   create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
@@ -121,9 +121,6 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
-    if accion == "pull" && !missing {
-        return Err("pull requiere --policy missing; no se pueden reemplazar imágenes instaladas".into());
-    }
     if accion == "run" && !run_rm {
         return Err("run: por ahora se requiere --rm; no se guardan contenedores temporales para start".into());
     }
@@ -561,13 +558,14 @@ impl Aplicacion<'_> {
                 return Err(format!("{}: usa compose build para imágenes construibles", s.nombre));
             }
             if s.imagen == "minima" || es_dir(&normalizar_imagen(&s.imagen)?) { continue; }
-            if !pendientes.contains(&s.imagen.as_str()) { pendientes.push(s.imagen.as_str()); }
+            let canonical = core_::image_ref::ImageRef::parse(&s.imagen)?.canonical();
+            if !pendientes.contains(&canonical) { pendientes.push(canonical); }
         }
         if pendientes.is_empty() { return Ok(()); }
         for referencia in pendientes {
-            registry::fetch_layers(&[referencia])?;
+            registry::pull(&referencia)?;
         }
-        Err("pull: capas verificadas en caché, falta instalar las imágenes antes de up".into())
+        Ok(())
     }
 
     fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool, quiet: bool, indice: Option<u32>, sin_prefijo: bool) -> Result<(), String> {

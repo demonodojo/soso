@@ -16,6 +16,7 @@ mod compose;
 mod registry;
 mod blob_cache;
 mod tar_extract;
+mod oci_install;
 
 use alloc::format;
 use alloc::string::{String, ToString};
