@@ -2191,7 +2191,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                         p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
                         p.fds.len()
                     };
-                    let lease = super::v12_io::create_exclusive(path, owner, credentials, requested)?;
+                    let lease = super::v12_io::create_exclusive(path, owner, credentials, requested,p.v12_scope)?;
                     let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) });
                     if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
                     Ok(slot as u64)
@@ -2900,6 +2900,7 @@ fn sys_spawn_io(
                         || (m.origen == origen && (m.solo_lectura || solo_lectura))) {
                     return Err(-abi::EINVAL);
                 }
+                if super::v12_io::root_test() {return Err(-abi::ENOSYS);}
                 let ino = with_vfs(|| crate::vfs::resolve(origen))?;
                 if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
                 montajes.push(super::path::Montaje {
@@ -2916,6 +2917,7 @@ fn sys_spawn_io(
         (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp, montajes)
     };
     for capa in &capas_pedidas {
+        if super::v12_io::root_test() {return Err(-abi::ENOSYS);}
         if !capa.starts_with('/') || capa.contains("..") {
             return Err(-abi::EINVAL);
         }
@@ -5960,13 +5962,13 @@ fn sys_dlopen(ptr: u64, len: u64) -> Result<u64,i64> {
     let v12 = super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         if !space.is_v12_executable() { return Ok(None); }
-        if p.contenedor != 0 || p.mem_tope_paginas != 0 || space.brk() > 0x4800_0000 {
+        if (p.contenedor != 0 && p.v12_scope.is_none()) || p.mem_tope_paginas != 0 || space.brk() > 0x4800_0000 {
             return Err(-abi::EACCES);
         }
-        Ok(Some((space.clone(), p.credentials)))
+        Ok(Some((space.clone(), p.credentials,p.v12_scope)))
     })?;
-    if let Some((space, credentials)) = v12 {
-        let data = super::v12_io::load_executable(&abs, credentials)?;
+    if let Some((space, credentials,scope)) = v12 {
+        let data = super::v12_io::load_executable(&abs, credentials,scope)?;
         return space.dlopen(&name, data).map_err(|_| -abi::EINVAL);
     }
     let (space,real)=super::with_current(|p| {
