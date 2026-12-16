@@ -15,6 +15,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
   ps [-q] [servicio ...] muestra contenedores y PID del proyecto
+  wait SERVICIO ...      espera a todas las réplicas y devuelve el primer fallo
   top [servicio ...]     muestra procesos de las réplicas existentes
   port [--index N] [--protocol tcp|udp] servicio PUERTO muestra puerto publicado
   kill [-s SEÑAL] [servicio ...] envía una señal a los grupos seleccionados
@@ -104,6 +105,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let accion = match posicion.as_slice() {
         [a @ ("config" | "down")] => *a,
         [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill"), ..] => *a,
+        ["wait", _, ..] => "wait",
         ["port", _, _] => "port",
         ["exec", _, _, ..] => "exec",
         ["run", _, ..] => "run",
@@ -212,7 +214,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles_cli
     };
     let objetivos: &[&str] = match accion {
-        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill" => &posicion[1..],
+        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill" | "wait" => &posicion[1..],
         "exec" | "port" | "run" => &posicion[1..2],
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
@@ -240,6 +242,24 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         "config" => app.config_consulta(consulta_config),
         "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some())?,
         "top" => app.top()?,
+        // Never hold the mutation lock while a supervisor may need it to retry.
+        "wait" => {
+            let instancias = app.existentes(false)?;
+            let mut seleccion = Vec::new();
+            for nombre in objetivos {
+                let antes = seleccion.len();
+                seleccion.extend(instancias.iter().filter(|s| s.nombre == *nombre));
+                if seleccion.len() == antes {
+                    return Err(format!("wait: {nombre} sin réplicas creadas"));
+                }
+            }
+            let mut codigo = 0;
+            for servicio in seleccion {
+                let salida = app.esperar_terminacion(servicio)?;
+                if codigo == 0 { codigo = salida; }
+            }
+            return Ok(codigo);
+        }
         "run" => return app.run_temporal(posicion[1], &posicion[2..], no_deps),
         "port" => {
             let puerto = posicion[2].parse::<u16>().ok().filter(|n| *n > 0).ok_or("puerto no válido")?;

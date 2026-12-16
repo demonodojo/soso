@@ -5029,6 +5029,16 @@ socker compose -f ../profiles.yml start
 socker-prueba espera 1
 socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
+echo 'name: wait12' > ../wait.yml
+echo 'services:' >> ../wait.yml
+echo '  job:' >> ../wait.yml
+echo '    image: minima' >> ../wait.yml
+echo '    command: [socker-prueba, espera, 1]' >> ../wait.yml
+socker compose -f ../wait.yml wait job || echo WAIT_ABSENT_OK
+socker compose -f ../wait.yml up -d --scale job=2
+socker compose -f ../wait.yml wait job && echo WAIT_REPLICAS_OK
+socker compose -f ../wait.yml wait job && echo WAIT_REPEAT_OK
+socker compose -f ../wait.yml down
 echo 'name: scale12' > ../scale.yml
 echo 'services:' >> ../scale.yml
 echo '  worker:' >> ../scale.yml
@@ -5126,6 +5136,9 @@ exit
         "ENV PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST",
         "PROJECT_ENV_MISSING",
         "worker  scale12-worker-2  en marcha",
+        "WAIT_ABSENT_OK",
+        "WAIT_REPLICAS_OK",
+        "WAIT_REPEAT_OK",
         "SCALE_EXEC_OK",
         "SCALE_DNS_OK",
         "SCALE_DNS_HOST_REJECTED",

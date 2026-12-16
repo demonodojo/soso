@@ -279,6 +279,9 @@ impl Aplicacion<'_> {
                         proxima = sys::uptime_ms() + h.intervalo as i64;
                     }
                 }
+            } else if semilla_propia.is_some() {
+                // The seed may have exited between WNOHANG and SIGPROBE.
+                // Reap it on the next pass before deciding whether to retry.
             } else if reintentos.decidir(s.politica, deseo(s)?, salida) != Decision::Reintentar {
                 // Publish only the terminal status of a seed we actually
                 // reaped, and only after restart policy has declined retry.
