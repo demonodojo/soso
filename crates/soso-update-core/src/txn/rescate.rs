@@ -28,6 +28,7 @@ pub enum Sin {
     /// El registro es de formato 1: no sabe de puntos retenidos. Eso es «no
     /// consta», no «no hay».
     FormatoAntiguo,
+    BajoSuelo,
     /// El registro sabe de puntos y no trae ninguno.
     SinPunto,
     /// Esa vuelta atrás ya se hizo; el punto no lleva a ningún otro sitio.
@@ -56,6 +57,9 @@ pub fn planear(rec: &BootRecord) -> Plan {
     let Some(punto) = rec.punto else {
         return Plan::No(Sin::SinPunto);
     };
+    if !rec.permite_version(&rec.version_anterior) {
+        return Plan::No(Sin::BajoSuelo);
+    }
     if rec.decision == Decision::Rescatar {
         return Plan::YaPedido {
             hasta: rec.version_anterior.clone(),
@@ -70,7 +74,7 @@ pub fn planear(rec: &BootRecord) -> Plan {
         });
     }
     let desde = rec.version_efectiva().to_string();
-    let registro = BootRecord::nuevo(
+    let mut registro = BootRecord::nuevo(
         Decision::Rescatar,
         rec.id,
         &desde,
@@ -78,6 +82,11 @@ pub fn planear(rec: &BootRecord) -> Plan {
         rec.seq + 1,
     )
     .con_punto(punto);
+    if let Some(floor) = &rec.version_minima {
+        if registro.elevar_suelo(floor).is_err() {
+            return Plan::No(Sin::BajoSuelo);
+        }
+    }
     Plan::Pedir {
         registro,
         desde,
