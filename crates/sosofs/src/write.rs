@@ -613,6 +613,37 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Replace a non-directory destination and move a name in one CoW
+    /// transaction. The caller must authorize both parents and victims
+    /// under the same exclusive borrow. Legacy rename is unchanged.
+    pub(crate) fn rename_replace_owned(
+        &mut self, old_dir: u64, old_name: &str,
+        new_dir: u64, new_name: &str, mtime: u64,
+    ) -> Result<(), FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let source = self.lookup(old_dir, old_name)?;
+        if !matches!(self.stat_inode(source)?.file_type, FT_FILE | FT_SYMLINK) {
+            return Err(FsError::NotAFile);
+        }
+        let victim = match self.lookup(new_dir, new_name) {
+            Ok(ino) => {
+                if !matches!(self.stat_inode(ino)?.file_type, FT_FILE | FT_SYMLINK) {
+                    return Err(FsError::NotAFile);
+                }
+                // POSIX rename of two names for the same inode is a no-op.
+                if ino == source { return Ok(()); }
+                Some(ino)
+            }
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            if victim.is_some() { self.unlink_inner(new_dir, new_name)?; }
+            self.rename_inner(old_dir, old_name, new_dir, new_name, mtime)
+        })();
+        self.finish(result)
+    }
+
     /// Trunca un fichero a `new_size` bytes.
     pub fn truncate_file(&mut self, ino: u64, new_size: u64, mtime: u64) -> Result<(), FsError> {
         let r = self.truncate_inner(ino, new_size, mtime);
