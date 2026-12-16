@@ -67,6 +67,13 @@ fn main(args: &[String]) -> u8 {
         "v12-append" => v12_append(),
         "v12-paths" => v12_paths(),
         "v12-root" => v12_root(),
+        "logs-mixed" => {
+            println!("LOG_MIXED_STDOUT");
+            if sys::write_all(2, b"LOG_MIXED_STDERR\n").is_err() { return 1; }
+            sys::sleep_ms(250);
+            println!("LOG_MIXED_DONE");
+            0
+        }
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
