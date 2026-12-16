@@ -264,8 +264,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
     };
-    let mut p = core_::compose::parsear_archivos_seleccionados(
-        &textos, base, nombre, dotenv, entorno, &perfiles, objetivos,
+    let seleccion = if no_deps {
+        core_::compose::Seleccion::Solo(posicion[1])
+    } else {
+        core_::compose::Seleccion::ConDependencias(objetivos)
+    };
+    let mut p = core_::compose::parsear_seleccion(
+        &textos, base, nombre, dotenv, entorno, &perfiles, seleccion,
         |archivo| if boot_hash.is_some() { Err("env_file no autorizado al arrancar".into()) }
             else { leer_env_file(dir, archivo) },
     ).map_err(|e| format!("{ruta}: {e}"))?;
@@ -273,10 +278,6 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         || s.imagen != "minima" || s.comando.is_empty() || !s.archivos_ro.is_empty()
         || !s.binds.is_empty() || s.red != Red::Propia) {
         return Err("arranque automático requiere minima, comando explícito y red privada sin exportaciones".into());
-    }
-    if no_deps {
-        p.servicios.retain(|s| s.nombre == posicion[1]);
-        p.volumenes.retain(|v| p.servicios.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
     }
     for s in &mut p.servicios {
         for (src, _) in &mut s.archivos_ro {

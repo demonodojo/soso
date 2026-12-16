@@ -5090,6 +5090,12 @@ socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm task
 socker compose -p entry12 -f ../entry.yml run --name entry-once task
 socker start entry-once || echo RUN_START_REJECT
 socker rm entry-once && echo RUN_RETAINED_OK
+echo '    depends_on: [database]' >> ../entry-extra.yml
+echo '  database:' >> ../entry-extra.yml
+echo '    image: minima' >> ../entry-extra.yml
+echo '    env_file: missing-db12.env' >> ../entry-extra.yml
+socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm task || echo RUN_REQUIRED_ENV_REJECT
+socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm --no-deps task && echo RUN_SKIP_ENV_OK
 echo 'name: wait12' > ../wait.yml
 echo 'services:' >> ../wait.yml
 echo '  job:' >> ../wait.yml
@@ -5225,6 +5231,8 @@ exit
         "RUN_DEP_WAIT_OK",
         "RUN_START_REJECT",
         "RUN_RETAINED_OK",
+        "RUN_REQUIRED_ENV_REJECT",
+        "RUN_SKIP_ENV_OK",
         "RUN_NO_ADOPTION_OK",
         "PULL_LOCAL_OK",
         "PULL_POLICY_REJECTED",

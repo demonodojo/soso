@@ -70,7 +70,7 @@ The reference test compares the default and jobs profile models without starting
 ### Profile discovery and one-off commands
 
 - `config --profiles` validates the all-profiles model and lists unique profile names in lexical order.
-- `run --rm SERVICE [COMMAND ...]` starts declared dependencies in dependency order, applies health and completion conditions and leaves dependency containers available. It does not scale down existing replicas or create a persistent instance of the target. With `--no-deps`, preparation is restricted to the target and its volumes after graph validation.
+- `run --rm SERVICE [COMMAND ...]` starts declared dependencies in dependency order, applies health and completion conditions and leaves dependency containers available. It does not scale down existing replicas or create a persistent instance of the target. With `--no-deps`, Compose selects the target before reading service env files. It prepares only the target and its volumes. Project interpolation still applies to every document.
 
 
 Omit `--rm` to retain the stopped one-off for inspection. Select its name with `--name` and remove it with `socker rm NAME`. A standalone start cannot reconstruct Compose authorization and is rejected.

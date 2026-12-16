@@ -748,16 +748,37 @@ pub fn parsear_archivos_seleccionados(
     entorno: &str,
     perfiles: &[&str],
     objetivos: &[&str],
+    leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Proyecto, String> {
+    parsear_seleccion(textos, directorio, proyecto, dotenv, entorno, perfiles,
+        Seleccion::ConDependencias(objetivos), leer_env)
+}
+
+#[derive(Clone, Copy)]
+pub enum Seleccion<'a> {
+    ConDependencias(&'a [&'a str]),
+    Solo(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parsear_seleccion(
+    textos: &[&str],
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+    perfiles: &[&str],
+    seleccion: Seleccion<'_>,
     mut leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     match textos {
         [] => Err("falta un archivo Compose".into()),
-        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, perfiles, objetivos, &mut leer_env),
+        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, perfiles, seleccion, &mut leer_env),
         _ => {
             let unido = overlay::combinar(textos, dotenv, entorno)?;
             // Overlay values are already quoted, but env_file values still
             // need the original project interpolation variables.
-            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, perfiles, objetivos, &mut leer_env)
+            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, perfiles, seleccion, &mut leer_env)
         }
     }
 }
@@ -774,7 +795,7 @@ pub fn parsear_con_entorno(
     dotenv: &str,
     entorno: &str,
 ) -> Result<Proyecto, String> {
-    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &[], &[], &mut |_| {
+    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &[], Seleccion::ConDependencias(&[]), &mut |_| {
         Err("env_file requiere un lector de archivos".into())
     })
 }
@@ -787,7 +808,7 @@ fn parsear_impl(
     dotenv: &str,
     entorno: &str,
     perfiles: &[&str],
-    objetivos: &[&str],
+    alcance: Seleccion<'_>,
     leer_env: &mut impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     let variables = yaml::variables(dotenv, entorno)?;
@@ -866,12 +887,20 @@ fn parsear_impl(
         return Err("services está vacío".into());
     }
     let plan = recursos::desde_campos(&campos)?;
-    let seleccion = perfiles::seleccionar(&servicios, perfiles, objetivos)?;
-    let parcial = seleccion.len() != servicios.len();
+    let solo = matches!(alcance, Seleccion::Solo(_));
+    let seleccion = perfiles::seleccionar(&servicios, perfiles, alcance)?;
+    let parcial = solo || seleccion.len() != servicios.len();
     let mut lista = Vec::new();
     for c in seleccion {
         let mut s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
             .map_err(|e| format!("servicio «{}»: {e}", c.clave))?;
+        // This one-off has no startup barriers. Its omitted dependencies
+        // must never reach service materialization or the env_file reader.
+        if solo {
+            s.depende.clear();
+            s.esperar_salud.clear();
+            s.esperar_exito.clear();
+        }
         for g in plan.grants.iter().filter(|g| g.servicio == s.nombre) {
             if g.modo != 0o444 { return Err("el sistema clásico sólo admite mode 0444".into()); }
             let r = plan.recursos.iter().find(|r| r.tipo == g.tipo && r.nombre == g.recurso)

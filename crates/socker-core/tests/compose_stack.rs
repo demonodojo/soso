@@ -125,3 +125,35 @@ fn overlay_replaces_entrypoint_and_preserves_command() {
         assert_eq!(p.servicios[0].comando, ["hello"]);
     }
 }
+
+#[test]
+fn no_deps_reads_only_target_inputs() {
+    use socker_core::compose::{parsear_seleccion, Seleccion};
+    let yaml = r#"services:
+  db:
+    image: minima
+    env_file: db.env
+    volumes: [store:/db]
+  job:
+    image: minima
+    env_file: job.env
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  store: {}
+"#;
+    let mut reads = Vec::new();
+    let p = parsear_seleccion(&[yaml], "demo", None, "", "", &[], Seleccion::Solo("job"), |path| {
+        reads.push(path.to_owned());
+        Ok(Some("MODE=task".into()))
+    }).unwrap();
+    assert_eq!(reads, ["job.env"]);
+    assert_eq!(p.servicios.len(), 1);
+    assert_eq!(p.servicios[0].entorno, ["MODE=task"]);
+    assert!(p.servicios[0].depende.is_empty());
+    assert!(p.servicios[0].esperar_salud.is_empty());
+    assert!(p.volumenes.is_empty());
+    assert!(parsear_seleccion(&[yaml], "demo", None, "", "", &[], Seleccion::Solo("missing"),
+        |_| panic!("unknown target must not read any files")).is_err());
+}
