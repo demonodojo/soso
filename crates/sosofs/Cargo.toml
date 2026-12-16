@@ -14,6 +14,9 @@ block-dev = { path = "../block-dev" }
 crc = "3"
 zerocopy = { version = "0.8", features = ["derive"] }
 
+[dev-dependencies]
+gptdisk = { path = "../gptdisk" }
+
 [[example]]
 name = "verificar"
 required-features = ["std"]
