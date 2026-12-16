@@ -5928,6 +5928,13 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         228 => sys_clock_gettime(a,b),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c),
+        258 if linux_at_cwd(a) && c <= 0o777 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Mkdir(path,c as u16)),
+        260 if linux_at_cwd(a) && e == 0 => linux_v12_chown(b,c,d),
+        263 if linux_at_cwd(a) && c == 0 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Unlink(path)),
+        263 if linux_at_cwd(a) && c == 0x200 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Rmdir(path)),
+        264 if linux_at_cwd(a) && linux_at_cwd(c) => linux_v12_rename(b,d),
+        268 if linux_at_cwd(a) && c <= 0o7777 => linux_v12_mutation(b, |path| super::v12_io::PathMutation::Chmod(path,c as u16)),
+        316 if linux_at_cwd(a) && linux_at_cwd(c) && e == 0 => linux_v12_rename(b,d),
         262 if (a==0xffff_ff9c || a==(-100i64 as u64)) && d==0 => linux_stat_path(b,c),
         265 if (a==0xffff_ff9c || a==(-100i64 as u64)) && (c==0xffff_ff9c || c==(-100i64 as u64)) && e==0 => linux_link(b,d),
         266 if b==0xffff_ff9c || b==(-100i64 as u64) => linux_symlink(a,c),
@@ -5944,6 +5951,22 @@ fn linux_v12_mutation(ptr: u64, op: impl for<'a> FnOnce(&'a str) -> super::v12_i
     if !super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
     let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
     super::v12_io::mutate(op(path))
+}
+
+fn linux_at_cwd(fd: u64) -> bool {
+    fd == 0xffff_ff9c || fd == (-100i64 as u64)
+}
+
+fn linux_v12_rename(old: u64, new: u64) -> Result<u64,i64> {
+    let old = user_str(old,user_cstr_len(old)?)?;
+    let new = user_str(new,user_cstr_len(new)?)?;
+    let a = super::v12_io::reserved(&old);
+    let b = super::v12_io::reserved(&new);
+    if !a && !b { return Err(-abi::ENOSYS); }
+    if !a || !b { return Err(-18); } // EXDEV
+    super::v12_io::mutate(super::v12_io::PathMutation::Rename(
+        super::v12_io::path(&old).ok_or(-abi::EINVAL)?,
+        super::v12_io::path(&new).ok_or(-abi::EINVAL)?))
 }
 
 fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
