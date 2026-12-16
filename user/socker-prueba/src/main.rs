@@ -2130,6 +2130,10 @@ fn v12_paths() -> u8 {
         count += 1;
     }
     if !seen || sys::close(fd) < 0 { return 1; }
+    let chdir = |p: &str| sys::raw4(abi::SYS_CHDIR,p.as_ptr() as u64,p.len() as u64,0,0);
+    if chdir("/@v12/bin") != 0 || stat("../probe", &mut st) != 0 || st.size != 9
+        || chdir("../..") >= 0 || chdir("..") != 0 || stat("./probe", &mut st) != 0
+        || chdir("/") != 0 { return 1; }
     println!("V12_NATIVE_PATH_OK");
     0
 }
