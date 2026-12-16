@@ -94,6 +94,7 @@ fn uso() {
   start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
   crear [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
+  image install-cached REFERENCIA MANIFEST  instala capas verificadas de caché
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
@@ -789,6 +790,7 @@ fn instalar_imagen_referenciada(referencia: &str, fuente: &str) -> Result<u8, St
 
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
+        ["install-cached", referencia, manifest] => oci_install::cached(referencia, manifest),
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
         ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
         ["fetch-layers", resto @ ..] => registry::fetch_layers(resto),

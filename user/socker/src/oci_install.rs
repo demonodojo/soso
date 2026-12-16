@@ -94,3 +94,22 @@ pub fn publish(image: &ImageRef, plan: &ImagePlan, config: &[u8], ids: &[String]
     let _ = sys::close(fd as u64);
     result
 }
+
+/// Offline import of an operator-supplied image manifest and its cached
+/// descriptors. The local tag is a destination, never a remote digest claim.
+pub fn cached(reference: &str, path: &str) -> Result<u8, String> {
+    use core_::oci_manifest::{self, Platform, Selection};
+    let image = ImageRef::parse(reference)?;
+    image.local_tag_dir()?;
+    let platform = Platform::parse("linux/amd64")?;
+    let bytes = leer_limitado(path, oci_manifest::MAX_METADATA as usize)
+        .ok_or("cannot read local OCI manifest")?;
+    let Selection::Image(plan) = oci_manifest::select(&bytes, &platform)? else {
+        return Err("select a single image manifest for offline installation".into());
+    };
+    let config = blob_cache::read_metadata(&plan.config.digest, plan.config.size)?;
+    let ids = oci_manifest::config_diff_ids(&config, &platform, plan.layers.len())?;
+    publish(&image, &plan, &config, &ids)?;
+    println!("{}", image.canonical());
+    Ok(0)
+}

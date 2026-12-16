@@ -4813,7 +4813,11 @@ fn ssh_socker_tar_stage(key: &Path, ssh_port: u16) -> Result<(), String> {
     fs::create_dir(&temp).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut cases=Vec::new();
-        for (i,data) in [good,bad].into_iter().enumerate(){
+        let config = serde_json::json!({
+            "architecture":"amd64", "os":"linux", "config":{"Cmd":["/bin/app"]},
+            "rootfs":{"type":"layers","diff_ids":[format!("sha256:{:x}", Sha256::digest(&good))]}
+        }).to_string().into_bytes();
+        for (i,data) in [good,bad,config].into_iter().enumerate(){
             let hex=format!("{:x}",Sha256::digest(&data));
             let path=format!("/var/imagenes/.blob-cache/sha256/{hex}");
             let local=temp.join(format!("layer-{i}"));
@@ -4830,11 +4834,24 @@ fn ssh_socker_tar_stage(key: &Path, ssh_port: u16) -> Result<(), String> {
         }
         let (good,gpath,gs)=&cases[0];
         let (bad,bpath,bs)=&cases[1];
+        let (cfg,cpath,cs)=&cases[2];
+        let manifest = serde_json::json!({
+            "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
+            "config":{"mediaType":"application/vnd.oci.image.config.v1+json",
+                "size":cs,"digest":format!("sha256:{cfg}")},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar",
+                "size":gs,"digest":format!("sha256:{good}")}]
+        });
+        let local = temp.join("manifest.json");
+        fs::write(&local, manifest.to_string()).map_err(|e|e.to_string())?;
+        let mut scp = Command::new("scp");
+        scp.args(opciones_ssh_host(key,ssh_port)).arg(&local).arg("soso@localhost:/tmp/tar-manifest.json");
+        cliente_ssh(scp, "scp OCI manifest", Duration::from_secs(60))?;
         let wrong="0".repeat(64);
         let output=ssh_guion(key,ssh_port,&format!(
-            "socker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_STAGE_OK\nsocker image check-layer sha256:{good} {gs} sha256:{wrong} tar || echo TAR_DIFF_REJECT\nsocker image check-layer sha256:{bad} {bs} sha256:{bad} tar || echo TAR_ESCAPE_REJECT\nsocker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_RETRY_OK\nrm -r {gpath}\nrm -r {bpath}\nexit\n"),
+            "socker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_STAGE_OK\nsocker image check-layer sha256:{good} {gs} sha256:{wrong} tar || echo TAR_DIFF_REJECT\nsocker image check-layer sha256:{bad} {bs} sha256:{bad} tar || echo TAR_ESCAPE_REJECT\nsocker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_RETRY_OK\nsocker image install-cached tarstage12 /tmp/tar-manifest.json && echo OCI_PUBLISHED_OK\nsocker image install-cached tarstage12 /tmp/tar-manifest.json || echo OCI_REPLACE_DENIED\ndiff /var/imagenes/tarstage12/rootfs/bin/app /var/imagenes/tarstage12/rootfs/bin/copy && echo OCI_HARDLINK_OK\ndiff /var/imagenes/tarstage12/rootfs/bin/app /var/imagenes/tarstage12/rootfs/bin/sh && echo OCI_SYMLINK_OK\nrm -r /var/imagenes/tarstage12\nrm /tmp/tar-manifest.json\nrm -r {cpath}\nrm -r {gpath}\nrm -r {bpath}\nexit\n"),
             Duration::from_secs(120))?;
-        for marker in ["TAR_STAGE_OK","TAR_DIFF_REJECT","TAR_ESCAPE_REJECT","TAR_RETRY_OK"]{
+        for marker in ["TAR_STAGE_OK","TAR_DIFF_REJECT","TAR_ESCAPE_REJECT","TAR_RETRY_OK","OCI_PUBLISHED_OK","OCI_REPLACE_DENIED","OCI_HARDLINK_OK","OCI_SYMLINK_OK"]{
             if !output.lines().any(|l|l.trim()==marker){return Err(format!("missing {marker}: {output}"));}
         }
         if !output.contains("TAR verified files=1 directories=1 links=2 whiteouts=1"){
