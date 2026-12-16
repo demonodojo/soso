@@ -82,8 +82,15 @@ Lo que tiene que hacer y cómo se acepta:
     (sólo vacío, sin seguir el enlace final) y `rename_replace_file`
     (ficheros/enlaces, comprobación sticky de ambos padres y un único commit
     CoW). La API previa sin reemplazo se conserva. Pendientes: integración
-    VFS de ambos ABI, rename de directorios, chown, pruebas de corte de
-    corriente y activación de la raíz. No cambia el formato por defecto.
+    VFS de ambos ABI, cambio de UID autorizado y activación de la raíz.
+  - `rename_directory` mueve subárboles y reemplaza directorios vacíos
+    en un commit; rechaza ciclos por ascendencia resuelta (también a través
+    de enlaces). `change_group` admite sólo grupos autenticados del dueño,
+    elimina bits set-ID y no concede privilegios implícitos al UID 0.
+  - Pruebas de host para ambos renames con cortes en cada escritura y flush,
+    incluyendo escrituras parciales; se exige remontar la generación anterior
+    o la nueva completa. Pendientes CI, cortes QEMU y hardware real.
+    No cambia el formato por defecto.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
