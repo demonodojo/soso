@@ -137,6 +137,7 @@ impl Aplicacion<'_> {
     }
 
     fn esperar_salud_instancia(&self, s: &Servicio) -> Result<(), String> {
+        if !self.propio(s, false)? { return Err("dependencia no creada".into()); }
         let nombre = &s.contenedor;
         let h = s.salud.as_ref().ok_or("dependencia sin healthcheck")?;
         let plazo = h
