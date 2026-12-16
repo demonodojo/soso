@@ -18,7 +18,7 @@ fn activo(s: &Servicio<'_, '_>, activos: &[String]) -> bool {
 }
 
 pub(super) fn seleccionar<'a, 'b>(
-    campos: &'a [Campo<'b>], perfiles: &[&str], objetivos: &[&str],
+    campos: &'a [Campo<'b>], perfiles: &[&str], alcance: super::Seleccion<'_>,
 ) -> Result<Vec<&'a Campo<'b>>, String> {
     let mut activos = Vec::new();
     for p in perfiles {
@@ -47,6 +47,14 @@ pub(super) fn seleccionar<'a, 'b>(
         servicios.push(s);
     }
 
+    let objetivos = match alcance {
+        super::Seleccion::ConDependencias(objetivos) => objetivos,
+        super::Seleccion::Solo(nombre) => {
+            let target = servicios.iter().find(|s| s.campo.clave == nombre)
+                .ok_or_else(|| format!("servicio desconocido: {nombre}"))?;
+            return Ok(vec![target.campo]);
+        }
+    };
     let mut elegidos = vec![false; servicios.len()];
     if objetivos.is_empty() {
         for (i, s) in servicios.iter().enumerate() {

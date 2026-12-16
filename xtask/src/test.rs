@@ -4511,7 +4511,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    networks: [interna]
+    networks:
+      interna: {}
     command: [socker-prueba, espera, 300]
     healthcheck:
       test: [CMD, cat, /listo]
@@ -4653,7 +4654,8 @@ socker-prueba compose-stale-state
 echo RECOVER_BEFORE
 socker compose -f recover.yml ps
 echo RECOVER_END
-socker compose -f recover.yml recover
+socker compose --boot-sha256 0000000000000000000000000000000000000000000000000000000000000000 -f recover.yml recover || echo RECOVERY_HASH_REJECTED
+socker compose --boot-sha256 8ba14db84792b2ec61cda1b3b9469c490aaff443b23438f01dbc87becae029be -f recover.yml recover && echo RECOVERY_HASH_OK
 echo RECOVER_FIRST
 socker compose -f recover.yml ps
 echo RECOVER_END
@@ -4669,7 +4671,7 @@ exit
 "#,
         Duration::from_secs(180),
     )?;
-    for marker in ["COMPOSE_STALE_STATE_OK", "RECOVERY_WITNESS_ALIVE"] {
+    for marker in ["COMPOSE_STALE_STATE_OK", "RECOVERY_WITNESS_ALIVE", "RECOVERY_HASH_OK", "RECOVERY_HASH_REJECTED"] {
         if !texto.lines().any(|l| l.trim() == marker) {
             return Err(format!("boot recovery missing {marker}: {texto:?}"));
         }
@@ -4812,7 +4814,11 @@ fn ssh_socker_tar_stage(key: &Path, ssh_port: u16) -> Result<(), String> {
     fs::create_dir(&temp).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut cases=Vec::new();
-        for (i,data) in [good,bad].into_iter().enumerate(){
+        let config = serde_json::json!({
+            "architecture":"amd64", "os":"linux", "config":{"Cmd":["/bin/app"]},
+            "rootfs":{"type":"layers","diff_ids":[format!("sha256:{:x}", Sha256::digest(&good))]}
+        }).to_string().into_bytes();
+        for (i,data) in [good,bad,config].into_iter().enumerate(){
             let hex=format!("{:x}",Sha256::digest(&data));
             let path=format!("/var/imagenes/.blob-cache/sha256/{hex}");
             let local=temp.join(format!("layer-{i}"));
@@ -4829,11 +4835,24 @@ fn ssh_socker_tar_stage(key: &Path, ssh_port: u16) -> Result<(), String> {
         }
         let (good,gpath,gs)=&cases[0];
         let (bad,bpath,bs)=&cases[1];
+        let (cfg,cpath,cs)=&cases[2];
+        let manifest = serde_json::json!({
+            "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
+            "config":{"mediaType":"application/vnd.oci.image.config.v1+json",
+                "size":cs,"digest":format!("sha256:{cfg}")},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar",
+                "size":gs,"digest":format!("sha256:{good}")}]
+        });
+        let local = temp.join("manifest.json");
+        fs::write(&local, manifest.to_string()).map_err(|e|e.to_string())?;
+        let mut scp = Command::new("scp");
+        scp.args(opciones_ssh_host(key,ssh_port)).arg(&local).arg("soso@localhost:/tmp/tar-manifest.json");
+        cliente_ssh(scp, "scp OCI manifest", Duration::from_secs(60))?;
         let wrong="0".repeat(64);
         let output=ssh_guion(key,ssh_port,&format!(
-            "socker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_STAGE_OK\nsocker image check-layer sha256:{good} {gs} sha256:{wrong} tar || echo TAR_DIFF_REJECT\nsocker image check-layer sha256:{bad} {bs} sha256:{bad} tar || echo TAR_ESCAPE_REJECT\nsocker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_RETRY_OK\nrm -r {gpath}\nrm -r {bpath}\nexit\n"),
+            "socker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_STAGE_OK\nsocker image check-layer sha256:{good} {gs} sha256:{wrong} tar || echo TAR_DIFF_REJECT\nsocker image check-layer sha256:{bad} {bs} sha256:{bad} tar || echo TAR_ESCAPE_REJECT\nsocker image check-layer sha256:{good} {gs} sha256:{good} tar && echo TAR_RETRY_OK\nsocker image install-cached tarstage12 /tmp/tar-manifest.json && echo OCI_PUBLISHED_OK\nsocker image install-cached tarstage12 /tmp/tar-manifest.json || echo OCI_REPLACE_DENIED\ndiff /var/imagenes/tarstage12/rootfs/bin/app /var/imagenes/tarstage12/rootfs/bin/copy && echo OCI_HARDLINK_OK\ndiff /var/imagenes/tarstage12/rootfs/bin/app /var/imagenes/tarstage12/rootfs/bin/sh && echo OCI_SYMLINK_OK\nrm -r /var/imagenes/tarstage12\nrm /tmp/tar-manifest.json\nrm -r {cpath}\nrm -r {gpath}\nrm -r {bpath}\nexit\n"),
             Duration::from_secs(120))?;
-        for marker in ["TAR_STAGE_OK","TAR_DIFF_REJECT","TAR_ESCAPE_REJECT","TAR_RETRY_OK"]{
+        for marker in ["TAR_STAGE_OK","TAR_DIFF_REJECT","TAR_ESCAPE_REJECT","TAR_RETRY_OK","OCI_PUBLISHED_OK","OCI_REPLACE_DENIED","OCI_HARDLINK_OK","OCI_SYMLINK_OK"]{
             if !output.lines().any(|l|l.trim()==marker){return Err(format!("missing {marker}: {output}"));}
         }
         if !output.contains("TAR verified files=1 directories=1 links=2 whiteouts=1"){
@@ -4954,6 +4973,16 @@ socker compose -f ../compose.yaml -f ../override.yml up
 socker-prueba espera 1
 socker compose -f ../compose.yaml -f ../override.yml logs app
 socker compose -f ../compose.yaml -f ../override.yml down
+echo 'name: build12' > ../build-base.yml
+echo 'services:' >> ../build-base.yml
+echo '  app:' >> ../build-base.yml
+echo '    build: ./app' >> ../build-base.yml
+echo 'services:' > ../build-dev.yml
+echo '  app:' >> ../build-dev.yml
+echo '    build:' >> ../build-dev.yml
+echo '      dockerfile: Dockerfile.dev' >> ../build-dev.yml
+socker compose -f ../build-base.yml -f ../build-dev.yml config -q && echo BUILD_MAP_OK
+socker compose -f ../build-dev.yml -f ../build-base.yml config -q && echo BUILD_CONTEXT_OK
 echo 'name: env12' > ../env-compose.yml
 echo 'x-common: &common' >> ../env-compose.yml
 echo '  image: minima' >> ../env-compose.yml
@@ -5020,6 +5049,9 @@ socker compose -f ../profiles.yml rm debug
 socker compose -f ../profiles.yml ps debug
 socker compose -f ../profiles.yml --profile=debug down
 socker compose -f ../profiles.yml --profile '*' config
+echo COMPOSE_PROFILES_BEGIN
+socker compose -f ../profiles.yml config --profiles
+echo COMPOSE_PROFILES_END
 echo COMPOSE_SERVICES_BEGIN
 socker compose -f ../profiles.yml --profile '*' config --services
 echo COMPOSE_SERVICES_END
@@ -5029,6 +5061,78 @@ socker compose -f ../profiles.yml start
 socker-prueba espera 1
 socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
+mkdir /var/socker-bind
+mkdir /var/socker-bind/exports12
+mkdir /var/socker-projects
+mkdir /var/socker-projects/exports12
+echo safe > /var/socker-bind/exports12/marker
+echo safe > /var/socker-projects/exports12/token
+echo safe > /var/socker-projects/exports12/settings
+echo 'name: exports12' > /var/socker-projects/exports12/compose.yaml
+echo 'services:' >> /var/socker-projects/exports12/compose.yaml
+echo '  app:' >> /var/socker-projects/exports12/compose.yaml
+echo '    image: minima' >> /var/socker-projects/exports12/compose.yaml
+echo '    volumes: [/var/socker-bind/exports12:/data:ro]' >> /var/socker-projects/exports12/compose.yaml
+echo '    secrets: [token]' >> /var/socker-projects/exports12/compose.yaml
+echo '    configs: [settings]' >> /var/socker-projects/exports12/compose.yaml
+echo '    command: [socker-prueba, espera, 60]' >> /var/socker-projects/exports12/compose.yaml
+echo 'secrets:' >> /var/socker-projects/exports12/compose.yaml
+echo '  token:' >> /var/socker-projects/exports12/compose.yaml
+echo '    file: ./token' >> /var/socker-projects/exports12/compose.yaml
+echo 'configs:' >> /var/socker-projects/exports12/compose.yaml
+echo '  settings:' >> /var/socker-projects/exports12/compose.yaml
+echo '    file: ./settings' >> /var/socker-projects/exports12/compose.yaml
+socker compose -f /var/socker-projects/exports12/compose.yaml up -d
+socker compose -f /var/socker-projects/exports12/compose.yaml exec app socker-prueba compose-exports
+rm /var/socker-projects/exports12/token || echo COMPOSE_TOKEN_PINNED
+socker compose -f /var/socker-projects/exports12/compose.yaml down
+rm /var/socker-projects/exports12/token && echo COMPOSE_TOKEN_RELEASED
+rm -r /var/socker-projects/exports12
+rm -r /var/socker-bind/exports12
+echo 'services:' > ../entry.yml
+echo '  task:' >> ../entry.yml
+echo '    image: minima' >> ../entry.yml
+echo '    entrypoint: [echo, old]' >> ../entry.yml
+echo '    command: [ENTRYPOINT_REPLACED_OK]' >> ../entry.yml
+echo 'services:' > ../entry-extra.yml
+echo '  task:' >> ../entry-extra.yml
+echo '    entrypoint: [echo]' >> ../entry-extra.yml
+socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm task
+socker compose -p entry12 -f ../entry.yml run --name entry-once task
+socker start entry-once || echo RUN_START_REJECT
+socker rm entry-once && echo RUN_RETAINED_OK
+echo '    depends_on: [database]' >> ../entry-extra.yml
+echo '  database:' >> ../entry-extra.yml
+echo '    image: minima' >> ../entry-extra.yml
+echo '    env_file: missing-db12.env' >> ../entry-extra.yml
+socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm task || echo RUN_REQUIRED_ENV_REJECT
+socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm --no-deps task && echo RUN_SKIP_ENV_OK
+echo 'name: wait12' > ../wait.yml
+echo 'services:' >> ../wait.yml
+echo '  job:' >> ../wait.yml
+echo '    image: minima' >> ../wait.yml
+echo '    command: [socker-prueba, espera, 1]' >> ../wait.yml
+echo '  after:' >> ../wait.yml
+echo '    image: minima' >> ../wait.yml
+echo '    command: [socker-prueba, espera, 1]' >> ../wait.yml
+echo '    depends_on:' >> ../wait.yml
+echo '      job:' >> ../wait.yml
+echo '        condition: service_completed_successfully' >> ../wait.yml
+echo 'services:' > ../wait-short.yml
+echo '  after:' >> ../wait-short.yml
+echo '    depends_on: [job]' >> ../wait-short.yml
+socker compose -f ../wait.yml -f ../wait-short.yml config -q && echo WAIT_SHORT_OK
+socker compose -f ../wait-short.yml -f ../wait.yml config -q && echo WAIT_LONG_OK
+socker compose -f ../wait.yml wait job || echo WAIT_ABSENT_OK
+socker compose -f ../wait.yml up -d --scale job=2
+socker compose -f ../wait.yml wait job && echo WAIT_REPLICAS_OK
+socker compose -f ../wait.yml wait job && echo WAIT_REPEAT_OK
+socker compose -f ../wait.yml wait after && echo AFTER_JOB_OK
+socker compose -f ../wait.yml down
+socker compose -f ../wait.yml run --rm after echo RUN_AFTER_JOB_OK
+socker compose -f ../wait.yml wait job && echo RUN_DEP_WAIT_OK
+socker compose -f ../wait.yml wait after || echo RUN_NO_ADOPTION_OK
+socker compose -f ../wait.yml down
 echo 'name: scale12' > ../scale.yml
 echo 'services:' >> ../scale.yml
 echo '  worker:' >> ../scale.yml
@@ -5036,9 +5140,18 @@ echo '    image: minima' >> ../scale.yml
 echo '    command: [socker-prueba, espera, 60]' >> ../scale.yml
 echo '    deploy:' >> ../scale.yml
 echo '      replicas: 2' >> ../scale.yml
+socker compose -f ../scale.yml pull --policy missing worker && echo PULL_LOCAL_OK
+socker compose -f ../scale.yml pull --policy always worker || echo PULL_POLICY_REJECTED
 socker compose -f ../scale.yml create
 socker compose -f ../scale.yml start
+socker compose -f ../scale.yml up --wait --wait-timeout 5 && echo SCALE_WAIT_READY
+socker compose -f ../scale.yml up --wait-timeout 0 || echo SCALE_WAIT_REJECT
 socker compose -f ../scale.yml ps worker
+socker compose -f ../scale.yml logs --index=2 --no-log-prefix worker && echo LOG_REPLICA_OK
+socker compose -f ../scale.yml logs --index 3 worker || echo LOG_MISSING_OK
+socker compose -f ../scale.yml logs --tail=0 --index 2 worker && echo LOG_TAIL_ZERO_OK
+socker compose -f ../scale.yml logs -n 1 worker && echo LOG_TAIL_OK
+socker compose -f ../scale.yml logs --tail -1 worker || echo LOG_TAIL_REJECT
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba identidad && echo SCALE_EXEC_OK
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba resuelve-replicas worker scale12-worker scale12-worker-2
 socker-prueba resuelve worker || echo SCALE_DNS_HOST_REJECTED
@@ -5059,6 +5172,22 @@ socker ps -a -q
 echo SCALE_ZERO_END
 socker compose -f ../scale.yml down
 socker rm scale12-worker-3
+echo 'name: targeted12' > ../targeted.yml
+echo 'services:' >> ../targeted.yml
+echo '  worker:' >> ../targeted.yml
+echo '    image: minima' >> ../targeted.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../targeted.yml
+echo '  client:' >> ../targeted.yml
+echo '    image: minima' >> ../targeted.yml
+echo '    depends_on: [worker]' >> ../targeted.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../targeted.yml
+socker compose -f ../targeted.yml up -d --scale worker=2 worker
+socker compose -f ../targeted.yml create client && echo TARGETED_CREATE_OK
+socker compose -f ../targeted.yml up -d client && echo TARGETED_UP_OK
+socker compose -f ../targeted.yml exec --index 2 worker socker-prueba identidad && echo TARGETED_DEP_PRESERVED
+socker compose -f ../targeted.yml up -d --scale worker=1 client && echo TARGETED_SCALE_OK
+socker compose -f ../targeted.yml exec --index 2 worker socker-prueba identidad || echo TARGETED_DEP_REDUCED
+socker compose -f ../targeted.yml down
 echo 'name: lifecycle12' > ../lifecycle.yml
 echo 'services:' >> ../lifecycle.yml
 echo '  app:' >> ../lifecycle.yml
@@ -5126,7 +5255,39 @@ exit
         "ENV PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST",
         "PROJECT_ENV_MISSING",
         "worker  scale12-worker-2  en marcha",
+        "COMPOSE_EXPORTS_OK",
+        "COMPOSE_TOKEN_PINNED",
+        "COMPOSE_TOKEN_RELEASED",
+        "BUILD_MAP_OK",
+        "BUILD_CONTEXT_OK",
+        "WAIT_SHORT_OK",
+        "WAIT_LONG_OK",
+        "WAIT_ABSENT_OK",
+        "WAIT_REPLICAS_OK",
+        "WAIT_REPEAT_OK",
+        "AFTER_JOB_OK",
+        "RUN_AFTER_JOB_OK",
+        "RUN_DEP_WAIT_OK",
+        "RUN_START_REJECT",
+        "RUN_RETAINED_OK",
+        "RUN_REQUIRED_ENV_REJECT",
+        "RUN_SKIP_ENV_OK",
+        "RUN_NO_ADOPTION_OK",
+        "PULL_LOCAL_OK",
+        "PULL_POLICY_REJECTED",
+        "SCALE_WAIT_READY",
+        "SCALE_WAIT_REJECT",
+        "LOG_REPLICA_OK",
+        "LOG_MISSING_OK",
+        "LOG_TAIL_ZERO_OK",
+        "LOG_TAIL_OK",
+        "LOG_TAIL_REJECT",
         "SCALE_EXEC_OK",
+        "TARGETED_CREATE_OK",
+        "TARGETED_UP_OK",
+        "TARGETED_DEP_PRESERVED",
+        "TARGETED_SCALE_OK",
+        "TARGETED_DEP_REDUCED",
         "SCALE_DNS_OK",
         "SCALE_DNS_HOST_REJECTED",
         "SCALE_PEER_REJECTED",
@@ -5168,13 +5329,18 @@ exit
             return Err(format!("Compose scale ownership/reconciliation {inicio}: {texto:?}"));
         }
     }
+    let perfiles = texto.lines().skip_while(|l| l.trim() != "COMPOSE_PROFILES_BEGIN")
+        .skip(1).take_while(|l| l.trim() != "COMPOSE_PROFILES_END")
+        .filter(|l| l.trim() == "debug").count();
+    if perfiles != 1 { return Err(format!("Compose config --profiles: {texto:?}")); }
     let servicios: Vec<_> = texto.lines().skip_while(|l| l.trim() != "COMPOSE_SERVICES_BEGIN")
         .skip(1).take_while(|l| l.trim() != "COMPOSE_SERVICES_END")
         .map(str::trim).filter(|l| ["base", "debug", "other"].contains(l)).collect();
     if servicios != ["base", "debug", "other"] {
         return Err(format!("Compose config --services: {texto:?}"));
     }
-    if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
+    if !texto.lines().any(|l| l.trim() == "ENTRYPOINT_REPLACED_OK")
+        || !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
         || !texto.lines().any(|l| l.trim() == "persistente11")
         || !texto.lines().any(|l| l.trim() == "COMPOSE_OVERLAY_OK")
         || !texto.lines().any(|l| l.trim() == "ENV MODE=COMPOSE_ENV_OK")

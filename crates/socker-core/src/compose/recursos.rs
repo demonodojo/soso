@@ -1,6 +1,5 @@
 //! File-backed Compose secrets/configs admission plan.
-//! No file contents are read or returned here. Mounting is deliberately
-//! disabled until kernel-enforced read-only grants and lifetime are available.
+//! Only descriptors cross this boundary. The guest never reads the payload.
 use super::yaml::{self, Campo, Elemento};
 use alloc::{format, string::String, vec::Vec};
 
@@ -42,7 +41,7 @@ fn archivo(ruta: &str) -> bool {
     componentes(ruta)
 }
 
-fn destino(tipo: Tipo, origen: &str, objetivo: Option<&str>) -> Result<String, String> {
+pub(super) fn destino(tipo: Tipo, origen: &str, objetivo: Option<&str>) -> Result<String, String> {
     let predeterminado = match tipo {
         Tipo::Secreto => format!("/run/secrets/{origen}"),
         Tipo::Config => format!("/{origen}"),
@@ -127,9 +126,13 @@ pub fn planificar(texto: &str, dotenv: &str, entorno: &str) -> Result<Plan, Stri
     let expandido = yaml::expandir_anclas(texto)?;
     let lineas = yaml::lineas(&expandido, &vars)?;
     let campos = yaml::mapa(&lineas)?;
+    desde_campos(&campos)
+}
+
+pub(super) fn desde_campos(campos: &[Campo<'_>]) -> Result<Plan, String> {
     let mut plan = Plan { recursos: Vec::new(), grants: Vec::new() };
     let mut servicios = None;
-    for c in &campos {
+    for c in campos {
         match c.clave {
             "secrets" => declarar(c, Tipo::Secreto, &mut plan)?,
             "configs" => declarar(c, Tipo::Config, &mut plan)?,
@@ -141,11 +144,12 @@ pub fn planificar(texto: &str, dotenv: &str, entorno: &str) -> Result<Plan, Stri
         crate::nombre_valido(servicio.clave)?;
         let campos = servicio.mapa()?;
         let mut montajes = Vec::new();
+        if !campos.iter().any(|c| matches!(c.clave, "secrets" | "configs")) { continue; }
         for c in &campos {
             if c.clave == "volumes" {
                 for entrada in c.lista_mixta()? {
                     let s = super::entrada_volumen(entrada)?;
-                    let (spec, _) = crate::modo_volumen(&s)?;
+                    let (spec, _) = super::montaje(&s)?;
                     let (_, d) = spec.split_once(':').ok_or("volumen no válido")?;
                     if !d.starts_with('/') || !componentes(&d[1..]) {
                         return Err("destino de volumen no válido".into());

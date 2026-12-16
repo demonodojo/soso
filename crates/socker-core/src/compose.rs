@@ -11,6 +11,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use yaml::{Campo, Elemento};
 
 pub struct Proyecto {
+    pub perfiles: Vec<String>,
     pub nombre: String,
     /// Orden de arranque. La parada recorre la lista al revés.
     pub servicios: Vec<Servicio>,
@@ -128,7 +129,33 @@ pub struct Servicio {
     pub replicas: Option<u32>,
     /// Runtime instance index; templates and the historical first replica use 1.
     pub replica: u32,
+    pub esperar_exito: Vec<String>,
+    pub binds: Vec<crate::bind::Bind>,
+    pub archivos_ro: Vec<(String, String)>,
+    pub entrypoint: Option<Vec<String>>,
     pub nombre_explicito: bool,
+}
+
+/// Both forms attach by name. Never discard network-specific settings.
+fn redes_servicio(c: &Campo) -> Result<Vec<String>, String> {
+    let nombres = if c.es_lista() {
+        c.lista()?
+    } else {
+        let mut nombres = Vec::new();
+        for red in c.mapa()? {
+            if !red.mapa()?.is_empty() {
+                return Err(format!("opciones de red no soportadas en {}", red.clave));
+            }
+            nombres.push(String::from(red.clave));
+        }
+        nombres
+    };
+    if nombres.is_empty() { return Err("networks vacío".into()); }
+    for (i, nombre) in nombres.iter().enumerate() {
+        nombre_valido(nombre)?;
+        if nombres[..i].contains(nombre) { return Err(format!("red repetida «{nombre}»")); }
+    }
+    Ok(nombres)
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -282,6 +309,14 @@ fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>, Option<u32>), 
 }
 
 /// Normalize the supported long syntax to the same validated short syntax.
+fn montaje(s: &str) -> Result<(&str, bool), String> {
+    if !s.starts_with('/') { return crate::modo_volumen(s); }
+    let spec = s.strip_suffix(":ro").ok_or("bind requiere :ro")?;
+    let (src, dst) = spec.split_once(':').ok_or("bind sin destino")?;
+    crate::bind::Bind::validar(src, dst, true)?;
+    Ok((spec, true))
+}
+
 fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
     let Elemento::Mapa(campos) = entrada else {
         return match entrada { Elemento::Texto(s) => Ok(s), _ => unreachable!() };
@@ -297,12 +332,13 @@ fn entrada_volumen(entrada: Elemento) -> Result<String, String> {
             _ => return Err(format!("volumes: opción no soportada «{clave}»")),
         }
     }
-    if tipo.as_deref() != Some("volume") {
-        return Err("volumes: sólo se admite type: volume".into());
-    }
     let origen = origen.ok_or("volumes: falta source")?;
-    nombre_valido(&origen)?;
     let destino = destino.ok_or("volumes: falta target")?;
+    match tipo.as_deref() {
+        Some("volume") => nombre_valido(&origen)?,
+        Some("bind") if ro => { crate::bind::Bind::validar(&origen, &destino, true)?; }
+        _ => return Err("volumes requiere volume o bind de solo lectura".into()),
+    }
     // A long-form target is a path, not a short-form access-mode suffix.
     if destino.contains([':', '|']) {
         return Err("volumes: target no válido".into());
@@ -377,6 +413,7 @@ fn servicio(
         cwd: String::new(),
         depende: Vec::new(),
         esperar_salud: Vec::new(),
+        esperar_exito: Vec::new(),
         reiniciar: false,
         salud: None,
         redes: Vec::new(),
@@ -392,6 +429,9 @@ fn servicio(
         entorno_unset: Vec::new(),
         replicas: None,
         replica: 1,
+        binds: Vec::new(),
+        archivos_ro: Vec::new(),
+        entrypoint: None,
         nombre_explicito: false,
     };
     let mut memoria_definida = false;
@@ -409,6 +449,17 @@ fn servicio(
                 crate::image_ref::ImageRef::parse(&s.imagen)?;
             }
             "build" => s.build = Some(build(&campo)?),
+            "entrypoint" if campo.hijos.is_empty() && matches!(campo.valor, "" | "null" | "~" | "Null" | "NULL") => (),
+            "entrypoint" => {
+                let args = if campo.es_lista() { campo.lista()? } else {
+                    let prog = campo.texto()?;
+                    if prog.contains(char::is_whitespace) { return Err("usa una lista para entrypoint con argumentos".into()); }
+                    if prog.is_empty() { Vec::new() } else { vec![prog] }
+                };
+                if args.first().is_some_and(String::is_empty) { return Err("entrypoint sin programa".into()); }
+                s.entrypoint = Some(args);
+            }
+            "command" if campo.hijos.is_empty() && matches!(campo.valor, "" | "null" | "~" | "Null" | "NULL") => (),
             "command" => {
                 s.comando = if campo.es_lista() {
                     campo.lista()?
@@ -420,7 +471,7 @@ fn servicio(
                 }
             }
             // Selection is performed before service materialization.
-            "profiles" => (),
+            "profiles" | "secrets" | "configs" => (),
             "environment" => (s.entorno, s.entorno_unset) = entorno(&campo, variables)?,
             "env_file" => {
                 let elementos = if campo.es_lista() {
@@ -449,6 +500,7 @@ fn servicio(
                         return Err("depends_on requiere condition".into());
                     }
                     match condiciones[0].texto()?.as_str() {
+                        "service_completed_successfully" => s.esperar_exito.push(dep.clave.into()),
                         "service_started" => (),
                         "service_healthy" => s.esperar_salud.push(dep.clave.into()),
                         _ => return Err("condition desconocida".into()),
@@ -457,26 +509,22 @@ fn servicio(
                 }
             }
             "networks" => {
-                let lista = campo.lista()?;
-                if lista.is_empty() {
-                    return Err("networks vacío".into());
-                }
-                for n in lista {
+                for n in redes_servicio(&campo)? {
                     if n != "default" && !redes.contains(&n.as_str()) {
                         return Err(format!("red sin declarar «{n}»"));
                     }
-                    let red = format!("{proyecto}:{n}");
-                    if s.redes.contains(&red) {
-                        return Err(format!("red repetida «{n}»"));
-                    }
-                    s.redes.push(red);
+                    s.redes.push(format!("{proyecto}:{n}"));
                 }
             }
             "volumes" => {
                 for entrada in campo.lista_mixta()? {
                     let entrada = entrada_volumen(entrada)?;
-                    let (spec, ro) = crate::modo_volumen(&entrada)?;
+                    let (spec, ro) = montaje(&entrada)?;
                     let (clave, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
+                    if clave.starts_with('/') {
+                        s.binds.push(crate::bind::Bind::validar(clave, ruta, ro)?);
+                        continue;
+                    }
                     let vol = volumenes
                         .iter()
                         .find(|v| v.clave == clave)
@@ -593,6 +641,10 @@ fn servicio(
     if s.cpu_pct > 100 {
         return Err("cpu_pct fuera de 0-100".into());
     }
+    if s.entrypoint.as_ref().is_some_and(Vec::is_empty) && s.comando.is_empty() {
+        return Err("entrypoint vacío requiere command explícito".into());
+    }
+    crate::bind::validar_conjunto(&s.binds, &s.volumenes)?;
     Ok(s)
 }
 
@@ -624,6 +676,13 @@ fn ordenar(mut pendientes: Vec<Servicio>) -> Result<Vec<Servicio>, String> {
             }
         }
         for dep in &s.depende {
+            // The project lock serializes startup and supervisor retries.
+            // A completion barrier may only wait for a one-shot job.
+            if s.esperar_exito.contains(dep)
+                && pendientes.iter().any(|otro| otro.nombre == *dep && otro.reiniciar)
+            {
+                return Err(format!("«{dep}» requiere restart: no para esperar su salida"));
+            }
             if s.esperar_salud.contains(dep)
                 && !pendientes
                     .iter()
@@ -703,16 +762,37 @@ pub fn parsear_archivos_seleccionados(
     entorno: &str,
     perfiles: &[&str],
     objetivos: &[&str],
+    leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Proyecto, String> {
+    parsear_seleccion(textos, directorio, proyecto, dotenv, entorno, perfiles,
+        Seleccion::ConDependencias(objetivos), leer_env)
+}
+
+#[derive(Clone, Copy)]
+pub enum Seleccion<'a> {
+    ConDependencias(&'a [&'a str]),
+    Solo(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parsear_seleccion(
+    textos: &[&str],
+    directorio: &str,
+    proyecto: Option<&str>,
+    dotenv: &str,
+    entorno: &str,
+    perfiles: &[&str],
+    seleccion: Seleccion<'_>,
     mut leer_env: impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     match textos {
         [] => Err("falta un archivo Compose".into()),
-        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, perfiles, objetivos, &mut leer_env),
+        [texto] => parsear_impl(texto, directorio, proyecto, dotenv, entorno, perfiles, seleccion, &mut leer_env),
         _ => {
             let unido = overlay::combinar(textos, dotenv, entorno)?;
             // Overlay values are already quoted, but env_file values still
             // need the original project interpolation variables.
-            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, perfiles, objetivos, &mut leer_env)
+            parsear_impl(&unido, directorio, proyecto, dotenv, entorno, perfiles, seleccion, &mut leer_env)
         }
     }
 }
@@ -729,7 +809,7 @@ pub fn parsear_con_entorno(
     dotenv: &str,
     entorno: &str,
 ) -> Result<Proyecto, String> {
-    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &[], &[], &mut |_| {
+    parsear_impl(texto, directorio, proyecto, dotenv, entorno, &[], Seleccion::ConDependencias(&[]), &mut |_| {
         Err("env_file requiere un lector de archivos".into())
     })
 }
@@ -742,7 +822,7 @@ fn parsear_impl(
     dotenv: &str,
     entorno: &str,
     perfiles: &[&str],
-    objetivos: &[&str],
+    alcance: Seleccion<'_>,
     leer_env: &mut impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<Proyecto, String> {
     let variables = yaml::variables(dotenv, entorno)?;
@@ -767,6 +847,7 @@ fn parsear_impl(
                 }
             }
             "volumes" => declaraciones = c.mapa()?,
+            "secrets" | "configs" => (),
             "version" => {
                 c.texto()?;
             }
@@ -819,12 +900,27 @@ fn parsear_impl(
     if servicios.is_empty() {
         return Err("services está vacío".into());
     }
-    let seleccion = perfiles::seleccionar(&servicios, perfiles, objetivos)?;
-    let parcial = seleccion.len() != servicios.len();
+    let plan = recursos::desde_campos(&campos)?;
+    let solo = matches!(alcance, Seleccion::Solo(_));
+    let seleccion = perfiles::seleccionar(&servicios, perfiles, alcance)?;
+    let parcial = solo || seleccion.len() != servicios.len();
     let mut lista = Vec::new();
     for c in seleccion {
-        let s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
+        let mut s = servicio(&c, &nombre, &volumenes, &redes, &variables, leer_env)
             .map_err(|e| format!("servicio «{}»: {e}", c.clave))?;
+        // This one-off has no startup barriers. Its omitted dependencies
+        // must never reach service materialization or the env_file reader.
+        if solo {
+            s.depende.clear();
+            s.esperar_salud.clear();
+            s.esperar_exito.clear();
+        }
+        for g in plan.grants.iter().filter(|g| g.servicio == s.nombre) {
+            if g.modo != 0o444 { return Err("el sistema clásico sólo admite mode 0444".into()); }
+            let r = plan.recursos.iter().find(|r| r.tipo == g.tipo && r.nombre == g.recurso)
+                .ok_or("recurso no declarado")?;
+            s.archivos_ro.push((r.archivo.trim_start_matches("./").into(), g.destino.clone()));
+        }
         lista.push(s);
     }
     if lista.is_empty() {
@@ -835,16 +931,64 @@ fn parsear_impl(
     if parcial {
         volumenes.retain(|v| lista.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
     }
+    let mut declarados = Vec::new();
+    for campo in &servicios {
+        for c in campo.mapa()? {
+            if c.clave == "profiles" { declarados.extend(c.lista()?); }
+        }
+    }
+    declarados.sort();
+    declarados.dedup();
     Ok(Proyecto {
+        perfiles: declarados,
         nombre,
         servicios: ordenar(lista)?,
         volumenes,
     })
 }
 
+/// Locate the last N lines without loading the complete stream. Ignore a
+/// terminating newline only at the actual end, never at a block boundary.
+pub fn inicio_log<E>(fin: i64, mut lineas: usize, mut leer: impl FnMut(i64, &mut [u8]) -> Result<(), E>) -> Result<i64, E> {
+    if lineas == 0 { return Ok(fin); }
+    let mut bloque = [0u8; 4096];
+    let mut pos = fin;
+    while pos > 0 {
+        let n = pos.min(bloque.len() as i64) as usize;
+        pos -= n as i64;
+        leer(pos, &mut bloque[..n])?;
+        for i in (0..n).rev() {
+            if bloque[i] == b'\n' && pos + (i as i64) < fin - 1 {
+                lineas -= 1;
+                if lineas == 0 { return Ok(pos + i as i64 + 1); }
+            }
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cola_de_log_por_bloques() {
+        let cola = |datos: &[u8], n| inicio_log(datos.len() as i64, n, |pos, buf| {
+            let i = pos as usize;
+            buf.copy_from_slice(&datos[i..i + buf.len()]);
+            Ok::<(), ()>(())
+        }).unwrap();
+        assert_eq!(cola(b"", 2), 0);
+        assert_eq!(cola(b"a\nb", 0), 3);
+        assert_eq!(cola(b"a\nb", 1), 2);
+        assert_eq!(cola(b"a\nb\n", 1), 2);
+        assert_eq!(cola(b"a\n\n", 1), 2);
+        assert_eq!(cola(b"a\nb\n", 3), 0);
+        let mut largo = alloc::vec![b'x'; 4098];
+        largo[1] = b'\n';
+        assert_eq!(cola(&largo, 1), 2);
+        assert!(inicio_log(1, 1, |_, _| Err(())).is_err());
+    }
 
     #[test]
     fn env_file_orden_precedencia_y_aislamiento() {

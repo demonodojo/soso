@@ -111,6 +111,7 @@ pub struct Montaje {
     pub destino: String,
     pub origen: String,
     pub solo_lectura: bool,
+    pub(crate) _export: Option<alloc::sync::Arc<crate::vfs::Export>>,
 }
 
 impl Montaje {

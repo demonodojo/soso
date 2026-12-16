@@ -31,14 +31,16 @@ fn texto(s: String) -> Result<String, String> {
     Ok(s)
 }
 
-fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool) -> Result<Vec<(String, Nodo)>, String> {
+fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool, servicios: bool) -> Result<Vec<(String, Nodo)>, String> {
     if nivel > 32 {
         return Err("overlay Compose demasiado profundo".into());
     }
     let mut salida = Vec::new();
     for campo in campos {
         clave(campo.clave)?;
-        let nodo = if campo.es_lista() {
+        let nodo = if servicios && nivel == 2 && campo.clave == "networks" {
+            Nodo::Lista(super::redes_servicio(&campo)?.into_iter().map(ElementoPropio::Texto).collect())
+        } else if campo.es_lista() {
             let mut elementos = Vec::new();
             for elemento in campo.lista_mixta()? {
                 elementos.push(match elemento {
@@ -55,11 +57,12 @@ fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool) -> Result<Ve
             }
             Nodo::Lista(elementos)
         } else if !campo.hijos.is_empty() || campo.valor == "{}" {
-            Nodo::Mapa(mapa(campo.mapa()?, nivel + 1, nivel == 2 && campo.clave == "environment")?)
+            Nodo::Mapa(mapa(campo.mapa()?, nivel + 1, nivel == 2 && campo.clave == "environment",
+                servicios || (nivel == 0 && campo.clave == "services"))?)
         } else if matches!(campo.valor, "" | "null" | "Null" | "NULL" | "~") {
             // Empty resource declarations are valid maps in the supported subset.
             // Other null semantics are not implemented.
-            if en_environment {
+            if en_environment || (nivel == 2 && matches!(campo.clave, "entrypoint" | "command")) {
                 Nodo::Nulo
             } else if nivel == 1 {
                 Nodo::Mapa(Vec::new())
@@ -103,7 +106,18 @@ fn clave_recurso(elemento: &ElementoPropio, campo: &str) -> Result<String, Strin
         ElementoPropio::Texto(s) => Elemento::Texto(s.clone()),
         ElementoPropio::Mapa(m) => Elemento::Mapa(m.clone()),
     };
-    if campo == "ports" {
+    if matches!(campo, "secrets" | "configs") {
+        use super::recursos::{Tipo, destino};
+        let tipo = if campo == "secrets" { Tipo::Secreto } else { Tipo::Config };
+        let (source, target) = match &elemento {
+            Elemento::Texto(s) => (s.as_str(), None),
+            Elemento::Mapa(m) => {
+                let get = |key: &str| m.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+                (get("source").ok_or("grant sin source")?, get("target"))
+            }
+        };
+        destino(tipo, source, target)
+    } else if campo == "ports" {
         let s = super::entrada_puerto(elemento)?;
         let (par, proto) = if let Some(p) = s.strip_suffix("/udp") {
             (p, "udp")
@@ -114,10 +128,10 @@ fn clave_recurso(elemento: &ElementoPropio, campo: &str) -> Result<String, Strin
         Ok(format!("{host}:{cont}/{proto}"))
     } else {
         let s = super::entrada_volumen(elemento)?;
-        let (spec, _) = crate::modo_volumen(&s)?;
+        let (spec, _) = super::montaje(&s)?;
         let (_, ruta) = spec.split_once(':').ok_or("volumes requiere NOMBRE:/ruta")?;
         // Validate every mount, even one replaced by an overlay.
-        crate::agregar_volumen(&mut Vec::new(), spec)?;
+        if !spec.starts_with('/') { crate::agregar_volumen(&mut Vec::new(), spec)?; }
         Ok(ruta.into())
     }
 }
@@ -147,12 +161,47 @@ fn unir_recursos(a: &mut Vec<ElementoPropio>, b: Vec<ElementoPropio>, campo: &st
     Ok(())
 }
 
+// Normalize short dependencies before recursive merge so later files can
+// replace a condition without dropping unrelated dependency edges.
+fn dependencias(n: Nodo) -> Result<Nodo, String> {
+    let lista = match n {
+        Nodo::Lista(lista) => lista,
+        n @ Nodo::Mapa(_) => return Ok(n),
+        _ => return Err("depends_on requiere lista o mapa".into()),
+    };
+    let mut mapa = Vec::new();
+    for elemento in lista {
+        let ElementoPropio::Texto(nombre) = elemento else {
+            return Err("depends_on requiere nombres de servicio".into());
+        };
+        clave(&nombre)?;
+        crate::nombre_valido(&nombre)?;
+        if mapa.iter().any(|(k, _)| k == &nombre) {
+            return Err(format!("dependencia repetida: {nombre}"));
+        }
+        mapa.push((nombre, Nodo::Mapa(alloc::vec![
+            ("condition".into(), Nodo::Escalar("service_started".into())),
+        ])));
+    }
+    Ok(Nodo::Mapa(mapa))
+}
+
 fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> Result<(), String> {
     for (k, nuevo) in b {
         let path = format!("{ruta}/{k}");
         let servicio = ruta.starts_with("/services/") && ruta.matches('/').count() == 2;
         let nuevo = if servicio && k == "environment" {
             ambiente(nuevo)?
+        } else if servicio && k == "build" {
+            match nuevo {
+                Nodo::Escalar(contexto) => Nodo::Mapa(alloc::vec![
+                    ("context".into(), Nodo::Escalar(contexto)),
+                ]),
+                n @ Nodo::Mapa(_) => n,
+                _ => return Err("build requiere contexto o mapa".into()),
+            }
+        } else if servicio && k == "depends_on" {
+            dependencias(nuevo)?
         } else if servicio && k == "env_file" {
             match nuevo {
                 Nodo::Escalar(s) => Nodo::Lista(alloc::vec![ElementoPropio::Texto(s)]),
@@ -176,7 +225,7 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
         // Compose replaces command and healthcheck.test instead of appending.
         let healthcheck = ruta.starts_with("/services/") && ruta.ends_with("/healthcheck")
             && ruta.matches('/').count() == 3;
-        if (servicio && k == "command") || (healthcheck && k == "test") {
+        if (servicio && matches!(k.as_str(), "command" | "entrypoint")) || (healthcheck && k == "test") {
             *viejo = nuevo;
             continue;
         }
@@ -189,10 +238,10 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
             (Nodo::Mapa(a), Nodo::Mapa(b)) => fusionar(a, b, &path)?,
             (Nodo::Escalar(a), Nodo::Escalar(b)) => *a = b,
             (Nodo::Lista(a), Nodo::Lista(b)) if servicio && k == "env_file" => a.extend(b),
-            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes") => {
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes" | "secrets" | "configs") => {
                 unir_recursos(a, b, &k)?;
             }
-            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "depends_on" | "networks" | "profiles") => {
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "networks" | "profiles") => {
                 for elemento in b {
                     if !a.contains(&elemento) {
                         a.push(elemento);
@@ -247,7 +296,7 @@ pub(super) fn combinar(textos: &[&str], dotenv: &str, entorno: &str) -> Result<S
         let parcial = (|| {
             let expandido = yaml::expandir_anclas(documento)?;
             let lineas = yaml::lineas(&expandido, &variables)?;
-            let campos = mapa(yaml::mapa(&lineas)?, 0, false)?;
+            let campos = mapa(yaml::mapa(&lineas)?, 0, false, false)?;
             fusionar(&mut resultado, campos, "")
         })();
         parcial.map_err(|e: String| format!("archivo Compose {}: {e}", i + 1))?;
@@ -271,6 +320,64 @@ mod tests {
         assert_eq!(s.entorno, ["MODE=prod", "KEEP=yes", "TOKEN=x # y, $NO"]);
         assert_eq!(s.comando, ["/bin/sosh", "-c", "echo new"]);
         assert_eq!(s.volumenes[0].0, "demo-datos");
+    }
+
+    #[test]
+    fn dependencias_cortas_y_largas_se_fusionan_por_nombre() {
+        let base = "services:\n  app:\n    image: minima\n    depends_on: [job, db]\n  job:\n    image: minima\n  db:\n    image: minima\n";
+        let larga = "services:\n  app:\n    depends_on:\n      job:\n        condition: service_completed_successfully\n";
+        let corta = "services:\n  app:\n    depends_on: [job]\n";
+        let p = parsear_archivos(&[base, larga], "demo", None, "", "").unwrap();
+        let app = p.servicios.last().unwrap();
+        assert_eq!(app.nombre, "app");
+        assert_eq!(app.depende, ["job", "db"]);
+        assert_eq!(app.esperar_exito, ["job"]);
+        let p = parsear_archivos(&[base, larga, corta], "demo", None, "", "").unwrap();
+        let app = p.servicios.last().unwrap();
+        assert_eq!(app.depende, ["job", "db"]);
+        assert!(app.esperar_exito.is_empty());
+        for lista in ["[job, job]", "[missing]", "[app]"] {
+            let invalida = corta.replace("[job]", lista);
+            assert!(parsear_archivos(&[base, &invalida], "demo", None, "", "").is_err());
+        }
+        let salud = larga.replace("service_completed_successfully", "service_healthy");
+        assert!(parsear_archivos(&[base, &salud], "demo", None, "", "").is_err());
+    }
+
+    #[test]
+    fn build_corto_solo_reemplaza_el_contexto() {
+        let base = "services:\n  app:\n    build: ./app\n";
+        let receta = "services:\n  app:\n    build:\n      dockerfile: Dockerfile.dev\n";
+        let otro = "services:\n  app:\n    build: ./otro\n";
+        for (archivos, contexto) in [
+            ([base, receta], "./app"),
+            ([receta, otro], "./otro"),
+        ] {
+            let p = parsear_archivos(&archivos, "demo", None, "", "").unwrap();
+            let b = p.servicios[0].build.as_ref().unwrap();
+            assert_eq!(b.contexto, contexto);
+            assert_eq!(b.fichero, "Dockerfile.dev");
+        }
+        let escape = receta.replace("Dockerfile.dev", "../Dockerfile");
+        assert!(parsear_archivos(&[&escape, otro], "demo", None, "", "").is_err());
+        let opcion = receta.replace("dockerfile", "privileged");
+        assert!(parsear_archivos(&[base, &opcion], "demo", None, "", "").is_err());
+    }
+
+    #[test]
+    fn redes_en_mapa_y_lista_no_pierden_restricciones() {
+        let base = "services:\n  app:\n    image: minima\n    networks: [backend]\nnetworks:\n  backend: {}\n  front: {}\n";
+        let extra = "services:\n  app:\n    networks:\n      backend: {}\n      front:\n";
+        for archivos in [[base, extra], [extra, base]] {
+            let p = parsear_archivos(&archivos, "demo", None, "", "").unwrap();
+            assert_eq!(p.servicios[0].redes, ["demo:backend", "demo:front"]);
+        }
+        for campo in ["aliases: [api]", "ipv4_address: 10.1.1.2", "priority: 1"] {
+            let invalido = extra.replace("front:", &alloc::format!("front:\n        {campo}"));
+            assert!(parsear_archivos(&[&invalido, base], "demo", None, "", "").is_err());
+        }
+        let desconocida = extra.replace("front:", "otra:");
+        assert!(parsear_archivos(&[base, &desconocida], "demo", None, "", "").is_err());
     }
 
     #[test]

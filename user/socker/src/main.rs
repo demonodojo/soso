@@ -16,6 +16,7 @@ mod compose;
 mod registry;
 mod blob_cache;
 mod tar_extract;
+mod oci_install;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -93,6 +94,7 @@ fn uso() {
   start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
   crear [--base minima|vacia] [--imagen CAPA]... [--mem MiB] [--cpu PCT] [--disco MiB] [--ip A.B.C.D] [--red propia] [--publicar HOST:CONT]... [--publicar-udp HOST:CONT]... <nombre>
   manifest inspect IMAGE  consulta el manifiesto remoto (HTTPS anónimo)
+  image install-cached REFERENCIA MANIFEST  instala capas verificadas de caché
   image install REFERENCIA DIRECTORIO_OCI  instala un árbol OCI convertido\n  imagen instalar <fuente>  copia el árbol <fuente> a /var/imagenes/<nombre>
   build -t <imagen> [-f Sockerfile] [contexto]  construye una imagen Sockerfile
   exec <nombre> [--] programa [args...]  ejecuta dentro del contenedor activo
@@ -788,6 +790,7 @@ fn instalar_imagen_referenciada(referencia: &str, fuente: &str) -> Result<u8, St
 
 fn imagen_cmd(args: &[&str]) -> Result<u8, String> {
     match args {
+        ["install-cached", referencia, manifest] => oci_install::cached(referencia, manifest),
         ["install", referencia, fuente] => instalar_imagen_referenciada(referencia, fuente),
         ["fetch-blob", resto @ ..] => registry::fetch_blob(resto),
         ["fetch-layers", resto @ ..] => registry::fetch_layers(resto),
@@ -1189,6 +1192,23 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             o.publicar_udp.clone(),
         )?
     };
+    // A Compose ownership marker alone cannot authorize a modified host
+    // manifest. Check the exact object that is about to be passed to spawn.
+    if let Some(s) = servicio.filter(|s| s.imagen == "minima") {
+        let mut expected = Manifiesto::nuevo(nombre, Base::Minima);
+        expected.red = s.red;
+        expected.mem_mib = s.mem_mib;
+        expected.cpu_pct = s.cpu_pct;
+        expected.disco_mib = s.disco_mib;
+        expected.publicar = s.tcp.clone();
+        expected.publicar_udp = s.udp.clone();
+        for (src, dest) in &s.volumenes {
+            expected.agregar_montaje(&format!("{src}:{dest}"), s.volumenes_ro.contains(src))?;
+        }
+        if expected.a_texto() != m.a_texto() {
+            return Err("el manifiesto local no coincide con el servicio Compose".into());
+        }
+    }
     // Red propia (C7) sobre un contenedor existente: se puede activar o
     // reemplazar la lista de puertos publicados, pero no mezclar con --ip.
     let red = red_de(&o, m.red)?;
@@ -1277,7 +1297,9 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
     }
 
     let mut argv: Vec<&str> = Vec::new();
-    if o.programa.is_empty() {
+    if let Some(s) = servicio {
+        argv = compose::argumentos(s, &m, &[])?;
+    } else if o.programa.is_empty() {
         argv.push(&m.comando);
         argv.extend(m.args.iter().map(|s| s.as_str()));
     } else {
@@ -1333,7 +1355,14 @@ fn start_cmd(args: &[&str]) -> Result<u8, String> {
         _ => return Err("uso: socker start [-a|--attach] NOMBRE".into()),
     };
     let m = cargar(nombre)?;
-    let ruta_lock = format!("{}/start.lock", core_::estado(nombre));
+    let estado = core_::estado(nombre);
+    if existe(&format!("{estado}/compose-run")) {
+        return Err("contenedor de ejecución única; usa compose run para otra ejecución".into());
+    }
+    if existe(&format!("{estado}/compose")) {
+        return Err("usa compose start para conservar redes, permisos y supervisión".into());
+    }
+    let ruta_lock = format!("{estado}/start.lock");
     let fd = sys::open(&ruta_lock, abi::O_WRONLY | abi::O_CREAT);
     if fd < 0 { return Err(format!("start: cerrojo: {}", errno_str(fd))); }
     let resultado = (|| {
@@ -1446,6 +1475,14 @@ fn lanzar_configurado(
     for (nombre_vol, destino) in &m.volumenes {
         let clave = if m.volumen_solo_lectura(nombre_vol) { "vol_ro" } else { "vol" };
         bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
+    }
+    if let Some(s) = servicio {
+        for b in &s.binds {
+            bloque.push_str(&format!("\nbind_ro={}|{}", b.destino, b.origen));
+        }
+        for (src, dest) in &s.archivos_ro {
+            bloque.push_str(&format!("\nfile_ro={dest}|{src}"));
+        }
     }
     if let Some(s) = servicio.filter(|s| !s.redes.is_empty()) {
         // Canonical replicas share a service alias only within their
@@ -1656,10 +1693,31 @@ fn estado_texto(s: u8) -> &'static str {
 
 fn logs(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
-    let nombre = nombre_de(&o)?;
+    mostrar_logs(nombre_de(&o)?, o.seguir, None)
+}
+
+fn posicionar_log(fd: u64, lineas: usize) -> Result<i64, String> {
+    let fin = sys::seek(fd, 0, abi::SEEK_END);
+    if fin < 0 { return Err("no se pudo medir el log".into()); }
+    let inicio = core_::compose::inicio_log(fin, lineas, |pos, buf| {
+        if sys::seek(fd, pos, abi::SEEK_SET) != pos { return Err("seek del log"); }
+        let mut leidos = 0;
+        while leidos < buf.len() {
+            let n = sys::read(fd, &mut buf[leidos..]);
+            if n == -abi::EINTR { continue; }
+            if n <= 0 { return Err("lectura incompleta del log"); }
+            leidos += n as usize;
+        }
+        Ok(())
+    })?;
+    if sys::seek(fd, inicio, abi::SEEK_SET) != inicio { return Err("seek inicial del log".into()); }
+    Ok(fin - inicio)
+}
+
+fn mostrar_logs(nombre: &str, seguir: bool, tail: Option<usize>) -> Result<u8, String> {
     cargar(nombre)?;
     let rutas = [core_::fichero_log(nombre), format!("{}/stderr", core_::estado(nombre))];
-    if !o.seguir {
+    if !seguir && tail.is_none() {
         // Older containers may not have a stderr file.
         for ruta in &rutas {
             if let Some(d) = leer(ruta) {
@@ -1682,12 +1740,20 @@ fn logs(args: &[&str]) -> Result<u8, String> {
     }
     let resultado = (|| {
         let mut buf = [0u8; 4096];
-        let mut vivo = pid_vivo(nombre).is_some();
+        let mut restantes = [0i64; 2];
+        if let Some(n) = tail {
+            for (i, &fd) in fds.iter().enumerate() { restantes[i] = posicionar_log(fd, n)?; }
+        }
+        let mut vivo = seguir && pid_vivo(nombre).is_some();
         loop {
             let mut datos = false;
-            for &fd in &fds {
-                let n = sys::read(fd, &mut buf);
+            for (i, &fd) in fds.iter().enumerate() {
+                let limite = if seguir { buf.len() } else { restantes[i].min(buf.len() as i64) as usize };
+                if limite == 0 { continue; }
+                let n = sys::read(fd, &mut buf[..limite]);
+                if n == -abi::EINTR { datos = true; continue; }
                 if n > 0 {
+                    if !seguir { restantes[i] -= n; }
                     sys::write_all(1, &buf[..n as usize]).map_err(|_| "no se pudieron escribir los logs")?;
                     datos = true;
                 } else if n < 0 && n != -abi::EINTR {

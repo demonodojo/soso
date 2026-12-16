@@ -160,15 +160,21 @@ pub fn fetch_blob(args: &[&str]) -> Result<u8, String> {
 }
 
 /// Fetch only the manifest-selected configuration and compressed blobs.
-/// The image is NOT installed or runnable until staged layer extraction
-/// and verified publication are implemented.
 pub fn fetch_layers(args: &[&str]) -> Result<u8, String> {
-    use core_::oci_manifest::{self, Platform, Selection};
     let (reference, platform) = match args {
         [reference] => (*reference, "linux/amd64"),
         ["--platform", platform, reference] => (*reference, *platform),
         _ => return Err("uso: socker image fetch-layers [--platform PLATFORM] IMAGE".into()),
     };
+    transfer(reference, platform, false)
+}
+
+pub fn pull(reference: &str) -> Result<u8, String> {
+    transfer(reference, "linux/amd64", true)
+}
+
+fn transfer(reference: &str, platform: &str, install: bool) -> Result<u8, String> {
+    use core_::oci_manifest::{self, Platform, Selection};
     let platform = Platform::parse(platform)?;
     let image = ImageRef::parse(reference)?;
     let root = fetch_manifest(&image)?;
@@ -194,11 +200,16 @@ pub fn fetch_layers(args: &[&str]) -> Result<u8, String> {
         stream_blob(&image, &config.digest, config.size, sink)
     })?;
     let config_bytes = super::blob_cache::read_metadata(&config.digest, config.size)?;
-    let _diff_ids = oci_manifest::config_diff_ids(&config_bytes, &platform, plan.layers.len())?;
+    let diff_ids = oci_manifest::config_diff_ids(&config_bytes, &platform, plan.layers.len())?;
     for layer in &plan.layers {
         super::blob_cache::store(&layer.digest, layer.size, |sink| {
             stream_blob(&image, &layer.digest, layer.size, sink)
         })?;
+    }
+    if install {
+        super::oci_install::publish(&image, &plan, &config_bytes, &diff_ids)?;
+        println!("{}", image.canonical());
+        return Ok(0);
     }
     println!("verified {} compressed layers for {}/{} (not installed)",
         plan.layers.len(), platform.os, platform.architecture);

@@ -32,6 +32,11 @@ pub(super) fn cantidad(n: &str) -> Result<u32, String> {
     Ok(replicas)
 }
 
+/// Loading a dependency for startup does not authorize deleting its extra layers.
+pub fn permite_reduccion(nombre: &str, objetivos: &[&str], escalas: &[Escala]) -> bool {
+    objetivos.is_empty() || objetivos.contains(&nombre) || escalas.iter().any(|e| e.servicio == nombre)
+}
+
 /// Match only canonical instance names. A foreign prefix is not ownership.
 pub fn indice(base: &str, candidato: &str) -> Option<u32> {
     if base == candidato { return Some(1); }
@@ -123,6 +128,16 @@ pub fn materializar(proyecto: &Proyecto, cli: &[Escala]) -> Result<Vec<super::Se
 mod tests {
     use super::*;
     use super::super::parsear;
+
+    #[test]
+    fn reduccion_respeta_el_alcance_del_comando() {
+        let escala = [Escala::parse("worker=1").unwrap()];
+        assert!(permite_reduccion("worker", &[], &[]));
+        assert!(permite_reduccion("worker", &["client", "worker"], &[]));
+        assert!(!permite_reduccion("worker", &["client"], &[]));
+        assert!(!permite_reduccion("db", &["client"], &escala));
+        assert!(permite_reduccion("worker", &["client"], &escala));
+    }
 
     #[test]
     fn scale_precedencia_nombres_estables_y_cero() {

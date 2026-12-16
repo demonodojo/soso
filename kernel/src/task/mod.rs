@@ -2449,6 +2449,10 @@ fn inodos_solo_lectura(montajes: &[path::Montaje]) -> Option<alloc::collections:
     let mut vistos = alloc::collections::BTreeSet::new();
     for m in montajes.iter().filter(|m| m.solo_lectura) {
         let raiz = crate::vfs::resolve(&m.origen).ok()?;
+        if crate::vfs::stat_inode(raiz).ok()?.file_type == sosofs::layout::FT_FILE {
+            vistos.insert(raiz);
+            continue;
+        }
         let mut pendientes = alloc::vec![raiz];
         while let Some(dir) = pendientes.pop() {
             if !vistos.insert(dir) { continue; }

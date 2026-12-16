@@ -183,6 +183,11 @@ pub(crate) struct HostTestBatch {
 pub(crate) fn host_test_batches() -> &'static [HostTestBatch] {
     &[
         HostTestBatch {
+            label: "socker-core",
+            pkgs: &["socker-core"],
+            std: true,
+        },
+        HostTestBatch {
             label: "sosofs+sosomfs+soso-llm-core",
             pkgs: &["sosofs", "sosomfs", "soso-llm-core"],
             std: true,
@@ -287,6 +292,19 @@ fn run_host(root: &Path, fallos: &Arc<Mutex<u32>>) {
     for batch in host_test_batches() {
         if !cargo_test(root, batch.pkgs, batch.std) {
             eprintln!("check: falló host ({})", batch.label);
+            *fallos.lock().unwrap() += 1;
+        }
+    }
+    // Keep local checks independent of Docker. The Linux Actions runner
+    // must compare both profiles against Compose v2, even without a daemon.
+    if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_OS").as_deref() == Ok("Linux")
+    {
+        let mut cmd = Command::new("cargo");
+        configure_host_cargo_test(&mut cmd, root, &["socker-core"], true, None);
+        let status = cmd.args(["--test", "compose_stack", "--", "--ignored"]).status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("check: falló la comparación con Docker Compose v2 ({status:?})");
             *fallos.lock().unwrap() += 1;
         }
     }

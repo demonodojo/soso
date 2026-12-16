@@ -1,0 +1,2 @@
+# Optional build-time authorization. One lowercase SHA-256 and one absolute
+# Compose path per line, separated by whitespace. Empty by default.

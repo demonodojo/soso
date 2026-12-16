@@ -89,6 +89,7 @@ impl Aplicacion<'_> {
             println!("{}: arrancando «{}»", s.nombre, s.contenedor);
         }
         let mut args: Vec<&str> = alloc::vec!["/bin/socker", "compose"];
+        if let Some(hash) = self.boot_hash { args.extend(["--boot-sha256", hash]); }
         for ruta in self.rutas {
             args.extend(["-f", ruta.as_str()]);
         }
@@ -135,10 +136,13 @@ impl Aplicacion<'_> {
 
     /// Wait for a terminal, authoritative status for this exact boot and
     /// seed. A missing PID or an adopted process is not a successful exit.
-    pub(super) fn esperar_terminacion(&self, s: &Servicio) -> Result<u8, String> {
+    pub(super) fn esperar_terminacion(&self, s: &Servicio, fin: Option<i64>) -> Result<u8, String> {
         loop {
             if !self.propio(s, false)? { return Err("wait: el contenedor desapareció".into()); }
-            if grupo_vivo(s)?.is_some() || vigilante(s).is_some() {
+            if fin.is_some_and(|t| sys::uptime_ms() >= t) {
+                return Err(format!("{}: tiempo de espera agotado", s.contenedor));
+            }
+            if grupo_vivo(s)?.is_some() || (vigilante(s).is_some() && !existe(&archivo(s, "salida-final"))) {
                 sys::sleep_ms(100);
                 continue;
             }
@@ -279,6 +283,9 @@ impl Aplicacion<'_> {
                         proxima = sys::uptime_ms() + h.intervalo as i64;
                     }
                 }
+            } else if semilla_propia.is_some() {
+                // The seed may have exited between WNOHANG and SIGPROBE.
+                // Reap it on the next pass before deciding whether to retry.
             } else if reintentos.decidir(s.politica, deseo(s)?, salida) != Decision::Reintentar {
                 // Publish only the terminal status of a seed we actually
                 // reaped, and only after restart policy has declined retry.
