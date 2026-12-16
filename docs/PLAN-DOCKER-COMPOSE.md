@@ -37,6 +37,10 @@ A checked box means merged **and** validated, not just opened.
 - Use stacked PRs for overlapping edits; merge ancestors first and retarget descendants to main. Do not merge implementation changes before required CI passes.
 - Update this roadmap and compatibility documentation when functionality lands; do not claim full Docker Compose or arbitrary Linux image compatibility until demonstrated.
 
+## Dependency overrides
+
+With repeated `-f`, Socker merges `depends_on` by service name. A later mapping can change a dependency to `service_healthy` or `service_completed_successfully`. Listing that service again in short form restores `service_started`. Dependencies omitted from the override remain in the graph.
+
 ## Compatibility matrix
 
 | Area | Available for testing | Remaining limits |

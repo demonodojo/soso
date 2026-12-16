@@ -158,12 +158,39 @@ fn unir_recursos(a: &mut Vec<ElementoPropio>, b: Vec<ElementoPropio>, campo: &st
     Ok(())
 }
 
+// Normalize short dependencies before recursive merge so later files can
+// replace a condition without dropping unrelated dependency edges.
+fn dependencias(n: Nodo) -> Result<Nodo, String> {
+    let lista = match n {
+        Nodo::Lista(lista) => lista,
+        n @ Nodo::Mapa(_) => return Ok(n),
+        _ => return Err("depends_on requiere lista o mapa".into()),
+    };
+    let mut mapa = Vec::new();
+    for elemento in lista {
+        let ElementoPropio::Texto(nombre) = elemento else {
+            return Err("depends_on requiere nombres de servicio".into());
+        };
+        clave(&nombre)?;
+        crate::nombre_valido(&nombre)?;
+        if mapa.iter().any(|(k, _)| k == &nombre) {
+            return Err(format!("dependencia repetida: {nombre}"));
+        }
+        mapa.push((nombre, Nodo::Mapa(alloc::vec![
+            ("condition".into(), Nodo::Escalar("service_started".into())),
+        ])));
+    }
+    Ok(Nodo::Mapa(mapa))
+}
+
 fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> Result<(), String> {
     for (k, nuevo) in b {
         let path = format!("{ruta}/{k}");
         let servicio = ruta.starts_with("/services/") && ruta.matches('/').count() == 2;
         let nuevo = if servicio && k == "environment" {
             ambiente(nuevo)?
+        } else if servicio && k == "depends_on" {
+            dependencias(nuevo)?
         } else if servicio && k == "env_file" {
             match nuevo {
                 Nodo::Escalar(s) => Nodo::Lista(alloc::vec![ElementoPropio::Texto(s)]),
@@ -203,7 +230,7 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
             (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "ports" | "volumes" | "secrets" | "configs") => {
                 unir_recursos(a, b, &k)?;
             }
-            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "depends_on" | "networks" | "profiles") => {
+            (Nodo::Lista(a), Nodo::Lista(b)) if servicio && matches!(k.as_str(), "networks" | "profiles") => {
                 for elemento in b {
                     if !a.contains(&elemento) {
                         a.push(elemento);
@@ -282,6 +309,28 @@ mod tests {
         assert_eq!(s.entorno, ["MODE=prod", "KEEP=yes", "TOKEN=x # y, $NO"]);
         assert_eq!(s.comando, ["/bin/sosh", "-c", "echo new"]);
         assert_eq!(s.volumenes[0].0, "demo-datos");
+    }
+
+    #[test]
+    fn dependencias_cortas_y_largas_se_fusionan_por_nombre() {
+        let base = "services:\n  app:\n    image: minima\n    depends_on: [job, db]\n  job:\n    image: minima\n  db:\n    image: minima\n";
+        let larga = "services:\n  app:\n    depends_on:\n      job:\n        condition: service_completed_successfully\n";
+        let corta = "services:\n  app:\n    depends_on: [job]\n";
+        let p = parsear_archivos(&[base, larga], "demo", None, "", "").unwrap();
+        let app = p.servicios.last().unwrap();
+        assert_eq!(app.nombre, "app");
+        assert_eq!(app.depende, ["job", "db"]);
+        assert_eq!(app.esperar_exito, ["job"]);
+        let p = parsear_archivos(&[base, larga, corta], "demo", None, "", "").unwrap();
+        let app = p.servicios.last().unwrap();
+        assert_eq!(app.depende, ["job", "db"]);
+        assert!(app.esperar_exito.is_empty());
+        for lista in ["[job, job]", "[missing]", "[app]"] {
+            let invalida = corta.replace("[job]", lista);
+            assert!(parsear_archivos(&[base, &invalida], "demo", None, "", "").is_err());
+        }
+        let salud = larga.replace("service_completed_successfully", "service_healthy");
+        assert!(parsear_archivos(&[base, &salud], "demo", None, "", "").is_err());
     }
 
     #[test]

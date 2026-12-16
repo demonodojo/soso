@@ -5107,6 +5107,11 @@ echo '    command: [socker-prueba, espera, 1]' >> ../wait.yml
 echo '    depends_on:' >> ../wait.yml
 echo '      job:' >> ../wait.yml
 echo '        condition: service_completed_successfully' >> ../wait.yml
+echo 'services:' > ../wait-short.yml
+echo '  after:' >> ../wait-short.yml
+echo '    depends_on: [job]' >> ../wait-short.yml
+socker compose -f ../wait.yml -f ../wait-short.yml config -q && echo WAIT_SHORT_OK
+socker compose -f ../wait-short.yml -f ../wait.yml config -q && echo WAIT_LONG_OK
 socker compose -f ../wait.yml wait job || echo WAIT_ABSENT_OK
 socker compose -f ../wait.yml up -d --scale job=2
 socker compose -f ../wait.yml wait job && echo WAIT_REPLICAS_OK
@@ -5242,6 +5247,8 @@ exit
         "COMPOSE_EXPORTS_OK",
         "COMPOSE_TOKEN_PINNED",
         "COMPOSE_TOKEN_RELEASED",
+        "WAIT_SHORT_OK",
+        "WAIT_LONG_OK",
         "WAIT_ABSENT_OK",
         "WAIT_REPLICAS_OK",
         "WAIT_REPEAT_OK",
