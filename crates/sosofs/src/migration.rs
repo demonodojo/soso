@@ -153,6 +153,20 @@ fn walk_inode_payloads<D: BlockDevice>(
     fs: &mut Sosofs<D>, limit: usize,
     mut visit: impl FnMut(Key, &[u8; ITEM_PAYLOAD]) -> Result<(), FsError>,
 ) -> Result<(), FsError> {
+    walk_tree(fs, limit, |record| match record {
+        TreeRecord::Item(key, payload) if key.kind == KIND_INODE => visit(key, payload),
+        _ => Ok(()),
+    })
+}
+
+enum TreeRecord<'a> {
+    Node(u64),
+    Item(Key, &'a [u8; ITEM_PAYLOAD]),
+}
+
+fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
+    mut visit: impl for<'a> FnMut(TreeRecord<'a>) -> Result<(), FsError>,
+) -> Result<(), FsError> {
     use zerocopy::FromBytes;
     let mut pending = alloc::vec![(fs.tree_root, None::<u8>, None::<Key>)];
     let mut visited = 0usize;
@@ -163,6 +177,7 @@ fn walk_inode_payloads<D: BlockDevice>(
         if !fs.bloque_en_uso(block) || visited > limit {
             return Err(FsError::Corrupt);
         }
+        visit(TreeRecord::Node(block))?;
         let node = fs.read_node(block)?;
         let (hdr, _) = NodeHeader::read_from_prefix(&node[..]).map_err(|_| FsError::Corrupt)?;
         let level = hdr.level;
@@ -192,10 +207,10 @@ fn walk_inode_payloads<D: BlockDevice>(
                         || inodes >= limit { return Err(FsError::Corrupt); }
                     if inodes == 0 && key != Key::inode(ROOT_INODE) { return Err(FsError::Corrupt); }
                     inodes += 1;
-                    let payload: &[u8; ITEM_PAYLOAD] = (&node[off + DiskKey::SIZE..off + LEAF_ENTRY])
-                        .try_into().map_err(|_| FsError::Corrupt)?;
-                    visit(key, payload)?;
                 }
+                let payload: &[u8; ITEM_PAYLOAD] = (&node[off + DiskKey::SIZE..off + LEAF_ENTRY])
+                    .try_into().map_err(|_| FsError::Corrupt)?;
+                visit(TreeRecord::Item(key, payload))?;
             }
         }
         if visited.saturating_add(pending.len()).saturating_add(children.len()) > limit {
@@ -205,6 +220,167 @@ fn walk_inode_payloads<D: BlockDevice>(
     }
     if inodes == 0 { return Err(FsError::Corrupt); }
     Ok(())
+}
+
+/// Report for an explicitly requested, read-only consistency pass. The
+/// work limit bounds tree nodes and retained leaf items; this is not the
+/// ordinary fast mount. Leaked allocations are reported separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegrityReport {
+    pub generation: u64,
+    pub inodes: usize,
+    pub dirents: usize,
+    pub extents: usize,
+    pub data_blocks: u64,
+    pub unreferenced_blocks: u64,
+}
+
+fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<IntegrityReport, FsError> {
+    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::vec::Vec;
+    use zerocopy::FromBytes;
+    if limit == 0 || limit > OFFLINE_LIMIT || fs.sb.magic != MAGIC_V12
+        || fs.dirty || fs.write_fenced { return Err(FsError::Corrupt); }
+    let mut claimed = Vec::new();
+    claimed.try_reserve_exact(fs.bitmap.len()).map_err(|_| FsError::NoSpace)?;
+    claimed.resize(fs.bitmap.len(), 0u8);
+    let mut nodes = Vec::new();
+    let mut items = Vec::new();
+    walk_tree(fs, limit, |record| {
+        match record {
+            TreeRecord::Node(block) => {
+                nodes.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                nodes.push(block);
+            }
+            TreeRecord::Item(key, payload) => {
+                if items.len() >= limit { return Err(FsError::NoSpace); }
+                items.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                items.push((key, *payload));
+            }
+        }
+        Ok(())
+    })?;
+    let mut mark = |block: u64| -> Result<(), FsError> {
+        if block >= fs.block_count() || (block >= 2 && !fs.bloque_en_uso(block)) {
+            return Err(FsError::Corrupt);
+        }
+        let byte = claimed.get_mut((block / 8) as usize).ok_or(FsError::Corrupt)?;
+        let bit = 1u8 << (block % 8);
+        if *byte & bit != 0 { return Err(FsError::Corrupt); }
+        *byte |= bit;
+        Ok(())
+    };
+    // Mark metadata and data before reading any extent.
+    mark(0)?; mark(1)?;
+    for b in fs.bitmap_start()..fs.bitmap_start() + u64::from(fs.bitmap_blocks()) { mark(b)?; }
+    for b in nodes { mark(b)?; }
+    let mut inodes = BTreeMap::new();
+    for (key, payload) in &items {
+        if key.kind == KIND_INODE {
+            let (inode, _) = InodeItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+            if InodePermissions::decode(payload).is_none()
+                || !matches!(inode.file_type, FT_FILE | FT_DIR | FT_SYMLINK)
+                || inodes.insert(key.inode, inode).is_some() { return Err(FsError::Corrupt); }
+        }
+    }
+    if inodes.get(&ROOT_INODE).is_none_or(|i| i.file_type != FT_DIR) { return Err(FsError::Corrupt); }
+    let mut refs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut parents: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    let mut extent_ends: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut data = Vec::new();
+    let mut report = IntegrityReport { generation: fs.generation(), inodes: inodes.len(),
+        dirents: 0, extents: 0, data_blocks: 0, unreferenced_blocks: 0 };
+    for (key, payload) in &items {
+        let inode = inodes.get(&key.inode).ok_or(FsError::Corrupt)?;
+        match key.kind {
+            KIND_INODE => {},
+            KIND_DIRENT => {
+                if inode.file_type != FT_DIR { return Err(FsError::Corrupt); }
+                let (entry, _) = DirentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+                let name = core::str::from_utf8(entry.name_bytes()).map_err(|_| FsError::Corrupt)?;
+                if name.is_empty() || name == "." || name == ".." || name.contains('/')
+                    || name.as_bytes().contains(&0) || !names.insert((key.inode, name)) {
+                    return Err(FsError::Corrupt);
+                }
+                let child = entry.child.get();
+                let target = inodes.get(&child).ok_or(FsError::Corrupt)?;
+                if child == ROOT_INODE { return Err(FsError::Corrupt); }
+                let count = refs.entry(child).or_insert(0);
+                *count = count.checked_add(1).ok_or(FsError::Corrupt)?;
+                if target.file_type == FT_DIR && parents.insert(child, key.inode).is_some() {
+                    return Err(FsError::Corrupt);
+                }
+                report.dirents += 1;
+            }
+            KIND_EXTENT => {
+                if inode.file_type == FT_DIR { return Err(FsError::Corrupt); }
+                let (ext, _) = ExtentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+                let count = u64::from(ext.block_count.get());
+                let start = ext.start_block.get();
+                let end = extent_ends.entry(key.inode).or_insert(0);
+                if count == 0 || count > EXTENT_MAX_BLOCKS || start < 2
+                    || key.offset != *end || key.offset >= inode.size.get() {
+                    return Err(FsError::Corrupt);
+                }
+                *end = end.checked_add(count * BLOCK_SIZE as u64).ok_or(FsError::Corrupt)?;
+                for b in start..start.checked_add(count).ok_or(FsError::Corrupt)? { mark(b)?; }
+                data.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                data.push(ext);
+                report.extents += 1;
+                report.data_blocks += count;
+            }
+            _ => return Err(FsError::Corrupt),
+        }
+    }
+    drop(mark);
+    // Every non-root directory has exactly one parent and must reach root.
+    // The memoized set keeps the traversal linear in the directory graph.
+    let mut rooted = BTreeSet::new();
+    rooted.insert(ROOT_INODE);
+    for (&ino, inode) in &inodes {
+        let count = refs.get(&ino).copied().unwrap_or(0);
+        if inode.file_type == FT_DIR {
+            if ino != ROOT_INODE && count != 1 { return Err(FsError::Corrupt); }
+            let mut chain = BTreeSet::new();
+            let mut current = ino;
+            while !rooted.contains(&current) {
+                if !chain.insert(current) { return Err(FsError::Corrupt); }
+                current = *parents.get(&current).ok_or(FsError::Corrupt)?;
+            }
+            rooted.extend(chain);
+        } else {
+            if count == 0 || count != inode.nlink() { return Err(FsError::Corrupt); }
+            let end = extent_ends.get(&ino).copied().unwrap_or(0);
+            let expected = inode.size.get().div_ceil(BLOCK_SIZE as u64)
+                .checked_mul(BLOCK_SIZE as u64).ok_or(FsError::Corrupt)?;
+            if end != expected { return Err(FsError::Corrupt); }
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE).map_err(|_| FsError::NoSpace)?;
+    for ext in data {
+        let n = ext.block_count.get() as usize;
+        bytes.resize(n * BLOCK_SIZE, 0);
+        for (i, chunk) in bytes.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+            let out: &mut Block = chunk.try_into().map_err(|_| FsError::Corrupt)?;
+            fs.dev.read_block(ext.start_block.get() + i as u64, out).map_err(|_| FsError::Io)?;
+        }
+        if crate::crc32c(&bytes) != ext.crc.get() { return Err(FsError::BadChecksum { block: ext.start_block.get() }); }
+    }
+    for b in 2..fs.block_count() {
+        if fs.bloque_en_uso(b) && claimed[(b / 8) as usize] & (1u8 << (b % 8)) == 0 {
+            report.unreferenced_blocks += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// Read-only verification of the committed generation, including data CRCs.
+/// The input is consumed, but no repair or mutation is performed.
+pub fn check_v12<D: BlockDevice>(dev: D, limit: usize) -> Result<IntegrityReport, FsError> {
+    let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
+    verify_integrity(&mut fs, limit)
 }
 
 /// Simulate an offline metadata migration with an explicit permission policy.
