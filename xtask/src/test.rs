@@ -7751,6 +7751,67 @@ pub fn run_sosofs_v12_boot() {
 
 }
 
+/// Exercise real scoped processes, not merely a library view. Both
+/// controllers boot the same independently migrated fixture.
+pub fn run_sosofs_v12_namespace() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{OfflineV12,check_v12};
+    use sosofs::permissions::Identity;
+    let root=super::project_root();
+    let dir=root.join(format!("target/test-v12-namespace-{}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    super::build_user();
+    let (_,template)=prepare_v12_root_fixture(&root,&dir);
+    let id=Identity{uid:0,gid:0,groups:&[]};
+    let mut fs=OfflineV12::open(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
+    {
+        let mut view=fs.authorized(id,0o022);
+        let executable=view.read("/bin/init").unwrap();
+        view.create("/jail",b"",0,0o755,true).unwrap();
+        view.create("/jail/bin",b"",0,0o755,true).unwrap();
+        view.create("/jail/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        view.create("/jail/inside",b"inside",0,0o644,false).unwrap();
+        view.create("/outside",b"secret",0,0o644,false).unwrap();
+        view.link_file("/outside","/jail/shared").unwrap();
+        view.symlink("/jail/absolute","/inside",0).unwrap();
+        view.symlink("/jail/escape","../outside",0).unwrap();
+    }
+    drop(fs);
+    let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
+    let boot=super::build_image_with_extra_features(&super::drivers::profile_from_env_or_args(),
+        false,&["v12-test-namespace"]);
+    for (backend,cpus) in [("virtio","2"),("nvme","4")] {
+        let image=dir.join(format!("{backend}.img"));
+        let serial=dir.join(format!("{backend}.log"));
+        std::fs::copy(&template,&image).unwrap();
+        let mut qemu=Command::new("qemu-system-x86_64");
+        qemu.args(["-machine","q35","-cpu","max","-m","1024","-smp",cpus]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu,&boot,&format!("OVMF_VARS-v12-namespace-{backend}.fd"));
+        qemu.args(["-drive",&format!("format=raw,file={}",boot.display())])
+            .args(["-drive",&format!("format=raw,if=none,id=v12,file={}",image.display())])
+            .args(["-device",if backend=="nvme" {"nvme,serial=soso-namespace,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest=QemuVivo(qemu.spawn().unwrap());
+        let result=esperar_en_fichero(&serial,"V12_NAMESPACE_HOST_OK",Duration::from_secs(240));
+        drop(guest);
+        result.unwrap();
+        let log=std::fs::read_to_string(&serial).unwrap();
+        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
+        assert_eq!(report.unreferenced_blocks,0);
+        assert_eq!(report.inodes,initial.inodes+2);
+        let mut fs=OfflineV12::open(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
+        let mut view=fs.authorized(id,0o022);
+        assert_eq!(view.read("/outside").unwrap(),b"secret");
+        assert_eq!(view.read("/jail/shared").unwrap(),b"secret");
+        assert_eq!(view.read("/jail/child/result").unwrap(),b"inside");
+        assert!(view.path_metadata("/jail/no",false).is_err());
+    }
+    assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
+}
+
 /// Real guest kernel test on a synthetic root with over 18k actual
 /// inodes and a fresh writable copy on each controller. This is separate
 /// from the host streaming test and never touches an installed disk.
