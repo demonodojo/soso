@@ -457,6 +457,24 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(self.fs.set_permissions_offline(ino, perms)?)
     }
 
+    /// Trusted account-administration operation. The kernel caller MUST
+    /// authenticate its global UserAdmin capability before invoking this
+    /// method. UID zero alone never authorizes it. Keep ancestor search
+    /// checks and drop set-ID bits on any ownership transfer.
+    pub fn transfer_owner_as_admin(&mut self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        if uid == Some(u32::MAX) || gid == Some(u32::MAX) { return Err(AuthorizationError::InvalidPath); }
+        let ino = self.resolve(path)?;
+        if ino == ROOT_INODE { return Err(AuthorizationError::Denied); }
+        let mut perms = self.fs.inode_permissions(ino)?;
+        let new_uid = uid.unwrap_or(perms.uid);
+        let new_gid = gid.unwrap_or(perms.gid);
+        if new_uid == perms.uid && new_gid == perms.gid { return Ok(()); }
+        perms.uid = new_uid;
+        perms.gid = new_gid;
+        perms.mode &= !0o6000;
+        Ok(self.fs.set_permissions_offline(ino, perms)?)
+    }
+
     pub fn chmod(&mut self, path: &str, mode: u16) -> Result<()> {
         let ino = self.resolve(path)?;
         let mut perms = self.fs.inode_permissions(ino)?;
