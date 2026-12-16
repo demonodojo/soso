@@ -981,8 +981,29 @@ fn resolve_user_path(path_ptr:u64,path_len:u64)->Result<String,i64>{
 }
 // All routing and authorization checks for a syscall must use the same
 // kernel-owned copy, never fetch a user pointer again after classification.
+// Route relative paths using a kernel-owned cwd snapshot. Preserve all
+// components for the v12 permission-aware resolver; never collapse '..'
+// lexically or fall back into legacy after selecting a protected mount.
+fn v12_route_from(raw: &str, cwd: &str) -> String {
+    if !raw.is_empty() && !raw.starts_with('/') {
+        if super::v12_io::reserved(cwd) {
+            return alloc::format!("{}/{}", cwd.trim_end_matches('/'), raw);
+        }
+        if cwd == "/" {
+            let candidate = alloc::format!("/{raw}");
+            if super::v12_io::reserved(&candidate) { return candidate; }
+        }
+    }
+    String::from(raw)
+}
+
+fn v12_route(raw: &str) -> String {
+    let cwd = super::with_current(|p| p.cwd.clone());
+    v12_route_from(raw, &cwd)
+}
+
 fn resolve_path_snapshot(raw:&str,follow:bool,missing:bool)->Result<String,i64>{
-    if super::v12_io::reserved(raw) { return Err(-abi::ENOSYS); }
+    if super::v12_io::reserved(&v12_route(raw)) { return Err(-abi::ENOSYS); }
     let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
     let v=super::path::follow_links(&raiz,&capas,&montajes,&cwd,raw,follow,missing)?;
     if let Some(real)=super::path::en_volumen(&montajes,&v){return Ok(real)}
@@ -2072,6 +2093,8 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
     open_path_snapshot(&raw, flags)
 }
 fn open_path_snapshot(raw: &str, flags: u64) -> Result<u64, i64> {
+    let routed = v12_route(raw);
+    let raw = routed.as_str();
     // Reject an already-full table before allocating cache data, copying up
     // a layer or publishing a create. Final FD admission remains authoritative;
     // a concurrent thread may still consume the last slot after this check.
@@ -2442,6 +2465,7 @@ fn v12_native_stat(path: &str, follow: bool, out: u64) -> Result<u64, i64> {
 }
 fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, true, out);
     }
@@ -2525,6 +2549,7 @@ fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
 
 fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path, 0o777));
@@ -2555,6 +2580,7 @@ fn mkdir_legacy_snapshot(raw: &str) -> Result<u64,i64> {
 
 fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::RemoveEntry(path));
@@ -2581,6 +2607,13 @@ fn unlink_legacy_snapshot(raw: &str) -> Result<u64, i64> {
 
 fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
+    let raw = v12_route(&raw);
+    if super::v12_io::reserved(&raw) {
+        let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+        let canonical = super::v12_io::directory_path(path)?;
+        super::with_current(|p| p.cwd = canonical);
+        return Ok(0);
+    }
     // El cwd se guarda en forma **virtual** (lo que devuelve `getcwd` dentro
     // de un contenedor); se comprueba en la real.
     let (raiz,capas,montajes,cwd)=super::with_current(|p|(p.raiz.clone(),p.capas.clone(),p.montajes.clone(),p.cwd.clone()));
@@ -4158,6 +4191,7 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
         return Err(-abi::EINVAL);
     }
     let name=user_str(path_ptr,len)?;
+    let name = v12_route(&name);
     // Do not change the legacy native openat compatibility bridge.
     if super::with_current(|p|p.space.as_ref().is_some_and(|sp|sp.is_linux_abi())){
         if let Some((kind,data))=linux_virtual_spec(&name){
@@ -4994,6 +5028,9 @@ fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {
 fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<u64, i64> {
     let raw_old = user_str(old_ptr, old_len)?;
     let raw_new = user_str(new_ptr, new_len)?;
+    let cwd = super::with_current(|p| p.cwd.clone());
+    let raw_old = v12_route_from(&raw_old, &cwd);
+    let raw_new = v12_route_from(&raw_new, &cwd);
     if super::v12_io::reserved(&raw_old) || super::v12_io::reserved(&raw_new) {
         let old = super::v12_io::path(&raw_old).ok_or(-18)?;
         let new = super::v12_io::path(&raw_new).ok_or(-18)?;
@@ -5062,6 +5099,7 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Result<
 
 fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Truncate(path, size));
@@ -5899,7 +5937,11 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         15 => linux_rt_sigreturn(f),
         20 => linux_writev(f,a,b,c),
         21 if b==0 => {
-            let name=user_str(a,user_cstr_len(a)?)?;
+            let name=v12_route(&user_str(a,user_cstr_len(a)?)?);
+            if super::v12_io::reserved(&name) {
+                super::v12_io::path_metadata(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, true)?;
+                return Ok(0);
+            }
             if linux_virtual_spec(&name).is_some(){return Ok(0)}
             let path=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
             with_vfs(||crate::vfs::resolve(&path))?;
@@ -5975,6 +6017,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
 // experimental v12 volume. Do not silently route them through legacy VFS.
 fn linux_v12_mutation(ptr: u64, op: impl for<'a> FnOnce(&'a str) -> super::v12_io::PathMutation<'a>) -> Result<u64,i64> {
     let raw = user_str(ptr, user_cstr_len(ptr)?)?;
+    let raw = v12_route(&raw);
     if !super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
     let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
     super::v12_io::mutate(op(path))
@@ -5987,6 +6030,9 @@ fn linux_at_cwd(fd: u64) -> bool {
 fn linux_v12_rename(old: u64, new: u64) -> Result<u64,i64> {
     let old = user_str(old,user_cstr_len(old)?)?;
     let new = user_str(new,user_cstr_len(new)?)?;
+    let cwd = super::with_current(|p| p.cwd.clone());
+    let old = v12_route_from(&old, &cwd);
+    let new = v12_route_from(&new, &cwd);
     let a = super::v12_io::reserved(&old);
     let b = super::v12_io::reserved(&new);
     if !a && !b { return Err(-abi::ENOSYS); }
@@ -5998,6 +6044,7 @@ fn linux_v12_rename(old: u64, new: u64) -> Result<u64,i64> {
 
 fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
     let raw = user_str(ptr,user_cstr_len(ptr)?)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
         return super::v12_io::mutate(super::v12_io::PathMutation::Unlink(path));
@@ -6007,6 +6054,7 @@ fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
 
 fn linux_mkdir_v12_or_legacy(ptr: u64, mode: u64) -> Result<u64,i64> {
     let raw = user_str(ptr,user_cstr_len(ptr)?)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         if mode > 0o777 { return Err(-abi::EINVAL); }
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
@@ -6058,6 +6106,7 @@ fn v12_linux_stat(path: &str, follow: bool, out: u64) -> Result<u64,i64> {
 }
 fn linux_stat_path(path:u64,out:u64)->Result<u64,i64>{
     let name=user_str(path,user_cstr_len(path)?)?;
+    let name = v12_route(&name);
     if super::v12_io::reserved(&name) {
         return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, true, out);
     }
@@ -6123,6 +6172,7 @@ fn sys_symlink(target:u64,target_len:u64,link:u64,link_len:u64)->Result<u64,i64>
     if target.is_empty() { return Err(-abi::ENOENT); }
     if target.as_bytes().contains(&0) { return Err(-abi::EINVAL); }
     let raw = user_str(link,link_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         return super::v12_io::mutate(super::v12_io::PathMutation::Symlink(
             super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, &target));
@@ -6144,6 +6194,7 @@ fn linux_readlink(path:u64,out:u64,len:u64)->Result<u64,i64>{
 fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
     if len==0{return Err(-abi::EINVAL)}
     let raw = user_str(path,path_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         let target = super::v12_io::readlink(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?)?;
         let n = (target.len() as u64).min(len) as usize;
@@ -6160,6 +6211,7 @@ fn sys_readlink(path:u64,path_len:u64,out:u64,len:u64)->Result<u64,i64>{
 }
 fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
     let name=user_str(path,user_cstr_len(path)?)?;
+    let name = v12_route(&name);
     if super::v12_io::reserved(&name) {
         return v12_linux_stat(super::v12_io::path(&name).ok_or(-abi::EINVAL)?, false, out);
     }
@@ -6172,6 +6224,7 @@ fn linux_lstat(path:u64,out:u64)->Result<u64,i64>{
 
 fn sys_lstat(path:u64,path_len:u64,out:u64)->Result<u64,i64>{
     let raw = user_str(path, path_len)?;
+    let raw = v12_route(&raw);
     if super::v12_io::reserved(&raw) {
         return v12_native_stat(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?, false, out);
     }
@@ -6191,6 +6244,9 @@ fn linux_link(old:u64,new:u64)->Result<u64,i64>{
 fn sys_link(old:u64,old_len:u64,new:u64,new_len:u64)->Result<u64,i64>{
     let raw_old = user_str(old, old_len)?;
     let raw_new = user_str(new, new_len)?;
+    let cwd = super::with_current(|p| p.cwd.clone());
+    let raw_old = v12_route_from(&raw_old, &cwd);
+    let raw_new = v12_route_from(&raw_new, &cwd);
     if super::v12_io::reserved(&raw_old) || super::v12_io::reserved(&raw_new) {
         let old = super::v12_io::path(&raw_old).ok_or(-18)?;
         let new = super::v12_io::path(&raw_new).ok_or(-18)?;
@@ -6328,6 +6384,7 @@ fn linux_execve(path:u64,argv:u64,envp:u64)->Result<u64,i64>{
     let len=user_cstr_len(path)?;
     if len==0{return Err(-abi::ENOENT)}
     let name=user_str(path,len)?;
+    let name = v12_route(&name);
     let real=if super::v12_io::mounted() && super::v12_io::path(&name).is_some() {
         name.clone()
     } else { resolver_visible(&resolve_path_snapshot(&name,true,false)?)? };
