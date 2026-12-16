@@ -4,6 +4,13 @@ use crate::layout::*;
 use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 
+/// Bound for volumes opened by the kernel: inode walk at mount time.
+pub const KERNEL_LIMIT: usize = 16_384;
+/// Bound for offline host tools: inodes walked and blocks staged in memory
+/// (each staged block costs 4 KiB of RAM, so at most 4 GiB). An installed
+/// rootfs with toolchains needs far more than the kernel bound.
+pub const OFFLINE_LIMIT: usize = 1 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationPlan {
     pub generation: u64,
@@ -201,7 +208,7 @@ fn stage<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     use zerocopy::FromBytes;
     // Keep this first staging implementation bounded on host and kernel.
-    if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+    if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
     let source = preflight(dev)?;
     let scratch = Scratch { source: dev, blocks: alloc::collections::BTreeMap::new(),
         limit, writes: 0, fail_after };
@@ -319,7 +326,7 @@ pub struct VerificationReport {
 pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut T, limit: usize)
     -> Result<VerificationReport, FsError> {
     use zerocopy::FromBytes;
-    if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+    if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
     let source_plan = preflight(source)?;
     let mut a = [0; BLOCK_SIZE];
     let mut b = [0; BLOCK_SIZE];
@@ -429,7 +436,7 @@ pub fn stage_in_place<B: BlockDevice, T: BlockDevice, F>(
     backup: &mut B, target: &mut T, limit: usize, policy: F,
 ) -> Result<PreparationReport, FsError>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
-    if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+    if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
     let source = preflight(backup)?;
     if backup.block_count() != target.block_count() { return Err(FsError::Corrupt); }
     let mut a = [0; BLOCK_SIZE];
@@ -549,7 +556,7 @@ pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>, crate::permissions::Descript
 
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+        if limit == 0 || limit > KERNEL_LIMIT { return Err(FsError::NoSpace); }
         let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
         for (_, payload) in inode_payloads(&mut fs, limit)? {
             if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
@@ -645,7 +652,7 @@ pub struct OfflineV12<D: BlockDevice>(Sosofs<D>);
 #[cfg(feature = "std")]
 impl<D: BlockDevice> OfflineV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > 16_384 { return Err(FsError::NoSpace); }
+        if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
         let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
         for (_, payload) in inode_payloads(&mut fs, limit)? {
             if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
@@ -684,6 +691,32 @@ mod tests {
         fs.link(ino, ROOT_INODE, "alias").unwrap();
         fs.symlink(ROOT_INODE, "symbolic", "original", 18).unwrap();
         fs.into_device()
+    }
+
+    /// An installed rootfs stages more blocks than the kernel bound allows;
+    /// the offline tools must accept it, and the kernel open must not.
+    #[test]
+    fn offline_limit_migrates_volume_larger_than_kernel_limit() {
+        let mut dev = image_with_blocks(65_536);
+        let mut fs = Sosofs::mount(dev).unwrap();
+        let dir = fs.mkdir(ROOT_INODE, "many", 1).unwrap();
+        for i in 0..6_000 {
+            fs.create_file(dir, &alloc::format!("f{i}"), b"x", 1).unwrap();
+        }
+        fs.commit().unwrap();
+        dev = fs.into_device();
+        let policy = |_: u64, i: &InodeItem| Ok(InodePermissions { uid: 0, gid: 0,
+            mode: if i.file_type == FT_DIR { 0o755 } else { 0o644 } });
+        let report = prepare(&mut dev, OFFLINE_LIMIT, policy).unwrap();
+        assert!(report.staged_blocks > KERNEL_LIMIT, "{report:?}");
+        assert!(prepare(&mut dev, KERNEL_LIMIT, policy).is_err());
+        assert_eq!(prepare(&mut dev, OFFLINE_LIMIT + 1, policy), Err(FsError::NoSpace));
+        let mut dst = MemBlockDevice::new(dev.block_count());
+        publish_copy(&mut dev, &mut dst, OFFLINE_LIMIT, policy).unwrap();
+        let v = verify_copy(&mut dev, &mut dst, OFFLINE_LIMIT).unwrap();
+        assert!(v.inodes > 6_000);
+        assert!(matches!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT), Err(FsError::NoSpace)));
+        assert!(OfflineV12::open(dst, OFFLINE_LIMIT).is_ok());
     }
 
     #[test]

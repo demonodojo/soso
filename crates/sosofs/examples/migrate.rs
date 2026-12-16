@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const LIMIT: usize = 16_384;
+const LIMIT: usize = sosofs::migration::OFFLINE_LIMIT;
 type Result<T> = std::result::Result<T, String>;
 
 struct Image { file: File, blocks: u64, writable: bool }
