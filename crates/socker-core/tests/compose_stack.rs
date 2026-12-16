@@ -17,6 +17,9 @@ fn web_worker_and_database() {
     let web = p.servicios.iter().find(|s| s.nombre == "web").unwrap();
     let worker = p.servicios.iter().find(|s| s.nombre == "worker").unwrap();
     assert_eq!(web.tcp, [(18080, 8080)]);
+    assert_eq!(web.udp, [(18080, 8081)]);
+    assert_eq!(worker.volumenes.len(), 2);
+    assert!(worker.volumenes.iter().any(|(v, t)| v == "stack-cache" && t == "/cache"));
     assert_eq!(web.esperar_salud, ["db"]);
     assert_eq!(worker.volumenes_ro, ["stack-data"]);
     assert_eq!(worker.redes, ["stack:backend"]);
@@ -53,18 +56,26 @@ fn docker_normalized_stack() {
                 let condition = if s.esperar_salud.contains(dep) { "service_healthy" } else { "service_started" };
                 assert_eq!(d["depends_on"][dep.as_str()]["condition"], condition);
             }
-            for (i, (volume, target)) in s.volumenes.iter().enumerate() {
-                let mount = &d["volumes"][i];
+            for (protocol, ports) in [("tcp", &s.tcp), ("udp", &s.udp)] {
+                for &(host, target) in ports {
+                    let published = host.to_string();
+                    assert!(d["ports"].as_array().unwrap().iter().any(|port| {
+                        port["protocol"].as_str() == Some(protocol)
+                            && port["published"].as_str() == Some(published.as_str())
+                            && port["target"].as_u64() == Some(u64::from(target))
+                    }), "{}: {host}:{target}/{protocol}", s.nombre);
+                }
+            }
+            for (volume, target) in &s.volumenes {
+                let mount = d["volumes"].as_array().unwrap().iter()
+                    .find(|m| m["target"].as_str() == Some(target.as_str()))
+                    .unwrap_or_else(|| panic!("{}: missing mount {target}", s.nombre));
+                assert_eq!(mount["type"], "volume");
                 assert_eq!(mount["source"], volume.strip_prefix("stack-").unwrap());
                 assert_eq!(mount["target"].as_str(), Some(target.as_str()));
                 assert_eq!(mount["read_only"].as_bool().unwrap_or(false), s.volumenes_ro.contains(volume));
             }
         }
-        let web = p.servicios.iter().find(|s| s.nombre == "web").unwrap();
-        let port = &services["web"]["ports"][0];
-        assert_eq!(port["published"].as_str().unwrap(), web.tcp[0].0.to_string());
-        assert_eq!(port["target"].as_u64(), Some(u64::from(web.tcp[0].1)));
-        assert_eq!(port["protocol"], "tcp");
         let db = p.servicios.iter().find(|s| s.nombre == "db").unwrap();
         let health = db.salud.as_ref().unwrap();
         let check = &services["db"]["healthcheck"];

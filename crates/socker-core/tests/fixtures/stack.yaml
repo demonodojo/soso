@@ -16,17 +16,19 @@ services:
   web:
     <<: *common
     command: [httpd, -f, -p, "8080"]
-    ports: ["18080:8080"]
+    ports: ["18080:8080", "18080:8081/udp"]
+    volumes: [cache:/cache]
     depends_on:
       db:
         condition: service_healthy
   worker:
     <<: *common
     command: [ls, /data]
-    volumes: [data:/data:ro]
+    volumes: [data:/data:ro, cache:/cache]
     profiles: [jobs]
     depends_on: [db]
 networks:
   backend: {}
 volumes:
   data: {}
+  cache: {}
