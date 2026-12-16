@@ -23,13 +23,13 @@ pub struct Volumen {
     pub externo: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Build {
     pub contexto: String,
     pub fichero: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Salud {
     pub comando: Vec<String>,
     pub intervalo: u64,
@@ -99,7 +99,7 @@ fn salud(c: &Campo) -> Result<Salud, String> {
     Ok(h)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Servicio {
     pub nombre: String,
     pub contenedor: String,
@@ -124,6 +124,8 @@ pub struct Servicio {
     pub volumenes_ro: Vec<String>,
     /// Variables explicitly removed, including defaults inherited from the image.
     pub entorno_unset: Vec<String>,
+    /// Desired replica count; not part of an individual container's configuration.
+    pub replicas: Option<u32>,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -248,10 +250,15 @@ fn cpus_pct(s: &str) -> Result<u64, String> {
 }
 
 /// Only limits that the existing runtime can actually enforce are accepted.
-fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>), String> {
+fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>, Option<u32>), String> {
     let mut memoria = None;
     let mut cpu = None;
+    let mut replicas = None;
     for deploy in c.mapa()? {
+        if deploy.clave == "replicas" {
+            replicas = Some(escalado::cantidad(&deploy.texto()?)?);
+            continue;
+        }
         if deploy.clave != "resources" {
             return Err(deploy.desconocido());
         }
@@ -268,7 +275,7 @@ fn limites_deploy(c: &Campo) -> Result<(Option<u64>, Option<u64>), String> {
             }
         }
     }
-    Ok((memoria, cpu))
+    Ok((memoria, cpu, replicas))
 }
 
 /// Normalize the supported long syntax to the same validated short syntax.
@@ -380,10 +387,11 @@ fn servicio(
         politica: restart::Politica::No,
         volumenes_ro: Vec::new(),
         entorno_unset: Vec::new(),
+        replicas: None,
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
-    let mut deploy = (None, None);
+    let mut deploy = (None, None, None);
     let mut archivos_env = Vec::new();
     for campo in c.mapa()? {
         match campo.clave {
@@ -487,6 +495,7 @@ fn servicio(
                     .ok_or("network_mode requiere propia o compartida")?
             }
             "deploy" => deploy = limites_deploy(&campo)?,
+            "scale" => s.replicas = Some(escalado::cantidad(&campo.texto()?)?),
             "mem_limit" | "mem_mib" => {
                 if memoria_definida {
                     return Err("mem_limit y mem_mib son excluyentes".into());
@@ -536,6 +545,12 @@ fn servicio(
         }
         s.entorno_unset = unset;
         s.entorno = valores.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    }
+    if let Some(n) = deploy.2 {
+        if s.replicas.is_some_and(|m| m != n) {
+            return Err("scale contradice deploy.replicas".into());
+        }
+        s.replicas = Some(n);
     }
     if let Some(memoria) = deploy.0 {
         if memoria_definida && s.mem_mib != memoria {
@@ -1020,7 +1035,8 @@ volumes:
             "    mem_limit: 128m\n", "    cpus: 0.25\n", "    mem_mib: 0\n",
             "    cpu_pct: 0\n", "          pids: 20\n",
             "        reservations:\n          memory: 64m\n",
-            "      replicas: 2\n",
+            "      replicas: -1\n",
+            "      replicas: 65\n",
         ] {
             assert!(parsear(&format!("{yaml}{campo}"), "demo", None).is_err(), "{campo}");
         }
