@@ -2501,9 +2501,13 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
     if super::v12_io::reserved(&raw) {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
-        return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path));
+        return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path, 0o777));
     }
-    let path = resolve_path_snapshot(&raw,false,true)?;
+    mkdir_legacy_snapshot(&raw)
+}
+
+fn mkdir_legacy_snapshot(raw: &str) -> Result<u64,i64> {
+    let path = resolve_path_snapshot(raw,false,true)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -2527,9 +2531,13 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
     if super::v12_io::reserved(&raw) {
         let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
-        return super::v12_io::mutate(super::v12_io::PathMutation::Unlink(path));
+        return super::v12_io::mutate(super::v12_io::PathMutation::RemoveEntry(path));
     }
-    let path = resolve_path_snapshot(&raw,false,false)?;
+    unlink_legacy_snapshot(&raw)
+}
+
+fn unlink_legacy_snapshot(raw: &str) -> Result<u64, i64> {
+    let path = resolve_path_snapshot(raw,false,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
@@ -5895,8 +5903,12 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         }
         80 => sys_chdir(a,user_cstr_len(a)?),
         82 => sys_rename(a,user_cstr_len(a)?,b,user_cstr_len(b)?),
-        83 => sys_mkdir(a,user_cstr_len(a)?),
-        87 => sys_unlink(a,user_cstr_len(a)?),
+        83 => linux_mkdir_v12_or_legacy(a,b),
+        84 => linux_v12_mutation(a, |path| super::v12_io::PathMutation::Rmdir(path)),
+        87 => linux_unlink_v12_or_legacy(a),
+        90 if b <= 0o7777 => linux_v12_mutation(a, |path| super::v12_io::PathMutation::Chmod(path,b as u16)),
+        92 => linux_v12_chown(a,b,c),
+        76 => linux_v12_mutation(a, |path| super::v12_io::PathMutation::Truncate(path,b)),
         86 => linux_link(a,b),
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
@@ -5923,6 +5935,44 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         318 if c==0 => sys_getrandom(a,b,c),
         _ => Err(-abi::ENOSYS),
     }
+}
+
+// New Linux mutation handlers are deliberately restricted to the reserved
+// experimental v12 volume. Do not silently route them through legacy VFS.
+fn linux_v12_mutation(ptr: u64, op: impl for<'a> FnOnce(&'a str) -> super::v12_io::PathMutation<'a>) -> Result<u64,i64> {
+    let raw = user_str(ptr, user_cstr_len(ptr)?)?;
+    if !super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
+    let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+    super::v12_io::mutate(op(path))
+}
+
+fn linux_unlink_v12_or_legacy(ptr: u64) -> Result<u64,i64> {
+    let raw = user_str(ptr,user_cstr_len(ptr)?)?;
+    if super::v12_io::reserved(&raw) {
+        let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Unlink(path));
+    }
+    unlink_legacy_snapshot(&raw)
+}
+
+fn linux_mkdir_v12_or_legacy(ptr: u64, mode: u64) -> Result<u64,i64> {
+    let raw = user_str(ptr,user_cstr_len(ptr)?)?;
+    if super::v12_io::reserved(&raw) {
+        if mode > 0o777 { return Err(-abi::EINVAL); }
+        let path = super::v12_io::path(&raw).ok_or(-abi::EINVAL)?;
+        return super::v12_io::mutate(super::v12_io::PathMutation::Mkdir(path,mode as u16));
+    }
+    mkdir_legacy_snapshot(&raw)
+}
+
+fn linux_v12_chown(ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> {
+    fn field(value: u64) -> Result<Option<u32>, i64> {
+        if value == u64::MAX || value == u32::MAX as u64 { return Ok(None); }
+        Ok(Some(u32::try_from(value).map_err(|_| -abi::EINVAL)?))
+    }
+    let uid = field(uid)?;
+    let gid = field(gid)?;
+    linux_v12_mutation(ptr, |path| super::v12_io::PathMutation::Chown(path,uid,gid))
 }
 
  // Linux x86-64 stat is a 144-byte wire structure, not Soso's Stat.
