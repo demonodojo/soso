@@ -484,6 +484,7 @@ pub(crate) enum PathMutation<'a> {
     Rmdir(&'a str),
     Chmod(&'a str, u16),
     Chown(&'a str, Option<u32>, Option<u32>),
+    ChownAdmin(&'a str, Option<u32>, Option<u32>),
     Rename(&'a str, &'a str),
     Link(&'a str, &'a str),
     Symlink(&'a str, &'a str),
@@ -514,6 +515,12 @@ fn mutate_locked(fs: &mut Volume, credentials: Credentials, op: PathMutation<'_>
             PathMutation::Rmdir(path) => view.remove_directory(path),
             PathMutation::Chmod(path, mode) => view.chmod(path, mode),
             PathMutation::Chown(path, uid, gid) => view.change_owner(path, uid, gid),
+            PathMutation::ChownAdmin(path, uid, gid) => {
+                if !credentials.allows(0, super::credentials::Capability::UserAdmin) {
+                    return Err(-abi::EPERM);
+                }
+                view.transfer_owner_as_admin(path, uid, gid)
+            },
             PathMutation::Rename(old, new) => view.rename_entry(old, new, now),
             PathMutation::Link(old, new) => view.link_file(old, new),
             PathMutation::Symlink(path, target) => view.symlink(path, target, now),
