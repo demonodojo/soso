@@ -359,8 +359,12 @@ pub(crate) fn readlink(path: &str) -> Result<alloc::string::String, i64> {
 }
 
 pub(crate) enum PathMutation<'a> {
-    Mkdir(&'a str),
+    Mkdir(&'a str, u16),
+    RemoveEntry(&'a str),
     Unlink(&'a str),
+    Rmdir(&'a str),
+    Chmod(&'a str, u16),
+    Chown(&'a str, Option<u32>, Option<u32>),
     Rename(&'a str, &'a str),
     Link(&'a str, &'a str),
     Symlink(&'a str, &'a str),
@@ -377,9 +381,13 @@ pub(crate) fn mutate(op: PathMutation<'_>) -> Result<u64, i64> {
         let mut view = fs.authorized(credentials.filesystem_identity(), 0o077);
         let now = crate::time::wall_secs();
         match op {
-            PathMutation::Mkdir(path) => view.create(path, &[], now, 0o777, true),
+            PathMutation::Mkdir(path, mode) => view.create(path, &[], now, mode, true),
+            PathMutation::RemoveEntry(path) => view.remove_entry(path),
             PathMutation::Unlink(path) => view.unlink_file(path),
-            PathMutation::Rename(old, new) => view.rename_file(old, new, now),
+            PathMutation::Rmdir(path) => view.remove_directory(path),
+            PathMutation::Chmod(path, mode) => view.chmod(path, mode),
+            PathMutation::Chown(path, uid, gid) => view.change_owner(path, uid, gid),
+            PathMutation::Rename(old, new) => view.rename_entry(old, new, now),
             PathMutation::Link(old, new) => view.link_file(old, new),
             PathMutation::Symlink(path, target) => view.symlink(path, target, now),
             PathMutation::Truncate(path, len) => view.open_file(path, FileAccess::Write)
