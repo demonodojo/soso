@@ -2219,9 +2219,10 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
         return Err(-abi::EMFILE);
     }
     if super::v12_io::reserved(raw) {
-        if let Some(path) = routed.request() {
-            return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested);
-        }
+        // A reserved v12 path must never fall back to legacy VFS, even if
+        // routing could not supply an authenticated request.
+        let path = routed.request().ok_or(-abi::EINVAL)?;
+        return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested);
     }
     // This new access mode has not been implemented by the legacy VFS.
     if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
