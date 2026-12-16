@@ -56,6 +56,20 @@ void _start(void) {
     if (!seen || sc(8,dir,0,0,0,0,0)!=0
         || sc(217,dir,(I)entries,sizeof(entries),0,0,0)<=0
         || sc(3,dir,0,0,0,0,0)!=0) finish(11);
+    dir=open_ro("/@v12",0x10000);
+    fd=sc(257,dir,(I)"./probe",0,0,0,0);
+    if (dir<0 || fd<0 || sc(0,fd,(I)buf,9,0,0,0)!=9
+        || !same(buf,"v12 probe",9) || sc(3,fd,0,0,0,0,0)!=0
+        || sc(257,dir,(I)"../probe",0,0,0,0)>=0
+        || sc(3,dir,0,0,0,0,0)!=0) finish(12);
+    if (sc(80,(I)"/@v12/bin",0,0,0,0,0)!=0
+        || sc(79,(I)entries,sizeof(entries),0,0,0,0)<=0
+        || !same((char*)entries,"/@v12/bin",10)) finish(13);
+    fd=open_ro("../probe",0);
+    if (fd<0 || sc(0,fd,(I)buf,9,0,0,0)!=9
+        || !same(buf,"v12 probe",9) || sc(3,fd,0,0,0,0,0)!=0
+        || sc(80,(I)"../..",0,0,0,0,0)>=0
+        || sc(80,(I)"/",0,0,0,0,0)!=0) finish(14);
     static const char ok[]="V12_LINUX_READ_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1,0,0,0);
     finish(0);
