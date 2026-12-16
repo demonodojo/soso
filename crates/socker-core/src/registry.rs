@@ -29,6 +29,58 @@ pub fn blob_url(r: &ImageRef, digest: &str) -> Result<String, String> {
     Ok(format!("https://{host}/v2/{}/blobs/{digest}", r.repository))
 }
 
+// Match the HTTPS authority used by soso-http: DNS/IPv4, optional port,
+// default 443. Reject ambiguous authorities before comparing origins.
+fn https_origin(url: &str) -> Option<(&str, u16)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (authority, 443),
+    };
+    if port == 0 || host.len() > 253 || host.split('.').any(|p| p.is_empty()
+        || p.len() > 63 || p.starts_with('-') || p.ends_with('-')
+        || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        return None;
+    }
+    Some((host, port))
+}
+
+pub fn same_https_origin(a: &str, b: &str) -> bool {
+    match (https_origin(a), https_origin(b)) {
+        (Some((ah, ap)), Some((bh, bp))) => ap == bp && ah.eq_ignore_ascii_case(bh),
+        _ => false,
+    }
+}
+
+/// Resolve HTTPS blob redirects without delegating registry credentials.
+/// Allow only the original origin or the Docker Hub CDN endpoints.
+pub fn blob_redirect(image: &ImageRef, origin: &str, current: &str, location: &str) -> Result<String, String> {
+    if location.is_empty() || location.bytes().any(|b| b <= 32 || b >= 127 || b == b'#' || b == b'\\') {
+        return Err("invalid blob redirect location".into());
+    }
+    let next = if location.starts_with("//") {
+        format!("https:{location}")
+    } else if location.starts_with('/') {
+        let authority = current.strip_prefix("https://").and_then(|u| u.split('/').next())
+            .ok_or("invalid redirect origin")?;
+        format!("https://{authority}{location}")
+    } else {
+        location.to_string()
+    };
+    let (host, port) = https_origin(&next).ok_or("blob redirect requires a valid HTTPS origin")?;
+    let canonical = host.to_ascii_lowercase();
+    let hub_cdn = image.registry == "docker.io" && port == 443
+        && (matches!(canonical.as_str(), "production.cloudflare.docker.com" | "production.cloudfront.docker.com")
+            || canonical == "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com");
+    if !same_https_origin(&next, origin) && !hub_cdn {
+        // Only a validated hostname and port; never log a signed query,
+        // bearer token, path or arbitrary header content.
+        return Err(format!("untrusted blob redirect origin: {host}:{port}"));
+    }
+    Ok(next)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BearerChallenge {
     realm: String,
@@ -176,6 +228,44 @@ mod tests {
         assert_eq!(manifest_url(&r).unwrap(), "https://localhost:5000/v2/team/app/manifests/RC_1");
         let r = ImageRef::parse(&format!("alpine:3.22@{d}")).unwrap();
         assert!(manifest_url(&r).unwrap().ends_with(&d));
+    }
+
+    #[test]
+    fn blob_redirect_origin_policy() {
+        let hub = ImageRef::parse("alpine").unwrap();
+        let origin = "https://registry-1.docker.io/v2/library/alpine/blobs/d";
+        for url in [
+            "https://production.cloudfront.docker.com/blob?signature=secret",
+            "https://PRODUCTION.CLOUDFRONT.DOCKER.COM:443/blob",
+            "//production.cloudfront.docker.com/blob",
+            "https://production.cloudflare.docker.com/blob",
+            "https://docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com/blob",
+            "/other/blob",
+            "https://registry-1.docker.io:443/blob",
+        ] {
+            assert!(blob_redirect(&hub, origin, origin, url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://production.cloudfront.docker.com/blob",
+            "https://production.cloudfront.docker.com:8443/blob",
+            "https://production.cloudfront.docker.com.evil.example/blob",
+            "https://production.cloudfront.docker.com@evil.example/blob",
+            "//127.0.0.1/blob",
+            "https://docker-images-prod.attacker.r2.cloudflarestorage.com/blob",
+            "https://evil.example/blob?signature=secret",
+            "https://production.cloudfront.docker.com/blob#fragment",
+        ] {
+            let error = blob_redirect(&hub, origin, origin, url).unwrap_err();
+            assert!(!error.contains("signature") && !error.contains("secret"), "{error}");
+        }
+        assert!(same_https_origin(origin, "https://REGISTRY-1.DOCKER.IO:443/blob"));
+        assert!(!same_https_origin(origin, "https://registry-1.docker.io:444/blob"));
+        assert!(!same_https_origin(origin, "https://production.cloudfront.docker.com/blob"));
+        let private = ImageRef::parse("registry.example:5000/team/app").unwrap();
+        let private_origin = "https://registry.example:5000/blob";
+        assert!(blob_redirect(&private, private_origin, private_origin, "/next").is_ok());
+        assert!(blob_redirect(&private, private_origin, private_origin,
+            "https://production.cloudfront.docker.com/blob").is_err());
     }
 
     #[test]
