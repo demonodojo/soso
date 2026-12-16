@@ -122,12 +122,19 @@ fn read_gpt_entries(backend: LiveBackend, quiet: bool) -> Option<[u8; SECTOR * 4
 fn try_backend(backend: LiveBackend) -> Option<()> {
     let ents = read_gpt_entries(backend, false)?;
     let p1 = parse_entry(&ents, 0, backend);
-    let (Some(p2), Some(p3)) = (parse_entry(&ents, 1, backend), parse_entry(&ents, 2, backend))
-    else {
-        crate::println!("live: {backend:?}: GPT sin particiones 2 y 3 (¿imagen live incompleta?)");
+    let Some(p2) = parse_entry(&ents, 1, backend) else {
+        crate::println!("live: {backend:?}: GPT sin partición 2");
         return None;
     };
-    if !partition_has_sosofs(&p2) {
+    let p3 = parse_entry(&ents, 2, backend);
+    let (recognized, protected) = partition_sosofs_state(&p2);
+    // Missing models must not cause a protected root to disappear from
+    // device discovery. Legacy layouts retain their original requirement.
+    if p3.is_none() && !protected {
+        crate::println!("live: {backend:?}: GPT sin partición 3 (imagen live incompleta)");
+        return None;
+    }
+    if !recognized {
         crate::println!(
             "live: {backend:?}: sin raíz SosoFS reconocible en la LBA {} (partición 2)",
             p2.first_lba
@@ -137,16 +144,16 @@ fn try_backend(backend: LiveBackend) -> Option<()> {
     crate::println!(
         "live: GPT backend={backend:?} root LBA {} ({} MiB) models LBA {} ({} MiB)",
         p2.first_lba,
-        p2.sectors * SECTOR as u64 / (1024 * 1024),
-        p3.first_lba,
-        p3.sectors * SECTOR as u64 / (1024 * 1024)
+        p2.sectors.saturating_mul(SECTOR as u64) / (1024 * 1024),
+        p3.map_or(0, |p| p.first_lba),
+        p3.map_or(0, |p| p.sectors.saturating_mul(SECTOR as u64) / (1024 * 1024))
     );
     LIVE_BACKEND.call_once(|| Some(backend));
     if let Some(esp) = p1 {
         *LIVE_ESP.lock() = Some(esp);
     }
     *LIVE_ROOT.lock() = Some(p2);
-    *LIVE_MODELS.lock() = Some(p3);
+    *LIVE_MODELS.lock() = p3;
     GPT_RELOADS.fetch_add(1, Ordering::Relaxed);
     Some(())
 }
@@ -173,7 +180,7 @@ fn parse_entry(table: &[u8], index: usize, backend: LiveBackend) -> Option<LiveP
     })
 }
 
-fn partition_has_sosofs(part: &LivePart) -> bool {
+fn partition_sosofs_state(part: &LivePart) -> (bool, bool) {
     let mut first = [0u8; SECTOR];
     let mut second = [0u8; SECTOR];
     let first_ok = part.read_sectors(0, &mut first).is_ok();
@@ -182,9 +189,9 @@ fn partition_has_sosofs(part: &LivePart) -> bool {
     // reads cannot be mistaken for an otherwise valid legacy slot pair.
     if first_ok && sosofs::layout::protects_against_reinitialization(&first)
         || second_ok && sosofs::layout::protects_against_reinitialization(&second) {
-        return true;
+        return (true, true);
     }
-    first_ok && second_ok && sosofs::layout::reserves_gpt_root(&first, &second)
+    (first_ok && second_ok && sosofs::layout::reserves_gpt_root(&first, &second), false)
 }
 
 fn sector_reader(backend: LiveBackend, lba: u64, buf: &mut [u8; SECTOR]) -> Result<(), ()> {
