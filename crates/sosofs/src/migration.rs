@@ -271,6 +271,7 @@ fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<
         Ok(())
     };
     // Mark metadata and data before reading any extent.
+    if fs.bitmap.first().is_none_or(|b| b & 3 != 3) { return Err(FsError::Corrupt); }
     mark(0)?; mark(1)?;
     for b in fs.bitmap_start()..fs.bitmap_start() + u64::from(fs.bitmap_blocks()) { mark(b)?; }
     for b in nodes { mark(b)?; }
@@ -280,6 +281,7 @@ fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<
             let (inode, _) = InodeItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
             if InodePermissions::decode(payload).is_none()
                 || !matches!(inode.file_type, FT_FILE | FT_DIR | FT_SYMLINK)
+                || (inode.file_type == FT_DIR && inode.size.get() != 0)
                 || inodes.insert(key.inode, inode).is_some() { return Err(FsError::Corrupt); }
         }
     }
@@ -298,6 +300,7 @@ fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<
             KIND_DIRENT => {
                 if inode.file_type != FT_DIR { return Err(FsError::Corrupt); }
                 let (entry, _) = DirentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+                if entry.name_len as usize > NAME_MAX { return Err(FsError::Corrupt); }
                 let name = core::str::from_utf8(entry.name_bytes()).map_err(|_| FsError::Corrupt)?;
                 if name.is_empty() || name == "." || name == ".." || name.contains('/')
                     || name.as_bytes().contains(&0) || !names.insert((key.inode, name)) {
