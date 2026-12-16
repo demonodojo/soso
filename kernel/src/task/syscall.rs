@@ -663,6 +663,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
         abi::SYS_UPD_READ => sys_upd_read(a1, a2, a3, a4),
         abi::SYS_RENAME => sys_rename(a1, a2, a3, a4),
+        abi::SYS_CHMOD if a3 <= 0o7777 => native_v12_mutation(a1,a2,
+            |path| super::v12_io::PathMutation::Chmod(path,a3 as u16)),
+        abi::SYS_CHOWN => native_v12_chown(a1,a2,a3,a4,false),
+        abi::SYS_CHOWN_ADMIN => native_v12_chown(a1,a2,a3,a4,true),
         abi::SYS_TRUNCATE => sys_truncate(a1, a2, a3),
         abi::SYS_CLOCK_GETTIME => sys_clock_gettime(a1, a2),
         abi::SYS_DUP2 => sys_dup2(a1, a2),
@@ -6092,17 +6096,33 @@ fn linux_mkdir_v12_or_legacy(ptr: u64, mode: u64) -> Result<u64,i64> {
     mkdir_legacy_snapshot(&raw)
 }
 
+fn native_v12_mutation(ptr: u64, len: u64,
+    op: impl for<'a> FnOnce(&'a str) -> super::v12_io::PathMutation<'a>) -> Result<u64,i64> {
+    let raw = v12_route(&user_str(ptr,len)?);
+    if !super::v12_io::reserved(&raw) { return Err(-abi::ENOSYS); }
+    super::v12_io::mutate(op(super::v12_io::path(&raw).ok_or(-abi::EINVAL)?))
+}
+
+fn owner_field(value: u64) -> Result<Option<u32>, i64> {
+    if value == u64::MAX || value == u32::MAX as u64 { return Ok(None); }
+    Ok(Some(u32::try_from(value).map_err(|_| -abi::EINVAL)?))
+}
+
+fn native_v12_chown(ptr: u64, len: u64, uid: u64, gid: u64, admin: bool) -> Result<u64,i64> {
+    let uid = owner_field(uid)?;
+    let gid = owner_field(gid)?;
+    native_v12_mutation(ptr,len, |path| if admin {
+        super::v12_io::PathMutation::ChownAdmin(path,uid,gid)
+    } else { super::v12_io::PathMutation::Chown(path,uid,gid) })
+}
+
 fn linux_v12_chown(ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> {
     linux_v12_chown_at(-100i64 as u64, ptr, uid, gid)
 }
 
 fn linux_v12_chown_at(fd: u64, ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> {
-    fn field(value: u64) -> Result<Option<u32>, i64> {
-        if value == u64::MAX || value == u32::MAX as u64 { return Ok(None); }
-        Ok(Some(u32::try_from(value).map_err(|_| -abi::EINVAL)?))
-    }
-    let uid = field(uid)?;
-    let gid = field(gid)?;
+    let uid = owner_field(uid)?;
+    let gid = owner_field(gid)?;
     linux_v12_mutation_at(fd, ptr, |path| super::v12_io::PathMutation::Chown(path,uid,gid))
 }
 
