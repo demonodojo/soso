@@ -5549,7 +5549,13 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
 }
 
 fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
-    let path = resolve_user_path(path_ptr, path_len)?;
+    let raw = user_str(path_ptr, path_len)?;
+    let raw = v12_route(&raw);
+    if super::v12_io::reserved(&raw) {
+        let path = raw.request().ok_or(-abi::EINVAL)?;
+        return super::v12_io::mutate_path(path, |path| super::v12_io::PathMutation::Utime(path, mtime));
+    }
+    let path = resolve_path_snapshot(&raw,true,false)?;
     puede_escribir(&path)?;
     let (raiz_c, capas_c) = raiz_y_capas();
     if !capas_c.is_empty() && !raiz_c.is_empty() && super::capas::a_virtual(&raiz_c, &path).is_some() {
