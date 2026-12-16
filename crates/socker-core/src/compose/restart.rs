@@ -152,6 +152,7 @@ impl Default for Reintentos {
 
 impl Reintentos {
     pub fn realizados(&self) -> u32 { self.realizados }
+    pub fn demora_actual(&self) -> u64 { self.demora_ms }
 
     pub fn decidir(&self, politica: Politica, deseo: Deseo, salida: Salida) -> Decision {
         if deseo == Deseo::ParadoManual || politica == Politica::No {
