@@ -7750,7 +7750,80 @@ pub fn run_sosofs_v12_boot() {
 
 }
 
-/// Stop a disposable VM before every write/flush of a single replacement
+/// Real guest kernel test on a synthetic root with over 18k actual
+/// inodes and a fresh writable copy on each controller. This is separate
+/// from the host streaming test and never touches an installed disk.
+pub fn run_sosofs_v12_large() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{publish_copy, verify_copy, check_v12, OFFLINE_LIMIT, OfflineV12};
+    use sosofs::layout::{FT_DIR, InodePermissions};
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-large-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    super::build_user();
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("bin")).unwrap();
+    std::fs::copy(root.join("rootfs/bin/socker-prueba"), tree.join("bin/init")).unwrap();
+    std::fs::write(tree.join("probe"), b"v12 probe").unwrap();
+    std::fs::write(tree.join("private"), b"private").unwrap();
+    std::fs::write(tree.join(".v12-large"), b"large").unwrap();
+    for group in 0..20 {
+        let sub = tree.join(format!("d{group}"));
+        std::fs::create_dir(&sub).unwrap();
+        for index in 0..900 {
+            std::fs::write(sub.join(format!("f{index}")), b"").unwrap();
+        }
+    }
+    let mut legacy = FileBlockDevice::create(&dir.join("legacy.img"), 32_768).unwrap();
+    sosofs::builder::build_image(&tree, &mut legacy).unwrap();
+    let mut source = sosofs::Sosofs::mount(legacy).unwrap();
+    let private = source.resolve("/private").unwrap();
+    let init = source.resolve("/bin/init").unwrap();
+    legacy = source.into_device();
+    let template = dir.join("large-v12.img");
+    let mut migrated = FileBlockDevice::create(&template, 32_768).unwrap();
+    publish_copy(&mut legacy,&mut migrated,OFFLINE_LIMIT, |ino, st|
+        Ok(if ino==private {InodePermissions{uid:1000,gid:1000,mode:0o600}}
+            else {InodePermissions{uid:0,gid:0,mode:if st.file_type==FT_DIR || ino==init {0o755} else {0o644}}})).unwrap();
+    verify_copy(&mut legacy,&mut migrated,OFFLINE_LIMIT).unwrap();
+    drop(migrated); drop(legacy);
+    let initial = check_v12(FileBlockDevice::open(&template).unwrap(),OFFLINE_LIMIT).unwrap();
+    assert!(initial.inodes > 18_000);
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-root-write"]);
+    for (backend, cpus) in [("virtio","2"),("nvme","4")] {
+        let image = dir.join(format!("{backend}.img"));
+        let serial = dir.join(format!("{backend}.log"));
+        std::fs::copy(&template,&image).unwrap();
+        let start = std::time::Instant::now();
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-machine","q35","-cpu","max","-m","1024","-smp",cpus]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu,&boot,&format!("OVMF_VARS-v12-large-{backend}.fd"));
+        qemu.args(["-drive",&format!("format=raw,file={}",boot.display())])
+            .args(["-drive",&format!("format=raw,if=none,id=v12,file={}",image.display())])
+            .args(["-device",if backend=="nvme" {"nvme,serial=soso-large,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest = QemuVivo(qemu.spawn().expect("launch large v12 root"));
+        let mounted = esperar_en_fichero(&serial,&format!("V12_ROOT_TEST_WRITE backend={backend}"),Duration::from_secs(240));
+        let elapsed = start.elapsed();
+        let large = esperar_en_fichero(&serial,"V12_LARGE_ROOT_OK",Duration::from_secs(120));
+        let done = esperar_en_fichero(&serial,"V12_ROOT_WRITE_RING3_OK",Duration::from_secs(120));
+        drop(guest);
+        mounted.unwrap(); large.unwrap(); done.unwrap();
+        println!("V12_LARGE_MOUNT backend={backend} cpus={cpus} inodes={} boot_ms={}",initial.inodes,elapsed.as_millis());
+        let report = check_v12(FileBlockDevice::open(&image).unwrap(),OFFLINE_LIMIT).unwrap();
+        assert_eq!(report.unreferenced_blocks,0);
+        assert_eq!(report.inodes,initial.inodes+2);
+        let mut editor = OfflineV12::open(FileBlockDevice::open(&image).unwrap(),OFFLINE_LIMIT).unwrap();
+        let ino = editor.fs().resolve("/state/result").unwrap();
+        assert_eq!(editor.fs().read_file(ino).unwrap(),b"root v12 durable\0\0\0\0");
+    }
+    assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),OFFLINE_LIMIT).unwrap(),initial);
+}
+
+/// Stop a disposable VM before every write/flush of a general mutation
 /// transaction, for both superblock slots and both emulated controllers.
 /// This checks guest interruption, not the physical device's power-loss
 /// behavior (the host filesystem may still persist completed requests).
