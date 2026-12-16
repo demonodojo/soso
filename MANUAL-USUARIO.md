@@ -1697,13 +1697,24 @@ volumes:
 | Orden | Efecto |
 |---|---|
 | `socker compose config` | Valida el YAML y muestra el orden de arranque, los nombres, los puertos y los volúmenes. |
+| `socker compose config --profiles` | Enumera los perfiles declarados. Usa `--profile NOMBRE` antes de la orden para activar uno. |
+| `socker compose pull` | Descarga e instala las imágenes OCI ausentes que admite Soso. Conserva las etiquetas locales. |
 | `socker compose build` | Construye las imágenes que falten. |
 | `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados. |
+| `socker compose up --wait --wait-timeout 30` | Espera hasta 30 segundos tras el arranque a que las réplicas estén activas o sanas. |
+| `socker compose up -d --scale worker=3` | Ajusta el número de réplicas. Al reducirlo conserva los volúmenes. |
+| `socker compose create` y `start` | Crea sin ejecutar y arranca los contenedores ya creados, respectivamente. |
+| `socker compose wait job` | Espera a todas las réplicas y devuelve el primer código distinto de cero. |
+| `socker compose run --rm job` | Inicia las dependencias y ejecuta una instancia temporal. Con `--no-deps` omite las dependencias. Sin `--rm` conserva la instancia parada para su inspección y borrado con `socker rm`. |
+| `socker compose exec --index 2 worker ls` | Ejecuta una orden en la segunda réplica. |
+| `socker compose top` y `port api 8080` | Muestra los procesos o consulta el puerto publicado. |
+| `socker compose kill -s TERM api` | Envía una señal al grupo del servicio. TERM y KILL cancelan los reintentos. |
+| `socker compose rm job` | Elimina las réplicas paradas. |
 | `socker compose ps` | Muestra el estado de cada servicio. |
-| `socker compose logs` | Muestra la salida estándar de todos los servicios. Añade el nombre de uno para ver sólo su salida. |
+| `socker compose logs` | Muestra stdout y stderr por separado. Usa `logs -f --index 2 worker` para seguir una réplica. |
 | `socker compose stop` | Para los servicios en orden inverso y conserva los contenedores. |
 | `socker compose restart` | Para y vuelve a arrancar el proyecto. |
-| `socker compose down` | Para los servicios y borra sus contenedores, incluidos los logs y los ficheros de la capa escribible. Conserva imágenes y volúmenes. |
+| `socker compose down` | Para los servicios y borra sus contenedores, incluidos los logs y los ficheros de la capa escribible. Conserva imágenes y volúmenes. Con `down -v` borra además los volúmenes propios sin referencias. |
 
 Puedes elegir otro fichero con `socker compose -f /tmp/app.yml config`.
 El nombre del proyecto sale de `name` o del directorio del fichero. Para
@@ -1718,7 +1729,7 @@ guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.
 
 - Cada servicio necesita `image` (nombre local o `minima`) o `build`. El
   contexto de `build` se resuelve desde el directorio del YAML. También puedes
-  indicar un mapa con `context` y `sockerfile` relativo al contexto. Si indicas
+  indicar un mapa con `context` y `dockerfile` relativo al contexto. Si indicas
   ambos campos `image` y `build`, `image` da nombre al resultado. Las imágenes
   se reutilizan por nombre y origen. Para construir cambios usa una etiqueta
   nueva en `image`.
@@ -1743,6 +1754,26 @@ guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.
   crea `demo-datos` en este ejemplo. Para conectar un volumen existente por
   su nombre exacto, escribe `external: true` en una línea sangrada debajo de
   su nombre.
+
+#### Archivos y montajes de Compose
+
+Puedes combinar varios ficheros con `-f base.yml -f local.yml`. Las rutas relativas parten del primer fichero. Las listas `entrypoint` y `command` sustituyen sus valores anteriores. Para ejecutar una tarea antes de otro servicio, usa `depends_on` con `condition: service_completed_successfully`. La tarea debe tener `restart: "no"` y todas sus réplicas deben terminar correctamente en 60 segundos.
+
+En SosoFS clásico, el administrador puede exportar un directorio ya existente de solo lectura y conceder archivos individuales a un servicio. Guarda este ejemplo en `/var/socker-projects/demo/compose.yaml`. Crea antes el directorio exportado y el archivo `token` junto al YAML.
+
+```yaml
+services:
+  app:
+    image: minima
+    command: [ls, /datos]
+    volumes: [/var/socker-bind/demo:/datos:ro]
+    secrets: [token]
+secrets:
+  token:
+    file: ./token
+```
+
+El servicio recibe `/run/secrets/token`. Para `configs` el destino predeterminado es `/NOMBRE`. Sólo se acepta el modo 0444. Los archivos permanecen en el host. La aplicación puede leerlos, por lo que debe evitar imprimirlos. El sistema clásico requiere un host de confianza. Las exportaciones no están disponibles en la raíz experimental v12.
 
 #### Reinicio, salud y variables en Compose
 
@@ -1786,8 +1817,7 @@ vuelve a ejecutar su comando. Si termina repetidamente, el intervalo de
 reintento aumenta hasta 30 segundos. Sin esa opción, o con `restart: no`,
 el servicio queda parado. Con `always`, si usas `socker parar ejemplo-api`,
 el supervisor vuelve a arrancarlo. Para cancelar la supervisión usa
-`socker compose stop` o `socker compose down`. Tras reiniciar soso, ejecuta
-`socker compose up` de nuevo.
+`socker compose stop` o `socker compose down`. Tras reiniciar Soso, `socker compose recover` recupera las instancias elegibles de otro arranque según `always` y `unless-stopped`. La recuperación automática requiere autorización al compilar el sistema. Consulta el [plan de Compose](docs/PLAN-DOCKER-COMPOSE.md).
 
 `socker compose ps` muestra `starting` hasta que la sonda devuelve cero
 (`healthy`) o acumula los fallos seguidos indicados en `retries`
