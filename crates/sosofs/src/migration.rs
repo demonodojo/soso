@@ -777,6 +777,30 @@ impl<D: BlockDevice> RestrictedV12<D> {
     /// Internal foundation for a confined mount view. No descriptor or
     /// namespace ID is accepted from userspace. The caller selects the
     /// host root and identities from its trusted mount configuration.
+    pub fn namespace_root(&mut self,setup:crate::permissions::Identity<'_>,host_root:&str,read_only:bool)
+        -> core::result::Result<(crate::permissions::NamespaceRoot,alloc::string::String),crate::permissions::AuthorizationError> {
+        crate::permissions::AuthorizedV12::namespace_root(&mut self.0,setup,host_root,read_only)
+    }
+    pub fn authorized_scoped<'a,'id>(&'a mut self,id:crate::permissions::Identity<'id>,umask:u16,
+        scope:Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<crate::permissions::AuthorizedV12<'a,'id,D>,crate::permissions::AuthorizationError> {
+        match scope {
+            Some(root)=>crate::permissions::AuthorizedV12::scoped(&mut self.0,id,umask,root),
+            None=>Ok(self.authorized(id,umask)),
+        }
+    }
+    pub fn open_scoped_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        id:crate::permissions::Identity<'_>,path:&str,mode:crate::permissions::FileAccess,
+        scope:Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_scoped(&mut self.0,owner,id,path,mode,scope)
+    }
+    pub fn create_scoped_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        id:crate::permissions::Identity<'_>,path:&str,requested:u16,umask:u16,mtime:u64,
+        scope:Option<crate::permissions::NamespaceRoot>)
+        -> core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.create_exclusive_scoped(&mut self.0,owner,id,path,requested,umask,mtime,scope)
+    }
     pub fn confined_read_only<'a, 'id>(&'a mut self,
         setup: crate::permissions::Identity<'_>, identity: crate::permissions::Identity<'id>, host_root: &str)
         -> core::result::Result<crate::permissions::AuthorizedV12<'a, 'id, D>, crate::permissions::AuthorizationError> {
