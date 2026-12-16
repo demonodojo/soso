@@ -6,9 +6,21 @@ Goal: `socker compose` should accept ordinary Docker Compose project files and f
 
 The existing parser/runtime covers file discovery, project and service names, local/OCI image references, the supported Dockerfile subset, commands, environment and interpolation, dependency order and health checks, named RW volumes, fixed TCP/UDP ports, isolated networks, basic CPU/memory constraints and a limited restart policy. This is a subset, not Compose Specification conformance. PR #170 adds deploy resource limits; #171 adds supported block long-form ports and named volumes. These are pending integration at the time of writing.
 
+## Integration update (PR #226, pending CI)
+
+Development continues in one integration PR rather than a stack. The current branch adds runtime replica reconciliation (`deploy.replicas`, `scale`, and `up --scale`), preserves the original first container name, and discovers existing instances by canonical names **and** project/service ownership markers. Scale-down retains named volumes; it removes surplus container writable layers only after desired startup. `create` refuses reductions; use `up --scale`. `exec --index` addresses a specific replica. Fixed published ports, custom container names, and shared host networking cannot be scaled beyond one. Maximum: 64 replicas per service and 256 planned instances per invocation.
+
+The kernel admits repeated service aliases only for distinct canonical Compose replicas with identical private network membership, rotating a single visible IPv4 result on successive resolutions. Cross-project and host visibility remain prohibited for private aliases. This is not a full Docker multi-address DNS implementation. Health dependencies wait on every selected replica. Host parser and QEMU lifecycle/DNS regressions were added, but the integrated CI is not yet validated.
+
+Boot-bound recovery now uses an immutable kernel boot identity (native syscall 134) and versioned PID/supervisor/intent records. Legacy bare PID and intent records are not authority for signalling or reboot recovery; migrate by rebooting into matching kernel/userspace and explicitly starting the project. Mixed old/new process managers on the same live host are not supported. `compose recover` explicitly resumes existing containers from a different boot, validates the configuration fingerprint and ownership, and applies `always` / `unless-stopped` policy; `on-failure` does not recover merely from reboot. It does not automatically run mutable project YAML as PID 1. Automatic recovery needs trusted configuration storage and an authorization boundary; the QEMU regression simulates stale records and is not an actual cold reboot test. The boot identity requires CPU entropy (RDRAND); missing entropy fails closed.
+
+Additional CLI: `ps -q`, `top`, `port --protocol`, `kill --signal`, and `down -v` / `--volumes`. The latter requires explicit invocation, checks managed volume ownership and all known container references before stopping services, retains external volumes, and rechecks before removal. `kill` with KILL/TERM records manual stop and cancels automatic retry. Host/QEMU checks are pending. Full chronological log interleaving and Compose conformance remain out of scope for these individual changes.
+
+Automatic boot-time execution, safe host bind mounts, and actual file-granularity secret/config grants remain separate implementation gates inside this PR; do not enable them merely from a parsed declaration.
+
 ## Implementation sequence
 
-Each item is an independently reviewable PR or a small stack. A checked box means merged **and** validated, not just opened.
+A checked box means merged **and** validated, not just opened.
 
 - [ ] C1 — Finish #170 and #171; verify host and guest CI. Reuse existing runtime checks; reject unsupported modes.
 - [ ] C2 — Multi-file `-f` in order: merge mappings, replace scalar values, append or merge sequences according to Compose rules (unique resources keyed by target or port tuple, command/entrypoint replacement). Interpolate each file first; resolve relative paths against the first file. Support repeated flags, validation after merge, deterministic output and failure before side effects. Add config/CLI/QEMU fixtures. Explicitly reject unsupported YAML tags such as !reset/!override until implemented.

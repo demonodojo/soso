@@ -2752,7 +2752,9 @@ socker compose up -d
 socker-prueba espera 2
 echo ALPINE_COMPOSE_FIRST
 socker compose logs reader
-socker exec alpine-compose-writer /bin/sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
+socker compose logs writer
+socker compose ps writer
+socker compose exec writer /bin/busybox sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
 socker compose down
 socker compose up -d
 socker-prueba espera 2
@@ -4571,11 +4573,67 @@ socker compose -f retry.yml stop
 echo RESTART_INTENT_STOPPED
 cat /var/contenedores/retry15-fail/estado/deseo-reinicio
 socker compose -f retry.yml down
+echo 'name: recover15' > recover.yml
+echo 'services:' >> recover.yml
+echo '  always:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: always' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  running:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: unless-stopped' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  stopped:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: unless-stopped' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  failure:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: on-failure' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  no:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+socker compose -f recover.yml create
+socker run -d --name recovery-witness --red compartida soso-minimal socker-prueba espera 60
+socker-prueba compose-stale-state
+echo RECOVER_BEFORE
+socker compose -f recover.yml ps
+echo RECOVER_END
+socker compose -f recover.yml recover
+echo RECOVER_FIRST
+socker compose -f recover.yml ps
+echo RECOVER_END
+socker compose -f recover.yml recover
+echo RECOVER_SECOND
+socker compose -f recover.yml ps
+echo RECOVER_END
+socker compose -f recover.yml down
+socker exec recovery-witness socker-prueba identidad && echo RECOVERY_WITNESS_ALIVE
+socker rm --force recovery-witness
 rm -r /tmp/c15
 exit
 "#,
         Duration::from_secs(180),
     )?;
+    for marker in ["COMPOSE_STALE_STATE_OK", "RECOVERY_WITNESS_ALIVE"] {
+        if !texto.lines().any(|l| l.trim() == marker) {
+            return Err(format!("boot recovery missing {marker}: {texto:?}"));
+        }
+    }
+    let recover = |marker: &str| texto.lines().skip_while(|l| l.trim() != marker)
+        .skip(1).take_while(|l| l.trim() != "RECOVER_END")
+        .filter(|l| l.trim().contains("  recover15-")).map(str::trim).collect::<Vec<_>>();
+    let before = recover("RECOVER_BEFORE");
+    let first = recover("RECOVER_FIRST");
+    let second = recover("RECOVER_SECOND");
+    if before.len() != 5 || before.iter().any(|l| !l.ends_with("parado"))
+        || first.len() != 5 || first != second
+        || !first.iter().any(|l| l.starts_with("always  recover15-always  en marcha"))
+        || !first.iter().any(|l| l.starts_with("running  recover15-running  en marcha"))
+        || first.iter().filter(|l| l.ends_with("parado")).count() != 3 {
+        return Err(format!("Compose boot-bound recovery: {texto:?}"));
+    }
     for (marker, expected) in [("RESTART_INTENT_RUNNING", "running"), ("RESTART_INTENT_STOPPED", "stopped")] {
         if !texto.lines().skip_while(|l| l.trim() != marker).skip(1)
             .take(3).any(|l| l.trim() == expected) {
@@ -4869,6 +4927,19 @@ socker compose -f ../env-compose.yml logs segundo
 socker compose -f ../env-compose.yml down
 rm ../prod.env
 socker compose -f ../env-compose.yml config
+echo 'name: projectenv12' > ../projectenv.yml
+echo 'services:' >> ../projectenv.yml
+echo '  app:' >> ../projectenv.yml
+echo '    image: minima' >> ../projectenv.yml
+echo '    environment: [PROJECT_MODE]' >> ../projectenv.yml
+echo '    command: [socker-prueba, env, PROJECT_MODE]' >> ../projectenv.yml
+echo 'PROJECT_MODE=first' > first.env
+echo 'PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST' > second.env
+socker compose -f ../projectenv.yml --env-file first.env --env-file=second.env up -d
+socker-prueba espera 1
+socker compose -f ../projectenv.yml --env-file first.env --env-file second.env logs -f app
+socker compose -f ../projectenv.yml --env-file first.env --env-file second.env down
+socker compose -f ../projectenv.yml --env-file absent.env config || echo PROJECT_ENV_MISSING
 echo 'name: profiles12' > ../profiles.yml
 echo 'services:' >> ../profiles.yml
 echo '  base:' >> ../profiles.yml
@@ -4888,7 +4959,10 @@ socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
 socker compose -f ../profiles.yml up -d debug
 socker-prueba espera 1
-socker compose -f ../profiles.yml --profile debug logs debug
+socker compose -f ../profiles.yml logs debug
+socker compose -f ../profiles.yml stop debug
+socker compose -f ../profiles.yml rm debug
+socker compose -f ../profiles.yml ps debug
 socker compose -f ../profiles.yml --profile=debug down
 socker compose -f ../profiles.yml --profile '*' config
 echo COMPOSE_SERVICES_BEGIN
@@ -4900,6 +4974,72 @@ socker compose -f ../profiles.yml start
 socker-prueba espera 1
 socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
+echo 'name: scale12' > ../scale.yml
+echo 'services:' >> ../scale.yml
+echo '  worker:' >> ../scale.yml
+echo '    image: minima' >> ../scale.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../scale.yml
+echo '    deploy:' >> ../scale.yml
+echo '      replicas: 2' >> ../scale.yml
+socker compose -f ../scale.yml create
+socker compose -f ../scale.yml start
+socker compose -f ../scale.yml ps worker
+socker compose -f ../scale.yml exec --index 2 worker socker-prueba identidad && echo SCALE_EXEC_OK
+socker compose -f ../scale.yml exec --index 2 worker socker-prueba resuelve-replicas worker scale12-worker scale12-worker-2
+socker-prueba resuelve worker || echo SCALE_DNS_HOST_REJECTED
+socker compose -f ../scale.yml -p scalepeer12 up -d --scale worker=1
+socker compose -f ../scale.yml -p scalepeer12 exec worker socker-prueba resuelve scale12-worker || echo SCALE_PEER_REJECTED
+socker compose -f ../scale.yml exec --index 2 worker socker-prueba resuelve-replicas worker scale12-worker scale12-worker-2
+socker compose -f ../scale.yml -p scalepeer12 down
+socker create --name scale12-worker-3 soso-minimal
+socker compose -f ../scale.yml up -d --scale worker=3 || echo SCALE_FOREIGN_REJECTED
+socker compose -f ../scale.yml up -d --scale=worker=1
+echo SCALE_ONE_BEGIN
+socker compose -f ../scale.yml ps
+socker ps -a -q
+echo SCALE_ONE_END
+socker compose -f ../scale.yml up -d --scale worker=0
+echo SCALE_ZERO_BEGIN
+socker ps -a -q
+echo SCALE_ZERO_END
+socker compose -f ../scale.yml down
+socker rm scale12-worker-3
+echo 'name: lifecycle12' > ../lifecycle.yml
+echo 'services:' >> ../lifecycle.yml
+echo '  app:' >> ../lifecycle.yml
+echo '    image: minima' >> ../lifecycle.yml
+echo '    restart: always' >> ../lifecycle.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../lifecycle.yml
+echo '    ports: ["19182:82", "19183:83/udp"]' >> ../lifecycle.yml
+echo '    volumes: [data:/data, ext:/ext]' >> ../lifecycle.yml
+echo 'volumes:' >> ../lifecycle.yml
+echo '  data: {}' >> ../lifecycle.yml
+echo '  ext:' >> ../lifecycle.yml
+echo '    external: true' >> ../lifecycle.yml
+echo '    name: lifecycle-external' >> ../lifecycle.yml
+socker volume create lifecycle-external
+socker compose -f ../lifecycle.yml up -d
+socker compose -f ../lifecycle.yml port app 82
+socker compose -f ../lifecycle.yml port --protocol udp app 83
+socker compose -f ../lifecycle.yml port app 99 || echo PORT_MISSING_OK
+echo LIFECYCLE_PS_BEGIN
+socker compose -f ../lifecycle.yml ps -q app
+echo LIFECYCLE_PS_END
+socker compose -f ../lifecycle.yml top app
+socker create --name lifecycle-observer -v lifecycle12-data:/data soso-minimal
+socker compose -f ../lifecycle.yml down -v || echo VOLUME_IN_USE_OK
+socker compose -f ../lifecycle.yml exec app socker-prueba identidad && echo LIFECYCLE_ALIVE
+socker rm lifecycle-observer
+socker compose -f ../lifecycle.yml kill --signal KILL app
+socker-prueba espera 2
+echo LIFECYCLE_STOP_BEGIN
+socker compose -f ../lifecycle.yml ps app
+echo LIFECYCLE_STOP_END
+socker compose -f ../lifecycle.yml down --volumes
+echo LIFECYCLE_VOLUME_BEGIN
+socker volume ls
+echo LIFECYCLE_VOLUME_END
+socker volume rm lifecycle-external
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -4928,8 +5068,23 @@ exit
         "proyecto overlay12",
         "app -> overlay12-app",
         "env_file: archivo requerido inexistente: prod.env",
+        "ENV PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST",
+        "PROJECT_ENV_MISSING",
+        "worker  scale12-worker-2  en marcha",
+        "SCALE_EXEC_OK",
+        "SCALE_DNS_OK",
+        "SCALE_DNS_HOST_REJECTED",
+        "SCALE_PEER_REJECTED",
+        "SCALE_FOREIGN_REJECTED",
+        "0.0.0.0:19182",
+        "0.0.0.0:19183",
+        "PORT_MISSING_OK",
+        "--- lifecycle12-app ---",
+        "VOLUME_IN_USE_OK",
+        "LIFECYCLE_ALIVE",
         "other -> profiles12-other",
         "base  profiles12-base  parado",
+        "debug  profiles12-debug  sin crear",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
@@ -4939,6 +5094,23 @@ exit
     ] {
         if !texto.contains(marca) {
             return Err(format!("falta «{marca}» en {texto:?}"));
+        }
+    }
+    let bloque = |inicio: &str, fin: &str| texto.lines().skip_while(|l| l.trim() != inicio).skip(1)
+        .take_while(|l| l.trim() != fin).map(str::trim).collect::<Vec<_>>();
+    let nombres = bloque("LIFECYCLE_PS_BEGIN", "LIFECYCLE_PS_END");
+    let parada = bloque("LIFECYCLE_STOP_BEGIN", "LIFECYCLE_STOP_END");
+    let volumenes = bloque("LIFECYCLE_VOLUME_BEGIN", "LIFECYCLE_VOLUME_END");
+    if !nombres.contains(&"lifecycle12-app") || !parada.contains(&"app  lifecycle12-app  parado")
+        || volumenes.contains(&"lifecycle12-data") || !volumenes.contains(&"lifecycle-external") {
+        return Err(format!("Compose lifecycle and managed volumes: {texto:?}"));
+    }
+    for (inicio, fin, primera) in [("SCALE_ONE_BEGIN", "SCALE_ONE_END", true), ("SCALE_ZERO_BEGIN", "SCALE_ZERO_END", false)] {
+        let nombres: Vec<_> = texto.lines().skip_while(|l| l.trim() != inicio).skip(1)
+            .take_while(|l| l.trim() != fin).map(str::trim).collect();
+        if nombres.contains(&"scale12-worker") != primera
+            || nombres.contains(&"scale12-worker-2") || !nombres.contains(&"scale12-worker-3") {
+            return Err(format!("Compose scale ownership/reconciliation {inicio}: {texto:?}"));
         }
     }
     let servicios: Vec<_> = texto.lines().skip_while(|l| l.trim() != "COMPOSE_SERVICES_BEGIN")
@@ -5029,11 +5201,15 @@ socker run -d --name emisor --red compartida soso-minimal socker-prueba emite
 socker logs -f emisor
  echo LOGS_FIN
 socker rm --forzar emisor
+socker run -d --name mixedlog --red compartida soso-minimal socker-prueba logs-mixed
+socker logs -f mixedlog
+socker logs mixedlog
+socker rm --forzar mixedlog
 echo LOGS_PASO_OK
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
-    for m in ["EMITE uno", "EMITE dos", "LOGS_FIN", "LOGS_PASO_OK"] {
+    for m in ["EMITE uno", "EMITE dos", "LOGS_FIN", "LOGS_PASO_OK", "LOG_MIXED_STDOUT", "LOG_MIXED_STDERR", "LOG_MIXED_DONE"] {
         if !texto.lines().any(|l| l.trim() == m) {
             return Err(format!("socker-logs: falta «{m}»; stdout: {texto:?}"));
         }

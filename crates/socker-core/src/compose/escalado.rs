@@ -3,9 +3,9 @@
 //! lifecycle reconciliation must discover owned instances, not delete names
 //! merely because they share a prefix.
 use super::Proyecto;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 
-const MAX_REPLICAS: u32 = 64;
+pub const MAX_REPLICAS: u32 = 64;
 const MAX_INSTANCIAS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,18 +21,30 @@ pub struct Escala {
     pub replicas: u32,
 }
 
+pub(super) fn cantidad(n: &str) -> Result<u32, String> {
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("scale requiere un entero no negativo".into());
+    }
+    let replicas = n.parse::<u32>().map_err(|_| "scale fuera de rango")?;
+    if replicas > MAX_REPLICAS {
+        return Err("scale supera el límite de réplicas".into());
+    }
+    Ok(replicas)
+}
+
+/// Match only canonical instance names. A foreign prefix is not ownership.
+pub fn indice(base: &str, candidato: &str) -> Option<u32> {
+    if base == candidato { return Some(1); }
+    let sufijo = candidato.strip_prefix(base)?.strip_prefix('-')?;
+    let n = cantidad(sufijo).ok()?;
+    (n >= 2 && n.to_string() == sufijo).then_some(n)
+}
+
 impl Escala {
     pub fn parse(spec: &str) -> Result<Self, String> {
         let (s, n) = spec.split_once('=').ok_or("scale requiere SERVICIO=N")?;
         crate::nombre_valido(s)?;
-        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("scale requiere un entero no negativo".into());
-        }
-        let replicas = n.parse::<u32>().map_err(|_| "scale fuera de rango")?;
-        if replicas > MAX_REPLICAS {
-            return Err("scale supera el límite de réplicas".into());
-        }
-        Ok(Self { servicio: s.into(), replicas })
+        Ok(Self { servicio: s.into(), replicas: cantidad(n)? })
     }
 }
 
@@ -51,14 +63,18 @@ pub fn planificar(proyecto: &Proyecto, declaradas: &[Escala], cli: &[Escala]) ->
         }
     }
     let cuenta = |nombre: &str| cli.iter().chain(declaradas).find(|e| e.servicio == nombre)
-        .map_or(1, |e| e.replicas);
+        .map_or_else(|| proyecto.servicios.iter().find(|s| s.nombre == nombre)
+            .and_then(|s| s.replicas).unwrap_or(1), |e| e.replicas);
     let mut instancias = Vec::new();
     let mut nombres = Vec::new();
     let mut ips = Vec::new();
     for s in &proyecto.servicios {
         let n = cuenta(&s.nombre);
         if n > 1 {
-            if s.contenedor != format!("{}-{}", proyecto.nombre, s.nombre) {
+            if s.red != crate::Red::Propia {
+                return Err(format!("scale requiere red propia en {}", s.nombre));
+            }
+            if s.nombre_explicito || s.contenedor != format!("{}-{}", proyecto.nombre, s.nombre) {
                 return Err(format!("scale no admite container_name fijo en {}", s.nombre));
             }
             if !s.tcp.is_empty() || !s.udp.is_empty() {
@@ -91,6 +107,18 @@ pub fn planificar(proyecto: &Proyecto, declaradas: &[Escala], cli: &[Escala]) ->
     Ok(instancias)
 }
 
+/// Expand the validated desired plan into independent container configs.
+pub fn materializar(proyecto: &Proyecto, cli: &[Escala]) -> Result<Vec<super::Servicio>, String> {
+    planificar(proyecto, &[], cli)?.into_iter().map(|i| {
+        let mut s = proyecto.servicios.iter().find(|s| s.nombre == i.servicio)
+            .ok_or("servicio desconocido")?.clone();
+        s.contenedor = i.contenedor;
+        s.replicas = None;
+        s.replica = i.replica;
+        Ok(s)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,9 +137,29 @@ mod tests {
     }
 
     #[test]
+    fn declaradas_cli_y_nombres_canonicos() {
+        let yaml = "services:\n  worker:\n    image: minima\n    deploy:\n      replicas: 2\n";
+        let p = parsear(yaml, "demo", None).unwrap();
+        assert_eq!(materializar(&p, &[]).unwrap().len(), 2);
+        let s = materializar(&p, &[Escala::parse("worker=3").unwrap()]).unwrap();
+        assert_eq!(s[2].contenedor, "demo-worker-3");
+        assert_eq!(s[2].nombre, "worker");
+        assert_eq!(s[2].replicas, None);
+        assert_eq!(s[2].replica, 3);
+        assert_eq!(s[0].replica, 1);
+        assert!(materializar(&p, &[Escala::parse("worker=0").unwrap()]).unwrap().is_empty());
+        assert_eq!(indice("demo-worker", "demo-worker"), Some(1));
+        assert_eq!(indice("demo-worker", "demo-worker-2"), Some(2));
+        for n in ["demo-worker-1", "demo-worker-02", "demo-worker-65", "demo-worker-other", "demo-worker2"] {
+            assert_eq!(indice("demo-worker", n), None);
+        }
+        assert!(parsear(&format!("{yaml}    scale: 3\n"), "demo", None).is_err());
+    }
+
+    #[test]
     fn scale_rechaza_puertos_nombres_y_dependencias_invalidas() {
         let e = [Escala::parse("app=2").unwrap()];
-        for campo in ["    container_name: custom\n", "    ports: ['8080:80']\n"] {
+        for campo in ["    container_name: custom\n", "    container_name: demo-app\n", "    ports: ['8080:80']\n"] {
             let p = parsear(&format!("services:\n  app:\n    image: minima\n{campo}"), "demo", None).unwrap();
             assert!(planificar(&p, &[], &e).is_err());
         }

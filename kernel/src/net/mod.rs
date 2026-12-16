@@ -246,6 +246,33 @@ fn random_seed() -> u64 {
 }
 
 /// Registra el alias (C5) o la subred virtual (C7) de una semilla.
+// A duplicate service alias is allowed only for distinct canonical Compose
+// replicas of the same project and identical private-network membership.
+// The host already has ContainerAdmin authority to register these identities;
+// arbitrary duplicate aliases remain rejected.
+fn indice_alias_compose(nombre: &str, proyecto: &str, servicio: &str) -> Option<u32> {
+    if servicio.is_empty() || proyecto.is_empty() { return None; }
+    let resto = nombre.strip_prefix(proyecto)?.strip_prefix('-')?.strip_prefix(servicio)?;
+    if resto.is_empty() { return Some(1); }
+    let n = resto.strip_prefix('-')?;
+    if n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let n = n.parse::<u32>().ok()?;
+    (2..=64).contains(&n).then_some(n)
+}
+
+fn replicas_mismo_servicio(red: &RedContenedor, nombre: &str, propio: bool, servicio: &str, redes: &[String]) -> bool {
+    if !propio || !red.propio || servicio != red.servicio || redes.is_empty()
+        || redes.len() != red.redes.len() || !redes.iter().all(|r| red.redes.contains(r))
+        || !red.redes.iter().all(|r| redes.contains(r)) {
+        return false;
+    }
+    let Some((proyecto, _)) = redes[0].split_once(':') else { return false; };
+    if !redes.iter().all(|r| r.split_once(':').is_some_and(|(p, _)| p == proyecto)) { return false; }
+    matches!((indice_alias_compose(&red.nombre, proyecto, servicio), indice_alias_compose(nombre, proyecto, servicio)), (Some(a), Some(b)) if a != b)
+}
+
+static TURNO_DNS_COMPOSE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 pub fn registrar_red_contenedor(
     ip: [u8; 4],
     semilla: u64,
@@ -263,7 +290,8 @@ pub fn registrar_red_contenedor(
         let mismo_nombre = !nombre.is_empty() && red.nombre == nombre;
         let misma_red = misma_ip && red.nombre == nombre && red.propio == propio;
         let alias_repetido = red.servicio == servicio && redes.iter().any(|r| red.redes.contains(r));
-        if alias_repetido || (misma_ip || mismo_nombre) && (!misma_red || !red.redes.is_empty() || !redes.is_empty()) {
+        if (alias_repetido && !replicas_mismo_servicio(red, nombre, propio, servicio, redes))
+            || (misma_ip || mismo_nombre) && (!misma_red || !red.redes.is_empty() || !redes.is_empty()) {
             return Err(-soso_abi::EADDRINUSE);
         }
     }
@@ -299,7 +327,19 @@ fn ip_de_nombre_contenedor(nombre: &str, origen: u64) -> Result<Option<[u8; 4]>,
         for red in &n.redes_contenedor {
             if nombre == if alias { &red.servicio } else { &red.nombre } {
                 if visible(&n.redes_contenedor, origen, red) {
-                    return Ok(Some(red.ip));
+                    if !alias { return Ok(Some(red.ip)); }
+                    // Select only visible replicas in the first matching
+                    // service group. Never mix projects, even if a trusted
+                    // host has attached one caller to several projects.
+                    let candidatos = || n.redes_contenedor.iter().filter(|otro| {
+                        visible(&n.redes_contenedor, origen, otro)
+                            && (otro.semilla == red.semilla
+                                || replicas_mismo_servicio(red, &otro.nombre, otro.propio, &otro.servicio, &otro.redes))
+                    });
+                    let cantidad = candidatos().count();
+                    if cantidad <= 1 { return Ok(Some(red.ip)); }
+                    let turno = TURNO_DNS_COMPOSE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % cantidad;
+                    return Ok(candidatos().nth(turno).map(|r| r.ip));
                 }
                 oculto = true;
             }

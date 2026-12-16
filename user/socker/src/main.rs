@@ -278,13 +278,44 @@ fn cargar(nombre: &str) -> Result<Manifiesto, String> {
     Ok(m)
 }
 
-fn pid_registrado(nombre: &str) -> Option<u64> {
-    let texto = leer(&core_::fichero_pid(nombre))?;
-    core::str::from_utf8(&texto).ok()?.trim().parse().ok()
+fn boot_id() -> Result<u64, String> {
+    let id = sys::raw4(abi::SYS_BOOT_ID, 0, 0, 0, 0);
+    if id <= 0 { return Err("identidad de arranque no disponible; no se usarán PID persistentes".into()); }
+    Ok(id as u64)
 }
 
-/// PID del proceso principal si sigue vivo. Los PID de soso no se reutilizan
-/// (contador monotónico), así que un `estado/pid` viejo no apunta a otro.
+fn escribir_estado_atomico(ruta: &str, datos: &[u8]) -> Result<(), String> {
+    let temporal = format!("{ruta}.{}.{}", boot_id()?, sys::getpid());
+    // An exclusive create must not follow a preexisting symbolic link.
+    let fd = sys::open(&temporal, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+    if fd < 0 { return Err(format!("estado: {}", errno_str(fd))); }
+    let escritura = sys::write_all(fd as u64, datos);
+    let sync = if escritura.is_ok() { sys::raw4(abi::SYS_FSYNC, fd as u64, 0, 0, 0) } else { -abi::EIO };
+    let cierre = sys::close(fd as u64);
+    if escritura.is_err() || sync < 0 || cierre < 0 || sys::rename(&temporal, ruta) < 0 {
+        let _ = sys::unlink(&temporal);
+        return Err("no se pudo publicar el estado de arranque".into());
+    }
+    Ok(())
+}
+
+fn leer_pid_arranque(ruta: &str) -> Option<u64> {
+    let boot = boot_id().ok()?;
+    let texto = leer_limitado(ruta, 128)?;
+    core_::compose::restart::PidArranque::parse(core::str::from_utf8(&texto).ok()?)
+        .ok()?.vigente(boot)
+}
+
+fn registrar_pid_arranque(ruta: &str, pid: u64) -> Result<(), String> {
+    let registro = core_::compose::restart::PidArranque { boot: boot_id()?, pid };
+    escribir_estado_atomico(ruta, registro.texto().as_bytes())
+}
+
+fn pid_registrado(nombre: &str) -> Option<u64> {
+    leer_pid_arranque(&core_::fichero_pid(nombre))
+}
+
+/// PID del proceso principal si sigue vivo en este mismo arranque.
 fn pid_vivo(nombre: &str) -> Option<u64> {
     let pid = pid_registrado(nombre)?;
     (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
@@ -1253,6 +1284,9 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
         argv.extend(o.programa.iter().copied());
     }
     let mut env: Vec<&str> = m.env.iter().map(|s| s.as_str()).collect();
+    if let Some(s) = servicio {
+        env.retain(|e| !s.entorno_unset.iter().any(|k| e.split_once('=').is_some_and(|(nombre, _)| nombre == k)));
+    }
     for e in &o.env {
         let clave = e.split('=').next().unwrap_or("");
         env.retain(|x| x.split('=').next() != Some(clave));
@@ -1339,6 +1373,8 @@ fn lanzar_configurado(
     nombre: &str, m: &Manifiesto, argv: &[&str], env: &[&str], cwd: &str,
     segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
 ) -> Result<u8, String> {
+    // Never launch a process that we cannot safely identify later.
+    boot_id()?;
     let marca = format!("SOCKER={nombre}");
     let mut env = env.to_vec();
     env.retain(|e| !e.starts_with("SOCKER="));
@@ -1350,9 +1386,16 @@ fn lanzar_configurado(
         if fd < 0 {
             return Err(format!("{log}: {}", errno_str(fd)));
         }
-        // Un solo fd de fichero para la salida: el kernel *mueve* el fd del
-        // padre al hijo, y darle el mismo a dos ranuras no vale.
-        [abi::FD_CLOSED, fd as u64, abi::FD_CLOSED, abi::FD_KERNEL_LOG]
+        // WriteBuf duplicates currently have independent offsets: using a
+        // second handle to the same inode could overwrite stdout. Store
+        // stderr separately and drain both streams in logs.
+        let error = format!("{}/stderr", core_::estado(nombre));
+        let errfd = sys::open(&error, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if errfd < 0 {
+            let _ = sys::close(fd as u64);
+            return Err(format!("{error}: {}", errno_str(errfd)));
+        }
+        [abi::FD_CLOSED, fd as u64, errfd as u64, abi::FD_KERNEL_LOG]
     } else {
         // tty heredada si lo es; si no (tubería, fichero), se le pasa el fd.
         terminal()
@@ -1405,6 +1448,8 @@ fn lanzar_configurado(
         bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
     }
     if let Some(s) = servicio.filter(|s| !s.redes.is_empty()) {
+        // Canonical replicas share a service alias only within their
+        // project and identical private networks; the kernel validates it.
         bloque.push_str(&format!("\nservicio={}", s.nombre));
         for red in &s.redes {
             bloque.push_str(&format!("\nprivada={red}"));
@@ -1422,6 +1467,10 @@ fn lanzar_configurado(
         m.cpu_pct,
     );
     if pid < 0 {
+        if segundo_plano {
+            let _ = sys::close(fds[1]);
+            let _ = sys::close(fds[2]);
+        }
         if pid == -abi::ENOENT {
             println!("socker: «{}» no existe dentro de «{nombre}»", argv[0]);
             return Ok(127);
@@ -1433,11 +1482,10 @@ fn lanzar_configurado(
     // Conserva el PID que usan `parar`, `ps` y `logs -f` para esa semilla.
     let registra_pid = pid_vivo(nombre).is_none();
     if registra_pid {
-        if let Err(e) = escribir(&core_::fichero_pid(nombre), format!("{pid}\n").as_bytes()) {
-            if segundo_plano {
-                let _ = sys::kill(-(pid as i64), abi::SIGKILL);
-                return Err(e);
-            }
+        if let Err(e) = registrar_pid_arranque(&core_::fichero_pid(nombre), pid) {
+            let _ = sys::kill(-(pid as i64), abi::SIGKILL);
+            let _ = sys::waitpid(pid as i64, 0);
+            return Err(e);
         }
     }
     if segundo_plano {
@@ -1609,44 +1657,51 @@ fn logs(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
     let nombre = nombre_de(&o)?;
     cargar(nombre)?;
-    let ruta = core_::fichero_log(nombre);
+    let rutas = [core_::fichero_log(nombre), format!("{}/stderr", core_::estado(nombre))];
     if !o.seguir {
-        if let Some(d) = leer(&ruta) {
-            let _ = sys::write_all(1, &d);
+        // Older containers may not have a stderr file.
+        for ruta in &rutas {
+            if let Some(d) = leer(ruta) {
+                sys::write_all(1, &d).map_err(|_| "no se pudieron escribir los logs")?;
+            }
         }
         return Ok(0);
     }
-    // `-f`: el fd abierto ve el contenido que el escritor tiene en la caché
-    // del kernel (`Fd::File` lee de `fcache`), así que se sondea el mismo fd
-    // en vez de reabrir (reabrir leería sólo lo ya volcado a disco, que con
-    // `WriteBuf` es nada hasta el `close` del escritor). Se sale cuando el
-    // proceso muere, tras drenar lo que quede.
-    let fd = sys::open(&ruta, abi::O_RDONLY);
-    if fd < 0 {
-        return Err(format!("{ruta}: {}", errno_str(fd)));
-    }
-    let mut buf = [0u8; 4096];
-    let mut vivo = pid_vivo(nombre).is_some();
-    loop {
-        let n = sys::read(fd as u64, &mut buf);
-        if n > 0 {
-            let _ = sys::write_all(1, &buf[..n as usize]);
+    let mut fds = Vec::new();
+    for ruta in &rutas {
+        let fd = sys::open(ruta, abi::O_RDONLY);
+        if fd == -abi::ENOENT && ruta == &rutas[1] {
             continue;
         }
-        if n < 0 && n != -abi::EINTR {
-            let _ = sys::close(fd as u64);
-            return Err(format!("leyendo {ruta}: {}", errno_str(n)));
+        if fd < 0 {
+            for fd in fds { let _ = sys::close(fd); }
+            return Err(format!("{ruta}: {}", errno_str(fd)));
         }
-        // Sin datos nuevos: si el contenedor sigue en marcha, esperar; si
-        // ya murió, el drenado está hecho (la última lectura dio 0).
-        vivo = vivo && pid_vivo(nombre).is_some();
-        if !vivo {
-            break;
-        }
-        let _ = sys::sleep_ms(100);
+        fds.push(fd as u64);
     }
-    let _ = sys::close(fd as u64);
-    Ok(0)
+    let resultado = (|| {
+        let mut buf = [0u8; 4096];
+        let mut vivo = pid_vivo(nombre).is_some();
+        loop {
+            let mut datos = false;
+            for &fd in &fds {
+                let n = sys::read(fd, &mut buf);
+                if n > 0 {
+                    sys::write_all(1, &buf[..n as usize]).map_err(|_| "no se pudieron escribir los logs")?;
+                    datos = true;
+                } else if n < 0 && n != -abi::EINTR {
+                    return Err(format!("leyendo logs: {}", errno_str(n)));
+                }
+            }
+            if datos { continue; }
+            vivo = vivo && pid_vivo(nombre).is_some();
+            if !vivo { break; }
+            let _ = sys::sleep_ms(100);
+        }
+        Ok(0)
+    })();
+    for fd in fds { let _ = sys::close(fd); }
+    resultado
 }
 
 fn borrar(args: &[&str]) -> Result<u8, String> {

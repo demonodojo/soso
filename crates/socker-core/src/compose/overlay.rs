@@ -6,6 +6,7 @@ use alloc::{format, string::String, vec::Vec};
 #[derive(PartialEq)]
 enum Nodo {
     Escalar(String),
+    Nulo,
     Mapa(Vec<(String, Nodo)>),
     Lista(Vec<ElementoPropio>),
 }
@@ -30,7 +31,7 @@ fn texto(s: String) -> Result<String, String> {
     Ok(s)
 }
 
-fn mapa(campos: Vec<Campo<'_>>, nivel: usize) -> Result<Vec<(String, Nodo)>, String> {
+fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool) -> Result<Vec<(String, Nodo)>, String> {
     if nivel > 32 {
         return Err("overlay Compose demasiado profundo".into());
     }
@@ -54,11 +55,13 @@ fn mapa(campos: Vec<Campo<'_>>, nivel: usize) -> Result<Vec<(String, Nodo)>, Str
             }
             Nodo::Lista(elementos)
         } else if !campo.hijos.is_empty() || campo.valor == "{}" {
-            Nodo::Mapa(mapa(campo.mapa()?, nivel + 1)?)
+            Nodo::Mapa(mapa(campo.mapa()?, nivel + 1, nivel == 2 && campo.clave == "environment")?)
         } else if matches!(campo.valor, "" | "null" | "Null" | "NULL" | "~") {
             // Empty resource declarations are valid maps in the supported subset.
             // Other null semantics are not implemented.
-            if nivel == 1 {
+            if en_environment {
+                Nodo::Nulo
+            } else if nivel == 1 {
                 Nodo::Mapa(Vec::new())
             } else {
                 return Err(format!("null no soportado en overlay: {}", campo.clave));
@@ -79,11 +82,14 @@ fn ambiente(n: Nodo) -> Result<Nodo, String> {
                 let ElementoPropio::Texto(s) = elemento else {
                     return Err("environment requiere CLAVE=VALOR".into());
                 };
-                let (k, v) = s.split_once('=').ok_or("environment requiere CLAVE=VALOR")?;
+                let (k, v) = match s.split_once('=') {
+                    Some((k, v)) => (k, Nodo::Escalar(v.into())),
+                    None => (s.as_str(), Nodo::Nulo),
+                };
                 if !crate::clave_valida(k) || k == "SOCKER" || salida.iter().any(|(nombre, _): &(String, Nodo)| nombre == k) {
                     return Err("variable no válida, reservada o repetida".into());
                 }
-                salida.push((k.into(), Nodo::Escalar(v.into())));
+                salida.push((k.into(), v));
             }
             Ok(Nodo::Mapa(salida))
         }
@@ -174,6 +180,11 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
             *viejo = nuevo;
             continue;
         }
+        let variable = ruta.starts_with("/services/") && ruta.ends_with("/environment") && ruta.matches('/').count() == 3;
+        if variable && matches!(&nuevo, Nodo::Escalar(_) | Nodo::Nulo) && matches!(&*viejo, Nodo::Escalar(_) | Nodo::Nulo) {
+            *viejo = nuevo;
+            continue;
+        }
         match (viejo, nuevo) {
             (Nodo::Mapa(a), Nodo::Mapa(b)) => fusionar(a, b, &path)?,
             (Nodo::Escalar(a), Nodo::Escalar(b)) => *a = b,
@@ -204,6 +215,7 @@ fn emitir(m: &[(String, Nodo)], nivel: usize, out: &mut String) {
         out.push_str(&format!("{sangria}{k}:"));
         match n {
             Nodo::Escalar(s) => out.push_str(&format!(" {}\n", citar(s))),
+            Nodo::Nulo => out.push_str(" null\n"),
             Nodo::Mapa(m) if m.is_empty() => out.push_str(" {}\n"),
             Nodo::Mapa(m) => {
                 out.push('\n');
@@ -235,7 +247,7 @@ pub(super) fn combinar(textos: &[&str], dotenv: &str, entorno: &str) -> Result<S
         let parcial = (|| {
             let expandido = yaml::expandir_anclas(documento)?;
             let lineas = yaml::lineas(&expandido, &variables)?;
-            let campos = mapa(yaml::mapa(&lineas)?, 0)?;
+            let campos = mapa(yaml::mapa(&lineas)?, 0, false)?;
             fusionar(&mut resultado, campos, "")
         })();
         parcial.map_err(|e: String| format!("archivo Compose {}: {e}", i + 1))?;

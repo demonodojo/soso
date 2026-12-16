@@ -8,7 +8,7 @@ services:
     <<: *alpine
     volumes:
       - data:/data
-    command: ["/bin/sh", "-c", "if [ ! -f /data/message ]; then echo ALPINE_COMPOSE_PERSIST > /data/message; fi; sleep 120"]
+    command: ["/bin/busybox", "sh", "-c", "if [ ! -f /data/message ]; then echo ALPINE_COMPOSE_PERSIST > /data/message; fi; exec /bin/busybox sleep 120"]
     healthcheck:
       test: [CMD, /bin/busybox, test, -f, /data/message]
       interval: 500ms
