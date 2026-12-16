@@ -35,7 +35,8 @@ pub mod oferta;
 pub mod pack;
 #[cfg(feature = "full")]
 pub mod plan;
-#[cfg(feature = "full")]
+// The transaction contract compares release floors; core-only, cheap.
+#[cfg(any(feature = "full", feature = "txn"))]
 pub mod semver;
 #[cfg(feature = "txn")]
 pub mod txn;
