@@ -77,7 +77,7 @@ pub fn recuperar() -> bool {
                 // Paso 4 del orden de aplicación: la pareja nueva queda a
                 // prueba. Si el arranque no llega a confirmarse, el siguiente
                 // encontrará esto y la deshará.
-                publicar(&esp, Decision::Probando, id);
+                if !publicar(&esp, Decision::Probando, id) { return false; }
                 // Y hasta que se acredite, esas rutas no las toca nadie: la
                 // reversión saldría de unos respaldos que describen el sistema
                 // tal como estaba, no como lo dejara otro programa.
@@ -93,22 +93,20 @@ pub fn recuperar() -> bool {
                 // vieja ya puesta, y el primer programa que salde la
                 // acreditación la da por buena —confirmando una versión que
                 // acabamos de quitar—.
-                publicar(&esp, Decision::Revertido, id);
+                if !publicar(&esp, Decision::Revertido, id) { return false; }
             }
             ok
         }
         Recuperacion::PublicarProbando(id) => {
-            publicar(&esp, Decision::Probando, id);
+            if !publicar(&esp, Decision::Probando, id) { return false; }
             crate::drivers::txnlock::tomar_por_el_kernel();
             true
         }
         Recuperacion::CompletarConfirmacion(id) => {
-            publicar(&esp, Decision::Confirmado, id);
-            true
+            publicar(&esp, Decision::Confirmado, id)
         }
         Recuperacion::CompletarReversion(id) => {
-            publicar(&esp, Decision::Revertido, id);
-            true
+            publicar(&esp, Decision::Revertido, id)
         }
         Recuperacion::Rescatar(punto) => rescatar(&esp, punto, diario, &dir),
         Recuperacion::Diagnostico(motivo) => {
@@ -216,7 +214,7 @@ fn rescatar(
             }
             // A prueba: falta que este arranque llegue a init. Si no llega, el
             // siguiente lo verá y lo dirá en vez de repetir la restauración.
-            publicar(esp, Decision::RestauradoAPrueba, punto);
+            if !publicar(esp, Decision::RestauradoAPrueba, punto) { return false; }
             crate::drivers::txnlock::tomar_por_el_kernel();
             true
         }
@@ -246,14 +244,14 @@ pub fn confirmar() -> bool {
                     let _ = escribir_diario(&dir, &j);
                 }
             }
-            publicar(&esp, Decision::Confirmado, rec.id);
+            if !publicar(&esp, Decision::Confirmado, rec.id) { return false; }
             crate::drivers::txnlock::liberar_del_kernel();
             crate::println!("txn: pareja confirmada ({})", rec.version_nueva);
             crate::otalog!("arranque: pareja confirmada");
         }
         // La versión restaurada sí arranca: la vuelta atrás queda cerrada.
         Decision::RestauradoAPrueba => {
-            publicar(&esp, Decision::Revertido, rec.id);
+            if !publicar(&esp, Decision::Revertido, rec.id) { return false; }
             crate::drivers::txnlock::liberar_del_kernel();
             crate::println!("txn: versión restaurada acreditada ({})", rec.version_anterior);
             crate::otalog!("arranque: versión restaurada acreditada");
@@ -371,26 +369,21 @@ fn leer_bootrec() -> EstadoEsp {
 }
 
 /// Publica una decisión en la ESP, por turnos de ranura.
-fn publicar(esp: &EstadoEsp, decision: Decision, id: soso_update_core::txn::TxnId) {
-    let EstadoEsp::Registro(actual) = esp else {
-        return;
-    };
+fn publicar(esp: &EstadoEsp, decision: Decision, id: soso_update_core::txn::TxnId) -> bool {
+    let EstadoEsp::Registro(actual) = esp else { return false; };
     let mut nuevo = actual.clone();
     nuevo.decision = decision;
     nuevo.id = id;
-    nuevo.seq = actual.seq + 1;
-    let Ok(bytes) = nuevo.format() else { return };
-    let Some(slot) = espfat::locate(b"SOSOTXN ", b"BIN", BOOTREC_SIZE) else {
-        return;
-    };
-    let base = slot.data_lba + (nuevo.ranura() * soso_update_core::SLOT_SIZE / espfat::SECTOR) as u64;
-    for (i, trozo) in bytes.chunks(espfat::SECTOR).enumerate() {
-        if espfat::write(base + i as u64, trozo).is_err() {
-            crate::println!("txn: no pude publicar {decision:?} en SOSOTXN.BIN");
-            return;
-        }
+    let Some(seq) = actual.seq.checked_add(1) else { return false; };
+    nuevo.seq = seq;
+    let Ok(bytes) = nuevo.format() else { return false; };
+    let offset = (nuevo.ranura() * soso_update_core::SLOT_SIZE) as u64;
+    if crate::drivers::updslot::write(soso_abi::UPD_WHICH_TXN, offset, &bytes).is_err() {
+        crate::println!("txn: no pude publicar {decision:?} en SOSOTXN.BIN");
+        return false;
     }
     crate::otalog!("arranque: registro de arranque → {decision:?}");
+    true
 }
 
 fn copias(dir: &str) -> (String, String) {
