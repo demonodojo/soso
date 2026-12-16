@@ -7942,10 +7942,18 @@ pub fn run_sosofs_v12_namespace() {
     let (_,template)=prepare_v12_root_fixture(&root,&dir);
     for (name, read_only) in [("linux-rw", false), ("linux-ro", true)] {
         let mut gcc = Command::new("gcc");
-        gcc.args(["-nostdlib", "-static", "-fno-pie", "-no-pie", "-fno-stack-protector", "-O2"]);
+        gcc.args(["-nostdlib", "-static", "-ffreestanding", "-fno-pie", "-no-pie",
+            "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-Wl,--build-id=none", "-O2"]);
         if read_only { gcc.arg("-DREAD_ONLY"); }
+        let target = dir.join(name);
         assert!(gcc.arg(root.join("scripts/linux-tests/v12-linux-namespace.c"))
-            .arg("-o").arg(dir.join(name)).status().unwrap().success());
+            .arg("-o").arg(&target).status().unwrap().success());
+        // Match scripts/make-linux-extra-tests.py: mark the ELF Linux ABI.
+        let mut bytes = std::fs::read(&target).unwrap();
+        assert_eq!(&bytes[..7], b"\x7fELF\x02\x01\x01");
+        assert_eq!(&bytes[18..20], b"\x3e\x00");
+        bytes[7] = 3;
+        std::fs::write(&target, bytes).unwrap();
     }
     let id=Identity{uid:0,gid:0,groups:&[]};
     let mut fs=OfflineV12::open(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
