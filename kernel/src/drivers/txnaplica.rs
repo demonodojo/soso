@@ -44,6 +44,25 @@ pub fn recuperar() -> bool {
         return true;
     }
 
+    if let EstadoEsp::Registro(rec) = &esp {
+        if rec.version_minima.is_some() {
+            if rec.seq == u64::MAX || !rec.permite_version(rec.version_efectiva())
+                || (matches!(rec.decision, Decision::Armado | Decision::Probando)
+                    && (!rec.permite_version(&rec.version_nueva) || !rec.permite_version(&rec.version_anterior)))
+            {
+                crate::println!("txn: versión incompatible con el suelo de arranque");
+                return false;
+            }
+            if let EstadoJournal::Diario(j) = &diario {
+                if matches!(rec.decision, Decision::Armado | Decision::Probando | Decision::Revertir)
+                    && (j.version_nueva != rec.version_nueva || j.version_anterior != rec.version_anterior)
+                {
+                    crate::println!("txn: versiones del diario incompatibles con el registro");
+                    return false;
+                }
+            }
+        }
+    }
     let accion = reconcile(&esp, &diario);
     crate::println!("txn: {accion:?}");
     crate::otalog!("arranque: reconciliación → {accion:?}");
@@ -160,6 +179,12 @@ fn rescatar(
             return false;
         }
     };
+    if let EstadoEsp::Registro(rec) = esp {
+        if rec.version_minima.is_some() && (!rec.permite_version(&p.version) || p.version != rec.version_anterior) {
+            crate::println!("txn: punto de rescate incompatible con el suelo");
+            return false;
+        }
+    }
     let mut sis = Vfs { dir: String::from(&dir) };
     // Se comprueba **entero antes** de escribir nada: restaurar a medias desde
     // un punto roto deja una pareja mezclada, que es lo que se quiere evitar.
