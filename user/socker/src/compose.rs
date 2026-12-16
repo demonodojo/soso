@@ -14,7 +14,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   create [servicio ...]  crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
   ps                     muestra contenedores y PID del proyecto
-  logs [servicio ...]    muestra la salida de los servicios
+  logs [-f] [servicio ...] muestra la salida de los servicios (follow: un servicio)
   exec servicio CMD ...  ejecuta una orden en un contenedor existente
   stop [servicio ...]    detiene los servicios sin borrar contenedores
   restart [servicio ...] reinicia los servicios seleccionados
@@ -28,6 +28,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut posicion = Vec::new();
     let mut detach = false;
     let mut consulta_config = None;
+    let mut follow = false;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
         // After the exec service, every token belongs to the guest command.
@@ -42,6 +43,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 println!("{AYUDA}");
                 return Ok(0);
             }
+            "-f" | "--follow" if posicion.first() == Some(&"logs") && !follow => follow = true,
             "-f" | "--file" => {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
@@ -66,6 +68,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("__vigilar" | "__arrancar"), _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
+    if follow && (accion != "logs" || posicion.len() != 2) {
+        return Err("logs -f requiere exactamente un servicio".into());
+    }
     if detach && accion != "up" {
         return Err("-d sólo se admite con up".into());
     }
@@ -151,7 +156,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     match accion {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], accion == "__arrancar")?,
         "config" => app.config_consulta(consulta_config),
-        "ps" | "logs" => app.mostrar(accion, objetivos)?,
+        "ps" | "logs" => app.mostrar(accion, objetivos, follow)?,
         "exec" => {
             let servicio = app.proyecto.servicios.iter().find(|s| s.nombre == posicion[1])
                 .ok_or("servicio desconocido")?;
@@ -351,7 +356,7 @@ impl Aplicacion<'_> {
         Ok(true)
     }
 
-    fn mostrar(&self, accion: &str, filtro: &[&str]) -> Result<(), String> {
+    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool) -> Result<(), String> {
         let mut encontrado = false;
         if accion == "ps" {
             println!("SERVICIO  CONTENEDOR  ESTADO");
@@ -365,7 +370,8 @@ impl Aplicacion<'_> {
             if accion == "logs" {
                 if existe {
                     println!("--- {} ---", s.nombre);
-                    logs(&[&s.contenedor])?;
+                    if follow { logs(&["-f", &s.contenedor])?; }
+                    else { logs(&[&s.contenedor])?; }
                 }
             } else {
                 let estado = if !existe {
