@@ -200,6 +200,44 @@ impl BootRecord {
         Ok(selected)
     }
 
+    /// Validate a single-slot publication against the currently durable record.
+    /// Must be called under the writer's serialization lock before any I/O.
+    pub fn validar_publicacion(fichero: &[u8], offset: usize, bytes: &[u8])
+        -> Result<Self, BootRecError>
+    {
+        if bytes.len() != SLOT_SIZE {
+            return Err(RecordError::CampoInvalido("tamaño").into());
+        }
+        let next = Self::parse(bytes)?;
+        if offset != next.ranura() * SLOT_SIZE {
+            return Err(RecordError::CampoInvalido("ranura").into());
+        }
+        match Self::pick(fichero) {
+            Ok(current) => {
+                if current.seq.checked_add(1) != Some(next.seq) {
+                    return Err(RecordError::CampoInvalido("seq").into());
+                }
+                if let Some(floor) = current.version_minima.as_deref() {
+                    if !next.version_minima.as_deref().is_some_and(
+                        |v| crate::semver::meets_floor(v, floor))
+                    {
+                        return Err(BootRecError::SueloInvalido);
+                    }
+                }
+            }
+            Err(BootRecError::Registro(RecordError::Vacia)) if next.seq == 1 => {}
+            Err(e) => return Err(e),
+        }
+        if !next.permite_version(next.version_efectiva())
+            || (matches!(next.decision, Decision::Armado | Decision::Probando)
+                && (!next.permite_version(&next.version_nueva)
+                    || !next.permite_version(&next.version_anterior)))
+        {
+            return Err(BootRecError::SueloInvalido);
+        }
+        Ok(next)
+    }
+
     fn from_framed(f: &Framed) -> Result<Self, BootRecError> {
         let id = TxnId::from_hex(f.requerido("id")?).ok_or(BootRecError::IdInvalido)?;
         let version_minima = match f.campo("version_minima") {
