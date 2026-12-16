@@ -72,8 +72,7 @@ type Result<T> = core::result::Result<T, AuthorizationError>;
 /// Permission-checked view of v12, with an exclusive filesystem borrow.
 /// No raw inode handles escape; every operation resolves and checks under
 /// the same borrow. Follow symlinks within this filesystem only, checking
-/// every traversed directory. Explicit dot components and directory renames
-/// remain unsupported.
+/// every traversed directory. Explicit dot components remain unsupported.
 /// Trusted caller supplies authenticated identity, never from a path.
 pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
@@ -98,10 +97,15 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(())
     }
     fn resolve(&mut self, path: &str) -> Result<u64> {
+        self.resolve_with_ancestry(path).map(|(ino, _)| ino)
+    }
+    // Return the resolved directory chain after following symlinks and
+    // processing their dot components. Used for cycle-safe directory moves.
+    fn resolve_with_ancestry(&mut self, path: &str) -> Result<(u64, Vec<u64>)> {
         if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
             return Err(AuthorizationError::InvalidPath);
         }
-        if path == "/" { return Ok(ROOT_INODE); }
+        if path == "/" { return Ok((ROOT_INODE, alloc::vec![ROOT_INODE])); }
         let mut pending = alloc::collections::VecDeque::new();
         for name in path[1..].split('/') {
             Self::component(name)?;
@@ -147,21 +151,28 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
                         return Err(AuthorizationError::InvalidPath);
                     }
                 }
-                FT_DIR => parents.push(ino),
-                FT_FILE if pending.is_empty() => return Ok(ino),
+                FT_DIR => {
+                    if parents.contains(&ino) { return Err(FsError::Corrupt.into()); }
+                    parents.push(ino);
+                }
+                FT_FILE if pending.is_empty() => return Ok((ino, parents)),
                 _ => return Err(AuthorizationError::Denied),
             }
         }
-        parents.last().copied().ok_or(AuthorizationError::InvalidPath)
+        let ino = parents.last().copied().ok_or(AuthorizationError::InvalidPath)?;
+        Ok((ino, parents))
     }
     fn parent<'p>(&mut self, path: &'p str) -> Result<(u64, &'p str)> {
+        self.parent_with_ancestry(path).map(|(ino, name, _)| (ino, name))
+    }
+    fn parent_with_ancestry<'p>(&mut self, path: &'p str) -> Result<(u64, &'p str, Vec<u64>)> {
         if !path.starts_with('/') || path.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
         Self::component(name)?;
-        let ino = self.resolve(if prefix.is_empty() { "/" } else { prefix })?;
+        let (ino, ancestry) = self.resolve_with_ancestry(if prefix.is_empty() { "/" } else { prefix })?;
         if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
         self.check(ino, Access::CHANGE_DIRECTORY)?;
-        Ok((ino, name))
+        Ok((ino, name, ancestry))
     }
     /// Open a regular file while holding the same filesystem borrow as
     /// path resolution. The returned handle cannot outlive this view or
@@ -333,6 +344,32 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             Err(e) => return Err(e.into()),
         }
         Ok(self.fs.rename_replace_owned(from, old_name, to, new_name, mtime)?)
+    }
+
+    /// Move a directory, optionally replacing an empty directory. Reject
+    /// cycles using resolved inode ancestry even through intermediate links.
+    pub fn rename_directory(&mut self, old: &str, new: &str, mtime: u64) -> Result<()> {
+        let (from, old_name) = self.parent(old)?;
+        let (to, new_name, ancestry) = self.parent_with_ancestry(new)?;
+        let source = self.fs.lookup(from, old_name)?;
+        if source == ROOT_INODE || self.fs.stat_inode(source)?.file_type != FT_DIR
+            || !permits_remove(self.identity, self.fs.inode_permissions(from)?,
+                self.fs.inode_permissions(source)?) {
+            return Err(AuthorizationError::Denied);
+        }
+        if ancestry.contains(&source) { return Err(AuthorizationError::InvalidPath); }
+        match self.fs.lookup(to, new_name) {
+            Ok(victim) => {
+                if victim == ROOT_INODE || self.fs.stat_inode(victim)?.file_type != FT_DIR
+                    || !permits_remove(self.identity, self.fs.inode_permissions(to)?,
+                        self.fs.inode_permissions(victim)?) {
+                    return Err(AuthorizationError::Denied);
+                }
+            }
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self.fs.rename_directory_owned(from, old_name, to, new_name, &ancestry, mtime)?)
     }
 
     pub fn rename_file(&mut self, old: &str, new: &str, mtime: u64) -> Result<()> {
