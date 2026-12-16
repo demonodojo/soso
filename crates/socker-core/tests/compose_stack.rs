@@ -98,3 +98,15 @@ configs:
         assert!(parsear(&yaml.replace(old, new), "demo", None).is_err(), "{new}");
     }
 }
+
+#[test]
+fn overlay_replaces_entrypoint_and_preserves_command() {
+    let base = "services:\n  app:\n    image: minima\n    entrypoint: [echo, old]\n    command: [hello]\n";
+    for (replacement, expected) in [("[echo, new]", Some(vec!["echo".to_owned(), "new".to_owned()])),
+                                    ("[]", Some(vec![])), ("null", None)] {
+        let extra = format!("services:\n  app:\n    entrypoint: {replacement}\n");
+        let p = parsear_archivos_seleccionados(&[base, &extra], "demo", None, "", "", &[], &[], |_| Ok(None)).unwrap();
+        assert_eq!(p.servicios[0].entrypoint, expected);
+        assert_eq!(p.servicios[0].comando, ["hello"]);
+    }
+}

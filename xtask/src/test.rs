@@ -5078,6 +5078,15 @@ socker compose -f /var/socker-projects/exports12/compose.yaml down
 rm /var/socker-projects/exports12/token && echo COMPOSE_TOKEN_RELEASED
 rm -r /var/socker-projects/exports12
 rm -r /var/socker-bind/exports12
+echo 'services:' > ../entry.yml
+echo '  task:' >> ../entry.yml
+echo '    image: minima' >> ../entry.yml
+echo '    entrypoint: [echo, old]' >> ../entry.yml
+echo '    command: [ENTRYPOINT_REPLACED_OK]' >> ../entry.yml
+echo 'services:' > ../entry-extra.yml
+echo '  task:' >> ../entry-extra.yml
+echo '    entrypoint: [echo]' >> ../entry-extra.yml
+socker compose -p entry12 -f ../entry.yml -f ../entry-extra.yml run --rm task
 echo 'name: wait12' > ../wait.yml
 echo 'services:' >> ../wait.yml
 echo '  job:' >> ../wait.yml
@@ -5266,7 +5275,8 @@ exit
     if servicios != ["base", "debug", "other"] {
         return Err(format!("Compose config --services: {texto:?}"));
     }
-    if !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
+    if !texto.lines().any(|l| l.trim() == "ENTRYPOINT_REPLACED_OK")
+        || !texto.lines().any(|l| l.trim() == "IDENTIDAD pid=2")
         || !texto.lines().any(|l| l.trim() == "persistente11")
         || !texto.lines().any(|l| l.trim() == "COMPOSE_OVERLAY_OK")
         || !texto.lines().any(|l| l.trim() == "ENV MODE=COMPOSE_ENV_OK")

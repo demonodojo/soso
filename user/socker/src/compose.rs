@@ -531,6 +531,7 @@ impl Aplicacion<'_> {
         let debug = format!("{s:?}");
         // container_name explicitness only affects planning, never launch.
         let debug = debug.rsplit_once(", nombre_explicito: ").map(|(v, _)| format!("{v} }}")).unwrap_or(debug);
+        let debug = debug.strip_suffix(", entrypoint: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", archivos_ro: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", binds: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", esperar_exito: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
@@ -874,14 +875,7 @@ impl Aplicacion<'_> {
         // marker. Ordinary up/down/recover must not adopt them.
         let resultado = (|| {
             let m = cargar(&s.contenedor)?;
-            let mut argv: Vec<&str> = comando.to_vec();
-            if argv.is_empty() {
-                argv.extend(s.comando.iter().map(String::as_str));
-            }
-            if argv.is_empty() {
-                argv.push(&m.comando);
-                argv.extend(m.args.iter().map(String::as_str));
-            }
+            let argv = argumentos(&s, &m, comando)?;
             let mut env: Vec<&str> = m.env.iter().map(String::as_str)
                 .filter(|e| !s.entorno_unset.iter().any(|k| e.split_once('=').is_some_and(|(n, _)| n == k))).collect();
             for e in &s.entorno {
@@ -1079,6 +1073,29 @@ impl Aplicacion<'_> {
     }
 }
 
+pub(super) fn argumentos<'a>(s: &'a Servicio, m: &'a Manifiesto, override_: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    let image = core::iter::once(m.comando.as_str()).chain(m.args.iter().map(String::as_str));
+    let mut args = Vec::new();
+    if let Some(prefix) = &s.entrypoint {
+        args.extend(prefix.iter().map(String::as_str));
+    } else if override_.is_empty() && s.comando.is_empty() {
+        return Ok(image.collect());
+    } else if let Some((parent, _)) = m.capas.last().and_then(|c| c.rsplit_once('/')) {
+        if let Some(data) = leer(&format!("{parent}/socker-image.txt")) {
+            let text = core::str::from_utf8(&data).map_err(|_| "metadata OCI inválida")?;
+            if let Some(raw) = text.lines().find_map(|l| l.strip_prefix("entrypoint_len=")) {
+                let n = raw.parse::<usize>().map_err(|_| "entrypoint OCI inválido")?;
+                if n > m.args.len() + 1 { return Err("entrypoint OCI incompleto".into()); }
+                args.extend(image.take(n));
+            }
+        }
+    }
+    if override_.is_empty() { args.extend(s.comando.iter().map(String::as_str)); }
+    else { args.extend_from_slice(override_); }
+    if args.is_empty() { return Err("servicio sin programa".into()); }
+    Ok(args)
+}
+
 fn arrancar(s: &Servicio) -> Result<(), String> {
     let mut args: Vec<&str> = alloc::vec!["-d"];
     for par in &s.entorno {
@@ -1088,7 +1105,6 @@ fn arrancar(s: &Servicio) -> Result<(), String> {
         args.extend(["--cwd", &s.cwd]);
     }
     args.push(&s.contenedor);
-    args.extend(s.comando.iter().map(String::as_str));
     println!("{}: arrancando «{}»", s.nombre, s.contenedor);
     let codigo = ejecutar_servicio(&args, Some(s))?;
     if codigo != 0 {

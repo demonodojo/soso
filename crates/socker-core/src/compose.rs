@@ -132,6 +132,7 @@ pub struct Servicio {
     pub esperar_exito: Vec<String>,
     pub binds: Vec<crate::bind::Bind>,
     pub archivos_ro: Vec<(String, String)>,
+    pub entrypoint: Option<Vec<String>>,
     pub nombre_explicito: bool,
 }
 
@@ -408,6 +409,7 @@ fn servicio(
         replica: 1,
         binds: Vec::new(),
         archivos_ro: Vec::new(),
+        entrypoint: None,
         nombre_explicito: false,
     };
     let mut memoria_definida = false;
@@ -425,6 +427,17 @@ fn servicio(
                 crate::image_ref::ImageRef::parse(&s.imagen)?;
             }
             "build" => s.build = Some(build(&campo)?),
+            "entrypoint" if campo.hijos.is_empty() && matches!(campo.valor, "" | "null" | "~" | "Null" | "NULL") => (),
+            "entrypoint" => {
+                let args = if campo.es_lista() { campo.lista()? } else {
+                    let prog = campo.texto()?;
+                    if prog.contains(char::is_whitespace) { return Err("usa una lista para entrypoint con argumentos".into()); }
+                    if prog.is_empty() { Vec::new() } else { vec![prog] }
+                };
+                if args.first().is_some_and(String::is_empty) { return Err("entrypoint sin programa".into()); }
+                s.entrypoint = Some(args);
+            }
+            "command" if campo.hijos.is_empty() && matches!(campo.valor, "" | "null" | "~" | "Null" | "NULL") => (),
             "command" => {
                 s.comando = if campo.es_lista() {
                     campo.lista()?
@@ -613,6 +626,9 @@ fn servicio(
     }
     if s.cpu_pct > 100 {
         return Err("cpu_pct fuera de 0-100".into());
+    }
+    if s.entrypoint.as_ref().is_some_and(Vec::is_empty) && s.comando.is_empty() {
+        return Err("entrypoint vacío requiere command explícito".into());
     }
     crate::bind::validar_conjunto(&s.binds, &s.volumenes)?;
     Ok(s)

@@ -59,7 +59,7 @@ fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool) -> Result<Ve
         } else if matches!(campo.valor, "" | "null" | "Null" | "NULL" | "~") {
             // Empty resource declarations are valid maps in the supported subset.
             // Other null semantics are not implemented.
-            if en_environment {
+            if en_environment || (nivel == 2 && matches!(campo.clave, "entrypoint" | "command")) {
                 Nodo::Nulo
             } else if nivel == 1 {
                 Nodo::Mapa(Vec::new())
@@ -187,7 +187,7 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
         // Compose replaces command and healthcheck.test instead of appending.
         let healthcheck = ruta.starts_with("/services/") && ruta.ends_with("/healthcheck")
             && ruta.matches('/').count() == 3;
-        if (servicio && k == "command") || (healthcheck && k == "test") {
+        if (servicio && matches!(k.as_str(), "command" | "entrypoint")) || (healthcheck && k == "test") {
             *viejo = nuevo;
             continue;
         }

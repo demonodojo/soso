@@ -136,6 +136,7 @@ pub fn metadata(bytes: &[u8]) -> Result<String, String> {
         return Err("unsupported image user, healthcheck or implicit volumes".into());
     }
     let mut argv = c.entrypoint.unwrap_or_default();
+    let prefix = argv.len();
     argv.extend(c.cmd.unwrap_or_default());
     let mut m = crate::Manifiesto::nuevo("oci", crate::Base::Vacia);
     let mut args = argv.into_iter();
@@ -149,7 +150,7 @@ pub fn metadata(bytes: &[u8]) -> Result<String, String> {
         || m.env.iter().any(|e| !e.split_once('=').is_some_and(|(k, _)| !k.is_empty())) {
         return Err("unrepresentable OCI command, environment or working directory".into());
     }
-    let text = format!("{}cwd={cwd}\n", m.a_texto());
+    let text = format!("{}cwd={cwd}\nentrypoint_len={prefix}\n", m.a_texto());
     let decoded = crate::Manifiesto::parse(&text).map_err(|_| "invalid OCI defaults")?;
     if decoded.args != m.args || decoded.env != m.env || decoded.comando != m.comando {
         return Err("lossy OCI defaults".into());

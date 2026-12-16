@@ -1297,7 +1297,9 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
     }
 
     let mut argv: Vec<&str> = Vec::new();
-    if o.programa.is_empty() {
+    if let Some(s) = servicio {
+        argv = compose::argumentos(s, &m, &[])?;
+    } else if o.programa.is_empty() {
         argv.push(&m.comando);
         argv.extend(m.args.iter().map(|s| s.as_str()));
     } else {
