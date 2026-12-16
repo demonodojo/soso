@@ -4929,6 +4929,8 @@ socker compose -f ../scale.yml create
 socker compose -f ../scale.yml start
 socker compose -f ../scale.yml ps worker
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba identidad && echo SCALE_EXEC_OK
+socker compose -f ../scale.yml exec --index 2 worker socker-prueba resuelve-replicas worker scale12-worker scale12-worker-2
+socker-prueba resuelve worker || echo SCALE_DNS_HOST_REJECTED
 socker create --name scale12-worker-3 soso-minimal
 socker compose -f ../scale.yml up -d --scale worker=3 || echo SCALE_FOREIGN_REJECTED
 socker compose -f ../scale.yml up -d --scale=worker=1
@@ -4974,6 +4976,8 @@ exit
         "PROJECT_ENV_MISSING",
         "worker  scale12-worker-2  en marcha",
         "SCALE_EXEC_OK",
+        "SCALE_DNS_OK",
+        "SCALE_DNS_HOST_REJECTED",
         "SCALE_FOREIGN_REJECTED",
         "other -> profiles12-other",
         "base  profiles12-base  parado",
