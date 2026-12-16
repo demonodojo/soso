@@ -234,11 +234,15 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
     };
-    let p = core_::compose::parsear_archivos_seleccionados(
+    let mut p = core_::compose::parsear_archivos_seleccionados(
         &textos, base, nombre, dotenv, entorno, &perfiles, objetivos,
         |archivo| leer_env_file(dir, archivo),
     ).map_err(|e| format!("{ruta}: {e}"))?;
-    let deseadas = if matches!(accion, "up" | "create" | "config") {
+    if no_deps {
+        p.servicios.retain(|s| s.nombre == posicion[1]);
+        p.volumenes.retain(|v| p.servicios.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
+    }
+    let deseadas = if (accion == "run" && !no_deps) || matches!(accion, "up" | "create" | "config") {
         escalado::materializar(&p, &escalas)?
     } else { Vec::new() };
     let app = Aplicacion {
@@ -760,9 +764,7 @@ impl Aplicacion<'_> {
     fn run_temporal(&self, nombre: &str, comando: &[&str], no_deps: bool) -> Result<u8, String> {
         let mut s = self.proyecto.servicios.iter().find(|s| s.nombre == nombre)
             .ok_or("servicio desconocido")?.clone();
-        if !no_deps && !s.depende.is_empty() {
-            return Err("run con dependencias requiere --no-deps; inicia las dependencias aparte".into());
-        }
+        let iniciar_deps = !no_deps && !s.depende.is_empty();
         // Never publish the service's ports or use its service alias. A one-off
         // belongs to the same private networks but is not a service replica.
         let id = format!("run-{}-{}", boot_id()?, sys::getpid());
@@ -781,7 +783,11 @@ impl Aplicacion<'_> {
         if fd < 0 { return Err("no se pudo abrir cerrojo Compose".into()); }
         let creado = (|| {
             if sys::flock(fd as u64, abi::LOCK_EX) < 0 { return Err("no se pudo bloquear Compose".into()); }
-            self.preparar()?;
+            if iniciar_deps {
+                self.aplicar("deps", 0, false)?;
+            } else {
+                self.preparar()?;
+            }
             self.crear_raiz(&s)
         })();
         let _ = sys::close(fd as u64);
@@ -823,12 +829,19 @@ impl Aplicacion<'_> {
         // The parser loads dependency closure for validation, but operations
         // on existing resources must not stop/restart/remove dependencies.
         let boot = boot_id()?;
-        let existentes = self.existentes(!matches!(accion, "up" | "create" | "recover"))?;
-        let origen = if matches!(accion, "up" | "create") { self.deseadas } else { existentes.as_slice() };
+        let existentes = self.existentes(!matches!(accion, "up" | "create" | "recover" | "deps"))?;
+        // A one-off never reconciles surplus replicas. Keep the target as a
+        // barrier only, so failure rolls back just the newly started deps.
+        let barrera = |s: &Servicio| accion == "deps" && self.objetivos.contains(&s.nombre.as_str());
+        let origen = if matches!(accion, "up" | "create" | "deps") { self.deseadas } else { existentes.as_slice() };
         let mut servicios: Vec<&Servicio> = origen.iter()
             .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start" | "recover" | "kill")
                 || self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str()))
             .collect();
+        if accion == "deps" {
+            servicios.retain(|s| !barrera(s));
+            servicios.push(self.proyecto.servicios.iter().find(|s| barrera(s)).ok_or("run sin servicio")?);
+        }
         if accion == "recover" {
             let mut elegidos = Vec::new();
             for s in servicios {
@@ -844,9 +857,10 @@ impl Aplicacion<'_> {
         if accion == "create" && !sobrantes.is_empty() {
             return Err("create no retira réplicas existentes; usa up --scale para reducir".into());
         }
-        let arranque = matches!(accion, "up" | "restart" | "start" | "recover");
+        let arranque = matches!(accion, "up" | "deps" | "restart" | "start" | "recover");
         // Comprueba todos los nombres antes de modificar el primer recurso.
         for &s in &servicios {
+            if barrera(s) { continue; }
             let existe = self.propio(s, arranque || accion == "create")?;
             if accion == "rm" && existe && grupo_vivo(s)?.is_some() {
                 return Err(format!("{}: detén el servicio antes de rm", s.nombre));
@@ -872,7 +886,7 @@ impl Aplicacion<'_> {
             }
             return Ok(());
         }
-        if matches!(accion, "up" | "create") {
+        if matches!(accion, "up" | "create" | "deps") {
             self.preparar()?;
         }
         if accion == "rm" {
@@ -947,8 +961,9 @@ impl Aplicacion<'_> {
                 for dep in &s.esperar_salud {
                     self.esperar_salud(dep, origen)?;
                 }
+                if barrera(s) { return Ok(()); }
                 if !self.propio(s, true)? {
-                    if accion != "up" { return Err("el contenedor dejó de existir".into()); }
+                    if !matches!(accion, "up" | "deps") { return Err("el contenedor dejó de existir".into()); }
                     self.crear(s)?;
                 } else if let Some(pid) = grupo_vivo(s)? {
                     guardar_deseo(s, Deseo::EnMarcha)?;

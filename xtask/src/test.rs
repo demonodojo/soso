@@ -5046,6 +5046,10 @@ socker compose -f ../wait.yml wait job && echo WAIT_REPLICAS_OK
 socker compose -f ../wait.yml wait job && echo WAIT_REPEAT_OK
 socker compose -f ../wait.yml wait after && echo AFTER_JOB_OK
 socker compose -f ../wait.yml down
+socker compose -f ../wait.yml run --rm after echo RUN_AFTER_JOB_OK
+socker compose -f ../wait.yml wait job && echo RUN_DEP_WAIT_OK
+socker compose -f ../wait.yml wait after || echo RUN_NO_ADOPTION_OK
+socker compose -f ../wait.yml down
 echo 'name: scale12' > ../scale.yml
 echo 'services:' >> ../scale.yml
 echo '  worker:' >> ../scale.yml
@@ -5151,6 +5155,9 @@ exit
         "WAIT_REPLICAS_OK",
         "WAIT_REPEAT_OK",
         "AFTER_JOB_OK",
+        "RUN_AFTER_JOB_OK",
+        "RUN_DEP_WAIT_OK",
+        "RUN_NO_ADOPTION_OK",
         "PULL_LOCAL_OK",
         "PULL_POLICY_REJECTED",
         "LOG_REPLICA_OK",
