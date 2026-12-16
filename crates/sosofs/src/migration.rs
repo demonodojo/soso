@@ -767,6 +767,9 @@ impl<D: BlockDevice> RestrictedV12<D> {
         })?;
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
     }
+    pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
+        verify_integrity(&mut self.0, limit)
+    }
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
@@ -1405,6 +1408,55 @@ mod tests {
         assert_eq!(editor.fs().inode_permissions(ino).unwrap(), InodePermissions { uid: 1000, gid: 300, mode: 0o640 });
         assert_eq!(editor.authorized(other, 0).read("/original").unwrap(), b"existing content");
         assert_eq!(editor.authorized(user, 0).read("/alias").unwrap(), b"existing content");
+    }
+
+    #[test]
+    fn v12_fsck_matches_restricted_view_after_mutation_stress() {
+        use crate::permissions::{Identity, FileAccess};
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        for i in 0..64 {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/scratch", b"hello", i, 0o644, false).unwrap();
+            view.link_file("/scratch", "/alias-stress").unwrap();
+            {
+                let mut file = view.open_file("/scratch", FileAccess::ReadWrite).unwrap();
+                file.write_at(2, b"XYZ", i).unwrap();
+                file.truncate(5000, i).unwrap();
+                file.truncate(5, i).unwrap();
+            }
+            view.rename_entry("/scratch", "/renamed", i).unwrap();
+            view.unlink_file("/alias-stress").unwrap();
+            view.unlink_file("/renamed").unwrap();
+        }
+        let disk = editor.into_device();
+        let report = check_v12(disk.clone(), 4096).unwrap();
+        let mut fs = RestrictedV12::open_streaming(disk, 4096).unwrap();
+        assert_eq!(fs.verify_integrity(4096).unwrap(), report);
+        assert_eq!(report.unreferenced_blocks, 0);
+    }
+
+    #[test]
+    fn v12_io_failure_fences_until_fresh_mount() {
+        use crate::permissions::Identity;
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let disk = CrashDisk { durable: editor.into_device(),
+            pending: alloc::collections::BTreeMap::new(), ops: 0, cut: 0, torn: false };
+        let mut editor = OfflineV12::open(disk, 128).unwrap();
+        assert!(editor.authorized(user, 0o022).create("/failure", b"x", 0, 0o644, false).is_err());
+        assert_eq!(editor.fs().commit(), Err(FsError::Io));
+        assert!(editor.authorized(user, 0o022).create("/retry", b"x", 0, 0o644, false).is_err());
+        let disk = editor.into_device();
+        assert!(check_v12(disk.durable, 1024).is_ok());
     }
 
     #[test]
