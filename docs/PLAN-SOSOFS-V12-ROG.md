@@ -90,12 +90,23 @@ fork. La vista confinada de sólo lectura en RestrictedV12 limita enlaces
 absolutos y .. a su raíz y rechaza mutaciones. El spawn entre namespaces
 rechaza importar FD de ficheros como stdio, con regresión Compose RO.
 
-**Abierto:** conectar las vistas confinadas al namespace real de socker,
-incluidas raíces escribibles, capas y montajes; comprobar su ciclo de vida
-y enlaces duros cruzados. Completar spawn nativo relativo y cwd solicitado,
-política de delegación exec/stdio, auditoría legacy/Compose de SEC26–29 y
-aceptación SMP de ambos ABI. La vista confinada de biblioteca no equivale
-a soporte de contenedores v12. No ampliar acceso hasta cubrir esas pruebas.
+**Avance adicional:** namespaces de una raíz v12 escribible o RO integrados
+en el kernel mediante una capacidad de raíz ligada al inodo, heredada
+por spawn/fork/exec. Los descriptores se revalidan al delegar y tras mover
+el inodo o crear enlaces fuera del árbol autorizado. La comprobación de
+referencias tiene presupuesto acotado y falla cerrado; no es un índice
+persistente optimizado. Spawn relativo y cwd explícito, delegación de stdio
+dentro del mismo namespace y reemisión atómica en exec implementados.
+La mutación utime pasa por la misma puerta de escritura y DAC.
+`cargo xtask test-v12-namespace` añade procesos reales RW/RO y verifica
+aislamiento y persistencia en imágenes desechables (VirtIO/2 CPU y
+NVMe/4 CPU); el fixture de namespace es nativo, no una prueba completa
+de Compose ni del ABI Linux confinado.
+
+**Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
+completa de socker/Compose sobre v12. Estas configuraciones no soportadas
+se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y pruebas
+de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
 
 
 ### V2 — v12 escribible en el kernel (todavía tras una feature)
@@ -216,11 +227,21 @@ otras mutaciones y escrituras parciales. Se añade una imagen sintética de
 18.021 inodos reales, que supera el límite anterior de 16.384, para probar
 montaje streaming, integridad y escritura.
 
-**Cierre V2 pendiente:** ejecutar y aprobar el CI, ampliar cobertura de
-cortes QEMU más allá de rename con reemplazo, y validar fragmentación y
-volúmenes representativos del instalado. El test de 18.021 inodos es host,
-no una medición de memoria/tiempo en el kernel real. No se declara V1/V2
-aceptada sin estas evidencias. No se activa v12 por defecto.
+**Avance adicional:** matriz QEMU ampliada a 14 mutaciones (56 combinaciones
+operación/controlador/ranura antes de recorrer los cortes individuales):
+rename de fichero y directorio con reemplazo, creación exclusiva, unlink,
+mkdir, rmdir, symlink, link, chmod, chown de grupo, pwrite, truncate en ambos
+sentidos y append. Se divide en cuatro shards en CI. El comando
+`cargo xtask test-v12-large` arranca el kernel sobre una raíz sintética
+de más de 18.000 inodos, lee y enumera, modifica, registra duración del
+arranque y comprueba integridad y persistencia offline. También se impide
+el desbordamiento del contador de inodos y se endurece fsck ante entradas
+de nombre/tamaño inválidas y bits reservados ausentes.
+
+**Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
+fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
+resultados de ejecución de las nuevas suites todavía. No se declara
+V1/V2 aceptada sin estas evidencias ni se activa v12 por defecto.
 
 ### V3 — La distribución entera sobre v12, en QEMU
 
