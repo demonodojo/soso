@@ -2120,7 +2120,7 @@ fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64
                 // transaction; same PROCS -> VOLUME order as v12 write/read.
                 return super::with_current(|p| {
                     let space = p.space.as_ref().ok_or(-abi::ESRCH)?;
-                    if p.pid != owner.process || p.contenedor != owner.namespace
+                    if p.fds.id() != owner.process || p.contenedor != owner.namespace
                         || space.id() != owner.epoch || p.credentials != credentials {
                         return Err(-abi::EACCES);
                     }
@@ -3376,7 +3376,7 @@ fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
     let data = lease.snapshot(owner, credentials, off, len as usize)?;
     super::with_current_memoria(|p, available| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
-        if p.pid != owner.process || p.contenedor != owner.namespace
+        if p.fds.id() != owner.process || p.contenedor != owner.namespace
             || space.id() != owner.epoch || p.credentials != credentials {
             return Err(-abi::EACCES);
         }
@@ -5201,7 +5201,7 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
             .ok_or(-abi::EBADF)?;
         if let Fd::V12Read { lease, .. } = old {
             let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
-            let owner = sosofs::permissions::DescriptorOwner { process: p.pid, epoch, namespace: p.contenedor };
+            let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(), epoch, namespace: p.contenedor };
             // Same-process dup shares the open-description cursor and
             // registry entry. Never transfer authority to another task.
             lease.sync(owner, p.credentials)?;
@@ -5234,7 +5234,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
             .ok_or(-abi::EBADF)?;
         if let Fd::V12Read { lease, .. } = old {
             let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
-            let owner = sosofs::permissions::DescriptorOwner { process: p.pid, epoch, namespace: p.contenedor };
+            let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(), epoch, namespace: p.contenedor };
             // Same-process dup shares the open-description cursor and
             // registry entry. Never transfer authority to another task.
             lease.sync(owner, p.credentials)?;
