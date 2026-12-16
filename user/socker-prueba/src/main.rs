@@ -2113,6 +2113,21 @@ fn v12_mutations() -> u8 {
         || path_call(abi::SYS_UNLINK,"/@v12/native-empty/sub/dest") != 0
         || path_call(abi::SYS_UNLINK,"/@v12/native-empty/sub") != 0
         || path_call(abi::SYS_UNLINK,"/@v12/native-empty") != 0 { return 1; }
+    // cwd must track the original directory through rename, not a new
+    // directory created under its old spelling.
+    if path_call(abi::SYS_MKDIR,"/@v12/cwd-old") != 0
+        || path_call(abi::SYS_CHDIR,"/@v12/cwd-old") != 0
+        || rename("/@v12/cwd-old","/@v12/cwd-moved") != 0
+        || path_call(abi::SYS_MKDIR,"/@v12/cwd-old") != 0
+        || path_call(abi::SYS_MKDIR,"child") != 0 { return 1; }
+    let mut cwd = [0u8; 128];
+    if sys::raw4(abi::SYS_GETCWD,cwd.as_mut_ptr() as u64,cwd.len() as u64,0,0)<0
+        || &cwd[..15] != b"/@v12/cwd-moved" { return 1; }
+    if path_call(abi::SYS_UNLINK,"/@v12/cwd-old") != 0
+        || path_call(abi::SYS_UNLINK,"child") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/cwd-moved") != 0
+        || path_call(abi::SYS_MKDIR,"must-not-rebind") >= 0
+        || path_call(abi::SYS_CHDIR,"/") != 0 { return 1; }
     println!("V12_NATIVE_MUTATIONS_OK");
     0
 }
