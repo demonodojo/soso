@@ -1126,6 +1126,147 @@ mod tests {
     }
 
     #[test]
+    fn v12_directory_move_preserves_subtree_and_rejects_cycles() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let other = Identity { uid: 2000, gid: 200, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            for path in ["/tree", "/tree/child", "/parent", "/parent/empty", "/busy"] {
+                view.create(path, b"", 0, 0o755, true).unwrap();
+            }
+            view.create("/tree/child/data", b"preserve", 0, 0o644, false).unwrap();
+            view.create("/busy/file", b"busy", 0, 0o644, false).unwrap();
+            view.symlink("/shortcut", "/tree/child", 0).unwrap();
+        }
+        editor.authorized(other, 0o022).create("/foreign-dir", b"", 0, 0o755, true).unwrap();
+        let ino = editor.fs().resolve("/tree").unwrap();
+        let child = editor.fs().resolve("/tree/child/data").unwrap();
+        let generation = editor.fs().generation();
+        {
+            let mut view = editor.authorized(user, 0o022);
+            for target in ["/tree/child/nested", "/shortcut/nested"] {
+                assert_eq!(view.rename_directory("/tree", target, 1), Err(AuthorizationError::InvalidPath));
+            }
+            assert_eq!(view.rename_directory("/tree", "/busy", 1), Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
+            assert_eq!(view.rename_directory("/tree", "/foreign-dir", 1), Err(AuthorizationError::Denied));
+            assert_eq!(view.rename_directory("/tree", "/shortcut", 1), Err(AuthorizationError::Denied));
+            view.rename_directory("/tree", "/tree", 1).unwrap();
+        }
+        assert_eq!(editor.fs().generation(), generation);
+        editor.authorized(user, 0o022).rename_directory("/tree", "/parent/empty", 2).unwrap();
+        assert_eq!(editor.fs().generation(), generation + 1);
+        assert_eq!(editor.fs().resolve("/parent/empty").unwrap(), ino);
+        assert_eq!(editor.fs().resolve("/parent/empty/child/data").unwrap(), child);
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        let mut view = editor.authorized(user, 0o022);
+        assert_eq!(view.read("/parent/empty/child/data").unwrap(), b"preserve");
+        assert_eq!(view.read("/busy/file").unwrap(), b"busy");
+        assert!(matches!(view.path_metadata("/tree", false), Err(AuthorizationError::Filesystem(FsError::NotFound))));
+        assert_eq!(view.path_metadata("/parent/empty", true).unwrap().2.uid, 1000);
+    }
+
+    #[test]
+    fn v12_group_change_is_owner_and_membership_bound() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        let ino = editor.fs().resolve("/original").unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o755 }).unwrap();
+        editor.set_permissions(ino, InodePermissions { uid: 1000, gid: 100, mode: 0o6640 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[300] };
+        let root = Identity { uid: 0, gid: 0, groups: &[300] };
+        let other = Identity { uid: 2000, gid: 300, groups: &[] };
+        let generation = editor.fs().generation();
+        assert_eq!(editor.authorized(root, 0).change_group("/original", 300), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(other, 0).change_group("/original", 300), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(user, 0).change_group("/alias", 400), Err(AuthorizationError::Denied));
+        assert_eq!(editor.authorized(user, 0).change_group("/alias", u32::MAX), Err(AuthorizationError::Denied));
+        editor.authorized(user, 0).change_group("/alias", 100).unwrap();
+        assert_eq!(editor.fs().generation(), generation);
+        editor.authorized(user, 0).change_group("/alias", 300).unwrap();
+        assert_eq!(editor.fs().generation(), generation + 1);
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.fs().inode_permissions(ino).unwrap(), InodePermissions { uid: 1000, gid: 300, mode: 0o640 });
+        assert_eq!(editor.authorized(other, 0).read("/original").unwrap(), b"existing content");
+        assert_eq!(editor.authorized(user, 0).read("/alias").unwrap(), b"existing content");
+    }
+
+    #[test]
+    fn v12_rename_replacement_survives_each_write_and_flush_cut() {
+        use crate::permissions::Identity;
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/source", b"new", 0, 0o644, false).unwrap();
+            view.create("/destination", b"old", 0, 0o644, false).unwrap();
+            view.link_file("/destination", "/saved").unwrap();
+            view.create("/tree", b"", 0, 0o755, true).unwrap();
+            view.create("/tree/data", b"subtree", 0, 0o644, false).unwrap();
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+        }
+        let generation = editor.fs().generation();
+        let before = editor.into_device();
+        for directory in [false, true] {
+            let attempt = |disk: CrashDisk| {
+                let mut fs = OfflineV12::open(disk, 128).unwrap();
+                let result = if directory {
+                    fs.authorized(user, 0o022).rename_directory("/tree", "/empty", 7)
+                } else {
+                    fs.authorized(user, 0o022).rename_replace_file("/source", "/destination", 7)
+                };
+                (result, fs.into_device())
+            };
+            let (ok, complete) = attempt(CrashDisk { durable: before.clone(),
+                pending: alloc::collections::BTreeMap::new(), ops: 0, cut: usize::MAX, torn: false });
+            ok.unwrap();
+            assert!(complete.pending.is_empty());
+            assert!(complete.ops > 0);
+            let operations = complete.ops;
+            for torn in [false, true] {
+                for cut in 0..operations {
+                    let (result, disk) = attempt(CrashDisk { durable: before.clone(),
+                        pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn });
+                    assert!(result.is_err(), "cut {cut}, directory {directory}");
+                    assert!(Sosofs::mount(disk.durable.clone()).is_err());
+                    let mut fs = OfflineV12::open(disk.durable, 128).unwrap();
+                    let observed = fs.fs().generation();
+                    assert!(observed == generation || observed == generation + 1);
+                    let mut view = fs.authorized(user, 0o022);
+                    assert_eq!(view.read("/saved").unwrap(), b"old");
+                    if directory {
+                        if observed == generation {
+                            assert_eq!(view.read("/tree/data").unwrap(), b"subtree");
+                            assert!(view.list("/empty").unwrap().is_empty());
+                        } else {
+                            assert_eq!(view.read("/empty/data").unwrap(), b"subtree");
+                            assert!(view.list("/tree").is_err());
+                        }
+                    } else if observed == generation {
+                        assert_eq!(view.read("/source").unwrap(), b"new");
+                        assert_eq!(view.read("/destination").unwrap(), b"old");
+                    } else {
+                        assert!(view.read("/source").is_err());
+                        assert_eq!(view.read("/destination").unwrap(), b"new");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v12_directory_removal_and_atomic_file_replacement() {
         use crate::permissions::{Identity, AuthorizationError};
         let mut src = image();
