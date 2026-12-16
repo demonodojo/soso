@@ -20,6 +20,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   kill [-s SEÑAL] [servicio ...] envía una señal a los grupos seleccionados
   logs [-f] [servicio ...] muestra la salida de los servicios (follow: un servicio)
   exec [--index N] servicio CMD ... ejecuta una orden en una réplica
+  run --rm [--no-deps] servicio [CMD ...] ejecuta un contenedor temporal en primer plano
   stop [servicio ...]    detiene los servicios sin borrar contenedores
   restart [servicio ...] reinicia los servicios seleccionados
   recover [servicio ...] recupera contenedores autorizados de otro arranque
@@ -40,11 +41,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut protocolo = None;
     let mut senal = None;
     let mut borrar_volumenes = false;
+    let mut run_rm = false;
+    let mut no_deps = false;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
         // After the exec service, every token belongs to the guest command.
         // Never reinterpret guest --help, -f, --profile or -p as Compose flags.
-        if posicion.first() == Some(&"exec") && posicion.len() >= 2 {
+        if matches!(posicion.first(), Some(&"exec" | &"run")) && posicion.len() >= 2 {
             posicion.push(arg);
             posicion.extend(it);
             break;
@@ -62,6 +65,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
             a if a.starts_with("--file=") => archivos.push(&a["--file=".len()..]),
+            "--rm" if posicion.first() == Some(&"run") && !run_rm => run_rm = true,
+            "--no-deps" if posicion.first() == Some(&"run") && !no_deps => no_deps = true,
             "--scale" => escalas.push(Escala::parse(it.next().ok_or("falta SERVICIO=N de --scale")?)?),
             a if a.starts_with("--scale=") => escalas.push(Escala::parse(&a["--scale=".len()..])?),
             "--index" if replica_exec.is_none() => {
@@ -101,9 +106,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill"), ..] => *a,
         ["port", _, _] => "port",
         ["exec", _, _, ..] => "exec",
+        ["run", _, ..] => "run",
         [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
+    if accion == "run" && !run_rm {
+        return Err("run: por ahora se requiere --rm; no se guardan contenedores temporales para start".into());
+    }
     if !escalas.is_empty() && !matches!(accion, "up" | "create") {
         return Err("--scale sólo se admite con up o create".into());
     }
@@ -204,7 +213,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     };
     let objetivos: &[&str] = match accion {
         "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" | "top" | "kill" => &posicion[1..],
-        "exec" | "port" => &posicion[1..2],
+        "exec" | "port" | "run" => &posicion[1..2],
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
     };
@@ -231,6 +240,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         "config" => app.config_consulta(consulta_config),
         "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some())?,
         "top" => app.top()?,
+        "run" => return app.run_temporal(posicion[1], &posicion[2..], no_deps),
         "port" => {
             let puerto = posicion[2].parse::<u16>().ok().filter(|n| *n > 0).ok_or("puerto no válido")?;
             app.port(posicion[1], replica_exec.unwrap_or(1), protocolo.unwrap_or("tcp"), puerto)?;
@@ -658,7 +668,7 @@ impl Aplicacion<'_> {
         Ok(())
     }
 
-    fn crear(&self, s: &Servicio) -> Result<(), String> {
+    fn crear_raiz(&self, s: &Servicio) -> Result<(), String> {
         let (base, capas) = if s.imagen == "minima" {
             (Base::Minima, Vec::new())
         } else {
@@ -678,11 +688,75 @@ impl Aplicacion<'_> {
             s.tcp.clone(),
             s.udp.clone(),
         )?;
+        Ok(())
+    }
+
+    fn crear(&self, s: &Servicio) -> Result<(), String> {
+        self.crear_raiz(s)?;
         if let Err(e) = escribir(&marca(s), self.registro(s).as_bytes()) {
             borrar_arbol(&core_::dir(&s.contenedor));
             return Err(e);
         }
         Ok(())
+    }
+
+    fn run_temporal(&self, nombre: &str, comando: &[&str], no_deps: bool) -> Result<u8, String> {
+        let mut s = self.proyecto.servicios.iter().find(|s| s.nombre == nombre)
+            .ok_or("servicio desconocido")?.clone();
+        if !no_deps && !s.depende.is_empty() {
+            return Err("run con dependencias requiere --no-deps; inicia las dependencias aparte".into());
+        }
+        // Never publish the service's ports or use its service alias. A one-off
+        // belongs to the same private networks but is not a service replica.
+        let id = format!("run-{}-{}", boot_id()?, sys::getpid());
+        core_::nombre_valido(&id)?;
+        s.contenedor = id.clone();
+        s.nombre = id;
+        s.tcp.clear();
+        s.udp.clear();
+        s.reiniciar = false;
+        s.politica = core_::compose::restart::Politica::No;
+        s.salud = None;
+        s.replicas = None;
+        s.replica = 1;
+        mkdir_p("/var")?;
+        let fd = sys::open("/var/socker-compose.lock", abi::O_WRONLY | abi::O_CREAT);
+        if fd < 0 { return Err("no se pudo abrir cerrojo Compose".into()); }
+        let creado = (|| {
+            if sys::flock(fd as u64, abi::LOCK_EX) < 0 { return Err("no se pudo bloquear Compose".into()); }
+            self.preparar()?;
+            self.crear_raiz(&s)
+        })();
+        let _ = sys::close(fd as u64);
+        creado?;
+        // Never give temporary instances the persistent Compose ownership
+        // marker. Ordinary up/down/recover must not adopt them.
+        let resultado = (|| {
+            let m = cargar(&s.contenedor)?;
+            let mut argv: Vec<&str> = comando.to_vec();
+            if argv.is_empty() {
+                argv.extend(s.comando.iter().map(String::as_str));
+            }
+            if argv.is_empty() {
+                argv.push(&m.comando);
+                argv.extend(m.args.iter().map(String::as_str));
+            }
+            let mut env: Vec<&str> = m.env.iter().map(String::as_str)
+                .filter(|e| !s.entorno_unset.iter().any(|k| e.split_once('=').is_some_and(|(n, _)| n == k))).collect();
+            for e in &s.entorno {
+                let k = e.split('=').next().unwrap_or("");
+                env.retain(|v| v.split('=').next() != Some(k));
+                env.push(e);
+            }
+            let cwd_meta = cwd_imagen(&m.capas);
+            let cwd = if s.cwd.is_empty() { cwd_meta.as_deref().unwrap_or("") } else { &s.cwd };
+            lanzar_configurado(&s.contenedor, &m, &argv, &env, cwd, false, Some(&s))
+        })();
+        // Retire any surviving descendants before removing the writable tree.
+        // On cleanup failure, retain the tree rather than deleting live files.
+        detener(&s)?;
+        borrar(&[&s.contenedor])?;
+        resultado
     }
 
     fn aplicar(&self, accion: &str, senal: u64, borrar_volumenes: bool) -> Result<(), String> {

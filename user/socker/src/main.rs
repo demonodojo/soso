@@ -1493,7 +1493,8 @@ fn lanzar_configurado(
         return Ok(0);
     }
     let codigo = esperar_salida(pid as i64)?;
-    if registra_pid && pid_registrado(nombre) == Some(pid) {
+    if registra_pid && pid_registrado(nombre) == Some(pid)
+        && sys::kill(-(pid as i64), abi::SIGPROBE) == -abi::ESRCH {
         let _ = sys::unlink(&core_::fichero_pid(nombre));
     }
     Ok(codigo)
