@@ -128,6 +128,7 @@ pub struct Servicio {
     pub replicas: Option<u32>,
     /// Runtime instance index; templates and the historical first replica use 1.
     pub replica: u32,
+    pub nombre_explicito: bool,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -391,6 +392,7 @@ fn servicio(
         entorno_unset: Vec::new(),
         replicas: None,
         replica: 1,
+        nombre_explicito: false,
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -398,7 +400,10 @@ fn servicio(
     let mut archivos_env = Vec::new();
     for campo in c.mapa()? {
         match campo.clave {
-            "container_name" => s.contenedor = campo.texto()?,
+            "container_name" => {
+                s.contenedor = campo.texto()?;
+                s.nombre_explicito = true;
+            }
             "image" => {
                 s.imagen = campo.texto()?;
                 crate::image_ref::ImageRef::parse(&s.imagen)?;
