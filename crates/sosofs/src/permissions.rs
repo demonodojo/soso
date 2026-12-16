@@ -341,7 +341,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// be transferred to a different filesystem or identity.
     pub fn open_file<'h>(&'h mut self, path: &str, mode: FileAccess)
         -> Result<AuthorizedFile<'h, 'id, D>> {
-        if matches!(mode, FileAccess::Write | FileAccess::ReadWrite) { self.require_writable()?; }
+        if matches!(mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite) { self.require_writable()?; }
         let ino = self.resolve(path)?;
         if mode == FileAccess::Directory || self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, mode.required())?;
@@ -664,12 +664,12 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
 /// handle. Executable data requires both read and execute in this initial
 /// conservative implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileAccess { Read, Write, ReadWrite, Execute, Directory }
+pub enum FileAccess { Read, Write, WritePositioned, ReadWrite, Execute, Directory }
 impl FileAccess {
     fn required(self) -> Access {
         match self {
             Self::Read => Access::READ,
-            Self::Write => Access::WRITE,
+            Self::Write | Self::WritePositioned => Access::WRITE,
             Self::ReadWrite => Access::READ.union(Access::WRITE),
             Self::Execute => Access::READ.union(Access::EXECUTE),
             Self::Directory => Access::LIST_DIRECTORY,
@@ -704,10 +704,10 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     /// Revalidate the complete rights of this descriptor without mutation.
     pub fn validate(&mut self) -> Result<()> { self.check(self.mode.required()) }
 
-    /// Metadata is exposed only through a currently authorized read handle.
+    /// Metadata is exposed only through a currently authorized handle.
     /// The inode number is a volume-local stat identity, not a VFS handle.
     pub fn metadata(&mut self) -> Result<(u64, crate::layout::InodeItem, InodePermissions)> {
-        self.check(Access::READ)?;
+        self.validate()?;
         Ok((self.ino, self.fs.stat_inode(self.ino)?, self.fs.inode_permissions(self.ino)?))
     }
 
@@ -770,8 +770,8 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     /// only the touched extents, regardless of the total file size.
     /// Holes remain unsupported; authorization and commit are atomic.
     pub fn write_at(&mut self, offset: usize, data: &[u8], mtime: u64) -> Result<usize> {
-        if self.mode != FileAccess::ReadWrite { return Err(AuthorizationError::Denied); }
-        self.check(Access::READ.union(Access::WRITE))?;
+        if !matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) { return Err(AuthorizationError::Denied); }
+        self.check(self.mode.required())?;
         let size = usize::try_from(self.fs.stat_inode(self.ino)?.size.get())
             .map_err(|_| AuthorizationError::InvalidPath)?;
         offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
@@ -860,7 +860,7 @@ impl DescriptorTable {
             Some(root)=>AuthorizedV12::scoped(fs,identity,0o777,root)?,
             None=>AuthorizedV12::new(fs,identity,0o777),
         };
-        if matches!(mode,FileAccess::Write|FileAccess::ReadWrite) {view.require_writable()?;}
+        if matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite) {view.require_writable()?;}
         let ino = view.resolve(path)?;
         let expected = if mode == FileAccess::Directory { FT_DIR } else { FT_FILE };
         if view.fs.stat_inode(ino)?.file_type != expected { return Err(AuthorizationError::Denied); }
@@ -899,6 +899,59 @@ impl DescriptorTable {
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid,
             ino, mode: FileAccess::Write, scope })
     }
+    /// Open with explicit create/exclusive/truncate semantics. Admission,
+    /// path resolution, authorization and any mutation share the volume borrow.
+    /// A dangling final symlink is never replaced by a newly created inode.
+    pub(crate) fn open_mutating_scoped<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>,
+        owner: DescriptorOwner, identity: Identity<'_>, path: &str, mode: FileAccess,
+        create: bool, exclusive: bool, truncate: bool, requested: u16, umask: u16,
+        mtime: u64, scope: Option<NamespaceRoot>) -> Result<u64> {
+        if !Self::valid(owner) || scope.is_some() != (owner.namespace != 0)
+            || !matches!(mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite)
+            || (exclusive && !create) {
+            return Err(AuthorizationError::Denied);
+        }
+        if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
+            return Err(FsError::NoSpace.into());
+        }
+        let mut view = match scope {
+            Some(root) => AuthorizedV12::scoped(fs, identity, umask, root)?,
+            None => AuthorizedV12::new(fs, identity, umask),
+        };
+        view.require_writable()?;
+        let existing = if exclusive {
+            None
+        } else {
+            match view.resolve(path) {
+                Ok(ino) => Some(ino),
+                Err(AuthorizationError::Filesystem(FsError::NotFound)) if create => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let ino = if let Some(ino) = existing {
+            if view.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(FsError::NotAFile.into()); }
+            view.check(ino, mode.required())?;
+            if truncate {
+                let mut file = AuthorizedFile { fs: &mut *view.fs, ino, identity, mode, scope };
+                file.truncate(0, mtime)?;
+            }
+            ino
+        } else {
+            if !create { return Err(FsError::NotFound.into()); }
+            let (parent, name) = view.parent(path)?;
+            match view.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+            let perms = creation_permissions(identity, view.fs.inode_permissions(parent)?,
+                requested, umask, false).ok_or(AuthorizationError::Denied)?;
+            if !permits(identity, perms, mode.required()) { return Err(AuthorizationError::Denied); }
+            view.fs.create_owned(parent, name, &[], mtime, perms, false)?
+        };
+        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
+    }
+
     fn entry(&self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<DescriptorEntry> {
         let entry = self.entries.get(&id).copied().ok_or(AuthorizationError::Denied)?;
         if !Self::valid(owner) || entry.owner != owner || entry.uid != identity.uid
