@@ -1,0 +1,30 @@
+name: alpine-compose
+x-alpine: &alpine
+  image: alpine-l12
+  environment:
+    MODE: integration
+services:
+  writer:
+    <<: *alpine
+    volumes:
+      - data:/data
+    command: ["/bin/sh", "-c", "if [ ! -f /data/message ]; then echo ALPINE_COMPOSE_PERSIST > /data/message; fi; sleep 120"]
+    healthcheck:
+      test: [CMD, /bin/busybox, test, -f, /data/message]
+      interval: 500ms
+      timeout: 2s
+      retries: 5
+  reader:
+    <<: *alpine
+    depends_on:
+      writer:
+        condition: service_healthy
+    volumes:
+      - data:/data
+    command: [/bin/busybox, cat, /data/message]
+  tools:
+    <<: *alpine
+    profiles: [debug]
+    command: [/bin/busybox, echo, ALPINE_COMPOSE_PROFILE]
+volumes:
+  data: {}
