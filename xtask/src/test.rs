@@ -5004,6 +5004,42 @@ socker ps -a -q
 echo SCALE_ZERO_END
 socker compose -f ../scale.yml down
 socker rm scale12-worker-3
+echo 'name: lifecycle12' > ../lifecycle.yml
+echo 'services:' >> ../lifecycle.yml
+echo '  app:' >> ../lifecycle.yml
+echo '    image: minima' >> ../lifecycle.yml
+echo '    restart: always' >> ../lifecycle.yml
+echo '    command: [socker-prueba, espera, 60]' >> ../lifecycle.yml
+echo '    ports: ["19182:82", "19183:83/udp"]' >> ../lifecycle.yml
+echo '    volumes: [data:/data, ext:/ext]' >> ../lifecycle.yml
+echo 'volumes:' >> ../lifecycle.yml
+echo '  data: {}' >> ../lifecycle.yml
+echo '  ext:' >> ../lifecycle.yml
+echo '    external: true' >> ../lifecycle.yml
+echo '    name: lifecycle-external' >> ../lifecycle.yml
+socker volume create lifecycle-external
+socker compose -f ../lifecycle.yml up -d
+socker compose -f ../lifecycle.yml port app 82
+socker compose -f ../lifecycle.yml port --protocol udp app 83
+socker compose -f ../lifecycle.yml port app 99 || echo PORT_MISSING_OK
+echo LIFECYCLE_PS_BEGIN
+socker compose -f ../lifecycle.yml ps -q app
+echo LIFECYCLE_PS_END
+socker compose -f ../lifecycle.yml top app
+socker create --name lifecycle-observer -v lifecycle12-data:/data soso-minimal
+socker compose -f ../lifecycle.yml down -v || echo VOLUME_IN_USE_OK
+socker compose -f ../lifecycle.yml exec app socker-prueba identidad && echo LIFECYCLE_ALIVE
+socker rm lifecycle-observer
+socker compose -f ../lifecycle.yml kill --signal KILL app
+socker-prueba espera 2
+echo LIFECYCLE_STOP_BEGIN
+socker compose -f ../lifecycle.yml ps app
+echo LIFECYCLE_STOP_END
+socker compose -f ../lifecycle.yml down --volumes
+echo LIFECYCLE_VOLUME_BEGIN
+socker volume ls
+echo LIFECYCLE_VOLUME_END
+socker volume rm lifecycle-external
 cd /
 rm -r /tmp/compose-discovery
 cd /share/socker
@@ -5040,6 +5076,12 @@ exit
         "SCALE_DNS_HOST_REJECTED",
         "SCALE_PEER_REJECTED",
         "SCALE_FOREIGN_REJECTED",
+        "0.0.0.0:19182",
+        "0.0.0.0:19183",
+        "PORT_MISSING_OK",
+        "--- lifecycle12-app ---",
+        "VOLUME_IN_USE_OK",
+        "LIFECYCLE_ALIVE",
         "other -> profiles12-other",
         "base  profiles12-base  parado",
         "debug  profiles12-debug  sin crear",
@@ -5053,6 +5095,15 @@ exit
         if !texto.contains(marca) {
             return Err(format!("falta «{marca}» en {texto:?}"));
         }
+    }
+    let bloque = |inicio: &str, fin: &str| texto.lines().skip_while(|l| l.trim() != inicio).skip(1)
+        .take_while(|l| l.trim() != fin).map(str::trim).collect::<Vec<_>>();
+    let nombres = bloque("LIFECYCLE_PS_BEGIN", "LIFECYCLE_PS_END");
+    let parada = bloque("LIFECYCLE_STOP_BEGIN", "LIFECYCLE_STOP_END");
+    let volumenes = bloque("LIFECYCLE_VOLUME_BEGIN", "LIFECYCLE_VOLUME_END");
+    if !nombres.contains(&"lifecycle12-app") || !parada.contains(&"app  lifecycle12-app  parado")
+        || volumenes.contains(&"lifecycle12-data") || !volumenes.contains(&"lifecycle-external") {
+        return Err(format!("Compose lifecycle and managed volumes: {texto:?}"));
     }
     for (inicio, fin, primera) in [("SCALE_ONE_BEGIN", "SCALE_ONE_END", true), ("SCALE_ZERO_BEGIN", "SCALE_ZERO_END", false)] {
         let nombres: Vec<_> = texto.lines().skip_while(|l| l.trim() != inicio).skip(1)
