@@ -68,6 +68,7 @@ fn main(args: &[String]) -> u8 {
         "v12-paths" => v12_paths(),
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
+        "v12-root-write" => v12_root_write(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
             0
@@ -2150,5 +2151,31 @@ fn v12_root() -> u8 {
     if sys::read(fd as u64, &mut data) != 9 || &data[..9] != b"v12 probe"
         || sys::close(fd as u64) < 0 { return 1; }
     println!("V12_ROOT_RING3_OK");
+    0
+}
+
+fn v12_root_write() -> u8 {
+    // Primary v12, with no legacy filesystem and no host capabilities.
+    if sys::raw4(abi::SYS_DISK_WRITE,0,0,0,0) != -abi::EPERM
+        || sys::open("/private", abi::O_RDONLY) != -abi::EACCES
+        || sys::open("/private", abi::O_RDWR) != -abi::EACCES { return 1; }
+    let mkdir = |p: &str| sys::raw4(abi::SYS_MKDIR,p.as_ptr() as u64,p.len() as u64,0,0);
+    let chdir = |p: &str| sys::raw4(abi::SYS_CHDIR,p.as_ptr() as u64,p.len() as u64,0,0);
+    let rename = |old: &str,new: &str| sys::raw4(abi::SYS_RENAME,
+        old.as_ptr() as u64,old.len() as u64,new.as_ptr() as u64,new.len() as u64);
+    if mkdir("/state") != 0 || chdir("/state") != 0 { return 1; }
+    let flags = abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL;
+    let fd = sys::open("temporary", flags);
+    if fd < 0 || sys::write_all(fd as u64,b"root v12 durable").is_err()
+        || sys::close(fd as u64)<0 || rename("temporary","result") != 0 { return 1; }
+    let fd = sys::open("./result",abi::O_RDWR);
+    if fd < 0 || sys::raw4(abi::SYS_FTRUNCATE,fd as u64,20,0,0) != 0
+        || sys::raw4(abi::SYS_FSYNC,fd as u64,0,0,0) != 0
+        || sys::close(fd as u64)<0 { return 1; }
+    let mut bytes=[0xff;20];
+    let fd=sys::open("result",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut bytes)!=20 || &bytes[..16]!=b"root v12 durable"
+        || bytes[16..].iter().any(|&b|b!=0) || sys::close(fd as u64)<0 { return 1; }
+    println!("V12_ROOT_WRITE_RING3_OK");
     0
 }
