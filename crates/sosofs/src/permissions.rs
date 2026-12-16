@@ -180,7 +180,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn open_file<'h>(&'h mut self, path: &str, mode: FileAccess)
         -> Result<AuthorizedFile<'h, 'id, D>> {
         let ino = self.resolve(path)?;
-        if self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
+        if mode == FileAccess::Directory || self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, mode.required())?;
         Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode })
     }
@@ -453,7 +453,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
 /// handle. Executable data requires both read and execute in this initial
 /// conservative implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileAccess { Read, Write, ReadWrite, Execute }
+pub enum FileAccess { Read, Write, ReadWrite, Execute, Directory }
 impl FileAccess {
     fn required(self) -> Access {
         match self {
@@ -461,6 +461,7 @@ impl FileAccess {
             Self::Write => Access::WRITE,
             Self::ReadWrite => Access::READ.union(Access::WRITE),
             Self::Execute => Access::READ.union(Access::EXECUTE),
+            Self::Directory => Access::LIST_DIRECTORY,
         }
     }
 }
@@ -477,7 +478,7 @@ pub struct AuthorizedFile<'a, 'id, D: BlockDevice> {
 impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     fn check(&mut self, access: Access) -> Result<()> {
         if self.mode.required().0 & access.0 != access.0
-            || self.fs.stat_inode(self.ino)?.file_type != FT_FILE
+            || self.fs.stat_inode(self.ino)?.file_type != (if self.mode == FileAccess::Directory { FT_DIR } else { FT_FILE })
             || !permits(self.identity, self.fs.inode_permissions(self.ino)?, access) {
             return Err(AuthorizationError::Denied);
         }
@@ -494,8 +495,44 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok((self.ino, self.fs.stat_inode(self.ino)?, self.fs.inode_permissions(self.ino)?))
     }
 
+    /// Bounded directory enumeration. Recheck permissions on every call,
+    /// and never turn the returned inode numbers into legacy VFS handles.
+    /// The cursor is an ordinal in the current tree order; concurrent
+    /// directory mutations may change that order (not a snapshot).
+    pub fn directory_page(&mut self, skip: usize, max: usize)
+        -> Result<Vec<(String, u64, u8)>> {
+        use crate::layout::{Key, KIND_DIRENT, DirentItem, ITEM_PAYLOAD};
+        use zerocopy::FromBytes;
+        if self.mode != FileAccess::Directory { return Err(FsError::NotADir.into()); }
+        self.check(Access::LIST_DIRECTORY)?;
+        if max == 0 || max > 64 { return Err(AuthorizationError::InvalidPath); }
+        let (min, end) = Key::range(self.ino, KIND_DIRENT);
+        let mut rows: Vec<[u8; ITEM_PAYLOAD]> = Vec::new();
+        rows.try_reserve_exact(max).map_err(|_| FsError::NoSpace)?;
+        let mut remaining = skip;
+        self.fs.find_first(min, end, &mut |payload| {
+            if remaining != 0 { remaining -= 1; return false; }
+            rows.push(*payload);
+            rows.len() == max
+        })?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(rows.len()).map_err(|_| FsError::NoSpace)?;
+        for payload in rows {
+            let (entry, _) = DirentItem::read_from_prefix(&payload).map_err(|_| FsError::Corrupt)?;
+            let name = core::str::from_utf8(entry.name_bytes()).map_err(|_| FsError::Corrupt)?;
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.as_bytes().contains(&0) { return Err(FsError::Corrupt.into()); }
+            let ino = entry.child.get();
+            let kind = self.fs.stat_inode(ino)?.file_type;
+            self.fs.inode_permissions(ino)?;
+            if !matches!(kind, FT_DIR | FT_FILE | FT_SYMLINK) { return Err(FsError::Corrupt.into()); }
+            result.push((String::from(name), ino, kind));
+        }
+        Ok(result)
+    }
+
     /// Return at most the requested bytes, bounded to one page per call.
     pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<usize> {
+        if self.mode == FileAccess::Directory { return Err(FsError::NotAFile.into()); }
         self.check(Access::READ)?;
         if out.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         let size = self.fs.stat_inode(self.ino)?.size.get();
@@ -596,7 +633,8 @@ impl DescriptorTable {
         if !Self::valid(owner) { return Err(AuthorizationError::Denied); }
         let mut view = AuthorizedV12::new(fs, identity, 0o777);
         let ino = view.resolve(path)?;
-        if view.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
+        let expected = if mode == FileAccess::Directory { FT_DIR } else { FT_FILE };
+        if view.fs.stat_inode(ino)?.file_type != expected { return Err(AuthorizationError::Denied); }
         view.check(ino, mode.required())?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode })
     }
@@ -641,8 +679,9 @@ impl DescriptorTable {
         id: u64, identity: Identity<'_>, mode: FileAccess) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
         let required = mode.required();
-        if entry.mode.required().0 & required.0 != required.0
-            || fs.stat_inode(entry.ino)?.file_type != FT_FILE
+        if (entry.mode == FileAccess::Directory) != (mode == FileAccess::Directory)
+            || entry.mode.required().0 & required.0 != required.0
+            || fs.stat_inode(entry.ino)?.file_type != (if mode == FileAccess::Directory { FT_DIR } else { FT_FILE })
             || !permits(identity, fs.inode_permissions(entry.ino)?, required) {
             return Err(AuthorizationError::Denied);
         }
