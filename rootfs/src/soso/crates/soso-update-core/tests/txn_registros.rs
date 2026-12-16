@@ -298,3 +298,32 @@ fn id_es_el_hash_del_manifiesto_no_la_version() {
     assert_eq!(a.dir().len(), 16);
     assert_eq!(TxnId::from_hex("no-es-hex"), None);
 }
+
+#[test]
+fn suelo_roundtrip_y_monotonia() {
+    let mut r = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 11);
+    assert!(r.version_minima.is_none());
+    r.elevar_suelo("0.5.0").unwrap();
+    assert_eq!(BootRecord::parse(&r.format().unwrap()).unwrap(), r);
+    assert!(!r.permite_version("0.4.9"));
+    assert!(r.permite_version("0.5.0"));
+    assert!(r.elevar_suelo("0.4.9").is_err());
+    assert!(r.elevar_suelo("0.5.0-rc1").is_err());
+    assert_eq!(r.version_minima.as_deref(), Some("0.5.0"));
+    r.elevar_suelo("0.6.0").unwrap();
+    assert_eq!(r.version_minima.as_deref(), Some("0.6.0"));
+}
+
+#[test]
+fn rescate_respeta_suelo_y_lo_conserva() {
+    use soso_update_core::txn::rescate::{planear, Plan, Sin};
+    let mut r = BootRecord::nuevo(Decision::Confirmado, id(), "0.6.0", "0.5.0", 11)
+        .con_punto(id());
+    r.elevar_suelo("0.5.0").unwrap();
+    match planear(&r) {
+        Plan::Pedir { registro, .. } => assert_eq!(registro.version_minima, r.version_minima),
+        other => panic!("rescate inesperado: {other:?}"),
+    }
+    r.elevar_suelo("0.6.0").unwrap();
+    assert_eq!(planear(&r), Plan::No(Sin::BajoSuelo));
+}
