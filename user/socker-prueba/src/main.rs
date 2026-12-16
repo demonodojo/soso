@@ -66,6 +66,7 @@ fn main(args: &[String]) -> u8 {
         "v12-mmap" => v12_mmap(),
         "v12-append" => v12_append(),
         "v12-paths" => v12_paths(),
+        "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
         "identidad" => {
             println!("IDENTIDAD pid={}", sys::getpid());
@@ -2067,7 +2068,7 @@ fn v12_append() -> u8 {
     if pwrite(2) != 2 || pwrite(7) >= 0
         || sys::write_all(fd, b"Z").is_err()
         || sys::read(fd, &mut data) != 5 || &data[..5] != b"bXYef"
-        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) >= 0
+        || sys::raw4(abi::SYS_FTRUNCATE, fd, 8, 0, 0) != 0
         || sys::raw4(abi::SYS_FTRUNCATE, fd, 4, 0, 0) != 0
         || sys::raw4(abi::SYS_FSYNC, fd, 0, 0, 0) != 0
         || sys::close(fd) < 0 { return 1; }
@@ -2078,6 +2079,31 @@ fn v12_append() -> u8 {
         || sys::close(fd as u64) < 0 { return 1; }
     println!("V12_NATIVE_POSITIONED_OK");
     println!("V12_NATIVE_APPEND_OK");
+    0
+}
+
+fn v12_mutations() -> u8 {
+    let path_call = |nr, p: &str| sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,0,0);
+    let rename = |old: &str, new: &str| sys::raw4(abi::SYS_RENAME,
+        old.as_ptr() as u64,old.len() as u64,new.as_ptr() as u64,new.len() as u64);
+    let create = abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL;
+    for p in ["/@v12/native-tree", "/@v12/native-tree/sub", "/@v12/native-empty"] {
+        if path_call(abi::SYS_MKDIR,p) != 0 { return 1; }
+    }
+    for (p, bytes) in [("/@v12/native-tree/sub/data", &b"new"[..]),
+        ("/@v12/native-tree/sub/dest", &b"old"[..])] {
+        let fd = sys::open(p,create);
+        if fd < 0 || sys::write_all(fd as u64,bytes).is_err() || sys::close(fd as u64)<0 { return 1; }
+    }
+    if rename("/@v12/native-tree","/@v12/native-tree/sub/cycle") >= 0
+        || rename("/@v12/native-tree","/native-escape") != -18
+        || path_call(abi::SYS_UNLINK,"/@v12/native-tree") != -abi::ENOTEMPTY
+        || rename("/@v12/native-tree/sub/data","/@v12/native-tree/sub/dest") != 0
+        || rename("/@v12/native-tree","/@v12/native-empty") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/native-empty/sub/dest") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/native-empty/sub") != 0
+        || path_call(abi::SYS_UNLINK,"/@v12/native-empty") != 0 { return 1; }
+    println!("V12_NATIVE_MUTATIONS_OK");
     0
 }
 
