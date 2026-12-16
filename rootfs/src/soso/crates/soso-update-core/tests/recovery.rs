@@ -111,6 +111,7 @@ fn recovery_rejects_corrupt_backup() {
         new_hash: String::new(),
         backup_size: 4,
         backup_hash: "f".repeat(64),
+        backup_version: String::new(),
     };
     assert_eq!(
         restore_from_slot(b"data", &meta),
