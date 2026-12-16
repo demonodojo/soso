@@ -1253,6 +1253,9 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
         argv.extend(o.programa.iter().copied());
     }
     let mut env: Vec<&str> = m.env.iter().map(|s| s.as_str()).collect();
+    if let Some(s) = servicio {
+        env.retain(|e| !s.entorno_unset.iter().any(|k| e.split_once('=').is_some_and(|(nombre, _)| nombre == k)));
+    }
     for e in &o.env {
         let clave = e.split('=').next().unwrap_or("");
         env.retain(|x| x.split('=').next() != Some(clave));
