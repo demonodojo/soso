@@ -369,6 +369,8 @@ getrandom::register_custom_getrandom!(entropia_del_kernel);
 pub fn errno_str(e: i64) -> &'static str {
     match -e {
         x if x == abi::ENOENT => "no existe",
+        x if x == abi::EACCES => "permiso denegado",
+        x if x == abi::EPERM => "operación no permitida",
         x if x == abi::EIO => "error de E/S",
         x if x == abi::EBADF => "descriptor inválido",
         x if x == abi::ECHILD => "sin hijos",

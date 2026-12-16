@@ -1364,7 +1364,17 @@ impl Drop for ChildStdio {
 }
 
 /// Construye la tabla inicial de fds del hijo según `stdio` (0–3).
-pub fn build_child_fds(stdio: [u64; 4], crossing_namespace: bool) -> Result<ChildStdio, i64> {
+/// What a child's stdio may carry when it crosses into another root.
+pub enum CruceRaiz {
+    /// Same root and mount policy as the parent.
+    No,
+    /// New root or `exec` into a container. `ro` holds every inode under the
+    /// child's read-only volumes; `None` means they could not be enumerated
+    /// and every inherited file writer is refused.
+    Si { ro: Option<alloc::collections::BTreeSet<u64>> },
+}
+
+pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio, i64> {
     if stdio.iter().all(|&f| abi::stdio_es_centinela(f)) {
         return Ok(ChildStdio::from_vec(fds_from_sentinels(stdio)?));
     }
@@ -1392,12 +1402,19 @@ pub fn build_child_fds(stdio: [u64; 4], crossing_namespace: bool) -> Result<Chil
                 .get(spec as usize)
                 .and_then(|s| s.as_ref())
                 .ok_or(-abi::EBADF)?;
-            // Namespace changes must not carry a filesystem capability
-            // admitted against a different root/mount policy. Pipes, TTY
-            // and explicit IPC retain their existing redirection behavior.
-            if crossing_namespace && matches!(fd, Fd::File { .. } | Fd::LazyFile { .. }
-                | Fd::WriteBuf { .. } | Fd::StreamWrite { .. } | Fd::V12Read { .. }) {
-                return Err(-abi::EACCES);
+            // Namespace changes must not carry a v12 capability admitted
+            // against a different root, nor a writer that would bypass one of
+            // the child's read-only volumes. Ordinary host files (Socker's
+            // log, a redirected stdin) keep their redirection behavior.
+            if let CruceRaiz::Si { ro } = cruce {
+                let protegido = |ino: u64| ro.as_ref().is_none_or(|r| r.contains(&ino));
+                let denegar = match fd {
+                    Fd::V12Read { .. } => true,
+                    Fd::WriteBuf { inode, dir, .. } => protegido(*inode) || protegido(*dir),
+                    Fd::StreamWrite { inode, dir, .. } => inode.is_some_and(&protegido) || protegido(*dir),
+                    _ => false,
+                };
+                if denegar { return Err(-abi::EACCES); }
             }
             let ok = if slot == 0 {
                 fd_ok_for_stdin(fd)

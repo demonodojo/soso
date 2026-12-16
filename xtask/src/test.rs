@@ -4635,8 +4635,10 @@ exit
         return Err(format!("Compose boot-bound recovery: {texto:?}"));
     }
     for (marker, expected) in [("RESTART_INTENT_RUNNING", "running"), ("RESTART_INTENT_STOPPED", "stopped")] {
-        if !texto.lines().skip_while(|l| l.trim() != marker).skip(1)
-            .take(3).any(|l| l.trim() == expected) {
+        // Marker, then the `$ cat` line, then the whole record (header,
+        // boot id, intent) up to the next prompt.
+        if !texto.lines().skip_while(|l| l.trim() != marker).skip(2)
+            .take_while(|l| !l.starts_with("$ ")).any(|l| l.trim() == expected) {
             return Err(format!("Compose restart intent {marker}: {texto:?}"));
         }
     }
