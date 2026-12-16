@@ -2116,6 +2116,20 @@ fn v12_paths() -> u8 {
         || stat("/@v12", &mut st) != 0 || st.file_type != abi::FT_DIR { return 1; }
     let path = "/@v12/new";
     if sys::raw4(abi::SYS_MKDIR,path.as_ptr() as u64,path.len() as u64,0,0) != -abi::EROFS { return 1; }
+    let fd = sys::open("/@v12", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let mut entry = abi::Dirent::default();
+    let mut seen = false;
+    let mut count = 0;
+    loop {
+        let n = sys::raw4(abi::SYS_GETDENTS, fd, &mut entry as *mut _ as u64, abi::DIRENT_SIZE as u64, 0);
+        if n == 0 { break; }
+        if n != abi::DIRENT_SIZE as i64 || count >= 64 { return 1; }
+        if entry.name_bytes() == b"probe" && entry.file_type == abi::FT_FILE { seen = true; }
+        count += 1;
+    }
+    if !seen || sys::close(fd) < 0 { return 1; }
     println!("V12_NATIVE_PATH_OK");
     0
 }
