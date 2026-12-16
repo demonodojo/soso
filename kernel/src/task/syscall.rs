@@ -1726,7 +1726,9 @@ fn sys_write_plazo(
                 *pos = next;
                 Ok(n as u64)
             } else {
-                Ok(lease.append(owner, credentials, &data, crate::time::wall_secs())? as u64)
+                let (n, end) = lease.append(owner, credentials, &data, crate::time::wall_secs())?;
+                if n != 0 { *pos = end; }
+                Ok(n as u64)
             }
         });
     }
@@ -4294,7 +4296,7 @@ fn linux_v12_open_flags(flags: u64, requested: u64) -> Result<u64,i64> {
     let mut native = match flags & 3 {
         0 if flags == 0 => return Ok(abi::O_RDONLY),
         1 => abi::O_WRONLY,
-        2 if flags & 0x400 == 0 => abi::O_RDWR,
+        2 => abi::O_RDWR,
         _ => return Err(-abi::ENOSYS),
     };
     if flags & 0x40 != 0 {
