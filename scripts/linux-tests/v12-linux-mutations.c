@@ -1,11 +1,14 @@
 /* Standalone Linux x86-64 ABI regression, no libc. */
 typedef long I;
-static I sc(I nr, I a, I b, I c) {
+static I sc5(I nr, I a, I b, I c, I d, I e) {
+    register I r10 __asm__("r10") = d;
+    register I r8 __asm__("r8") = e;
     I ret;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr),"D"(a),"S"(b),"d"(c)
-        : "rcx","r11","memory");
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr),"D"(a),"S"(b),"d"(c),
+        "r"(r10),"r"(r8) : "rcx","r11","memory");
     return ret;
 }
+static I sc(I nr, I a, I b, I c) { return sc5(nr,a,b,c,0,0); }
 static void finish(I code) { sc(60,code,0,0); for (;;) {} }
 void _start(void) {
     static const char a[]="/@v12/linux-tree", sub[]="/@v12/linux-tree/sub",
@@ -25,6 +28,14 @@ void _start(void) {
     if (sc(76,(I)"/@v12/positioned",8,0)!=0
         || sc(76,(I)"/@v12/positioned",4,0)!=0
         || sc(84,(I)moved,0,0)!=0 || sc(84,(I)b,0,0)!=0) finish(6);
+    static const char at[]="/@v12/linux-at", at2[]="/@v12/linux-at-moved";
+    if (sc(258,-100,(I)at,0700)!=0
+        || sc5(316,-100,(I)at,-100,(I)at2,1)>=0
+        || sc5(264,-100,(I)at,-100,(I)at2,0)!=0
+        || sc(268,-100,(I)at2,0750)!=0
+        || sc5(260,-100,(I)at2,-1,0,0)!=0
+        || sc(263,-100,(I)at2,0x200)!=0
+        || sc(258,7,(I)at,0700)>=0) finish(7);
     static const char ok[]="V12_LINUX_MUTATIONS_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1);
     finish(0);
