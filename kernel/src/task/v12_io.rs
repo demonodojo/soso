@@ -596,26 +596,32 @@ impl ReadLease {
     }
 }
 
-pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool)
+pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool) -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
+    path_metadata_at(AtPath::Request(path), follow)
+}
+pub(crate) fn path_metadata_at(path: AtPath<'_>, follow: bool)
     -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?.path_metadata(&path, follow).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, follow, credentials); Err(-abi::ENOSYS) }
 }
 pub(crate) fn readlink(path: PathRequest<'_>) -> Result<alloc::string::String, i64> {
+    readlink_at(AtPath::Request(path))
+}
+pub(crate) fn readlink_at(path: AtPath<'_>) -> Result<alloc::string::String, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?.readlink(&path).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
@@ -652,13 +658,16 @@ pub(crate) fn mutate_path(path: PathRequest<'_>,
 }
 
 pub(crate) fn symlink_request(path: PathRequest<'_>, target: &str) -> Result<u64,i64> {
+    symlink_request_at(AtPath::Request(path), target)
+}
+pub(crate) fn symlink_request_at(path: AtPath<'_>, target: &str) -> Result<u64,i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
+        let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         mutate_locked(&mut fs, credentials,scope, PathMutation::Symlink(&path, target))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
