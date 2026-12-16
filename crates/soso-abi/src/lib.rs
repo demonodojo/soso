@@ -230,6 +230,9 @@ pub struct SecurityAuditRecord {
 /// Revoke capabilities of a live direct host child and all its threads.
 /// Requires SecurityAdmin. PIDs are kernel-issued and never reused in a boot.
 pub const SYS_CAP_REVOKE_CHILD: u64 = 133;
+/// Nonzero, immutable per-boot identity; negative errno if entropy unavailable.
+/// Not a credential or a capability.
+pub const SYS_BOOT_ID: u64 = 134;
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
