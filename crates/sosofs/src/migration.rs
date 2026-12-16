@@ -2287,6 +2287,10 @@ mod tests {
         }
         assert!(matches!(fs.descriptor(owner, fd, other_id), Err(AuthorizationError::Denied)));
         assert_eq!(fs.duplicate_descriptor(owner, fd, identity, FileAccess::Execute), Err(AuthorizationError::Denied));
+        let exec_fd = fs.delegate_descriptor(owner, fd, identity, reused, identity).unwrap();
+        assert!(fs.descriptor(owner, exec_fd, identity).is_err());
+        assert!(fs.descriptor(reused, fd, identity).is_err());
+        fs.close_descriptor(reused, exec_fd, identity).unwrap();
         let read = fs.duplicate_descriptor(owner, fd, identity, FileAccess::Read).unwrap();
         assert_eq!(fs.descriptor(owner, read, identity).unwrap().append(b"x", 0), Err(AuthorizationError::Denied));
         let mut buf = [0; 16];
