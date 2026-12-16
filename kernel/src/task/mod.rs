@@ -230,7 +230,7 @@ const _: () = {
 /// Descriptores de fichero.
 pub enum Fd {
     Tty,
-    V12Read { lease: alloc::sync::Arc<v12_io::ReadLease>, pos: usize },
+    V12Read { lease: alloc::sync::Arc<v12_io::ReadLease>, pos: alloc::sync::Arc<spin::Mutex<usize>> },
     /// Linux-only virtual files. Duplicated descriptors share their cursor.
     Virtual { kind:u8, acc:u8, data:alloc::sync::Arc<[u8]>, pos:alloc::sync::Arc<spin::Mutex<usize>> },
     /// Fichero pequeño. El contenido vive en [`fcache`], no aquí: así dos
