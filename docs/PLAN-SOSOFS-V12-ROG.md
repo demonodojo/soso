@@ -84,6 +84,10 @@ Lo que tiene que hacer y cómo se acepta:
   coherente.
 - **Feature nueva `v12-root`,** desactivada por defecto. Sustituye a
   `v12-test-root` en el camino real y sigue sin abrir la raíz antigua.
+- **Montar volúmenes grandes:** el kernel abre v12 con
+  `migration::KERNEL_LIMIT` (16 384 inodos, recorridos enteros al montar).
+  Una raíz real lo supera, así que hay que sustituir ese recorrido completo
+  por una validación perezosa o por tandas antes de montar la raíz de la ROG.
 - **Fsck y verificador v12:** el kernel y la herramienta de host coinciden
   inodo a inodo después de las pruebas de estrés.
 
