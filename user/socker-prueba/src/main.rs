@@ -2048,8 +2048,29 @@ fn v12_append() -> u8 {
     let path = "/@v12/probe";
     let append = abi::O_WRONLY | abi::O_APPEND;
     if sys::open("/@v12/private", append) != -abi::EACCES
-        || sys::open(path, abi::O_WRONLY | abi::O_TRUNC) != -abi::EROFS
-        || sys::open("/@v12/new", append | abi::O_CREAT) != -abi::EROFS { return 1; }
+        || sys::open("/@v12/private", abi::O_WRONLY | abi::O_TRUNC) != -abi::EACCES
+        || sys::open("/@v12/missing", abi::O_WRONLY | abi::O_TRUNC) != -abi::ENOENT { return 1; }
+    // Ordinary create must keep the original inode and content on reopen;
+    // truncation must be explicit, and a write-only handle cannot read.
+    let scratch = "/@v12/open-flags";
+    let fd = sys::open(scratch, abi::O_WRONLY | abi::O_CREAT);
+    if fd < 0 || sys::write_all(fd as u64, b"abcdef").is_err()
+        || sys::close(fd as u64) < 0 { return 1; }
+    let fd = sys::open(scratch, abi::O_WRONLY | abi::O_CREAT);
+    let mut scratch_bytes = [0; 6];
+    if fd < 0 || sys::read(fd as u64, &mut scratch_bytes) >= 0
+        || sys::write_all(fd as u64, b"XY").is_err()
+        || sys::close(fd as u64) < 0 { return 1; }
+    let fd = sys::open(scratch, abi::O_RDONLY);
+    if fd < 0 || sys::read(fd as u64, &mut scratch_bytes) != 6
+        || &scratch_bytes != b"XYcdef" || sys::close(fd as u64) < 0 { return 1; }
+    let fd = sys::open(scratch, abi::O_WRONLY | abi::O_TRUNC);
+    if fd < 0 || sys::write_all(fd as u64, b"z").is_err()
+        || sys::close(fd as u64) < 0 { return 1; }
+    let fd = sys::open(scratch, abi::O_RDONLY);
+    if fd < 0 || sys::read(fd as u64, &mut scratch_bytes) != 1
+        || scratch_bytes[0] != b'z' || sys::close(fd as u64) < 0
+        || sys::raw4(abi::SYS_UNLINK, scratch.as_ptr() as u64, scratch.len() as u64, 0, 0) != 0 { return 1; }
     let fd = sys::open(path, append);
     if fd < 0 { println!("V12_APPEND_OPEN_FAILED {fd}"); return 1; }
     let fd = fd as u64;
