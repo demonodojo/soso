@@ -5,17 +5,18 @@ mod supervisor;
 use core_::compose::{Proyecto, Servicio};
 use supervisor::{cancelar, estado_salud, guardar_deseo};
 use core_::compose::restart::Deseo;
+use core_::compose::escalado::{self, Escala};
 
 const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] [--env-file ARCHIVO ...] ORDEN
   config [-q|--services|--volumes|--images]
                          valida o lista recursos de la configuración
   build [servicio ...]   construye las imágenes que falten
-  up [-d] [servicio ...] crea recursos y arranca servicios en segundo plano
-  create [servicio ...]  crea contenedores sin arrancarlos
+  up [-d] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
+  create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
   ps                     muestra contenedores y PID del proyecto
   logs [-f] [servicio ...] muestra la salida de los servicios (follow: un servicio)
-  exec servicio CMD ...  ejecuta una orden en un contenedor existente
+  exec [--index N] servicio CMD ... ejecuta una orden en una réplica
   stop [servicio ...]    detiene los servicios sin borrar contenedores
   restart [servicio ...] reinicia los servicios seleccionados
   rm [servicio ...]      borra sólo contenedores parados
@@ -30,6 +31,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut detach = false;
     let mut consulta_config = None;
     let mut follow = false;
+    let mut escalas = Vec::new();
+    let mut replica_exec = None;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
         // After the exec service, every token belongs to the guest command.
@@ -52,6 +55,14 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
                 archivos.push(it.next().ok_or("falta la ruta de -f")?);
             }
             a if a.starts_with("--file=") => archivos.push(&a["--file=".len()..]),
+            "--scale" => escalas.push(Escala::parse(it.next().ok_or("falta SERVICIO=N de --scale")?)?),
+            a if a.starts_with("--scale=") => escalas.push(Escala::parse(&a["--scale=".len()..])?),
+            "--index" if replica_exec.is_none() => {
+                let v = it.next().ok_or("falta --index")?;
+                let n = v.parse::<u32>().map_err(|_| "--index no válido")?;
+                if !(1..=escalado::MAX_REPLICAS).contains(&n) { return Err("--index fuera de rango".into()); }
+                replica_exec = Some(n);
+            }
             "--env-file" => archivos_env.push(it.next().ok_or("falta la ruta de --env-file")?),
             a if a.starts_with("--env-file=") => archivos_env.push(&a["--env-file=".len()..]),
             "--profile" => perfiles_cli.push(it.next().ok_or("falta el nombre de --profile")?),
@@ -72,9 +83,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         [a @ ("config" | "down")] => *a,
         [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "rm"), ..] => *a,
         ["exec", _, _, ..] => "exec",
-        [a @ ("__vigilar" | "__arrancar"), _, ..] => *a,
+        [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
     };
+    if !escalas.is_empty() && !matches!(accion, "up" | "create") {
+        return Err("--scale sólo se admite con up o create".into());
+    }
+    if replica_exec.is_some() && accion != "exec" { return Err("--index sólo se admite con exec".into()); }
     if follow && (accion != "logs" || posicion.len() != 2) {
         return Err("logs -f requiere exactamente un servicio".into());
     }
@@ -167,15 +182,19 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let objetivos: &[&str] = match accion {
         "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "rm" => &posicion[1..],
         "exec" => &posicion[1..2],
-        "__vigilar" | "__arrancar" => &posicion[2..],
+        "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
     };
     let p = core_::compose::parsear_archivos_seleccionados(
         &textos, base, nombre, dotenv, entorno, &perfiles, objetivos,
         |archivo| leer_env_file(dir, archivo),
     ).map_err(|e| format!("{ruta}: {e}"))?;
+    let deseadas = if matches!(accion, "up" | "create" | "config") {
+        escalado::materializar(&p, &escalas)?
+    } else { Vec::new() };
     let app = Aplicacion {
         proyecto: &p,
+        deseadas: &deseadas,
         rutas: &rutas,
         dotenv_rutas: &dotenv_rutas,
         identidad: &identidad,
@@ -185,13 +204,14 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         dir,
     };
     match accion {
-        "__vigilar" | "__arrancar" => app.vigilar(posicion[1], accion == "__arrancar")?,
+        "__vigilar" | "__arrancar" => app.vigilar(posicion[1], posicion[2], accion == "__arrancar")?,
         "config" => app.config_consulta(consulta_config),
         "ps" | "logs" => app.mostrar(accion, objetivos, follow)?,
         "exec" => {
-            let servicio = app.proyecto.servicios.iter().find(|s| s.nombre == posicion[1])
-                .ok_or("servicio desconocido")?;
-            if !app.propio(servicio, false)? { return Err("servicio no creado".into()); }
+            let servicio = app.existentes(false)?.into_iter()
+                .find(|s| s.nombre == posicion[1] && s.replica == replica_exec.unwrap_or(1))
+                .ok_or("réplica no creada")?;
+            if !app.propio(&servicio, false)? { return Err("servicio no creado".into()); }
             let mut args = alloc::vec![servicio.contenedor.as_str()];
             args.extend_from_slice(&posicion[2..]);
             return exec_cmd(&args);
@@ -260,6 +280,7 @@ fn buscar_compose() -> Result<String, String> {
 
 struct Aplicacion<'a> {
     proyecto: &'a Proyecto,
+    deseadas: &'a [Servicio],
     rutas: &'a [String],
     dotenv_rutas: &'a [String],
     identidad: &'a str,
@@ -313,6 +334,9 @@ impl Aplicacion<'_> {
             if !s.redes.is_empty() {
                 println!("  networks {}", s.redes.join(", "));
             }
+            if let Some(n) = s.replicas {
+                println!("  replicas {n}");
+            }
             if s.reiniciar {
                 println!("  restart {}", s.politica.texto());
             }
@@ -352,6 +376,8 @@ impl Aplicacion<'_> {
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
         let debug = format!("{s:?}");
+        let debug = debug.strip_suffix(", replica: 1 }").map(|v| format!("{v} }}")).unwrap_or(debug);
+        let debug = debug.strip_suffix(", replicas: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", entorno_unset: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", volumenes_ro: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         // Preserve the fingerprint of legacy no/always services; the new
@@ -388,12 +414,53 @@ impl Aplicacion<'_> {
         Ok(true)
     }
 
+    /// Inspect only canonical names and exact ownership markers. Never
+    /// derive authority to stop/remove a container from a name prefix.
+    fn existentes(&self, incluir_ausentes: bool) -> Result<Vec<Servicio>, String> {
+        let nombres = listar_dir(core_::DIR_CONTENEDORES);
+        let mut salida = Vec::new();
+        for plantilla in &self.proyecto.servicios {
+            let mut instancias = Vec::new();
+            for nombre in &nombres {
+                let Some(i) = escalado::indice(&plantilla.contenedor, nombre) else { continue; };
+                // Custom container_name cannot have additional replicas.
+                if i > 1 && plantilla.contenedor != format!("{}-{}", self.proyecto.nombre, plantilla.nombre) {
+                    continue;
+                }
+                let mut s = plantilla.clone();
+                s.contenedor = nombre.clone();
+                s.replica = i;
+                s.replicas = None;
+                let bytes = leer(&marca(&s)).unwrap_or_default();
+                if bytes.starts_with(self.propietario(&s).as_bytes()) {
+                    self.propio(&s, false)?;
+                    instancias.push(s);
+                } else if i == 1 && incluir_ausentes {
+                    // Preserve the legacy error for an occupied base name.
+                    self.propio(&s, false)?;
+                }
+            }
+            if incluir_ausentes && instancias.is_empty() {
+                let mut s = plantilla.clone();
+                s.replicas = None;
+                instancias.push(s);
+            }
+            instancias.sort_by_key(|s| s.replica);
+            salida.extend(instancias);
+        }
+        Ok(salida)
+    }
+
     fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool) -> Result<(), String> {
         let mut encontrado = false;
         if accion == "ps" {
             println!("SERVICIO  CONTENEDOR  ESTADO");
         }
-        for s in &self.proyecto.servicios {
+        let existentes = self.existentes(true)?;
+        if follow && existentes.iter().filter(|s| filtro.contains(&s.nombre.as_str())).count() != 1 {
+            return Err("logs -f sólo soporta un servicio de una réplica".into());
+        }
+        for s in &existentes {
             if !filtro.is_empty() && !filtro.contains(&s.nombre.as_str()) {
                 continue;
             }
@@ -525,10 +592,18 @@ impl Aplicacion<'_> {
         }
         // The parser loads dependency closure for validation, but operations
         // on existing resources must not stop/restart/remove dependencies.
-        let servicios: Vec<&Servicio> = self.proyecto.servicios.iter()
+        let existentes = self.existentes(!matches!(accion, "up" | "create"))?;
+        let origen = if matches!(accion, "up" | "create") { self.deseadas } else { existentes.as_slice() };
+        let servicios: Vec<&Servicio> = origen.iter()
             .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start")
                 || self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str()))
             .collect();
+        let sobrantes: Vec<&Servicio> = if matches!(accion, "up" | "create") {
+            existentes.iter().filter(|s| !self.deseadas.iter().any(|d| d.contenedor == s.contenedor && d.nombre == s.nombre)).collect()
+        } else { Vec::new() };
+        if accion == "create" && !sobrantes.is_empty() {
+            return Err("create no retira réplicas existentes; usa up --scale para reducir".into());
+        }
         let arranque = matches!(accion, "up" | "restart" | "start");
         // Comprueba todos los nombres antes de modificar el primer recurso.
         for &s in &servicios {
@@ -588,7 +663,7 @@ impl Aplicacion<'_> {
             let resultado = (|| {
                 // Explicit start/restart may check but must not start unrelated services.
                 for dep in &s.esperar_salud {
-                    self.esperar_salud(dep)?;
+                    self.esperar_salud(dep, origen)?;
                 }
                 if !self.propio(s, true)? {
                     self.crear(s)?;
@@ -613,6 +688,15 @@ impl Aplicacion<'_> {
                     }
                 }
                 return Err(format!("{}: {e}", s.nombre));
+            }
+        }
+        // Only after desired replicas started successfully, retire surplus
+        // owned instances in reverse dependency/replica order. Named volumes
+        // are never removed by scale-down.
+        for s in sobrantes.into_iter().rev() {
+            if self.propio(s, false)? {
+                detener(s)?;
+                borrar(&[&s.contenedor])?;
             }
         }
         Ok(())
