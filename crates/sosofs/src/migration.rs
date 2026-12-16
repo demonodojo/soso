@@ -945,6 +945,39 @@ mod tests {
     }
 
     #[test]
+    fn streaming_kernel_mount_accepts_over_16384_actual_inodes() {
+        let dir = std::env::temp_dir().join(format!("sosofs-large-v12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for group in 0..20 {
+            let sub = dir.join(format!("d{group}"));
+            std::fs::create_dir(&sub).unwrap();
+            for index in 0..900 {
+                std::fs::write(sub.join(format!("f{index}")), b"").unwrap();
+            }
+        }
+        let mut src = MemBlockDevice::new(16_384);
+        build_image(&dir, &mut src).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let perms = |_: u64, inode: &InodeItem| Ok(InodePermissions { uid: 0, gid: 0,
+            mode: if inode.file_type == FT_DIR { 0o755 } else { 0o644 } });
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, OFFLINE_LIMIT, perms).unwrap();
+        drop(src);
+        assert!(RestrictedV12::open(dst.clone(), KERNEL_LIMIT).is_err());
+        let report = check_v12(dst.clone(), OFFLINE_LIMIT).unwrap();
+        assert_eq!(report.inodes, 18_021);
+        let mut restricted = RestrictedV12::open_streaming(dst, KERNEL_STREAM_LIMIT).unwrap();
+        let root = crate::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+        let mut view = restricted.authorized(root, 0o077);
+        assert!(view.read("/d19/f899").unwrap().is_empty());
+        view.create("/new", b"after mount", 0, 0o600, false).unwrap();
+        drop(view);
+        let after = restricted.verify_integrity(OFFLINE_LIMIT).unwrap();
+        assert_eq!(after.inodes, report.inodes + 1);
+    }
+
+    #[test]
     fn preflight_leaves_installed_image_byte_identical() {
         let mut dev = image();
         let before = dev.data().to_vec();
