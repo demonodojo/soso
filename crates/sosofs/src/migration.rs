@@ -1524,7 +1524,8 @@ mod tests {
             assert_eq!(file.read_at(0, &mut page), Err(AuthorizationError::Denied));
             file.append(b"!", 0).unwrap();
             file.truncate(8, 0).unwrap();
-            assert_eq!(file.truncate(9, 0), Err(AuthorizationError::InvalidPath));
+            file.truncate(9, 0).unwrap();
+            file.truncate(8, 0).unwrap();
         }
         {
             let mut view = editor.authorized(owner, 0o077);
@@ -1587,6 +1588,72 @@ mod tests {
         assert_eq!(st.mtime.get(), 124);
         assert_eq!(fs.authorized(user, 0o077).read("/created").unwrap(), b"persist");
         assert_eq!(src.data(), original.as_slice());
+    }
+
+    #[test]
+    fn v12_large_positioned_writes_and_zero_extension_preserve_data() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image_with_blocks(2048);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 2048, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 2048).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let mut expected = (0..(2 * 1024 * 1024 + 19)).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut view = editor.authorized(user, 0o022);
+        view.create("/large", &expected, 0, 0o644, false).unwrap();
+        view.link_file("/large", "/large-alias").unwrap();
+        {
+            let mut file = view.open_file("/large", FileAccess::ReadWrite).unwrap();
+            let boundary = EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE;
+            for offset in [0, boundary - 7, 1024 * 1024 + 3, expected.len() - 3] {
+                let payload = b"positioned-data!";
+                let end = offset + payload.len();
+                expected.resize(expected.len().max(end), 0);
+                expected[offset..end].copy_from_slice(payload);
+                assert_eq!(file.write_at(offset, payload, 1).unwrap(), payload.len());
+            }
+            assert_eq!(file.write_at(expected.len() + 1, b"x", 1), Err(AuthorizationError::InvalidPath));
+            let new_size = expected.len() + 5003;
+            file.truncate(new_size as u64, 2).unwrap();
+            expected.resize(new_size, 0);
+            assert_eq!(file.truncate(new_size as u64 + 1024 * 1024 + 1, 3), Err(AuthorizationError::InvalidPath));
+            let shorter = boundary + 123;
+            file.truncate(shorter as u64, 4).unwrap();
+            expected.truncate(shorter);
+            file.truncate((shorter + 8193) as u64, 5).unwrap();
+            expected.resize(shorter + 8193, 0);
+        }
+        assert_eq!(view.read("/large-alias").unwrap(), expected);
+        drop(view);
+        let mut editor = OfflineV12::open(editor.into_device(), 2048).unwrap();
+        let mut view = editor.authorized(user, 0o022);
+        assert_eq!(view.read("/large").unwrap(), expected);
+        let (_, st, perms) = view.path_metadata("/large-alias", true).unwrap();
+        assert_eq!(st.nlink(), 2);
+        assert_eq!(perms.uid, 1000);
+        assert_eq!(st.mtime.get(), 5);
+    }
+
+    #[test]
+    fn v12_repeated_append_reclaims_old_extents() {
+        use crate::permissions::{Identity, FileAccess};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        editor.authorized(user, 0o022).create("/log", b"x", 0, 0o644, false).unwrap();
+        let free = editor.fs().free_blocks();
+        {
+            let mut view = editor.authorized(user, 0o022);
+            let mut file = view.open_file("/log", FileAccess::Write).unwrap();
+            for _ in 0..256 { file.append(b"x", 1).unwrap(); }
+        }
+        assert_eq!(editor.fs().free_blocks(), free);
+        let mut editor = OfflineV12::open(editor.into_device(), 128).unwrap();
+        assert_eq!(editor.authorized(user, 0o022).read("/log").unwrap(), alloc::vec![b'x'; 257]);
     }
 
     #[test]
