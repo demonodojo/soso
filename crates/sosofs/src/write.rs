@@ -715,7 +715,8 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn insert_dirent(&mut self, dir: u64, name: &str, child: u64) -> Result<(), FsError> {
-        if name.len() > NAME_MAX || name.is_empty() {
+        if name.len() > NAME_MAX || name.is_empty() || name == "." || name == ".."
+            || name.contains('/') || name.as_bytes().contains(&0) {
             return Err(FsError::NameTooLong);
         }
         let mut de =
@@ -757,8 +758,10 @@ impl<D: BlockDevice> Sosofs<D> {
 
     fn mkdir_inner(&mut self, dir: u64, name: &str, mtime: u64) -> Result<u64, FsError> {
         self.check_dir(dir)?;
-        if self.lookup(dir, name).is_ok() {
-            return Err(FsError::Exists);
+        match self.lookup(dir, name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
         }
         let ino = self.next_inode;
         self.next_inode = self.next_inode.checked_add(1).ok_or(FsError::NoSpace)?;
@@ -780,12 +783,16 @@ impl<D: BlockDevice> Sosofs<D> {
         kind: u8,
     ) -> Result<u64, FsError> {
         self.check_dir(dir)?;
-        if let Ok(existing) = self.lookup(dir, name) {
-            if kind==FT_SYMLINK { return Err(FsError::Exists); }
-            if self.stat_inode(existing)?.file_type == FT_DIR {
-                return Err(FsError::NotAFile);
+        match self.lookup(dir, name) {
+            Ok(existing) => {
+                if kind == FT_SYMLINK { return Err(FsError::Exists); }
+                if self.stat_inode(existing)?.file_type == FT_DIR {
+                    return Err(FsError::NotAFile);
+                }
+                self.unlink_inner(dir, name)?;
             }
-            self.unlink_inner(dir, name)?; // sobreescritura
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
         }
         let ino = self.next_inode;
         self.next_inode = self.next_inode.checked_add(1).ok_or(FsError::NoSpace)?;
@@ -1080,8 +1087,10 @@ impl<D: BlockDevice> Sosofs<D> {
         if new_name.is_empty() || old_name.is_empty() {
             return Err(FsError::NameTooLong);
         }
-        if self.lookup(new_dir, new_name).is_ok() {
-            return Err(FsError::Exists);
+        match self.lookup(new_dir, new_name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
         }
         let ino = self.lookup(old_dir, old_name)?;
         let old_key = self.dirent_key(old_dir, old_name)?;
@@ -1202,6 +1211,21 @@ mod tests {
         fs.symlink(ROOT_INODE, "alias", "lock", 0).unwrap();
         assert!(matches!(fs.create_file_exclusive(ROOT_INODE, "alias", b"bad", 0), Err(FsError::Exists)));
         assert_eq!(fs.read_file(ino).unwrap(), b"first");
+    }
+
+    #[test]
+    fn invalid_dirent_names_do_not_publish_or_remove_source() {
+        let mut fs = vacio("invalid-names");
+        let ino = fs.create_file(ROOT_INODE, "source", b"keep", 0).unwrap();
+        let generation = fs.generation();
+        for name in [".", "..", "a/b", "a\0b", ""] {
+            assert!(fs.mkdir(ROOT_INODE, name, 0).is_err());
+            assert!(fs.create_file(ROOT_INODE, name, b"bad", 0).is_err());
+            assert!(fs.rename(ROOT_INODE, "source", ROOT_INODE, name, 0).is_err());
+            assert_eq!(fs.generation(), generation);
+            assert_eq!(fs.lookup(ROOT_INODE, "source").unwrap(), ino);
+            assert_eq!(fs.read_file(ino).unwrap(), b"keep");
+        }
     }
 
     #[test]
