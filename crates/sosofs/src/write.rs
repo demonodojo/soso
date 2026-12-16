@@ -793,6 +793,14 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn write_new_extents(&mut self,ino:u64,data:&[u8])->Result<(),FsError>{
+        self.write_extents_at(ino, 0, data)
+    }
+
+    /// Write dense data at an aligned file offset, splitting when the
+    /// allocator cannot find a contiguous extent of the requested size.
+    fn write_extents_at(&mut self, ino: u64, base: usize, data: &[u8]) -> Result<(), FsError> {
+        if base % BLOCK_SIZE != 0 { return Err(FsError::Corrupt); }
+        base.checked_add(data.len()).ok_or(FsError::NoSpace)?;
         let mut off = 0usize;
         while off < data.len() {
             let restante = data.len() - off;
@@ -813,7 +821,7 @@ impl<D: BlockDevice> Sosofs<D> {
             };
             let mut payload = [0u8; ITEM_PAYLOAD];
             payload[..core::mem::size_of::<ExtentItem>()].copy_from_slice(ext.as_bytes());
-            self.tree_insert(Key { inode: ino, kind: KIND_EXTENT, offset: off as u64 }, &payload)?;
+            self.tree_insert(Key { inode: ino, kind: KIND_EXTENT, offset: (base + off) as u64 }, &payload)?;
             off += chunk_len;
         }
 
@@ -873,8 +881,8 @@ impl<D: BlockDevice> Sosofs<D> {
         if st.file_type != FT_FILE {
             return Err(FsError::NotAFile);
         }
-        let size = st.size.get() as usize;
-        let new_size = size + data.len();
+        let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+        let new_size = size.checked_add(data.len()).ok_or(FsError::NoSpace)?;
 
         // La clave de un extent es un offset de fichero **alineado a bloque**:
         // así los emite `create_file_inner` y así los interpreta
@@ -905,12 +913,26 @@ impl<D: BlockDevice> Sosofs<D> {
         // Lo que ya había en ese último extent se reescribe junto con lo nuevo.
         let previo = size - base;
         let mut buf = Vec::new();
-        buf.try_reserve(previo + data.len()).map_err(|_| FsError::NoSpace)?;
+        buf.try_reserve(previo.checked_add(data.len()).ok_or(FsError::NoSpace)?)
+            .map_err(|_| FsError::NoSpace)?;
         if previo > 0 {
             buf.resize(previo, 0);
             self.read_file_range(ino, base, previo, &mut buf)?;
         }
         buf.extend_from_slice(data);
+        // The last extent is replaced, not retained as an unreachable
+        // allocation. Frozen blocks stay protected until publication.
+        if let Some((key, payload)) = extents.last() {
+            let (ext, _) = ExtentItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
+            let start = ext.start_block.get();
+            let count = u64::from(ext.block_count.get());
+            if count == 0 || count > EXTENT_MAX_BLOCKS || start < 2
+                || start.checked_add(count).is_none_or(|end| end > self.block_count()) {
+                return Err(FsError::Corrupt);
+            }
+            for b in start..start + count { self.free_block(b); }
+            self.tree_delete(*key)?;
+        }
 
         let mut payload_inode = [0u8; ITEM_PAYLOAD];
         let inode = InodeItem {
@@ -922,38 +944,7 @@ impl<D: BlockDevice> Sosofs<D> {
         payload_inode[..core::mem::size_of::<InodeItem>()].copy_from_slice(inode.as_bytes());
         self.tree_insert(Key::inode(ino), &payload_inode)?;
 
-        let mut off = base;
-        let mut chunk_off = 0usize;
-        while chunk_off < buf.len() {
-            let restante = buf.len() - chunk_off;
-            let want = (restante.div_ceil(BLOCK_SIZE) as u64).min(EXTENT_MAX_BLOCKS);
-            let (start, got) = self.alloc_extent(want)?;
-            let chunk_len = restante.min(got as usize * BLOCK_SIZE);
-            let mut padded = vec![0u8; got as usize * BLOCK_SIZE];
-            padded[..chunk_len].copy_from_slice(&buf[chunk_off..chunk_off + chunk_len]);
-            for (j, bloque) in padded.chunks(BLOCK_SIZE).enumerate() {
-                self.dev
-                    .write_block(start + j as u64, bloque.try_into().unwrap())
-                    .map_err(|_| FsError::Io)?;
-            }
-            let ext = ExtentItem {
-                start_block: start.into(),
-                block_count: (got as u32).into(),
-                crc: crate::crc32c(&padded).into(),
-            };
-            let mut payload = [0u8; ITEM_PAYLOAD];
-            payload[..core::mem::size_of::<ExtentItem>()].copy_from_slice(ext.as_bytes());
-            self.tree_insert(
-                Key {
-                    inode: ino,
-                    kind: KIND_EXTENT,
-                    offset: off as u64,
-                },
-                &payload,
-            )?;
-            off += chunk_len;
-            chunk_off += chunk_len;
-        }
+        self.write_extents_at(ino, base, &buf)?;
         Ok(ino)
     }
 
@@ -1061,37 +1052,18 @@ impl<D: BlockDevice> Sosofs<D> {
                 self.tree_delete(*key)?;
             } else if ext_end > new_size_usize {
                 let keep = new_size_usize - off;
-                let want = (keep.div_ceil(BLOCK_SIZE) as u64).min(EXTENT_MAX_BLOCKS);
-                let (start, got) = self.alloc_extent(want)?;
-                let chunk_len = keep.min(got as usize * BLOCK_SIZE);
-                let mut padded = vec![0u8; got as usize * BLOCK_SIZE];
-                if chunk_len > 0 {
-                    self.read_file_range(ino, off, chunk_len, &mut padded[..chunk_len])?;
-                }
-                for (j, bloque) in padded.chunks(BLOCK_SIZE).enumerate() {
-                    self.dev
-                        .write_block(start + j as u64, bloque.try_into().unwrap())
-                        .map_err(|_| FsError::Io)?;
-                }
+                // Read the entire surviving prefix before dropping the old
+                // extent. A fragmented allocation may need several extents;
+                // never publish just the first allocation with the full size.
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(keep).map_err(|_| FsError::NoSpace)?;
+                bytes.resize(keep, 0);
+                self.read_file_range(ino, off, keep, &mut bytes)?;
                 for i in 0..ext.block_count.get() as u64 {
                     self.free_block(ext.start_block.get() + i);
                 }
                 self.tree_delete(*key)?;
-                let ext_new = ExtentItem {
-                    start_block: start.into(),
-                    block_count: (got as u32).into(),
-                    crc: crate::crc32c(&padded).into(),
-                };
-                let mut pl = [0u8; ITEM_PAYLOAD];
-                pl[..core::mem::size_of::<ExtentItem>()].copy_from_slice(ext_new.as_bytes());
-                self.tree_insert(
-                    Key {
-                        inode: ino,
-                        kind: KIND_EXTENT,
-                        offset: off as u64,
-                    },
-                    &pl,
-                )?;
+                self.write_extents_at(ino, off, &bytes)?;
             }
         }
         let inode = InodeItem {
