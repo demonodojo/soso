@@ -1326,7 +1326,8 @@ fn compose_ro_guest(parent: bool) -> u8 {
         if sys::open(path, flags) != -abi::EROFS { return 1; }
     }
     let mutate = |nr, path: &str| sys::raw4(nr, path.as_ptr() as u64, path.len() as u64, 0, 0);
-    if mutate(abi::SYS_TRUNCATE, marker) != -abi::EROFS
+    if mutate(abi::SYS_UTIME, marker) != -abi::EROFS
+        || mutate(abi::SYS_TRUNCATE, marker) != -abi::EROFS
         || mutate(abi::SYS_UNLINK, marker) != -abi::EROFS
         || mutate(abi::SYS_MKDIR, "/data/sub") != -abi::EROFS { return 1; }
     let pair = |nr, a: &str, b: &str| sys::raw4(nr, a.as_ptr() as u64, a.len() as u64, b.as_ptr() as u64, b.len() as u64);
@@ -2323,6 +2324,7 @@ fn v12_namespace_guest(ro:bool)->u8 {
         if sys::open("/inside",abi::O_RDWR)!=-abi::EROFS
             || one(abi::SYS_MKDIR,"/no",0)!=-abi::EROFS
             || one(abi::SYS_CHMOD,"/inside",0o777)!=-abi::EROFS
+            || one(abi::SYS_UTIME,"/inside",123)!=-abi::EROFS
             || one(abi::SYS_TRUNCATE,"/inside",0)!=-abi::EROFS
             || one(abi::SYS_UNLINK,"/inside",0)!=-abi::EROFS
             || pair(abi::SYS_RENAME,"/inside","/no")!=-abi::EROFS
