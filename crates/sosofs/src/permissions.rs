@@ -196,12 +196,16 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// Canonical path for chdir. Search (not list/read) is sufficient.
     /// The kernel stores the path, not an unrestricted raw inode handle.
     pub fn directory_path(&mut self, path: &str) -> Result<String> {
+        self.directory_identity(path).map(|(_, path)| path)
+    }
+
+    pub fn directory_identity(&mut self, path: &str) -> Result<(u64, String)> {
         let (ino, _, names) = self.resolve_canonical(path)?;
         if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
         self.check(ino, Access::SEARCH)?;
         let result = alloc::format!("/{}", names.join("/"));
         if result.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
-        Ok(result)
+        Ok((ino, result))
     }
     /// Recover a directory's canonical path after a rename, preserving
     /// identity instead of reopening whatever now occupies the old name.
