@@ -4573,11 +4573,67 @@ socker compose -f retry.yml stop
 echo RESTART_INTENT_STOPPED
 cat /var/contenedores/retry15-fail/estado/deseo-reinicio
 socker compose -f retry.yml down
+echo 'name: recover15' > recover.yml
+echo 'services:' >> recover.yml
+echo '  always:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: always' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  running:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: unless-stopped' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  stopped:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: unless-stopped' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  failure:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    restart: on-failure' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+echo '  no:' >> recover.yml
+echo '    image: minima' >> recover.yml
+echo '    command: [socker-prueba, espera, 60]' >> recover.yml
+socker compose -f recover.yml create
+socker run -d --name recovery-witness --red compartida soso-minimal socker-prueba espera 60
+socker-prueba compose-stale-state
+echo RECOVER_BEFORE
+socker compose -f recover.yml ps
+echo RECOVER_END
+socker compose -f recover.yml recover
+echo RECOVER_FIRST
+socker compose -f recover.yml ps
+echo RECOVER_END
+socker compose -f recover.yml recover
+echo RECOVER_SECOND
+socker compose -f recover.yml ps
+echo RECOVER_END
+socker compose -f recover.yml down
+socker exec recovery-witness socker-prueba identidad && echo RECOVERY_WITNESS_ALIVE
+socker rm --force recovery-witness
 rm -r /tmp/c15
 exit
 "#,
         Duration::from_secs(180),
     )?;
+    for marker in ["COMPOSE_STALE_STATE_OK", "RECOVERY_WITNESS_ALIVE"] {
+        if !texto.lines().any(|l| l.trim() == marker) {
+            return Err(format!("boot recovery missing {marker}: {texto:?}"));
+        }
+    }
+    let recover = |marker: &str| texto.lines().skip_while(|l| l.trim() != marker)
+        .skip(1).take_while(|l| l.trim() != "RECOVER_END")
+        .filter(|l| l.trim().contains("  recover15-")).map(str::trim).collect::<Vec<_>>();
+    let before = recover("RECOVER_BEFORE");
+    let first = recover("RECOVER_FIRST");
+    let second = recover("RECOVER_SECOND");
+    if before.len() != 5 || before.iter().any(|l| !l.ends_with("parado"))
+        || first.len() != 5 || first != second
+        || !first.iter().any(|l| l.starts_with("always  recover15-always  en marcha"))
+        || !first.iter().any(|l| l.starts_with("running  recover15-running  en marcha"))
+        || first.iter().filter(|l| l.ends_with("parado")).count() != 3 {
+        return Err(format!("Compose boot-bound recovery: {texto:?}"));
+    }
     for (marker, expected) in [("RESTART_INTENT_RUNNING", "running"), ("RESTART_INTENT_STOPPED", "stopped")] {
         if !texto.lines().skip_while(|l| l.trim() != marker).skip(1)
             .take(3).any(|l| l.trim() == expected) {
