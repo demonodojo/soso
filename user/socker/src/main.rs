@@ -1415,7 +1415,11 @@ fn lanzar_configurado(
         bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
     }
     if let Some(s) = servicio.filter(|s| !s.redes.is_empty()) {
-        bloque.push_str(&format!("\nservicio={}", s.nombre));
+        // The kernel still guarantees one service alias per private network.
+        // Additional replicas are individually reachable by their container
+        // name until grouped service DNS is introduced.
+        let alias = if s.replica == 1 { &s.nombre } else { &s.contenedor };
+        bloque.push_str(&format!("\nservicio={alias}"));
         for red in &s.redes {
             bloque.push_str(&format!("\nprivada={red}"));
         }
