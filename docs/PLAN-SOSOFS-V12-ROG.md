@@ -319,8 +319,12 @@ componentes.
     El suelo es un dato aparte.
   **Avance #230:** comparación estricta de versiones de release y pruebas de
   rechazo de versiones ambiguas o inferiores en `soso-update-core::semver`.
-  Es un componente preparatorio: todavía no persiste el suelo ni lo aplica
-  a las decisiones de actualización o rescate. No habilitar migración por ello.
+  Se añade formato 3 de BootRecord, conservación del suelo en las transiciones
+  OTA y de rescate, comprobaciones del kernel y shim, y metadatos de versión
+  del backup del kernel. Quedan pendientes el establecimiento durable del
+  suelo antes de migrar, la acreditación de la release frontera, comprobar
+  todos los caminos de arranque y ejecutar las pruebas. No habilitar migración
+  de producción por ello.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
 - **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12
