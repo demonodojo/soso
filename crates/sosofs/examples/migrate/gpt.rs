@@ -157,3 +157,25 @@ mod tests {
         assert!(partition_bounds(&mut Cursor::new(bad), len, 3).is_err());
     }
 }
+
+
+#[cfg(test)]
+pub(super) fn fixture_with_esp() -> (Vec<u8>, usize) {
+    let mut image = fixture(false);
+    let primary = Header::parse(&image[SECTOR..2*SECTOR]).unwrap();
+    let mut entries = image[2*SECTOR..2*SECTOR+primary.entries_bytes()].to_vec();
+    let esp = gpt::entry_mut(&mut entries, &primary, 0).unwrap();
+    esp[..16].copy_from_slice(&Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").unwrap().0);
+    esp[16..32].copy_from_slice(&[0x91; 16]);
+    gpt::set_entry_first_lba(esp, 1088);
+    gpt::set_entry_last_lba(esp, 2047);
+    let backup = Header { my_lba: primary.alternate_lba, alternate_lba: 1,
+        entries_lba: primary.alternate_lba - primary.entries_sectors(), ..primary };
+    for h in [primary, backup] {
+        let offset = h.my_lba as usize * SECTOR;
+        image[offset..offset+SECTOR].copy_from_slice(&h.render(&entries));
+        let offset = h.entries_lba as usize * SECTOR;
+        image[offset..offset+entries.len()].copy_from_slice(&entries);
+    }
+    (image, 1088 * SECTOR)
+}
