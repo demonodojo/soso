@@ -327,3 +327,36 @@ fn rescate_respeta_suelo_y_lo_conserva() {
     r.elevar_suelo("0.6.0").unwrap();
     assert_eq!(planear(&r), Plan::No(Sin::BajoSuelo));
 }
+
+#[test]
+fn suelo_no_desaparece_entre_ranuras() {
+    let mut viejo = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    viejo.elevar_suelo("0.5.0").unwrap();
+    let mut fichero = vec![0u8; BOOTREC_SIZE];
+    let off = viejo.ranura() * SLOT_SIZE;
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&viejo.format().unwrap());
+    let mut nuevo = BootRecord::nuevo(Decision::Armado, id(), "0.6.0", "0.5.0", 9);
+    let off = nuevo.ranura() * SLOT_SIZE;
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&nuevo.format().unwrap());
+    assert_eq!(BootRecord::pick(&fichero), Err(BootRecError::SueloInvalido));
+    nuevo.elevar_suelo("0.4.0").unwrap();
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&nuevo.format().unwrap());
+    assert_eq!(BootRecord::pick(&fichero), Err(BootRecError::SueloInvalido));
+    nuevo.elevar_suelo("0.5.0").unwrap();
+    fichero[off..off+SLOT_SIZE].copy_from_slice(&nuevo.format().unwrap());
+    assert_eq!(BootRecord::pick(&fichero).unwrap(), nuevo);
+    fichero[off+30] ^= 1;
+    assert_eq!(BootRecord::pick(&fichero).unwrap(), viejo);
+}
+
+#[test]
+fn registro_futuro_valido_no_autoriza_fallback() {
+    let mut fichero = vec![0u8; BOOTREC_SIZE];
+    let viejo = BootRecord::nuevo(Decision::Confirmado, id(), "0.5.0", "0.4.0", 8);
+    fichero[..SLOT_SIZE].copy_from_slice(&viejo.format().unwrap());
+    let futuro = record::frame_slot(MAGIC, 99, 9, "", SLOT_SIZE).unwrap();
+    fichero[SLOT_SIZE..2*SLOT_SIZE].copy_from_slice(&futuro);
+    assert_eq!(BootRecord::pick(&fichero),
+        Err(BootRecError::Registro(RecordError::FormatoDesconocido(99))));
+    assert!(BootRecord::pick(&fichero[..SLOT_SIZE]).is_err());
+}
