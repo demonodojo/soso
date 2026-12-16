@@ -1338,7 +1338,7 @@ impl Drop for ChildStdio {
 }
 
 /// Construye la tabla inicial de fds del hijo según `stdio` (0–3).
-pub fn build_child_fds(stdio: [u64; 4]) -> Result<ChildStdio, i64> {
+pub fn build_child_fds(stdio: [u64; 4], crossing_namespace: bool) -> Result<ChildStdio, i64> {
     if stdio.iter().all(|&f| abi::stdio_es_centinela(f)) {
         return Ok(ChildStdio::from_vec(fds_from_sentinels(stdio)?));
     }
@@ -1366,6 +1366,13 @@ pub fn build_child_fds(stdio: [u64; 4]) -> Result<ChildStdio, i64> {
                 .get(spec as usize)
                 .and_then(|s| s.as_ref())
                 .ok_or(-abi::EBADF)?;
+            // Namespace changes must not carry a filesystem capability
+            // admitted against a different root/mount policy. Pipes, TTY
+            // and explicit IPC retain their existing redirection behavior.
+            if crossing_namespace && matches!(fd, Fd::File { .. } | Fd::LazyFile { .. }
+                | Fd::WriteBuf { .. } | Fd::StreamWrite { .. } | Fd::V12Read { .. }) {
+                return Err(-abi::EACCES);
+            }
             let ok = if slot == 0 {
                 fd_ok_for_stdin(fd)
             } else {
