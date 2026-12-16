@@ -7689,6 +7689,39 @@ pub fn run_sosofs_v12_boot() {
     mounted.expect("NVMe v12 not mounted");
     ring3.expect("NVMe ring3 fixture failed");
     assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "NVMe v12 fixture changed");
+
+    // Writable primary root is a different explicitly enabled build,
+    // attached only to a disposable copy over VirtIO.
+    let write_root = dir.join("root-write-test.img");
+    std::fs::copy(&root_image, &write_root).unwrap();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["v12-test-root-write"]);
+    let serial = dir.join("root-write-ring3.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-root-write.fd");
+    qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+        .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", write_root.display())])
+        .args(["-device", "virtio-blk-pci,drive=v12"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest = QemuVivo(qemu.spawn().expect("launch writable primary v12 QEMU"));
+    let mounted = esperar_en_fichero(&serial, "V12_ROOT_TEST_WRITE backend=virtio", Duration::from_secs(240));
+    let ring3 = esperar_en_fichero(&serial, "V12_ROOT_WRITE_RING3_OK", Duration::from_secs(60));
+    drop(guest);
+    mounted.expect("writable primary v12 not mounted");
+    ring3.expect("writable root ring3 fixture failed");
+    let mut editor = sosofs::migration::OfflineV12::open(FileBlockDevice::open(&write_root).unwrap(), 4096).unwrap();
+    let result = editor.fs().resolve("/state/result").unwrap();
+    assert_eq!(editor.fs().read_file(result).unwrap(), b"root v12 durable\0\0\0\0");
+    assert_eq!(editor.fs().inode_permissions(result).unwrap(), InodePermissions { uid: 0, gid: 0, mode: 0o600 });
+    assert!(matches!(editor.fs().resolve("/state/temporary"), Err(sosofs::FsError::NotFound)));
+    let private = editor.fs().resolve("/private").unwrap();
+    assert_eq!(editor.fs().read_file(private).unwrap(), b"private");
+    assert_eq!(editor.fs().inode_permissions(private).unwrap(), InodePermissions { uid: 1000, gid: 1000, mode: 0o600 });
+    assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "original primary v12 image changed");
+
 }
 
 /// Create two regular images only. No raw device deployment or hardware action.
