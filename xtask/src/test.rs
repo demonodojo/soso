@@ -4871,6 +4871,19 @@ socker compose -f ../env-compose.yml logs segundo
 socker compose -f ../env-compose.yml down
 rm ../prod.env
 socker compose -f ../env-compose.yml config
+echo 'name: projectenv12' > ../projectenv.yml
+echo 'services:' >> ../projectenv.yml
+echo '  app:' >> ../projectenv.yml
+echo '    image: minima' >> ../projectenv.yml
+echo '    environment: [PROJECT_MODE]' >> ../projectenv.yml
+echo '    command: [socker-prueba, env, PROJECT_MODE]' >> ../projectenv.yml
+echo 'PROJECT_MODE=first' > first.env
+echo 'PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST' > second.env
+socker compose -f ../projectenv.yml --env-file first.env --env-file=second.env up -d
+socker-prueba espera 1
+socker compose -f ../projectenv.yml --env-file first.env --env-file second.env logs -f app
+socker compose -f ../projectenv.yml --env-file first.env --env-file second.env down
+socker compose -f ../projectenv.yml --env-file absent.env config || echo PROJECT_ENV_MISSING
 echo 'name: profiles12' > ../profiles.yml
 echo 'services:' >> ../profiles.yml
 echo '  base:' >> ../profiles.yml
@@ -4933,6 +4946,8 @@ exit
         "proyecto overlay12",
         "app -> overlay12-app",
         "env_file: archivo requerido inexistente: prod.env",
+        "ENV PROJECT_MODE=COMPOSE_PROJECT_ENV_LAST",
+        "PROJECT_ENV_MISSING",
         "other -> profiles12-other",
         "base  profiles12-base  parado",
         "debug  profiles12-debug  sin crear",
