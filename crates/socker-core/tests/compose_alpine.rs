@@ -21,6 +21,10 @@ fn alpine_project_overlay_and_failure() {
     let override_ = "services:\n  reader:\n    environment:\n      MODE: production\n";
     let p = parsear_archivos_seleccionados(&[YAML, override_], "ignored", None, "", "", &[], &[], |_| Ok(None)).unwrap();
     assert_eq!(p.servicios[1].entorno, ["MODE=production"]);
-    let bad = YAML.replace("condition: service_healthy", "condition: service_completed_successfully");
+    let jobs = YAML.replace("condition: service_healthy", "condition: service_completed_successfully");
+    let p = parsear(&jobs, "ignored", None).unwrap();
+    assert_eq!(p.servicios[1].esperar_exito, ["writer"]);
+    assert!(p.servicios[1].esperar_salud.is_empty());
+    let bad = jobs.replace("  writer:", "  writer:\n    restart: always");
     assert!(parsear(&bad, "ignored", None).is_err());
 }

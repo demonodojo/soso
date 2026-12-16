@@ -128,6 +128,7 @@ pub struct Servicio {
     pub replicas: Option<u32>,
     /// Runtime instance index; templates and the historical first replica use 1.
     pub replica: u32,
+    pub esperar_exito: Vec<String>,
     pub nombre_explicito: bool,
 }
 
@@ -377,6 +378,7 @@ fn servicio(
         cwd: String::new(),
         depende: Vec::new(),
         esperar_salud: Vec::new(),
+        esperar_exito: Vec::new(),
         reiniciar: false,
         salud: None,
         redes: Vec::new(),
@@ -449,6 +451,7 @@ fn servicio(
                         return Err("depends_on requiere condition".into());
                     }
                     match condiciones[0].texto()?.as_str() {
+                        "service_completed_successfully" => s.esperar_exito.push(dep.clave.into()),
                         "service_started" => (),
                         "service_healthy" => s.esperar_salud.push(dep.clave.into()),
                         _ => return Err("condition desconocida".into()),
@@ -624,6 +627,13 @@ fn ordenar(mut pendientes: Vec<Servicio>) -> Result<Vec<Servicio>, String> {
             }
         }
         for dep in &s.depende {
+            // The project lock serializes startup and supervisor retries.
+            // A completion barrier may only wait for a one-shot job.
+            if s.esperar_exito.contains(dep)
+                && pendientes.iter().any(|otro| otro.nombre == *dep && otro.reiniciar)
+            {
+                return Err(format!("«{dep}» requiere restart: no para esperar su salida"));
+            }
             if s.esperar_salud.contains(dep)
                 && !pendientes
                     .iter()

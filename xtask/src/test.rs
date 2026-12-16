@@ -5034,10 +5034,17 @@ echo 'services:' >> ../wait.yml
 echo '  job:' >> ../wait.yml
 echo '    image: minima' >> ../wait.yml
 echo '    command: [socker-prueba, espera, 1]' >> ../wait.yml
+echo '  after:' >> ../wait.yml
+echo '    image: minima' >> ../wait.yml
+echo '    command: [socker-prueba, espera, 1]' >> ../wait.yml
+echo '    depends_on:' >> ../wait.yml
+echo '      job:' >> ../wait.yml
+echo '        condition: service_completed_successfully' >> ../wait.yml
 socker compose -f ../wait.yml wait job || echo WAIT_ABSENT_OK
 socker compose -f ../wait.yml up -d --scale job=2
 socker compose -f ../wait.yml wait job && echo WAIT_REPLICAS_OK
 socker compose -f ../wait.yml wait job && echo WAIT_REPEAT_OK
+socker compose -f ../wait.yml wait after && echo AFTER_JOB_OK
 socker compose -f ../wait.yml down
 echo 'name: scale12' > ../scale.yml
 echo 'services:' >> ../scale.yml
@@ -5139,6 +5146,7 @@ exit
         "WAIT_ABSENT_OK",
         "WAIT_REPLICAS_OK",
         "WAIT_REPEAT_OK",
+        "AFTER_JOB_OK",
         "SCALE_EXEC_OK",
         "SCALE_DNS_OK",
         "SCALE_DNS_HOST_REJECTED",

@@ -255,7 +255,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             }
             let mut codigo = 0;
             for servicio in seleccion {
-                let salida = app.esperar_terminacion(servicio)?;
+                let salida = app.esperar_terminacion(servicio, None)?;
                 if codigo == 0 { codigo = salida; }
             }
             return Ok(codigo);
@@ -452,6 +452,7 @@ impl Aplicacion<'_> {
         let debug = format!("{s:?}");
         // container_name explicitness only affects planning, never launch.
         let debug = debug.rsplit_once(", nombre_explicito: ").map(|(v, _)| format!("{v} }}")).unwrap_or(debug);
+        let debug = debug.strip_suffix(", esperar_exito: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", replica: 1 }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", replicas: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", entorno_unset: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
@@ -892,6 +893,21 @@ impl Aplicacion<'_> {
         for &s in &servicios {
             let resultado = (|| {
                 // Explicit start/restart may check but must not start unrelated services.
+                for dep in &s.esperar_exito {
+                    let fin = sys::uptime_ms() + 60_000;
+                    let mut vistas = 0;
+                    for job in origen.iter().filter(|j| j.nombre == *dep) {
+                        if !self.propio(job, true)? {
+                            return Err(format!("dependencia {dep} no creada"));
+                        }
+                        let codigo = self.esperar_terminacion(job, Some(fin))?;
+                        if codigo != 0 {
+                            return Err(format!("{} terminó con código {codigo}", job.contenedor));
+                        }
+                        vistas += 1;
+                    }
+                    if vistas == 0 { return Err(format!("{dep} sin réplicas")); }
+                }
                 for dep in &s.esperar_salud {
                     self.esperar_salud(dep, origen)?;
                 }

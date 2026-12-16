@@ -135,10 +135,13 @@ impl Aplicacion<'_> {
 
     /// Wait for a terminal, authoritative status for this exact boot and
     /// seed. A missing PID or an adopted process is not a successful exit.
-    pub(super) fn esperar_terminacion(&self, s: &Servicio) -> Result<u8, String> {
+    pub(super) fn esperar_terminacion(&self, s: &Servicio, fin: Option<i64>) -> Result<u8, String> {
         loop {
             if !self.propio(s, false)? { return Err("wait: el contenedor desapareció".into()); }
-            if grupo_vivo(s)?.is_some() || vigilante(s).is_some() {
+            if fin.is_some_and(|t| sys::uptime_ms() >= t) {
+                return Err(format!("{}: tiempo de espera agotado", s.contenedor));
+            }
+            if grupo_vivo(s)?.is_some() || (vigilante(s).is_some() && !existe(&archivo(s, "salida-final"))) {
                 sys::sleep_ms(100);
                 continue;
             }
