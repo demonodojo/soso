@@ -25,8 +25,8 @@ impl BlockDevice for SecondaryDisk {
         let result = match self {
             Self::Secondary(disk) if !root_test() => disk.write_block(b, data),
             #[cfg(feature = "drv-nvme")]
-            Self::Root(disk @ crate::fs::RootDev::Nvme) if root_write_test() => disk.write_block(b, data),
-            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if root_write_test() => disk.write_block(b, data),
+            Self::Root(disk @ crate::fs::RootDev::Nvme) if primary_writable() => disk.write_block(b, data),
+            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if primary_writable() => disk.write_block(b, data),
             _ => return Err(BlockError::Io),
         };
         if result.is_err() { poison(); }
@@ -37,8 +37,8 @@ impl BlockDevice for SecondaryDisk {
         let result = match self {
             Self::Secondary(disk) if !root_test() => disk.flush(),
             #[cfg(feature = "drv-nvme")]
-            Self::Root(disk @ crate::fs::RootDev::Nvme) if root_write_test() => disk.flush(),
-            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if root_write_test() => disk.flush(),
+            Self::Root(disk @ crate::fs::RootDev::Nvme) if primary_writable() => disk.flush(),
+            Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if primary_writable() => disk.flush(),
             _ => return Err(BlockError::Io),
         };
         if result.is_err() { poison(); }
@@ -61,8 +61,10 @@ pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
 pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
+pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
+fn primary_writable() -> bool { root_write_test() || root_candidate() }
 fn writes_allowed() -> bool {
-    if root_test() { root_write_test() } else { cfg!(feature = "v12-test-write") }
+    if root_test() { primary_writable() } else { cfg!(feature = "v12-test-write") }
 }
 pub(crate) fn path(path: &str) -> Option<&str> {
     if root_test() { return path.starts_with('/').then_some(path); }
@@ -115,9 +117,11 @@ pub(crate) fn mount_secondary() -> bool {
 /// Compile-time test-only mount of a standalone primary virtio image.
 /// No raw Sosofs handle is ever registered in crate::fs::FS. Writable only
 /// in the separate disposable-root test build.
-#[cfg(feature = "v12-test-root")]
+#[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
 pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
-    if cfg!(feature = "v12-test-write") || VOLUME.get().is_some() { return false; }
+    if cfg!(feature = "v12-test-write")
+        || (cfg!(feature = "v12-root") && cfg!(feature = "v12-test-root"))
+        || VOLUME.get().is_some() { return false; }
     use sosofs::layout::FormatMarker;
     let backend = match &root {
         crate::fs::RootDev::Virtio(_) => "virtio",
@@ -134,7 +138,8 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
-    if root_write_test() { crate::println!("V12_ROOT_TEST_WRITE backend={backend}"); }
+    if root_candidate() { crate::println!("V12_ROOT_CANDIDATE_WRITE backend={backend}"); }
+    else if root_write_test() { crate::println!("V12_ROOT_TEST_WRITE backend={backend}"); }
     else { crate::println!("V12_ROOT_TEST_READ_ONLY backend={backend}"); }
     true
 }
