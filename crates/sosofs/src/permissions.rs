@@ -796,6 +796,23 @@ impl DescriptorTable {
         }
         self.insert(DescriptorEntry { mode, ..entry })
     }
+    /// Trusted fork-time delegation, never an arbitrary userspace target.
+    /// No namespace crossing, identity changes or rights expansion.
+    pub(crate) fn delegate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>,
+        owner: DescriptorOwner, id: u64, identity: Identity<'_>,
+        target: DescriptorOwner, target_identity: Identity<'_>) -> Result<u64> {
+        let entry = self.entry(owner, id, identity)?;
+        if !Self::valid(target) || target.namespace != owner.namespace
+            || target.process == owner.process || target.epoch == owner.epoch
+            || target_identity.uid != identity.uid || target_identity.gid != identity.gid
+            || !permits(identity, fs.inode_permissions(entry.ino)?, entry.mode.required())
+            || !permits(target_identity, fs.inode_permissions(entry.ino)?, entry.mode.required())
+            || fs.stat_inode(entry.ino)?.file_type !=
+                (if entry.mode == FileAccess::Directory { FT_DIR } else { FT_FILE }) {
+            return Err(AuthorizationError::Denied);
+        }
+        self.insert(DescriptorEntry { owner: target, ..entry })
+    }
     pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
         self.entry(owner, id, identity)?;
         self.entries.remove(&id);
