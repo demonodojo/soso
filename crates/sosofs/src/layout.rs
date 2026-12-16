@@ -32,6 +32,28 @@ pub fn protects_against_reinitialization(block: &[u8]) -> bool {
     matches!(format_marker(block), FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)
 }
 
+/// A GPT root with any permission-aware/migrating/unknown marker must
+/// remain reserved to Soso even if the other slot is missing or legacy.
+/// This is device discovery, not permission to mount or mutate it.
+pub fn reserves_gpt_root(first: &[u8], second: &[u8]) -> bool {
+    protects_against_reinitialization(first) || protects_against_reinitialization(second)
+        || (matches!(format_marker(first), FormatMarker::Legacy11 | FormatMarker::Other)
+            && matches!(format_marker(second), FormatMarker::Legacy11 | FormatMarker::Other)
+            && (format_marker(first) == FormatMarker::Legacy11 || format_marker(second) == FormatMarker::Legacy11))
+}
+
+#[cfg(test)]
+#[test]
+fn gpt_root_reservation_is_independent_of_mount_compatibility() {
+    assert!(reserves_gpt_root(&MAGIC_V12, &MAGIC));
+    assert!(reserves_gpt_root(&MAGIC, &MAGIC_MIGRATING));
+    assert!(reserves_gpt_root(b"SOSOFS99", &[0; 8]));
+    assert!(reserves_gpt_root(&[0; 8], &MAGIC_V12));
+    assert!(reserves_gpt_root(&MAGIC, &[0; 8]));
+    assert!(!reserves_gpt_root(&MAGIC_V10, &MAGIC));
+    assert!(!reserves_gpt_root(&[0; 8], &[0; 8]));
+}
+
 pub fn incompatible_superblock_marker(block: &[u8]) -> bool {
     block.starts_with(&MAGIC_MIGRATING) || (block.starts_with(b"SOSOFS")
         && !block.starts_with(&MAGIC))
