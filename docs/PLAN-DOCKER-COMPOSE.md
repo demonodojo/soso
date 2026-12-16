@@ -12,7 +12,11 @@ Development continues in one integration PR rather than a stack. The current bra
 
 The kernel admits repeated service aliases only for distinct canonical Compose replicas with identical private network membership, rotating a single visible IPv4 result on successive resolutions. Cross-project and host visibility remain prohibited for private aliases. This is not a full Docker multi-address DNS implementation. Health dependencies wait on every selected replica. Host parser and QEMU lifecycle/DNS regressions were added, but the integrated CI is not yet validated.
 
-Automatic reboot recovery, safe host bind mounts, and actual file-granularity secret/config grants remain separate implementation gates inside this PR; do not enable them merely from a parsed declaration.
+Boot-bound recovery now uses an immutable kernel boot identity (native syscall 134) and versioned PID/supervisor/intent records. Legacy bare PID and intent records are not authority for signalling or reboot recovery; migrate by rebooting into matching kernel/userspace and explicitly starting the project. Mixed old/new process managers on the same live host are not supported. `compose recover` explicitly resumes existing containers from a different boot, validates the configuration fingerprint and ownership, and applies `always` / `unless-stopped` policy; `on-failure` does not recover merely from reboot. It does not automatically run mutable project YAML as PID 1. Automatic recovery needs trusted configuration storage and an authorization boundary; the QEMU regression simulates stale records and is not an actual cold reboot test. The boot identity requires CPU entropy (RDRAND); missing entropy fails closed.
+
+Additional CLI: `ps -q`, `top`, `port --protocol`, `kill --signal`, and `down -v` / `--volumes`. The latter requires explicit invocation, checks managed volume ownership and all known container references before stopping services, retains external volumes, and rechecks before removal. `kill` with KILL/TERM records manual stop and cancels automatic retry. Host/QEMU checks are pending. Full chronological log interleaving and Compose conformance remain out of scope for these individual changes.
+
+Automatic boot-time execution, safe host bind mounts, and actual file-granularity secret/config grants remain separate implementation gates inside this PR; do not enable them merely from a parsed declaration.
 
 ## Implementation sequence
 
