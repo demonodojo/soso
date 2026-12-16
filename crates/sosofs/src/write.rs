@@ -761,7 +761,7 @@ impl<D: BlockDevice> Sosofs<D> {
             return Err(FsError::Exists);
         }
         let ino = self.next_inode;
-        self.next_inode += 1;
+        self.next_inode = self.next_inode.checked_add(1).ok_or(FsError::NoSpace)?;
         let inode =
             InodeItem { file_type: FT_DIR, _pad: [0; 7], size: 0.into(), mtime: mtime.into() };
         let mut payload = [0u8; ITEM_PAYLOAD];
@@ -788,7 +788,7 @@ impl<D: BlockDevice> Sosofs<D> {
             self.unlink_inner(dir, name)?; // sobreescritura
         }
         let ino = self.next_inode;
-        self.next_inode += 1;
+        self.next_inode = self.next_inode.checked_add(1).ok_or(FsError::NoSpace)?;
         let inode = InodeItem {
             file_type: kind,
             _pad: [0; 7],
