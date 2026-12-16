@@ -5119,6 +5119,8 @@ socker compose -f ../scale.yml pull --policy missing worker && echo PULL_LOCAL_O
 socker compose -f ../scale.yml pull --policy always worker || echo PULL_POLICY_REJECTED
 socker compose -f ../scale.yml create
 socker compose -f ../scale.yml start
+socker compose -f ../scale.yml up --wait --wait-timeout 5 && echo SCALE_WAIT_READY
+socker compose -f ../scale.yml up --wait-timeout 0 || echo SCALE_WAIT_REJECT
 socker compose -f ../scale.yml ps worker
 socker compose -f ../scale.yml logs --index=2 --no-log-prefix worker && echo LOG_REPLICA_OK
 socker compose -f ../scale.yml logs --index 3 worker || echo LOG_MISSING_OK
@@ -5221,6 +5223,8 @@ exit
         "RUN_NO_ADOPTION_OK",
         "PULL_LOCAL_OK",
         "PULL_POLICY_REJECTED",
+        "SCALE_WAIT_READY",
+        "SCALE_WAIT_REJECT",
         "LOG_REPLICA_OK",
         "LOG_MISSING_OK",
         "SCALE_EXEC_OK",

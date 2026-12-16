@@ -12,7 +12,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
                          valida o lista recursos de la configuración
   pull [--policy missing] [servicio ...] instala las imágenes OCI ausentes
   build [servicio ...]   construye las imágenes que falten
-  up [-d] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
+  up [-d] [--wait [--wait-timeout SEG]] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
   create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
   ps [-q] [servicio ...] muestra contenedores y PID del proyecto
@@ -37,6 +37,8 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut nombre = None;
     let mut posicion = Vec::new();
     let mut detach = false;
+    let mut esperar = false;
+    let mut plazo = None;
     let mut consulta_config = None;
     let mut follow = false;
     let mut sin_prefijo = false;
@@ -108,6 +110,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             }
             a if a.starts_with("--project-name=") && nombre.is_none() => nombre = Some(&a["--project-name=".len()..]),
             "-d" | "--detach" if !detach => detach = true,
+            "--wait" if posicion.first() == Some(&"up") && !esperar => esperar = true,
+            a if (a == "--wait-timeout" || a.starts_with("--wait-timeout="))
+                && posicion.first() == Some(&"up") && plazo.is_none() => {
+                let v = a.strip_prefix("--wait-timeout=").or_else(|| it.next()).ok_or("falta --wait-timeout")?;
+                plazo = Some(v.parse::<i64>().ok().filter(|n| (1..=86400).contains(n))
+                    .ok_or("--wait-timeout requiere entre 1 y 86400 segundos")?);
+            }
             a @ ("-q" | "--quiet" | "--profiles" | "--services" | "--volumes" | "--images") if consulta_config.is_none() => {
                 consulta_config = Some(a);
             }
@@ -142,6 +151,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     if follow && (accion != "logs" || posicion.len() != 2) {
         return Err("logs -f requiere exactamente un servicio".into());
     }
+    if plazo.is_some() && !esperar { return Err("--wait-timeout requiere --wait".into()); }
     if detach && accion != "up" {
         return Err("-d sólo se admite con up".into());
     }
@@ -343,6 +353,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             };
             let _ = sys::close(fd as u64);
             resultado?;
+            if esperar { app.esperar_disponibilidad(plazo.unwrap_or(60))?; }
         }
     }
     Ok(0)
@@ -507,6 +518,8 @@ impl Aplicacion<'_> {
                     println!("  {host}:{cont}/{protocolo}");
                 }
             }
+            for b in &s.binds { println!("  bind {}:ro", b.destino); }
+            for (_, dest) in &s.archivos_ro { println!("  file {dest}:ro"); }
             for (vol, ruta) in &s.volumenes {
                 let modo = if s.volumenes_ro.contains(vol) { ":ro" } else { "" };
                 println!("  {vol}:{ruta}{modo}");
@@ -610,6 +623,32 @@ impl Aplicacion<'_> {
         Ok(salida)
     }
 
+    // Check all replicas on the same pass, after releasing the mutation
+    // lock. Supervisors remain free to restart a transiently failed seed.
+    fn esperar_disponibilidad(&self, segundos: i64) -> Result<(), String> {
+        let fin = sys::uptime_ms() + segundos * 1000;
+        loop {
+            let mut listo = true;
+            for s in self.deseadas {
+                if !self.propio(s, true)? { return Err(format!("{} desapareció", s.contenedor)); }
+                if self.deseadas.iter().any(|d| d.esperar_exito.contains(&s.nombre)) {
+                    if self.esperar_terminacion(s, Some(fin))? != 0 {
+                        return Err(format!("{} terminó con error", s.contenedor));
+                    }
+                } else if let Some(pid) = grupo_vivo(s)? {
+                    if s.salud.is_some() { listo &= estado_salud(s, pid) == "healthy"; }
+                } else if !s.reiniciar {
+                    return Err(format!("{} no está en marcha", s.contenedor));
+                } else {
+                    listo = false;
+                }
+            }
+            if listo { return Ok(()); }
+            if sys::uptime_ms() >= fin { return Err("up --wait: plazo agotado".into()); }
+            sys::sleep_ms(100);
+        }
+    }
+
     fn descargar_ausentes(&self) -> Result<(), String> {
         let mut pendientes = Vec::new();
         for s in &self.proyecto.servicios {
@@ -633,11 +672,9 @@ impl Aplicacion<'_> {
         if accion == "ps" && !quiet {
             println!("SERVICIO  CONTENEDOR  ESTADO");
         }
-        let existentes = self.existentes(true)?;
-        if accion == "logs" && replica_exec.is_some() && posicion.len() != 2 {
-        return Err("logs --index requiere exactamente un servicio".into());
-    }
-    if follow && existentes.iter().filter(|s| filtro.contains(&s.nombre.as_str())).count() != 1 {
+        let mut existentes = self.existentes(indice.is_none())?;
+        if let Some(i) = indice { existentes.retain(|s| s.replica == i); }
+        if follow && existentes.iter().filter(|s| filtro.contains(&s.nombre.as_str())).count() != 1 {
             return Err("logs -f sólo soporta un servicio de una réplica".into());
         }
         for s in &existentes {
