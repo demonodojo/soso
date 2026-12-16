@@ -317,7 +317,7 @@ pub(crate) const EXCLUSIVE_CREATE: u64 =
 /// Caller has revalidated kernel-owned identity and reserved FD capacity.
 /// Lock order is PROCS -> VOLUME, as for existing v12 descriptor I/O;
 /// never acquire PROCS from the volume or a lease destructor.
-pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: Credentials)
+pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: Credentials, requested: u16)
     -> Result<Arc<ReadLease>, i64> {
     if !writes_allowed() { return Err(-abi::EROFS); }
     if owner.namespace != 0 { return Err(-abi::EACCES); }
@@ -326,11 +326,11 @@ pub(crate) fn create_exclusive(path: &str, owner: DescriptorOwner, credentials: 
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let id = fs.create_exclusive_descriptor(owner, credentials.filesystem_identity(),
-            path, 0o666, 0o077, crate::time::wall_secs()).map_err(errno)?;
+            path, requested, 0o077, crate::time::wall_secs()).map_err(errno)?;
         Ok(Arc::new(ReadLease { owner, credentials, id, mode: FileAccess::Write, directory_path: None }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, credentials); Err(-abi::ENOSYS) }
+    { let _ = (path, credentials, requested); Err(-abi::ENOSYS) }
 }
 
 pub(crate) const DIRECTORY_OPEN: u64 = 1 << 63; // internal kernel flag only
