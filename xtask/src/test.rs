@@ -7568,6 +7568,7 @@ pub fn run_sosofs_v12_boot() {
         let bin = legacy.resolve("/bin").unwrap();
         legacy.create_file(bin, "v12-linux-read", &std::fs::read(fixtures.join("pie-v12-linux-read")).unwrap(), 0).unwrap();
         legacy.create_file(bin, "v12-linux-exec", &std::fs::read(fixtures.join("pie-v12-linux-exec")).unwrap(), 0).unwrap();
+        legacy.create_file(bin, "v12-linux-mutations", &std::fs::read(fixtures.join("pie-v12-linux-mutations")).unwrap(), 0).unwrap();
     }
     let serial = dir.join("native-read.log");
     let mut qemu = Command::new("qemu-system-x86_64");
@@ -7617,11 +7618,13 @@ pub fn run_sosofs_v12_boot() {
         .expect("test write volume not mounted");
     esperar_en_fichero(&serial, "sosh —", Duration::from_secs(240)).unwrap();
     let output = ssh_guion(&root.join("target/soso_test_key"), 2247,
-        "/bin/socker-prueba v12-append\nexit\n", Duration::from_secs(120)).unwrap();
+        "/bin/socker-prueba v12-append\n/bin/socker-prueba v12-mutations\n/bin/v12-linux-mutations\nexit\n", Duration::from_secs(120)).unwrap();
     drop(guest);
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_APPEND_OK"), "{output}");
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_CREATE_OK"), "{output}");
     assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_POSITIONED_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_NATIVE_MUTATIONS_OK"), "{output}");
+    assert!(output.lines().any(|l| l.trim() == "V12_LINUX_MUTATIONS_OK"), "{output}");
     // Independently reopen the device after stopping the VM, checking both
     // file bytes and preserved ownership, not merely a guest cache.
     let dev = FileBlockDevice::open(&write_image).unwrap();
@@ -7639,6 +7642,11 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().inode_permissions(positioned).unwrap(),
         InodePermissions { uid: 0, gid: 0, mode: 0o600 });
     assert!(matches!(editor.fs().resolve("/no-slot"), Err(sosofs::FsError::NotFound)));
+    for path in ["/native-tree", "/native-empty", "/linux-tree", "/linux-empty"] {
+        assert!(matches!(editor.fs().resolve(path), Err(sosofs::FsError::NotFound)), "{path}");
+    }
+    let private = editor.fs().resolve("/private").unwrap();
+    assert_eq!(editor.fs().inode_permissions(private).unwrap(), InodePermissions { uid: 1000, gid: 1000, mode: 0o600 });
     assert_eq!(std::fs::read(&target).unwrap(), before, "original migration image changed");
 
     let (boot, root_image) = prepare_v12_root_fixture(&root, &dir);
