@@ -19,6 +19,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   exec [--index N] servicio CMD ... ejecuta una orden en una réplica
   stop [servicio ...]    detiene los servicios sin borrar contenedores
   restart [servicio ...] reinicia los servicios seleccionados
+  recover [servicio ...] recupera contenedores autorizados de otro arranque
   rm [servicio ...]      borra sólo contenedores parados
   down                   detiene y borra sus contenedores, conserva imágenes y volúmenes";
 
@@ -86,7 +87,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     }
     let accion = match posicion.as_slice() {
         [a @ ("config" | "down")] => *a,
-        [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "rm"), ..] => *a,
+        [a @ ("up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm"), ..] => *a,
         ["exec", _, _, ..] => "exec",
         [a @ ("__vigilar" | "__arrancar"), _, _, ..] => *a,
         _ => return Err(AYUDA.into()),
@@ -185,7 +186,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles_cli
     };
     let objetivos: &[&str] = match accion {
-        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "rm" => &posicion[1..],
+        "up" | "build" | "create" | "start" | "ps" | "logs" | "stop" | "restart" | "recover" | "rm" => &posicion[1..],
         "exec" => &posicion[1..2],
         "__vigilar" | "__arrancar" => &posicion[3..],
         _ => &[],
@@ -597,26 +598,36 @@ impl Aplicacion<'_> {
         }
         // The parser loads dependency closure for validation, but operations
         // on existing resources must not stop/restart/remove dependencies.
-        let existentes = self.existentes(!matches!(accion, "up" | "create"))?;
+        let boot = boot_id()?;
+        let existentes = self.existentes(!matches!(accion, "up" | "create" | "recover"))?;
         let origen = if matches!(accion, "up" | "create") { self.deseadas } else { existentes.as_slice() };
-        let servicios: Vec<&Servicio> = origen.iter()
-            .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start")
+        let mut servicios: Vec<&Servicio> = origen.iter()
+            .filter(|s| !matches!(accion, "stop" | "restart" | "rm" | "start" | "recover")
                 || self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str()))
             .collect();
+        if accion == "recover" {
+            let mut elegidos = Vec::new();
+            for s in servicios {
+                if supervisor::intento(s)?.is_some_and(|i| i.recuperar(boot, s.politica)) {
+                    elegidos.push(s);
+                }
+            }
+            servicios = elegidos;
+        }
         let sobrantes: Vec<&Servicio> = if matches!(accion, "up" | "create") {
             existentes.iter().filter(|s| !self.deseadas.iter().any(|d| d.contenedor == s.contenedor && d.nombre == s.nombre)).collect()
         } else { Vec::new() };
         if accion == "create" && !sobrantes.is_empty() {
             return Err("create no retira réplicas existentes; usa up --scale para reducir".into());
         }
-        let arranque = matches!(accion, "up" | "restart" | "start");
+        let arranque = matches!(accion, "up" | "restart" | "start" | "recover");
         // Comprueba todos los nombres antes de modificar el primer recurso.
         for &s in &servicios {
             let existe = self.propio(s, arranque || accion == "create")?;
             if accion == "rm" && existe && grupo_vivo(s)?.is_some() {
                 return Err(format!("{}: detén el servicio antes de rm", s.nombre));
             }
-            if matches!(accion, "start" | "restart") && !existe {
+            if matches!(accion, "start" | "restart" | "recover") && !existe {
                 return Err(format!("{}: contenedor no creado; usa create o up", s.nombre));
             }
         }
@@ -671,6 +682,7 @@ impl Aplicacion<'_> {
                     self.esperar_salud(dep, origen)?;
                 }
                 if !self.propio(s, true)? {
+                    if accion != "up" { return Err("el contenedor dejó de existir".into()); }
                     self.crear(s)?;
                 } else if let Some(pid) = grupo_vivo(s)? {
                     guardar_deseo(s, Deseo::EnMarcha)?;
