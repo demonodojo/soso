@@ -183,6 +183,21 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(2).collect();
             pkg_pack::run(&args);
         }
+        // `pkg-publicar`: copia al catálogo del repositorio (rootfs/share/paquetes)
+        // las versiones nuevas que el build dejó en target/capas/paquetes.
+        "pkg-publicar" => match pkg_pack::publicar(&project_root()) {
+            Ok(hechas) if hechas.is_empty() => println!("xtask pkg-publicar: nada nuevo que publicar"),
+            Ok(hechas) => {
+                for h in &hechas {
+                    println!("xtask pkg-publicar: {h}");
+                }
+                println!("xtask pkg-publicar: commitea rootfs/share/paquetes para publicarlas");
+            }
+            Err(e) => {
+                eprintln!("xtask pkg-publicar: {e}");
+                std::process::exit(1);
+            }
+        },
         // `pkg-indice DIR`: rehace `DIR/indice.txt` con todos los paquetes del
         // árbol `<nombre>/<versión>/` (catálogos de otros repositorios, como salvi).
         "pkg-indice" => {
@@ -1056,16 +1071,21 @@ pub(crate) fn build_user() -> bool {
     }
     cambiado |= sal::install(&root);
     write_paquete_prueba(&root);
-    if let Err(e) = pkg_pack::materializar_opencode_sal_en_rootfs(&root) {
+    // El catálogo del build va a una capa en target/, no al repositorio:
+    // se regenera entera y `mkfs-soso` la superpone a /share/paquetes.
+    let catalogo = pkg_pack::capa_catalogo(&root);
+    let _ = std::fs::remove_dir_all(&catalogo);
+    let _ = std::fs::create_dir_all(&catalogo);
+    if let Err(e) = pkg_pack::materializar_opencode_sal_en_rootfs(&root, &catalogo) {
         eprintln!("aviso: opencode-sal no empaquetado: {e}");
     }
-    if let Err(e) = pkg_pack::fixture_opencode_sal(&root, &capa_paquetes_prueba(&root)) {
+    if let Err(e) = pkg_pack::fixture_opencode_sal(&root, &catalogo, &capa_paquetes_prueba(&root)) {
         eprintln!("xtask: aviso: fixture opencode-sal: {e}");
     }
-    if let Err(e) = pkg_pack::materializar_soso_web_en_rootfs(&root) {
+    if let Err(e) = pkg_pack::materializar_soso_web_en_rootfs(&root, &catalogo) {
         eprintln!("xtask: aviso: paquete soso-web: {e}");
     }
-    if let Err(e) = pkg_pack::materializar_paquetes_sistema(&root) {
+    if let Err(e) = pkg_pack::materializar_paquetes_sistema(&root, &catalogo) {
         eprintln!("xtask: aviso: paquetes del sistema no empaquetados: {e}");
     }
     cambiado
@@ -1274,10 +1294,16 @@ pub(crate) fn mkfs_rootfs_with_profile(
     sembrar_fixtures_cli(&root);
     let path = root.join("target/soso-data.img");
     let capa = capa_paquetes_prueba(&root);
+    let catalogo = pkg_pack::capa_catalogo(&root);
     let vieja = path
         .metadata()
         .and_then(|m| m.modified())
-        .map(|img| newest_mtime(&root.join("rootfs")).max(newest_mtime(&capa)) > img)
+        .map(|img| {
+            newest_mtime(&root.join("rootfs"))
+                .max(newest_mtime(&capa))
+                .max(newest_mtime(&catalogo))
+                > img
+        })
         .unwrap_or(true);
     if path.exists() && !force && !vieja {
         return path;
@@ -1299,6 +1325,7 @@ pub(crate) fn mkfs_rootfs_with_profile(
     let status = cmd
         .current_dir(&root)
         .args(["run", "-q", "-p", "mkfs-soso", "--"])
+        .args(catalogo.is_dir().then(|| format!("--capa=share/paquetes={}", catalogo.display())))
         .args(capa.is_dir().then(|| format!("--capa=share/paquetes-prueba={}", capa.display())))
         .arg(root.join("rootfs"))
         .arg(&path)

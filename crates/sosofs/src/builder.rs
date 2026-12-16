@@ -42,37 +42,56 @@ struct Builder<'d, D: BlockDevice> {
     next_block: u64,
     next_inode: u64,
     items: BTreeMap<Key, [u8; ITEM_PAYLOAD]>,
-    /// Every entry of the image by relative path ("" is the root), so a
-    /// layer can find its parent directory and detect collisions.
-    paths: BTreeMap<String, (u64, bool)>,
+    /// Overlay layers: (mount path relative to the image root, host dir).
+    layers: Vec<(String, std::path::PathBuf)>,
+    /// Directories written so far, by relative path, to check that every
+    /// layer ended up mounted.
+    dirs: std::collections::BTreeSet<String>,
 }
 
 pub fn build_image<D: BlockDevice>(src: &Path, dev: &mut D) -> Result<BuildStats, BuildError> {
     build_image_with_layers(src, &[], dev)
 }
 
-/// Like [`build_image`], plus extra host directories mounted at relative
-/// paths of the image (`("share/fixtures", dir)`). Lets generated content
-/// live outside the source tree. The parent must be a directory of the base
-/// tree (or of an earlier layer) and the mount path must not exist yet.
+/// Like [`build_image`], plus host directories overlaid at relative paths of
+/// the image (`("share/fixtures", dir)`), so generated content can live
+/// outside the source tree. A layer is merged with whatever the base tree
+/// (or an earlier layer) has at that path: directories are joined and, for
+/// the same name, the later layer wins. The parent of the mount path must be
+/// a directory of the resulting image.
 pub fn build_image_with_layers<D: BlockDevice>(
     src: &Path,
     layers: &[(&str, &Path)],
     dev: &mut D,
 ) -> Result<BuildStats, BuildError> {
+    let mut validated = Vec::new();
+    for (mount, dir) in layers {
+        let bad = || BuildError::Layer(format!("{mount}: invalid mount path"));
+        if mount.is_empty() || mount.starts_with('/') || mount.ends_with('/')
+            || mount.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            return Err(bad());
+        }
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(BuildError::Layer(format!("{mount}: {} is not a directory", dir.display())));
+        }
+        validated.push((mount.to_string(), dir.to_path_buf()));
+    }
     let mut b = Builder {
         dev,
         next_block: 2, // tras los superbloques A/B
         next_inode: ROOT_INODE,
         items: BTreeMap::new(),
-        paths: BTreeMap::new(),
+        layers: validated,
+        dirs: Default::default(),
     };
 
     let root = b.alloc_inode();
-    b.paths.insert(String::new(), (root, true));
     b.add_dir_tree(src, root, "")?;
-    for (mount, dir) in layers {
-        b.add_layer(mount, dir)?;
+    for (mount, _) in &b.layers {
+        if !b.dirs.contains(mount) {
+            let parent = mount.rsplit_once('/').map_or("", |(p, _)| p);
+            return Err(BuildError::Layer(format!("{mount}: parent «{parent}» is not a directory of the image")));
+        }
     }
 
     let tree_root = b.write_tree()?;
@@ -150,32 +169,31 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             .map_or(0, |d| d.as_secs())
     }
 
-    fn add_layer(&mut self, mount: &str, dir: &Path) -> Result<(), BuildError> {
-        let bad = || BuildError::Layer(format!("{mount}: invalid mount path"));
-        if mount.is_empty() || mount.starts_with('/') || mount.ends_with('/') {
-            return Err(bad());
+    /// Host directories that contribute to image directory `rel`, in
+    /// precedence order (base first, then each layer).
+    fn sources(&self, base: &Path, rel: &str) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let join = |root: &Path, sub: &str| if sub.is_empty() { root.to_path_buf() } else { root.join(sub) };
+        let b = join(base, rel);
+        if std::fs::metadata(&b).is_ok_and(|m| m.is_dir()) { out.push(b); }
+        for (mount, dir) in &self.layers {
+            let sub = if rel == mount { Some("") } else {
+                rel.strip_prefix(mount.as_str()).and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(sub) = sub {
+                let d = join(dir, sub);
+                if std::fs::metadata(&d).is_ok_and(|m| m.is_dir()) { out.push(d); }
+            }
         }
-        if mount.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
-            return Err(bad());
-        }
-        if !std::fs::metadata(dir)?.is_dir() {
-            return Err(BuildError::Layer(format!("{mount}: {} is not a directory", dir.display())));
-        }
-        let (parent, name) = mount.rsplit_once('/').unwrap_or(("", mount));
-        let Some(&(parent_ino, true)) = self.paths.get(parent) else {
-            return Err(BuildError::Layer(format!("{mount}: parent «{parent}» is not a directory of the image")));
-        };
-        if self.paths.contains_key(mount) {
-            return Err(BuildError::Layer(format!("{mount}: already exists in the image")));
-        }
-        let child = self.alloc_inode();
-        self.put_dirent(parent_ino, name, child)?;
-        self.paths.insert(mount.to_string(), (child, true));
-        self.add_dir_tree(dir, child, mount)
+        out
     }
 
-    fn add_dir_tree(&mut self, dir: &Path, ino: u64, rel: &str) -> Result<(), BuildError> {
-        let md = std::fs::metadata(dir)?;
+    /// Write directory `rel` (inode `ino`) as the union of its sources.
+    /// `base` is the root of the base tree.
+    fn add_dir_tree(&mut self, base: &Path, ino: u64, rel: &str) -> Result<(), BuildError> {
+        let sources = self.sources(base, rel);
+        let first = sources.first().ok_or_else(|| BuildError::Layer(format!("{rel}: no source directory")))?;
+        let md = std::fs::metadata(first)?;
         let inode = InodeItem {
             file_type: FT_DIR,
             _pad: [0; 7],
@@ -183,32 +201,52 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             mtime: Self::mtime_of(&md).into(),
         };
         self.put(Key::inode(ino), inode.as_bytes());
+        self.dirs.insert(rel.to_string());
 
-        let mut entradas: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
-        entradas.sort_by_key(|e| e.file_name());
-        for entrada in entradas {
-            let nombre = entrada.file_name().into_string().map_err(|n| {
-                BuildError::NameTooLong(n.to_string_lossy().into_owned())
-            })?;
-            let tipo = entrada.file_type()?;
+        // Name -> (host path, file type); later sources override earlier ones.
+        let mut entradas: BTreeMap<String, (std::path::PathBuf, std::fs::FileType)> = BTreeMap::new();
+        for src in &sources {
+            for entrada in std::fs::read_dir(src)? {
+                let entrada = entrada?;
+                let nombre = entrada.file_name().into_string().map_err(|n| {
+                    BuildError::NameTooLong(n.to_string_lossy().into_owned())
+                })?;
+                entradas.insert(nombre, (entrada.path(), entrada.file_type()?));
+            }
+        }
+        // A layer mounted right below this directory is an entry too.
+        let below: Vec<String> = self.layers.iter()
+            .filter(|(m, _)| m.rsplit_once('/').map_or("", |(p, _)| p) == rel)
+            .map(|(m, _)| m.rsplit('/').next().unwrap_or(m).to_string())
+            .collect();
+        for nombre in below {
+            let mount = if rel.is_empty() { nombre.clone() } else { format!("{rel}/{nombre}") };
+            let dir = self.layers.iter().rev().find(|(m, _)| *m == mount).map(|(_, d)| d.clone());
+            if let Some(dir) = dir {
+                let ft = std::fs::metadata(&dir)?.file_type();
+                if entradas.get(&nombre).is_none_or(|(_, t)| !t.is_dir()) {
+                    entradas.insert(nombre, (dir, ft));
+                }
+            }
+        }
+        for (nombre, (path, tipo)) in entradas {
             if !tipo.is_dir() && !tipo.is_file() && !tipo.is_symlink() {
                 return Err(BuildError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,"unsupported special file")));
             }
             let child = self.alloc_inode();
             self.put_dirent(ino, &nombre, child)?;
             let ruta = if rel.is_empty() { nombre.clone() } else { format!("{rel}/{nombre}") };
-            self.paths.insert(ruta.clone(), (child, tipo.is_dir()));
             if tipo.is_dir() {
-                self.add_dir_tree(&entrada.path(), child, &ruta)?;
+                self.add_dir_tree(base, child, &ruta)?;
             } else if tipo.is_file() {
-                self.add_file(&entrada.path(), child)?;
+                self.add_file(&path, child)?;
             } else {
-                let target=std::fs::read_link(entrada.path())?;
+                let target=std::fs::read_link(&path)?;
                 let target=target.to_str().ok_or_else(||BuildError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,"non-UTF8 symlink")))?;
                 if target.is_empty() || target.len()>SYMLINK_MAX || target.as_bytes().contains(&0) {
                     return Err(BuildError::NameTooLong(target.into()));
                 }
-                let md=std::fs::symlink_metadata(entrada.path())?;
+                let md=std::fs::symlink_metadata(&path)?;
                 self.add_bytes(child,FT_SYMLINK,target.as_bytes(),Self::mtime_of(&md))?;
             }
         }
@@ -389,18 +427,51 @@ mod layer_tests {
     }
 
     #[test]
-    fn layer_rejects_collisions_and_bad_paths() {
+    fn layer_merges_with_the_base_and_wins_on_conflicts() {
         let base = tmp("base");
-        std::fs::create_dir_all(base.join("share/prueba")).unwrap();
+        std::fs::create_dir_all(base.join("share/cat/pkg/1.0.0")).unwrap();
+        std::fs::write(base.join("share/cat/pkg/1.0.0/paquete.txt"), b"publicado").unwrap();
+        std::fs::write(base.join("share/cat/indice.txt"), b"viejo").unwrap();
+        std::fs::write(base.join("share/cat/conflicto"), b"fichero").unwrap();
+        let capa = tmp("capa");
+        std::fs::create_dir_all(capa.join("pkg/1.0.1")).unwrap();
+        std::fs::write(capa.join("pkg/1.0.1/paquete.txt"), b"nuevo").unwrap();
+        std::fs::write(capa.join("indice.txt"), b"regenerado").unwrap();
+        std::fs::create_dir_all(capa.join("conflicto")).unwrap();
+        let before = std::fs::read(base.join("share/cat/indice.txt")).unwrap();
+        let mut dev = MemBlockDevice::new(256);
+        build_image_with_layers(&base, &[("share/cat", capa.as_path())], &mut dev).unwrap();
+        assert_eq!(std::fs::read(base.join("share/cat/indice.txt")).unwrap(), before);
+        let mut fs = Sosofs::mount(dev).unwrap();
+        let leer = |fs: &mut Sosofs<MemBlockDevice>, p: &str| {
+            let ino = fs.resolve(p).unwrap();
+            fs.read_file(ino).unwrap()
+        };
+        assert_eq!(leer(&mut fs, "/share/cat/pkg/1.0.0/paquete.txt"), b"publicado");
+        assert_eq!(leer(&mut fs, "/share/cat/pkg/1.0.1/paquete.txt"), b"nuevo");
+        assert_eq!(leer(&mut fs, "/share/cat/indice.txt"), b"regenerado");
+        let conflicto = fs.resolve("/share/cat/conflicto").unwrap();
+        assert_eq!(fs.stat_inode(conflicto).unwrap().file_type, FT_DIR);
+        let pkg = fs.resolve("/share/cat/pkg").unwrap();
+        let names: Vec<_> = fs.read_dir(pkg).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["1.0.0", "1.0.1"]);
+        for d in [base, capa] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn layer_rejects_bad_paths_and_missing_parents() {
+        let base = tmp("base");
+        std::fs::create_dir_all(base.join("share")).unwrap();
         std::fs::write(base.join("fichero"), b"x").unwrap();
         let capa = tmp("capa");
-        for mount in ["share/prueba", "/share/x", "share/", "", "share/../x", "falta/x", "fichero/x"] {
+        for mount in ["/share/x", "share/", "", "share/../x", "a//b", "falta/x", "fichero/x"] {
             let mut dev = MemBlockDevice::new(256);
             let r = build_image_with_layers(&base, &[(mount, capa.as_path())], &mut dev);
             assert!(matches!(r, Err(BuildError::Layer(_))), "{mount}: {r:?}");
         }
         let mut dev = MemBlockDevice::new(256);
-        let r = build_image_with_layers(&base, &[("share/a", capa.as_path()), ("share/a", capa.as_path())], &mut dev);
+        let no_dir = base.join("fichero");
+        let r = build_image_with_layers(&base, &[("share/x", no_dir.as_path())], &mut dev);
         assert!(matches!(r, Err(BuildError::Layer(_))));
         for d in [base, capa] { std::fs::remove_dir_all(d).unwrap(); }
     }
