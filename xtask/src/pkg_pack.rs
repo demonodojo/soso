@@ -25,6 +25,23 @@ pub const SOSO_WM_VERSION: &str = "0.1.3";
 pub const SALVI_VERSION: &str = "0.1.0";
 const SALVI_NOMBRE: &str = "salvi";
 
+/// Catálogo publicado: lo que está en git es lo que sirve raw.githubusercontent.
+pub fn catalogo_repo(root: &Path) -> PathBuf {
+    root.join("rootfs/share/paquetes")
+}
+
+/// Versiones generadas por el build que aún no están publicadas, más el
+/// índice combinado. `mkfs-soso` la superpone a `/share/paquetes` de la
+/// imagen; `cargo xtask pkg-publicar` la pasa al catálogo del repositorio.
+pub fn capa_catalogo(root: &Path) -> PathBuf {
+    root.join("target/capas/paquetes")
+}
+
+/// Paquetes que entran en el índice público.
+fn en_indice(n: &str) -> bool {
+    n == "soso-ed" || n == "soso-pkg" || n == "soso-update" || n == "soso-wm" || n == SALVI_NOMBRE
+}
+
 pub fn run(args: &[String]) {
     let Some(pkg) = args.first() else {
         eprintln!(
@@ -80,7 +97,7 @@ pub fn run(args: &[String]) {
             .find_map(|a| a.strip_prefix("--out=").map(PathBuf::from));
         let hecho = match out {
             Some(out) => materializar_bin_sistema(&root, pkg, version, &out).map(|()| out),
-            None => materializar_bin_sistema_catalogo(&root, pkg, version),
+            None => materializar_bin_sistema_catalogo(&root, &catalogo_repo(&root), pkg, version),
         };
         match hecho {
             Ok(out) => {
@@ -117,11 +134,11 @@ pub fn run(args: &[String]) {
     let hecho = match out {
         Some(out) => materializar_soso_web(&root, &out, false).map(|()| out),
         None => recoger_soso_web(&root).and_then(|files| {
-            materializar_en_catalogo(&root, SOSO_WEB_NOMBRE, SOSO_WEB_VERSION, |v| {
+            materializar_en_catalogo(&root, &catalogo_repo(&root), SOSO_WEB_NOMBRE, SOSO_WEB_VERSION, |v| {
                 empaquetar::empaquetar(SOSO_WEB_NOMBRE, v, Some(ABI_VERSION), files.clone())
                     .map_err(|e| format!("{e}"))
             })
-            .map(|(v, ..)| root.join("rootfs/share/paquetes").join(SOSO_WEB_NOMBRE).join(v))
+            .map(|(v, ..)| catalogo_repo(&root).join(SOSO_WEB_NOMBRE).join(v))
         }),
     };
     match hecho {
@@ -133,25 +150,27 @@ pub fn run(args: &[String]) {
     }
 }
 
-pub fn materializar_paquetes_sistema(root: &Path) -> Result<(), String> {
+/// Paquetes del sistema para la imagen: las versiones nuevas van a `salida`
+/// (la capa del build) y el índice combina el catálogo publicado con ellas.
+pub fn materializar_paquetes_sistema(root: &Path, salida: &Path) -> Result<(), String> {
     for (nombre, version) in [
         ("soso-ed", SOSO_ED_VERSION),
         ("soso-pkg", SOSO_PKG_VERSION),
         ("soso-update", SOSO_UPDATE_PACKAGE_VERSION),
         ("soso-wm", SOSO_WM_VERSION),
     ] {
-        materializar_bin_sistema_catalogo(root, nombre, version)?;
+        materializar_bin_sistema_catalogo(root, salida, nombre, version)?;
     }
-    generar_indice(root)
+    generar_indice_combinado(&[&catalogo_repo(root), salida], salida, en_indice)
 }
 
 /// Paquete del sistema en el catálogo, con la versión que le toque.
-fn materializar_bin_sistema_catalogo(root: &Path, nombre: &str, base: &str) -> Result<PathBuf, String> {
+fn materializar_bin_sistema_catalogo(root: &Path, salida: &Path, nombre: &str, base: &str) -> Result<PathBuf, String> {
     let data = leer_bin_sistema(root, nombre)?;
-    let (version, _, _, _) = materializar_en_catalogo(root, nombre, base, |v| {
+    let (version, _, _, _) = materializar_en_catalogo(root, salida, nombre, base, |v| {
         empaquetar_bin_sistema(nombre, v, &data)
     })?;
-    Ok(root.join("rootfs/share/paquetes").join(nombre).join(version))
+    Ok(salida.join(nombre).join(version))
 }
 
 // ---- versión de cada paquete ------------------------------------------------
@@ -242,16 +261,17 @@ fn restaurar_publicadas(root: &Path, revs: &[String], nombre: &str) -> Result<()
 /// - La última está publicada con otro contenido: la siguiente patch.
 fn version_destino(
     root: &Path,
+    salida: &Path,
     revs: &[String],
     nombre: &str,
     base: &str,
     hacer: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<(String, bool), String> {
-    let dir = root.join("rootfs/share/paquetes").join(nombre);
-    let ultima = fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
+    // La última versión entre el catálogo publicado y lo ya generado en `salida`.
+    let dir = catalogo_repo(root).join(nombre);
+    let ultima = [dir.clone(), salida.join(nombre)]
+        .iter()
+        .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
         .filter(|e| e.path().join("paquete.txt").is_file())
         .filter_map(|e| e.file_name().to_str().and_then(|v| semver(v).map(|t| (t, v.to_string()))))
         .max();
@@ -274,22 +294,27 @@ fn version_destino(
     Ok((nueva, true))
 }
 
-/// Materializa `nombre` en `rootfs/share/paquetes/<nombre>/<versión>` con la
+/// Materializa `nombre` en `<salida>/<nombre>/<versión>` con la
 /// versión de [`version_destino`]. Devuelve la versión, el manifiesto en texto,
 /// el pack y el manifiesto.
 fn materializar_en_catalogo(
     root: &Path,
+    salida: &Path,
     nombre: &str,
     base: &str,
     hacer: impl Fn(&str) -> Result<(String, Vec<u8>, soso_pkg_core::Manifest), String>,
 ) -> Result<(String, String, Vec<u8>, soso_pkg_core::Manifest), String> {
     let revs: Vec<String> = ultima_release(root).into_iter().chain(["HEAD".to_string()]).collect();
-    restaurar_publicadas(root, &revs, nombre)?;
+    // Sólo tiene sentido al escribir en el catálogo publicado: la capa del
+    // build nunca contiene versiones publicadas.
+    if salida == catalogo_repo(root) {
+        restaurar_publicadas(root, &revs, nombre)?;
+    }
     let (version, escribir) =
-        version_destino(root, &revs, nombre, base, &|v| hacer(v).map(|(t, _, _)| t))?;
+        version_destino(root, salida, &revs, nombre, base, &|v| hacer(v).map(|(t, _, _)| t))?;
     let (man_text, pack, man) = hacer(&version)?;
     if escribir {
-        let out = root.join("rootfs/share/paquetes").join(nombre).join(&version);
+        let out = salida.join(nombre).join(&version);
         escribir_paquete(&out, &man_text, &pack)?;
     }
     Ok((version, man_text, pack, man))
@@ -404,19 +429,41 @@ fn materializar_bin_sistema(root: &Path, nombre: &str, version: &str, out: &Path
 
 /// Índice HTTPS estático para servir este árbol con raw.githubusercontent.com.
 pub fn generar_indice(root: &Path) -> Result<(), String> {
-    generar_indice_en(&root.join("rootfs/share/paquetes"), |n| {
-        n == "soso-ed"
-            || n == "soso-pkg"
-            || n == "soso-update"
-            || n == "soso-wm"
-            || n == SALVI_NOMBRE
-    })
+    generar_indice_en(&catalogo_repo(root), en_indice)
 }
 
 /// `indice.txt` de un árbol `<nombre>/<versión>/paquete.{txt,pack}` con los
 /// paquetes que acepte `publicado`. Lo usa también el repositorio de Sal.
 pub fn generar_indice_en(base: &Path, publicado: impl Fn(&str) -> bool) -> Result<(), String> {
-    let mut filas = Vec::new();
+    generar_indice_combinado(&[base], base, publicado)
+}
+
+/// Índice de varios árboles superpuestos (los posteriores ganan para el mismo
+/// paquete y versión), escrito en `<destino>/indice.txt`.
+pub fn generar_indice_combinado(
+    bases: &[&Path],
+    destino: &Path,
+    publicado: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut filas = std::collections::BTreeMap::new();
+    for base in bases {
+        if base.is_dir() {
+            filas_indice(base, &publicado, &mut filas)?;
+        }
+    }
+    let mut indice = String::from("SOSOPKG indice v1\n");
+    for fila in filas.values() {
+        indice.push_str(fila);
+    }
+    fs::create_dir_all(destino).map_err(|e| e.to_string())?;
+    fs::write(destino.join("indice.txt"), indice).map_err(|e| e.to_string())
+}
+
+fn filas_indice(
+    base: &Path,
+    publicado: &impl Fn(&str) -> bool,
+    filas: &mut std::collections::BTreeMap<(String, String), String>,
+) -> Result<(), String> {
     for pkg in fs::read_dir(base).map_err(|e| e.to_string())? {
         let pkg = pkg.map_err(|e| e.to_string())?.path();
         if !pkg.is_dir() {
@@ -442,7 +489,8 @@ pub fn generar_indice_en(base: &Path, publicado: impl Fn(&str) -> bool) -> Resul
             let text = core::str::from_utf8(&txt).map_err(|e| e.to_string())?;
             let man = soso_pkg_core::Manifest::parse(text).map_err(|e| format!("{e}"))?;
             let version = man.version_raw;
-            filas.push(format!(
+            let clave = (man.nombre.clone(), version.clone());
+            filas.insert(clave, format!(
                 "p {} {} {} {} {} {}\n",
                 man.nombre,
                 version,
@@ -453,19 +501,14 @@ pub fn generar_indice_en(base: &Path, publicado: impl Fn(&str) -> bool) -> Resul
             ));
         }
     }
-    filas.sort();
-    let mut indice = String::from("SOSOPKG indice v1\n");
-    for fila in filas {
-        indice.push_str(&fila);
-    }
-    fs::write(base.join("indice.txt"), indice).map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Catálogo en `share/` + copia instalada bajo `rootfs/var/paquetes/` (imagen live).
-pub fn materializar_soso_web_en_rootfs(root: &Path) -> Result<(), String> {
+pub fn materializar_soso_web_en_rootfs(root: &Path, salida: &Path) -> Result<(), String> {
     let files = recoger_soso_web(root)?;
     let (_, man_text, pack, man) =
-        materializar_en_catalogo(root, SOSO_WEB_NOMBRE, SOSO_WEB_VERSION, |v| {
+        materializar_en_catalogo(root, salida, SOSO_WEB_NOMBRE, SOSO_WEB_VERSION, |v| {
             empaquetar::empaquetar(SOSO_WEB_NOMBRE, v, Some(ABI_VERSION), files.clone())
                 .map_err(|e| format!("{e}"))
         })?;
@@ -577,13 +620,44 @@ fn run_opencode_sal(args: &[String]) {
     }
 }
 
-pub fn materializar_opencode_sal_en_rootfs(root: &Path) -> Result<(), String> {
-    let cat = root
-        .join("rootfs/share/paquetes/opencode-sal")
-        .join(OPENCODE_SAL_VERSION);
+pub fn materializar_opencode_sal_en_rootfs(root: &Path, salida: &Path) -> Result<(), String> {
+    let cat = salida.join(OPENCODE_SAL_NOMBRE).join(OPENCODE_SAL_VERSION);
     // No instalar en rootfs/var: la fase QEMU «opencode-sal» debe ejercitar
     // `soso-pkg instalar` desde paquetes-prueba sin choque en /bin/opencode.
     materializar_opencode_sal(root, &cat, false)
+}
+
+/// Fixture `/share/paquetes-prueba/opencode-sal` en la capa `capa`: los
+/// ficheros sueltos del paquete (sin `paquete.pack`), que es lo
+/// que `soso-pkg` ensambla en QEMU. Sale del catálogo y no de `../opencode-sal`
+/// para que funcione también sin ese repositorio (CI).
+pub fn fixture_opencode_sal(root: &Path, catalogo: &Path, capa: &Path) -> Result<(), String> {
+    // El recién empaquetado en la capa del catálogo o, si no hubo
+    // `../opencode-sal`, el publicado.
+    let generado = catalogo.join(OPENCODE_SAL_NOMBRE).join(OPENCODE_SAL_VERSION);
+    let cat = if generado.join("paquete.txt").is_file() {
+        generado
+    } else {
+        catalogo_repo(root).join(OPENCODE_SAL_NOMBRE).join(OPENCODE_SAL_VERSION)
+    };
+    let dst = capa.join("opencode-sal");
+    fn copiar(src: &Path, dst: &Path, raiz: bool) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for e in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            let (p, q) = (e.path(), dst.join(e.file_name()));
+            if raiz && e.file_name() == "paquete.pack" {
+                continue;
+            }
+            if p.is_dir() {
+                copiar(&p, &q, false)?;
+            } else {
+                fs::copy(&p, &q).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+        }
+        Ok(())
+    }
+    copiar(&cat, &dst, true)
 }
 
 fn materializar_opencode_sal(
@@ -641,22 +715,6 @@ fn materializar_opencode_sal(
         }
         fs::write(&dest, &pack[start..end]).map_err(|e| e.to_string())?;
     }
-    let prueba = root.join("rootfs/share/paquetes-prueba/opencode-sal");
-    if prueba.exists() {
-        fs::remove_dir_all(&prueba).ok();
-    }
-    fs::create_dir_all(&prueba).map_err(|e| e.to_string())?;
-    fs::write(prueba.join("paquete.txt"), &man_text).map_err(|e| e.to_string())?;
-    // En QEMU, `soso-pkg` ensambla desde ficheros sueltos (como v1/v2 del demo).
-    for f in &man.files {
-        let start = f.offset as usize;
-        let end = start + f.size as usize;
-        let dest = prueba.join(&f.path);
-        if let Some(p) = dest.parent() {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        fs::write(&dest, &pack[start..end]).map_err(|e| e.to_string())?;
-    }
     if instalar_en_rootfs {
         escribir_instalado_opencode(root, &man_text, &pack, &man)?;
     }
@@ -707,4 +765,47 @@ fn actualizar_comandos_opencode(
         fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     fs::write(&comandos, idx.format().as_bytes()).map_err(|e| e.to_string())
+}
+
+/// `cargo xtask pkg-publicar`: pasa al catálogo del repositorio las versiones
+/// que el último build dejó en la capa y rehace su `indice.txt`. Es lo único
+/// que escribe en `rootfs/share/paquetes`; publicarlas es commitear el
+/// resultado. Una versión ya presente con otro contenido es un error: las
+/// versiones publicadas no cambian.
+pub fn publicar(root: &Path) -> Result<Vec<String>, String> {
+    let capa = capa_catalogo(root);
+    let repo = catalogo_repo(root);
+    let mut hechas = Vec::new();
+    let Ok(paquetes) = fs::read_dir(&capa) else {
+        return Err(format!("no hay {}; compila antes (cargo xtask build)", capa.display()));
+    };
+    let mut paquetes: Vec<_> = paquetes.flatten().filter(|e| e.path().is_dir()).collect();
+    paquetes.sort_by_key(|e| e.file_name());
+    for pkg in paquetes {
+        let nombre = pkg.file_name().to_string_lossy().into_owned();
+        let mut versiones: Vec<_> = fs::read_dir(pkg.path()).map_err(|e| e.to_string())?.flatten().collect();
+        versiones.sort_by_key(|e| e.file_name());
+        for ver in versiones {
+            let version = ver.file_name().to_string_lossy().into_owned();
+            let src = ver.path();
+            let Ok(man) = fs::read(src.join("paquete.txt")) else { continue };
+            let pack = fs::read(src.join("paquete.pack")).map_err(|e| format!("{}: {e}", src.display()))?;
+            let dst = repo.join(&nombre).join(&version);
+            match fs::read(dst.join("paquete.txt")) {
+                Ok(viejo) if viejo == man => continue,
+                Ok(_) => {
+                    return Err(format!(
+                        "{nombre} {version} ya está en {} con otro contenido; las versiones publicadas no cambian",
+                        repo.display()
+                    ))
+                }
+                Err(_) => {}
+            }
+            let man = String::from_utf8(man).map_err(|e| e.to_string())?;
+            escribir_paquete(&dst, &man, &pack)?;
+            hechas.push(format!("{nombre} {version}"));
+        }
+    }
+    generar_indice(root)?;
+    Ok(hechas)
 }

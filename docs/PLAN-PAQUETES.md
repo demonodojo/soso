@@ -110,12 +110,18 @@ soso-pkg borrar <nombre>
 - El gestor nuevo activa automáticamente en `/bin` los paquetes de sistema que
   instaló un gestor anterior bajo `/var/paquetes`.
 - `cargo xtask pkg-pack soso-ed|soso-pkg|soso-update|soso-wm` genera su
-  manifiesto y pack. La compilación genera los paquetes disponibles y actualiza
-  `indice.txt`.
+  manifiesto y pack directamente en el catálogo del repositorio.
+- **La compilación no escribe en el repositorio.** Las versiones nuevas y un
+  `indice.txt` combinado van a `target/capas/paquetes`, que `mkfs-soso --capa`
+  superpone a `/share/paquetes` de la imagen. Para publicarlas:
+  `cargo xtask pkg-publicar` las copia a `rootfs/share/paquetes`, rehace su
+  `indice.txt` y se commitea el resultado. Por eso los packs OTA de una
+  release llevan sólo el catálogo commiteado.
 - **La versión la decide el build, y una versión publicada no cambia nunca.**
   Publicada = está en la última release (`v*`) o en HEAD. Con el contenido igual
   al de la última versión publicada no se escribe nada; con otro contenido se crea
-  la siguiente patch; si la última aún no está publicada se regenera en su sitio.
+  la siguiente patch; si la última aún no está publicada se regenera (en la
+  capa).
   Si el árbol tiene una versión publicada distinta de git, el build la restaura.
   Las constantes de `xtask/src/pkg_pack.rs` son la versión **mínima**: subirlas
   a mano sirve para un minor o un major. Vale para `soso-ed`, `soso-pkg`,
