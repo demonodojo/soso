@@ -138,7 +138,8 @@ fn recuperar_interrumpido() -> Option<String> {
 }
 
 fn aplicar_kernel(size: u64, hash_hex: &str, version: &str) -> Result<(), String> {
-    if let Some(rec) = registro()? {
+    let registro_actual = registro()?;
+    if let Some(rec) = &registro_actual {
         if rec.version_minima.is_some() && (!rec.permite_version(version)
             || !rec.permite_version(&rec.version_anterior)
             || version != rec.version_nueva
@@ -163,6 +164,11 @@ fn aplicar_kernel(size: u64, hash_hex: &str, version: &str) -> Result<(), String
     let mut meta = KernelMeta::staged(version, size, hash_hex);
     meta.backup_size = backup_size;
     meta.backup_hash = backup_hash.clone();
+    if let Some(rec) = &registro_actual {
+        if rec.version_minima.is_some() {
+            meta.backup_version = rec.version_anterior.clone();
+        }
+    }
     // El hueco pasa de kernel nuevo a backup. No marcar Applying hasta que
     // la copia esté en disco: un corte a medias dejaría el slot ilegible y
     // `needs_recovery` intentaría restaurar basura.
@@ -201,10 +207,8 @@ fn revertir_kernel(version: &str) -> Result<(), String> {
 
 fn revertir_desde_meta(meta: &KernelMeta) -> Result<(), String> {
     if let Some(rec) = registro()? {
-        if rec.version_minima.is_some() {
-            // The legacy metadata identifies bytes, not the backup release.
-            // Until it carries an authenticated association, refuse rollback.
-            return Err("copia de kernel sin versión de origen acreditada; rescate manual necesario".into());
+        if !meta.backup_permitido(&rec) {
+            return Err("copia de kernel incompatible o sin versión de origen; rescate manual necesario".into());
         }
     }
     if meta.backup_size > 0 && meta.backup_hash.len() == 64 {
