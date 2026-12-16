@@ -126,6 +126,8 @@ pub struct Servicio {
     pub entorno_unset: Vec<String>,
     /// Desired replica count; not part of an individual container's configuration.
     pub replicas: Option<u32>,
+    /// Runtime instance index; templates and the historical first replica use 1.
+    pub replica: u32,
 }
 
 fn build(c: &Campo) -> Result<Build, String> {
@@ -388,6 +390,7 @@ fn servicio(
         volumenes_ro: Vec::new(),
         entorno_unset: Vec::new(),
         replicas: None,
+        replica: 1,
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
