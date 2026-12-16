@@ -145,6 +145,8 @@ mod tests {
         assert_eq!(s[2].contenedor, "demo-worker-3");
         assert_eq!(s[2].nombre, "worker");
         assert_eq!(s[2].replicas, None);
+        assert_eq!(s[2].replica, 3);
+        assert_eq!(s[0].replica, 1);
         assert!(materializar(&p, &[Escala::parse("worker=0").unwrap()]).unwrap().is_empty());
         assert_eq!(indice("demo-worker", "demo-worker"), Some(1));
         assert_eq!(indice("demo-worker", "demo-worker-2"), Some(2));
