@@ -1,6 +1,6 @@
 # SosoFS11 → SosoFS12 migration (experimental)
 
-The first supported workflow is an offline, non-destructive copy of a standalone filesystem image. Never run it against a mounted filesystem or a whole-disk GPT image. Do not boot or attach a v12 result as a writable volume: the normal kernel intentionally rejects it.
+The first supported workflow is an offline, non-destructive copy of a standalone filesystem image. Never run it against a mounted filesystem or a device node. Whole-disk regular image files require explicit GPT partition selection (see below). Do not boot or attach a v12 result as a writable volume: the normal kernel intentionally rejects it.
 
 Use a trusted destination directory and keep the original and a verified external backup. `cargo run -p sosofs --features std --example migrate -- --probe ORIGINAL` reports the two raw markers; `--check ORIGINAL` validates basic geometry; `--dry-run ORIGINAL --locked-policy` stages metadata in memory; `--copy ORIGINAL DEST --locked-policy` writes a new verified image without replacing existing files; `--verify ORIGINAL DEST` compares filesystem metadata and data extents. `--production-policy [--home NAME:UID:GID]...` can replace `--locked-policy` in `--dry-run`, `--copy` and `--in-place`. It makes everything root-owned, 0755 for directories and for files starting with ELF or `#!`, 0644 for other files, 0600 for host keys and the WiFi configuration, and gives each named home to its owner. See `docs/PLAN-SOSOFS-V12-ROG.md`. The locked demonstration policy deliberately does not preserve executability or establish a real user database.
 
@@ -14,7 +14,38 @@ Remaining activation gates: offline in-place migration with durable recovery or 
 
 ## Experimental in-place image migration
 
-Unix regular image files only. Create an independent, durable full copy of the exact offline target first. The tool rejects hardlinked/symlinked inputs, acquires advisory locks, compares the full backup against the target, and fences both legacy headers before writing free CoW blocks. It does not prevent non-cooperating programs from writing; stop them first. Keep the backup throughout. `--in-place TARGET BACKUP --locked-policy --offline` creates an experimental, nonbootable v12 image. `--recover TARGET BACKUP --offline` restores the legacy generation only if all formerly allocated blocks still match. Never use rollback after a future writable v12 mount. Raw partitions, mounted filesystems and whole-disk images are unsupported.
+Unix regular image files only. Create an independent, durable full copy of the exact offline target first. The tool rejects hardlinked/symlinked inputs, acquires advisory locks, compares the full backup against the target, and fences both legacy headers before writing free CoW blocks. It does not prevent non-cooperating programs from writing; stop them first. Keep the backup throughout. `--in-place TARGET BACKUP --locked-policy --offline` creates an experimental, nonbootable v12 image. `--recover TARGET BACKUP --offline` restores the legacy generation only if all formerly allocated blocks still match. Never use rollback after a future writable v12 mount. Raw partitions and mounted filesystems are unsupported. Whole-disk regular images are supported only with explicit partition selection.
+
+## Experimental GPT image partition migration
+
+Use only an offline, disposable regular whole-disk image, never a physical
+device. Stop every writer and retain a separate full-disk backup as well as an
+independent, exact-size standalone backup of the selected v11 partition.
+Partition numbers are one-based; the selected GPT entry must be an aligned
+Linux filesystem-data partition containing SosoFS. Both GPT headers and entry
+arrays must agree and pass CRC, geometry and overlap validation. No partition
+table or neighboring partition is changed.
+
+```sh
+cargo run -p sosofs --features std --example migrate -- --partition 3 --probe disk.img
+cargo run -p sosofs --features std --example migrate -- --partition 3 --dry-run disk.img --production-policy
+cargo run -p sosofs --features std --example migrate -- --partition 3 --in-place disk.img p3-v11.img --production-policy --offline
+cargo run -p sosofs --features std --example migrate -- --partition 3 --verify p3-v11.img disk.img
+cargo run -p sosofs --features std --example migrate -- --partition 3 --fsck-v12 disk.img
+```
+
+With `--partition N`, copy selects the source partition and produces a
+standalone image; verify selects the target partition and takes a standalone
+v11 source. In-place and recover select the target partition. Recover is for
+interrupted migration before writable use, never for rolling back a running
+v12 filesystem. Valid newer v12 generations are rejected; damaged headers
+are not proof that no writes occurred. After writable use restore a separately
+verified backup only under the explicit operator recovery procedure.
+
+The distribution test candidate is available via
+`cargo xtask test --v12-root`. It migrates disposable root images with the
+production policy and runs normal test shards with a candidate kernel; it
+does not enable v12 by default or certify physical-disk migration.
 
 ## CI gate
 
