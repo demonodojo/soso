@@ -21,7 +21,7 @@ void _start(void) {
     I dir=openat(-100,"/",0x10000,0);
     if (dir<0 || sc(81,dir,0,0)!=0 || openat(dir,"../outside",0,0)>=0) finish(4);
 #ifdef READ_ONLY
-    if (openat(dir,"inside",2,0)!=-30 || openat(dir,"linux-denied",0xc1,0600)!=-30
+    if (openat(dir,"inside",2,0)!=-30 || openat(dir,"linux-denied",0x4c1,0600)!=-30
         || sc(258,dir,(I)"linux-denied",0700)!=-30
         || sc(268,dir,(I)"inside",0777)!=-30
         || sc(263,dir,(I)"inside",0)!=-30
@@ -31,7 +31,7 @@ void _start(void) {
     if (sc(258,dir,(I)"linux-child",0700)!=0) finish(6);
     I child=openat(dir,"linux-child",0x10000,0);
     if (child<0 || sc(81,child,0,0)!=0) finish(7);
-    fd=openat(-100,"result",0xc1,0600);
+    fd=openat(child,"result",0x4c1,0600);
     if (fd<0 || sc(1,fd,(I)"linux!",6)!=6 || sc(74,fd,0,0)!=0
         || sc(3,fd,0,0)!=0) finish(8);
     if (sc5(264,dir,(I)"linux-child",dir,(I)"linux-moved",0)!=0
@@ -39,7 +39,8 @@ void _start(void) {
     fd=openat(child,"result",0,0);
     if (fd<0 || sc(0,fd,(I)buf,6)!=6 || sc(3,fd,0,0)!=0) finish(10);
     for (unsigned i=0;i<6;i++) if (buf[i]!="linux!"[i]) finish(11);
-    if (openat(-100,"result",0,0)<0 || openat(dir,"linux-child/result",0,0)>=0
+    fd=openat(-100,"result",2,0);
+    if (fd<0 || sc(3,fd,0,0)!=0 || openat(dir,"linux-child/result",0,0)>=0
         || sc(263,dir,(I)"linux-child",0x200)!=0 || sc(3,child,0,0)!=0) finish(12);
 #endif
     if (sc(3,dir,0,0)!=0) finish(13);
