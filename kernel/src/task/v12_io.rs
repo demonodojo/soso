@@ -369,6 +369,25 @@ fn open_locked(fs: &mut Volume, path: &str, owner: DescriptorOwner, credentials:
 }
 
 impl ReadLease {
+    #[cfg(feature = "drv-virtio-blk")]
+    fn relative_locked(&self, fs: &mut Volume, owner: DescriptorOwner, credentials: Credentials,
+        relative: &str) -> Result<alloc::string::String, i64> {
+        if owner != self.owner || owner.namespace != 0 { return Err(-abi::EACCES); }
+        if relative.is_empty() || relative.starts_with('/') || relative.len() > 4096 {
+            return Err(-abi::EINVAL);
+        }
+        let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
+        let identity = credentials.filesystem_identity();
+        let (anchor, _, _) = fs.descriptor(owner, self.id, identity)
+            .map_err(errno)?.metadata().map_err(errno)?;
+        let (current, _, _) = fs.authorized(identity, 0o077)
+            .path_metadata(base, true).map_err(errno)?;
+        if anchor != current { return Err(-abi::ENOENT); }
+        let path = alloc::format!("{}/{}", base.trim_end_matches('/'), relative);
+        if path.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
+        Ok(path)
+    }
+
     /// Open a relative path from a directory lease, with no path rebind:
     /// the saved canonical spelling must still resolve to the original
     /// directory inode. A renamed or removed anchor fails closed.
@@ -382,11 +401,7 @@ impl ReadLease {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
             let identity = credentials.filesystem_identity();
-            let (anchor, _, _) = fs.descriptor(owner, self.id, identity)
-                .map_err(errno)?.metadata().map_err(errno)?;
-            let (current, _, _) = fs.authorized(identity, 0o077).path_metadata(base, true).map_err(errno)?;
-            if anchor != current { return Err(-abi::ENOENT); }
-            let path = alloc::format!("{}/{}", base.trim_end_matches('/'), relative);
+            let path = self.relative_locked(&mut fs, owner, credentials, relative)?;
             let (_, st, _) = fs.authorized(identity, 0o077).path_metadata(&path, true).map_err(errno)?;
             let mode = if st.file_type == sosofs::layout::FT_DIR { FileAccess::Directory }
                 else if directory_only { return Err(-abi::ENOTDIR); }
@@ -479,6 +494,14 @@ pub(crate) fn mutate(op: PathMutation<'_>) -> Result<u64, i64> {
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
+        mutate_locked(&mut fs, credentials, op)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (op, credentials); Err(-abi::ENOSYS) }
+}
+
+#[cfg(feature = "drv-virtio-blk")]
+fn mutate_locked(fs: &mut Volume, credentials: Credentials, op: PathMutation<'_>) -> Result<u64, i64> {
         let mut view = fs.authorized(credentials.filesystem_identity(), 0o077);
         let now = crate::time::wall_secs();
         match op {
@@ -495,7 +518,45 @@ pub(crate) fn mutate(op: PathMutation<'_>) -> Result<u64, i64> {
                 .and_then(|mut file| file.truncate(len, now)),
         }.map_err(errno)?;
         Ok(0)
+}
+
+pub(crate) fn mutate_relative(lease: &ReadLease, relative: &str,
+    op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 || owner != lease.owner { return Err(-abi::EACCES); }
+    if !writes_allowed() { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let path = lease.relative_locked(&mut fs, owner, credentials, relative)?;
+        mutate_locked(&mut fs, credentials, op(&path))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (op, credentials); Err(-abi::ENOSYS) }
+    { let _ = (relative, op, credentials); Err(-abi::ENOSYS) }
+}
+
+/// Resolve both directory anchors and publish the rename under one lock.
+/// The input paths are volume-local absolute paths or relative to a lease.
+pub(crate) fn rename_relative(old: (&str, Option<&ReadLease>), new: (&str, Option<&ReadLease>))
+    -> Result<u64, i64> {
+    let (owner, credentials) = super::current_file_authority()?;
+    if owner.namespace != 0 { return Err(-abi::EACCES); }
+    if !writes_allowed() { return Err(-abi::EROFS); }
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let mut resolve = |(path, lease): (&str, Option<&ReadLease>)| {
+            match lease {
+                Some(lease) => lease.relative_locked(&mut fs, owner, credentials, path),
+                None => Ok(alloc::string::String::from(path)),
+            }
+        };
+        let old = resolve(old)?;
+        let new = resolve(new)?;
+        mutate_locked(&mut fs, credentials, PathMutation::Rename(&old, &new))
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (old, new, credentials); Err(-abi::ENOSYS) }
 }
