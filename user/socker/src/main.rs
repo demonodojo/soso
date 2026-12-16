@@ -1693,10 +1693,31 @@ fn estado_texto(s: u8) -> &'static str {
 
 fn logs(args: &[&str]) -> Result<u8, String> {
     let o = opciones(args)?;
-    let nombre = nombre_de(&o)?;
+    mostrar_logs(nombre_de(&o)?, o.seguir, None)
+}
+
+fn posicionar_log(fd: u64, lineas: usize) -> Result<i64, String> {
+    let fin = sys::seek(fd, 0, abi::SEEK_END);
+    if fin < 0 { return Err("no se pudo medir el log".into()); }
+    let inicio = core_::compose::inicio_log(fin, lineas, |pos, buf| {
+        if sys::seek(fd, pos, abi::SEEK_SET) != pos { return Err("seek del log"); }
+        let mut leidos = 0;
+        while leidos < buf.len() {
+            let n = sys::read(fd, &mut buf[leidos..]);
+            if n == -abi::EINTR { continue; }
+            if n <= 0 { return Err("lectura incompleta del log"); }
+            leidos += n as usize;
+        }
+        Ok(())
+    })?;
+    if sys::seek(fd, inicio, abi::SEEK_SET) != inicio { return Err("seek inicial del log".into()); }
+    Ok(fin - inicio)
+}
+
+fn mostrar_logs(nombre: &str, seguir: bool, tail: Option<usize>) -> Result<u8, String> {
     cargar(nombre)?;
     let rutas = [core_::fichero_log(nombre), format!("{}/stderr", core_::estado(nombre))];
-    if !o.seguir {
+    if !seguir && tail.is_none() {
         // Older containers may not have a stderr file.
         for ruta in &rutas {
             if let Some(d) = leer(ruta) {
@@ -1719,12 +1740,20 @@ fn logs(args: &[&str]) -> Result<u8, String> {
     }
     let resultado = (|| {
         let mut buf = [0u8; 4096];
-        let mut vivo = pid_vivo(nombre).is_some();
+        let mut restantes = [0i64; 2];
+        if let Some(n) = tail {
+            for (i, &fd) in fds.iter().enumerate() { restantes[i] = posicionar_log(fd, n)?; }
+        }
+        let mut vivo = seguir && pid_vivo(nombre).is_some();
         loop {
             let mut datos = false;
-            for &fd in &fds {
-                let n = sys::read(fd, &mut buf);
+            for (i, &fd) in fds.iter().enumerate() {
+                let limite = if seguir { buf.len() } else { restantes[i].min(buf.len() as i64) as usize };
+                if limite == 0 { continue; }
+                let n = sys::read(fd, &mut buf[..limite]);
+                if n == -abi::EINTR { datos = true; continue; }
                 if n > 0 {
+                    if !seguir { restantes[i] -= n; }
                     sys::write_all(1, &buf[..n as usize]).map_err(|_| "no se pudieron escribir los logs")?;
                     datos = true;
                 } else if n < 0 && n != -abi::EINTR {

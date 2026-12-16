@@ -5133,6 +5133,9 @@ socker compose -f ../scale.yml up --wait-timeout 0 || echo SCALE_WAIT_REJECT
 socker compose -f ../scale.yml ps worker
 socker compose -f ../scale.yml logs --index=2 --no-log-prefix worker && echo LOG_REPLICA_OK
 socker compose -f ../scale.yml logs --index 3 worker || echo LOG_MISSING_OK
+socker compose -f ../scale.yml logs --tail=0 --index 2 worker && echo LOG_TAIL_ZERO_OK
+socker compose -f ../scale.yml logs -n 1 worker && echo LOG_TAIL_OK
+socker compose -f ../scale.yml logs --tail -1 worker || echo LOG_TAIL_REJECT
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba identidad && echo SCALE_EXEC_OK
 socker compose -f ../scale.yml exec --index 2 worker socker-prueba resuelve-replicas worker scale12-worker scale12-worker-2
 socker-prueba resuelve worker || echo SCALE_DNS_HOST_REJECTED
@@ -5256,6 +5259,9 @@ exit
         "SCALE_WAIT_REJECT",
         "LOG_REPLICA_OK",
         "LOG_MISSING_OK",
+        "LOG_TAIL_ZERO_OK",
+        "LOG_TAIL_OK",
+        "LOG_TAIL_REJECT",
         "SCALE_EXEC_OK",
         "TARGETED_CREATE_OK",
         "TARGETED_UP_OK",

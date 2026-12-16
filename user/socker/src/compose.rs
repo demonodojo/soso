@@ -20,7 +20,7 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   top [servicio ...]     muestra procesos de las réplicas existentes
   port [--index N] [--protocol tcp|udp] servicio PUERTO muestra puerto publicado
   kill [-s SEÑAL] [servicio ...] envía una señal a los grupos seleccionados
-  logs [-f] [--index N] [--no-log-prefix] [servicio ...] muestra la salida de los servicios (follow: un servicio)
+  logs [-f] [--tail N|all] [--index N] [--no-log-prefix] [servicio ...] muestra la salida de los servicios (follow: un servicio)
   exec [--index N] servicio CMD ... ejecuta una orden en una réplica
   run [--rm] [--name NOMBRE] [--no-deps] servicio [CMD ...] ejecuta un contenedor temporal en primer plano
   stop [servicio ...]    detiene los servicios sin borrar contenedores
@@ -41,6 +41,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut plazo = None;
     let mut consulta_config = None;
     let mut follow = false;
+    let mut tail = None;
     let mut sin_prefijo = false;
     let mut missing = false;
     let mut escalas = Vec::new();
@@ -68,6 +69,16 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             "-f" | "--follow" if posicion.first() == Some(&"logs") => {
                 if follow { return Err("logs -f repetido".into()); }
                 follow = true;
+            }
+            a if posicion.first() == Some(&"logs") && (a == "-n" || a == "--tail" || a.starts_with("--tail=")) => {
+                if tail.is_some() { return Err("logs --tail repetido".into()); }
+                let v = a.strip_prefix("--tail=").or_else(|| it.next()).ok_or("falta --tail")?;
+                tail = Some(match v {
+                    "all" => None,
+                    _ if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) =>
+                        Some(v.parse::<usize>().map_err(|_| "--tail fuera de rango")?),
+                    _ => return Err("--tail requiere all o un entero no negativo".into()),
+                });
             }
             "--boot-sha256" if boot_hash.is_none() => {
                 boot_hash = Some(it.next().ok_or("falta hash de autorización")?);
@@ -308,7 +319,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], posicion[2], accion == "__arrancar")?,
         "config" => app.config_consulta(consulta_config),
         "pull" => app.descargar_ausentes()?,
-        "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some(), replica_exec, sin_prefijo)?,
+        "ps" | "logs" => app.mostrar(accion, objetivos, follow, consulta_config.is_some(), replica_exec, sin_prefijo, tail.flatten())?,
         "top" => app.top()?,
         // Never hold the mutation lock while a supervisor may need it to retry.
         "wait" => {
@@ -673,7 +684,7 @@ impl Aplicacion<'_> {
         Ok(())
     }
 
-    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool, quiet: bool, indice: Option<u32>, sin_prefijo: bool) -> Result<(), String> {
+    fn mostrar(&self, accion: &str, filtro: &[&str], follow: bool, quiet: bool, indice: Option<u32>, sin_prefijo: bool, tail: Option<usize>) -> Result<(), String> {
         let mut encontrado = false;
         if accion == "ps" && !quiet {
             println!("SERVICIO  CONTENEDOR  ESTADO");
@@ -696,8 +707,7 @@ impl Aplicacion<'_> {
             if accion == "logs" {
                 if existe {
                     if !sin_prefijo { println!("--- {} ---", s.nombre); }
-                    if follow { logs(&["-f", &s.contenedor])?; }
-                    else { logs(&[&s.contenedor])?; }
+                    mostrar_logs(&s.contenedor, follow, tail)?;
                 }
             } else {
                 let estado = if !existe {

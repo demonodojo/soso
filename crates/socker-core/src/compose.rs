@@ -933,9 +933,48 @@ fn parsear_impl(
     })
 }
 
+/// Locate the last N lines without loading the complete stream. Ignore a
+/// terminating newline only at the actual end, never at a block boundary.
+pub fn inicio_log<E>(fin: i64, mut lineas: usize, mut leer: impl FnMut(i64, &mut [u8]) -> Result<(), E>) -> Result<i64, E> {
+    if lineas == 0 { return Ok(fin); }
+    let mut bloque = [0u8; 4096];
+    let mut pos = fin;
+    while pos > 0 {
+        let n = pos.min(bloque.len() as i64) as usize;
+        pos -= n as i64;
+        leer(pos, &mut bloque[..n])?;
+        for i in (0..n).rev() {
+            if bloque[i] == b'\n' && pos + (i as i64) < fin - 1 {
+                lineas -= 1;
+                if lineas == 0 { return Ok(pos + i as i64 + 1); }
+            }
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cola_de_log_por_bloques() {
+        let cola = |datos: &[u8], n| inicio_log(datos.len() as i64, n, |pos, buf| {
+            let i = pos as usize;
+            buf.copy_from_slice(&datos[i..i + buf.len()]);
+            Ok::<(), ()>(())
+        }).unwrap();
+        assert_eq!(cola(b"", 2), 0);
+        assert_eq!(cola(b"a\nb", 0), 3);
+        assert_eq!(cola(b"a\nb", 1), 2);
+        assert_eq!(cola(b"a\nb\n", 1), 2);
+        assert_eq!(cola(b"a\n\n", 1), 2);
+        assert_eq!(cola(b"a\nb\n", 3), 0);
+        let mut largo = alloc::vec![b'x'; 4098];
+        largo[1] = b'\n';
+        assert_eq!(cola(&largo, 1), 2);
+        assert!(inicio_log(1, 1, |_, _| Err(())).is_err());
+    }
 
     #[test]
     fn env_file_orden_precedencia_y_aislamiento() {
