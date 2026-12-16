@@ -25,6 +25,7 @@ void _start(void) {
         || openat(dir,"inside",0x201,0)!=-30
         || openat(dir,"linux-denied",0x42,0600)!=-30
         || openat(dir,"inside",1,0)!=-30
+        || openat(dir,"inside",0x402,0)!=-30
         || sc(258,dir,(I)"linux-denied",0700)!=-30
         || sc(268,dir,(I)"inside",0777)!=-30
         || sc(263,dir,(I)"inside",0)!=-30
@@ -47,7 +48,13 @@ void _start(void) {
     fd=openat(dir,"linux-open",0x242,0600);
     if (fd<0 || sc(0,fd,(I)buf,6)!=0 || sc(1,fd,(I)"z",1)!=1
         || sc(8,fd,0,0)!=0 || sc(0,fd,(I)buf,6)!=1 || buf[0]!='z'
-        || sc(3,fd,0,0)!=0 || sc(263,dir,(I)"linux-open",0)!=0) finish(21);
+        || sc(3,fd,0,0)!=0) finish(21);
+    fd=openat(dir,"linux-open",0x402,0);
+    if (fd<0 || sc(8,fd,0,0)!=0 || sc(1,fd,(I)"!",1)!=1
+        || sc(8,fd,0,1)!=2 || sc(8,fd,0,0)!=0
+        || sc(0,fd,(I)buf,6)!=2 || buf[0]!='z' || buf[1]!='!'
+        || sc5(18,fd,(I)"X",1,0,0)>=0
+        || sc(3,fd,0,0)!=0 || sc(263,dir,(I)"linux-open",0)!=0) finish(22);
     if (sc(258,dir,(I)"linux-child",0700)!=0) finish(6);
     I child=openat(dir,"linux-child",0x10000,0);
     if (child<0 || sc(81,child,0,0)!=0) finish(7);
