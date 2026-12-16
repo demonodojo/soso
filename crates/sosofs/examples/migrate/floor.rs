@@ -1,11 +1,14 @@
-//! Read-only compatibility gate for installed GPT image migration.
+//! Compatibility gate and explicit offline floor publication for GPT images.
 //! The operator must independently certify the frontier kernel and shim.
-//! This module never writes the ESP or asserts that a release is certified.
+//! Only explicit publication writes the preallocated record; certification
+//! is external and cannot be inferred from its version number.
 use super::{gpt, Result};
 use espfat_core::{FatError, Sectores, Volumen, SECTOR};
 use soso_update_core::semver::meets_floor;
 use soso_update_core::txn::bootrec::{BootRecord, Decision, BOOTREC_SIZE};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::fs::File;
 
 struct Esp<'a, R> { disk: &'a mut R, base: u64, len: u64 }
 impl<R: Read + Seek> Sectores for Esp<'_, R> {
@@ -35,7 +38,7 @@ fn check_record(raw: &[u8], required: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_esp<R: Read + Seek>(disk: &mut R, bytes: u64, required: &str) -> Result<()> {
+fn read_record<R: Read + Seek>(disk: &mut R, bytes: u64) -> Result<(u64, Vec<u8>)> {
     let (base, len) = gpt::esp_bounds(disk, bytes)?;
     let mut volume = Volumen::abrir(Esp { disk, base, len }).map_err(|e| format!("ESP: {e:?}"))?;
     if u64::from(volume.params().total_sectors) > len / SECTOR as u64 {
@@ -43,10 +46,41 @@ pub(super) fn check_esp<R: Read + Seek>(disk: &mut R, bytes: u64, required: &str
     }
     let slot = volume.localizar(b"SOSOTXN ", b"BIN", BOOTREC_SIZE)
         .map_err(|e| format!("ESP SOSOTXN.BIN: {e:?}"))?;
+    let off = slot.data_lba.checked_mul(SECTOR as u64).ok_or("ESP slot offset overflow")?;
+    if off.checked_add(BOOTREC_SIZE as u64).is_none_or(|end| end > u64::from(volume.params().total_sectors) * SECTOR as u64) {
+        return Err("ESP record exceeds FAT volume".into());
+    }
     let mut raw = vec![0u8; BOOTREC_SIZE];
     volume.dispositivo().leer(slot.data_lba, &mut raw)
         .map_err(|e| format!("ESP record read: {e:?}"))?;
+    Ok((base.checked_add(off).ok_or("ESP record offset overflow")?, raw))
+}
+
+pub(super) fn check_esp<R: Read + Seek>(disk: &mut R, bytes: u64, required: &str) -> Result<()> {
+    let (_, raw) = read_record(disk, bytes)?;
     check_record(&raw, required)
+}
+
+/// The caller owns an exclusive regular-image lock and has checked the v11
+/// root release. Never initialize an empty ESP or rewrite FAT allocation.
+#[cfg(unix)]
+pub(super) fn publish_esp(disk: &mut File, bytes: u64, running: &str, required: &str) -> Result<()> {
+    let (base, raw) = read_record(disk, bytes)?;
+    let current = BootRecord::pick(&raw).map_err(|e| format!("invalid ESP boot record: {e:?}"))?;
+    let next = current.preparar_suelo(running, required).map_err(|e| format!("floor publication refused: {e:?}"))?;
+    if next != current {
+        let payload = next.format().map_err(|e| format!("invalid next record: {e:?}"))?;
+        let offset = next.ranura() * soso_update_core::record::SLOT_SIZE;
+        BootRecord::validar_publicacion(&raw, offset, &payload).map_err(|e| format!("unsafe publication: {e:?}"))?;
+        disk.seek(SeekFrom::Start(base.checked_add(offset as u64).ok_or("slot offset overflow")?))
+            .and_then(|_| disk.write_all(&payload)).map_err(|e| format!("ESP publication: {e}"))?;
+    }
+    disk.sync_all().map_err(|e| format!("ESP flush: {e}"))?;
+    let (_, after) = read_record(disk, bytes)?;
+    if BootRecord::pick(&after).ok().as_ref() != Some(&next) {
+        return Err("ESP readback did not confirm the requested floor".into());
+    }
+    check_record(&after, required)
 }
 
 #[cfg(test)]

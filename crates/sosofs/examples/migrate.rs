@@ -225,6 +225,39 @@ fn in_place_checked(target_path: &Path, backup_path: &Path, migrate: Option<Poli
     Ok(())
 }
 
+/// Explicit, experimental floor publication on an offline regular GPT image.
+#[cfg(unix)]
+fn publish_floor(path: &Path, running: &str, required: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !before.is_file() || before.nlink() != 1 || before.len() % BLOCK_SIZE as u64 != 0 {
+        return Err("only unaliased, block-aligned regular image files are supported".into());
+    }
+    let mut disk = OpenOptions::new().read(true).write(true).open(path).map_err(|e| e.to_string())?;
+    let actual = disk.metadata().map_err(|e| e.to_string())?;
+    if !actual.is_file() || actual.nlink() != 1
+        || (actual.dev(), actual.ino(), actual.len()) != (before.dev(), before.ino(), before.len())
+    {
+        return Err("image identity changed while opening".into());
+    }
+    disk.try_lock().map_err(|e| format!("image lock: {e:?}"))?;
+    let mut root = Image { file: disk.try_clone().map_err(|e| e.to_string())?,
+        offset: 0, blocks: actual.len() / BLOCK_SIZE as u64, writable: false };
+    root.select_partition(Some(2))?;
+    let mut fs = sosofs::Sosofs::mount(root).map_err(fs_error)?;
+    let ino = fs.resolve("/etc/soso-release").map_err(fs_error)?;
+    let release = fs.read_file(ino).map_err(fs_error)?;
+    let release = std::str::from_utf8(&release).map_err(|_| "invalid root release file")?;
+    let mut versions = release.lines().filter_map(|line| line.strip_prefix("version="));
+    if versions.next() != Some(running) || versions.next().is_some() {
+        return Err("root release does not match the operator's certified release".into());
+    }
+    drop(fs);
+    floor::publish_esp(&mut disk, actual.len(), running, required)?;
+    println!("floor {required} persisted and verified; frontier certification remains external");
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let (partition, args) = match args {
         [flag, number, rest @ ..] if flag == "--partition" => {
@@ -247,6 +280,11 @@ fn run(args: &[String]) -> Result<()> {
         }
     }
     match args {
+        #[cfg(unix)]
+        [cmd, target, running, required, certified, offline]
+            if cmd == "--publish-floor" && certified == "--frontier-certified"
+                && offline == "--offline" && partition == Some(2) =>
+            publish_floor(Path::new(target), running, required),
         [cmd, src] if cmd == "--probe" => {
             println!("{:?}", probe(&mut Image::open_selected(Path::new(src), partition)?).map_err(fs_error)?);
             Ok(())
@@ -284,7 +322,7 @@ fn run(args: &[String]) -> Result<()> {
                 &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
+        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {
