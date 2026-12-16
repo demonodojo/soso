@@ -4972,6 +4972,16 @@ socker compose -f ../compose.yaml -f ../override.yml up
 socker-prueba espera 1
 socker compose -f ../compose.yaml -f ../override.yml logs app
 socker compose -f ../compose.yaml -f ../override.yml down
+echo 'name: build12' > ../build-base.yml
+echo 'services:' >> ../build-base.yml
+echo '  app:' >> ../build-base.yml
+echo '    build: ./app' >> ../build-base.yml
+echo 'services:' > ../build-dev.yml
+echo '  app:' >> ../build-dev.yml
+echo '    build:' >> ../build-dev.yml
+echo '      dockerfile: Dockerfile.dev' >> ../build-dev.yml
+socker compose -f ../build-base.yml -f ../build-dev.yml config -q && echo BUILD_MAP_OK
+socker compose -f ../build-dev.yml -f ../build-base.yml config -q && echo BUILD_CONTEXT_OK
 echo 'name: env12' > ../env-compose.yml
 echo 'x-common: &common' >> ../env-compose.yml
 echo '  image: minima' >> ../env-compose.yml
@@ -5247,6 +5257,8 @@ exit
         "COMPOSE_EXPORTS_OK",
         "COMPOSE_TOKEN_PINNED",
         "COMPOSE_TOKEN_RELEASED",
+        "BUILD_MAP_OK",
+        "BUILD_CONTEXT_OK",
         "WAIT_SHORT_OK",
         "WAIT_LONG_OK",
         "WAIT_ABSENT_OK",

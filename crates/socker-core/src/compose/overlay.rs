@@ -189,6 +189,14 @@ fn fusionar(a: &mut Vec<(String, Nodo)>, b: Vec<(String, Nodo)>, ruta: &str) -> 
         let servicio = ruta.starts_with("/services/") && ruta.matches('/').count() == 2;
         let nuevo = if servicio && k == "environment" {
             ambiente(nuevo)?
+        } else if servicio && k == "build" {
+            match nuevo {
+                Nodo::Escalar(contexto) => Nodo::Mapa(alloc::vec![
+                    ("context".into(), Nodo::Escalar(contexto)),
+                ]),
+                n @ Nodo::Mapa(_) => n,
+                _ => return Err("build requiere contexto o mapa".into()),
+            }
         } else if servicio && k == "depends_on" {
             dependencias(nuevo)?
         } else if servicio && k == "env_file" {
@@ -331,6 +339,26 @@ mod tests {
         }
         let salud = larga.replace("service_completed_successfully", "service_healthy");
         assert!(parsear_archivos(&[base, &salud], "demo", None, "", "").is_err());
+    }
+
+    #[test]
+    fn build_corto_solo_reemplaza_el_contexto() {
+        let base = "services:\n  app:\n    build: ./app\n";
+        let receta = "services:\n  app:\n    build:\n      dockerfile: Dockerfile.dev\n";
+        let otro = "services:\n  app:\n    build: ./otro\n";
+        for (archivos, contexto) in [
+            ([base, receta], "./app"),
+            ([receta, otro], "./otro"),
+        ] {
+            let p = parsear_archivos(&archivos, "demo", None, "", "").unwrap();
+            let b = p.servicios[0].build.as_ref().unwrap();
+            assert_eq!(b.contexto, contexto);
+            assert_eq!(b.fichero, "Dockerfile.dev");
+        }
+        let escape = receta.replace("Dockerfile.dev", "../Dockerfile");
+        assert!(parsear_archivos(&[&escape, otro], "demo", None, "", "").is_err());
+        let opcion = receta.replace("dockerfile", "privileged");
+        assert!(parsear_archivos(&[base, &opcion], "demo", None, "", "").is_err());
     }
 
     #[test]
