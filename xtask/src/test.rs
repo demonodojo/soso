@@ -2752,7 +2752,9 @@ socker compose up -d
 socker-prueba espera 2
 echo ALPINE_COMPOSE_FIRST
 socker compose logs reader
-socker exec alpine-compose-writer /bin/sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
+socker compose logs writer
+socker compose ps writer
+socker compose exec writer /bin/busybox sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
 socker compose down
 socker compose up -d
 socker-prueba espera 2
@@ -4888,7 +4890,10 @@ socker compose -f ../profiles.yml logs base
 socker compose -f ../profiles.yml down
 socker compose -f ../profiles.yml up -d debug
 socker-prueba espera 1
-socker compose -f ../profiles.yml --profile debug logs debug
+socker compose -f ../profiles.yml logs debug
+socker compose -f ../profiles.yml stop debug
+socker compose -f ../profiles.yml rm debug
+socker compose -f ../profiles.yml ps debug
 socker compose -f ../profiles.yml --profile=debug down
 socker compose -f ../profiles.yml --profile '*' config
 echo COMPOSE_SERVICES_BEGIN
@@ -4930,6 +4935,7 @@ exit
         "env_file: archivo requerido inexistente: prod.env",
         "other -> profiles12-other",
         "base  profiles12-base  parado",
+        "debug  profiles12-debug  sin crear",
         "está conectado al contenedor «uno11»",
         "volumen «prueba11» borrado",
         "servidor: ya en marcha",
