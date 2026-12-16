@@ -273,6 +273,8 @@ impl ReadLease {
 }
 
 impl ReadLease {
+    pub(crate) fn readable(&self) -> bool { matches!(self.mode,FileAccess::Read|FileAccess::ReadWrite) }
+    pub(crate) fn writable(&self) -> bool { matches!(self.mode,FileAccess::Write|FileAccess::ReadWrite) }
     pub(crate) fn positioned(&self) -> bool { self.mode == FileAccess::ReadWrite }
     pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
 
@@ -525,6 +527,10 @@ fn external_path(inner: alloc::string::String) -> alloc::string::String {
 pub(crate) fn directory_path(path: PathRequest<'_>) -> Result<(u64, alloc::string::String), i64> {
     let (owner, credentials) = super::current_file_authority()?;
     if owner.namespace != 0 { return Err(-abi::EACCES); }
+    directory_path_as(path,credentials)
+}
+pub(crate) fn directory_path_as(path: PathRequest<'_>, credentials: Credentials)
+    -> Result<(u64,alloc::string::String),i64> {
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
