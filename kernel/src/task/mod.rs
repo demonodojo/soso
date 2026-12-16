@@ -2061,7 +2061,14 @@ pub fn spawn_console_io_cwd(
     } else {
         String::from(env)
     };
-    let v12_data = if v12_io::mounted() {
+    let v12_data = if v12_io::root_test() && !path.contains('/') {
+        if (parent == 0 && !root_bootstrap) || parent != current_pid()
+            || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
+            || !capas.is_empty() || !montajes.is_empty() {
+            return Err(-abi::EACCES);
+        }
+        Some(v12_io::load_executable_on_path(path, &env_block, credentials_padre.child(), v12_scope)?)
+    } else if v12_io::mounted() {
         // Relative explicit executable names are resolved against the
         // inherited directory inode under the same VFS lock as the read.
         let joined = if !path.starts_with('/') && v12_io::root_test() && (cwd_v12_padre.is_none() || nueva_raiz) {
