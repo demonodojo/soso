@@ -137,7 +137,18 @@ impl Aplicacion<'_> {
             .saturating_add(5000);
         let inicio = sys::uptime_ms();
         while ((sys::uptime_ms() - inicio) as u64) < plazo {
-            let Some(pid) = grupo_vivo(s)? else { break };
+            let Some(pid) = grupo_vivo(s)? else {
+                // Initial startup may race the seed's registration or a
+                // restart. Report its actual terminal state if available.
+                if let Some(salida) = leer_texto(s, "salida") {
+                    return Err(format!("la dependencia «{nombre}» terminó ({})", salida.trim()));
+                }
+                if vigilante(s).is_some() {
+                    sys::sleep_ms(50);
+                    continue;
+                }
+                break;
+            };
             match estado_salud(s, pid).as_str() {
                 "healthy" => return Ok(()),
                 "starting" => {
