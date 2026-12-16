@@ -49,6 +49,17 @@ void _start(void) {
         || sc(258,stale,(I)"must-not-exist",0700)>=0
         || sc(263,fd,(I)"dirfd-stale",0x200)!=0
         || sc(3,stale,0,0)!=0 || sc(3,fd,0,0)!=0) finish(10);
+    static const char file[]="/@v12/linux-created", payload[]="linux";
+    fd=sc5(257,-100,(I)file,0x4c1,0600,0);
+    if (fd<0 || sc(1,fd,(I)payload,5)!=5 || sc(74,fd,0,0)!=0
+        || sc(3,fd,0,0)!=0 || sc5(257,-100,(I)file,0x4c1,0600,0)!=-17) finish(11);
+    fd=sc(257,-100,(I)file,2);
+    char bytes[8];
+    if (fd<0 || sc5(18,fd,(I)"X",1,2,0)!=1
+        || sc5(17,fd,(I)bytes,5,0,0)!=5 || bytes[2]!='X'
+        || sc(8,fd,0,1)!=0 || sc(77,fd,8,0)!=0
+        || sc(0,fd,(I)bytes,8)!=8 || bytes[5] || bytes[6] || bytes[7]
+        || sc(3,fd,0,0)!=0 || sc(87,(I)file,0,0)!=0) finish(12);
     static const char ok[]="V12_LINUX_MUTATIONS_OK\n";
     sc(1,1,(I)ok,sizeof(ok)-1);
     finish(0);
