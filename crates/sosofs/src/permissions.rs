@@ -800,14 +800,14 @@ impl DescriptorTable {
         }
         self.insert(DescriptorEntry { mode, ..entry })
     }
-    /// Trusted fork-time delegation, never an arbitrary userspace target.
+    /// Trusted fork/exec incarnation delegation, never an arbitrary userspace target.
     /// No namespace crossing, identity changes or rights expansion.
     pub(crate) fn delegate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>,
         owner: DescriptorOwner, id: u64, identity: Identity<'_>,
         target: DescriptorOwner, target_identity: Identity<'_>) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
         if !Self::valid(target) || target.namespace != owner.namespace
-            || target.process == owner.process || target.epoch == owner.epoch
+            || target.epoch == owner.epoch
             || target_identity.uid != identity.uid || target_identity.gid != identity.gid
             || !permits(identity, fs.inode_permissions(entry.ino)?, entry.mode.required())
             || !permits(target_identity, fs.inode_permissions(entry.ino)?, entry.mode.required())
