@@ -2384,6 +2384,11 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
             let (_, st, _) = lease.metadata(owner, credentials)?;
+            if lease.directory() {
+                if whence != abi::SEEK_SET || off != 0 { return Err(-abi::EINVAL); }
+                *pos = 0;
+                return Ok(0);
+            }
             let base = match whence {
                 abi::SEEK_SET => 0,
                 abi::SEEK_CUR => i64::try_from(*pos).map_err(|_| -abi::EINVAL)?,
@@ -2476,6 +2481,27 @@ fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
 
 fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
     let mut dst = user_slice_mut(buf, len)?;
+    if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let n = with_fd(fd, |f| {
+            let Fd::V12Read { lease, pos } = f else { return Err(-abi::EBADF); };
+            let max = (dst.len() / abi::DIRENT_SIZE).min(64);
+            if max == 0 { return Err(-abi::EINVAL); }
+            let entries = lease.directory_page(owner, credentials, *pos, max)?;
+            let mut written = 0;
+            for (name, ino, file_type) in entries {
+                let mut d = abi::Dirent { ino, file_type, name_len: name.len() as u8, ..abi::Dirent::default() };
+                d.name[..name.len()].copy_from_slice(name.as_bytes());
+                let bytes = unsafe { core::slice::from_raw_parts((&d as *const abi::Dirent).cast::<u8>(), abi::DIRENT_SIZE) };
+                dst[written..written + abi::DIRENT_SIZE].copy_from_slice(bytes);
+                written += abi::DIRENT_SIZE;
+                *pos += 1;
+            }
+            Ok(written as u64)
+        })?;
+        dst.flush()?;
+        return Ok(n);
+    }
     let n = with_fd(fd, |f| {
         let Fd::Dir { entries, pos } = f else { return Err(-abi::ENOTDIR) };
         let mut escrito = 0usize;
@@ -4147,8 +4173,9 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64) -> Result<u64, i64> {
     // Do not translate away Linux flags on protected files. In particular
     // O_CLOEXEC, write modes and creation are not yet supported here.
     if super::v12_io::reserved(&name) {
-        if flags & !0x8000 != 0 { return Err(-abi::ENOSYS); }
-        return open_path_snapshot(&name, abi::O_RDONLY);
+        if flags & !(0x8000 | 0x10000) != 0 { return Err(-abi::ENOSYS); }
+        let flags = if flags & 0x10000 != 0 { super::v12_io::DIRECTORY_OPEN } else { abi::O_RDONLY };
+        return open_path_snapshot(&name, flags);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
@@ -6050,7 +6077,8 @@ fn linux_fstat(fd:u64,out:u64)->Result<u64,i64>{
             let (ino, st, perms) = lease.metadata(owner, credentials)?;
             let mut bytes = linux_stat_bytes(ino, st.size.get(), st.mtime.get(), st.file_type, st.nlink());
             bytes[..8].copy_from_slice(&12u64.to_le_bytes()); // separate volume identity
-            bytes[24..28].copy_from_slice(&(0o100000u32 | u32::from(perms.mode)).to_le_bytes());
+            let kind = if lease.directory() { 0o040000u32 } else { 0o100000u32 };
+            bytes[24..28].copy_from_slice(&(kind | u32::from(perms.mode)).to_le_bytes());
             bytes[28..32].copy_from_slice(&perms.uid.to_le_bytes());
             bytes[32..36].copy_from_slice(&perms.gid.to_le_bytes());
             Ok(bytes)
@@ -6527,6 +6555,25 @@ fn linux_dirent(dst:&mut [u8],ino:u64,next:u64,kind:u8,name:&[u8])->Option<usize
 }
 fn linux_getdents64(fd:u64,buf:u64,len:u64)->Result<u64,i64>{
     let mut dst=user_slice_mut(buf,len.min(MAX_SYSCALL_BUF))?;
+    if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
+        let (owner, credentials) = super::current_file_authority()?;
+        let n = with_fd(fd, |f| {
+            let Fd::V12Read { lease, pos } = f else { return Err(-abi::EBADF); };
+            let entries = lease.directory_page(owner, credentials, *pos, 64)?;
+            let mut written = 0usize;
+            for (name, ino, kind) in entries {
+                let ty = match kind { abi::FT_DIR => 4, 3 => 10, _ => 8 };
+                let Some(n) = linux_dirent(&mut dst.as_mut_slice()[written..], ino, *pos as u64 + 1, ty, name.as_bytes()) else {
+                    if written == 0 { return Err(-abi::EINVAL); } break;
+                };
+                *pos += 1;
+                written += n;
+            }
+            Ok(written as u64)
+        })?;
+        dst.flush()?;
+        return Ok(n);
+    }
     let n=with_fd(fd,|f|{
         let mut written=0usize;
         match f{
