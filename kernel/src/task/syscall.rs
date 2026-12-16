@@ -2909,6 +2909,22 @@ fn sys_spawn_io(
                 let (host, cont) = (puerto(h)?, puerto(c)?);
                 if publicados_udp.iter().any(|&(hh, cc)| hh == host || cc == cont) { return Err(-abi::EINVAL); }
                 publicados_udp.push((host, cont));
+            } else if let Some((file, spec)) = t.strip_prefix("bind_ro=").map(|s| (false, s))
+                .or_else(|| t.strip_prefix("file_ro=").map(|s| (true, s))) {
+                if super::v12_io::root_test() || !super::with_current(|p| p.credentials.uid() == 0) {
+                    return Err(-abi::EPERM);
+                }
+                let (dest, source) = spec.split_once('|').ok_or(-abi::EINVAL)?;
+                if t != linea || !dest.starts_with('/') || dest.len() > 256
+                    || dest.contains(['\0','\r','\t',':']) || dest == "/models" || dest.starts_with("/models/")
+                    || dest[1..].split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12"))
+                    || montajes.iter().any(|m| m.destino == dest || m.destino.starts_with(&format!("{dest}/"))
+                        || dest.starts_with(&format!("{}/", m.destino))) {
+                    return Err(-abi::EINVAL);
+                }
+                let pin = with_vfs(|| crate::vfs::pin_export(source, file))?;
+                montajes.push(super::path::Montaje { destino: dest.into(), origen: source.into(),
+                    solo_lectura: true, _export: Some(pin) });
             } else if let Some((solo_lectura, v)) = t.strip_prefix("vol=")
                 .map(|v| (false, v)).or_else(|| t.strip_prefix("vol_ro=").map(|v| (true, v))) {
                 let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
@@ -2936,7 +2952,7 @@ fn sys_spawn_io(
                 let ino = with_vfs(|| crate::vfs::resolve(origen))?;
                 if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
                 montajes.push(super::path::Montaje {
-                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura,
+                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura, _export: None,
                 });
             } else {
                 caps.push(t.to_string());

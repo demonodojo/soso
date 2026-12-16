@@ -149,28 +149,58 @@ fn som_errno(e: SomFsError) -> SosoFsError {
     }
 }
 
-/// Snapshot the existing directory selected for an explicitly exported bind
-/// source. Resolve each component from its parent under one filesystem lock;
-/// no symlink or special VFS router is followed. This is NOT a persistent
-/// authorization: bind mounts must later use the admitted inode with an
-/// atomic lookup/mutation API, never re-resolve the original host string.
-#[allow(dead_code)]
-pub(crate) fn bind_source_snapshot(path: &str) -> Result<u64, SosoFsError> {
-    let relative = path.strip_prefix("/var/socker-bind/")
-        .filter(|s| !s.is_empty()).ok_or(SosoFsError::NotFound)?;
-    if path.len() > 256 || path.contains(['\n', '\r', '\0', '\t', '|', ':'])
-        || relative.split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12")) {
+// Legacy SosoFS has no per-user DAC. Only an authorized host administrator
+// may admit explicit exports. Hold every ancestor identity until the last
+// cloned mount is dropped. Mutation always takes FS before EXPORTS.
+static EXPORTS: spin::Mutex<alloc::collections::BTreeMap<u64, usize>> =
+    spin::Mutex::new(alloc::collections::BTreeMap::new());
+
+#[derive(Debug)]
+pub(crate) struct Export(Vec<u64>);
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        let mut active = EXPORTS.lock();
+        for ino in &self.0 {
+            if let Some(n) = active.get_mut(ino) {
+                *n -= 1;
+                if *n == 0 { active.remove(ino); }
+            }
+        }
+    }
+}
+
+fn replaceable(fs: &mut crate::fs::Fs, dir: u64, name: &str) -> Result<(), SosoFsError> {
+    if EXPORTS.lock().is_empty() { return Ok(()); }
+    match fs.lookup(dir, name) {
+        Ok(ino) if EXPORTS.lock().contains_key(&ino) => Err(SosoFsError::Io),
+        Ok(_) | Err(SosoFsError::NotFound) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn pin_export(path: &str, file: bool) -> Result<alloc::sync::Arc<Export>, SosoFsError> {
+    let root = if file { "/var/socker-projects/" } else { "/var/socker-bind/" };
+    if !path.starts_with(root) || path.len() > 256 || path.trim() != path
+        || path.contains(['\n', '\r', '\0', '\t', '|', ':'])
+        || path[1..].split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12")) {
         return Err(SosoFsError::NotFound);
     }
     let mut fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
     let mut ino = sosofs::layout::ROOT_INODE;
-    for name in path[1..].split('/') {
+    let mut chain = Vec::new();
+    let mut parts = path[1..].split('/').peekable();
+    while let Some(name) = parts.next() {
         ino = fs.lookup(ino, name)?;
-        if fs.stat_inode(ino)?.file_type != FT_DIR {
-            return Err(SosoFsError::NotADir);
-        }
+        let st = fs.stat_inode(ino)?;
+        if file && parts.peek().is_none() {
+            if st.file_type != FT_FILE || st.nlink() != 1 { return Err(SosoFsError::NotAFile); }
+        } else if st.file_type != FT_DIR { return Err(SosoFsError::NotADir); }
+        chain.push(ino);
     }
-    Ok(ino)
+    let mut active = EXPORTS.lock();
+    for &id in &chain { *active.entry(id).or_insert(0) += 1; }
+    Ok(alloc::sync::Arc::new(Export(chain)))
 }
 
 pub fn resolve(path: &str) -> Result<u64, SosoFsError> {
@@ -489,6 +519,7 @@ pub fn create_file(dir: u64, name: &str, data: &[u8], mtime: u64) -> Result<u64,
     }
     let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
     let mut fs = fs.lock();
+    replaceable(&mut fs, dir, name)?;
     conservar_si_en_uso(&mut fs, dir, name);
     fs.create_file(dir, name, data, mtime)
 }
@@ -538,6 +569,7 @@ pub fn unlink(dir: u64, name: &str) -> Result<(), SosoFsError> {
     }
     let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
     let mut fs = fs.lock();
+    replaceable(&mut fs, dir, name)?;
     conservar_si_en_uso(&mut fs, dir, name);
     fs.unlink(dir, name)
 }
@@ -565,6 +597,8 @@ pub fn rename(
     }
     let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
     let mut fs = fs.lock();
+    replaceable(&mut fs, old_dir, old_name)?;
+    replaceable(&mut fs, new_dir, new_name)?;
     conservar_si_en_uso(&mut fs, new_dir, new_name);
     fs.rename(old_dir, old_name, new_dir, new_name, mtime)
 }
@@ -645,7 +679,9 @@ pub fn link(ino:u64,dir:u64,name:&str)->Result<(),SosoFsError>{
     #[cfg(feature="drv-usb")]
     if crate::drivers::usbfs::es(ino)||crate::drivers::usbfs::es(dir){return Err(SosoFsError::NotAFile)}
     if is_sosomfs(ino)||is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
-    crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock().link(ino,dir,name)
+    let mut fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
+    if EXPORTS.lock().contains_key(&ino) { return Err(SosoFsError::Io); }
+    fs.link(ino,dir,name)
 }
 /// Publish shared inode content without replacing one of its directory entries.
 pub fn publish_file(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<(),SosoFsError>{
@@ -665,6 +701,7 @@ pub fn publish_file(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<(),S
     // Preserve the existing executable snapshot behavior for a live ELF,
     // but only if the name still denotes the admitted inode.
     if fs.lookup(dir, name)? != ino { return Err(SosoFsError::NotFound); }
+    replaceable(&mut fs,dir,name)?;
     conservar_si_en_uso(&mut fs,dir,name);
     fs.create_file(dir,name,data,mtime).map(|_|())
 }
