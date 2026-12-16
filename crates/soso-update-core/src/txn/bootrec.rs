@@ -237,6 +237,26 @@ impl BootRecord {
         Ok(())
     }
 
+    /// Prepare a floor publication on an already accredited release.
+    /// No pending transaction may be changed by this operation.
+    /// The caller must independently verify the running kernel/shim and
+    /// authorize the frontier release; this function does not certify them.
+    pub fn preparar_suelo(&self, running: &str, floor: &str) -> Result<Self, BootRecError> {
+        if !matches!(self.decision, Decision::Idle | Decision::Confirmado | Decision::Revertido)
+            || running != self.version_efectiva()
+            || !crate::semver::meets_floor(running, floor)
+        {
+            return Err(BootRecError::SueloInvalido);
+        }
+        let mut next = self.clone();
+        next.elevar_suelo(floor)?;
+        if next.version_minima != self.version_minima {
+            next.seq = self.seq.checked_add(1)
+                .ok_or(RecordError::Desbordado)?;
+        }
+        Ok(next)
+    }
+
     /// Versión que debe anunciar `/etc/soso-release` según esta decisión.
     /// La reconciliación es en este sentido: el fichero no decide nada.
     pub fn version_efectiva(&self) -> &str {
