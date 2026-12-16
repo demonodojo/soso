@@ -22,6 +22,9 @@ void _start(void) {
     if (dir<0 || sc(81,dir,0,0)!=0 || openat(dir,"../outside",0,0)>=0) finish(4);
 #ifdef READ_ONLY
     if (openat(dir,"inside",2,0)!=-30 || openat(dir,"linux-denied",0x4c1,0600)!=-30
+        || openat(dir,"inside",0x201,0)!=-30
+        || openat(dir,"linux-denied",0x42,0600)!=-30
+        || openat(dir,"inside",1,0)!=-30
         || sc(258,dir,(I)"linux-denied",0700)!=-30
         || sc(268,dir,(I)"inside",0777)!=-30
         || sc(263,dir,(I)"inside",0)!=-30
@@ -30,6 +33,21 @@ void _start(void) {
         || sc(266,(I)"inside",dir,(I)"linux-denied")!=-30
         || sc(76,(I)"/inside",0,0)!=-30) finish(5);
 #else
+    // Exercise normal POSIX opens through the pinned directory, without
+    // granting the write-only descriptor read rights or dropping the tail.
+    fd=openat(dir,"linux-open",0x41,0600);
+    if (fd<0 || sc(1,fd,(I)"abcdef",6)!=6 || sc(3,fd,0,0)!=0) finish(16);
+    fd=openat(dir,"linux-open",0x41,0600);
+    if (fd<0 || sc(0,fd,(I)buf,6)>=0 || sc(1,fd,(I)"XY",2)!=2
+        || sc(8,fd,0,1)!=2 || sc(3,fd,0,0)!=0) finish(17);
+    fd=openat(dir,"linux-open",0,0);
+    if (fd<0 || sc(0,fd,(I)buf,6)!=6 || sc(3,fd,0,0)!=0) finish(18);
+    for (unsigned i=0;i<6;i++) if (buf[i]!="XYcdef"[i]) finish(19);
+    if (openat(dir,"linux-open",0x2c1,0600)!=-17) finish(20);
+    fd=openat(dir,"linux-open",0x242,0600);
+    if (fd<0 || sc(0,fd,(I)buf,6)!=0 || sc(1,fd,(I)"z",1)!=1
+        || sc(8,fd,0,0)!=0 || sc(0,fd,(I)buf,6)!=1 || buf[0]!='z'
+        || sc(3,fd,0,0)!=0 || sc(263,dir,(I)"linux-open",0)!=0) finish(21);
     if (sc(258,dir,(I)"linux-child",0700)!=0) finish(6);
     I child=openat(dir,"linux-child",0x10000,0);
     if (child<0 || sc(81,child,0,0)!=0) finish(7);
