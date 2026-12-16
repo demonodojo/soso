@@ -774,6 +774,14 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
     }
+    /// Internal foundation for a confined mount view. No descriptor or
+    /// namespace ID is accepted from userspace. The caller selects the
+    /// host root and identities from its trusted mount configuration.
+    pub fn confined_read_only<'a, 'id>(&'a mut self,
+        setup: crate::permissions::Identity<'_>, identity: crate::permissions::Identity<'id>, host_root: &str)
+        -> core::result::Result<crate::permissions::AuthorizedV12<'a, 'id, D>, crate::permissions::AuthorizationError> {
+        crate::permissions::AuthorizedV12::confined_read_only(&mut self.0, setup, identity, host_root)
+    }
     pub fn open_descriptor(&mut self, owner: crate::permissions::DescriptorOwner,
         identity: crate::permissions::Identity<'_>, path: &str, mode: crate::permissions::FileAccess)
         -> core::result::Result<u64, crate::permissions::AuthorizationError> {
