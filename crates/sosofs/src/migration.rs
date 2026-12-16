@@ -13,7 +13,7 @@ pub struct MigrationPlan {
 }
 
 /// Prevent even accidental writes while inspecting an installed filesystem.
-struct ReadOnly<'a, D>(&'a mut D);
+pub(crate) struct ReadOnly<'a, D>(pub(crate) &'a mut D);
 impl<D: BlockDevice> BlockDevice for ReadOnly<'_, D> {
     fn block_count(&self) -> u64 { self.0.block_count() }
     fn read_block(&mut self, b: u64, buf: &mut Block) -> Result<(), BlockError> {
