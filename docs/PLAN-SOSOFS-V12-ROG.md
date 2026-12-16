@@ -124,6 +124,23 @@ Lo que tiene que hacer y cómo se acepta:
     se conserva el API acotado anterior para compatibilidad. Quedan
     pendientes la validación en CI de volúmenes grandes, los límites del
     bitmap y las pruebas de memoria/tiempo en hardware real.
+  - Navegación v12: chdir devuelve la ruta canónica tras comprobar SEARCH
+    en cada componente, incluidas las transiciones por enlaces y puntos.
+    Se enrutan rutas relativas de ambos ABI desde un cwd v12; nunca se
+    vuelve al VFS legacy al escapar del volumen. El cwd sigue siendo una
+    ruta revalidada, no un inodo POSIX retenido tras rename. Linux openat
+    de sólo lectura admite dirfd v12 autenticado; comprueba el inodo
+    original y la ruta bajo el mismo bloqueo, y falla si cambia el ancla.
+    Pendientes mutaciones relativas a dirfd, fchdir, cwd por identidad
+    estable y namespaces. Pruebas host y QEMU añadidas.
+  - Raíz escribible experimental: feature independiente
+    `v12-test-root-write`, sólo VirtIO, sin registrar FS legacy y con
+    init de pruebas sin capacidades. La prueba QEMU usa una copia
+    desechable y verifica creación, rename, rutas relativas, truncate
+    con ceros, fsync, permisos, denegación de disco crudo y remontaje.
+    No se habilita NVMe (flush de RootDev todavía vacío), live ni la
+    distribución/raíz de producción. Pendiente resultado CI y validación
+    de fallos de energía reales.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
