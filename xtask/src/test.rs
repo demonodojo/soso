@@ -4815,7 +4815,7 @@ echo '  app:' >> ../env-compose.yml
 echo '    <<: *common' >> ../env-compose.yml
 echo '    environment:' >> ../env-compose.yml
 echo '      MODE: COMPOSE_ENV_OK' >> ../env-compose.yml
-echo '    command: [sosh, -c, "echo $MODE; echo $OTHER"]' >> ../env-compose.yml
+echo '    command: [sosh, -c, "echo $$MODE; echo $$OTHER"]' >> ../env-compose.yml
 echo 'MODE=base' > ../base.env
 echo 'OTHER=base' >> ../base.env
 echo 'MODE=prod' > ../prod.env
