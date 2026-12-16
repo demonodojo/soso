@@ -1460,6 +1460,79 @@ mod tests {
     }
 
     #[test]
+    fn v12_general_mutations_survive_every_host_write_and_flush_cut() {
+        use crate::permissions::{Identity, FileAccess, AuthorizationError};
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[200] };
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/file", b"before", 0, 0o644, false).unwrap();
+            view.create("/empty", b"", 0, 0o755, true).unwrap();
+        }
+        let generation = editor.fs().generation();
+        let before = editor.into_device();
+        for op in 0..10 {
+            let attempt = |disk: CrashDisk| {
+                let mut editor = OfflineV12::open(disk, 128).unwrap();
+                let result: core::result::Result<(), AuthorizationError> = (|| {
+                    let mut view = editor.authorized(user, 0o022);
+                    match op {
+                        0 => view.create("/new", b"data", 1, 0o644, false),
+                        1 => view.unlink_file("/file"),
+                        2 => view.create("/newdir", b"", 1, 0o755, true),
+                        3 => view.remove_directory("/empty"),
+                        4 => view.symlink("/sym", "/file", 1),
+                        5 => view.link_file("/file", "/hard"),
+                        6 => view.chmod("/file", 0o600),
+                        7 => view.change_group("/file", 200),
+                        8 => view.open_file("/file", FileAccess::ReadWrite)?.write_at(1, b"XYZ", 1).map(|_| ()),
+                        _ => view.open_file("/file", FileAccess::ReadWrite)?.truncate(5000, 1),
+                    }
+                })();
+                (result, editor.into_device())
+            };
+            let make = |cut, torn| CrashDisk { durable: before.clone(),
+                pending: alloc::collections::BTreeMap::new(), ops: 0, cut, torn };
+            let (ok, complete) = attempt(make(usize::MAX, false));
+            ok.unwrap();
+            let final_report = check_v12(complete.durable.clone(), 1024).unwrap();
+            assert_eq!(final_report.generation, generation + 1);
+            for torn in [false, true] {
+                for cut in 0..complete.ops {
+                    let (result, disk) = attempt(make(cut, torn));
+                    assert!(result.is_err(), "op {op}, cut {cut}");
+                    let report = check_v12(disk.durable.clone(), 1024).unwrap();
+                    assert!(report.generation == generation || report == final_report, "op {op}, cut {cut}");
+                    let mut recovered = OfflineV12::open(disk.durable, 128).unwrap();
+                    let committed = report.generation == generation + 1;
+                    let mut view = recovered.authorized(user, 0o022);
+                    match op {
+                        0 => assert_eq!(view.read("/new").ok(), committed.then(|| b"data".to_vec())),
+                        1 => assert_eq!(view.read("/file").is_err(), committed),
+                        2 => assert_eq!(view.list("/newdir").is_ok(), committed),
+                        3 => assert_eq!(view.list("/empty").is_err(), committed),
+                        4 => assert_eq!(view.readlink("/sym").ok(), committed.then(|| alloc::string::String::from("/file"))),
+                        5 => assert_eq!(view.read("/hard").ok(), committed.then(|| b"before".to_vec())),
+                        6 => assert_eq!(view.path_metadata("/file", true).unwrap().2.mode, if committed { 0o600 } else { 0o644 }),
+                        7 => assert_eq!(view.path_metadata("/file", true).unwrap().2.gid, if committed { 200 } else { 100 }),
+                        8 => assert_eq!(view.read("/file").unwrap(), if committed { b"bXYZre" } else { b"before" }),
+                        _ => {
+                            let data = view.read("/file").unwrap();
+                            assert_eq!(&data[..6], b"before");
+                            assert_eq!(data.len(), if committed { 5000 } else { 6 });
+                            assert!(data[6..].iter().all(|&b| b == 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v12_rename_replacement_survives_each_write_and_flush_cut() {
         use crate::permissions::Identity;
         let mut src = image();
