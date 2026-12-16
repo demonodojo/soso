@@ -278,6 +278,69 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn gpt_partition_migration_preserves_other_partitions_and_both_tables() {
+        let dir = std::env::temp_dir().join(format!("sosofs-gpt-cli-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let target = dir.join("disk.img");
+        let backup = dir.join("p3-v11.img");
+        let copy = dir.join("p3-copy-v12.img");
+        let mut dev = FileBlockDevice::create(&backup, 128).unwrap();
+        build_image(&tree, &mut dev).unwrap();
+        let mut fs = Sosofs::mount(dev).unwrap();
+        fs.create_file(ROOT_INODE, "hello", b"legacy contents", 0).unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        let original = std::fs::read(&backup).unwrap();
+        let mut disk = gpt::fixture(false);
+        let offset = 64 * 512;
+        let end = offset + original.len();
+        disk[offset..end].copy_from_slice(&original);
+        disk[2048*512..3072*512].fill(0xa5);
+        std::fs::write(&target, &disk).unwrap();
+        let outside_unchanged = |actual: &[u8]| {
+            assert_eq!(actual.len(), disk.len());
+            assert_eq!(&actual[..offset], &disk[..offset]);
+            assert_eq!(&actual[end..], &disk[end..]);
+        };
+
+        // Wrong partition, overlapping/invalid GPT and aliases must never
+        // change even one byte of the whole disk.
+        assert!(in_place_selected(&target, &backup, Some(Policy::Locked), Some(5)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), disk);
+        let mut corrupt = disk.clone();
+        corrupt[512+16] ^= 1;
+        std::fs::write(&target, &corrupt).unwrap();
+        assert!(in_place_selected(&target, &backup, Some(Policy::Locked), Some(3)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+        std::fs::write(&target, &disk).unwrap();
+
+        // Copy publishes a standalone filesystem, leaving GPT untouched.
+        copy_selected(&target, &copy, Policy::Locked, Some(3)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), disk);
+        verify_copy(&mut Image::open(&backup).unwrap(), &mut Image::open(&copy).unwrap(), LIMIT).unwrap();
+
+        in_place_selected(&target, &backup, Some(Policy::Locked), Some(3)).unwrap();
+        outside_unchanged(&std::fs::read(&target).unwrap());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        let image = Image::open_selected(&target, Some(3)).unwrap();
+        assert_eq!(sosofs::migration::check_v12(image, LIMIT).unwrap().unreferenced_blocks, 0);
+        verify_copy(&mut Image::open(&backup).unwrap(),
+            &mut Image::open_selected(&target, Some(3)).unwrap(), LIMIT).unwrap();
+
+        in_place_selected(&target, &backup, None, Some(3)).unwrap();
+        outside_unchanged(&std::fs::read(&target).unwrap());
+        let mut restored = Sosofs::mount(Image::open_selected(&target, Some(3)).unwrap()).unwrap();
+        let ino = restored.resolve("/hello").unwrap();
+        assert_eq!(restored.read_file(ino).unwrap(), b"legacy contents");
+        drop(restored);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn in_place_requires_independent_backup_and_can_restore() {
         let dir = std::env::temp_dir().join(format!("sosofs-in-place-cli-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
