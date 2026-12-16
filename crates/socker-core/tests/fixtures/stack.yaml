@@ -1,7 +1,8 @@
 name: stack
 x-common: &common
   image: alpine:3.20
-  networks: [backend]
+  networks:
+    backend: {}
 services:
   db:
     <<: *common

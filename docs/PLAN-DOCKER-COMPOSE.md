@@ -37,6 +37,10 @@ A checked box means merged **and** validated, not just opened.
 - Use stacked PRs for overlapping edits; merge ancestors first and retarget descendants to main. Do not merge implementation changes before required CI passes.
 - Update this roadmap and compatibility documentation when functionality lands; do not claim full Docker Compose or arbitrary Linux image compatibility until demonstrated.
 
+## Network attachments
+
+Services can join declared networks using a list or a mapping with empty entries. Multiple files combine memberships by network name. Per-network settings such as aliases, fixed addresses and priorities are rejected.
+
 ## Multi-file overrides
 
 A short `build: ./app` sets only `build.context`. An override that sets `build.dockerfile` keeps the original context. A later short context keeps the selected Dockerfile.

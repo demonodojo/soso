@@ -4511,7 +4511,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    networks: [interna]
+    networks:
+      interna: {}
     command: [socker-prueba, espera, 300]
     healthcheck:
       test: [CMD, cat, /listo]

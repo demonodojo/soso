@@ -31,14 +31,16 @@ fn texto(s: String) -> Result<String, String> {
     Ok(s)
 }
 
-fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool) -> Result<Vec<(String, Nodo)>, String> {
+fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool, servicios: bool) -> Result<Vec<(String, Nodo)>, String> {
     if nivel > 32 {
         return Err("overlay Compose demasiado profundo".into());
     }
     let mut salida = Vec::new();
     for campo in campos {
         clave(campo.clave)?;
-        let nodo = if campo.es_lista() {
+        let nodo = if servicios && nivel == 2 && campo.clave == "networks" {
+            Nodo::Lista(super::redes_servicio(&campo)?.into_iter().map(ElementoPropio::Texto).collect())
+        } else if campo.es_lista() {
             let mut elementos = Vec::new();
             for elemento in campo.lista_mixta()? {
                 elementos.push(match elemento {
@@ -55,7 +57,8 @@ fn mapa(campos: Vec<Campo<'_>>, nivel: usize, en_environment: bool) -> Result<Ve
             }
             Nodo::Lista(elementos)
         } else if !campo.hijos.is_empty() || campo.valor == "{}" {
-            Nodo::Mapa(mapa(campo.mapa()?, nivel + 1, nivel == 2 && campo.clave == "environment")?)
+            Nodo::Mapa(mapa(campo.mapa()?, nivel + 1, nivel == 2 && campo.clave == "environment",
+                servicios || (nivel == 0 && campo.clave == "services"))?)
         } else if matches!(campo.valor, "" | "null" | "Null" | "NULL" | "~") {
             // Empty resource declarations are valid maps in the supported subset.
             // Other null semantics are not implemented.
@@ -293,7 +296,7 @@ pub(super) fn combinar(textos: &[&str], dotenv: &str, entorno: &str) -> Result<S
         let parcial = (|| {
             let expandido = yaml::expandir_anclas(documento)?;
             let lineas = yaml::lineas(&expandido, &variables)?;
-            let campos = mapa(yaml::mapa(&lineas)?, 0, false)?;
+            let campos = mapa(yaml::mapa(&lineas)?, 0, false, false)?;
             fusionar(&mut resultado, campos, "")
         })();
         parcial.map_err(|e: String| format!("archivo Compose {}: {e}", i + 1))?;
@@ -359,6 +362,22 @@ mod tests {
         assert!(parsear_archivos(&[&escape, otro], "demo", None, "", "").is_err());
         let opcion = receta.replace("dockerfile", "privileged");
         assert!(parsear_archivos(&[base, &opcion], "demo", None, "", "").is_err());
+    }
+
+    #[test]
+    fn redes_en_mapa_y_lista_no_pierden_restricciones() {
+        let base = "services:\n  app:\n    image: minima\n    networks: [backend]\nnetworks:\n  backend: {}\n  front: {}\n";
+        let extra = "services:\n  app:\n    networks:\n      backend: {}\n      front:\n";
+        for archivos in [[base, extra], [extra, base]] {
+            let p = parsear_archivos(&archivos, "demo", None, "", "").unwrap();
+            assert_eq!(p.servicios[0].redes, ["demo:backend", "demo:front"]);
+        }
+        for campo in ["aliases: [api]", "ipv4_address: 10.1.1.2", "priority: 1"] {
+            let invalido = extra.replace("front:", &alloc::format!("front:\n        {campo}"));
+            assert!(parsear_archivos(&[&invalido, base], "demo", None, "", "").is_err());
+        }
+        let desconocida = extra.replace("front:", "otra:");
+        assert!(parsear_archivos(&[base, &desconocida], "demo", None, "", "").is_err());
     }
 
     #[test]

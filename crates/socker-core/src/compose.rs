@@ -136,6 +136,28 @@ pub struct Servicio {
     pub nombre_explicito: bool,
 }
 
+/// Both forms attach by name. Never discard network-specific settings.
+fn redes_servicio(c: &Campo) -> Result<Vec<String>, String> {
+    let nombres = if c.es_lista() {
+        c.lista()?
+    } else {
+        let mut nombres = Vec::new();
+        for red in c.mapa()? {
+            if !red.mapa()?.is_empty() {
+                return Err(format!("opciones de red no soportadas en {}", red.clave));
+            }
+            nombres.push(String::from(red.clave));
+        }
+        nombres
+    };
+    if nombres.is_empty() { return Err("networks vacío".into()); }
+    for (i, nombre) in nombres.iter().enumerate() {
+        nombre_valido(nombre)?;
+        if nombres[..i].contains(nombre) { return Err(format!("red repetida «{nombre}»")); }
+    }
+    Ok(nombres)
+}
+
 fn build(c: &Campo) -> Result<Build, String> {
     let mut contexto = String::from(".");
     let mut fichero = String::from("Dockerfile");
@@ -487,19 +509,11 @@ fn servicio(
                 }
             }
             "networks" => {
-                let lista = campo.lista()?;
-                if lista.is_empty() {
-                    return Err("networks vacío".into());
-                }
-                for n in lista {
+                for n in redes_servicio(&campo)? {
                     if n != "default" && !redes.contains(&n.as_str()) {
                         return Err(format!("red sin declarar «{n}»"));
                     }
-                    let red = format!("{proyecto}:{n}");
-                    if s.redes.contains(&red) {
-                        return Err(format!("red repetida «{n}»"));
-                    }
-                    s.redes.push(red);
+                    s.redes.push(format!("{proyecto}:{n}"));
                 }
             }
             "volumes" => {
