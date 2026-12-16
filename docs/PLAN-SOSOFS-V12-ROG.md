@@ -91,6 +91,15 @@ Lo que tiene que hacer y cómo se acepta:
     incluyendo escrituras parciales; se exige remontar la generación anterior
     o la nueva completa. Pendientes CI, cortes QEMU y hardware real.
     No cambia el formato por defecto.
+  - Escrituras posicionadas v12: se reescriben sólo los extents afectados,
+    sin el límite anterior de 1 MiB por fichero; el tamaño de cada llamada
+    sigue acotado a 4 KiB y no se permiten huecos. El crecimiento por
+    truncate materializa ceros, limitado a 1 MiB por transacción.
+    Se corrigen la fuga de bloques al hacer append y la pérdida del
+    prefijo al truncar sobre un asignador fragmentado.
+    Pruebas de archivos >2 MiB, límites de extent, enlaces, remontaje,
+    extensión con ceros y reutilización del espacio. Pendientes CI,
+    integración VFS y pruebas de estrés/fragmentación adicionales.
 - **Durabilidad:** flush/FUA de NVMe y de virtio en el orden correcto. Para
   aceptarlo, se inyecta un corte en cada escritura y cada flush, en QEMU y
   sobre las dos ranuras de superbloque, y después del corte el volumen monta
