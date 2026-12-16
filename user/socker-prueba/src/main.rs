@@ -109,6 +109,7 @@ fn main(args: &[String]) -> u8 {
         },
         "seguridad-raiz" => seguridad_raiz(),
         "seguridad-enlaces" => seguridad_enlaces(),
+        "compose-stale-state" => compose_stale_state(),
         "compose-ro-host" => compose_ro_host(),
         "compose-ro-guest" => compose_ro_guest(true),
         "compose-ro-cli" => {
@@ -2129,5 +2130,44 @@ fn v12_root() -> u8 {
     if sys::read(fd as u64, &mut data) != 9 || &data[..9] != b"v12 probe"
         || sys::close(fd as u64) < 0 { return 1; }
     println!("V12_ROOT_RING3_OK");
+    0
+}
+
+
+// Host-side regression fixture: a stale boot record deliberately points at a
+// live, unrelated container. Never let a recovery operation signal that PID.
+fn compose_stale_state() -> u8 {
+    let boot = sys::raw4(abi::SYS_BOOT_ID, 0, 0, 0, 0);
+    if boot <= 0 || sys::raw4(abi::SYS_BOOT_ID, 0, 0, 0, 0) != boot { return 1; }
+    let fd = sys::open("/var/contenedores/recovery-witness/estado/pid", abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut buf = [0u8; 128];
+    let n = sys::read(fd as u64, &mut buf);
+    let _ = sys::close(fd as u64);
+    if n <= 0 { return 1; }
+    let Some((b, p)) = core::str::from_utf8(&buf[..n as usize]).ok()
+        .and_then(|s| s.strip_prefix("SOCKER-PID v1\n"))
+        .and_then(|s| s.trim_end().split_once(' ')) else { return 1; };
+    let (Ok(b), Ok(pid)) = (b.parse::<i64>(), p.parse::<i64>()) else { return 1; };
+    if b != boot || pid <= 1 || sys::kill(pid, abi::SIGPROBE) < 0 { return 1; }
+    let old = if boot == 1 { 2 } else { boot - 1 };
+    let write = |path: &str, data: &str| {
+        let fd = sys::open(path, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd < 0 { return false; }
+        let ok = sys::write_all(fd as u64, data.as_bytes()).is_ok();
+        let close = sys::close(fd as u64);
+        ok && close == 0
+    };
+    for (name, intent) in [("always", "stopped"), ("running", "running"),
+        ("stopped", "stopped"), ("failure", "running"), ("no", "running")] {
+        let base = alloc::format!("/var/contenedores/recover15-{name}/estado");
+        let stale = alloc::format!("SOCKER-PID v1\n{old} {pid}\n");
+        if !write(&alloc::format!("{base}/pid"), &stale)
+            || !write(&alloc::format!("{base}/vigilar"), &stale)
+            || !write(&alloc::format!("{base}/deseo-reinicio"), &alloc::format!("SOCKER-INTENT v1\n{old}\n{intent}\n")) {
+            return 1;
+        }
+    }
+    println!("COMPOSE_STALE_STATE_OK");
     0
 }
