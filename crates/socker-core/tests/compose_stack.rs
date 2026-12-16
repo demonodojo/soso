@@ -11,6 +11,7 @@ fn stack(profiles: &[&str]) -> Proyecto {
 fn web_worker_and_database() {
     let base = stack(&[]);
     assert_eq!(base.servicios.len(), 2);
+    assert_eq!(base.perfiles, ["jobs"]);
     let p = stack(&["jobs"]);
     assert_eq!(p.servicios.len(), 3);
     let web = p.servicios.iter().find(|s| s.nombre == "web").unwrap();

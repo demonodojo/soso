@@ -11,6 +11,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use yaml::{Campo, Elemento};
 
 pub struct Proyecto {
+    pub perfiles: Vec<String>,
     pub nombre: String,
     /// Orden de arranque. La parada recorre la lista al revés.
     pub servicios: Vec<Servicio>,
@@ -845,7 +846,16 @@ fn parsear_impl(
     if parcial {
         volumenes.retain(|v| lista.iter().any(|s| s.volumenes.iter().any(|(n, _)| n == &v.nombre)));
     }
+    let mut declarados = Vec::new();
+    for campo in &servicios {
+        for c in campo.mapa()? {
+            if c.clave == "profiles" { declarados.extend(c.lista()?); }
+        }
+    }
+    declarados.sort();
+    declarados.dedup();
     Ok(Proyecto {
+        perfiles: declarados,
         nombre,
         servicios: ordenar(lista)?,
         volumenes,

@@ -68,3 +68,8 @@ Run `cargo test -p socker-core --test compose_stack` for the host fixture.
 With Docker Compose v2 installed, run
 `cargo test -p socker-core --test compose_stack docker_normalized_stack -- --ignored`.
 The reference test compares the default and jobs profile models without starting containers. It checks commands, images, network membership, dependency conditions, published ports and volume grants. Soso scopes physical volume names with a hyphen, so comparison uses the logical source key.
+
+### Profile discovery and one-off commands
+
+- `config --profiles` validates the all-profiles model and lists unique profile names in lexical order.
+- `run --rm SERVICE [COMMAND ...]` starts declared dependencies in dependency order, applies health and completion conditions and leaves dependency containers available. It does not scale down existing replicas or create a persistent instance of the target. With `--no-deps`, preparation is restricted to the target and its volumes after graph validation.

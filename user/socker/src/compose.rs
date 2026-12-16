@@ -8,7 +8,7 @@ use core_::compose::restart::Deseo;
 use core_::compose::escalado::{self, Escala};
 
 const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--profile PERFIL ...] [--env-file ARCHIVO ...] ORDEN
-  config [-q|--services|--volumes|--images]
+  config [-q|--profiles|--services|--volumes|--images]
                          valida o lista recursos de la configuración
   pull --policy missing [servicio ...] verifica imágenes locales y descarga capas ausentes sin instalar
   build [servicio ...]   construye las imágenes que falten
@@ -104,7 +104,7 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             }
             a if a.starts_with("--project-name=") && nombre.is_none() => nombre = Some(&a["--project-name=".len()..]),
             "-d" | "--detach" if !detach => detach = true,
-            a @ ("-q" | "--quiet" | "--services" | "--volumes" | "--images") if consulta_config.is_none() => {
+            a @ ("-q" | "--quiet" | "--profiles" | "--services" | "--volumes" | "--images") if consulta_config.is_none() => {
                 consulta_config = Some(a);
             }
             a if a.starts_with('-') => return Err(format!("opción desconocida o repetida «{a}»")),
@@ -222,7 +222,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let entorno =
         core::str::from_utf8(&entorno[..n as usize]).map_err(|_| "entorno no es UTF-8")?;
     let perfiles_default;
-    let perfiles = if perfiles_cli.is_empty() {
+    let perfiles = if consulta_config == Some("--profiles") {
+        alloc::vec!["*"]
+    } else if perfiles_cli.is_empty() {
         perfiles_default = core_::compose::perfiles_entorno(dotenv, entorno)?;
         perfiles_default.iter().map(String::as_str).collect::<Vec<_>>()
     } else {
@@ -392,6 +394,9 @@ impl Aplicacion<'_> {
     fn config_consulta(&self, consulta: Option<&str>) {
         match consulta {
             Some("-q" | "--quiet") => (),
+            Some("--profiles") => {
+                for perfil in &self.proyecto.perfiles { println!("{perfil}"); }
+            }
             Some("--services") => {
                 for s in &self.proyecto.servicios { println!("{}", s.nombre); }
             }

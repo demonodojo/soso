@@ -5020,6 +5020,9 @@ socker compose -f ../profiles.yml rm debug
 socker compose -f ../profiles.yml ps debug
 socker compose -f ../profiles.yml --profile=debug down
 socker compose -f ../profiles.yml --profile '*' config
+echo COMPOSE_PROFILES_BEGIN
+socker compose -f ../profiles.yml config --profiles
+echo COMPOSE_PROFILES_END
 echo COMPOSE_SERVICES_BEGIN
 socker compose -f ../profiles.yml --profile '*' config --services
 echo COMPOSE_SERVICES_END
@@ -5204,6 +5207,10 @@ exit
             return Err(format!("Compose scale ownership/reconciliation {inicio}: {texto:?}"));
         }
     }
+    let perfiles = texto.lines().skip_while(|l| l.trim() != "COMPOSE_PROFILES_BEGIN")
+        .skip(1).take_while(|l| l.trim() != "COMPOSE_PROFILES_END")
+        .filter(|l| l.trim() == "debug").count();
+    if perfiles != 1 { return Err(format!("Compose config --profiles: {texto:?}")); }
     let servicios: Vec<_> = texto.lines().skip_while(|l| l.trim() != "COMPOSE_SERVICES_BEGIN")
         .skip(1).take_while(|l| l.trim() != "COMPOSE_SERVICES_END")
         .map(str::trim).filter(|l| ["base", "debug", "other"].contains(l)).collect();
