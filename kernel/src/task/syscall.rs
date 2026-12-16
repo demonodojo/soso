@@ -335,7 +335,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_PING
         | abi::SYS_PSLIST
         | 202 | 257 // native compatibility aliases: futex, openat
-    )
+    ) || (matches!(nr,abi::SYS_CHMOD|abi::SYS_CHOWN) && super::with_current(|p|p.v12_scope.is_some()))
 }
 
 /// Explicit permission classes for global resources. No physical-device
@@ -6008,7 +6008,8 @@ fn container_linux_syscall_allowed(nr: u64) -> bool {
         | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 74 | 77
         | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
         | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
-        | 267 | 318)
+        | 267 | 318) || (matches!(nr,17|18|76|81|84|90|92|258|260|263|264|268|316)
+        && super::with_current(|p|p.v12_scope.is_some()))
 }
 
 // Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
