@@ -320,6 +320,15 @@ impl<D: BlockDevice> Sosofs<D> {
         max: Key,
         pred: &mut dyn FnMut(&[u8; ITEM_PAYLOAD]) -> bool,
     ) -> Result<Option<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
+        self.find_first_keyed(min, max, &mut |_, payload| pred(payload))
+    }
+
+    /// Key-aware scan without retaining the tree's items. The caller can
+    /// bound work by returning true and then rejecting the sentinel hit.
+    pub(crate) fn find_first_keyed(
+        &mut self, min: Key, max: Key,
+        pred: &mut dyn FnMut(Key, &[u8; ITEM_PAYLOAD]) -> bool,
+    ) -> Result<Option<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
         let root = self.tree_root;
         self.find_node(root, min, max, pred)
     }
@@ -329,7 +338,7 @@ impl<D: BlockDevice> Sosofs<D> {
         block: u64,
         min: Key,
         max: Key,
-        pred: &mut dyn FnMut(&[u8; ITEM_PAYLOAD]) -> bool,
+        pred: &mut dyn FnMut(Key, &[u8; ITEM_PAYLOAD]) -> bool,
     ) -> Result<Option<(Key, [u8; ITEM_PAYLOAD])>, FsError> {
         let node = self.read_node(block)?;
         let (hdr, _) = NodeHeader::read_from_prefix(&node[..]).map_err(|_| FsError::Corrupt)?;
@@ -346,7 +355,7 @@ impl<D: BlockDevice> Sosofs<D> {
                 if key >= min && key <= max {
                     let mut payload = [0u8; ITEM_PAYLOAD];
                     payload.copy_from_slice(&node[off + DiskKey::SIZE..off + LEAF_ENTRY]);
-                    if pred(&payload) {
+                    if pred(key, &payload) {
                         self.soltar_nodo(node);
                         return Ok(Some((key, payload)));
                     }
