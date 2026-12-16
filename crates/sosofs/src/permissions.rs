@@ -248,10 +248,15 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
                 }
                 FT_DIR => {
                     if parents.contains(&ino) { return Err(FsError::Corrupt.into()); }
+                    self.check_scope(ino)?;
                     parents.push(ino);
                     names.push(name);
                 }
-                FT_FILE if pending.is_empty() => { names.push(name); return Ok((ino, parents, names)); },
+                FT_FILE if pending.is_empty() => {
+                    self.check_scope(ino)?;
+                    names.push(name);
+                    return Ok((ino, parents, names));
+                },
                 _ => return Err(AuthorizationError::Denied),
             }
         }
@@ -298,6 +303,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
                 let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else { invalid = true; return true; };
                 if entry.child.get() != child { return false; }
                 if parent.is_some() { invalid = true; return true; }
+                if entry.name_len == 0 || usize::from(entry.name_len) > NAME_MAX { invalid = true; return true; }
                 let Ok(name) = core::str::from_utf8(entry.name_bytes()) else { invalid = true; return true; };
                 if Self::component(name).is_err() { invalid = true; return true; }
                 parent = Some((key.inode, String::from(name)));
