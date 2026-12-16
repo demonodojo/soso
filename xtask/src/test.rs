@@ -5035,11 +5035,15 @@ socker run -d --name emisor --red compartida soso-minimal socker-prueba emite
 socker logs -f emisor
  echo LOGS_FIN
 socker rm --forzar emisor
+socker run -d --name mixedlog --red compartida soso-minimal socker-prueba logs-mixed
+socker logs -f mixedlog
+socker logs mixedlog
+socker rm --forzar mixedlog
 echo LOGS_PASO_OK
 exit
 ";
     let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
-    for m in ["EMITE uno", "EMITE dos", "LOGS_FIN", "LOGS_PASO_OK"] {
+    for m in ["EMITE uno", "EMITE dos", "LOGS_FIN", "LOGS_PASO_OK", "LOG_MIXED_STDOUT", "LOG_MIXED_STDERR", "LOG_MIXED_DONE"] {
         if !texto.lines().any(|l| l.trim() == m) {
             return Err(format!("socker-logs: falta «{m}»; stdout: {texto:?}"));
         }
