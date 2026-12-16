@@ -96,9 +96,7 @@ mod tests {
         raw[offset..offset+bytes.len()].copy_from_slice(&bytes);
         raw
     }
-    #[test]
-    fn esp_gate_reads_contiguous_record_without_mutation() {
-        use std::io::Cursor;
+    fn fat_fixture() -> (Vec<u8>, usize, usize) {
         let (mut disk, base) = gpt::fixture_with_esp();
         // Small synthetic FAT16 volume: reserved=1, FAT=4, root=1,
         // one sector per cluster. Clusters 2..9 store SOSOTXN.BIN.
@@ -122,6 +120,13 @@ mod tests {
         disk[root+26..root+28].copy_from_slice(&2u16.to_le_bytes());
         disk[root+28..root+32].copy_from_slice(&(BOOTREC_SIZE as u32).to_le_bytes());
         let start = base + 6*SECTOR;
+        (disk, base, start)
+    }
+
+    #[test]
+    fn esp_gate_reads_contiguous_record_without_mutation() {
+        use std::io::Cursor;
+        let (mut disk, base, start) = fat_fixture();
         let len = disk.len() as u64;
         assert!(check_esp(&mut Cursor::new(&disk), len, "0.5.0").is_err());
         disk[start..start+BOOTREC_SIZE].copy_from_slice(&record(Decision::Confirmado, Some("0.5.0")));
@@ -133,6 +138,36 @@ mod tests {
         let mut bad = before;
         bad[base+19..base+21].copy_from_slice(&961u16.to_le_bytes());
         assert!(check_esp(&mut Cursor::new(bad), len, "0.5.0").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_publication_is_monotonic_and_changes_only_one_slot() {
+        use std::fs::OpenOptions;
+        let (mut disk, _, start) = fat_fixture();
+        let len = disk.len() as u64;
+        disk[start..start+BOOTREC_SIZE].copy_from_slice(&record(Decision::Confirmado, None));
+        let path = std::env::temp_dir().join(format!("sosofs-floor-publish-{}.img", std::process::id()));
+        let mut f = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let _cleanup = Cleanup(path.clone());
+        f.write_all(&disk).unwrap();
+        f.sync_all().unwrap();
+        f.try_lock().unwrap();
+        assert!(publish_esp(&mut f, len, "0.5.0", "0.5.0").is_err());
+        assert!(publish_esp(&mut f, len, "0.6.0", "0.7.0").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), disk);
+        publish_esp(&mut f, len, "0.6.0", "0.5.0").unwrap();
+        let after = std::fs::read(&path).unwrap();
+        let slot = start + 2*soso_update_core::record::SLOT_SIZE;
+        assert_eq!(&after[..slot], &disk[..slot]);
+        assert_eq!(&after[slot+soso_update_core::record::SLOT_SIZE..],
+            &disk[slot+soso_update_core::record::SLOT_SIZE..]);
+        assert!(check_esp(&mut f, len, "0.5.0").is_ok());
+        publish_esp(&mut f, len, "0.6.0", "0.5.0").unwrap();
+        assert!(publish_esp(&mut f, len, "0.6.0", "0.4.0").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), after);
     }
 
     #[test]
