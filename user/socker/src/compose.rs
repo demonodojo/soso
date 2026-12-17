@@ -559,6 +559,7 @@ impl Aplicacion<'_> {
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
         let debug = format!("{s:?}");
+        let debug = debug.strip_suffix(", v12_mounts: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", v12_storage: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
         // container_name explicitness only affects planning, never launch.
         let debug = debug.rsplit_once(", nombre_explicito: ").map(|(v, _)| format!("{v} }}")).unwrap_or(debug);
@@ -862,7 +863,7 @@ impl Aplicacion<'_> {
             capas,
             s.volumenes.clone(),
             &s.volumenes_ro,
-            &[],
+            &s.v12_mounts,
             s.v12_storage,
             &[],
             s.red,
