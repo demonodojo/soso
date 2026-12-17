@@ -819,6 +819,28 @@ impl<D: BlockDevice> RestrictedV12<D> {
         Ok((root.with_quota(quota_bytes),canonical))
     }
 
+    /// Prepare a layered namespace from trusted host paths. This is
+    /// not a publication: the caller must pin and protect all roots.
+    pub fn prepare_overlay_roots(&mut self,setup:crate::permissions::Identity<'_>,
+        upper:&str,lowers:&[&str],quota:u64)
+        -> core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
+        crate::permissions::prepare_overlay_roots(&mut self.0,setup,upper,lowers,quota)
+    }
+
+    /// Revalidate the prepared paths and reservation conflict matrix
+    /// while holding the process-table and volume locks.
+    pub fn revalidate_overlay_roots(&mut self,setup:crate::permissions::Identity<'_>,
+        prepared:&crate::permissions::OverlayRoots,live:&[crate::permissions::RootReservation])
+        -> core::result::Result<bool,crate::permissions::AuthorizationError> {
+        crate::permissions::revalidate_overlay_roots(&mut self.0,setup,prepared,live)
+    }
+
+    pub fn reservation_conflicts(&mut self,candidate:crate::permissions::RootReservation,
+        live:crate::permissions::RootReservation)
+        -> core::result::Result<bool,crate::permissions::AuthorizationError> {
+        crate::permissions::reservation_conflicts(&mut self.0,candidate,live)
+    }
+
     /// Atomic single-entry copy-up foundation for a trusted layer resolver.
     /// Both scopes refer to this volume. This does not select a winning
     /// layer, create missing parents, interpret whiteouts or admit overlays.
