@@ -349,6 +349,15 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode, scope })
     }
 
+    /// Check only the requested access bits against the authenticated
+    /// identity, including F_OK (zero). Traversal and scope are checked
+    /// even when the caller requests no final-inode permission.
+    pub fn check_access(&mut self, path: &str, mode: u8) -> Result<()> {
+        if mode & !7 != 0 { return Err(AuthorizationError::InvalidPath); }
+        let ino = self.resolve(path)?;
+        self.check(ino, Access(mode))
+    }
+
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let ino = self.resolve(path)?;
         self.check(ino, Access::READ)?;
