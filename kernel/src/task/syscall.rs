@@ -1309,7 +1309,7 @@ impl ChildStdio {
         let mut issued: alloc::collections::BTreeMap<usize,alloc::sync::Arc<super::v12_io::ReadLease>> =
             alloc::collections::BTreeMap::new();
         for (index,slot) in self.fds.iter().enumerate() {
-            if let Some(Fd::V12Read {lease,pos}) = slot {
+            if let Some(Fd::V12Read {lease,pos,..}) = slot {
                 let (p,epoch)=source.ok_or(-abi::EACCES)?;
                 let owner=sosofs::permissions::DescriptorOwner {process:p.fds.id(),epoch,namespace:p.contenedor};
                 let key=alloc::sync::Arc::as_ptr(lease) as usize;
@@ -1319,7 +1319,7 @@ impl ChildStdio {
                         issued.insert(key,next.clone());
                         next
                     };
-                replacements.push((index,Fd::V12Read{lease:next,pos:pos.clone()}));
+                replacements.push((index,Fd::V12Read{lease:next,pos:pos.clone(),cloexec:false}));
             }
         }
         for (index,fd) in replacements {self.fds[index]=Some(fd);}
@@ -1449,8 +1449,8 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
             // A v12 reference is not itself a transferable capability. Keep
             // the parent's entry until child admission reissues it; failed
             // spawn must never consume the parent's authorized descriptor.
-            if let Some(Fd::V12Read {lease,pos}) = p.fds.get(parent_slot).and_then(|s|s.as_ref()) {
-                out[slot]=Some(Fd::V12Read{lease:lease.clone(),pos:pos.clone()});
+            if let Some(Fd::V12Read {lease,pos,..}) = p.fds.get(parent_slot).and_then(|s|s.as_ref()) {
+                out[slot]=Some(Fd::V12Read{lease:lease.clone(),pos:pos.clone(),cloexec:false});
                 continue;
             }
             // Mismo fd del padre en dos ranuras (`2>&1`): el original se
@@ -1717,7 +1717,7 @@ fn sys_write_plazo(
         let (owner, credentials) = super::current_file_authority()?;
         let data = user_slice(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
-            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let Fd::V12Read { lease, pos, .. } = slot else { return Err(-abi::EBADF); };
             let mut pos = pos.lock();
             if lease.positioned() {
                 let next = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
@@ -1936,7 +1936,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         let (owner, credentials) = super::current_file_authority()?;
         let mut dst = user_slice_mut(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
-            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let Fd::V12Read { lease, pos, .. } = slot else { return Err(-abi::EBADF); };
             let mut pos = pos.lock();
             let n = lease.read(owner, credentials, *pos, dst.as_mut_slice())?;
             dst.flush()?;
@@ -2190,7 +2190,7 @@ fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64
     open_routed_path(&routed, flags, requested)
 }
 
-fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16) -> Result<u64,i64> {
+fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloexec: bool) -> Result<u64,i64> {
     if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 && flags != super::v12_io::DIRECTORY_OPEN {
         let (owner, credentials) = super::current_file_authority()?;
         // Reserve the process FD capacity before publishing the name.
@@ -2210,13 +2210,13 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16) -> R
                 p.fds.len()
             };
             let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope)?;
-            let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) });
+            let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec });
             if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
             Ok(slot as u64)
         });
     }
     let lease = super::v12_io::open_at(path, flags)?;
-    return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)) }));
+    return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec }));
 }
 
 fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u64,i64> {
@@ -2231,7 +2231,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
         // A reserved v12 path must never fall back to legacy VFS, even if
         // routing could not supply an authenticated request.
         let path = routed.request().ok_or(-abi::EINVAL)?;
-        return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested);
+        return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested, false);
     }
     // This new access mode has not been implemented by the legacy VFS.
     if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
@@ -2507,7 +2507,7 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
     if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
         return with_fd(fd, |slot| {
-            let Fd::V12Read { lease, pos } = slot else { return Err(-abi::EBADF); };
+            let Fd::V12Read { lease, pos, .. } = slot else { return Err(-abi::EBADF); };
             let (_, st, _) = lease.metadata(owner, credentials)?;
             let mut pos = pos.lock();
             if lease.directory() {
@@ -2611,7 +2611,7 @@ fn sys_getdents(fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
     if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
         let n = with_fd(fd, |f| {
-            let Fd::V12Read { lease, pos } = f else { return Err(-abi::EBADF); };
+            let Fd::V12Read { lease, pos, .. } = f else { return Err(-abi::EBADF); };
             let max = (dst.len() / abi::DIRENT_SIZE).min(64);
             if max == 0 { return Err(-abi::EINVAL); }
             let mut pos = pos.lock();
@@ -4306,7 +4306,7 @@ fn user_cstr_len(ptr: u64) -> Result<u64, i64> {
 }
 
 fn linux_v12_open_flags(flags: u64, requested: u64) -> Result<u64,i64> {
-    let flags = flags & !0x8000; // O_LARGEFILE
+    let flags = flags & !(0x8000 | 0x80000); // O_LARGEFILE, O_CLOEXEC (per FD)
     if flags == 0x10000 { return Ok(super::v12_io::DIRECTORY_OPEN); }
     if flags & !(3 | 0x40 | 0x80 | 0x200 | 0x400) != 0 { return Err(-abi::ENOSYS); }
     let mut native = match flags & 3 {
@@ -4339,9 +4339,10 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
         // Only a live v12 directory lease may authorize relative openat.
         // Unsupported legacy dirfds retain their old ENOSYS behavior.
         let lease = v12_dir_lease(dirfd)?;
+        let cloexec = flags & 0x80000 != 0;
         let flags = linux_v12_open_flags(flags, requested)?;
         return open_v12_at(super::v12_io::AtPath::DirFd(&lease, &raw), flags,
-            (requested & 0o777) as u16);
+            (requested & 0o777) as u16, cloexec);
     }
     let name = v12_route(&raw);
     // Do not change the legacy native openat compatibility bridge.
@@ -4359,8 +4360,11 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
     // Translate only supported flag combinations, never downgrade
     // a requested mutation to an innocuous read. O_LARGEFILE is harmless.
     if super::v12_io::reserved(&name) {
+        let cloexec = flags & 0x80000 != 0;
         let flags = linux_v12_open_flags(flags, requested)?;
-        return open_routed_path(&name, flags, (requested & 0o777) as u16);
+        let path = name.request().ok_or(-abi::EINVAL)?;
+        return open_v12_at(super::v12_io::AtPath::Request(path), flags,
+            (requested & 0o777) as u16, cloexec);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
@@ -5394,7 +5398,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
 pub(super) fn clone_fd(f: &Fd) -> Fd {
     match f {
         // Internal copies do not grant rights to another task incarnation.
-        Fd::V12Read { lease, pos } => Fd::V12Read { lease: lease.clone(), pos: pos.clone() },
+        Fd::V12Read { lease, pos, .. } => Fd::V12Read { lease: lease.clone(), pos: pos.clone(), cloexec: false },
         Fd::Virtual{kind,acc,data,pos}=>Fd::Virtual{kind:*kind,acc:*acc,data:data.clone(),pos:pos.clone()},
         Fd::File { inode, pos } => {
             // El hijo comparte el contenido con el padre: una referencia más,
@@ -6171,6 +6175,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         },
         61 => linux_wait4(f,a as i64,b,c,d),
         62 if (a as i64)>0 && a<=i32::MAX as u64 => sys_kill(a as i64,b).map(|_|0),
+        72 => linux_v12_fcntl(a,b,c),
         74 => sys_fsync(a),
         77 => sys_ftruncate(a,b),
         79 => {
@@ -6223,6 +6228,18 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
 
 // New Linux mutation handlers are deliberately restricted to the reserved
 // experimental v12 volume. Do not silently route them through legacy VFS.
+fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
+    with_fd(fd, |slot| {
+        let Fd::V12Read { cloexec, .. } = slot else { return Err(-abi::ENOSYS); };
+        match cmd {
+            1 => Ok(u64::from(*cloexec)), // F_GETFD
+            2 if arg & !1 == 0 => { *cloexec = arg != 0; Ok(0) }, // F_SETFD
+            2 => Err(-abi::EINVAL),
+            _ => Err(-abi::ENOSYS),
+        }
+    })
+}
+
 fn linux_v12_pread(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64,i64> {
     let (owner, credentials) = super::current_file_authority()?;
     let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
@@ -6925,7 +6942,7 @@ fn linux_getdents64(fd:u64,buf:u64,len:u64)->Result<u64,i64>{
     if with_fd(fd, |f| Ok(matches!(f, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
         let n = with_fd(fd, |f| {
-            let Fd::V12Read { lease, pos } = f else { return Err(-abi::EBADF); };
+            let Fd::V12Read { lease, pos, .. } = f else { return Err(-abi::EBADF); };
             let mut pos = pos.lock();
             let entries = lease.directory_page(owner, credentials, *pos, 64)?;
             let mut written = 0usize;
