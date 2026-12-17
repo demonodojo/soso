@@ -828,6 +828,32 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::copy_up_entry(&mut self.0,identity,lower,upper,path)
     }
 
+    /// Select a winning layer without following a final symlink. The
+    /// same exclusive volume borrow must cover any subsequent operation.
+    pub fn overlay_entry(&mut self, identity:crate::permissions::Identity<'_>,
+        upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot], path:&str)
+        -> core::result::Result<(crate::permissions::NamespaceRoot,u8),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_entry(&mut self.0,identity,upper,lowers,path)
+    }
+
+    /// Bounded merged name snapshot. No raw inode handles are returned.
+    pub fn overlay_names(&mut self, identity:crate::permissions::Identity<'_>,
+        upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot], path:&str)
+        -> core::result::Result<Vec<(alloc::string::String,u8)>,crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_names(&mut self.0,identity,upper,lowers,path)
+    }
+
+    /// Copy the visible lower entry, never a hidden or shadowed one.
+    /// Existing upper entries are already copied; missing parents and
+    /// unsupported whiteout/symlink traversals fail closed.
+    pub fn copy_up_visible(&mut self, identity:crate::permissions::Identity<'_>,
+        upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot], path:&str)
+        -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        let (source,_) = self.overlay_entry(identity,upper,lowers,path)?;
+        if source == upper {return Ok(());}
+        self.copy_up_entry(identity,source,upper,path)
+    }
+
     /// Compare mount-local capabilities by verified directory ancestry.
     /// Kernel admission keeps the process-table lock until publication.
     pub fn roots_overlap(&mut self, a:crate::permissions::NamespaceRoot, b:crate::permissions::NamespaceRoot)
