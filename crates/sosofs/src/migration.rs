@@ -2260,6 +2260,36 @@ mod tests {
     }
 
     #[test]
+    fn v12_atomic_regular_upsert_preserves_metadata_and_rejects_aliases() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,128).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let user=Identity{uid:1000,gid:100,groups:&[]};
+        let mut view=editor.authorized(user,0o022);
+        view.replace_or_create_regular("/ota",b"old",1,0o640).unwrap();
+        let (ino,_,perms)=view.path_metadata("/ota",false).unwrap();
+        view.replace_or_create_regular("/ota",b"new",2,0o755).unwrap();
+        let (after,st,actual)=view.path_metadata("/ota",false).unwrap();
+        assert_eq!(after,ino);
+        assert_eq!(actual,perms);
+        assert_eq!(actual,InodePermissions{uid:1000,gid:100,mode:0o640});
+        assert_eq!(st.mtime.get(),2);
+        view.symlink("/sym","/ota",0).unwrap();
+        assert_eq!(view.replace_or_create_regular("/sym",b"bad",3,0o600),Err(AuthorizationError::Denied));
+        view.link_file("/ota","/alias").unwrap();
+        assert_eq!(view.replace_or_create_regular("/ota",b"bad",3,0o600),Err(AuthorizationError::Denied));
+        assert_eq!(view.read("/alias").unwrap(),b"new");
+        drop(view);
+        let mut editor=OfflineV12::open(editor.into_device(),128).unwrap();
+        let mut view=editor.authorized(user,0o022);
+        assert_eq!(view.read("/ota").unwrap(),b"new");
+        assert_eq!(view.path_metadata("/ota",false).unwrap().2,perms);
+    }
+
+    #[test]
     fn v12_directory_removal_and_atomic_file_replacement() {
         use crate::permissions::{Identity, AuthorizationError};
         let mut src = image();
