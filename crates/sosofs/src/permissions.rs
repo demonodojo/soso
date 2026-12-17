@@ -127,6 +127,65 @@ impl OverlayRoots {
     }
 }
 
+/// Prepared multi-mount routing table. The caller must resolve and authorize
+/// each virtual component (including symlinks) before using route().
+/// This type alone does not publish mounts or grant descriptor authority.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OverlayMountTable {
+    mounts:Vec<(String,OverlayRoots)>,
+}
+impl OverlayMountTable {
+    pub fn new(root:OverlayRoots)->Self {
+        Self{mounts:alloc::vec![(String::from("/"),root)]}
+    }
+    fn valid_path(path:&str)->bool {
+        path=="/" || path.starts_with('/') && path.len()<=4096 &&
+            path[1..].split('/').all(|c|!c.is_empty() && c!="." && c!=".." &&
+                c!=OVERLAY_WHITEOUT_DIR && c.len()<=NAME_MAX && !c.as_bytes().contains(&0))
+    }
+    pub fn add(&mut self,path:&str,topology:OverlayRoots)->Result<()> {
+        if !Self::valid_path(path) || self.mounts.iter().any(|(p,_)|p==path) {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        if self.mounts.len()>=64 {return Err(FsError::NoSpace.into());}
+        self.mounts.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        self.mounts.push((String::from(path),topology));
+        Ok(())
+    }
+    /// Longest component-boundary match, not a string-prefix match.
+    /// Returned path is relative to the selected overlay's virtual root.
+    pub fn route<'a,'p>(&'a self,path:&'p str)->Result<(&'a OverlayRoots,&'p str)> {
+        if !Self::valid_path(path){return Err(AuthorizationError::InvalidPath);}
+        let (prefix,topology)=self.mounts.iter().filter(|(p,_)|
+            p=="/" || path==p.as_str() || path.strip_prefix(p.as_str()).is_some_and(|t|t.starts_with('/')))
+            .max_by_key(|(p,_)|p.len()).ok_or(AuthorizationError::Denied)?;
+        let local=if prefix=="/" {path} else {&path[prefix.len()..]};
+        Ok((topology,if local.is_empty(){"/"}else{local}))
+    }
+    pub fn reservations(&self)->Result<Vec<RootReservation>> {
+        let mut out=Vec::new();
+        for (_,topology) in &self.mounts {
+            let roots=topology.reservations()?;
+            out.try_reserve(roots.len()).map_err(|_|FsError::NoSpace)?;
+            out.extend(roots);
+        }
+        Ok(out)
+    }
+    pub(crate) fn revalidate<D:BlockDevice>(&self,fs:&mut Sosofs<D>,setup:Identity<'_>,
+        external:&[RootReservation])->Result<bool> {
+        let mut live=Vec::new();
+        live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
+        live.extend_from_slice(external);
+        for (_,topology) in &self.mounts {
+            if !revalidate_overlay_roots(fs,setup,topology,&live)? {return Ok(false);}
+            let roots=topology.reservations()?;
+            live.try_reserve(roots.len()).map_err(|_|FsError::NoSpace)?;
+            live.extend(roots);
+        }
+        Ok(true)
+    }
+}
+
 /// Verify that every namespace-visible reference to an inode stays under
 /// the selected root. This is deliberately conservative: a shared hardlink
 /// spanning roots is not a writable or readable namespace capability.

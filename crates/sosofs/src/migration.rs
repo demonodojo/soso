@@ -841,6 +841,14 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::prepare_overlay_roots(&mut self.0,setup,upper,lowers,quota)
     }
 
+    /// Validate every mount's physical reservations as one candidate.
+    /// No registry entries or immutable guards are installed by this call.
+    pub fn revalidate_overlay_mounts(&mut self,setup:crate::permissions::Identity<'_>,
+        table:&crate::permissions::OverlayMountTable,external:&[crate::permissions::RootReservation])
+        ->core::result::Result<bool,crate::permissions::AuthorizationError> {
+        table.revalidate(&mut self.0,setup,external)
+    }
+
     /// Prepare a generation-bound candidate for a multi-step spawn.
     pub fn prepare_overlay_spawn(&mut self,setup:crate::permissions::Identity<'_>,
         upper:&str,lowers:&[&str],quota:u64)
@@ -3908,6 +3916,41 @@ mod tests {
         assert!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).is_err());
         assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"data");
         assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_multi_mount_table_routes_components_and_checks_reservations() {
+        use crate::permissions::{Identity,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/root","/data","/nested"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/root",&["/base"],0).unwrap();
+        let data=fs.prepare_overlay_roots(id,"/data",&["/base"],0).unwrap();
+        let nested=fs.prepare_overlay_roots(id,"/nested",&["/base"],0).unwrap();
+        let mut table=OverlayMountTable::new(root.clone());
+        table.add("/data",data.clone()).unwrap();
+        table.add("/data/log",nested.clone()).unwrap();
+        assert_eq!(table.route("/data/log/file").unwrap(),(&nested,"/file"));
+        assert_eq!(table.route("/data").unwrap(),(&data,"/"));
+        assert_eq!(table.route("/database").unwrap(),(&root,"/database"));
+        assert!(table.route("/data/../file").is_err());
+        assert!(table.add("/data",root.clone()).is_err());
+        assert!(table.add("/bad//path",root.clone()).is_err());
+        assert!(fs.revalidate_overlay_mounts(id,&table,&[]).unwrap());
+        assert_eq!(table.reservations().unwrap().len(),6);
+        table.add("/conflict",root).unwrap();
+        assert!(!fs.revalidate_overlay_mounts(id,&table,&[]).unwrap());
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
     }
 
     #[test]
