@@ -89,6 +89,28 @@ No ejecutar con QEMU u otro escritor activo: el bloqueo es consultivo.
 No se habilita ampliación de dispositivos físicos ni redimensionado
 automático del instalador. Pendientes compilación, pruebas y aceptación.
 
+### Avance #239 — fsck y reparación conservadora del bitmap
+
+`--fsck-v12` continúa siendo exclusivamente de lectura. Se añade una
+operación explícita de mantenimiento offline:
+
+```sh
+cargo run -p sosofs --features std --example migrate -- \
+    --partition 2 --reclaim-v12 disco.img --offline
+```
+
+Sólo recupera bloques marcados como ocupados sin referencia desde la
+generación comprometida, después de comprobar el árbol completo, las
+referencias, los inodos y CRC de datos. No reconstruye inodos, directorios
+ni bloques vivos marcados como libres. Publica el mapa por CoW y verifica
+un nuevo montaje bajo el mismo bloqueo de imagen. Si no hay espacio
+libre previo para el bitmap alternativo, falla sin reutilizar los bloques
+que pretende recuperar. Un error de E/S exige remontaje e inspección.
+No se modifica la geometría GPT ni se admiten dispositivos físicos.
+Conservar una copia verificada y detener todo escritor antes de utilizarlo.
+Pruebas de idempotencia, ENOSPC, cortes y rechazo de asignaciones vivas
+ausentes añadidas; pendientes de compilación y ejecución.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
