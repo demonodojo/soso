@@ -6,6 +6,12 @@ static I sc(I nr,I a,I b,I c) {
 }
 void _start(void) {
     char buf[5];
+    // The marked legacy descriptor is closed; its unmarked sibling survives.
+    if (sc(72,20,1,0)!=-9 || sc(72,21,1,0)!=0
+        || sc(72,1,0,20)!=20 || sc(72,20,1,0)!=0
+        || sc(3,20,0,0)!=0 || sc(3,21,0,0)!=0) {
+        sc(60,1,0,0); for (;;) {}
+    }
     if (sc(72,10,1,0)!=-9 || sc(0,10,(I)buf,1)!=-9
         || sc(72,12,1,0)!=0 || sc(0,12,(I)buf,1)!=1 || buf[0]!='1'
         || sc(3,12,0,0)!=0) {
