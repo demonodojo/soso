@@ -228,6 +228,18 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     true
 }
 
+/// Bounded boot-time service configuration. No raw inode handles and no
+/// read through the legacy router. Only trusted PID 0 may call this.
+#[cfg(feature="drv-virtio-blk")]
+pub(crate) fn boot_read_prefix(path:&str,max:usize)->Result<alloc::vec::Vec<u8>,i64> {
+    if !root_candidate() || super::current_pid()!=0 || failed() {
+        return Err(-abi::EACCES);
+    }
+    let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+    fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+        .read_prefix(path,max).map_err(errno)
+}
+
 /// Trusted boot recovery reads. No raw inode handles and no DAC bypass.
 /// Only callable before task startup, on the mounted native root.
 #[cfg(feature="drv-live-disk")]
