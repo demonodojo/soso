@@ -282,6 +282,40 @@ fn publish_floor(path: &Path, running: &str, required: &str) -> Result<()> {
     Ok(())
 }
 
+/// Grow a v12 filesystem inside an already expanded standalone image or
+/// GPT partition. No change to the file length, partition table or neighbours.
+#[cfg(unix)]
+fn grow_v12(path: &Path, blocks: u64, partition: Option<usize>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let before=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !before.is_file() || before.nlink()!=1 || before.len()%BLOCK_SIZE as u64!=0 {
+        return Err("only unaliased, block-aligned regular image files are supported".into());
+    }
+    let file=OpenOptions::new().read(true).write(true).open(path).map_err(|e|e.to_string())?;
+    let actual=file.metadata().map_err(|e|e.to_string())?;
+    if !actual.is_file() || actual.nlink()!=1 ||
+        (actual.dev(),actual.ino(),actual.len())!=(before.dev(),before.ino(),before.len()) {
+        return Err("image identity changed while opening".into());
+    }
+    file.try_lock().map_err(|e|format!("image lock: {e:?}"))?;
+    let mut image=Image{file,offset:0,blocks:actual.len()/BLOCK_SIZE as u64,writable:true};
+    image.select_partition(partition)?;
+    if blocks>image.blocks { return Err("requested size exceeds selected image or partition capacity".into()); }
+    let mut editor=sosofs::migration::OfflineV12::open(image,LIMIT).map_err(fs_error)?;
+    let old=editor.fs().block_count();
+    if blocks<old { return Err("shrinking a v12 filesystem is not supported".into()); }
+    editor.grow_checked(blocks,LIMIT)
+        .map_err(|e|format!("grow stopped: {e:?}; retain backup and inspect offline before retrying"))?;
+    // Verify a fresh mount on the same exclusively locked file handle.
+    let mut editor=sosofs::migration::OfflineV12::open(editor.into_device(),LIMIT).map_err(fs_error)?;
+    let report=editor.verify_integrity(LIMIT).map_err(fs_error)?;
+    if editor.fs().block_count()!=blocks || report.unreferenced_blocks!=0 {
+        return Err("post-grow verification failed; retain backup and inspect offline".into());
+    }
+    println!("v12 grew from {old} to {blocks} blocks ({} bytes/block); verified {report:?}",BLOCK_SIZE);
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let (partition, args) = match args {
         [flag, number, rest @ ..] if flag == "--partition" => {
@@ -332,6 +366,11 @@ fn run(args: &[String]) -> Result<()> {
         #[cfg(unix)]
         [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
             in_place_selected(Path::new(target), Path::new(backup), None, partition),
+        #[cfg(unix)]
+        [cmd, src, blocks, offline] if cmd == "--grow-v12" && offline == "--offline" => {
+            let blocks=blocks.parse::<u64>().map_err(|_|"invalid target block count")?;
+            grow_v12(Path::new(src),blocks,partition)
+        }
         [cmd, src] if cmd == "--fsck-v12" => {
             let image = Image::open_selected(Path::new(src), partition)?;
             let report = sosofs::migration::check_v12(image, LIMIT).map_err(fs_error)?;
@@ -354,7 +393,7 @@ fn run(args: &[String]) -> Result<()> {
                 &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
+        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --grow-v12 IMAGE BLOCKS --offline | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify/grow; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {
