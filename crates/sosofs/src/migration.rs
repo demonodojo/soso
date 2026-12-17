@@ -916,6 +916,18 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.admit_overlay(&mut self.0,namespace,setup,topology,external)
     }
 
+    /// Register the complete mount table and guard set atomically.
+    /// Legacy single-overlay lookups deliberately reject multi-mount namespaces.
+    pub fn admit_overlay_mounts(&mut self,namespace:u64,setup:crate::permissions::Identity<'_>,
+        table:crate::permissions::OverlayMountTable,external:&[crate::permissions::RootReservation])
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        self.1.admit_overlay_mounts(&mut self.0,namespace,setup,table,external)
+    }
+    pub fn registered_overlay_mounts(&self,namespace:u64)
+        ->core::result::Result<&crate::permissions::OverlayMountTable,crate::permissions::AuthorizationError> {
+        self.1.registered_mounts(namespace)
+    }
+
     /// Active and retired-but-still-pinned overlay roots for the kernel's
     /// exclusive single-root admission and directory relocation checks.
     pub fn live_overlay_reservations(&self)
@@ -3948,9 +3960,23 @@ mod tests {
         assert!(table.add("/bad//path",root.clone()).is_err());
         assert!(fs.revalidate_overlay_mounts(id,&table,&[]).unwrap());
         assert_eq!(table.reservations().unwrap().len(),6);
-        table.add("/conflict",root).unwrap();
-        assert!(!fs.revalidate_overlay_mounts(id,&table,&[]).unwrap());
+        let mut conflict=table.clone();
+        conflict.add("/conflict",root.clone()).unwrap();
+        assert!(!fs.revalidate_overlay_mounts(id,&conflict,&[]).unwrap());
+        assert!(fs.admit_overlay_mounts(1,id,conflict,&[]).is_err());
         assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        fs.admit_overlay_mounts(1,id,table.clone(),&[]).unwrap();
+        assert_eq!(fs.registered_overlay_mounts(1).unwrap(),&table);
+        assert_eq!(fs.live_overlay_reservations().unwrap().len(),6);
+        assert!(fs.registered_overlay(1).is_err());
+        assert!(fs.overlay_for_upper(Some(data.upper())).is_err());
+        assert!(fs.admit_overlay_namespace(2,id,root.clone(),&[]).is_err());
+        fs.retire_overlay_namespace(1).unwrap();
+        assert!(fs.registered_overlay_mounts(1).is_err());
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert!(fs.admit_overlay_mounts(1,id,table,&[]).is_err());
+        fs.admit_overlay_namespace(2,id,root.clone(),&[]).unwrap();
+        assert_eq!(fs.registered_overlay(2).unwrap(),&root);
     }
 
     #[test]

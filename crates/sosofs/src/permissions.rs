@@ -2253,7 +2253,7 @@ pub(crate) struct DescriptorTable {
     last_overlay_id:u64,
 }
 struct LiveOverlay {
-    topology:OverlayRoots,
+    table:OverlayMountTable,
     retired:bool,
 }
 #[derive(Clone)]
@@ -2273,6 +2273,10 @@ impl DescriptorTable {
     /// Namespace ids must increase: retired ids can never be resurrected.
     pub(crate) fn admit_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>, namespace:u64,
         setup:Identity<'_>, topology:OverlayRoots, external:&[RootReservation])->Result<()> {
+        self.admit_overlay_mounts(fs,namespace,setup,OverlayMountTable::new(topology),external)
+    }
+    pub(crate) fn admit_overlay_mounts<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>, namespace:u64,
+        setup:Identity<'_>, table:OverlayMountTable, external:&[RootReservation])->Result<()> {
         if namespace==0 || namespace<=self.last_overlay_id || self.overlays.len()>=256
             || self.entries.values().any(|e|e.owner.namespace==namespace) {
             return Err(AuthorizationError::Denied);
@@ -2280,39 +2284,47 @@ impl DescriptorTable {
         let mut live=self.overlay_reservations()?;
         live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
         live.extend_from_slice(external);
-        if !revalidate_overlay_roots(fs,setup,&topology,&live)? {
+        if !table.revalidate(fs,setup,&live)? {
             return Err(AuthorizationError::Denied);
         }
         // External single-root reservations are checked for conflicts,
         // but only the overlay registry manages its own guard lifetime.
         let mut guards=self.overlay_reservations()?;
-        let candidate=topology.reservations()?;
+        let candidate=table.reservations()?;
         guards.try_reserve(candidate.len()).map_err(|_|FsError::NoSpace)?;
         guards.extend(candidate);
         install_image_guards(fs,&guards)?;
-        self.overlays.insert(namespace,LiveOverlay{topology,retired:false});
+        self.overlays.insert(namespace,LiveOverlay{table,retired:false});
         self.last_overlay_id=namespace;
         Ok(())
     }
     pub(crate) fn overlay_reservations(&self)->Result<Vec<RootReservation>> {
         let mut live=Vec::new();
         for entry in self.overlays.values() {
-            let reservations=entry.topology.reservations()?;
+            let reservations=entry.table.reservations()?;
             live.try_reserve(reservations.len()).map_err(|_|FsError::NoSpace)?;
             live.extend(reservations);
         }
         Ok(live)
     }
     pub(crate) fn registered_overlay(&self,namespace:u64)->Result<&OverlayRoots> {
-        self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.topology)
+        let table=self.registered_mounts(namespace)?;
+        // Legacy callers cannot bypass mounted subtrees.
+        if table.mounts.len()!=1 {return Err(AuthorizationError::Denied);}
+        Ok(&table.mounts[0].1)
+    }
+    pub(crate) fn registered_mounts(&self,namespace:u64)->Result<&OverlayMountTable> {
+        self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.table)
             .ok_or(AuthorizationError::Denied)
     }
     pub(crate) fn overlay_for_upper(&self,scope:Option<NamespaceRoot>)->Result<Option<&OverlayRoots>> {
         let Some(scope)=scope else{return Ok(None);};
         for entry in self.overlays.values() {
-            if entry.topology.upper()==scope {
-                if entry.retired {return Err(AuthorizationError::Denied);}
-                return Ok(Some(&entry.topology));
+            for (_,topology) in &entry.table.mounts {
+                if topology.upper()==scope {
+                    if entry.retired || entry.table.mounts.len()!=1 {return Err(AuthorizationError::Denied);}
+                    return Ok(Some(topology));
+                }
             }
         }
         Ok(None)
@@ -2333,7 +2345,7 @@ impl DescriptorTable {
                 dead.try_reserve(1).map_err(|_|FsError::NoSpace)?;
                 dead.push(namespace);
             } else {
-                let reservations=entry.topology.reservations()?;
+                let reservations=entry.table.reservations()?;
                 live.try_reserve(reservations.len()).map_err(|_|FsError::NoSpace)?;
                 live.extend(reservations);
             }
@@ -2345,7 +2357,7 @@ impl DescriptorTable {
     }
     fn check_overlay_topology(&self,namespace:u64,topology:&OverlayRoots)->Result<()> {
         if let Some(entry)=self.overlays.get(&namespace) {
-            if entry.retired || &entry.topology!=topology {return Err(AuthorizationError::Denied);}
+            if entry.retired || entry.table.mounts.len()!=1 || &entry.table.mounts[0].1!=topology {return Err(AuthorizationError::Denied);}
         } else if namespace!=0 && namespace<=self.last_overlay_id {
             return Err(AuthorizationError::Denied);
         }
@@ -2423,7 +2435,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<String> {
         let entry=self.entry(owner,fd,id)?;
         let anchor=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?;
-        let topology=&self.overlays.get(&owner.namespace).ok_or(AuthorizationError::Denied)?.topology;
+        let topology=self.registered_overlay(owner.namespace)?;
         if entry.ino!=anchor.ino || entry.scope!=Some(anchor.scope) || entry.mode!=FileAccess::Directory {
             return Err(AuthorizationError::Denied);
         }
@@ -2461,7 +2473,7 @@ impl DescriptorTable {
         ->Result<Vec<(String,u64,u8)>> {
         if max==0 || max>64 {return Err(AuthorizationError::InvalidPath);}
         let canonical=self.overlay_directory_path(fs,owner,fd,id)?;
-        let topology=&self.overlays.get(&owner.namespace).ok_or(AuthorizationError::Denied)?.topology;
+        let topology=self.registered_overlay(owner.namespace)?;
         let upper=topology.upper();let lowers=topology.lowers();
         let names=overlay_names(fs,id,upper,lowers,&canonical)?;
         let mut out=Vec::new();
