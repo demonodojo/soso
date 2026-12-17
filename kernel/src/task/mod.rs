@@ -2050,7 +2050,12 @@ pub fn spawn_console_io_cwd(
     // The test bootstrap is deliberately unprivileged (UID zero alone
     // grants no bypass). Normal production boot credentials are unchanged.
     let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
-    let credentials_padre = if root_bootstrap {
+    // Kernel-originated sessions (including SSH) must not acquire all
+    // legacy host capabilities just because their parent is PID 0.
+    let credentials_padre = if v12_io::root_candidate() && parent == 0 {
+        if raiz_pedida.is_some() || entrar.is_some() { return Err(-abi::EPERM); }
+        Credentials::ordinary(0,0,&[]).ok_or(-abi::EINVAL)?
+    } else if root_bootstrap {
         if cfg!(feature="v12-test-namespace") {
             Credentials::boot().revoke(!(1u64<<Capability::ContainerAdmin as u8))
         } else {Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?}
