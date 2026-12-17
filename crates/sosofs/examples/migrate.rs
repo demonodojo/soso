@@ -410,6 +410,59 @@ mod tests {
     use sosofs::{builder::build_image, Sosofs};
     use sosofs::layout::ROOT_INODE;
 
+    #[cfg(unix)]
+    #[test]
+    fn offline_v12_grow_respects_partition_bounds_and_rejects_unsafe_inputs() {
+        let dir=std::env::temp_dir().join(format!("sosofs-grow-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree=dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let legacy=dir.join("legacy.img");
+        let v12=dir.join("v12.img");
+        let disk=dir.join("disk.img");
+        let mut dev=FileBlockDevice::create(&legacy,64).unwrap();
+        build_image(&tree,&mut dev).unwrap();
+        let mut fs=Sosofs::mount(dev).unwrap();
+        fs.create_file(ROOT_INODE,"hello",b"preserved",0).unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        copy(&legacy,&v12,Policy::Locked).unwrap();
+        let original=std::fs::read(&v12).unwrap();
+        // GPT fixture: p3 is 128 blocks and p5 is a neighbour.
+        let mut image=gpt::fixture(false);
+        let at=64*512;
+        let end=1088*512;
+        image[at..at+original.len()].copy_from_slice(&original);
+        std::fs::write(&disk,&image).unwrap();
+        assert!(grow_v12(&disk,129,Some(3)).is_err());
+        assert!(grow_v12(&disk,63,Some(3)).is_err());
+        assert!(grow_v12(&legacy,64,None).is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(),image);
+        let alias=dir.join("alias.img");
+        std::fs::hard_link(&disk,&alias).unwrap();
+        assert!(grow_v12(&disk,128,Some(3)).is_err());
+        std::fs::remove_file(alias).unwrap();
+        let lock=OpenOptions::new().read(true).write(true).open(&disk).unwrap();
+        lock.try_lock().unwrap();
+        assert!(grow_v12(&disk,128,Some(3)).is_err());
+        drop(lock);
+        grow_v12(&disk,128,Some(3)).unwrap();
+        let after=std::fs::read(&disk).unwrap();
+        assert_eq!(&after[..at],&image[..at]);
+        assert_eq!(&after[end..],&image[end..]);
+        let mut editor=sosofs::migration::OfflineV12::open(
+            Image::open_selected(&disk,Some(3)).unwrap(),LIMIT).unwrap();
+        assert_eq!(editor.fs().block_count(),128);
+        let ino=editor.fs().resolve("/hello").unwrap();
+        assert_eq!(editor.fs().read_file(ino).unwrap(),b"preserved");
+        assert_eq!(editor.verify_integrity(LIMIT).unwrap().unreferenced_blocks,0);
+        drop(editor);
+        grow_v12(&disk,128,Some(3)).unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(),after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An older installer left the root two sectors past a block boundary.
     /// Migration moves it to the boundary; recovery puts every byte back.
     #[cfg(unix)]
