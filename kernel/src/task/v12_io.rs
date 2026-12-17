@@ -638,11 +638,17 @@ pub(crate) fn admit_namespace(path:&str,credentials:Credentials,read_only:bool,q
 
 /// Caller holds PROCS through process publication. Directory moves and
 /// removals use the same lock order, so the checked topology stays valid.
-pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, roots: &[NamespaceRoot]) -> Result<(), i64> {
+pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, canonical: &str,
+    credentials: Credentials, quota_bytes: u64, roots: &[NamespaceRoot]) -> Result<(), i64> {
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
+        // The earlier name may have been renamed or replaced while the
+        // ELF was loaded. Check both the canonical spelling and inode.
+        let (current, name) = fs.namespace_root_with_quota(credentials.filesystem_identity(),
+            canonical, scope.read_only(), quota_bytes).map_err(errno)?;
+        if current != scope || name != canonical { return Err(-abi::EAGAIN); }
         // Validate even when this is the first live root.
         fs.roots_overlap(scope, scope).map_err(errno)?;
         for root in roots {
@@ -651,7 +657,7 @@ pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, roots: &[Namesp
         Ok(())
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (scope, roots); Err(-abi::ENOSYS) }
+    { let _ = (scope, canonical, credentials, quota_bytes, roots); Err(-abi::ENOSYS) }
 }
 
 fn external_path(inner: alloc::string::String) -> alloc::string::String {
