@@ -877,8 +877,8 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_rmdir(&mut self.0,identity,upper,lowers,path,mtime)
     }
 
-    /// Atomic regular-file or symlink rename in the merged view.
-    /// Directory rename remains unsupported.
+    /// Atomic rename in the merged view. Directory moves materialize
+    /// bounded lower contributions and preserve existing upper inodes.
     pub fn overlay_rename(&mut self, identity:crate::permissions::Identity<'_>,
         upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot],
         old:&str, new:&str, mtime:u64) -> core::result::Result<(),crate::permissions::AuthorizationError> {
@@ -2398,6 +2398,81 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_rename_directory_materializes_visible_subtree_and_keeps_upper_identity() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/lower","/lower/tree","/lower/tree/sub","/lower/dest","/lower/only",
+                "/lower/only/sub","/lower/linked","/upper","/upper/tree","/upper/tree/sub",
+                "/upper/dest","/tight"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            for (p,data) in [("/lower/tree/file",b"lower".as_slice()),("/lower/tree/sub/a",b"a"),
+                ("/lower/tree/hidden",b"hidden"),("/lower/tree/masked",b"lower"),
+                ("/upper/tree/masked",b"upper"),("/upper/tree/sub/b",b"b"),
+                ("/lower/dest/foreign",b"foreign"),("/lower/only/sub/file",b"only"),
+                ("/lower/linked/file",b"link")] {
+                v.create(p,data,0,0o600,false).unwrap();
+            }
+            v.link_file("/upper/tree/sub/b","/upper/alias").unwrap();
+            v.link_file("/lower/linked/file","/lower/linked/alias").unwrap();
+            v.symlink("/lower/tree/link","sub/a",0).unwrap();
+            v.symlink("/upper/into-tree","/tree/sub",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+        let (tight,_)=fs.namespace_root_with_quota(id,"/tight",false,2).unwrap();
+        let layers=[lo];
+        fs.overlay_unlink(id,hi,&layers,"/tree/hidden",0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.overlay_rename(id,hi,&layers,"/tree","/dest",0),
+            Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
+        assert_eq!(fs.overlay_rename(id,hi,&layers,"/tree","/into-tree/cycle",0),
+            Err(AuthorizationError::InvalidPath));
+        assert_eq!(fs.overlay_rename(id,hi,&layers,"/linked","/new-linked",0),Err(AuthorizationError::Denied));
+        assert_eq!(fs.overlay_rename(id,tight,&layers,"/only","/new-only",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Whiteout of the last destination child makes the merged victim
+        // empty. Moving into it must not resurrect its lower contents.
+        fs.overlay_unlink(id,hi,&layers,"/dest/foreign",0).unwrap();
+        let tree=fs.authorized_scoped(id,0o022,Some(hi)).unwrap().path_metadata("/tree",false).unwrap().0;
+        let sub=fs.authorized_scoped(id,0o022,Some(hi)).unwrap().path_metadata("/tree/sub",false).unwrap().0;
+        fs.overlay_rename(id,hi,&layers,"/tree","/dest",10).unwrap();
+        assert!(fs.overlay_entry(id,hi,&layers,"/tree").is_err());
+        assert!(fs.overlay_entry(id,hi,&layers,"/dest/foreign").is_err());
+        assert!(fs.overlay_entry(id,hi,&layers,"/dest/hidden").is_err());
+        {
+            let mut v=fs.authorized_scoped(id,0o022,Some(hi)).unwrap();
+            assert_eq!(v.path_metadata("/dest",false).unwrap().0,tree);
+            assert_eq!(v.path_metadata("/dest/sub",false).unwrap().0,sub);
+            assert_eq!(v.read("/dest/file").unwrap(),b"lower");
+            assert_eq!(v.read("/dest/masked").unwrap(),b"upper");
+            assert_eq!(v.read("/dest/sub/a").unwrap(),b"a");
+            assert_eq!(v.path_metadata("/dest/sub/b",false).unwrap().0,v.path_metadata("/alias",false).unwrap().0);
+            assert_eq!(v.read("/dest/link").unwrap(),b"a");
+        }
+        fs.overlay_rename(id,hi,&layers,"/only","/new-only",11).unwrap();
+        assert!(fs.overlay_entry(id,hi,&layers,"/only").is_err());
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().read("/new-only/sub/file").unwrap(),b"only");
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(lo)).unwrap().read("/tree/hidden").unwrap(),b"hidden");
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(lo)).unwrap().read("/dest/foreign").unwrap(),b"foreign");
+        let mut fs=RestrictedV12::open(fs.0.into_device(),512).unwrap();
+        let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+        assert!(fs.overlay_entry(id,hi,&[lo],"/tree").is_err());
+        assert!(fs.overlay_entry(id,hi,&[lo],"/dest/foreign").is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_overlay_rmdir_and_rename_preserve_lower_and_enforce_merged_permissions() {
         use crate::permissions::{Identity,AuthorizationError};
         let mut src=image_with_blocks(512);
@@ -2436,7 +2511,7 @@ mod tests {
             Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
         assert!(fs.overlay_rmdir(id,hi,&[lo],"/old",0).is_err());
         assert!(fs.overlay_rename(id,hi,&[lo],"/old","/empty",0).is_err());
-        assert!(fs.overlay_rename(id,hi,&[lo],"/empty","/newdir",0).is_err());
+        assert!(fs.overlay_rename(id,hi,&[lo],"/empty","/old",0).is_err());
         assert_eq!(fs.overlay_rename(id,hi,&[lo],"/old","/sticky/victim",0),Err(AuthorizationError::Denied));
         assert_eq!(fs.overlay_rename(id,tight,&[lo],"/a/b/source","/a/c/dest",0),
             Err(AuthorizationError::Filesystem(FsError::NoSpace)));
