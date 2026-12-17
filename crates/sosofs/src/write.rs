@@ -749,9 +749,11 @@ impl<D: BlockDevice> Sosofs<D> {
     /// entry by removing the upper name without its marker.
     pub(crate) fn whiteout_owned(&mut self, dir:u64,
         parents:&[(u64,&str,InodePermissions)], name:&str,
-        remove_upper:bool, directory:bool, mtime:u64) -> Result<(),FsError> {
+        remove_upper:bool, directory:bool, marker:bool, mtime:u64) -> Result<(),FsError> {
         use crate::permissions::V12_WHITEOUT_DIR;
-        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 || !(marker || remove_upper) {
+            return Err(FsError::Corrupt);
+        }
         if name.is_empty() || name=="." || name==".." || name==V12_WHITEOUT_DIR
             || name.len()>NAME_MAX || name.contains('/') || name.as_bytes().contains(&0) {
             return Err(FsError::NameTooLong);
@@ -781,7 +783,8 @@ impl<D: BlockDevice> Sosofs<D> {
                     Err(e)=>return Err(e),
                 }
             }
-            self.insert_whiteout_inner(parent,name,mtime)
+            // Without a lower entry to hide, the upper removal is enough.
+            if marker {self.insert_whiteout_inner(parent,name,mtime)} else {Ok(())}
         })();
         self.finish(r)
     }
