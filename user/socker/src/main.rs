@@ -89,7 +89,7 @@ fn uso() {
         crea siempre un contenedor nuevo; nombre automático si no se da --name.
         IMAGEN es una referencia OCI local, soso-minimal o scratch.
         --cpu PCT y --disco MiB son extensiones nativas de Soso.
-        --v12-storage BLOQUES|ITEMS[|TEMPORALES] y --v12-mount DEST|UPPER|LOWER son experimentales.
+        --v12-storage BLOQUES|ITEMS[|TEMPORALES[|HOJAS]] y --v12-mount DEST|UPPER|LOWER son experimentales.
         Red propia por defecto; no se reutilizan contenedores existentes.
   create [--name NOMBRE] [opciones de run] IMAGEN [programa args...]
   start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
@@ -335,7 +335,7 @@ fn crear_topes(
     volumenes: Vec<(String, String)>,
     volumenes_ro: &[String],
     v12_mounts: &[String],
-    v12_storage: Option<(u64,u64,Option<u64>)>,
+    v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
     binds: &[(String,String,bool)],
     red: Red,
     publicar: Vec<(u16, u16)>,
@@ -418,7 +418,7 @@ struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
     v12_mounts: Vec<String>,
-    v12_storage: Option<(u64,u64,Option<u64>)>,
+    v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
     binds: Vec<(String,String,bool)>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: Vec<String>,
@@ -1490,9 +1490,10 @@ fn lanzar_configurado(
     for mount in m.v12_mounts() {
         bloque.push_str(&format!("\nv12_mount={mount}"));
     }
-    if let Some((blocks,items,temporary))=m.v12_storage() {
+    if let Some((blocks,items,temporary,leaves))=m.v12_storage() {
         bloque.push_str(&format!("\nv12_storage={blocks}|{items}"));
         if let Some(limit)=temporary {bloque.push_str(&format!("|{limit}"));}
+        if let Some(limit)=leaves {bloque.push_str(&format!("|{limit}"));}
     }
     if disco_bytes != 0 {
         bloque.push_str(&format!("\ndisco={disco_bytes}"));
