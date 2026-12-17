@@ -111,6 +111,37 @@ Conservar una copia verificada y detener todo escritor antes de utilizarlo.
 Pruebas de idempotencia, ENOSPC, cortes y rechazo de asignaciones vivas
 ausentes añadidas; pendientes de compilación y ejecución.
 
+### Avance #239 — creación directa de una raíz nueva
+
+El builder de host escribe directamente inodos v12 con la misma política
+de permisos que la migración (rutas virtuales, ejecutables, secretos y
+propietarios de homes explícitos). Antes de escribir datos exige ambos
+superbloques vacíos y publica marcadores de protección; los superbloques
+v12 sólo se publican tras sincronizar árbol, datos y bitmap.
+
+```sh
+cargo run -p mkfs-soso -- --v12 rootfs root-v12.img 4096
+cargo run -p sosofs --features std --example migrate -- \
+    --partition 2 --create-v12-root rootfs disco.img --offline
+```
+
+El primer comando publica una imagen nueva verificada sin sobrescribir
+destinos; el segundo prepara una raíz dentro de una partición GPT
+completamente vacía de una imagen regular desechable y bloqueada.
+No crea ni cambia GPT, no toca otras particiones, no acepta discos
+físicos ni reemplaza una instalación existente. Si la construcción GPT
+falla, se descarta la imagen candidata. Los tests comparan la política
+con la ruta de migración, comprueban ENOSPC, protección de formatos y
+que GPT y las demás particiones no cambian.
+
+Todavía no hay instalación física v12: el kernel candidato aún rechaza
+la raíz GPT instalada escribible (sólo admite el fixture GPT RO con
+p2 única). Antes de añadir una opción al instalador nativo hay que
+cerrar admisión de GPT real, escritura acotada a la partición, fencing,
+arranque de distribución y rescate. v11 sigue siendo el formato
+predeterminado. No se certifica v12 ni se escribe la ROG.
+Compilación y pruebas de estos cambios pendientes.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
