@@ -636,6 +636,24 @@ pub(crate) fn admit_namespace(path:&str,credentials:Credentials,read_only:bool,q
     {let _=(path,read_only,quota_bytes);Err(-abi::ENOSYS)}
 }
 
+/// Caller holds PROCS through process publication. Directory moves and
+/// removals use the same lock order, so the checked topology stays valid.
+pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, roots: &[NamespaceRoot]) -> Result<(), i64> {
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        // Validate even when this is the first live root.
+        fs.roots_overlap(scope, scope).map_err(errno)?;
+        for root in roots {
+            if fs.roots_overlap(scope, *root).map_err(errno)? { return Err(-abi::EBUSY); }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (scope, roots); Err(-abi::ENOSYS) }
+}
+
 fn external_path(inner: alloc::string::String) -> alloc::string::String {
     if root_test() { inner }
     else if inner == "/" { alloc::string::String::from(PREFIX) }
@@ -767,17 +785,18 @@ pub(crate) enum PathMutation<'a> {
 }
 pub(crate) fn mutate_path(path: PathRequest<'_>,
     op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
-    let (owner, credentials,scope) = super::current_v12_authority()?;
-    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
-    #[cfg(feature = "drv-virtio-blk")]
-    {
-        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
-        if failed() { return Err(-abi::EIO); }
-        let path = resolve_request(&mut fs, credentials, path,scope)?;
-        mutate_locked(&mut fs, credentials,scope, op(&path))
-    }
-    #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (path, op, credentials); Err(-abi::ENOSYS) }
+    super::with_current_v12_roots(|_owner, credentials, scope, roots| {
+        if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let path = resolve_request(&mut fs, credentials, path,scope)?;
+            mutate_locked(&mut fs, credentials,scope, op(&path),roots)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (path, op, credentials, roots); Err(-abi::ENOSYS) }
+    })
 }
 
 pub(crate) fn symlink_request(path: PathRequest<'_>, target: &str) -> Result<u64,i64> {
@@ -791,7 +810,7 @@ pub(crate) fn symlink_request_at(path: AtPath<'_>, target: &str) -> Result<u64,i
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
-        mutate_locked(&mut fs, credentials,scope, PathMutation::Symlink(&path, target))
+        mutate_locked(&mut fs, credentials,scope, PathMutation::Symlink(&path, target), &[])
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, target, credentials); Err(-abi::ENOSYS) }
@@ -818,25 +837,35 @@ pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, 
     open_at(AtPath::Request(path), flags)
 }
 pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Result<u64, i64> {
-    let (owner, credentials,scope) = super::current_v12_authority()?;
-    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
-    #[cfg(feature = "drv-virtio-blk")]
-    {
-        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
-        if failed() { return Err(-abi::EIO); }
-        let old = resolve_at(&mut fs, owner, credentials, old, scope)?;
-        let new = resolve_at(&mut fs, owner, credentials, new, scope)?;
-        let op = if link { PathMutation::Link(&old, &new) }
-            else { PathMutation::Rename(&old, &new) };
-        mutate_locked(&mut fs, credentials,scope, op)
-    }
-    #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (old, new, link, credentials); Err(-abi::ENOSYS) }
+    super::with_current_v12_roots(|owner, credentials, scope, roots| {
+        if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let old = resolve_at(&mut fs, owner, credentials, old, scope)?;
+            let new = resolve_at(&mut fs, owner, credentials, new, scope)?;
+            let op = if link { PathMutation::Link(&old, &new) }
+                else { PathMutation::Rename(&old, &new) };
+            mutate_locked(&mut fs, credentials,scope, op, roots)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (old, new, link, credentials, owner, roots); Err(-abi::ENOSYS) }
+    })
 }
 
 #[cfg(feature = "drv-virtio-blk")]
-fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: PathMutation<'_>) -> Result<u64, i64> {
+fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: PathMutation<'_>, roots: &[NamespaceRoot]) -> Result<u64, i64> {
         let mut view = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?;
+        let blocked = match &op {
+            PathMutation::Rename(old, new) =>
+                view.directory_change_conflicts(old, false, roots).map_err(errno)?
+                    || view.directory_change_conflicts(new, true, roots).map_err(errno)?,
+            PathMutation::RemoveEntry(path) | PathMutation::Rmdir(path) =>
+                view.directory_change_conflicts(path, false, roots).map_err(errno)?,
+            _ => false,
+        };
+        if blocked { return Err(-abi::EBUSY); }
         let now = crate::time::wall_secs();
         match op {
             PathMutation::Mkdir(path, mode) => view.create(path, &[], now, mode, true),
@@ -863,17 +892,18 @@ fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: Path
 
 pub(crate) fn mutate_relative(lease: &ReadLease, relative: &str,
     op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
-    let (owner, credentials,scope) = super::current_v12_authority()?;
-    if owner != lease.owner || scope!=lease.scope { return Err(-abi::EACCES); }
-    if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
-    #[cfg(feature = "drv-virtio-blk")]
-    {
-        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
-        if failed() { return Err(-abi::EIO); }
-        let path = lease.relative_locked(&mut fs, owner, credentials, relative)?;
-        mutate_locked(&mut fs, credentials,scope, op(&path))
-    }
-    #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (relative, op, credentials); Err(-abi::ENOSYS) }
+    super::with_current_v12_roots(|owner, credentials, scope, roots| {
+        if owner != lease.owner || scope!=lease.scope { return Err(-abi::EACCES); }
+        if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let path = lease.relative_locked(&mut fs, owner, credentials, relative)?;
+            mutate_locked(&mut fs, credentials,scope, op(&path), roots)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (relative, op, credentials, roots); Err(-abi::ENOSYS) }
+    })
 }
 
