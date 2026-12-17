@@ -20,6 +20,8 @@ v12-test-root-write = ["v12-test-root"]
 v12-test-crash = ["v12-test-root-write"]
 # Disposable namespace fixture; boot init gets only ContainerAdmin.
 v12-test-namespace = ["v12-test-root-write"]
+# Disposable-image overlay admission only; never enabled by v12-root.
+v12-test-overlay = ["v12-test-namespace"]
 # Explicit candidate root path for distribution bring-up (V3). Off by default;
 # only standalone v12 root, no legacy mount, no installed GPT/live activation.
 v12-root = ["drv-virtio-blk", "drv-nvme"]
