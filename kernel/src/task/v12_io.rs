@@ -298,6 +298,22 @@ impl ReadLease {
         { let _ = (credentials, skip, max); Err(-abi::ENOSYS) }
     }
 
+    pub(crate) fn directory_page_posix(&self, owner: DescriptorOwner, credentials: Credentials,
+        skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
+        if owner != self.owner { return Err(-abi::EACCES); }
+        if !self.directory() { return Err(-abi::ENOTDIR); }
+        let hint = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            fs.descriptor(owner, self.id, credentials.filesystem_identity())
+                .map_err(errno)?.directory_page_posix(hint, skip, max).map_err(errno)
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, hint, skip, max); Err(-abi::ENOSYS) }
+    }
+
     pub(crate) fn write_at(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, data: &[u8], mtime: u64) -> Result<usize, i64> {
         if !writes_allowed() { return Err(-abi::EROFS); }
