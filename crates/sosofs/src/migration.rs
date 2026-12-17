@@ -1055,6 +1055,13 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_link(&mut self.0,identity,source,old,new)
     }
 
+    /// Committed storage usage, excluding immutable lowers and read-only mounts.
+    pub fn mounted_storage_usage(&mut self,namespace:u64,limit:usize)
+        ->core::result::Result<crate::permissions::RootStorageUsage,crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        table.storage_usage(&mut self.0,limit)
+    }
+
     pub fn mount_namespace_for_root(&self,scope:Option<crate::permissions::NamespaceRoot>)
         ->core::result::Result<Option<u64>,crate::permissions::AuthorizationError> {
         self.1.mount_namespace_for_root(scope)
@@ -4417,6 +4424,14 @@ mod tests {
             true,false,false,false,0o600,0o022,0).unwrap();
         fs.descriptor(owner,a,id).unwrap().write_at(0,b"12345",0).unwrap();
         fs.descriptor(owner,b,id).unwrap().write_at(0,b"1234",0).unwrap();
+        let usage=fs.mounted_storage_usage(11,1024).unwrap();
+        assert_eq!(usage.logical_bytes,9);
+        assert_eq!(usage.data_blocks,2);
+        assert_eq!(usage.inode_items,4);
+        assert_eq!(usage.dirent_items,2);
+        assert_eq!(usage.extent_items,2);
+        assert_eq!(usage.data_bytes(),Some(2*block_dev::BLOCK_SIZE as u64));
+        assert!(fs.mounted_storage_usage(11,1).is_err());
         assert!(fs.descriptor(owner,a,id).unwrap().write_at(5,b"x",0).is_err());
         assert!(fs.descriptor(owner,b,id).unwrap().write_at(4,b"x",0).is_err());
         fs.close_descriptor(owner,a,id).unwrap();

@@ -1500,6 +1500,119 @@ fn check_quota_new_entry<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<Names
 
 // Entry accounting bounds the live traversal even for empty files,
 // directories and hardlink fan-out. A removal/overwrite is not charged.
+/// Committed usage attributable to a writable root. Metadata items are
+/// counted separately: global B-tree nodes and bitmap blocks cannot be
+/// assigned exactly to an individual root.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RootStorageUsage {
+    pub logical_bytes:u64,
+    pub data_blocks:u64,
+    pub inode_items:u64,
+    pub dirent_items:u64,
+    pub extent_items:u64,
+}
+impl RootStorageUsage {
+    pub fn data_bytes(&self)->Option<u64> {
+        self.data_blocks.checked_mul(block_dev::BLOCK_SIZE as u64)
+    }
+    pub fn metadata_payload_bytes(&self)->Option<u64> {
+        self.inode_items.checked_add(self.dirent_items)?
+            .checked_add(self.extent_items)?
+            .checked_mul(crate::layout::LEAF_ENTRY as u64)
+    }
+    fn add(&mut self,other:Self)->Result<()> {
+        self.logical_bytes=self.logical_bytes.checked_add(other.logical_bytes).ok_or(FsError::NoSpace)?;
+        self.data_blocks=self.data_blocks.checked_add(other.data_blocks).ok_or(FsError::NoSpace)?;
+        self.inode_items=self.inode_items.checked_add(other.inode_items).ok_or(FsError::NoSpace)?;
+        self.dirent_items=self.dirent_items.checked_add(other.dirent_items).ok_or(FsError::NoSpace)?;
+        self.extent_items=self.extent_items.checked_add(other.extent_items).ok_or(FsError::NoSpace)?;
+        Ok(())
+    }
+}
+pub(crate) fn root_storage_usage<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,
+    budget:&mut usize)->Result<RootStorageUsage> {
+    use crate::layout::{Key,KIND_DIRENT,KIND_EXTENT,DirentItem,ExtentItem};
+    use zerocopy::FromBytes;
+    if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
+    let mut usage=RootStorageUsage::default();
+    let mut pending=alloc::vec![root.ino];
+    let mut seen=alloc::collections::BTreeSet::new();
+    let mut ranges=alloc::collections::BTreeMap::<u64,u64>::new();
+    let blocks=fs.block_count();
+    while let Some(ino)=pending.pop() {
+        let st=fs.stat_inode(ino)?;
+        if !seen.insert(ino) {
+            if st.file_type==FT_DIR {return Err(FsError::Corrupt.into());}
+            continue;
+        }
+        *budget=budget.checked_sub(1).ok_or(FsError::NoSpace)?;
+        usage.inode_items+=1;
+        let mut error=None;
+        match st.file_type {
+            FT_DIR=>{
+                let (min,max)=Key::range(ino,KIND_DIRENT);
+                fs.find_first(min,max,&mut |payload|{
+                    if *budget==0 || pending.try_reserve(1).is_err(){
+                        error=Some(FsError::NoSpace);return true;
+                    }
+                    *budget-=1;
+                    let Ok((entry,_))=DirentItem::read_from_prefix(payload) else{
+                        error=Some(FsError::Corrupt);return true;
+                    };
+                    if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {
+                        error=Some(FsError::Corrupt);return true;
+                    }
+                    usage.dirent_items+=1;
+                    pending.push(entry.child.get());
+                    false
+                })?;
+            },
+            FT_FILE|FT_SYMLINK=>{
+                usage.logical_bytes=usage.logical_bytes.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
+                let (min,max)=Key::range(ino,KIND_EXTENT);
+                fs.find_first(min,max,&mut |payload|{
+                    if *budget==0 {error=Some(FsError::NoSpace);return true;}
+                    *budget-=1;
+                    let Ok((extent,_))=ExtentItem::read_from_prefix(payload) else{
+                        error=Some(FsError::Corrupt);return true;
+                    };
+                    let start=extent.start_block.get();
+                    let count=u64::from(extent.block_count.get());
+                    let Some(end)=start.checked_add(count) else{error=Some(FsError::Corrupt);return true;};
+                    if count==0 || start<2 || end>blocks ||
+                        ranges.range(..=start).next_back().is_some_and(|(_,e)|*e>start) ||
+                        ranges.range(start..).next().is_some_and(|(s,_)|*s<end) {
+                        error=Some(FsError::Corrupt);return true;
+                    }
+                    ranges.insert(start,end);
+                    let Some(total)=usage.data_blocks.checked_add(count) else{
+                        error=Some(FsError::NoSpace);return true;
+                    };
+                    usage.data_blocks=total;
+                    usage.extent_items+=1;
+                    false
+                })?;
+            },
+            _=>return Err(FsError::Corrupt.into()),
+        }
+        if let Some(e)=error {return Err(e.into());}
+    }
+    Ok(usage)
+}
+impl OverlayMountTable {
+    pub(crate) fn storage_usage<D:BlockDevice>(&self,fs:&mut Sosofs<D>,limit:usize)->Result<RootStorageUsage> {
+        if limit==0 || limit>MAX_QUOTA_ENTRIES {return Err(FsError::NoSpace.into());}
+        let mut budget=limit;
+        let mut usage=RootStorageUsage::default();
+        let mut roots=alloc::collections::BTreeSet::new();
+        for (_,t) in &self.mounts {
+            if t.upper.read_only || !roots.insert(t.upper.ino) {continue;}
+            usage.add(root_storage_usage(fs,t.upper,&mut budget)?)?;
+        }
+        Ok(usage)
+    }
+}
+
 pub(crate) fn check_quota_admission<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>,
     extra: u64, new_entries: usize, max_entries: usize) -> Result<()> {
     use crate::layout::{Key, KIND_DIRENT, DirentItem};
