@@ -818,7 +818,7 @@ impl<D: BlockDevice> Sosofs<D> {
         old_anchor:u64, old_parents:&[(u64,&str,InodePermissions)], old_name:&str,
         new_anchor:u64, new_parents:&[(u64,&str,InodePermissions)], new_name:&str,
         source:u64, source_upper:bool, perms:InodePermissions, directory:bool,
-        tree:&[crate::permissions::OverlayCopyNode], mtime:u64) -> Result<(),FsError> {
+        tree:&[crate::permissions::OverlayCopyNode], mtime:u64, file_aliases:&[crate::permissions::OverlayAliasPlan]) -> Result<(),FsError> {
         use crate::permissions::OverlayTreeParent;
         if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 || tree.len()>512 {
             return Err(FsError::Corrupt);
@@ -869,6 +869,13 @@ impl<D: BlockDevice> Sosofs<D> {
             } else {
                 self.copy_up_inner(source,new_dir,new_name,perms)?
             };
+            if !file_aliases.is_empty() {
+                if source_upper || directory || self.stat_inode(source)?.file_type!=FT_FILE
+                    || self.stat_inode(source)?.nlink() as usize!=file_aliases.len()+1 {
+                    return Err(FsError::Corrupt);
+                }
+                self.materialize_overlay_aliases(destination,file_aliases,&mut created)?;
+            }
             // Materialize the visible lower contributions under the
             // moved/copied directory. Keep all existing upper identities.
             let mut copied=Vec::new();

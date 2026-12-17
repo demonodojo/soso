@@ -3700,7 +3700,6 @@ mod tests {
         let before=fs.verify_integrity(1024).unwrap();
         // Renaming to an existing alias is a no-op, not a copy-up.
         fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/sub/file",0).unwrap();
-        assert!(fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/moved",0).is_err());
         assert!(fs.overlay_rename(id,topo.upper(),topo.lowers(),"/sub","/moved-dir",0).is_err());
         assert!(fs.overlay_path_metadata(id,&topo,"/moved",true).is_err());
         assert!(fs.overlay_path_metadata(id,&topo,"/moved-dir",true).is_err());
@@ -3709,7 +3708,13 @@ mod tests {
         assert_eq!(st.nlink(),2);
         assert_eq!(st.size.get(),4);
         assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap().0,ino);
-        assert!(fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().read("/alias").is_err());
+        fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/moved",0).unwrap();
+        assert!(fs.overlay_path_metadata(id,&topo,"/alias",true).is_err());
+        let (moved,st,_)=fs.overlay_path_metadata(id,&topo,"/moved",true).unwrap();
+        assert_eq!(st.nlink(),2);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap().0,moved);
+        assert_eq!(fs.authorized(id,0o022).read("/base/alias").unwrap(),b"data");
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
     }
 
     #[test]

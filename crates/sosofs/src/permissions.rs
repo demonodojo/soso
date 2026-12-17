@@ -1157,8 +1157,8 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
         Err(e)=>return Err(e),
     };
     if victim.is_some_and(|(s,ino,_)|s==scope && ino==source) {return Ok(());}
-    // Moving a lower alias would materialize an independent upper inode.
-    if scope!=upper && !directory && fs.stat_inode(source)?.nlink()!=1 {
+    // Symlink hardlinks are not supported by the native link primitive.
+    if scope!=upper && kind==FT_SYMLINK && fs.stat_inode(source)?.nlink()!=1 {
         return Err(AuthorizationError::Denied);
     }
     if directory && victim.is_some() && !overlay_names(fs,id,upper,lowers,new)?.is_empty() {
@@ -1195,6 +1195,9 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let new_entries=old_parents.len()+new_parents.len()+usize::from(markers.is_none())
         +usize::from(!already)+usize::from(!source_upper)
         +tree.len()+if directory {2}else{0};
+    let (aliases,new_entries)=if !source_upper && kind==FT_FILE {
+        plan_overlay_aliases(fs,id,upper,lowers,old,source,new_entries)?
+    } else {(Vec::new(),new_entries)};
     let growth_entries=new_entries.saturating_sub(usize::from(victim_upper.is_some()));
     let growth_bytes=copied.saturating_sub(freed);
     if growth_bytes!=0 {
@@ -1204,7 +1207,7 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     }
     source_perms.mode &= if directory {0o1777}else{0o777};
     fs.overlay_rename_owned(old_anchor,&old_parents,old_name,new_anchor,&new_parents,new_name,
-        source,source_upper,source_perms,directory,&tree,mtime)?;
+        source,source_upper,source_perms,directory,&tree,mtime,&aliases)?;
     Ok(())
 }
 
