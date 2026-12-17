@@ -4564,6 +4564,46 @@ mod tests {
     }
 
     #[test]
+    fn v12_metadata_leaf_quota_is_stable_across_unrelated_mutations() {
+        use crate::permissions::{Identity,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper","/other"] {v.create(p,b"",0,0o755,true).unwrap();}
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.set_metadata_leaf_limit(1).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
+        assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        let root=fs.prepare_overlay_roots(id,"/other",&["/base"],0).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(root)).unwrap();
+        assert!(fs.publish_overlay_spawn(12,id,candidate,&[]).unwrap());
+        let max_dirs=(crate::layout::LEAF_CAP-1)/2;
+        for i in 0..max_dirs {
+            fs.mounted_create(11,id,&alloc::format!("/entry{i}"),None,0o755,0o022,0).unwrap();
+        }
+        let usage=fs.mounted_storage_usage(11,1024).unwrap();
+        assert_eq!(usage.metadata_leaf_equivalents(),Some(1));
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.mounted_create(11,id,"/overflow",None,0o755,0o022,0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        for i in 0..24 {
+            fs.mounted_create(12,id,&alloc::format!("/other{i}"),None,0o755,0o022,0).unwrap();
+        }
+        assert_eq!(fs.mounted_storage_usage(11,1024).unwrap(),usage);
+        fs.mounted_remove(11,id,"/entry0",true,0).unwrap();
+        fs.mounted_create(11,id,"/replacement",None,0o755,0o022,0).unwrap();
+        assert_eq!(fs.mounted_storage_usage(11,1024).unwrap(),usage);
+    }
+
+    #[test]
     fn v12_physical_data_limit_rolls_back_before_publication() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
         let mut src=image_with_blocks(512);
