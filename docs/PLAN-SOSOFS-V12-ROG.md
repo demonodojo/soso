@@ -139,11 +139,25 @@ crecimiento; sobrescritura, reducción y eliminación siguen permitidas.
 Pruebas host y guest cubren ENOSPC, alias, truncado, herencia, raíz
 renombrada y reutilización. No equivale a reserva física de bloques
 CoW/metadatos ni a cuotas persistentes independientes de la configuración
-privilegiada; no se certifica aislamiento de cuotas con raíces de
-contenedores solapadas configuradas por el host.
+privilegiada.
 
-**Abierto:** capas/copy-up, montajes múltiples, contabilidad física y
-admisión de raíces solapadas, y compatibilidad completa de socker/Compose
+**Cuarto bloque #233 — exclusión de raíces activas:** se comprueba por
+identidad de inodo la igualdad y la relación antecesor/descendiente,
+independientemente de alias, cuota y modo RO/RW. La admisión final
+revalida también el nombre canónico después de cargar el ELF; mantiene
+PROCS hasta publicar la tarea, en orden PROCS → VOLUME. Renombrados y
+borrados de directorios consultan el mismo conjunto de raíces vivas
+bajo los dos bloqueos; no pueden mover ni eliminar raíces/antecesores
+activos. Se permite renombrar subdirectorios internos y admitir raíces
+disjuntas. La reserva termina al desaparecer el último proceso con
+espacio de direcciones. Pruebas host y guest sobre alias, ambos sentidos
+de anidamiento, EBUSY, liberación y reutilización. Pendiente ejecución
+SMP y rendimiento de las búsquedas inversas acotadas. El host de confianza
+sigue pudiendo modificar los datos dentro de las raíces; no equivale a
+cuotas persistentes ni a aislamiento frente a administradores del host.
+
+**Abierto:** capas/copy-up, montajes múltiples, contabilidad física
+y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
 nuevas pruebas de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
@@ -360,8 +374,19 @@ componentes.
   ausencia de solapamientos/GUID duplicados en toda la tabla, tipo Linux
   y alineación de p2 y coincidencia con la geometría cacheada. El camino
   v11 de recovery no cambia; v12 continúa reservado y no montado. Pruebas
-  host de CRC, geometría, entradas tardías y discrepancias; pendiente
-  regresión guest GPT dedicada y montaje instalado v12.
+  host de CRC, geometría, entradas tardías y discrepancias.
+  **Cuarto bloque #233:** `test-v12-boot` incorpora imágenes GPT
+  desechables reproducibles, válidas sobre Virtio/NVMe y casos de CRC
+  secundario dañado y solapamiento tardío. Sin feature se exige rechazo
+  de montaje y ausencia de cambios byte a byte. Con la nueva feature
+  `v12-test-gpt-root`, sólo se admite una GPT sintética con p2 única,
+  sin ESP/modelos, sobre Virtio0 o NVMe0; se prueba ejecución ring 3 en
+  ambos controladores y rechazo de GPT corrupta. Se bloquean escrituras
+  live y recarga de geometría mientras la raíz está montada. No es
+  arranque de una instalación real (ESP/OTA/modelos), no permite
+  combinación con features de escritura ni activa v12 por defecto.
+  Pendiente ejecución de las regresiones, montaje instalado real,
+  recovery/OTA y validación física.
   Tests sintéticos verifican copia, migración, rechazo de GPT dañada,
   recuperación y bytes intactos fuera de la partición. Se rechazan dispositivos
   físicos. Recuperación endurecida contra generaciones v12 posteriores a
