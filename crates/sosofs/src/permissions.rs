@@ -142,11 +142,12 @@ pub struct OverlayMountTable {
     mounts:Vec<(String,OverlayRoots)>,
     physical_data_limit:Option<u64>,
     metadata_item_limit:Option<u64>,
+    metadata_leaf_limit:Option<u64>,
     transaction_block_limit:Option<u64>,
 }
 impl OverlayMountTable {
     pub fn new(root:OverlayRoots)->Self {
-        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None,metadata_item_limit:None,transaction_block_limit:None}
+        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None,metadata_item_limit:None,metadata_leaf_limit:None,transaction_block_limit:None}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
     /// Limit committed data blocks across exclusive writable roots.
@@ -167,6 +168,15 @@ impl OverlayMountTable {
         self.metadata_item_limit=Some(items);
         Ok(())
     }
+    /// Limit packed metadata leaf equivalents, not the physical placement
+    /// of records in the shared tree. Both item and equivalent limits apply.
+    pub fn set_metadata_leaf_limit(&mut self,blocks:u64)->Result<()> {
+        if self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
+            return Err(AuthorizationError::Denied);
+        }
+        self.metadata_leaf_limit=Some(blocks);
+        Ok(())
+    }
     /// Cumulative CoW allocations allowed in one namespace mutation,
     /// including tree rewrites and the publication bitmap.
     pub fn set_transaction_block_limit(&mut self,blocks:u64) {
@@ -174,13 +184,15 @@ impl OverlayMountTable {
     }
     pub(crate) fn transaction_limit(&self)->Option<u64> {self.transaction_block_limit}
     fn has_storage_limits(&self)->bool {
-        self.physical_data_limit.is_some() || self.metadata_item_limit.is_some()
+        self.physical_data_limit.is_some() || self.metadata_item_limit.is_some() || self.metadata_leaf_limit.is_some()
     }
     fn check_usage(&self,usage:RootStorageUsage)->Result<()> {
         let items=usage.inode_items.checked_add(usage.dirent_items)
             .and_then(|n|n.checked_add(usage.extent_items)).ok_or(FsError::NoSpace)?;
+        let leaves=usage.metadata_leaf_equivalents().ok_or(FsError::NoSpace)?;
         if self.physical_data_limit.is_some_and(|max|usage.data_blocks>max) ||
-            self.metadata_item_limit.is_some_and(|max|items>max) {
+            self.metadata_item_limit.is_some_and(|max|items>max) ||
+            self.metadata_leaf_limit.is_some_and(|max|leaves>max) {
             return Err(FsError::NoSpace.into());
         }
         Ok(())
