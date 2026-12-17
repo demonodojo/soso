@@ -141,14 +141,27 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
 /// Hardlinks are charged once; external links do not grant any authority.
 /// Bound both traversal and memory; an incomplete count never permits
 /// growth. This is not a reservation of physical CoW/metadata blocks.
+const MAX_QUOTA_ENTRIES: usize = 1 << 16;
+
 fn check_quota_growth<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
+    if extra == 0 { return Ok(()); }
+    check_quota_admission(fs, scope, extra, 0, MAX_QUOTA_ENTRIES)
+}
+
+fn check_quota_new_entry<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
+    check_quota_admission(fs, scope, extra, 1, MAX_QUOTA_ENTRIES)
+}
+
+// Entry accounting bounds the live traversal even for empty files,
+// directories and hardlink fan-out. A removal/overwrite is not charged.
+pub(crate) fn check_quota_admission<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>,
+    extra: u64, new_entries: usize, max_entries: usize) -> Result<()> {
     use crate::layout::{Key, KIND_DIRENT, DirentItem};
     use zerocopy::FromBytes;
     let Some(scope) = scope else { return Ok(()); };
-    if scope.quota_bytes == 0 || extra == 0 { return Ok(()); }
+    if scope.quota_bytes == 0 { return Ok(()); }
     let ceiling = scope.quota_bytes.checked_sub(extra).ok_or(FsError::NoSpace)?;
-    const MAX_ENTRIES: usize = 1 << 16;
-    let mut budget = MAX_ENTRIES;
+    let mut budget = max_entries.checked_sub(new_entries).ok_or(FsError::NoSpace)?;
     let mut pending = alloc::vec![scope.ino];
     let mut seen = alloc::collections::BTreeSet::new();
     let mut total = 0u64;
@@ -506,7 +519,14 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let perms = creation_permissions(self.identity, self.fs.inode_permissions(parent)?,
             mode, self.umask, directory).ok_or(AuthorizationError::Denied)?;
         let scope = self.scope();
-        if !directory { check_quota_growth(self.fs, scope, data.len() as u64)?; }
+        if scope.is_some_and(|s| s.quota_bytes != 0) {
+            match self.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        check_quota_new_entry(self.fs, scope, if directory { 0 } else { data.len() as u64 })?;
         self.fs.create_owned(parent, name, data, mtime, perms, directory)?;
         Ok(())
     }
@@ -525,6 +545,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             Ok(_) => return Err(FsError::Exists.into()),
             Err(e) => return Err(e.into()),
         }
+        let scope = self.scope();
+        check_quota_new_entry(self.fs, scope, 0)?;
         Ok(self.fs.link(ino, parent, name)?)
     }
 
@@ -536,7 +558,14 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             0o666, self.umask, false).ok_or(AuthorizationError::Denied)?;
         perms.mode = 0o777;
         let scope = self.scope();
-        check_quota_growth(self.fs, scope, target.len() as u64)?;
+        if scope.is_some_and(|s| s.quota_bytes != 0) {
+            match self.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        check_quota_new_entry(self.fs, scope, target.len() as u64)?;
         self.fs.symlink_owned(parent, name, target, mtime, perms)?;
         Ok(())
     }
@@ -1036,6 +1065,14 @@ impl DescriptorTable {
         if !permits(identity, perms, Access::WRITE) {
             return Err(AuthorizationError::Denied);
         }
+        if scope.is_some_and(|s| s.quota_bytes != 0) {
+            match view.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        check_quota_new_entry(view.fs, scope, 0)?;
         let ino = view.fs.create_owned(parent, name, &[], mtime, perms, false)?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid,
             ino, mode: FileAccess::Write, scope })
@@ -1088,6 +1125,7 @@ impl DescriptorTable {
             let perms = creation_permissions(identity, view.fs.inode_permissions(parent)?,
                 requested, umask, false).ok_or(AuthorizationError::Denied)?;
             if !permits(identity, perms, mode.required()) { return Err(AuthorizationError::Denied); }
+            check_quota_new_entry(view.fs, scope, 0)?;
             view.fs.create_owned(parent, name, &[], mtime, perms, false)?
         };
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
