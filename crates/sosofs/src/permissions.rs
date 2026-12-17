@@ -312,6 +312,58 @@ pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>
     Ok(names.into_iter().collect())
 }
 
+/// Plan a copy-up of the actual visible entry and all missing upper
+/// parents before any allocation or write. All sources are checked
+/// through merged lookup, so a hidden lower entry cannot supply a parent.
+pub(crate) fn copy_up_visible<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<()> {
+    let (winner, _) = overlay_entry(fs,id,upper,lowers,path)?;
+    if winner == upper {return Ok(());}
+    if path == "/" {return Err(AuthorizationError::InvalidPath);}
+    let mut entries = Vec::new();
+    let mut parent = upper.ino;
+    let mut parent_perms = fs.inode_permissions(parent)?;
+    let mut prefix = String::new();
+    let mut parts = path[1..].split('/').peekable();
+    let mut extra = 0u64;
+    let mut depth = 0usize;
+    while let Some(name) = parts.next() {
+        depth += 1;
+        if depth > 64 {return Err(AuthorizationError::InvalidPath);}
+        AuthorizedV12::<D>::component(name)?;
+        prefix.push('/');
+        prefix.push_str(name);
+        let rows = overlay_resolve(fs,id,upper,lowers,&prefix)?;
+        let (scope,ino,kind) = rows[0];
+        if parts.peek().is_some() && kind != FT_DIR {return Err(FsError::NotADir.into());}
+        let mut perms = fs.inode_permissions(ino)?;
+        if scope == upper {
+            if !entries.is_empty() || kind != FT_DIR {return Err(FsError::Corrupt.into());}
+            if !permits(id,perms,Access::SEARCH) {return Err(AuthorizationError::Denied);}
+            parent = ino;
+            parent_perms = perms;
+            continue;
+        }
+        if !permits(id,parent_perms,Access::CHANGE_DIRECTORY) || parent_perms.mode & 0o2000 != 0 {
+            return Err(AuthorizationError::Denied);
+        }
+        match kind {
+            FT_DIR if !permits(id,perms,Access::LIST_DIRECTORY) => return Err(AuthorizationError::Denied),
+            FT_FILE if !permits(id,perms,Access::READ) => return Err(AuthorizationError::Denied),
+            FT_DIR | FT_FILE | FT_SYMLINK => {},
+            _ => return Err(FsError::Corrupt.into()),
+        }
+        perms.mode &= if kind == FT_DIR {0o1777} else {0o777};
+        if kind != FT_DIR {extra = fs.stat_inode(ino)?.size.get();}
+        entries.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        entries.push((ino,name,perms));
+        parent_perms = perms;
+    }
+    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
+    fs.copy_up_chain_owned(parent,&entries)?;
+    Ok(())
+}
+
 /// A copy-up request is made only by a trusted layer resolver, using the
 /// same virtual name on two disjoint mount capabilities. Until merged
 /// component lookup exists, reject symlink parents and dot components
