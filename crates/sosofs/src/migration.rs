@@ -849,6 +849,12 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::prepare_mount_roots(&mut self.0,setup,root,&[],quota)
     }
 
+    /// Shared mutable data, with per-mount read-only policy.
+    pub fn prepare_shared_volume(&mut self,setup:crate::permissions::Identity<'_>,root:&str,ro:bool)
+        ->core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
+        crate::permissions::prepare_shared_volume(&mut self.0,setup,root,ro)
+    }
+
     /// A read-only direct mount is frozen for the lifetime of its leases.
     pub fn prepare_readonly_mount(&mut self,setup:crate::permissions::Identity<'_>,root:&str)
         ->core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
@@ -1031,6 +1037,7 @@ impl<D: BlockDevice> RestrictedV12<D> {
         let table=self.1.registered_mounts(namespace)?;
         let old=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,old,false,false)?;
         let new=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,new,false,true)?;
+        if table.mount_path(&old)?!=table.mount_path(&new)? {return Err(crate::permissions::AuthorizationError::Denied);}
         let (source,old)=table.route(&old)?;
         let (dest,new)=table.route(&new)?;
         if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
@@ -1041,6 +1048,7 @@ impl<D: BlockDevice> RestrictedV12<D> {
         let table=self.1.registered_mounts(namespace)?;
         let old=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,old,true,false)?;
         let new=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,new,false,true)?;
+        if table.mount_path(&old)?!=table.mount_path(&new)? {return Err(crate::permissions::AuthorizationError::Denied);}
         let (source,old)=table.route(&old)?;
         let (dest,new)=table.route(&new)?;
         if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
@@ -4258,6 +4266,48 @@ mod tests {
         assert!(fs.authorized(id,0o022).replace("/base/bin/tool",b"bad",0).is_err());
         fs.retire_overlay_namespace(11).unwrap();
         fs.authorized(id,0o022).replace("/base/bin/tool",b"released",0).unwrap();
+    }
+
+    #[test]
+    fn v12_shared_volume_allows_live_reader_and_writer_but_not_image_alias() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/a","/b","/c","/volume"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/volume/file",b"old",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let mut a=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/a",&["/base"],0).unwrap());
+        let mut b=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/b",&["/base"],0).unwrap());
+        a.add("/data",fs.prepare_shared_volume(id,"/volume",true).unwrap()).unwrap();
+        b.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()).unwrap();
+        fs.admit_overlay_mounts(1,id,a,&[]).unwrap();
+        fs.admit_overlay_mounts(2,id,b,&[]).unwrap();
+        let image=fs.prepare_overlay_roots(id,"/c",&["/volume"],0).unwrap();
+        assert!(fs.admit_overlay_namespace(3,id,image,&[]).is_err());
+        let reader=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let writer=DescriptorOwner{process:2,epoch:1,namespace:2};
+        let r=fs.open_mounted_read_descriptor(reader,id,"/data/file",true).unwrap();
+        let w=fs.open_mounted_mutating_descriptor(writer,id,"/data/file",FileAccess::ReadWrite,
+            false,false,true,false,0o600,0o022,0).unwrap();
+        fs.descriptor(writer,w,id).unwrap().write_at(0,b"new",0).unwrap();
+        let mut buf=[0;3];
+        fs.descriptor(reader,r,id).unwrap().read_at(0,&mut buf).unwrap();
+        assert_eq!(&buf,b"new");
+        assert!(fs.open_mounted_mutating_descriptor(reader,id,"/data/file",FileAccess::ReadWrite,
+            false,false,true,false,0o600,0o022,0).is_err());
+        fs.close_descriptor(writer,w,id).unwrap();
+        fs.close_descriptor(reader,r,id).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        fs.retire_overlay_namespace(2).unwrap();
     }
 
     #[test]

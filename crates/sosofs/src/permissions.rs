@@ -93,12 +93,16 @@ impl NamespaceRoot {
 /// Only explicitly admitted immutable image lowers may share exactly
 /// the same root inode. Ancestors/descendants always conflict.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct RootReservation {root:NamespaceRoot, shared_lower:bool}
+pub struct RootReservation {root:NamespaceRoot, shared_lower:bool, shared_volume:bool}
 impl RootReservation {
-    pub fn exclusive(root:NamespaceRoot)->Self {Self{root,shared_lower:false}}
+    pub fn exclusive(root:NamespaceRoot)->Self {Self{root,shared_lower:false,shared_volume:false}}
     pub fn shared_lower(root:NamespaceRoot)->Result<Self> {
         if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
-        Ok(Self{root,shared_lower:true})
+        Ok(Self{root,shared_lower:true,shared_volume:false})
+    }
+    pub fn shared_volume(root:NamespaceRoot)->Result<Self> {
+        if root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
+        Ok(Self{root,shared_lower:false,shared_volume:true})
     }
     pub fn root(self)->NamespaceRoot {self.root}
     pub fn is_shared_lower(self)->bool {self.shared_lower}
@@ -112,6 +116,7 @@ pub struct OverlayRoots {
     lowers:Vec<NamespaceRoot>,
     canonical_upper:String,
     canonical_lowers:Vec<String>,
+    shared_volume:bool,
 }
 impl OverlayRoots {
     pub fn upper(&self)->NamespaceRoot {self.upper}
@@ -121,7 +126,8 @@ impl OverlayRoots {
     pub fn reservations(&self)->Result<Vec<RootReservation>> {
         let mut out=Vec::new();
         out.try_reserve_exact(self.lowers.len()+1).map_err(|_|FsError::NoSpace)?;
-        if self.upper.read_only {out.push(RootReservation::shared_lower(self.upper)?);}
+        if self.shared_volume {out.push(RootReservation::shared_volume(self.upper)?);}
+        else if self.upper.read_only {out.push(RootReservation::shared_lower(self.upper)?);}
         else {out.push(RootReservation::exclusive(self.upper));}
         for &lower in &self.lowers {out.push(RootReservation::shared_lower(lower)?);}
         Ok(out)
@@ -140,6 +146,11 @@ impl OverlayMountTable {
         Self{mounts:alloc::vec![(String::from("/"),root)]}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
+    pub fn mount_path<'a>(&'a self,path:&str)->Result<&'a str> {
+        self.mounts.iter().filter(|(p,_)|p=="/" || path==p.as_str() ||
+            path.strip_prefix(p.as_str()).is_some_and(|tail|tail.starts_with('/')))
+            .max_by_key(|(p,_)|p.len()).map(|(p,_)|p.as_str()).ok_or(AuthorizationError::Denied)
+    }
     fn valid_path(path:&str)->bool {
         path=="/" || path.starts_with('/') && path.len()<=4096 &&
             path[1..].split('/').all(|c|!c.is_empty() && c!="." && c!=".." &&
@@ -298,6 +309,9 @@ pub(crate) fn reservation_conflicts<D:BlockDevice>(fs:&mut Sosofs<D>,
     candidate:RootReservation, live:RootReservation)->Result<bool> {
     let overlaps=roots_overlap(fs,candidate.root,live.root)?;
     if !overlaps {return Ok(false);}
+    if candidate.shared_volume && live.shared_volume && candidate.root.ino==live.root.ino {
+        return Ok(false);
+    }
     Ok(!(candidate.shared_lower && live.shared_lower && candidate.root==live.root))
 }
 
@@ -326,12 +340,19 @@ pub(crate) fn prepare_mount_roots<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identit
         lower_roots.push(root);
         canonical_lowers.push(canonical);
     }
-    Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers})
+    Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers,shared_volume:false})
 }
 
 pub(crate) fn prepare_readonly_mount<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str)->Result<OverlayRoots> {
     let (upper,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,path,true)?;
-    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new()})
+    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:false})
+}
+
+/// Live data mounts share only an identical physical root. The RO bit
+/// belongs to the lease, not to the underlying data or image guards.
+pub(crate) fn prepare_shared_volume<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str,ro:bool)->Result<OverlayRoots> {
+    let (upper,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,path,ro)?;
+    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:true})
 }
 
 pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
@@ -339,11 +360,13 @@ pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:I
     // All paths must still denote exactly the previously admitted root.
     // Revalidate aliases/canonical spelling and pairwise disjointness.
     let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
-    let current=if prepared.upper.read_only {
+    let current=if prepared.shared_volume {
+        prepare_shared_volume(fs,setup,&prepared.canonical_upper,prepared.upper.read_only)?
+    }else if prepared.upper.read_only {
         prepare_readonly_mount(fs,setup,&prepared.canonical_upper)?
     }else{prepare_mount_roots(fs,setup,&prepared.canonical_upper,&lower_names,
         prepared.upper.quota_bytes)?};
-    if current.upper!=prepared.upper || current.lowers!=prepared.lowers
+    if current.shared_volume!=prepared.shared_volume || current.upper!=prepared.upper || current.lowers!=prepared.lowers
         || current.canonical_upper!=prepared.canonical_upper
         || current.canonical_lowers!=prepared.canonical_lowers {
         return Err(AuthorizationError::Denied);
