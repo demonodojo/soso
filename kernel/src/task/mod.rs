@@ -2066,16 +2066,28 @@ pub fn spawn_console_io_cwd(
     };
     let montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
     let mut v12_scope=scope_padre;
+    let mut prepared_overlay=None;
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
         Some(pedida) if v12_io::root_test() => {
             let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
-            if contenedor_padre!=0 || !pedida.starts_with('/') || !capas.is_empty() || !montajes.is_empty() {return Err(-abi::ENOSYS);}
+            if contenedor_padre!=0 || !pedida.starts_with('/') || !montajes.is_empty() {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
-            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only,disco_tope_bytes)?;
-            if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
-            v12_scope=Some(scope);
-            canonical
+            if !capas.is_empty() {
+                if read_only || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+                let lowers:Vec<&str>=capas.iter().map(|s|s.as_str()).collect();
+                let candidate=v12_io::prepare_overlay_spawn(pedida,&lowers,credentials_padre,disco_tope_bytes)?;
+                let canonical=String::from(candidate.topology().canonical_upper());
+                if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
+                v12_scope=Some(candidate.topology().upper());
+                prepared_overlay=Some(candidate);
+                canonical
+            } else {
+                let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only,disco_tope_bytes)?;
+                if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
+                v12_scope=Some(scope);
+                canonical
+            }
         }
         Some(pedida) => {
             let virtual_ = path::abs_path(&cwd_padre, pedida)?;
@@ -2096,6 +2108,7 @@ pub fn spawn_console_io_cwd(
         }
     };
     let nueva_raiz = raiz != raiz_padre || v12_scope!=scope_padre;
+    let v12_layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
     let env_block = if env.is_empty() {
         if inherited.is_empty() {
             String::from("HOME=/\nPATH=/bin:/sbin")
@@ -2105,10 +2118,19 @@ pub fn spawn_console_io_cwd(
     } else {
         String::from(env)
     };
-    let v12_data = if v12_io::root_test() && !path.contains('/') {
+    let v12_data = if let Some(candidate)=prepared_overlay.as_ref() {
+        if parent!=current_pid() || parent==0 {return Err(-abi::EACCES);}
+        let credentials=credentials_padre.child();
+        if path.contains('/') {
+            let abs=if path.starts_with('/') {String::from(path)}else{alloc::format!("/{path}")};
+            Some(v12_io::prepared_overlay_executable(candidate,credentials,&abs)?)
+        }else{
+            Some(v12_io::prepared_overlay_on_path(candidate,credentials,path,&env_block)?)
+        }
+    } else if v12_io::root_test() && !path.contains('/') {
         if (parent == 0 && !root_bootstrap) || parent != current_pid()
             || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
-            || !capas.is_empty() || !montajes.is_empty() {
+            || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
         let path_cwd = if nueva_raiz {
@@ -2134,7 +2156,7 @@ pub fn spawn_console_io_cwd(
         if let Some(request) = request {
             if (parent == 0 && !root_bootstrap) || parent != current_pid()
                 || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
-                || !capas.is_empty() || !montajes.is_empty() {
+                || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
                 return Err(-abi::EACCES);
             }
             Some(v12_io::load_executable_request(request, credentials_padre.child(),v12_scope)?)
@@ -2181,9 +2203,16 @@ pub fn spawn_console_io_cwd(
     // cwd del padre no significa nada dentro: la base es la `/` del hijo.
     let base_cwd = if nueva_raiz { "/" } else { cwd_padre.as_str() };
     let (cwd,cwd_v12) = match cwd_pedido {
+        requested if prepared_overlay.is_some()=>{
+            let requested=requested.unwrap_or("/");
+            let abs=if requested.starts_with('/') {String::from(requested)}else{alloc::format!("/{requested}")};
+            let (ino,canonical)=v12_io::prepared_overlay_directory(prepared_overlay.as_ref().unwrap(),
+                credentials_padre.child(),&abs)?;
+            (canonical,Some(ino))
+        },
         None => (String::from(base_cwd),if nueva_raiz {None} else {cwd_v12_padre}),
         Some(p) if (v12_scope.is_some() || (contenedor_padre==0 && !nueva_raiz && raiz.is_empty()))
-            && capas.is_empty() && montajes.is_empty() && v12_io::mounted()
+            && (capas.is_empty() || v12_layered) && montajes.is_empty() && v12_io::mounted()
             && (v12_io::reserved(p) || (!p.starts_with('/') && v12_io::reserved(base_cwd))) => {
             let joined=alloc::format!("{}/{}",base_cwd.trim_end_matches('/'),p);
             let request=if !p.starts_with('/') && cwd_v12_padre.is_some() && !nueva_raiz {
@@ -2246,6 +2275,10 @@ pub fn spawn_console_io_cwd(
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
+        if let Some(candidate)=prepared_overlay.as_ref() {
+            return v12_io::prepared_overlay_executable(candidate,credentials_padre.child(),&abs)
+                .map_err(|_|"v12 prepared overlay DSO denied or stale");
+        }
         if v12_data.is_some() {
             return v12_io::load_executable(&abs, credentials_padre.child(),v12_scope).map_err(|_| "v12 DSO denied or absent");
         }
@@ -2424,7 +2457,7 @@ pub fn spawn_console_io_cwd(
             && p.credentials.allows(p.contenedor, Capability::ContainerAdmin)) {
         return Err(-abi::EPERM);
     }
-    if nueva_raiz {
+    if nueva_raiz && prepared_overlay.is_none() {
         if let Some(scope) = v12_scope {
             // The earlier lookup is only a candidate. Revalidate under
             // PROCS and VOLUME so two concurrent spawns cannot admit
@@ -2441,6 +2474,13 @@ pub fn spawn_console_io_cwd(
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
     stdio_fds.reissue_v12(source,target,child_credentials)?;
+    if let Some(candidate)=prepared_overlay.take() {
+        // No fallible work after publication: PROCS remains held until
+        // the runnable task is inserted. Reject stale generations and
+        // restore staged stdio on failure.
+        let roots=live_v12_roots(&procs)?;
+        v12_io::publish_overlay_spawn(contenedor,candidate,credentials_padre,&roots)?;
+    }
     *fds=stdio_fds.into_fds();
     recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
     let presupuesto_cpu = if contenedor != 0 && !nueva_raiz {
