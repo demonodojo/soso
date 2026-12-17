@@ -657,10 +657,16 @@ pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, canonical: &str
         let (current, name) = fs.namespace_root_with_quota(credentials.filesystem_identity(),
             canonical, scope.read_only(), quota_bytes).map_err(errno)?;
         if current != scope || name != canonical { return Err(-abi::EAGAIN); }
-        // Validate even when this is the first live root.
-        fs.roots_overlap(scope, scope).map_err(errno)?;
+        // Single-root namespaces retain exclusive reservations even
+        // when their descriptor scope is read-only. Future overlay
+        // admission may use the explicit shared-lower role instead.
+        use sosofs::permissions::RootReservation;
+        let candidate=RootReservation::exclusive(scope);
+        fs.reservation_conflicts(candidate,candidate).map_err(errno)?;
         for root in roots {
-            if fs.roots_overlap(scope, *root).map_err(errno)? { return Err(-abi::EBUSY); }
+            if fs.reservation_conflicts(candidate,RootReservation::exclusive(*root)).map_err(errno)? {
+                return Err(-abi::EBUSY);
+            }
         }
         Ok(())
     }
