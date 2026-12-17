@@ -638,9 +638,9 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     Ok((plan,bytes))
 }
 
-/// Rename a regular file or literal symlink in the merged view. Do not
-/// follow the final link on either side. A lower source is copied to
-/// the new upper name; an upper source retains its inode and hardlinks.
+/// Rename an entry in the merged view. Do not follow the final link on
+/// either side. Directory moves materialize visible lower descendants
+/// within a bounded transaction and make the destination opaque.
 pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], old:&str, new:&str, mtime:u64) -> Result<()> {
     for path in [old,new] {
@@ -661,7 +661,13 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let new_prefix=if new_prefix.is_empty(){"/"}else{new_prefix};
     let source_rows=overlay_resolve(fs,id,upper,lowers,old)?;
     let (scope,source,kind)=source_rows[0];
-    if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    if !matches!(kind,FT_DIR|FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    let directory=kind==FT_DIR;
+    // Compare canonical component boundaries, never an untrusted
+    // spelling. This catches moves into the source through symlinks.
+    if directory && new_prefix.strip_prefix(old).is_some_and(|tail|tail.is_empty() || tail.starts_with('/')) {
+        return Err(AuthorizationError::InvalidPath);
+    }
     let mut source_perms=fs.inode_permissions(source)?;
     let old_rows=overlay_resolve(fs,id,upper,lowers,old_prefix)?;
     let new_rows=overlay_resolve(fs,id,upper,lowers,new_prefix)?;
@@ -675,7 +681,9 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let victim=match overlay_resolve(fs,id,upper,lowers,new) {
         Ok(rows)=>{
             let (scope,ino,kind)=rows[0];
-            if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+            if directory {
+                if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+            } else if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
             let perms=fs.inode_permissions(ino)?;
             if !permits_remove(id,new_perms,perms) {return Err(AuthorizationError::Denied);}
             Some((scope,ino,perms))
@@ -684,6 +692,13 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
         Err(e)=>return Err(e),
     };
     if victim.is_some_and(|(s,ino,_)|s==scope && ino==source) {return Ok(());}
+    if directory && victim.is_some() && !overlay_names(fs,id,upper,lowers,new)?.is_empty() {
+        return Err(FsError::DirNotEmpty.into());
+    }
+    if directory && scope!=upper && !permits(id,source_perms,Access::LIST_DIRECTORY) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (tree,tree_bytes)=if directory {plan_overlay_tree(fs,id,upper,lowers,old)?}else{(Vec::new(),0)};
     if scope!=upper && kind==FT_FILE && !permits(id,source_perms,Access::READ) {
         return Err(AuthorizationError::Denied);
     }
@@ -702,13 +717,15 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let victim_upper=victim.filter(|(s,_,_)|*s==upper);
     let freed=if let Some((_,ino,_))=victim_upper {
         let st=fs.stat_inode(ino)?;
-        if st.nlink()==1 {st.size.get()}else{0}
+        if !directory && st.nlink()==1 {st.size.get()}else{0}
     }else{0};
-    let copied=if source_upper {0}else{fs.stat_inode(source)?.size.get()};
+    let copied=if source_upper || directory {0}else{fs.stat_inode(source)?.size.get()};
+    let copied=copied.checked_add(tree_bytes).ok_or(FsError::NoSpace)?;
     // Parent chains can share a prefix. Overestimate the entry cost
     // safely rather than risk admitting growth past the configured limit.
     let new_entries=old_parents.len()+new_parents.len()+usize::from(markers.is_none())
-        +usize::from(!already)+usize::from(!source_upper);
+        +usize::from(!already)+usize::from(!source_upper)
+        +tree.len()+if directory {2}else{0};
     let growth_entries=new_entries.saturating_sub(usize::from(victim_upper.is_some()));
     let growth_bytes=copied.saturating_sub(freed);
     if growth_bytes!=0 {
@@ -716,9 +733,9 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     } else if upper.quota_bytes!=0 && growth_entries!=0 {
         check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,growth_entries,MAX_QUOTA_ENTRIES)?;
     }
-    source_perms.mode &= 0o777;
+    source_perms.mode &= if directory {0o1777}else{0o777};
     fs.overlay_rename_owned(old_anchor,&old_parents,old_name,new_anchor,&new_parents,new_name,
-        source,source_upper,source_perms,mtime)?;
+        source,source_upper,source_perms,directory,&tree,mtime)?;
     Ok(())
 }
 
