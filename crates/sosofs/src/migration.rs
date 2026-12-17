@@ -2300,9 +2300,10 @@ mod tests {
         assert_eq!(st.mtime.get(),2);
         view.symlink("/sym","/ota",0).unwrap();
         assert_eq!(view.replace_or_create_regular("/sym",b"bad",3,0o600),Err(AuthorizationError::Denied));
-        view.link_file("/ota","/alias").unwrap();
+        // The base image already has /alias.
+        view.link_file("/ota","/ota-alias").unwrap();
         assert_eq!(view.replace_or_create_regular("/ota",b"bad",3,0o600),Err(AuthorizationError::Denied));
-        assert_eq!(view.read("/alias").unwrap(),b"new");
+        assert_eq!(view.read("/ota-alias").unwrap(),b"new");
         drop(view);
         let mut editor=OfflineV12::open(editor.into_device(),128).unwrap();
         let mut view=editor.authorized(user,0o022);

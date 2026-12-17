@@ -1217,14 +1217,28 @@ fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let markers=if parents.is_empty(){whiteout_directory(fs,upper,anchor,true)?}else{None};
     let already=whiteout_present(fs,upper,markers,name)?;
     let remove_upper=scope==upper;
-    let new_entries=parents.len()+usize::from(markers.is_none())+usize::from(!already);
+    // A whiteout only hides a lower entry of the same name. Removing an
+    // upper-only entry must free its metadata: otherwise a namespace at
+    // its item quota could not delete anything.
+    let mut shadows_lower=!remove_upper;
+    for &(layer,dir,_) in &parent_rows {
+        if layer==upper || shadows_lower {continue;}
+        match fs.lookup(dir,name) {
+            Ok(_)=>shadows_lower=true,
+            Err(FsError::NotFound)=>{},
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    let new_entries=if shadows_lower {
+        parents.len()+usize::from(markers.is_none())+usize::from(!already)
+    } else {parents.len()};
     let net_entries=new_entries.saturating_sub(usize::from(remove_upper));
     // Metadata costs entries but no logical data. Allow cleanup even if
     // the configured byte quota was lowered below current use.
     if upper.quota_bytes!=0 && net_entries!=0 {
         check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,net_entries,MAX_QUOTA_ENTRIES)?;
     }
-    fs.whiteout_owned(anchor,&parents,name,remove_upper,directory,mtime)?;
+    fs.whiteout_owned(anchor,&parents,name,remove_upper,directory,shadows_lower,mtime)?;
     Ok(())
 }
 
