@@ -3700,7 +3700,6 @@ mod tests {
         let before=fs.verify_integrity(1024).unwrap();
         // Renaming to an existing alias is a no-op, not a copy-up.
         fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/sub/file",0).unwrap();
-        assert!(fs.overlay_rename(id,topo.upper(),topo.lowers(),"/sub","/moved-dir",0).is_err());
         assert!(fs.overlay_path_metadata(id,&topo,"/moved",true).is_err());
         assert!(fs.overlay_path_metadata(id,&topo,"/moved-dir",true).is_err());
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
@@ -3876,6 +3875,37 @@ mod tests {
         }
         fs.overlay_update(id,&topo,"/other/new",OverlayUpdate::Truncate(0),0).unwrap();
         assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap().1.size.get(),0);
+        assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"data");
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_overlay_tree_rename_preserves_external_hardlink_alias() {
+        use crate::permissions::{Identity,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/base/other","/upper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/sub/file",b"data",0,0o600,false).unwrap();
+            v.link_file("/base/sub/file","/base/other/alias").unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+        fs.overlay_rename(id,topo.upper(),topo.lowers(),"/sub","/moved",0).unwrap();
+        let (ino,st,_)=fs.overlay_path_metadata(id,&topo,"/moved/file",true).unwrap();
+        assert_eq!(st.nlink(),2);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/other/alias",true).unwrap().0,ino);
+        fs.overlay_update(id,&topo,"/other/alias",OverlayUpdate::Truncate(0),0).unwrap();
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/moved/file",true).unwrap().1.size.get(),0);
+        assert!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).is_err());
         assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"data");
         assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
     }

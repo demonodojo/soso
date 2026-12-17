@@ -818,7 +818,7 @@ impl<D: BlockDevice> Sosofs<D> {
         old_anchor:u64, old_parents:&[(u64,&str,InodePermissions)], old_name:&str,
         new_anchor:u64, new_parents:&[(u64,&str,InodePermissions)], new_name:&str,
         source:u64, source_upper:bool, perms:InodePermissions, directory:bool,
-        tree:&[crate::permissions::OverlayCopyNode], mtime:u64, file_aliases:&[crate::permissions::OverlayAliasPlan]) -> Result<(),FsError> {
+        tree:&[crate::permissions::OverlayCopyNode], mtime:u64, file_aliases:&[crate::permissions::OverlayAliasPlan], external:&[(u64,Vec<crate::permissions::OverlayAliasPlan>)]) -> Result<(),FsError> {
         use crate::permissions::OverlayTreeParent;
         if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 || tree.len()>512 {
             return Err(FsError::Corrupt);
@@ -900,6 +900,10 @@ impl<D: BlockDevice> Sosofs<D> {
                     }
                 } else {self.copy_up_inner(node.source,parent,&node.name,node.perms)?};
                 copied.push(ino);
+            }
+            for (origin,plans) in external {
+                let ino=*aliases.get(origin).ok_or(FsError::Corrupt)?;
+                self.materialize_overlay_aliases(ino,plans,&mut created)?;
             }
             // Do not merge unrelated lower children at the new location.
             if directory {self.insert_whiteout_inner(new_dir,new_name,mtime)?;}

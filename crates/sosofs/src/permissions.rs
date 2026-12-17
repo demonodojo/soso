@@ -993,9 +993,15 @@ pub(crate) struct OverlayAliasPlan {
 fn plan_overlay_aliases<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     upper:NamespaceRoot,lowers:&[NamespaceRoot],path:&str,source:u64,
     mut entry_cost:usize)->Result<(Vec<OverlayAliasPlan>,usize)> {
+    plan_overlay_aliases_excluding(fs,id,upper,lowers,path,source,entry_cost,None,1)
+}
+
+fn plan_overlay_aliases_excluding<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    upper:NamespaceRoot,lowers:&[NamespaceRoot],path:&str,source:u64,
+    mut entry_cost:usize,subtree:Option<&str>,internal:usize)->Result<(Vec<OverlayAliasPlan>,usize)> {
     let count=fs.stat_inode(source)?.nlink() as usize;
     let mut aliases=Vec::new();
-    if count==1 {return Ok((aliases,entry_cost));}
+    if count==internal {return Ok((aliases,entry_cost));}
     if count>4096 || count==0 {return Err(AuthorizationError::Denied);}
     let mut pending=alloc::vec![String::from("/")];
     let mut budget=4096usize;
@@ -1005,6 +1011,7 @@ fn plan_overlay_aliases<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
         for (other,kind) in names {
             let candidate=alloc::format!("{}/{}",dir.trim_end_matches('/'),other);
             if candidate.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+            if subtree.is_some_and(|root|candidate==root || candidate.strip_prefix(root).is_some_and(|tail|tail.starts_with('/'))) {continue;}
             if kind==FT_DIR {
                 pending.try_reserve(1).map_err(|_|FsError::NoSpace)?;
                 pending.push(candidate);
@@ -1024,7 +1031,7 @@ fn plan_overlay_aliases<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
             }
         }
     }
-    if aliases.len()+1!=count {return Err(AuthorizationError::Denied);}
+    if aliases.len()+internal!=count {return Err(AuthorizationError::Denied);}
     Ok((aliases,entry_cost))
 }
 
@@ -1040,7 +1047,7 @@ pub(crate) struct OverlayCopyNode {
 /// with multiple names until overlay hardlink indexing is implemented.
 fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str)
-    -> Result<(Vec<OverlayCopyNode>,u64)> {
+    -> Result<(Vec<OverlayCopyNode>,u64,Vec<(u64,Vec<OverlayAliasPlan>)>,usize)> {
     let mut plan=Vec::new();
     let mut pending=alloc::vec![(String::from(path),OverlayTreeParent::Root,0usize)];
     let mut budget=512usize;
@@ -1095,12 +1102,18 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
             }
         }
     }
-    // Only materialize a hardlinked inode if every physical alias is
-    // visible inside the moved subtree. Otherwise a copy would split it.
-    if aliases.values().any(|&(seen,expected)|seen!=expected) {
-        return Err(AuthorizationError::Denied);
+    let mut external=Vec::new();
+    let mut cost=0usize;
+    for (ino,(seen,expected)) in aliases {
+        if seen>expected {return Err(FsError::Corrupt.into());}
+        if seen!=expected {
+            let (outside,next)=plan_overlay_aliases_excluding(fs,id,upper,lowers,path,ino,cost,Some(path),seen)?;
+            cost=next;
+            external.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+            external.push((ino,outside));
+        }
     }
-    Ok((plan,bytes))
+    Ok((plan,bytes,external,cost))
 }
 
 /// Rename an entry in the merged view. Do not follow the final link on
@@ -1167,7 +1180,7 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     if directory && scope!=upper && !permits(id,source_perms,Access::LIST_DIRECTORY) {
         return Err(AuthorizationError::Denied);
     }
-    let (tree,tree_bytes)=if directory {plan_overlay_tree(fs,id,upper,lowers,old)?}else{(Vec::new(),0)};
+    let (tree,tree_bytes,external,external_cost)=if directory {plan_overlay_tree(fs,id,upper,lowers,old)?}else{(Vec::new(),0,Vec::new(),0)};
     if scope!=upper && kind==FT_FILE && !permits(id,source_perms,Access::READ) {
         return Err(AuthorizationError::Denied);
     }
@@ -1194,7 +1207,7 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     // safely rather than risk admitting growth past the configured limit.
     let new_entries=old_parents.len()+new_parents.len()+usize::from(markers.is_none())
         +usize::from(!already)+usize::from(!source_upper)
-        +tree.len()+if directory {2}else{0};
+        +tree.len()+external_cost+if directory {2}else{0};
     let (aliases,new_entries)=if !source_upper && kind==FT_FILE {
         plan_overlay_aliases(fs,id,upper,lowers,old,source,new_entries)?
     } else {(Vec::new(),new_entries)};
@@ -1207,7 +1220,7 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     }
     source_perms.mode &= if directory {0o1777}else{0o777};
     fs.overlay_rename_owned(old_anchor,&old_parents,old_name,new_anchor,&new_parents,new_name,
-        source,source_upper,source_perms,directory,&tree,mtime,&aliases)?;
+        source,source_upper,source_perms,directory,&tree,mtime,&aliases,&external)?;
     Ok(())
 }
 
