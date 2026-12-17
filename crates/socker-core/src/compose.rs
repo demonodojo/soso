@@ -135,6 +135,7 @@ pub struct Servicio {
     pub entrypoint: Option<Vec<String>>,
     pub nombre_explicito: bool,
     pub v12_storage: Option<(u64,u64)>,
+    pub v12_mounts: Vec<String>,
 }
 
 /// Both forms attach by name. Never discard network-specific settings.
@@ -435,6 +436,7 @@ fn servicio(
         entrypoint: None,
         nombre_explicito: false,
         v12_storage: None,
+        v12_mounts: Vec::new(),
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -577,6 +579,10 @@ fn servicio(
                 };
             }
             "disco_mib" | "x-soso-disco-mib" => s.disco_mib = numero(&campo)?,
+            "x-soso-v12-mounts" => {
+                if !s.v12_mounts.is_empty() {return Err("x-soso-v12-mounts repetido".into());}
+                for spec in campo.lista()? {crate::agregar_v12_mount(&mut s.v12_mounts,&spec)?;}
+            }
             "x-soso-v12-storage" => {
                 if s.v12_storage.is_some() {return Err("x-soso-v12-storage repetido".into());}
                 s.v12_storage=Some(crate::parse_v12_storage(&campo.texto()?)?);
@@ -649,6 +655,9 @@ fn servicio(
     }
     if s.entrypoint.as_ref().is_some_and(Vec::is_empty) && s.comando.is_empty() {
         return Err("entrypoint vacío requiere command explícito".into());
+    }
+    if !s.v12_mounts.is_empty() && (s.imagen=="minima" || s.disco_mib!=0 || !s.volumenes.is_empty() || !s.binds.is_empty() || !s.archivos_ro.is_empty()) {
+        return Err("montajes v12 requieren imagen con capas y excluyen cuota lógica global y exportaciones legacy".into());
     }
     if s.v12_storage.is_some() && (s.imagen=="minima" || !s.binds.is_empty() || !s.archivos_ro.is_empty() || s.volumenes.iter().any(|(n,_)|!s.volumenes_ro.contains(n))) {
         return Err("cuota v12 requiere imagen con capas y excluye exportaciones y volúmenes escribibles".into());
@@ -1374,5 +1383,20 @@ mod v12_storage_tests {
         assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
         assert!(parsear(&yaml.replace("0|32","-1|32"),"demo",None).is_err());
         assert!(parsear(&(String::from(yaml)+"    x-soso-v12-storage: '1|2'\n"),"demo",None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v12_compose_mount_tests {
+    use super::*;
+    #[test]
+    fn layered_mounts_parse_and_reject_conflicts() {
+        let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-mounts:\n      - '/data|/upper|/lower'\n      - '/cache|/u2|/l2'\n";
+        let p=parsear(yaml,"demo",None).unwrap();
+        assert_eq!(p.servicios[0].v12_mounts.len(),2);
+        assert!(parsear(&yaml.replace("/cache|","/data|"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("/cache|","/../cache|"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
+        assert!(parsear(&(String::from(yaml)+"    x-soso-disco-mib: 1\n"),"demo",None).is_err());
     }
 }
