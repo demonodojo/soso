@@ -229,7 +229,6 @@ pub fn resolve_hostname(host: &str) -> Result<soso_abi::SockAddr, i64> {
 }
 
 pub fn resolver_desde(host: &str, origen: u64) -> Result<soso_abi::SockAddr, i64> {
-    crate::mm::heap::vigilar();
     crate::mm::heap::punto("dns");
     let trimmed = host.trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -260,6 +259,11 @@ pub fn resolver_desde(host: &str, origen: u64) -> Result<soso_abi::SockAddr, i64
     if !configured {
         return Err(-soso_abi::ENOTCONN);
     }
+    // Only a query that reaches a real DNS server opens the heap watch.
+    // Literal IPs and container/service names resolve inside the kernel;
+    // under TCG Compose resolved them often enough to keep the audits on
+    // and starve every process (CI «compose y volumenes»).
+    crate::mm::heap::vigilar();
     let start = super::now();
     let deadline = start + TIMEOUT;
     let resultado = match resolve_a(trimmed, deadline, &lista) {
