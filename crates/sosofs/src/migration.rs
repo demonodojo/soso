@@ -809,6 +809,16 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> core::result::Result<(crate::permissions::NamespaceRoot,alloc::string::String),crate::permissions::AuthorizationError> {
         crate::permissions::AuthorizedV12::namespace_root(&mut self.0,setup,host_root,read_only)
     }
+    /// Construct a root capability with a logical data quota. An already
+    /// over-limit tree may still be opened to remove or shrink files; any
+    /// growth is checked under the same exclusive borrow as publication.
+    pub fn namespace_root_with_quota(&mut self,setup:crate::permissions::Identity<'_>,host_root:&str,
+        read_only:bool,quota_bytes:u64)
+        -> core::result::Result<(crate::permissions::NamespaceRoot,alloc::string::String),crate::permissions::AuthorizationError> {
+        let (root,canonical)=self.namespace_root(setup,host_root,read_only)?;
+        Ok((root.with_quota(quota_bytes),canonical))
+    }
+
     pub fn authorized_scoped<'a,'id>(&'a mut self,id:crate::permissions::Identity<'id>,umask:u16,
         scope:Option<crate::permissions::NamespaceRoot>)
         -> core::result::Result<crate::permissions::AuthorizedV12<'a,'id,D>,crate::permissions::AuthorizationError> {
