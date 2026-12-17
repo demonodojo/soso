@@ -863,6 +863,50 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     Ok(())
 }
 
+/// Link a visible regular file to a new name. A lower source must be
+/// copied first, with both upper aliases published together. Existing
+/// lower multi-link files are rejected until alias indexing is available.
+pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,old:&str,new:&str)->Result<()> {
+    let upper=topology.upper();let lowers=topology.lowers();
+    AuthorizedV12::<D>::component(new.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    let old=overlay_canonical(fs,id,upper,lowers,old,true,false)?;
+    let new=overlay_canonical(fs,id,upper,lowers,new,false,true)?;
+    let rows=overlay_resolve(fs,id,upper,lowers,&old)?;
+    let (scope,source,kind)=rows[0];
+    check_scope_inode(fs,scope.ino,source)?;
+    let mut perms=fs.inode_permissions(source)?;
+    if kind!=FT_FILE || id.uid!=perms.uid || id.uid==u32::MAX {
+        return Err(AuthorizationError::Denied);
+    }
+    match overlay_resolve(fs,id,upper,lowers,&new) {
+        Ok(_)=>return Err(FsError::Exists.into()),
+        Err(AuthorizationError::Filesystem(FsError::NotFound))=>{},
+        Err(e)=>return Err(e),
+    }
+    let source_upper=scope==upper;
+    let st=fs.stat_inode(source)?;
+    if !source_upper && (st.nlink()!=1 || !permits(id,perms,Access::READ)) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (op,old_name)=old.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let (np,new_name)=new.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let op=if op.is_empty(){"/"}else{op};
+    let np=if np.is_empty(){"/"}else{np};
+    let (oa,ops,oe,old_perms)=plan_upper_path(fs,id,upper,lowers,op)?;
+    let (na,nps,ne,new_perms)=plan_upper_path(fs,id,upper,lowers,np)?;
+    if oe!=0 || ne!=0 || !permits(id,new_perms,Access::CHANGE_DIRECTORY)
+        || new_perms.mode&0o2000!=0 || !source_upper && (
+            !permits(id,old_perms,Access::CHANGE_DIRECTORY) || old_perms.mode&0o2000!=0) {
+        return Err(AuthorizationError::Denied);
+    }
+    perms.mode &= 0o777;
+    check_quota_admission(fs,Some(upper),if source_upper{0}else{st.size.get()},
+        ops.len()+nps.len()+1+usize::from(!source_upper),MAX_QUOTA_ENTRIES)?;
+    fs.overlay_link_owned(oa,&ops,old_name,na,&nps,new_name,source,source_upper,perms)?;
+    Ok(())
+}
+
 /// Remove a visible file or literal symlink without modifying any lower
 /// layer. All permissions and metadata are checked before one CoW
 /// publication of missing parents, removal and persistent whiteout.
