@@ -1898,17 +1898,25 @@ pub(crate) struct DescriptorTable {
     entries: alloc::collections::BTreeMap<u64, DescriptorEntry>,
     next: u64,
     overlays: alloc::collections::BTreeMap<u64, LiveOverlay>,
+    overlay_dirs:alloc::collections::BTreeMap<u64,OverlayDirAnchor>,
     last_overlay_id:u64,
 }
 struct LiveOverlay {
     topology:OverlayRoots,
     retired:bool,
 }
+#[derive(Clone)]
+struct OverlayDirAnchor {
+    scope:NamespaceRoot,
+    ino:u64,
+    hint:String,
+}
 impl DescriptorTable {
     const LIMIT: usize = 256;
     pub(crate) fn new() -> Self {
         Self { entries: alloc::collections::BTreeMap::new(), next: 1,
-            overlays:alloc::collections::BTreeMap::new(),last_overlay_id:0 }
+            overlays:alloc::collections::BTreeMap::new(),
+            overlay_dirs:alloc::collections::BTreeMap::new(),last_overlay_id:0 }
     }
     /// Admission and guard publication share the exclusive volume lock.
     /// Namespace ids must increase: retired ids can never be resurrected.
@@ -2028,6 +2036,98 @@ impl DescriptorTable {
         let (scope,ino)=overlay_file_target(fs,identity,topology,path,follow_final,Access::READ)?;
         self.insert(DescriptorEntry{owner,uid:identity.uid,gid:identity.gid,ino,
             mode:FileAccess::Read,scope:Some(scope)})
+    }
+
+    /// Open a directory using a registered overlay, retaining its
+    /// winning physical identity and virtual hint. Subsequent lookup
+    /// must revalidate that the anchor still contributes to the merged
+    /// directory; never reopen a replacement at a stale name.
+    pub(crate) fn open_overlay_directory<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,path:&str,nofollow:bool)->Result<u64> {
+        if !Self::valid(owner) {return Err(AuthorizationError::Denied);}
+        let topology=self.registered_overlay(owner.namespace)?;
+        let canonical=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,!nofollow,false)?;
+        let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        let (scope,ino,kind)=rows[0];
+        if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
+        if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+        // Verify all merged contributors, not just the first layer.
+        overlay_names(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        let fd=self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
+            mode:FileAccess::Directory,scope:Some(scope)})?;
+        self.overlay_dirs.insert(fd,OverlayDirAnchor{scope,ino,hint:canonical});
+        Ok(fd)
+    }
+    fn overlay_directory_path<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<String> {
+        let entry=self.entry(owner,fd,id)?;
+        let anchor=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?;
+        let topology=&self.overlays.get(&owner.namespace).ok_or(AuthorizationError::Denied)?.topology;
+        if entry.ino!=anchor.ino || entry.scope!=Some(anchor.scope) || entry.mode!=FileAccess::Directory {
+            return Err(AuthorizationError::Denied);
+        }
+        let canonical={
+            let mut view=AuthorizedV12::scoped(fs,id,0o077,anchor.scope)?;
+            view.directory_path_for_inode(anchor.ino,&anchor.hint)?
+        };
+        let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        if !rows.contains(&(anchor.scope,anchor.ino,FT_DIR)) {
+            return Err(AuthorizationError::Denied);
+        }
+        // An upper copy of a lower directory may change the winning
+        // inode, but not remove the original contributing anchor.
+        for (_,ino,kind) in rows {
+            if kind!=FT_DIR || !permits(id,fs.inode_permissions(ino)?,Access::LIST_DIRECTORY) {
+                return Err(AuthorizationError::Denied);
+            }
+        }
+        Ok(canonical)
+    }
+    pub(crate) fn overlay_dir_relative<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>,tail:&str)->Result<String> {
+        if tail.is_empty() || tail.starts_with('/') || tail.len()>4096 {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        let base=self.overlay_directory_path(fs,owner,fd,id)?;
+        let path=alloc::format!("{}/{}",base.trim_end_matches('/'),tail);
+        if path.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+        // Do not normalize dot or symlink components here. The next
+        // merged lookup must authorize every step.
+        Ok(path)
+    }
+    pub(crate) fn overlay_dir_page<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>,skip:usize,max:usize,posix:bool)
+        ->Result<Vec<(String,u64,u8)>> {
+        if max==0 || max>64 {return Err(AuthorizationError::InvalidPath);}
+        let canonical=self.overlay_directory_path(fs,owner,fd,id)?;
+        let topology=&self.overlays.get(&owner.namespace).ok_or(AuthorizationError::Denied)?.topology;
+        let upper=topology.upper();let lowers=topology.lowers();
+        let names=overlay_names(fs,id,upper,lowers,&canonical)?;
+        let mut out=Vec::new();
+        out.try_reserve_exact(max).map_err(|_|FsError::NoSpace)?;
+        if posix {
+            if skip==0 {out.push((String::from("."),self.overlay_dirs[&fd].ino,FT_DIR));}
+            if skip<2 && out.len()<max {
+                let parent=canonical.rsplit_once('/').map(|(p,_)|p).unwrap_or("");
+                let parent=if parent.is_empty(){"/"}else{parent};
+                let rows=overlay_resolve(fs,id,upper,lowers,parent)?;
+                out.push((String::from(".."),rows[0].1,FT_DIR));
+            }
+        }
+        let offset=if posix{skip.saturating_sub(2)}else{skip};
+        for (name,kind) in names.into_iter().skip(offset).take(max-out.len()) {
+            let path=alloc::format!("{}/{}",canonical.trim_end_matches('/'),name);
+            let rows=overlay_resolve(fs,id,upper,lowers,&path)?;
+            if rows[0].2!=kind {return Err(FsError::Corrupt.into());}
+            out.push((name,rows[0].1,kind));
+        }
+        Ok(out)
+    }
+    pub(crate) fn overlay_dir_metadata<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<(u64,crate::layout::InodeItem,InodePermissions)> {
+        self.overlay_directory_path(fs,owner,fd,id)?;
+        let ino=self.overlay_dirs[&fd].ino;
+        Ok((ino,fs.stat_inode(ino)?,fs.inode_permissions(ino)?))
     }
 
     /// Resolve in the merged view, authorize before copying, and issue
@@ -2191,6 +2291,7 @@ impl DescriptorTable {
     pub(crate) fn file<'a, 'id, D: BlockDevice>(&self, fs: &'a mut Sosofs<D>, owner: DescriptorOwner,
         id: u64, identity: Identity<'id>) -> Result<AuthorizedFile<'a, 'id, D>> {
         let entry = self.entry(owner, id, identity)?;
+        if self.overlay_dirs.contains_key(&id) {return Err(AuthorizationError::Denied);}
         // An unlinked inode fails closed: this prototype does not retain
         // deleted inode contents. Never substitute a newly created path.
         Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode, scope:entry.scope })
@@ -2210,7 +2311,11 @@ impl DescriptorTable {
             || !permits(identity, fs.inode_permissions(entry.ino)?, required) {
             return Err(AuthorizationError::Denied);
         }
-        self.insert(DescriptorEntry { mode, ..entry })
+        let anchor=self.overlay_dirs.get(&id).cloned();
+        if anchor.is_some() {self.overlay_directory_path(fs,owner,id,identity)?;}
+        let new=self.insert(DescriptorEntry { mode, ..entry })?;
+        if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
+        Ok(new)
     }
     /// Trusted fork/exec incarnation delegation, never an arbitrary userspace target.
     /// No namespace crossing, identity changes or rights expansion.
@@ -2229,16 +2334,22 @@ impl DescriptorTable {
                 (if entry.mode == FileAccess::Directory { FT_DIR } else { FT_FILE }) {
             return Err(AuthorizationError::Denied);
         }
-        self.insert(DescriptorEntry { owner: target, ..entry })
+        let anchor=self.overlay_dirs.get(&id).cloned();
+        if anchor.is_some() {self.overlay_directory_path(fs,owner,id,identity)?;}
+        let new=self.insert(DescriptorEntry { owner: target, ..entry })?;
+        if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
+        Ok(new)
     }
     pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
         self.entry(owner, id, identity)?;
         self.entries.remove(&id);
+        self.overlay_dirs.remove(&id);
         Ok(())
     }
     /// Trusted lifecycle hook for process exit or identity replacement.
     pub(crate) fn revoke(&mut self, owner: DescriptorOwner) {
         self.entries.retain(|_, entry| entry.owner != owner);
+        self.overlay_dirs.retain(|id,_|self.entries.contains_key(id));
     }
 }
 
