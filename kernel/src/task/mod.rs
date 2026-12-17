@@ -285,7 +285,7 @@ pub enum Fd {
 /// referencia a la tabla de dos hilos del mismo proceso.
 pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
 
-pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>);
+pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>, core::cell::UnsafeCell<[bool; MAX_FDS]>);
 
 // SAFETY: sólo se accede con `PROCS` cogido (ver `TablaFds`).
 unsafe impl Send for TablaFdsDentro {}
@@ -293,7 +293,16 @@ unsafe impl Sync for TablaFdsDentro {}
 
 impl TablaFds {
     pub fn nueva(fds: Vec<Option<Fd>>) -> TablaFds {
-        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds))))
+        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds), core::cell::UnsafeCell::new([false; MAX_FDS]))))
+    }
+
+    // Per-slot flags for non-v12 descriptors, under the same PROCS lock.
+    pub(super) fn legacy_cloexec(&self, index: usize) -> bool {
+        unsafe { (&*self.0.1.get()).get(index).copied().unwrap_or(false) }
+    }
+
+    pub(super) fn set_legacy_cloexec(&mut self, index: usize, value: bool) {
+        if let Some(flag) = unsafe { (&mut *self.0.1.get()).get_mut(index) } { *flag = value; }
     }
 
     /// La misma tabla para un hilo nuevo del proceso.
@@ -4169,6 +4178,8 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
                         next
                     };
                 out.push((index,Some(Fd::V12Read{lease:next,pos:pos.clone(),cloexec:false})));
+            } else if slot.is_some() && p.fds.legacy_cloexec(index) {
+                out.push((index,None));
             }
         }
         Ok(out)
@@ -4183,7 +4194,11 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     let mut stale_v12 = Vec::new();
     for (index,fd) in replacements {
-        stale_v12.extend(core::mem::replace(&mut p.fds[index], fd));
+        p.fds.set_legacy_cloexec(index, false);
+        if let Some(old) = core::mem::replace(&mut p.fds[index], fd) {
+            if matches!(old, Fd::V12Read { .. }) { stale_v12.push(old); }
+            else { syscall::defer_exec_close(old); }
+        }
     }
     addrspace::activate_kernel();
     let old=p.space.replace(space);
@@ -4255,6 +4270,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     for (i, slot) in p.fds.iter().enumerate() {
         if !matches!(slot, Some(Fd::V12Read { .. })) {
             fds[i] = slot.as_ref().map(syscall::clone_fd);
+            fds.set_legacy_cloexec(i, p.fds.legacy_cloexec(i));
         }
     }
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
