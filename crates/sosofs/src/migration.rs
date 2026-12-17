@@ -2387,6 +2387,173 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_rmdir_and_rename_preserve_lower_and_enforce_merged_permissions() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/lower","/lower/a","/lower/a/b","/lower/a/c","/lower/empty",
+                "/lower/nonempty","/lower/sticky","/upper","/upper/sticky","/tight"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/lower/nonempty/file",b"lower",0,0o600,false).unwrap();
+            v.create("/lower/a/b/source",b"source",0,0o600,false).unwrap();
+            v.create("/lower/a/c/dest",b"dest",0,0o600,false).unwrap();
+            v.create("/lower/old",b"base",0,0o600,false).unwrap();
+            v.create("/upper/old",b"upper",0,0o600,false).unwrap();
+            v.link_file("/upper/old","/upper/saved").unwrap();
+            v.create("/upper/replaced",b"victim",0,0o600,false).unwrap();
+            v.link_file("/upper/replaced","/upper/victim-alias").unwrap();
+            v.create("/upper/sticky/victim",b"protected",0,0o600,false).unwrap();
+            v.symlink("/lower/link","/a/b/source",0).unwrap();
+        }
+        let sticky=editor.fs().resolve("/upper/sticky").unwrap();
+        let victim=editor.fs().resolve("/upper/sticky/victim").unwrap();
+        editor.set_permissions(sticky,InodePermissions{uid:2000,gid:200,mode:0o1777}).unwrap();
+        editor.set_permissions(victim,InodePermissions{uid:2000,gid:200,mode:0o644}).unwrap();
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+        let (tight,_)=fs.namespace_root_with_quota(id,"/tight",false,2).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.overlay_rmdir(id,hi,&[lo],"/nonempty",0),
+            Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
+        assert!(fs.overlay_rmdir(id,hi,&[lo],"/old",0).is_err());
+        assert!(fs.overlay_rename(id,hi,&[lo],"/old","/empty",0).is_err());
+        assert!(fs.overlay_rename(id,hi,&[lo],"/empty","/newdir",0).is_err());
+        assert_eq!(fs.overlay_rename(id,hi,&[lo],"/old","/sticky/victim",0),Err(AuthorizationError::Denied));
+        assert_eq!(fs.overlay_rename(id,tight,&[lo],"/a/b/source","/a/c/dest",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Missing parents share /a. One publication must create both
+        // branches without copying the lower destination or source twice.
+        fs.overlay_rename(id,hi,&[lo],"/a/b/source","/a/c/dest",3).unwrap();
+        assert_eq!(fs.overlay_entry(id,hi,&[lo],"/a/b/source"),
+            Err(AuthorizationError::Filesystem(FsError::NotFound)));
+        assert_eq!(fs.overlay_entry(id,hi,&[lo],"/a/c/dest"),Ok((hi,FT_FILE)));
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().read("/a/c/dest").unwrap(),b"source");
+        fs.overlay_rename(id,hi,&[lo],"/link","/moved-link",4).unwrap();
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().readlink("/moved-link").unwrap(),"/a/b/source");
+        let before=fs.verify_integrity(1024).unwrap();
+        fs.overlay_rename(id,hi,&[lo],"/old","/saved",0).unwrap();
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let source=fs.authorized_scoped(id,0o022,Some(hi)).unwrap().path_metadata("/old",false).unwrap().0;
+        fs.overlay_rename(id,hi,&[lo],"/old","/replaced",5).unwrap();
+        {
+            let mut v=fs.authorized_scoped(id,0o022,Some(hi)).unwrap();
+            assert_eq!(v.path_metadata("/replaced",false).unwrap().0,source);
+            assert_eq!(v.path_metadata("/saved",false).unwrap().0,source);
+            assert_eq!(v.read("/replaced").unwrap(),b"upper");
+            assert_eq!(v.read("/victim-alias").unwrap(),b"victim");
+        }
+        assert!(fs.overlay_entry(id,hi,&[lo],"/old").is_err());
+        fs.overlay_rmdir(id,hi,&[lo],"/empty",6).unwrap();
+        fs.overlay_unlink(id,hi,&[lo],"/nonempty/file",7).unwrap();
+        fs.overlay_rmdir(id,hi,&[lo],"/nonempty",8).unwrap();
+        assert!(fs.overlay_entry(id,hi,&[lo],"/empty").is_err());
+        assert!(fs.overlay_entry(id,hi,&[lo],"/nonempty").is_err());
+        // Recreated directory is opaque; its old lower children cannot
+        // reappear after removal of the obsolete internal markers.
+        fs.authorized_scoped(id,0o022,Some(hi)).unwrap()
+            .create("/nonempty",b"",9,0o755,true).unwrap();
+        assert!(fs.overlay_names(id,hi,&[lo],"/nonempty").unwrap().is_empty());
+        assert!(fs.overlay_entry(id,hi,&[lo],"/nonempty/file").is_err());
+        let mut fs=RestrictedV12::open(fs.0.into_device(),512).unwrap();
+        let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+        assert!(fs.overlay_names(id,hi,&[lo],"/nonempty").unwrap().is_empty());
+        {
+            let mut v=fs.authorized_scoped(id,0o022,Some(lo)).unwrap();
+            assert_eq!(v.read("/a/b/source").unwrap(),b"source");
+            assert_eq!(v.read("/a/c/dest").unwrap(),b"dest");
+            assert_eq!(v.read("/old").unwrap(),b"base");
+            assert_eq!(v.read("/nonempty/file").unwrap(),b"lower");
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_overlay_rename_and_rmdir_survive_every_publication_cut() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(256);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,256,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,256).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/lower","/lower/a","/lower/a/b","/lower/a/c","/lower/tree","/upper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/lower/a/b/source",b"source",0,0o600,false).unwrap();
+            v.create("/lower/a/c/dest",b"dest",0,0o600,false).unwrap();
+            v.create("/lower/tree/hidden",b"hidden",0,0o600,false).unwrap();
+            v.create("/upper/old",b"upper",0,0o600,false).unwrap();
+            v.create("/upper/replaced",b"victim",0,0o600,false).unwrap();
+        }
+        let mut initial=RestrictedV12::open(editor.into_device(),256).unwrap();
+        let (lo,_)=initial.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=initial.namespace_root(id,"/upper",false).unwrap();
+        initial.overlay_unlink(id,hi,&[lo],"/tree/hidden",0).unwrap();
+        let generation=initial.0.generation();
+        let before=initial.0.into_device();
+        for op in 0..3 {
+            let attempt=|disk:CrashDisk| {
+                let mut fs=RestrictedV12::open(disk,256).unwrap();
+                let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+                let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+                let result=match op {
+                    0=>fs.overlay_rename(id,hi,&[lo],"/a/b/source","/a/c/dest",0),
+                    1=>fs.overlay_rename(id,hi,&[lo],"/old","/replaced",0),
+                    _=>fs.overlay_rmdir(id,hi,&[lo],"/tree",0),
+                };
+                (result,fs.0.into_device())
+            };
+            let (ok,complete)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut:usize::MAX,torn:false});
+            ok.unwrap();
+            assert!(complete.ops>0 && complete.pending.is_empty());
+            for torn in [false,true] {
+                for cut in 0..complete.ops {
+                    let (result,disk)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                        ops:0,cut,torn});
+                    assert!(result.is_err(),"op {op}, cut {cut}");
+                    let mut fs=RestrictedV12::open(disk.durable,256).unwrap();
+                    let observed=fs.0.generation();
+                    assert!(observed==generation || observed==generation+1);
+                    let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+                    let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+                    let old=observed==generation;
+                    if op==0 {
+                        assert_eq!(fs.overlay_entry(id,hi,&[lo],"/a/b/source"),
+                            if old {Ok((lo,FT_FILE))}else{Err(AuthorizationError::Filesystem(FsError::NotFound))});
+                        assert_eq!(fs.overlay_entry(id,hi,&[lo],"/a/c/dest"),Ok((if old{lo}else{hi},FT_FILE)));
+                        if old {assert!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().list("/a").is_err());}
+                        else {assert_eq!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().read("/a/c/dest").unwrap(),b"source");}
+                    } else if op==1 {
+                        assert_eq!(fs.overlay_entry(id,hi,&[lo],"/old"),
+                            if old{Ok((hi,FT_FILE))}else{Err(AuthorizationError::Filesystem(FsError::NotFound))});
+                        assert_eq!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().read("/replaced").unwrap(),
+                            if old{b"victim".as_slice()}else{b"upper".as_slice()});
+                    } else if old {
+                        assert!(fs.overlay_names(id,hi,&[lo],"/tree").unwrap().is_empty());
+                    } else {
+                        assert!(fs.overlay_entry(id,hi,&[lo],"/tree").is_err());
+                    }
+                    assert_eq!(fs.authorized_scoped(id,0o022,Some(lo)).unwrap().read("/tree/hidden").unwrap(),b"hidden");
+                    assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v12_overlay_parent_copy_and_whiteouts_are_persistent_and_private() {
         use crate::permissions::{Identity,AuthorizationError,FileAccess,V12_WHITEOUT_DIR};
         let mut src=image_with_blocks(512);
