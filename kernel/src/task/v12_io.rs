@@ -151,8 +151,9 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
         || VOLUME.get().is_some() { return false; }
     use sosofs::layout::FormatMarker;
     let backend = match &root {
-        crate::fs::RootDev::Virtio(_) => "virtio",
-        crate::fs::RootDev::Nvme => "nvme",
+        crate::fs::RootDev::Virtio(_) if !cfg!(feature = "v12-test-gpt-root") => "virtio",
+        crate::fs::RootDev::Nvme if !cfg!(feature = "v12-test-gpt-root") => "nvme",
+        crate::fs::RootDev::Virtio(_) | crate::fs::RootDev::Nvme => return false,
         #[cfg(feature = "drv-live-disk")]
         crate::fs::RootDev::Live(part) => {
             if !cfg!(feature = "v12-test-gpt-root")
