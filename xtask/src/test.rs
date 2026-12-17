@@ -8145,7 +8145,64 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().inode_permissions(result).unwrap(), InodePermissions { uid: 0, gid: 0, mode: 0o600 });
     assert!(matches!(editor.fs().resolve("/state/temporary"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "original primary v12 image changed");
+    drop(editor);
+    run_v12_gpt_inspection(&root, &dir, &target, false);
+    run_v12_gpt_inspection(&root, &dir, &root_image, true);
+}
 
+/// Exercise installed GPT detection with no writable root activation.
+/// A recognized v12 root without p3 remains reserved. Corruption in a
+/// backup header or a late GPT entry must not fall through to legacy mount.
+fn run_v12_gpt_inspection(root: &std::path::Path, dir: &std::path::Path, target: &std::path::Path, activate: bool) {
+    let features: &[&str] = if activate { &["v12-test-gpt-root"] } else { &["drv-live-disk"] };
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, features);
+    let cases: &[(&str,&str)] = if activate {
+        &[("virtio", "valid"), ("nvme", "valid"), ("nvme", "bad-backup")]
+    } else {
+        &[("virtio", "valid"), ("nvme", "valid"), ("nvme", "bad-backup"), ("virtio", "overlap")]
+    };
+    for &(backend, variant) in cases {
+        let label = format!("v12-gpt-{}-{backend}-{variant}", if activate {"ring3"} else {"inspect"});
+        let image = dir.join(format!("{label}.img"));
+        let serial = dir.join(format!("{label}.log"));
+        assert!(Command::new("python3").arg(root.join("scripts/make-v12-gpt-fixtures.py"))
+            .arg(target).arg(&image).arg(variant).status().unwrap().success());
+        let before = std::fs::read(&image).unwrap();
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-{label}.fd"));
+        qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+            .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", image.display())])
+            .args(["-device", if backend=="nvme" {"nvme,serial=soso-v12-gpt,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest = QemuVivo(qemu.spawn().expect("launch GPT v12 inspection QEMU"));
+        let marker = if activate && variant=="valid" {"V12_ROOT_RING3_OK"} else {"V12_GPT_ROOT_NOT_MOUNTED"};
+        let result = esperar_en_fichero(&serial,marker,Duration::from_secs(240));
+        drop(guest);
+        result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let log = std::fs::read_to_string(&serial).unwrap();
+        if variant=="valid" {
+            assert!(log.contains("V12_GPT_GEOMETRY_OK"),"{label}: {log}");
+            assert!(log.contains("V12_GPT_BOOT_INSPECTION_OK"),"{label}: {log}");
+            assert!(!log.contains("V12_GPT_GEOMETRY_REJECTED"),"{label}: {log}");
+        } else {
+            assert!(log.contains("V12_GPT_GEOMETRY_REJECTED"),"{label}: {log}");
+            assert!(!log.contains("V12_GPT_BOOT_INSPECTION_OK"),"{label}: {log}");
+        }
+        if activate && variant=="valid" {
+            assert!(log.contains("V12_ROOT_TEST_READ_ONLY backend=gpt"),"{label}: {log}");
+            assert!(log.contains("V12_ROOT_TEST_INIT_STARTED"),"{label}: {log}");
+            assert!(!log.contains("V12_GPT_ROOT_NOT_MOUNTED"),"{label}: {log}");
+        } else {
+            assert!(!log.contains("V12_ROOT_TEST_INIT_STARTED"),"{label}: unexpected activation");
+        }
+        assert!(!log.contains("fs: sosofs live (generación"),"{label}: legacy fallback");
+        assert_eq!(std::fs::read(&image).unwrap(),before,"{label}: kernel changed GPT image");
+        println!("{label}: read-only admission regression OK");
+    }
 }
 
 /// Exercise real scoped processes, not merely a library view. Both
@@ -8182,15 +8239,24 @@ pub fn run_sosofs_v12_namespace() {
         view.create("/jail",b"",0,0o755,true).unwrap();
         view.create("/jail/bin",b"",0,0o755,true).unwrap();
         view.create("/jail/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        // Production policy deliberately strips execute on ordinary creation;
+        // grant it explicitly to trusted test executables before boot.
+        view.chmod("/jail/bin/socker-prueba",0o755).unwrap();
         for name in ["linux-rw", "linux-ro"] {
-            view.create(&format!("/jail/bin/{name}"), &std::fs::read(dir.join(name)).unwrap(),
+            let path=format!("/jail/bin/{name}");
+            view.create(&path, &std::fs::read(dir.join(name)).unwrap(),
                 0, 0o755, false).unwrap();
+            view.chmod(&path,0o755).unwrap();
         }
         view.create("/jail/inside",b"inside",0,0o644,false).unwrap();
         view.create("/outside",b"secret",0,0o644,false).unwrap();
         view.link_file("/outside","/jail/shared").unwrap();
         view.symlink("/jail/absolute","/inside",0).unwrap();
         view.symlink("/jail/escape","../outside",0).unwrap();
+        view.symlink("/jail-bin-alias","/jail/bin",0).unwrap();
+        view.create("/other",b"",0,0o755,true).unwrap();
+        view.create("/other/socker-prueba",&executable,0,0o755,false).unwrap();
+        view.chmod("/other/socker-prueba",0o755).unwrap();
     }
     drop(fs);
     let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
@@ -8214,7 +8280,7 @@ pub fn run_sosofs_v12_namespace() {
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
-        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        for marker in ["V12_NAMESPACE_OVERLAP_OK","V12_NAMESPACE_QUOTA_OK","V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
         let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         assert_eq!(report.unreferenced_blocks,0);
         assert_eq!(report.inodes,initial.inodes+4);
@@ -8228,6 +8294,73 @@ pub fn run_sosofs_v12_namespace() {
         assert!(view.path_metadata("/jail/linux-child",false).is_err());
         assert!(view.path_metadata("/jail/linux-denied",false).is_err());
         assert_eq!(view.read("/jail/inside").unwrap(), b"inside");
+        assert!(view.path_metadata("/jail/quota-file",false).is_err());
+        assert!(view.path_metadata("/jail/release",false).is_err());
+        assert!(view.path_metadata("/jail/bin/release",false).is_err());
+        assert!(view.path_metadata("/jail-renamed",false).is_err());
+        assert_eq!(view.readlink("/jail-bin-alias").unwrap(),"/jail/bin");
+    }
+    assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
+}
+
+/// Explicit experimental overlay fixture. Never use an installed disk.
+pub fn run_sosofs_v12_overlay() {
+    use block_dev::FileBlockDevice;
+    use sosofs::migration::{OfflineV12,check_v12};
+    use sosofs::permissions::Identity;
+    let root=super::project_root();
+    let dir=root.join(format!("target/test-v12-overlay-{}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    super::build_user();
+    let (_,template)=prepare_v12_root_fixture(&root,&dir);
+    let id=Identity{uid:0,gid:0,groups:&[]};
+    let mut fs=OfflineV12::open(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
+    {
+        let mut v=fs.authorized(id,0o022);
+        let executable=v.read("/bin/init").unwrap();
+        for p in ["/overlay-base","/overlay-base/bin","/overlay-base/sub","/overlay-a","/overlay-b"] {
+            v.create(p,b"",0,0o755,true).unwrap();
+        }
+        v.create("/overlay-base/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        v.chmod("/overlay-base/bin/socker-prueba",0o755).unwrap();
+        v.create("/overlay-base/sub/data",b"lower",0,0o644,false).unwrap();
+        v.create("/overlay-base/sub/hidden",b"hidden",0,0o644,false).unwrap();
+        v.create("/outside",b"secret",0,0o644,false).unwrap();
+        v.symlink("/overlay-base/link","/sub/data",0).unwrap();
+    }
+    drop(fs);
+    let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
+    let boot=super::build_image_with_extra_features(&super::drivers::profile_from_env_or_args(),
+        false,&["v12-test-overlay"]);
+    for (backend,cpus) in [("virtio","2"),("nvme","4")] {
+        let image=dir.join(format!("{backend}.img"));
+        let serial=dir.join(format!("{backend}.log"));
+        std::fs::copy(&template,&image).unwrap();
+        let mut qemu=Command::new("qemu-system-x86_64");
+        qemu.args(["-machine","q35","-cpu","max","-m","1024","-smp",cpus]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu,&boot,&format!("OVMF_VARS-v12-overlay-{backend}.fd"));
+        qemu.args(["-drive",&format!("format=raw,file={}",boot.display())])
+            .args(["-drive",&format!("format=raw,if=none,id=v12,file={}",image.display())])
+            .args(["-device",if backend=="nvme" {"nvme,serial=soso-overlay,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest=QemuVivo(qemu.spawn().unwrap());
+        let result=esperar_en_fichero(&serial,"V12_OVERLAY_HOST_OK",Duration::from_secs(240));
+        drop(guest);
+        result.unwrap();
+        let log=std::fs::read_to_string(&serial).unwrap();
+        assert!(log.contains("V12_OVERLAY_GUEST_OK"));
+        assert_eq!(check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap().unreferenced_blocks,0);
+        let mut fs=OfflineV12::open(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
+        let mut v=fs.authorized(id,0o022);
+        assert_eq!(v.read("/overlay-base/sub/data").unwrap(),b"Xower");
+        assert_eq!(v.read("/overlay-base/sub/hidden").unwrap(),b"hidden");
+        assert_eq!(v.read("/overlay-b/moved/data").unwrap(),b"upper");
+        assert_eq!(v.path_metadata("/overlay-b/moved/data",true).unwrap().0,
+            v.path_metadata("/overlay-b/moved/alias",true).unwrap().0);
+        assert!(v.path_metadata("/overlay-b/moved/hidden",false).is_err());
+        assert_eq!(v.read("/outside").unwrap(),b"secret");
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
 }

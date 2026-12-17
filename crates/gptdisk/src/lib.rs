@@ -67,6 +67,108 @@ impl fmt::Display for Error {
     }
 }
 
+/// Strict read-only admission errors. Kept separate from the historical
+/// editing parser so existing resize/recovery callers can retain their
+/// explicitly chosen recovery policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationError {
+    Header(Error),
+    HeaderCrc,
+    Geometry,
+    EntriesCrc,
+    Partition,
+    Disagreement,
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Header(e) => write!(f, "GPT header: {e}"),
+            Self::HeaderCrc => f.write_str("GPT header CRC mismatch"),
+            Self::Geometry => f.write_str("unsupported or inconsistent GPT geometry"),
+            Self::EntriesCrc => f.write_str("GPT entries CRC mismatch"),
+            Self::Partition => f.write_str("invalid, overlapping or duplicate GPT partition"),
+            Self::Disagreement => f.write_str("primary and backup GPT disagree"),
+        }
+    }
+}
+
+/// Validate one header before allocating or reading its entry array.
+/// Requires a complete disk image with primary LBA 1 and backup at the
+/// final sector. This intentionally does not repair truncated/cloned GPTs.
+pub fn validate_header(sec: &[u8], disk_sectors: u64, lba: u64) -> Result<Header, ValidationError> {
+    let hdr = Header::parse(sec).map_err(ValidationError::Header)?;
+    let mut copy = [0u8; SECTOR];
+    copy.copy_from_slice(&sec[..SECTOR]);
+    let expected = rd32(&copy, 16);
+    copy[16..20].fill(0);
+    if crc32_ieee(&copy[..hdr.header_size as usize]) != expected {
+        return Err(ValidationError::HeaderCrc);
+    }
+    let final_lba = disk_sectors.checked_sub(1).ok_or(ValidationError::Geometry)?;
+    if disk_sectors < 68 || hdr.revision != 0x0001_0000
+        || hdr.entry_size > 4096 || hdr.my_lba != lba || hdr.disk_guid.is_zero()
+        || hdr.first_usable < 2 || hdr.first_usable > hdr.last_usable || hdr.last_usable >= final_lba {
+        return Err(ValidationError::Geometry);
+    }
+    let end = hdr.entries_lba.checked_add(hdr.entries_sectors()).ok_or(ValidationError::Geometry)?;
+    let valid = if lba == 1 {
+        hdr.alternate_lba == final_lba && hdr.entries_lba >= 2 && end <= hdr.first_usable
+    } else if lba == final_lba {
+        hdr.alternate_lba == 1 && hdr.entries_lba > hdr.last_usable && end <= lba
+    } else { false };
+    if !valid { return Err(ValidationError::Geometry); }
+    Ok(hdr)
+}
+
+/// Validate a complete entry array, including entries after the Soso
+/// partitions. Bounded by validate_header (512 entries); no allocation.
+/// The caller must pass the same header sector and validated header.
+pub fn validate_entries(sec: &[u8], hdr: &Header, entries: &[u8]) -> Result<(), ValidationError> {
+    if sec.len() < SECTOR || hdr.num_entries == 0 || hdr.num_entries > 512
+        || hdr.entry_size < 128 || hdr.entry_size > 4096 || hdr.entry_size % 8 != 0 {
+        return Err(ValidationError::Geometry);
+    }
+    let bytes = entries.get(..hdr.entries_bytes()).ok_or(ValidationError::Header(Error::ShortEntries))?;
+    if crc32_ieee(bytes) != rd32(sec, 88) { return Err(ValidationError::EntriesCrc); }
+    for i in 0..hdr.num_entries as usize {
+        let e = entry(bytes, hdr, i).ok_or(ValidationError::Partition)?;
+        if !entry_used(e) { continue; }
+        let first = entry_first_lba(e);
+        let last = entry_last_lba(e);
+        let id = entry_unique(e);
+        if first < hdr.first_usable || first > last || last > hdr.last_usable || id.is_zero() {
+            return Err(ValidationError::Partition);
+        }
+        for j in 0..i {
+            let other = entry(bytes, hdr, j).ok_or(ValidationError::Partition)?;
+            if entry_used(other) && (id == entry_unique(other)
+                || first <= entry_last_lba(other) && entry_first_lba(other) <= last) {
+                return Err(ValidationError::Partition);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compare independently validated primary and backup headers and arrays.
+/// Padding past the declared entries is not part of the GPT CRC.
+pub fn validate_mirror(a: &Header, entries: &[u8], b: &Header, backup: &[u8]) -> Result<(), ValidationError> {
+    if a.my_lba != 1 || b.alternate_lba != 1 || a.alternate_lba != b.my_lba
+        || a.revision != b.revision || a.disk_guid != b.disk_guid
+        || a.first_usable != b.first_usable || a.last_usable != b.last_usable
+        || a.num_entries != b.num_entries || a.entry_size != b.entry_size
+        || a.header_size != b.header_size || a.num_entries == 0 || a.num_entries > 512
+        || a.entry_size < 128 || a.entry_size > 4096 || a.entry_size % 8 != 0 {
+        return Err(ValidationError::Disagreement);
+    }
+    let size = a.entries_bytes();
+    if entries.get(..size).is_none() || entries.get(..size) != backup.get(..size) {
+        return Err(ValidationError::Disagreement);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- GUID
 
 /// GUID de 16 bytes tal y como está en disco (los tres primeros campos en
@@ -718,6 +820,54 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn strict_gpt_admission_checks_crc_geometry_all_entries_and_mirror() {
+        let hdr = base_header();
+        let mut entries = base_entries();
+        for i in 0..3 {
+            entry_mut(&mut entries, &hdr, i).unwrap()[16] = (i + 1) as u8;
+        }
+        let backup_hdr = Header { my_lba: USB_SECTORS - 1, alternate_lba: 1,
+            entries_lba: USB_SECTORS - 1 - hdr.entries_sectors(), ..hdr };
+        let sec = hdr.render(&entries);
+        let back = backup_hdr.render(&entries);
+        assert_eq!(validate_header(&sec, USB_SECTORS, 1), Ok(hdr));
+        assert_eq!(validate_header(&back, USB_SECTORS, USB_SECTORS - 1), Ok(backup_hdr));
+        assert_eq!(validate_entries(&sec, &hdr, &entries), Ok(()));
+        assert_eq!(validate_entries(&back, &backup_hdr, &entries), Ok(()));
+        assert_eq!(validate_mirror(&hdr, &entries, &backup_hdr, &entries), Ok(()));
+        // A larger physical disk is not a certified mirrored image until
+        // its backup GPT has been relocated and validated.
+        assert_eq!(validate_header(&sec, USB_SECTORS + 1, 1), Err(ValidationError::Geometry));
+        let mut bad = sec;
+        bad[16] ^= 1;
+        assert_eq!(validate_header(&bad, USB_SECTORS, 1), Err(ValidationError::HeaderCrc));
+        let bad_hdr = Header { entries_lba: 3, ..hdr };
+        assert_eq!(validate_header(&bad_hdr.render(&entries), USB_SECTORS, 1), Err(ValidationError::Geometry));
+        let bad_hdr = Header { entries_lba: u64::MAX, ..hdr };
+        assert_eq!(validate_header(&bad_hdr.render(&entries), USB_SECTORS, 1), Err(ValidationError::Geometry));
+        assert_eq!(validate_entries(&sec, &hdr, &entries[..2048]),
+            Err(ValidationError::Header(Error::ShortEntries)));
+        let mut bad_entries = entries.clone();
+        bad_entries[40 * 128 + 56] ^= 1;
+        assert_eq!(validate_entries(&sec, &hdr, &bad_entries), Err(ValidationError::EntriesCrc));
+
+        // A valid CRC does not authorize an overlapping late entry.
+        let source = entry(&entries, &hdr, 1).unwrap().to_vec();
+        entry_mut(&mut bad_entries, &hdr, 40).unwrap().copy_from_slice(&source);
+        entry_mut(&mut bad_entries, &hdr, 40).unwrap()[16] = 99;
+        assert_eq!(validate_entries(&hdr.render(&bad_entries), &hdr, &bad_entries), Err(ValidationError::Partition));
+        // Nor a duplicate partition GUID with a disjoint valid range.
+        let mut duplicate = entries.clone();
+        let id = entry_unique(entry(&entries, &hdr, 0).unwrap());
+        entry_mut(&mut duplicate, &hdr, 1).unwrap()[16..32].copy_from_slice(&id.0);
+        assert_eq!(validate_entries(&hdr.render(&duplicate), &hdr, &duplicate), Err(ValidationError::Partition));
+        let mut divergent = entries.clone();
+        entry_mut(&mut divergent, &hdr, 1).unwrap()[56] ^= 1;
+        assert_eq!(validate_entries(&backup_hdr.render(&divergent), &backup_hdr, &divergent), Ok(()));
+        assert_eq!(validate_mirror(&hdr, &entries, &backup_hdr, &divergent), Err(ValidationError::Disagreement));
     }
 
     #[test]

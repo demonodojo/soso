@@ -196,6 +196,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn tree_insert_raw(&mut self, key: Key, payload: &[u8; ITEM_PAYLOAD]) -> Result<(), FsError> {
+        self.guard_image_write(key.inode)?;
         let root = self.tree_root;
         let level = self.node_level(root)?;
         let cow = self.insert_rec(root, level, key, payload)?;
@@ -267,6 +268,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     pub(crate) fn tree_delete(&mut self, key: Key) -> Result<(), FsError> {
+        self.guard_image_write(key.inode)?;
         let root = self.tree_root;
         let level = self.node_level(root)?;
         match self.delete_rec(root, level, key)? {
@@ -535,6 +537,418 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Copy one already-authorized inode into a new name. The source
+    /// stays untouched; new extents, dirent and permissions are published
+    /// together. A directory is copied shallowly, a symlink literally.
+    /// No destination replacement and no shared physical data blocks.
+    pub(crate) fn copy_up_owned(&mut self, source: u64, dir: u64, name: &str,
+        perms: InodePermissions) -> Result<u64, FsError> {
+        let r = self.copy_up_inner(source, dir, name, perms);
+        self.finish(r)
+    }
+
+    /// Materialize a missing directory chain and its final entry in one
+    /// transaction. The caller has checked every source and destination
+    /// parent, plus the total quota. No partially published directories.
+    pub(crate) fn copy_up_chain_owned(&mut self, dir: u64,
+        entries: &[(u64, &str, InodePermissions)]) -> Result<u64, FsError> {
+        if entries.is_empty() || entries.len() > 64 { return Err(FsError::NoSpace); }
+        let r = (|| {
+            let mut parent = dir;
+            for (i, &(source,name,perms)) in entries.iter().enumerate() {
+                if i+1 < entries.len() && self.stat_inode(source)?.file_type != FT_DIR {
+                    return Err(FsError::NotADir);
+                }
+                parent = self.copy_up_inner(source,parent,name,perms)?;
+            }
+            Ok(parent)
+        })();
+        self.finish(r)
+    }
+
+    /// Materialize missing parents and a new or copied regular file.
+    /// O_TRUNC on a lower file creates an empty owned copy directly,
+    /// without reading or allocating the data that will be discarded.
+    /// No intermediate generation exposes an untruncated copy.
+    pub(crate) fn overlay_open_owned(&mut self, anchor:u64,
+        parents:&[(u64,&str,InodePermissions)], name:&str, source:Option<u64>,
+        truncate:bool, perms:InodePermissions, mtime:u64) -> Result<u64,FsError> {
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        let r=(|| {
+            let mut dir=anchor;
+            for &(origin,component,p) in parents {
+                if self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                dir=self.copy_up_inner(origin,dir,component,p)?;
+            }
+            self.guard_image_write(dir)?;
+            match self.lookup(dir,name) {
+                Ok(_)=>return Err(FsError::Exists),
+                Err(FsError::NotFound)=>{},
+                Err(e)=>return Err(e),
+            }
+            if let Some(ino)=source {
+                if self.stat_inode(ino)?.file_type!=FT_FILE {return Err(FsError::NotAFile);}
+                if !truncate {return self.copy_up_inner(ino,dir,name,perms);}
+            }
+            let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
+            self.set_permissions_inner(ino,perms)?;
+            Ok(ino)
+        })();
+        self.finish(r)
+    }
+
+    /// Create a directory or literal symlink and its missing upper
+    /// parents in one publication. A preexisting whiteout is retained:
+    /// recreating a directory at that name must remain opaque.
+    pub(crate) fn overlay_create_owned(&mut self,anchor:u64,
+        parents:&[(u64,&str,InodePermissions)],name:&str,target:Option<&str>,
+        perms:InodePermissions,mtime:u64)->Result<u64,FsError> {
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        if target.is_some_and(|t|t.is_empty() || t.len()>SYMLINK_MAX || t.as_bytes().contains(&0)) {
+            return Err(FsError::NameTooLong);
+        }
+        let r=(|| {
+            let mut dir=anchor;
+            for &(source,component,p) in parents {
+                if self.stat_inode(source)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                dir=self.copy_up_inner(source,dir,component,p)?;
+            }
+            match self.lookup(dir,name) {
+                Ok(_)=>return Err(FsError::Exists),
+                Err(FsError::NotFound)=>{},
+                Err(e)=>return Err(e),
+            }
+            let ino=match target {
+                Some(t)=>self.create_file_inner(dir,name,t.as_bytes(),mtime,FT_SYMLINK)?,
+                None=>self.mkdir_inner(dir,name,mtime)?,
+            };
+            self.set_permissions_inner(ino,perms)?;
+            Ok(ino)
+        })();
+        self.finish(r)
+    }
+
+    /// Apply a checked metadata update or resize to a visible upper inode
+    /// or copy it up with all missing parents, in one transaction.
+    pub(crate) fn overlay_update_owned(&mut self,anchor:u64,
+        entries:&[(u64,&str,InodePermissions)],source:u64,perms:Option<InodePermissions>,
+        mtime:Option<u64>,size:Option<u64>,now:u64)->Result<(),FsError> {
+        if self.sb.magic!=MAGIC_V12 || entries.len()>64 {return Err(FsError::Corrupt);}
+        let r=(|| {
+            let mut ino=source;
+            let mut parent=anchor;
+            for (i,&(origin,name,p)) in entries.iter().enumerate() {
+                let last=i+1==entries.len();
+                if !last && self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                if last && origin!=source {return Err(FsError::Corrupt);}
+                if last && size==Some(0) && self.stat_inode(origin)?.file_type==FT_FILE {
+                    match self.lookup(parent,name) {
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{},
+                        Err(e)=>return Err(e),
+                    }
+                    ino=self.create_file_inner(parent,name,&[],now,FT_FILE)?;
+                    self.set_permissions_inner(ino,p)?;
+                }else{ino=self.copy_up_inner(origin,parent,name,p)?;}
+                parent=ino;
+            }
+            if let Some(size)=size {
+                self.guard_image_write(ino)?;
+                let st=self.stat_inode(ino)?;
+                if st.file_type!=FT_FILE {return Err(FsError::NotAFile);}
+                let old=st.size.get();
+                if size<old {self.truncate_inner(ino,size,now)?;}
+                else if size>old {
+                    let growth=size-old;
+                    if growth>1024*1024 || usize::try_from(size).is_err(){return Err(FsError::NoSpace);}
+                    let mut zeros=Vec::new();
+                    zeros.try_reserve_exact(growth as usize).map_err(|_|FsError::NoSpace)?;
+                    zeros.resize(growth as usize,0);
+                    self.append_file_inner(ino,&zeros,now)?;
+                }
+            }
+            if let Some(p)=perms {self.set_permissions_inner(ino,p)?;}
+            if let Some(t)=mtime {self.set_mtime_inner(ino,t)?;}
+            Ok(())
+        })();
+        self.finish(r)
+    }
+
+    /// Publish upper parent copies, an optional upper unlink and the
+    /// persistent whiteout together. A failure cannot expose the lower
+    /// entry by removing the upper name without its marker.
+    pub(crate) fn whiteout_owned(&mut self, dir:u64,
+        parents:&[(u64,&str,InodePermissions)], name:&str,
+        remove_upper:bool, directory:bool, mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::V12_WHITEOUT_DIR;
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        if name.is_empty() || name=="." || name==".." || name==V12_WHITEOUT_DIR
+            || name.len()>NAME_MAX || name.contains('/') || name.as_bytes().contains(&0) {
+            return Err(FsError::NameTooLong);
+        }
+        let r=(|| {
+            let mut parent=dir;
+            for &(source,component,perms) in parents {
+                if self.stat_inode(source)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                parent=self.copy_up_inner(source,parent,component,perms)?;
+            }
+            if remove_upper {
+                let ino=self.lookup(parent,name)?;
+                let kind=self.stat_inode(ino)?.file_type;
+                if directory {
+                    if kind!=FT_DIR {return Err(FsError::NotADir);}
+                    self.remove_whiteout_metadata_inner(ino)?;
+                } else if !matches!(kind,FT_FILE|FT_SYMLINK) {
+                    return Err(FsError::NotAFile);
+                }
+                // The raw unlink independently checks that a directory
+                // has no remaining ordinary entries.
+                self.unlink_inner(parent,name)?;
+            } else {
+                match self.lookup(parent,name) {
+                    Err(FsError::NotFound)=>{},
+                    Ok(_)=>return Err(FsError::Exists),
+                    Err(e)=>return Err(e),
+                }
+            }
+            self.insert_whiteout_inner(parent,name,mtime)
+        })();
+        self.finish(r)
+    }
+
+    /// The caller verified merged emptiness and every marker before
+    /// mutation. Remove only private metadata; never recurse into data.
+    fn remove_whiteout_metadata_inner(&mut self, dir:u64) -> Result<(),FsError> {
+        use crate::permissions::{V12_WHITEOUT_DIR,WHITEOUT_PERMS};
+        let markers=match self.lookup(dir,V12_WHITEOUT_DIR) {
+            Ok(ino)=>ino,
+            Err(FsError::NotFound)=>return Ok(()),
+            Err(e)=>return Err(e),
+        };
+        if self.stat_inode(markers)?.file_type!=FT_DIR || self.inode_permissions(markers)?!=WHITEOUT_PERMS {
+            return Err(FsError::Corrupt);
+        }
+        let rows=self.read_dir(markers)?;
+        if rows.len()>4096 {return Err(FsError::NoSpace);}
+        for (name,ino) in rows {
+            let st=self.stat_inode(ino)?;
+            if st.file_type!=FT_FILE || st.size.get()!=0 || st.nlink()!=1
+                || self.inode_permissions(ino)?!=WHITEOUT_PERMS {return Err(FsError::Corrupt);}
+            self.unlink_inner(markers,&name)?;
+        }
+        self.unlink_inner(dir,V12_WHITEOUT_DIR)
+    }
+
+    fn insert_whiteout_inner(&mut self,parent:u64,name:&str,mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::{V12_WHITEOUT_DIR,WHITEOUT_PERMS};
+        let markers=match self.lookup(parent,V12_WHITEOUT_DIR) {
+                Ok(ino)=>{
+                    if self.stat_inode(ino)?.file_type!=FT_DIR || self.inode_permissions(ino)?!=WHITEOUT_PERMS {
+                        return Err(FsError::Corrupt);
+                    }
+                    ino
+                },
+                Err(FsError::NotFound)=>{
+                    let ino=self.mkdir_inner(parent,V12_WHITEOUT_DIR,mtime)?;
+                    self.set_permissions_inner(ino,WHITEOUT_PERMS)?;
+                    ino
+                },
+                Err(e)=>return Err(e),
+            };
+            match self.lookup(markers,name) {
+                Ok(ino)=>{
+                    let st=self.stat_inode(ino)?;
+                    if st.file_type!=FT_FILE || st.size.get()!=0 || st.nlink()!=1
+                        || self.inode_permissions(ino)?!=WHITEOUT_PERMS {return Err(FsError::Corrupt);}
+                },
+                Err(FsError::NotFound)=>{
+                    let ino=self.create_file_inner(markers,name,&[],mtime,FT_FILE)?;
+                    self.set_permissions_inner(ino,WHITEOUT_PERMS)?;
+                },
+                Err(e)=>return Err(e),
+            }
+        Ok(())
+    }
+
+    /// Materialize both parent chains, replace an upper destination,
+    /// copy or move the source, and hide its old name in one commit.
+    /// Parent plans may share a missing prefix; reuse only directories
+    /// created by this transaction from the exact same lower inode.
+    pub(crate) fn overlay_rename_owned(&mut self,
+        old_anchor:u64, old_parents:&[(u64,&str,InodePermissions)], old_name:&str,
+        new_anchor:u64, new_parents:&[(u64,&str,InodePermissions)], new_name:&str,
+        source:u64, source_upper:bool, perms:InodePermissions, directory:bool,
+        tree:&[crate::permissions::OverlayCopyNode], mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::OverlayTreeParent;
+        if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 || tree.len()>512 {
+            return Err(FsError::Corrupt);
+        }
+        let r=(|| {
+            let mut created=Vec::new();
+            created.try_reserve_exact(old_parents.len()+new_parents.len()).map_err(|_|FsError::NoSpace)?;
+            fn parents<D:BlockDevice>(fs:&mut Sosofs<D>, mut dir:u64,
+                plan:&[(u64,&str,InodePermissions)], created:&mut Vec<(u64,u64,u64)>)
+                -> Result<u64,FsError> {
+                for &(origin,name,perms) in plan {
+                    if fs.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                    dir=match fs.lookup(dir,name) {
+                        Ok(ino) if created.contains(&(dir,origin,ino))=>ino,
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{
+                            let ino=fs.copy_up_inner(origin,dir,name,perms)?;
+                            created.push((dir,origin,ino));
+                            ino
+                        },
+                        Err(e)=>return Err(e),
+                    };
+                }
+                Ok(dir)
+            }
+            let old_dir=parents(self,old_anchor,old_parents,&mut created)?;
+            let new_dir=parents(self,new_anchor,new_parents,&mut created)?;
+            if source_upper && self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
+            match self.lookup(new_dir,new_name) {
+                Ok(ino)=>{
+                    let kind=self.stat_inode(ino)?.file_type;
+                    if directory {
+                        if kind!=FT_DIR {return Err(FsError::NotADir);}
+                        if ino==source {return Err(FsError::Corrupt);}
+                        self.remove_whiteout_metadata_inner(ino)?;
+                    } else if !matches!(kind,FT_FILE|FT_SYMLINK) {
+                        return Err(FsError::NotAFile);
+                    }
+                    if source_upper && ino==source {return Ok(());}
+                    self.unlink_inner(new_dir,new_name)?;
+                },
+                Err(FsError::NotFound)=>{},
+                Err(e)=>return Err(e),
+            }
+            let destination=if source_upper {
+                self.rename_inner(old_dir,old_name,new_dir,new_name,mtime)?;
+                source
+            } else {
+                self.copy_up_inner(source,new_dir,new_name,perms)?
+            };
+            // Materialize the visible lower contributions under the
+            // moved/copied directory. Keep all existing upper identities.
+            let mut copied=Vec::new();
+            copied.try_reserve_exact(tree.len()).map_err(|_|FsError::NoSpace)?;
+            let mut aliases=alloc::collections::BTreeMap::<u64,u64>::new();
+            for node in tree {
+                let parent=match node.parent {
+                    OverlayTreeParent::Root=>destination,
+                    OverlayTreeParent::Existing(ino)=>ino,
+                    OverlayTreeParent::Copied(index)=>*copied.get(index).ok_or(FsError::Corrupt)?,
+                };
+                if !directory {return Err(FsError::Corrupt);}
+                let kind=self.stat_inode(node.source)?.file_type;
+                let ino=if kind==FT_FILE {
+                    if let Some(&ino)=aliases.get(&node.source) {
+                        self.link_inner(ino,parent,&node.name)?;
+                        ino
+                    } else {
+                        let ino=self.copy_up_inner(node.source,parent,&node.name,node.perms)?;
+                        aliases.insert(node.source,ino);
+                        ino
+                    }
+                } else {self.copy_up_inner(node.source,parent,&node.name,node.perms)?};
+                copied.push(ino);
+            }
+            // Do not merge unrelated lower children at the new location.
+            if directory {self.insert_whiteout_inner(new_dir,new_name,mtime)?;}
+            self.insert_whiteout_inner(old_dir,old_name,mtime)
+        })();
+        self.finish(r)
+    }
+
+    /// Copy a lower source if necessary, materialize both parent
+    /// chains and link the upper inode. Never link to a physical lower.
+    pub(crate) fn overlay_link_owned(&mut self,old_anchor:u64,
+        old_parents:&[(u64,&str,InodePermissions)],old_name:&str,
+        new_anchor:u64,new_parents:&[(u64,&str,InodePermissions)],new_name:&str,
+        source:u64,source_upper:bool,perms:InodePermissions)->Result<(),FsError> {
+        if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 {
+            return Err(FsError::Corrupt);
+        }
+        let r=(|| {
+            let mut created=Vec::new();
+            created.try_reserve_exact(old_parents.len()+new_parents.len()).map_err(|_|FsError::NoSpace)?;
+            fn parents<D:BlockDevice>(fs:&mut Sosofs<D>,mut dir:u64,
+                plan:&[(u64,&str,InodePermissions)],created:&mut Vec<(u64,u64,u64)>)
+                ->Result<u64,FsError> {
+                for &(origin,name,p) in plan {
+                    if fs.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                    dir=match fs.lookup(dir,name) {
+                        Ok(ino) if created.contains(&(dir,origin,ino))=>ino,
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{
+                            let ino=fs.copy_up_inner(origin,dir,name,p)?;
+                            created.push((dir,origin,ino));ino
+                        },
+                        Err(e)=>return Err(e),
+                    };
+                }
+                Ok(dir)
+            }
+            let old_dir=parents(self,old_anchor,old_parents,&mut created)?;
+            let new_dir=parents(self,new_anchor,new_parents,&mut created)?;
+            let ino=if source_upper {
+                if self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
+                source
+            }else{self.copy_up_inner(source,old_dir,old_name,perms)?};
+            self.link_inner(ino,new_dir,new_name)
+        })();
+        self.finish(r)
+    }
+
+    fn copy_up_inner(&mut self, source:u64, dir:u64, name:&str,
+        perms:InodePermissions) -> Result<u64,FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        if name.is_empty() || name == "." || name == ".." || name.len() > NAME_MAX
+            || name.contains('/') || name.as_bytes().contains(&0) { return Err(FsError::NameTooLong); }
+        self.check_dir(dir)?;
+        match self.lookup(dir, name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
+        }
+        let st = self.stat_inode(source)?;
+        let mtime = st.mtime.get();
+        let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+        // Bound work per transaction, not just temporary memory.
+        if size > 16 * 1024 * 1024 { return Err(FsError::NoSpace); }
+        let ino = match st.file_type {
+                FT_DIR => self.mkdir_inner(dir, name, mtime)?,
+                FT_SYMLINK => {
+                    let target = self.readlink(source)?;
+                    self.create_file_inner(dir, name, target.as_bytes(), mtime, FT_SYMLINK)?
+                }
+                FT_FILE => {
+                    let ino = self.create_file_inner(dir, name, &[], mtime, FT_FILE)?;
+                    // Copy in aligned chunks. Never allocate a whole file
+                    // in the kernel; read_file_range verifies source CRCs.
+                    let mut buf = Vec::new();
+                    const CHUNK: usize = 16 * BLOCK_SIZE;
+                    buf.try_reserve_exact(CHUNK).map_err(|_| FsError::NoSpace)?;
+                    buf.resize(CHUNK, 0);
+                    let mut offset = 0;
+                    while offset < size {
+                        let len = (size - offset).min(CHUNK);
+                        self.read_file_range(source, offset, len, &mut buf[..len])?;
+                        self.write_extents_at(ino, offset, &buf[..len])?;
+                        offset += len;
+                    }
+                    let mut copied = self.stat_inode(ino)?;
+                    copied.size = st.size;
+                    self.put_inode(ino, &copied)?;
+                    ino
+                }
+                _ => return Err(FsError::Corrupt),
+            };
+        self.set_permissions_inner(ino, perms)?;
+        Ok(ino)
+    }
+
     /// Create a link and its owner in a single transaction, with no
     /// replacement of an existing name.
     pub(crate) fn symlink_owned(&mut self, dir: u64, name: &str, target: &str,
@@ -757,6 +1171,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn mkdir_inner(&mut self, dir: u64, name: &str, mtime: u64) -> Result<u64, FsError> {
+        self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         match self.lookup(dir, name) {
             Ok(_) => return Err(FsError::Exists),
@@ -782,6 +1197,7 @@ impl<D: BlockDevice> Sosofs<D> {
         mtime: u64,
         kind: u8,
     ) -> Result<u64, FsError> {
+        self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         match self.lookup(dir, name) {
             Ok(existing) => {
@@ -860,6 +1276,7 @@ impl<D: BlockDevice> Sosofs<D> {
 
     fn write_v12_at_inner(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
         -> Result<usize, FsError> {
+        self.guard_image_write(ino)?;
         let mut st = self.stat_inode(ino)?;
         if st.file_type != FT_FILE { return Err(FsError::NotAFile); }
         let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
@@ -922,6 +1339,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
     fn replace_contents_inner(&mut self,ino:u64,data:&[u8],mtime:u64)->Result<(),FsError>{
+        self.guard_image_write(ino)?;
         let mut st=self.stat_inode(ino)?;
         if st.file_type!=FT_FILE{return Err(FsError::NotAFile)}
         self.release_extents(ino)?;
@@ -951,6 +1369,8 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
     fn link_inner(&mut self,ino:u64,dir:u64,name:&str)->Result<(),FsError>{
+        self.guard_image_write(ino)?;
+        self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         if name.is_empty()||name=="."||name==".."||name.contains('/')||name.as_bytes().contains(&0)||name.len()>NAME_MAX{return Err(FsError::NameTooLong)}
         match self.lookup(dir,name){Ok(_)=>return Err(FsError::Exists),Err(FsError::NotFound)=>{},Err(e)=>return Err(e)}
@@ -962,6 +1382,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn append_file_inner(&mut self, ino: u64, data: &[u8], mtime: u64) -> Result<u64, FsError> {
+        self.guard_image_write(ino)?;
         if data.is_empty() {
             return Ok(ino);
         }
@@ -1037,8 +1458,10 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn unlink_inner(&mut self, dir: u64, name: &str) -> Result<(), FsError> {
+        self.guard_image_write(dir)?;
         let dirent_key = self.dirent_key(dir, name)?;
         let ino = self.lookup(dir, name)?;
+        self.guard_image_remove(ino)?;
         let st = self.stat_inode(ino)?;
 
         if st.file_type==FT_FILE && st.nlink()>1 {
@@ -1082,6 +1505,10 @@ impl<D: BlockDevice> Sosofs<D> {
         new_name: &str,
         mtime: u64,
     ) -> Result<(), FsError> {
+        self.guard_image_write(old_dir)?;
+        self.guard_image_write(new_dir)?;
+        let guarded_source=self.lookup(old_dir,old_name)?;
+        self.guard_image_remove(guarded_source)?;
         self.check_dir(old_dir)?;
         self.check_dir(new_dir)?;
         if new_name.is_empty() || old_name.is_empty() {
@@ -1110,6 +1537,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn truncate_inner(&mut self, ino: u64, new_size: u64, mtime: u64) -> Result<(), FsError> {
+        self.guard_image_write(ino)?;
         let st = self.stat_inode(ino)?;
         if st.file_type != FT_FILE {
             return Err(FsError::NotAFile);

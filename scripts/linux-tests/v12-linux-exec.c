@@ -10,8 +10,15 @@ void _start(void) {
     static const char *env[]={0};
     char buf[9];
     I fd=sc(257,-100,(I)"/@v12/probe",0);
-    if(fd<0) fail();
+    I closing=sc(257,-100,(I)"/@v12/probe",0x80000);
+    if(fd<0 || closing<0 || sc(72,closing,1,0)!=1
+        || sc(33,closing,10,0)!=10 || sc(72,10,1,0)!=0
+        || sc(72,10,2,1)!=0 || sc(33,10,10,0)!=10 || sc(72,10,1,0)!=1
+        || sc(33,closing,12,0)!=12 || sc(72,12,1,0)!=0
+        || sc(3,closing,0,0)!=0) fail();
+    // Closing fd 10 at exec must not invalidate its unmarked duplicate 12.
     if(sc(59,(I)"/@v12/bin/linux-noexec",(I)args,(I)env)!=-13) fail();
+    if(sc(72,10,1,0)!=1 || sc(72,12,1,0)!=0 || sc(0,10,(I)buf,1)!=1 || buf[0]!='v') fail();
     if(sc(59,(I)"/@v12/bin/linux-interp",(I)args,(I)env)!=-38) fail();
     if(sc(0,fd,(I)buf,4)!=4 || buf[0]!='v' || sc(33,fd,9,0)!=9) fail();
     static const char marker[]="V12_LINUX_EXEC_READY\n";

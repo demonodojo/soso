@@ -1,7 +1,7 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222 y #229 fusionados; #230 concentra la integración pendiente
+Seguimiento: #222, #229, #230 y #232 fusionados; #233 continúa la integración
 V1–V4, sin certificar las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
@@ -118,14 +118,238 @@ rechazo de mutaciones RO. Se comprueba persistencia offline. Pendiente CI.
 
 **Avance #232:** búsqueda de ejecutables por PATH sobre la raíz v12, con
 autorización y lectura bajo un único bloqueo y sin fallback al VFS legacy.
-Las entradas PATH relativas se omiten hasta integrarlas con el cwd anclado.
 Regresión de búsqueda confinada (ruta inexistente, ruta de host y ruta
 virtual correcta) en el fixture de namespace.
 
-**Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
-completa de socker/Compose sobre v12. Estas configuraciones no soportadas
-se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las nuevas pruebas
-de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
+**Avance #233:** las entradas PATH relativas y vacías resuelven desde
+el cwd autenticado por inodo bajo el mismo bloqueo del volumen; una raíz
+nueva parte de su raíz virtual. No se normaliza `..` fuera del resolvedor
+confinado. Regresiones RW/RO, cwd movido, entradas vacías y búsqueda que
+no puede escapar a la raíz del host. Pendiente ejecución.
+
+**Tercer bloque #233 — cuota lógica:** el campo `disco=` del spawn
+ya se admite para raíces v12 de un solo árbol. El token de raíz conserva
+el límite en descendientes y descriptores delegados. Bajo el mismo
+bloqueo del volumen que publica la mutación, se cuentan bytes lógicos de
+inodos únicos (incluidos enlaces simbólicos y archivos sin acceso DAC);
+los enlaces duros no duplican bytes. El recuento tiene presupuesto de
+65 536 entradas; creación de nombres, incluso directorios, archivos
+vacíos y hardlinks, respeta ese límite. Fallo de recuento o exceso niega
+crecimiento; sobrescritura, reducción y eliminación siguen permitidas.
+Pruebas host y guest cubren ENOSPC, alias, truncado, herencia, raíz
+renombrada y reutilización. No equivale a reserva física de bloques
+CoW/metadatos ni a cuotas persistentes independientes de la configuración
+privilegiada.
+
+**Cuarto bloque #233 — exclusión de raíces activas:** se comprueba por
+identidad de inodo la igualdad y la relación antecesor/descendiente,
+independientemente de alias, cuota y modo RO/RW. La admisión final
+revalida también el nombre canónico después de cargar el ELF; mantiene
+PROCS hasta publicar la tarea, en orden PROCS → VOLUME. Renombrados y
+borrados de directorios consultan el mismo conjunto de raíces vivas
+bajo los dos bloqueos; no pueden mover ni eliminar raíces/antecesores
+activos. Se permite renombrar subdirectorios internos y admitir raíces
+disjuntas. La reserva termina al desaparecer el último proceso con
+espacio de direcciones. Pruebas host y guest sobre alias, ambos sentidos
+de anidamiento, EBUSY, liberación y reutilización. Pendiente ejecución
+SMP y rendimiento de las búsquedas inversas acotadas. El host de confianza
+sigue pudiendo modificar los datos dentro de las raíces; no equivale a
+cuotas persistentes ni a aislamiento frente a administradores del host.
+
+**Quinto bloque #233 — fundamento de overlay/copy-up:** la biblioteca
+v12 admite copy-up de una entrada regular, enlace literal o directorio
+superficial entre raíces disjuntas RO/RW. Los datos se copian en trozos
+alineados de 64 KiB, con límite de 16 MiB por transacción, sin compartir
+bloques físicos. Publicación de inodo, datos, nombre y permisos en un
+único commit; se preservan UID/GID, modo ordinario y mtime sin introducir
+set-ID. Se comprueba DAC, confinamiento y cuota antes de publicar;
+el destino existente no se sustituye. Se añade selección por componentes
+de hasta ocho capas inferiores (de abajo arriba), precedencia de la
+superior, ocultación por tipo no directorio, fusión de nombres con
+presupuesto de 4096 entradas y copy-up de la entrada visible. Un error
+DAC o de integridad no se trata como ausencia. No se siguen enlaces
+intermedios ni se normalizan componentes dot; árboles con whiteouts
+legacy se rechazan para evitar resucitar nombres borrados.
+Pruebas host de precedencia, fusión, cuota, permisos, alias externos,
+datos independientes y cortes en cada escritura/flush. Pendiente
+compilación/ejecución y medición de coste.
+
+**Sexto bloque #233 — padres y whiteouts:** copy-up planifica hasta
+64 componentes y materializa padres y hoja en un solo commit CoW,
+comprobando DAC y cuota agregada antes de escribir. Whiteouts v12
+persistentes en el directorio reservado `.soso-v12-whiteouts` de cada
+padre superior (distinto de la convención legacy); directorio y marcas
+de tamaño cero con permisos internos 000, UID/GID 0. No accesible por
+rutas autorizadas, expansión de enlaces ni listados de directorio;
+se contabilizan sus entradas en cuota. La resolución valida las marcas,
+oculta las capas inferiores y permite recreación superior sin resucitar
+la inferior. `overlay_unlink` admite archivos/enlaces, aplica DAC y
+sticky del padre, y publica padres faltantes, retirada superior y
+whiteout en la misma transacción; no toca la capa inferior. Las pruebas
+de host cubren recreación, remontaje, permisos, cuota, metadata privada
+y cortes de escritura/flush antes de cada publicación.
+No admite aún rmdir fusionado ni rename overlay. La nueva convención
+reserva ese nombre también fuera del overlay en v12; los whiteouts
+legacy siguen rechazándose. Pendiente compilación y ejecución.
+
+**Séptimo bloque #233 — rename, rmdir y enlaces virtuales:** `overlay_rmdir`
+exige vacío fusionado, elimina únicamente metadatos whiteout internos
+de un directorio superior vacío y publica la ocultación en un commit.
+La recreación de ese nombre queda opaca frente a los hijos inferiores.
+`overlay_rename` soporta archivos y enlaces literales: verifica DAC y
+sticky de ambos padres y víctimas, cuota, reemplazo y no-op de mismo
+inodo; materializa ambas cadenas de padres (incluido prefijo común),
+mueve el inodo superior o copia el inferior al nuevo nombre y oculta
+el origen en la misma transacción. No mueve ni escribe capas inferiores.
+Pruebas de hardlinks, rechazo de directorios, ENOSPC, remontaje,
+recreación y cortes de cada escritura/flush. No incluye rename de
+directorios; ese caso necesita tratamiento explícito de subárboles
+fusionados (o EXDEV al activar el ABI).
+Resolución canónica de enlaces absolutos/relativos y componentes dot
+en el espacio virtual fusionado, sin cruzar la raíz. Límites de 40
+enlaces, 256 pasos y 4096 bytes; no se sigue el enlace final en
+unlink/rename/copy-up literal. Los listados siguen el enlace final de
+directorio. Se expone la ruta virtual canónica para futuras leases;
+no se debe reutilizar una ruta sin resolver dentro de una capa física.
+Pruebas de enlaces cruzados, bucles, escape, DAC y ocultación legacy.
+Pendiente compilación/ejecución y optimización de búsquedas inversas.
+
+**Octavo bloque #233 — rename de directorios, admisión y leases:** el
+rename de un directorio fusionado planifica antes de mutar sus hijos
+inferiores visibles; conserva inodos y hardlinks superiores, copia
+literalmente enlaces y materializa el subárbol en el mismo commit que
+el movimiento, reemplazo de destino vacío y whiteouts de origen/destino.
+El nuevo directorio queda opaco para no mezclar hijos inferiores ajenos.
+Rechaza ciclos por ruta virtual canónica, destino fusionado no vacío,
+DAC/sticky insuficiente y exceso de cuota. Presupuesto conservador de
+512 nombres inspeccionados, 64 niveles y 16 MiB de datos inferiores por
+transacción; hardlinks inferiores con nlink > 1 requieren indexación
+antes de poder copiarse sin cambiar semántica y se rechazan.
+Pruebas de directorio inferior puro y fusionado, identidad superior,
+reemplazo opaco, enlaces, cuotas y cortes en cada escritura/flush.
+
+Se añade `RootReservation` con roles exclusivos y lower RO compartido:
+sólo dos reservas de lower RO con exactamente la misma raíz pueden
+coexistir; raíces anidadas, alias duplicados dentro del mismo overlay
+y cualquier solapamiento con una reserva exclusiva se rechazan.
+`OverlayRoots` prepara tokens canónicos y revalida identidad y conflictos
+antes de publicación. La admisión simple del kernel utiliza el rol
+exclusivo, sin relajar la política previa. Pruebas de alias, raíces
+anidadas, dos uppers y sustitución del nombre entre preparación y
+publicación. No se activan aún reservas compartidas en procesos: es
+necesario inmovilizar también el contenido de los lowers frente a
+mutaciones del host (incluidos descriptores ya abiertos).
+
+La biblioteca ofrece apertura de lease de lectura de archivo regular
+sobre el ganador fusionado y snapshot de ejecutable con READ+EXECUTE,
+sin volver a resolver dentro de una capa física. La lease conserva
+identidad y scope físico; delegación sólo dentro del namespace y sin
+ampliar derechos. Tests de dos overlays con la misma imagen, copy-up
+después de abrir, nofollow, permisos y delegación. Pendiente asociar
+el token de overlay a cada namespace del kernel, rutas dirfd/cwd,
+leases de directorio fusionado y escrituras. No habilita overlays
+reales; pendiente compilación y ejecución.
+
+**Noveno bloque #233 — imágenes inmutables y apertura de escritura:**
+guardas volátiles por identidad de inodo y antecesores, reconstruidas
+desde las reservas lower RO vivas bajo bloqueo exclusivo del volumen.
+El conjunto nuevo se construye antes de reemplazar el antiguo; un
+fallo mantiene la protección. Presupuesto de 65 536 referencias/inodos
+y 256 raíces, deduplicación de reservas iguales. Las guardas de escritura
+se aplican en los puntos internos de mutación CoW, incluidos cambios
+de metadatos, dirents, enlaces duros, datos y descriptores previamente
+abiertos. Se rechazan con EROFS las modificaciones de inodos congelados
+y movimientos de antecesores; no se bloquean escrituras disjuntas.
+Tests de rutas host, alias externos, descriptores anteriores, fallo al
+reconstruir guardas y liberación de la última reserva. Aún falta conectar
+el registro con el ciclo de vida real de procesos y leases del kernel.
+
+API de escritura overlay: selecciona el ganador por resolución virtual,
+comprueba DAC, nofollow, exclusividad y cuota antes de modificar;
+materializa los padres y crea/copia el archivo superior en un commit.
+O_TRUNC sobre un archivo inferior crea directamente una copia vacía,
+sin leer los datos descartados. El descriptor siempre pertenece al
+upper; los lowers permanecen intactos. Tests de permisos, symlinks,
+cuota, creación, copy-up y cortes de publicación para copia, truncado
+y creación. Se corrige una prueba previa que abría un directorio con
+la API de archivos regulares.
+
+**Décimo bloque #233 — registro, directorios y adaptador VFS:** el
+registro de namespaces overlay publica las guardas al admitir el
+namespace bajo el bloqueo del volumen, impide reutilizar IDs y valida
+el token de topología. Las reservas exclusivas existentes entran en la
+matriz de conflictos; los uppers y sus antecesores también se fijan
+contra movimiento. Retirar un namespace impide aperturas/duplicaciones
+nuevas, pero conserva las guardas hasta cerrar o revocar su último
+descriptor. Si reconstruir las guardas falla, se conservan las antiguas
+y la reserva retirada para reintentar. No se puede borrar manualmente
+el conjunto de guardas de un registro activo.
+Leases de directorio fusionado con ancla de inodo/capa y pista virtual;
+la enumeración nativa/POSIX revalida el contribuyente y fusiona nombres,
+respeta whiteouts y devuelve puntos dot virtuales. La ruta relativa se
+recupera por inodo después de mover un directorio superior; la copia
+de un directorio inferior mantiene el ancla si sigue contribuyendo.
+No se sigue un reemplazo en el nombre antiguo. Duplicación/delegación
+mantienen la identidad del ancla, y la API de descriptor físico no
+expone el listado de una sola capa.
+
+El adaptador kernel v12 contiene routing de namespaces ya registrados
+para open/creat/trunc, leases de directorio, stat/access/readlink,
+exec/PATH, cwd y dirfd, y unlink/rmdir/rename. Las mutaciones no
+implementadas en vista fusionada devuelven ENOSYS, no consultan
+directamente el upper. Añadidos hooks de preparación, publicación y
+retirada, y validación de conflicto de una raíz simple con las reservas
+del registro. Tests host de dos namespaces, cierre/revocación final,
+paginación, nofollow, recuperación por identidad, copy-up de directorio,
+stat y permisos.
+**La admisión desde spawn sigue cerrada**: falta conectar los hooks a
+la publicación/exit reales de Process, cubrir mutaciones pendientes
+(mkdir, symlink, link, chmod/chown, utime y truncate por ruta), auditar
+todos los consumidores de scope y añadir pruebas ring3 de overlays.
+No se ha compilado ni ejecutado el CI.
+
+**Undécimo bloque #233 — mutaciones y primera activación ring3:** las
+operaciones mkdir, symlink, chmod, chown restringido, utime y truncate
+validan el ganador fusionado antes de publicar padres, copy-up y
+mutación en una sola transacción. O_TRUNC a cero no lee datos descartados;
+extensión densa limitada a 1 MiB por llamada. Link crea dos nombres del
+mismo inodo superior, materializando ambos padres y el origen inferior
+en un commit. Se rechazan hardlinks de origen inferior con nlink > 1
+hasta disponer de indexación de aliases. Las mutaciones del kernel se
+enrutan a estas APIs; chown administrativo permanece prohibido.
+Pruebas host de DAC, cuota, whiteouts, alias superiores y cortes de
+cada escritura/flush para mkdir, symlink, chmod, truncate y link.
+
+Candidato de spawn ligado a generación: ELF, DSOs y cwd del nuevo
+overlay se resuelven desde una misma generación comprometida. La
+publicación revalida generación, topología y conflictos bajo PROCS ->
+VOLUME; cualquier commit intermedio obliga a descartar el lanzamiento
+y reintentar (EAGAIN). El registro se publica tras la preparación
+fallible de la tarea, antes de insertarla como runnable. Las rutas de
+salida normal, hilos y muerte por señal retiran el overlay cuando no
+queda otro proceso vivo; las leases pendientes retienen las reservas.
+La apertura de escritura reserva el FD antes de cualquier copy-up.
+
+Nueva feature explícita `v12-test-overlay` (incluye v12-test-namespace,
+no se activa con v12-root): admite el bloque de raíz + capas del ABI
+spawn en imágenes desechables, ELF/PATH/DSOs, cwd, descendientes y exec.
+No permite overlays de producción ni montajes múltiples. Nuevo
+`cargo xtask test-v12-overlay`: dos namespaces con uppers disjuntos y
+lower compartido, descriptor host previo congelado hasta última salida,
+copy-up, whiteouts, hardlinks superiores, cwd tras rename, herencia
+PATH, confinamiento y fsck posterior en Virtio y NVMe. Prueba añadida,
+no ejecutada. Pendiente compilación, auditoría completa de rutas
+alternativas y validación de ciclo de vida bajo SMP antes de habilitar
+Socker de producción.
+
+**Abierto:** estabilizar la activación experimental (compilar y ejecutar
+pruebas host y ring3), completar indexación de hardlinks inferiores y
+límites de rename de directorios, montajes múltiples, contabilidad
+física, habilitación de producción tras auditoría y CI
+y compatibilidad completa de socker/Compose
+sobre v12. Las configuraciones de capas/montajes no soportadas se
+rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
+nuevas pruebas de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
 
 
 ### V2 — v12 escribible en el kernel (todavía tras una feature)
@@ -269,8 +493,32 @@ con derechos del descriptor y creación implícita nativa en raíz candidata.
 Las operaciones que modifican el namespace reservan primero el FD y no
 reemplazan symlinks colgantes. Se rechaza convertir un descriptor append
 en escritor posicional al duplicarlo. Regresiones host y de ambos ABI
-incorporadas; no ejecutadas. Siguen fuera O_CLOEXEC, otros flags POSIX y
-pwrite sobre un descriptor append; no se pretende compatibilidad POSIX total.
+incorporadas; no ejecutadas.
+
+**Avance #233:** `pwrite` Linux sobre `O_APPEND` usa la autoridad append y
+publica al final sin mover el cursor compartido (el ABI nativo mantiene
+su restricción). Se añade `O_CLOEXEC` de Linux por descriptor v12, y
+`fcntl(F_GETFD/F_SETFD)`: fork conserva el flag, dup/dup2 a otro FD lo
+limpian; exec prepara primero las delegaciones y sólo al publicar cierra
+los marcados. Las regresiones prueban apertura, exec fallido, cierre
+selectivo, cursor compartido y append de solo escritura y lectura/escritura.
+Otros flags POSIX siguen pendientes; no se pretende compatibilidad total.
+
+**Segundo bloque #233:** `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` admite el mínimo
+de FD bajo el bloqueo de la tabla compartida; `F_GETFL` informa del modo
+efectivo soportado. Se autoriza fcntl en namespaces v12 y se rechazan
+offsets negativos de pread Linux. `access`, `faccessat` y `faccessat2`
+(sólo flags cero) comprueban los bits DAC solicitados, incluso F_OK sin
+exigir lectura final, con ancla de directorio y scope revalidados y EROFS
+para escritura sobre montajes RO. `O_NOFOLLOW` rechaza enlaces finales
+antes de abrir o truncar, conserva EEXIST en creación exclusiva y no
+reemplaza enlaces colgantes. `getdents64` Linux sintetiza punto y
+punto-punto desde identidad de inodo; en la raíz confinada ambos son
+la misma raíz. El ABI nativo conserva su enumeración anterior.
+Se amplían pruebas host y guest RW/RO para estos casos y se corrigen
+los fixtures de ejecutables para conceder explícitamente permiso de
+ejecución tras la creación. Pendientes compilación y ejecución; no se
+amplía la autoridad sobre el VFS legacy ni se cambia el formato.
 
 **Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
 fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
@@ -309,6 +557,25 @@ componentes.
   **Avance #229:** `--partition N` selecciona una región de un fichero GPT
   offline, con CRC de las dos cabeceras/tablas, concordancia, tipo, límites,
   alineación, ausencia de solapamiento y backup de partición independiente.
+  **Tercer bloque #233:** se comparte el validador GPT estricto entre
+  migrador offline y kernel. La inspección instalada v12 requiere ambas
+  cabeceras y arrays válidos y concordantes, capacidad del backend,
+  ausencia de solapamientos/GUID duplicados en toda la tabla, tipo Linux
+  y alineación de p2 y coincidencia con la geometría cacheada. El camino
+  v11 de recovery no cambia; v12 continúa reservado y no montado. Pruebas
+  host de CRC, geometría, entradas tardías y discrepancias.
+  **Cuarto bloque #233:** `test-v12-boot` incorpora imágenes GPT
+  desechables reproducibles, válidas sobre Virtio/NVMe y casos de CRC
+  secundario dañado y solapamiento tardío. Sin feature se exige rechazo
+  de montaje y ausencia de cambios byte a byte. Con la nueva feature
+  `v12-test-gpt-root`, sólo se admite una GPT sintética con p2 única,
+  sin ESP/modelos, sobre Virtio0 o NVMe0; se prueba ejecución ring 3 en
+  ambos controladores y rechazo de GPT corrupta. Se bloquean escrituras
+  live y recarga de geometría mientras la raíz está montada. No es
+  arranque de una instalación real (ESP/OTA/modelos), no permite
+  combinación con features de escritura ni activa v12 por defecto.
+  Pendiente ejecución de las regresiones, montaje instalado real,
+  recovery/OTA y validación física.
   Tests sintéticos verifican copia, migración, rechazo de GPT dañada,
   recuperación y bytes intactos fuera de la partición. Se rechazan dispositivos
   físicos. Recuperación endurecida contra generaciones v12 posteriores a
@@ -352,6 +619,13 @@ componentes.
   sobre formatos protegidos. No se monta aún v12 GPT en producción.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
+  **Avance #233:** `cargo xtask test-update suelo` añade una fase en la
+  imagen GPT v11 desechable con un registro estable de suelo sintético.
+  Prueba rechazo de una versión numérica inferior y una versión ambigua,
+  incluso con `--forzar`; compara el marcador administrado y SOSOTXN
+  antes/después. El cliente rechaza antes de descargar o crear el punto
+  de recuperación y mantiene la comprobación al armar. Aún no es una
+  prueba OTA con raíz v12 ni acredita la release frontera; pendiente CI.
 - **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12
   directamente, que es el camino B, o se queda en v11 y migra luego. También
   hay que auditar `gptdisk` y el redimensionado con una p3 en v12, y que

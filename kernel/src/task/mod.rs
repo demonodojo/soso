@@ -230,7 +230,7 @@ const _: () = {
 /// Descriptores de fichero.
 pub enum Fd {
     Tty,
-    V12Read { lease: alloc::sync::Arc<v12_io::ReadLease>, pos: alloc::sync::Arc<spin::Mutex<usize>> },
+    V12Read { lease: alloc::sync::Arc<v12_io::ReadLease>, pos: alloc::sync::Arc<spin::Mutex<usize>>, cloexec: bool },
     /// Linux-only virtual files. Duplicated descriptors share their cursor.
     Virtual { kind:u8, acc:u8, data:alloc::sync::Arc<[u8]>, pos:alloc::sync::Arc<spin::Mutex<usize>> },
     /// Fichero pequeño. El contenido vive en [`fcache`], no aquí: así dos
@@ -913,6 +913,18 @@ fn dejar_huerfanos(procs: &mut [Process], pid: u64) {
     }
 }
 
+/// Called under PROCS after a task has become a zombie or been removed.
+/// Descendants and threads keep the overlay alive independently of its
+/// original seed. The registry retains image guards for outstanding FDs.
+fn retire_v12_overlay_if_last(procs:&[Process],namespace:u64) {
+    if namespace==0 || !v12_io::root_test() {return;}
+    if procs.iter().any(|p|p.contenedor==namespace && p.space.is_some()
+        && !matches!(p.state,State::Zombie(_))) {return;}
+    // Ordinary single-root namespaces have no registry entry. A failed
+    // retirement is fail-closed; old guards remain installed.
+    let _=v12_io::retire_overlay_namespace(namespace);
+}
+
 fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     let Some(idx) = procs.iter().position(|p| p.pid == pid) else {
         return;
@@ -936,11 +948,15 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     // zombi con el extremo de escritura de una tubería impedía el EOF a quien
     // la leía (cargo esperando a un rustc que ya había salido) hasta que
     // alguien lo recogiera con `wait`.
+    let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+        procs[idx].contenedor
+    }else{0};
     syscall::soltar_fds(&mut procs[idx].fds);
     crate::drivers::fb::release_owner_if(pid);
     if procs[idx].is_thread {
         // Un hilo no se espera: se retira y suelta su referencia al espacio.
         procs.remove(idx);
+        retire_v12_overlay_if_last(procs,overlay_namespace);
         return;
     }
     dejar_huerfanos(procs, pid);
@@ -953,6 +969,7 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
         procs[idx].kill_pending = false;
         procs[idx].kill_orphan = false;
     }
+    retire_v12_overlay_if_last(procs,overlay_namespace);
     sigchld_al_padre(procs, parent);
 }
 
@@ -1266,6 +1283,34 @@ pub(crate) fn current_v12_authority() -> Result<(sosofs::permissions::Descriptor
         if p.v12_scope.is_some()!=(p.contenedor!=0) {return Err(-soso_abi::EACCES);}
         Ok((sosofs::permissions::DescriptorOwner{process:p.fds.id(),epoch,namespace:p.contenedor},p.credentials,p.v12_scope))
     })
+}
+
+/// Serialize namespace publication and directory topology changes using
+/// PROCS -> VOLUME, the same order used by v12 FD operations. Zombies
+/// without an address space cannot use a root; live descendants still can.
+fn live_v12_roots(procs: &[Process]) -> Result<Vec<sosofs::permissions::NamespaceRoot>, i64> {
+    let mut roots = Vec::new();
+    for p in procs.iter().filter(|p| p.space.is_some()) {
+        if let Some(scope) = p.v12_scope {
+            if !roots.contains(&scope) {
+                roots.try_reserve(1).map_err(|_| -soso_abi::ENOMEM)?;
+                roots.push(scope);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+pub(crate) fn with_current_v12_roots<R>(f: impl FnOnce(sosofs::permissions::DescriptorOwner,
+    Credentials, v12_io::Scope, &[sosofs::permissions::NamespaceRoot]) -> Result<R, i64>) -> Result<R, i64> {
+    let pid = current_pid();
+    let procs = PROCS.lock();
+    let p = procs.iter().find(|p| p.pid == pid).ok_or(-soso_abi::ESRCH)?;
+    let epoch = p.space.as_ref().ok_or(-soso_abi::ESRCH)?.id();
+    if p.v12_scope.is_some() != (p.contenedor != 0) { return Err(-soso_abi::EACCES); }
+    let roots = live_v12_roots(&procs)?;
+    f(sosofs::permissions::DescriptorOwner {process:p.fds.id(),epoch,namespace:p.contenedor},
+        p.credentials,p.v12_scope,&roots)
 }
 
 pub fn current_credentials() -> Credentials {
@@ -2021,17 +2066,28 @@ pub fn spawn_console_io_cwd(
     };
     let montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
     let mut v12_scope=scope_padre;
+    let mut prepared_overlay=None;
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
         Some(pedida) if v12_io::root_test() => {
             let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
-            if contenedor_padre!=0 || !pedida.starts_with('/') || !capas.is_empty() || !montajes.is_empty()
-                || disco_tope_bytes!=0 {return Err(-abi::ENOSYS);}
+            if contenedor_padre!=0 || !pedida.starts_with('/') || !montajes.is_empty() {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
-            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only)?;
-            if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
-            v12_scope=Some(scope);
-            canonical
+            if !capas.is_empty() {
+                if read_only || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+                let lowers:Vec<&str>=capas.iter().map(|s|s.as_str()).collect();
+                let candidate=v12_io::prepare_overlay_spawn(pedida,&lowers,credentials_padre,disco_tope_bytes)?;
+                let canonical=String::from(candidate.topology().canonical_upper());
+                if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
+                v12_scope=Some(candidate.topology().upper());
+                prepared_overlay=Some(candidate);
+                canonical
+            } else {
+                let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only,disco_tope_bytes)?;
+                if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
+                v12_scope=Some(scope);
+                canonical
+            }
         }
         Some(pedida) => {
             let virtual_ = path::abs_path(&cwd_padre, pedida)?;
@@ -2052,6 +2108,7 @@ pub fn spawn_console_io_cwd(
         }
     };
     let nueva_raiz = raiz != raiz_padre || v12_scope!=scope_padre;
+    let v12_layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
     let env_block = if env.is_empty() {
         if inherited.is_empty() {
             String::from("HOME=/\nPATH=/bin:/sbin")
@@ -2061,13 +2118,31 @@ pub fn spawn_console_io_cwd(
     } else {
         String::from(env)
     };
-    let v12_data = if v12_io::root_test() && !path.contains('/') {
+    let v12_data = if let Some(candidate)=prepared_overlay.as_ref() {
+        if parent!=current_pid() || parent==0 {return Err(-abi::EACCES);}
+        let credentials=credentials_padre.child();
+        if path.contains('/') {
+            let abs=if path.starts_with('/') {String::from(path)}else{alloc::format!("/{path}")};
+            Some(v12_io::prepared_overlay_executable(candidate,credentials,&abs)?)
+        }else{
+            Some(v12_io::prepared_overlay_on_path(candidate,credentials,path,&env_block)?)
+        }
+    } else if v12_io::root_test() && !path.contains('/') {
         if (parent == 0 && !root_bootstrap) || parent != current_pid()
             || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
-            || !capas.is_empty() || !montajes.is_empty() {
+            || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
-        Some(v12_io::load_executable_on_path(path, &env_block, credentials_padre.child(), v12_scope)?)
+        let path_cwd = if nueva_raiz {
+            None
+        } else if let Some(ino) = cwd_v12_padre {
+            Some((ino, v12_io::path(&cwd_padre).ok_or(-abi::EINVAL)?))
+        } else if cwd_padre == "/" {
+            None
+        } else {
+            return Err(-abi::EACCES);
+        };
+        Some(v12_io::load_executable_on_path(path, &env_block, credentials_padre.child(), v12_scope, path_cwd)?)
     } else if v12_io::mounted() {
         // Relative explicit executable names are resolved against the
         // inherited directory inode under the same VFS lock as the read.
@@ -2081,7 +2156,7 @@ pub fn spawn_console_io_cwd(
         if let Some(request) = request {
             if (parent == 0 && !root_bootstrap) || parent != current_pid()
                 || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
-                || !capas.is_empty() || !montajes.is_empty() {
+                || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
                 return Err(-abi::EACCES);
             }
             Some(v12_io::load_executable_request(request, credentials_padre.child(),v12_scope)?)
@@ -2128,9 +2203,16 @@ pub fn spawn_console_io_cwd(
     // cwd del padre no significa nada dentro: la base es la `/` del hijo.
     let base_cwd = if nueva_raiz { "/" } else { cwd_padre.as_str() };
     let (cwd,cwd_v12) = match cwd_pedido {
+        requested if prepared_overlay.is_some()=>{
+            let requested=requested.unwrap_or("/");
+            let abs=if requested.starts_with('/') {String::from(requested)}else{alloc::format!("/{requested}")};
+            let (ino,canonical)=v12_io::prepared_overlay_directory(prepared_overlay.as_ref().unwrap(),
+                credentials_padre.child(),&abs)?;
+            (canonical,Some(ino))
+        },
         None => (String::from(base_cwd),if nueva_raiz {None} else {cwd_v12_padre}),
         Some(p) if (v12_scope.is_some() || (contenedor_padre==0 && !nueva_raiz && raiz.is_empty()))
-            && capas.is_empty() && montajes.is_empty() && v12_io::mounted()
+            && (capas.is_empty() || v12_layered) && montajes.is_empty() && v12_io::mounted()
             && (v12_io::reserved(p) || (!p.starts_with('/') && v12_io::reserved(base_cwd))) => {
             let joined=alloc::format!("{}/{}",base_cwd.trim_end_matches('/'),p);
             let request=if !p.starts_with('/') && cwd_v12_padre.is_some() && !nueva_raiz {
@@ -2193,6 +2275,10 @@ pub fn spawn_console_io_cwd(
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
+        if let Some(candidate)=prepared_overlay.as_ref() {
+            return v12_io::prepared_overlay_executable(candidate,credentials_padre.child(),&abs)
+                .map_err(|_|"v12 prepared overlay DSO denied or stale");
+        }
         if v12_data.is_some() {
             return v12_io::load_executable(&abs, credentials_padre.child(),v12_scope).map_err(|_| "v12 DSO denied or absent");
         }
@@ -2371,6 +2457,15 @@ pub fn spawn_console_io_cwd(
             && p.credentials.allows(p.contenedor, Capability::ContainerAdmin)) {
         return Err(-abi::EPERM);
     }
+    if nueva_raiz && prepared_overlay.is_none() {
+        if let Some(scope) = v12_scope {
+            // The earlier lookup is only a candidate. Revalidate under
+            // PROCS and VOLUME so two concurrent spawns cannot admit
+            // equal or nested roots. No stdio transfer before admission.
+            let roots = live_v12_roots(&procs)?;
+            v12_io::validate_namespace_admission(scope, &raiz, credentials_padre, disco_tope_bytes, &roots)?;
+        }
+    }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
@@ -2379,6 +2474,13 @@ pub fn spawn_console_io_cwd(
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
     stdio_fds.reissue_v12(source,target,child_credentials)?;
+    if let Some(candidate)=prepared_overlay.take() {
+        // No fallible work after publication: PROCS remains held until
+        // the runnable task is inserted. Reject stale generations and
+        // restore staged stdio on failure.
+        let roots=live_v12_roots(&procs)?;
+        v12_io::publish_overlay_spawn(contenedor,candidate,credentials_padre,&roots)?;
+    }
     *fds=stdio_fds.into_fds();
     recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
     let presupuesto_cpu = if contenedor != 0 && !nueva_raiz {
@@ -2722,6 +2824,9 @@ pub fn exit_current(code: u8) -> ! {
         dejar_huerfanos(&mut procs, pid);
         let idx = procs.iter().position(|p| p.pid == pid).expect("exit sin proceso");
         let is_thread = procs[idx].is_thread;
+        let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+            procs[idx].contenedor
+        }else{0};
         let join_uaddr = procs[idx].join_uaddr;
         let join_pml4 = procs[idx].space.as_ref().map(|s| s.pml4_phys());
         // La pantalla vuelve a la consola también con un `exit` (normal, por
@@ -2736,6 +2841,7 @@ pub fn exit_current(code: u8) -> ! {
                 sp.range_ok(join_uaddr,4,true) && sp.write(join_uaddr,&0u32.to_le_bytes()).is_some());
             syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
+            retire_v12_overlay_if_last(&procs,overlay_namespace);
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
             if cleared {
@@ -2767,6 +2873,7 @@ pub fn exit_current(code: u8) -> ! {
             // Huérfano: nadie lo va a reclamar.
             space = procs.remove(idx).space;
         }
+        retire_v12_overlay_if_last(&procs,overlay_namespace);
         sigchld_al_padre(&mut procs, parent);
         crate::arch::percpu::set_current_pid(0);
     }
@@ -3913,6 +4020,9 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             let orphan = procs[idx].kill_orphan;
             let pid = procs[idx].pid;
             let parent = procs[idx].parent;
+            let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+                procs[idx].contenedor
+            }else{0};
             syscall::soltar_fds(&mut procs[idx].fds);
             crate::drivers::fb::release_owner_if(pid);
             procs[idx].kill_pending = false;
@@ -3927,6 +4037,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
                 procs[idx].vida_red = None;
                 procs[idx].state = State::Zombie(code);
             }
+            retire_v12_overlay_if_last(&procs,overlay_namespace);
             if !orphan {
                 sigchld_al_padre(&mut procs, parent);
             }
@@ -3975,7 +4086,9 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     }
     let v12 = request.is_some();
     let data = if v12 {
-        if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty())) || !capas.is_empty() || !montajes.is_empty() {
+        let layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
+        if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty()))
+            || (!capas.is_empty() && !layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
         let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?;
@@ -4025,7 +4138,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     // Prepare all replacement leases before altering the old table or
     // address space. A failed authorization/allocation leaves exec atomic.
     // The old epoch is revoked by dropping its last references after switch.
-    let replacements = (|| -> Result<Vec<(usize,Fd)>,i64> {
+    let replacements = (|| -> Result<Vec<(usize,Option<Fd>)>,i64> {
         let owner = sosofs::permissions::DescriptorOwner { process:p.fds.id(),epoch:old_id,namespace };
         let target = sosofs::permissions::DescriptorOwner { epoch:space.id(),..owner };
         let mut leases: alloc::collections::BTreeMap<usize,alloc::sync::Arc<v12_io::ReadLease>> =
@@ -4033,7 +4146,8 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         let mut out = Vec::new();
         out.try_reserve(p.fds.len()).map_err(|_|-abi::ENOMEM)?;
         for (index,slot) in p.fds.iter().enumerate() {
-            if let Some(Fd::V12Read{lease,pos}) = slot {
+            if let Some(Fd::V12Read{lease,pos,cloexec}) = slot {
+                if *cloexec { out.push((index,None)); continue; }
                 let key = alloc::sync::Arc::as_ptr(lease) as usize;
                 let next = if let Some(existing) = leases.get(&key) { existing.clone() }
                     else {
@@ -4041,7 +4155,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
                         leases.insert(key,next.clone());
                         next
                     };
-                out.push((index,Fd::V12Read{lease:next,pos:pos.clone()}));
+                out.push((index,Some(Fd::V12Read{lease:next,pos:pos.clone(),cloexec:false})));
             }
         }
         Ok(out)
@@ -4056,7 +4170,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     let mut stale_v12 = Vec::new();
     for (index,fd) in replacements {
-        stale_v12.extend(p.fds[index].replace(fd));
+        stale_v12.extend(core::mem::replace(&mut p.fds[index], fd));
     }
     addrspace::activate_kernel();
     let old=p.space.replace(space);
@@ -4113,7 +4227,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let credentials = p.credentials.child();
     let mut delegated: alloc::collections::BTreeMap<usize, alloc::sync::Arc<v12_io::ReadLease>> = alloc::collections::BTreeMap::new();
     for (i, slot) in p.fds.iter().enumerate() {
-        if let Some(Fd::V12Read { lease, pos }) = slot {
+        if let Some(Fd::V12Read { lease, pos, cloexec }) = slot {
             let key = alloc::sync::Arc::as_ptr(lease) as usize;
             let child_lease = if let Some(existing) = delegated.get(&key) {
                 alloc::sync::Arc::clone(existing)
@@ -4122,7 +4236,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
                 delegated.insert(key, child.clone());
                 child
             };
-            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone() });
+            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone(), cloexec: *cloexec });
         }
     }
     for (i, slot) in p.fds.iter().enumerate() {

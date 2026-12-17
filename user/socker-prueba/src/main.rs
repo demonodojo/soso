@@ -71,8 +71,31 @@ fn main(args: &[String]) -> u8 {
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
         "v12-root-namespace" => v12_root_namespace(),
+        "v12-root-overlay" => v12_root_overlay(),
+        "v12-overlay-guest" => v12_overlay_guest(),
         "v12-namespace-rw" => v12_namespace_guest(false),
         "v12-namespace-ro" => v12_namespace_guest(true),
+        "v12-namespace-path-leaf" => 0,
+        "v12-namespace-hold" => {
+            // The parent releases this process only after checking that
+            // concurrent namespace admission and topology changes fail.
+            for _ in 0..6000 {
+                let fd=sys::open("/release",abi::O_RDONLY);
+                if fd>=0 {
+                    return if sys::close(fd as u64)==0 {0} else {1};
+                }
+                sys::sleep_ms(10);
+            }
+            1
+        },
+        "v12-namespace-quota" => v12_namespace_quota(),
+        "v12-namespace-quota-child" => {
+            let fd=sys::open("/quota-file",abi::O_WRONLY | abi::O_APPEND);
+            if fd<0 {1} else {
+                let n=sys::raw4(abi::SYS_WRITE,fd as u64,b"x".as_ptr() as u64,1,0);
+                if n == -abi::ENOSPC && sys::close(fd as u64)==0 {0} else {1}
+            }
+        },
         "v12-namespace-stdio" => {
             let mut buf=[0;6];
             if sys::read(0,&mut buf)==6 && &buf==b"inside" {0} else {1}
@@ -2350,9 +2373,91 @@ fn v12_root_crash() -> u8 {
     0
 }
 
+/// Ring3 host verifies shared-image guards, including a writer opened
+/// before admission. Two overlays have disjoint uppers and one lower.
+fn v12_root_overlay()->u8 {
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let exe="/bin/socker-prueba";
+    let host_fd=sys::open("/overlay-base/sub/data",abi::O_RDWR);
+    if host_fd<0 {return 1;}
+    let hold=sys::spawn_io_raiz(exe,&[exe,"v12-namespace-hold"],&[],stdio,"",
+        "/overlay-a\n/overlay-base");
+    if hold<0 {println!("V12_OVERLAY_HOLD_FAIL {hold}");return 1;}
+    let pwrite=||sys::raw4(abi::SYS_PWRITE,host_fd as u64,b"X".as_ptr() as u64,1,0);
+    if pwrite()!=-abi::EROFS || sys::open("/overlay-base/sub/data",abi::O_RDWR)!=-abi::EROFS {
+        return 1;
+    }
+    let second=sys::spawn_io_raiz("socker-prueba",&[exe,"v12-overlay-guest"],&["PATH=bin"],stdio,"",
+        "/overlay-b\n/overlay-base");
+    if second<0 || !matches!(sys::waitpid(second,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
+        println!("V12_OVERLAY_GUEST_FAIL {second}");return 1;
+    }
+    // The remaining namespace keeps the shared lower frozen.
+    if pwrite()!=-abi::EROFS {return 1;}
+    let release=sys::open("/overlay-a/release",abi::O_WRONLY|abi::O_CREAT|abi::O_EXCL);
+    if release<0 || sys::close(release as u64)<0 {return 1;}
+    if !matches!(sys::waitpid(hold,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    // Last release makes the prior host lease writable again.
+    if pwrite()!=1 || sys::close(host_fd as u64)<0 {return 1;}
+    let fd=sys::open("/overlay-b/moved/data",abi::O_RDONLY);
+    let mut buf=[0;5];
+    if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"upper"
+        || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_OVERLAY_HOST_OK");
+    0
+}
+
+fn v12_overlay_guest()->u8 {
+    let one=|nr,p:&str,arg|sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,arg,0);
+    let pair=|nr,a:&str,b:&str|sys::raw4(nr,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    for p in ["/outside","/../outside","/overlay-base/sub/data","/.soso-v12-whiteouts"] {
+        if sys::open(p,abi::O_RDONLY)>=0 {return 1;}
+    }
+    let mut buf=[0;5];
+    let fd=sys::open("/link",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"lower" || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open("/sub/data",abi::O_RDWR);
+    if fd<0 || sys::raw4(abi::SYS_PWRITE,fd as u64,b"upper".as_ptr() as u64,5,0)!=5
+        || sys::close(fd as u64)<0 {return 1;}
+    if one(abi::SYS_UNLINK,"/sub/hidden",0)!=0 || sys::open("/sub/hidden",abi::O_RDONLY)>=0
+        || one(abi::SYS_MKDIR,"/sub/newdir",0)!=0
+        || one(abi::SYS_CHMOD,"/sub/data",0o600)!=0
+        || pair(abi::SYS_LINK,"/sub/data","/sub/alias")!=0 {return 1;}
+    if one(abi::SYS_CHDIR,"/sub",0)!=0 || pair(abi::SYS_RENAME,"/sub","/moved")!=0 {
+        return 1;
+    }
+    // cwd must track the upper inode after the rename, not the old name.
+    let fd=sys::open("data",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"upper"
+        || sys::close(fd as u64)<0 {return 1;}
+    if sys::open("/sub/data",abi::O_RDONLY)>=0 || sys::open("/moved/hidden",abi::O_RDONLY)>=0 {return 1;}
+    let exe="/bin/socker-prueba";
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let pid=sys::spawn_io_raiz("socker-prueba",&[exe,"v12-namespace-path-leaf"],
+        &["PATH=../bin"],stdio,"","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    println!("V12_OVERLAY_GUEST_OK");
+    0
+}
+
 fn v12_root_namespace()->u8 {
     let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
     let path="/bin/socker-prueba";
+    if v12_namespace_overlap()!=0 {return 1;}
+    // Existing fixture has three executable files, two six-byte files
+    // (one external alias), and two symlinks whose targets occupy 7+10.
+    let mut baseline=29u64;
+    for name in ["/jail/bin/socker-prueba","/jail/bin/linux-rw","/jail/bin/linux-ro"] {
+        let mut st=abi::Stat::default();
+        if sys::stat(name,&mut st)<0 {return 1;}
+        baseline=match baseline.checked_add(st.size) {Some(n)=>n,None=>return 1};
+    }
+    let root=alloc::format!("/jail\ndisco={}",baseline+4);
+    let pid=sys::spawn_io_raiz(path,&[path,"v12-namespace-quota"],&[],stdio,"",&root);
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
+        println!("V12_NAMESPACE_QUOTA_FAIL pid={pid}");
+        return 1;
+    }
     for (root,mode) in [("/jail","v12-namespace-rw"),("ro:/jail","v12-namespace-ro")] {
         let pid=sys::spawn_io_raiz(path,&[path,mode],&[],stdio,"",root);
         if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
@@ -2370,6 +2475,11 @@ fn v12_root_namespace()->u8 {
         println!("V12_NAMESPACE_PATH_FAIL {pid}");
         return 1;
     }
+    let pid = sys::spawn_io_raiz("socker-prueba", &[path, "v12-namespace-path-leaf"],
+        &["PATH=bin"], stdio, "", "ro:/jail");
+    if pid < 0 || !matches!(sys::waitpid(pid,0), Ok(Some((_,abi::WAIT_EXIT,0)))) { return 1; }
+    if sys::spawn_io_raiz("socker-prueba", &[path, "v12-namespace-path-leaf"],
+        &["PATH=../jail/bin"], stdio, "", "ro:/jail") >= 0 { return 1; }
     println!("V12_NAMESPACE_PATH_OK");
     for (root, path) in [("/jail", "/bin/linux-rw"), ("ro:/jail", "/bin/linux-ro")] {
         let pid = sys::spawn_io_raiz(path, &[path], &[], stdio, "", root);
@@ -2385,6 +2495,70 @@ fn v12_root_namespace()->u8 {
     let fd=sys::open("/outside",abi::O_RDONLY);
     if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"secret" || sys::close(fd as u64)<0 {return 1;}
     println!("V12_NAMESPACE_HOST_OK");
+    0
+}
+
+fn v12_namespace_overlap()->u8 {
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let spawn=|root:&str,exe:&str,mode:&str|sys::spawn_io_raiz(exe,&[exe,mode],&[],stdio,"",root);
+    let leaf="/socker-prueba";
+    let main="/bin/socker-prueba";
+    let rename=|a:&str,b:&str|sys::raw4(abi::SYS_RENAME,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    let remove=|a:&str|sys::raw4(abi::SYS_UNLINK,a.as_ptr() as u64,a.len() as u64,0,0);
+    let release=|pid:i64,path:&str| {
+        let fd=sys::open(path,abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+        if fd<0 || sys::close(fd as u64)<0 {return false;}
+        let ok=matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))));
+        ok && remove(path)==0
+    };
+    let pid=spawn("/jail/bin",leaf,"v12-namespace-hold");
+    if pid<0 {return 1;}
+    if spawn("ro:/jail/bin",leaf,"v12-namespace-path-leaf")!=-abi::EBUSY
+        || spawn("/jail-bin-alias",leaf,"v12-namespace-path-leaf")!=-abi::EBUSY
+        || spawn("/jail",main,"v12-namespace-path-leaf")!=-abi::EBUSY
+        || rename("/jail","/jail-renamed")!=-abi::EBUSY
+        || rename("/jail/bin","/jail/bin-renamed")!=-abi::EBUSY
+        || remove("/jail/bin")!=-abi::EBUSY {return 1;}
+    // Disjoint roots remain usable while this root is live.
+    let other=spawn("/other",leaf,"v12-namespace-path-leaf");
+    if other<0 || !matches!(sys::waitpid(other,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    if !release(pid,"/jail/bin/release") {return 1;}
+    // The opposite ancestry direction is rejected too.
+    let pid=spawn("/jail",main,"v12-namespace-hold");
+    if pid<0 || spawn("/jail/bin",leaf,"v12-namespace-path-leaf")!=-abi::EBUSY {return 1;}
+    if !release(pid,"/jail/release") {return 1;}
+    // Once the last process exits, neither its root nor its ancestors
+    // are pinned; the same namespace can be admitted again.
+    if rename("/jail","/jail-renamed")!=0 || rename("/jail-renamed","/jail")!=0 {return 1;}
+    let pid=spawn("/jail/bin",leaf,"v12-namespace-path-leaf");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    println!("V12_NAMESPACE_OVERLAP_OK");
+    0
+}
+
+fn v12_namespace_quota()->u8 {
+    let path="/quota-file";
+    let fd=sys::open(path,abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL);
+    if fd<0 {return 1;}
+    let write=|fd:i64,data:&[u8]|sys::raw4(abi::SYS_WRITE,fd as u64,data.as_ptr() as u64,data.len() as u64,0);
+    if write(fd,b"abcd")!=4 || write(fd,b"x")!=-abi::ENOSPC || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open(path,abi::O_RDWR);
+    if fd<0 {return 1;}
+    let pwrite=|offset|sys::raw4(abi::SYS_PWRITE,fd as u64,b"X".as_ptr() as u64,1,offset);
+    if pwrite(4)!=-abi::ENOSPC || pwrite(0)!=1
+        || sys::raw4(abi::SYS_FTRUNCATE,fd as u64,5,0,0)!=-abi::ENOSPC {return 1;}
+    // A descendant must inherit the same root quota, not reset its budget.
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let exe="/bin/socker-prueba";
+    let pid=sys::spawn_io_raiz(exe,&[exe,"v12-namespace-quota-child"],&[],stdio,"","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    if sys::raw4(abi::SYS_FTRUNCATE,fd as u64,3,0,0)!=0 || pwrite(3)!=1
+        || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open(path,abi::O_RDONLY);
+    let mut buf=[0;4];
+    if fd<0 || sys::read(fd as u64,&mut buf)!=4 || &buf!=b"XbcX" || sys::close(fd as u64)<0 {return 1;}
+    if sys::raw4(abi::SYS_UNLINK,path.as_ptr() as u64,path.len() as u64,0,0)!=0 {return 1;}
+    println!("V12_NAMESPACE_QUOTA_OK");
     0
 }
 
@@ -2408,6 +2582,12 @@ fn v12_namespace_guest(ro:bool)->u8 {
             || pair(abi::SYS_RENAME,"/inside","/no")!=-abi::EROFS
             || pair(abi::SYS_LINK,"/inside","/no")!=-abi::EROFS
             || pair(abi::SYS_SYMLINK,"/inside","/no")!=-abi::EROFS {return 1;}
+        if one(abi::SYS_CHDIR,"/bin",0)!=0 {return 1;}
+        let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+        for env in ["PATH=", "PATH=.", "PATH=../bin"] {
+            let pid=sys::spawn_io_raiz("socker-prueba",&["socker-prueba","v12-namespace-path-leaf"],&[env],stdio,"","");
+            if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+        }
         println!("V12_NAMESPACE_RO_OK");
         return 0;
     }
@@ -2422,6 +2602,11 @@ fn v12_namespace_guest(ro:bool)->u8 {
         [fd as u64,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG],".","");
     if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))))
         || sys::read(fd as u64,&mut buf)!=0 || sys::close(fd as u64)<0 {return 1;}
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    if pair(abi::SYS_RENAME,"/child","/moved")!=0 {return 1;}
+    let pid=sys::spawn_io_raiz("socker-prueba",&["socker-prueba","v12-namespace-path-leaf"],&["PATH=../bin"],stdio,"","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))))
+        || pair(abi::SYS_RENAME,"/moved","/child")!=0 {return 1;}
     println!("V12_NAMESPACE_RW_OK");
     0
 }

@@ -87,6 +87,16 @@ pub fn run(filtro: Option<&str>) {
         }
     }
 
+    if quiere("suelo") {
+        let base = dir.join("live-suelo.img");
+        crate::copy_sparse(&live_base, &base);
+        let ver = crate::version::read_version(&root);
+        match fase_suelo(&ovmf_code, &vars, &base, &dir.join("suelo.log"), &key, &ver) {
+            Ok(()) => marca("suelo OTA: versiones inferiores o ambiguas rechazadas antes de preparar", true),
+            Err(e) => { marca(&format!("suelo OTA — {e}"), false); fallos += 1; }
+        }
+    }
+
     if quiere("vuelta") {
         let base_vuelta = dir.join("live-vuelta.img");
         crate::copy_sparse(&live_base, &base_vuelta);
@@ -323,6 +333,11 @@ fn preparar_release_prueba(root: &Path) {
         files,
     };
     std::fs::write(rel_dir.join("manifest.txt"), manifest.format()).expect("manifest");
+    // Valid manifest with a strictly numeric version below any real release.
+    let mut antigua = manifest.clone();
+    antigua.version_raw = "0.0.0".into();
+    antigua.version = parse_semver("0.0.0").unwrap();
+    std::fs::write(rel_dir.join("manifest-antiguo.txt"), antigua.format()).expect("manifest antiguo");
     // La lectura local antigua cortaba a 256 KiB incluso cuando el fichero
     // seguía. Dejar la cabecera detrás de ese límite reproduce el defecto.
     // Basta un fichero: esta fase prueba la lectura del manifiesto, no el
@@ -1045,6 +1060,50 @@ fn fase_comprobar_version(
 /// U5d: vuelta atrás manual. Sobre una copia limpia: armar, aplicar y luego
 /// `revertir`, y comprobar que el arranque siguiente deja la versión anterior
 /// **y** el fichero que la actualización había cambiado.
+// Frontier prerequisite on a disposable v11 GPT image. It deliberately
+// synthesizes a floor fixture; this is not certification of a real release.
+fn fase_suelo(
+    code: &Path, vars: &Path, live: &Path, serial: &Path, key: &Path, running: &str,
+) -> Result<(), String> {
+    use soso_update_core::txn::bootrec::{BootRecord, Decision, BOOTREC_SIZE};
+    use soso_update_core::txn::TxnId;
+    if !soso_update_core::semver::meets_floor(running, running) || running == "0.0.0" {
+        return Err("test floor needs a nonzero numeric base release".into());
+    }
+    let mut rec = BootRecord::nuevo(Decision::Idle, TxnId::from_manifest(b"test floor"), running, running, 1);
+    rec.elevar_suelo(running).map_err(|e| format!("test floor: {e:?}"))?;
+    let payload = rec.format().map_err(|e| format!("test record: {e:?}"))?;
+    let mut raw = vec![0u8; BOOTREC_SIZE];
+    let offset = rec.ranura() * payload.len();
+    raw[offset..offset+payload.len()].copy_from_slice(&payload);
+    let p1 = esp_p1(live);
+    esp_write_root(live, p1, b"SOSOTXN ", b"BIN", &raw)?;
+    let _ = std::fs::remove_file(serial);
+    {
+        let qemu = lanzar_live(code, vars, live, serial)?;
+        let _guard = Matar(qemu.child);
+        esperar_en_fichero(serial, "sosh —", Duration::from_secs(300))?;
+        let salida = ssh_guion_hasta(
+            key, SSH_PORT,
+            "cp /etc/actualiza-marca.txt /tmp/marca-suelo\n\
+             soso-update aplicar --detalle --local /var/actualiza-prueba --forzar\n\
+             cp /var/actualiza-prueba/manifest-antiguo.txt /var/actualiza-prueba/manifest.txt\n\
+             soso-update aplicar --detalle --local /var/actualiza-prueba --forzar\n\
+             diff /tmp/marca-suelo /etc/actualiza-marca.txt && echo marca-suelo-intacta\n\
+             echo fin-suelo\nhalt\n",
+            Duration::from_secs(180), "fin-suelo",
+        )?;
+        if salida.matches("soso-update: actualización incompatible con el suelo de versión").count() != 2
+            || salida.contains("punto: vuelta atrás") || salida.contains("soso-update: listo")
+            || !salida.lines().any(|l| l.trim() == "marca-suelo-intacta") {
+            return Err(format!("floor did not reject before staging: {salida:?}"));
+        }
+    }
+    let after = crate::fat32_write::read_root_file(live, p1, b"SOSOTXN BIN")?;
+    if after != raw { return Err("rejected OTA changed the durable decision record".into()); }
+    Ok(())
+}
+
 fn fase_vuelta_atras(
     code: &Path,
     vars: &Path,

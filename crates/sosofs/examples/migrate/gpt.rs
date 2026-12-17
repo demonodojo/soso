@@ -12,34 +12,11 @@ fn read_table<R: Read + Seek>(disk: &mut R, sectors: u64, lba: u64)
     -> Result<(Header, Vec<u8>)> {
     let mut sec = [0u8; SECTOR];
     read_at(disk, lba.checked_mul(SECTOR as u64).ok_or("GPT offset overflow")?, &mut sec)?;
-    let hdr = Header::parse(&sec).map_err(|e| e.to_string())?;
-    let crc = u32::from_le_bytes(sec[16..20].try_into().unwrap());
-    sec[16..20].fill(0);
-    if gpt::crc32_ieee(&sec[..hdr.header_size as usize]) != crc {
-        return Err("GPT header CRC mismatch".into());
-    }
-    // Bound allocations before calling entries_bytes(), even for a
-    // deliberately corrupted entry size. No table may touch usable LBAs.
-    if hdr.revision != 0x0001_0000 || hdr.entry_size > 4096
-        || hdr.my_lba != lba || hdr.disk_guid.is_zero()
-        || hdr.first_usable < 2 || hdr.first_usable > hdr.last_usable
-        || hdr.last_usable >= sectors - 1 {
-        return Err("unsupported or inconsistent GPT geometry".into());
-    }
-    let end = hdr.entries_lba.checked_add(hdr.entries_sectors())
-        .ok_or("GPT table overflow")?;
-    let valid = if lba == 1 {
-        hdr.alternate_lba == sectors - 1 && hdr.entries_lba >= 2 && end <= hdr.first_usable
-    } else {
-        hdr.alternate_lba == 1 && hdr.entries_lba > hdr.last_usable && end <= lba
-    };
-    if !valid { return Err("GPT table overlaps usable space or header".into()); }
+    let hdr = gpt::validate_header(&sec, sectors, lba).map_err(|e| e.to_string())?;
     let mut entries = vec![0u8; hdr.entries_bytes()];
     read_at(disk, hdr.entries_lba.checked_mul(SECTOR as u64).ok_or("GPT table offset overflow")?,
         &mut entries)?;
-    if gpt::crc32_ieee(&entries) != u32::from_le_bytes(sec[88..92].try_into().unwrap()) {
-        return Err("GPT entries CRC mismatch".into());
-    }
+    gpt::validate_entries(&sec, &hdr, &entries).map_err(|e| e.to_string())?;
     Ok((hdr, entries))
 }
 
@@ -67,26 +44,8 @@ fn bounds_typed<R: Read + Seek>(disk: &mut R, bytes: u64, number: usize,
     let sectors = bytes / SECTOR as u64;
     let (a, entries) = read_table(disk, sectors, 1)?;
     let (b, backup) = read_table(disk, sectors, sectors - 1)?;
-    if a.disk_guid != b.disk_guid || a.first_usable != b.first_usable
-        || a.last_usable != b.last_usable || a.num_entries != b.num_entries
-        || a.entry_size != b.entry_size || a.header_size != b.header_size
-        || entries != backup {
-        return Err("primary and backup GPT disagree".into());
-    }
+    gpt::validate_mirror(&a, &entries, &b, &backup).map_err(|e| e.to_string())?;
     if number > a.num_entries as usize { return Err("partition number out of range".into()); }
-    let mut ranges: Vec<(u64, u64, Guid)> = Vec::new();
-    for index in 0..a.num_entries as usize {
-        let e = gpt::entry(&entries, &a, index).ok_or("missing GPT entry")?;
-        if !gpt::entry_used(e) { continue; }
-        let first = gpt::entry_first_lba(e);
-        let last = gpt::entry_last_lba(e);
-        let id = gpt::entry_unique(e);
-        if first < a.first_usable || first > last || last > a.last_usable || id.is_zero()
-            || ranges.iter().any(|&(f, l, other)| first <= l && f <= last || other == id) {
-            return Err("invalid, overlapping or duplicate GPT partition".into());
-        }
-        ranges.push((first, last, id));
-    }
     let e = gpt::entry(&entries, &a, number - 1).ok_or("missing GPT entry")?;
     if !gpt::entry_used(e) || gpt::entry_type(e) != kind {
         return Err("selected partition has the wrong GPT type".into());

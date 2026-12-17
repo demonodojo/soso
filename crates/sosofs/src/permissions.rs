@@ -77,9 +77,54 @@ type Result<T> = core::result::Result<T, AuthorizationError>;
 /// Opaque mount-local root capability. Only trusted setup code may obtain
 /// one; never deserialize a root inode from a userspace argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NamespaceRoot { ino: u64, read_only: bool }
+pub struct NamespaceRoot { ino: u64, read_only: bool, quota_bytes: u64 }
 impl NamespaceRoot {
     pub fn read_only(self) -> bool { self.read_only }
+    /// Trusted mount configuration only. Zero means unlimited. The token
+    /// stays kernel-owned and is carried into inherited descriptor leases.
+    pub(crate) fn with_quota(mut self, bytes: u64) -> Self {
+        self.quota_bytes = bytes;
+        self
+    }
+}
+
+/// A root reservation has a role distinct from the descriptor RO bit.
+/// Ordinary namespaces (including RO namespaces) remain exclusive.
+/// Only explicitly admitted immutable image lowers may share exactly
+/// the same root inode. Ancestors/descendants always conflict.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RootReservation {root:NamespaceRoot, shared_lower:bool}
+impl RootReservation {
+    pub fn exclusive(root:NamespaceRoot)->Self {Self{root,shared_lower:false}}
+    pub fn shared_lower(root:NamespaceRoot)->Result<Self> {
+        if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
+        Ok(Self{root,shared_lower:true})
+    }
+    pub fn root(self)->NamespaceRoot {self.root}
+    pub fn is_shared_lower(self)->bool {self.shared_lower}
+}
+
+/// Prepared overlay topology, owned by trusted admission code. Does not
+/// itself reserve the roots or authorize future writes to image layers.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OverlayRoots {
+    upper:NamespaceRoot,
+    lowers:Vec<NamespaceRoot>,
+    canonical_upper:String,
+    canonical_lowers:Vec<String>,
+}
+impl OverlayRoots {
+    pub fn upper(&self)->NamespaceRoot {self.upper}
+    pub fn lowers(&self)->&[NamespaceRoot] {&self.lowers}
+    pub fn canonical_upper(&self)->&str {&self.canonical_upper}
+    pub fn canonical_lowers(&self)->&[String] {&self.canonical_lowers}
+    pub fn reservations(&self)->Result<Vec<RootReservation>> {
+        let mut out=Vec::new();
+        out.try_reserve_exact(self.lowers.len()+1).map_err(|_|FsError::NoSpace)?;
+        out.push(RootReservation::exclusive(self.upper));
+        for &lower in &self.lowers {out.push(RootReservation::shared_lower(lower)?);}
+        Ok(out)
+    }
 }
 
 /// Verify that every namespace-visible reference to an inode stays under
@@ -130,27 +175,1139 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     Ok(())
 }
 
+/// Walk actual directory ancestry to the volume root, independently of
+/// caller DAC and path spelling. A malformed or incompletely scanned tree
+/// is an error, never proof that two roots are disjoint.
+fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
+    budget: &mut usize) -> Result<Vec<u64>> {
+    use crate::layout::{Key, KIND_DIRENT, DirentItem};
+    use zerocopy::FromBytes;
+    let mut chain = Vec::new();
+    loop {
+        if chain.len() >= 256 || chain.contains(&ino)
+            || fs.stat_inode(ino)?.file_type != FT_DIR {
+            return Err(FsError::Corrupt.into());
+        }
+        chain.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+        chain.push(ino);
+        if ino == ROOT_INODE { return Ok(chain); }
+        let mut parent = None;
+        let mut error = None;
+        fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
+            if *budget == 0 { error = Some(FsError::NoSpace); return true; }
+            *budget -= 1;
+            if key.kind != KIND_DIRENT { return false; }
+            let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else {
+                error = Some(FsError::Corrupt);
+                return true;
+            };
+            if entry.child.get() == ino {
+                if parent.replace(key.inode).is_some() {
+                    error = Some(FsError::Corrupt);
+                    return true;
+                }
+            }
+            false
+        })?;
+        if let Some(e) = error { return Err(e.into()); }
+        ino = parent.ok_or(FsError::Corrupt)?;
+    }
+}
+
+/// Equal roots and ancestor/descendant roots conflict, regardless of
+/// their RO flag, quota or spelling. Disjoint sibling trees are allowed.
+pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot,
+    b: NamespaceRoot) -> Result<bool> {
+    let mut budget = 1usize << 20;
+    let aa = directory_ancestors(fs, a.ino, &mut budget)?;
+    if aa.contains(&b.ino) { return Ok(true); }
+    let bb = directory_ancestors(fs, b.ino, &mut budget)?;
+    Ok(bb.contains(&a.ino))
+}
+
+/// This decision must be made under the same lock as publication of
+/// live process reservations. Equal shared lowers are the only exception
+/// to the preexisting overlap prohibition.
+pub(crate) fn reservation_conflicts<D:BlockDevice>(fs:&mut Sosofs<D>,
+    candidate:RootReservation, live:RootReservation)->Result<bool> {
+    let overlaps=roots_overlap(fs,candidate.root,live.root)?;
+    if !overlaps {return Ok(false);}
+    Ok(!(candidate.shared_lower && live.shared_lower && candidate.root==live.root))
+}
+
+pub(crate) fn prepare_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
+    upper:&str, lowers:&[&str], quota:u64)->Result<OverlayRoots> {
+    if lowers.is_empty() || lowers.len()>OVERLAY_MAX_LOWERS {return Err(AuthorizationError::InvalidPath);}
+    let (root,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,upper,false)?;
+    let upper=root.with_quota(quota);
+    let mut lower_roots=Vec::new();
+    let mut canonical_lowers=Vec::new();
+    lower_roots.try_reserve_exact(lowers.len()).map_err(|_|FsError::NoSpace)?;
+    canonical_lowers.try_reserve_exact(lowers.len()).map_err(|_|FsError::NoSpace)?;
+    roots_overlap(fs,upper,upper)?;
+    for path in lowers {
+        let (root,canonical)=AuthorizedV12::namespace_root(fs,setup,path,true)?;
+        if roots_overlap(fs,upper,root)? {return Err(AuthorizationError::Denied);}
+        for &prior in &lower_roots {
+            if roots_overlap(fs,prior,root)? {return Err(AuthorizationError::Denied);}
+        }
+        lower_roots.push(root);
+        canonical_lowers.push(canonical);
+    }
+    Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers})
+}
+
+pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
+    prepared:&OverlayRoots, live:&[RootReservation])->Result<bool> {
+    // All paths must still denote exactly the previously admitted root.
+    // Revalidate aliases/canonical spelling and pairwise disjointness.
+    let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
+    let current=prepare_overlay_roots(fs,setup,&prepared.canonical_upper,&lower_names,
+        prepared.upper.quota_bytes)?;
+    if current.upper!=prepared.upper || current.lowers!=prepared.lowers
+        || current.canonical_upper!=prepared.canonical_upper
+        || current.canonical_lowers!=prepared.canonical_lowers {
+        return Err(AuthorizationError::Denied);
+    }
+    for candidate in current.reservations()? {
+        for &existing in live {
+            if reservation_conflicts(fs,candidate,existing)? {return Ok(false);}
+        }
+    }
+    Ok(true)
+}
+
+/// Install the complete set of currently live immutable lowers. The
+/// trusted kernel supplies it under PROCS -> VOLUME, including all
+/// descendants and lease holders. Build a replacement before changing
+/// the existing guard, so failed admission never unpins live layers.
+/// An external hardlink to a frozen inode is frozen as well.
+pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
+    reservations:&[RootReservation])->Result<()> {
+    use crate::layout::{Key,KIND_DIRENT,DirentItem,ITEM_PAYLOAD};
+    use zerocopy::FromBytes;
+    if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
+    let mut roots=Vec::new();
+    let mut frozen=Vec::new();
+    let mut ancestors=Vec::new();
+    let mut seen=alloc::collections::BTreeSet::new();
+    let mut budget=1usize<<16;
+    let mut ancestry_budget=1usize<<20;
+    for reservation in reservations {
+        let root=reservation.root;
+        // Pin exclusive upper roots as well, but do not freeze their
+        // contents. All live reservations protect directory topology.
+        let chain=directory_ancestors(fs,root.ino,&mut ancestry_budget)?;
+        ancestors.try_reserve(chain.len()).map_err(|_|FsError::NoSpace)?;
+        ancestors.extend(chain);
+        if !reservation.shared_lower {continue;}
+        if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
+        if roots.contains(&root.ino) {continue;}
+        if roots.len()>=256 {return Err(FsError::NoSpace.into());}
+        roots.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        roots.push(root.ino);
+        let mut pending=alloc::vec![root.ino];
+        while let Some(ino)=pending.pop() {
+            if !seen.insert(ino) {continue;}
+            if budget==0 {return Err(FsError::NoSpace.into());}
+            budget-=1;
+            frozen.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+            frozen.push(ino);
+            let st=fs.stat_inode(ino)?;
+            fs.inode_permissions(ino)?;
+            match st.file_type {
+                FT_FILE|FT_SYMLINK=>{},
+                FT_DIR=>{
+                    let (min,end)=Key::range(ino,KIND_DIRENT);
+                    let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
+                    let mut failed=false;
+                    fs.find_first(min,end,&mut |payload|{
+                        if budget==0 || rows.try_reserve(1).is_err(){failed=true;return true;}
+                        budget-=1;
+                        rows.push(*payload);
+                        false
+                    })?;
+                    if failed {return Err(FsError::NoSpace.into());}
+                    pending.try_reserve(rows.len()).map_err(|_|FsError::NoSpace)?;
+                    for row in rows {
+                        let (entry,_)=DirentItem::read_from_prefix(&row).map_err(|_|FsError::Corrupt)?;
+                        if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {
+                            return Err(FsError::Corrupt.into());
+                        }
+                        let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+                        AuthorizedV12::<D>::component(name)?;
+                        if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
+                        pending.push(entry.child.get());
+                    }
+                },
+                _=>return Err(FsError::Corrupt.into()),
+            }
+        }
+    }
+    frozen.sort_unstable();
+    ancestors.sort_unstable();
+    ancestors.dedup();
+    fs.frozen_image_inodes=frozen;
+    fs.pinned_image_ancestors=ancestors;
+    Ok(())
+}
+
+const OVERLAY_MAX_LOWERS: usize = 8;
+const OVERLAY_MAX_NAMES: usize = 4096;
+const OVERLAY_WHITEOUT_DIR: &str = ".socker-ocultos";
+/// Reserved in all authorized v12 paths, including symlink expansion.
+/// Kept distinct from the legacy user-visible whiteout convention.
+pub(crate) const V12_WHITEOUT_DIR: &str = ".soso-v12-whiteouts";
+pub(crate) const WHITEOUT_PERMS: InodePermissions = InodePermissions {uid:0,gid:0,mode:0};
+
+fn whiteout_directory<D: BlockDevice>(fs: &mut Sosofs<D>, scope: NamespaceRoot,
+    dir: u64, upper: bool) -> Result<Option<u64>> {
+    match fs.lookup(dir,OVERLAY_WHITEOUT_DIR) {
+        Ok(_) => return Err(AuthorizationError::Denied),
+        Err(FsError::NotFound) => {},
+        Err(e) => return Err(e.into()),
+    }
+    let ino = match fs.lookup(dir,V12_WHITEOUT_DIR) {
+        Ok(ino) => ino,
+        Err(FsError::NotFound) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !upper {return Err(AuthorizationError::Denied);}
+    check_scope_inode(fs,scope.ino,ino)?;
+    if fs.stat_inode(ino)?.file_type != FT_DIR || fs.inode_permissions(ino)? != WHITEOUT_PERMS {
+        return Err(FsError::Corrupt.into());
+    }
+    Ok(Some(ino))
+}
+
+fn whiteout_present<D: BlockDevice>(fs:&mut Sosofs<D>, scope:NamespaceRoot,
+    marker_dir:Option<u64>, name:&str) -> Result<bool> {
+    let Some(dir)=marker_dir else {return Ok(false);};
+    let ino=match fs.lookup(dir,name) {
+        Ok(ino)=>ino,
+        Err(FsError::NotFound)=>return Ok(false),
+        Err(e)=>return Err(e.into()),
+    };
+    check_scope_inode(fs,scope.ino,ino)?;
+    let st=fs.stat_inode(ino)?;
+    if st.file_type!=FT_FILE || st.size.get()!=0 || st.nlink()!=1
+        || fs.inode_permissions(ino)?!=WHITEOUT_PERMS {return Err(FsError::Corrupt.into());}
+    Ok(true)
+}
+
+/// Bounded, component-by-component layer lookup foundation. The upper
+/// wins; lowers are supplied bottom-to-top. A non-directory shadows
+/// all lower directories of the same name. Errors other than a missing
+/// dirent never fall through. Protected upper markers hide lower entries
+/// and make a recreated upper directory opaque. Legacy whiteouts and
+/// intermediate symlinks still fail closed.
+fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str)
+    -> Result<Vec<(NamespaceRoot, u64, u8)>> {
+    if upper.read_only || lowers.is_empty() || lowers.len() > OVERLAY_MAX_LOWERS
+        || !path.starts_with('/') || path.len() > 4096 {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let mut active = Vec::new();
+    active.try_reserve_exact(lowers.len()+1).map_err(|_| FsError::NoSpace)?;
+    for scope in core::iter::once(upper).chain(lowers.iter().rev().copied()) {
+        if scope != upper && !scope.read_only { return Err(AuthorizationError::Denied); }
+        let mut budget = 1usize << 20;
+        directory_ancestors(fs, scope.ino, &mut budget)?;
+        for &(other, _, _) in &active {
+            if roots_overlap(fs, scope, other)? { return Err(AuthorizationError::Denied); }
+        }
+        active.push((scope, scope.ino, FT_DIR));
+    }
+    if path == "/" { return Ok(active); }
+    let mut parts = path[1..].split('/').peekable();
+    while let Some(name) = parts.next() {
+        AuthorizedV12::<D>::component(name)?;
+        if name == OVERLAY_WHITEOUT_DIR { return Err(AuthorizationError::Denied); }
+        let mut next = Vec::new();
+        next.try_reserve_exact(active.len()).map_err(|_| FsError::NoSpace)?;
+        for (scope, dir, kind) in active {
+            if kind != FT_DIR { return Err(FsError::NotADir.into()); }
+            check_scope_inode(fs, scope.ino, dir)?;
+            if !permits(id, fs.inode_permissions(dir)?, Access::SEARCH) {
+                return Err(AuthorizationError::Denied);
+            }
+            let marker_dir=whiteout_directory(fs,scope,dir,scope==upper)?;
+            let hidden=whiteout_present(fs,scope,marker_dir,name)?;
+            let ino = match fs.lookup(dir, name) {
+                Ok(ino) => ino,
+                Err(FsError::NotFound) if hidden => break,
+                Err(FsError::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let kind = fs.stat_inode(ino)?.file_type;
+            if !matches!(kind, FT_DIR | FT_FILE | FT_SYMLINK) { return Err(FsError::Corrupt.into()); }
+            if !next.is_empty() && kind != FT_DIR { break; }
+            check_scope_inode(fs, scope.ino, ino)?;
+            fs.inode_permissions(ino)?;
+            next.push((scope, ino, kind));
+            if kind != FT_DIR || hidden { break; }
+        }
+        if next.is_empty() { return Err(FsError::NotFound.into()); }
+        if parts.peek().is_some() && next[0].2 != FT_DIR {
+            return Err(FsError::NotADir.into());
+        }
+        active = next;
+    }
+    Ok(active)
+}
+
+/// Resolve symbolic links in the merged virtual namespace, never in the
+/// physical layer that supplied the link. Retain the canonical virtual
+/// name so a later layer operation cannot accidentally follow a different
+/// target. A missing final component is allowed only for create/rename.
+pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, follow_final:bool,
+    allow_missing:bool) -> Result<String> {
+    use alloc::collections::VecDeque;
+    if !path.starts_with('/') || path.len()>4096 || path.as_bytes().contains(&0) {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let mut pending:VecDeque<String>=path.split('/').filter(|s|!s.is_empty()).map(String::from).collect();
+    if path.len()>1 && path.ends_with('/') {pending.push_back(String::from("."));}
+    let mut names:Vec<String>=Vec::new();
+    let mut steps=0usize;
+    let mut links=0usize;
+    // Validate roots even for the virtual root and an empty pending list.
+    overlay_resolve(fs,id,upper,lowers,"/")?;
+    while let Some(name)=pending.pop_front() {
+        steps+=1;
+        if steps>256 || names.len()>64 {return Err(AuthorizationError::InvalidPath);}
+        let parent=alloc::format!("/{}",names.join("/"));
+        let parents=overlay_resolve(fs,id,upper,lowers,&parent)?;
+        for (_,ino,kind) in parents {
+            if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+            if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH) {
+                return Err(AuthorizationError::Denied);
+            }
+        }
+        if name=="." {continue;}
+        if name==".." {
+            if names.pop().is_none() {return Err(AuthorizationError::InvalidPath);}
+            continue;
+        }
+        AuthorizedV12::<D>::component(&name)?;
+        if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
+        let candidate=if parent=="/" {alloc::format!("/{name}")}else{alloc::format!("{parent}/{name}")};
+        if candidate.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+        let rows=match overlay_resolve(fs,id,upper,lowers,&candidate) {
+            Ok(rows)=>rows,
+            Err(AuthorizationError::Filesystem(FsError::NotFound)) if allow_missing && pending.is_empty()=>{
+                return Ok(candidate);
+            },
+            Err(e)=>return Err(e),
+        };
+        let (_,ino,kind)=rows[0];
+        if kind==FT_SYMLINK && (follow_final || !pending.is_empty()) {
+            links+=1;
+            if links>40 {return Err(FsError::SymlinkLoop.into());}
+            let target=fs.readlink(ino)?;
+            if target.is_empty() || target.len()>4096 || target.as_bytes().contains(&0) {
+                return Err(AuthorizationError::InvalidPath);
+            }
+            if target.starts_with('/') {names.clear();}
+            if target.ends_with('/') {pending.push_front(String::from("."));}
+            for part in target.split('/').rev().filter(|s|!s.is_empty()) {
+                pending.push_front(String::from(part));
+            }
+            if pending.len()>256 || pending.iter().map(|p|p.len()+1).sum::<usize>()>4096 {
+                return Err(AuthorizationError::InvalidPath);
+            }
+        } else {
+            if !pending.is_empty() && kind!=FT_DIR {return Err(FsError::NotADir.into());}
+            names.push(name);
+        }
+    }
+    let canonical=alloc::format!("/{}",names.join("/"));
+    if canonical.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+    Ok(canonical)
+}
+
+/// Resolve and authorize the visible regular inode without re-resolving
+/// its name in an individual physical layer. The caller must retain the
+/// volume borrow. Only the descriptor registry/ELF snapshot use this.
+fn overlay_file_target<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,follow_final:bool,access:Access)
+    -> Result<(NamespaceRoot,u64)> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,follow_final,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,kind)=rows[0];
+    if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
+    if kind!=FT_FILE {return Err(FsError::NotAFile.into());}
+    check_scope_inode(fs,scope.ino,ino)?;
+    if !permits(id,fs.inode_permissions(ino)?,access) {return Err(AuthorizationError::Denied);}
+    Ok((scope,ino))
+}
+
+pub(crate) fn overlay_load_executable<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str)->Result<Vec<u8>> {
+    let (_,ino)=overlay_file_target(fs,id,topology,path,true,Access::READ.union(Access::EXECUTE))?;
+    let size=usize::try_from(fs.stat_inode(ino)?.size.get()).map_err(|_|AuthorizationError::InvalidPath)?;
+    if size==0 || size>16*1024*1024 {return Err(AuthorizationError::InvalidPath);}
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
+    bytes.resize(size,0);
+    fs.read_file_range(ino,0,size,&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Metadata/access helpers for kernel routing. Keep all resolution in
+/// the virtual namespace, and preserve the ordinary v12 DAC contract.
+pub(crate) fn overlay_path_metadata<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,follow:bool)
+    ->Result<(u64,crate::layout::InodeItem,InodePermissions)> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,follow,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,_)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    let perms=fs.inode_permissions(ino)?;
+    if !permits(id,perms,Access::READ){return Err(AuthorizationError::Denied);}
+    Ok((ino,fs.stat_inode(ino)?,perms))
+}
+pub(crate) fn overlay_check_access<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,mode:u8)->Result<()> {
+    if mode&!7!=0 {return Err(AuthorizationError::InvalidPath);}
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,true,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,_)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    if !permits(id,fs.inode_permissions(ino)?,Access(mode)){return Err(AuthorizationError::Denied);}
+    Ok(())
+}
+pub(crate) fn overlay_readlink<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str)->Result<String> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,false,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,kind)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    if kind!=FT_SYMLINK {return Err(AuthorizationError::InvalidPath);}
+    Ok(fs.readlink(ino)?)
+}
+pub(crate) fn overlay_directory_identity<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str)->Result<(u64,String)> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,true,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    for &(_,ino,kind) in &rows {
+        if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+        if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH){return Err(AuthorizationError::Denied);}
+    }
+    Ok((rows[0].1,path))
+}
+pub(crate) fn overlay_directory_path_for_inode<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,ino:u64,hint:&str)->Result<String> {
+    let mut budget=1usize<<20;
+    let ancestors=directory_ancestors(fs,ino,&mut budget)?;
+    let mut matching=core::iter::once(topology.upper()).chain(topology.lowers().iter().copied())
+        .filter(|root|ancestors.contains(&root.ino));
+    let scope=matching.next().ok_or(AuthorizationError::Denied)?;
+    if matching.next().is_some(){return Err(FsError::Corrupt.into());}
+    let path=AuthorizedV12::scoped(fs,id,0o077,scope)?.directory_path_for_inode(ino,hint)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    if !rows.contains(&(scope,ino,FT_DIR)){return Err(AuthorizationError::Denied);}
+    for (_,dir,kind) in rows {
+        if kind!=FT_DIR || !permits(id,fs.inode_permissions(dir)?,Access::SEARCH) {
+            return Err(AuthorizationError::Denied);
+        }
+    }
+    Ok(path)
+}
+
+/// Return the winning scope and inode type, not a raw inode authority.
+/// Final symlinks are returned as links, never followed by this resolver.
+pub(crate) fn overlay_entry<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<(NamespaceRoot,u8)> {
+    let path=overlay_canonical(fs,id,upper,lowers,path,false,false)?;
+    let rows = overlay_resolve(fs,id,upper,lowers,&path)?;
+    let (scope,ino,kind) = rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    if kind != FT_SYMLINK && !permits(id,fs.inode_permissions(ino)?,Access::READ) {
+        return Err(AuthorizationError::Denied);
+    }
+    Ok((scope,kind))
+}
+
+/// Merge names from the resolved directory candidates, bounded before
+/// allocation. This is a snapshot for a future overlay directory lease,
+/// not a Linux getdents cookie or an untrusted inode handle.
+pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<Vec<(String,u8)>> {
+    use crate::layout::{Key,KIND_DIRENT,DirentItem,ITEM_PAYLOAD};
+    use zerocopy::FromBytes;
+    let path=overlay_canonical(fs,id,upper,lowers,path,true,false)?;
+    let active=overlay_resolve(fs,id,upper,lowers,&path)?;
+    let mut names=alloc::collections::BTreeMap::new();
+    let mut hidden=alloc::collections::BTreeSet::new();
+    let mut budget=OVERLAY_MAX_NAMES;
+    for (scope,dir,kind) in active {
+        if kind != FT_DIR {return Err(FsError::NotADir.into());}
+        check_scope_inode(fs,scope.ino,dir)?;
+        if !permits(id,fs.inode_permissions(dir)?,Access::LIST_DIRECTORY) {
+            return Err(AuthorizationError::Denied);
+        }
+        let markers=whiteout_directory(fs,scope,dir,scope==upper)?;
+        if let Some(marker_dir)=markers {
+            let (min,end)=Key::range(marker_dir,KIND_DIRENT);
+            let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
+            let mut failed=false;
+            fs.find_first(min,end,&mut |payload| {
+                if budget==0 || rows.try_reserve(1).is_err() {failed=true;return true;}
+                budget-=1; rows.push(*payload); false
+            })?;
+            if failed {return Err(FsError::NoSpace.into());}
+            for payload in rows {
+                let (entry,_)=DirentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
+                if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {return Err(FsError::Corrupt.into());}
+                let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+                AuthorizedV12::<D>::component(name)?;
+                if name==OVERLAY_WHITEOUT_DIR || !whiteout_present(fs,scope,markers,name)? {
+                    return Err(FsError::Corrupt.into());
+                }
+                hidden.insert(String::from(name));
+            }
+        }
+        let (min,end)=Key::range(dir,KIND_DIRENT);
+        let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
+        let mut failed=false;
+        fs.find_first(min,end,&mut |payload| {
+            if budget==0 || rows.try_reserve(1).is_err() {failed=true;return true;}
+            budget-=1;
+            rows.push(*payload);
+            false
+        })?;
+        if failed {return Err(FsError::NoSpace.into());}
+        for payload in rows {
+            let (entry,_)=DirentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
+            if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {return Err(FsError::Corrupt.into());}
+            let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+            if name==V12_WHITEOUT_DIR && scope==upper {continue;}
+            AuthorizedV12::<D>::component(name)?;
+            if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
+            if names.contains_key(name) || scope!=upper && hidden.contains(name) {continue;}
+            let ino=entry.child.get();
+            check_scope_inode(fs,scope.ino,ino)?;
+            fs.inode_permissions(ino)?;
+            let kind=fs.stat_inode(ino)?.file_type;
+            if !matches!(kind,FT_DIR|FT_FILE|FT_SYMLINK) {return Err(FsError::Corrupt.into());}
+            names.insert(String::from(name),kind);
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Plan a copy-up of the actual visible entry and all missing upper
+/// parents before any allocation or write. All sources are checked
+/// through merged lookup, so a hidden lower entry cannot supply a parent.
+pub(crate) fn copy_up_visible<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<()> {
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,false,false)?;
+    let path=canonical.as_str();
+    let (winner, _) = overlay_entry(fs,id,upper,lowers,path)?;
+    if winner == upper {return Ok(());}
+    if path == "/" {return Err(AuthorizationError::InvalidPath);}
+    let (parent,entries,extra,_) = plan_upper_path(fs,id,upper,lowers,path)?;
+    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
+    fs.copy_up_chain_owned(parent,&entries)?;
+    Ok(())
+}
+
+/// Resolve a canonical overlay path and prepare an unpublished upper
+/// chain. The final inode can be a file; callers preparing a parent
+/// directory must first require a directory at that virtual path.
+fn plan_upper_path<'p,D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&'p str)
+    -> Result<(u64,Vec<(u64,&'p str,InodePermissions)>,u64,InodePermissions)> {
+    let mut entries = Vec::new();
+    let mut parent = upper.ino;
+    let mut parent_perms = fs.inode_permissions(parent)?;
+    if path=="/" {return Ok((parent,entries,0,parent_perms));}
+    let mut prefix = String::new();
+    let mut parts = path[1..].split('/').peekable();
+    let mut extra = 0u64;
+    let mut depth = 0usize;
+    while let Some(name) = parts.next() {
+        depth += 1;
+        if depth > 64 {return Err(AuthorizationError::InvalidPath);}
+        AuthorizedV12::<D>::component(name)?;
+        prefix.push('/');
+        prefix.push_str(name);
+        let rows = overlay_resolve(fs,id,upper,lowers,&prefix)?;
+        let (scope,ino,kind) = rows[0];
+        if parts.peek().is_some() && kind != FT_DIR {return Err(FsError::NotADir.into());}
+        let mut perms = fs.inode_permissions(ino)?;
+        if scope == upper {
+            if !entries.is_empty() || kind != FT_DIR {return Err(FsError::Corrupt.into());}
+            if !permits(id,perms,Access::SEARCH) {return Err(AuthorizationError::Denied);}
+            parent = ino;
+            parent_perms = perms;
+            continue;
+        }
+        if !permits(id,parent_perms,Access::CHANGE_DIRECTORY) || parent_perms.mode & 0o2000 != 0 {
+            return Err(AuthorizationError::Denied);
+        }
+        match kind {
+            FT_DIR if !permits(id,perms,Access::LIST_DIRECTORY) => return Err(AuthorizationError::Denied),
+            FT_FILE if !permits(id,perms,Access::READ) => return Err(AuthorizationError::Denied),
+            FT_DIR | FT_FILE | FT_SYMLINK => {},
+            _ => return Err(FsError::Corrupt.into()),
+        }
+        perms.mode &= if kind == FT_DIR {0o1777} else {0o777};
+        if kind != FT_DIR {
+            let st = fs.stat_inode(ino)?;
+            // Until alias-aware copy-up exists, never split a lower inode.
+            if st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+            extra = st.size.get();
+        }
+        entries.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        entries.push((ino,name,perms));
+        parent_perms = perms;
+    }
+    Ok((parent,entries,extra,parent_perms))
+}
+
+/// Create a directory or symlink only when the merged name is absent.
+/// The parent must be an existing visible directory, not a dangling
+/// link or a missing component. Authorization precedes all copy-up.
+pub(crate) fn overlay_create<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,target:Option<&str>,mode:u16,umask:u16,mtime:u64)->Result<()> {
+    AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    let upper=topology.upper();let lowers=topology.lowers();
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,false,true)?;
+    match overlay_resolve(fs,id,upper,lowers,&canonical) {
+        Ok(_)=>return Err(FsError::Exists.into()),
+        Err(AuthorizationError::Filesystem(FsError::NotFound))=>{},
+        Err(e)=>return Err(e),
+    }
+    let (prefix,name)=canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let prefix=if prefix.is_empty(){"/"}else{prefix};
+    let (anchor,parents,extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+    if extra!=0 {return Err(FsError::Corrupt.into());}
+    let mut perms=creation_permissions(id,parent_perms,mode,umask,target.is_none())
+        .ok_or(AuthorizationError::Denied)?;
+    if target.is_some(){perms.mode=0o777;}
+    check_quota_admission(fs,Some(upper),target.map_or(0,|t|t.len() as u64),
+        parents.len()+1,MAX_QUOTA_ENTRIES)?;
+    fs.overlay_create_owned(anchor,&parents,name,target,perms,mtime)?;
+    Ok(())
+}
+
+#[derive(Clone,Copy)]
+pub enum OverlayUpdate {
+    Chmod(u16), Chown(Option<u32>,Option<u32>), Utime(u64), Truncate(u64),
+}
+
+/// Authorize metadata/resize on the visible inode before creating any
+/// upper copy. No ownership transfer or mutation of the virtual root.
+/// The lower object is never changed, even on a failed publication.
+pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,update:OverlayUpdate,now:u64)->Result<()> {
+    let upper=topology.upper();let lowers=topology.lowers();
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,true,false)?;
+    if canonical=="/" {return Err(AuthorizationError::Denied);}
+    let rows=overlay_resolve(fs,id,upper,lowers,&canonical)?;
+    let (scope,ino,kind)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    let old=fs.stat_inode(ino)?;
+    let mut p=fs.inode_permissions(ino)?;
+    if scope!=upper {p.mode &= if kind==FT_DIR{0o1777}else{0o777};}
+    let (perms,mtime,size)=match update {
+        OverlayUpdate::Chmod(mode)=>{
+            if !permits_chmod(id,p,mode){return Err(AuthorizationError::Denied);}
+            p.mode=mode;(Some(p),None,None)
+        },
+        OverlayUpdate::Chown(uid,gid)=>{
+            if id.uid!=p.uid || id.uid==u32::MAX || uid.is_some_and(|u|u!=p.uid) {
+                return Err(AuthorizationError::Denied);
+            }
+            let Some(gid)=gid else{return Ok(());};
+            if gid==u32::MAX || !id.in_group(gid){return Err(AuthorizationError::Denied);}
+            if p.gid==gid{return Ok(());}
+            p.gid=gid;p.mode&=!0o6000;(Some(p),None,None)
+        },
+        OverlayUpdate::Utime(t)=>{
+            if id.uid!=p.uid || id.uid==u32::MAX{return Err(AuthorizationError::Denied);}
+            (None,Some(t),None)
+        },
+        OverlayUpdate::Truncate(n)=>{
+            if kind!=FT_FILE{return Err(FsError::NotAFile.into());}
+            if !permits(id,p,Access::WRITE){return Err(AuthorizationError::Denied);}
+            if n==old.size.get(){return Ok(());}
+            if n.saturating_sub(old.size.get())>1024*1024 || usize::try_from(n).is_err(){
+                return Err(AuthorizationError::InvalidPath);
+            }
+            (None,None,Some(n))
+        },
+    };
+    if scope==upper {
+        if let Some(n)=size {check_quota_growth(fs,Some(upper),n.saturating_sub(old.size.get()))?;}
+        fs.overlay_update_owned(upper.ino,&[],ino,perms,mtime,size,now)?;
+        return Ok(());
+    }
+    if kind!=FT_DIR && old.nlink()!=1 {return Err(AuthorizationError::Denied);}
+    // A lower write-only file may be truncated to zero without reading
+    // its data. Every other copy must obey existing read/list policy.
+    let (anchor,entries,extra)=if size==Some(0) {
+        let (prefix,name)=canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        let prefix=if prefix.is_empty(){"/"}else{prefix};
+        let (anchor,mut entries,extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+        if extra!=0 || !permits(id,parent_perms,Access::CHANGE_DIRECTORY) || parent_perms.mode&0o2000!=0 {
+            return Err(AuthorizationError::Denied);
+        }
+        entries.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        entries.push((ino,name,p));(anchor,entries,0)
+    }else{
+        let (anchor,entries,extra,_)=plan_upper_path(fs,id,upper,lowers,&canonical)?;
+        // Charge final size rather than a transient, unpublished copy.
+        (anchor,entries,size.unwrap_or(extra))
+    };
+    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
+    fs.overlay_update_owned(anchor,&entries,ino,perms,mtime,size,now)?;
+    Ok(())
+}
+
+/// Link a visible regular file to a new name. A lower source must be
+/// copied first, with both upper aliases published together. Existing
+/// lower multi-link files are rejected until alias indexing is available.
+pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,old:&str,new:&str)->Result<()> {
+    let upper=topology.upper();let lowers=topology.lowers();
+    AuthorizedV12::<D>::component(new.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    let old=overlay_canonical(fs,id,upper,lowers,old,true,false)?;
+    let new=overlay_canonical(fs,id,upper,lowers,new,false,true)?;
+    let rows=overlay_resolve(fs,id,upper,lowers,&old)?;
+    let (scope,source,kind)=rows[0];
+    check_scope_inode(fs,scope.ino,source)?;
+    let mut perms=fs.inode_permissions(source)?;
+    if kind!=FT_FILE || id.uid!=perms.uid || id.uid==u32::MAX {
+        return Err(AuthorizationError::Denied);
+    }
+    match overlay_resolve(fs,id,upper,lowers,&new) {
+        Ok(_)=>return Err(FsError::Exists.into()),
+        Err(AuthorizationError::Filesystem(FsError::NotFound))=>{},
+        Err(e)=>return Err(e),
+    }
+    let source_upper=scope==upper;
+    let st=fs.stat_inode(source)?;
+    if !source_upper && (st.nlink()!=1 || !permits(id,perms,Access::READ)) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (op,old_name)=old.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let (np,new_name)=new.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let op=if op.is_empty(){"/"}else{op};
+    let np=if np.is_empty(){"/"}else{np};
+    let (oa,ops,oe,old_perms)=plan_upper_path(fs,id,upper,lowers,op)?;
+    let (na,nps,ne,new_perms)=plan_upper_path(fs,id,upper,lowers,np)?;
+    if oe!=0 || ne!=0 || !permits(id,new_perms,Access::CHANGE_DIRECTORY)
+        || new_perms.mode&0o2000!=0 || !source_upper && (
+            !permits(id,old_perms,Access::CHANGE_DIRECTORY) || old_perms.mode&0o2000!=0) {
+        return Err(AuthorizationError::Denied);
+    }
+    perms.mode &= 0o777;
+    check_quota_admission(fs,Some(upper),if source_upper{0}else{st.size.get()},
+        ops.len()+nps.len()+1+usize::from(!source_upper),MAX_QUOTA_ENTRIES)?;
+    fs.overlay_link_owned(oa,&ops,old_name,na,&nps,new_name,source,source_upper,perms)?;
+    Ok(())
+}
+
+/// Remove a visible file or literal symlink without modifying any lower
+/// layer. All permissions and metadata are checked before one CoW
+/// publication of missing parents, removal and persistent whiteout.
+pub(crate) fn overlay_unlink<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    overlay_remove(fs,id,upper,lowers,path,false,mtime)
+}
+
+pub(crate) fn overlay_rmdir<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    overlay_remove(fs,id,upper,lowers,path,true,mtime)
+}
+
+fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, directory:bool, mtime:u64) -> Result<()> {
+    // Do not turn a final dot or slash into authority to remove its
+    // canonical ancestor. Mutating operations require a literal leaf.
+    let leaf=path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(leaf)?;
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,false,false)?;
+    let path=canonical.as_str();
+    if path=="/" {return Err(AuthorizationError::InvalidPath);}
+    let rows=overlay_resolve(fs,id,upper,lowers,path)?;
+    let (scope,victim,kind)=rows[0];
+    if directory {
+        if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+    } else if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    let (prefix,name)=path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(name)?;
+    let prefix=if prefix.is_empty(){"/"}else{prefix};
+    let parent_rows=overlay_resolve(fs,id,upper,lowers,prefix)?;
+    let (_,visible_parent,parent_kind)=parent_rows[0];
+    if parent_kind!=FT_DIR {return Err(FsError::NotADir.into());}
+    let victim_perms=fs.inode_permissions(victim)?;
+    if !permits_remove(id,fs.inode_permissions(visible_parent)?,victim_perms) {
+        return Err(AuthorizationError::Denied);
+    }
+    // Check merged emptiness, including lower children hidden by valid
+    // whiteouts, before allocating or modifying the upper tree.
+    if directory && !overlay_names(fs,id,upper,lowers,path)?.is_empty() {
+        return Err(FsError::DirNotEmpty.into());
+    }
+    let (anchor,parents,extra,perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+    if extra!=0 || !permits_remove(id,perms,victim_perms) || perms.mode & 0o2000 != 0 {
+        return Err(AuthorizationError::Denied);
+    }
+    let markers=if parents.is_empty(){whiteout_directory(fs,upper,anchor,true)?}else{None};
+    let already=whiteout_present(fs,upper,markers,name)?;
+    let remove_upper=scope==upper;
+    let new_entries=parents.len()+usize::from(markers.is_none())+usize::from(!already);
+    let net_entries=new_entries.saturating_sub(usize::from(remove_upper));
+    // Metadata costs entries but no logical data. Allow cleanup even if
+    // the configured byte quota was lowered below current use.
+    if upper.quota_bytes!=0 && net_entries!=0 {
+        check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,net_entries,MAX_QUOTA_ENTRIES)?;
+    }
+    fs.whiteout_owned(anchor,&parents,name,remove_upper,directory,mtime)?;
+    Ok(())
+}
+
+/// A copy plan for a merged directory rename. Parent references never
+/// leave the exclusively borrowed volume; indices refer to earlier nodes.
+#[derive(Clone, Copy)]
+pub(crate) enum OverlayTreeParent { Root, Existing(u64), Copied(usize) }
+pub(crate) struct OverlayCopyNode {
+    pub parent:OverlayTreeParent,
+    pub source:u64,
+    pub name:String,
+    pub perms:InodePermissions,
+}
+
+/// Materialize only visible lower entries. Upper inodes and hardlinks
+/// remain in place. Bound work before publication; reject lower files
+/// with multiple names until overlay hardlink indexing is implemented.
+fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str)
+    -> Result<(Vec<OverlayCopyNode>,u64)> {
+    let mut plan=Vec::new();
+    let mut pending=alloc::vec![(String::from(path),OverlayTreeParent::Root,0usize)];
+    let mut budget=512usize;
+    let mut bytes=0u64;
+    let mut aliases=alloc::collections::BTreeMap::<u64,(usize,usize)>::new();
+    while let Some((dir,parent,depth))=pending.pop() {
+        if depth>=64 {return Err(AuthorizationError::InvalidPath);}
+        let rows=overlay_resolve(fs,id,upper,lowers,&dir)?;
+        // An exclusively upper subtree has no lower contributions to
+        // materialize, including an opaque directory.
+        if rows.len()==1 && rows[0].0==upper {continue;}
+        let dir_perms=fs.inode_permissions(rows[0].1)?;
+        let names=overlay_names(fs,id,upper,lowers,&dir)?;
+        budget=budget.checked_sub(names.len()).ok_or(FsError::NoSpace)?;
+        for (name,kind) in names {
+            let child=alloc::format!("{dir}/{name}");
+            let candidates=overlay_resolve(fs,id,upper,lowers,&child)?;
+            let (scope,ino,actual)=candidates[0];
+            if kind!=actual {return Err(FsError::Corrupt.into());}
+            let child_parent=if scope==upper {
+                OverlayTreeParent::Existing(ino)
+            }else{
+                let mut perms=fs.inode_permissions(ino)?;
+                if !permits(id,dir_perms,Access::CHANGE_DIRECTORY) || dir_perms.mode & 0o2000 != 0 {
+                    return Err(AuthorizationError::Denied);
+                }
+                match kind {
+                    FT_DIR if !permits(id,perms,Access::LIST_DIRECTORY)=>return Err(AuthorizationError::Denied),
+                    FT_FILE if !permits(id,perms,Access::READ)=>return Err(AuthorizationError::Denied),
+                    FT_DIR|FT_FILE|FT_SYMLINK=>{},
+                    _=>return Err(FsError::Corrupt.into()),
+                }
+                let st=fs.stat_inode(ino)?;
+                if kind==FT_SYMLINK && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+                if kind!=FT_DIR {
+                    let count=aliases.entry(ino).or_insert((0,st.nlink() as usize));
+                    if count.0==0 {
+                        bytes=bytes.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
+                        if bytes>16*1024*1024 {return Err(FsError::NoSpace.into());}
+                    }
+                    count.0+=1;
+                }
+                perms.mode &= if kind==FT_DIR {0o1777}else{0o777};
+                let index=plan.len();
+                plan.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                plan.push(OverlayCopyNode{parent,source:ino,name,perms});
+                OverlayTreeParent::Copied(index)
+            };
+            if kind==FT_DIR {
+                pending.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                pending.push((child,child_parent,depth+1));
+            }
+        }
+    }
+    // Only materialize a hardlinked inode if every physical alias is
+    // visible inside the moved subtree. Otherwise a copy would split it.
+    if aliases.values().any(|&(seen,expected)|seen!=expected) {
+        return Err(AuthorizationError::Denied);
+    }
+    Ok((plan,bytes))
+}
+
+/// Rename an entry in the merged view. Do not follow the final link on
+/// either side. Directory moves materialize visible lower descendants
+/// within a bounded transaction and make the destination opaque.
+pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], old:&str, new:&str, mtime:u64) -> Result<()> {
+    for path in [old,new] {
+        AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    }
+    let old_canonical=overlay_canonical(fs,id,upper,lowers,old,false,false)?;
+    let new_canonical=overlay_canonical(fs,id,upper,lowers,new,false,true)?;
+    let (old,new)=(old_canonical.as_str(),new_canonical.as_str());
+    if old=="/" || new=="/" {return Err(AuthorizationError::InvalidPath);}
+    let (old_prefix,old_name)=old.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let (new_prefix,new_name)=new.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(old_name)?;
+    AuthorizedV12::<D>::component(new_name)?;
+    if old_name==OVERLAY_WHITEOUT_DIR || new_name==OVERLAY_WHITEOUT_DIR {
+        return Err(AuthorizationError::Denied);
+    }
+    let old_prefix=if old_prefix.is_empty(){"/"}else{old_prefix};
+    let new_prefix=if new_prefix.is_empty(){"/"}else{new_prefix};
+    let source_rows=overlay_resolve(fs,id,upper,lowers,old)?;
+    let (scope,source,kind)=source_rows[0];
+    if !matches!(kind,FT_DIR|FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    let directory=kind==FT_DIR;
+    // Compare canonical component boundaries, never an untrusted
+    // spelling. This catches moves into the source through symlinks.
+    if directory && new_prefix.strip_prefix(old).is_some_and(|tail|tail.is_empty() || tail.starts_with('/')) {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let mut source_perms=fs.inode_permissions(source)?;
+    let old_rows=overlay_resolve(fs,id,upper,lowers,old_prefix)?;
+    let new_rows=overlay_resolve(fs,id,upper,lowers,new_prefix)?;
+    if old_rows[0].2!=FT_DIR || new_rows[0].2!=FT_DIR {return Err(FsError::NotADir.into());}
+    let old_perms=fs.inode_permissions(old_rows[0].1)?;
+    let new_perms=fs.inode_permissions(new_rows[0].1)?;
+    if !permits_remove(id,old_perms,source_perms)
+        || !permits(id,new_perms,Access::CHANGE_DIRECTORY) {
+        return Err(AuthorizationError::Denied);
+    }
+    let victim=match overlay_resolve(fs,id,upper,lowers,new) {
+        Ok(rows)=>{
+            let (scope,ino,kind)=rows[0];
+            if directory {
+                if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+            } else if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+            let perms=fs.inode_permissions(ino)?;
+            if !permits_remove(id,new_perms,perms) {return Err(AuthorizationError::Denied);}
+            Some((scope,ino,perms))
+        },
+        Err(AuthorizationError::Filesystem(FsError::NotFound))=>None,
+        Err(e)=>return Err(e),
+    };
+    if victim.is_some_and(|(s,ino,_)|s==scope && ino==source) {return Ok(());}
+    // Moving a lower alias would materialize an independent upper inode.
+    if scope!=upper && !directory && fs.stat_inode(source)?.nlink()!=1 {
+        return Err(AuthorizationError::Denied);
+    }
+    if directory && victim.is_some() && !overlay_names(fs,id,upper,lowers,new)?.is_empty() {
+        return Err(FsError::DirNotEmpty.into());
+    }
+    if directory && scope!=upper && !permits(id,source_perms,Access::LIST_DIRECTORY) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (tree,tree_bytes)=if directory {plan_overlay_tree(fs,id,upper,lowers,old)?}else{(Vec::new(),0)};
+    if scope!=upper && kind==FT_FILE && !permits(id,source_perms,Access::READ) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (old_anchor,old_parents,old_extra,old_effective)=plan_upper_path(fs,id,upper,lowers,old_prefix)?;
+    let (new_anchor,new_parents,new_extra,new_effective)=plan_upper_path(fs,id,upper,lowers,new_prefix)?;
+    if old_extra!=0 || new_extra!=0 || old_effective.mode & 0o2000 != 0
+        || new_effective.mode & 0o2000 != 0
+        || !permits_remove(id,old_effective,source_perms)
+        || !permits(id,new_effective,Access::CHANGE_DIRECTORY)
+        || victim.is_some_and(|(_,_,p)|!permits_remove(id,new_effective,p)) {
+        return Err(AuthorizationError::Denied);
+    }
+    let source_upper=scope==upper;
+    let markers=if old_parents.is_empty(){whiteout_directory(fs,upper,old_anchor,true)?}else{None};
+    let already=whiteout_present(fs,upper,markers,old_name)?;
+    let victim_upper=victim.filter(|(s,_,_)|*s==upper);
+    let freed=if let Some((_,ino,_))=victim_upper {
+        let st=fs.stat_inode(ino)?;
+        if !directory && st.nlink()==1 {st.size.get()}else{0}
+    }else{0};
+    let copied=if source_upper || directory {0}else{fs.stat_inode(source)?.size.get()};
+    let copied=copied.checked_add(tree_bytes).ok_or(FsError::NoSpace)?;
+    // Parent chains can share a prefix. Overestimate the entry cost
+    // safely rather than risk admitting growth past the configured limit.
+    let new_entries=old_parents.len()+new_parents.len()+usize::from(markers.is_none())
+        +usize::from(!already)+usize::from(!source_upper)
+        +tree.len()+if directory {2}else{0};
+    let growth_entries=new_entries.saturating_sub(usize::from(victim_upper.is_some()));
+    let growth_bytes=copied.saturating_sub(freed);
+    if growth_bytes!=0 {
+        check_quota_admission(fs,Some(upper),growth_bytes,growth_entries,MAX_QUOTA_ENTRIES)?;
+    } else if upper.quota_bytes!=0 && growth_entries!=0 {
+        check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,growth_entries,MAX_QUOTA_ENTRIES)?;
+    }
+    source_perms.mode &= if directory {0o1777}else{0o777};
+    fs.overlay_rename_owned(old_anchor,&old_parents,old_name,new_anchor,&new_parents,new_name,
+        source,source_upper,source_perms,directory,&tree,mtime)?;
+    Ok(())
+}
+
+/// A copy-up request is made only by a trusted layer resolver, using the
+/// same virtual name on two disjoint mount capabilities. Until merged
+/// component lookup exists, reject symlink parents and dot components
+/// rather than resolving them separately in different layers.
+pub(crate) fn copy_up_entry<D: BlockDevice>(fs: &mut Sosofs<D>, identity: Identity<'_>,
+    lower: NamespaceRoot, upper: NamespaceRoot, path: &str) -> Result<()> {
+    if !lower.read_only || upper.read_only || roots_overlap(fs, lower, upper)? {
+        return Err(AuthorizationError::Denied);
+    }
+    if !path.starts_with('/') || path.len() > 4096 || path == "/" {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let (parent, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(name)?;
+    fn direct_parent<D: BlockDevice>(view: &mut AuthorizedV12<'_, '_, D>, parent: &str) -> Result<u64> {
+        let mut dir = view.root;
+        if parent.is_empty() { return Ok(dir); }
+        for name in parent.strip_prefix('/').ok_or(AuthorizationError::InvalidPath)?.split('/') {
+            AuthorizedV12::<D>::component(name)?;
+            view.check(dir, Access::SEARCH)?;
+            let next = view.fs.lookup(dir, name)?;
+            view.check_scope(next)?;
+            if view.fs.stat_inode(next)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
+            dir = next;
+        }
+        Ok(dir)
+    }
+    let (source, st, perms) = {
+        let mut view = AuthorizedV12::scoped(fs, identity, 0o077, lower)?;
+        let dir = direct_parent(&mut view, parent)?;
+        view.check(dir, Access::SEARCH)?;
+        let ino = view.fs.lookup(dir, name)?;
+        view.check_scope(ino)?;
+        let st = view.fs.stat_inode(ino)?;
+        let mut perms = view.fs.inode_permissions(ino)?;
+        match st.file_type {
+            FT_DIR => view.check(ino, Access::LIST_DIRECTORY)?,
+            FT_FILE => view.check(ino, Access::READ)?,
+            FT_SYMLINK => {},
+            _ => return Err(FsError::Corrupt.into()),
+        }
+        if st.file_type!=FT_DIR && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+        // Never introduce set-ID semantics on a copied inode.
+        perms.mode &= if st.file_type == FT_DIR { 0o1777 } else { 0o777 };
+        (ino, st, perms)
+    };
+    let mut view = AuthorizedV12::scoped(fs, identity, 0o077, upper)?;
+    let dir = direct_parent(&mut view, parent)?;
+    view.check(dir, Access::CHANGE_DIRECTORY)?;
+    if view.fs.inode_permissions(dir)?.mode & 0o2000 != 0 { return Err(AuthorizationError::Denied); }
+    match view.fs.lookup(dir, name) {
+        Ok(_) => return Err(FsError::Exists.into()),
+        Err(FsError::NotFound) => {},
+        Err(e) => return Err(e.into()),
+    }
+    let extra = if st.file_type == FT_DIR { 0 } else { st.size.get() };
+    check_quota_new_entry(view.fs, Some(upper), extra)?;
+    view.fs.copy_up_owned(source, dir, name, perms)?;
+    Ok(())
+}
+
+/// Recount the namespace's live logical data (including inaccessible
+/// files and symlink contents) by inode, without following symlinks.
+/// Hardlinks are charged once; external links do not grant any authority.
+/// Bound both traversal and memory; an incomplete count never permits
+/// growth. This is not a reservation of physical CoW/metadata blocks.
+const MAX_QUOTA_ENTRIES: usize = 1 << 16;
+
+fn check_quota_growth<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
+    if extra == 0 { return Ok(()); }
+    check_quota_admission(fs, scope, extra, 0, MAX_QUOTA_ENTRIES)
+}
+
+fn check_quota_new_entry<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
+    check_quota_admission(fs, scope, extra, 1, MAX_QUOTA_ENTRIES)
+}
+
+// Entry accounting bounds the live traversal even for empty files,
+// directories and hardlink fan-out. A removal/overwrite is not charged.
+pub(crate) fn check_quota_admission<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>,
+    extra: u64, new_entries: usize, max_entries: usize) -> Result<()> {
+    use crate::layout::{Key, KIND_DIRENT, DirentItem};
+    use zerocopy::FromBytes;
+    let Some(scope) = scope else { return Ok(()); };
+    if scope.quota_bytes == 0 { return Ok(()); }
+    let ceiling = scope.quota_bytes.checked_sub(extra).ok_or(FsError::NoSpace)?;
+    let mut budget = max_entries.checked_sub(new_entries).ok_or(FsError::NoSpace)?;
+    let mut pending = alloc::vec![scope.ino];
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut total = 0u64;
+    while let Some(ino) = pending.pop() {
+        let st = fs.stat_inode(ino)?;
+        if !seen.insert(ino) {
+            if st.file_type == FT_DIR { return Err(FsError::Corrupt.into()); }
+            continue;
+        }
+        match st.file_type {
+            FT_FILE | FT_SYMLINK => {
+                total = total.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
+                if total > ceiling { return Err(FsError::NoSpace.into()); }
+            }
+            FT_DIR => {
+                let (min, end) = Key::range(ino, KIND_DIRENT);
+                let mut error = None;
+                fs.find_first(min, end, &mut |payload| {
+                    if budget == 0 || pending.try_reserve(1).is_err() {
+                        error = Some(FsError::NoSpace);
+                        return true;
+                    }
+                    budget -= 1;
+                    let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else {
+                        error = Some(FsError::Corrupt);
+                        return true;
+                    };
+                    if entry.name_len == 0 || usize::from(entry.name_len) > NAME_MAX {
+                        error = Some(FsError::Corrupt);
+                        return true;
+                    }
+                    pending.push(entry.child.get());
+                    false
+                })?;
+                if let Some(e) = error { return Err(e.into()); }
+            }
+            _ => return Err(FsError::Corrupt.into()),
+        }
+    }
+    Ok(())
+}
+
 pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
     identity: Identity<'id>,
     umask: u16,
     root: u64,
     read_only: bool,
+    quota_bytes: u64,
 }
 impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub(crate) fn new(fs: &'a mut Sosofs<D>, identity: Identity<'id>, umask: u16) -> Self {
-        Self { fs, identity, umask, root: ROOT_INODE, read_only: false }
+        Self { fs, identity, umask, root: ROOT_INODE, read_only: false, quota_bytes: 0 }
     }
     pub(crate) fn namespace_root(fs: &mut Sosofs<D>, setup: Identity<'_>,
         host_root:&str, read_only:bool) -> Result<(NamespaceRoot,String)> {
         let mut host=AuthorizedV12::new(fs,setup,0o077);
         let (ino,canonical)=host.directory_identity(host_root)?;
         if ino==ROOT_INODE {return Err(AuthorizationError::Denied);}
-        Ok((NamespaceRoot{ino,read_only},canonical))
+        Ok((NamespaceRoot{ino,read_only,quota_bytes:0},canonical))
     }
     pub(crate) fn scoped(fs:&'a mut Sosofs<D>,identity:Identity<'id>,umask:u16,
         root:NamespaceRoot) -> Result<Self> {
-        let mut view=Self{fs,identity,umask,root:root.ino,read_only:root.read_only};
+        let mut view=Self{fs,identity,umask,root:root.ino,read_only:root.read_only,quota_bytes:root.quota_bytes};
         if view.fs.stat_inode(root.ino)?.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
         view.check(root.ino,Access::SEARCH)?;
         Ok(view)
@@ -161,7 +1318,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Self::scoped(fs,identity,0o077,root)
     }
     fn scope(&self)->Option<NamespaceRoot> {
-        (self.root!=ROOT_INODE).then_some(NamespaceRoot{ino:self.root,read_only:self.read_only})
+        (self.root!=ROOT_INODE).then_some(NamespaceRoot{ino:self.root,read_only:self.read_only,quota_bytes:self.quota_bytes})
     }
     fn check_scope(&mut self,ino:u64)->Result<()> {
         check_scope_inode(self.fs,self.root,ino)
@@ -171,13 +1328,17 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     }
     fn check(&mut self, ino: u64, access: Access) -> Result<()> {
         self.check_scope(ino)?;
-        if self.read_only && access.0 & Access::WRITE.0 != 0 {return Err(AuthorizationError::Denied);}
+        if access.0 & Access::WRITE.0 != 0 {
+            if self.read_only {return Err(AuthorizationError::Denied);}
+            self.fs.guard_image_write(ino)?;
+        }
         if !permits(self.identity, self.fs.inode_permissions(ino)?, access) {
             return Err(AuthorizationError::Denied);
         }
         Ok(())
     }
     fn component(name: &str) -> Result<()> {
+        if name==V12_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
         if name.is_empty() || name == "." || name == ".." || name.len() > NAME_MAX
             || name.contains('/') || name.as_bytes().contains(&0) {
             return Err(AuthorizationError::InvalidPath);
@@ -336,6 +1497,30 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::CHANGE_DIRECTORY)?;
         Ok((ino, name, ancestry))
     }
+    /// Protect live root identities and their ancestors against removal
+    /// or relocation. Check the actual final dirent, not a symlink target.
+    /// The caller must retain its live-root registry lock and the volume
+    /// lock until the subsequent rename/remove transaction has finished.
+    pub fn directory_change_conflicts(&mut self, path: &str, allow_missing: bool,
+        protected: &[NamespaceRoot]) -> Result<bool> {
+        if protected.is_empty() { return Ok(false); }
+        let (parent, name) = self.parent(path)?;
+        let ino = match self.fs.lookup(parent, name) {
+            Ok(ino) => ino,
+            Err(FsError::NotFound) if allow_missing => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        self.check_scope(ino)?;
+        if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Ok(false); }
+        let mut budget = 1usize << 20;
+        for root in protected {
+            if directory_ancestors(self.fs, root.ino, &mut budget)?.contains(&ino) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Open a regular file while holding the same filesystem borrow as
     /// path resolution. The returned handle cannot outlive this view or
     /// be transferred to a different filesystem or identity.
@@ -347,6 +1532,45 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, mode.required())?;
         let scope=self.scope();
         Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode, scope })
+    }
+
+    /// Reject a final symlink before open, without requiring read access
+    /// on the final inode (e.g. write-only open). Intermediate links remain
+    /// subject to the normal scoped resolver. Caller retains the volume lock
+    /// until open/create/truncate completes.
+    pub fn reject_final_symlink(&mut self, path: &str, allow_missing: bool) -> Result<()> {
+        if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        // Trailing slash and dot components require directory traversal;
+        // the link, if any, is not the final path component in that case.
+        if name.is_empty() || name == "." || name == ".." {
+            self.resolve(path)?;
+            return Ok(());
+        }
+        Self::component(name)?;
+        let dir = self.resolve(if prefix.is_empty() { "/" } else { prefix })?;
+        if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
+        self.check(dir, Access::SEARCH)?;
+        let ino = match self.fs.lookup(dir, name) {
+            Ok(ino) => ino,
+            Err(FsError::NotFound) if allow_missing => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        self.check_scope(ino)?;
+        self.fs.inode_permissions(ino)?;
+        if self.fs.stat_inode(ino)?.file_type == FT_SYMLINK { return Err(FsError::SymlinkLoop.into()); }
+        Ok(())
+    }
+
+    /// Check only the requested access bits against the authenticated
+    /// identity, including F_OK (zero). Traversal and scope are checked
+    /// even when the caller requests no final-inode permission.
+    pub fn check_access(&mut self, path: &str, mode: u8) -> Result<()> {
+        if mode & !7 != 0 { return Err(AuthorizationError::InvalidPath); }
+        let ino = self.resolve(path)?;
+        self.check(ino, Access(mode))
     }
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
@@ -368,7 +1592,9 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn list(&mut self, path: &str) -> Result<Vec<(String, u64)>> {
         let ino = self.resolve(path)?;
         self.check(ino, Access::LIST_DIRECTORY)?;
-        Ok(self.fs.read_dir(ino)?)
+        let mut names=self.fs.read_dir(ino)?;
+        names.retain(|(name,_)|name!=V12_WHITEOUT_DIR);
+        Ok(names)
     }
     /// Resolve, authorize and copy an entire executable under one borrow.
     /// No raw inode escapes to lazy paging or the legacy VFS.
@@ -395,12 +1621,24 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.require_writable()?;
         let ino = self.resolve(path)?;
         self.check(ino, Access::WRITE)?;
+        let old = self.fs.stat_inode(ino)?.size.get();
+        let scope = self.scope();
+        check_quota_growth(self.fs, scope, (data.len() as u64).saturating_sub(old))?;
         Ok(self.fs.replace_contents(ino, data, mtime)?)
     }
     pub fn create(&mut self, path: &str, data: &[u8], mtime: u64, mode: u16, directory: bool) -> Result<()> {
         let (parent, name) = self.parent(path)?;
         let perms = creation_permissions(self.identity, self.fs.inode_permissions(parent)?,
             mode, self.umask, directory).ok_or(AuthorizationError::Denied)?;
+        let scope = self.scope();
+        if scope.is_some_and(|s| s.quota_bytes != 0) {
+            match self.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        check_quota_new_entry(self.fs, scope, if directory { 0 } else { data.len() as u64 })?;
         self.fs.create_owned(parent, name, data, mtime, perms, directory)?;
         Ok(())
     }
@@ -419,6 +1657,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             Ok(_) => return Err(FsError::Exists.into()),
             Err(e) => return Err(e.into()),
         }
+        let scope = self.scope();
+        check_quota_new_entry(self.fs, scope, 0)?;
         Ok(self.fs.link(ino, parent, name)?)
     }
 
@@ -429,6 +1669,15 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let mut perms = creation_permissions(self.identity, self.fs.inode_permissions(parent)?,
             0o666, self.umask, false).ok_or(AuthorizationError::Denied)?;
         perms.mode = 0o777;
+        let scope = self.scope();
+        if scope.is_some_and(|s| s.quota_bytes != 0) {
+            match self.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        check_quota_new_entry(self.fs, scope, target.len() as u64)?;
         self.fs.symlink_owned(parent, name, target, mtime, perms)?;
         Ok(())
     }
@@ -726,11 +1975,16 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         let mut rows: Vec<[u8; ITEM_PAYLOAD]> = Vec::new();
         rows.try_reserve_exact(max).map_err(|_| FsError::NoSpace)?;
         let mut remaining = skip;
+        let mut invalid=false;
         self.fs.find_first(min, end, &mut |payload| {
+            let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {invalid=true;return true;};
+            if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {invalid=true;return true;}
+            if entry.name_bytes()==V12_WHITEOUT_DIR.as_bytes() {return false;}
             if remaining != 0 { remaining -= 1; return false; }
             rows.push(*payload);
             rows.len() == max
         })?;
+        if invalid {return Err(FsError::Corrupt.into());}
         let mut result = Vec::new();
         result.try_reserve_exact(rows.len()).map_err(|_| FsError::NoSpace)?;
         for payload in rows {
@@ -749,6 +2003,36 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok(result)
     }
 
+    /// Linux enumeration prepends synthetic dot entries. The parent is
+    /// resolved from the directory's current identity, never from a stale
+    /// pathname, and the scoped root is its own parent.
+    pub fn directory_page_posix(&mut self, hint: &str, skip: usize, max: usize)
+        -> Result<Vec<(String, u64, u8)>> {
+        if self.mode != FileAccess::Directory { return Err(FsError::NotADir.into()); }
+        self.check(Access::LIST_DIRECTORY)?;
+        if max == 0 || max > 64 { return Err(AuthorizationError::InvalidPath); }
+        if skip >= 2 { return self.directory_page(skip - 2, max); }
+        let mut result = Vec::new();
+        result.try_reserve_exact(max).map_err(|_| FsError::NoSpace)?;
+        if skip == 0 { result.push((String::from("."), self.ino, FT_DIR)); }
+        if result.len() < max {
+            let root = self.scope.map_or(ROOT_INODE, |s| s.ino);
+            let parent = if self.ino == root { root } else {
+                let mut view = match self.scope {
+                    Some(scope) => AuthorizedV12::scoped(&mut *self.fs, self.identity, 0o077, scope)?,
+                    None => AuthorizedV12::new(&mut *self.fs, self.identity, 0o077),
+                };
+                let canonical = view.directory_path_for_inode(self.ino, hint)?;
+                let (prefix, _) = canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+                view.directory_identity(if prefix.is_empty() { "/" } else { prefix })?.0
+            };
+            result.push((String::from(".."), parent, FT_DIR));
+        }
+        let remaining = max - result.len();
+        if remaining > 0 { result.extend(self.directory_page(0, remaining)?); }
+        Ok(result)
+    }
+
     /// Return at most the requested bytes, bounded to one page per call.
     pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<usize> {
         if self.mode == FileAccess::Directory { return Err(FsError::NotAFile.into()); }
@@ -762,7 +2046,9 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
 
     pub fn append(&mut self, data: &[u8], mtime: u64) -> Result<()> {
         self.check(Access::WRITE)?;
+        self.fs.guard_image_write(self.ino)?;
         if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        check_quota_growth(self.fs, self.scope, data.len() as u64)?;
         Ok(self.fs.append_file(self.ino, data, mtime)?)
     }
 
@@ -772,15 +2058,18 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     pub fn write_at(&mut self, offset: usize, data: &[u8], mtime: u64) -> Result<usize> {
         if !matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) { return Err(AuthorizationError::Denied); }
         self.check(self.mode.required())?;
+        self.fs.guard_image_write(self.ino)?;
         let size = usize::try_from(self.fs.stat_inode(self.ino)?.size.get())
             .map_err(|_| AuthorizationError::InvalidPath)?;
-        offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
+        let end = offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
         if data.len() > 4096 || offset > size { return Err(AuthorizationError::InvalidPath); }
+        check_quota_growth(self.fs, self.scope, end.saturating_sub(size) as u64)?;
         Ok(self.fs.write_v12_at(self.ino, offset, data, mtime)?)
     }
 
     pub fn truncate(&mut self, size: u64, mtime: u64) -> Result<()> {
         self.check(Access::WRITE)?;
+        self.fs.guard_image_write(self.ino)?;
         let old = self.fs.stat_inode(self.ino)?.size.get();
         if size == old { return Ok(()); }
         if size < old { return Ok(self.fs.truncate_file(self.ino, size, mtime)?); }
@@ -792,6 +2081,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         if growth > MAX_GROWTH || usize::try_from(size).is_err() {
             return Err(AuthorizationError::InvalidPath);
         }
+        check_quota_growth(self.fs, self.scope, growth)?;
         let mut zeros = Vec::new();
         zeros.try_reserve_exact(growth as usize).map_err(|_| FsError::NoSpace)?;
         zeros.resize(growth as usize, 0);
@@ -832,11 +2122,112 @@ struct DescriptorEntry {
 pub(crate) struct DescriptorTable {
     entries: alloc::collections::BTreeMap<u64, DescriptorEntry>,
     next: u64,
+    overlays: alloc::collections::BTreeMap<u64, LiveOverlay>,
+    overlay_dirs:alloc::collections::BTreeMap<u64,OverlayDirAnchor>,
+    last_overlay_id:u64,
+}
+struct LiveOverlay {
+    topology:OverlayRoots,
+    retired:bool,
+}
+#[derive(Clone)]
+struct OverlayDirAnchor {
+    scope:NamespaceRoot,
+    ino:u64,
+    hint:String,
 }
 impl DescriptorTable {
     const LIMIT: usize = 256;
     pub(crate) fn new() -> Self {
-        Self { entries: alloc::collections::BTreeMap::new(), next: 1 }
+        Self { entries: alloc::collections::BTreeMap::new(), next: 1,
+            overlays:alloc::collections::BTreeMap::new(),
+            overlay_dirs:alloc::collections::BTreeMap::new(),last_overlay_id:0 }
+    }
+    /// Admission and guard publication share the exclusive volume lock.
+    /// Namespace ids must increase: retired ids can never be resurrected.
+    pub(crate) fn admit_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>, namespace:u64,
+        setup:Identity<'_>, topology:OverlayRoots, external:&[RootReservation])->Result<()> {
+        if namespace==0 || namespace<=self.last_overlay_id || self.overlays.len()>=256
+            || self.entries.values().any(|e|e.owner.namespace==namespace) {
+            return Err(AuthorizationError::Denied);
+        }
+        let mut live=self.overlay_reservations()?;
+        live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
+        live.extend_from_slice(external);
+        if !revalidate_overlay_roots(fs,setup,&topology,&live)? {
+            return Err(AuthorizationError::Denied);
+        }
+        // External single-root reservations are checked for conflicts,
+        // but only the overlay registry manages its own guard lifetime.
+        let mut guards=self.overlay_reservations()?;
+        let candidate=topology.reservations()?;
+        guards.try_reserve(candidate.len()).map_err(|_|FsError::NoSpace)?;
+        guards.extend(candidate);
+        install_image_guards(fs,&guards)?;
+        self.overlays.insert(namespace,LiveOverlay{topology,retired:false});
+        self.last_overlay_id=namespace;
+        Ok(())
+    }
+    pub(crate) fn overlay_reservations(&self)->Result<Vec<RootReservation>> {
+        let mut live=Vec::new();
+        for entry in self.overlays.values() {
+            let reservations=entry.topology.reservations()?;
+            live.try_reserve(reservations.len()).map_err(|_|FsError::NoSpace)?;
+            live.extend(reservations);
+        }
+        Ok(live)
+    }
+    pub(crate) fn registered_overlay(&self,namespace:u64)->Result<&OverlayRoots> {
+        self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.topology)
+            .ok_or(AuthorizationError::Denied)
+    }
+    pub(crate) fn overlay_for_upper(&self,scope:Option<NamespaceRoot>)->Result<Option<&OverlayRoots>> {
+        let Some(scope)=scope else{return Ok(None);};
+        for entry in self.overlays.values() {
+            if entry.topology.upper()==scope {
+                if entry.retired {return Err(AuthorizationError::Denied);}
+                return Ok(Some(&entry.topology));
+            }
+        }
+        Ok(None)
+    }
+    pub(crate) fn has_overlays(&self)->bool { !self.overlays.is_empty() }
+    pub(crate) fn retire_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,namespace:u64)->Result<()> {
+        let entry=self.overlays.get_mut(&namespace).ok_or(AuthorizationError::Denied)?;
+        entry.retired=true;
+        self.reap_overlays(fs)
+    }
+    /// Keep a retired overlay until all of its descriptors are gone.
+    /// A failed rebuild leaves the old guard and reservation in force.
+    pub(crate) fn reap_overlays<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>)->Result<()> {
+        let mut live=Vec::new();
+        let mut dead=Vec::new();
+        for (&namespace,entry) in &self.overlays {
+            if entry.retired && !self.entries.values().any(|e|e.owner.namespace==namespace) {
+                dead.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                dead.push(namespace);
+            } else {
+                let reservations=entry.topology.reservations()?;
+                live.try_reserve(reservations.len()).map_err(|_|FsError::NoSpace)?;
+                live.extend(reservations);
+            }
+        }
+        if dead.is_empty(){return Ok(());}
+        install_image_guards(fs,&live)?;
+        for namespace in dead {self.overlays.remove(&namespace);}
+        Ok(())
+    }
+    fn check_overlay_topology(&self,namespace:u64,topology:&OverlayRoots)->Result<()> {
+        if let Some(entry)=self.overlays.get(&namespace) {
+            if entry.retired || &entry.topology!=topology {return Err(AuthorizationError::Denied);}
+        } else if namespace!=0 && namespace<=self.last_overlay_id {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(())
+    }
+    fn require_plain_namespace(&self,namespace:u64)->Result<()> {
+        if self.overlays.contains_key(&namespace) {return Err(AuthorizationError::Denied);}
+        Ok(())
     }
     fn valid(owner: DescriptorOwner) -> bool {
         owner.process != 0 && owner.epoch != 0
@@ -856,6 +2247,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,identity:Identity<'_>,path:&str,mode:FileAccess,
         scope:Option<NamespaceRoot>) -> Result<u64> {
         if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
+        self.require_plain_namespace(owner.namespace)?;
         let mut view=match scope {
             Some(root)=>AuthorizedV12::scoped(fs,identity,0o777,root)?,
             None=>AuthorizedV12::new(fs,identity,0o777),
@@ -867,6 +2259,169 @@ impl DescriptorTable {
         view.check(ino, mode.required())?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
     }
+    /// Open a regular file in the merged view as an inode-bound read
+    /// lease. No lower write mode, no directory lease, no legacy fallback.
+    /// The kernel must bind the trusted topology to owner.namespace and
+    /// pin the roots until all leases have gone away.
+    pub(crate) fn open_overlay_read<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,identity:Identity<'_>,topology:&OverlayRoots,path:&str,
+        follow_final:bool)->Result<u64> {
+        if !Self::valid(owner) || owner.namespace==0 {return Err(AuthorizationError::Denied);}
+        self.check_overlay_topology(owner.namespace,topology)?;
+        let (scope,ino)=overlay_file_target(fs,identity,topology,path,follow_final,Access::READ)?;
+        self.insert(DescriptorEntry{owner,uid:identity.uid,gid:identity.gid,ino,
+            mode:FileAccess::Read,scope:Some(scope)})
+    }
+
+    /// Open a directory using a registered overlay, retaining its
+    /// winning physical identity and virtual hint. Subsequent lookup
+    /// must revalidate that the anchor still contributes to the merged
+    /// directory; never reopen a replacement at a stale name.
+    pub(crate) fn open_overlay_directory<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,path:&str,nofollow:bool)->Result<u64> {
+        if !Self::valid(owner) {return Err(AuthorizationError::Denied);}
+        let topology=self.registered_overlay(owner.namespace)?;
+        let canonical=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,!nofollow,false)?;
+        let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        let (scope,ino,kind)=rows[0];
+        if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
+        if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+        // Verify all merged contributors, not just the first layer.
+        overlay_names(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        let fd=self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
+            mode:FileAccess::Directory,scope:Some(scope)})?;
+        self.overlay_dirs.insert(fd,OverlayDirAnchor{scope,ino,hint:canonical});
+        Ok(fd)
+    }
+    fn overlay_directory_path<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<String> {
+        let entry=self.entry(owner,fd,id)?;
+        let anchor=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?;
+        let topology=&self.overlays.get(&owner.namespace).ok_or(AuthorizationError::Denied)?.topology;
+        if entry.ino!=anchor.ino || entry.scope!=Some(anchor.scope) || entry.mode!=FileAccess::Directory {
+            return Err(AuthorizationError::Denied);
+        }
+        let canonical={
+            let mut view=AuthorizedV12::scoped(fs,id,0o077,anchor.scope)?;
+            view.directory_path_for_inode(anchor.ino,&anchor.hint)?
+        };
+        let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        if !rows.contains(&(anchor.scope,anchor.ino,FT_DIR)) {
+            return Err(AuthorizationError::Denied);
+        }
+        // An upper copy of a lower directory may change the winning
+        // inode, but not remove the original contributing anchor.
+        for (_,ino,kind) in rows {
+            if kind!=FT_DIR || !permits(id,fs.inode_permissions(ino)?,Access::LIST_DIRECTORY) {
+                return Err(AuthorizationError::Denied);
+            }
+        }
+        Ok(canonical)
+    }
+    pub(crate) fn overlay_dir_relative<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>,tail:&str)->Result<String> {
+        if tail.is_empty() || tail.starts_with('/') || tail.len()>4096 {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        let base=self.overlay_directory_path(fs,owner,fd,id)?;
+        let path=alloc::format!("{}/{}",base.trim_end_matches('/'),tail);
+        if path.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+        // Do not normalize dot or symlink components here. The next
+        // merged lookup must authorize every step.
+        Ok(path)
+    }
+    pub(crate) fn overlay_dir_page<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>,skip:usize,max:usize,posix:bool)
+        ->Result<Vec<(String,u64,u8)>> {
+        if max==0 || max>64 {return Err(AuthorizationError::InvalidPath);}
+        let canonical=self.overlay_directory_path(fs,owner,fd,id)?;
+        let topology=&self.overlays.get(&owner.namespace).ok_or(AuthorizationError::Denied)?.topology;
+        let upper=topology.upper();let lowers=topology.lowers();
+        let names=overlay_names(fs,id,upper,lowers,&canonical)?;
+        let mut out=Vec::new();
+        out.try_reserve_exact(max).map_err(|_|FsError::NoSpace)?;
+        if posix {
+            if skip==0 {out.push((String::from("."),self.overlay_dirs[&fd].ino,FT_DIR));}
+            if skip<2 && out.len()<max {
+                let parent=canonical.rsplit_once('/').map(|(p,_)|p).unwrap_or("");
+                let parent=if parent.is_empty(){"/"}else{parent};
+                let rows=overlay_resolve(fs,id,upper,lowers,parent)?;
+                out.push((String::from(".."),rows[0].1,FT_DIR));
+            }
+        }
+        let offset=if posix{skip.saturating_sub(2)}else{skip};
+        for (name,kind) in names.into_iter().skip(offset).take(max-out.len()) {
+            let path=alloc::format!("{}/{}",canonical.trim_end_matches('/'),name);
+            let rows=overlay_resolve(fs,id,upper,lowers,&path)?;
+            if rows[0].2!=kind {return Err(FsError::Corrupt.into());}
+            out.push((name,rows[0].1,kind));
+        }
+        Ok(out)
+    }
+    pub(crate) fn overlay_dir_metadata<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<(u64,crate::layout::InodeItem,InodePermissions)> {
+        self.overlay_directory_path(fs,owner,fd,id)?;
+        let ino=self.overlay_dirs[&fd].ino;
+        Ok((ino,fs.stat_inode(ino)?,fs.inode_permissions(ino)?))
+    }
+
+    /// Resolve in the merged view, authorize before copying, and issue
+    /// a writer bound only to the upper inode. A failed open never
+    /// leaves an upper copy or a partially materialized parent chain.
+    pub(crate) fn open_overlay_mutating<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,topology:&OverlayRoots,path:&str,
+        mode:FileAccess,create:bool,exclusive:bool,truncate:bool,nofollow:bool,
+        requested:u16,umask:u16,mtime:u64)->Result<u64> {
+        if !Self::valid(owner) || owner.namespace==0 || exclusive&&!create
+            || !matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {
+            return Err(AuthorizationError::Denied);
+        }
+        if self.entries.len()>=Self::LIMIT || self.next.checked_add(1).is_none() {
+            return Err(FsError::NoSpace.into());
+        }
+        self.check_overlay_topology(owner.namespace,topology)?;
+        let upper=topology.upper();
+        let lowers=topology.lowers();
+        let path=overlay_canonical(fs,id,upper,lowers,path,!nofollow&&!exclusive,create)?;
+        let existing=match overlay_resolve(fs,id,upper,lowers,&path) {
+            Ok(rows)=>Some(rows[0]),
+            Err(AuthorizationError::Filesystem(FsError::NotFound)) if create=>None,
+            Err(e)=>return Err(e),
+        };
+        if exclusive && existing.is_some(){return Err(FsError::Exists.into());}
+        let (source,perms,extra)=if let Some((scope,ino,kind))=existing {
+            if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
+            if kind!=FT_FILE {return Err(FsError::NotAFile.into());}
+            let mut perms=fs.inode_permissions(ino)?;
+            if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
+            if scope==upper {
+                fs.guard_image_write(ino)?;
+                if truncate {fs.truncate_file(ino,0,mtime)?;}
+                return self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)});
+            }
+            if fs.stat_inode(ino)?.nlink()!=1 {return Err(AuthorizationError::Denied);}
+            // Copying contents requires read authority; truncation
+            // discards contents and needs only the requested open rights.
+            if !truncate && !permits(id,perms,Access::READ){return Err(AuthorizationError::Denied);}
+            perms.mode &= 0o777;
+            (Some(ino),Some(perms),if truncate{0}else{fs.stat_inode(ino)?.size.get()})
+        }else{(None,None,0)};
+        let (prefix,name)=path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        AuthorizedV12::<D>::component(name)?;
+        let prefix=if prefix.is_empty(){"/"}else{prefix};
+        let (anchor,parents,parent_extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+        if parent_extra!=0 || !permits(id,parent_perms,Access::CHANGE_DIRECTORY)
+            || parent_perms.mode & 0o2000 !=0 {return Err(AuthorizationError::Denied);}
+        let perms=match perms {
+            Some(perms)=>perms,
+            None=>creation_permissions(id,parent_perms,requested,umask,false).ok_or(AuthorizationError::Denied)?,
+        };
+        if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
+        check_quota_admission(fs,Some(upper),extra,parents.len()+1,MAX_QUOTA_ENTRIES)?;
+        let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime)?;
+        self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)})
+    }
+
     /// Create a new regular file and an append-only write descriptor under
     /// the same exclusive borrow. Reserve registry admission before disk
     /// mutation; an existing name (including a dangling symlink) is never
@@ -880,6 +2435,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,identity:Identity<'_>,path:&str,requested:u16,umask:u16,mtime:u64,
         scope:Option<NamespaceRoot>)->Result<u64> {
         if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
+        self.require_plain_namespace(owner.namespace)?;
         if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
@@ -895,6 +2451,14 @@ impl DescriptorTable {
         if !permits(identity, perms, Access::WRITE) {
             return Err(AuthorizationError::Denied);
         }
+        if scope.is_some_and(|s| s.quota_bytes != 0) {
+            match view.fs.lookup(parent, name) {
+                Ok(_) => return Err(FsError::Exists.into()),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        check_quota_new_entry(view.fs, scope, 0)?;
         let ino = view.fs.create_owned(parent, name, &[], mtime, perms, false)?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid,
             ino, mode: FileAccess::Write, scope })
@@ -911,6 +2475,7 @@ impl DescriptorTable {
             || (exclusive && !create) {
             return Err(AuthorizationError::Denied);
         }
+        self.require_plain_namespace(owner.namespace)?;
         if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
@@ -947,6 +2512,7 @@ impl DescriptorTable {
             let perms = creation_permissions(identity, view.fs.inode_permissions(parent)?,
                 requested, umask, false).ok_or(AuthorizationError::Denied)?;
             if !permits(identity, perms, mode.required()) { return Err(AuthorizationError::Denied); }
+            check_quota_new_entry(view.fs, scope, 0)?;
             view.fs.create_owned(parent, name, &[], mtime, perms, false)?
         };
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
@@ -961,6 +2527,7 @@ impl DescriptorTable {
     pub(crate) fn file<'a, 'id, D: BlockDevice>(&self, fs: &'a mut Sosofs<D>, owner: DescriptorOwner,
         id: u64, identity: Identity<'id>) -> Result<AuthorizedFile<'a, 'id, D>> {
         let entry = self.entry(owner, id, identity)?;
+        if self.overlay_dirs.contains_key(&id) {return Err(AuthorizationError::Denied);}
         // An unlinked inode fails closed: this prototype does not retain
         // deleted inode contents. Never substitute a newly created path.
         Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode, scope:entry.scope })
@@ -968,6 +2535,7 @@ impl DescriptorTable {
     pub(crate) fn duplicate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
         id: u64, identity: Identity<'_>, mode: FileAccess) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
+        if self.overlays.get(&owner.namespace).is_some_and(|o|o.retired) {return Err(AuthorizationError::Denied);}
         if let Some(scope)=entry.scope {check_scope_inode(fs,scope.ino,entry.ino)?;}
         let required = mode.required();
         if (entry.mode == FileAccess::Directory) != (mode == FileAccess::Directory)
@@ -979,7 +2547,11 @@ impl DescriptorTable {
             || !permits(identity, fs.inode_permissions(entry.ino)?, required) {
             return Err(AuthorizationError::Denied);
         }
-        self.insert(DescriptorEntry { mode, ..entry })
+        let anchor=self.overlay_dirs.get(&id).cloned();
+        if anchor.is_some() {self.overlay_directory_path(fs,owner,id,identity)?;}
+        let new=self.insert(DescriptorEntry { mode, ..entry })?;
+        if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
+        Ok(new)
     }
     /// Trusted fork/exec incarnation delegation, never an arbitrary userspace target.
     /// No namespace crossing, identity changes or rights expansion.
@@ -987,6 +2559,7 @@ impl DescriptorTable {
         owner: DescriptorOwner, id: u64, identity: Identity<'_>,
         target: DescriptorOwner, target_identity: Identity<'_>) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
+        if self.overlays.get(&owner.namespace).is_some_and(|o|o.retired) {return Err(AuthorizationError::Denied);}
         if let Some(scope)=entry.scope {check_scope_inode(fs,scope.ino,entry.ino)?;}
         if !Self::valid(target) || target.namespace != owner.namespace
             || target.epoch == owner.epoch
@@ -997,16 +2570,22 @@ impl DescriptorTable {
                 (if entry.mode == FileAccess::Directory { FT_DIR } else { FT_FILE }) {
             return Err(AuthorizationError::Denied);
         }
-        self.insert(DescriptorEntry { owner: target, ..entry })
+        let anchor=self.overlay_dirs.get(&id).cloned();
+        if anchor.is_some() {self.overlay_directory_path(fs,owner,id,identity)?;}
+        let new=self.insert(DescriptorEntry { owner: target, ..entry })?;
+        if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
+        Ok(new)
     }
     pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
         self.entry(owner, id, identity)?;
         self.entries.remove(&id);
+        self.overlay_dirs.remove(&id);
         Ok(())
     }
     /// Trusted lifecycle hook for process exit or identity replacement.
     pub(crate) fn revoke(&mut self, owner: DescriptorOwner) {
         self.entries.retain(|_, entry| entry.owner != owner);
+        self.overlay_dirs.retain(|id,_|self.entries.contains_key(id));
     }
 }
 
