@@ -25,6 +25,8 @@ v12-test-overlay = ["v12-test-namespace"]
 # Explicit candidate root path for distribution bring-up (V3). Off by default;
 # only standalone v12 root, no legacy mount, no installed GPT/live activation.
 v12-root = ["drv-virtio-blk", "drv-nvme"]
+# Opt-in installed GPT candidate, NVMe slot 0 only. Not a release default.
+v12-installed-root = ["v12-root", "drv-live-disk"]
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam
