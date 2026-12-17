@@ -106,7 +106,7 @@ impl RootReservation {
 
 /// Prepared overlay topology, owned by trusted admission code. Does not
 /// itself reserve the roots or authorize future writes to image layers.
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct OverlayRoots {
     upper:NamespaceRoot,
     lowers:Vec<NamespaceRoot>,
@@ -293,16 +293,19 @@ pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
     let mut seen=alloc::collections::BTreeSet::new();
     let mut budget=1usize<<16;
     let mut ancestry_budget=1usize<<20;
-    for reservation in reservations.iter().filter(|r|r.shared_lower) {
+    for reservation in reservations {
         let root=reservation.root;
+        // Pin exclusive upper roots as well, but do not freeze their
+        // contents. All live reservations protect directory topology.
+        let chain=directory_ancestors(fs,root.ino,&mut ancestry_budget)?;
+        ancestors.try_reserve(chain.len()).map_err(|_|FsError::NoSpace)?;
+        ancestors.extend(chain);
+        if !reservation.shared_lower {continue;}
         if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
         if roots.contains(&root.ino) {continue;}
         if roots.len()>=256 {return Err(FsError::NoSpace.into());}
         roots.try_reserve(1).map_err(|_|FsError::NoSpace)?;
         roots.push(root.ino);
-        let chain=directory_ancestors(fs,root.ino,&mut ancestry_budget)?;
-        ancestors.try_reserve(chain.len()).map_err(|_|FsError::NoSpace)?;
-        ancestors.extend(chain);
         let mut pending=alloc::vec![root.ino];
         while let Some(ino)=pending.pop() {
             if !seen.insert(ino) {continue;}
@@ -1894,11 +1897,90 @@ struct DescriptorEntry {
 pub(crate) struct DescriptorTable {
     entries: alloc::collections::BTreeMap<u64, DescriptorEntry>,
     next: u64,
+    overlays: alloc::collections::BTreeMap<u64, LiveOverlay>,
+    last_overlay_id:u64,
+}
+struct LiveOverlay {
+    topology:OverlayRoots,
+    retired:bool,
 }
 impl DescriptorTable {
     const LIMIT: usize = 256;
     pub(crate) fn new() -> Self {
-        Self { entries: alloc::collections::BTreeMap::new(), next: 1 }
+        Self { entries: alloc::collections::BTreeMap::new(), next: 1,
+            overlays:alloc::collections::BTreeMap::new(),last_overlay_id:0 }
+    }
+    /// Admission and guard publication share the exclusive volume lock.
+    /// Namespace ids must increase: retired ids can never be resurrected.
+    pub(crate) fn admit_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>, namespace:u64,
+        setup:Identity<'_>, topology:OverlayRoots, external:&[RootReservation])->Result<()> {
+        if namespace==0 || namespace<=self.last_overlay_id || self.overlays.len()>=256
+            || self.entries.values().any(|e|e.owner.namespace==namespace) {
+            return Err(AuthorizationError::Denied);
+        }
+        let mut live=self.overlay_reservations()?;
+        live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
+        live.extend_from_slice(external);
+        if !revalidate_overlay_roots(fs,setup,&topology,&live)? {
+            return Err(AuthorizationError::Denied);
+        }
+        // External single-root reservations are checked for conflicts,
+        // but only the overlay registry manages its own guard lifetime.
+        let mut guards=self.overlay_reservations()?;
+        let candidate=topology.reservations()?;
+        guards.try_reserve(candidate.len()).map_err(|_|FsError::NoSpace)?;
+        guards.extend(candidate);
+        install_image_guards(fs,&guards)?;
+        self.overlays.insert(namespace,LiveOverlay{topology,retired:false});
+        self.last_overlay_id=namespace;
+        Ok(())
+    }
+    pub(crate) fn overlay_reservations(&self)->Result<Vec<RootReservation>> {
+        let mut live=Vec::new();
+        for entry in self.overlays.values() {
+            let reservations=entry.topology.reservations()?;
+            live.try_reserve(reservations.len()).map_err(|_|FsError::NoSpace)?;
+            live.extend(reservations);
+        }
+        Ok(live)
+    }
+    pub(crate) fn registered_overlay(&self,namespace:u64)->Result<&OverlayRoots> {
+        self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.topology)
+            .ok_or(AuthorizationError::Denied)
+    }
+    pub(crate) fn has_overlays(&self)->bool { !self.overlays.is_empty() }
+    pub(crate) fn retire_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,namespace:u64)->Result<()> {
+        let entry=self.overlays.get_mut(&namespace).ok_or(AuthorizationError::Denied)?;
+        entry.retired=true;
+        self.reap_overlays(fs)
+    }
+    /// Keep a retired overlay until all of its descriptors are gone.
+    /// A failed rebuild leaves the old guard and reservation in force.
+    pub(crate) fn reap_overlays<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>)->Result<()> {
+        let mut live=Vec::new();
+        let mut dead=Vec::new();
+        for (&namespace,entry) in &self.overlays {
+            if entry.retired && !self.entries.values().any(|e|e.owner.namespace==namespace) {
+                dead.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                dead.push(namespace);
+            } else {
+                let reservations=entry.topology.reservations()?;
+                live.try_reserve(reservations.len()).map_err(|_|FsError::NoSpace)?;
+                live.extend(reservations);
+            }
+        }
+        if dead.is_empty(){return Ok(());}
+        install_image_guards(fs,&live)?;
+        for namespace in dead {self.overlays.remove(&namespace);}
+        Ok(())
+    }
+    fn check_overlay_topology(&self,namespace:u64,topology:&OverlayRoots)->Result<()> {
+        if let Some(entry)=self.overlays.get(&namespace) {
+            if entry.retired || &entry.topology!=topology {return Err(AuthorizationError::Denied);}
+        } else if namespace!=0 && namespace<=self.last_overlay_id {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(())
     }
     fn valid(owner: DescriptorOwner) -> bool {
         owner.process != 0 && owner.epoch != 0
@@ -1937,6 +2019,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,identity:Identity<'_>,topology:&OverlayRoots,path:&str,
         follow_final:bool)->Result<u64> {
         if !Self::valid(owner) || owner.namespace==0 {return Err(AuthorizationError::Denied);}
+        self.check_overlay_topology(owner.namespace,topology)?;
         let (scope,ino)=overlay_file_target(fs,identity,topology,path,follow_final,Access::READ)?;
         self.insert(DescriptorEntry{owner,uid:identity.uid,gid:identity.gid,ino,
             mode:FileAccess::Read,scope:Some(scope)})
@@ -1956,6 +2039,7 @@ impl DescriptorTable {
         if self.entries.len()>=Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
+        self.check_overlay_topology(owner.namespace,topology)?;
         let upper=topology.upper();
         let lowers=topology.lowers();
         let path=overlay_canonical(fs,id,upper,lowers,path,!nofollow&&!exclusive,create)?;
