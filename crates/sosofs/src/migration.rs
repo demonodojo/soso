@@ -819,6 +819,15 @@ impl<D: BlockDevice> RestrictedV12<D> {
         Ok((root.with_quota(quota_bytes),canonical))
     }
 
+    /// Atomic single-entry copy-up foundation for a trusted layer resolver.
+    /// Both scopes refer to this volume. This does not select a winning
+    /// layer, create missing parents, interpret whiteouts or admit overlays.
+    pub fn copy_up_entry(&mut self, identity:crate::permissions::Identity<'_>,
+        lower:crate::permissions::NamespaceRoot, upper:crate::permissions::NamespaceRoot, path:&str)
+        -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::copy_up_entry(&mut self.0,identity,lower,upper,path)
+    }
+
     /// Compare mount-local capabilities by verified directory ancestry.
     /// Kernel admission keeps the process-table lock until publication.
     pub fn roots_overlap(&mut self, a:crate::permissions::NamespaceRoot, b:crate::permissions::NamespaceRoot)
