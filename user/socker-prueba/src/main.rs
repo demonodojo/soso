@@ -73,6 +73,7 @@ fn main(args: &[String]) -> u8 {
         "v12-root-namespace" => v12_root_namespace(),
         "v12-namespace-rw" => v12_namespace_guest(false),
         "v12-namespace-ro" => v12_namespace_guest(true),
+        "v12-namespace-path-leaf" => 0,
         "v12-namespace-stdio" => {
             let mut buf=[0;6];
             if sys::read(0,&mut buf)==6 && &buf==b"inside" {0} else {1}
@@ -2370,6 +2371,11 @@ fn v12_root_namespace()->u8 {
         println!("V12_NAMESPACE_PATH_FAIL {pid}");
         return 1;
     }
+    let pid = sys::spawn_io_raiz("socker-prueba", &[path, "v12-namespace-path-leaf"],
+        &["PATH=bin"], stdio, "", "ro:/jail");
+    if pid < 0 || !matches!(sys::waitpid(pid,0), Ok(Some((_,abi::WAIT_EXIT,0)))) { return 1; }
+    if sys::spawn_io_raiz("socker-prueba", &[path, "v12-namespace-path-leaf"],
+        &["PATH=../jail/bin"], stdio, "", "ro:/jail") >= 0 { return 1; }
     println!("V12_NAMESPACE_PATH_OK");
     for (root, path) in [("/jail", "/bin/linux-rw"), ("ro:/jail", "/bin/linux-ro")] {
         let pid = sys::spawn_io_raiz(path, &[path], &[], stdio, "", root);
@@ -2408,6 +2414,12 @@ fn v12_namespace_guest(ro:bool)->u8 {
             || pair(abi::SYS_RENAME,"/inside","/no")!=-abi::EROFS
             || pair(abi::SYS_LINK,"/inside","/no")!=-abi::EROFS
             || pair(abi::SYS_SYMLINK,"/inside","/no")!=-abi::EROFS {return 1;}
+        if one(abi::SYS_CHDIR,"/bin",0)!=0 {return 1;}
+        let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+        for env in ["PATH=", "PATH=.", "PATH=../bin"] {
+            let pid=sys::spawn_io_raiz("socker-prueba",&["socker-prueba","v12-namespace-path-leaf"],&[env],stdio,"","");
+            if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+        }
         println!("V12_NAMESPACE_RO_OK");
         return 0;
     }
@@ -2422,6 +2434,11 @@ fn v12_namespace_guest(ro:bool)->u8 {
         [fd as u64,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG],".","");
     if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))))
         || sys::read(fd as u64,&mut buf)!=0 || sys::close(fd as u64)<0 {return 1;}
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    if pair(abi::SYS_RENAME,"/child","/moved")!=0 {return 1;}
+    let pid=sys::spawn_io_raiz("socker-prueba",&["socker-prueba","v12-namespace-path-leaf"],&["PATH=../bin"],stdio,"","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))))
+        || pair(abi::SYS_RENAME,"/moved","/child")!=0 {return 1;}
     println!("V12_NAMESPACE_RW_OK");
     0
 }
