@@ -246,6 +246,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "drv-rtl8169")]
     let _ = drivers::rtl8169::init();
     println!("boot: red");
+    net::ssh::set_v12_boot_allowed(pareja_coherente);
     net::init();
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
@@ -290,7 +291,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
             else if cfg!(feature="v12-test-overlay") {"v12-root-overlay"}
             else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
-            else if task::v12_io::root_candidate() { "" }
+            else if task::v12_io::root_candidate() { "v12-candidate" }
             else if task::v12_io::root_write_test() { "v12-root-write" }
             else { "v12-root" };
         match task::spawn("/bin/init", arg, 0) {
