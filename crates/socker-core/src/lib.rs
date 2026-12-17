@@ -496,6 +496,7 @@ pub struct Manifiesto {
     pub capas: Vec<String>,
     /// Experimental SosoFS v12 mount specifications, never legacy binds.
     v12_mounts: Vec<String>,
+    v12_storage: Option<(u64,u64)>,
     binds: Vec<(String,String,bool)>,
     /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
     /// la puerta en el kernel; sin alias en la interfaz del host.
@@ -532,6 +533,24 @@ fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(Str
     Ok(())
 }
 
+/// Parse the kernel's experimental physical-block and metadata-item limits.
+pub fn parse_v12_storage(spec:&str)->Result<(u64,u64),String> {
+    let (a,b)=spec.split_once('|').ok_or("v12_storage requiere BLOQUES|ITEMS")?;
+    let number=|s:&str|->Result<u64,String>{
+        if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()) {
+            return Err("límite v12 inválido".into());
+        }
+        s.parse().map_err(|_|"límite v12 fuera de rango".into())
+    };
+    Ok((number(a)?,number(b)?))
+}
+fn validar_v12_storage(storage:Option<(u64,u64)>,layers:&[String],volumes:&[(String,String)],ro:&[String],binds:&[(String,String,bool)])->Result<(),String> {
+    if storage.is_some() && (layers.is_empty() || volumes.iter().any(|(n,_)|!ro.contains(n)) || binds.iter().any(|(_,_,ro)|!*ro)) {
+        return Err("cuota v12 requiere capas y excluye volúmenes compartidos escribibles".into());
+    }
+    Ok(())
+}
+
 impl Manifiesto {
     pub fn nuevo(nombre: &str, base: Base) -> Manifiesto {
         Manifiesto {
@@ -546,6 +565,7 @@ impl Manifiesto {
             ip: [0; 4],
             capas: Vec::new(),
             v12_mounts: Vec::new(),
+            v12_storage: None,
             binds: Vec::new(),
             red: Red::Compartida,
             publicar: Vec::new(),
@@ -581,7 +601,14 @@ impl Manifiesto {
         self.v12_mounts=mounts;
         Ok(())
     }
+    pub fn v12_storage(&self)->Option<(u64,u64)> {self.v12_storage}
+    pub fn set_v12_storage(&mut self,storage:Option<(u64,u64)>)->Result<(),String> {
+        validar_v12_storage(storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
+        self.v12_storage=storage;
+        Ok(())
+    }
     pub fn validar_v12(&self)->Result<(),String> {
+        validar_v12_storage(self.v12_storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
         validar_binds(&self.binds,&self.volumenes)?;
         validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes)
     }
@@ -622,6 +649,7 @@ impl Manifiesto {
         let mut ip = [0u8; 4];
         let mut capas: Vec<String> = Vec::new();
         let mut v12_mounts = Vec::new();
+        let mut v12_storage = None;
         let mut binds = Vec::new();
         let mut red = Red::Compartida;
         let mut publicar: Vec<(u16, u16)> = Vec::new();
@@ -680,6 +708,10 @@ impl Manifiesto {
                     let (source,target)=v.split_once('|').ok_or("bind inválido")?;
                     agregar_bind(&mut binds,source,target,k=="bind_ro")?;
                 }
+                "v12_storage" => {
+                    if cabecera != Some(MAGIC5) || v12_storage.is_some() {return Err("v12_storage requiere SOCKER v5 y no puede repetirse".into());}
+                    v12_storage=Some(parse_v12_storage(v)?);
+                }
                 "v12_mount" => {
                     if cabecera != Some(MAGIC5) {return Err("v12_mount requiere SOCKER v5".into());}
                     agregar_v12_mount(&mut v12_mounts,v)?;
@@ -716,6 +748,7 @@ impl Manifiesto {
         }
         validar_v12_mounts(&v12_mounts,&capas,disco_mib,&volumenes)?;
         validar_binds(&binds,&volumenes)?;
+        validar_v12_storage(v12_storage,&capas,&volumenes,&volumenes_ro,&binds)?;
         Ok(Manifiesto {
             nombre,
             base,
@@ -728,6 +761,7 @@ impl Manifiesto {
             ip,
             capas,
             v12_mounts,
+            v12_storage,
             binds,
             red,
             publicar,
@@ -741,7 +775,7 @@ impl Manifiesto {
         // v3 solo si hay red propia o puertos publicados; v2 si sólo hay
         // capas; si no, el v1 de C0/C1 byte a byte. Un socker viejo ignora
         // las claves que no conoce.
-        let magia = if !self.v12_mounts.is_empty() || !self.binds.is_empty() {
+        let magia = if !self.v12_mounts.is_empty() || !self.binds.is_empty() || self.v12_storage.is_some() {
             MAGIC5
         } else if self.tiene_volumenes_ro() {
             MAGIC4
@@ -764,6 +798,9 @@ impl Manifiesto {
         for (source,target,ro) in &self.binds {
             let key=if *ro {"bind_ro"}else{"bind"};
             s.push_str(&format!("{key}={source}|{target}\n"));
+        }
+        if let Some((blocks,items))=self.v12_storage {
+            s.push_str(&format!("v12_storage={blocks}|{items}\n"));
         }
         for mount in &self.v12_mounts {
             s.push_str(&format!("v12_mount={mount}\n"));
@@ -1353,5 +1390,24 @@ mod docker_cli_tests {
         assert_eq!(normalizar_opciones_docker(&args).unwrap(), args);
         assert_eq!(normalizar_opciones_docker(&["demo", "--volume=x"]).unwrap(),
             ["demo", "--volume=x"]);
+    }
+}
+
+#[cfg(test)]
+mod v12_storage_tests {
+    use super::*;
+    #[test]
+    fn storage_roundtrip_and_fail_closed() {
+        let mut m=Manifiesto::nuevo("demo",Base::Vacia);
+        assert!(m.set_v12_storage(Some((0,3))).is_err());
+        m.capas.push("/lower".into());
+        m.set_v12_storage(Some((0,3))).unwrap();
+        let text=m.a_texto();
+        assert_eq!(Manifiesto::parse(&text).unwrap().v12_storage(),Some((0,3)));
+        assert!(Manifiesto::parse(&(text.clone()+"v12_storage=2|3\n")).is_err());
+        assert!(Manifiesto::parse(&(text+"volumen=data:/data\n")).is_err());
+        for bad in ["1","1|","1|2|3","+1|3","18446744073709551616|1"] {
+            assert!(parse_v12_storage(bad).is_err());
+        }
     }
 }
