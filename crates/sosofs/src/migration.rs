@@ -3491,6 +3491,75 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_path_mutations_copy_up_atomically_and_preserve_image() {
+        use crate::permissions::{Identity,OverlayUpdate,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[101]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/a","/base/a/b","/base/a/c","/base/locked","/upper","/tight"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            for (p,data) in [("/base/a/b/file",b"abcdef".as_slice()),("/base/a/b/alias-source",b"data"),
+                ("/base/a/b/hidden",b"h"),("/base/locked/file",b"lock")] {
+                v.create(p,data,0,0o600,false).unwrap();
+            }
+            v.create("/base/a/b/write-only",b"secret",0,0o200,false).unwrap();
+            v.chmod("/base/locked",0o555).unwrap();
+            v.symlink("/base/link","/a/b/file",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let tight=fs.prepare_overlay_roots(id,"/tight",&["/base"],2).unwrap();
+        fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.overlay_create(id,&topo,"/a/b/file",None,0o755,0o022,0),
+            Err(AuthorizationError::Filesystem(FsError::Exists)));
+        assert!(fs.overlay_create(id,&topo,"/locked/new",None,0o755,0o022,0).is_err());
+        assert!(fs.overlay_update(id,&topo,"/",OverlayUpdate::Chmod(0o777),0).is_err());
+        assert!(fs.overlay_update(id,&topo,"/a/b/file",OverlayUpdate::Chown(Some(2000),None),0).is_err());
+        assert!(fs.overlay_update(id,&topo,"/a/b/file",OverlayUpdate::Chmod(0o4755),0).is_err());
+        assert!(fs.overlay_update(id,&topo,"/a/b/file",OverlayUpdate::Chown(None,Some(999)),0).is_err());
+        assert_eq!(fs.overlay_link(id,&tight,"/a/b/alias-source","/a/c/alias"),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.overlay_create(id,&topo,"/a/c/newdir",None,0o755,0o022,1).unwrap();
+        fs.overlay_create(id,&topo,"/a/c/newdir/link",Some("../../b/file"),0o666,0o022,2).unwrap();
+        assert_eq!(fs.overlay_readlink(id,&topo,"/a/c/newdir/link").unwrap(),"../../b/file");
+        fs.overlay_update(id,&topo,"/link",OverlayUpdate::Chmod(0o640),3).unwrap();
+        fs.overlay_update(id,&topo,"/link",OverlayUpdate::Chown(None,Some(101)),4).unwrap();
+        fs.overlay_update(id,&topo,"/link",OverlayUpdate::Utime(123),5).unwrap();
+        let (_,st,p)=fs.overlay_path_metadata(id,&topo,"/link",true).unwrap();
+        assert_eq!(p,InodePermissions{uid:1000,gid:101,mode:0o640});
+        assert_eq!(st.mtime.get(),123);
+        fs.overlay_update(id,&topo,"/link",OverlayUpdate::Truncate(3),6).unwrap();
+        fs.overlay_update(id,&topo,"/link",OverlayUpdate::Truncate(5),7).unwrap();
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().read("/a/b/file").unwrap(),b"abc\0\0");
+        fs.overlay_update(id,&topo,"/a/b/write-only",OverlayUpdate::Truncate(0),8).unwrap();
+        fs.overlay_link(id,&topo,"/a/b/alias-source","/a/c/alias").unwrap();
+        let (one,st,_)=fs.overlay_path_metadata(id,&topo,"/a/b/alias-source",true).unwrap();
+        assert_eq!(st.nlink(),2);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/a/c/alias",true).unwrap().0,one);
+        fs.overlay_update(id,&topo,"/a/c/alias",OverlayUpdate::Truncate(0),9).unwrap();
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/a/b/alias-source",true).unwrap().1.size.get(),0);
+        fs.overlay_unlink(id,topo.upper(),topo.lowers(),"/a/b/hidden",10).unwrap();
+        fs.overlay_create(id,&topo,"/a/b/hidden",None,0o755,0o022,11).unwrap();
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/a/b/hidden",true).unwrap().1.file_type,FT_DIR);
+        {
+            let mut v=fs.authorized(id,0o022);
+            assert_eq!(v.read("/base/a/b/file").unwrap(),b"abcdef");
+            assert_eq!(v.read("/base/a/b/alias-source").unwrap(),b"data");
+            assert_eq!(v.path_metadata("/base/a/b/alias-source",true).unwrap().1.nlink(),1);
+            assert_eq!(v.path_metadata("/base/a/b/file",true).unwrap().2.mode,0o600);
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_registered_overlay_lifecycle_retains_guards_until_last_lease() {
         use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError,RootReservation};
         let mut src=image_with_blocks(512);
