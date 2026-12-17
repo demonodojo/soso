@@ -2100,6 +2100,122 @@ mod tests {
         assert_eq!(report.unreferenced_blocks, 0);
     }
 
+    // A device with spare capacity beyond the committed filesystem.
+    // Avoid allocating a full 128 MiB image merely to cross the first
+    // bitmap-block boundary.
+    struct ExpandedDisk {
+        original: MemBlockDevice,
+        capacity: u64,
+        extra: alloc::collections::BTreeMap<u64, Block>,
+    }
+    impl BlockDevice for ExpandedDisk {
+        fn block_count(&self) -> u64 { self.capacity }
+        fn read_block(&mut self, b:u64, out:&mut Block) -> Result<(),BlockError> {
+            if b>=self.capacity { return Err(BlockError::Io); }
+            if b<self.original.block_count() { return self.original.read_block(b,out); }
+            if let Some(data)=self.extra.get(&b) { *out=*data; }
+            else { out.fill(0); }
+            Ok(())
+        }
+        fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
+            if b>=self.capacity { return Err(BlockError::Io); }
+            if b<self.original.block_count() { return self.original.write_block(b,data); }
+            self.extra.insert(b,*data);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(),BlockError> { self.original.flush() }
+    }
+
+    #[test]
+    fn v12_grow_across_bitmap_boundary_preserves_tree_and_free_space() {
+        let mut src=image_with_blocks(129);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let disk=ExpandedDisk{original:dst,capacity:BLOCK_SIZE as u64*8+9,
+            extra:alloc::collections::BTreeMap::new()};
+        let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+        let generation=fs.generation();
+        let free=fs.free_blocks();
+        let root=fs.tree_root;
+        let ino=fs.resolve("/original").unwrap();
+        let target=fs.dev.block_count();
+        assert_eq!(fs.grow_to(target+1),Err(FsError::NoSpace));
+        assert_eq!(fs.block_count(),129);
+        // Force a reservation failure without allowing writes.
+        fs.transaction_block_limit=Some(0);
+        let bitmap=fs.bitmap.clone();
+        assert_eq!(fs.grow_to(target),Err(FsError::NoSpace));
+        assert_eq!(fs.bitmap,bitmap);
+        assert_eq!(fs.frozen,bitmap);
+        assert_eq!(fs.generation(),generation);
+        assert!(!fs.dirty && !fs.write_fenced);
+        fs.transaction_block_limit=None;
+        fs.grow_to(target).unwrap();
+        assert_eq!(fs.block_count(),target);
+        assert_eq!(fs.bitmap_blocks(),2);
+        assert_eq!(fs.generation(),generation+1);
+        assert_eq!(fs.tree_root,root);
+        assert_eq!(fs.free_blocks(),free+target-129-1);
+        // Idempotence, and never shrink the volume.
+        fs.grow_to(target).unwrap();
+        fs.grow_to(129).unwrap();
+        assert_eq!(fs.generation(),generation+1);
+        let mut fs=Sosofs::mount_format(fs.into_device(),MAGIC_V12).unwrap();
+        assert_eq!(fs.block_count(),target);
+        assert_eq!(fs.resolve("/alias").unwrap(),ino);
+        assert_eq!(fs.read_file(ino).unwrap(),b"existing content");
+        assert_eq!(verify_integrity(&mut fs,1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_grow_survives_every_bitmap_and_superblock_publication_cut() {
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut extended=MemBlockDevice::new(256);
+        let mut block=[0;BLOCK_SIZE];
+        for b in 0..dst.block_count() {
+            dst.read_block(b,&mut block).unwrap();
+            extended.write_block(b,&block).unwrap();
+        }
+        let generation=Sosofs::mount_format(extended.clone(),MAGIC_V12).unwrap().generation();
+        let attempt=|cut,torn| {
+            let disk=CrashDisk{durable:extended.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut,torn};
+            let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+            let bitmap=fs.bitmap.clone();
+            let result=fs.grow_to(256);
+            if result.is_err() {
+                assert_eq!(result,Err(FsError::Io));
+                assert_eq!(fs.block_count(),128);
+                assert_eq!(fs.generation(),generation);
+                assert_eq!(fs.bitmap,bitmap);
+                assert_eq!(fs.frozen,bitmap);
+                assert!(!fs.dirty && fs.write_fenced);
+                assert_eq!(fs.grow_to(256),Err(FsError::Io));
+            }
+            (result,fs.into_device())
+        };
+        let (ok,complete)=attempt(usize::MAX,false);
+        ok.unwrap();
+        assert!(complete.ops>0 && complete.pending.is_empty());
+        for torn in [false,true] {
+            for cut in 0..complete.ops {
+                let (result,disk)=attempt(cut,torn);
+                assert!(result.is_err(),"cut {cut}");
+                let mut fs=Sosofs::mount_format(disk.durable,MAGIC_V12).unwrap();
+                assert!(matches!((fs.block_count(),fs.generation()),
+                    (128,g) if g==generation) || matches!((fs.block_count(),fs.generation()),
+                    (256,g) if g==generation+1));
+                let ino=fs.resolve("/original").unwrap();
+                assert_eq!(fs.read_file(ino).unwrap(),b"existing content");
+                assert_eq!(verify_integrity(&mut fs,1024).unwrap().unreferenced_blocks,0);
+                fs.grow_to(256).unwrap();
+                assert_eq!(fs.block_count(),256);
+            }
+        }
+    }
+
     #[test]
     fn v12_direct_commit_failure_discards_staged_state_and_fences() {
         let mut src = image();
