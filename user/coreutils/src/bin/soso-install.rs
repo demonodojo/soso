@@ -133,7 +133,7 @@ fn help() {
            soso-install list           # discos, uso y particiones (sin instalar)\n\
            soso-install status         # estado de la entrada de arranque UEFI\n\
            soso-install <id|nombre> [--yes]\n\
-           soso-install nvme0 --prepare-v12 [--yes]  # prepara v11 para conversión offline; no registra arranque\n\\
+           soso-install nvme0 --prepare-v12 [--yes]  # prepara v11 para conversión offline; no registra arranque\n\
            soso-install nvme1 [--yes]\n\
            soso-install <id|nombre> --force   # sobrescribir disco con otro SO\n\
          \n\
@@ -768,8 +768,16 @@ fn certified_staging_gpt(id:u32,sectors:u64)->bool {
     let Some((a,e))=read(1) else {return false;};
     let Some((b,f))=sectors.checked_sub(1).and_then(read) else {return false;};
     if gptdisk::validate_mirror(&a,&e,&b,&f).is_err(){return false;}
-    root_range(id).is_some_and(|(first,count)|first%SOSOFS_BLOCK_SECTORES==0
-        && count%SOSOFS_BLOCK_SECTORES==0 && legacy_headers(id,first,count).is_some())
+    let Some(root)=gptdisk::entry(&e,&a,GPT_ROOT) else {return false;};
+    let Some(esp)=gptdisk::entry(&e,&a,0) else {return false;};
+    if !gptdisk::entry_used(root) || !gptdisk::entry_used(esp)
+        || Some(gptdisk::entry_type(root))!=Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+        || Some(gptdisk::entry_type(esp))!=Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B") {return false;}
+    let first=gptdisk::entry_first_lba(root);
+    let Some(count)=gptdisk::entry_last_lba(root).checked_sub(first).and_then(|n|n.checked_add(1))
+        else {return false;};
+    first%SOSOFS_BLOCK_SECTORES==0 && count%SOSOFS_BLOCK_SECTORES==0
+        && legacy_headers(id,first,count).is_some()
 }
 
 fn verify_installed_identity(id:u32,esp_lba:u64,esp:&Guid)->bool {
