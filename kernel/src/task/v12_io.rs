@@ -794,6 +794,44 @@ pub(crate) fn prepare_overlay_spawn(upper:&str,lowers:&[&str],credentials:Creden
 
 /// Trusted mount configuration for a new process. No userspace ABI or
 /// production activation is implied by preparing this candidate.
+/// Experimental root-block extension: v12_mount=DEST|UPPER|LOWER[|LOWER...].
+/// All physical paths are revalidated by SosoFS, not the legacy VFS.
+pub(crate) const MOUNT_SPEC_PREFIX:&str="v12_mount=";
+pub(crate) fn valid_mount_spec(spec:&str)->bool {
+    let Some(spec)=spec.strip_prefix(MOUNT_SPEC_PREFIX) else{return false;};
+    let fields:alloc::vec::Vec<&str>=spec.split('|').collect();
+    if fields.len()<3 || fields.len()>10 {return false;}
+    fields.iter().all(|p|p.starts_with('/') && *p!="/" && p.len()<=4096 &&
+        p[1..].split('/').all(|c|!c.is_empty() && c!="." && c!=".." &&
+            !c.contains(['\0','\r','\n','\t'])))
+}
+pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&[&str],
+    credentials:Credentials,quota:u64)->Result<sosofs::migration::PreparedOverlay,i64> {
+    if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    // A nonzero root quota must not silently become an unbounded total
+    // namespace quota when extra writable uppers are added.
+    if !specs.is_empty() && quota!=0 {return Err(-abi::ENOSYS);}
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        let id=credentials.filesystem_identity();
+        let root=fs.prepare_overlay_roots(id,upper,lowers,quota).map_err(errno)?;
+        let mut table=sosofs::permissions::OverlayMountTable::new(root);
+        for spec in specs {
+            if !valid_mount_spec(spec){return Err(-abi::EINVAL);}
+            let fields:alloc::vec::Vec<&str>=spec[MOUNT_SPEC_PREFIX.len()..].split('|').collect();
+            let topology=fs.prepare_overlay_roots(id,fields[1],&fields[2..],0).map_err(errno)?;
+            table.add(fields[0],topology).map_err(errno)?;
+        }
+        fs.prepare_mounted_spawn(id,table).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(upper,lowers,specs);Err(-abi::ENOSYS)}
+}
+
 pub(crate) fn prepare_mounted_spawn(table:sosofs::permissions::OverlayMountTable,credentials:Credentials)
     ->Result<sosofs::migration::PreparedOverlay,i64> {
     if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
@@ -1229,3 +1267,18 @@ pub(crate) fn mutate_relative(lease: &ReadLease, relative: &str,
     })
 }
 
+
+#[cfg(test)]
+mod mount_spec_tests {
+    use super::*;
+    #[test]
+    fn v12_mount_spec_requires_absolute_literal_paths() {
+        assert!(valid_mount_spec("v12_mount=/data|/upper|/lower"));
+        assert!(valid_mount_spec("v12_mount=/data/log|/upper|/base|/image"));
+        for bad in ["v12_mount=/|/upper|/lower","v12_mount=/data|/upper",
+            "v12_mount=/data|relative|/lower","v12_mount=/data|/up/../bad|/lower",
+            "v12_mount=/data|/upper|/lower//x","v12_mount=/data|/upper|"] {
+            assert!(!valid_mount_spec(bad));
+        }
+    }
+}
