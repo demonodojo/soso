@@ -4831,6 +4831,12 @@ mod tests {
         assert_eq!(fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut out).unwrap(),5);
         assert_eq!(&out[..5],b"lower");
         fs.retire_overlay_namespace(12).unwrap();
+        // Existing directory leases remain usable, but cannot mint a new
+        // lease or be used by a different owner after retirement.
+        assert!(fs.open_overlay_directory_descriptor(other,id,"/",false).is_err());
+        assert!(fs.duplicate_descriptor(other,dir,id,FileAccess::Directory).is_err());
+        assert!(fs.overlay_directory_page(owner,dir,id,0,64,true).is_err());
+        assert_eq!(fs.overlay_directory_metadata(other,dir,id).unwrap().1.file_type,crate::layout::FT_DIR);
         fs.close_descriptor(owner,fd,id).unwrap();
         assert_eq!(fs.live_overlay_reservations().unwrap().len(),2);
         assert_eq!(fs.authorized(id,0o022).replace("/base/file",b"bad",0),
