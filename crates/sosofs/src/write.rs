@@ -597,6 +597,83 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Create a directory or literal symlink and its missing upper
+    /// parents in one publication. A preexisting whiteout is retained:
+    /// recreating a directory at that name must remain opaque.
+    pub(crate) fn overlay_create_owned(&mut self,anchor:u64,
+        parents:&[(u64,&str,InodePermissions)],name:&str,target:Option<&str>,
+        perms:InodePermissions,mtime:u64)->Result<u64,FsError> {
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        if target.is_some_and(|t|t.is_empty() || t.len()>SYMLINK_MAX || t.as_bytes().contains(&0)) {
+            return Err(FsError::NameTooLong);
+        }
+        let r=(|| {
+            let mut dir=anchor;
+            for &(source,component,p) in parents {
+                if self.stat_inode(source)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                dir=self.copy_up_inner(source,dir,component,p)?;
+            }
+            match self.lookup(dir,name) {
+                Ok(_)=>return Err(FsError::Exists),
+                Err(FsError::NotFound)=>{},
+                Err(e)=>return Err(e),
+            }
+            let ino=match target {
+                Some(t)=>self.create_file_inner(dir,name,t.as_bytes(),mtime,FT_SYMLINK)?,
+                None=>self.mkdir_inner(dir,name,mtime)?,
+            };
+            self.set_permissions_inner(ino,perms)?;
+            Ok(ino)
+        })();
+        self.finish(r)
+    }
+
+    /// Apply a checked metadata update or resize to a visible upper inode
+    /// or copy it up with all missing parents, in one transaction.
+    pub(crate) fn overlay_update_owned(&mut self,anchor:u64,
+        entries:&[(u64,&str,InodePermissions)],source:u64,perms:Option<InodePermissions>,
+        mtime:Option<u64>,size:Option<u64>,now:u64)->Result<(),FsError> {
+        if self.sb.magic!=MAGIC_V12 || entries.len()>64 {return Err(FsError::Corrupt);}
+        let r=(|| {
+            let mut ino=source;
+            let mut parent=anchor;
+            for (i,&(origin,name,p)) in entries.iter().enumerate() {
+                let last=i+1==entries.len();
+                if !last && self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                if last && origin!=source {return Err(FsError::Corrupt);}
+                if last && size==Some(0) && self.stat_inode(origin)?.file_type==FT_FILE {
+                    match self.lookup(parent,name) {
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{},
+                        Err(e)=>return Err(e),
+                    }
+                    ino=self.create_file_inner(parent,name,&[],now,FT_FILE)?;
+                    self.set_permissions_inner(ino,p)?;
+                }else{ino=self.copy_up_inner(origin,parent,name,p)?;}
+                parent=ino;
+            }
+            if let Some(size)=size {
+                self.guard_image_write(ino)?;
+                let st=self.stat_inode(ino)?;
+                if st.file_type!=FT_FILE {return Err(FsError::NotAFile);}
+                let old=st.size.get();
+                if size<old {self.truncate_inner(ino,size,now)?;}
+                else if size>old {
+                    let growth=size-old;
+                    if growth>1024*1024 || usize::try_from(size).is_err(){return Err(FsError::NoSpace);}
+                    let mut zeros=Vec::new();
+                    zeros.try_reserve_exact(growth as usize).map_err(|_|FsError::NoSpace)?;
+                    zeros.resize(growth as usize,0);
+                    self.append_file_inner(ino,&zeros,now)?;
+                }
+            }
+            if let Some(p)=perms {self.set_permissions_inner(ino,p)?;}
+            if let Some(t)=mtime {self.set_mtime_inner(ino,t)?;}
+            Ok(())
+        })();
+        self.finish(r)
+    }
+
     /// Publish upper parent copies, an optional upper unlink and the
     /// persistent whiteout together. A failure cannot expose the lower
     /// entry by removing the upper name without its marker.
