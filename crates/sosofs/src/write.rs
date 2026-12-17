@@ -564,6 +564,68 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Publish upper parent copies, an optional upper unlink and the
+    /// persistent whiteout together. A failure cannot expose the lower
+    /// entry by removing the upper name without its marker.
+    pub(crate) fn whiteout_owned(&mut self, dir:u64,
+        parents:&[(u64,&str,InodePermissions)], name:&str,
+        remove_upper:bool, mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::{V12_WHITEOUT_DIR,WHITEOUT_PERMS};
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        if name.is_empty() || name=="." || name==".." || name==V12_WHITEOUT_DIR
+            || name.len()>NAME_MAX || name.contains('/') || name.as_bytes().contains(&0) {
+            return Err(FsError::NameTooLong);
+        }
+        let r=(|| {
+            let mut parent=dir;
+            for &(source,component,perms) in parents {
+                if self.stat_inode(source)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                parent=self.copy_up_inner(source,parent,component,perms)?;
+            }
+            if remove_upper {
+                let ino=self.lookup(parent,name)?;
+                if !matches!(self.stat_inode(ino)?.file_type,FT_FILE|FT_SYMLINK) {
+                    return Err(FsError::NotAFile);
+                }
+                self.unlink_inner(parent,name)?;
+            } else {
+                match self.lookup(parent,name) {
+                    Err(FsError::NotFound)=>{},
+                    Ok(_)=>return Err(FsError::Exists),
+                    Err(e)=>return Err(e),
+                }
+            }
+            let markers=match self.lookup(parent,V12_WHITEOUT_DIR) {
+                Ok(ino)=>{
+                    if self.stat_inode(ino)?.file_type!=FT_DIR || self.inode_permissions(ino)?!=WHITEOUT_PERMS {
+                        return Err(FsError::Corrupt);
+                    }
+                    ino
+                },
+                Err(FsError::NotFound)=>{
+                    let ino=self.mkdir_inner(parent,V12_WHITEOUT_DIR,mtime)?;
+                    self.set_permissions_inner(ino,WHITEOUT_PERMS)?;
+                    ino
+                },
+                Err(e)=>return Err(e),
+            };
+            match self.lookup(markers,name) {
+                Ok(ino)=>{
+                    let st=self.stat_inode(ino)?;
+                    if st.file_type!=FT_FILE || st.size.get()!=0 || st.nlink()!=1
+                        || self.inode_permissions(ino)?!=WHITEOUT_PERMS {return Err(FsError::Corrupt);}
+                },
+                Err(FsError::NotFound)=>{
+                    let ino=self.create_file_inner(markers,name,&[],mtime,FT_FILE)?;
+                    self.set_permissions_inner(ino,WHITEOUT_PERMS)?;
+                },
+                Err(e)=>return Err(e),
+            }
+            Ok(())
+        })();
+        self.finish(r)
+    }
+
     fn copy_up_inner(&mut self, source:u64, dir:u64, name:&str,
         perms:InodePermissions) -> Result<u64,FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
