@@ -223,6 +223,38 @@ pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string
     {let _=path;Err(-abi::ENOSYS)}
 }
 
+/// Early OTA mutations use the native authorized view, never the legacy
+/// VFS. Each file publication is one CoW transaction.
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_write(path:&str,data:&[u8],mode:u16)->Result<(),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        if !writes_allowed() {return Err(-abi::EROFS);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0);
+        view.replace_or_create_regular(path,data,crate::time::wall_secs(),mode).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(path,data,mode);Err(-abi::ENOSYS)}
+}
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_remove(path:&str)->Result<(),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        if !writes_allowed() {return Err(-abi::EROFS);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+        match view.unlink_file(path) {
+            Ok(())|Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(()),
+            Err(e)=>Err(errno(e)),
+        }
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+
 fn errno(e: AuthorizationError) -> i64 {
     match e {
         AuthorizationError::Denied => -abi::EACCES,
