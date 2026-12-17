@@ -2190,7 +2190,7 @@ fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64
     open_routed_path(&routed, flags, requested)
 }
 
-fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloexec: bool) -> Result<u64,i64> {
+fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloexec: bool, nofollow: bool) -> Result<u64,i64> {
     if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 && flags != super::v12_io::DIRECTORY_OPEN {
         let (owner, credentials) = super::current_file_authority()?;
         // Reserve the process FD capacity before publishing the name.
@@ -2209,13 +2209,13 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloe
                 p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
                 p.fds.len()
             };
-            let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope)?;
+            let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope, nofollow)?;
             let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec });
             if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
             Ok(slot as u64)
         });
     }
-    let lease = super::v12_io::open_at(path, flags)?;
+    let lease = super::v12_io::open_at_options(path, flags, nofollow)?;
     return super::with_current(|p| alloc_fd(p, Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec }));
 }
 
@@ -2231,7 +2231,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
         // A reserved v12 path must never fall back to legacy VFS, even if
         // routing could not supply an authenticated request.
         let path = routed.request().ok_or(-abi::EINVAL)?;
-        return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested, false);
+        return open_v12_at(super::v12_io::AtPath::Request(path), flags, requested, false, false);
     }
     // This new access mode has not been implemented by the legacy VFS.
     if flags & abi::O_RDWR != 0 { return Err(-abi::ENOSYS); }
@@ -4306,7 +4306,7 @@ fn user_cstr_len(ptr: u64) -> Result<u64, i64> {
 }
 
 fn linux_v12_open_flags(flags: u64, requested: u64) -> Result<u64,i64> {
-    let flags = flags & !(0x8000 | 0x80000); // O_LARGEFILE, O_CLOEXEC (per FD)
+    let flags = flags & !(0x8000 | 0x80000 | 0x20000); // LARGEFILE, CLOEXEC, NOFOLLOW handled separately
     if flags == 0x10000 { return Ok(super::v12_io::DIRECTORY_OPEN); }
     if flags & !(3 | 0x40 | 0x80 | 0x200 | 0x400) != 0 { return Err(-abi::ENOSYS); }
     let mut native = match flags & 3 {
@@ -4340,9 +4340,10 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
         // Unsupported legacy dirfds retain their old ENOSYS behavior.
         let lease = v12_dir_lease(dirfd)?;
         let cloexec = flags & 0x80000 != 0;
+        let nofollow = flags & 0x20000 != 0;
         let flags = linux_v12_open_flags(flags, requested)?;
         return open_v12_at(super::v12_io::AtPath::DirFd(&lease, &raw), flags,
-            (requested & 0o777) as u16, cloexec);
+            (requested & 0o777) as u16, cloexec, nofollow);
     }
     let name = v12_route(&raw);
     // Do not change the legacy native openat compatibility bridge.
@@ -4361,10 +4362,11 @@ fn sys_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, requested: u64) -> Re
     // a requested mutation to an innocuous read. O_LARGEFILE is harmless.
     if super::v12_io::reserved(&name) {
         let cloexec = flags & 0x80000 != 0;
+        let nofollow = flags & 0x20000 != 0;
         let flags = linux_v12_open_flags(flags, requested)?;
         let path = name.request().ok_or(-abi::EINVAL)?;
         return open_v12_at(super::v12_io::AtPath::Request(path), flags,
-            (requested & 0o777) as u16, cloexec);
+            (requested & 0o777) as u16, cloexec, nofollow);
     }
     // Linux (asm-generic): WRONLY=1, RDWR=2, CREAT=64, EXCL=128, TRUNC=512, APPEND=1024.
     let acc = flags & 3;
