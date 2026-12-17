@@ -2325,6 +2325,82 @@ mod tests {
     }
 
     #[test]
+    fn v12_namespace_quota_accounts_live_inodes_and_delegated_growth() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
+        let full = AuthorizationError::Filesystem(FsError::NoSpace);
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let user = Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view = editor.authorized(user, 0o022);
+            view.create("/quota", b"", 0, 0o755, true).unwrap();
+            view.create("/quota/a", b"abcd", 0, 0o600, false).unwrap();
+            view.link_file("/quota/a", "/quota/alias").unwrap();
+            view.create("/quota/hidden", b"xyz", 0, 0o000, false).unwrap();
+            view.symlink("/quota/sym", "/a", 0).unwrap();
+            view.create("/outside", &[9; 100], 0, 0o600, false).unwrap();
+        }
+        let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
+        let (scope, _) = fs.namespace_root_with_quota(user, "/quota", false, 12).unwrap();
+        let owner = DescriptorOwner{process:7,epoch:1,namespace:42};
+        let child = DescriptorOwner{process:8,epoch:1,namespace:42};
+        let fd = fs.open_scoped_descriptor(owner,user,"/a",FileAccess::ReadWrite,Some(scope)).unwrap();
+        let inherited = fs.delegate_descriptor(owner,fd,user,child,user).unwrap();
+        // 4 regular bytes (not 8 for the hardlink), 3 hidden bytes,
+        // 2 link bytes: precisely three bytes remain.
+        fs.descriptor(owner,fd,user).unwrap().write_at(4,b"efg",0).unwrap();
+        let before = fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.descriptor(child,inherited,user).unwrap().write_at(7,b"h",0),Err(full));
+        assert_eq!(fs.descriptor(child,inherited,user).unwrap().truncate(8,0),Err(full));
+        {
+            let mut view = fs.authorized_scoped(user,0o022,Some(scope)).unwrap();
+            assert_eq!(view.replace("/a",b"abcdefgh",0),Err(full));
+            assert_eq!(view.create("/new",b"x",0,0o600,false),Err(full));
+            assert_eq!(view.symlink("/newlink","a",0),Err(full));
+            assert_eq!(view.read("/alias").unwrap(),b"abcdefg");
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Overwriting in place remains legal at the limit. Shrinking
+        // through a delegated handle makes capacity visible to all peers.
+        fs.descriptor(child,inherited,user).unwrap().write_at(0,b"z",0).unwrap();
+        fs.descriptor(child,inherited,user).unwrap().truncate(5,0).unwrap();
+        let append = fs.open_scoped_descriptor(owner,user,"/alias",FileAccess::Write,Some(scope)).unwrap();
+        fs.descriptor(owner,append,user).unwrap().append(b"ij",0).unwrap();
+        assert_eq!(fs.descriptor(owner,append,user).unwrap().append(b"k",0),Err(full));
+        {
+            let mut view = fs.authorized_scoped(user,0o022,Some(scope)).unwrap();
+            view.unlink_file("/alias").unwrap();
+            assert_eq!(view.create("/new",b"x",0,0o600,false),Err(full));
+            view.unlink_file("/hidden").unwrap();
+            view.create("/new",b"xyz",0,0o600,false).unwrap();
+            assert_eq!(view.read("/a").unwrap(),b"zbcdeij");
+        }
+        fs.close_descriptor(owner,append,user).unwrap();
+        fs.close_descriptor(child,inherited,user).unwrap();
+        fs.close_descriptor(owner,fd,user).unwrap();
+        // Rename the root on the host: the quota capability follows its
+        // inode, not the old spelling. Existing usage above a new lower
+        // limit permits cleanup, but not growth.
+        fs.authorized(user,0o022).rename_directory("/quota","/renamed-quota",0).unwrap();
+        {
+            let mut view = fs.authorized_scoped(user,0o022,Some(scope)).unwrap();
+            assert_eq!(view.create("/extra",b"x",0,0o600,false),Err(full));
+        }
+        let (tight, _) = fs.namespace_root_with_quota(user,"/renamed-quota",false,2).unwrap();
+        let mut view = fs.authorized_scoped(user,0o022,Some(tight)).unwrap();
+        assert_eq!(view.replace("/a",b"abcdefgh",0),Err(full));
+        view.replace("/a",b"",0).unwrap();
+        view.unlink_file("/new").unwrap();
+        assert_eq!(view.create("/extra",b"x",0,0o600,false),Err(full));
+        view.unlink_file("/sym").unwrap();
+        view.create("/extra",b"xy",0,0o600,false).unwrap();
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_writable_namespace_handles_reject_cross_root_links_and_moves() {
         use crate::permissions::{Identity,DescriptorOwner,FileAccess};
         let mut src=image_with_blocks(512);
