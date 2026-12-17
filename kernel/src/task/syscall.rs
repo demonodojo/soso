@@ -6112,7 +6112,7 @@ fn container_linux_syscall_allowed(nr: u64) -> bool {
         | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 74 | 77
         | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
         | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
-        | 267 | 318) || (matches!(nr,17|18|76|81|84|90|92|258|260|263|264|268|316)
+        | 267 | 318) || (matches!(nr,17|18|72|76|81|84|90|92|258|260|263|264|268|316)
         && super::with_current(|p|p.v12_scope.is_some()))
 }
 
@@ -6229,18 +6229,46 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
 // New Linux mutation handlers are deliberately restricted to the reserved
 // experimental v12 volume. Do not silently route them through legacy VFS.
 fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
+    // F_DUPFD and F_DUPFD_CLOEXEC allocate at or above the requested
+    // minimum while holding the shared descriptor-table lock.
+    if cmd == 0 || cmd == 1030 {
+        return super::with_current(|p| {
+            let old = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
+            let Fd::V12Read { lease, pos, .. } = old else { return Err(-abi::ENOSYS); };
+            if arg >= MAX_FDS as u64 { return Err(-abi::EINVAL); }
+            let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
+            let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(), epoch, namespace: p.contenedor };
+            lease.sync(owner, p.credentials)?;
+            let start = arg as usize;
+            let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
+                .unwrap_or(p.fds.len().max(start));
+            if index >= MAX_FDS { return Err(-abi::EMFILE); }
+            let duplicate = Fd::V12Read { lease: lease.clone(), pos: pos.clone(), cloexec: cmd == 1030 };
+            if index >= p.fds.len() {
+                let extra = index + 1 - p.fds.len();
+                p.fds.try_reserve(extra).map_err(|_| -abi::ENOMEM)?;
+                p.fds.resize_with(index + 1, || None);
+            }
+            p.fds[index] = Some(duplicate);
+            Ok(index as u64)
+        });
+    }
     with_fd(fd, |slot| {
-        let Fd::V12Read { cloexec, .. } = slot else { return Err(-abi::ENOSYS); };
+        let Fd::V12Read { lease, cloexec, .. } = slot else { return Err(-abi::ENOSYS); };
         match cmd {
             1 => Ok(u64::from(*cloexec)), // F_GETFD
             2 if arg & !1 == 0 => { *cloexec = arg != 0; Ok(0) }, // F_SETFD
             2 => Err(-abi::EINVAL),
+            3 => Ok(if lease.readable() && lease.writable() { 2 } else if lease.writable() { 1 } else { 0 }
+                | if lease.writable() && !lease.positioned() { 0x400 } else { 0 }
+                | if lease.directory() { 0x10000 } else { 0 }), // F_GETFL: effective supported status flags
             _ => Err(-abi::ENOSYS),
         }
     })
 }
 
 fn linux_v12_pread(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64,i64> {
+    if (offset as i64) < 0 { return Err(-abi::EINVAL); }
     let (owner, credentials) = super::current_file_authority()?;
     let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
     let mut dst = user_slice_mut(buf, len.min(4096))?;
