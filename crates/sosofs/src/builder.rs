@@ -467,6 +467,61 @@ mod layer_tests {
     }
 
     #[test]
+    fn fresh_v12_matches_production_policy_and_refuses_existing_image() {
+        use crate::migration::{OfflineV12,check_v12,publish_copy};
+        use crate::policy::{ProductionPolicy,HomeOwner,classify};
+        let base=tmp("fresh-v12");
+        let layer=tmp("fresh-v12-layer");
+        for d in ["etc","bin","home/ana","share"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::fs::write(base.join("etc/ssh_host_key"),b"secret").unwrap();
+        std::fs::write(base.join("bin/init"),b"\x7fELFtest").unwrap();
+        std::fs::write(base.join("home/ana/notes"),b"private notes").unwrap();
+        std::fs::write(layer.join("tool"),b"#!/bin/sosh\n").unwrap();
+        let layers=[("share/tools",layer.as_path())];
+        let policy=ProductionPolicy{homes:vec![HomeOwner::parse("ana:1000:100").unwrap()]};
+        let mut direct=MemBlockDevice::new(256);
+        build_v12_image_with_layers(&base,&layers,&mut direct,&policy).unwrap();
+        assert!(Sosofs::mount(direct.clone()).is_err());
+        assert_eq!(check_v12(direct.clone(),1024).unwrap().unreferenced_blocks,0);
+        let before=direct.data().to_vec();
+        assert!(matches!(build_v12_image_with_layers(&base,&layers,&mut direct,&policy),
+            Err(BuildError::InvalidV12)));
+        assert_eq!(direct.data(),before.as_slice());
+        let mut legacy=MemBlockDevice::new(256);
+        build_image_with_layers(&base,&layers,&mut legacy).unwrap();
+        let facts=classify(&mut legacy,1024).unwrap();
+        let mut migrated=MemBlockDevice::new(256);
+        publish_copy(&mut legacy,&mut migrated,1024,|ino,st|policy.permissions(&facts,ino,st)).unwrap();
+        let mut fresh=OfflineV12::open(direct,1024).unwrap();
+        let mut old=OfflineV12::open(migrated,1024).unwrap();
+        for path in ["/","/etc/ssh_host_key","/bin/init","/home/ana","/home/ana/notes","/share/tools/tool"] {
+            let a=fresh.fs().resolve(path).unwrap();
+            let b=old.fs().resolve(path).unwrap();
+            assert_eq!(fresh.fs().inode_permissions(a).unwrap(),old.fs().inode_permissions(b).unwrap(),"{path}");
+            if fresh.fs().stat_inode(a).unwrap().file_type==FT_FILE {
+                assert_eq!(fresh.fs().read_file(a).unwrap(),old.fs().read_file(b).unwrap(),"{path}");
+            }
+        }
+        for d in [base,layer] {std::fs::remove_dir_all(d).unwrap();}
+    }
+
+    #[test]
+    fn fresh_v12_failed_build_is_fenced() {
+        let base=tmp("fresh-v12-full");
+        std::fs::write(base.join("big"),vec![1u8;8*BLOCK_SIZE]).unwrap();
+        let mut disk=MemBlockDevice::new(4);
+        assert!(build_v12_image_with_layers(&base,&[],&mut disk,
+            &crate::policy::ProductionPolicy::default()).is_err());
+        assert_eq!(&disk.data()[..8],&MAGIC_MIGRATING);
+        assert_eq!(&disk.data()[BLOCK_SIZE..BLOCK_SIZE+8],&MAGIC_MIGRATING);
+        assert!(Sosofs::mount(disk.clone()).is_err());
+        assert!(crate::migration::check_v12(disk,1024).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn layer_is_mounted_without_touching_the_base_tree() {
         let base = tmp("base");
         std::fs::create_dir_all(base.join("share/otro")).unwrap();
