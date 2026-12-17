@@ -2994,10 +2994,17 @@ mod tests {
             Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
         assert_eq!(fs.overlay_rename(id,hi,&layers,"/tree","/into-tree/cycle",0),
             Err(AuthorizationError::InvalidPath));
-        assert_eq!(fs.overlay_rename(id,hi,&layers,"/linked","/new-linked",0),Err(AuthorizationError::Denied));
+        // Complete visible alias groups now move together, tested after the failed operations.
         assert_eq!(fs.overlay_rename(id,tight,&layers,"/only","/new-only",0),
             Err(AuthorizationError::Filesystem(FsError::NoSpace)));
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.overlay_rename(id,hi,&layers,"/linked","/new-linked",0).unwrap();
+        {
+            let mut view=fs.authorized_scoped(id,0o022,Some(hi)).unwrap();
+            assert_eq!(view.path_metadata("/new-linked/file",false).unwrap().0,
+                view.path_metadata("/linked-alias",false).unwrap().0);
+            assert_eq!(view.read("/linked-alias").unwrap(),b"link");
+        }
         // Whiteout of the last destination child makes the merged victim
         // empty. Moving into it must not resurrect its lower contents.
         fs.overlay_unlink(id,hi,&layers,"/dest/foreign",0).unwrap();
@@ -3637,7 +3644,8 @@ mod tests {
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
         let topology=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
         let tight=fs.prepare_overlay_roots(id,"/tight",&["/base"],1).unwrap();
-        fs.install_image_guards(&topology.reservations().unwrap()).unwrap();
+        fs.admit_overlay_namespace(11,id,topology.clone(),&[]).unwrap();
+        fs.admit_overlay_namespace(12,id,tight.clone(),&[]).unwrap();
         let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
         let before=fs.verify_integrity(1024).unwrap();
         for path in ["/sub/denied","/sub/write-only","/locked/file"] {
@@ -3648,7 +3656,7 @@ mod tests {
             false,false,true,true,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::SymlinkLoop)));
         assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&topology,"/dangling",FileAccess::Write,
             true,true,false,false,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::Exists)));
-        assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&tight,"/sub/file",FileAccess::ReadWrite,
+        assert_eq!(fs.open_overlay_mutating_descriptor(DescriptorOwner{namespace:12,..owner},id,&tight,"/sub/file",FileAccess::ReadWrite,
             false,false,false,false,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::NoSpace)));
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
         let fd=fs.open_overlay_mutating_descriptor(owner,id,&topology,"/link",FileAccess::ReadWrite,
@@ -3773,7 +3781,7 @@ mod tests {
             let attempt=|disk:CrashDisk| {
                 let mut fs=RestrictedV12::open(disk,256).unwrap();
                 let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
-                fs.install_image_guards(&topo.reservations().unwrap()).unwrap();
+                fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
                 let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
                 let path=if op==2{"/sub/new"}else{"/sub/file"};
                 let result=fs.open_overlay_mutating_descriptor(owner,id,&topo,path,FileAccess::ReadWrite,
@@ -4758,6 +4766,7 @@ mod tests {
                 v.create(p,b"",0,0o755,true).unwrap();
             }
             v.create("/tools/tool",b"old",0,0o700,false).unwrap();
+            v.chmod("/tools/tool",0o700).unwrap();
             v.symlink("/base/tool","/bin/tool",0).unwrap();
         }
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
