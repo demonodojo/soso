@@ -2360,6 +2360,16 @@ mod tests {
             view.create("/sub",b"",0,0o755,true).unwrap();
             view.rename_directory("/sub","/moved",0).unwrap();
             view.create("/moved/new",b"new",0,0o600,false).unwrap();
+            view.symlink("/sym","/inside",0).unwrap();
+            view.symlink("/dangling","/absent",0).unwrap();
+            assert_eq!(view.reject_final_symlink("/sym",false),
+                Err(crate::permissions::AuthorizationError::Filesystem(FsError::SymlinkLoop)));
+            assert_eq!(view.reject_final_symlink("/dangling",true),
+                Err(crate::permissions::AuthorizationError::Filesystem(FsError::SymlinkLoop)));
+            assert!(view.reject_final_symlink("/absent",true).is_ok());
+            assert!(view.reject_final_symlink("/absent",false).is_err());
+            assert!(view.reject_final_symlink("/write-only",false).is_ok());
+            assert!(view.reject_final_symlink("/shared",false).is_err());
         }
         {
             let mut view=fs.authorized_scoped(user,0o022,Some(ro)).unwrap();
@@ -2368,6 +2378,22 @@ mod tests {
             assert!(view.check_access("/inside",2).is_err());
             assert!(view.check_access("/write-only",1).is_ok());
         }
+        let root_fd=fs.open_scoped_descriptor(owner,user,"/",FileAccess::Directory,Some(ro)).unwrap();
+        let root=fs.descriptor(owner,root_fd,user).unwrap().metadata().unwrap().0;
+        {
+            let mut handle=fs.descriptor(owner,root_fd,user).unwrap();
+            assert_eq!(handle.directory_page_posix("/",0,1).unwrap(),alloc::vec![(String::from("."),root,FT_DIR)]);
+            assert_eq!(handle.directory_page_posix("/",1,1).unwrap(),alloc::vec![(String::from(".."),root,FT_DIR)]);
+            assert_eq!(handle.directory_page_posix("/",2,64).unwrap(),handle.directory_page(0,64).unwrap());
+        }
+        let child_fd=fs.open_scoped_descriptor(owner,user,"/moved",FileAccess::Directory,Some(rw)).unwrap();
+        let child=fs.descriptor(owner,child_fd,user).unwrap().metadata().unwrap().0;
+        fs.authorized_scoped(user,0o022,Some(rw)).unwrap().rename_directory("/moved","/shifted",0).unwrap();
+        assert_eq!(fs.descriptor(owner,child_fd,user).unwrap().directory_page_posix("/moved",0,2).unwrap(),
+            alloc::vec![(String::from("."),child,FT_DIR),(String::from(".."),root,FT_DIR)]);
+        fs.authorized_scoped(user,0o022,Some(rw)).unwrap().rename_directory("/shifted","/moved",0).unwrap();
+        fs.close_descriptor(owner,child_fd,user).unwrap();
+        fs.close_descriptor(owner,root_fd,user).unwrap();
         assert!(fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(ro)).is_err());
         assert!(fs.create_scoped_descriptor(owner,user,"/new",0o600,0,0,Some(ro)).is_err());
         let fd=fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(rw)).unwrap();
