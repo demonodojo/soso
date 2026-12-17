@@ -197,9 +197,11 @@ fn rescatar(
 ) -> bool {
     let dir = punto.dir();
     let ruta = format!("{DIR_BASE}/{dir}/punto.rec");
-    let datos = crate::vfs::resolve(&ruta)
-        .ok()
-        .and_then(|i| crate::vfs::read_file(i).ok());
+    let datos = if crate::task::v12_io::root_test() {
+        crate::task::v12_io::boot_read(&ruta).ok().flatten()
+    } else {
+        crate::vfs::resolve(&ruta).ok().and_then(|i| crate::vfs::read_file(i).ok())
+    };
     let Some(datos) = datos else {
         crate::println!("txn: rescate pedido pero no encuentro el punto en {ruta}");
         crate::otalog!("arranque: rescate sin punto en disco");
@@ -319,12 +321,18 @@ impl Vfs {
 impl Sistema for Vfs {
     fn leer(&mut self, de: De, rel: &str) -> Option<Vec<u8>> {
         let ruta = self.ruta(de, rel);
+        if crate::task::v12_io::root_test() {
+            return crate::task::v12_io::boot_read(&ruta).ok().flatten();
+        }
         let ino = crate::vfs::resolve(&ruta).ok()?;
         crate::vfs::read_file(ino).ok()
     }
 
     fn escribir(&mut self, rel: &str, datos: &[u8]) -> Result<(), ()> {
         let destino = format!("/{rel}");
+        if crate::task::v12_io::root_test() {
+            return crate::task::v12_io::boot_write(&destino,datos,modo_nuevo_v12(&destino,datos)).map_err(|_|());
+        }
         crear_arbol(parent_of(&destino));
         let (dir, nombre) = split_padre(&destino).ok_or(())?;
         let padre = crate::vfs::resolve(dir).map_err(|_| ())?;
@@ -337,6 +345,9 @@ impl Sistema for Vfs {
 
     fn borrar(&mut self, rel: &str) -> Result<(), ()> {
         let destino = format!("/{rel}");
+        if crate::task::v12_io::root_test() {
+            return crate::task::v12_io::boot_remove(&destino).map_err(|_|());
+        }
         let Some((dir, nombre)) = split_padre(&destino) else {
             return Ok(());
         };
@@ -351,6 +362,15 @@ impl Sistema for Vfs {
     fn guardar_diario(&mut self, j: &Journal) -> Result<(), ()> {
         escribir_diario(&self.dir, j)
     }
+}
+
+/// Legacy OTA manifests do not encode modes. For newly created system
+/// files use the same conservative inference as migration; existing
+/// regular files retain their metadata in boot_write.
+fn modo_nuevo_v12(path:&str,data:&[u8])->u16 {
+    if sosofs::policy::PRIVATE_PATHS.contains(&path) {0o600}
+    else if data.starts_with(b"\x7fELF") || data.starts_with(b"#!") {0o755}
+    else {0o644}
 }
 
 fn parent_of(path: &str) -> &str {
@@ -453,6 +473,9 @@ fn leer_diario(dir: &str) -> EstadoJournal {
 fn escribir_diario(dir: &str, j: &Journal) -> Result<(), ()> {
     let (a, b) = copias(dir);
     let destino = if j.seq % 2 == 0 { a } else { b };
+    if crate::task::v12_io::root_test() {
+        return crate::task::v12_io::boot_write(&destino,&j.format(),0o600).map_err(|_|());
+    }
     let (padre, nombre) = split_padre(&destino).ok_or(())?;
     let ino_padre = crate::vfs::resolve(padre).map_err(|_| ())?;
     let mtime = crate::time::wall_secs();
