@@ -1021,6 +1021,29 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.mount_namespace_for_root(scope)
     }
 
+    pub fn mounted_directory_path_for_inode(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,
+        ino:u64,hint:&str)->core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        crate::permissions::mounted_directory_path_for_inode(&mut self.0,identity,table,ino,hint)
+    }
+
+    pub fn mounted_directory_identity(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str)
+        ->core::result::Result<(u64,alloc::string::String),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,table,path,true,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        let (ino,_)=crate::permissions::overlay_directory_identity(&mut self.0,identity,topology,local)?;
+        Ok((ino,canonical))
+    }
+
+    pub fn mounted_load_executable(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str)
+        ->core::result::Result<Vec<u8>,crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,table,path,true,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        crate::permissions::overlay_load_executable(&mut self.0,identity,topology,local)
+    }
+
     /// Active and retired-but-still-pinned overlay roots for the kernel's
     /// exclusive single-root admission and directory relocation checks.
     pub fn live_overlay_reservations(&self)
@@ -4130,6 +4153,10 @@ mod tests {
         let mount_fd=fs.open_overlay_directory_descriptor(owner,id,"/mnt",false).unwrap();
         let root_ino=fs.overlay_directory_metadata(owner,root_fd,id).unwrap().0;
         let mount_ino=fs.overlay_directory_metadata(owner,mount_fd,id).unwrap().0;
+        assert_eq!(fs.mounted_directory_identity(1,id,"/mnt").unwrap(),(mount_ino,alloc::string::String::from("/mnt")));
+        assert_eq!(fs.mounted_directory_path_for_inode(1,id,mount_ino,"/mnt").unwrap(),"/mnt");
+        assert!(fs.mounted_directory_path_for_inode(1,id,mount_ino,"/").is_err());
+        assert_eq!(fs.mounted_directory_path_for_inode(1,id,root_ino,"/").unwrap(),"/");
         let page=fs.overlay_directory_page(owner,mount_fd,id,0,64,true).unwrap();
         assert_eq!(page[0].1,mount_ino);
         assert_eq!(page[1].1,root_ino);

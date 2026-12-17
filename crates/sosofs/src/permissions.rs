@@ -554,6 +554,27 @@ pub(crate) fn mount_canonical<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
 }
 
 /// Namespace mutation endpoints must have literal final names.
+pub(crate) fn mounted_directory_path_for_inode<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    table:&OverlayMountTable,ino:u64,hint:&str)->Result<String> {
+    // A lower can be shared by multiple mounts. The hint identifies
+    // the mount, never grants authority to a replacement inode.
+    let (topology,local)=table.route(hint)?;
+    let relative=overlay_directory_path_for_inode(fs,id,topology,ino,local)?;
+    let prefix=if hint==local {"/"} else if local=="/" {hint}
+        else {&hint[..hint.len()-local.len()]};
+    let path=if prefix=="/" {relative}
+        else if relative=="/" {String::from(prefix)}
+        else {alloc::format!("{prefix}{relative}")};
+    let canonical=mount_canonical(fs,id,table,&path,true,false)?;
+    let (selected,local)=table.route(&canonical)?;
+    if canonical!=path || selected!=topology {return Err(AuthorizationError::Denied);}
+    let rows=overlay_resolve(fs,id,selected.upper(),selected.lowers(),local)?;
+    if !rows.iter().any(|&(_,i,kind)|i==ino && kind==FT_DIR) {
+        return Err(AuthorizationError::Denied);
+    }
+    Ok(path)
+}
+
 pub(crate) fn mounted_mutation_path<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     table:&OverlayMountTable,path:&str,follow:bool,missing:bool)->Result<String> {
     AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;

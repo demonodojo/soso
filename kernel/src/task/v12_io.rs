@@ -428,8 +428,8 @@ fn resolve_request(fs: &mut Volume, credentials: Credentials, request: PathReque
         PathRequest::Relative { ino, hint, tail } => {
             if tail.is_empty() || tail.starts_with('/') { return Err(-abi::EINVAL); }
             let identity=credentials.filesystem_identity();
-            let base=if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-                fs.overlay_directory_path_for_inode(identity,&topology,ino,hint).map_err(errno)?
+            let base=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+                fs.mounted_directory_path_for_inode(namespace,identity,ino,hint).map_err(errno)?
             } else {
                 fs.authorized_scoped(identity,0o077,scope).map_err(errno)?
                     .directory_path_for_inode(ino,hint).map_err(errno)?
@@ -643,8 +643,8 @@ pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Creden
         if failed() { return Err(-abi::EIO); }
         let path = resolve_request(&mut fs, credentials, path,scope)?;
         let identity=credentials.filesystem_identity();
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            return fs.overlay_load_executable(identity,&topology,&path).map_err(errno);
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            return fs.mounted_load_executable(namespace,identity,&path).map_err(errno);
         }
         fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
             .load_executable(&path).map_err(errno)
@@ -668,7 +668,7 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let identity=credentials.filesystem_identity();
-        let topology=fs.overlay_for_upper(scope).map_err(errno)?.cloned();
+        let namespace=fs.mount_namespace_for_root(scope).map_err(errno)?;
         let mut denied = false;
         for (index, dir) in search.split(':').enumerate() {
             if index >= 64 { return Err(-abi::EINVAL); }
@@ -678,8 +678,8 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
                 // Do not normalize '..' lexically: scoped lookup must check
                 // each traversed directory and clamp traversal at its root.
                 let base = match cwd {
-                    Some((ino,hint))=>match &topology {
-                        Some(t)=>fs.overlay_directory_path_for_inode(identity,t,ino,hint).map_err(errno)?,
+                    Some((ino,hint))=>match namespace {
+                        Some(n)=>fs.mounted_directory_path_for_inode(n,identity,ino,hint).map_err(errno)?,
                         None=>fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
                             .directory_path_for_inode(ino,hint).map_err(errno)?,
                     },
@@ -692,8 +692,8 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
                 }
             };
             if candidate.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
-            let result=match &topology {
-                Some(t)=>fs.overlay_load_executable(identity,t,&candidate),
+            let result=match namespace {
+                Some(n)=>fs.mounted_load_executable(n,identity,&candidate),
                 None=>fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
                     .load_executable(&candidate),
             };
@@ -914,8 +914,8 @@ pub(crate) fn directory_path_as(path: PathRequest<'_>, credentials: Credentials,
         if failed() { return Err(-abi::EIO); }
         let path = resolve_request(&mut fs, credentials, path,scope)?;
         let identity=credentials.filesystem_identity();
-        let (ino,inner)=if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            fs.overlay_directory_identity(identity,&topology,&path).map_err(errno)?
+        let (ino,inner)=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            fs.mounted_directory_identity(namespace,identity,&path).map_err(errno)?
         }else{
             fs.authorized_scoped(identity,0o077,scope).map_err(errno)?
                 .directory_identity(&path).map_err(errno)?
@@ -933,8 +933,8 @@ pub(crate) fn cwd_path(ino: u64, hint: &str) -> Result<alloc::string::String, i6
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let identity=credentials.filesystem_identity();
-        let inner=if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            fs.overlay_directory_path_for_inode(identity,&topology,ino,hint).map_err(errno)?
+        let inner=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            fs.mounted_directory_path_for_inode(namespace,identity,ino,hint).map_err(errno)?
         }else{
             fs.authorized_scoped(identity,0o077,scope).map_err(errno)?
                 .directory_path_for_inode(ino,hint).map_err(errno)?
@@ -958,8 +958,7 @@ impl ReadLease {
             let identity = credentials.filesystem_identity();
             if self.overlay_directory {
                 let (ino,_,_)=fs.overlay_directory_metadata(owner,self.id,identity).map_err(errno)?;
-                let topology=fs.registered_overlay(owner.namespace).map_err(errno)?.clone();
-                let inner=fs.overlay_directory_path_for_inode(identity,&topology,ino,
+                let inner=fs.mounted_directory_path_for_inode(owner.namespace,identity,ino,
                     self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?).map_err(errno)?;
                 return Ok((ino,external_path(inner)));
             }
