@@ -53,8 +53,18 @@ void _start(void) {
     if (fd<0 || sc(8,fd,0,0)!=0 || sc(1,fd,(I)"!",1)!=1
         || sc(8,fd,0,1)!=2 || sc(8,fd,0,0)!=0
         || sc(0,fd,(I)buf,6)!=2 || buf[0]!='z' || buf[1]!='!'
-        || sc5(18,fd,(I)"X",1,0,0)>=0
-        || sc(3,fd,0,0)!=0 || sc(263,dir,(I)"linux-open",0)!=0) finish(22);
+        || sc5(18,fd,(I)"X",1,0,0)!=1
+        || sc(8,fd,0,1)!=2 || sc(0,fd,(I)buf,1)!=1 || buf[0]!='X'
+        || sc5(18,fd,(I)"Y",1,-1,0)!=-22
+        || sc(3,fd,0,0)!=0) finish(22);
+    fd=openat(dir,"linux-open",0x401,0);
+    if (fd<0 || sc(8,fd,0,0)!=0 || sc5(18,fd,(I)"W",1,0,0)!=1
+        || sc(8,fd,0,1)!=0 || sc(0,fd,(I)buf,1)>=0
+        || sc(3,fd,0,0)!=0) finish(23);
+    fd=openat(dir,"linux-open",0,0);
+    if (fd<0 || sc5(18,fd,(I)"Q",1,0,0)>=0 || sc(0,fd,(I)buf,6)!=4
+        || sc(3,fd,0,0)!=0 || sc(263,dir,(I)"linux-open",0)!=0) finish(24);
+    for (unsigned i=0;i<4;i++) if (buf[i]!="z!XW"[i]) finish(25);
     if (sc(258,dir,(I)"linux-child",0700)!=0) finish(6);
     I child=openat(dir,"linux-child",0x10000,0);
     if (child<0 || sc(81,child,0,0)!=0) finish(7);
