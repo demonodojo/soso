@@ -847,7 +847,38 @@ impl<D: BlockDevice> RestrictedV12<D> {
     /// On failure the previous guards remain in force.
     pub fn install_image_guards(&mut self, live:&[crate::permissions::RootReservation])
         -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        if self.1.has_overlays(){return Err(crate::permissions::AuthorizationError::Denied);}
         crate::permissions::install_image_guards(&mut self.0,live)
+    }
+
+    /// Publish an admitted overlay and its image guards under the
+    /// caller's process-table lock. Namespace IDs must never be reused.
+    pub fn admit_overlay_namespace(&mut self,namespace:u64,setup:crate::permissions::Identity<'_>,
+        topology:crate::permissions::OverlayRoots,external:&[crate::permissions::RootReservation])
+        -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        self.1.admit_overlay(&mut self.0,namespace,setup,topology,external)
+    }
+
+    /// Active and retired-but-still-pinned overlay roots for the kernel's
+    /// exclusive single-root admission and directory relocation checks.
+    pub fn live_overlay_reservations(&self)
+        -> core::result::Result<Vec<crate::permissions::RootReservation>,crate::permissions::AuthorizationError> {
+        self.1.overlay_reservations()
+    }
+
+    pub fn retire_overlay_namespace(&mut self,namespace:u64)
+        -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        self.1.retire_overlay(&mut self.0,namespace)
+    }
+
+    pub fn reap_overlay_namespaces(&mut self)
+        -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        self.1.reap_overlays(&mut self.0)
+    }
+
+    pub fn registered_overlay(&self,namespace:u64)
+        -> core::result::Result<&crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
+        self.1.registered_overlay(namespace)
     }
 
     /// Atomic single-entry copy-up foundation for a trusted layer resolver.
@@ -1016,10 +1047,15 @@ impl<D: BlockDevice> RestrictedV12<D> {
     pub fn close_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
         identity: crate::permissions::Identity<'_>)
         -> core::result::Result<(), crate::permissions::AuthorizationError> {
-        self.1.close(owner, id, identity)
+        self.1.close(owner, id, identity)?;
+        // A failed guard rebuild is conservative: retain the retired
+        // reservation and retry through reap_overlay_namespaces.
+        let _=self.1.reap_overlays(&mut self.0);
+        Ok(())
     }
     pub fn revoke_descriptors(&mut self, owner: crate::permissions::DescriptorOwner) {
-        self.1.revoke(owner)
+        self.1.revoke(owner);
+        let _=self.1.reap_overlays(&mut self.0);
     }
 }
 
