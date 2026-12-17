@@ -1291,8 +1291,8 @@ fn fds_from_sentinels(stdio: [u64; 4]) -> Result<alloc::vec::Vec<Option<Fd>>, i6
 /// padre vuelve a su sitio: un ENOENT/ENOMEM no debe vaciar stdin de sosh.
 pub struct ChildStdio {
     fds: alloc::vec::Vec<Option<Fd>>,
-    /// (índice en el padre, slot 0–3 del hijo)
-    taken: alloc::vec::Vec<(usize, usize)>,
+    /// (índice en el padre, slot 0–3 del hijo, CLOEXEC original)
+    taken: alloc::vec::Vec<(usize, usize, bool)>,
     /// Slots del hijo que son duplicados (`2>&1`): si el spawn se aborta hay
     /// que soltarlos para devolver las referencias de pipes.
     dups: alloc::vec::Vec<usize>,
@@ -1354,7 +1354,7 @@ impl Drop for ChildStdio {
             }
         }
         super::with_current(|p| {
-            for (parent_slot, child_slot) in taken {
+            for (parent_slot, child_slot, cloexec) in taken {
                 let Some(fd) = fds.get_mut(child_slot).and_then(|s| s.take()) else {
                     continue;
                 };
@@ -1363,7 +1363,15 @@ impl Drop for ChildStdio {
                         p.fds.push(None);
                     }
                 }
+                // A sibling may have reused the slot while spawn was in
+                // progress. Do not overwrite that descriptor or its flags.
+                if p.fds[parent_slot].is_some() {
+                    let cuota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
+                    defer_exec_close(p, fd, &cuota);
+                    continue;
+                }
                 p.fds[parent_slot] = Some(fd);
+                p.fds.set_legacy_cloexec(parent_slot, cloexec);
             }
         });
     }
@@ -1437,7 +1445,7 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
             Some(Fd::Tty),
             Some(Fd::Log),
         ];
-        let mut taken: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+        let mut taken: alloc::vec::Vec<(usize, usize, bool)> = alloc::vec::Vec::new();
         let mut dups = alloc::vec::Vec::new();
         for (slot, spec) in stdio.into_iter().enumerate() {
             if abi::stdio_es_tty(spec) {
@@ -1462,16 +1470,18 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
             // Mismo fd del padre en dos ranuras (`2>&1`): el original se
             // mueve a la primera y las demás reciben un duplicado. Con un
             // `take()` más, la segunda se quedaba cerrada.
-            if let Some(&(_, first)) = taken.iter().find(|&&(ps, _)| ps == parent_slot) {
+            if let Some(&(_, first, _)) = taken.iter().find(|&&(ps, _, _)| ps == parent_slot) {
                 out[slot] = out[first].as_ref().map(clone_fd);
                 if out[slot].is_some() {
                     dups.push(slot);
                 }
                 continue;
             }
+            let cloexec = p.fds.legacy_cloexec(parent_slot);
             out[slot] = p.fds.get_mut(parent_slot).and_then(|s| s.take());
             if out[slot].is_some() {
-                taken.push((parent_slot, slot));
+                p.fds.set_legacy_cloexec(parent_slot, false);
+                taken.push((parent_slot, slot, cloexec));
             }
         }
         Ok(ChildStdio {
