@@ -237,6 +237,13 @@ pub struct IntegrityReport {
 }
 
 fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<IntegrityReport, FsError> {
+    verified_allocation(fs, limit).map(|(report, _)| report)
+}
+
+/// Return the exact set of claimed blocks only after complete validation.
+/// A missing allocation, duplicate reference or invalid data CRC is fatal.
+fn verified_allocation<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
+    -> Result<(IntegrityReport, Vec<u8>), FsError> {
     use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::vec::Vec;
     use zerocopy::FromBytes;
@@ -377,7 +384,7 @@ fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<
             report.unreferenced_blocks += 1;
         }
     }
-    Ok(report)
+    Ok((report, claimed))
 }
 
 /// Read-only verification of the committed generation, including data CRCs.
@@ -1481,6 +1488,26 @@ impl<D: BlockDevice> OfflineV12<D> {
         let report = self.verify_integrity(limit)?;
         if report.unreferenced_blocks != 0 { return Err(FsError::Corrupt); }
         self.0.grow_to(blocks)
+    }
+
+    /// Reclaim only allocated blocks proven unreachable from the committed
+    /// tree. Never allocate from those blocks before publishing a new
+    /// superblock: frozen still contains the original on-disk allocation.
+    /// Requires a trusted, exclusively opened offline device.
+    pub fn reclaim_unreferenced(&mut self, limit: usize) -> Result<u64, FsError> {
+        self.0.dev.invalidate_all();
+        let (report, claimed) = verified_allocation(&mut self.0, limit)?;
+        if report.unreferenced_blocks == 0 { return Ok(0); }
+        for b in 2..self.0.block_count() {
+            let byte = (b / 8) as usize;
+            let bit = 1u8 << (b % 8);
+            if claimed[byte] & bit == 0 {
+                self.0.bitmap[byte] &= !bit;
+            }
+        }
+        self.0.dirty = true;
+        self.0.commit()?;
+        Ok(report.unreferenced_blocks)
     }
 
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
