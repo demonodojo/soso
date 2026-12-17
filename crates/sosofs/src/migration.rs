@@ -867,6 +867,17 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.open_overlay_read(&mut self.0,owner,identity,topology,path,follow_final)
     }
 
+    /// Open a writable regular-file lease in the upper layer. Copy-up,
+    /// creation and requested initial truncation are transactional.
+    pub fn open_overlay_mutating_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        identity:crate::permissions::Identity<'_>,topology:&crate::permissions::OverlayRoots,
+        path:&str,mode:crate::permissions::FileAccess,create:bool,exclusive:bool,
+        truncate:bool,nofollow:bool,requested:u16,umask:u16,mtime:u64)
+        -> core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_overlay_mutating(&mut self.0,owner,identity,topology,path,mode,
+            create,exclusive,truncate,nofollow,requested,umask,mtime)
+    }
+
     /// Load an ELF snapshot from the merged view with both read and
     /// execute rights on the winning inode.
     pub fn overlay_load_executable(&mut self,identity:crate::permissions::Identity<'_>,
