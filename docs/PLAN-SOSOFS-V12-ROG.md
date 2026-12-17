@@ -156,7 +156,28 @@ SMP y rendimiento de las búsquedas inversas acotadas. El host de confianza
 sigue pudiendo modificar los datos dentro de las raíces; no equivale a
 cuotas persistentes ni a aislamiento frente a administradores del host.
 
-**Abierto:** capas/copy-up, montajes múltiples, contabilidad física
+**Quinto bloque #233 — fundamento de overlay/copy-up:** la biblioteca
+v12 admite copy-up de una entrada regular, enlace literal o directorio
+superficial entre raíces disjuntas RO/RW. Los datos se copian en trozos
+alineados de 64 KiB, con límite de 16 MiB por transacción, sin compartir
+bloques físicos. Publicación de inodo, datos, nombre y permisos en un
+único commit; se preservan UID/GID, modo ordinario y mtime sin introducir
+set-ID. Se comprueba DAC, confinamiento y cuota antes de publicar;
+el destino existente no se sustituye. Se añade selección por componentes
+de hasta ocho capas inferiores (de abajo arriba), precedencia de la
+superior, ocultación por tipo no directorio, fusión de nombres con
+presupuesto de 4096 entradas y copy-up de la entrada visible. Un error
+DAC o de integridad no se trata como ausencia. No se siguen enlaces
+intermedios ni se normalizan componentes dot; árboles con whiteouts
+legacy se rechazan para evitar resucitar nombres borrados.
+Pruebas host de precedencia, fusión, cuota, permisos, alias externos,
+datos independientes y cortes en cada escritura/flush. Pendiente
+compilación/ejecución y medición de coste.
+
+**Abierto:** integrar el overlay en VFS/kernel y leases, resolver enlaces
+en el espacio virtual fusionado, materializar padres ausentes, whiteouts
+protegidos y borrado/rename atómicos, compartir capas RO con admisión
+segura, montajes múltiples, contabilidad física
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
