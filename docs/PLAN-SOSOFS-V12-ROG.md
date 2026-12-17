@@ -167,6 +167,40 @@ se amplían modelos ni se activa resize GPT online. Quedan por cerrar
 servicios nativos, OTA/rescate y el instalador físico antes de cambiar
 el formato predeterminado.
 
+### Avance #239 — preparación nativa y servicios de arranque
+
+El instalador nativo dispone de `soso-install nvme0 --prepare-v12`.
+Este modo sólo prepara un destino vacío desde un USB legacy: requiere
+destino explícito, no acepta `--force`, exige raíz v11 alineada y
+superbloques válidos e iguales antes/después de clonar, pausa de logs,
+GPT destino certificada y lectura de vuelta de la identidad installed.
+No publica una petición UEFI ni convierte a v12. La conversión final
+sigue siendo offline y requiere backup verificado y kernel candidato.
+No se modifica el ABI raw para saltarse la protección v12.
+El instalador ordinario y el formato predeterminado siguen siendo v11.
+
+El kernel candidato pasa un argumento de arranque explícito a init:
+`v12-candidate` inicia sosh y TLS, sin recuperación Compose, envío de
+avisos de crash ni confirmaciones OTA. La marca
+`V12_CANDIDATE_SHELL_READY` sólo acredita la disponibilidad de la shell.
+SSH obtiene claves mediante lecturas acotadas y autorizadas de la raíz
+v12 en el arranque coherente, sin consultar VFS legacy ni leer la semilla
+ML-DSA desde el contexto de otra tarea. Una pareja incoherente no admite
+autenticación SSH. Los procesos con padre kernel en la raíz candidata,
+incluidas las sesiones SSH, no heredan las capacidades globales de
+arranque; UID 0 no implica permiso raw ni administración del host.
+
+`test-install-v12` añade un destino independiente para comprobar la
+preparación, el rechazo de flags incompatibles, ausencia de nueva
+petición de arranque, integridad GPT y la identidad instalada. También
+exige la marca de shell, autenticación SSH y rechazo de capacidades
+raw/log en un descendiente antes de comprobar escritura persistente.
+Todos estos tests siguen sin compilar ni ejecutar. No se acredita
+todavía el funcionamiento de TLS, WM, modelos, logs persistentes,
+servicios privilegiados, OTA, ni una instalación física directa v12.
+La conversión física in situ requerirá un camino de mantenimiento
+específico, no una excepción a las escrituras raw.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
