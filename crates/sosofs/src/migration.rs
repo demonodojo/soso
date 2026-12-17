@@ -3491,6 +3491,74 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_path_mutation_publication_cuts_are_atomic() {
+        use crate::permissions::{Identity,OverlayUpdate};
+        let mut src=image_with_blocks(256);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,256,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,256).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/a","/base/a/b","/base/a/c","/upper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/a/b/file",b"lower",0,0o600,false).unwrap();
+        }
+        let generation=editor.fs().generation();
+        let before=editor.into_device();
+        for op in 0..5 {
+            let attempt=|disk:CrashDisk| {
+                let mut fs=RestrictedV12::open(disk,256).unwrap();
+                let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+                fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+                let result=match op {
+                    0=>fs.overlay_create(id,&topo,"/a/b/new",None,0o755,0o022,9),
+                    1=>fs.overlay_create(id,&topo,"/a/b/new",Some("file"),0o666,0o022,9),
+                    2=>fs.overlay_update(id,&topo,"/a/b/file",OverlayUpdate::Chmod(0o640),9),
+                    3=>fs.overlay_update(id,&topo,"/a/b/file",OverlayUpdate::Truncate(2),9),
+                    _=>fs.overlay_link(id,&topo,"/a/b/file","/a/c/alias"),
+                };
+                (result,fs.0.into_device())
+            };
+            let (ok,complete)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut:usize::MAX,torn:false});
+            ok.unwrap();
+            assert!(complete.ops>0 && complete.pending.is_empty());
+            for torn in [false,true] {
+                for cut in 0..complete.ops {
+                    let (result,disk)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                        ops:0,cut,torn});
+                    assert!(result.is_err(),"op {op}, cut {cut}");
+                    let mut fs=RestrictedV12::open(disk.durable,256).unwrap();
+                    let observed=fs.0.generation();
+                    assert!(observed==generation || observed==generation+1);
+                    let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+                    assert_eq!(fs.authorized(id,0o022).read("/base/a/b/file").unwrap(),b"lower");
+                    let mut v=fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap();
+                    if observed==generation {
+                        assert!(v.list("/a").is_err());
+                    } else {
+                        match op {
+                            0=>assert_eq!(v.path_metadata("/a/b/new",false).unwrap().1.file_type,FT_DIR),
+                            1=>assert_eq!(v.readlink("/a/b/new").unwrap(),"file"),
+                            2=>assert_eq!(v.path_metadata("/a/b/file",false).unwrap().2.mode,0o640),
+                            3=>assert_eq!(v.read("/a/b/file").unwrap(),b"lo"),
+                            _=>{
+                                let (ino,st,_)=v.path_metadata("/a/b/file",false).unwrap();
+                                assert_eq!(st.nlink(),2);
+                                assert_eq!(v.path_metadata("/a/c/alias",false).unwrap().0,ino);
+                            }
+                        }
+                    }
+                    assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v12_overlay_path_mutations_copy_up_atomically_and_preserve_image() {
         use crate::permissions::{Identity,OverlayUpdate,AuthorizationError};
         let mut src=image_with_blocks(512);
