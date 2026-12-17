@@ -174,10 +174,27 @@ Pruebas host de precedencia, fusión, cuota, permisos, alias externos,
 datos independientes y cortes en cada escritura/flush. Pendiente
 compilación/ejecución y medición de coste.
 
+**Sexto bloque #233 — padres y whiteouts:** copy-up planifica hasta
+64 componentes y materializa padres y hoja en un solo commit CoW,
+comprobando DAC y cuota agregada antes de escribir. Whiteouts v12
+persistentes en el directorio reservado `.soso-v12-whiteouts` de cada
+padre superior (distinto de la convención legacy); directorio y marcas
+de tamaño cero con permisos internos 000, UID/GID 0. No accesible por
+rutas autorizadas, expansión de enlaces ni listados de directorio;
+se contabilizan sus entradas en cuota. La resolución valida las marcas,
+oculta las capas inferiores y permite recreación superior sin resucitar
+la inferior. `overlay_unlink` admite archivos/enlaces, aplica DAC y
+sticky del padre, y publica padres faltantes, retirada superior y
+whiteout en la misma transacción; no toca la capa inferior. Las pruebas
+de host cubren recreación, remontaje, permisos, cuota, metadata privada
+y cortes de escritura/flush antes de cada publicación.
+No admite aún rmdir fusionado ni rename overlay. La nueva convención
+reserva ese nombre también fuera del overlay en v12; los whiteouts
+legacy siguen rechazándose. Pendiente compilación y ejecución.
+
 **Abierto:** integrar el overlay en VFS/kernel y leases, resolver enlaces
-en el espacio virtual fusionado, materializar padres ausentes, whiteouts
-protegidos y borrado/rename atómicos, compartir capas RO con admisión
-segura, montajes múltiples, contabilidad física
+en el espacio virtual fusionado, rmdir y rename atómicos, compartir
+capas RO con admisión segura, montajes múltiples, contabilidad física
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
