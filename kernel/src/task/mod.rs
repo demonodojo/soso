@@ -2413,7 +2413,7 @@ pub fn spawn_console_io_cwd(
             // PROCS and VOLUME so two concurrent spawns cannot admit
             // equal or nested roots. No stdio transfer before admission.
             let roots = live_v12_roots(&procs)?;
-            v12_io::validate_namespace_admission(scope, &roots)?;
+            v12_io::validate_namespace_admission(scope, &raiz, credentials_padre, disco_tope_bytes, &roots)?;
         }
     }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
