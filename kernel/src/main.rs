@@ -284,8 +284,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
         // The candidate boots the actual init entry point, but remains
         // unprivileged until V3 defines and validates service capability
-        // admission. The synthetic GPT test is read-only, with no ESP,
-        // models or OTA state; normal installed activation is still disabled.
+        // admission. The installed GPT candidate is explicitly opted in,
+        // with only the certified root partition writable. Models and OTA
+        // recovery remain disabled until their own acceptance tests pass.
         let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
             else if cfg!(feature="v12-test-overlay") {"v12-root-overlay"}
             else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
