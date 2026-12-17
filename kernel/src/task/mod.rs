@@ -913,6 +913,18 @@ fn dejar_huerfanos(procs: &mut [Process], pid: u64) {
     }
 }
 
+/// Called under PROCS after a task has become a zombie or been removed.
+/// Descendants and threads keep the overlay alive independently of its
+/// original seed. The registry retains image guards for outstanding FDs.
+fn retire_v12_overlay_if_last(procs:&[Process],namespace:u64) {
+    if namespace==0 || !v12_io::root_test() {return;}
+    if procs.iter().any(|p|p.contenedor==namespace && p.space.is_some()
+        && !matches!(p.state,State::Zombie(_))) {return;}
+    // Ordinary single-root namespaces have no registry entry. A failed
+    // retirement is fail-closed; old guards remain installed.
+    let _=v12_io::retire_overlay_namespace(namespace);
+}
+
 fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     let Some(idx) = procs.iter().position(|p| p.pid == pid) else {
         return;
@@ -936,11 +948,15 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     // zombi con el extremo de escritura de una tubería impedía el EOF a quien
     // la leía (cargo esperando a un rustc que ya había salido) hasta que
     // alguien lo recogiera con `wait`.
+    let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+        procs[idx].contenedor
+    }else{0};
     syscall::soltar_fds(&mut procs[idx].fds);
     crate::drivers::fb::release_owner_if(pid);
     if procs[idx].is_thread {
         // Un hilo no se espera: se retira y suelta su referencia al espacio.
         procs.remove(idx);
+        retire_v12_overlay_if_last(procs,overlay_namespace);
         return;
     }
     dejar_huerfanos(procs, pid);
@@ -953,6 +969,7 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
         procs[idx].kill_pending = false;
         procs[idx].kill_orphan = false;
     }
+    retire_v12_overlay_if_last(procs,overlay_namespace);
     sigchld_al_padre(procs, parent);
 }
 
@@ -2767,6 +2784,9 @@ pub fn exit_current(code: u8) -> ! {
         dejar_huerfanos(&mut procs, pid);
         let idx = procs.iter().position(|p| p.pid == pid).expect("exit sin proceso");
         let is_thread = procs[idx].is_thread;
+        let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+            procs[idx].contenedor
+        }else{0};
         let join_uaddr = procs[idx].join_uaddr;
         let join_pml4 = procs[idx].space.as_ref().map(|s| s.pml4_phys());
         // La pantalla vuelve a la consola también con un `exit` (normal, por
@@ -2781,6 +2801,7 @@ pub fn exit_current(code: u8) -> ! {
                 sp.range_ok(join_uaddr,4,true) && sp.write(join_uaddr,&0u32.to_le_bytes()).is_some());
             syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
+            retire_v12_overlay_if_last(&procs,overlay_namespace);
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
             if cleared {
@@ -2812,6 +2833,7 @@ pub fn exit_current(code: u8) -> ! {
             // Huérfano: nadie lo va a reclamar.
             space = procs.remove(idx).space;
         }
+        retire_v12_overlay_if_last(&procs,overlay_namespace);
         sigchld_al_padre(&mut procs, parent);
         crate::arch::percpu::set_current_pid(0);
     }
@@ -3958,6 +3980,9 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             let orphan = procs[idx].kill_orphan;
             let pid = procs[idx].pid;
             let parent = procs[idx].parent;
+            let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+                procs[idx].contenedor
+            }else{0};
             syscall::soltar_fds(&mut procs[idx].fds);
             crate::drivers::fb::release_owner_if(pid);
             procs[idx].kill_pending = false;
@@ -3972,6 +3997,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
                 procs[idx].vida_red = None;
                 procs[idx].state = State::Zombie(code);
             }
+            retire_v12_overlay_if_last(&procs,overlay_namespace);
             if !orphan {
                 sigchld_al_padre(&mut procs, parent);
             }
