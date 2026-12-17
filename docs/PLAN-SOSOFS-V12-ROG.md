@@ -134,13 +134,38 @@ falla, se descarta la imagen candidata. Los tests comparan la política
 con la ruta de migración, comprueban ENOSPC, protección de formatos y
 que GPT y las demás particiones no cambian.
 
-Todavía no hay instalación física v12: el kernel candidato aún rechaza
-la raíz GPT instalada escribible (sólo admite el fixture GPT RO con
-p2 única). Antes de añadir una opción al instalador nativo hay que
-cerrar admisión de GPT real, escritura acotada a la partición, fencing,
-arranque de distribución y rescate. v11 sigue siendo el formato
+Todavía no hay instalación física v12. v11 sigue siendo el formato
 predeterminado. No se certifica v12 ni se escribe la ROG.
 Compilación y pruebas de estos cambios pendientes.
+
+### Avance #239 — admisión candidata de raíz GPT instalada
+
+La feature explícita `v12-installed-root` (incluye `v12-root`, nunca por
+defecto) añade la raíz escribible sobre NVMe slot 0. Se validan ambas
+copias GPT, identidad de raíz y ESP, alineación 4 KiB, declaración
+installed ligada a la ESP y journal de resize exactamente idle. Se
+fija una capacidad de partición p2; cada escritura comprueba los 8
+sectores completos antes de emitir E/S y el flush va al mismo NVMe.
+La capacidad no se expone a usuariospace ni se usa en el VFS legacy.
+Se conservan los bloqueos del ABI raw, cambios GPT y escrituras ESP
+y modelos; el backend v12 conserva el fencing ante error de E/S.
+USB, NVMe slot 1 y otros backends GPT siguen rechazados para escritura.
+
+```sh
+cargo xtask test-install-v12
+```
+
+Arnés opt-in: realiza la instalación v11 en QEMU, migra una copia y
+arranca otra copia independiente con el kernel candidato, intenta
+escribir por SSH, comprueba los datos y CRC en un montaje offline y
+compara cada byte fuera de p2. Después comprueba rechazo de un
+journal de resize pendiente, sin alterar los superbloques. La copia
+reservada para verificar la recuperación v11 permanece separada.
+Pendientes compilación y ejecución; no se ha demostrado aún el
+arranque completo. OTA con cambios pendientes sigue bloqueada; tampoco
+se amplían modelos ni se activa resize GPT online. Quedan por cerrar
+servicios nativos, OTA/rescate y el instalador físico antes de cambiar
+el formato predeterminado.
 
 ## Objetivo y lo que no entra
 
