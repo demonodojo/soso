@@ -121,7 +121,8 @@ impl OverlayRoots {
     pub fn reservations(&self)->Result<Vec<RootReservation>> {
         let mut out=Vec::new();
         out.try_reserve_exact(self.lowers.len()+1).map_err(|_|FsError::NoSpace)?;
-        out.push(RootReservation::exclusive(self.upper));
+        if self.upper.read_only {out.push(RootReservation::shared_lower(self.upper)?);}
+        else {out.push(RootReservation::exclusive(self.upper));}
         for &lower in &self.lowers {out.push(RootReservation::shared_lower(lower)?);}
         Ok(out)
     }
@@ -328,13 +329,20 @@ pub(crate) fn prepare_mount_roots<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identit
     Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers})
 }
 
+pub(crate) fn prepare_readonly_mount<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str)->Result<OverlayRoots> {
+    let (upper,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,path,true)?;
+    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new()})
+}
+
 pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
     prepared:&OverlayRoots, live:&[RootReservation])->Result<bool> {
     // All paths must still denote exactly the previously admitted root.
     // Revalidate aliases/canonical spelling and pairwise disjointness.
     let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
-    let current=prepare_mount_roots(fs,setup,&prepared.canonical_upper,&lower_names,
-        prepared.upper.quota_bytes)?;
+    let current=if prepared.upper.read_only {
+        prepare_readonly_mount(fs,setup,&prepared.canonical_upper)?
+    }else{prepare_mount_roots(fs,setup,&prepared.canonical_upper,&lower_names,
+        prepared.upper.quota_bytes)?};
     if current.upper!=prepared.upper || current.lowers!=prepared.lowers
         || current.canonical_upper!=prepared.canonical_upper
         || current.canonical_lowers!=prepared.canonical_lowers {
@@ -475,7 +483,7 @@ fn whiteout_present<D: BlockDevice>(fs:&mut Sosofs<D>, scope:NamespaceRoot,
 fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str)
     -> Result<Vec<(NamespaceRoot, u64, u8)>> {
-    if upper.read_only || lowers.len() > OVERLAY_MAX_LOWERS
+    if (upper.read_only && !lowers.is_empty()) || lowers.len() > OVERLAY_MAX_LOWERS
         || !path.starts_with('/') || path.len() > 4096 {
         return Err(AuthorizationError::InvalidPath);
     }
@@ -903,6 +911,7 @@ fn plan_upper_path<'p,D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
 /// link or a missing component. Authorization precedes all copy-up.
 pub(crate) fn overlay_create<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     topology:&OverlayRoots,path:&str,target:Option<&str>,mode:u16,umask:u16,mtime:u64)->Result<()> {
+    if topology.upper().read_only {return Err(AuthorizationError::Denied);}
     AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
     let upper=topology.upper();let lowers=topology.lowers();
     let canonical=overlay_canonical(fs,id,upper,lowers,path,false,true)?;
@@ -934,6 +943,7 @@ pub enum OverlayUpdate {
 /// The lower object is never changed, even on a failed publication.
 pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     topology:&OverlayRoots,path:&str,update:OverlayUpdate,now:u64)->Result<()> {
+    if topology.upper().read_only {return Err(AuthorizationError::Denied);}
     let upper=topology.upper();let lowers=topology.lowers();
     let canonical=overlay_canonical(fs,id,upper,lowers,path,true,false)?;
     if canonical=="/" {return Err(AuthorizationError::Denied);}
@@ -1007,6 +1017,7 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
 /// copied first, with every visible alias and the new link published together.
 pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     topology:&OverlayRoots,old:&str,new:&str)->Result<()> {
+    if topology.upper().read_only {return Err(AuthorizationError::Denied);}
     let upper=topology.upper();let lowers=topology.lowers();
     AuthorizedV12::<D>::component(new.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
     let old=overlay_canonical(fs,id,upper,lowers,old,true,false)?;
@@ -1054,11 +1065,13 @@ pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
 /// publication of missing parents, removal and persistent whiteout.
 pub(crate) fn overlay_unlink<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    if upper.read_only {return Err(AuthorizationError::Denied);}
     overlay_remove(fs,id,upper,lowers,path,false,mtime)
 }
 
 pub(crate) fn overlay_rmdir<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    if upper.read_only {return Err(AuthorizationError::Denied);}
     overlay_remove(fs,id,upper,lowers,path,true,mtime)
 }
 
@@ -1250,6 +1263,7 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
 /// within a bounded transaction and make the destination opaque.
 pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], old:&str, new:&str, mtime:u64) -> Result<()> {
+    if upper.read_only {return Err(AuthorizationError::Denied);}
     for path in [old,new] {
         AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
     }
@@ -2515,6 +2529,7 @@ impl DescriptorTable {
         let table=self.registered_mounts(owner.namespace)?;
         let canonical=mount_canonical(fs,id,table,path,!nofollow&&!exclusive,create)?;
         let (topology,local)=table.route(&canonical)?;
+        if topology.upper().read_only {return Err(AuthorizationError::Denied);}
         if local=="/" {return Err(FsError::NotAFile.into());}
         let topology=topology.clone();
         self.open_overlay_mutating_local(fs,owner,id,&topology,local,mode,
@@ -2646,6 +2661,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,id:Identity<'_>,topology:&OverlayRoots,path:&str,
         mode:FileAccess,create:bool,exclusive:bool,truncate:bool,nofollow:bool,
         requested:u16,umask:u16,mtime:u64)->Result<u64> {
+    if topology.upper().read_only {return Err(AuthorizationError::Denied);}
         if !Self::valid(owner) || owner.namespace==0 || exclusive&&!create
             || !matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {
             return Err(AuthorizationError::Denied);

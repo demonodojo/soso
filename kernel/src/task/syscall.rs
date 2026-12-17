@@ -2953,7 +2953,7 @@ fn sys_spawn_io(
                     return Err(-abi::EINVAL);
                 }
                 if super::v12_io::root_test() {
-                    if !super::v12_io::overlay_test() || solo_lectura {return Err(-abi::ENOSYS);}
+                    if !super::v12_io::overlay_test() {return Err(-abi::ENOSYS);}
                     // Admission resolves and pins the real v12 inode.
                 } else {
                     let ino = with_vfs(|| crate::vfs::resolve(origen))?;

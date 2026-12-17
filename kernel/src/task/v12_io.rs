@@ -813,7 +813,7 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
     // A nonzero root quota must not silently become an unbounded total
     // namespace quota when extra writable uppers are added.
     if (!specs.is_empty() || !volumes.is_empty()) && quota!=0 {return Err(-abi::ENOSYS);}
-    if volumes.iter().any(|m|m.solo_lectura || m._export.is_some()) {return Err(-abi::ENOSYS);}
+    if volumes.iter().any(|m|m._export.is_some()) {return Err(-abi::ENOSYS);}
     #[cfg(feature="drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -828,7 +828,8 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
             table.add(fields[0],topology).map_err(errno)?;
         }
         for volume in volumes {
-            let topology=fs.prepare_direct_mount(id,&volume.origen,0).map_err(errno)?;
+            let topology=if volume.solo_lectura {fs.prepare_readonly_mount(id,&volume.origen)}
+                else {fs.prepare_direct_mount(id,&volume.origen,0)}.map_err(errno)?;
             table.add(&volume.destino,topology).map_err(errno)?;
         }
         fs.prepare_mounted_spawn(id,table).map_err(errno)

@@ -849,6 +849,12 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::prepare_mount_roots(&mut self.0,setup,root,&[],quota)
     }
 
+    /// A read-only direct mount is frozen for the lifetime of its leases.
+    pub fn prepare_readonly_mount(&mut self,setup:crate::permissions::Identity<'_>,root:&str)
+        ->core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
+        crate::permissions::prepare_readonly_mount(&mut self.0,setup,root)
+    }
+
     /// Validate every mount's physical reservations as one candidate.
     /// No registry entries or immutable guards are installed by this call.
     pub fn revalidate_overlay_mounts(&mut self,setup:crate::permissions::Identity<'_>,
@@ -995,6 +1001,7 @@ impl<D: BlockDevice> RestrictedV12<D> {
         let table=self.1.registered_mounts(namespace)?;
         let canonical=crate::permissions::mount_canonical(&mut self.0,identity,table,path,true,false)?;
         let (topology,local)=table.route(&canonical)?;
+        if topology.upper().read_only() && mode&2!=0 {return Err(crate::permissions::AuthorizationError::Denied);}
         crate::permissions::overlay_check_access(&mut self.0,identity,topology,local,mode)
     }
 
@@ -4251,6 +4258,47 @@ mod tests {
         assert!(fs.authorized(id,0o022).replace("/base/bin/tool",b"bad",0).is_err());
         fs.retire_overlay_namespace(11).unwrap();
         fs.authorized(id,0o022).replace("/base/bin/tool",b"released",0).unwrap();
+    }
+
+    #[test]
+    fn v12_readonly_volume_denies_mutations_and_pins_data() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/upper","/volume"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/volume/file",b"old",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let volume=fs.prepare_readonly_mount(id,"/volume").unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.add("/data",volume).unwrap();
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let fd=fs.open_mounted_read_descriptor(owner,id,"/data/file",true).unwrap();
+        let mut buf=[0;3];
+        fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut buf).unwrap();
+        assert_eq!(&buf,b"old");
+        assert!(fs.open_mounted_mutating_descriptor(owner,id,"/data/file",FileAccess::ReadWrite,
+            false,false,true,false,0o600,0o022,0).is_err());
+        assert!(fs.mounted_create(1,id,"/data/new",None,0o755,0o022,0).is_err());
+        assert!(fs.mounted_update(1,id,"/data/file",OverlayUpdate::Truncate(0),0).is_err());
+        assert!(fs.mounted_remove(1,id,"/data/file",false,0).is_err());
+        assert!(fs.mounted_rename(1,id,"/data/file","/data/new",0).is_err());
+        assert!(fs.mounted_link(1,id,"/data/file","/data/new").is_err());
+        assert!(fs.mounted_check_access(1,id,"/data/file",2).is_err());
+        fs.retire_overlay_namespace(1).unwrap();
+        assert!(fs.authorized(id,0o022).replace("/volume/file",b"bad",0).is_err());
+        fs.close_descriptor(owner,fd,id).unwrap();
+        fs.authorized(id,0o022).replace("/volume/file",b"new",0).unwrap();
     }
 
     #[test]
