@@ -496,7 +496,7 @@ pub struct Manifiesto {
     pub capas: Vec<String>,
     /// Experimental SosoFS v12 mount specifications, never legacy binds.
     v12_mounts: Vec<String>,
-    v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
+    v12_storage: Option<V12Storage>,
     binds: Vec<(String,String,bool)>,
     /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
     /// la puerta en el kernel; sin alias en la interfaz del host.
@@ -533,28 +533,52 @@ fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(Str
     Ok(())
 }
 
-/// Parse the kernel's experimental physical-block and metadata-item limits.
-pub fn parse_v12_storage(spec:&str)->Result<(u64,u64,Option<u64>,Option<u64>),String> {
-    let (a,b)=spec.split_once('|').ok_or("v12_storage requiere BLOQUES|ITEMS")?;
-    let number=|s:&str|->Result<u64,String>{
-        if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()) {
-            return Err("límite v12 inválido".into());
-        }
-        s.parse().map_err(|_|"límite v12 fuera de rango".into())
-    };
-    let (b,temporary,leaves)=match b.split_once('|') {
-        Some((m,t))=>match t.split_once('|') {
-            Some((t,l))=>(m,Some(number(t)?),Some(number(l)?)),
-            None=>(m,Some(number(t)?),None),
-        },
-        None=>(b,None,None),
-    };
-    Ok((number(a)?,number(b)?,temporary,leaves))
-}
-fn validar_v12_storage(storage:Option<(u64,u64,Option<u64>,Option<u64>)>,layers:&[String],volumes:&[(String,String)],ro:&[String],binds:&[(String,String,bool)])->Result<(),String> {
-    if storage.is_some_and(|(_,_,temporary,leaves)|temporary.is_none() && leaves.is_some()) {
-        return Err("cuota de hojas v12 requiere límite temporal explícito".into());
+/// Independent driver options; absent fields are unlimited.
+pub type V12Storage = (Option<u64>,Option<u64>,Option<u64>,Option<u64>);
+pub fn parse_v12_storage(spec:&str)->Result<V12Storage,String> {
+    let fields:Vec<&str>=spec.split('|').collect();
+    if !(2..=4).contains(&fields.len()) {return Err("v12_storage inválido".into());}
+    let mut limits=[None;4];
+    for (i,v) in fields.iter().enumerate() {
+        if *v!="-" {limits[i]=Some(storage_number(v)?);}
     }
+    if limits.iter().all(Option::is_none) {return Err("v12_storage vacío".into());}
+    Ok((limits[0],limits[1],limits[2],limits[3]))
+}
+fn storage_number(s:&str)->Result<u64,String> {
+    if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()) {return Err("límite inválido".into());}
+    s.parse().map_err(|_|"límite fuera de rango".into())
+}
+pub fn format_v12_storage((a,b,c,d):V12Storage)->String {
+    let field=|v:Option<u64>|v.map(|n|format!("{n}")).unwrap_or_else(||String::from("-"));
+    format!("{}|{}|{}|{}",field(a),field(b),field(c),field(d))
+}
+/// Standard Docker driver option interface. Reject unsupported and repeated keys.
+pub fn aplicar_storage_opt(disk:&mut Option<u64>,storage:&mut Option<V12Storage>,key:&str,value:&str)->Result<(),String> {
+    if key=="size" {
+        if disk.is_some(){return Err("storage_opt size repetido".into());}
+        let lower=value.to_ascii_lowercase();
+        let (number,mult)=if let Some(v)=lower.strip_suffix("gb").or_else(||lower.strip_suffix('g')) {(v,1024)}
+            else if let Some(v)=lower.strip_suffix("mb").or_else(||lower.strip_suffix('m')) {(v,1)}
+            else {return Err("size requiere MiB o GiB enteros (M/G)".into());};
+        let mib=storage_number(number)?.checked_mul(mult).filter(|n|*n>0 && *n<=u64::MAX/(1024*1024)).ok_or("size fuera de rango")?;
+        *disk=Some(mib);return Ok(());
+    }
+    let mut limits=storage.unwrap_or((None,None,None,None));
+    let slot=match key {
+        "soso.data-blocks"=>&mut limits.0,
+        "soso.metadata-items"=>&mut limits.1,
+        "soso.cow-blocks"=>&mut limits.2,
+        "soso.metadata-leaves"=>&mut limits.3,
+        _=>return Err(format!("storage_opt no soportado: {key}")),
+    };
+    if slot.is_some(){return Err(format!("storage_opt repetido: {key}"));}
+    *slot=Some(storage_number(value)?);
+    *storage=Some(limits);Ok(())
+}
+
+fn validar_v12_storage(storage:Option<V12Storage>,layers:&[String],volumes:&[(String,String)],ro:&[String],binds:&[(String,String,bool)])->Result<(),String> {
+    if storage.is_some_and(|v|v==(None,None,None,None)) {return Err("cuota vacía".into());}
     if storage.is_some() && (layers.is_empty() || volumes.iter().any(|(n,_)|!ro.contains(n)) || binds.iter().any(|(_,_,ro)|!*ro)) {
         return Err("cuota v12 requiere capas y excluye volúmenes compartidos escribibles".into());
     }
@@ -611,8 +635,8 @@ impl Manifiesto {
         self.v12_mounts=mounts;
         Ok(())
     }
-    pub fn v12_storage(&self)->Option<(u64,u64,Option<u64>,Option<u64>)> {self.v12_storage}
-    pub fn set_v12_storage(&mut self,storage:Option<(u64,u64,Option<u64>,Option<u64>)>)->Result<(),String> {
+    pub fn v12_storage(&self)->Option<V12Storage> {self.v12_storage}
+    pub fn set_v12_storage(&mut self,storage:Option<V12Storage>)->Result<(),String> {
         validar_v12_storage(storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
         self.v12_storage=storage;
         Ok(())
@@ -809,11 +833,8 @@ impl Manifiesto {
             let key=if *ro {"bind_ro"}else{"bind"};
             s.push_str(&format!("{key}={source}|{target}\n"));
         }
-        if let Some((blocks,items,temporary,leaves))=self.v12_storage {
-            s.push_str(&format!("v12_storage={blocks}|{items}"));
-            if let Some(limit)=temporary {s.push_str(&format!("|{limit}"));}
-            if let Some(limit)=leaves {s.push_str(&format!("|{limit}"));}
-            s.push('\n');
+        if let Some(storage)=self.v12_storage {
+            s.push_str(&format!("v12_storage={}\n",format_v12_storage(storage)));
         }
         for mount in &self.v12_mounts {
             s.push_str(&format!("v12_mount={mount}\n"));
@@ -1412,18 +1433,18 @@ mod v12_storage_tests {
     #[test]
     fn storage_roundtrip_and_fail_closed() {
         let mut m=Manifiesto::nuevo("demo",Base::Vacia);
-        assert!(m.set_v12_storage(Some((0,3,None,None))).is_err());
+        assert!(m.set_v12_storage(Some((Some(0),Some(3),None,None))).is_err());
         m.capas.push("/lower".into());
-        m.set_v12_storage(Some((0,3,None,None))).unwrap();
+        m.set_v12_storage(Some((Some(0),Some(3),None,None))).unwrap();
         let text=m.a_texto();
-        assert_eq!(Manifiesto::parse(&text).unwrap().v12_storage(),Some((0,3,None,None)));
+        assert_eq!(Manifiesto::parse(&text).unwrap().v12_storage(),Some((Some(0),Some(3),None,None)));
         assert!(Manifiesto::parse(&(text.clone()+"v12_storage=2|3\n")).is_err());
         assert!(Manifiesto::parse(&(text+"volumen=data:/data\n")).is_err());
-        m.set_v12_storage(Some((0,3,Some(0),None))).unwrap();
-        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((0,3,Some(0),None)));
-        m.set_v12_storage(Some((0,3,Some(8),Some(1)))).unwrap();
-        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((0,3,Some(8),Some(1))));
-        assert!(m.set_v12_storage(Some((0,3,None,Some(1)))).is_err());
+        m.set_v12_storage(Some((Some(0),Some(3),Some(0),None))).unwrap();
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((Some(0),Some(3),Some(0),None)));
+        m.set_v12_storage(Some((Some(0),Some(3),Some(8),Some(1)))).unwrap();
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((Some(0),Some(3),Some(8),Some(1))));
+        assert!(m.set_v12_storage(Some((None,None,None,Some(1)))).is_ok());
         for bad in ["1","1|","1|2|3|4|5","1|2|3|","1|2|","+1|3","18446744073709551616|1"] {
             assert!(parse_v12_storage(bad).is_err());
         }
