@@ -313,6 +313,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_SYMLINK
         | abi::SYS_READLINK
         | abi::SYS_LSTAT
+        | abi::SYS_STAT_V12
         | abi::SYS_LINK
         | abi::SYS_CAP_DROP
         | abi::SYS_RESTRICT_SYSCALLS
@@ -659,6 +660,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SYMLINK => sys_symlink(a1,a2,a3,a4),
         abi::SYS_READLINK => sys_readlink(a1,a2,a3,a4),
         abi::SYS_LSTAT => sys_lstat(a1,a2,a3),
+        abi::SYS_STAT_V12 => sys_stat_v12(a1,a2,a3),
         abi::SYS_LINK => sys_link(a1,a2,a3,a4),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
@@ -2569,6 +2571,18 @@ fn v12_native_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64)
     let bytes = unsafe { core::slice::from_raw_parts((&stat as *const abi::Stat).cast::<u8>(),
         core::mem::size_of::<abi::Stat>()) };
     linux_copyout(out, bytes)
+}
+fn sys_stat_v12(path_ptr:u64,path_len:u64,out:u64)->Result<u64,i64> {
+    let raw=user_str(path_ptr,path_len)?;
+    let raw=v12_route(&raw);
+    if !super::v12_io::reserved(&raw){return Err(-abi::ENOSYS);}
+    let (ino,st,perms)=super::v12_io::path_metadata(raw.request().ok_or(-abi::EINVAL)?,false)?;
+    let stat=abi::StatV12{ino,size:st.size.get(),mtime:st.mtime.get(),
+        uid:perms.uid,gid:perms.gid,nlink:u32::from(st.nlink()),mode:perms.mode,
+        file_type:st.file_type,_pad:0};
+    let bytes=unsafe{core::slice::from_raw_parts((&stat as *const abi::StatV12).cast::<u8>(),
+        core::mem::size_of::<abi::StatV12>())};
+    linux_copyout(out,bytes)
 }
 fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
