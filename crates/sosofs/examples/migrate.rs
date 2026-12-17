@@ -466,6 +466,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fresh_v12_root_only_initializes_blank_selected_partition() {
+        let dir=std::env::temp_dir().join(format!("sosofs-fresh-gpt-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree=dir.join("tree");
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        std::fs::write(tree.join("bin/init"),b"\x7fELFtest").unwrap();
+        let disk=dir.join("disk.img");
+        let at=64*512;
+        let end=1088*512;
+        let mut original=gpt::fixture(false);
+        // Nonzero data outside the selected root must remain untouched.
+        original[2048*512..3072*512].fill(0xa5);
+        let mut not_blank=original.clone();
+        not_blank[at+3*BLOCK_SIZE]=1;
+        std::fs::write(&disk,&not_blank).unwrap();
+        assert!(create_v12_root(&tree,&disk,3).is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(),not_blank);
+        std::fs::write(&disk,&original).unwrap();
+        create_v12_root(&tree,&disk,3).unwrap();
+        let after=std::fs::read(&disk).unwrap();
+        assert_eq!(&after[..at],&original[..at]);
+        assert_eq!(&after[end..],&original[end..]);
+        let mut editor=sosofs::migration::OfflineV12::open(
+            Image::open_selected(&disk,Some(3)).unwrap(),LIMIT).unwrap();
+        let init=editor.fs().resolve("/bin/init").unwrap();
+        assert_eq!(editor.fs().inode_permissions(init).unwrap().mode,0o755);
+        assert_eq!(editor.fs().read_file(init).unwrap(),b"\x7fELFtest");
+        assert_eq!(editor.verify_integrity(LIMIT).unwrap().unreferenced_blocks,0);
+        drop(editor);
+        assert!(create_v12_root(&tree,&disk,3).is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(),after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn offline_v12_grow_respects_partition_bounds_and_rejects_unsafe_inputs() {
         let dir=std::env::temp_dir().join(format!("sosofs-grow-{}",std::process::id()));
         let _=std::fs::remove_dir_all(&dir);
