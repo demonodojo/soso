@@ -843,15 +843,12 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_names(&mut self.0,identity,upper,lowers,path)
     }
 
-    /// Copy the visible lower entry, never a hidden or shadowed one.
-    /// Existing upper entries are already copied; missing parents and
-    /// unsupported whiteout/symlink traversals fail closed.
+    /// Copy the visible lower entry, including missing directory parents,
+    /// in one transaction. Unsupported symlink traversals fail closed.
     pub fn copy_up_visible(&mut self, identity:crate::permissions::Identity<'_>,
         upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot], path:&str)
         -> core::result::Result<(),crate::permissions::AuthorizationError> {
-        let (source,_) = self.overlay_entry(identity,upper,lowers,path)?;
-        if source == upper {return Ok(());}
-        self.copy_up_entry(identity,source,upper,path)
+        crate::permissions::copy_up_visible(&mut self.0,identity,upper,lowers,path)
     }
 
     /// Compare mount-local capabilities by verified directory ancestry.
