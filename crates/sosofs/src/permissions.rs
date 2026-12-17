@@ -349,6 +349,36 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode, scope })
     }
 
+    /// Reject a final symlink before open, without requiring read access
+    /// on the final inode (e.g. write-only open). Intermediate links remain
+    /// subject to the normal scoped resolver. Caller retains the volume lock
+    /// until open/create/truncate completes.
+    pub fn reject_final_symlink(&mut self, path: &str, allow_missing: bool) -> Result<()> {
+        if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        let (prefix, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        // Trailing slash and dot components require directory traversal;
+        // the link, if any, is not the final path component in that case.
+        if name.is_empty() || name == "." || name == ".." {
+            self.resolve(path)?;
+            return Ok(());
+        }
+        Self::component(name)?;
+        let dir = self.resolve(if prefix.is_empty() { "/" } else { prefix })?;
+        if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
+        self.check(dir, Access::SEARCH)?;
+        let ino = match self.fs.lookup(dir, name) {
+            Ok(ino) => ino,
+            Err(FsError::NotFound) if allow_missing => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        self.check_scope(ino)?;
+        self.fs.inode_permissions(ino)?;
+        if self.fs.stat_inode(ino)?.file_type == FT_SYMLINK { return Err(FsError::SymlinkLoop.into()); }
+        Ok(())
+    }
+
     /// Check only the requested access bits against the authenticated
     /// identity, including F_OK (zero). Traversal and scope are checked
     /// even when the caller requests no final-inode permission.
