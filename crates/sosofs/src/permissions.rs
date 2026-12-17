@@ -1657,6 +1657,84 @@ impl OverlayMountTable {
     }
 }
 
+/// Physical tree blocks containing namespace metadata. Shared blocks
+/// include any records outside the selected inode set (including host
+/// metadata); internal nodes inherit the classification of their children.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct MetadataBlockUsage {
+    pub exclusive_leaf_blocks:u64,
+    pub shared_leaf_blocks:u64,
+    pub exclusive_internal_blocks:u64,
+    pub shared_internal_blocks:u64,
+}
+impl OverlayMountTable {
+    pub(crate) fn metadata_block_usage<D:BlockDevice>(&self,fs:&mut Sosofs<D>,limit:usize)->Result<MetadataBlockUsage> {
+        use crate::layout::*;
+        use zerocopy::FromBytes;
+        if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
+        if limit==0 || limit>MAX_QUOTA_ENTRIES {return Err(FsError::NoSpace.into());}
+        let mut budget=limit;
+        let mut inodes=alloc::collections::BTreeSet::new();
+        let mut pending=Vec::new();
+        for (_,t) in &self.mounts {
+            if !t.upper.read_only {pending.push(t.upper.ino);}
+        }
+        while let Some(ino)=pending.pop() {
+            if !inodes.insert(ino) {continue;}
+            budget=budget.checked_sub(1).ok_or(FsError::NoSpace)?;
+            if fs.stat_inode(ino)?.file_type!=FT_DIR {continue;}
+            let (min,max)=Key::range(ino,KIND_DIRENT);
+            let mut error=None;
+            fs.find_first(min,max,&mut |payload|{
+                if budget==0 || pending.try_reserve(1).is_err() {error=Some(FsError::NoSpace);return true;}
+                budget-=1;
+                let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {error=Some(FsError::Corrupt);return true;};
+                pending.push(entry.child.get());
+                false
+            })?;
+            if let Some(e)=error {return Err(e.into());}
+        }
+        fn visit<D:BlockDevice>(fs:&mut Sosofs<D>,block:u64,expected:Option<u8>,
+            inodes:&alloc::collections::BTreeSet<u64>,seen:&mut alloc::collections::BTreeSet<u64>,
+            budget:&mut usize,usage:&mut MetadataBlockUsage)->Result<(bool,bool)> {
+            *budget=budget.checked_sub(1).ok_or(FsError::NoSpace)?;
+            if block<2 || block>=fs.block_count() || !fs.bloque_en_uso(block) || !seen.insert(block) {
+                return Err(FsError::Corrupt.into());
+            }
+            let node=fs.read_node(block)?;
+            let (hdr,_)=NodeHeader::read_from_prefix(&node[..]).map_err(|_|FsError::Corrupt)?;
+            if hdr.level>32 || expected.is_some_and(|level|level!=hdr.level) {return Err(FsError::Corrupt.into());}
+            let count=usize::from(hdr.nkeys.get());
+            let mut owned=false;
+            let mut foreign=false;
+            if hdr.level==0 {
+                if count>LEAF_CAP {return Err(FsError::Corrupt.into());}
+                for i in 0..count {
+                    *budget=budget.checked_sub(1).ok_or(FsError::NoSpace)?;
+                    let off=NODE_HEADER_SIZE+i*LEAF_ENTRY;
+                    let (key,_)=DiskKey::read_from_prefix(&node[off..]).map_err(|_|FsError::Corrupt)?;
+                    if inodes.contains(&key.key().inode) {owned=true;} else {foreign=true;}
+                }
+                if owned {if foreign {usage.shared_leaf_blocks+=1;} else {usage.exclusive_leaf_blocks+=1;}}
+            } else {
+                if count==0 || count>INT_CAP {return Err(FsError::Corrupt.into());}
+                for i in 0..count {
+                    let off=NODE_HEADER_SIZE+i*INT_ENTRY+DiskKey::SIZE;
+                    let child=u64::from_le_bytes(node[off..off+8].try_into().map_err(|_|FsError::Corrupt)?);
+                    let (a,b)=visit(fs,child,Some(hdr.level-1),inodes,seen,budget,usage)?;
+                    owned|=a;foreign|=b;
+                }
+                if owned {if foreign {usage.shared_internal_blocks+=1;} else {usage.exclusive_internal_blocks+=1;}}
+            }
+            Ok((owned,foreign))
+        }
+        let mut usage=MetadataBlockUsage::default();
+        let root=fs.tree_root;
+        visit(fs,root,None,&inodes,&mut alloc::collections::BTreeSet::new(),&mut budget,&mut usage)?;
+        Ok(usage)
+    }
+}
+
 /// Scope an allocation budget to a single serialized filesystem operation.
 /// The volume-wide ceiling remains authoritative when it is stricter.
 pub(crate) fn with_transaction_limit<D:BlockDevice,T>(fs:&mut Sosofs<D>,limit:Option<u64>,
