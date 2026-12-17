@@ -189,12 +189,52 @@ pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot
 const OVERLAY_MAX_LOWERS: usize = 8;
 const OVERLAY_MAX_NAMES: usize = 4096;
 const OVERLAY_WHITEOUT_DIR: &str = ".socker-ocultos";
+/// Reserved in all authorized v12 paths, including symlink expansion.
+/// Kept distinct from the legacy user-visible whiteout convention.
+pub(crate) const V12_WHITEOUT_DIR: &str = ".soso-v12-whiteouts";
+pub(crate) const WHITEOUT_PERMS: InodePermissions = InodePermissions {uid:0,gid:0,mode:0};
+
+fn whiteout_directory<D: BlockDevice>(fs: &mut Sosofs<D>, scope: NamespaceRoot,
+    dir: u64, upper: bool) -> Result<Option<u64>> {
+    match fs.lookup(dir,OVERLAY_WHITEOUT_DIR) {
+        Ok(_) => return Err(AuthorizationError::Denied),
+        Err(FsError::NotFound) => {},
+        Err(e) => return Err(e.into()),
+    }
+    let ino = match fs.lookup(dir,V12_WHITEOUT_DIR) {
+        Ok(ino) => ino,
+        Err(FsError::NotFound) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !upper {return Err(AuthorizationError::Denied);}
+    check_scope_inode(fs,scope.ino,ino)?;
+    if fs.stat_inode(ino)?.file_type != FT_DIR || fs.inode_permissions(ino)? != WHITEOUT_PERMS {
+        return Err(FsError::Corrupt.into());
+    }
+    Ok(Some(ino))
+}
+
+fn whiteout_present<D: BlockDevice>(fs:&mut Sosofs<D>, scope:NamespaceRoot,
+    marker_dir:Option<u64>, name:&str) -> Result<bool> {
+    let Some(dir)=marker_dir else {return Ok(false);};
+    let ino=match fs.lookup(dir,name) {
+        Ok(ino)=>ino,
+        Err(FsError::NotFound)=>return Ok(false),
+        Err(e)=>return Err(e.into()),
+    };
+    check_scope_inode(fs,scope.ino,ino)?;
+    let st=fs.stat_inode(ino)?;
+    if st.file_type!=FT_FILE || st.size.get()!=0 || st.nlink()!=1
+        || fs.inode_permissions(ino)?!=WHITEOUT_PERMS {return Err(FsError::Corrupt.into());}
+    Ok(true)
+}
 
 /// Bounded, component-by-component layer lookup foundation. The upper
 /// wins; lowers are supplied bottom-to-top. A non-directory shadows
 /// all lower directories of the same name. Errors other than a missing
-/// dirent never fall through. Whiteout-bearing trees and intermediate
-/// symlinks are deliberately rejected until their merged semantics exist.
+/// dirent never fall through. Protected upper markers hide lower entries
+/// and make a recreated upper directory opaque. Legacy whiteouts and
+/// intermediate symlinks still fail closed.
 fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str)
     -> Result<Vec<(NamespaceRoot, u64, u8)>> {
@@ -226,15 +266,11 @@ fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
             if !permits(id, fs.inode_permissions(dir)?, Access::SEARCH) {
                 return Err(AuthorizationError::Denied);
             }
-            // Never ignore an existing legacy whiteout directory and
-            // accidentally resurrect a hidden lower entry.
-            match fs.lookup(dir, OVERLAY_WHITEOUT_DIR) {
-                Ok(_) => return Err(AuthorizationError::Denied),
-                Err(FsError::NotFound) => {},
-                Err(e) => return Err(e.into()),
-            }
+            let marker_dir=whiteout_directory(fs,scope,dir,scope==upper)?;
+            let hidden=whiteout_present(fs,scope,marker_dir,name)?;
             let ino = match fs.lookup(dir, name) {
                 Ok(ino) => ino,
+                Err(FsError::NotFound) if hidden => break,
                 Err(FsError::NotFound) => continue,
                 Err(e) => return Err(e.into()),
             };
@@ -244,7 +280,7 @@ fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
             check_scope_inode(fs, scope.ino, ino)?;
             fs.inode_permissions(ino)?;
             next.push((scope, ino, kind));
-            if kind != FT_DIR { break; }
+            if kind != FT_DIR || hidden { break; }
         }
         if next.is_empty() { return Err(FsError::NotFound.into()); }
         if parts.peek().is_some() && next[0].2 != FT_DIR {
@@ -277,12 +313,34 @@ pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>
     use zerocopy::FromBytes;
     let active=overlay_resolve(fs,id,upper,lowers,path)?;
     let mut names=alloc::collections::BTreeMap::new();
+    let mut hidden=alloc::collections::BTreeSet::new();
     let mut budget=OVERLAY_MAX_NAMES;
     for (scope,dir,kind) in active {
         if kind != FT_DIR {return Err(FsError::NotADir.into());}
         check_scope_inode(fs,scope.ino,dir)?;
         if !permits(id,fs.inode_permissions(dir)?,Access::LIST_DIRECTORY) {
             return Err(AuthorizationError::Denied);
+        }
+        let markers=whiteout_directory(fs,scope,dir,scope==upper)?;
+        if let Some(marker_dir)=markers {
+            let (min,end)=Key::range(marker_dir,KIND_DIRENT);
+            let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
+            let mut failed=false;
+            fs.find_first(min,end,&mut |payload| {
+                if budget==0 || rows.try_reserve(1).is_err() {failed=true;return true;}
+                budget-=1; rows.push(*payload); false
+            })?;
+            if failed {return Err(FsError::NoSpace.into());}
+            for payload in rows {
+                let (entry,_)=DirentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
+                if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {return Err(FsError::Corrupt.into());}
+                let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+                AuthorizedV12::<D>::component(name)?;
+                if name==OVERLAY_WHITEOUT_DIR || !whiteout_present(fs,scope,markers,name)? {
+                    return Err(FsError::Corrupt.into());
+                }
+                hidden.insert(String::from(name));
+            }
         }
         let (min,end)=Key::range(dir,KIND_DIRENT);
         let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
@@ -298,9 +356,10 @@ pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>
             let (entry,_)=DirentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
             if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {return Err(FsError::Corrupt.into());}
             let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+            if name==V12_WHITEOUT_DIR && scope==upper {continue;}
             AuthorizedV12::<D>::component(name)?;
             if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
-            if names.contains_key(name) {continue;}
+            if names.contains_key(name) || scope!=upper && hidden.contains(name) {continue;}
             let ino=entry.child.get();
             check_scope_inode(fs,scope.ino,ino)?;
             fs.inode_permissions(ino)?;
@@ -541,6 +600,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(())
     }
     fn component(name: &str) -> Result<()> {
+        if name==V12_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
         if name.is_empty() || name == "." || name == ".." || name.len() > NAME_MAX
             || name.contains('/') || name.as_bytes().contains(&0) {
             return Err(AuthorizationError::InvalidPath);
@@ -794,7 +854,9 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn list(&mut self, path: &str) -> Result<Vec<(String, u64)>> {
         let ino = self.resolve(path)?;
         self.check(ino, Access::LIST_DIRECTORY)?;
-        Ok(self.fs.read_dir(ino)?)
+        let mut names=self.fs.read_dir(ino)?;
+        names.retain(|(name,_)|name!=V12_WHITEOUT_DIR);
+        Ok(names)
     }
     /// Resolve, authorize and copy an entire executable under one borrow.
     /// No raw inode escapes to lazy paging or the legacy VFS.
@@ -1175,11 +1237,16 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         let mut rows: Vec<[u8; ITEM_PAYLOAD]> = Vec::new();
         rows.try_reserve_exact(max).map_err(|_| FsError::NoSpace)?;
         let mut remaining = skip;
+        let mut invalid=false;
         self.fs.find_first(min, end, &mut |payload| {
+            let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {invalid=true;return true;};
+            if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {invalid=true;return true;}
+            if entry.name_bytes()==V12_WHITEOUT_DIR.as_bytes() {return false;}
             if remaining != 0 { remaining -= 1; return false; }
             rows.push(*payload);
             rows.len() == max
         })?;
+        if invalid {return Err(FsError::Corrupt.into());}
         let mut result = Vec::new();
         result.try_reserve_exact(rows.len()).map_err(|_| FsError::NoSpace)?;
         for payload in rows {
