@@ -2286,6 +2286,7 @@ struct LiveOverlay {
 }
 #[derive(Clone)]
 struct OverlayDirAnchor {
+    mount:String,
     scope:NamespaceRoot,
     ino:u64,
     hint:String,
@@ -2473,8 +2474,13 @@ impl DescriptorTable {
     pub(crate) fn open_overlay_directory<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
         owner:DescriptorOwner,id:Identity<'_>,path:&str,nofollow:bool)->Result<u64> {
         if !Self::valid(owner) {return Err(AuthorizationError::Denied);}
-        let topology=self.registered_overlay(owner.namespace)?;
-        let canonical=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,!nofollow,false)?;
+        let table=self.registered_mounts(owner.namespace)?;
+        let virtual_path=mount_canonical(fs,id,table,path,!nofollow,false)?;
+        let (topology,local)=table.route(&virtual_path)?;
+        let mount=if local=="/" {virtual_path.clone()}
+            else if local==virtual_path {String::from("/")}
+            else {String::from(&virtual_path[..virtual_path.len()-local.len()])};
+        let canonical=String::from(local);
         let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&canonical)?;
         let (scope,ino,kind)=rows[0];
         if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
@@ -2483,14 +2489,15 @@ impl DescriptorTable {
         overlay_names(fs,id,topology.upper(),topology.lowers(),&canonical)?;
         let fd=self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
             mode:FileAccess::Directory,scope:Some(scope)})?;
-        self.overlay_dirs.insert(fd,OverlayDirAnchor{scope,ino,hint:canonical});
+        self.overlay_dirs.insert(fd,OverlayDirAnchor{mount,scope,ino,hint:canonical});
         Ok(fd)
     }
     fn overlay_directory_path<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
         owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<String> {
         let entry=self.entry(owner,fd,id)?;
         let anchor=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?;
-        let topology=self.registered_overlay(owner.namespace)?;
+        let table=self.registered_mounts(owner.namespace)?;
+        let (topology,_)=table.route(&anchor.mount)?;
         if entry.ino!=anchor.ino || entry.scope!=Some(anchor.scope) || entry.mode!=FileAccess::Directory {
             return Err(AuthorizationError::Denied);
         }
@@ -2509,7 +2516,13 @@ impl DescriptorTable {
                 return Err(AuthorizationError::Denied);
             }
         }
-        Ok(canonical)
+        let virtual_path=if anchor.mount=="/" {canonical}
+            else if canonical=="/" {anchor.mount.clone()}
+            else {alloc::format!("{}{}",anchor.mount,canonical)};
+        let checked=mount_canonical(fs,id,table,&virtual_path,true,false)?;
+        let (selected,_)=table.route(&checked)?;
+        if checked!=virtual_path || selected!=topology {return Err(AuthorizationError::Denied);}
+        Ok(virtual_path)
     }
     pub(crate) fn overlay_dir_relative<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
         owner:DescriptorOwner,fd:u64,id:Identity<'_>,tail:&str)->Result<String> {
@@ -2528,9 +2541,10 @@ impl DescriptorTable {
         ->Result<Vec<(String,u64,u8)>> {
         if max==0 || max>64 {return Err(AuthorizationError::InvalidPath);}
         let canonical=self.overlay_directory_path(fs,owner,fd,id)?;
-        let topology=self.registered_overlay(owner.namespace)?;
+        let table=self.registered_mounts(owner.namespace)?;
+        let (topology,local)=table.route(&canonical)?;
         let upper=topology.upper();let lowers=topology.lowers();
-        let names=overlay_names(fs,id,upper,lowers,&canonical)?;
+        let names=overlay_names(fs,id,upper,lowers,local)?;
         let mut out=Vec::new();
         out.try_reserve_exact(max).map_err(|_|FsError::NoSpace)?;
         if posix {
@@ -2538,14 +2552,19 @@ impl DescriptorTable {
             if skip<2 && out.len()<max {
                 let parent=canonical.rsplit_once('/').map(|(p,_)|p).unwrap_or("");
                 let parent=if parent.is_empty(){"/"}else{parent};
-                let rows=overlay_resolve(fs,id,upper,lowers,parent)?;
+                let checked=mount_canonical(fs,id,table,parent,true,false)?;
+                let (parent_topology,relative)=table.route(&checked)?;
+                let rows=overlay_resolve(fs,id,parent_topology.upper(),parent_topology.lowers(),relative)?;
                 out.push((String::from(".."),rows[0].1,FT_DIR));
             }
         }
         let offset=if posix{skip.saturating_sub(2)}else{skip};
         for (name,kind) in names.into_iter().skip(offset).take(max-out.len()) {
             let path=alloc::format!("{}/{}",canonical.trim_end_matches('/'),name);
-            let rows=overlay_resolve(fs,id,upper,lowers,&path)?;
+            let (selected,relative)=table.route(&path)?;
+            // A covered directory entry reports the mounted root inode.
+            // Listing does not follow a final symlink.
+            let rows=overlay_resolve(fs,id,selected.upper(),selected.lowers(),relative)?;
             if rows[0].2!=kind {return Err(FsError::Corrupt.into());}
             out.push((name,rows[0].1,kind));
         }

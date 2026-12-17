@@ -4053,6 +4053,19 @@ mod tests {
         assert_eq!(fs.authorized(id,0o022).read("/data/file").unwrap(),b"data");
         assert!(fs.open_mounted_mutating_descriptor(owner,id,"/locked/new",FileAccess::ReadWrite,
             true,false,false,false,0o600,0o022,0).is_err());
+        let root_fd=fs.open_overlay_directory_descriptor(owner,id,"/",false).unwrap();
+        let mount_fd=fs.open_overlay_directory_descriptor(owner,id,"/mnt",false).unwrap();
+        let root_ino=fs.overlay_dir_metadata(owner,root_fd,id).unwrap().0;
+        let mount_ino=fs.overlay_dir_metadata(owner,mount_fd,id).unwrap().0;
+        let page=fs.overlay_dir_page(owner,mount_fd,id,0,64,true).unwrap();
+        assert_eq!(page[0].1,mount_ino);
+        assert_eq!(page[1].1,root_ino);
+        let root_page=fs.overlay_dir_page(owner,root_fd,id,0,64,true).unwrap();
+        assert!(root_page.iter().any(|(name,ino,_)|name=="mnt" && *ino==mount_ino));
+        let relative=fs.overlay_dir_relative(owner,mount_fd,id,"../file").unwrap();
+        assert_eq!(fs.canonical_overlay_mount_path(1,id,&relative,true,false).unwrap(),"/file");
+        fs.close_descriptor(owner,root_fd,id).unwrap();
+        fs.close_descriptor(owner,mount_fd,id).unwrap();
     }
 
     #[test]
