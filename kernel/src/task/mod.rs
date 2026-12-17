@@ -2025,10 +2025,9 @@ pub fn spawn_console_io_cwd(
         None => raiz_padre.clone(),
         Some(pedida) if v12_io::root_test() => {
             let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
-            if contenedor_padre!=0 || !pedida.starts_with('/') || !capas.is_empty() || !montajes.is_empty()
-                || disco_tope_bytes!=0 {return Err(-abi::ENOSYS);}
+            if contenedor_padre!=0 || !pedida.starts_with('/') || !capas.is_empty() || !montajes.is_empty() {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
-            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only)?;
+            let (scope,canonical)=v12_io::admit_namespace(pedida,credentials_padre,read_only,disco_tope_bytes)?;
             if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
             v12_scope=Some(scope);
             canonical
