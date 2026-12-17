@@ -453,6 +453,16 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
+        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
+            if fs.registered_overlay(owner.namespace).map_err(errno)?!=&topology {
+                return Err(-abi::EACCES);
+            }
+            let id=fs.open_overlay_mutating_descriptor(owner,credentials.filesystem_identity(),
+                &topology,&path,mode,flags&abi::O_CREAT!=0,flags&abi::O_EXCL!=0,
+                flags&abi::O_TRUNC!=0,nofollow,requested,0o077,crate::time::wall_secs()).map_err(errno)?;
+            return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
+                scope,overlay_directory:false}));
+        }
         // Exclusive creation already rejects any existing final entry with
         // EEXIST, including symlinks, without following it.
         if nofollow && flags & abi::O_EXCL == 0 {
@@ -504,6 +514,10 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
+        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
+            return open_overlay_locked(&mut fs,&topology,&path,owner,credentials,mode,
+                flags==DIRECTORY_OPEN,nofollow);
+        }
         if nofollow {
             fs.authorized_scoped(credentials.filesystem_identity(),0o077,scope).map_err(errno)?
                 .reject_final_symlink(&path, false).map_err(errno)?;
@@ -519,6 +533,33 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials, mode, nofollow); Err(-abi::ENOSYS) }
+}
+
+#[cfg(feature = "drv-virtio-blk")]
+fn open_overlay_locked(fs:&mut Volume,topology:&sosofs::permissions::OverlayRoots,path:&str,
+    owner:DescriptorOwner,credentials:Credentials,mode:FileAccess,directory_only:bool,nofollow:bool)
+    ->Result<Arc<ReadLease>,i64> {
+    if fs.registered_overlay(owner.namespace).map_err(errno)?!=topology {return Err(-abi::EACCES);}
+    let identity=credentials.filesystem_identity();
+    let scope=Some(topology.upper());
+    if mode!=FileAccess::Read {
+        let id=fs.open_overlay_mutating_descriptor(owner,identity,topology,path,mode,
+            false,false,false,nofollow,0,0o077,crate::time::wall_secs()).map_err(errno)?;
+        return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
+            scope,overlay_directory:false}));
+    }
+    let (_,st,_)=fs.overlay_path_metadata(identity,topology,path,!nofollow).map_err(errno)?;
+    if nofollow && st.file_type==sosofs::layout::FT_SYMLINK {return Err(-40);}
+    if st.file_type==sosofs::layout::FT_DIR {
+        let (_,canonical)=fs.overlay_directory_identity(identity,topology,path).map_err(errno)?;
+        let id=fs.open_overlay_directory_descriptor(owner,identity,path,nofollow).map_err(errno)?;
+        return Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Directory,
+            directory_path:Some(canonical),scope,overlay_directory:true}));
+    }
+    if directory_only {return Err(-abi::ENOTDIR);}
+    let id=fs.open_overlay_read_descriptor(owner,identity,topology,path,!nofollow).map_err(errno)?;
+    Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Read,directory_path:None,
+        scope,overlay_directory:false}))
 }
 
 #[cfg(feature = "drv-virtio-blk")]
@@ -568,6 +609,10 @@ impl ReadLease {
             let identity = credentials.filesystem_identity();
             let path = self.relative_locked(&mut fs, owner, credentials, relative)?;
             let scope=self.scope;
+            if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
+                return open_overlay_locked(&mut fs,&topology,&path,owner,credentials,FileAccess::Read,
+                    directory_only,false);
+            }
             let (_, st, _) = fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.path_metadata(&path, true).map_err(errno)?;
             let mode = if st.file_type == sosofs::layout::FT_DIR { FileAccess::Directory }
                 else if directory_only { return Err(-abi::ENOTDIR); }
