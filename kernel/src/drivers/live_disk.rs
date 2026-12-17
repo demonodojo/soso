@@ -152,7 +152,10 @@ fn read_certified_table(backend: LiveBackend, sectors: u64, lba: u64)
     Ok((hdr, entries))
 }
 
-pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<(), &'static str> {
+/// Return whether the validated disk is also the narrow synthetic
+/// ring3 fixture layout: p2 alone, no ESP/models, on a controller whose
+/// raw access is already blocked by the root-test guard.
+pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<bool, &'static str> {
     let part = root.part().ok_or("missing cached root")?;
     let sectors = backend_sectors(root.backend).ok_or("unknown disk capacity")?;
     let final_lba = sectors.checked_sub(1).ok_or("empty disk")?;
@@ -174,7 +177,8 @@ pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<(), &'static s
         return Err("GPT root changed since discovery");
     }
     // A strict read does not relax the existing live-write prohibition.
-    Ok(())
+    Ok(gptdisk::used_count(&entries, &a) == 1
+        && matches!(root.backend, LiveBackend::Virtio0 | LiveBackend::Nvme(0)))
 }
 
 fn try_backend(backend: LiveBackend) -> Option<()> {
@@ -356,6 +360,7 @@ impl LivePart {
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
         let start = self.checked_lba(lba, buf.len())?;
         range_writer(self.backend, start, buf).map_err(|_| BlockError::Io)
     }
@@ -374,6 +379,7 @@ fn current_part(entry_index: usize) -> Option<LivePart> {
 /// Relee la GPT y sustituye la geometría en RAM. Llamar solo tras un
 /// cambio GPT confirmado (resize/recovery), no en el camino de datos.
 pub fn refresh_geometry() -> bool {
+    if crate::task::v12_io::root_test() { return false; }
     let Some(backend) = backend() else {
         return false;
     };
@@ -430,6 +436,7 @@ pub fn disk_write_sector(lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError>
 
 /// Escritura sin barrera. El resize agrupa el `disk_flush` al final del slide.
 pub fn disk_write_sector_nosync(lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
+    if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
     let backend = backend().ok_or(BlockError::Io)?;
     match backend {
         LiveBackend::Virtio0 => {
@@ -586,6 +593,7 @@ fn write_block_512(part: &LivePart, block: u64, buf: &Block) -> Result<(), Block
 }
 
 fn write_sector(part: &LivePart, lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
+    if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
     let lba = part.checked_lba(lba, SECTOR)?;
     match part.backend {
         LiveBackend::Virtio0 => crate::drivers::virtio_blk::write_sector(lba, buf)
