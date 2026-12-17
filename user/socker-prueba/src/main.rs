@@ -74,6 +74,18 @@ fn main(args: &[String]) -> u8 {
         "v12-namespace-rw" => v12_namespace_guest(false),
         "v12-namespace-ro" => v12_namespace_guest(true),
         "v12-namespace-path-leaf" => 0,
+        "v12-namespace-hold" => {
+            // The parent releases this process only after checking that
+            // concurrent namespace admission and topology changes fail.
+            for _ in 0..6000 {
+                let fd=sys::open("/release",abi::O_RDONLY);
+                if fd>=0 {
+                    return if sys::close(fd as u64)==0 {0} else {1};
+                }
+                sys::sleep_ms(10);
+            }
+            1
+        },
         "v12-namespace-quota" => v12_namespace_quota(),
         "v12-namespace-quota-child" => {
             let fd=sys::open("/quota-file",abi::O_WRONLY | abi::O_APPEND);
@@ -2362,6 +2374,7 @@ fn v12_root_crash() -> u8 {
 fn v12_root_namespace()->u8 {
     let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
     let path="/bin/socker-prueba";
+    if v12_namespace_overlap()!=0 {return 1;}
     // Existing fixture has three executable files, two six-byte files
     // (one external alias), and two symlinks whose targets occupy 7+10.
     let mut baseline=29u64;
@@ -2413,6 +2426,44 @@ fn v12_root_namespace()->u8 {
     let fd=sys::open("/outside",abi::O_RDONLY);
     if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"secret" || sys::close(fd as u64)<0 {return 1;}
     println!("V12_NAMESPACE_HOST_OK");
+    0
+}
+
+fn v12_namespace_overlap()->u8 {
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let spawn=|root:&str,exe:&str,mode:&str|sys::spawn_io_raiz(exe,&[exe,mode],&[],stdio,"",root);
+    let leaf="/socker-prueba";
+    let main="/bin/socker-prueba";
+    let rename=|a:&str,b:&str|sys::raw4(abi::SYS_RENAME,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    let remove=|a:&str|sys::raw4(abi::SYS_UNLINK,a.as_ptr() as u64,a.len() as u64,0,0);
+    let release=|pid:i64,path:&str| {
+        let fd=sys::open(path,abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+        if fd<0 || sys::close(fd as u64)<0 {return false;}
+        let ok=matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0))));
+        ok && remove(path)==0
+    };
+    let pid=spawn("/jail/bin",leaf,"v12-namespace-hold");
+    if pid<0 {return 1;}
+    if spawn("ro:/jail/bin",leaf,"v12-namespace-path-leaf")!=-abi::EBUSY
+        || spawn("/jail-bin-alias",leaf,"v12-namespace-path-leaf")!=-abi::EBUSY
+        || spawn("/jail",main,"v12-namespace-path-leaf")!=-abi::EBUSY
+        || rename("/jail","/jail-renamed")!=-abi::EBUSY
+        || rename("/jail/bin","/jail/bin-renamed")!=-abi::EBUSY
+        || remove("/jail/bin")!=-abi::EBUSY {return 1;}
+    // Disjoint roots remain usable while this root is live.
+    let other=spawn("/other",leaf,"v12-namespace-path-leaf");
+    if other<0 || !matches!(sys::waitpid(other,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    if !release(pid,"/jail/bin/release") {return 1;}
+    // The opposite ancestry direction is rejected too.
+    let pid=spawn("/jail",main,"v12-namespace-hold");
+    if pid<0 || spawn("/jail/bin",leaf,"v12-namespace-path-leaf")!=-abi::EBUSY {return 1;}
+    if !release(pid,"/jail/release") {return 1;}
+    // Once the last process exits, neither its root nor its ancestors
+    // are pinned; the same namespace can be admitted again.
+    if rename("/jail","/jail-renamed")!=0 || rename("/jail-renamed","/jail")!=0 {return 1;}
+    let pid=spawn("/jail/bin",leaf,"v12-namespace-path-leaf");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    println!("V12_NAMESPACE_OVERLAP_OK");
     0
 }
 
