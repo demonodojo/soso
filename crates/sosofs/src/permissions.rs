@@ -764,6 +764,105 @@ fn plan_upper_path<'p,D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     Ok((parent,entries,extra,parent_perms))
 }
 
+/// Create a directory or symlink only when the merged name is absent.
+/// The parent must be an existing visible directory, not a dangling
+/// link or a missing component. Authorization precedes all copy-up.
+pub(crate) fn overlay_create<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,target:Option<&str>,mode:u16,umask:u16,mtime:u64)->Result<()> {
+    AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    let upper=topology.upper();let lowers=topology.lowers();
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,false,true)?;
+    match overlay_resolve(fs,id,upper,lowers,&canonical) {
+        Ok(_)=>return Err(FsError::Exists.into()),
+        Err(AuthorizationError::Filesystem(FsError::NotFound))=>{},
+        Err(e)=>return Err(e),
+    }
+    let (prefix,name)=canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let prefix=if prefix.is_empty(){"/"}else{prefix};
+    let (anchor,parents,extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+    if extra!=0 {return Err(FsError::Corrupt.into());}
+    let mut perms=creation_permissions(id,parent_perms,mode,umask,target.is_none())
+        .ok_or(AuthorizationError::Denied)?;
+    if target.is_some(){perms.mode=0o777;}
+    check_quota_admission(fs,Some(upper),target.map_or(0,|t|t.len() as u64),
+        parents.len()+1,MAX_QUOTA_ENTRIES)?;
+    fs.overlay_create_owned(anchor,&parents,name,target,perms,mtime)?;
+    Ok(())
+}
+
+#[derive(Clone,Copy)]
+pub enum OverlayUpdate {
+    Chmod(u16), Chown(Option<u32>,Option<u32>), Utime(u64), Truncate(u64),
+}
+
+/// Authorize metadata/resize on the visible inode before creating any
+/// upper copy. No ownership transfer or mutation of the virtual root.
+/// The lower object is never changed, even on a failed publication.
+pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,update:OverlayUpdate,now:u64)->Result<()> {
+    let upper=topology.upper();let lowers=topology.lowers();
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,true,false)?;
+    if canonical=="/" {return Err(AuthorizationError::Denied);}
+    let rows=overlay_resolve(fs,id,upper,lowers,&canonical)?;
+    let (scope,ino,kind)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    let old=fs.stat_inode(ino)?;
+    let mut p=fs.inode_permissions(ino)?;
+    if scope!=upper {p.mode &= if kind==FT_DIR{0o1777}else{0o777};}
+    let (perms,mtime,size)=match update {
+        OverlayUpdate::Chmod(mode)=>{
+            if !permits_chmod(id,p,mode){return Err(AuthorizationError::Denied);}
+            p.mode=mode;(Some(p),None,None)
+        },
+        OverlayUpdate::Chown(uid,gid)=>{
+            if id.uid!=p.uid || id.uid==u32::MAX || uid.is_some_and(|u|u!=p.uid) {
+                return Err(AuthorizationError::Denied);
+            }
+            let Some(gid)=gid else{return Ok(());};
+            if gid==u32::MAX || !id.in_group(gid){return Err(AuthorizationError::Denied);}
+            if p.gid==gid{return Ok(());}
+            p.gid=gid;p.mode&=!0o6000;(Some(p),None,None)
+        },
+        OverlayUpdate::Utime(t)=>{
+            if id.uid!=p.uid || id.uid==u32::MAX{return Err(AuthorizationError::Denied);}
+            (None,Some(t),None)
+        },
+        OverlayUpdate::Truncate(n)=>{
+            if kind!=FT_FILE{return Err(FsError::NotAFile.into());}
+            if !permits(id,p,Access::WRITE){return Err(AuthorizationError::Denied);}
+            if n==old.size.get(){return Ok(());}
+            if n.saturating_sub(old.size.get())>1024*1024 || usize::try_from(n).is_err(){
+                return Err(AuthorizationError::InvalidPath);
+            }
+            (None,None,Some(n))
+        },
+    };
+    if scope==upper {
+        if let Some(n)=size {check_quota_growth(fs,Some(upper),n.saturating_sub(old.size.get()))?;}
+        fs.overlay_update_owned(upper.ino,&[],ino,perms,mtime,size,now)?;
+        return Ok(());
+    }
+    // A lower write-only file may be truncated to zero without reading
+    // its data. Every other copy must obey existing read/list policy.
+    let (anchor,entries,extra)=if size==Some(0) {
+        let (prefix,name)=canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        let prefix=if prefix.is_empty(){"/"}else{prefix};
+        let (anchor,mut entries,extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+        if extra!=0 || !permits(id,parent_perms,Access::CHANGE_DIRECTORY) || parent_perms.mode&0o2000!=0 {
+            return Err(AuthorizationError::Denied);
+        }
+        entries.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        entries.push((ino,name,p));(anchor,entries,0)
+    }else{
+        let (anchor,entries,extra,_)=plan_upper_path(fs,id,upper,lowers,&canonical)?;
+        // Charge final size rather than a transient, unpublished copy.
+        (anchor,entries,size.unwrap_or(extra))
+    };
+    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
+    fs.overlay_update_owned(anchor,&entries,ino,perms,mtime,size,now)?;
+    Ok(())
+}
+
 /// Remove a visible file or literal symlink without modifying any lower
 /// layer. All permissions and metadata are checked before one CoW
 /// publication of missing parents, removal and persistent whiteout.
