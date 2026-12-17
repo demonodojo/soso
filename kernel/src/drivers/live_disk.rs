@@ -119,6 +119,64 @@ fn read_gpt_entries(backend: LiveBackend, quiet: bool) -> Option<[u8; SECTOR * 4
     Some(ents)
 }
 
+/// Read-only, strict admission for a future installed v12 mount. Unlike
+/// legacy recovery discovery, require both complete GPT copies to agree.
+/// Never repair or publish geometry from this path.
+fn backend_sectors(backend: LiveBackend) -> Option<u64> {
+    match backend {
+        LiveBackend::Virtio0 => crate::drivers::virtio_blk::capacity_sectors(),
+        LiveBackend::Usb => crate::drivers::usb_storage::sector_count(),
+        LiveBackend::Nvme(slot) => {
+            let size = crate::drivers::nvme::lba_size_slot(slot as usize)?;
+            if !matches!(size, 512 | 4096) { return None; }
+            crate::drivers::nvme::capacity_lba_slot(slot as usize)?.checked_mul((size / SECTOR) as u64)
+        }
+    }
+}
+
+fn read_certified_table(backend: LiveBackend, sectors: u64, lba: u64)
+    -> Result<(gptdisk::Header, alloc::vec::Vec<u8>), &'static str> {
+    let mut sec = [0u8; SECTOR];
+    sector_reader(backend, lba, &mut sec).map_err(|_| "GPT header read failed")?;
+    let hdr = gptdisk::validate_header(&sec, sectors, lba).map_err(|_| "GPT header/geometry invalid")?;
+    let len = usize::try_from(hdr.entries_sectors()).ok().and_then(|n| n.checked_mul(SECTOR))
+        .ok_or("GPT entries size overflow")?;
+    let mut entries = alloc::vec::Vec::new();
+    entries.try_reserve_exact(len).map_err(|_| "GPT entries allocation failed")?;
+    entries.resize(len, 0);
+    for (i, chunk) in entries.chunks_mut(32 * SECTOR).enumerate() {
+        let start = hdr.entries_lba.checked_add((i as u64) * 32).ok_or("GPT entries LBA overflow")?;
+        range_reader(backend, start, chunk).map_err(|_| "GPT entries read failed")?;
+    }
+    gptdisk::validate_entries(&sec, &hdr, &entries).map_err(|_| "GPT entries CRC/partition invalid")?;
+    Ok((hdr, entries))
+}
+
+pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<(), &'static str> {
+    let part = root.part().ok_or("missing cached root")?;
+    let sectors = backend_sectors(root.backend).ok_or("unknown disk capacity")?;
+    let final_lba = sectors.checked_sub(1).ok_or("empty disk")?;
+    let (a, entries) = read_certified_table(root.backend, sectors, 1)?;
+    let (b, backup) = read_certified_table(root.backend, sectors, final_lba)?;
+    gptdisk::validate_mirror(&a, &entries, &b, &backup).map_err(|_| "GPT copies disagree")?;
+    if a.num_entries as usize <= GPT_ROOT { return Err("GPT root index absent"); }
+    let entry = gptdisk::entry(&entries, &a, GPT_ROOT).ok_or("GPT root entry absent")?;
+    let linux = gptdisk::Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").ok_or("invalid Linux GUID")?;
+    if !gptdisk::entry_used(entry) || gptdisk::entry_type(entry) != linux { return Err("GPT root type invalid"); }
+    let first = gptdisk::entry_first_lba(entry);
+    let count = gptdisk::entry_last_lba(entry).checked_sub(first)
+        .and_then(|n| n.checked_add(1)).ok_or("GPT root range overflow")?;
+    let per_block = (BLOCK_SIZE / SECTOR) as u64;
+    if first % per_block != 0 || count % per_block != 0 || count < 2 * per_block {
+        return Err("GPT root is not block aligned");
+    }
+    if part.first_lba != first || part.sectors != count || part.guid != gptdisk::entry_unique(entry) {
+        return Err("GPT root changed since discovery");
+    }
+    // A strict read does not relax the existing live-write prohibition.
+    Ok(())
+}
+
 fn try_backend(backend: LiveBackend) -> Option<()> {
     let ents = read_gpt_entries(backend, false)?;
     let p1 = parse_entry(&ents, 0, backend);
