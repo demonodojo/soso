@@ -797,6 +797,16 @@ pub(crate) fn prepare_overlay_spawn(upper:&str,lowers:&[&str],credentials:Creden
 /// Experimental root-block extension: v12_mount=DEST|UPPER|LOWER[|LOWER...].
 /// All physical paths are revalidated by SosoFS, not the legacy VFS.
 pub(crate) const MOUNT_SPEC_PREFIX:&str="v12_mount=";
+pub(crate) const STORAGE_SPEC_PREFIX:&str="v12_storage=";
+pub(crate) fn parse_storage_spec(spec:&str)->Result<(u64,u64),i64> {
+    let (data,metadata)=spec.strip_prefix(STORAGE_SPEC_PREFIX).ok_or(-abi::EINVAL)?
+        .split_once('|').ok_or(-abi::EINVAL)?;
+    let number=|s:&str|->Result<u64,i64>{
+        if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()){return Err(-abi::EINVAL);}
+        s.parse().map_err(|_|-abi::EINVAL)
+    };
+    Ok((number(data)?,number(metadata)?))
+}
 pub(crate) fn valid_mount_spec(spec:&str)->bool {
     let Some(spec)=spec.strip_prefix(MOUNT_SPEC_PREFIX) else{return false;};
     let fields:alloc::vec::Vec<&str>=spec.split('|').collect();
@@ -806,13 +816,13 @@ pub(crate) fn valid_mount_spec(spec:&str)->bool {
             !c.contains(['\0','\r','\n','\t'])))
 }
 pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&[&str],
-    volumes:&[super::path::Montaje],credentials:Credentials,quota:u64)->Result<sosofs::migration::PreparedOverlay,i64> {
+    volumes:&[super::path::Montaje],credentials:Credentials,quota:u64,storage:Option<(u64,u64)>)->Result<sosofs::migration::PreparedOverlay,i64> {
     if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
     // Shared writable data volumes need independent accounting.
     // Exclusive layers can instead receive fixed slices of the total.
-    if volumes.iter().any(|m|m._export.is_some() || (quota!=0 && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
+    if volumes.iter().any(|m|m._export.is_some() || ((quota!=0 || storage.is_some()) && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
     #[cfg(feature="drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -832,6 +842,10 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
             table.add(&volume.destino,topology).map_err(errno)?;
         }
         if quota!=0 {table.partition_logical_quota(quota).map_err(errno)?;}
+        if let Some((blocks,items))=storage {
+            table.set_physical_data_limit(blocks).map_err(errno)?;
+            table.set_metadata_item_limit(items).map_err(errno)?;
+        }
         fs.prepare_mounted_spawn(id,table).map_err(errno)
     }
     #[cfg(not(feature="drv-virtio-blk"))]
@@ -1285,6 +1299,20 @@ mod mount_spec_tests {
             "v12_mount=/data|relative|/lower","v12_mount=/data|/up/../bad|/lower",
             "v12_mount=/data|/upper|/lower//x","v12_mount=/data|/upper|"] {
             assert!(!valid_mount_spec(bad));
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_spec_tests {
+    use super::*;
+    #[test]
+    fn v12_storage_spec_is_strict_and_zero_is_a_limit() {
+        assert_eq!(parse_storage_spec("v12_storage=0|3"),Ok((0,3)));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096"),Ok((1024,4096)));
+        for bad in ["v12_storage=1","v12_storage=1|","v12_storage=1|2|3",
+            "v12_storage=-1|3","v12_storage=+1|3","v12_storage=18446744073709551616|1"] {
+            assert_eq!(parse_storage_spec(bad),Err(-abi::EINVAL));
         }
     }
 }

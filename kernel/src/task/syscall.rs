@@ -2988,6 +2988,11 @@ fn sys_spawn_io(
         (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp, montajes)
     };
     for capa in &capas_pedidas {
+        if capa.starts_with(super::v12_io::STORAGE_SPEC_PREFIX) {
+            if !super::v12_io::overlay_test(){return Err(-abi::ENOSYS);}
+            super::v12_io::parse_storage_spec(capa)?;
+            continue;
+        }
         if capa.starts_with(super::v12_io::MOUNT_SPEC_PREFIX) {
             if !super::v12_io::overlay_test(){return Err(-abi::ENOSYS);}
             if !super::v12_io::valid_mount_spec(capa){return Err(-abi::EINVAL);}
