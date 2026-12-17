@@ -134,7 +134,7 @@ pub struct Servicio {
     pub archivos_ro: Vec<(String, String)>,
     pub entrypoint: Option<Vec<String>>,
     pub nombre_explicito: bool,
-    pub v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
+    pub v12_storage: Option<crate::V12Storage>,
     pub v12_mounts: Vec<String>,
 }
 
@@ -458,6 +458,8 @@ fn servicio(
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
+    let mut disk_opt=None;
+    let mut storage_opt_seen=false;
     let mut deploy = (None, None, None);
     let mut archivos_env = Vec::new();
     for campo in c.mapa()? {
@@ -596,14 +598,22 @@ fn servicio(
                     numero(&campo)?
                 };
             }
-            "disco_mib" | "x-soso-disco-mib" => s.disco_mib = numero(&campo)?,
+            "disco_mib" | "x-soso-disco-mib" => {
+                if disk_opt.is_some(){return Err("cuota de disco repetida".into());}
+                disk_opt=Some(numero(&campo)?);
+                s.disco_mib=disk_opt.unwrap();
+            }
             "x-soso-v12-mounts" => {
                 if !s.v12_mounts.is_empty() {return Err("x-soso-v12-mounts repetido".into());}
                 for spec in campo.lista()? {crate::agregar_v12_mount(&mut s.v12_mounts,&spec)?;}
             }
-            "x-soso-v12-storage" => {
-                if s.v12_storage.is_some() {return Err("x-soso-v12-storage repetido".into());}
-                s.v12_storage=Some(crate::parse_v12_storage(&campo.texto()?)?);
+            "storage_opt" => {
+                if storage_opt_seen {return Err("storage_opt repetido".into());}
+                storage_opt_seen=true;
+                for option in campo.mapa()? {
+                    crate::aplicar_storage_opt(&mut disk_opt,&mut s.v12_storage,option.clave,&option.texto()?)?;
+                }
+                s.disco_mib=disk_opt.unwrap_or(0);
             }
             k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(campo.desconocido()),
@@ -1396,13 +1406,14 @@ mod v12_storage_tests {
     use super::*;
     #[test]
     fn compose_storage_is_explicit_and_fail_closed() {
-        let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-storage: '0|32'\n";
-        assert_eq!(parsear(yaml,"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,None,None)));
-        assert_eq!(parsear(&yaml.replace("0|32","0|32|64"),"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,Some(64),None)));
-        assert_eq!(parsear(&yaml.replace("0|32","0|32|64|2"),"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,Some(64),Some(2))));
+        let yaml="services:\n  app:\n    image: alpine\n    storage_opt:\n      soso.metadata-leaves: '2'\n      size: 10G\n";
+        let p=parsear(yaml,"demo",None).unwrap();
+        assert_eq!(p.servicios[0].v12_storage,Some((None,None,None,Some(2))));
+        assert_eq!(p.servicios[0].disco_mib,10240);
         assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
-        assert!(parsear(&yaml.replace("0|32","-1|32"),"demo",None).is_err());
-        assert!(parsear(&(String::from(yaml)+"    x-soso-v12-storage: '1|2'\n"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("'2'","'-2'"),"demo",None).is_err());
+        assert!(parsear(&(String::from(yaml)+"      size: 1G\n"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("soso.metadata-leaves","unknown"),"demo",None).is_err());
     }
 }
 
@@ -1427,7 +1438,7 @@ mod v12_launch_tests {
     use crate::{Base,Manifiesto};
     #[test]
     fn launch_requires_exact_storage_and_mounts() {
-        let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-storage: '0|32'\n    x-soso-v12-mounts:\n      - '/data|/upper|/lower'\n";
+        let yaml="services:\n  app:\n    image: alpine\n    storage_opt:\n      soso.data-blocks: '0'\n      soso.metadata-items: '32'\n    x-soso-v12-mounts:\n      - '/data|/upper|/lower'\n";
         let p=parsear(yaml,"demo",None).unwrap();
         let s=&p.servicios[0];
         let mut m=Manifiesto::nuevo(&s.contenedor,Base::Vacia);
