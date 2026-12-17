@@ -6987,7 +6987,7 @@ fn linux_getdents64(fd:u64,buf:u64,len:u64)->Result<u64,i64>{
         let n = with_fd(fd, |f| {
             let Fd::V12Read { lease, pos, .. } = f else { return Err(-abi::EBADF); };
             let mut pos = pos.lock();
-            let entries = lease.directory_page(owner, credentials, *pos, 64)?;
+            let entries = lease.directory_page_posix(owner, credentials, *pos, 64)?;
             let mut written = 0usize;
             for (name, ino, kind) in entries {
                 let ty = match kind { abi::FT_DIR => 4, 3 => 10, _ => 8 };
