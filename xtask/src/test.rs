@@ -8182,9 +8182,14 @@ pub fn run_sosofs_v12_namespace() {
         view.create("/jail",b"",0,0o755,true).unwrap();
         view.create("/jail/bin",b"",0,0o755,true).unwrap();
         view.create("/jail/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        // Production policy deliberately strips execute on ordinary creation;
+        // grant it explicitly to trusted test executables before boot.
+        view.chmod("/jail/bin/socker-prueba",0o755).unwrap();
         for name in ["linux-rw", "linux-ro"] {
-            view.create(&format!("/jail/bin/{name}"), &std::fs::read(dir.join(name)).unwrap(),
+            let path=format!("/jail/bin/{name}");
+            view.create(&path, &std::fs::read(dir.join(name)).unwrap(),
                 0, 0o755, false).unwrap();
+            view.chmod(&path,0o755).unwrap();
         }
         view.create("/jail/inside",b"inside",0,0o644,false).unwrap();
         view.create("/outside",b"secret",0,0o644,false).unwrap();
