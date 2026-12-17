@@ -541,6 +541,31 @@ impl<D: BlockDevice> Sosofs<D> {
     /// No destination replacement and no shared physical data blocks.
     pub(crate) fn copy_up_owned(&mut self, source: u64, dir: u64, name: &str,
         perms: InodePermissions) -> Result<u64, FsError> {
+        let r = self.copy_up_inner(source, dir, name, perms);
+        self.finish(r)
+    }
+
+    /// Materialize a missing directory chain and its final entry in one
+    /// transaction. The caller has checked every source and destination
+    /// parent, plus the total quota. No partially published directories.
+    pub(crate) fn copy_up_chain_owned(&mut self, dir: u64,
+        entries: &[(u64, &str, InodePermissions)]) -> Result<u64, FsError> {
+        if entries.is_empty() || entries.len() > 64 { return Err(FsError::NoSpace); }
+        let r = (|| {
+            let mut parent = dir;
+            for (i, &(source,name,perms)) in entries.iter().enumerate() {
+                if i+1 < entries.len() && self.stat_inode(source)?.file_type != FT_DIR {
+                    return Err(FsError::NotADir);
+                }
+                parent = self.copy_up_inner(source,parent,name,perms)?;
+            }
+            Ok(parent)
+        })();
+        self.finish(r)
+    }
+
+    fn copy_up_inner(&mut self, source:u64, dir:u64, name:&str,
+        perms:InodePermissions) -> Result<u64,FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
         if name.is_empty() || name == "." || name == ".." || name.len() > NAME_MAX
             || name.contains('/') || name.as_bytes().contains(&0) { return Err(FsError::NameTooLong); }
@@ -555,8 +580,7 @@ impl<D: BlockDevice> Sosofs<D> {
         let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
         // Bound work per transaction, not just temporary memory.
         if size > 16 * 1024 * 1024 { return Err(FsError::NoSpace); }
-        let r = (|| {
-            let ino = match st.file_type {
+        let ino = match st.file_type {
                 FT_DIR => self.mkdir_inner(dir, name, mtime)?,
                 FT_SYMLINK => {
                     let target = self.readlink(source)?;
@@ -584,10 +608,8 @@ impl<D: BlockDevice> Sosofs<D> {
                 }
                 _ => return Err(FsError::Corrupt),
             };
-            self.set_permissions_inner(ino, perms)?;
-            Ok(ino)
-        })();
-        self.finish(r)
+        self.set_permissions_inner(ino, perms)?;
+        Ok(ino)
     }
 
     /// Create a link and its owner in a single transaction, with no
