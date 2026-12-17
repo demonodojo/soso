@@ -844,13 +844,13 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     };
     if scope==upper {
         if let Some(n)=size {check_quota_growth(fs,Some(upper),n.saturating_sub(old.size.get()))?;}
-        fs.overlay_update_owned(upper.ino,&[],ino,perms,mtime,size,now)?;
+        fs.overlay_update_owned(upper.ino,&[],ino,perms,mtime,size,now,&[])?;
         return Ok(());
     }
-    if kind!=FT_DIR && old.nlink()!=1 {return Err(AuthorizationError::Denied);}
+    if kind!=FT_DIR && kind!=FT_FILE && old.nlink()!=1 {return Err(AuthorizationError::Denied);}
     // A lower write-only file may be truncated to zero without reading
     // its data. Every other copy must obey existing read/list policy.
-    let (anchor,entries,extra)=if size==Some(0) {
+    let (anchor,entries,extra)=if size==Some(0) || kind==FT_FILE && old.nlink()!=1 {
         let (prefix,name)=canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
         let prefix=if prefix.is_empty(){"/"}else{prefix};
         let (anchor,mut entries,extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
@@ -858,14 +858,19 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
             return Err(AuthorizationError::Denied);
         }
         entries.try_reserve(1).map_err(|_|FsError::NoSpace)?;
-        entries.push((ino,name,p));(anchor,entries,0)
+        let mut original=fs.inode_permissions(ino)?;
+        original.mode&=0o777;
+        if size!=Some(0) && !permits(id,original,Access::READ){return Err(AuthorizationError::Denied);}
+        entries.push((ino,name,original));(anchor,entries,size.unwrap_or(old.size.get()))
     }else{
         let (anchor,entries,extra,_)=plan_upper_path(fs,id,upper,lowers,&canonical)?;
         // Charge final size rather than a transient, unpublished copy.
         (anchor,entries,size.unwrap_or(extra))
     };
-    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
-    fs.overlay_update_owned(anchor,&entries,ino,perms,mtime,size,now)?;
+    let (aliases,cost)=if kind==FT_FILE {plan_overlay_aliases(fs,id,upper,lowers,&canonical,ino,entries.len())?}
+        else{(Vec::new(),entries.len())};
+    check_quota_admission(fs,Some(upper),extra,cost,MAX_QUOTA_ENTRIES)?;
+    fs.overlay_update_owned(anchor,&entries,ino,perms,mtime,size,now,&aliases)?;
     Ok(())
 }
 
@@ -981,6 +986,44 @@ pub(crate) struct OverlayAliasPlan {
     pub anchor:u64,
     pub parents:Vec<(u64,String,InodePermissions)>,
     pub name:String,
+}
+
+fn plan_overlay_aliases<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    upper:NamespaceRoot,lowers:&[NamespaceRoot],path:&str,source:u64,
+    mut entry_cost:usize)->Result<(Vec<OverlayAliasPlan>,usize)> {
+    let count=fs.stat_inode(source)?.nlink() as usize;
+    let mut aliases=Vec::new();
+    if count==1 {return Ok((aliases,entry_cost));}
+    if count>4096 || count==0 {return Err(AuthorizationError::Denied);}
+    let mut pending=alloc::vec![String::from("/")];
+    let mut budget=4096usize;
+    while let Some(dir)=pending.pop() {
+        let names=overlay_names(fs,id,upper,lowers,&dir)?;
+        budget=budget.checked_sub(names.len()).ok_or(FsError::NoSpace)?;
+        for (other,kind) in names {
+            let candidate=alloc::format!("{}/{}",dir.trim_end_matches('/'),other);
+            if candidate.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+            if kind==FT_DIR {
+                pending.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                pending.push(candidate);
+            } else if kind==FT_FILE && candidate!=path {
+                let rows=overlay_resolve(fs,id,upper,lowers,&candidate)?;
+                if rows[0].1!=source {continue;}
+                let (base,chain,bytes,p)=plan_upper_path(fs,id,upper,lowers,&dir)?;
+                if bytes!=0 || !permits(id,p,Access::CHANGE_DIRECTORY) || p.mode&0o2000!=0 {
+                    return Err(AuthorizationError::Denied);
+                }
+                entry_cost=entry_cost.checked_add(chain.len()+1).ok_or(FsError::NoSpace)?;
+                if entry_cost>4096 {return Err(FsError::NoSpace.into());}
+                aliases.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                aliases.push(OverlayAliasPlan{anchor:base,
+                    parents:chain.into_iter().map(|(i,n,p)|(i,String::from(n),p)).collect(),
+                    name:other});
+            }
+        }
+    }
+    if aliases.len()+1!=count {return Err(AuthorizationError::Denied);}
+    Ok((aliases,entry_cost))
 }
 
 pub(crate) struct OverlayCopyNode {
@@ -2423,43 +2466,11 @@ impl DescriptorTable {
         };
         if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
         check_quota_admission(fs,Some(upper),extra,parents.len()+1,MAX_QUOTA_ENTRIES)?;
-        let mut aliases=Vec::new();
-        if let Some(source)=source {
-            let count=fs.stat_inode(source)?.nlink() as usize;
-            if count!=1 {
-                // Bounded merged traversal; an inaccessible or hidden alias
-                // never permits a partial copy-up.
-                if count>4096 {return Err(AuthorizationError::Denied);}
-                let mut pending=alloc::vec![String::from("/")];
-                let mut budget=4096usize;
-                let mut entry_cost=parents.len()+1;
-                while let Some(dir)=pending.pop() {
-                    let names=overlay_names(fs,id,upper,lowers,&dir)?;
-                    budget=budget.checked_sub(names.len()).ok_or(FsError::NoSpace)?;
-                    for (other,kind) in names {
-                        let candidate=alloc::format!("{}/{}",dir.trim_end_matches('/'),other);
-                        if candidate.len()>4096 {return Err(AuthorizationError::InvalidPath);}
-                        if kind==FT_DIR {
-                            pending.push(candidate);
-                        } else if kind==FT_FILE && candidate!=path {
-                            let rows=overlay_resolve(fs,id,upper,lowers,&candidate)?;
-                            if rows[0].1!=source {continue;}
-                            let (base,chain,bytes,p)=plan_upper_path(fs,id,upper,lowers,&dir)?;
-                            if bytes!=0 || !permits(id,p,Access::CHANGE_DIRECTORY) || p.mode&0o2000!=0 {
-                                return Err(AuthorizationError::Denied);
-                            }
-                            entry_cost=entry_cost.checked_add(chain.len()+1).ok_or(FsError::NoSpace)?;
-                            if entry_cost>4096 {return Err(FsError::NoSpace.into());}
-                            aliases.push(OverlayAliasPlan{anchor:base,
-                                parents:chain.into_iter().map(|(i,n,p)|(i,String::from(n),p)).collect(),
-                                name:other});
-                        }
-                    }
-                }
-                if aliases.len()+1!=count {return Err(AuthorizationError::Denied);}
-                check_quota_admission(fs,Some(upper),extra,entry_cost,MAX_QUOTA_ENTRIES)?;
-            }
-        }
+        let aliases=if let Some(source)=source {
+            let (aliases,cost)=plan_overlay_aliases(fs,id,upper,lowers,&path,source,parents.len()+1)?;
+            check_quota_admission(fs,Some(upper),extra,cost,MAX_QUOTA_ENTRIES)?;
+            aliases
+        }else{Vec::new()};
         let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime,&aliases)?;
         self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)})
     }

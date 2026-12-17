@@ -605,26 +605,32 @@ impl<D: BlockDevice> Sosofs<D> {
                 self.set_permissions_inner(ino,perms)?;
                 ino
             };
-            for alias in aliases {
-                let mut parent=alias.anchor;
-                for (origin,name,p) in &alias.parents {
-                    if self.stat_inode(*origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
-                    parent=match self.lookup(parent,name) {
-                        Ok(next) if created.contains(&(parent,*origin,next))=>next,
-                        Ok(_)=>return Err(FsError::Exists),
-                        Err(FsError::NotFound)=>{
-                            let next=self.copy_up_inner(*origin,parent,name,*p)?;
-                            created.push((parent,*origin,next));
-                            next
-                        },
-                        Err(e)=>return Err(e),
-                    };
-                }
-                self.link_inner(ino,parent,&alias.name)?;
-            }
+            self.materialize_overlay_aliases(ino,aliases,&mut created)?;
             Ok(ino)
         })();
         self.finish(r)
+    }
+
+    fn materialize_overlay_aliases(&mut self,ino:u64,aliases:&[crate::permissions::OverlayAliasPlan],
+        created:&mut Vec<(u64,u64,u64)>)->Result<(),FsError> {
+        for alias in aliases {
+            let mut parent=alias.anchor;
+            for (origin,name,p) in &alias.parents {
+                if self.stat_inode(*origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                parent=match self.lookup(parent,name) {
+                    Ok(next) if created.contains(&(parent,*origin,next))=>next,
+                    Ok(_)=>return Err(FsError::Exists),
+                    Err(FsError::NotFound)=>{
+                        let next=self.copy_up_inner(*origin,parent,name,*p)?;
+                        created.push((parent,*origin,next));
+                        next
+                    },
+                    Err(e)=>return Err(e),
+                };
+            }
+            self.link_inner(ino,parent,&alias.name)?;
+        }
+        Ok(())
     }
 
     /// Create a directory or literal symlink and its missing upper
@@ -662,11 +668,13 @@ impl<D: BlockDevice> Sosofs<D> {
     /// or copy it up with all missing parents, in one transaction.
     pub(crate) fn overlay_update_owned(&mut self,anchor:u64,
         entries:&[(u64,&str,InodePermissions)],source:u64,perms:Option<InodePermissions>,
-        mtime:Option<u64>,size:Option<u64>,now:u64)->Result<(),FsError> {
+        mtime:Option<u64>,size:Option<u64>,now:u64,aliases:&[crate::permissions::OverlayAliasPlan])->Result<(),FsError> {
         if self.sb.magic!=MAGIC_V12 || entries.len()>64 {return Err(FsError::Corrupt);}
         let r=(|| {
             let mut ino=source;
             let mut parent=anchor;
+            let mut created=Vec::new();
+            if !aliases.is_empty() && (entries.is_empty() || self.stat_inode(source)?.nlink() as usize!=aliases.len()+1) {return Err(FsError::Corrupt);}
             for (i,&(origin,name,p)) in entries.iter().enumerate() {
                 let last=i+1==entries.len();
                 if !last && self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
@@ -680,8 +688,10 @@ impl<D: BlockDevice> Sosofs<D> {
                     ino=self.create_file_inner(parent,name,&[],now,FT_FILE)?;
                     self.set_permissions_inner(ino,p)?;
                 }else{ino=self.copy_up_inner(origin,parent,name,p)?;}
+                if !last {created.push((parent,origin,ino));}
                 parent=ino;
             }
+            self.materialize_overlay_aliases(ino,aliases,&mut created)?;
             if let Some(size)=size {
                 self.guard_image_write(ino)?;
                 let st=self.stat_inode(ino)?;

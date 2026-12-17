@@ -3679,7 +3679,7 @@ mod tests {
 
     #[test]
     fn v12_overlay_rejects_split_lower_hardlinks_before_publication() {
-        use crate::permissions::{Identity,OverlayUpdate};
+        use crate::permissions::{Identity};
         let mut src=image_with_blocks(512);
         let mut dst=MemBlockDevice::new(src.block_count());
         publish_copy(&mut src,&mut dst,512,policy).unwrap();
@@ -3698,9 +3698,6 @@ mod tests {
         let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
         fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
         let before=fs.verify_integrity(1024).unwrap();
-        for update in [OverlayUpdate::Truncate(0),OverlayUpdate::Chmod(0o640)] {
-            assert!(fs.overlay_update(id,&topo,"/sub/file",update,0).is_err());
-        }
         // Renaming to an existing alias is a no-op, not a copy-up.
         fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/sub/file",0).unwrap();
         assert!(fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/moved",0).is_err());
@@ -3808,6 +3805,37 @@ mod tests {
         assert_eq!(fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().read("/sub/file").unwrap(),b"new!");
         assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"data");
         fs.close_descriptor(owner,fd,id).unwrap();
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_overlay_metadata_copy_up_preserves_cross_directory_aliases() {
+        use crate::permissions::{Identity,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/upper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/sub/file",b"data",0,0o600,false).unwrap();
+            v.link_file("/base/sub/file","/base/alias").unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+        fs.overlay_update(id,&topo,"/sub/file",OverlayUpdate::Chmod(0o640),0).unwrap();
+        let (ino,st,p)=fs.overlay_path_metadata(id,&topo,"/alias",true).unwrap();
+        assert_eq!(st.nlink(),2);
+        assert_eq!(p.mode,0o640);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap().0,ino);
+        fs.overlay_update(id,&topo,"/alias",OverlayUpdate::Truncate(0),0).unwrap();
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap().1.size.get(),0);
+        assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"data");
         assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
     }
 
