@@ -788,6 +788,36 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok(result)
     }
 
+    /// Linux enumeration prepends synthetic dot entries. The parent is
+    /// resolved from the directory's current identity, never from a stale
+    /// pathname, and the scoped root is its own parent.
+    pub fn directory_page_posix(&mut self, hint: &str, skip: usize, max: usize)
+        -> Result<Vec<(String, u64, u8)>> {
+        if self.mode != FileAccess::Directory { return Err(FsError::NotADir.into()); }
+        self.check(Access::LIST_DIRECTORY)?;
+        if max == 0 || max > 64 { return Err(AuthorizationError::InvalidPath); }
+        if skip >= 2 { return self.directory_page(skip - 2, max); }
+        let mut result = Vec::new();
+        result.try_reserve_exact(max).map_err(|_| FsError::NoSpace)?;
+        if skip == 0 { result.push((String::from("."), self.ino, FT_DIR)); }
+        if result.len() < max {
+            let root = self.scope.map_or(ROOT_INODE, |s| s.ino);
+            let parent = if self.ino == root { root } else {
+                let mut view = match self.scope {
+                    Some(scope) => AuthorizedV12::scoped(&mut *self.fs, self.identity, 0o077, scope)?,
+                    None => AuthorizedV12::new(&mut *self.fs, self.identity, 0o077),
+                };
+                let canonical = view.directory_path_for_inode(self.ino, hint)?;
+                let (prefix, _) = canonical.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+                view.directory_identity(if prefix.is_empty() { "/" } else { prefix })?.0
+            };
+            result.push((String::from(".."), parent, FT_DIR));
+        }
+        let remaining = max - result.len();
+        if remaining > 0 { result.extend(self.directory_page(0, remaining)?); }
+        Ok(result)
+    }
+
     /// Return at most the requested bytes, bounded to one page per call.
     pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<usize> {
         if self.mode == FileAccess::Directory { return Err(FsError::NotAFile.into()); }
