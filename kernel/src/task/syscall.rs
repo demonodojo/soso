@@ -2192,7 +2192,10 @@ fn open_path_with_mode(raw: &str, flags: u64, requested: u16) -> Result<u64, i64
 }
 
 fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloexec: bool, nofollow: bool) -> Result<u64,i64> {
-    if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 && flags != super::v12_io::DIRECTORY_OPEN {
+    // A write-only/read-write overlay open can copy up even without
+    // O_CREAT or O_TRUNC. Reserve FD capacity before any such mutation.
+    if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC | abi::O_WRONLY | abi::O_RDWR) != 0
+        && flags != super::v12_io::DIRECTORY_OPEN {
         let (owner, credentials) = super::current_file_authority()?;
         // Reserve the process FD capacity before publishing the name.
         // Keep the process identity and slot stable across the bounded
