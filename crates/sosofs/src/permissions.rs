@@ -1936,6 +1936,61 @@ impl DescriptorTable {
             mode:FileAccess::Read,scope:Some(scope)})
     }
 
+    /// Resolve in the merged view, authorize before copying, and issue
+    /// a writer bound only to the upper inode. A failed open never
+    /// leaves an upper copy or a partially materialized parent chain.
+    pub(crate) fn open_overlay_mutating<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,topology:&OverlayRoots,path:&str,
+        mode:FileAccess,create:bool,exclusive:bool,truncate:bool,nofollow:bool,
+        requested:u16,umask:u16,mtime:u64)->Result<u64> {
+        if !Self::valid(owner) || owner.namespace==0 || exclusive&&!create
+            || !matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {
+            return Err(AuthorizationError::Denied);
+        }
+        if self.entries.len()>=Self::LIMIT || self.next.checked_add(1).is_none() {
+            return Err(FsError::NoSpace.into());
+        }
+        let upper=topology.upper();
+        let lowers=topology.lowers();
+        let path=overlay_canonical(fs,id,upper,lowers,path,!nofollow&&!exclusive,create)?;
+        let existing=match overlay_resolve(fs,id,upper,lowers,&path) {
+            Ok(rows)=>Some(rows[0]),
+            Err(AuthorizationError::Filesystem(FsError::NotFound)) if create=>None,
+            Err(e)=>return Err(e),
+        };
+        if exclusive && existing.is_some(){return Err(FsError::Exists.into());}
+        let (source,perms,extra)=if let Some((scope,ino,kind))=existing {
+            if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
+            if kind!=FT_FILE {return Err(FsError::NotAFile.into());}
+            let mut perms=fs.inode_permissions(ino)?;
+            if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
+            if scope==upper {
+                fs.guard_image_write(ino)?;
+                if truncate {fs.truncate_file(ino,0,mtime)?;}
+                return self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)});
+            }
+            // Copying contents requires read authority; truncation
+            // discards contents and needs only the requested open rights.
+            if !truncate && !permits(id,perms,Access::READ){return Err(AuthorizationError::Denied);}
+            perms.mode &= 0o777;
+            (Some(ino),Some(perms),if truncate{0}else{fs.stat_inode(ino)?.size.get()})
+        }else{(None,None,0)};
+        let (prefix,name)=path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+        AuthorizedV12::<D>::component(name)?;
+        let prefix=if prefix.is_empty(){"/"}else{prefix};
+        let (anchor,parents,parent_extra,parent_perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+        if parent_extra!=0 || !permits(id,parent_perms,Access::CHANGE_DIRECTORY)
+            || parent_perms.mode & 0o2000 !=0 {return Err(AuthorizationError::Denied);}
+        let perms=match perms {
+            Some(perms)=>perms,
+            None=>creation_permissions(id,parent_perms,requested,umask,false).ok_or(AuthorizationError::Denied)?,
+        };
+        if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
+        check_quota_admission(fs,Some(upper),extra,parents.len()+1,MAX_QUOTA_ENTRIES)?;
+        let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime)?;
+        self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)})
+    }
+
     /// Create a new regular file and an append-only write descriptor under
     /// the same exclusive borrow. Reserve registry admission before disk
     /// mutation; an existing name (including a dangling symlink) is never
