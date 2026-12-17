@@ -186,6 +186,132 @@ pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot
     Ok(bb.contains(&a.ino))
 }
 
+const OVERLAY_MAX_LOWERS: usize = 8;
+const OVERLAY_MAX_NAMES: usize = 4096;
+const OVERLAY_WHITEOUT_DIR: &str = ".socker-ocultos";
+
+/// Bounded, component-by-component layer lookup foundation. The upper
+/// wins; lowers are supplied bottom-to-top. A non-directory shadows
+/// all lower directories of the same name. Errors other than a missing
+/// dirent never fall through. Whiteout-bearing trees and intermediate
+/// symlinks are deliberately rejected until their merged semantics exist.
+fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str)
+    -> Result<Vec<(NamespaceRoot, u64, u8)>> {
+    if upper.read_only || lowers.is_empty() || lowers.len() > OVERLAY_MAX_LOWERS
+        || !path.starts_with('/') || path.len() > 4096 {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let mut active = Vec::new();
+    active.try_reserve_exact(lowers.len()+1).map_err(|_| FsError::NoSpace)?;
+    for scope in core::iter::once(upper).chain(lowers.iter().rev().copied()) {
+        if scope != upper && !scope.read_only { return Err(AuthorizationError::Denied); }
+        let mut budget = 1usize << 20;
+        directory_ancestors(fs, scope.ino, &mut budget)?;
+        for &(other, _, _) in &active {
+            if roots_overlap(fs, scope, other)? { return Err(AuthorizationError::Denied); }
+        }
+        active.push((scope, scope.ino, FT_DIR));
+    }
+    if path == "/" { return Ok(active); }
+    let mut parts = path[1..].split('/').peekable();
+    while let Some(name) = parts.next() {
+        AuthorizedV12::<D>::component(name)?;
+        if name == OVERLAY_WHITEOUT_DIR { return Err(AuthorizationError::Denied); }
+        let mut next = Vec::new();
+        next.try_reserve_exact(active.len()).map_err(|_| FsError::NoSpace)?;
+        for (scope, dir, kind) in active {
+            if kind != FT_DIR { return Err(FsError::NotADir.into()); }
+            check_scope_inode(fs, scope.ino, dir)?;
+            if !permits(id, fs.inode_permissions(dir)?, Access::SEARCH) {
+                return Err(AuthorizationError::Denied);
+            }
+            // Never ignore an existing legacy whiteout directory and
+            // accidentally resurrect a hidden lower entry.
+            match fs.lookup(dir, OVERLAY_WHITEOUT_DIR) {
+                Ok(_) => return Err(AuthorizationError::Denied),
+                Err(FsError::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+            let ino = match fs.lookup(dir, name) {
+                Ok(ino) => ino,
+                Err(FsError::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let kind = fs.stat_inode(ino)?.file_type;
+            if !matches!(kind, FT_DIR | FT_FILE | FT_SYMLINK) { return Err(FsError::Corrupt.into()); }
+            if !next.is_empty() && kind != FT_DIR { break; }
+            check_scope_inode(fs, scope.ino, ino)?;
+            fs.inode_permissions(ino)?;
+            next.push((scope, ino, kind));
+            if kind != FT_DIR { break; }
+        }
+        if next.is_empty() { return Err(FsError::NotFound.into()); }
+        if parts.peek().is_some() && next[0].2 != FT_DIR {
+            return Err(FsError::NotADir.into());
+        }
+        active = next;
+    }
+    Ok(active)
+}
+
+/// Return the winning scope and inode type, not a raw inode authority.
+/// Final symlinks are returned as links, never followed by this resolver.
+pub(crate) fn overlay_entry<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<(NamespaceRoot,u8)> {
+    let rows = overlay_resolve(fs,id,upper,lowers,path)?;
+    let (scope,ino,kind) = rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    if kind != FT_SYMLINK && !permits(id,fs.inode_permissions(ino)?,Access::READ) {
+        return Err(AuthorizationError::Denied);
+    }
+    Ok((scope,kind))
+}
+
+/// Merge names from the resolved directory candidates, bounded before
+/// allocation. This is a snapshot for a future overlay directory lease,
+/// not a Linux getdents cookie or an untrusted inode handle.
+pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
+    upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<Vec<(String,u8)>> {
+    use crate::layout::{Key,KIND_DIRENT,DirentItem,ITEM_PAYLOAD};
+    use zerocopy::FromBytes;
+    let active=overlay_resolve(fs,id,upper,lowers,path)?;
+    let mut names=alloc::collections::BTreeMap::new();
+    let mut budget=OVERLAY_MAX_NAMES;
+    for (scope,dir,kind) in active {
+        if kind != FT_DIR {return Err(FsError::NotADir.into());}
+        check_scope_inode(fs,scope.ino,dir)?;
+        if !permits(id,fs.inode_permissions(dir)?,Access::LIST_DIRECTORY) {
+            return Err(AuthorizationError::Denied);
+        }
+        let (min,end)=Key::range(dir,KIND_DIRENT);
+        let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
+        let mut failed=false;
+        fs.find_first(min,end,&mut |payload| {
+            if budget==0 || rows.try_reserve(1).is_err() {failed=true;return true;}
+            budget-=1;
+            rows.push(*payload);
+            false
+        })?;
+        if failed {return Err(FsError::NoSpace.into());}
+        for payload in rows {
+            let (entry,_)=DirentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
+            if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {return Err(FsError::Corrupt.into());}
+            let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+            AuthorizedV12::<D>::component(name)?;
+            if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
+            if names.contains_key(name) {continue;}
+            let ino=entry.child.get();
+            check_scope_inode(fs,scope.ino,ino)?;
+            fs.inode_permissions(ino)?;
+            let kind=fs.stat_inode(ino)?.file_type;
+            if !matches!(kind,FT_DIR|FT_FILE|FT_SYMLINK) {return Err(FsError::Corrupt.into());}
+            names.insert(String::from(name),kind);
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
 /// A copy-up request is made only by a trusted layer resolver, using the
 /// same virtual name on two disjoint mount capabilities. Until merged
 /// component lookup exists, reject symlink parents and dot components
