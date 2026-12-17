@@ -660,6 +660,62 @@ impl<D: BlockDevice> Sosofs<D> {
         Ok(())
     }
 
+    /// Materialize both parent chains, replace an upper destination,
+    /// copy or move the source, and hide its old name in one commit.
+    /// Parent plans may share a missing prefix; reuse only directories
+    /// created by this transaction from the exact same lower inode.
+    pub(crate) fn overlay_rename_owned(&mut self,
+        old_anchor:u64, old_parents:&[(u64,&str,InodePermissions)], old_name:&str,
+        new_anchor:u64, new_parents:&[(u64,&str,InodePermissions)], new_name:&str,
+        source:u64, source_upper:bool, perms:InodePermissions, mtime:u64) -> Result<(),FsError> {
+        if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 {
+            return Err(FsError::Corrupt);
+        }
+        let r=(|| {
+            let mut created=Vec::new();
+            created.try_reserve_exact(old_parents.len()+new_parents.len()).map_err(|_|FsError::NoSpace)?;
+            fn parents<D:BlockDevice>(fs:&mut Sosofs<D>, mut dir:u64,
+                plan:&[(u64,&str,InodePermissions)], created:&mut Vec<(u64,u64,u64)>)
+                -> Result<u64,FsError> {
+                for &(origin,name,perms) in plan {
+                    if fs.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                    dir=match fs.lookup(dir,name) {
+                        Ok(ino) if created.contains(&(dir,origin,ino))=>ino,
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{
+                            let ino=fs.copy_up_inner(origin,dir,name,perms)?;
+                            created.push((dir,origin,ino));
+                            ino
+                        },
+                        Err(e)=>return Err(e),
+                    };
+                }
+                Ok(dir)
+            }
+            let old_dir=parents(self,old_anchor,old_parents,&mut created)?;
+            let new_dir=parents(self,new_anchor,new_parents,&mut created)?;
+            if source_upper && self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
+            match self.lookup(new_dir,new_name) {
+                Ok(ino)=>{
+                    if !matches!(self.stat_inode(ino)?.file_type,FT_FILE|FT_SYMLINK) {
+                        return Err(FsError::NotAFile);
+                    }
+                    if source_upper && ino==source {return Ok(());}
+                    self.unlink_inner(new_dir,new_name)?;
+                },
+                Err(FsError::NotFound)=>{},
+                Err(e)=>return Err(e),
+            }
+            if source_upper {
+                self.rename_inner(old_dir,old_name,new_dir,new_name,mtime)?;
+            } else {
+                self.copy_up_inner(source,new_dir,new_name,perms)?;
+            }
+            self.insert_whiteout_inner(old_dir,old_name,mtime)
+        })();
+        self.finish(r)
+    }
+
     fn copy_up_inner(&mut self, source:u64, dir:u64, name:&str,
         perms:InodePermissions) -> Result<u64,FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
