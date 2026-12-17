@@ -2367,6 +2367,67 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_resolver_merges_names_and_never_falls_through_denial() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/middle","/upper","/base/sub","/middle/sub","/upper/sub",
+                "/base/blocked","/base/masked","/upper/masked","/base/private-parent"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            for (p,data) in [("/base/sub/a",b"base".as_slice()),("/base/sub/same",b"base"),
+                ("/middle/sub/b",b"middle"),("/middle/sub/same",b"middle"),("/upper/sub/c",b"upper"),
+                ("/base/blocked/child",b"hidden"),("/middle/blocked",b"file"),
+                ("/base/masked/child",b"hidden"),("/middle/masked",b"file"),
+                ("/base/private",b"public"),("/upper/private",b"secret"),
+                ("/base/private-parent/child",b"public")] {
+                v.create(p,data,0,0o600,false).unwrap();
+            }
+            v.create("/upper/private-parent",b"",0,0o700,true).unwrap();
+            v.chmod("/upper/private-parent",0o600).unwrap();
+            v.chmod("/upper/private",0o000).unwrap();
+            v.symlink("/upper/link","/sub",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (base,_)=fs.namespace_root(id,"/base",true).unwrap();
+        let (middle,_)=fs.namespace_root(id,"/middle",true).unwrap();
+        let (upper,_)=fs.namespace_root(id,"/upper",false).unwrap();
+        let layers=[base,middle];
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub/same"),Ok((middle,FT_FILE)));
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub/a"),Ok((base,FT_FILE)));
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub/c"),Ok((upper,FT_FILE)));
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/link"),Ok((upper,FT_SYMLINK)));
+        let names=fs.overlay_names(id,upper,&layers,"/sub").unwrap();
+        assert_eq!(names,["a","b","c","same"].into_iter().map(|n|(alloc::string::String::from(n),FT_FILE)).collect::<Vec<_>>());
+        for p in ["/blocked/child","/masked/child","/link/a","/../sub","/sub//a",
+            "/private","/private-parent/child","/.socker-ocultos"] {
+            assert!(fs.overlay_entry(id,upper,&layers,p).is_err(),"{p}");
+        }
+        assert!(fs.overlay_names(id,upper,&layers,"/masked").unwrap().is_empty());
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/private"),Err(AuthorizationError::Denied));
+        assert!(fs.overlay_entry(id,upper,&[base,base],"/sub/a").is_err());
+        assert!(fs.overlay_entry(id,upper,&[upper],"/sub/a").is_err());
+        fs.copy_up_visible(id,upper,&layers,"/sub/same").unwrap();
+        fs.copy_up_visible(id,upper,&layers,"/sub/same").unwrap();
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub/same"),Ok((upper,FT_FILE)));
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(upper)).unwrap().read("/sub/same").unwrap(),b"middle");
+        // Until reserved whiteout metadata is implemented, encountering
+        // a marker is an error, never a reason to resurrect lower names.
+        fs.authorized_scoped(id,0o022,Some(upper)).unwrap()
+            .create("/sub/.socker-ocultos",b"",0,0o700,true).unwrap();
+        assert!(fs.overlay_entry(id,upper,&layers,"/sub/a").is_err());
+        assert!(fs.overlay_names(id,upper,&layers,"/sub").is_err());
+        assert!(fs.copy_up_visible(id,upper,&layers,"/sub/a").is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_copy_up_preserves_data_and_permissions_without_cross_layer_aliases() {
         use crate::permissions::{Identity, AuthorizationError};
         let mut src=image_with_blocks(512);
