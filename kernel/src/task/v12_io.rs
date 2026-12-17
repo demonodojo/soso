@@ -1058,9 +1058,18 @@ fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: Path
                     if st.file_type==sosofs::layout::FT_DIR {fs.overlay_rmdir(identity,upper,lowers,path,now)}
                     else {fs.overlay_unlink(identity,upper,lowers,path,now)}
                 },
-                // No physical upper fallback for operations that lack
-                // merged authorization/copy-up semantics.
-                _=>return Err(-abi::ENOSYS),
+                PathMutation::Mkdir(path,mode)=>fs.overlay_create(identity,&topology,path,None,mode,0o077,now),
+                PathMutation::Symlink(path,target)=>fs.overlay_create(identity,&topology,path,Some(target),0o666,0o077,now),
+                PathMutation::Link(old,new)=>fs.overlay_link(identity,&topology,old,new),
+                PathMutation::Chmod(path,mode)=>fs.overlay_update(identity,&topology,path,
+                    sosofs::permissions::OverlayUpdate::Chmod(mode),now),
+                PathMutation::Chown(path,uid,gid)=>fs.overlay_update(identity,&topology,path,
+                    sosofs::permissions::OverlayUpdate::Chown(uid,gid),now),
+                PathMutation::Utime(path,time)=>fs.overlay_update(identity,&topology,path,
+                    sosofs::permissions::OverlayUpdate::Utime(time),now),
+                PathMutation::Truncate(path,len)=>fs.overlay_update(identity,&topology,path,
+                    sosofs::permissions::OverlayUpdate::Truncate(len),now),
+                PathMutation::ChownAdmin(..)=>return Err(-abi::EPERM),
             }.map_err(errno)?;
             return Ok(0);
         }
