@@ -14,6 +14,9 @@ type Result<T> = std::result::Result<T, String>;
 mod gpt;
 #[path = "migrate/floor.rs"]
 mod floor;
+#[cfg(unix)]
+#[path = "migrate/realign.rs"]
+mod realign;
 
 struct Image { file: File, offset: u64, blocks: u64, writable: bool }
 impl Image {
@@ -167,7 +170,6 @@ fn in_place_selected(target_path: &Path, backup_path: &Path, migrate: Option<Pol
 #[cfg(unix)]
 fn in_place_checked(target_path: &Path, backup_path: &Path, migrate: Option<Policy>, partition: Option<usize>, required_floor: Option<&str>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    use sosofs::migration::{stage_in_place, recover_in_place};
     let checked = |path: &Path| -> Result<std::fs::Metadata> {
         let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         if !m.is_file() || m.nlink() != 1 || m.len() % BLOCK_SIZE as u64 != 0 {
@@ -207,6 +209,28 @@ fn in_place_checked(target_path: &Path, backup_path: &Path, migrate: Option<Poli
         }
         floor::check_esp(&mut target.file, tm.len(), required)?;
     }
+    // A root left misaligned by an older installer moves to a block
+    // boundary while it migrates; see realign.rs for the protocol.
+    if partition == Some(2) {
+        let bytes = tm.len();
+        match migrate {
+            None => if realign::recover(&mut target.file, bytes, backup_path, &mut backup)?.is_some() {
+                return Ok(());
+            },
+            Some(policy) => if let Some(plan) = realign::plan(&mut target.file, bytes, 2)? {
+                let policy = policy_fn(policy, &mut backup)?;
+                return realign::migrate(target.file, bytes, backup_path, &mut backup, plan, policy);
+            } else {
+                return in_place_aligned(target, backup, Some(policy), partition);
+            },
+        }
+    }
+    in_place_aligned(target, backup, migrate, partition)
+}
+
+#[cfg(unix)]
+fn in_place_aligned(mut target: Image, mut backup: Image, migrate: Option<Policy>, partition: Option<usize>) -> Result<()> {
+    use sosofs::migration::{stage_in_place, recover_in_place};
     target.select_partition(partition)?;
     if partition.is_some() && target.blocks != backup.blocks {
         return Err("backup must be an exact-size standalone partition image".into());
@@ -318,6 +342,14 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         [cmd, src, dst] if cmd == "--verify" => {
+            #[cfg(unix)]
+            if partition == Some(2) {
+                let mut target = Image::open_selected(Path::new(dst), partition)?;
+                if let Some(report) = realign::verify(Path::new(src), &mut target)? {
+                    println!("{report}");
+                    return Ok(());
+                }
+            }
             println!("{:?}", verify_copy(&mut Image::open(Path::new(src))?,
                 &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
@@ -338,6 +370,64 @@ mod tests {
     use block_dev::FileBlockDevice;
     use sosofs::{builder::build_image, Sosofs};
     use sosofs::layout::ROOT_INODE;
+
+    /// An older installer left the root two sectors past a block boundary.
+    /// Migration moves it to the boundary; recovery puts every byte back.
+    #[cfg(unix)]
+    #[test]
+    fn misaligned_root_migrates_aligned_and_recovers_exactly() {
+        let dir = std::env::temp_dir().join(format!("sosofs-realign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let target = dir.join("disk.img");
+        let backup = dir.join("root-v11.img");
+        // 128 blocks from LBA 66, as the installer leaves it (66 % 8 == 2).
+        let (first, last) = (66u64, 66 + 128 * 8 - 1);
+        let mut dev = FileBlockDevice::create(&backup, 128).unwrap();
+        build_image(&tree, &mut dev).unwrap();
+        let mut fs = Sosofs::mount(dev).unwrap();
+        fs.create_file(ROOT_INODE, "hello", b"legacy contents", 0).unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        let original = std::fs::read(&backup).unwrap();
+        let mut disk = gpt::fixture_root(first, last);
+        let at = first as usize * 512;
+        disk[at..at + original.len()].copy_from_slice(&original);
+        disk[(last as usize + 1) * 512..(last as usize + 513) * 512].fill(0xa5);
+        std::fs::write(&target, &disk).unwrap();
+
+        // A tail block in use cannot be dropped.
+        assert!(realign::Shrunk::new(&mut Image::open(&backup).unwrap(), 3).is_err());
+
+        in_place_selected(&target, &backup, Some(Policy::Locked), Some(2)).unwrap();
+        assert!(realign::sidecar(&backup).exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        let moved = std::fs::read(&target).unwrap();
+        let neighbour = (last as usize + 1) * 512..(last as usize + 513) * 512;
+        assert!(moved[neighbour.clone()] == disk[neighbour], "neighbouring partition changed");
+        assert!(moved[..first as usize * 512] == disk[..first as usize * 512] || {
+            // Only the primary GPT before the root may change.
+            moved[3 * 512..first as usize * 512] == disk[3 * 512..first as usize * 512]
+        }, "sectors before the root changed");
+        let len = moved.len() as u64;
+        // The aligned extent loses the block the shift cuts into.
+        assert_eq!(gpt::partition_bounds(&mut std::io::Cursor::new(&moved), len, 2).unwrap(),
+            (72 * 512, 127 * 4096));
+        let image = Image::open_selected(&target, Some(2)).unwrap();
+        assert_eq!(sosofs::migration::check_v12(image, LIMIT).unwrap().unreferenced_blocks, 0);
+        run(&["--partition".into(), "2".into(), "--verify".into(),
+            backup.to_str().unwrap().into(), target.to_str().unwrap().into()]).unwrap();
+        // A second migration with the same backup is refused.
+        assert!(in_place_selected(&target, &backup, Some(Policy::Locked), Some(2)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), moved);
+
+        in_place_selected(&target, &backup, None, Some(2)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), disk, "recovery is not byte-exact");
+        assert!(!realign::sidecar(&backup).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

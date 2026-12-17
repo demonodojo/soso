@@ -117,7 +117,10 @@ pub fn run_with_capacity_measured(model_pick_bytes: Option<u64>, measured_usb_by
     run_cmd(Command::new("sgdisk").arg("-e").arg(&live), "sgdisk -e");
 
     let esp_mb = LIVE_ESP_BYTES / (1024 * 1024);
-    let p1_start = partition_first_sector(&live, 1).unwrap_or(34);
+    // Todas las particiones empiezan en un MiB: la raíz SosoFS v12 tiene que
+    // estar alineada a sus bloques de 4 KiB, y el instalador copia esta
+    // disposición tal cual. La imagen UEFI trae la ESP en el sector 34.
+    let p1_start = LIVE_ALIGN_SECTORS;
     run_cmd(
         Command::new("sgdisk")
             .arg("-d")
@@ -154,7 +157,7 @@ pub fn run_with_capacity_measured(model_pick_bytes: Option<u64>, measured_usb_by
     run_cmd(
         Command::new("sgdisk")
             .arg("-a")
-            .arg("1")
+            .arg(LIVE_ALIGN_SECTORS.to_string())
             .arg("-n")
             .arg(format!("2:0:+{p2_mb}M"))
             .arg("-t")
@@ -505,8 +508,12 @@ fn live_image_bytes(data: &Path, models: &Path, usb_bytes: Option<u64>) -> u64 {
     let header = LIVE_ESP_BYTES;
     let p2_size = live_root_partition_bytes(data_len, models_len, usb_bytes);
     let p3_size = (models_len + align - 1) / align * align;
-    header + p2_size + live_models::P4_INSTALL_BYTES + p3_size + align
+    // MiB inicial (GPT y alineación de la ESP) + particiones + GPT de respaldo.
+    LIVE_ALIGN_SECTORS * 512 + header + p2_size + live_models::P4_INSTALL_BYTES + p3_size + align
 }
+
+/// Alineación de todas las particiones del live (y del disco instalado): 1 MiB.
+const LIVE_ALIGN_SECTORS: u64 = 2048;
 
 fn write_rootfs_install_meta(root: &Path, total: u64) {
     let etc = root.join("rootfs/etc");
