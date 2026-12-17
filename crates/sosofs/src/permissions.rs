@@ -142,10 +142,11 @@ pub struct OverlayMountTable {
     mounts:Vec<(String,OverlayRoots)>,
     physical_data_limit:Option<u64>,
     metadata_item_limit:Option<u64>,
+    transaction_block_limit:Option<u64>,
 }
 impl OverlayMountTable {
     pub fn new(root:OverlayRoots)->Self {
-        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None,metadata_item_limit:None}
+        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None,metadata_item_limit:None,transaction_block_limit:None}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
     /// Limit committed data blocks across exclusive writable roots.
@@ -166,6 +167,12 @@ impl OverlayMountTable {
         self.metadata_item_limit=Some(items);
         Ok(())
     }
+    /// Cumulative CoW allocations allowed in one namespace mutation,
+    /// including tree rewrites and the publication bitmap.
+    pub fn set_transaction_block_limit(&mut self,blocks:u64) {
+        self.transaction_block_limit=Some(blocks);
+    }
+    pub(crate) fn transaction_limit(&self)->Option<u64> {self.transaction_block_limit}
     fn has_storage_limits(&self)->bool {
         self.physical_data_limit.is_some() || self.metadata_item_limit.is_some()
     }
@@ -1650,6 +1657,24 @@ impl OverlayMountTable {
     }
 }
 
+/// Scope an allocation budget to a single serialized filesystem operation.
+/// The volume-wide ceiling remains authoritative when it is stricter.
+pub(crate) fn with_transaction_limit<D:BlockDevice,T>(fs:&mut Sosofs<D>,limit:Option<u64>,
+    operation:impl FnOnce(&mut Sosofs<D>)->Result<T>)->Result<T> {
+    if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
+    let previous=fs.transaction_block_limit;
+    fs.transaction_block_limit=match (previous,limit) {
+        (Some(a),Some(b))=>Some(a.min(b)),
+        (a,b)=>a.or(b),
+    };
+    fs.transaction_allocated=0;
+    let result=operation(fs);
+    if fs.dirty {fs.rollback();}
+    fs.transaction_block_limit=previous;
+    fs.transaction_allocated=0;
+    result
+}
+
 /// Validate the staged tree before the alternate superblock is written.
 pub(crate) fn check_physical_limits<D:BlockDevice>(fs:&mut Sosofs<D>)->core::result::Result<(),FsError> {
     let limits=core::mem::take(&mut fs.physical_limits);
@@ -2770,8 +2795,9 @@ impl DescriptorTable {
         if topology.upper().read_only {return Err(AuthorizationError::Denied);}
         if local=="/" {return Err(FsError::NotAFile.into());}
         let topology=topology.clone();
-        self.open_overlay_mutating_local(fs,owner,id,&topology,local,mode,
-            create,exclusive,truncate,true,requested,umask,mtime)
+        let limit=table.transaction_limit();
+        with_transaction_limit(fs,limit,|fs|self.open_overlay_mutating_local(fs,owner,id,&topology,local,mode,
+            create,exclusive,truncate,true,requested,umask,mtime))
     }
 
     /// Open a directory using a registered overlay, retaining its
@@ -2892,8 +2918,9 @@ impl DescriptorTable {
         mode:FileAccess,create:bool,exclusive:bool,truncate:bool,nofollow:bool,
         requested:u16,umask:u16,mtime:u64)->Result<u64> {
         self.check_overlay_topology(owner.namespace,topology)?;
-        self.open_overlay_mutating_local(fs,owner,id,topology,path,mode,
-            create,exclusive,truncate,nofollow,requested,umask,mtime)
+        let limit=self.registered_mounts(owner.namespace)?.transaction_limit();
+        with_transaction_limit(fs,limit,|fs|self.open_overlay_mutating_local(fs,owner,id,topology,path,mode,
+            create,exclusive,truncate,nofollow,requested,umask,mtime))
     }
     fn open_overlay_mutating_local<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
         owner:DescriptorOwner,id:Identity<'_>,topology:&OverlayRoots,path:&str,
