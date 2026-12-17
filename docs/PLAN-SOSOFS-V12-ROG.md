@@ -308,9 +308,44 @@ la publicación/exit reales de Process, cubrir mutaciones pendientes
 todos los consumidores de scope y añadir pruebas ring3 de overlays.
 No se ha compilado ni ejecutado el CI.
 
-**Abierto:** admisión y retirada real del overlay en el kernel,
-mutaciones restantes y pruebas ring3, hardlinks inferiores y límites de
-rename de directorios, montajes múltiples, contabilidad física
+**Undécimo bloque #233 — mutaciones y primera activación ring3:** las
+operaciones mkdir, symlink, chmod, chown restringido, utime y truncate
+validan el ganador fusionado antes de publicar padres, copy-up y
+mutación en una sola transacción. O_TRUNC a cero no lee datos descartados;
+extensión densa limitada a 1 MiB por llamada. Link crea dos nombres del
+mismo inodo superior, materializando ambos padres y el origen inferior
+en un commit. Se rechazan hardlinks de origen inferior con nlink > 1
+hasta disponer de indexación de aliases. Las mutaciones del kernel se
+enrutan a estas APIs; chown administrativo permanece prohibido.
+Pruebas host de DAC, cuota, whiteouts, alias superiores y cortes de
+cada escritura/flush para mkdir, symlink, chmod, truncate y link.
+
+Candidato de spawn ligado a generación: ELF, DSOs y cwd del nuevo
+overlay se resuelven desde una misma generación comprometida. La
+publicación revalida generación, topología y conflictos bajo PROCS ->
+VOLUME; cualquier commit intermedio obliga a descartar el lanzamiento
+y reintentar (EAGAIN). El registro se publica tras la preparación
+fallible de la tarea, antes de insertarla como runnable. Las rutas de
+salida normal, hilos y muerte por señal retiran el overlay cuando no
+queda otro proceso vivo; las leases pendientes retienen las reservas.
+La apertura de escritura reserva el FD antes de cualquier copy-up.
+
+Nueva feature explícita `v12-test-overlay` (incluye v12-test-namespace,
+no se activa con v12-root): admite el bloque de raíz + capas del ABI
+spawn en imágenes desechables, ELF/PATH/DSOs, cwd, descendientes y exec.
+No permite overlays de producción ni montajes múltiples. Nuevo
+`cargo xtask test-v12-overlay`: dos namespaces con uppers disjuntos y
+lower compartido, descriptor host previo congelado hasta última salida,
+copy-up, whiteouts, hardlinks superiores, cwd tras rename, herencia
+PATH, confinamiento y fsck posterior en Virtio y NVMe. Prueba añadida,
+no ejecutada. Pendiente compilación, auditoría completa de rutas
+alternativas y validación de ciclo de vida bajo SMP antes de habilitar
+Socker de producción.
+
+**Abierto:** estabilizar la activación experimental (compilar y ejecutar
+pruebas host y ring3), completar indexación de hardlinks inferiores y
+límites de rename de directorios, montajes múltiples, contabilidad
+física, habilitación de producción tras auditoría y CI
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
