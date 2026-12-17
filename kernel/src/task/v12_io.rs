@@ -544,6 +544,39 @@ pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Creden
     { let _ = (path, credentials); Err(-abi::ENOSYS) }
 }
 
+/// Resolve a bare executable name within the authenticated namespace.
+/// Relative/empty PATH entries are deliberately unsupported here: they must
+/// not bypass the inode-anchored cwd resolver or fall back to legacy VFS.
+pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Credentials, scope: Scope)
+    -> Result<alloc::vec::Vec<u8>, i64> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." || name.as_bytes().contains(&0) {
+        return Err(-abi::EINVAL);
+    }
+    let search = env.lines().find_map(|line| line.strip_prefix("PATH=")).unwrap_or("/bin:/sbin");
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let mut view = fs.authorized_scoped(credentials.filesystem_identity(), 0o777, scope).map_err(errno)?;
+        let mut denied = false;
+        for (index, dir) in search.split(':').enumerate() {
+            if index >= 64 { return Err(-abi::EINVAL); }
+            if !dir.starts_with('/') { continue; }
+            let candidate = alloc::format!("{}/{}", dir.trim_end_matches('/'), name);
+            if candidate.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
+            match view.load_executable(&candidate).map_err(errno) {
+                Ok(data) => return Ok(data),
+                Err(e) if e == -abi::ENOENT || e == -abi::ENOTDIR => {},
+                Err(e) if e == -abi::EACCES => denied = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(if denied { -abi::EACCES } else { -abi::ENOENT })
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (search, credentials, scope); Err(-abi::ENOSYS) }
+}
+
 /// Root selection is allowed only on the primary v12 volume. The caller
 /// must have ContainerAdmin and must reject unsupported overlay/mount policy.
 pub(crate) fn admit_namespace(path:&str,credentials:Credentials,read_only:bool)

@@ -116,6 +116,12 @@ de Compose ni del ABI Linux confinado.
 con apertura por dirfd tras rename, enlaces duros/simbólicos, metadatos y
 rechazo de mutaciones RO. Se comprueba persistencia offline. Pendiente CI.
 
+**Avance #232:** búsqueda de ejecutables por PATH sobre la raíz v12, con
+autorización y lectura bajo un único bloqueo y sin fallback al VFS legacy.
+Las entradas PATH relativas se omiten hasta integrarlas con el cwd anclado.
+Regresión de búsqueda confinada (ruta inexistente, ruta de host y ruta
+virtual correcta) en el fixture de namespace.
+
 **Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
 completa de socker/Compose sobre v12. Estas configuraciones no soportadas
 se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las nuevas pruebas
@@ -339,6 +345,11 @@ componentes.
   Pendientes la acreditación real de la release frontera, publicación desde
   el sistema instalado, arranque instalado en v12 y ejecución de las pruebas. No habilitar migración
   de producción por ello.
+
+  **Detección GPT #232:** los marcadores v12, migración y desconocidos
+  reservan el dispositivo antes de montar. Se inspecciona el root v12
+  completo de forma no destructiva, y no se ejecuta el resize legacy
+  sobre formatos protegidos. No se monta aún v12 GPT en producción.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
 - **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12

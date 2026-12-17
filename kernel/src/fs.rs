@@ -341,6 +341,32 @@ pub fn mount_models_for_recovery() -> bool {
 
 #[cfg(feature = "drv-live-disk")]
 fn mount_live() {
+    // Device discovery reserves v12 and interrupted migration roots too.
+    // Probe before recovery, which may move model partitions or write GPT.
+    // Live v12 activation remains deliberately disabled pending V4.
+    use sosofs::layout::FormatMarker;
+    let Some(mut root) = crate::drivers::live_disk::root_dev() else {
+        println!("fs: live sin partición root");
+        return;
+    };
+    match sosofs::migration::probe(&mut root) {
+        Ok(markers) if markers.iter().any(|m| matches!(m,
+            FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)) => {
+            if markers == [FormatMarker::Permissions12; 2] {
+                match crate::task::inspect_v12_boot(&mut root) {
+                    Ok(()) => println!("V12_GPT_BOOT_INSPECTION_OK"),
+                    Err(e) => println!("V12_GPT_BOOT_INSPECTION_FAILED: {e}"),
+                }
+            }
+            println!("V12_GPT_ROOT_NOT_MOUNTED: offline migration/recovery required");
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            println!("fs: live root probe failed ({e:?})");
+            return;
+        }
+    }
     if !crate::fs_resize::recover_before_mount() {
         println!("fs: live abortado — recovery de resize incompleto");
         return;

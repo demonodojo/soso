@@ -2360,6 +2360,17 @@ fn v12_root_namespace()->u8 {
             return 1;
         }
     }
+    // The executable exists inside the jail, not under its virtual /jail/bin.
+    // A PATH pointing to the host's directory cannot escape the root.
+    if sys::spawn_io_raiz("socker-prueba", &[path, "v12-namespace-ro"],
+        &["PATH=/jail/bin"], stdio, "", "ro:/jail") >= 0 { return 1; }
+    let pid = sys::spawn_io_raiz("socker-prueba", &[path, "v12-namespace-ro"],
+        &["PATH=/missing:/bin"], stdio, "", "ro:/jail");
+    if pid < 0 || !matches!(sys::waitpid(pid,0), Ok(Some((_,abi::WAIT_EXIT,0)))) {
+        println!("V12_NAMESPACE_PATH_FAIL {pid}");
+        return 1;
+    }
+    println!("V12_NAMESPACE_PATH_OK");
     for (root, path) in [("/jail", "/bin/linux-rw"), ("ro:/jail", "/bin/linux-ro")] {
         let pid = sys::spawn_io_raiz(path, &[path], &[], stdio, "", root);
         if pid < 0 || !matches!(sys::waitpid(pid,0), Ok(Some((_,abi::WAIT_EXIT,0)))) {
