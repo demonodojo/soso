@@ -535,6 +535,61 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Copy one already-authorized inode into a new name. The source
+    /// stays untouched; new extents, dirent and permissions are published
+    /// together. A directory is copied shallowly, a symlink literally.
+    /// No destination replacement and no shared physical data blocks.
+    pub(crate) fn copy_up_owned(&mut self, source: u64, dir: u64, name: &str,
+        perms: InodePermissions) -> Result<u64, FsError> {
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        if name.is_empty() || name == "." || name == ".." || name.len() > NAME_MAX
+            || name.contains('/') || name.as_bytes().contains(&0) { return Err(FsError::NameTooLong); }
+        self.check_dir(dir)?;
+        match self.lookup(dir, name) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {},
+            Err(e) => return Err(e),
+        }
+        let st = self.stat_inode(source)?;
+        let mtime = st.mtime.get();
+        let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+        // Bound work per transaction, not just temporary memory.
+        if size > 16 * 1024 * 1024 { return Err(FsError::NoSpace); }
+        let r = (|| {
+            let ino = match st.file_type {
+                FT_DIR => self.mkdir_inner(dir, name, mtime)?,
+                FT_SYMLINK => {
+                    let target = self.readlink(source)?;
+                    self.create_file_inner(dir, name, target.as_bytes(), mtime, FT_SYMLINK)?
+                }
+                FT_FILE => {
+                    let ino = self.create_file_inner(dir, name, &[], mtime, FT_FILE)?;
+                    // Copy in aligned chunks. Never allocate a whole file
+                    // in the kernel; read_file_range verifies source CRCs.
+                    let mut buf = Vec::new();
+                    const CHUNK: usize = 16 * BLOCK_SIZE;
+                    buf.try_reserve_exact(CHUNK).map_err(|_| FsError::NoSpace)?;
+                    buf.resize(CHUNK, 0);
+                    let mut offset = 0;
+                    while offset < size {
+                        let len = (size - offset).min(CHUNK);
+                        self.read_file_range(source, offset, len, &mut buf[..len])?;
+                        self.write_extents_at(ino, offset, &buf[..len])?;
+                        offset += len;
+                    }
+                    let mut copied = self.stat_inode(ino)?;
+                    copied.size = st.size;
+                    self.put_inode(ino, &copied)?;
+                    ino
+                }
+                _ => return Err(FsError::Corrupt),
+            };
+            self.set_permissions_inner(ino, perms)?;
+            Ok(ino)
+        })();
+        self.finish(r)
+    }
+
     /// Create a link and its owner in a single transaction, with no
     /// replacement of an existing name.
     pub(crate) fn symlink_owned(&mut self, dir: u64, name: &str, target: &str,
