@@ -4193,11 +4193,12 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         }
     };
     let mut stale_v12 = Vec::new();
+    let close_quota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
     for (index,fd) in replacements {
         p.fds.set_legacy_cloexec(index, false);
         if let Some(old) = core::mem::replace(&mut p.fds[index], fd) {
             if matches!(old, Fd::V12Read { .. }) { stale_v12.push(old); }
-            else { syscall::defer_exec_close(old); }
+            else { syscall::defer_exec_close(p, old, &close_quota); }
         }
     }
     addrspace::activate_kernel();
