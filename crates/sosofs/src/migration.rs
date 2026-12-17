@@ -2833,10 +2833,12 @@ mod tests {
             assert!(v.read("/escape").is_err());
             v.unlink_file("/escape").unwrap();
             assert!(v.list("/deep/nested").unwrap().is_empty());
-            let mut dir=v.open_file("/deep/nested",FileAccess::Directory).unwrap();
-            assert!(dir.directory_page(0,1).unwrap().is_empty());
-            assert!(dir.directory_page(1,1).unwrap().is_empty());
         }
+        let directory_owner=crate::permissions::DescriptorOwner{process:1,epoch:1,namespace:1};
+        let dir_fd=fs.open_scoped_descriptor(directory_owner,id,"/deep/nested",FileAccess::Directory,Some(hi)).unwrap();
+        assert!(fs.descriptor(directory_owner,dir_fd,id).unwrap().directory_page(0,1).unwrap().is_empty());
+        assert!(fs.descriptor(directory_owner,dir_fd,id).unwrap().directory_page(1,1).unwrap().is_empty());
+        fs.close_descriptor(directory_owner,dir_fd,id).unwrap();
         assert!(fs.namespace_root(id,"/upper/deep/nested/.soso-v12-whiteouts",false).is_err());
         // Upper recreation wins over its marker; another deletion does
         // not expose the lower file. All metadata remains inaccessible.
@@ -3314,6 +3316,60 @@ mod tests {
         fs.close_descriptor(owner,alias,id).unwrap();
         assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
         let _=stale;
+    }
+
+    #[test]
+    fn v12_overlay_write_open_survives_each_copy_or_truncate_publication_cut() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(256);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,256,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,256).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/upper"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/base/sub/file",b"lower",0,0o600,false).unwrap();
+        }
+        let generation=editor.fs().generation();
+        let before=editor.into_device();
+        for op in 0..3 {
+            let attempt=|disk:CrashDisk| {
+                let mut fs=RestrictedV12::open(disk,256).unwrap();
+                let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+                fs.install_image_guards(&topo.reservations().unwrap()).unwrap();
+                let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+                let path=if op==2{"/sub/new"}else{"/sub/file"};
+                let result=fs.open_overlay_mutating_descriptor(owner,id,&topo,path,FileAccess::ReadWrite,
+                    op==2,op==2,op==1,false,0o600,0o022,9);
+                (result,fs.0.into_device())
+            };
+            let (ok,complete)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut:usize::MAX,torn:false});
+            ok.unwrap();
+            assert!(complete.ops>0 && complete.pending.is_empty());
+            for torn in [false,true] {
+                for cut in 0..complete.ops {
+                    let (result,disk)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                        ops:0,cut,torn});
+                    assert!(result.is_err(),"op {op}, cut {cut}");
+                    let mut fs=RestrictedV12::open(disk.durable,256).unwrap();
+                    let observed=fs.0.generation();
+                    assert!(observed==generation || observed==generation+1);
+                    let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+                    if observed==generation {
+                        assert!(fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().list("/sub").is_err());
+                    } else {
+                        let path=if op==2{"/sub/new"}else{"/sub/file"};
+                        let data=fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().read(path).unwrap();
+                        assert_eq!(data,if op==0{b"lower".as_slice()}else{b"".as_slice()});
+                    }
+                    assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"lower");
+                    assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+                }
+            }
+        }
     }
 
     #[test]
