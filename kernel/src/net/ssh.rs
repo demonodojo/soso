@@ -57,6 +57,27 @@ static AUTHORIZED_MLDSA: Once<Option<[u8; 1952]>> = Once::new();
 
 const MLDSA65_PUBKEY_BYTES: usize = 1952;
 
+// The v12 candidate reads credentials once at coherent boot, not during
+// network polling (which may execute in another process context).
+static V12_BOOT_ALLOWED: AtomicBool = AtomicBool::new(false);
+static V12_MLDSA_SEED: Mutex<Option<[u8;32]>> = Mutex::new(None);
+
+pub(crate) fn set_v12_boot_allowed(allowed:bool) {
+    V12_BOOT_ALLOWED.store(allowed,Ordering::Release);
+}
+
+fn boot_key(path:&str, size:usize)->Option<alloc::vec::Vec<u8>> {
+    if !task::v12_io::root_candidate() { return leer_fichero(path); }
+    if !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return None; }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let data=task::v12_io::boot_read_prefix(path,size.checked_add(1)?).ok()?;
+        (data.len()==size).then_some(data)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    { let _=(path,size); None }
+}
+
 struct Colas {
     rx: Mutex<VecDeque<u8>>,
     tx: Mutex<VecDeque<u8>>,
@@ -154,7 +175,7 @@ fn leer_fichero(path: &str) -> Option<alloc::vec::Vec<u8>> {
 
 pub fn init() {
     // Host key: semilla de 32 bytes de /etc/ssh_host_key; si no, generar.
-    let key = match leer_fichero("/etc/ssh_host_key") {
+    let key = match boot_key("/etc/ssh_host_key",32) {
         Some(seed) if seed.len() >= 32 => {
             let mut s = [0u8; 32];
             s.copy_from_slice(&seed[..32]);
@@ -176,7 +197,7 @@ pub fn init() {
     HOST_KEY.call_once(|| key);
 
     // Clave autorizada: 32 bytes de /etc/authorized_key.
-    let auth = match leer_fichero("/etc/authorized_key") {
+    let auth = match boot_key("/etc/authorized_key",32) {
         Some(k) if k.len() >= 32 => {
             let mut a = [0u8; 32];
             a.copy_from_slice(&k[..32]);
@@ -190,7 +211,7 @@ pub fn init() {
     };
     AUTHORIZED.call_once(|| auth);
 
-    let auth_mldsa = match leer_fichero("/etc/authorized_mldsa") {
+    let auth_mldsa = match boot_key("/etc/authorized_mldsa",MLDSA65_PUBKEY_BYTES) {
         Some(k) if k.len() >= MLDSA65_PUBKEY_BYTES => {
             let mut a = [0u8; MLDSA65_PUBKEY_BYTES];
             a.copy_from_slice(&k[..MLDSA65_PUBKEY_BYTES]);
@@ -200,6 +221,9 @@ pub fn init() {
         _ => None,
     };
     AUTHORIZED_MLDSA.call_once(|| auth_mldsa);
+    if task::v12_io::root_candidate() {
+        *V12_MLDSA_SEED.lock()=boot_key("/etc/ssh_host_mldsa",32).and_then(|v|v.as_slice().try_into().ok());
+    }
 }
 
 /// Ejecuta `f` sobre una pila de montón de 1 MiB. `SigningKey::from_seed`
@@ -238,7 +262,9 @@ fn con_pila_propia<F: FnOnce() -> R, R>(f: F) -> R {
 /// sobre una pila propia (`con_pila_propia`).
 fn ensure_mldsa_host_key() {
     HOST_KEY_MLDSA.call_once(|| {
-        let mldsa = con_pila_propia(|| match leer_fichero("/etc/ssh_host_mldsa") {
+        let mldsa = con_pila_propia(|| match if task::v12_io::root_candidate() {
+            V12_MLDSA_SEED.lock().take().map(|seed|seed.to_vec())
+        } else { leer_fichero("/etc/ssh_host_mldsa") } {
             Some(seed) if seed.len() >= 32 => {
                 let mut s = [0u8; 32];
                 s.copy_from_slice(&seed[..32]);
@@ -257,6 +283,7 @@ fn ensure_mldsa_host_key() {
 
 /// ¿Coincide `pk` con alguna clave autorizada?
 fn pubkey_autorizada(pk: &sunset::PubKey) -> bool {
+    if task::v12_io::root_candidate() && !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return false; }
     match pk {
         sunset::PubKey::Ed25519(k) => AUTHORIZED
             .get()
