@@ -667,8 +667,10 @@ impl<D: BlockDevice> Sosofs<D> {
     pub(crate) fn overlay_rename_owned(&mut self,
         old_anchor:u64, old_parents:&[(u64,&str,InodePermissions)], old_name:&str,
         new_anchor:u64, new_parents:&[(u64,&str,InodePermissions)], new_name:&str,
-        source:u64, source_upper:bool, perms:InodePermissions, mtime:u64) -> Result<(),FsError> {
-        if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 {
+        source:u64, source_upper:bool, perms:InodePermissions, directory:bool,
+        tree:&[crate::permissions::OverlayCopyNode], mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::OverlayTreeParent;
+        if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 || tree.len()>512 {
             return Err(FsError::Corrupt);
         }
         let r=(|| {
@@ -697,7 +699,12 @@ impl<D: BlockDevice> Sosofs<D> {
             if source_upper && self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
             match self.lookup(new_dir,new_name) {
                 Ok(ino)=>{
-                    if !matches!(self.stat_inode(ino)?.file_type,FT_FILE|FT_SYMLINK) {
+                    let kind=self.stat_inode(ino)?.file_type;
+                    if directory {
+                        if kind!=FT_DIR {return Err(FsError::NotADir);}
+                        if ino==source {return Err(FsError::Corrupt);}
+                        self.remove_whiteout_metadata_inner(ino)?;
+                    } else if !matches!(kind,FT_FILE|FT_SYMLINK) {
                         return Err(FsError::NotAFile);
                     }
                     if source_upper && ino==source {return Ok(());}
@@ -706,11 +713,27 @@ impl<D: BlockDevice> Sosofs<D> {
                 Err(FsError::NotFound)=>{},
                 Err(e)=>return Err(e),
             }
-            if source_upper {
+            let destination=if source_upper {
                 self.rename_inner(old_dir,old_name,new_dir,new_name,mtime)?;
+                source
             } else {
-                self.copy_up_inner(source,new_dir,new_name,perms)?;
+                self.copy_up_inner(source,new_dir,new_name,perms)?
+            };
+            // Materialize the visible lower contributions under the
+            // moved/copied directory. Keep all existing upper identities.
+            let mut copied=Vec::new();
+            copied.try_reserve_exact(tree.len()).map_err(|_|FsError::NoSpace)?;
+            for node in tree {
+                let parent=match node.parent {
+                    OverlayTreeParent::Root=>destination,
+                    OverlayTreeParent::Existing(ino)=>ino,
+                    OverlayTreeParent::Copied(index)=>*copied.get(index).ok_or(FsError::Corrupt)?,
+                };
+                if !directory {return Err(FsError::Corrupt);}
+                copied.push(self.copy_up_inner(node.source,parent,&node.name,node.perms)?);
             }
+            // Do not merge unrelated lower children at the new location.
+            if directory {self.insert_whiteout_inner(new_dir,new_name,mtime)?;}
             self.insert_whiteout_inner(old_dir,old_name,mtime)
         })();
         self.finish(r)
