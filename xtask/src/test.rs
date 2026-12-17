@@ -2733,9 +2733,11 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
                 cliente_ssh(c,"scp real Linux fixture",Duration::from_secs(60))?;
             }
             let real=ssh_guion(key,ssh_port,
-                "/tmp/real-musl soso && echo L8_MUSL_EXIT_OK\n/tmp/busybox echo L8_BUSYBOX_OK && echo L8_BUSYBOX_EXIT_OK\nexit\n",
+                // busybox sh saves fd 1 with fcntl(F_DUPFD) around a redirection.
+                "/tmp/real-musl soso && echo L8_MUSL_EXIT_OK\n/tmp/busybox echo L8_BUSYBOX_OK && echo L8_BUSYBOX_EXIT_OK\n/tmp/busybox sh -c 'echo L8_BUSYBOX_REDIRECTED > /tmp/bb-redir; echo L8_BUSYBOX_FD_RESTORED'\ncat /tmp/bb-redir\nexit\n",
                 Duration::from_secs(120))?;
-            for marker in ["L8_MUSL_OK","L8_MUSL_EXIT_OK","L8_BUSYBOX_OK","L8_BUSYBOX_EXIT_OK"]{
+            for marker in ["L8_MUSL_OK","L8_MUSL_EXIT_OK","L8_BUSYBOX_OK","L8_BUSYBOX_EXIT_OK",
+                "L8_BUSYBOX_FD_RESTORED","L8_BUSYBOX_REDIRECTED"]{
                 if !real.lines().any(|line|line.trim()==marker){
                     return Err(format!("missing real Linux marker {marker}: {real}"))
                 }
@@ -8174,7 +8176,11 @@ fn run_v12_gpt_inspection(root: &std::path::Path, dir: &std::path::Path, target:
         super::apply_qemu_accel(&mut qemu);
         super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-{label}.fd"));
         qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
-            .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", image.display())])
+            // OVMF's partition driver silently repairs a damaged backup GPT
+            // from the valid primary before the kernel runs. Keep the
+            // corrupted fixture read-only so the kernel sees it as built.
+            .args(["-drive", &format!("format=raw,if=none,id=v12,file={}{}", image.display(),
+                if variant=="bad-backup" {",readonly=on"} else {""})])
             .args(["-device", if backend=="nvme" {"nvme,serial=soso-v12-gpt,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
             .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
             .stdout(Stdio::null()).stderr(Stdio::null());
