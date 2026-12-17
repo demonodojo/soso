@@ -3676,6 +3676,45 @@ mod tests {
     }
 
     #[test]
+    fn v12_prepared_overlay_spawn_rejects_stale_elf_and_cwd_generation() {
+        use crate::permissions::Identity;
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/bin","/base/work","/upper","/outside"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/bin/tool",b"old",0,0o600,false).unwrap();
+            v.chmod("/base/bin/tool",0o700).unwrap();
+            v.create("/outside/file",b"x",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let stale=fs.prepare_overlay_spawn(id,"/upper",&["/base"],0).unwrap();
+        assert_eq!(fs.prepared_overlay_executable(&stale,id,"/bin/tool").unwrap(),b"old");
+        assert_eq!(fs.prepared_overlay_directory(&stale,id,"/work").unwrap().1,"/work");
+        fs.authorized(id,0o022).replace("/base/bin/tool",b"new",0).unwrap();
+        assert!(!fs.overlay_spawn_current(&stale).unwrap());
+        assert!(fs.prepared_overlay_executable(&stale,id,"/bin/tool").is_err());
+        assert!(fs.prepared_overlay_directory(&stale,id,"/work").is_err());
+        assert!(!fs.publish_overlay_spawn(11,id,stale,&[]).unwrap());
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        let candidate=fs.prepare_overlay_spawn(id,"/upper",&["/base"],0).unwrap();
+        fs.authorized(id,0o022).replace("/outside/file",b"y",0).unwrap();
+        assert!(!fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        let current=fs.prepare_overlay_spawn(id,"/upper",&["/base"],0).unwrap();
+        assert_eq!(fs.prepared_overlay_executable(&current,id,"/bin/tool").unwrap(),b"new");
+        assert!(fs.publish_overlay_spawn(11,id,current,&[]).unwrap());
+        assert!(fs.authorized(id,0o022).replace("/base/bin/tool",b"bad",0).is_err());
+        fs.retire_overlay_namespace(11).unwrap();
+        fs.authorized(id,0o022).replace("/base/bin/tool",b"released",0).unwrap();
+    }
+
+    #[test]
     fn v12_registered_overlay_lifecycle_retains_guards_until_last_lease() {
         use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError,RootReservation};
         let mut src=image_with_blocks(512);
