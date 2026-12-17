@@ -849,6 +849,46 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Copy a lower source if necessary, materialize both parent
+    /// chains and link the upper inode. Never link to a physical lower.
+    pub(crate) fn overlay_link_owned(&mut self,old_anchor:u64,
+        old_parents:&[(u64,&str,InodePermissions)],old_name:&str,
+        new_anchor:u64,new_parents:&[(u64,&str,InodePermissions)],new_name:&str,
+        source:u64,source_upper:bool,perms:InodePermissions)->Result<(),FsError> {
+        if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 {
+            return Err(FsError::Corrupt);
+        }
+        let r=(|| {
+            let mut created=Vec::new();
+            created.try_reserve_exact(old_parents.len()+new_parents.len()).map_err(|_|FsError::NoSpace)?;
+            fn parents<D:BlockDevice>(fs:&mut Sosofs<D>,mut dir:u64,
+                plan:&[(u64,&str,InodePermissions)],created:&mut Vec<(u64,u64,u64)>)
+                ->Result<u64,FsError> {
+                for &(origin,name,p) in plan {
+                    if fs.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                    dir=match fs.lookup(dir,name) {
+                        Ok(ino) if created.contains(&(dir,origin,ino))=>ino,
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{
+                            let ino=fs.copy_up_inner(origin,dir,name,p)?;
+                            created.push((dir,origin,ino));ino
+                        },
+                        Err(e)=>return Err(e),
+                    };
+                }
+                Ok(dir)
+            }
+            let old_dir=parents(self,old_anchor,old_parents,&mut created)?;
+            let new_dir=parents(self,new_anchor,new_parents,&mut created)?;
+            let ino=if source_upper {
+                if self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
+                source
+            }else{self.copy_up_inner(source,old_dir,old_name,perms)?};
+            self.link_inner(ino,new_dir,new_name)
+        })();
+        self.finish(r)
+    }
+
     fn copy_up_inner(&mut self, source:u64, dir:u64, name:&str,
         perms:InodePermissions) -> Result<u64,FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
