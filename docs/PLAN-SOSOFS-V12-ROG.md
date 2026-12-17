@@ -63,6 +63,32 @@ auditoría siguen pendientes. Los commits intermedios pueden usar
 sin omitir checks. La fase A no espera a completar la fase B, pero sí a
 resolver cualquier regresión que el código ya incluido cause al núcleo.
 
+### Avance #239 — ampliación offline de la raíz v12
+
+PR dependiente de #235; sólo fase A. La biblioteca publica la geometría
+ampliada en el superbloque alterno después de escribir y sincronizar el
+nuevo bitmap CoW; restaura geometría y bitmaps en ENOSPC y cerca el montaje
+ante E/S ambigua. Se comprueba el agotamiento de generación antes de
+asignar bloques. Pruebas de cruce de límite de bitmap, cortes, remontaje,
+integridad y conservación de datos añadidas; todavía sin ejecutar.
+
+Herramienta offline (Unix, imagen regular no enlazada, backup recomendado):
+
+```sh
+cargo run -p sosofs --features std --example migrate -- \
+    --partition 2 --grow-v12 disco.img 262144 --offline
+```
+
+El número indica bloques de 4096 bytes. Omitir `--partition N` para una
+imagen SosoFS independiente. La capacidad del fichero o de la partición
+debe existir previamente; no se cambia GPT ni el tamaño del fichero.
+Se valida GPT después de bloquear el fichero, se verifica toda la
+integridad antes de publicar y se comprueba de nuevo tras remontar.
+No se admite reducción ni reparación implícita de bloques huérfanos.
+No ejecutar con QEMU u otro escritor activo: el bloqueo es consultivo.
+No se habilita ampliación de dispositivos físicos ni redimensionado
+automático del instalador. Pendientes compilación, pruebas y aceptación.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
