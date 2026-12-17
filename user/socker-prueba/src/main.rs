@@ -74,6 +74,14 @@ fn main(args: &[String]) -> u8 {
         "v12-namespace-rw" => v12_namespace_guest(false),
         "v12-namespace-ro" => v12_namespace_guest(true),
         "v12-namespace-path-leaf" => 0,
+        "v12-namespace-quota" => v12_namespace_quota(),
+        "v12-namespace-quota-child" => {
+            let fd=sys::open("/quota-file",abi::O_WRONLY | abi::O_APPEND);
+            if fd<0 {1} else {
+                let n=sys::raw4(abi::SYS_WRITE,fd as u64,b"x".as_ptr() as u64,1,0);
+                if n == -abi::ENOSPC && sys::close(fd as u64)==0 {0} else {1}
+            }
+        },
         "v12-namespace-stdio" => {
             let mut buf=[0;6];
             if sys::read(0,&mut buf)==6 && &buf==b"inside" {0} else {1}
@@ -2354,6 +2362,20 @@ fn v12_root_crash() -> u8 {
 fn v12_root_namespace()->u8 {
     let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
     let path="/bin/socker-prueba";
+    // Existing fixture has three executable files, two six-byte files
+    // (one external alias), and two symlinks whose targets occupy 7+10.
+    let mut baseline=29u64;
+    for name in ["/jail/bin/socker-prueba","/jail/bin/linux-rw","/jail/bin/linux-ro"] {
+        let mut st=abi::Stat::default();
+        if sys::stat(name,&mut st)<0 {return 1;}
+        baseline=match baseline.checked_add(st.size) {Some(n)=>n,None=>return 1};
+    }
+    let root=alloc::format!("/jail\ndisco={}",baseline+4);
+    let pid=sys::spawn_io_raiz(path,&[path,"v12-namespace-quota"],&[],stdio,"",&root);
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
+        println!("V12_NAMESPACE_QUOTA_FAIL pid={pid}");
+        return 1;
+    }
     for (root,mode) in [("/jail","v12-namespace-rw"),("ro:/jail","v12-namespace-ro")] {
         let pid=sys::spawn_io_raiz(path,&[path,mode],&[],stdio,"",root);
         if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
@@ -2391,6 +2413,32 @@ fn v12_root_namespace()->u8 {
     let fd=sys::open("/outside",abi::O_RDONLY);
     if fd<0 || sys::read(fd as u64,&mut buf)!=6 || &buf!=b"secret" || sys::close(fd as u64)<0 {return 1;}
     println!("V12_NAMESPACE_HOST_OK");
+    0
+}
+
+fn v12_namespace_quota()->u8 {
+    let path="/quota-file";
+    let fd=sys::open(path,abi::O_WRONLY | abi::O_APPEND | abi::O_CREAT | abi::O_EXCL);
+    if fd<0 {return 1;}
+    let write=|fd:i64,data:&[u8]|sys::raw4(abi::SYS_WRITE,fd as u64,data.as_ptr() as u64,data.len() as u64,0);
+    if write(fd,b"abcd")!=4 || write(fd,b"x")!=-abi::ENOSPC || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open(path,abi::O_RDWR);
+    if fd<0 {return 1;}
+    let pwrite=|offset|sys::raw4(abi::SYS_PWRITE,fd as u64,b"X".as_ptr() as u64,1,offset);
+    if pwrite(4)!=-abi::ENOSPC || pwrite(0)!=1
+        || sys::raw4(abi::SYS_FTRUNCATE,fd as u64,5,0,0)!=-abi::ENOSPC {return 1;}
+    // A descendant must inherit the same root quota, not reset its budget.
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let exe="/bin/socker-prueba";
+    let pid=sys::spawn_io_raiz(exe,&[exe,"v12-namespace-quota-child"],&[],stdio,"","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    if sys::raw4(abi::SYS_FTRUNCATE,fd as u64,3,0,0)!=0 || pwrite(3)!=1
+        || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open(path,abi::O_RDONLY);
+    let mut buf=[0;4];
+    if fd<0 || sys::read(fd as u64,&mut buf)!=4 || &buf!=b"XbcX" || sys::close(fd as u64)<0 {return 1;}
+    if sys::raw4(abi::SYS_UNLINK,path.as_ptr() as u64,path.len() as u64,0,0)!=0 {return 1;}
+    println!("V12_NAMESPACE_QUOTA_OK");
     0
 }
 
