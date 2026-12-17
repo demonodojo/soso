@@ -2067,7 +2067,16 @@ pub fn spawn_console_io_cwd(
             || !capas.is_empty() || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
-        Some(v12_io::load_executable_on_path(path, &env_block, credentials_padre.child(), v12_scope)?)
+        let path_cwd = if nueva_raiz {
+            None
+        } else if let Some(ino) = cwd_v12_padre {
+            Some((ino, v12_io::path(&cwd_padre).ok_or(-abi::EINVAL)?))
+        } else if cwd_padre == "/" {
+            None
+        } else {
+            return Err(-abi::EACCES);
+        };
+        Some(v12_io::load_executable_on_path(path, &env_block, credentials_padre.child(), v12_scope, path_cwd)?)
     } else if v12_io::mounted() {
         // Relative explicit executable names are resolved against the
         // inherited directory inode under the same VFS lock as the read.
