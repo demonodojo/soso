@@ -1013,46 +1013,61 @@ impl<D: BlockDevice> RestrictedV12<D> {
 
     pub fn mounted_create(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,target:Option<&str>,mode:u16,umask:u16,mtime:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
         let table=self.1.registered_mounts(namespace)?;
-        let canonical=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,path,false,true)?;
-        let (topology,local)=table.route(&canonical)?;
-        crate::permissions::overlay_create(&mut self.0,identity,topology,local,target,mode,umask,mtime)
+        let limit=table.transaction_limit();
+        crate::permissions::with_transaction_limit(&mut self.0,limit,|fs| {
+            let canonical=crate::permissions::mounted_mutation_path(fs,identity,table,path,false,true)?;
+            let (topology,local)=table.route(&canonical)?;
+            crate::permissions::overlay_create(fs,identity,topology,local,target,mode,umask,mtime)
+        })
     }
 
     pub fn mounted_update(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,update:crate::permissions::OverlayUpdate,now:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
         let table=self.1.registered_mounts(namespace)?;
-        let canonical=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,path,true,false)?;
-        let (topology,local)=table.route(&canonical)?;
-        crate::permissions::overlay_update(&mut self.0,identity,topology,local,update,now)
+        let limit=table.transaction_limit();
+        crate::permissions::with_transaction_limit(&mut self.0,limit,|fs| {
+            let canonical=crate::permissions::mounted_mutation_path(fs,identity,table,path,true,false)?;
+            let (topology,local)=table.route(&canonical)?;
+            crate::permissions::overlay_update(fs,identity,topology,local,update,now)
+        })
     }
 
     pub fn mounted_remove(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,directory:bool,mtime:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
         let table=self.1.registered_mounts(namespace)?;
-        let canonical=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,path,false,false)?;
-        let (topology,local)=table.route(&canonical)?;
-        if directory {crate::permissions::overlay_rmdir(&mut self.0,identity,topology.upper(),topology.lowers(),local,mtime)}
-        else {crate::permissions::overlay_unlink(&mut self.0,identity,topology.upper(),topology.lowers(),local,mtime)}
+        let limit=table.transaction_limit();
+        crate::permissions::with_transaction_limit(&mut self.0,limit,|fs| {
+            let canonical=crate::permissions::mounted_mutation_path(fs,identity,table,path,false,false)?;
+            let (topology,local)=table.route(&canonical)?;
+            if directory {crate::permissions::overlay_rmdir(fs,identity,topology.upper(),topology.lowers(),local,mtime)}
+            else {crate::permissions::overlay_unlink(fs,identity,topology.upper(),topology.lowers(),local,mtime)}
+        })
     }
 
     pub fn mounted_rename(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,old:&str,new:&str,mtime:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
         let table=self.1.registered_mounts(namespace)?;
-        let old=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,old,false,false)?;
-        let new=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,new,false,true)?;
-        if table.mount_path(&old)?!=table.mount_path(&new)? {return Err(crate::permissions::AuthorizationError::Denied);}
-        let (source,old)=table.route(&old)?;
-        let (dest,new)=table.route(&new)?;
-        if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
-        crate::permissions::overlay_rename(&mut self.0,identity,source.upper(),source.lowers(),old,new,mtime)
+        let limit=table.transaction_limit();
+        crate::permissions::with_transaction_limit(&mut self.0,limit,|fs| {
+            let old=crate::permissions::mounted_mutation_path(fs,identity,table,old,false,false)?;
+            let new=crate::permissions::mounted_mutation_path(fs,identity,table,new,false,true)?;
+            if table.mount_path(&old)?!=table.mount_path(&new)? {return Err(crate::permissions::AuthorizationError::Denied);}
+            let (source,old)=table.route(&old)?;
+            let (dest,new)=table.route(&new)?;
+            if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
+            crate::permissions::overlay_rename(fs,identity,source.upper(),source.lowers(),old,new,mtime)
+        })
     }
 
     pub fn mounted_link(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,old:&str,new:&str)->core::result::Result<(),crate::permissions::AuthorizationError> {
         let table=self.1.registered_mounts(namespace)?;
-        let old=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,old,true,false)?;
-        let new=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,new,false,true)?;
-        if table.mount_path(&old)?!=table.mount_path(&new)? {return Err(crate::permissions::AuthorizationError::Denied);}
-        let (source,old)=table.route(&old)?;
-        let (dest,new)=table.route(&new)?;
-        if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
-        crate::permissions::overlay_link(&mut self.0,identity,source,old,new)
+        let limit=table.transaction_limit();
+        crate::permissions::with_transaction_limit(&mut self.0,limit,|fs| {
+            let old=crate::permissions::mounted_mutation_path(fs,identity,table,old,true,false)?;
+            let new=crate::permissions::mounted_mutation_path(fs,identity,table,new,false,true)?;
+            if table.mount_path(&old)?!=table.mount_path(&new)? {return Err(crate::permissions::AuthorizationError::Denied);}
+            let (source,old)=table.route(&old)?;
+            let (dest,new)=table.route(&new)?;
+            if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
+            crate::permissions::overlay_link(fs,identity,source,old,new)
+        })
     }
 
     /// Trusted volume-wide work limit; never configurable by a container.
@@ -4431,6 +4446,36 @@ mod tests {
         fs.mounted_remove(11,id,"/a",true,0).unwrap();
         fs.mounted_create(11,id,"/b",None,0o755,0o022,0).unwrap();
         assert_eq!(fs.mounted_storage_usage(11,1024).unwrap().inode_items,2);
+    }
+
+    #[test]
+    fn v12_namespace_transaction_budget_isolated_from_other_namespaces() {
+        use crate::permissions::{Identity,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper","/other"] {v.create(p,b"",0,0o755,true).unwrap();}
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.set_transaction_block_limit(0);
+        let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
+        assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        let root=fs.prepare_overlay_roots(id,"/other",&["/base"],0).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(root)).unwrap();
+        assert!(fs.publish_overlay_spawn(12,id,candidate,&[]).unwrap());
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.mounted_create(11,id,"/blocked",None,0o755,0o022,0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.mounted_create(12,id,"/allowed",None,0o755,0o022,0).unwrap();
+        assert!(fs.mounted_path_metadata(11,id,"/blocked",false).is_err());
+        assert!(fs.mounted_path_metadata(12,id,"/allowed",false).is_ok());
     }
 
     #[test]
