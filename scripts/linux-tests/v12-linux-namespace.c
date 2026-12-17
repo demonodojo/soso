@@ -26,7 +26,10 @@ void _start(void) {
         || sc(269,dir,(I)"shared",0)>=0 || sc(269,dir,(I)"../outside",0)>=0
         || sc(269,dir,(I)"inside",8)!=-22) finish(29);
     if (sc(72,dir,3,0)!=0x10000 || sc(72,dir,0,-1)!=-22) finish(26);
-    I source=openat(dir,"inside",0x80000,0);
+    if (openat(dir,"absolute",0x20000,0)!=-40
+        || openat(-100,"/escape",0x20000,0)!=-40
+        || openat(dir,"missing",0x20000,0)!=-2) finish(31);
+    I source=openat(dir,"inside",0xa0000,0);
     if (source<0 || sc(72,source,1,0)!=1 || sc(72,source,3,0)!=0) finish(27);
     I copy=sc(72,source,0,20);
     I marked=sc(72,source,1030,20);
@@ -52,6 +55,17 @@ void _start(void) {
         || sc(76,(I)"/inside",0,0)!=-30) finish(5);
 #else
     if (sc(269,dir,(I)"inside",2)!=0) finish(30);
+    if (openat(dir,"absolute",0x20201,0)!=-40
+        || openat(dir,"absolute",0x200c1,0600)!=-17
+        || sc(266,(I)"missing",dir,(I)"nofollow-dangling")!=0
+        || openat(dir,"nofollow-dangling",0x20041,0600)!=-40
+        || openat(dir,"missing",0,0)>=0
+        || sc(263,dir,(I)"nofollow-dangling",0)!=0) finish(32);
+    fd=openat(dir,"nofollow-new",0x20041,0600);
+    if (fd<0 || sc(3,fd,0,0)!=0 || sc(263,dir,(I)"nofollow-new",0)!=0) finish(33);
+    fd=openat(dir,"inside",0x20000,0);
+    if (fd<0 || sc(0,fd,(I)buf,6)!=6 || sc(3,fd,0,0)!=0) finish(34);
+    for (unsigned i=0;i<6;i++) if (buf[i]!="inside"[i]) finish(35);
     // Exercise normal POSIX opens through the pinned directory, without
     // granting the write-only descriptor read rights or dropping the tail.
     fd=openat(dir,"linux-open",0x41,0600);
