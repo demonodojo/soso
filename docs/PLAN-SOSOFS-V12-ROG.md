@@ -127,10 +127,26 @@ nueva parte de su raíz virtual. No se normaliza `..` fuera del resolvedor
 confinado. Regresiones RW/RO, cwd movido, entradas vacías y búsqueda que
 no puede escapar a la raíz del host. Pendiente ejecución.
 
-**Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
-completa de socker/Compose sobre v12. Estas configuraciones no soportadas
-se rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las nuevas pruebas
-de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
+**Tercer bloque #233 — cuota lógica:** el campo `disco=` del spawn
+ya se admite para raíces v12 de un solo árbol. El token de raíz conserva
+el límite en descendientes y descriptores delegados. Bajo el mismo
+bloqueo del volumen que publica la mutación, se cuentan bytes lógicos de
+inodos únicos (incluidos enlaces simbólicos y archivos sin acceso DAC);
+los enlaces duros no duplican bytes. El recuento tiene presupuesto de
+65 536 entradas; creación de nombres, incluso directorios, archivos
+vacíos y hardlinks, respeta ese límite. Fallo de recuento o exceso niega
+crecimiento; sobrescritura, reducción y eliminación siguen permitidas.
+Pruebas host y guest cubren ENOSPC, alias, truncado, herencia, raíz
+renombrada y reutilización. No equivale a reserva física de bloques
+CoW/metadatos ni a cuotas persistentes independientes de la configuración
+privilegiada; no se certifica aislamiento de cuotas con raíces de
+contenedores solapadas configuradas por el host.
+
+**Abierto:** capas/copy-up, montajes múltiples, contabilidad física y
+admisión de raíces solapadas, y compatibilidad completa de socker/Compose
+sobre v12. Las configuraciones de capas/montajes no soportadas se
+rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
+nuevas pruebas de namespaces Linux y SMP. No declarar V1 aceptada sin CI verde.
 
 
 ### V2 — v12 escribible en el kernel (todavía tras una feature)
@@ -338,6 +354,14 @@ componentes.
   **Avance #229:** `--partition N` selecciona una región de un fichero GPT
   offline, con CRC de las dos cabeceras/tablas, concordancia, tipo, límites,
   alineación, ausencia de solapamiento y backup de partición independiente.
+  **Tercer bloque #233:** se comparte el validador GPT estricto entre
+  migrador offline y kernel. La inspección instalada v12 requiere ambas
+  cabeceras y arrays válidos y concordantes, capacidad del backend,
+  ausencia de solapamientos/GUID duplicados en toda la tabla, tipo Linux
+  y alineación de p2 y coincidencia con la geometría cacheada. El camino
+  v11 de recovery no cambia; v12 continúa reservado y no montado. Pruebas
+  host de CRC, geometría, entradas tardías y discrepancias; pendiente
+  regresión guest GPT dedicada y montaje instalado v12.
   Tests sintéticos verifican copia, migración, rechazo de GPT dañada,
   recuperación y bytes intactos fuera de la partición. Se rechazan dispositivos
   físicos. Recuperación endurecida contra generaciones v12 posteriores a
