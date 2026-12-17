@@ -798,14 +798,18 @@ pub(crate) fn prepare_overlay_spawn(upper:&str,lowers:&[&str],credentials:Creden
 /// All physical paths are revalidated by SosoFS, not the legacy VFS.
 pub(crate) const MOUNT_SPEC_PREFIX:&str="v12_mount=";
 pub(crate) const STORAGE_SPEC_PREFIX:&str="v12_storage=";
-pub(crate) fn parse_storage_spec(spec:&str)->Result<(u64,u64),i64> {
+pub(crate) fn parse_storage_spec(spec:&str)->Result<(u64,u64,Option<u64>),i64> {
     let (data,metadata)=spec.strip_prefix(STORAGE_SPEC_PREFIX).ok_or(-abi::EINVAL)?
         .split_once('|').ok_or(-abi::EINVAL)?;
     let number=|s:&str|->Result<u64,i64>{
         if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()){return Err(-abi::EINVAL);}
         s.parse().map_err(|_|-abi::EINVAL)
     };
-    Ok((number(data)?,number(metadata)?))
+    let (metadata,temporary)=match metadata.split_once('|') {
+        Some((m,t))=>(m,Some(number(t)?)),
+        None=>(metadata,None),
+    };
+    Ok((number(data)?,number(metadata)?,temporary))
 }
 pub(crate) fn valid_mount_spec(spec:&str)->bool {
     let Some(spec)=spec.strip_prefix(MOUNT_SPEC_PREFIX) else{return false;};
@@ -816,7 +820,7 @@ pub(crate) fn valid_mount_spec(spec:&str)->bool {
             !c.contains(['\0','\r','\n','\t'])))
 }
 pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&[&str],
-    volumes:&[super::path::Montaje],credentials:Credentials,quota:u64,storage:Option<(u64,u64)>)->Result<sosofs::migration::PreparedOverlay,i64> {
+    volumes:&[super::path::Montaje],credentials:Credentials,quota:u64,storage:Option<(u64,u64,Option<u64>)>)->Result<sosofs::migration::PreparedOverlay,i64> {
     if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
@@ -842,9 +846,10 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
             table.add(&volume.destino,topology).map_err(errno)?;
         }
         if quota!=0 {table.partition_logical_quota(quota).map_err(errno)?;}
-        if let Some((blocks,items))=storage {
+        if let Some((blocks,items,temporary))=storage {
             table.set_physical_data_limit(blocks).map_err(errno)?;
             table.set_metadata_item_limit(items).map_err(errno)?;
+            if let Some(limit)=temporary {table.set_transaction_block_limit(limit);}
         }
         fs.prepare_mounted_spawn(id,table).map_err(errno)
     }
@@ -1308,9 +1313,11 @@ mod storage_spec_tests {
     use super::*;
     #[test]
     fn v12_storage_spec_is_strict_and_zero_is_a_limit() {
-        assert_eq!(parse_storage_spec("v12_storage=0|3"),Ok((0,3)));
-        assert_eq!(parse_storage_spec("v12_storage=1024|4096"),Ok((1024,4096)));
-        for bad in ["v12_storage=1","v12_storage=1|","v12_storage=1|2|3",
+        assert_eq!(parse_storage_spec("v12_storage=0|3"),Ok((0,3,None)));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096"),Ok((1024,4096,None)));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096|0"),Ok((1024,4096,Some(0))));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096|128"),Ok((1024,4096,Some(128))));
+        for bad in ["v12_storage=1","v12_storage=1|","v12_storage=1|2|3|4","v12_storage=1|2|","v12_storage=1|2|-1",
             "v12_storage=-1|3","v12_storage=+1|3","v12_storage=18446744073709551616|1"] {
             assert_eq!(parse_storage_spec(bad),Err(-abi::EINVAL));
         }
