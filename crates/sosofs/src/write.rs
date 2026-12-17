@@ -833,6 +833,7 @@ impl<D: BlockDevice> Sosofs<D> {
             // moved/copied directory. Keep all existing upper identities.
             let mut copied=Vec::new();
             copied.try_reserve_exact(tree.len()).map_err(|_|FsError::NoSpace)?;
+            let mut aliases=alloc::collections::BTreeMap::<u64,u64>::new();
             for node in tree {
                 let parent=match node.parent {
                     OverlayTreeParent::Root=>destination,
@@ -840,7 +841,18 @@ impl<D: BlockDevice> Sosofs<D> {
                     OverlayTreeParent::Copied(index)=>*copied.get(index).ok_or(FsError::Corrupt)?,
                 };
                 if !directory {return Err(FsError::Corrupt);}
-                copied.push(self.copy_up_inner(node.source,parent,&node.name,node.perms)?);
+                let kind=self.stat_inode(node.source)?.file_type;
+                let ino=if kind==FT_FILE {
+                    if let Some(&ino)=aliases.get(&node.source) {
+                        self.link_inner(ino,parent,&node.name)?;
+                        ino
+                    } else {
+                        let ino=self.copy_up_inner(node.source,parent,&node.name,node.perms)?;
+                        aliases.insert(node.source,ino);
+                        ino
+                    }
+                } else {self.copy_up_inner(node.source,parent,&node.name,node.perms)?};
+                copied.push(ino);
             }
             // Do not merge unrelated lower children at the new location.
             if directory {self.insert_whiteout_inner(new_dir,new_name,mtime)?;}

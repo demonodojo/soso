@@ -994,6 +994,7 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let mut pending=alloc::vec![(String::from(path),OverlayTreeParent::Root,0usize)];
     let mut budget=512usize;
     let mut bytes=0u64;
+    let mut aliases=alloc::collections::BTreeMap::<u64,(usize,usize)>::new();
     while let Some((dir,parent,depth))=pending.pop() {
         if depth>=64 {return Err(AuthorizationError::InvalidPath);}
         let rows=overlay_resolve(fs,id,upper,lowers,&dir)?;
@@ -1022,10 +1023,14 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
                     _=>return Err(FsError::Corrupt.into()),
                 }
                 let st=fs.stat_inode(ino)?;
-                if kind!=FT_DIR && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+                if kind==FT_SYMLINK && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
                 if kind!=FT_DIR {
-                    bytes=bytes.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
-                    if bytes>16*1024*1024 {return Err(FsError::NoSpace.into());}
+                    let count=aliases.entry(ino).or_insert((0,st.nlink() as usize));
+                    if count.0==0 {
+                        bytes=bytes.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
+                        if bytes>16*1024*1024 {return Err(FsError::NoSpace.into());}
+                    }
+                    count.0+=1;
                 }
                 perms.mode &= if kind==FT_DIR {0o1777}else{0o777};
                 let index=plan.len();
@@ -1038,6 +1043,11 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
                 pending.push((child,child_parent,depth+1));
             }
         }
+    }
+    // Only materialize a hardlinked inode if every physical alias is
+    // visible inside the moved subtree. Otherwise a copy would split it.
+    if aliases.values().any(|&(seen,expected)|seen!=expected) {
+        return Err(AuthorizationError::Denied);
     }
     Ok((plan,bytes))
 }
