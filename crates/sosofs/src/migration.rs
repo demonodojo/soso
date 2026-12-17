@@ -836,6 +836,16 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_entry(&mut self.0,identity,upper,lowers,path)
     }
 
+    /// Resolve a virtual path to its canonical merged spelling. Absolute
+    /// symlinks restart at the virtual root, not at a physical layer.
+    /// The caller must retain the volume lock across lookup and use.
+    pub fn overlay_canonical(&mut self, identity:crate::permissions::Identity<'_>,
+        upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot],
+        path:&str, follow_final:bool, allow_missing:bool)
+        -> core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_canonical(&mut self.0,identity,upper,lowers,path,follow_final,allow_missing)
+    }
+
     /// Bounded merged name snapshot. No raw inode handles are returned.
     pub fn overlay_names(&mut self, identity:crate::permissions::Identity<'_>,
         upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot], path:&str)
@@ -844,7 +854,8 @@ impl<D: BlockDevice> RestrictedV12<D> {
     }
 
     /// Copy the visible lower entry, including missing directory parents,
-    /// in one transaction. Unsupported symlink traversals fail closed.
+    /// in one transaction. Follow intermediate links in the merged view,
+    /// but copy a final symlink literally.
     pub fn copy_up_visible(&mut self, identity:crate::permissions::Identity<'_>,
         upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot], path:&str)
         -> core::result::Result<(),crate::permissions::AuthorizationError> {
@@ -2738,6 +2749,12 @@ mod tests {
             v.chmod("/upper/private-parent",0o600).unwrap();
             v.chmod("/upper/private",0o000).unwrap();
             v.symlink("/upper/link","/sub",0).unwrap();
+            v.symlink("/base/lower-link","/sub",0).unwrap();
+            v.symlink("/middle/sub/relative","../sub/c",0).unwrap();
+            v.symlink("/upper/loop","/loop",0).unwrap();
+            v.symlink("/base/escape","../original",0).unwrap();
+            v.symlink("/upper/denied-link","/private-parent/child",0).unwrap();
+            v.symlink("/base/host-link","/original",0).unwrap();
         }
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
         let (base,_)=fs.namespace_root(id,"/base",true).unwrap();
@@ -2749,8 +2766,22 @@ mod tests {
         assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub/c"),Ok((upper,FT_FILE)));
         assert_eq!(fs.overlay_entry(id,upper,&layers,"/link"),Ok((upper,FT_SYMLINK)));
         let names=fs.overlay_names(id,upper,&layers,"/sub").unwrap();
-        assert_eq!(names,["a","b","c","same"].into_iter().map(|n|(alloc::string::String::from(n),FT_FILE)).collect::<Vec<_>>());
-        for p in ["/blocked/child","/masked/child","/link/a","/../sub","/sub//a",
+        assert_eq!(names,["a","b","c","relative","same"].into_iter().map(|n|
+            (alloc::string::String::from(n),if n=="relative"{FT_SYMLINK}else{FT_FILE})).collect::<Vec<_>>());
+        assert_eq!(fs.overlay_names(id,upper,&layers,"/link").unwrap(),names);
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/link/a"),Ok((base,FT_FILE)));
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/lower-link/c"),Ok((upper,FT_FILE)));
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub//a"),Ok((base,FT_FILE)));
+        assert_eq!(fs.overlay_entry(id,upper,&layers,"/link/../sub/a"),Ok((base,FT_FILE)));
+        assert_eq!(fs.overlay_canonical(id,upper,&layers,"/sub/relative",true,false).unwrap(),"/sub/c");
+        assert_eq!(fs.overlay_canonical(id,upper,&layers,"/sub/relative",false,false).unwrap(),"/sub/relative");
+        assert_eq!(fs.overlay_canonical(id,upper,&layers,"/link/new",false,true).unwrap(),"/sub/new");
+        assert_eq!(fs.overlay_canonical(id,upper,&layers,"/loop",true,false),
+            Err(AuthorizationError::Filesystem(FsError::SymlinkLoop)));
+        for p in ["/escape","/host-link","/denied-link"] {
+            assert!(fs.overlay_canonical(id,upper,&layers,p,true,false).is_err(),"{p}");
+        }
+        for p in ["/blocked/child","/masked/child","/../sub","/private-parent/../sub/a",
             "/private","/private-parent/child","/.socker-ocultos"] {
             assert!(fs.overlay_entry(id,upper,&layers,p).is_err(),"{p}");
         }
@@ -2758,12 +2789,12 @@ mod tests {
         assert_eq!(fs.overlay_entry(id,upper,&layers,"/private"),Err(AuthorizationError::Denied));
         assert!(fs.overlay_entry(id,upper,&[base,base],"/sub/a").is_err());
         assert!(fs.overlay_entry(id,upper,&[upper],"/sub/a").is_err());
-        fs.copy_up_visible(id,upper,&layers,"/sub/same").unwrap();
+        fs.copy_up_visible(id,upper,&layers,"/lower-link/same").unwrap();
         fs.copy_up_visible(id,upper,&layers,"/sub/same").unwrap();
         assert_eq!(fs.overlay_entry(id,upper,&layers,"/sub/same"),Ok((upper,FT_FILE)));
         assert_eq!(fs.authorized_scoped(id,0o022,Some(upper)).unwrap().read("/sub/same").unwrap(),b"middle");
-        // Until reserved whiteout metadata is implemented, encountering
-        // a marker is an error, never a reason to resurrect lower names.
+        // Legacy whiteout metadata must never be treated as an ordinary
+        // name or a reason to resurrect lower entries.
         fs.authorized_scoped(id,0o022,Some(upper)).unwrap()
             .create("/sub/.socker-ocultos",b"",0,0o700,true).unwrap();
         assert!(fs.overlay_entry(id,upper,&layers,"/sub/a").is_err());
