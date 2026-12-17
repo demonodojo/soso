@@ -8145,7 +8145,50 @@ pub fn run_sosofs_v12_boot() {
     assert_eq!(editor.fs().inode_permissions(result).unwrap(), InodePermissions { uid: 0, gid: 0, mode: 0o600 });
     assert!(matches!(editor.fs().resolve("/state/temporary"), Err(sosofs::FsError::NotFound)));
     assert_eq!(std::fs::read(&root_image).unwrap(), root_before, "original primary v12 image changed");
+    drop(editor);
+    run_v12_gpt_inspection(&root, &dir, &target);
+}
 
+/// Exercise installed GPT detection with no writable root activation.
+/// A recognized v12 root without p3 remains reserved. Corruption in a
+/// backup header or a late GPT entry must not fall through to legacy mount.
+fn run_v12_gpt_inspection(root: &std::path::Path, dir: &std::path::Path, target: &std::path::Path) {
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::profile_from_env_or_args(), false, &["drv-live-disk"]);
+    for (backend, variant) in [("virtio", "valid"), ("nvme", "valid"),
+        ("nvme", "bad-backup"), ("virtio", "overlap")] {
+        let label = format!("v12-gpt-{backend}-{variant}");
+        let image = dir.join(format!("{label}.img"));
+        let serial = dir.join(format!("{label}.log"));
+        assert!(Command::new("python3").arg(root.join("scripts/make-v12-gpt-fixtures.py"))
+            .arg(target).arg(&image).arg(variant).status().unwrap().success());
+        let before = std::fs::read(&image).unwrap();
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-{label}.fd"));
+        qemu.args(["-drive", &format!("format=raw,file={}", boot.display())])
+            .args(["-drive", &format!("format=raw,if=none,id=v12,file={}", image.display())])
+            .args(["-device", if backend=="nvme" {"nvme,serial=soso-v12-gpt,drive=v12"} else {"virtio-blk-pci,drive=v12"}])
+            .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let guest = QemuVivo(qemu.spawn().expect("launch GPT v12 inspection QEMU"));
+        let refused = esperar_en_fichero(&serial,"V12_GPT_ROOT_NOT_MOUNTED",Duration::from_secs(240));
+        drop(guest);
+        refused.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let log = std::fs::read_to_string(&serial).unwrap();
+        if variant=="valid" {
+            assert!(log.contains("V12_GPT_GEOMETRY_OK"),"{label}: {log}");
+            assert!(log.contains("V12_GPT_BOOT_INSPECTION_OK"),"{label}: {log}");
+            assert!(!log.contains("V12_GPT_GEOMETRY_REJECTED"),"{label}: {log}");
+        } else {
+            assert!(log.contains("V12_GPT_GEOMETRY_REJECTED"),"{label}: {log}");
+            assert!(!log.contains("V12_GPT_BOOT_INSPECTION_OK"),"{label}: {log}");
+        }
+        assert!(!log.contains("fs: sosofs live (generación"),"{label}: legacy fallback");
+        assert_eq!(std::fs::read(&image).unwrap(),before,"{label}: kernel changed GPT image");
+        println!("{label}: read-only admission regression OK");
+    }
 }
 
 /// Exercise real scoped processes, not merely a library view. Both
