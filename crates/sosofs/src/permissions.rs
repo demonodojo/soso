@@ -523,6 +523,34 @@ fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
 pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, follow_final:bool,
     allow_missing:bool) -> Result<String> {
+    virtual_canonical(fs,id,path,follow_final,allow_missing,
+        |fs,id,path|overlay_resolve(fs,id,upper,lowers,path))
+}
+
+pub(crate) fn mount_canonical<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    table:&OverlayMountTable,path:&str,follow_final:bool,allow_missing:bool)->Result<String> {
+    virtual_canonical(fs,id,path,follow_final,allow_missing,|fs,id,path|{
+        let (topology,local)=table.route(path)?;
+        // Crossing a mount requires a real directory at the covered
+        // location, resolved in the nearest enclosing mount.
+        if path!="/" && local=="/" {
+            let (prefix,covered)=table.mounts.iter().filter(|(p,_)|
+                p.as_str()!=path && (p=="/" || path.strip_prefix(p.as_str()).is_some_and(|t|t.starts_with('/'))))
+                .max_by_key(|(p,_)|p.len()).ok_or(AuthorizationError::Denied)?;
+            let relative=if prefix=="/"{path}else{&path[prefix.len()..]};
+            let rows=overlay_resolve(fs,id,covered.upper(),covered.lowers(),relative)?;
+            for (_,ino,kind) in rows {
+                if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+                if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH){return Err(AuthorizationError::Denied);}
+            }
+        }
+        overlay_resolve(fs,id,topology.upper(),topology.lowers(),local)
+    })
+}
+
+fn virtual_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    path:&str, follow_final:bool, allow_missing:bool,
+    mut lookup:impl FnMut(&mut Sosofs<D>,Identity<'_>,&str)->Result<Vec<(NamespaceRoot,u64,u8)>>) -> Result<String> {
     use alloc::collections::VecDeque;
     if !path.starts_with('/') || path.len()>4096 || path.as_bytes().contains(&0) {
         return Err(AuthorizationError::InvalidPath);
@@ -533,12 +561,12 @@ pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_
     let mut steps=0usize;
     let mut links=0usize;
     // Validate roots even for the virtual root and an empty pending list.
-    overlay_resolve(fs,id,upper,lowers,"/")?;
+    lookup(fs,id,"/")?;
     while let Some(name)=pending.pop_front() {
         steps+=1;
         if steps>256 || names.len()>64 {return Err(AuthorizationError::InvalidPath);}
         let parent=alloc::format!("/{}",names.join("/"));
-        let parents=overlay_resolve(fs,id,upper,lowers,&parent)?;
+        let parents=lookup(fs,id,&parent)?;
         for (_,ino,kind) in parents {
             if kind!=FT_DIR {return Err(FsError::NotADir.into());}
             if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH) {
@@ -554,7 +582,7 @@ pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_
         if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
         let candidate=if parent=="/" {alloc::format!("/{name}")}else{alloc::format!("{parent}/{name}")};
         if candidate.len()>4096 {return Err(AuthorizationError::InvalidPath);}
-        let rows=match overlay_resolve(fs,id,upper,lowers,&candidate) {
+        let rows=match lookup(fs,id,&candidate) {
             Ok(rows)=>rows,
             Err(AuthorizationError::Filesystem(FsError::NotFound)) if allow_missing && pending.is_empty()=>{
                 return Ok(candidate);

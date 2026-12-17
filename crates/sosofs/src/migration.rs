@@ -928,6 +928,15 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.registered_mounts(namespace)
     }
 
+    /// Resolve a virtual path across the registered mount table. The
+    /// result is a namespace path, not an independently usable capability.
+    pub fn canonical_overlay_mount_path(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,
+        path:&str,follow_final:bool,allow_missing:bool)
+        ->core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        crate::permissions::mount_canonical(&mut self.0,identity,table,path,follow_final,allow_missing)
+    }
+
     /// Active and retired-but-still-pinned overlay roots for the kernel's
     /// exclusive single-root admission and directory relocation checks.
     pub fn live_overlay_reservations(&self)
@@ -3977,6 +3986,45 @@ mod tests {
         assert!(fs.admit_overlay_mounts(1,id,table,&[]).is_err());
         fs.admit_overlay_namespace(2,id,root.clone(),&[]).unwrap();
         assert_eq!(fs.registered_overlay(2).unwrap(),&root);
+    }
+
+    #[test]
+    fn v12_multi_mount_canonical_walk_crosses_links_and_parent_components() {
+        use crate::permissions::{Identity,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/root","/data","/root/mnt","/root/locked","/nested"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/root/file",b"root",0,0o600,false).unwrap();
+            v.create("/data/file",b"data",0,0o600,false).unwrap();
+            v.symlink("/root/link","/mnt/file",0).unwrap();
+            v.symlink("/data/back","../file",0).unwrap();
+            v.symlink("/data/absolute","/file",0).unwrap();
+            v.chmod("/root/locked",0o000).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/root",&["/base"],0).unwrap();
+        let data=fs.prepare_overlay_roots(id,"/data",&["/base"],0).unwrap();
+        let nested=fs.prepare_overlay_roots(id,"/nested",&["/base"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.add("/mnt",data).unwrap();
+        table.add("/locked",nested).unwrap();
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        for (path,expected) in [("/link","/mnt/file"),("/mnt/back","/file"),
+            ("/mnt/absolute","/file"),("/mnt/../file","/file")] {
+            assert_eq!(fs.canonical_overlay_mount_path(1,id,path,true,false).unwrap(),expected);
+        }
+        assert_eq!(fs.canonical_overlay_mount_path(1,id,"/mnt/back",false,false).unwrap(),"/mnt/back");
+        assert_eq!(fs.canonical_overlay_mount_path(1,id,"/mnt/new",true,true).unwrap(),"/mnt/new");
+        assert!(fs.canonical_overlay_mount_path(1,id,"/locked/file",true,true).is_err());
+        assert!(fs.canonical_overlay_mount_path(1,id,"/mnt/../../file",true,false).is_err());
     }
 
     #[test]
