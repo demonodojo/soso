@@ -188,6 +188,41 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     true
 }
 
+/// Trusted boot recovery reads. No raw inode handles and no DAC bypass.
+/// Only callable before task startup, on the mounted native root.
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_read(path:&str)->Result<Option<alloc::vec::Vec<u8>>,i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+        match view.read(path) {
+            Ok(data)=>Ok(Some(data)),
+            Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(None),
+            Err(e)=>Err(errno(e)),
+        }
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string::String,u64)>>,i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+        match view.list(path) {
+            Ok(data)=>Ok(Some(data)),
+            Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(None),
+            Err(e)=>Err(errno(e)),
+        }
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+
 fn errno(e: AuthorizationError) -> i64 {
     match e {
         AuthorizationError::Denied => -abi::EACCES,
