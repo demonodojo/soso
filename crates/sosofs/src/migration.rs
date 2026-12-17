@@ -4479,6 +4479,50 @@ mod tests {
     }
 
     #[test]
+    fn v12_descriptor_transaction_budget_survives_retirement() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper","/other"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/upper/file",b"old",0,0o600,false).unwrap();
+            v.create("/other/file",b"old",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.set_transaction_block_limit(0);
+        let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
+        assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        let root=fs.prepare_overlay_roots(id,"/other",&["/base"],0).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(root)).unwrap();
+        assert!(fs.publish_overlay_spawn(12,id,candidate,&[]).unwrap());
+        let a=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let b=DescriptorOwner{process:2,epoch:1,namespace:12};
+        let fd=fs.open_mounted_mutating_descriptor(a,id,"/file",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let other=fs.open_mounted_mutating_descriptor(b,id,"/file",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.descriptor(a,fd,id).unwrap().write_at(0,b"x",0).is_err());
+        assert!(fs.descriptor(a,fd,id).unwrap().truncate(0,0).is_err());
+        assert!(fs.descriptor(a,fd,id).unwrap().truncate(8,0).is_err());
+        assert!(fs.descriptor(a,fd,id).unwrap().append(b"x",0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.retire_overlay_namespace(11).unwrap();
+        assert!(fs.descriptor(a,fd,id).unwrap().write_at(0,b"x",0).is_err());
+        fs.descriptor(b,other,id).unwrap().write_at(0,b"new",0).unwrap();
+        fs.close_descriptor(a,fd,id).unwrap();
+        fs.close_descriptor(b,other,id).unwrap();
+        fs.retire_overlay_namespace(12).unwrap();
+    }
+
+    #[test]
     fn v12_physical_data_limit_rolls_back_before_publication() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
         let mut src=image_with_blocks(512);
