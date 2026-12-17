@@ -46,6 +46,11 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Asigna `n` bloques consecutivos libres en AMBOS bitmaps.
     fn alloc_run(&mut self, n: u64) -> Result<u64, FsError> {
         if self.write_fenced { return Err(FsError::Io); }
+        let charged=if let Some(limit)=self.transaction_block_limit {
+            let next=self.transaction_allocated.checked_add(n).ok_or(FsError::NoSpace)?;
+            if next>limit {return Err(FsError::NoSpace);}
+            next
+        }else{0};
         let total = self.sb.block_count.get();
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
@@ -60,6 +65,7 @@ impl<D: BlockDevice> Sosofs<D> {
                     Self::set_bit(&mut self.bitmap, b + i, true);
                 }
                 self.alloc_hint = b + n;
+                self.transaction_allocated = charged;
                 self.dirty = true;
                 return Ok(b);
             }
@@ -402,6 +408,12 @@ impl<D: BlockDevice> Sosofs<D> {
             self.rollback();
             return Err(e);
         }
+        if self.sb.magic == MAGIC_V12 {
+            if let Err(e)=crate::permissions::check_physical_limits(self) {
+                self.rollback();
+                return Err(e);
+            }
+        }
         // Bitmap CoW: liberar los bloques del bitmap viejo y asignar nuevos.
         let old_start = self.sb.bitmap_start.get();
         let old_blocks = self.sb.bitmap_blocks.get() as u64;
@@ -409,7 +421,16 @@ impl<D: BlockDevice> Sosofs<D> {
         for i in 0..old_blocks {
             self.free_block(old_start + i);
         }
-        let new_start = self.alloc_run(nblocks)?;
+        let new_start = match self.alloc_run(nblocks) {
+            Ok(start) => start,
+            Err(e) => {
+                // Publication needs its own CoW bitmap reservation. If it
+                // cannot be obtained, never leave the old bitmap freed in
+                // the staged transaction, including direct commit callers.
+                self.rollback();
+                return Err(e);
+            }
+        };
         for i in 0..nblocks {
             let buf: &Block = (&self.bitmap
                 [i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE])
@@ -438,6 +459,7 @@ impl<D: BlockDevice> Sosofs<D> {
 
         self.sb = sb;
         self.frozen.copy_from_slice(&self.bitmap);
+        self.transaction_allocated = 0;
         self.dirty = false;
         Ok(())
     }
@@ -447,6 +469,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.bitmap.copy_from_slice(&self.frozen);
         self.tree_root = self.sb.tree_root.get();
         self.next_inode = self.sb.next_inode.get();
+        self.transaction_allocated = 0;
         self.dirty = false;
         self.alloc_hint = 2;
     }
@@ -572,13 +595,16 @@ impl<D: BlockDevice> Sosofs<D> {
     /// No intermediate generation exposes an untruncated copy.
     pub(crate) fn overlay_open_owned(&mut self, anchor:u64,
         parents:&[(u64,&str,InodePermissions)], name:&str, source:Option<u64>,
-        truncate:bool, perms:InodePermissions, mtime:u64) -> Result<u64,FsError> {
-        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        truncate:bool, perms:InodePermissions, mtime:u64, aliases:&[crate::permissions::OverlayAliasPlan]) -> Result<u64,FsError> {
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 || aliases.len()>4096 {return Err(FsError::Corrupt);}
         let r=(|| {
             let mut dir=anchor;
+            let mut created=Vec::new();
             for &(origin,component,p) in parents {
                 if self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
-                dir=self.copy_up_inner(origin,dir,component,p)?;
+                let next=self.copy_up_inner(origin,dir,component,p)?;
+                created.push((dir,origin,next));
+                dir=next;
             }
             self.guard_image_write(dir)?;
             match self.lookup(dir,name) {
@@ -586,15 +612,48 @@ impl<D: BlockDevice> Sosofs<D> {
                 Err(FsError::NotFound)=>{},
                 Err(e)=>return Err(e),
             }
-            if let Some(ino)=source {
-                if self.stat_inode(ino)?.file_type!=FT_FILE {return Err(FsError::NotAFile);}
-                if !truncate {return self.copy_up_inner(ino,dir,name,perms);}
-            }
-            let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
-            self.set_permissions_inner(ino,perms)?;
+            let ino=if let Some(source)=source {
+                let st=self.stat_inode(source)?;
+                if st.file_type!=FT_FILE {return Err(FsError::NotAFile);}
+                if st.nlink() as usize!=aliases.len()+1 {return Err(FsError::Corrupt);}
+                if !truncate {self.copy_up_inner(source,dir,name,perms)?}
+                else {
+                    let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
+                    self.set_permissions_inner(ino,perms)?;
+                    ino
+                }
+            } else {
+                if !aliases.is_empty() {return Err(FsError::Corrupt);}
+                let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
+                self.set_permissions_inner(ino,perms)?;
+                ino
+            };
+            self.materialize_overlay_aliases(ino,aliases,&mut created)?;
             Ok(ino)
         })();
         self.finish(r)
+    }
+
+    fn materialize_overlay_aliases(&mut self,ino:u64,aliases:&[crate::permissions::OverlayAliasPlan],
+        created:&mut Vec<(u64,u64,u64)>)->Result<(),FsError> {
+        for alias in aliases {
+            let mut parent=alias.anchor;
+            for (origin,name,p) in &alias.parents {
+                if self.stat_inode(*origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                parent=match self.lookup(parent,name) {
+                    Ok(next) if created.contains(&(parent,*origin,next))=>next,
+                    Ok(_)=>return Err(FsError::Exists),
+                    Err(FsError::NotFound)=>{
+                        let next=self.copy_up_inner(*origin,parent,name,*p)?;
+                        created.push((parent,*origin,next));
+                        next
+                    },
+                    Err(e)=>return Err(e),
+                };
+            }
+            self.link_inner(ino,parent,&alias.name)?;
+        }
+        Ok(())
     }
 
     /// Create a directory or literal symlink and its missing upper
@@ -632,11 +691,13 @@ impl<D: BlockDevice> Sosofs<D> {
     /// or copy it up with all missing parents, in one transaction.
     pub(crate) fn overlay_update_owned(&mut self,anchor:u64,
         entries:&[(u64,&str,InodePermissions)],source:u64,perms:Option<InodePermissions>,
-        mtime:Option<u64>,size:Option<u64>,now:u64)->Result<(),FsError> {
+        mtime:Option<u64>,size:Option<u64>,now:u64,aliases:&[crate::permissions::OverlayAliasPlan])->Result<(),FsError> {
         if self.sb.magic!=MAGIC_V12 || entries.len()>64 {return Err(FsError::Corrupt);}
         let r=(|| {
             let mut ino=source;
             let mut parent=anchor;
+            let mut created=Vec::new();
+            if !aliases.is_empty() && (entries.is_empty() || self.stat_inode(source)?.nlink() as usize!=aliases.len()+1) {return Err(FsError::Corrupt);}
             for (i,&(origin,name,p)) in entries.iter().enumerate() {
                 let last=i+1==entries.len();
                 if !last && self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
@@ -650,8 +711,10 @@ impl<D: BlockDevice> Sosofs<D> {
                     ino=self.create_file_inner(parent,name,&[],now,FT_FILE)?;
                     self.set_permissions_inner(ino,p)?;
                 }else{ino=self.copy_up_inner(origin,parent,name,p)?;}
+                if !last {created.push((parent,origin,ino));}
                 parent=ino;
             }
+            self.materialize_overlay_aliases(ino,aliases,&mut created)?;
             if let Some(size)=size {
                 self.guard_image_write(ino)?;
                 let st=self.stat_inode(ino)?;
@@ -778,7 +841,7 @@ impl<D: BlockDevice> Sosofs<D> {
         old_anchor:u64, old_parents:&[(u64,&str,InodePermissions)], old_name:&str,
         new_anchor:u64, new_parents:&[(u64,&str,InodePermissions)], new_name:&str,
         source:u64, source_upper:bool, perms:InodePermissions, directory:bool,
-        tree:&[crate::permissions::OverlayCopyNode], mtime:u64) -> Result<(),FsError> {
+        tree:&[crate::permissions::OverlayCopyNode], mtime:u64, file_aliases:&[crate::permissions::OverlayAliasPlan], external:&[(u64,Vec<crate::permissions::OverlayAliasPlan>)]) -> Result<(),FsError> {
         use crate::permissions::OverlayTreeParent;
         if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 || tree.len()>512 {
             return Err(FsError::Corrupt);
@@ -829,6 +892,13 @@ impl<D: BlockDevice> Sosofs<D> {
             } else {
                 self.copy_up_inner(source,new_dir,new_name,perms)?
             };
+            if !file_aliases.is_empty() {
+                if source_upper || directory || self.stat_inode(source)?.file_type!=FT_FILE
+                    || self.stat_inode(source)?.nlink() as usize!=file_aliases.len()+1 {
+                    return Err(FsError::Corrupt);
+                }
+                self.materialize_overlay_aliases(destination,file_aliases,&mut created)?;
+            }
             // Materialize the visible lower contributions under the
             // moved/copied directory. Keep all existing upper identities.
             let mut copied=Vec::new();
@@ -854,6 +924,10 @@ impl<D: BlockDevice> Sosofs<D> {
                 } else {self.copy_up_inner(node.source,parent,&node.name,node.perms)?};
                 copied.push(ino);
             }
+            for (origin,plans) in external {
+                let ino=*aliases.get(origin).ok_or(FsError::Corrupt)?;
+                self.materialize_overlay_aliases(ino,plans,&mut created)?;
+            }
             // Do not merge unrelated lower children at the new location.
             if directory {self.insert_whiteout_inner(new_dir,new_name,mtime)?;}
             self.insert_whiteout_inner(old_dir,old_name,mtime)
@@ -866,7 +940,7 @@ impl<D: BlockDevice> Sosofs<D> {
     pub(crate) fn overlay_link_owned(&mut self,old_anchor:u64,
         old_parents:&[(u64,&str,InodePermissions)],old_name:&str,
         new_anchor:u64,new_parents:&[(u64,&str,InodePermissions)],new_name:&str,
-        source:u64,source_upper:bool,perms:InodePermissions)->Result<(),FsError> {
+        source:u64,source_upper:bool,perms:InodePermissions,aliases:&[crate::permissions::OverlayAliasPlan])->Result<(),FsError> {
         if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 {
             return Err(FsError::Corrupt);
         }
@@ -895,7 +969,12 @@ impl<D: BlockDevice> Sosofs<D> {
             let ino=if source_upper {
                 if self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
                 source
-            }else{self.copy_up_inner(source,old_dir,old_name,perms)?};
+            }else{
+                if self.stat_inode(source)?.nlink() as usize!=aliases.len()+1 {return Err(FsError::Corrupt);}
+                self.copy_up_inner(source,old_dir,old_name,perms)?
+            };
+            if source_upper && !aliases.is_empty() {return Err(FsError::Corrupt);}
+            self.materialize_overlay_aliases(ino,aliases,&mut created)?;
             self.link_inner(ino,new_dir,new_name)
         })();
         self.finish(r)
@@ -1654,6 +1733,24 @@ mod tests {
             assert_eq!(fs.lookup(ROOT_INODE, "source").unwrap(), ino);
             assert_eq!(fs.read_file(ino).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn bitmap_reservation_failure_rolls_back_direct_commit() {
+        let mut fs = vacio("bitmap-reservation");
+        let generation = fs.generation();
+        let bitmap = fs.bitmap.clone();
+        let root = fs.tree_root;
+        fs.dirty = true;
+        fs.transaction_block_limit = Some(0);
+        assert!(matches!(fs.commit(), Err(FsError::NoSpace)));
+        assert_eq!(fs.generation(), generation);
+        assert_eq!(fs.bitmap, bitmap);
+        assert_eq!(fs.tree_root, root);
+        assert!(!fs.dirty);
+        assert_eq!(fs.transaction_allocated, 0);
+        fs.transaction_block_limit = None;
+        fs.create_file(ROOT_INODE, "after", b"ok", 0).unwrap();
     }
 
     #[test]

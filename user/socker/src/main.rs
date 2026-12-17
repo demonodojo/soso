@@ -89,6 +89,8 @@ fn uso() {
         crea siempre un contenedor nuevo; nombre automático si no se da --name.
         IMAGEN es una referencia OCI local, soso-minimal o scratch.
         --cpu PCT y --disco MiB son extensiones nativas de Soso.
+        --storage-opt CLAVE=VALOR (size, soso.data-blocks, soso.metadata-items,
+        soso.cow-blocks, soso.metadata-leaves); --v12-mount es experimental.
         Red propia por defecto; no se reutilizan contenedores existentes.
   create [--name NOMBRE] [opciones de run] IMAGEN [programa args...]
   start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
@@ -333,6 +335,9 @@ fn crear_topes(
     capas: Vec<String>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: &[String],
+    v12_mounts: &[String],
+    v12_storage: Option<core_::V12Storage>,
+    binds: &[(String,String,bool)],
     red: Red,
     publicar: Vec<(u16, u16)>,
     publicar_udp: Vec<(u16, u16)>,
@@ -391,6 +396,9 @@ fn crear_topes(
             let ro = volumenes_ro.contains(&nombre);
             m.agregar_montaje(&format!("{nombre}:{destino}"), ro)?;
         }
+        m.set_v12_mounts(v12_mounts)?;
+        m.set_binds(binds)?;
+        m.set_v12_storage(v12_storage)?;
         m.red = red;
         m.publicar = publicar;
         m.publicar_udp = publicar_udp;
@@ -410,6 +418,9 @@ fn crear_topes(
 struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
+    v12_mounts: Vec<String>,
+    v12_storage: Option<core_::V12Storage>,
+    binds: Vec<(String,String,bool)>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: Vec<String>,
     mem_mib: Option<u64>,
@@ -438,6 +449,9 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
     let mut o = Opciones {
         base: None,
         imagen: Vec::new(),
+        v12_mounts: Vec::new(),
+        v12_storage: None,
+        binds: Vec::new(),
         volumenes: Vec::new(),
         volumenes_ro: Vec::new(),
         mem_mib: None,
@@ -495,11 +509,18 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
                 }
-                "--volumen" => {
-                    let (spec, ro) = core_::modo_volumen(valor()?)?;
-                    core_::agregar_volumen(&mut o.volumenes, spec)
-                        .map_err(|e| format!("--volumen: {e}"))?;
-                    if ro { o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone()); }
+                "--mount" | "--volumen" => {
+                    let value=valor()?;
+                    let normalized=if a=="--mount" {core_::docker_volume_mount(value)?}
+                        else {String::from(value)};
+                    if normalized.starts_with('/') {
+                        let (source,target,ro)=core_::docker_bind_short(&normalized)?;
+                        core_::agregar_bind(&mut o.binds,&source,&target,ro)?;
+                    }else{
+                        let (spec,ro)=core_::modo_volumen(&normalized)?;
+                        core_::agregar_volumen(&mut o.volumenes,spec)?;
+                        if ro {o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone());}
+                    }
                 }
                 "--env" | "-e" => {
                     let v = valor()?;
@@ -526,7 +547,16 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     }
                     o.cpu_pct = Some(pct);
                 }
+                "--storage-opt" => {
+                    let spec=valor()?;
+                    let (key,value)=spec.split_once('=').ok_or("--storage-opt requiere CLAVE=VALOR")?;
+                    core_::aplicar_storage_opt(&mut o.disco_mib,&mut o.v12_storage,key,value)?;
+                }
+                "--v12-mount" => {
+                    core_::agregar_v12_mount(&mut o.v12_mounts,valor()?)?;
+                }
                 "--disco" => {
+                    if o.disco_mib.is_some(){return Err("cuota de disco repetida".into());}
                     let v = valor()?;
                     o.disco_mib = Some(
                         v.parse()
@@ -1055,6 +1085,9 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.imagen.clone(),
         o.volumenes.clone(),
         &o.volumenes_ro,
+        &o.v12_mounts,
+        o.v12_storage,
+        &o.binds,
         red,
         o.publicar.clone(),
         o.publicar_udp.clone(),
@@ -1187,6 +1220,9 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             o.imagen.clone(),
             o.volumenes.clone(),
             &o.volumenes_ro,
+            &o.v12_mounts,
+        o.v12_storage,
+        &o.binds,
             red_de(&o, Red::Compartida)?,
             o.publicar.clone(),
             o.publicar_udp.clone(),
@@ -1208,6 +1244,13 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
         if expected.a_texto() != m.a_texto() {
             return Err("el manifiesto local no coincide con el servicio Compose".into());
         }
+    }
+    if !o.binds.is_empty() && o.binds.as_slice()!=m.binds() {return Err("no se pueden sustituir binds de un contenedor existente".into());}
+    if o.v12_storage.is_some() && o.v12_storage!=m.v12_storage() {
+        return Err("no se puede sustituir la cuota v12 de un contenedor existente".into());
+    }
+    if !o.v12_mounts.is_empty() && o.v12_mounts.as_slice()!=m.v12_mounts() {
+        return Err("no se pueden sustituir montajes v12 de un contenedor existente".into());
     }
     // Red propia (C7) sobre un contenedor existente: se puede activar o
     // reemplazar la lista de puertos publicados, pero no mezclar con --ip.
@@ -1402,6 +1445,14 @@ fn lanzar_configurado(
     nombre: &str, m: &Manifiesto, argv: &[&str], env: &[&str], cwd: &str,
     segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
 ) -> Result<u8, String> {
+    m.validar_v12()?;
+    for (source,_,_) in m.binds() {if !es_dir(source){return Err(format!("bind: no existe el directorio {source}"));}}
+    if let Some(s) = servicio {
+        let layer=if s.v12_storage.is_some() || !s.v12_mounts.is_empty() {
+            Some(normalizar_imagen(&s.imagen)?)
+        } else {None};
+        core_::compose::validar_almacenamiento_v12(s,m,layer.as_deref())?;
+    }
     // Never launch a process that we cannot safely identify later.
     boot_id()?;
     let marca = format!("SOCKER={nombre}");
@@ -1439,6 +1490,12 @@ fn lanzar_configurado(
         bloque.push('\n');
         bloque.push_str(c);
     }
+    for mount in m.v12_mounts() {
+        bloque.push_str(&format!("\nv12_mount={mount}"));
+    }
+    if let Some(storage)=m.v12_storage() {
+        bloque.push_str(&format!("\nv12_storage={}",core_::format_v12_storage(storage)));
+    }
     if disco_bytes != 0 {
         bloque.push_str(&format!("\ndisco={disco_bytes}"));
     }
@@ -1475,6 +1532,10 @@ fn lanzar_configurado(
     for (nombre_vol, destino) in &m.volumenes {
         let clave = if m.volumen_solo_lectura(nombre_vol) { "vol_ro" } else { "vol" };
         bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
+    }
+    for (source,target,ro) in m.binds() {
+        let key=if *ro {"bind_ro"}else{"bind_rw"};
+        bloque.push_str(&format!("\n{key}={target}|{source}"));
     }
     if let Some(s) = servicio {
         for b in &s.binds {

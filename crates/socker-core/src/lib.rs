@@ -32,6 +32,7 @@ pub const MAGIC2: &str = "SOCKER v2";
 pub const MAGIC3: &str = "SOCKER v3";
 /// v4 requires a reader aware of read-only volume declarations.
 pub const MAGIC4: &str = "SOCKER v4";
+pub const MAGIC5: &str = "SOCKER v5";
 /// Red del contenedor. `Compartida` es la de C3–C6: la NIC y la IP del host,
 /// con bucle local propio y, si hay `ip=`, una dirección alias en la misma
 /// subred. `Propia` (C7) le da una subred virtual suya, fuera de la LAN.
@@ -493,6 +494,10 @@ pub struct Manifiesto {
     /// sin `/` final). Vacía = sin capas, como en C0/C1. La raíz de escritura
     /// sigue siendo `rootfs/` del contenedor.
     pub capas: Vec<String>,
+    /// Experimental SosoFS v12 mount specifications, never legacy binds.
+    v12_mounts: Vec<String>,
+    v12_storage: Option<V12Storage>,
+    binds: Vec<(String,String,bool)>,
     /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
     /// la puerta en el kernel; sin alias en la interfaz del host.
     pub red: Red,
@@ -504,6 +509,80 @@ pub struct Manifiesto {
     pub volumenes: Vec<(String, String)>,
     /// Read-only subset, indexed by volume name; all mounts remain in volumenes.
     volumenes_ro: Vec<String>,
+}
+
+/// Validate exactly the literal fields accepted by the experimental kernel.
+pub fn agregar_v12_mount(mounts:&mut Vec<String>,spec:&str)->Result<(),String> {
+    let fields:Vec<&str>=spec.split('|').collect();
+    if fields.len()<3 || fields.len()>10 || mounts.len()>=63 ||
+        fields.iter().any(|p|!p.starts_with('/') || *p=="/" || p.len()>4096 ||
+            p[1..].split('/').any(|c|c.is_empty() || c=="." || c==".." ||
+                c.contains(['\0','\r','\n','\t']))) {
+        return Err("montaje v12 inválido: DEST|UPPER|LOWER[|LOWER...]".into());
+    }
+    if mounts.iter().any(|m|m.split('|').next()==Some(fields[0])) {
+        return Err("destino v12 repetido".into());
+    }
+    mounts.push(spec.into());
+    Ok(())
+}
+fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(String,String)])->Result<(),String> {
+    if !mounts.is_empty() && (layers.is_empty() || quota!=0 || !volumes.is_empty()) {
+        return Err("montajes v12 requieren capas de raíz, sin cuota global ni volúmenes legacy".into());
+    }
+    Ok(())
+}
+
+/// Independent driver options; absent fields are unlimited.
+pub type V12Storage = (Option<u64>,Option<u64>,Option<u64>,Option<u64>);
+pub fn parse_v12_storage(spec:&str)->Result<V12Storage,String> {
+    let fields:Vec<&str>=spec.split('|').collect();
+    if !(2..=4).contains(&fields.len()) {return Err("v12_storage inválido".into());}
+    let mut limits=[None;4];
+    for (i,v) in fields.iter().enumerate() {
+        if *v!="-" {limits[i]=Some(storage_number(v)?);}
+    }
+    if limits.iter().all(Option::is_none) {return Err("v12_storage vacío".into());}
+    Ok((limits[0],limits[1],limits[2],limits[3]))
+}
+fn storage_number(s:&str)->Result<u64,String> {
+    if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()) {return Err("límite inválido".into());}
+    s.parse().map_err(|_|"límite fuera de rango".into())
+}
+pub fn format_v12_storage((a,b,c,d):V12Storage)->String {
+    let field=|v:Option<u64>|v.map(|n|format!("{n}")).unwrap_or_else(||String::from("-"));
+    format!("{}|{}|{}|{}",field(a),field(b),field(c),field(d))
+}
+/// Standard Docker driver option interface. Reject unsupported and repeated keys.
+pub fn aplicar_storage_opt(disk:&mut Option<u64>,storage:&mut Option<V12Storage>,key:&str,value:&str)->Result<(),String> {
+    if key=="size" {
+        if disk.is_some(){return Err("storage_opt size repetido".into());}
+        let lower=value.to_ascii_lowercase();
+        let (number,mult)=if let Some(v)=lower.strip_suffix("gb").or_else(||lower.strip_suffix('g')) {(v,1024)}
+            else if let Some(v)=lower.strip_suffix("mb").or_else(||lower.strip_suffix('m')) {(v,1)}
+            else {return Err("size requiere MiB o GiB enteros (M/G)".into());};
+        let mib=storage_number(number)?.checked_mul(mult).filter(|n|*n>0 && *n<=u64::MAX/(1024*1024)).ok_or("size fuera de rango")?;
+        *disk=Some(mib);return Ok(());
+    }
+    let mut limits=storage.unwrap_or((None,None,None,None));
+    let slot=match key {
+        "soso.data-blocks"=>&mut limits.0,
+        "soso.metadata-items"=>&mut limits.1,
+        "soso.cow-blocks"=>&mut limits.2,
+        "soso.metadata-leaves"=>&mut limits.3,
+        _=>return Err(format!("storage_opt no soportado: {key}")),
+    };
+    if slot.is_some(){return Err(format!("storage_opt repetido: {key}"));}
+    *slot=Some(storage_number(value)?);
+    *storage=Some(limits);Ok(())
+}
+
+fn validar_v12_storage(storage:Option<V12Storage>,layers:&[String],volumes:&[(String,String)],ro:&[String],binds:&[(String,String,bool)])->Result<(),String> {
+    if storage.is_some_and(|v|v==(None,None,None,None)) {return Err("cuota vacía".into());}
+    if storage.is_some() && (layers.is_empty() || volumes.iter().any(|(n,_)|!ro.contains(n)) || binds.iter().any(|(_,_,ro)|!*ro)) {
+        return Err("cuota v12 requiere capas y excluye volúmenes compartidos escribibles".into());
+    }
+    Ok(())
 }
 
 impl Manifiesto {
@@ -519,6 +598,9 @@ impl Manifiesto {
             disco_mib: 0,
             ip: [0; 4],
             capas: Vec::new(),
+            v12_mounts: Vec::new(),
+            v12_storage: None,
+            binds: Vec::new(),
             red: Red::Compartida,
             publicar: Vec::new(),
             publicar_udp: Vec::new(),
@@ -535,6 +617,34 @@ impl Manifiesto {
             self.volumenes_ro.push(self.volumenes.last().unwrap().0.clone());
         }
         Ok(())
+    }
+
+    pub fn binds(&self)->&[(String,String,bool)] {&self.binds}
+    pub fn set_binds(&mut self,binds:&[(String,String,bool)])->Result<(),String> {
+        let mut checked=Vec::new();
+        for (source,target,ro) in binds {agregar_bind(&mut checked,source,target,*ro)?;}
+        validar_binds(&checked,&self.volumenes)?;
+        self.binds=checked;
+        Ok(())
+    }
+    pub fn v12_mounts(&self)->&[String] { &self.v12_mounts }
+    pub fn set_v12_mounts(&mut self,specs:&[String])->Result<(),String> {
+        let mut mounts=Vec::new();
+        for spec in specs {agregar_v12_mount(&mut mounts,spec)?;}
+        validar_v12_mounts(&mounts,&self.capas,self.disco_mib,&self.volumenes)?;
+        self.v12_mounts=mounts;
+        Ok(())
+    }
+    pub fn v12_storage(&self)->Option<V12Storage> {self.v12_storage}
+    pub fn set_v12_storage(&mut self,storage:Option<V12Storage>)->Result<(),String> {
+        validar_v12_storage(storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
+        self.v12_storage=storage;
+        Ok(())
+    }
+    pub fn validar_v12(&self)->Result<(),String> {
+        validar_v12_storage(self.v12_storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
+        validar_binds(&self.binds,&self.volumenes)?;
+        validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes)
     }
 
     pub fn volumen_solo_lectura(&self, nombre: &str) -> bool {
@@ -554,7 +664,7 @@ impl Manifiesto {
         let mut lineas = texto.lines();
         let cabecera = lineas.next().map(str::trim);
         match cabecera {
-            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) | Some(MAGIC4) => {}
+            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) | Some(MAGIC4) | Some(MAGIC5) => {}
             Some(otra) => {
                 return Err(format!(
                     "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}», «{MAGIC2}», «{MAGIC3}» o «{MAGIC4}»)"
@@ -572,6 +682,9 @@ impl Manifiesto {
         let mut disco_mib = 0u64;
         let mut ip = [0u8; 4];
         let mut capas: Vec<String> = Vec::new();
+        let mut v12_mounts = Vec::new();
+        let mut v12_storage = None;
+        let mut binds = Vec::new();
         let mut red = Red::Compartida;
         let mut publicar: Vec<(u16, u16)> = Vec::new();
         let mut publicar_udp: Vec<(u16, u16)> = Vec::new();
@@ -624,6 +737,19 @@ impl Manifiesto {
                 "capa" => {
                     capas.push(capa_valida(v)?);
                 }
+                "bind" | "bind_ro" => {
+                    if cabecera!=Some(MAGIC5){return Err("bind requiere SOCKER v5".into());}
+                    let (source,target)=v.split_once('|').ok_or("bind inválido")?;
+                    agregar_bind(&mut binds,source,target,k=="bind_ro")?;
+                }
+                "v12_storage" => {
+                    if cabecera != Some(MAGIC5) || v12_storage.is_some() {return Err("v12_storage requiere SOCKER v5 y no puede repetirse".into());}
+                    v12_storage=Some(parse_v12_storage(v)?);
+                }
+                "v12_mount" => {
+                    if cabecera != Some(MAGIC5) {return Err("v12_mount requiere SOCKER v5".into());}
+                    agregar_v12_mount(&mut v12_mounts,v)?;
+                }
                 "red" => {
                     red = Red::parse(v).ok_or_else(|| format!("red desconocida: «{v}»"))?;
                 }
@@ -631,14 +757,14 @@ impl Manifiesto {
                 "publicar_udp" => agregar_publicacion(&mut publicar_udp, v)?,
                 "volumen" => agregar_volumen(&mut volumenes, v)?,
                 "volumen_ro" => {
-                    if cabecera != Some(MAGIC4) {
+                    if cabecera != Some(MAGIC4) && cabecera != Some(MAGIC5) {
                         return Err("volumen_ro requiere un manifiesto SOCKER v4".into());
                     }
                     agregar_volumen(&mut volumenes, v)?;
                     volumenes_ro.push(volumenes.last().unwrap().0.clone());
                 }
                 // A security-sensitive format must reject unknown fields.
-                _ if cabecera == Some(MAGIC4) => return Err(format!("clave no admitida en v4: {k}")),
+                _ if cabecera == Some(MAGIC4) || cabecera == Some(MAGIC5) => return Err(format!("clave no admitida en v4: {k}")),
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
@@ -654,6 +780,9 @@ impl Manifiesto {
         if env.is_empty() {
             env = ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect();
         }
+        validar_v12_mounts(&v12_mounts,&capas,disco_mib,&volumenes)?;
+        validar_binds(&binds,&volumenes)?;
+        validar_v12_storage(v12_storage,&capas,&volumenes,&volumenes_ro,&binds)?;
         Ok(Manifiesto {
             nombre,
             base,
@@ -665,6 +794,9 @@ impl Manifiesto {
             disco_mib,
             ip,
             capas,
+            v12_mounts,
+            v12_storage,
+            binds,
             red,
             publicar,
             publicar_udp,
@@ -677,7 +809,9 @@ impl Manifiesto {
         // v3 solo si hay red propia o puertos publicados; v2 si sólo hay
         // capas; si no, el v1 de C0/C1 byte a byte. Un socker viejo ignora
         // las claves que no conoce.
-        let magia = if self.tiene_volumenes_ro() {
+        let magia = if !self.v12_mounts.is_empty() || !self.binds.is_empty() || self.v12_storage.is_some() {
+            MAGIC5
+        } else if self.tiene_volumenes_ro() {
             MAGIC4
         } else if self.red == Red::Propia || !self.publicar.is_empty() {
             MAGIC3
@@ -694,6 +828,16 @@ impl Manifiesto {
         );
         for c in &self.capas {
             s.push_str(&format!("capa={c}\n"));
+        }
+        for (source,target,ro) in &self.binds {
+            let key=if *ro {"bind_ro"}else{"bind"};
+            s.push_str(&format!("{key}={source}|{target}\n"));
+        }
+        if let Some(storage)=self.v12_storage {
+            s.push_str(&format!("v12_storage={}\n",format_v12_storage(storage)));
+        }
+        for mount in &self.v12_mounts {
+            s.push_str(&format!("v12_mount={mount}\n"));
         }
         for a in &self.args {
             s.push_str(&format!("arg={a}\n"));
@@ -773,6 +917,24 @@ pub fn parse_oci_link_manifest(bytes: &[u8], duros: bool)
         }
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod v12_mount_tests {
+    use super::*;
+    #[test]
+    fn manifest_mounts_roundtrip_and_fail_closed() {
+        let mut m=Manifiesto::nuevo("demo",Base::Vacia);
+        m.capas.push("/images/base".into());
+        m.set_v12_mounts(&["/data|/upper|/lower".into()]).unwrap();
+        let text=m.a_texto();
+        assert!(text.starts_with(MAGIC5));
+        assert_eq!(Manifiesto::parse(&text).unwrap(),m);
+        assert!(Manifiesto::parse(&text.replace(MAGIC5,MAGIC4)).is_err());
+        assert!(Manifiesto::parse(&(text.clone()+"v12_mount=/data|/u|/l\n")).is_err());
+        assert!(Manifiesto::parse(&(text+"disco_mib=1\n")).is_err());
+        assert!(m.set_v12_mounts(&["/data/../x|/u|/l".into()]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +1249,7 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
             "--memory" | "-m" => "--memory",
             "--env" | "-e" => "--env",
             "--mem" | "--cpu" | "--disco" | "--base" | "--imagen" | "--ip"
-            | "--red" | "--publicar-udp" | "--name" => flag,
+            | "--red" | "--publicar-udp" | "--name" | "--mount" => flag,
             _ => {
                 // El parser existente rechazará las opciones no admitidas.
                 out.push(arg.into());
@@ -1096,6 +1258,10 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
         };
         let value = inline.or_else(|| it.next()).ok_or_else(|| format!("{flag} necesita un valor"))?;
         match destino {
+            "--mount" => {
+                out.push("--volumen".into());
+                out.push(docker_volume_mount(value)?);
+            }
             "--memory" => {
                 out.push("--mem".into());
                 out.push(memoria_docker_mib(value)?.to_string());
@@ -1116,6 +1282,72 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
         }
     }
     Ok(out)
+}
+
+/// Normalize Docker's structured named-volume syntax to the existing
+/// mode-aware volume representation. Never silently reinterpret a bind
+/// as a named volume or discard unsupported mount options.
+pub fn agregar_bind(binds:&mut Vec<(String,String,bool)>,source:&str,target:&str,ro:bool)->Result<(),String> {
+    for p in [source,target] {
+        capa_valida(p)?;
+        if p=="/" || p.contains(['|',':','\0','\t']) || p.trim()!=p {
+            return Err("ruta bind inválida".into());
+        }
+    }
+    if target=="/models" || target.starts_with("/models/") ||
+        binds.iter().any(|(_,t,_)|t==target || target.starts_with(&format!("{t}/")) ||
+            t.starts_with(&format!("{target}/"))) {
+        return Err("destino bind reservado o solapado".into());
+    }
+    binds.push((source.into(),target.into(),ro));
+    Ok(())
+}
+fn validar_binds(binds:&[(String,String,bool)],volumes:&[(String,String)])->Result<(),String> {
+    if binds.iter().any(|(_,t,_)|volumes.iter().any(|(_,v)|v==t ||
+        v.starts_with(&format!("{t}/")) || t.starts_with(&format!("{v}/")))) {
+        return Err("destinos bind y volumen solapados".into());
+    }
+    Ok(())
+}
+pub fn docker_bind_short(value:&str)->Result<(String,String,bool),String> {
+    let (base,ro)=if let Some(v)=value.strip_suffix(":ro"){(v,true)}
+        else{(value.strip_suffix(":rw").unwrap_or(value),false)};
+    let (source,target)=base.split_once(':').ok_or("bind requiere origen:destino")?;
+    let mut out=Vec::new();
+    agregar_bind(&mut out,source,target,ro)?;
+    Ok(out.pop().unwrap())
+}
+pub fn docker_volume_mount(value:&str)->Result<String,String> {
+    let mut kind=None;
+    let mut source=None;
+    let mut target=None;
+    let mut read_only=None;
+    for field in value.split(',') {
+        let (key,val)=field.split_once('=').unwrap_or((field,""));
+        match key {
+            "type" if kind.is_none() && !val.is_empty()=>kind=Some(val),
+            "source"|"src" if source.is_none() && !val.is_empty()=>source=Some(val),
+            "target"|"dst"|"destination" if target.is_none() && !val.is_empty()=>target=Some(val),
+            "readonly"|"ro" if read_only.is_none()=>{
+                read_only=Some(match val {
+                    ""|"true"|"1"=>true,
+                    "false"|"0"=>false,
+                    _=>return Err("readonly inválido".into()),
+                });
+            }
+            _=>return Err(format!("opción de --mount no admitida o repetida: {key}")),
+        }
+    }
+    let kind=kind.unwrap_or("volume");
+    if !matches!(kind,"volume"|"bind") {
+        return Err("tipo de --mount todavía no soportado".into());
+    }
+    let source=source.ok_or("--mount requiere source para un volumen con nombre")?;
+    let target=target.ok_or("--mount requiere target")?;
+    let spec=format!("{source}:{target}{}",if read_only.unwrap_or(false){":ro"}else{""});
+    if kind=="bind" {docker_bind_short(&spec)?;}
+    else {let (base,_)=modo_volumen(&spec)?; agregar_volumen(&mut Vec::new(),base)?;}
+    Ok(spec)
 }
 
 /// Docker expresa memoria en bytes (sufijos binarios); Socker en MiB.
@@ -1144,6 +1376,19 @@ fn memoria_docker_mib(value: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod docker_cli_tests {
     use super::*;
+
+    #[test]
+    fn standard_mount_volume_normalization() {
+        assert_eq!(docker_volume_mount("type=volume,source=datos,target=/data").unwrap(),"datos:/data");
+        assert_eq!(docker_volume_mount("type=volume,src=datos,dst=/data,readonly").unwrap(),"datos:/data:ro");
+        assert_eq!(normalizar_opciones_docker(&["--mount=type=volume,source=datos,target=/data","alpine"]).unwrap(),
+            ["--volumen","datos:/data","alpine"]);
+        assert_eq!(docker_volume_mount("type=bind,source=/host,target=/data,readonly").unwrap(),"/host:/data:ro");
+        assert!(docker_volume_mount("type=bind,source=host,target=/data").is_err());
+        assert!(docker_volume_mount("source=a,src=b,target=/data").is_err());
+        assert!(docker_volume_mount("source=a,target=/data,volume-nocopy").is_err());
+        assert!(docker_volume_mount("source=a,target=/data/../bad").is_err());
+    }
 
     #[test]
     fn aliases_y_argumentos_del_programa() {
@@ -1179,5 +1424,29 @@ mod docker_cli_tests {
         assert_eq!(normalizar_opciones_docker(&args).unwrap(), args);
         assert_eq!(normalizar_opciones_docker(&["demo", "--volume=x"]).unwrap(),
             ["demo", "--volume=x"]);
+    }
+}
+
+#[cfg(test)]
+mod v12_storage_tests {
+    use super::*;
+    #[test]
+    fn storage_roundtrip_and_fail_closed() {
+        let mut m=Manifiesto::nuevo("demo",Base::Vacia);
+        assert!(m.set_v12_storage(Some((Some(0),Some(3),None,None))).is_err());
+        m.capas.push("/lower".into());
+        m.set_v12_storage(Some((Some(0),Some(3),None,None))).unwrap();
+        let text=m.a_texto();
+        assert_eq!(Manifiesto::parse(&text).unwrap().v12_storage(),Some((Some(0),Some(3),None,None)));
+        assert!(Manifiesto::parse(&(text.clone()+"v12_storage=2|3\n")).is_err());
+        assert!(Manifiesto::parse(&(text+"volumen=data:/data\n")).is_err());
+        m.set_v12_storage(Some((Some(0),Some(3),Some(0),None))).unwrap();
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((Some(0),Some(3),Some(0),None)));
+        m.set_v12_storage(Some((Some(0),Some(3),Some(8),Some(1)))).unwrap();
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((Some(0),Some(3),Some(8),Some(1))));
+        assert!(m.set_v12_storage(Some((None,None,None,Some(1)))).is_ok());
+        for bad in ["1","1|","1|2|3|4|5","1|2|3|","1|2|","+1|3","18446744073709551616|1"] {
+            assert!(parse_v12_storage(bad).is_err());
+        }
     }
 }

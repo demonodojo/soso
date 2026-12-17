@@ -27,6 +27,9 @@ const DIR_BASE: &str = "/var/lib/soso-update";
 /// Ejecuta lo que toque. Devuelve `false` si el arranque **no** debe seguir
 /// como normal (pareja incoherente: hace falta diagnóstico desde el live).
 pub fn recuperar() -> bool {
+    if crate::task::v12_io::root_test() {
+        return recuperar_v12_readonly();
+    }
     if crate::fs::FS.get().is_none() {
         return true;
     }
@@ -120,6 +123,38 @@ pub fn recuperar() -> bool {
     }
 }
 
+/// Until the V12 transaction writer is connected, only an unambiguously
+/// clean root may boot. Never silently skip an armed or unreadable update.
+fn recuperar_v12_readonly() -> bool {
+    use crate::task::v12_io::{boot_read,boot_list};
+    let esp=leer_bootrec();
+    let dir=match &esp {
+        EstadoEsp::Registro(r)=>r.dir.clone(),
+        EstadoEsp::Roto=>return false,
+        EstadoEsp::Ausente=>match boot_list(DIR_BASE) {
+            Ok(None)=>return true,
+            Ok(Some(entries)) if entries.is_empty()=>return true,
+            _=>return false,
+        },
+    };
+    let (a,b)=copias(&dir);
+    let (da,db)=match (boot_read(&a),boot_read(&b)) {
+        (Ok(a),Ok(b))=>(a,b),
+        _=>return false,
+    };
+    let diario=match (&da,&db) {
+        (None,None)=>EstadoJournal::Ausente,
+        _=>match Journal::pick(&[da.as_deref().unwrap_or(&[]),db.as_deref().unwrap_or(&[])]) {
+            Ok(j)=>EstadoJournal::Diario(j),
+            Err(_)=>return false,
+        },
+    };
+    if let EstadoEsp::Registro(rec)=&esp {
+        if rec.seq==u64::MAX || !rec.permite_version(rec.version_efectiva()) {return false;}
+    }
+    matches!(reconcile(&esp,&diario),Recuperacion::Normal)
+}
+
 fn ejecutar(dir: &str, diario: EstadoJournal, aplicar: bool) -> bool {
     let EstadoJournal::Diario(mut j) = diario else {
         return false;
@@ -162,9 +197,11 @@ fn rescatar(
 ) -> bool {
     let dir = punto.dir();
     let ruta = format!("{DIR_BASE}/{dir}/punto.rec");
-    let datos = crate::vfs::resolve(&ruta)
-        .ok()
-        .and_then(|i| crate::vfs::read_file(i).ok());
+    let datos = if crate::task::v12_io::root_test() {
+        crate::task::v12_io::boot_read(&ruta).ok().flatten()
+    } else {
+        crate::vfs::resolve(&ruta).ok().and_then(|i| crate::vfs::read_file(i).ok())
+    };
     let Some(datos) = datos else {
         crate::println!("txn: rescate pedido pero no encuentro el punto en {ruta}");
         crate::otalog!("arranque: rescate sin punto en disco");
@@ -229,6 +266,8 @@ fn rescatar(
 /// Confirma la pareja: primero la evidencia en sosofs, después la decisión en
 /// la ESP. Si se corta entre las dos, `reconcile` lo completa al arrancar.
 pub fn confirmar() -> bool {
+    // V12 must not publish a confirmation before its journal writer exists.
+    if crate::task::v12_io::root_test() {return matches!(leer_bootrec(),EstadoEsp::Ausente);}
     let esp = leer_bootrec();
     // Sin registro no hay nada que acreditar. Se calla: en una máquina sin
     // hueco en la ESP esto pasa en cada invocación del cliente.
@@ -282,12 +321,18 @@ impl Vfs {
 impl Sistema for Vfs {
     fn leer(&mut self, de: De, rel: &str) -> Option<Vec<u8>> {
         let ruta = self.ruta(de, rel);
+        if crate::task::v12_io::root_test() {
+            return crate::task::v12_io::boot_read(&ruta).ok().flatten();
+        }
         let ino = crate::vfs::resolve(&ruta).ok()?;
         crate::vfs::read_file(ino).ok()
     }
 
     fn escribir(&mut self, rel: &str, datos: &[u8]) -> Result<(), ()> {
         let destino = format!("/{rel}");
+        if crate::task::v12_io::root_test() {
+            return crate::task::v12_io::boot_write(&destino,datos,modo_nuevo_v12(&destino,datos)).map_err(|_|());
+        }
         crear_arbol(parent_of(&destino));
         let (dir, nombre) = split_padre(&destino).ok_or(())?;
         let padre = crate::vfs::resolve(dir).map_err(|_| ())?;
@@ -300,6 +345,9 @@ impl Sistema for Vfs {
 
     fn borrar(&mut self, rel: &str) -> Result<(), ()> {
         let destino = format!("/{rel}");
+        if crate::task::v12_io::root_test() {
+            return crate::task::v12_io::boot_remove(&destino).map_err(|_|());
+        }
         let Some((dir, nombre)) = split_padre(&destino) else {
             return Ok(());
         };
@@ -314,6 +362,15 @@ impl Sistema for Vfs {
     fn guardar_diario(&mut self, j: &Journal) -> Result<(), ()> {
         escribir_diario(&self.dir, j)
     }
+}
+
+/// Legacy OTA manifests do not encode modes. For newly created system
+/// files use the same conservative inference as migration; existing
+/// regular files retain their metadata in boot_write.
+fn modo_nuevo_v12(path:&str,data:&[u8])->u16 {
+    if sosofs::policy::PRIVATE_PATHS.contains(&path) {0o600}
+    else if data.starts_with(b"\x7fELF") || data.starts_with(b"#!") {0o755}
+    else {0o644}
 }
 
 fn parent_of(path: &str) -> &str {
@@ -416,6 +473,9 @@ fn leer_diario(dir: &str) -> EstadoJournal {
 fn escribir_diario(dir: &str, j: &Journal) -> Result<(), ()> {
     let (a, b) = copias(dir);
     let destino = if j.seq % 2 == 0 { a } else { b };
+    if crate::task::v12_io::root_test() {
+        return crate::task::v12_io::boot_write(&destino,&j.format(),0o600).map_err(|_|());
+    }
     let (padre, nombre) = split_padre(&destino).ok_or(())?;
     let ino_padre = crate::vfs::resolve(padre).map_err(|_| ())?;
     let mtime = crate::time::wall_secs();

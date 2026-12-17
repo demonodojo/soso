@@ -313,6 +313,7 @@ fn container_native_syscall_allowed(nr: u64) -> bool {
         | abi::SYS_SYMLINK
         | abi::SYS_READLINK
         | abi::SYS_LSTAT
+        | abi::SYS_STAT_V12
         | abi::SYS_LINK
         | abi::SYS_CAP_DROP
         | abi::SYS_RESTRICT_SYSCALLS
@@ -659,6 +660,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SYMLINK => sys_symlink(a1,a2,a3,a4),
         abi::SYS_READLINK => sys_readlink(a1,a2,a3,a4),
         abi::SYS_LSTAT => sys_lstat(a1,a2,a3),
+        abi::SYS_STAT_V12 => sys_stat_v12(a1,a2,a3),
         abi::SYS_LINK => sys_link(a1,a2,a3,a4),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
@@ -2570,6 +2572,18 @@ fn v12_native_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64)
         core::mem::size_of::<abi::Stat>()) };
     linux_copyout(out, bytes)
 }
+fn sys_stat_v12(path_ptr:u64,path_len:u64,out:u64)->Result<u64,i64> {
+    let raw=user_str(path_ptr,path_len)?;
+    let raw=v12_route(&raw);
+    if !super::v12_io::reserved(&raw){return Err(-abi::ENOSYS);}
+    let (ino,st,perms)=super::v12_io::path_metadata(raw.request().ok_or(-abi::EINVAL)?,false)?;
+    let stat=abi::StatV12{ino,size:st.size.get(),mtime:st.mtime.get(),
+        uid:perms.uid,gid:perms.gid,nlink:u32::from(st.nlink()),mode:perms.mode,
+        file_type:st.file_type,_pad:0};
+    let bytes=unsafe{core::slice::from_raw_parts((&stat as *const abi::StatV12).cast::<u8>(),
+        core::mem::size_of::<abi::StatV12>())};
+    linux_copyout(out,bytes)
+}
 fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     let raw = user_str(path_ptr, path_len)?;
     let raw = v12_route(&raw);
@@ -2913,6 +2927,21 @@ fn sys_spawn_io(
                 let (host, cont) = (puerto(h)?, puerto(c)?);
                 if publicados_udp.iter().any(|&(hh, cc)| hh == host || cc == cont) { return Err(-abi::EINVAL); }
                 publicados_udp.push((host, cont));
+            } else if let Some((ro,spec))=t.strip_prefix("bind_rw=").map(|s|(false,s))
+                .or_else(|| if super::v12_io::root_test(){t.strip_prefix("bind_ro=").map(|s|(true,s))}else{None}) {
+                if !super::v12_io::overlay_test() || !super::with_current(|p|p.credentials.uid()==0) {
+                    return Err(-abi::EPERM);
+                }
+                let (dest,source)=spec.split_once('|').ok_or(-abi::EINVAL)?;
+                let valid=|p:&str|p.starts_with('/') && p!="/" && p.len()<=4096 &&
+                    p[1..].split('/').all(|c|!c.is_empty() && !matches!(c,"."|".."|".socker-ocultos"|"@v12")
+                        && !c.contains(['|',':','\0','\r','\n','\t']));
+                if !valid(dest) || !valid(source) || super::path::sin_raiz(source) ||
+                    dest=="/models" || dest.starts_with("/models/") ||
+                    montajes.iter().any(|m|m.destino==dest || m.destino.starts_with(&format!("{dest}/"))
+                        || dest.starts_with(&format!("{}/",m.destino))) {return Err(-abi::EINVAL);}
+                montajes.push(super::path::Montaje{destino:dest.into(),origen:source.into(),
+                    solo_lectura:ro,_export:None});
             } else if let Some((file, spec)) = t.strip_prefix("bind_ro=").map(|s| (false, s))
                 .or_else(|| t.strip_prefix("file_ro=").map(|s| (true, s))) {
                 if super::v12_io::root_test() || !super::with_current(|p| p.credentials.uid() == 0) {
@@ -2952,9 +2981,13 @@ fn sys_spawn_io(
                         || (m.origen == origen && (m.solo_lectura || solo_lectura))) {
                     return Err(-abi::EINVAL);
                 }
-                if super::v12_io::root_test() {return Err(-abi::ENOSYS);}
-                let ino = with_vfs(|| crate::vfs::resolve(origen))?;
-                if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
+                if super::v12_io::root_test() {
+                    if !super::v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+                    // Admission resolves and pins the real v12 inode.
+                } else {
+                    let ino = with_vfs(|| crate::vfs::resolve(origen))?;
+                    if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
+                }
                 montajes.push(super::path::Montaje {
                     destino: destino.to_string(), origen: origen.to_string(), solo_lectura, _export: None,
                 });
@@ -2969,6 +3002,16 @@ fn sys_spawn_io(
         (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp, montajes)
     };
     for capa in &capas_pedidas {
+        if capa.starts_with(super::v12_io::STORAGE_SPEC_PREFIX) {
+            if !super::v12_io::overlay_test(){return Err(-abi::ENOSYS);}
+            super::v12_io::parse_storage_spec(capa)?;
+            continue;
+        }
+        if capa.starts_with(super::v12_io::MOUNT_SPEC_PREFIX) {
+            if !super::v12_io::overlay_test(){return Err(-abi::ENOSYS);}
+            if !super::v12_io::valid_mount_spec(capa){return Err(-abi::EINVAL);}
+            continue;
+        }
         if super::v12_io::root_test() {
             if !super::v12_io::overlay_test() {return Err(-abi::ENOSYS);}
             // The prepared v12 topology resolver checks actual inode

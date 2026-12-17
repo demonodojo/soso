@@ -238,6 +238,8 @@ pub const SYS_CHMOD: u64 = 135;
 pub const SYS_CHOWN: u64 = 136;
 /// Explicit host account-admin transfer; requires CAP_USER_ADMIN.
 pub const SYS_CHOWN_ADMIN: u64 = 137;
+/// Native permission-aware lstat, without legacy fallback.
+pub const SYS_STAT_V12: u64 = 138;
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
@@ -1325,6 +1327,22 @@ pub struct Stat {
     pub file_type: u8,
     pub _pad: [u8; 7],
 }
+
+/// Separate extended stat ABI; the original Stat layout remains unchanged.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct StatV12 {
+    pub ino:u64,
+    pub size:u64,
+    pub mtime:u64,
+    pub uid:u32,
+    pub gid:u32,
+    pub nlink:u32,
+    pub mode:u16,
+    pub file_type:u8,
+    pub _pad:u8,
+}
+const _: [();40]=[();core::mem::size_of::<StatV12>()];
 
 /// Registro de getdents(): tamaño fijo, `n` completos por llamada.
 #[derive(Clone, Copy)]

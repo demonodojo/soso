@@ -188,6 +188,73 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     true
 }
 
+/// Trusted boot recovery reads. No raw inode handles and no DAC bypass.
+/// Only callable before task startup, on the mounted native root.
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_read(path:&str)->Result<Option<alloc::vec::Vec<u8>>,i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+        match view.read(path) {
+            Ok(data)=>Ok(Some(data)),
+            Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(None),
+            Err(e)=>Err(errno(e)),
+        }
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string::String,u64)>>,i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+        match view.list(path) {
+            Ok(data)=>Ok(Some(data)),
+            Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(None),
+            Err(e)=>Err(errno(e)),
+        }
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+
+/// Early OTA mutations use the native authorized view, never the legacy
+/// VFS. Each file publication is one CoW transaction.
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_write(path:&str,data:&[u8],mode:u16)->Result<(),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        if !writes_allowed() {return Err(-abi::EROFS);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0);
+        view.replace_or_create_regular(path,data,crate::time::wall_secs(),mode).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(path,data,mode);Err(-abi::ENOSYS)}
+}
+#[cfg(feature="drv-live-disk")]
+pub(crate) fn boot_remove(path:&str)->Result<(),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_test() || super::current_pid()!=0 || failed() {return Err(-abi::EACCES);}
+        if !writes_allowed() {return Err(-abi::EROFS);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+        match view.unlink_file(path) {
+            Ok(())|Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(()),
+            Err(e)=>Err(errno(e)),
+        }
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+
 fn errno(e: AuthorizationError) -> i64 {
     match e {
         AuthorizationError::Denied => -abi::EACCES,
@@ -428,8 +495,8 @@ fn resolve_request(fs: &mut Volume, credentials: Credentials, request: PathReque
         PathRequest::Relative { ino, hint, tail } => {
             if tail.is_empty() || tail.starts_with('/') { return Err(-abi::EINVAL); }
             let identity=credentials.filesystem_identity();
-            let base=if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-                fs.overlay_directory_path_for_inode(identity,&topology,ino,hint).map_err(errno)?
+            let base=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+                fs.mounted_directory_path_for_inode(namespace,identity,ino,hint).map_err(errno)?
             } else {
                 fs.authorized_scoped(identity,0o077,scope).map_err(errno)?
                     .directory_path_for_inode(ino,hint).map_err(errno)?
@@ -459,12 +526,10 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            if fs.registered_overlay(owner.namespace).map_err(errno)?!=&topology {
-                return Err(-abi::EACCES);
-            }
-            let id=fs.open_overlay_mutating_descriptor(owner,credentials.filesystem_identity(),
-                &topology,&path,mode,flags&abi::O_CREAT!=0,flags&abi::O_EXCL!=0,
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            if namespace!=owner.namespace {return Err(-abi::EACCES);}
+            let id=fs.open_mounted_mutating_descriptor(owner,credentials.filesystem_identity(),
+                &path,mode,flags&abi::O_CREAT!=0,flags&abi::O_EXCL!=0,
                 flags&abi::O_TRUNC!=0,nofollow,requested,0o077,crate::time::wall_secs()).map_err(errno)?;
             return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
                 scope,overlay_directory:false}));
@@ -520,8 +585,9 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            return open_overlay_locked(&mut fs,&topology,&path,owner,credentials,mode,
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            if namespace!=owner.namespace {return Err(-abi::EACCES);}
+            return open_overlay_locked(&mut fs,scope,&path,owner,credentials,mode,
                 flags==DIRECTORY_OPEN,nofollow);
         }
         if nofollow {
@@ -542,28 +608,27 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
 }
 
 #[cfg(feature = "drv-virtio-blk")]
-fn open_overlay_locked(fs:&mut Volume,topology:&sosofs::permissions::OverlayRoots,path:&str,
+fn open_overlay_locked(fs:&mut Volume,scope:Scope,path:&str,
     owner:DescriptorOwner,credentials:Credentials,mode:FileAccess,directory_only:bool,nofollow:bool)
     ->Result<Arc<ReadLease>,i64> {
-    if fs.registered_overlay(owner.namespace).map_err(errno)?!=topology {return Err(-abi::EACCES);}
+    if fs.mount_namespace_for_root(scope).map_err(errno)?!=Some(owner.namespace) {return Err(-abi::EACCES);}
     let identity=credentials.filesystem_identity();
-    let scope=Some(topology.upper());
     if mode!=FileAccess::Read {
-        let id=fs.open_overlay_mutating_descriptor(owner,identity,topology,path,mode,
+        let id=fs.open_mounted_mutating_descriptor(owner,identity,path,mode,
             false,false,false,nofollow,0,0o077,crate::time::wall_secs()).map_err(errno)?;
         return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
             scope,overlay_directory:false}));
     }
-    let (_,st,_)=fs.overlay_path_metadata(identity,topology,path,!nofollow).map_err(errno)?;
+    let (_,st,_)=fs.mounted_path_metadata(owner.namespace,identity,path,!nofollow).map_err(errno)?;
     if nofollow && st.file_type==sosofs::layout::FT_SYMLINK {return Err(-40);}
     if st.file_type==sosofs::layout::FT_DIR {
-        let (_,canonical)=fs.overlay_directory_identity(identity,topology,path).map_err(errno)?;
+        let canonical=fs.canonical_overlay_mount_path(owner.namespace,identity,path,!nofollow,false).map_err(errno)?;
         let id=fs.open_overlay_directory_descriptor(owner,identity,path,nofollow).map_err(errno)?;
         return Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Directory,
             directory_path:Some(canonical),scope,overlay_directory:true}));
     }
     if directory_only {return Err(-abi::ENOTDIR);}
-    let id=fs.open_overlay_read_descriptor(owner,identity,topology,path,!nofollow).map_err(errno)?;
+    let id=fs.open_mounted_read_descriptor(owner,identity,path,!nofollow).map_err(errno)?;
     Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Read,directory_path:None,
         scope,overlay_directory:false}))
 }
@@ -615,8 +680,9 @@ impl ReadLease {
             let identity = credentials.filesystem_identity();
             let path = self.relative_locked(&mut fs, owner, credentials, relative)?;
             let scope=self.scope;
-            if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-                return open_overlay_locked(&mut fs,&topology,&path,owner,credentials,FileAccess::Read,
+            if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+                if namespace!=owner.namespace {return Err(-abi::EACCES);}
+                return open_overlay_locked(&mut fs,scope,&path,owner,credentials,FileAccess::Read,
                     directory_only,false);
             }
             let (_, st, _) = fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.path_metadata(&path, true).map_err(errno)?;
@@ -644,8 +710,8 @@ pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Creden
         if failed() { return Err(-abi::EIO); }
         let path = resolve_request(&mut fs, credentials, path,scope)?;
         let identity=credentials.filesystem_identity();
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            return fs.overlay_load_executable(identity,&topology,&path).map_err(errno);
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            return fs.mounted_load_executable(namespace,identity,&path).map_err(errno);
         }
         fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
             .load_executable(&path).map_err(errno)
@@ -669,7 +735,7 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let identity=credentials.filesystem_identity();
-        let topology=fs.overlay_for_upper(scope).map_err(errno)?.cloned();
+        let namespace=fs.mount_namespace_for_root(scope).map_err(errno)?;
         let mut denied = false;
         for (index, dir) in search.split(':').enumerate() {
             if index >= 64 { return Err(-abi::EINVAL); }
@@ -679,8 +745,8 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
                 // Do not normalize '..' lexically: scoped lookup must check
                 // each traversed directory and clamp traversal at its root.
                 let base = match cwd {
-                    Some((ino,hint))=>match &topology {
-                        Some(t)=>fs.overlay_directory_path_for_inode(identity,t,ino,hint).map_err(errno)?,
+                    Some((ino,hint))=>match namespace {
+                        Some(n)=>fs.mounted_directory_path_for_inode(n,identity,ino,hint).map_err(errno)?,
                         None=>fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
                             .directory_path_for_inode(ino,hint).map_err(errno)?,
                     },
@@ -693,8 +759,8 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
                 }
             };
             if candidate.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
-            let result=match &topology {
-                Some(t)=>fs.overlay_load_executable(identity,t,&candidate),
+            let result=match namespace {
+                Some(n)=>fs.mounted_load_executable(n,identity,&candidate),
                 None=>fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
                     .load_executable(&candidate),
             };
@@ -791,6 +857,88 @@ pub(crate) fn prepare_overlay_spawn(upper:&str,lowers:&[&str],credentials:Creden
     }
     #[cfg(not(feature="drv-virtio-blk"))]
     {let _=(upper,lowers,quota);Err(-abi::ENOSYS)}
+}
+
+/// Trusted mount configuration for a new process. No userspace ABI or
+/// production activation is implied by preparing this candidate.
+/// Experimental root-block extension: v12_mount=DEST|UPPER|LOWER[|LOWER...].
+/// All physical paths are revalidated by SosoFS, not the legacy VFS.
+pub(crate) const MOUNT_SPEC_PREFIX:&str="v12_mount=";
+pub(crate) const STORAGE_SPEC_PREFIX:&str="v12_storage=";
+type StorageLimits=(Option<u64>,Option<u64>,Option<u64>,Option<u64>);
+pub(crate) fn parse_storage_spec(spec:&str)->Result<StorageLimits,i64> {
+    let spec=spec.strip_prefix(STORAGE_SPEC_PREFIX).ok_or(-abi::EINVAL)?;
+    let fields:alloc::vec::Vec<&str>=spec.split('|').collect();
+    if !(2..=4).contains(&fields.len()) {return Err(-abi::EINVAL);}
+    let mut limits=[None;4];
+    for (i,v) in fields.iter().enumerate() {
+        if *v=="-" {continue;}
+        if v.is_empty() || !v.bytes().all(|b|b.is_ascii_digit()) {return Err(-abi::EINVAL);}
+        limits[i]=Some(v.parse::<u64>().map_err(|_|-abi::EINVAL)?);
+    }
+    if limits.iter().all(Option::is_none) {return Err(-abi::EINVAL);}
+    Ok((limits[0],limits[1],limits[2],limits[3]))
+}
+pub(crate) fn valid_mount_spec(spec:&str)->bool {
+    let Some(spec)=spec.strip_prefix(MOUNT_SPEC_PREFIX) else{return false;};
+    let fields:alloc::vec::Vec<&str>=spec.split('|').collect();
+    if fields.len()<3 || fields.len()>10 {return false;}
+    fields.iter().all(|p|p.starts_with('/') && *p!="/" && p.len()<=4096 &&
+        p[1..].split('/').all(|c|!c.is_empty() && c!="." && c!=".." &&
+            !c.contains(['\0','\r','\n','\t'])))
+}
+pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&[&str],
+    volumes:&[super::path::Montaje],credentials:Credentials,quota:u64,storage:Option<StorageLimits>)->Result<sosofs::migration::PreparedOverlay,i64> {
+    if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    // Shared writable data volumes need independent accounting.
+    // Exclusive layers can instead receive fixed slices of the total.
+    if volumes.iter().any(|m|m._export.is_some() || ((quota!=0 || storage.is_some()) && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        let id=credentials.filesystem_identity();
+        let root=fs.prepare_overlay_roots(id,upper,lowers,quota).map_err(errno)?;
+        let mut table=sosofs::permissions::OverlayMountTable::new(root);
+        for spec in specs {
+            if !valid_mount_spec(spec){return Err(-abi::EINVAL);}
+            let fields:alloc::vec::Vec<&str>=spec[MOUNT_SPEC_PREFIX.len()..].split('|').collect();
+            let topology=fs.prepare_overlay_roots(id,fields[1],&fields[2..],0).map_err(errno)?;
+            table.add(fields[0],topology).map_err(errno)?;
+        }
+        for volume in volumes {
+            let topology=if volume.solo_lectura {fs.prepare_readonly_mount(id,&volume.origen)}
+                else {fs.prepare_direct_mount(id,&volume.origen,0)}.map_err(errno)?;
+            table.add(&volume.destino,topology).map_err(errno)?;
+        }
+        if quota!=0 {table.partition_logical_quota(quota).map_err(errno)?;}
+        if let Some((blocks,items,temporary,leaves))=storage {
+            if let Some(limit)=blocks {table.set_physical_data_limit(limit).map_err(errno)?;}
+            if let Some(limit)=items {table.set_metadata_item_limit(limit).map_err(errno)?;}
+            if let Some(limit)=temporary {table.set_transaction_block_limit(limit);}
+            if let Some(limit)=leaves {table.set_metadata_leaf_limit(limit).map_err(errno)?;}
+        }
+        fs.prepare_mounted_spawn(id,table).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(upper,lowers,specs,volumes);Err(-abi::ENOSYS)}
+}
+
+pub(crate) fn prepare_mounted_spawn(table:sosofs::permissions::OverlayMountTable,credentials:Credentials)
+    ->Result<sosofs::migration::PreparedOverlay,i64> {
+    if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        fs.prepare_mounted_spawn(credentials.filesystem_identity(),table).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=table;Err(-abi::ENOSYS)}
 }
 
 pub(crate) fn prepared_overlay_executable(candidate:&sosofs::migration::PreparedOverlay,
@@ -915,8 +1063,8 @@ pub(crate) fn directory_path_as(path: PathRequest<'_>, credentials: Credentials,
         if failed() { return Err(-abi::EIO); }
         let path = resolve_request(&mut fs, credentials, path,scope)?;
         let identity=credentials.filesystem_identity();
-        let (ino,inner)=if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            fs.overlay_directory_identity(identity,&topology,&path).map_err(errno)?
+        let (ino,inner)=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            fs.mounted_directory_identity(namespace,identity,&path).map_err(errno)?
         }else{
             fs.authorized_scoped(identity,0o077,scope).map_err(errno)?
                 .directory_identity(&path).map_err(errno)?
@@ -934,8 +1082,8 @@ pub(crate) fn cwd_path(ino: u64, hint: &str) -> Result<alloc::string::String, i6
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let identity=credentials.filesystem_identity();
-        let inner=if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            fs.overlay_directory_path_for_inode(identity,&topology,ino,hint).map_err(errno)?
+        let inner=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            fs.mounted_directory_path_for_inode(namespace,identity,ino,hint).map_err(errno)?
         }else{
             fs.authorized_scoped(identity,0o077,scope).map_err(errno)?
                 .directory_path_for_inode(ino,hint).map_err(errno)?
@@ -959,8 +1107,7 @@ impl ReadLease {
             let identity = credentials.filesystem_identity();
             if self.overlay_directory {
                 let (ino,_,_)=fs.overlay_directory_metadata(owner,self.id,identity).map_err(errno)?;
-                let topology=fs.registered_overlay(owner.namespace).map_err(errno)?.clone();
-                let inner=fs.overlay_directory_path_for_inode(identity,&topology,ino,
+                let inner=fs.mounted_directory_path_for_inode(owner.namespace,identity,ino,
                     self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?).map_err(errno)?;
                 return Ok((ino,external_path(inner)));
             }
@@ -984,12 +1131,13 @@ pub(crate) fn access_at(path: AtPath<'_>, mode: u64) -> Result<u64, i64> {
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
         let identity=credentials.filesystem_identity();
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            if namespace!=owner.namespace {return Err(-abi::EACCES);}
             if mode&2!=0 && !writes_allowed() {
-                fs.overlay_check_access(identity,&topology,&path,0).map_err(errno)?;
+                fs.mounted_check_access(namespace,identity,&path,0).map_err(errno)?;
                 return Err(-abi::EROFS);
             }
-            fs.overlay_check_access(identity,&topology,&path,mode as u8).map_err(errno)?;
+            fs.mounted_check_access(namespace,identity,&path,mode as u8).map_err(errno)?;
             return Ok(0);
         }
         let mut view = fs.authorized_scoped(identity, 0o077, scope).map_err(errno)?;
@@ -1017,8 +1165,9 @@ pub(crate) fn path_metadata_at(path: AtPath<'_>, follow: bool)
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         let identity=credentials.filesystem_identity();
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            return fs.overlay_path_metadata(identity,&topology,&path,follow).map_err(errno);
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            if namespace!=owner.namespace {return Err(-abi::EACCES);}
+            return fs.mounted_path_metadata(namespace,identity,&path,follow).map_err(errno);
         }
         fs.authorized_scoped(identity,0o077,scope).map_err(errno)?.path_metadata(&path,follow).map_err(errno)
     }
@@ -1036,8 +1185,9 @@ pub(crate) fn readlink_at(path: AtPath<'_>) -> Result<alloc::string::String, i64
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
         let identity=credentials.filesystem_identity();
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
-            return fs.overlay_readlink(identity,&topology,&path).map_err(errno);
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            if namespace!=owner.namespace {return Err(-abi::EACCES);}
+            return fs.mounted_readlink(namespace,identity,&path).map_err(errno);
         }
         fs.authorized_scoped(identity,0o077,scope).map_err(errno)?.readlink(&path).map_err(errno)
     }
@@ -1061,14 +1211,14 @@ pub(crate) enum PathMutation<'a> {
 }
 pub(crate) fn mutate_path(path: PathRequest<'_>,
     op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
-    super::with_current_v12_roots(|_owner, credentials, scope, roots| {
+    super::with_current_v12_roots(|owner, credentials, scope, roots| {
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         #[cfg(feature = "drv-virtio-blk")]
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
             let path = resolve_request(&mut fs, credentials, path,scope)?;
-            mutate_locked(&mut fs, credentials,scope, op(&path),roots)
+            mutate_locked(&mut fs, owner,credentials,scope, op(&path),roots)
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (path, op, credentials, roots); Err(-abi::ENOSYS) }
@@ -1086,7 +1236,7 @@ pub(crate) fn symlink_request_at(path: AtPath<'_>, target: &str) -> Result<u64,i
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path,scope)?;
-        mutate_locked(&mut fs, credentials,scope, PathMutation::Symlink(&path, target), &[])
+        mutate_locked(&mut fs, owner,credentials,scope, PathMutation::Symlink(&path, target), &[])
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, target, credentials); Err(-abi::ENOSYS) }
@@ -1123,7 +1273,7 @@ pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Resul
             let new = resolve_at(&mut fs, owner, credentials, new, scope)?;
             let op = if link { PathMutation::Link(&old, &new) }
                 else { PathMutation::Rename(&old, &new) };
-            mutate_locked(&mut fs, credentials,scope, op, roots)
+            mutate_locked(&mut fs, owner,credentials,scope, op, roots)
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (old, new, link, credentials, owner, roots); Err(-abi::ENOSYS) }
@@ -1131,31 +1281,30 @@ pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Resul
 }
 
 #[cfg(feature = "drv-virtio-blk")]
-fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: PathMutation<'_>, roots: &[NamespaceRoot]) -> Result<u64, i64> {
-        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
+fn mutate_locked(fs: &mut Volume, owner:DescriptorOwner,credentials: Credentials,scope:Scope, op: PathMutation<'_>, roots: &[NamespaceRoot]) -> Result<u64, i64> {
+        if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
+            if namespace!=owner.namespace {return Err(-abi::EACCES);}
             let identity=credentials.filesystem_identity();
-            let upper=topology.upper();
-            let lowers=topology.lowers();
             let now=crate::time::wall_secs();
             match op {
-                PathMutation::Unlink(path)=>fs.overlay_unlink(identity,upper,lowers,path,now),
-                PathMutation::Rmdir(path)=>fs.overlay_rmdir(identity,upper,lowers,path,now),
-                PathMutation::Rename(old,new)=>fs.overlay_rename(identity,upper,lowers,old,new,now),
+                PathMutation::Unlink(path)=>fs.mounted_remove(namespace,identity,path,false,now),
+                PathMutation::Rmdir(path)=>fs.mounted_remove(namespace,identity,path,true,now),
+                PathMutation::Rename(old,new)=>fs.mounted_rename(namespace,identity,old,new,now),
                 PathMutation::RemoveEntry(path)=>{
-                    let (_,st,_)=fs.overlay_path_metadata(identity,&topology,path,false).map_err(errno)?;
-                    if st.file_type==sosofs::layout::FT_DIR {fs.overlay_rmdir(identity,upper,lowers,path,now)}
-                    else {fs.overlay_unlink(identity,upper,lowers,path,now)}
+                    let (_,st,_)=fs.mounted_path_metadata(namespace,identity,path,false).map_err(errno)?;
+                    if st.file_type==sosofs::layout::FT_DIR {fs.mounted_remove(namespace,identity,path,true,now)}
+                    else {fs.mounted_remove(namespace,identity,path,false,now)}
                 },
-                PathMutation::Mkdir(path,mode)=>fs.overlay_create(identity,&topology,path,None,mode,0o077,now),
-                PathMutation::Symlink(path,target)=>fs.overlay_create(identity,&topology,path,Some(target),0o666,0o077,now),
-                PathMutation::Link(old,new)=>fs.overlay_link(identity,&topology,old,new),
-                PathMutation::Chmod(path,mode)=>fs.overlay_update(identity,&topology,path,
+                PathMutation::Mkdir(path,mode)=>fs.mounted_create(namespace,identity,path,None,mode,0o077,now),
+                PathMutation::Symlink(path,target)=>fs.mounted_create(namespace,identity,path,Some(target),0o666,0o077,now),
+                PathMutation::Link(old,new)=>fs.mounted_link(namespace,identity,old,new),
+                PathMutation::Chmod(path,mode)=>fs.mounted_update(namespace,identity,path,
                     sosofs::permissions::OverlayUpdate::Chmod(mode),now),
-                PathMutation::Chown(path,uid,gid)=>fs.overlay_update(identity,&topology,path,
+                PathMutation::Chown(path,uid,gid)=>fs.mounted_update(namespace,identity,path,
                     sosofs::permissions::OverlayUpdate::Chown(uid,gid),now),
-                PathMutation::Utime(path,time)=>fs.overlay_update(identity,&topology,path,
+                PathMutation::Utime(path,time)=>fs.mounted_update(namespace,identity,path,
                     sosofs::permissions::OverlayUpdate::Utime(time),now),
-                PathMutation::Truncate(path,len)=>fs.overlay_update(identity,&topology,path,
+                PathMutation::Truncate(path,len)=>fs.mounted_update(namespace,identity,path,
                     sosofs::permissions::OverlayUpdate::Truncate(len),now),
                 PathMutation::ChownAdmin(..)=>return Err(-abi::EPERM),
             }.map_err(errno)?;
@@ -1205,10 +1354,43 @@ pub(crate) fn mutate_relative(lease: &ReadLease, relative: &str,
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
             let path = lease.relative_locked(&mut fs, owner, credentials, relative)?;
-            mutate_locked(&mut fs, credentials,scope, op(&path), roots)
+            mutate_locked(&mut fs, owner,credentials,scope, op(&path), roots)
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (relative, op, credentials, roots); Err(-abi::ENOSYS) }
     })
 }
 
+
+#[cfg(test)]
+mod mount_spec_tests {
+    use super::*;
+    #[test]
+    fn v12_mount_spec_requires_absolute_literal_paths() {
+        assert!(valid_mount_spec("v12_mount=/data|/upper|/lower"));
+        assert!(valid_mount_spec("v12_mount=/data/log|/upper|/base|/image"));
+        for bad in ["v12_mount=/|/upper|/lower","v12_mount=/data|/upper",
+            "v12_mount=/data|relative|/lower","v12_mount=/data|/up/../bad|/lower",
+            "v12_mount=/data|/upper|/lower//x","v12_mount=/data|/upper|"] {
+            assert!(!valid_mount_spec(bad));
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_spec_tests {
+    use super::*;
+    #[test]
+    fn v12_storage_spec_is_strict_and_zero_is_a_limit() {
+        assert_eq!(parse_storage_spec("v12_storage=0|3"),Ok((Some(0),Some(3),None,None)));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096"),Ok((Some(1024),Some(4096),None,None)));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096|0"),Ok((Some(1024),Some(4096),Some(0),None)));
+        assert_eq!(parse_storage_spec("v12_storage=1024|4096|128"),Ok((Some(1024),Some(4096),Some(128),None)));
+        assert_eq!(parse_storage_spec("v12_storage=1|2|3|4"),Ok((Some(1),Some(2),Some(3),Some(4))));
+        assert_eq!(parse_storage_spec("v12_storage=-|-|-|0"),Ok((None,None,None,Some(0))));
+        for bad in ["v12_storage=-|-","v12_storage=1","v12_storage=1|","v12_storage=1|2|3|4|5","v12_storage=1|2|3|","v12_storage=1|2|","v12_storage=1|2|-1",
+            "v12_storage=-1|3","v12_storage=+1|3","v12_storage=18446744073709551616|1"] {
+            assert_eq!(parse_storage_spec(bad),Err(-abi::EINVAL));
+        }
+    }
+}

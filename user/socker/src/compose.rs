@@ -559,6 +559,8 @@ impl Aplicacion<'_> {
     fn registro(&self, s: &Servicio) -> String {
         let mut huella = 0xcbf29ce484222325u64;
         let debug = format!("{s:?}");
+        let debug = debug.strip_suffix(", v12_mounts: [] }").map(|v| format!("{v} }}")).unwrap_or(debug);
+        let debug = debug.strip_suffix(", v12_storage: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
         // container_name explicitness only affects planning, never launch.
         let debug = debug.rsplit_once(", nombre_explicito: ").map(|(v, _)| format!("{v} }}")).unwrap_or(debug);
         let debug = debug.strip_suffix(", entrypoint: None }").map(|v| format!("{v} }}")).unwrap_or(debug);
@@ -578,6 +580,19 @@ impl Aplicacion<'_> {
         };
         for b in debug.bytes() {
             huella = (huella ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        // Driver settings are effective configuration, not planning metadata.
+        // Hash them explicitly because the legacy debug projection omits
+        // fields following nombre_explicito.
+        if let Some(storage)=s.v12_storage {
+            for b in format!("\nv12_storage={}",core_::format_v12_storage(storage)).bytes() {
+                huella=(huella ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        for mount in &s.v12_mounts {
+            for b in format!("\nv12_mount={mount}").bytes() {
+                huella=(huella ^ b as u64).wrapping_mul(0x100000001b3);
+            }
         }
         format!("{}{huella:016x}\n", self.propietario(s))
     }
@@ -861,6 +876,9 @@ impl Aplicacion<'_> {
             capas,
             s.volumenes.clone(),
             &s.volumenes_ro,
+            &s.v12_mounts,
+            s.v12_storage,
+            &[],
             s.red,
             s.tcp.clone(),
             s.udp.clone(),

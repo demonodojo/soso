@@ -1,8 +1,9 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222, #229, #230 y #232 fusionados; #233 continúa la integración
-V1–V4, sin certificar las fases ni habilitar v12 por defecto.
+Seguimiento: #222, #229, #230, #232 y #233 fusionados; #234 continúa la
+integración, ahora centrada en cerrar la raíz nativa V12. Sin certificar
+las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
 coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
@@ -10,6 +11,57 @@ coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
 No se ha inspeccionado el disco físico de la ROG. Identificar la partición
 por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
 cualquier migración; no copiar literalmente números del plan.
+
+## Decisión de alcance (2026-12-17): primero raíz nativa, después contenedores
+
+Esta decisión prevalece sobre las prioridades históricas de V1–V6 descritas
+más abajo; se conserva su historial técnico y sus requisitos de seguridad.
+
+**Fase A — cierre del núcleo V12 (#234).** El objetivo es que Soso se instale,
+arranque y funcione normalmente con SosoFS v12 como raíz escribible,
+sin features experimentales ni dependencia de v11 durante el funcionamiento
+normal. Se mantiene la lectura/recuperación de v11 para migración y rescate.
+
+- P0: terminar las rutas nativas kernel/VFS de lectura, escritura, DAC,
+  propietarios, credenciales, descriptores y ambos ABI necesarios para la
+  distribución; sin fallback inseguro al VFS legacy.
+- P0: auditar SMP, orden de bloqueos, identidad de inodos y atomicidad;
+  validar concurrencia con 2 y 4 CPUs.
+- P0: cerrar durabilidad CoW, integridad de árbol y bitmap, ENOSPC,
+  errores de E/S, fencing y remontaje tras cortes.
+- P0: completar arranque normal, GPT real de instalación, migración v11
+  no destructiva, copia verificada y rescate/rollback compatible con la
+  release frontera. No migrar automáticamente ni escribir la ROG sin
+  cumplir las condiciones de V5/V6.
+- P0: ejecutar la suite de distribución V3 (init, shell, SSH, escritorio,
+  aplicaciones y OTA), y corregir regresiones nativas.
+- P1: herramientas de creación, inspección, fsck/reparación segura,
+  instalación nueva y ampliación V12; validar geometría y recuperación.
+- P1: validar QEMU y hardware desechable según V5, medir recursos y
+  rendimiento y acreditar V12 como formato predeterminado de nuevas
+  instalaciones. La activación en producción queda condicionada a la
+  evidencia de aceptación; no se declara completada por añadir código.
+
+**Fase B — contenedores, en PR posterior al cierre/merge de A.** Se conserva
+el trabajo experimental ya incorporado en #234, pero no se amplía ahora:
+cuotas de volúmenes compartidos escribibles, montajes multicapa avanzados,
+estadísticas y políticas avanzadas de reserva por contenedor, e integración
+adicional Socker/Compose. Sus pruebas y aceptación de producción se
+realizarán separadamente. No se habilitan rutas inseguras de contenedores
+para completar A; si un caso aún no está soportado, falla cerrado.
+Mantener la interfaz Docker (`--storage-opt`, `storage_opt`) y documentar
+las claves específicas del controlador SosoFS; no añadir flags
+experimentales como interfaz pública definitiva.
+
+**Seguimiento #234:** contiene trabajo de aliases/copy-up, múltiples
+montajes, cuotas físicas de datos y registros, presupuestos CoW,
+contabilización de bloques del árbol B y cuota equivalente de metadatos,
+y opciones de almacenamiento de Socker/Compose. Implementación y tests
+añadidos no significan aceptación: compilación, ejecución de tests y
+auditoría siguen pendientes. Los commits intermedios pueden usar
+`[skip ci]`; antes de fusionar se ejecutarán las suites relevantes completas
+sin omitir checks. La fase A no espera a completar la fase B, pero sí a
+resolver cualquier regresión que el código ya incluido cause al núcleo.
 
 ## Objetivo y lo que no entra
 

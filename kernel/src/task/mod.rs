@@ -2059,24 +2059,37 @@ pub fn spawn_console_io_cwd(
     // Capas del hijo (C2): con raíz nueva mandan las pedidas (rutas reales ya
     // validadas por `sys_spawn_io`); sin raíz nueva se heredan las del padre.
     // Sin raíz ni capas, la lista queda vacía y todo sigue como en C0/C1.
+    let mount_specs:Vec<&str>=if raiz_pedida.is_some() {
+        capas_pedidas.iter().filter(|s|s.starts_with(v12_io::MOUNT_SPEC_PREFIX)).map(|s|s.as_str()).collect()
+    }else{Vec::new()};
+    let mut storage=None;
+    for spec in capas_pedidas.iter().filter(|s|s.starts_with(v12_io::STORAGE_SPEC_PREFIX)) {
+        if raiz_pedida.is_none() || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+        if storage.is_some(){return Err(-abi::EINVAL);}
+        storage=Some(v12_io::parse_storage_spec(spec)?);
+    }
+    if !mount_specs.is_empty() && !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
     let capas: Vec<String> = if raiz_pedida.is_some() {
-        capas_pedidas.to_vec()
+        capas_pedidas.iter().filter(|s|!s.starts_with(v12_io::MOUNT_SPEC_PREFIX) && !s.starts_with(v12_io::STORAGE_SPEC_PREFIX)).cloned().collect()
     } else {
         capas_padre.clone()
     };
-    let montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
+    let mut montajes = if raiz_pedida.is_some() { montajes_pedidos.to_vec() } else { montajes_padre.clone() };
     let mut v12_scope=scope_padre;
     let mut prepared_overlay=None;
     let raiz = match raiz_pedida {
         None => raiz_padre.clone(),
         Some(pedida) if v12_io::root_test() => {
             let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
-            if contenedor_padre!=0 || !pedida.starts_with('/') || !montajes.is_empty() {return Err(-abi::ENOSYS);}
+            if contenedor_padre!=0 || !pedida.starts_with('/') {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
+            if (!mount_specs.is_empty() || !montajes.is_empty() || storage.is_some()) && capas.is_empty() {return Err(-abi::ENOSYS);}
             if !capas.is_empty() {
                 if read_only || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
                 let lowers:Vec<&str>=capas.iter().map(|s|s.as_str()).collect();
-                let candidate=v12_io::prepare_overlay_spawn(pedida,&lowers,credentials_padre,disco_tope_bytes)?;
+                let candidate=v12_io::prepare_configured_overlay_spawn(pedida,&lowers,&mount_specs,&montajes,credentials_padre,disco_tope_bytes,storage)?;
+                // The registry owns v12 mounts. Never pass them to legacy VFS routing.
+                montajes.clear();
                 let canonical=String::from(candidate.topology().canonical_upper());
                 if path::sin_raiz(&canonical) {return Err(-abi::EINVAL);}
                 v12_scope=Some(candidate.topology().upper());
