@@ -437,13 +437,24 @@ fn plan_upper_path<'p,D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
 /// Remove a visible file or literal symlink without modifying any lower
 /// layer. All permissions and metadata are checked before one CoW
 /// publication of missing parents, removal and persistent whiteout.
-/// Directories require distinct merged-emptiness/opaque semantics.
 pub(crate) fn overlay_unlink<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    overlay_remove(fs,id,upper,lowers,path,false,mtime)
+}
+
+pub(crate) fn overlay_rmdir<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    overlay_remove(fs,id,upper,lowers,path,true,mtime)
+}
+
+fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, directory:bool, mtime:u64) -> Result<()> {
     if path=="/" {return Err(AuthorizationError::InvalidPath);}
     let rows=overlay_resolve(fs,id,upper,lowers,path)?;
     let (scope,victim,kind)=rows[0];
-    if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    if directory {
+        if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+    } else if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
     let (prefix,name)=path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
     AuthorizedV12::<D>::component(name)?;
     let prefix=if prefix.is_empty(){"/"}else{prefix};
@@ -453,6 +464,11 @@ pub(crate) fn overlay_unlink<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let victim_perms=fs.inode_permissions(victim)?;
     if !permits_remove(id,fs.inode_permissions(visible_parent)?,victim_perms) {
         return Err(AuthorizationError::Denied);
+    }
+    // Check merged emptiness, including lower children hidden by valid
+    // whiteouts, before allocating or modifying the upper tree.
+    if directory && !overlay_names(fs,id,upper,lowers,path)?.is_empty() {
+        return Err(FsError::DirNotEmpty.into());
     }
     let (anchor,parents,extra,perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
     if extra!=0 || !permits_remove(id,perms,victim_perms) || perms.mode & 0o2000 != 0 {
@@ -468,7 +484,7 @@ pub(crate) fn overlay_unlink<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     if upper.quota_bytes!=0 && net_entries!=0 {
         check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,net_entries,MAX_QUOTA_ENTRIES)?;
     }
-    fs.whiteout_owned(anchor,&parents,name,remove_upper,mtime)?;
+    fs.whiteout_owned(anchor,&parents,name,remove_upper,directory,mtime)?;
     Ok(())
 }
 
