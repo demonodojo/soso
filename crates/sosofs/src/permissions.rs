@@ -162,6 +162,11 @@ impl OverlayMountTable {
         let local=if prefix=="/" {path} else {&path[prefix.len()..]};
         Ok((topology,if local.is_empty(){"/"}else{local}))
     }
+    /// Protect both exact mountpoints and their enclosing directories.
+    pub(crate) fn protects_path(&self,path:&str)->bool {
+        path=="/" || self.mounts.iter().any(|(mount,_)|
+            mount==path || mount.strip_prefix(path).is_some_and(|tail|tail.starts_with('/')))
+    }
     pub fn reservations(&self)->Result<Vec<RootReservation>> {
         let mut out=Vec::new();
         for (_,topology) in &self.mounts {
@@ -546,6 +551,15 @@ pub(crate) fn mount_canonical<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
         }
         overlay_resolve(fs,id,topology.upper(),topology.lowers(),local)
     })
+}
+
+/// Namespace mutation endpoints must have literal final names.
+pub(crate) fn mounted_mutation_path<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    table:&OverlayMountTable,path:&str,follow:bool,missing:bool)->Result<String> {
+    AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    let canonical=mount_canonical(fs,id,table,path,follow,missing)?;
+    if table.protects_path(&canonical) {return Err(AuthorizationError::Denied);}
+    Ok(canonical)
 }
 
 fn virtual_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,

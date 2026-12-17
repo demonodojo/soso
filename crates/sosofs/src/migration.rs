@@ -950,6 +950,72 @@ impl<D: BlockDevice> RestrictedV12<D> {
             create,exclusive,truncate,nofollow,requested,umask,mtime)
     }
 
+    /// Resolve within the entire namespace under the same volume borrow.
+    pub fn mounted_path_metadata(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,follow:bool)
+        ->core::result::Result<(u64,InodeItem,InodePermissions),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,table,path,follow,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        crate::permissions::overlay_path_metadata(&mut self.0,identity,topology,local,false)
+    }
+
+    pub fn mounted_readlink(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str)
+        ->core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,table,path,false,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        crate::permissions::overlay_readlink(&mut self.0,identity,topology,local)
+    }
+
+    pub fn mounted_check_access(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,mode:u8)->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,table,path,true,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        crate::permissions::overlay_check_access(&mut self.0,identity,topology,local,mode)
+    }
+
+    pub fn mounted_create(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,target:Option<&str>,mode:u16,umask:u16,mtime:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,path,false,true)?;
+        let (topology,local)=table.route(&canonical)?;
+        crate::permissions::overlay_create(&mut self.0,identity,topology,local,target,mode,umask,mtime)
+    }
+
+    pub fn mounted_update(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,update:crate::permissions::OverlayUpdate,now:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,path,true,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        crate::permissions::overlay_update(&mut self.0,identity,topology,local,update,now)
+    }
+
+    pub fn mounted_remove(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,path:&str,directory:bool,mtime:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let canonical=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,path,false,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        if directory {crate::permissions::overlay_rmdir(&mut self.0,identity,topology.upper(),topology.lowers(),local,mtime)}
+        else {crate::permissions::overlay_unlink(&mut self.0,identity,topology.upper(),topology.lowers(),local,mtime)}
+    }
+
+    pub fn mounted_rename(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,old:&str,new:&str,mtime:u64)->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let old=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,old,false,false)?;
+        let new=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,new,false,true)?;
+        let (source,old)=table.route(&old)?;
+        let (dest,new)=table.route(&new)?;
+        if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
+        crate::permissions::overlay_rename(&mut self.0,identity,source.upper(),source.lowers(),old,new,mtime)
+    }
+
+    pub fn mounted_link(&mut self,namespace:u64,identity:crate::permissions::Identity<'_>,old:&str,new:&str)->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        let old=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,old,true,false)?;
+        let new=crate::permissions::mounted_mutation_path(&mut self.0,identity,table,new,false,true)?;
+        let (source,old)=table.route(&old)?;
+        let (dest,new)=table.route(&new)?;
+        if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
+        crate::permissions::overlay_link(&mut self.0,identity,source,old,new)
+    }
+
     /// Active and retired-but-still-pinned overlay roots for the kernel's
     /// exclusive single-root admission and directory relocation checks.
     pub fn live_overlay_reservations(&self)
@@ -4066,6 +4132,28 @@ mod tests {
         assert_eq!(fs.canonical_overlay_mount_path(1,id,&relative,true,false).unwrap(),"/file");
         fs.close_descriptor(owner,root_fd,id).unwrap();
         fs.close_descriptor(owner,mount_fd,id).unwrap();
+        use crate::permissions::OverlayUpdate;
+        fs.mounted_create(1,id,"/mnt/dir",None,0o755,0o022,0).unwrap();
+        fs.mounted_create(1,id,"/mnt/dir/link",Some("/file"),0o777,0o022,0).unwrap();
+        assert_eq!(fs.mounted_readlink(1,id,"/mnt/dir/link").unwrap(),"/file");
+        fs.mounted_check_access(1,id,"/mnt/dir/link",4).unwrap();
+        fs.mounted_update(1,id,"/mnt/dir/link",OverlayUpdate::Chmod(0o640),0).unwrap();
+        assert_eq!(fs.mounted_path_metadata(1,id,"/file",true).unwrap().2.mode,0o640);
+        fs.mounted_link(1,id,"/mnt/file","/mnt/dir/alias").unwrap();
+        fs.mounted_rename(1,id,"/mnt/dir/alias","/mnt/dir/moved",0).unwrap();
+        assert_eq!(fs.mounted_path_metadata(1,id,"/mnt/file",true).unwrap().0,
+            fs.mounted_path_metadata(1,id,"/mnt/dir/moved",true).unwrap().0);
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.mounted_link(1,id,"/file","/mnt/cross").is_err());
+        assert!(fs.mounted_rename(1,id,"/mnt/file","/cross",0).is_err());
+        assert!(fs.mounted_rename(1,id,"/mnt","/elsewhere",0).is_err());
+        assert!(fs.mounted_remove(1,id,"/mnt",true,0).is_err());
+        assert!(fs.mounted_update(1,id,"/mnt",OverlayUpdate::Chmod(0),0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.mounted_remove(1,id,"/mnt/dir/moved",false,0).unwrap();
+        fs.mounted_remove(1,id,"/mnt/dir/link",false,0).unwrap();
+        fs.mounted_remove(1,id,"/mnt/dir",true,0).unwrap();
+        assert!(fs.mounted_path_metadata(1,id,"/mnt/dir",true).is_err());
     }
 
     #[test]
