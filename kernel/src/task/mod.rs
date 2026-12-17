@@ -1268,6 +1268,34 @@ pub(crate) fn current_v12_authority() -> Result<(sosofs::permissions::Descriptor
     })
 }
 
+/// Serialize namespace publication and directory topology changes using
+/// PROCS -> VOLUME, the same order used by v12 FD operations. Zombies
+/// without an address space cannot use a root; live descendants still can.
+fn live_v12_roots(procs: &[Process]) -> Result<Vec<sosofs::permissions::NamespaceRoot>, i64> {
+    let mut roots = Vec::new();
+    for p in procs.iter().filter(|p| p.space.is_some()) {
+        if let Some(scope) = p.v12_scope {
+            if !roots.contains(&scope) {
+                roots.try_reserve(1).map_err(|_| -soso_abi::ENOMEM)?;
+                roots.push(scope);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+pub(crate) fn with_current_v12_roots<R>(f: impl FnOnce(sosofs::permissions::DescriptorOwner,
+    Credentials, v12_io::Scope, &[sosofs::permissions::NamespaceRoot]) -> Result<R, i64>) -> Result<R, i64> {
+    let pid = current_pid();
+    let procs = PROCS.lock();
+    let p = procs.iter().find(|p| p.pid == pid).ok_or(-soso_abi::ESRCH)?;
+    let epoch = p.space.as_ref().ok_or(-soso_abi::ESRCH)?.id();
+    if p.v12_scope.is_some() != (p.contenedor != 0) { return Err(-soso_abi::EACCES); }
+    let roots = live_v12_roots(&procs)?;
+    f(sosofs::permissions::DescriptorOwner {process:p.fds.id(),epoch,namespace:p.contenedor},
+        p.credentials,p.v12_scope,&roots)
+}
+
 pub fn current_credentials() -> Credentials {
     with_current(|p| p.credentials)
 }
@@ -2378,6 +2406,15 @@ pub fn spawn_console_io_cwd(
         && !procs.iter().any(|p| p.pid == parent
             && p.credentials.allows(p.contenedor, Capability::ContainerAdmin)) {
         return Err(-abi::EPERM);
+    }
+    if nueva_raiz {
+        if let Some(scope) = v12_scope {
+            // The earlier lookup is only a candidate. Revalidate under
+            // PROCS and VOLUME so two concurrent spawns cannot admit
+            // equal or nested roots. No stdio transfer before admission.
+            let roots = live_v12_roots(&procs)?;
+            v12_io::validate_namespace_admission(scope, &roots)?;
+        }
     }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
