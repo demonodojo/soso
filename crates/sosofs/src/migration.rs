@@ -851,6 +851,14 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::copy_up_visible(&mut self.0,identity,upper,lowers,path)
     }
 
+    /// Atomic overlay file/symlink unlink. No lower inode is modified;
+    /// upper parent materialization and whiteout are one transaction.
+    pub fn overlay_unlink(&mut self, identity:crate::permissions::Identity<'_>,
+        upper:crate::permissions::NamespaceRoot, lowers:&[crate::permissions::NamespaceRoot],
+        path:&str, mtime:u64) -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_unlink(&mut self.0,identity,upper,lowers,path,mtime)
+    }
+
     /// Compare mount-local capabilities by verified directory ancestry.
     /// Kernel admission keeps the process-table lock until publication.
     pub fn roots_overlap(&mut self, a:crate::permissions::NamespaceRoot, b:crate::permissions::NamespaceRoot)
