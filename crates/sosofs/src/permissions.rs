@@ -2792,6 +2792,12 @@ impl DescriptorTable {
         if table.mounts.len()!=1 {return Err(AuthorizationError::Denied);}
         Ok(&table.mounts[0].1)
     }
+    // Only use after checking ownership of an existing descriptor.
+    // Retired entries remain pinned by reap_overlays until all leases close.
+    fn overlay_lease_mounts(&self,namespace:u64)->Result<&OverlayMountTable> {
+        self.overlays.get(&namespace).map(|o|&o.table)
+            .ok_or(AuthorizationError::Denied)
+    }
     pub(crate) fn registered_mounts(&self,namespace:u64)->Result<&OverlayMountTable> {
         self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.table)
             .ok_or(AuthorizationError::Denied)
@@ -2962,7 +2968,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<String> {
         let entry=self.entry(owner,fd,id)?;
         let anchor=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?;
-        let table=self.registered_mounts(owner.namespace)?;
+        let table=self.overlay_lease_mounts(owner.namespace)?;
         let (topology,_)=table.route(&anchor.mount)?;
         if entry.ino!=anchor.ino || entry.scope!=Some(anchor.scope) || entry.mode!=FileAccess::Directory {
             return Err(AuthorizationError::Denied);
@@ -3007,7 +3013,7 @@ impl DescriptorTable {
         ->Result<Vec<(String,u64,u8)>> {
         if max==0 || max>64 {return Err(AuthorizationError::InvalidPath);}
         let canonical=self.overlay_directory_path(fs,owner,fd,id)?;
-        let table=self.registered_mounts(owner.namespace)?;
+        let table=self.overlay_lease_mounts(owner.namespace)?;
         let (topology,local)=table.route(&canonical)?;
         let upper=topology.upper();let lowers=topology.lowers();
         let names=overlay_names(fs,id,upper,lowers,local)?;
