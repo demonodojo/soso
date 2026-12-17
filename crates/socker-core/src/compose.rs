@@ -134,6 +134,7 @@ pub struct Servicio {
     pub archivos_ro: Vec<(String, String)>,
     pub entrypoint: Option<Vec<String>>,
     pub nombre_explicito: bool,
+    pub v12_storage: Option<(u64,u64)>,
 }
 
 /// Both forms attach by name. Never discard network-specific settings.
@@ -433,6 +434,7 @@ fn servicio(
         archivos_ro: Vec::new(),
         entrypoint: None,
         nombre_explicito: false,
+        v12_storage: None,
     };
     let mut memoria_definida = false;
     let mut cpu_definida = false;
@@ -575,6 +577,10 @@ fn servicio(
                 };
             }
             "disco_mib" | "x-soso-disco-mib" => s.disco_mib = numero(&campo)?,
+            "x-soso-v12-storage" => {
+                if s.v12_storage.is_some() {return Err("x-soso-v12-storage repetido".into());}
+                s.v12_storage=Some(crate::parse_v12_storage(&campo.texto()?)?);
+            }
             k if k.starts_with("x-") && !k.starts_with("x-soso-") => (),
             _ => return Err(campo.desconocido()),
         }
@@ -643,6 +649,9 @@ fn servicio(
     }
     if s.entrypoint.as_ref().is_some_and(Vec::is_empty) && s.comando.is_empty() {
         return Err("entrypoint vacío requiere command explícito".into());
+    }
+    if s.v12_storage.is_some() && (s.imagen=="minima" || !s.binds.is_empty() || !s.archivos_ro.is_empty() || s.volumenes.iter().any(|(n,_)|!s.volumenes_ro.contains(n))) {
+        return Err("cuota v12 requiere imagen con capas y excluye exportaciones y volúmenes escribibles".into());
     }
     crate::bind::validar_conjunto(&s.binds, &s.volumenes)?;
     Ok(s)
@@ -1352,5 +1361,18 @@ networks:
             let yaml = format!("services:\n  app:\n    image: minima\n    {opcion}");
             assert!(parsear(&yaml, "p", None).is_err(), "{opcion}");
         }
+    }
+}
+
+#[cfg(test)]
+mod v12_storage_tests {
+    use super::*;
+    #[test]
+    fn compose_storage_is_explicit_and_fail_closed() {
+        let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-storage: '0|32'\n";
+        assert_eq!(parsear(yaml,"demo",None).unwrap().servicios[0].v12_storage,Some((0,32)));
+        assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("0|32","-1|32"),"demo",None).is_err());
+        assert!(parsear(&(String::from(yaml)+"    x-soso-v12-storage: '1|2'\n"),"demo",None).is_err());
     }
 }
