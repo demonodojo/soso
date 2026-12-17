@@ -1034,6 +1034,28 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_rename(&mut self.0,identity,upper,lowers,old,new,mtime)
     }
 
+    /// Create a directory or literal symlink in the merged view.
+    pub fn overlay_create(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str,target:Option<&str>,mode:u16,umask:u16,mtime:u64)
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_create(&mut self.0,identity,topology,path,target,mode,umask,mtime)
+    }
+
+    /// Update visible metadata or resize a file with transactional copy-up.
+    pub fn overlay_update(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str,update:crate::permissions::OverlayUpdate,now:u64)
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_update(&mut self.0,identity,topology,path,update,now)
+    }
+
+    /// Create an upper hardlink without ever sharing a writable inode
+    /// with an immutable lower layer.
+    pub fn overlay_link(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,old:&str,new:&str)
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_link(&mut self.0,identity,topology,old,new)
+    }
+
     /// Compare mount-local capabilities by verified directory ancestry.
     /// Kernel admission keeps the process-table lock until publication.
     pub fn roots_overlap(&mut self, a:crate::permissions::NamespaceRoot, b:crate::permissions::NamespaceRoot)
