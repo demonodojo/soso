@@ -1100,7 +1100,10 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     }
     fn check(&mut self, ino: u64, access: Access) -> Result<()> {
         self.check_scope(ino)?;
-        if self.read_only && access.0 & Access::WRITE.0 != 0 {return Err(AuthorizationError::Denied);}
+        if access.0 & Access::WRITE.0 != 0 {
+            if self.read_only {return Err(AuthorizationError::Denied);}
+            self.fs.guard_image_write(ino)?;
+        }
         if !permits(self.identity, self.fs.inode_permissions(ino)?, access) {
             return Err(AuthorizationError::Denied);
         }
@@ -1815,6 +1818,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
 
     pub fn append(&mut self, data: &[u8], mtime: u64) -> Result<()> {
         self.check(Access::WRITE)?;
+        self.fs.guard_image_write(self.ino)?;
         if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         check_quota_growth(self.fs, self.scope, data.len() as u64)?;
         Ok(self.fs.append_file(self.ino, data, mtime)?)
@@ -1826,6 +1830,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     pub fn write_at(&mut self, offset: usize, data: &[u8], mtime: u64) -> Result<usize> {
         if !matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) { return Err(AuthorizationError::Denied); }
         self.check(self.mode.required())?;
+        self.fs.guard_image_write(self.ino)?;
         let size = usize::try_from(self.fs.stat_inode(self.ino)?.size.get())
             .map_err(|_| AuthorizationError::InvalidPath)?;
         let end = offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
@@ -1836,6 +1841,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
 
     pub fn truncate(&mut self, size: u64, mtime: u64) -> Result<()> {
         self.check(Access::WRITE)?;
+        self.fs.guard_image_write(self.ino)?;
         let old = self.fs.stat_inode(self.ino)?.size.get();
         if size == old { return Ok(()); }
         if size < old { return Ok(self.fs.truncate_file(self.ino, size, mtime)?); }
