@@ -545,9 +545,10 @@ pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Creden
 }
 
 /// Resolve a bare executable name within the authenticated namespace.
-/// Relative/empty PATH entries are deliberately unsupported here: they must
-/// not bypass the inode-anchored cwd resolver or fall back to legacy VFS.
-pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Credentials, scope: Scope)
+/// Relative/empty PATH entries use the inherited directory inode under the
+/// same volume lock. A new namespace starts at its own virtual root.
+pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Credentials, scope: Scope,
+    cwd: Option<(u64, &str)>)
     -> Result<alloc::vec::Vec<u8>, i64> {
     if name.is_empty() || name.contains('/') || name == "." || name == ".." || name.as_bytes().contains(&0) {
         return Err(-abi::EINVAL);
@@ -561,8 +562,21 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
         let mut denied = false;
         for (index, dir) in search.split(':').enumerate() {
             if index >= 64 { return Err(-abi::EINVAL); }
-            if !dir.starts_with('/') { continue; }
-            let candidate = alloc::format!("{}/{}", dir.trim_end_matches('/'), name);
+            let candidate = if dir.starts_with('/') {
+                alloc::format!("{}/{}", dir.trim_end_matches('/'), name)
+            } else {
+                // Do not normalize '..' lexically: scoped lookup must check
+                // each traversed directory and clamp traversal at its root.
+                let base = match cwd {
+                    Some((ino, hint)) => view.directory_path_for_inode(ino, hint).map_err(errno)?,
+                    None => alloc::string::String::from("/"),
+                };
+                if dir.is_empty() {
+                    alloc::format!("{}/{}", base.trim_end_matches('/'), name)
+                } else {
+                    alloc::format!("{}/{}/{}", base.trim_end_matches('/'), dir.trim_end_matches('/'), name)
+                }
+            };
             if candidate.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
             match view.load_executable(&candidate).map_err(errno) {
                 Ok(data) => return Ok(data),
@@ -574,7 +588,7 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
         Err(if denied { -abi::EACCES } else { -abi::ENOENT })
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    { let _ = (search, credentials, scope); Err(-abi::ENOSYS) }
+    { let _ = (search, credentials, scope, cwd); Err(-abi::ENOSYS) }
 }
 
 /// Root selection is allowed only on the primary v12 volume. The caller
