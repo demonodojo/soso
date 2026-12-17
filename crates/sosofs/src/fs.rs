@@ -32,6 +32,8 @@ pub enum FsError {
     DirNotEmpty,
     Corrupt,
     SymlinkLoop,
+    /// A live immutable-image reservation protects the inode or name.
+    ReadOnly,
 }
 
 pub struct Sosofs<D: BlockDevice> {
@@ -73,9 +75,24 @@ pub struct Sosofs<D: BlockDevice> {
     /// using the old frozen bitmap; require a fresh mount.
     pub(crate) write_fenced: bool,
     pub(crate) alloc_hint: u64,
+    // Mount-local immutable image guards. Sorted, deduplicated inode
+    // identities, not path prefixes. Never persisted to the volume.
+    pub(crate) frozen_image_inodes: Vec<u64>,
+    pub(crate) pinned_image_ancestors: Vec<u64>,
 }
 
 impl<D: BlockDevice> Sosofs<D> {
+    pub(crate) fn guard_image_write(&self, ino:u64) -> Result<(),FsError> {
+        if self.frozen_image_inodes.binary_search(&ino).is_ok() {return Err(FsError::ReadOnly);}
+        Ok(())
+    }
+
+    pub(crate) fn guard_image_remove(&self, ino:u64) -> Result<(),FsError> {
+        self.guard_image_write(ino)?;
+        if self.pinned_image_ancestors.binary_search(&ino).is_ok() {return Err(FsError::ReadOnly);}
+        Ok(())
+    }
+
     pub fn mount(dev: D) -> Result<Self, FsError> {
         Self::mount_format(dev, MAGIC)
     }
@@ -140,6 +157,8 @@ impl<D: BlockDevice> Sosofs<D> {
             dirty: false,
             write_fenced: false,
             alloc_hint: 2,
+            frozen_image_inodes: Vec::new(),
+            pinned_image_ancestors: Vec::new(),
             dev,
             sb,
         })
