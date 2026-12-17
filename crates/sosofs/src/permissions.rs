@@ -186,6 +186,66 @@ pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot
     Ok(bb.contains(&a.ino))
 }
 
+/// A copy-up request is made only by a trusted layer resolver, using the
+/// same virtual name on two disjoint mount capabilities. Until merged
+/// component lookup exists, reject symlink parents and dot components
+/// rather than resolving them separately in different layers.
+pub(crate) fn copy_up_entry<D: BlockDevice>(fs: &mut Sosofs<D>, identity: Identity<'_>,
+    lower: NamespaceRoot, upper: NamespaceRoot, path: &str) -> Result<()> {
+    if !lower.read_only || upper.read_only || roots_overlap(fs, lower, upper)? {
+        return Err(AuthorizationError::Denied);
+    }
+    if !path.starts_with('/') || path.len() > 4096 || path == "/" {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let (parent, name) = path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(name)?;
+    fn direct_parent<D: BlockDevice>(view: &mut AuthorizedV12<'_, '_, D>, parent: &str) -> Result<u64> {
+        let mut dir = view.root;
+        if parent.is_empty() { return Ok(dir); }
+        for name in parent.strip_prefix('/').ok_or(AuthorizationError::InvalidPath)?.split('/') {
+            AuthorizedV12::<D>::component(name)?;
+            view.check(dir, Access::SEARCH)?;
+            let next = view.fs.lookup(dir, name)?;
+            view.check_scope(next)?;
+            if view.fs.stat_inode(next)?.file_type != FT_DIR { return Err(FsError::NotADir.into()); }
+            dir = next;
+        }
+        Ok(dir)
+    }
+    let (source, st, perms) = {
+        let mut view = AuthorizedV12::scoped(fs, identity, 0o077, lower)?;
+        let dir = direct_parent(&mut view, parent)?;
+        view.check(dir, Access::SEARCH)?;
+        let ino = view.fs.lookup(dir, name)?;
+        view.check_scope(ino)?;
+        let st = view.fs.stat_inode(ino)?;
+        let mut perms = view.fs.inode_permissions(ino)?;
+        match st.file_type {
+            FT_DIR => view.check(ino, Access::LIST_DIRECTORY)?,
+            FT_FILE => view.check(ino, Access::READ)?,
+            FT_SYMLINK => {},
+            _ => return Err(FsError::Corrupt.into()),
+        }
+        // Never introduce set-ID semantics on a copied inode.
+        perms.mode &= if st.file_type == FT_DIR { 0o1777 } else { 0o777 };
+        (ino, st, perms)
+    };
+    let mut view = AuthorizedV12::scoped(fs, identity, 0o077, upper)?;
+    let dir = direct_parent(&mut view, parent)?;
+    view.check(dir, Access::CHANGE_DIRECTORY)?;
+    if view.fs.inode_permissions(dir)?.mode & 0o2000 != 0 { return Err(AuthorizationError::Denied); }
+    match view.fs.lookup(dir, name) {
+        Ok(_) => return Err(FsError::Exists.into()),
+        Err(FsError::NotFound) => {},
+        Err(e) => return Err(e.into()),
+    }
+    let extra = if st.file_type == FT_DIR { 0 } else { st.size.get() };
+    check_quota_new_entry(view.fs, Some(upper), extra)?;
+    view.fs.copy_up_owned(source, dir, name, perms)?;
+    Ok(())
+}
+
 /// Recount the namespace's live logical data (including inaccessible
 /// files and symlink contents) by inode, without following symlinks.
 /// Hardlinks are charged once; external links do not grant any authority.
