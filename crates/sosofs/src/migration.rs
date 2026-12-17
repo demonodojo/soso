@@ -1469,6 +1469,20 @@ impl<D: BlockDevice> OfflineV12<D> {
         Ok(Self(fs))
     }
     pub fn fs(&mut self) -> &mut Sosofs<D> { &mut self.0 }
+
+    /// Check the entire committed filesystem before and after maintenance.
+    pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
+        verify_integrity(&mut self.0, limit)
+    }
+
+    /// Expand within existing device capacity only. Do not repair a damaged
+    /// filesystem implicitly; the caller must investigate fsck findings.
+    pub fn grow_checked(&mut self, blocks: u64, limit: usize) -> Result<(), FsError> {
+        let report = self.verify_integrity(limit)?;
+        if report.unreferenced_blocks != 0 { return Err(FsError::Corrupt); }
+        self.0.grow_to(blocks)
+    }
+
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
