@@ -136,6 +136,56 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     Ok(())
 }
 
+/// Walk actual directory ancestry to the volume root, independently of
+/// caller DAC and path spelling. A malformed or incompletely scanned tree
+/// is an error, never proof that two roots are disjoint.
+fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
+    budget: &mut usize) -> Result<Vec<u64>> {
+    use crate::layout::{Key, KIND_DIRENT, DirentItem};
+    use zerocopy::FromBytes;
+    let mut chain = Vec::new();
+    loop {
+        if chain.len() >= 256 || chain.contains(&ino)
+            || fs.stat_inode(ino)?.file_type != FT_DIR {
+            return Err(FsError::Corrupt.into());
+        }
+        chain.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+        chain.push(ino);
+        if ino == ROOT_INODE { return Ok(chain); }
+        let mut parent = None;
+        let mut error = None;
+        fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
+            if *budget == 0 { error = Some(FsError::NoSpace); return true; }
+            *budget -= 1;
+            if key.kind != KIND_DIRENT { return false; }
+            let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else {
+                error = Some(FsError::Corrupt);
+                return true;
+            };
+            if entry.child.get() == ino {
+                if parent.replace(key.inode).is_some() {
+                    error = Some(FsError::Corrupt);
+                    return true;
+                }
+            }
+            false
+        })?;
+        if let Some(e) = error { return Err(e.into()); }
+        ino = parent.ok_or(FsError::Corrupt)?;
+    }
+}
+
+/// Equal roots and ancestor/descendant roots conflict, regardless of
+/// their RO flag, quota or spelling. Disjoint sibling trees are allowed.
+pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot,
+    b: NamespaceRoot) -> Result<bool> {
+    let mut budget = 1usize << 20;
+    let aa = directory_ancestors(fs, a.ino, &mut budget)?;
+    if aa.contains(&b.ino) { return Ok(true); }
+    let bb = directory_ancestors(fs, b.ino, &mut budget)?;
+    Ok(bb.contains(&a.ino))
+}
+
 /// Recount the namespace's live logical data (including inaccessible
 /// files and symlink contents) by inode, without following symlinks.
 /// Hardlinks are charged once; external links do not grant any authority.
@@ -411,6 +461,30 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::CHANGE_DIRECTORY)?;
         Ok((ino, name, ancestry))
     }
+    /// Protect live root identities and their ancestors against removal
+    /// or relocation. Check the actual final dirent, not a symlink target.
+    /// The caller must retain its live-root registry lock and the volume
+    /// lock until the subsequent rename/remove transaction has finished.
+    pub fn directory_change_conflicts(&mut self, path: &str, allow_missing: bool,
+        protected: &[NamespaceRoot]) -> Result<bool> {
+        if protected.is_empty() { return Ok(false); }
+        let (parent, name) = self.parent(path)?;
+        let ino = match self.fs.lookup(parent, name) {
+            Ok(ino) => ino,
+            Err(FsError::NotFound) if allow_missing => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        self.check_scope(ino)?;
+        if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Ok(false); }
+        let mut budget = 1usize << 20;
+        for root in protected {
+            if directory_ancestors(self.fs, root.ino, &mut budget)?.contains(&ino) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Open a regular file while holding the same filesystem borrow as
     /// path resolution. The returned handle cannot outlive this view or
     /// be transferred to a different filesystem or identity.
