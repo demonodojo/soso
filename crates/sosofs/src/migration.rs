@@ -898,6 +898,33 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.open_overlay_read(&mut self.0,owner,identity,topology,path,follow_final)
     }
 
+    /// Open a merged directory anchored to its physical identity.
+    /// Only registered namespaces can obtain this descriptor.
+    pub fn open_overlay_directory_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        identity:crate::permissions::Identity<'_>,path:&str,nofollow:bool)
+        ->core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_overlay_directory(&mut self.0,owner,identity,path,nofollow)
+    }
+
+    pub fn overlay_directory_page(&mut self,owner:crate::permissions::DescriptorOwner,fd:u64,
+        identity:crate::permissions::Identity<'_>,skip:usize,max:usize,posix:bool)
+        ->core::result::Result<Vec<(alloc::string::String,u64,u8)>,crate::permissions::AuthorizationError> {
+        self.1.overlay_dir_page(&mut self.0,owner,fd,identity,skip,max,posix)
+    }
+
+    pub fn overlay_directory_relative(&mut self,owner:crate::permissions::DescriptorOwner,fd:u64,
+        identity:crate::permissions::Identity<'_>,tail:&str)
+        ->core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        self.1.overlay_dir_relative(&mut self.0,owner,fd,identity,tail)
+    }
+
+    pub fn overlay_directory_metadata(&mut self,owner:crate::permissions::DescriptorOwner,fd:u64,
+        identity:crate::permissions::Identity<'_>)
+        ->core::result::Result<(u64,crate::layout::InodeItem,crate::layout::InodePermissions),
+            crate::permissions::AuthorizationError> {
+        self.1.overlay_dir_metadata(&mut self.0,owner,fd,identity)
+    }
+
     /// Open a writable regular-file lease in the upper layer. Copy-up,
     /// creation and requested initial truncation are transactional.
     pub fn open_overlay_mutating_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
