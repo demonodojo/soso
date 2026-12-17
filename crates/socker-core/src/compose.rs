@@ -138,6 +138,24 @@ pub struct Servicio {
     pub v12_mounts: Vec<String>,
 }
 
+/// Validate the actual launch manifest against the requested V12 storage
+/// configuration. The caller resolves the image reference on the host.
+pub fn validar_almacenamiento_v12(s:&Servicio,m:&crate::Manifiesto,layer:Option<&str>)->Result<(),String> {
+    m.validar_v12()?;
+    if m.v12_storage()!=s.v12_storage || m.v12_mounts()!=s.v12_mounts.as_slice() {
+        return Err("cuotas o montajes v12 del manifiesto no coinciden con Compose".into());
+    }
+    if s.v12_storage.is_none() && s.v12_mounts.is_empty() {return Ok(());}
+    if s.imagen=="minima" || m.base!=crate::Base::Vacia || m.capas.len()!=1
+        || m.capas.first().map(String::as_str)!=layer
+        || m.disco_mib!=s.disco_mib || m.volumenes!=s.volumenes
+        || m.volumenes.iter().any(|(n,_)|m.volumen_solo_lectura(n)!=s.volumenes_ro.contains(n))
+        || !m.binds().is_empty() || !s.binds.is_empty() || !s.archivos_ro.is_empty() {
+        return Err("configuración de almacenamiento v12 no coincide con Compose".into());
+    }
+    Ok(())
+}
+
 /// Both forms attach by name. Never discard network-specific settings.
 fn redes_servicio(c: &Campo) -> Result<Vec<String>, String> {
     let nombres = if c.es_lista() {
@@ -1398,5 +1416,32 @@ mod v12_compose_mount_tests {
         assert!(parsear(&yaml.replace("/cache|","/../cache|"),"demo",None).is_err());
         assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
         assert!(parsear(&(String::from(yaml)+"    x-soso-disco-mib: 1\n"),"demo",None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v12_launch_tests {
+    use super::*;
+    use crate::{Base,Manifiesto};
+    #[test]
+    fn launch_requires_exact_storage_and_mounts() {
+        let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-storage: '0|32'\n    x-soso-v12-mounts:\n      - '/data|/upper|/lower'\n";
+        let p=parsear(yaml,"demo",None).unwrap();
+        let s=&p.servicios[0];
+        let mut m=Manifiesto::nuevo(&s.contenedor,Base::Vacia);
+        m.capas.push("/image".into());
+        assert!(validar_almacenamiento_v12(s,&m,Some("/image")).is_err());
+        m.set_v12_storage(s.v12_storage).unwrap();
+        m.set_v12_mounts(&s.v12_mounts).unwrap();
+        assert!(validar_almacenamiento_v12(s,&m,Some("/image")).is_ok());
+        assert!(validar_almacenamiento_v12(s,&m,Some("/other")).is_err());
+        m.set_v12_storage(None).unwrap();
+        assert!(validar_almacenamiento_v12(s,&m,Some("/image")).is_err());
+        m.set_v12_storage(s.v12_storage).unwrap();
+        m.set_v12_mounts(&["/data|/other|/lower".into()]).unwrap();
+        assert!(validar_almacenamiento_v12(s,&m,Some("/image")).is_err());
+        m.set_v12_mounts(&s.v12_mounts).unwrap();
+        m.set_v12_mounts(&[]).unwrap();
+        assert!(validar_almacenamiento_v12(s,&m,Some("/image")).is_err());
     }
 }
