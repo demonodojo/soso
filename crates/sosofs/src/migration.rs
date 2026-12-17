@@ -2345,6 +2345,12 @@ mod tests {
         }
         let mut fs = RestrictedV12::open(editor.into_device(), 512).unwrap();
         let (scope, _) = fs.namespace_root_with_quota(user, "/quota", false, 12).unwrap();
+        // Exercise the same bounded traversal with a tiny entry limit.
+        // Four names exist, even though a and alias share one inode.
+        use crate::permissions::check_quota_admission;
+        assert!(check_quota_admission(&mut fs.0,Some(scope),0,1,5).is_ok());
+        assert_eq!(check_quota_admission(&mut fs.0,Some(scope),0,1,4),Err(full));
+        assert_eq!(check_quota_admission(&mut fs.0,Some(scope),0,0,3),Err(full));
         let owner = DescriptorOwner{process:7,epoch:1,namespace:42};
         let child = DescriptorOwner{process:8,epoch:1,namespace:42};
         let fd = fs.open_scoped_descriptor(owner,user,"/a",FileAccess::ReadWrite,Some(scope)).unwrap();
@@ -2361,8 +2367,26 @@ mod tests {
             assert_eq!(view.create("/new",b"x",0,0o600,false),Err(full));
             assert_eq!(view.symlink("/newlink","a",0),Err(full));
             assert_eq!(view.read("/alias").unwrap(),b"abcdefg");
+            assert_eq!(view.create("/a",b"ignored",0,0o600,false),
+                Err(AuthorizationError::Filesystem(FsError::Exists)));
         }
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Zero-byte names are admissible at the byte limit, but each
+        // consumes a slot in the independently bounded traversal.
+        {
+            let mut view=fs.authorized_scoped(user,0o022,Some(scope)).unwrap();
+            view.create("/empty",b"",0,0o600,false).unwrap();
+            view.create("/dir",b"",0,0o700,true).unwrap();
+            view.link_file("/a","/dir/alias").unwrap();
+        }
+        assert_eq!(check_quota_admission(&mut fs.0,Some(scope),0,1,7),Err(full));
+        assert!(check_quota_admission(&mut fs.0,Some(scope),0,1,8).is_ok());
+        {
+            let mut view=fs.authorized_scoped(user,0o022,Some(scope)).unwrap();
+            view.unlink_file("/empty").unwrap();
+            view.unlink_file("/dir/alias").unwrap();
+            view.remove_directory("/dir").unwrap();
+        }
         // Overwriting in place remains legal at the limit. Shrinking
         // through a delegated handle makes capacity visible to all peers.
         fs.descriptor(child,inherited,user).unwrap().write_at(0,b"z",0).unwrap();
@@ -2391,6 +2415,9 @@ mod tests {
         }
         let (tight, _) = fs.namespace_root_with_quota(user,"/renamed-quota",false,2).unwrap();
         let mut view = fs.authorized_scoped(user,0o022,Some(tight)).unwrap();
+        assert_eq!(view.create("/empty",b"",0,0o600,false),Err(full));
+        assert_eq!(view.create("/dir",b"",0,0o700,true),Err(full));
+        assert_eq!(view.link_file("/a","/alias"),Err(full));
         assert_eq!(view.replace("/a",b"abcdefgh",0),Err(full));
         view.replace("/a",b"",0).unwrap();
         view.unlink_file("/new").unwrap();
