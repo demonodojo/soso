@@ -1982,6 +1982,10 @@ impl DescriptorTable {
         }
         Ok(())
     }
+    fn require_plain_namespace(&self,namespace:u64)->Result<()> {
+        if self.overlays.contains_key(&namespace) {return Err(AuthorizationError::Denied);}
+        Ok(())
+    }
     fn valid(owner: DescriptorOwner) -> bool {
         owner.process != 0 && owner.epoch != 0
     }
@@ -2000,6 +2004,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,identity:Identity<'_>,path:&str,mode:FileAccess,
         scope:Option<NamespaceRoot>) -> Result<u64> {
         if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
+        self.require_plain_namespace(owner.namespace)?;
         let mut view=match scope {
             Some(root)=>AuthorizedV12::scoped(fs,identity,0o777,root)?,
             None=>AuthorizedV12::new(fs,identity,0o777),
@@ -2094,6 +2099,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,identity:Identity<'_>,path:&str,requested:u16,umask:u16,mtime:u64,
         scope:Option<NamespaceRoot>)->Result<u64> {
         if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
+        self.require_plain_namespace(owner.namespace)?;
         if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
@@ -2133,6 +2139,7 @@ impl DescriptorTable {
             || (exclusive && !create) {
             return Err(AuthorizationError::Denied);
         }
+        self.require_plain_namespace(owner.namespace)?;
         if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
@@ -2191,6 +2198,7 @@ impl DescriptorTable {
     pub(crate) fn duplicate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
         id: u64, identity: Identity<'_>, mode: FileAccess) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
+        if self.overlays.get(&owner.namespace).is_some_and(|o|o.retired) {return Err(AuthorizationError::Denied);}
         if let Some(scope)=entry.scope {check_scope_inode(fs,scope.ino,entry.ino)?;}
         let required = mode.required();
         if (entry.mode == FileAccess::Directory) != (mode == FileAccess::Directory)
@@ -2210,6 +2218,7 @@ impl DescriptorTable {
         owner: DescriptorOwner, id: u64, identity: Identity<'_>,
         target: DescriptorOwner, target_identity: Identity<'_>) -> Result<u64> {
         let entry = self.entry(owner, id, identity)?;
+        if self.overlays.get(&owner.namespace).is_some_and(|o|o.retired) {return Err(AuthorizationError::Denied);}
         if let Some(scope)=entry.scope {check_scope_inode(fs,scope.ino,entry.ino)?;}
         if !Self::valid(target) || target.namespace != owner.namespace
             || target.epoch == owner.epoch
