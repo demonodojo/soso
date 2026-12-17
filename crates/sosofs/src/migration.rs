@@ -785,11 +785,12 @@ pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>, crate::permissions::Descript
 /// Any intervening write (even disjoint) causes a conservative retry.
 #[derive(Clone,Debug)]
 pub struct PreparedOverlay {
-    topology:crate::permissions::OverlayRoots,
+    table:crate::permissions::OverlayMountTable,
     generation:u64,
 }
 impl PreparedOverlay {
-    pub fn topology(&self)->&crate::permissions::OverlayRoots {&self.topology}
+    pub fn topology(&self)->&crate::permissions::OverlayRoots {self.table.root()}
+    pub fn mounts(&self)->&crate::permissions::OverlayMountTable {&self.table}
 }
 
 impl<D: BlockDevice> RestrictedV12<D> {
@@ -855,7 +856,18 @@ impl<D: BlockDevice> RestrictedV12<D> {
         ->core::result::Result<PreparedOverlay,crate::permissions::AuthorizationError> {
         if self.0.dirty || self.0.write_fenced {return Err(FsError::Io.into());}
         let topology=self.prepare_overlay_roots(setup,upper,lowers,quota)?;
-        Ok(PreparedOverlay{topology,generation:self.0.generation()})
+        self.prepare_mounted_spawn(setup,crate::permissions::OverlayMountTable::new(topology))
+    }
+    /// Validate every candidate before taking the shared generation snapshot.
+    pub fn prepare_mounted_spawn(&mut self,setup:crate::permissions::Identity<'_>,
+        table:crate::permissions::OverlayMountTable)
+        ->core::result::Result<PreparedOverlay,crate::permissions::AuthorizationError> {
+        if self.0.dirty || self.0.write_fenced {return Err(FsError::Io.into());}
+        let live=self.1.overlay_reservations()?;
+        if !table.revalidate(&mut self.0,setup,&live)? {
+            return Err(crate::permissions::AuthorizationError::Denied);
+        }
+        Ok(PreparedOverlay{table,generation:self.0.generation()})
     }
     pub fn overlay_spawn_current(&self,candidate:&PreparedOverlay)
         ->core::result::Result<bool,crate::permissions::AuthorizationError> {
@@ -866,13 +878,18 @@ impl<D: BlockDevice> RestrictedV12<D> {
         identity:crate::permissions::Identity<'_>,path:&str)
         ->core::result::Result<Vec<u8>,crate::permissions::AuthorizationError> {
         if !self.overlay_spawn_current(candidate)? {return Err(crate::permissions::AuthorizationError::Denied);}
-        self.overlay_load_executable(identity,candidate.topology(),path)
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,&candidate.table,path,true,false)?;
+        let (topology,local)=candidate.table.route(&canonical)?;
+        crate::permissions::overlay_load_executable(&mut self.0,identity,topology,local)
     }
     pub fn prepared_overlay_directory(&mut self,candidate:&PreparedOverlay,
         identity:crate::permissions::Identity<'_>,path:&str)
         ->core::result::Result<(u64,alloc::string::String),crate::permissions::AuthorizationError> {
         if !self.overlay_spawn_current(candidate)? {return Err(crate::permissions::AuthorizationError::Denied);}
-        self.overlay_directory_identity(identity,candidate.topology(),path)
+        let canonical=crate::permissions::mount_canonical(&mut self.0,identity,&candidate.table,path,true,false)?;
+        let (topology,local)=candidate.table.route(&canonical)?;
+        let (ino,_)=crate::permissions::overlay_directory_identity(&mut self.0,identity,topology,local)?;
+        Ok((ino,canonical))
     }
     /// A false result means the caller must discard its entire prepared
     /// task, including loaded executable/DSOs, and retry from scratch.
@@ -880,7 +897,7 @@ impl<D: BlockDevice> RestrictedV12<D> {
         candidate:PreparedOverlay,external:&[crate::permissions::RootReservation])
         ->core::result::Result<bool,crate::permissions::AuthorizationError> {
         if !self.overlay_spawn_current(&candidate)? {return Ok(false);}
-        self.admit_overlay_namespace(namespace,setup,candidate.topology,external)?;
+        self.admit_overlay_mounts(namespace,setup,candidate.table,external)?;
         Ok(true)
     }
 
@@ -4227,6 +4244,45 @@ mod tests {
         assert!(fs.authorized(id,0o022).replace("/base/bin/tool",b"bad",0).is_err());
         fs.retire_overlay_namespace(11).unwrap();
         fs.authorized(id,0o022).replace("/base/bin/tool",b"released",0).unwrap();
+    }
+
+    #[test]
+    fn v12_prepared_multimount_spawn_revalidates_all_layers() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/bin","/tools","/tools/work","/upper","/toolupper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/tools/tool",b"old",0,0o700,false).unwrap();
+            v.symlink("/base/tool","/bin/tool",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let tools=fs.prepare_overlay_roots(id,"/toolupper",&["/tools"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.add("/bin",tools).unwrap();
+        let stale=fs.prepare_mounted_spawn(id,table.clone()).unwrap();
+        assert_eq!(fs.prepared_overlay_executable(&stale,id,"/tool").unwrap(),b"old");
+        assert_eq!(fs.prepared_overlay_directory(&stale,id,"/bin/work").unwrap().1,"/bin/work");
+        fs.authorized(id,0o022).replace("/tools/tool",b"new",0).unwrap();
+        assert!(!fs.publish_overlay_spawn(11,id,stale,&[]).unwrap());
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        let current=fs.prepare_mounted_spawn(id,table).unwrap();
+        assert_eq!(fs.prepared_overlay_executable(&current,id,"/tool").unwrap(),b"new");
+        assert!(fs.publish_overlay_spawn(11,id,current,&[]).unwrap());
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let fd=fs.open_mounted_read_descriptor(owner,id,"/bin/tool",true).unwrap();
+        fs.retire_overlay_namespace(11).unwrap();
+        assert!(fs.authorized(id,0o022).replace("/tools/tool",b"bad",0).is_err());
+        fs.close_descriptor(owner,fd,id).unwrap();
+        fs.authorized(id,0o022).replace("/tools/tool",b"released",0).unwrap();
     }
 
     #[test]

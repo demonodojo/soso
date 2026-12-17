@@ -138,6 +138,7 @@ impl OverlayMountTable {
     pub fn new(root:OverlayRoots)->Self {
         Self{mounts:alloc::vec![(String::from("/"),root)]}
     }
+    pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
     fn valid_path(path:&str)->bool {
         path=="/" || path.starts_with('/') && path.len()<=4096 &&
             path[1..].split('/').all(|c|!c.is_empty() && c!="." && c!=".." &&

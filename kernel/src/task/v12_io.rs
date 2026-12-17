@@ -792,6 +792,23 @@ pub(crate) fn prepare_overlay_spawn(upper:&str,lowers:&[&str],credentials:Creden
     {let _=(upper,lowers,quota);Err(-abi::ENOSYS)}
 }
 
+/// Trusted mount configuration for a new process. No userspace ABI or
+/// production activation is implied by preparing this candidate.
+pub(crate) fn prepare_mounted_spawn(table:sosofs::permissions::OverlayMountTable,credentials:Credentials)
+    ->Result<sosofs::migration::PreparedOverlay,i64> {
+    if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        fs.prepare_mounted_spawn(credentials.filesystem_identity(),table).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=table;Err(-abi::ENOSYS)}
+}
+
 pub(crate) fn prepared_overlay_executable(candidate:&sosofs::migration::PreparedOverlay,
     credentials:Credentials,path:&str)->Result<alloc::vec::Vec<u8>,i64> {
     #[cfg(feature="drv-virtio-blk")]
