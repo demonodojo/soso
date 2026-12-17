@@ -435,6 +435,20 @@ fn cmd_aplicar(args: &[String]) -> u8 {
         println!("soso-update: {e}");
         return 1;
     }
+    // Reject incompatible releases before touching the status file, staging
+    // downloads or creating a rollback point. Recheck under the transaction
+    // lock at arming as well; --forzar never bypasses the persistent floor.
+    let running = read_release().map(|r| r.version).unwrap_or_default();
+    let preflight = leer_bootrec_para_mutacion().and_then(|rec| {
+        if rec.as_ref().is_some_and(|r| !r.permite_version(&man.version_raw) || !r.permite_version(&running)) {
+            Err("actualización incompatible con el suelo de versión")
+        } else { Ok(()) }
+    });
+    if let Err(e) = preflight {
+        println!("soso-update: {e}");
+        soltar_exclusion();
+        return 1;
+    }
     write_file(
         "/etc/actualiza.estado",
         &format!("APLICANDO {}\n", man.version_raw),
