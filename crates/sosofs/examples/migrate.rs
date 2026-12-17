@@ -302,6 +302,29 @@ fn open_maintenance_image(path: &Path, partition: Option<usize>) -> Result<Image
     Ok(image)
 }
 
+/// Initialize a new, empty root partition in an offline regular GPT image.
+/// This is candidate-image preparation, not a physical disk installer.
+#[cfg(unix)]
+fn create_v12_root(src: &Path, path: &Path, partition: usize) -> Result<()> {
+    let mut image=open_maintenance_image(path,Some(partition))?;
+    // The operator selected a new partition, not an existing installation.
+    // Refuse even a volume with wiped headers if it still contains data.
+    let mut block=[0;BLOCK_SIZE];
+    for b in 0..image.blocks {
+        image.read_block(b,&mut block).map_err(|e|format!("blank partition check: {e:?}"))?;
+        if block.iter().any(|&v|v!=0) {
+            return Err("selected partition is not empty; refusing to overwrite".into());
+        }
+    }
+    let stats=sosofs::builder::build_v12_image_with_layers(src,&[],&mut image,
+        &sosofs::policy::ProductionPolicy::default())
+        .map_err(|e|format!("fresh root build stopped: {e:?}; discard the candidate image"))?;
+    let report=sosofs::migration::check_v12(image,LIMIT).map_err(fs_error)?;
+    if report.unreferenced_blocks!=0 {return Err("fresh root verification found leaked blocks".into());}
+    println!("fresh v12 root: {stats:?}; verified {report:?}; experimental, not boot-certified");
+    Ok(())
+}
+
 /// Grow within already available capacity. Never change GPT or file length.
 #[cfg(unix)]
 fn grow_v12(path: &Path, blocks: u64, partition: Option<usize>) -> Result<()> {
@@ -392,6 +415,9 @@ fn run(args: &[String]) -> Result<()> {
         [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
             in_place_selected(Path::new(target), Path::new(backup), None, partition),
         #[cfg(unix)]
+        [cmd, src, target, offline] if cmd == "--create-v12-root" && offline == "--offline" && partition.is_some() =>
+            create_v12_root(Path::new(src),Path::new(target),partition.unwrap()),
+        #[cfg(unix)]
         [cmd, src, blocks, offline] if cmd == "--grow-v12" && offline == "--offline" => {
             let blocks=blocks.parse::<u64>().map_err(|_|"invalid target block count")?;
             grow_v12(Path::new(src),blocks,partition)
@@ -421,7 +447,7 @@ fn run(args: &[String]) -> Result<()> {
                 &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --reclaim-v12 SRC --offline | --grow-v12 IMAGE BLOCKS --offline | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify/grow/reclaim; backup is a standalone partition image; v12 output is NOT production-certified".into()),
+        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --partition N --create-v12-root ROOTFS IMAGE --offline | --reclaim-v12 SRC --offline | --grow-v12 IMAGE BLOCKS --offline | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify/grow/reclaim/create-v12-root; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {
