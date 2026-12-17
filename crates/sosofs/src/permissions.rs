@@ -379,9 +379,22 @@ pub(crate) fn copy_up_visible<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'
     let (winner, _) = overlay_entry(fs,id,upper,lowers,path)?;
     if winner == upper {return Ok(());}
     if path == "/" {return Err(AuthorizationError::InvalidPath);}
+    let (parent,entries,extra,_) = plan_upper_path(fs,id,upper,lowers,path)?;
+    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
+    fs.copy_up_chain_owned(parent,&entries)?;
+    Ok(())
+}
+
+/// Resolve a canonical overlay path and prepare an unpublished upper
+/// chain. The final inode can be a file; callers preparing a parent
+/// directory must first require a directory at that virtual path.
+fn plan_upper_path<'p,D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&'p str)
+    -> Result<(u64,Vec<(u64,&'p str,InodePermissions)>,u64,InodePermissions)> {
     let mut entries = Vec::new();
     let mut parent = upper.ino;
     let mut parent_perms = fs.inode_permissions(parent)?;
+    if path=="/" {return Ok((parent,entries,0,parent_perms));}
     let mut prefix = String::new();
     let mut parts = path[1..].split('/').peekable();
     let mut extra = 0u64;
@@ -418,8 +431,44 @@ pub(crate) fn copy_up_visible<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'
         entries.push((ino,name,perms));
         parent_perms = perms;
     }
-    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
-    fs.copy_up_chain_owned(parent,&entries)?;
+    Ok((parent,entries,extra,parent_perms))
+}
+
+/// Remove a visible file or literal symlink without modifying any lower
+/// layer. All permissions and metadata are checked before one CoW
+/// publication of missing parents, removal and persistent whiteout.
+/// Directories require distinct merged-emptiness/opaque semantics.
+pub(crate) fn overlay_unlink<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, mtime:u64) -> Result<()> {
+    if path=="/" {return Err(AuthorizationError::InvalidPath);}
+    let rows=overlay_resolve(fs,id,upper,lowers,path)?;
+    let (scope,victim,kind)=rows[0];
+    if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    let (prefix,name)=path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(name)?;
+    let prefix=if prefix.is_empty(){"/"}else{prefix};
+    let parent_rows=overlay_resolve(fs,id,upper,lowers,prefix)?;
+    let (_,visible_parent,parent_kind)=parent_rows[0];
+    if parent_kind!=FT_DIR {return Err(FsError::NotADir.into());}
+    let victim_perms=fs.inode_permissions(victim)?;
+    if !permits_remove(id,fs.inode_permissions(visible_parent)?,victim_perms) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (anchor,parents,extra,perms)=plan_upper_path(fs,id,upper,lowers,prefix)?;
+    if extra!=0 || !permits_remove(id,perms,victim_perms) || perms.mode & 0o2000 != 0 {
+        return Err(AuthorizationError::Denied);
+    }
+    let markers=if parents.is_empty(){whiteout_directory(fs,upper,anchor,true)?}else{None};
+    let already=whiteout_present(fs,upper,markers,name)?;
+    let remove_upper=scope==upper;
+    let new_entries=parents.len()+usize::from(markers.is_none())+usize::from(!already);
+    let net_entries=new_entries.saturating_sub(usize::from(remove_upper));
+    // Metadata costs entries but no logical data. Allow cleanup even if
+    // the configured byte quota was lowered below current use.
+    if upper.quota_bytes!=0 && net_entries!=0 {
+        check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,net_entries,MAX_QUOTA_ENTRIES)?;
+    }
+    fs.whiteout_owned(anchor,&parents,name,remove_upper,mtime)?;
     Ok(())
 }
 
