@@ -3093,6 +3093,69 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_read_leases_and_exec_snapshots_bind_winner_and_owner() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/bin","/a","/a/bin","/b"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/bin/tool",b"lower",0,0o600,false).unwrap();
+            v.chmod("/base/bin/tool",0o700).unwrap();
+            v.create("/a/bin/tool",b"upper",0,0o600,false).unwrap();
+            v.chmod("/a/bin/tool",0o700).unwrap();
+            v.create("/base/bin/hidden",b"lower-hidden",0,0o600,false).unwrap();
+            v.chmod("/base/bin/hidden",0o700).unwrap();
+            v.create("/a/bin/hidden",b"denied",0,0o000,false).unwrap();
+            v.symlink("/base/tool","/bin/tool",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let a=fs.prepare_overlay_roots(id,"/a",&["/base"],0).unwrap();
+        let b=fs.prepare_overlay_roots(id,"/b",&["/base"],0).unwrap();
+        let oa=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let ob=DescriptorOwner{process:2,epoch:1,namespace:22};
+        let child=DescriptorOwner{process:3,epoch:2,namespace:22};
+        assert_eq!(fs.overlay_load_executable(id,&a,"/tool").unwrap(),b"upper");
+        assert_eq!(fs.overlay_load_executable(id,&b,"/tool").unwrap(),b"lower");
+        assert_eq!(fs.overlay_load_executable(id,&a,"/bin/hidden"),Err(AuthorizationError::Denied));
+        assert_eq!(fs.open_overlay_read_descriptor(oa,id,&a,"/tool",false),
+            Err(AuthorizationError::Filesystem(FsError::SymlinkLoop)));
+        assert!(fs.open_overlay_read_descriptor(DescriptorOwner{namespace:0,..oa},id,&a,"/tool",true).is_err());
+        let fa=fs.open_overlay_read_descriptor(oa,id,&a,"/tool",true).unwrap();
+        let fb=fs.open_overlay_read_descriptor(ob,id,&b,"/tool",true).unwrap();
+        let mut buf=[0u8;16];
+        assert_eq!(fs.descriptor(oa,fa,id).unwrap().read_at(0,&mut buf).unwrap(),5);
+        assert_eq!(&buf[..5],b"upper");
+        assert_eq!(fs.descriptor(ob,fb,id).unwrap().read_at(0,&mut buf).unwrap(),5);
+        assert_eq!(&buf[..5],b"lower");
+        assert!(fs.descriptor(oa,fb,id).is_err());
+        assert!(fs.duplicate_descriptor(ob,fb,id,FileAccess::Write).is_err());
+        assert!(fs.delegate_descriptor(ob,fb,id,DescriptorOwner{epoch:2,..oa},id).is_err());
+        let inherited=fs.delegate_descriptor(ob,fb,id,child,id).unwrap();
+        fs.copy_up_visible(id,b.upper(),b.lowers(),"/bin/tool").unwrap();
+        fs.authorized_scoped(id,0o022,Some(b.upper())).unwrap().replace("/bin/tool",b"new",0).unwrap();
+        // An existing lower read lease remains attached to its original
+        // inode; a new lookup sees the copy-up. It cannot acquire write.
+        assert_eq!(fs.descriptor(child,inherited,id).unwrap().read_at(0,&mut buf).unwrap(),5);
+        assert_eq!(&buf[..5],b"lower");
+        let new=fs.open_overlay_read_descriptor(ob,id,&b,"/tool",true).unwrap();
+        assert_eq!(fs.descriptor(ob,new,id).unwrap().read_at(0,&mut buf).unwrap(),3);
+        assert_eq!(&buf[..3],b"new");
+        fs.revoke_descriptors(child);
+        assert!(fs.descriptor(child,inherited,id).is_err());
+        fs.close_descriptor(oa,fa,id).unwrap();
+        fs.close_descriptor(ob,fb,id).unwrap();
+        fs.close_descriptor(ob,new,id).unwrap();
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_overlay_reservations_share_only_identical_read_only_lower_roots() {
         use crate::permissions::{Identity,RootReservation,AuthorizationError};
         let mut src=image_with_blocks(512);
