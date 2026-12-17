@@ -2332,6 +2332,59 @@ mod tests {
     }
 
     #[test]
+    fn v12_root_overlap_and_topology_guards_use_inodes_not_spelling() {
+        use crate::permissions::Identity;
+        let mut src = image_with_blocks(512);
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 512, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 512).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id = Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            for path in ["/outer","/outer/root","/outer/root/child","/other"] {
+                view.create(path,b"",0,0o755,true).unwrap();
+            }
+            view.create("/outer/root/file",b"x",0,0o600,false).unwrap();
+            view.symlink("/alias","/outer/root",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (outer,_)=fs.namespace_root(id,"/outer",false).unwrap();
+        let (root,_)=fs.namespace_root_with_quota(id,"/outer/root",false,100).unwrap();
+        let (alias,canonical)=fs.namespace_root(id,"/alias",true).unwrap();
+        let (child,_)=fs.namespace_root(id,"/outer/root/child",false).unwrap();
+        let (other,_)=fs.namespace_root(id,"/other",false).unwrap();
+        assert_eq!(canonical,"/outer/root");
+        for (a,b) in [(root,alias),(outer,root),(root,outer),(root,child),(child,root)] {
+            assert!(fs.roots_overlap(a,b).unwrap());
+        }
+        assert!(!fs.roots_overlap(root,other).unwrap());
+        assert!(!fs.roots_overlap(other,child).unwrap());
+        {
+            let mut view=fs.authorized(id,0o022);
+            assert!(view.directory_change_conflicts("/outer",false,&[root]).unwrap());
+            assert!(view.directory_change_conflicts("/outer/root",false,&[root]).unwrap());
+            assert!(!view.directory_change_conflicts("/outer/root/child",false,&[root]).unwrap());
+            assert!(!view.directory_change_conflicts("/alias",false,&[root]).unwrap());
+            assert!(!view.directory_change_conflicts("/outer/root/file",false,&[root]).unwrap());
+            assert!(!view.directory_change_conflicts("/other",false,&[root]).unwrap());
+            assert!(!view.directory_change_conflicts("/missing",true,&[root]).unwrap());
+            assert!(view.directory_change_conflicts("/missing",false,&[root]).is_err());
+            // With no live reservations (offline host operation), rename
+            // the tree and ensure the old root capability still conflicts.
+            view.rename_directory("/outer","/renamed",0).unwrap();
+        }
+        let (renamed,_)=fs.namespace_root(id,"/renamed/root",false).unwrap();
+        assert!(fs.roots_overlap(root,renamed).unwrap());
+        assert!(fs.roots_overlap(root,child).unwrap());
+        assert!(!fs.roots_overlap(root,other).unwrap());
+        let mut view=fs.authorized(id,0o022);
+        assert!(view.directory_change_conflicts("/renamed",false,&[root]).unwrap());
+        assert!(view.directory_change_conflicts("/renamed/root",false,&[root]).unwrap());
+        assert!(view.directory_change_conflicts("/outer",false,&[root]).is_err());
+    }
+
+    #[test]
     fn v12_namespace_quota_accounts_live_inodes_and_delegated_growth() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
         let full = AuthorizationError::Filesystem(FsError::NoSpace);
