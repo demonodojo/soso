@@ -453,6 +453,34 @@ pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_
     Ok(canonical)
 }
 
+/// Resolve and authorize the visible regular inode without re-resolving
+/// its name in an individual physical layer. The caller must retain the
+/// volume borrow. Only the descriptor registry/ELF snapshot use this.
+fn overlay_file_target<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,follow_final:bool,access:Access)
+    -> Result<(NamespaceRoot,u64)> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,follow_final,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,kind)=rows[0];
+    if kind==FT_SYMLINK {return Err(FsError::SymlinkLoop.into());}
+    if kind!=FT_FILE {return Err(FsError::NotAFile.into());}
+    check_scope_inode(fs,scope.ino,ino)?;
+    if !permits(id,fs.inode_permissions(ino)?,access) {return Err(AuthorizationError::Denied);}
+    Ok((scope,ino))
+}
+
+pub(crate) fn overlay_load_executable<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str)->Result<Vec<u8>> {
+    let (_,ino)=overlay_file_target(fs,id,topology,path,true,Access::READ.union(Access::EXECUTE))?;
+    let size=usize::try_from(fs.stat_inode(ino)?.size.get()).map_err(|_|AuthorizationError::InvalidPath)?;
+    if size==0 || size>16*1024*1024 {return Err(AuthorizationError::InvalidPath);}
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
+    bytes.resize(size,0);
+    fs.read_file_range(ino,0,size,&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Return the winning scope and inode type, not a raw inode authority.
 /// Final symlinks are returned as links, never followed by this resolver.
 pub(crate) fn overlay_entry<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
@@ -1823,6 +1851,19 @@ impl DescriptorTable {
         view.check(ino, mode.required())?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
     }
+    /// Open a regular file in the merged view as an inode-bound read
+    /// lease. No lower write mode, no directory lease, no legacy fallback.
+    /// The kernel must bind the trusted topology to owner.namespace and
+    /// pin the roots until all leases have gone away.
+    pub(crate) fn open_overlay_read<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,identity:Identity<'_>,topology:&OverlayRoots,path:&str,
+        follow_final:bool)->Result<u64> {
+        if !Self::valid(owner) || owner.namespace==0 {return Err(AuthorizationError::Denied);}
+        let (scope,ino)=overlay_file_target(fs,identity,topology,path,follow_final,Access::READ)?;
+        self.insert(DescriptorEntry{owner,uid:identity.uid,gid:identity.gid,ino,
+            mode:FileAccess::Read,scope:Some(scope)})
+    }
+
     /// Create a new regular file and an append-only write descriptor under
     /// the same exclusive borrow. Reserve registry admission before disk
     /// mutation; an existing name (including a dangling symlink) is never
