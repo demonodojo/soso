@@ -3,6 +3,7 @@
 use crate::layout::*;
 use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
+use alloc::vec::Vec;
 
 /// Bound for volumes opened by the kernel: inode walk at mount time.
 pub const KERNEL_LIMIT: usize = 16_384;
@@ -2710,7 +2711,8 @@ mod tests {
                 v.create(p,data,0,0o600,false).unwrap();
             }
             v.link_file("/upper/tree/sub/b","/upper/alias").unwrap();
-            v.link_file("/lower/linked/file","/lower/linked/alias").unwrap();
+            // The second name lives outside /linked: moving it would split the group.
+            v.link_file("/lower/linked/file","/lower/linked-alias").unwrap();
             v.symlink("/lower/tree/link","sub/a",0).unwrap();
             v.symlink("/upper/into-tree","/tree/sub",0).unwrap();
         }
@@ -3990,12 +3992,12 @@ mod tests {
                 view.create(path,b"",0,0o755,true).unwrap();
             }
             view.create("/outer/root/file",b"x",0,0o600,false).unwrap();
-            view.symlink("/alias","/outer/root",0).unwrap();
+            view.symlink("/root-link","/outer/root",0).unwrap();
         }
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
         let (outer,_)=fs.namespace_root(id,"/outer",false).unwrap();
         let (root,_)=fs.namespace_root_with_quota(id,"/outer/root",false,100).unwrap();
-        let (alias,canonical)=fs.namespace_root(id,"/alias",true).unwrap();
+        let (alias,canonical)=fs.namespace_root(id,"/root-link",true).unwrap();
         let (child,_)=fs.namespace_root(id,"/outer/root/child",false).unwrap();
         let (other,_)=fs.namespace_root(id,"/other",false).unwrap();
         assert_eq!(canonical,"/outer/root");
@@ -4009,7 +4011,7 @@ mod tests {
             assert!(view.directory_change_conflicts("/outer",false,&[root]).unwrap());
             assert!(view.directory_change_conflicts("/outer/root",false,&[root]).unwrap());
             assert!(!view.directory_change_conflicts("/outer/root/child",false,&[root]).unwrap());
-            assert!(!view.directory_change_conflicts("/alias",false,&[root]).unwrap());
+            assert!(!view.directory_change_conflicts("/root-link",false,&[root]).unwrap());
             assert!(!view.directory_change_conflicts("/outer/root/file",false,&[root]).unwrap());
             assert!(!view.directory_change_conflicts("/other",false,&[root]).unwrap());
             assert!(!view.directory_change_conflicts("/missing",true,&[root]).unwrap());
@@ -4056,7 +4058,8 @@ mod tests {
         assert_eq!(check_quota_admission(&mut fs.0,Some(scope),0,1,4),Err(full));
         assert_eq!(check_quota_admission(&mut fs.0,Some(scope),0,0,3),Err(full));
         let owner = DescriptorOwner{process:7,epoch:1,namespace:42};
-        let child = DescriptorOwner{process:8,epoch:1,namespace:42};
+        // Delegation targets a new address space: a distinct epoch.
+        let child = DescriptorOwner{process:8,epoch:2,namespace:42};
         let fd = fs.open_scoped_descriptor(owner,user,"/a",FileAccess::ReadWrite,Some(scope)).unwrap();
         let inherited = fs.delegate_descriptor(owner,fd,user,child,user).unwrap();
         // 4 regular bytes (not 8 for the hardlink), 3 hidden bytes,
