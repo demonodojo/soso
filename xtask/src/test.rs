@@ -8196,6 +8196,10 @@ pub fn run_sosofs_v12_namespace() {
         view.link_file("/outside","/jail/shared").unwrap();
         view.symlink("/jail/absolute","/inside",0).unwrap();
         view.symlink("/jail/escape","../outside",0).unwrap();
+        view.symlink("/jail-bin-alias","/jail/bin",0).unwrap();
+        view.create("/other",b"",0,0o755,true).unwrap();
+        view.create("/other/socker-prueba",&executable,0,0o755,false).unwrap();
+        view.chmod("/other/socker-prueba",0o755).unwrap();
     }
     drop(fs);
     let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
@@ -8219,7 +8223,7 @@ pub fn run_sosofs_v12_namespace() {
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
-        for marker in ["V12_NAMESPACE_QUOTA_OK","V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        for marker in ["V12_NAMESPACE_OVERLAP_OK","V12_NAMESPACE_QUOTA_OK","V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
         let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         assert_eq!(report.unreferenced_blocks,0);
         assert_eq!(report.inodes,initial.inodes+4);
@@ -8234,6 +8238,10 @@ pub fn run_sosofs_v12_namespace() {
         assert!(view.path_metadata("/jail/linux-denied",false).is_err());
         assert_eq!(view.read("/jail/inside").unwrap(), b"inside");
         assert!(view.path_metadata("/jail/quota-file",false).is_err());
+        assert!(view.path_metadata("/jail/release",false).is_err());
+        assert!(view.path_metadata("/jail/bin/release",false).is_err());
+        assert!(view.path_metadata("/jail-renamed",false).is_err());
+        assert_eq!(view.readlink("/jail-bin-alias").unwrap(),"/jail/bin");
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
 }
