@@ -20,6 +20,17 @@ void _start(void) {
     for (unsigned i=0;i<6;i++) if (buf[i]!="inside"[i]) finish(3);
     I dir=openat(-100,"/",0x10000,0);
     if (dir<0 || sc(81,dir,0,0)!=0 || openat(dir,"../outside",0,0)>=0) finish(4);
+    if (sc(72,dir,3,0)!=0x10000 || sc(72,dir,0,-1)!=-22) finish(26);
+    I source=openat(dir,"inside",0x80000,0);
+    if (source<0 || sc(72,source,1,0)!=1 || sc(72,source,3,0)!=0) finish(27);
+    I copy=sc(72,source,0,20);
+    I marked=sc(72,source,1030,20);
+    if (copy!=20 || marked!=21 || sc(72,copy,1,0)!=0 || sc(72,marked,1,0)!=1
+        || sc(0,source,(I)buf,1)!=1 || buf[0]!='i'
+        || sc(0,copy,(I)buf,1)!=1 || buf[0]!='n'
+        || sc5(17,marked,(I)buf,1,-1,0)!=-22
+        || sc(0,marked,(I)buf,1)!=1 || buf[0]!='s'
+        || sc(3,source,0,0)!=0 || sc(3,copy,0,0)!=0 || sc(3,marked,0,0)!=0) finish(28);
 #ifdef READ_ONLY
     if (openat(dir,"inside",2,0)!=-30 || openat(dir,"linux-denied",0x4c1,0600)!=-30
         || openat(dir,"inside",0x201,0)!=-30
@@ -50,7 +61,7 @@ void _start(void) {
         || sc(8,fd,0,0)!=0 || sc(0,fd,(I)buf,6)!=1 || buf[0]!='z'
         || sc(3,fd,0,0)!=0) finish(21);
     fd=openat(dir,"linux-open",0x402,0);
-    if (fd<0 || sc(8,fd,0,0)!=0 || sc(1,fd,(I)"!",1)!=1
+    if (fd<0 || sc(72,fd,3,0)!=0x402 || sc(8,fd,0,0)!=0 || sc(1,fd,(I)"!",1)!=1
         || sc(8,fd,0,1)!=2 || sc(8,fd,0,0)!=0
         || sc(0,fd,(I)buf,6)!=2 || buf[0]!='z' || buf[1]!='!'
         || sc5(18,fd,(I)"X",1,0,0)!=1
