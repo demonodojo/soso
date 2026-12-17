@@ -1986,7 +1986,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if mode == FileAccess::Directory || self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, mode.required())?;
         let scope=self.scope();
-        Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode, scope })
+        Ok(AuthorizedFile { fs: &mut *self.fs, ino, identity: self.identity, mode, scope, transaction_limit:None })
     }
 
     /// Reject a final symlink before open, without requiring read access
@@ -2390,6 +2390,7 @@ pub struct AuthorizedFile<'a, 'id, D: BlockDevice> {
     identity: Identity<'id>,
     mode: FileAccess,
     scope: Option<NamespaceRoot>,
+    transaction_limit: Option<u64>,
 }
 impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     fn check(&mut self, access: Access) -> Result<()> {
@@ -2504,7 +2505,8 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         self.fs.guard_image_write(self.ino)?;
         if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
         check_quota_growth(self.fs, self.scope, data.len() as u64)?;
-        Ok(self.fs.append_file(self.ino, data, mtime)?)
+        let ino=self.ino;
+        with_transaction_limit(self.fs,self.transaction_limit,|fs|Ok(fs.append_file(ino,data,mtime)?))
     }
 
     /// Bounded positioned write through a read-write handle. Rewrites
@@ -2519,7 +2521,8 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         let end = offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
         if data.len() > 4096 || offset > size { return Err(AuthorizationError::InvalidPath); }
         check_quota_growth(self.fs, self.scope, end.saturating_sub(size) as u64)?;
-        Ok(self.fs.write_v12_at(self.ino, offset, data, mtime)?)
+        let ino=self.ino;
+        with_transaction_limit(self.fs,self.transaction_limit,|fs|Ok(fs.write_v12_at(ino,offset,data,mtime)?))
     }
 
     pub fn truncate(&mut self, size: u64, mtime: u64) -> Result<()> {
@@ -2527,7 +2530,8 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         self.fs.guard_image_write(self.ino)?;
         let old = self.fs.stat_inode(self.ino)?.size.get();
         if size == old { return Ok(()); }
-        if size < old { return Ok(self.fs.truncate_file(self.ino, size, mtime)?); }
+        let ino=self.ino;
+        if size < old { return with_transaction_limit(self.fs,self.transaction_limit,|fs|Ok(fs.truncate_file(ino,size,mtime)?)); }
         // Dense zero extension, never merely change the logical size:
         // the v12 reader does not support sparse extents. Bound each
         // transaction independently of the size of the existing file.
@@ -2540,7 +2544,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         let mut zeros = Vec::new();
         zeros.try_reserve_exact(growth as usize).map_err(|_| FsError::NoSpace)?;
         zeros.resize(growth as usize, 0);
-        Ok(self.fs.append_file(self.ino, &zeros, mtime)?)
+        with_transaction_limit(self.fs,self.transaction_limit,|fs|Ok(fs.append_file(ino,&zeros,mtime)?))
     }
 
     /// A bounded copy for an executable page, not an actual VM mapping.
@@ -3055,7 +3059,7 @@ impl DescriptorTable {
             if view.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(FsError::NotAFile.into()); }
             view.check(ino, mode.required())?;
             if truncate {
-                let mut file = AuthorizedFile { fs: &mut *view.fs, ino, identity, mode, scope };
+                let mut file = AuthorizedFile { fs: &mut *view.fs, ino, identity, mode, scope, transaction_limit:None };
                 file.truncate(0, mtime)?;
             }
             ino
@@ -3088,7 +3092,9 @@ impl DescriptorTable {
         if self.overlay_dirs.contains_key(&id) {return Err(AuthorizationError::Denied);}
         // An unlinked inode fails closed: this prototype does not retain
         // deleted inode contents. Never substitute a newly created path.
-        Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode, scope:entry.scope })
+        // Retired namespaces retain their budget until the last lease closes.
+        let transaction_limit=self.overlays.get(&owner.namespace).and_then(|o|o.table.transaction_limit());
+        Ok(AuthorizedFile { fs, ino: entry.ino, identity, mode: entry.mode, scope:entry.scope, transaction_limit })
     }
     pub(crate) fn duplicate<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
         id: u64, identity: Identity<'_>, mode: FileAccess) -> Result<u64> {
