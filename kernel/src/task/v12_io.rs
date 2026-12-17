@@ -758,6 +758,56 @@ pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, canonical: &str
     { let _ = (scope, canonical, credentials, quota_bytes, roots); Err(-abi::ENOSYS) }
 }
 
+/// Prepare overlay admission without exposing a live namespace. The
+/// spawn path must complete all ELF/cwd/FD checks before publication.
+pub(crate) fn prepare_overlay_namespace(upper:&str,lowers:&[&str],credentials:Credentials,quota:u64)
+    ->Result<sosofs::permissions::OverlayRoots,i64> {
+    if !root_test() || !writes_allowed() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        fs.prepare_overlay_roots(credentials.filesystem_identity(),upper,lowers,quota).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(upper,lowers,quota);Err(-abi::ENOSYS)}
+}
+
+/// The future spawn publisher must hold PROCS through this call and
+/// insertion of the process. Do not call for a partially built task.
+pub(crate) fn publish_overlay_namespace(namespace:u64,topology:sosofs::permissions::OverlayRoots,
+    credentials:Credentials,exclusive_roots:&[NamespaceRoot])->Result<(),i64> {
+    if !root_test() || !writes_allowed() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        use sosofs::permissions::RootReservation;
+        let mut external=alloc::vec::Vec::new();
+        external.try_reserve_exact(exclusive_roots.len()).map_err(|_|-abi::ENOMEM)?;
+        external.extend(exclusive_roots.iter().copied().map(RootReservation::exclusive));
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        fs.admit_overlay_namespace(namespace,credentials.filesystem_identity(),topology,&external).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(namespace,topology,exclusive_roots);Err(-abi::ENOSYS)}
+}
+
+/// Invoke only after the last live process in the namespace is gone.
+/// Existing leases retain its image guards until their last close.
+pub(crate) fn retire_overlay_namespace(namespace:u64)->Result<(),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        fs.retire_overlay_namespace(namespace).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=namespace;Err(-abi::ENOSYS)}
+}
+
 fn external_path(inner: alloc::string::String) -> alloc::string::String {
     if root_test() { inner }
     else if inner == "/" { alloc::string::String::from(PREFIX) }
@@ -994,6 +1044,26 @@ pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Resul
 
 #[cfg(feature = "drv-virtio-blk")]
 fn mutate_locked(fs: &mut Volume, credentials: Credentials,scope:Scope, op: PathMutation<'_>, roots: &[NamespaceRoot]) -> Result<u64, i64> {
+        if let Some(topology)=fs.overlay_for_upper(scope).map_err(errno)?.cloned() {
+            let identity=credentials.filesystem_identity();
+            let upper=topology.upper();
+            let lowers=topology.lowers();
+            let now=crate::time::wall_secs();
+            match op {
+                PathMutation::Unlink(path)=>fs.overlay_unlink(identity,upper,lowers,path,now),
+                PathMutation::Rmdir(path)=>fs.overlay_rmdir(identity,upper,lowers,path,now),
+                PathMutation::Rename(old,new)=>fs.overlay_rename(identity,upper,lowers,old,new,now),
+                PathMutation::RemoveEntry(path)=>{
+                    let (_,st,_)=fs.overlay_path_metadata(identity,&topology,path,false).map_err(errno)?;
+                    if st.file_type==sosofs::layout::FT_DIR {fs.overlay_rmdir(identity,upper,lowers,path,now)}
+                    else {fs.overlay_unlink(identity,upper,lowers,path,now)}
+                },
+                // No physical upper fallback for operations that lack
+                // merged authorization/copy-up semantics.
+                _=>return Err(-abi::ENOSYS),
+            }.map_err(errno)?;
+            return Ok(0);
+        }
         let mut view = fs.authorized_scoped(credentials.filesystem_identity(), 0o077,scope).map_err(errno)?;
         let blocked = match &op {
             PathMutation::Rename(old, new) =>
