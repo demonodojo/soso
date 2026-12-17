@@ -569,8 +569,8 @@ impl<D: BlockDevice> Sosofs<D> {
     /// entry by removing the upper name without its marker.
     pub(crate) fn whiteout_owned(&mut self, dir:u64,
         parents:&[(u64,&str,InodePermissions)], name:&str,
-        remove_upper:bool, mtime:u64) -> Result<(),FsError> {
-        use crate::permissions::{V12_WHITEOUT_DIR,WHITEOUT_PERMS};
+        remove_upper:bool, directory:bool, mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::V12_WHITEOUT_DIR;
         if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
         if name.is_empty() || name=="." || name==".." || name==V12_WHITEOUT_DIR
             || name.len()>NAME_MAX || name.contains('/') || name.as_bytes().contains(&0) {
@@ -584,9 +584,15 @@ impl<D: BlockDevice> Sosofs<D> {
             }
             if remove_upper {
                 let ino=self.lookup(parent,name)?;
-                if !matches!(self.stat_inode(ino)?.file_type,FT_FILE|FT_SYMLINK) {
+                let kind=self.stat_inode(ino)?.file_type;
+                if directory {
+                    if kind!=FT_DIR {return Err(FsError::NotADir);}
+                    self.remove_whiteout_metadata_inner(ino)?;
+                } else if !matches!(kind,FT_FILE|FT_SYMLINK) {
                     return Err(FsError::NotAFile);
                 }
+                // The raw unlink independently checks that a directory
+                // has no remaining ordinary entries.
                 self.unlink_inner(parent,name)?;
             } else {
                 match self.lookup(parent,name) {
@@ -595,7 +601,37 @@ impl<D: BlockDevice> Sosofs<D> {
                     Err(e)=>return Err(e),
                 }
             }
-            let markers=match self.lookup(parent,V12_WHITEOUT_DIR) {
+            self.insert_whiteout_inner(parent,name,mtime)
+        })();
+        self.finish(r)
+    }
+
+    /// The caller verified merged emptiness and every marker before
+    /// mutation. Remove only private metadata; never recurse into data.
+    fn remove_whiteout_metadata_inner(&mut self, dir:u64) -> Result<(),FsError> {
+        use crate::permissions::{V12_WHITEOUT_DIR,WHITEOUT_PERMS};
+        let markers=match self.lookup(dir,V12_WHITEOUT_DIR) {
+            Ok(ino)=>ino,
+            Err(FsError::NotFound)=>return Ok(()),
+            Err(e)=>return Err(e),
+        };
+        if self.stat_inode(markers)?.file_type!=FT_DIR || self.inode_permissions(markers)?!=WHITEOUT_PERMS {
+            return Err(FsError::Corrupt);
+        }
+        let rows=self.read_dir(markers)?;
+        if rows.len()>4096 {return Err(FsError::NoSpace);}
+        for (name,ino) in rows {
+            let st=self.stat_inode(ino)?;
+            if st.file_type!=FT_FILE || st.size.get()!=0 || st.nlink()!=1
+                || self.inode_permissions(ino)?!=WHITEOUT_PERMS {return Err(FsError::Corrupt);}
+            self.unlink_inner(markers,&name)?;
+        }
+        self.unlink_inner(dir,V12_WHITEOUT_DIR)
+    }
+
+    fn insert_whiteout_inner(&mut self,parent:u64,name:&str,mtime:u64) -> Result<(),FsError> {
+        use crate::permissions::{V12_WHITEOUT_DIR,WHITEOUT_PERMS};
+        let markers=match self.lookup(parent,V12_WHITEOUT_DIR) {
                 Ok(ino)=>{
                     if self.stat_inode(ino)?.file_type!=FT_DIR || self.inode_permissions(ino)?!=WHITEOUT_PERMS {
                         return Err(FsError::Corrupt);
@@ -621,9 +657,7 @@ impl<D: BlockDevice> Sosofs<D> {
                 },
                 Err(e)=>return Err(e),
             }
-            Ok(())
-        })();
-        self.finish(r)
+        Ok(())
     }
 
     fn copy_up_inner(&mut self, source:u64, dir:u64, name:&str,
