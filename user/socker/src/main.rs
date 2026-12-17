@@ -333,6 +333,7 @@ fn crear_topes(
     capas: Vec<String>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: &[String],
+    v12_mounts: &[String],
     red: Red,
     publicar: Vec<(u16, u16)>,
     publicar_udp: Vec<(u16, u16)>,
@@ -391,6 +392,7 @@ fn crear_topes(
             let ro = volumenes_ro.contains(&nombre);
             m.agregar_montaje(&format!("{nombre}:{destino}"), ro)?;
         }
+        m.set_v12_mounts(v12_mounts)?;
         m.red = red;
         m.publicar = publicar;
         m.publicar_udp = publicar_udp;
@@ -410,6 +412,7 @@ fn crear_topes(
 struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
+    v12_mounts: Vec<String>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: Vec<String>,
     mem_mib: Option<u64>,
@@ -438,6 +441,7 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
     let mut o = Opciones {
         base: None,
         imagen: Vec::new(),
+        v12_mounts: Vec::new(),
         volumenes: Vec::new(),
         volumenes_ro: Vec::new(),
         mem_mib: None,
@@ -495,6 +499,7 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
                 }
+                "--v12-mount" => core_::agregar_v12_mount(&mut o.v12_mounts,valor()?)?,
                 "--volumen" => {
                     let (spec, ro) = core_::modo_volumen(valor()?)?;
                     core_::agregar_volumen(&mut o.volumenes, spec)
@@ -1055,6 +1060,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.imagen.clone(),
         o.volumenes.clone(),
         &o.volumenes_ro,
+        &o.v12_mounts,
         red,
         o.publicar.clone(),
         o.publicar_udp.clone(),
@@ -1187,6 +1193,7 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             o.imagen.clone(),
             o.volumenes.clone(),
             &o.volumenes_ro,
+            &o.v12_mounts,
             red_de(&o, Red::Compartida)?,
             o.publicar.clone(),
             o.publicar_udp.clone(),
@@ -1208,6 +1215,9 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
         if expected.a_texto() != m.a_texto() {
             return Err("el manifiesto local no coincide con el servicio Compose".into());
         }
+    }
+    if !o.v12_mounts.is_empty() && o.v12_mounts.as_slice()!=m.v12_mounts() {
+        return Err("no se pueden sustituir montajes v12 de un contenedor existente".into());
     }
     // Red propia (C7) sobre un contenedor existente: se puede activar o
     // reemplazar la lista de puertos publicados, pero no mezclar con --ip.
@@ -1402,6 +1412,8 @@ fn lanzar_configurado(
     nombre: &str, m: &Manifiesto, argv: &[&str], env: &[&str], cwd: &str,
     segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
 ) -> Result<u8, String> {
+    m.validar_v12()?;
+    if !m.v12_mounts().is_empty() && servicio.is_some() {return Err("montajes v12 experimentales no admitidos en Compose todavía".into());}
     // Never launch a process that we cannot safely identify later.
     boot_id()?;
     let marca = format!("SOCKER={nombre}");
@@ -1438,6 +1450,9 @@ fn lanzar_configurado(
     for c in &m.capas {
         bloque.push('\n');
         bloque.push_str(c);
+    }
+    for mount in m.v12_mounts() {
+        bloque.push_str(&format!("\nv12_mount={mount}"));
     }
     if disco_bytes != 0 {
         bloque.push_str(&format!("\ndisco={disco_bytes}"));

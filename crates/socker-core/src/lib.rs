@@ -32,6 +32,7 @@ pub const MAGIC2: &str = "SOCKER v2";
 pub const MAGIC3: &str = "SOCKER v3";
 /// v4 requires a reader aware of read-only volume declarations.
 pub const MAGIC4: &str = "SOCKER v4";
+pub const MAGIC5: &str = "SOCKER v5";
 /// Red del contenedor. `Compartida` es la de C3–C6: la NIC y la IP del host,
 /// con bucle local propio y, si hay `ip=`, una dirección alias en la misma
 /// subred. `Propia` (C7) le da una subred virtual suya, fuera de la LAN.
@@ -493,6 +494,8 @@ pub struct Manifiesto {
     /// sin `/` final). Vacía = sin capas, como en C0/C1. La raíz de escritura
     /// sigue siendo `rootfs/` del contenedor.
     pub capas: Vec<String>,
+    /// Experimental SosoFS v12 mount specifications, never legacy binds.
+    v12_mounts: Vec<String>,
     /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
     /// la puerta en el kernel; sin alias en la interfaz del host.
     pub red: Red,
@@ -504,6 +507,28 @@ pub struct Manifiesto {
     pub volumenes: Vec<(String, String)>,
     /// Read-only subset, indexed by volume name; all mounts remain in volumenes.
     volumenes_ro: Vec<String>,
+}
+
+/// Validate exactly the literal fields accepted by the experimental kernel.
+pub fn agregar_v12_mount(mounts:&mut Vec<String>,spec:&str)->Result<(),String> {
+    let fields:Vec<&str>=spec.split('|').collect();
+    if fields.len()<3 || fields.len()>10 || mounts.len()>=63 ||
+        fields.iter().any(|p|!p.starts_with('/') || *p=="/" || p.len()>4096 ||
+            p[1..].split('/').any(|c|c.is_empty() || c=="." || c==".." ||
+                c.contains(['\0','\r','\n','\t']))) {
+        return Err("montaje v12 inválido: DEST|UPPER|LOWER[|LOWER...]".into());
+    }
+    if mounts.iter().any(|m|m.split('|').next()==Some(fields[0])) {
+        return Err("destino v12 repetido".into());
+    }
+    mounts.push(spec.into());
+    Ok(())
+}
+fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(String,String)])->Result<(),String> {
+    if !mounts.is_empty() && (layers.is_empty() || quota!=0 || !volumes.is_empty()) {
+        return Err("montajes v12 requieren capas de raíz, sin cuota global ni volúmenes legacy".into());
+    }
+    Ok(())
 }
 
 impl Manifiesto {
@@ -519,6 +544,7 @@ impl Manifiesto {
             disco_mib: 0,
             ip: [0; 4],
             capas: Vec::new(),
+            v12_mounts: Vec::new(),
             red: Red::Compartida,
             publicar: Vec::new(),
             publicar_udp: Vec::new(),
@@ -535,6 +561,18 @@ impl Manifiesto {
             self.volumenes_ro.push(self.volumenes.last().unwrap().0.clone());
         }
         Ok(())
+    }
+
+    pub fn v12_mounts(&self)->&[String] { &self.v12_mounts }
+    pub fn set_v12_mounts(&mut self,specs:&[String])->Result<(),String> {
+        let mut mounts=Vec::new();
+        for spec in specs {agregar_v12_mount(&mut mounts,spec)?;}
+        validar_v12_mounts(&mounts,&self.capas,self.disco_mib,&self.volumenes)?;
+        self.v12_mounts=mounts;
+        Ok(())
+    }
+    pub fn validar_v12(&self)->Result<(),String> {
+        validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes)
     }
 
     pub fn volumen_solo_lectura(&self, nombre: &str) -> bool {
@@ -554,7 +592,7 @@ impl Manifiesto {
         let mut lineas = texto.lines();
         let cabecera = lineas.next().map(str::trim);
         match cabecera {
-            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) | Some(MAGIC4) => {}
+            Some(MAGIC) | Some(MAGIC2) | Some(MAGIC3) | Some(MAGIC4) | Some(MAGIC5) => {}
             Some(otra) => {
                 return Err(format!(
                     "cabecera desconocida: «{otra}» (se esperaba «{MAGIC}», «{MAGIC2}», «{MAGIC3}» o «{MAGIC4}»)"
@@ -572,6 +610,7 @@ impl Manifiesto {
         let mut disco_mib = 0u64;
         let mut ip = [0u8; 4];
         let mut capas: Vec<String> = Vec::new();
+        let mut v12_mounts = Vec::new();
         let mut red = Red::Compartida;
         let mut publicar: Vec<(u16, u16)> = Vec::new();
         let mut publicar_udp: Vec<(u16, u16)> = Vec::new();
@@ -624,6 +663,10 @@ impl Manifiesto {
                 "capa" => {
                     capas.push(capa_valida(v)?);
                 }
+                "v12_mount" => {
+                    if cabecera != Some(MAGIC5) {return Err("v12_mount requiere SOCKER v5".into());}
+                    agregar_v12_mount(&mut v12_mounts,v)?;
+                }
                 "red" => {
                     red = Red::parse(v).ok_or_else(|| format!("red desconocida: «{v}»"))?;
                 }
@@ -631,14 +674,14 @@ impl Manifiesto {
                 "publicar_udp" => agregar_publicacion(&mut publicar_udp, v)?,
                 "volumen" => agregar_volumen(&mut volumenes, v)?,
                 "volumen_ro" => {
-                    if cabecera != Some(MAGIC4) {
+                    if cabecera != Some(MAGIC4) && cabecera != Some(MAGIC5) {
                         return Err("volumen_ro requiere un manifiesto SOCKER v4".into());
                     }
                     agregar_volumen(&mut volumenes, v)?;
                     volumenes_ro.push(volumenes.last().unwrap().0.clone());
                 }
                 // A security-sensitive format must reject unknown fields.
-                _ if cabecera == Some(MAGIC4) => return Err(format!("clave no admitida en v4: {k}")),
+                _ if cabecera == Some(MAGIC4) || cabecera == Some(MAGIC5) => return Err(format!("clave no admitida en v4: {k}")),
                 // Claves de fases posteriores: se ignoran para que un
                 // manifiesto nuevo no rompa un socker viejo.
                 _ => {}
@@ -654,6 +697,7 @@ impl Manifiesto {
         if env.is_empty() {
             env = ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect();
         }
+        validar_v12_mounts(&v12_mounts,&capas,disco_mib,&volumenes)?;
         Ok(Manifiesto {
             nombre,
             base,
@@ -665,6 +709,7 @@ impl Manifiesto {
             disco_mib,
             ip,
             capas,
+            v12_mounts,
             red,
             publicar,
             publicar_udp,
@@ -677,7 +722,9 @@ impl Manifiesto {
         // v3 solo si hay red propia o puertos publicados; v2 si sólo hay
         // capas; si no, el v1 de C0/C1 byte a byte. Un socker viejo ignora
         // las claves que no conoce.
-        let magia = if self.tiene_volumenes_ro() {
+        let magia = if !self.v12_mounts.is_empty() {
+            MAGIC5
+        } else if self.tiene_volumenes_ro() {
             MAGIC4
         } else if self.red == Red::Propia || !self.publicar.is_empty() {
             MAGIC3
@@ -694,6 +741,9 @@ impl Manifiesto {
         );
         for c in &self.capas {
             s.push_str(&format!("capa={c}\n"));
+        }
+        for mount in &self.v12_mounts {
+            s.push_str(&format!("v12_mount={mount}\n"));
         }
         for a in &self.args {
             s.push_str(&format!("arg={a}\n"));
@@ -773,6 +823,24 @@ pub fn parse_oci_link_manifest(bytes: &[u8], duros: bool)
         }
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod v12_mount_tests {
+    use super::*;
+    #[test]
+    fn manifest_mounts_roundtrip_and_fail_closed() {
+        let mut m=Manifiesto::nuevo("demo",Base::Vacia);
+        m.capas.push("/images/base".into());
+        m.set_v12_mounts(&["/data|/upper|/lower".into()]).unwrap();
+        let text=m.a_texto();
+        assert!(text.starts_with(MAGIC5));
+        assert_eq!(Manifiesto::parse(&text).unwrap(),m);
+        assert!(Manifiesto::parse(&text.replace(MAGIC5,MAGIC4)).is_err());
+        assert!(Manifiesto::parse(&(text.clone()+"v12_mount=/data|/u|/l\n")).is_err());
+        assert!(Manifiesto::parse(&(text+"disco_mib=1\n")).is_err());
+        assert!(m.set_v12_mounts(&["/data/../x|/u|/l".into()]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +1155,7 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
             "--memory" | "-m" => "--memory",
             "--env" | "-e" => "--env",
             "--mem" | "--cpu" | "--disco" | "--base" | "--imagen" | "--ip"
-            | "--red" | "--publicar-udp" | "--name" => flag,
+            | "--red" | "--publicar-udp" | "--name" | "--v12-mount" => flag,
             _ => {
                 // El parser existente rechazará las opciones no admitidas.
                 out.push(arg.into());
