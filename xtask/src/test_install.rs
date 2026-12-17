@@ -42,7 +42,7 @@ fn tamano_destino(live_bytes: u64, live_p2_bytes: u64) -> u64 {
     (live_bytes + TARGET_MARGIN_BYTES).max(4 * live_p2_bytes + 4 * GIB)
 }
 
-pub fn run() {
+pub fn run(test_v12: bool) {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
     std::fs::create_dir_all(&dir).expect("target/test-install");
@@ -198,7 +198,7 @@ pub fn run() {
     }
 
     if fallos == 0 {
-        match comprobar_migracion_gpt(&root, &dir, &target) {
+        match comprobar_migracion_gpt(&root, &dir, &target, test_v12) {
             Ok(()) => marca("GPT instalada: migración v12, fsck y recuperación offline", true),
             Err(e) => {
                 marca(&format!("GPT instalada: migración v12 — {e}"), false);
@@ -983,7 +983,96 @@ Number  Start (sector)    End (sector)  Size       Code  Name\n\
 
 /// Exercise the public migration CLI on a disposable copy of the actual
 /// installer output, never the running guest or the original installation.
-fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path) -> Result<(), String> {
+/// Optional V3 acceptance test. Use an independently cloned, migrated
+/// installed disk; never boot the copy reserved for v11 recovery.
+fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<(),String> {
+    use block_dev::{Block,BlockDevice,BlockError,BLOCK_SIZE};
+    use std::io::{Read,Seek,SeekFrom};
+    let candidate=dir.join("nvme-v12-candidate.img");
+    crate::copy_sparse(migrated,&candidate);
+    let (first,last)=crate::package_live::partition_range(&candidate,2)
+        .ok_or("missing candidate root")?;
+    let offset=first.checked_mul(512).ok_or("root offset overflow")?;
+    let length=last.checked_sub(first).and_then(|n|n.checked_add(1))
+        .and_then(|n|n.checked_mul(512)).ok_or("root length overflow")?;
+    if offset%BLOCK_SIZE as u64!=0 || length%BLOCK_SIZE as u64!=0 {
+        return Err("candidate root is not aligned".into());
+    }
+    let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
+        false,&["v12-installed-root"]);
+    let serial=dir.join("boot-v12-installed.log");
+    let _=std::fs::remove_file(&serial);
+    let mut qemu=Command::new("qemu-system-x86_64");
+    qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+    crate::apply_qemu_accel(&mut qemu);
+    crate::apply_firmware_named(&mut qemu,&boot,"OVMF_VARS-v12-installed.fd");
+    qemu.args(["-drive",&format!("format=raw,if=none,id=candidateboot,file={}",boot.display())])
+        .args(["-device","virtio-blk-pci,drive=candidateboot,bootindex=0"])
+        .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",candidate.display())])
+        .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"]);
+    crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
+    qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let guest=Matar(qemu.spawn().map_err(|e|e.to_string())?);
+    esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"sosh —",Duration::from_secs(240))?;
+    let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,
+        "echo installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n",
+        Duration::from_secs(120))?;
+    drop(guest);
+    if !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
+        return Err(format!("candidate write did not complete: {output}"));
+    }
+    let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+    if log.contains("fs: sosofs live (generación") {
+        return Err("unexpected legacy root fallback".into());
+    }
+    // Reopen the root on the host without granting writes to its neighbours.
+    struct ReadRoot {file:std::fs::File,offset:u64,blocks:u64}
+    impl BlockDevice for ReadRoot {
+        fn block_count(&self)->u64 {self.blocks}
+        fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{
+            if b>=self.blocks{return Err(BlockError::OutOfRange);}
+            self.file.seek(SeekFrom::Start(self.offset+b*BLOCK_SIZE as u64))
+                .and_then(|_|self.file.read_exact(out)).map_err(|_|BlockError::Io)
+        }
+        fn write_block(&mut self,_:u64,_:&Block)->Result<(),BlockError>{Err(BlockError::Io)}
+        fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}
+    }
+    let mut editor=sosofs::migration::OfflineV12::open(ReadRoot{
+        file:std::fs::File::open(&candidate).map_err(|e|e.to_string())?,offset,blocks:length/BLOCK_SIZE as u64,
+    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    let ino=editor.fs().resolve("/v12-installed-probe").map_err(|e|format!("{e:?}"))?;
+    let data=editor.fs().read_file(ino).map_err(|e|format!("{e:?}"))?;
+    if data!=b"installed-v12-persisted\n" {return Err("probe did not survive reboot boundary".into());}
+    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    if report.unreferenced_blocks!=0 {return Err("candidate leaked allocations".into());}
+    drop(editor);
+    // Compare every byte outside the admitted root, including both GPTs.
+    let mut a=std::fs::File::open(migrated).map_err(|e|e.to_string())?;
+    let mut b=std::fs::File::open(&candidate).map_err(|e|e.to_string())?;
+    let total=a.metadata().map_err(|e|e.to_string())?.len();
+    if b.metadata().map_err(|e|e.to_string())?.len()!=total{return Err("candidate disk size changed".into());}
+    let (mut x,mut y)=(vec![0u8;1<<20],vec![0u8;1<<20]);
+    for (from,to) in [(0,offset),(offset+length,total)] {
+        a.seek(SeekFrom::Start(from)).map_err(|e|e.to_string())?;
+        b.seek(SeekFrom::Start(from)).map_err(|e|e.to_string())?;
+        let mut at=from;
+        while at<to {
+            let n=(to-at).min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n]).map_err(|e|e.to_string())?;
+            b.read_exact(&mut y[..n]).map_err(|e|e.to_string())?;
+            if x[..n]!=y[..n]{return Err(format!("write outside candidate root at {at}"));}
+            at+=n as u64;
+        }
+    }
+    std::fs::remove_file(candidate).map_err(|e|e.to_string())?;
+    println!("installed v12: native write, offline CRC and neighbouring partitions OK");
+    Ok(())
+}
+
+fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path, test_v12: bool) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
     let copy = dir.join("nvme-v12-migration.img");
     let backup = dir.join("nvme-v11-root.img");
@@ -1013,6 +1102,9 @@ fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path) -> Result<(),
     cli(&["--in-place", disk, saved, "--production-policy", "--offline"])?;
     cli(&["--verify", saved, disk])?;
     cli(&["--fsck-v12", disk])?;
+    if test_v12 {
+        comprobar_arranque_v12(root,dir,&copy)?;
+    }
     cli(&["--recover", disk, saved, "--offline"])?;
     // Recovery restores both headers and every block the v11 generation
     // uses; free blocks keep what the migration staged there. Outside the
