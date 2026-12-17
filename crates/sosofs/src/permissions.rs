@@ -366,7 +366,8 @@ pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_
 /// Final symlinks are returned as links, never followed by this resolver.
 pub(crate) fn overlay_entry<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<(NamespaceRoot,u8)> {
-    let rows = overlay_resolve(fs,id,upper,lowers,path)?;
+    let path=overlay_canonical(fs,id,upper,lowers,path,false,false)?;
+    let rows = overlay_resolve(fs,id,upper,lowers,&path)?;
     let (scope,ino,kind) = rows[0];
     check_scope_inode(fs,scope.ino,ino)?;
     if kind != FT_SYMLINK && !permits(id,fs.inode_permissions(ino)?,Access::READ) {
@@ -382,7 +383,8 @@ pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<Vec<(String,u8)>> {
     use crate::layout::{Key,KIND_DIRENT,DirentItem,ITEM_PAYLOAD};
     use zerocopy::FromBytes;
-    let active=overlay_resolve(fs,id,upper,lowers,path)?;
+    let path=overlay_canonical(fs,id,upper,lowers,path,true,false)?;
+    let active=overlay_resolve(fs,id,upper,lowers,&path)?;
     let mut names=alloc::collections::BTreeMap::new();
     let mut hidden=alloc::collections::BTreeSet::new();
     let mut budget=OVERLAY_MAX_NAMES;
@@ -447,6 +449,8 @@ pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>
 /// through merged lookup, so a hidden lower entry cannot supply a parent.
 pub(crate) fn copy_up_visible<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str) -> Result<()> {
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,false,false)?;
+    let path=canonical.as_str();
     let (winner, _) = overlay_entry(fs,id,upper,lowers,path)?;
     if winner == upper {return Ok(());}
     if path == "/" {return Err(AuthorizationError::InvalidPath);}
@@ -520,6 +524,12 @@ pub(crate) fn overlay_rmdir<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
 
 fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, directory:bool, mtime:u64) -> Result<()> {
+    // Do not turn a final dot or slash into authority to remove its
+    // canonical ancestor. Mutating operations require a literal leaf.
+    let leaf=path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(leaf)?;
+    let canonical=overlay_canonical(fs,id,upper,lowers,path,false,false)?;
+    let path=canonical.as_str();
     if path=="/" {return Err(AuthorizationError::InvalidPath);}
     let rows=overlay_resolve(fs,id,upper,lowers,path)?;
     let (scope,victim,kind)=rows[0];
@@ -564,6 +574,12 @@ fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
 /// the new upper name; an upper source retains its inode and hardlinks.
 pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     upper:NamespaceRoot, lowers:&[NamespaceRoot], old:&str, new:&str, mtime:u64) -> Result<()> {
+    for path in [old,new] {
+        AuthorizedV12::<D>::component(path.rsplit('/').next().ok_or(AuthorizationError::InvalidPath)?)?;
+    }
+    let old_canonical=overlay_canonical(fs,id,upper,lowers,old,false,false)?;
+    let new_canonical=overlay_canonical(fs,id,upper,lowers,new,false,true)?;
+    let (old,new)=(old_canonical.as_str(),new_canonical.as_str());
     if old=="/" || new=="/" {return Err(AuthorizationError::InvalidPath);}
     let (old_prefix,old_name)=old.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
     let (new_prefix,new_name)=new.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
