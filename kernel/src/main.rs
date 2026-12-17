@@ -283,6 +283,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         // admission. The synthetic GPT test is read-only, with no ESP,
         // models or OTA state; normal installed activation is still disabled.
         let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
+            else if cfg!(feature="v12-test-overlay") {"v12-root-overlay"}
             else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
             else if task::v12_io::root_candidate() { "" }
             else if task::v12_io::root_write_test() { "v12-root-write" }
