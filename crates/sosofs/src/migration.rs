@@ -2257,6 +2257,98 @@ mod tests {
         }
     }
 
+    // Simulate leaked allocation bits in an otherwise valid committed map.
+    fn v12_leaked_image() -> (MemBlockDevice,u64) {
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut fs=Sosofs::mount_format(dst,MAGIC_V12).unwrap();
+        let leak=(2..fs.block_count()).rev().find(|&b|!fs.bloque_en_uso(b)).unwrap();
+        fs.bitmap[(leak/8) as usize]|=1u8<<(leak%8);
+        fs.dirty=true;
+        fs.commit().unwrap();
+        assert_eq!(verify_integrity(&mut fs,1024).unwrap().unreferenced_blocks,1);
+        (fs.into_device(),leak)
+    }
+
+    #[test]
+    fn v12_reclaim_leaked_bitmap_is_idempotent_and_preserves_data() {
+        let (disk,leak)=v12_leaked_image();
+        let mut editor=OfflineV12::open(disk,128).unwrap();
+        let before=editor.verify_integrity(1024).unwrap();
+        let root=editor.fs().tree_root;
+        let free=editor.fs().free_blocks();
+        editor.fs().transaction_block_limit=Some(0);
+        assert_eq!(editor.reclaim_unreferenced(1024),Err(FsError::NoSpace));
+        assert_eq!(editor.verify_integrity(1024).unwrap(),before);
+        editor.fs().transaction_block_limit=None;
+        assert_eq!(editor.reclaim_unreferenced(1024).unwrap(),1);
+        assert_eq!(editor.fs().free_blocks(),free+1);
+        assert!(!editor.fs().bloque_en_uso(leak));
+        assert_eq!(editor.fs().tree_root,root);
+        let mut editor=OfflineV12::open(editor.into_device(),128).unwrap();
+        let after=editor.verify_integrity(1024).unwrap();
+        assert_eq!(after,IntegrityReport{generation:before.generation+1,unreferenced_blocks:0,..before});
+        let ino=editor.fs().resolve("/original").unwrap();
+        assert_eq!(editor.fs().resolve("/alias").unwrap(),ino);
+        assert_eq!(editor.fs().read_file(ino).unwrap(),b"existing content");
+        assert_eq!(editor.reclaim_unreferenced(1024).unwrap(),0);
+        assert_eq!(editor.verify_integrity(1024).unwrap(),after);
+    }
+
+    #[test]
+    fn v12_reclaim_survives_every_publication_cut() {
+        let (before,_)=v12_leaked_image();
+        let attempt=|cut,torn| {
+            let disk=CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut,torn};
+            let mut editor=OfflineV12::open(disk,128).unwrap();
+            let original=editor.fs().bitmap.clone();
+            let result=editor.reclaim_unreferenced(1024);
+            if result.is_err() {
+                assert_eq!(result,Err(FsError::Io));
+                assert_eq!(editor.fs().bitmap,original);
+                assert!(editor.fs().write_fenced);
+            }
+            (result,editor.into_device())
+        };
+        let (ok,complete)=attempt(usize::MAX,false);
+        assert_eq!(ok,Ok(1));
+        assert!(complete.ops>0 && complete.pending.is_empty());
+        for torn in [false,true] {
+            for cut in 0..complete.ops {
+                let (result,disk)=attempt(cut,torn);
+                assert!(result.is_err(),"cut {cut}");
+                let mut editor=OfflineV12::open(disk.durable,128).unwrap();
+                let observed=editor.verify_integrity(1024).unwrap();
+                assert!(observed.unreferenced_blocks<=1);
+                let ino=editor.fs().resolve("/original").unwrap();
+                assert_eq!(editor.fs().read_file(ino).unwrap(),b"existing content");
+                assert_eq!(editor.reclaim_unreferenced(1024).unwrap(),observed.unreferenced_blocks);
+                assert_eq!(editor.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+            }
+        }
+    }
+
+    #[test]
+    fn v12_reclaim_refuses_missing_live_allocation_without_writes() {
+        let (disk,_)=v12_leaked_image();
+        let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+        // Clear the allocation of the published bitmap itself on disk.
+        let b=fs.bitmap_start();
+        let index=(b/8) as usize;
+        let physical=b+(index/BLOCK_SIZE) as u64;
+        let mut block=[0;BLOCK_SIZE];
+        fs.dev.read_block(physical,&mut block).unwrap();
+        block[index%BLOCK_SIZE]&=!(1u8<<(b%8));
+        fs.dev.write_block(physical,&block).unwrap();
+        let disk=CrashDisk{durable:fs.into_device(),pending:alloc::collections::BTreeMap::new(),
+            ops:0,cut:usize::MAX,torn:false};
+        let mut editor=OfflineV12::open(disk,128).unwrap();
+        assert_eq!(editor.reclaim_unreferenced(1024),Err(FsError::Corrupt));
+        assert_eq!(editor.fs().dev.ops,0);
+    }
+
     #[test]
     fn v12_generation_exhaustion_rejects_mutation_and_publication_without_io() {
         let mut src=image();
