@@ -572,13 +572,16 @@ impl<D: BlockDevice> Sosofs<D> {
     /// No intermediate generation exposes an untruncated copy.
     pub(crate) fn overlay_open_owned(&mut self, anchor:u64,
         parents:&[(u64,&str,InodePermissions)], name:&str, source:Option<u64>,
-        truncate:bool, perms:InodePermissions, mtime:u64, aliases:&[alloc::string::String]) -> Result<u64,FsError> {
+        truncate:bool, perms:InodePermissions, mtime:u64, aliases:&[crate::permissions::OverlayAliasPlan]) -> Result<u64,FsError> {
         if self.sb.magic!=MAGIC_V12 || parents.len()>64 || aliases.len()>4096 {return Err(FsError::Corrupt);}
         let r=(|| {
             let mut dir=anchor;
+            let mut created=Vec::new();
             for &(origin,component,p) in parents {
                 if self.stat_inode(origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
-                dir=self.copy_up_inner(origin,dir,component,p)?;
+                let next=self.copy_up_inner(origin,dir,component,p)?;
+                created.push((dir,origin,next));
+                dir=next;
             }
             self.guard_image_write(dir)?;
             match self.lookup(dir,name) {
@@ -602,7 +605,23 @@ impl<D: BlockDevice> Sosofs<D> {
                 self.set_permissions_inner(ino,perms)?;
                 ino
             };
-            for alias in aliases {self.link_inner(ino,dir,alias)?;}
+            for alias in aliases {
+                let mut parent=alias.anchor;
+                for (origin,name,p) in &alias.parents {
+                    if self.stat_inode(*origin)?.file_type!=FT_DIR {return Err(FsError::NotADir);}
+                    parent=match self.lookup(parent,name) {
+                        Ok(next) if created.contains(&(parent,*origin,next))=>next,
+                        Ok(_)=>return Err(FsError::Exists),
+                        Err(FsError::NotFound)=>{
+                            let next=self.copy_up_inner(*origin,parent,name,*p)?;
+                            created.push((parent,*origin,next));
+                            next
+                        },
+                        Err(e)=>return Err(e),
+                    };
+                }
+                self.link_inner(ino,parent,&alias.name)?;
+            }
             Ok(ino)
         })();
         self.finish(r)
