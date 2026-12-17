@@ -291,6 +291,77 @@ fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     Ok(active)
 }
 
+/// Resolve symbolic links in the merged virtual namespace, never in the
+/// physical layer that supplied the link. Retain the canonical virtual
+/// name so a later layer operation cannot accidentally follow a different
+/// target. A missing final component is allowed only for create/rename.
+pub(crate) fn overlay_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str, follow_final:bool,
+    allow_missing:bool) -> Result<String> {
+    use alloc::collections::VecDeque;
+    if !path.starts_with('/') || path.len()>4096 || path.as_bytes().contains(&0) {
+        return Err(AuthorizationError::InvalidPath);
+    }
+    let mut pending:VecDeque<String>=path.split('/').filter(|s|!s.is_empty()).map(String::from).collect();
+    if path.len()>1 && path.ends_with('/') {pending.push_back(String::from("."));}
+    let mut names:Vec<String>=Vec::new();
+    let mut steps=0usize;
+    let mut links=0usize;
+    // Validate roots even for the virtual root and an empty pending list.
+    overlay_resolve(fs,id,upper,lowers,"/")?;
+    while let Some(name)=pending.pop_front() {
+        steps+=1;
+        if steps>256 || names.len()>64 {return Err(AuthorizationError::InvalidPath);}
+        let parent=alloc::format!("/{}",names.join("/"));
+        let parents=overlay_resolve(fs,id,upper,lowers,&parent)?;
+        for (_,ino,kind) in parents {
+            if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+            if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH) {
+                return Err(AuthorizationError::Denied);
+            }
+        }
+        if name=="." {continue;}
+        if name==".." {
+            if names.pop().is_none() {return Err(AuthorizationError::InvalidPath);}
+            continue;
+        }
+        AuthorizedV12::<D>::component(&name)?;
+        if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
+        let candidate=if parent=="/" {alloc::format!("/{name}")}else{alloc::format!("{parent}/{name}")};
+        if candidate.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+        let rows=match overlay_resolve(fs,id,upper,lowers,&candidate) {
+            Ok(rows)=>rows,
+            Err(AuthorizationError::Filesystem(FsError::NotFound)) if allow_missing && pending.is_empty()=>{
+                return Ok(candidate);
+            },
+            Err(e)=>return Err(e),
+        };
+        let (_,ino,kind)=rows[0];
+        if kind==FT_SYMLINK && (follow_final || !pending.is_empty()) {
+            links+=1;
+            if links>40 {return Err(FsError::SymlinkLoop.into());}
+            let target=fs.readlink(ino)?;
+            if target.is_empty() || target.len()>4096 || target.as_bytes().contains(&0) {
+                return Err(AuthorizationError::InvalidPath);
+            }
+            if target.starts_with('/') {names.clear();}
+            if target.ends_with('/') {pending.push_front(String::from("."));}
+            for part in target.split('/').rev().filter(|s|!s.is_empty()) {
+                pending.push_front(String::from(part));
+            }
+            if pending.len()>256 || pending.iter().map(|p|p.len()+1).sum::<usize>()>4096 {
+                return Err(AuthorizationError::InvalidPath);
+            }
+        } else {
+            if !pending.is_empty() && kind!=FT_DIR {return Err(FsError::NotADir.into());}
+            names.push(name);
+        }
+    }
+    let canonical=alloc::format!("/{}",names.join("/"));
+    if canonical.len()>4096 {return Err(AuthorizationError::InvalidPath);}
+    Ok(canonical)
+}
+
 /// Return the winning scope and inode type, not a raw inode authority.
 /// Final symlinks are returned as links, never followed by this resolver.
 pub(crate) fn overlay_entry<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
