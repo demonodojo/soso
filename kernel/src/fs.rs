@@ -343,7 +343,7 @@ pub fn mount_models_for_recovery() -> bool {
 fn mount_live() {
     // Device discovery reserves v12 and interrupted migration roots too.
     // Probe before recovery, which may move model partitions or write GPT.
-    // Live v12 activation remains disabled except the synthetic RO fixture.
+    // Installed v12 requires a separate opt-in and a pinned root capability.
     use sosofs::layout::FormatMarker;
     let Some(mut root) = crate::drivers::live_disk::root_dev() else {
         println!("fs: live sin partición root");
@@ -365,6 +365,12 @@ fn mount_live() {
                 match crate::task::inspect_v12_boot(&mut root) {
                     Ok(()) => {
                         println!("V12_GPT_BOOT_INSPECTION_OK");
+                        #[cfg(feature = "v12-installed-root")]
+                        if !_fixture {
+                            if crate::task::v12_io::mount_installed_root(&root) { return; }
+                            println!("V12_INSTALLED_ROOT_REJECTED");
+                            return;
+                        }
                         #[cfg(feature = "v12-test-gpt-root")]
                         if _fixture {
                             if crate::task::v12_io::mount_root_test(RootDev::Live(root)) {
