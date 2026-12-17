@@ -3077,6 +3077,61 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_reservations_share_only_identical_read_only_lower_roots() {
+        use crate::permissions::{Identity,RootReservation,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/images","/images/base","/images/base/sub","/images/other",
+                "/containers","/containers/a","/containers/b","/containers/c"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.symlink("/base-alias","/images/base",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let first=fs.prepare_overlay_roots(id,"/containers/a",&["/images/base"],100).unwrap();
+        let second=fs.prepare_overlay_roots(id,"/containers/b",&["/base-alias"],200).unwrap();
+        assert_eq!(second.canonical_lowers()[0],"/images/base");
+        assert_eq!(first.lowers(),second.lowers());
+        assert_ne!(first.upper(),second.upper());
+        let live=first.reservations().unwrap();
+        assert!(fs.revalidate_overlay_roots(id,&second,&live).unwrap());
+        assert!(!fs.revalidate_overlay_roots(id,&first,&live).unwrap());
+        for path in ["/images","/images/base/sub"] {
+            let candidate=fs.prepare_overlay_roots(id,"/containers/c",&[path],0).unwrap();
+            assert!(!fs.revalidate_overlay_roots(id,&candidate,&live).unwrap());
+        }
+        let other=fs.prepare_overlay_roots(id,"/containers/c",&["/images/other"],0).unwrap();
+        assert!(fs.revalidate_overlay_roots(id,&other,&live).unwrap());
+        let (exclusive_ro,_)=fs.namespace_root(id,"/images/base",true).unwrap();
+        let (exclusive_rw,_)=fs.namespace_root(id,"/images/base",false).unwrap();
+        let (quota_ro,_)=fs.namespace_root_with_quota(id,"/images/base",true,1).unwrap();
+        assert!(RootReservation::shared_lower(exclusive_rw).is_err());
+        assert!(RootReservation::shared_lower(quota_ro).is_err());
+        for token in [exclusive_ro,exclusive_rw] {
+            assert!(fs.reservation_conflicts(RootReservation::exclusive(token),live[1]).unwrap());
+            assert!(fs.reservation_conflicts(live[1],RootReservation::exclusive(token)).unwrap());
+        }
+        assert!(fs.prepare_overlay_roots(id,"/images",&["/images/base"],0).is_err());
+        assert!(fs.prepare_overlay_roots(id,"/containers/c",&["/images/base","/base-alias"],0).is_err());
+        assert!(fs.prepare_overlay_roots(id,"/containers/c",&["/images/base","/images/base/sub"],0).is_err());
+        assert!(fs.prepare_overlay_roots(id,"/containers/c",&[],0).is_err());
+        // A prepared but not yet published name must not authorize its
+        // replacement after a concurrent rename of the physical root.
+        {
+            let mut v=fs.authorized_scoped(id,0o022,None).unwrap();
+            v.rename_directory("/containers/b","/containers/old-b",0).unwrap();
+            v.create("/containers/b",b"",0,0o755,true).unwrap();
+        }
+        assert!(matches!(fs.revalidate_overlay_roots(id,&second,&live),Err(AuthorizationError::Denied)));
+    }
+
+    #[test]
     fn v12_root_overlap_and_topology_guards_use_inodes_not_spelling() {
         use crate::permissions::Identity;
         let mut src = image_with_blocks(512);
