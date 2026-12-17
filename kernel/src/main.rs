@@ -280,7 +280,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if task::v12_io::root_test() {
         // The candidate boots the actual init entry point, but remains
         // unprivileged until V3 defines and validates service capability
-        // admission. No installed GPT/live or OTA route is enabled here.
+        // admission. The synthetic GPT test is read-only, with no ESP,
+        // models or OTA state; normal installed activation is still disabled.
         let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
             else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
             else if task::v12_io::root_candidate() { "" }
