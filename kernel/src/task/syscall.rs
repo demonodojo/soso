@@ -6112,7 +6112,7 @@ fn container_linux_syscall_allowed(nr: u64) -> bool {
         | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 74 | 77
         | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
         | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
-        | 267 | 318) || (matches!(nr,17|18|72|76|81|84|90|92|258|260|263|264|268|316)
+        | 267 | 318) || (matches!(nr,17|18|72|76|81|84|90|92|258|260|263|264|268|269|316|439)
         && super::with_current(|p|p.v12_scope.is_some()))
 }
 
@@ -6147,17 +6147,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         17 => linux_v12_pread(a,b,c,d),
         18 if with_fd(a, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? => sys_pwrite(a,b,c,d,true),
         20 => linux_writev(f,a,b,c),
-        21 if b==0 => {
-            let name=v12_route(&user_str(a,user_cstr_len(a)?)?);
-            if super::v12_io::reserved(&name) {
-                super::v12_io::path_metadata(name.request().ok_or(-abi::EINVAL)?, true)?;
-                return Ok(0);
-            }
-            if linux_virtual_spec(&name).is_some(){return Ok(0)}
-            let path=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
-            with_vfs(||crate::vfs::resolve(&path))?;
-            Ok(0)
-        }
+        21 => linux_access_at(-100i64 as u64,a,b),
         24 => sys_sched_yield(f),
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
@@ -6216,6 +6206,8 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         263 if c == 0x200 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Rmdir(path)),
         264 => linux_v12_rename_at(a,b,c,d),
         268 if c <= 0o7777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Chmod(path,c as u16)),
+        269 => linux_access_at(a,b,c),
+        439 if d == 0 => linux_access_at(a,b,c),
         316 if e == 0 => linux_v12_rename_at(a,b,c,d),
         262 if d == 0 || d == 0x100 => linux_stat_at(a,b,c,d == 0),
         265 if e == 0 => linux_link_at(a,b,c,d),
@@ -6294,6 +6286,27 @@ fn v12_dir_lease(fd: u64) -> Result<alloc::sync::Arc<super::v12_io::ReadLease>, 
         Fd::V12Read { .. } => Err(-abi::ENOTDIR),
         _ => Err(-abi::ENOSYS),
     })
+}
+
+fn linux_access_at(fd: u64, ptr: u64, mode: u64) -> Result<u64,i64> {
+    if mode & !7 != 0 { return Err(-abi::EINVAL); }
+    let raw = user_str(ptr, user_cstr_len(ptr)?)?;
+    if raw.is_empty() { return Err(-abi::ENOENT); }
+    if !linux_at_cwd(fd) && !raw.starts_with('/') {
+        let lease = v12_dir_lease(fd)?;
+        return super::v12_io::access_at(super::v12_io::AtPath::DirFd(&lease,&raw),mode);
+    }
+    let name = v12_route(&raw);
+    if super::v12_io::reserved(&name) {
+        return super::v12_io::access_at(super::v12_io::AtPath::Request(name.request().ok_or(-abi::EINVAL)?),mode);
+    }
+    // Preserve the legacy existence-only contract; do not pretend DAC
+    // mode checks are supported for legacy or virtual files.
+    if mode != 0 { return Err(-abi::ENOSYS); }
+    if linux_virtual_spec(&name).is_some() { return Ok(0); }
+    let path=resolver_visible(&resolve_path_snapshot(&name,true,false)?)?;
+    with_vfs(||crate::vfs::resolve(&path))?;
+    Ok(0)
 }
 
 fn linux_v12_fchdir(fd: u64) -> Result<u64,i64> {
