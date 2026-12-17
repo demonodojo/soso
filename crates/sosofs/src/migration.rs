@@ -2101,6 +2101,27 @@ mod tests {
     }
 
     #[test]
+    fn v12_direct_commit_failure_discards_staged_state_and_fences() {
+        let mut src = image();
+        let mut dst = MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let disk = CrashDisk { durable: dst,
+            pending: alloc::collections::BTreeMap::new(), ops: 0, cut: 0, torn: false };
+        let mut fs = Sosofs::mount_format(disk, MAGIC_V12).unwrap();
+        let generation = fs.generation();
+        let bitmap = fs.bitmap.clone();
+        let root = fs.tree_root;
+        fs.dirty = true;
+        assert_eq!(fs.commit(), Err(FsError::Io));
+        assert_eq!(fs.generation(), generation);
+        assert_eq!(fs.bitmap, bitmap);
+        assert_eq!(fs.tree_root, root);
+        assert!(!fs.dirty);
+        assert_eq!(fs.transaction_allocated, 0);
+        assert_eq!(fs.commit(), Err(FsError::Io));
+    }
+
+    #[test]
     fn v12_io_failure_fences_until_fresh_mount() {
         use crate::permissions::Identity;
         let mut src = image();
