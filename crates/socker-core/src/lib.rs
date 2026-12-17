@@ -496,7 +496,7 @@ pub struct Manifiesto {
     pub capas: Vec<String>,
     /// Experimental SosoFS v12 mount specifications, never legacy binds.
     v12_mounts: Vec<String>,
-    v12_storage: Option<(u64,u64)>,
+    v12_storage: Option<(u64,u64,Option<u64>)>,
     binds: Vec<(String,String,bool)>,
     /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
     /// la puerta en el kernel; sin alias en la interfaz del host.
@@ -534,7 +534,7 @@ fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(Str
 }
 
 /// Parse the kernel's experimental physical-block and metadata-item limits.
-pub fn parse_v12_storage(spec:&str)->Result<(u64,u64),String> {
+pub fn parse_v12_storage(spec:&str)->Result<(u64,u64,Option<u64>),String> {
     let (a,b)=spec.split_once('|').ok_or("v12_storage requiere BLOQUES|ITEMS")?;
     let number=|s:&str|->Result<u64,String>{
         if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()) {
@@ -542,9 +542,13 @@ pub fn parse_v12_storage(spec:&str)->Result<(u64,u64),String> {
         }
         s.parse().map_err(|_|"límite v12 fuera de rango".into())
     };
-    Ok((number(a)?,number(b)?))
+    let (b,temporary)=match b.split_once('|') {
+        Some((m,t))=>(m,Some(number(t)?)),
+        None=>(b,None),
+    };
+    Ok((number(a)?,number(b)?,temporary))
 }
-fn validar_v12_storage(storage:Option<(u64,u64)>,layers:&[String],volumes:&[(String,String)],ro:&[String],binds:&[(String,String,bool)])->Result<(),String> {
+fn validar_v12_storage(storage:Option<(u64,u64,Option<u64>)>,layers:&[String],volumes:&[(String,String)],ro:&[String],binds:&[(String,String,bool)])->Result<(),String> {
     if storage.is_some() && (layers.is_empty() || volumes.iter().any(|(n,_)|!ro.contains(n)) || binds.iter().any(|(_,_,ro)|!*ro)) {
         return Err("cuota v12 requiere capas y excluye volúmenes compartidos escribibles".into());
     }
@@ -601,8 +605,8 @@ impl Manifiesto {
         self.v12_mounts=mounts;
         Ok(())
     }
-    pub fn v12_storage(&self)->Option<(u64,u64)> {self.v12_storage}
-    pub fn set_v12_storage(&mut self,storage:Option<(u64,u64)>)->Result<(),String> {
+    pub fn v12_storage(&self)->Option<(u64,u64,Option<u64>)> {self.v12_storage}
+    pub fn set_v12_storage(&mut self,storage:Option<(u64,u64,Option<u64>)>)->Result<(),String> {
         validar_v12_storage(storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
         self.v12_storage=storage;
         Ok(())
@@ -799,8 +803,10 @@ impl Manifiesto {
             let key=if *ro {"bind_ro"}else{"bind"};
             s.push_str(&format!("{key}={source}|{target}\n"));
         }
-        if let Some((blocks,items))=self.v12_storage {
-            s.push_str(&format!("v12_storage={blocks}|{items}\n"));
+        if let Some((blocks,items,temporary))=self.v12_storage {
+            s.push_str(&format!("v12_storage={blocks}|{items}"));
+            if let Some(limit)=temporary {s.push_str(&format!("|{limit}"));}
+            s.push('\n');
         }
         for mount in &self.v12_mounts {
             s.push_str(&format!("v12_mount={mount}\n"));
@@ -1399,14 +1405,16 @@ mod v12_storage_tests {
     #[test]
     fn storage_roundtrip_and_fail_closed() {
         let mut m=Manifiesto::nuevo("demo",Base::Vacia);
-        assert!(m.set_v12_storage(Some((0,3))).is_err());
+        assert!(m.set_v12_storage(Some((0,3,None))).is_err());
         m.capas.push("/lower".into());
-        m.set_v12_storage(Some((0,3))).unwrap();
+        m.set_v12_storage(Some((0,3,None))).unwrap();
         let text=m.a_texto();
-        assert_eq!(Manifiesto::parse(&text).unwrap().v12_storage(),Some((0,3)));
+        assert_eq!(Manifiesto::parse(&text).unwrap().v12_storage(),Some((0,3,None)));
         assert!(Manifiesto::parse(&(text.clone()+"v12_storage=2|3\n")).is_err());
         assert!(Manifiesto::parse(&(text+"volumen=data:/data\n")).is_err());
-        for bad in ["1","1|","1|2|3","+1|3","18446744073709551616|1"] {
+        m.set_v12_storage(Some((0,3,Some(0)))).unwrap();
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap().v12_storage(),Some((0,3,Some(0))));
+        for bad in ["1","1|","1|2|3|4","1|2|","+1|3","18446744073709551616|1"] {
             assert!(parse_v12_storage(bad).is_err());
         }
     }
