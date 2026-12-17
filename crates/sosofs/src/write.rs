@@ -402,6 +402,12 @@ impl<D: BlockDevice> Sosofs<D> {
             self.rollback();
             return Err(e);
         }
+        if self.sb.magic == MAGIC_V12 {
+            if let Err(e)=crate::permissions::check_physical_limits(self) {
+                self.rollback();
+                return Err(e);
+            }
+        }
         // Bitmap CoW: liberar los bloques del bitmap viejo y asignar nuevos.
         let old_start = self.sb.bitmap_start.get();
         let old_blocks = self.sb.bitmap_blocks.get() as u64;

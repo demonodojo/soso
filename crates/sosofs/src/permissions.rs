@@ -140,12 +140,22 @@ impl OverlayRoots {
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct OverlayMountTable {
     mounts:Vec<(String,OverlayRoots)>,
+    physical_data_limit:Option<u64>,
 }
 impl OverlayMountTable {
     pub fn new(root:OverlayRoots)->Self {
-        Self{mounts:alloc::vec![(String::from("/"),root)]}
+        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
+    /// Limit committed data blocks across exclusive writable roots.
+    /// This does not promise a bound on global B-tree/bitmap overhead.
+    pub fn set_physical_data_limit(&mut self,blocks:u64)->Result<()> {
+        if self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
+            return Err(AuthorizationError::Denied);
+        }
+        self.physical_data_limit=Some(blocks);
+        Ok(())
+    }
     /// Partition a finite logical namespace budget over exclusive writable
     /// roots. Unused shares are not borrowed: every existing descriptor
     /// retains a stable per-root ceiling, including after fork.
@@ -191,6 +201,7 @@ impl OverlayMountTable {
         if !Self::valid_path(path) || self.mounts.iter().any(|(p,_)|p==path) {
             return Err(AuthorizationError::InvalidPath);
         }
+        if self.physical_data_limit.is_some() && topology.shared_volume && !topology.upper.read_only {return Err(AuthorizationError::Denied);}
         if self.mounts.len()>=64 {return Err(FsError::NoSpace.into());}
         self.mounts.try_reserve(1).map_err(|_|FsError::NoSpace)?;
         self.mounts.push((String::from(path),topology));
@@ -1533,7 +1544,7 @@ pub(crate) fn root_storage_usage<D:BlockDevice>(fs:&mut Sosofs<D>,root:Namespace
     budget:&mut usize)->Result<RootStorageUsage> {
     use crate::layout::{Key,KIND_DIRENT,KIND_EXTENT,DirentItem,ExtentItem};
     use zerocopy::FromBytes;
-    if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
+    if fs.write_fenced {return Err(FsError::Io.into());}
     let mut usage=RootStorageUsage::default();
     let mut pending=alloc::vec![root.ino];
     let mut seen=alloc::collections::BTreeSet::new();
@@ -1601,6 +1612,10 @@ pub(crate) fn root_storage_usage<D:BlockDevice>(fs:&mut Sosofs<D>,root:Namespace
 }
 impl OverlayMountTable {
     pub(crate) fn storage_usage<D:BlockDevice>(&self,fs:&mut Sosofs<D>,limit:usize)->Result<RootStorageUsage> {
+        if fs.dirty {return Err(FsError::Io.into());}
+        self.staged_storage_usage(fs,limit)
+    }
+    fn staged_storage_usage<D:BlockDevice>(&self,fs:&mut Sosofs<D>,limit:usize)->Result<RootStorageUsage> {
         if limit==0 || limit>MAX_QUOTA_ENTRIES {return Err(FsError::NoSpace.into());}
         let mut budget=limit;
         let mut usage=RootStorageUsage::default();
@@ -1611,6 +1626,23 @@ impl OverlayMountTable {
         }
         Ok(usage)
     }
+}
+
+/// Validate the staged tree before the alternate superblock is written.
+pub(crate) fn check_physical_limits<D:BlockDevice>(fs:&mut Sosofs<D>)->core::result::Result<(),FsError> {
+    let limits=core::mem::take(&mut fs.physical_limits);
+    let result=(|| {
+        for table in &limits {
+            let usage=table.staged_storage_usage(fs,MAX_QUOTA_ENTRIES)
+                .map_err(|e|match e {AuthorizationError::Filesystem(e)=>e,_=>FsError::Corrupt})?;
+            if usage.data_blocks>table.physical_data_limit.ok_or(FsError::Corrupt)? {
+                return Err(FsError::NoSpace);
+            }
+        }
+        Ok(())
+    })();
+    fs.physical_limits=limits;
+    result
 }
 
 pub(crate) fn check_quota_admission<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>,
@@ -2545,10 +2577,28 @@ impl DescriptorTable {
         let candidate=table.reservations()?;
         guards.try_reserve(candidate.len()).map_err(|_|FsError::NoSpace)?;
         guards.extend(candidate);
+        let mut limits=self.physical_limits(&[])?;
+        if let Some(max)=table.physical_data_limit {
+            if table.storage_usage(fs,MAX_QUOTA_ENTRIES)?.data_blocks>max {
+                return Err(FsError::NoSpace.into());
+            }
+            limits.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+            limits.push(table.clone());
+        }
         install_image_guards(fs,&guards)?;
+        fs.physical_limits=limits;
         self.overlays.insert(namespace,LiveOverlay{table,retired:false});
         self.last_overlay_id=namespace;
         Ok(())
+    }
+    fn physical_limits(&self,exclude:&[u64])->Result<Vec<OverlayMountTable>> {
+        let mut limits=Vec::new();
+        for (&namespace,entry) in &self.overlays {
+            if exclude.contains(&namespace) || entry.table.physical_data_limit.is_none(){continue;}
+            limits.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+            limits.push(entry.table.clone());
+        }
+        Ok(limits)
     }
     pub(crate) fn overlay_reservations(&self)->Result<Vec<RootReservation>> {
         let mut live=Vec::new();
@@ -2615,7 +2665,9 @@ impl DescriptorTable {
             }
         }
         if dead.is_empty(){return Ok(());}
+        let limits=self.physical_limits(&dead)?;
         install_image_guards(fs,&live)?;
+        fs.physical_limits=limits;
         for namespace in dead {self.overlays.remove(&namespace);}
         Ok(())
     }

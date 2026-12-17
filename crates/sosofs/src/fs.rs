@@ -79,6 +79,7 @@ pub struct Sosofs<D: BlockDevice> {
     // identities, not path prefixes. Never persisted to the volume.
     pub(crate) frozen_image_inodes: Vec<u64>,
     pub(crate) pinned_image_ancestors: Vec<u64>,
+    pub(crate) physical_limits: Vec<crate::permissions::OverlayMountTable>,
 }
 
 impl<D: BlockDevice> Sosofs<D> {
@@ -159,6 +160,7 @@ impl<D: BlockDevice> Sosofs<D> {
             alloc_hint: 2,
             frozen_image_inodes: Vec::new(),
             pinned_image_ancestors: Vec::new(),
+            physical_limits: Vec::new(),
             dev,
             sb,
         })
