@@ -488,6 +488,84 @@ fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     Ok(())
 }
 
+/// Rename a regular file or literal symlink in the merged view. Do not
+/// follow the final link on either side. A lower source is copied to
+/// the new upper name; an upper source retains its inode and hardlinks.
+pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], old:&str, new:&str, mtime:u64) -> Result<()> {
+    if old=="/" || new=="/" {return Err(AuthorizationError::InvalidPath);}
+    let (old_prefix,old_name)=old.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    let (new_prefix,new_name)=new.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(old_name)?;
+    AuthorizedV12::<D>::component(new_name)?;
+    if old_name==OVERLAY_WHITEOUT_DIR || new_name==OVERLAY_WHITEOUT_DIR {
+        return Err(AuthorizationError::Denied);
+    }
+    let old_prefix=if old_prefix.is_empty(){"/"}else{old_prefix};
+    let new_prefix=if new_prefix.is_empty(){"/"}else{new_prefix};
+    let source_rows=overlay_resolve(fs,id,upper,lowers,old)?;
+    let (scope,source,kind)=source_rows[0];
+    if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+    let mut source_perms=fs.inode_permissions(source)?;
+    let old_rows=overlay_resolve(fs,id,upper,lowers,old_prefix)?;
+    let new_rows=overlay_resolve(fs,id,upper,lowers,new_prefix)?;
+    if old_rows[0].2!=FT_DIR || new_rows[0].2!=FT_DIR {return Err(FsError::NotADir.into());}
+    let old_perms=fs.inode_permissions(old_rows[0].1)?;
+    let new_perms=fs.inode_permissions(new_rows[0].1)?;
+    if !permits_remove(id,old_perms,source_perms)
+        || !permits(id,new_perms,Access::CHANGE_DIRECTORY) {
+        return Err(AuthorizationError::Denied);
+    }
+    let victim=match overlay_resolve(fs,id,upper,lowers,new) {
+        Ok(rows)=>{
+            let (scope,ino,kind)=rows[0];
+            if !matches!(kind,FT_FILE|FT_SYMLINK) {return Err(FsError::NotAFile.into());}
+            let perms=fs.inode_permissions(ino)?;
+            if !permits_remove(id,new_perms,perms) {return Err(AuthorizationError::Denied);}
+            Some((scope,ino,perms))
+        },
+        Err(AuthorizationError::Filesystem(FsError::NotFound))=>None,
+        Err(e)=>return Err(e),
+    };
+    if victim.is_some_and(|(s,ino,_)|s==scope && ino==source) {return Ok(());}
+    if scope!=upper && kind==FT_FILE && !permits(id,source_perms,Access::READ) {
+        return Err(AuthorizationError::Denied);
+    }
+    let (old_anchor,old_parents,old_extra,old_effective)=plan_upper_path(fs,id,upper,lowers,old_prefix)?;
+    let (new_anchor,new_parents,new_extra,new_effective)=plan_upper_path(fs,id,upper,lowers,new_prefix)?;
+    if old_extra!=0 || new_extra!=0 || old_effective.mode & 0o2000 != 0
+        || new_effective.mode & 0o2000 != 0
+        || !permits_remove(id,old_effective,source_perms)
+        || !permits(id,new_effective,Access::CHANGE_DIRECTORY)
+        || victim.is_some_and(|(_,_,p)|!permits_remove(id,new_effective,p)) {
+        return Err(AuthorizationError::Denied);
+    }
+    let source_upper=scope==upper;
+    let markers=if old_parents.is_empty(){whiteout_directory(fs,upper,old_anchor,true)?}else{None};
+    let already=whiteout_present(fs,upper,markers,old_name)?;
+    let victim_upper=victim.filter(|(s,_,_)|*s==upper);
+    let freed=if let Some((_,ino,_))=victim_upper {
+        let st=fs.stat_inode(ino)?;
+        if st.nlink()==1 {st.size.get()}else{0}
+    }else{0};
+    let copied=if source_upper {0}else{fs.stat_inode(source)?.size.get()};
+    // Parent chains can share a prefix. Overestimate the entry cost
+    // safely rather than risk admitting growth past the configured limit.
+    let new_entries=old_parents.len()+new_parents.len()+usize::from(markers.is_none())
+        +usize::from(!already)+usize::from(!source_upper);
+    let growth_entries=new_entries.saturating_sub(usize::from(victim_upper.is_some()));
+    let growth_bytes=copied.saturating_sub(freed);
+    if growth_bytes!=0 {
+        check_quota_admission(fs,Some(upper),growth_bytes,growth_entries,MAX_QUOTA_ENTRIES)?;
+    } else if upper.quota_bytes!=0 && growth_entries!=0 {
+        check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,growth_entries,MAX_QUOTA_ENTRIES)?;
+    }
+    source_perms.mode &= 0o777;
+    fs.overlay_rename_owned(old_anchor,&old_parents,old_name,new_anchor,&new_parents,new_name,
+        source,source_upper,source_perms,mtime)?;
+    Ok(())
+}
+
 /// A copy-up request is made only by a trusted layer resolver, using the
 /// same virtual name on two disjoint mount capabilities. Until merged
 /// component lookup exists, reject symlink parents and dot components
