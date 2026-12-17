@@ -3704,6 +3704,12 @@ mod tests {
         for update in [OverlayUpdate::Truncate(0),OverlayUpdate::Chmod(0o640)] {
             assert!(fs.overlay_update(id,&topo,"/sub/file",update,0).is_err());
         }
+        // Renaming to an existing alias is a no-op, not a copy-up.
+        fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/sub/file",0).unwrap();
+        assert!(fs.overlay_rename(id,topo.upper(),topo.lowers(),"/alias","/moved",0).is_err());
+        assert!(fs.overlay_rename(id,topo.upper(),topo.lowers(),"/sub","/moved-dir",0).is_err());
+        assert!(fs.overlay_path_metadata(id,&topo,"/moved",true).is_err());
+        assert!(fs.overlay_path_metadata(id,&topo,"/moved-dir",true).is_err());
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
         let (ino,st,_)=fs.overlay_path_metadata(id,&topo,"/alias",true).unwrap();
         assert_eq!(st.nlink(),2);

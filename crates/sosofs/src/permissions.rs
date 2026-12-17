@@ -1022,7 +1022,7 @@ fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
                     _=>return Err(FsError::Corrupt.into()),
                 }
                 let st=fs.stat_inode(ino)?;
-                if kind==FT_FILE && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+                if kind!=FT_DIR && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
                 if kind!=FT_DIR {
                     bytes=bytes.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
                     if bytes>16*1024*1024 {return Err(FsError::NoSpace.into());}
@@ -1096,6 +1096,10 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
         Err(e)=>return Err(e),
     };
     if victim.is_some_and(|(s,ino,_)|s==scope && ino==source) {return Ok(());}
+    // Moving a lower alias would materialize an independent upper inode.
+    if scope!=upper && !directory && fs.stat_inode(source)?.nlink()!=1 {
+        return Err(AuthorizationError::Denied);
+    }
     if directory && victim.is_some() && !overlay_names(fs,id,upper,lowers,new)?.is_empty() {
         return Err(FsError::DirNotEmpty.into());
     }
