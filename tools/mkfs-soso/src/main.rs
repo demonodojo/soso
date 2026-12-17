@@ -164,6 +164,26 @@ fn reject_protected_image(file: &mut std::fs::File) -> std::io::Result<()> {
 mod migration_tests {
     use super::*;
     #[test]
+    fn mkfs_fresh_v12_publishes_only_verified_new_image() {
+        let dir=std::env::temp_dir().join(format!("mkfs-fresh-v12-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree=dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("data"),b"preserved").unwrap();
+        let image=dir.join("new.img");
+        fresh_v12(&tree,&[],&image,128).unwrap();
+        let before=std::fs::read(&image).unwrap();
+        assert!(fresh_v12(&tree,&[],&image,128).is_err());
+        assert_eq!(std::fs::read(&image).unwrap(),before);
+        let invalid=dir.join("invalid.img");
+        assert!(fresh_v12(&tree,&[],&invalid,2).is_err());
+        assert!(!invalid.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mkfs_does_not_truncate_either_protected_superblock() {
         let path = std::env::temp_dir().join(format!("mkfs-protected-{}.img", std::process::id()));
         for slot in 0..2 {
