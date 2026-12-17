@@ -8219,7 +8219,7 @@ pub fn run_sosofs_v12_namespace() {
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
-        for marker in ["V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
+        for marker in ["V12_NAMESPACE_QUOTA_OK","V12_NAMESPACE_RW_OK","V12_NAMESPACE_RO_OK","V12_NAMESPACE_LINUX_OK"] {assert!(log.contains(marker),"{marker} missing");}
         let report=check_v12(FileBlockDevice::open(&image).unwrap(),4096).unwrap();
         assert_eq!(report.unreferenced_blocks,0);
         assert_eq!(report.inodes,initial.inodes+4);
@@ -8233,6 +8233,7 @@ pub fn run_sosofs_v12_namespace() {
         assert!(view.path_metadata("/jail/linux-child",false).is_err());
         assert!(view.path_metadata("/jail/linux-denied",false).is_err());
         assert_eq!(view.read("/jail/inside").unwrap(), b"inside");
+        assert!(view.path_metadata("/jail/quota-file",false).is_err());
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
 }
