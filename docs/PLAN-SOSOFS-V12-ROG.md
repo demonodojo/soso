@@ -285,6 +285,22 @@ los marcados. Las regresiones prueban apertura, exec fallido, cierre
 selectivo, cursor compartido y append de solo escritura y lectura/escritura.
 Otros flags POSIX siguen pendientes; no se pretende compatibilidad total.
 
+**Segundo bloque #233:** `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` admite el mínimo
+de FD bajo el bloqueo de la tabla compartida; `F_GETFL` informa del modo
+efectivo soportado. Se autoriza fcntl en namespaces v12 y se rechazan
+offsets negativos de pread Linux. `access`, `faccessat` y `faccessat2`
+(sólo flags cero) comprueban los bits DAC solicitados, incluso F_OK sin
+exigir lectura final, con ancla de directorio y scope revalidados y EROFS
+para escritura sobre montajes RO. `O_NOFOLLOW` rechaza enlaces finales
+antes de abrir o truncar, conserva EEXIST en creación exclusiva y no
+reemplaza enlaces colgantes. `getdents64` Linux sintetiza punto y
+punto-punto desde identidad de inodo; en la raíz confinada ambos son
+la misma raíz. El ABI nativo conserva su enumeración anterior.
+Se amplían pruebas host y guest RW/RO para estos casos y se corrigen
+los fixtures de ejecutables para conceder explícitamente permiso de
+ejecución tras la creación. Pendientes compilación y ejecución; no se
+amplía la autoridad sobre el VFS legacy ni se cambia el formato.
+
 **Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
 fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
 resultados de ejecución de las nuevas suites todavía. No se declara
