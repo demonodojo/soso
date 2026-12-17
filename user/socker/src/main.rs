@@ -89,7 +89,8 @@ fn uso() {
         crea siempre un contenedor nuevo; nombre automático si no se da --name.
         IMAGEN es una referencia OCI local, soso-minimal o scratch.
         --cpu PCT y --disco MiB son extensiones nativas de Soso.
-        --v12-storage BLOQUES|ITEMS[|TEMPORALES[|HOJAS]] y --v12-mount DEST|UPPER|LOWER son experimentales.
+        --storage-opt CLAVE=VALOR (size, soso.data-blocks, soso.metadata-items,
+        soso.cow-blocks, soso.metadata-leaves); --v12-mount es experimental.
         Red propia por defecto; no se reutilizan contenedores existentes.
   create [--name NOMBRE] [opciones de run] IMAGEN [programa args...]
   start [-a|--attach] NOMBRE  arranca el comando guardado, sin crear otro contenedor
@@ -335,7 +336,7 @@ fn crear_topes(
     volumenes: Vec<(String, String)>,
     volumenes_ro: &[String],
     v12_mounts: &[String],
-    v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
+    v12_storage: Option<core_::V12Storage>,
     binds: &[(String,String,bool)],
     red: Red,
     publicar: Vec<(u16, u16)>,
@@ -418,7 +419,7 @@ struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
     v12_mounts: Vec<String>,
-    v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
+    v12_storage: Option<core_::V12Storage>,
     binds: Vec<(String,String,bool)>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: Vec<String>,
@@ -546,14 +547,16 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     }
                     o.cpu_pct = Some(pct);
                 }
-                "--v12-storage" => {
-                    if o.v12_storage.is_some() {return Err("--v12-storage repetido".into());}
-                    o.v12_storage=Some(core_::parse_v12_storage(valor()?)?);
+                "--storage-opt" => {
+                    let spec=valor()?;
+                    let (key,value)=spec.split_once('=').ok_or("--storage-opt requiere CLAVE=VALOR")?;
+                    core_::aplicar_storage_opt(&mut o.disco_mib,&mut o.v12_storage,key,value)?;
                 }
                 "--v12-mount" => {
                     core_::agregar_v12_mount(&mut o.v12_mounts,valor()?)?;
                 }
                 "--disco" => {
+                    if o.disco_mib.is_some(){return Err("cuota de disco repetida".into());}
                     let v = valor()?;
                     o.disco_mib = Some(
                         v.parse()
@@ -1490,10 +1493,8 @@ fn lanzar_configurado(
     for mount in m.v12_mounts() {
         bloque.push_str(&format!("\nv12_mount={mount}"));
     }
-    if let Some((blocks,items,temporary,leaves))=m.v12_storage() {
-        bloque.push_str(&format!("\nv12_storage={blocks}|{items}"));
-        if let Some(limit)=temporary {bloque.push_str(&format!("|{limit}"));}
-        if let Some(limit)=leaves {bloque.push_str(&format!("|{limit}"));}
+    if let Some(storage)=m.v12_storage() {
+        bloque.push_str(&format!("\nv12_storage={}",core_::format_v12_storage(storage)));
     }
     if disco_bytes != 0 {
         bloque.push_str(&format!("\ndisco={disco_bytes}"));
