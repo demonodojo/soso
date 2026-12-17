@@ -105,6 +105,13 @@ impl ProductionPolicy {
     pub fn permissions(&self, facts: &BTreeMap<u64, InodeFacts>, ino: u64, inode: &InodeItem)
         -> Result<InodePermissions, FsError> {
         let f = facts.get(&ino).ok_or(FsError::Corrupt)?;
+        self.permissions_for_facts(f, inode)
+    }
+
+    /// The fresh-image builder uses the same policy as migration, on the
+    /// final virtual path rather than the host file's ownership and mode.
+    pub(crate) fn permissions_for_facts(&self, f: &InodeFacts, inode: &InodeItem)
+        -> Result<InodePermissions, FsError> {
         let first = f.paths.first().ok_or(FsError::Corrupt)?;
         let private = f.paths.iter().any(|p| PRIVATE_PATHS.contains(&p.as_str()));
         // One owner only if every name agrees; any disagreement keeps root.
