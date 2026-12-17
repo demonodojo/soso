@@ -278,6 +278,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
     if task::v12_io::root_test() {
+        if !pareja_coherente {
+            println!("V12_ROOT_INIT_BLOCKED: incoherent kernel/rootfs update");
+            kshell::run();
+        }
         // The candidate boots the actual init entry point, but remains
         // unprivileged until V3 defines and validates service capability
         // admission. The synthetic GPT test is read-only, with no ESP,
