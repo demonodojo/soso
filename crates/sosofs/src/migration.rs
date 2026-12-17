@@ -2217,6 +2217,36 @@ mod tests {
     }
 
     #[test]
+    fn v12_generation_exhaustion_rejects_mutation_and_publication_without_io() {
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        // Install a valid final-generation superblock in both slots.
+        let mut fs=Sosofs::mount_format(dst,MAGIC_V12).unwrap();
+        let mut sb=fs.sb;
+        sb.generation=u64::MAX.into();
+        let mut block=[0;BLOCK_SIZE];
+        sb.write_to_block(&mut block);
+        for slot in 0..2 { fs.dev.write_block(slot,&block).unwrap(); }
+        fs.dev.flush().unwrap();
+        let disk=CrashDisk{durable:fs.into_device(),pending:alloc::collections::BTreeMap::new(),
+            ops:0,cut:usize::MAX,torn:false};
+        let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+        let bitmap=fs.bitmap.clone();
+        let root=fs.tree_root;
+        assert_eq!(fs.create_owned(ROOT_INODE,"exhausted",b"data",0,
+            InodePermissions{uid:0,gid:0,mode:0o600},false),Err(FsError::Corrupt));
+        fs.dirty=true;
+        assert_eq!(fs.commit(),Err(FsError::Corrupt));
+        assert_eq!(fs.generation(),u64::MAX);
+        assert_eq!(fs.tree_root,root);
+        assert_eq!(fs.bitmap,bitmap);
+        assert!(!fs.dirty && !fs.write_fenced);
+        assert_eq!(fs.dev.ops,0);
+        assert_eq!(fs.resolve("/exhausted"),Err(FsError::NotFound));
+    }
+
+    #[test]
     fn v12_direct_commit_failure_discards_staged_state_and_fences() {
         let mut src = image();
         let mut dst = MemBlockDevice::new(src.block_count());
