@@ -10,6 +10,22 @@ static I sc5(I nr,I a,I b,I c,I d,I e) {
 static I sc(I nr,I a,I b,I c) { return sc5(nr,a,b,c,0,0); }
 static void finish(I code) { sc(60,code,0,0); for (;;) {} }
 static I openat(I fd,const char *p,I flags,I mode) { return sc5(257,fd,(I)p,flags,mode,0); }
+static unsigned long le64(const unsigned char *p) {
+    unsigned long n=0;
+    for (unsigned i=0;i<8;i++) n|=(unsigned long)p[i]<<(8*i);
+    return n;
+}
+static int dots(I fd,unsigned long *self,unsigned long *parent) {
+    unsigned char d[24];
+    if (sc(8,fd,0,0)!=0 || sc(217,fd,(I)d,23)!=-22
+        || sc(217,fd,(I)d,24)!=24 || d[16]!=24 || d[17]!=0 || d[18]!=4
+        || d[19]!='.' || d[20]!=0 || le64(d+8)!=1) return 0;
+    *self=le64(d);
+    if (sc(217,fd,(I)d,24)!=24 || d[16]!=24 || d[17]!=0 || d[18]!=4
+        || d[19]!='.' || d[20]!='.' || d[21]!=0 || le64(d+8)!=2) return 0;
+    *parent=le64(d);
+    return sc(8,fd,0,0)==0;
+}
 void _start(void) {
     const char *denied[]={"/outside","/../outside","/escape","/shared","/@v12/outside"};
     for (unsigned i=0;i<sizeof(denied)/sizeof(denied[0]);i++)
@@ -20,6 +36,8 @@ void _start(void) {
     for (unsigned i=0;i<6;i++) if (buf[i]!="inside"[i]) finish(3);
     I dir=openat(-100,"/",0x10000,0);
     if (dir<0 || sc(81,dir,0,0)!=0 || openat(dir,"../outside",0,0)>=0) finish(4);
+    unsigned long root_ino, root_parent;
+    if (!dots(dir,&root_ino,&root_parent) || !root_ino || root_parent!=root_ino) finish(36);
     if (sc(21,(I)"/inside",4,0)!=0 || sc(21,(I)"/inside",1,0)!=-13
         || sc(269,dir,(I)"inside",0)!=0
         || sc5(439,dir,(I)"absolute",4,0,0)!=0
@@ -105,6 +123,8 @@ void _start(void) {
         || sc(3,fd,0,0)!=0) finish(8);
     if (sc5(264,dir,(I)"linux-child",dir,(I)"linux-moved",0)!=0
         || sc(258,dir,(I)"linux-child",0700)!=0) finish(9);
+    unsigned long child_ino, child_parent;
+    if (!dots(child,&child_ino,&child_parent) || child_ino==root_ino || child_parent!=root_ino) finish(37);
     fd=openat(child,"result",0,0);
     if (fd<0 || sc(0,fd,(I)buf,6)!=6 || sc(3,fd,0,0)!=0) finish(10);
     for (unsigned i=0;i<6;i++) if (buf[i]!="linux!"[i]) finish(11);
