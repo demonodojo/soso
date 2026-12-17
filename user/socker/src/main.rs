@@ -1444,7 +1444,25 @@ fn lanzar_configurado(
 ) -> Result<u8, String> {
     m.validar_v12()?;
     for (source,_,_) in m.binds() {if !es_dir(source){return Err(format!("bind: no existe el directorio {source}"));}}
-    if (!m.v12_mounts().is_empty() || m.v12_storage().is_some()) && servicio.is_some() {return Err("montajes v12 experimentales no admitidos en Compose todavía".into());}
+    if let Some(s) = servicio {
+        if !m.v12_mounts().is_empty() {
+            return Err("montajes v12 experimentales no admitidos en Compose todavía".into());
+        }
+        // Check the effective manifest at the final launch boundary, not just
+        // the ownership marker. A removed quota must never silently become unlimited.
+        if m.v12_storage()!=s.v12_storage {
+            return Err("la cuota v12 del manifiesto no coincide con Compose".into());
+        }
+        if s.v12_storage.is_some() {
+            let layer=normalizar_imagen(&s.imagen)?;
+            if s.imagen=="minima" || m.base!=Base::Vacia || m.capas.as_slice()!=[layer]
+                || m.disco_mib!=s.disco_mib || m.volumenes!=s.volumenes
+                || m.volumenes.iter().any(|(n,_)|m.volumen_solo_lectura(n)!=s.volumenes_ro.contains(n))
+                || !m.binds().is_empty() || !s.binds.is_empty() || !s.archivos_ro.is_empty() {
+                return Err("configuración de almacenamiento v12 no coincide con Compose".into());
+            }
+        }
+    }
     // Never launch a process that we cannot safely identify later.
     boot_id()?;
     let marca = format!("SOCKER={nombre}");
