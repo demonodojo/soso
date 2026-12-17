@@ -88,6 +88,45 @@ impl NamespaceRoot {
     }
 }
 
+/// A root reservation has a role distinct from the descriptor RO bit.
+/// Ordinary namespaces (including RO namespaces) remain exclusive.
+/// Only explicitly admitted immutable image lowers may share exactly
+/// the same root inode. Ancestors/descendants always conflict.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RootReservation {root:NamespaceRoot, shared_lower:bool}
+impl RootReservation {
+    pub fn exclusive(root:NamespaceRoot)->Self {Self{root,shared_lower:false}}
+    pub fn shared_lower(root:NamespaceRoot)->Result<Self> {
+        if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
+        Ok(Self{root,shared_lower:true})
+    }
+    pub fn root(self)->NamespaceRoot {self.root}
+    pub fn is_shared_lower(self)->bool {self.shared_lower}
+}
+
+/// Prepared overlay topology, owned by trusted admission code. Does not
+/// itself reserve the roots or authorize future writes to image layers.
+#[derive(Clone,Debug)]
+pub struct OverlayRoots {
+    upper:NamespaceRoot,
+    lowers:Vec<NamespaceRoot>,
+    canonical_upper:String,
+    canonical_lowers:Vec<String>,
+}
+impl OverlayRoots {
+    pub fn upper(&self)->NamespaceRoot {self.upper}
+    pub fn lowers(&self)->&[NamespaceRoot] {&self.lowers}
+    pub fn canonical_upper(&self)->&str {&self.canonical_upper}
+    pub fn canonical_lowers(&self)->&[String] {&self.canonical_lowers}
+    pub fn reservations(&self)->Result<Vec<RootReservation>> {
+        let mut out=Vec::new();
+        out.try_reserve_exact(self.lowers.len()+1).map_err(|_|FsError::NoSpace)?;
+        out.push(RootReservation::exclusive(self.upper));
+        for &lower in &self.lowers {out.push(RootReservation::shared_lower(lower)?);}
+        Ok(out)
+    }
+}
+
 /// Verify that every namespace-visible reference to an inode stays under
 /// the selected root. This is deliberately conservative: a shared hardlink
 /// spanning roots is not a writable or readable namespace capability.
@@ -184,6 +223,58 @@ pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot
     if aa.contains(&b.ino) { return Ok(true); }
     let bb = directory_ancestors(fs, b.ino, &mut budget)?;
     Ok(bb.contains(&a.ino))
+}
+
+/// This decision must be made under the same lock as publication of
+/// live process reservations. Equal shared lowers are the only exception
+/// to the preexisting overlap prohibition.
+pub(crate) fn reservation_conflicts<D:BlockDevice>(fs:&mut Sosofs<D>,
+    candidate:RootReservation, live:RootReservation)->Result<bool> {
+    let overlaps=roots_overlap(fs,candidate.root,live.root)?;
+    if !overlaps {return Ok(false);}
+    Ok(!(candidate.shared_lower && live.shared_lower && candidate.root==live.root))
+}
+
+pub(crate) fn prepare_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
+    upper:&str, lowers:&[&str], quota:u64)->Result<OverlayRoots> {
+    if lowers.is_empty() || lowers.len()>OVERLAY_MAX_LOWERS {return Err(AuthorizationError::InvalidPath);}
+    let (root,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,upper,false)?;
+    let upper=root.with_quota(quota);
+    let mut lower_roots=Vec::new();
+    let mut canonical_lowers=Vec::new();
+    lower_roots.try_reserve_exact(lowers.len()).map_err(|_|FsError::NoSpace)?;
+    canonical_lowers.try_reserve_exact(lowers.len()).map_err(|_|FsError::NoSpace)?;
+    roots_overlap(fs,upper,upper)?;
+    for path in lowers {
+        let (root,canonical)=AuthorizedV12::namespace_root(fs,setup,path,true)?;
+        if roots_overlap(fs,upper,root)? {return Err(AuthorizationError::Denied);}
+        for &prior in &lower_roots {
+            if roots_overlap(fs,prior,root)? {return Err(AuthorizationError::Denied);}
+        }
+        lower_roots.push(root);
+        canonical_lowers.push(canonical);
+    }
+    Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers})
+}
+
+pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
+    prepared:&OverlayRoots, live:&[RootReservation])->Result<bool> {
+    // All paths must still denote exactly the previously admitted root.
+    // Revalidate aliases/canonical spelling and pairwise disjointness.
+    let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
+    let current=prepare_overlay_roots(fs,setup,&prepared.canonical_upper,&lower_names,
+        prepared.upper.quota_bytes)?;
+    if current.upper!=prepared.upper || current.lowers!=prepared.lowers
+        || current.canonical_upper!=prepared.canonical_upper
+        || current.canonical_lowers!=prepared.canonical_lowers {
+        return Err(AuthorizationError::Denied);
+    }
+    for candidate in current.reservations()? {
+        for &existing in live {
+            if reservation_conflicts(fs,candidate,existing)? {return Ok(false);}
+        }
+    }
+    Ok(true)
 }
 
 const OVERLAY_MAX_LOWERS: usize = 8;
