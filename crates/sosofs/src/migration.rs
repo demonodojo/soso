@@ -2398,6 +2398,71 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_directory_rename_survives_every_write_and_flush_cut() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(256);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,256,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,256).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/lower","/lower/tree","/lower/tree/sub","/upper","/upper/tree","/upper/dest","/lower/dest"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/lower/tree/sub/low",b"lower",0,0o600,false).unwrap();
+            v.create("/upper/tree/high",b"upper",0,0o600,false).unwrap();
+            v.create("/lower/dest/foreign",b"foreign",0,0o600,false).unwrap();
+        }
+        let mut initial=RestrictedV12::open(editor.into_device(),256).unwrap();
+        let (lo,_)=initial.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=initial.namespace_root(id,"/upper",false).unwrap();
+        initial.overlay_unlink(id,hi,&[lo],"/dest/foreign",0).unwrap();
+        let original=initial.authorized_scoped(id,0o022,Some(hi)).unwrap().path_metadata("/tree",false).unwrap().0;
+        let generation=initial.0.generation();
+        let before=initial.0.into_device();
+        let attempt=|disk:CrashDisk| {
+            let mut fs=RestrictedV12::open(disk,256).unwrap();
+            let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+            let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+            let result=fs.overlay_rename(id,hi,&[lo],"/tree","/dest",9);
+            (result,fs.0.into_device())
+        };
+        let (ok,complete)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+            ops:0,cut:usize::MAX,torn:false});
+        ok.unwrap();
+        assert!(complete.ops>0 && complete.pending.is_empty());
+        for torn in [false,true] {
+            for cut in 0..complete.ops {
+                let (result,disk)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                    ops:0,cut,torn});
+                assert!(result.is_err(),"cut {cut}");
+                let mut fs=RestrictedV12::open(disk.durable,256).unwrap();
+                let observed=fs.0.generation();
+                assert!(observed==generation || observed==generation+1);
+                let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+                let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+                let layers=[lo];
+                assert_eq!(fs.authorized_scoped(id,0o022,Some(lo)).unwrap().read("/tree/sub/low").unwrap(),b"lower");
+                assert!(fs.overlay_entry(id,hi,&layers,"/dest/foreign").is_err());
+                if observed==generation {
+                    assert_eq!(fs.overlay_entry(id,hi,&layers,"/tree/sub/low"),Ok((lo,FT_FILE)));
+                    assert!(fs.overlay_names(id,hi,&layers,"/dest").unwrap().is_empty());
+                    assert_eq!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().path_metadata("/tree",false).unwrap().0,original);
+                } else {
+                    assert_eq!(fs.overlay_entry(id,hi,&layers,"/tree"),Err(AuthorizationError::Filesystem(FsError::NotFound)));
+                    let mut v=fs.authorized_scoped(id,0o022,Some(hi)).unwrap();
+                    assert_eq!(v.path_metadata("/dest",false).unwrap().0,original);
+                    assert_eq!(v.read("/dest/sub/low").unwrap(),b"lower");
+                    assert_eq!(v.read("/dest/high").unwrap(),b"upper");
+                }
+                assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+            }
+        }
+    }
+
+    #[test]
     fn v12_overlay_rename_directory_materializes_visible_subtree_and_keeps_upper_identity() {
         use crate::permissions::{Identity,AuthorizationError};
         let mut src=image_with_blocks(512);
