@@ -353,6 +353,12 @@ fn mount_live() {
         Ok(markers) if markers.iter().any(|m| matches!(m,
             FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)) => {
             if markers == [FormatMarker::Permissions12; 2] {
+                if let Err(e) = crate::drivers::live_disk::validate_v12_geometry(&root) {
+                    println!("V12_GPT_GEOMETRY_REJECTED: {e}");
+                    println!("V12_GPT_ROOT_NOT_MOUNTED: offline migration/recovery required");
+                    return;
+                }
+                println!("V12_GPT_GEOMETRY_OK");
                 match crate::task::inspect_v12_boot(&mut root) {
                     Ok(()) => println!("V12_GPT_BOOT_INSPECTION_OK"),
                     Err(e) => println!("V12_GPT_BOOT_INSPECTION_FAILED: {e}"),
