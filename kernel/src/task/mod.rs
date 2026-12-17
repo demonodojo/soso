@@ -4086,7 +4086,9 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     }
     let v12 = request.is_some();
     let data = if v12 {
-        if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty())) || !capas.is_empty() || !montajes.is_empty() {
+        let layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
+        if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty()))
+            || (!capas.is_empty() && !layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
         let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?;
