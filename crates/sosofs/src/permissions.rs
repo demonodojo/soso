@@ -569,6 +569,75 @@ fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     Ok(())
 }
 
+/// A copy plan for a merged directory rename. Parent references never
+/// leave the exclusively borrowed volume; indices refer to earlier nodes.
+#[derive(Clone, Copy)]
+pub(crate) enum OverlayTreeParent { Root, Existing(u64), Copied(usize) }
+pub(crate) struct OverlayCopyNode {
+    pub parent:OverlayTreeParent,
+    pub source:u64,
+    pub name:String,
+    pub perms:InodePermissions,
+}
+
+/// Materialize only visible lower entries. Upper inodes and hardlinks
+/// remain in place. Bound work before publication; reject lower files
+/// with multiple names until overlay hardlink indexing is implemented.
+fn plan_overlay_tree<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
+    upper:NamespaceRoot, lowers:&[NamespaceRoot], path:&str)
+    -> Result<(Vec<OverlayCopyNode>,u64)> {
+    let mut plan=Vec::new();
+    let mut pending=alloc::vec![(String::from(path),OverlayTreeParent::Root,0usize)];
+    let mut budget=512usize;
+    let mut bytes=0u64;
+    while let Some((dir,parent,depth))=pending.pop() {
+        if depth>=64 {return Err(AuthorizationError::InvalidPath);}
+        let rows=overlay_resolve(fs,id,upper,lowers,&dir)?;
+        // An exclusively upper subtree has no lower contributions to
+        // materialize, including an opaque directory.
+        if rows.len()==1 && rows[0].0==upper {continue;}
+        let dir_perms=fs.inode_permissions(rows[0].1)?;
+        let names=overlay_names(fs,id,upper,lowers,&dir)?;
+        budget=budget.checked_sub(names.len()).ok_or(FsError::NoSpace)?;
+        for (name,kind) in names {
+            let child=alloc::format!("{dir}/{name}");
+            let candidates=overlay_resolve(fs,id,upper,lowers,&child)?;
+            let (scope,ino,actual)=candidates[0];
+            if kind!=actual {return Err(FsError::Corrupt.into());}
+            let child_parent=if scope==upper {
+                OverlayTreeParent::Existing(ino)
+            }else{
+                let mut perms=fs.inode_permissions(ino)?;
+                if !permits(id,dir_perms,Access::CHANGE_DIRECTORY) || dir_perms.mode & 0o2000 != 0 {
+                    return Err(AuthorizationError::Denied);
+                }
+                match kind {
+                    FT_DIR if !permits(id,perms,Access::LIST_DIRECTORY)=>return Err(AuthorizationError::Denied),
+                    FT_FILE if !permits(id,perms,Access::READ)=>return Err(AuthorizationError::Denied),
+                    FT_DIR|FT_FILE|FT_SYMLINK=>{},
+                    _=>return Err(FsError::Corrupt.into()),
+                }
+                let st=fs.stat_inode(ino)?;
+                if kind==FT_FILE && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+                if kind!=FT_DIR {
+                    bytes=bytes.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
+                    if bytes>16*1024*1024 {return Err(FsError::NoSpace.into());}
+                }
+                perms.mode &= if kind==FT_DIR {0o1777}else{0o777};
+                let index=plan.len();
+                plan.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                plan.push(OverlayCopyNode{parent,source:ino,name,perms});
+                OverlayTreeParent::Copied(index)
+            };
+            if kind==FT_DIR {
+                pending.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+                pending.push((child,child_parent,depth+1));
+            }
+        }
+    }
+    Ok((plan,bytes))
+}
+
 /// Rename a regular file or literal symlink in the merged view. Do not
 /// follow the final link on either side. A lower source is copied to
 /// the new upper name; an upper source retains its inode and hardlinks.
