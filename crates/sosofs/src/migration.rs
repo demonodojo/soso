@@ -3165,6 +3165,87 @@ mod tests {
     }
 
     #[test]
+    fn v12_immutable_lowers_fence_host_mutations_and_preexisting_descriptors() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError,RootReservation};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/images","/images/base","/images/base/sub","/upper","/other"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/images/base/file",b"lower",0,0o600,false).unwrap();
+            v.create("/images/base/sub/aliased",b"alias",0,0o600,false).unwrap();
+            v.link_file("/images/base/sub/aliased","/other/alias").unwrap();
+            v.symlink("/images/base/link","/file",0).unwrap();
+            v.symlink("/other/base","/images/base",0).unwrap();
+            v.create("/other/file",b"outside",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topology=fs.prepare_overlay_roots(id,"/upper",&["/images/base"],0).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:0};
+        let fd=fs.open_scoped_descriptor(owner,id,"/images/base/file",FileAccess::ReadWrite,None).unwrap();
+        let alias=fs.open_scoped_descriptor(owner,id,"/other/alias",FileAccess::ReadWrite,None).unwrap();
+        let guards=topology.reservations().unwrap();
+        fs.install_image_guards(&guards).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        let denied=Err(AuthorizationError::Filesystem(FsError::ReadOnly));
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().append(b"x",1),denied);
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().truncate(0,1),denied);
+        assert_eq!(fs.descriptor(owner,alias,id).unwrap().write_at(0,b"x",1),
+            Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+        {
+            let mut v=fs.authorized(id,0o022);
+            assert_eq!(v.replace("/other/base/file",b"x",0),denied);
+            assert_eq!(v.chmod("/images/base/file",0o777),denied);
+            assert_eq!(v.set_mtime("/images/base/file",1),denied);
+            assert_eq!(v.create("/images/base/new",b"x",0,0o600,false),denied);
+            assert_eq!(v.create("/images/base/newdir",b"",0,0o755,true),denied);
+            assert_eq!(v.symlink("/images/base/newlink","/file",0),denied);
+            assert_eq!(v.unlink_file("/images/base/link"),denied);
+            assert_eq!(v.unlink_file("/other/alias"),denied);
+            assert_eq!(v.link_file("/other/alias","/other/newalias"),denied);
+            assert_eq!(v.rename_file("/other/file","/images/base/new",0),denied);
+            assert_eq!(v.rename_replace_file("/other/file","/images/base/file",0),denied);
+            assert_eq!(v.rename_directory("/images","/moved",0),denied);
+            assert_eq!(v.rename_directory("/images/base/sub","/other/sub",0),denied);
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Disjoint host writes and upper copy-up remain permitted.
+        fs.authorized(id,0o022).replace("/other/file",b"changed",0).unwrap();
+        fs.copy_up_visible(id,topology.upper(),topology.lowers(),"/file").unwrap();
+        fs.authorized_scoped(id,0o022,Some(topology.upper())).unwrap().replace("/file",b"upper",0).unwrap();
+        assert_eq!(fs.authorized(id,0o022).read("/images/base/file").unwrap(),b"lower");
+        // Failed rebuilding of guards must retain the old protection.
+        let (stale,_)=fs.namespace_root(id,"/other",true).unwrap();
+        fs.authorized(id,0o022).rename_directory("/other","/new-other",0).unwrap();
+        fs.authorized(id,0o022).create("/other",b"",0,0o755,true).unwrap();
+        // This token still denotes the moved inode; use an actually
+        // deleted empty root to exercise the failed rebuild path.
+        fs.authorized(id,0o022).create("/gone",b"",0,0o755,true).unwrap();
+        let (gone,_)=fs.namespace_root(id,"/gone",true).unwrap();
+        fs.authorized(id,0o022).remove_directory("/gone").unwrap();
+        assert!(fs.install_image_guards(&[RootReservation::shared_lower(gone).unwrap()]).is_err());
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().append(b"x",1),denied);
+        // One of two owners leaving must not drop the same image pin.
+        let shared=RootReservation::shared_lower(topology.lowers()[0]).unwrap();
+        fs.install_image_guards(&[shared,shared]).unwrap();
+        fs.install_image_guards(&[shared]).unwrap();
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().append(b"x",1),denied);
+        fs.install_image_guards(&[]).unwrap();
+        fs.descriptor(owner,fd,id).unwrap().append(b"!",1).unwrap();
+        assert_eq!(fs.authorized(id,0o022).read("/images/base/file").unwrap(),b"lower!");
+        fs.close_descriptor(owner,fd,id).unwrap();
+        fs.close_descriptor(owner,alias,id).unwrap();
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+        let _=stale;
+    }
+
+    #[test]
     fn v12_overlay_reservations_share_only_identical_read_only_lower_roots() {
         use crate::permissions::{Identity,RootReservation,AuthorizationError};
         let mut src=image_with_blocks(512);
