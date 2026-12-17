@@ -581,6 +581,19 @@ impl Aplicacion<'_> {
         for b in debug.bytes() {
             huella = (huella ^ b as u64).wrapping_mul(0x100000001b3);
         }
+        // Driver settings are effective configuration, not planning metadata.
+        // Hash them explicitly because the legacy debug projection omits
+        // fields following nombre_explicito.
+        if let Some(storage)=s.v12_storage {
+            for b in format!("\nv12_storage={}",core_::format_v12_storage(storage)).bytes() {
+                huella=(huella ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        for mount in &s.v12_mounts {
+            for b in format!("\nv12_mount={mount}").bytes() {
+                huella=(huella ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
         format!("{}{huella:016x}\n", self.propietario(s))
     }
 
