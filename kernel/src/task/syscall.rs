@@ -1537,6 +1537,7 @@ pub(super) fn defer_close_tcp_fd(p: &mut super::Process, fd: u64, expected_slot:
     };
     if matches!(entry.as_ref(), Some(Fd::Tcp { slot }) if *slot == expected_slot) {
         if let Some(closed) = entry.take() {
+            p.fds.set_legacy_cloexec(fd as usize, false);
             aplazar_cierre(closed);
         }
     }
@@ -1588,7 +1589,8 @@ fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
 /// Cierra todos los fds abiertos de un proceso (p. ej. al hacer exit).
 /// Descriptores de procesos muertos cuyo cierre se aplaza (ver
 /// [`aplazar_cierre_fds`]).
-static FDS_APLAZADOS: spin::Mutex<Vec<Fd>> = spin::Mutex::new(Vec::new());
+// Exec closes carry the live process quota; teardown closes retain the legacy policy.
+static FDS_APLAZADOS: spin::Mutex<Vec<(Fd, Option<alloc::sync::Arc<CuotaDisco>>)>> = spin::Mutex::new(Vec::new());
 static HAY_FDS_APLAZADOS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1612,11 +1614,16 @@ pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
 /// Encola un descriptor para [`drenar_fds_aplazados`]. Con las interrupciones
 /// cerradas: también se llega aquí desde el temporizador (un proceso muerto
 /// que se desaloja), y la lista la vacía el planificador en el mismo core.
-pub(super) fn defer_exec_close(fd: Fd) { aplazar_cierre(fd); }
+pub(super) fn defer_exec_close(p: &super::Process, fd: Fd, cuota: &alloc::sync::Arc<CuotaDisco>) {
+    release_last_flock(p, &fd);
+    queue_fd_close(fd, Some(cuota.clone()));
+}
 
-fn aplazar_cierre(fd: Fd) {
+fn aplazar_cierre(fd: Fd) { queue_fd_close(fd, None); }
+
+fn queue_fd_close(fd: Fd, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        FDS_APLAZADOS.lock().push(fd);
+        FDS_APLAZADOS.lock().push((fd, cuota));
         HAY_FDS_APLAZADOS.store(true, core::sync::atomic::Ordering::Release);
     });
 }
@@ -1634,12 +1641,12 @@ pub fn drenar_fds_aplazados() {
     // Cuota C4: aquí el dueño ya murió; lo aplazado se publica sin
     // preguntar (los `write` ya cortaron con ENOSPC al escribir).
     let sin_cuota: CuotaDisco = (0, alloc::string::String::new());
-    for fd in lista {
+    for (fd, cuota) in lista {
         if let Fd::PtyMaster(pty) = fd {
             super::pty::cerrar_master_diferido(pty);
             continue;
         }
-        let _ = drop_fd_con(&sin_cuota, fd);
+        let _ = drop_fd_con(cuota.as_deref().unwrap_or(&sin_cuota), fd);
     }
 }
 
@@ -2504,11 +2511,7 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
         // El cerrojo de `flock` se va con el último descriptor del proceso
         // sobre ese fichero (en Linux, con el de la descripción abierta; sin
         // `fork`, aquí son lo mismo salvo `dup`, que también lo comparte).
-        if let Some(ino) = inodo_de(&cerrado)
-            && !p.fds.iter().flatten().any(|d| inodo_de(d) == Some(ino))
-        {
-            super::cerrojo::soltar(ino, p.fds.id());
-        }
+        release_last_flock(p, &cerrado);
         p.fds.set_legacy_cloexec(fd as usize, false);
         Ok::<_, i64>(cerrado)
     })?;
@@ -5701,6 +5704,14 @@ fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
 /// Inodo de un descriptor de fichero, si ya lo tiene. Un `StreamWrite` de un
 /// fichero nuevo no lo tiene hasta su primer volcado; un directorio no se
 /// puede bloquear (`Fd::Dir` no guarda el suyo).
+fn release_last_flock(p: &super::Process, fd: &Fd) {
+    if let Some(ino) = inodo_de(fd)
+        && !p.fds.iter().flatten().any(|d| inodo_de(d) == Some(ino))
+    {
+        super::cerrojo::soltar(ino, p.fds.id());
+    }
+}
+
 fn inodo_de(f: &Fd) -> Option<u64> {
     match f {
         Fd::File { inode, .. } | Fd::LazyFile { inode, .. } | Fd::WriteBuf { inode, .. } => Some(*inode),
