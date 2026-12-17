@@ -2337,6 +2337,18 @@ mod tests {
         {
             let mut view=fs.authorized_scoped(user,0o022,Some(rw)).unwrap();
             assert!(view.read("/shared").is_err());
+            assert!(view.check_access("/shared",0).is_err());
+            assert!(view.check_access("/../outside",0).is_err());
+            assert!(view.check_access("/inside",6).is_ok());
+            assert!(view.check_access("/inside",1).is_err());
+            assert!(view.check_access("/inside",8).is_err());
+            view.create("/write-only",b"",0,0o200,false).unwrap();
+            assert!(view.check_access("/write-only",0).is_ok());
+            assert!(view.check_access("/write-only",2).is_ok());
+            assert!(view.check_access("/write-only",4).is_err());
+            view.chmod("/write-only",0o100).unwrap();
+            assert!(view.check_access("/write-only",1).is_ok());
+            assert!(view.check_access("/write-only",4).is_err());
             assert!(view.path_metadata("/shared", true).is_err());
             assert!(view.path_metadata("/shared", false).is_err());
             assert!(view.executable("/shared").is_err());
@@ -2348,6 +2360,13 @@ mod tests {
             view.create("/sub",b"",0,0o755,true).unwrap();
             view.rename_directory("/sub","/moved",0).unwrap();
             view.create("/moved/new",b"new",0,0o600,false).unwrap();
+        }
+        {
+            let mut view=fs.authorized_scoped(user,0o022,Some(ro)).unwrap();
+            assert!(view.check_access("/inside",0).is_ok());
+            assert!(view.check_access("/inside",4).is_ok());
+            assert!(view.check_access("/inside",2).is_err());
+            assert!(view.check_access("/write-only",1).is_ok());
         }
         assert!(fs.open_scoped_descriptor(owner,user,"/inside",FileAccess::ReadWrite,Some(ro)).is_err());
         assert!(fs.create_scoped_descriptor(owner,user,"/new",0o600,0,0,Some(ro)).is_err());
