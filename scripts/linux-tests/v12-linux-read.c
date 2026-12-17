@@ -18,8 +18,20 @@ static int same(const volatile char *a, const char *b, U n) {
 }
 void _start(void) {
     char buf[16]; unsigned char stat[144];
-    if (open_ro("/@v12/private",0)!=-13 || open_ro("/@v12/probe",1)>=0
-        || open_ro("/@v12/probe",0x80000)>=0) finish(1);
+    /* Legacy stdio duplication must preserve per-slot CLOEXEC semantics. */
+    I saved=sc(72,1,1030,10,0,0,0);
+    if (saved<10 || sc(72,saved,1,0,0,0,0)!=1) finish(19);
+    I plain=sc(32,saved,0,0,0,0,0);
+    if (plain<0 || sc(72,plain,1,0,0,0,0)!=0
+        || sc(33,saved,saved,0,0,0,0)!=saved
+        || sc(72,saved,1,0,0,0,0)!=1
+        || sc(3,saved,0,0,0,0,0)!=0
+        || sc(3,plain,0,0,0,0,0)!=0) finish(19);
+
+    if (open_ro("/@v12/private",0)!=-13 || open_ro("/@v12/probe",1)>=0) finish(1);
+    /* O_CLOEXEC is supported on v12 descriptors (see v12-linux-exec). */
+    I cloexec=open_ro("/@v12/probe",0x80000);
+    if (cloexec<0 || sc(3,cloexec,0,0,0,0,0)!=0) finish(1);
     I fd=open_ro("/@v12/probe",0);
     if (fd<0 || sc(5,fd,(I)stat,0,0,0,0)!=0) finish(2);
     if (stat[24]!=0xed || stat[25]!=0x81 || stat[28]!=0 || stat[32]!=0
