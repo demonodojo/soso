@@ -1112,11 +1112,14 @@ fn alloc_fd(p: &mut super::Process, fd: Fd) -> Result<u64, i64> {
     match p.fds.iter().position(|s| s.is_none()) {
         Some(i) => {
             p.fds[i] = Some(fd);
+            p.fds.set_legacy_cloexec(i, false);
             Ok(i as u64)
         }
         None if p.fds.len() < MAX_FDS => {
+            let index = p.fds.len();
             p.fds.push(Some(fd));
-            Ok((p.fds.len() - 1) as u64)
+            p.fds.set_legacy_cloexec(index, false);
+            Ok(index as u64)
         }
         None => Err(-abi::EMFILE),
     }
@@ -1609,6 +1612,8 @@ pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
 /// Encola un descriptor para [`drenar_fds_aplazados`]. Con las interrupciones
 /// cerradas: también se llega aquí desde el temporizador (un proceso muerto
 /// que se desaloja), y la lista la vacía el planificador en el mismo core.
+pub(super) fn defer_exec_close(fd: Fd) { aplazar_cierre(fd); }
+
 fn aplazar_cierre(fd: Fd) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         FDS_APLAZADOS.lock().push(fd);
@@ -2218,6 +2223,7 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloe
             let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope, nofollow)?;
             let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec });
             if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
+            p.fds.set_legacy_cloexec(slot, false);
             Ok(slot as u64)
         });
     }
@@ -2503,6 +2509,7 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
         {
             super::cerrojo::soltar(ino, p.fds.id());
         }
+        p.fds.set_legacy_cloexec(fd as usize, false);
         Ok::<_, i64>(cerrado)
     })?;
     drop_fd_con(&cuota_syscall(), cerrado)?;
@@ -5444,6 +5451,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         }
         // Keep replacement atomic with respect to the shared FD table.
         p.fds[newfd as usize] = Some(cloned);
+        p.fds.set_legacy_cloexec(newfd as usize, false);
         Ok((newfd, close_outside))
     })?;
     // PROCS is released. Preserve synchronous close semantics for dup2.
@@ -6284,8 +6292,32 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
     if cmd == 0 || cmd == 1030 {
         return super::with_current(|p| {
             let old = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
-            let Fd::V12Read { lease, pos, .. } = old else { return Err(-abi::ENOSYS); };
             if arg >= MAX_FDS as u64 { return Err(-abi::EINVAL); }
+            let Fd::V12Read { lease, pos, .. } = old else {
+                // Legacy file cursors and stream/PTY ownership do not
+                // implement Linux shared open-description duplication yet.
+                if !matches!(old, Fd::Tty | Fd::PipeRead(_) | Fd::PipeWrite(_)
+                    | Fd::Tcp { .. } | Fd::Udp { .. } | Fd::Virtual { .. } | Fd::Log) {
+                    return Err(-abi::ENOSYS);
+                }
+                if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
+                    return Err(-abi::EPERM);
+                }
+                let start = arg as usize;
+                let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
+                    .unwrap_or(p.fds.len().max(start));
+                if index >= MAX_FDS { return Err(-abi::EMFILE); }
+                // Reserve before cloning: clone_fd bumps pipe/socket counts.
+                if index >= p.fds.len() {
+                    let extra = index + 1 - p.fds.len();
+                    p.fds.try_reserve(extra).map_err(|_| -abi::ENOMEM)?;
+                }
+                let copia = clone_fd(p.fds[fd as usize].as_ref().ok_or(-abi::EBADF)?);
+                if index >= p.fds.len() { p.fds.resize_with(index + 1, || None); }
+                p.fds[index] = Some(copia);
+                p.fds.set_legacy_cloexec(index, cmd == 1030);
+                return Ok(index as u64);
+            };
             let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
             let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(), epoch, namespace: p.contenedor };
             lease.sync(owner, p.credentials)?;
@@ -6300,7 +6332,20 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
                 p.fds.resize_with(index + 1, || None);
             }
             p.fds[index] = Some(duplicate);
+            p.fds.set_legacy_cloexec(index, false);
             Ok(index as u64)
+        });
+    }
+    if cmd == 1 || cmd == 2 {
+        return super::with_current(|p| {
+            let slot = p.fds.get_mut(fd as usize).and_then(|s| s.as_mut()).ok_or(-abi::EBADF)?;
+            if cmd == 2 && arg & !1 != 0 { return Err(-abi::EINVAL); }
+            if let Fd::V12Read { cloexec, .. } = slot {
+                if cmd == 2 { *cloexec = arg != 0; return Ok(0); }
+                return Ok(u64::from(*cloexec));
+            }
+            if cmd == 2 { p.fds.set_legacy_cloexec(fd as usize, arg != 0); return Ok(0); }
+            Ok(u64::from(p.fds.legacy_cloexec(fd as usize)))
         });
     }
     with_fd(fd, |slot| {
