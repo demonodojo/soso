@@ -46,6 +46,11 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Asigna `n` bloques consecutivos libres en AMBOS bitmaps.
     fn alloc_run(&mut self, n: u64) -> Result<u64, FsError> {
         if self.write_fenced { return Err(FsError::Io); }
+        let charged=if let Some(limit)=self.transaction_block_limit {
+            let next=self.transaction_allocated.checked_add(n).ok_or(FsError::NoSpace)?;
+            if next>limit {return Err(FsError::NoSpace);}
+            next
+        }else{0};
         let total = self.sb.block_count.get();
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
@@ -60,6 +65,7 @@ impl<D: BlockDevice> Sosofs<D> {
                     Self::set_bit(&mut self.bitmap, b + i, true);
                 }
                 self.alloc_hint = b + n;
+                self.transaction_allocated = charged;
                 self.dirty = true;
                 return Ok(b);
             }
@@ -444,6 +450,7 @@ impl<D: BlockDevice> Sosofs<D> {
 
         self.sb = sb;
         self.frozen.copy_from_slice(&self.bitmap);
+        self.transaction_allocated = 0;
         self.dirty = false;
         Ok(())
     }
@@ -453,6 +460,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.bitmap.copy_from_slice(&self.frozen);
         self.tree_root = self.sb.tree_root.get();
         self.next_inode = self.sb.next_inode.get();
+        self.transaction_allocated = 0;
         self.dirty = false;
         self.alloc_hint = 2;
     }

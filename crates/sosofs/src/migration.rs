@@ -1055,6 +1055,16 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_link(&mut self.0,identity,source,old,new)
     }
 
+    /// Trusted volume-wide work limit; never configurable by a container.
+    /// Cumulative successful allocations are charged even if freed before
+    /// commit, so repeated tree rewrites cannot evade this ceiling.
+    pub fn set_transaction_block_limit(&mut self,limit:Option<u64>)->Result<(),FsError> {
+        if self.0.dirty || self.0.write_fenced {return Err(FsError::Io);}
+        self.0.transaction_block_limit=limit;
+        self.0.transaction_allocated=0;
+        Ok(())
+    }
+
     /// Committed storage usage, excluding immutable lowers and read-only mounts.
     pub fn mounted_storage_usage(&mut self,namespace:u64,limit:usize)
         ->core::result::Result<crate::permissions::RootStorageUsage,crate::permissions::AuthorizationError> {
@@ -4389,6 +4399,38 @@ mod tests {
         assert_eq!(fs.authorized(id,0o022).read("/volume/file").unwrap(),b"new");
         fs.admit_overlay_mounts(2,id,table,&[]).unwrap();
         assert_eq!(fs.mounted_path_metadata(2,id,"/data/file",true).unwrap().1.size.get(),3);
+    }
+
+    #[test]
+    fn v12_metadata_and_transaction_limits_rollback_cleanly() {
+        use crate::permissions::{Identity,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper"] {v.create(p,b"",0,0o755,true).unwrap();}
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.set_metadata_item_limit(3).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
+        assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        fs.mounted_create(11,id,"/a",None,0o755,0o022,0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.mounted_create(11,id,"/b",None,0o755,0o022,0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.set_transaction_block_limit(Some(0)).unwrap();
+        assert!(fs.mounted_remove(11,id,"/a",true,0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.set_transaction_block_limit(None).unwrap();
+        fs.mounted_remove(11,id,"/a",true,0).unwrap();
+        fs.mounted_create(11,id,"/b",None,0o755,0o022,0).unwrap();
+        assert_eq!(fs.mounted_storage_usage(11,1024).unwrap().inode_items,2);
     }
 
     #[test]

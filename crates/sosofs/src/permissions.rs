@@ -141,10 +141,11 @@ impl OverlayRoots {
 pub struct OverlayMountTable {
     mounts:Vec<(String,OverlayRoots)>,
     physical_data_limit:Option<u64>,
+    metadata_item_limit:Option<u64>,
 }
 impl OverlayMountTable {
     pub fn new(root:OverlayRoots)->Self {
-        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None}
+        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None,metadata_item_limit:None}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
     /// Limit committed data blocks across exclusive writable roots.
@@ -154,6 +155,27 @@ impl OverlayMountTable {
             return Err(AuthorizationError::Denied);
         }
         self.physical_data_limit=Some(blocks);
+        Ok(())
+    }
+    /// Limit attributable committed metadata records, including whiteouts.
+    /// This is a count of records, not a count of shared B-tree blocks.
+    pub fn set_metadata_item_limit(&mut self,items:u64)->Result<()> {
+        if self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
+            return Err(AuthorizationError::Denied);
+        }
+        self.metadata_item_limit=Some(items);
+        Ok(())
+    }
+    fn has_storage_limits(&self)->bool {
+        self.physical_data_limit.is_some() || self.metadata_item_limit.is_some()
+    }
+    fn check_usage(&self,usage:RootStorageUsage)->Result<()> {
+        let items=usage.inode_items.checked_add(usage.dirent_items)
+            .and_then(|n|n.checked_add(usage.extent_items)).ok_or(FsError::NoSpace)?;
+        if self.physical_data_limit.is_some_and(|max|usage.data_blocks>max) ||
+            self.metadata_item_limit.is_some_and(|max|items>max) {
+            return Err(FsError::NoSpace.into());
+        }
         Ok(())
     }
     /// Partition a finite logical namespace budget over exclusive writable
@@ -201,7 +223,7 @@ impl OverlayMountTable {
         if !Self::valid_path(path) || self.mounts.iter().any(|(p,_)|p==path) {
             return Err(AuthorizationError::InvalidPath);
         }
-        if self.physical_data_limit.is_some() && topology.shared_volume && !topology.upper.read_only {return Err(AuthorizationError::Denied);}
+        if self.has_storage_limits() && topology.shared_volume && !topology.upper.read_only {return Err(AuthorizationError::Denied);}
         if self.mounts.len()>=64 {return Err(FsError::NoSpace.into());}
         self.mounts.try_reserve(1).map_err(|_|FsError::NoSpace)?;
         self.mounts.push((String::from(path),topology));
@@ -1635,9 +1657,8 @@ pub(crate) fn check_physical_limits<D:BlockDevice>(fs:&mut Sosofs<D>)->core::res
         for table in &limits {
             let usage=table.staged_storage_usage(fs,MAX_QUOTA_ENTRIES)
                 .map_err(|e|match e {AuthorizationError::Filesystem(e)=>e,_=>FsError::Corrupt})?;
-            if usage.data_blocks>table.physical_data_limit.ok_or(FsError::Corrupt)? {
-                return Err(FsError::NoSpace);
-            }
+            table.check_usage(usage)
+                .map_err(|e|match e {AuthorizationError::Filesystem(e)=>e,_=>FsError::Corrupt})?;
         }
         Ok(())
     })();
@@ -2578,10 +2599,8 @@ impl DescriptorTable {
         guards.try_reserve(candidate.len()).map_err(|_|FsError::NoSpace)?;
         guards.extend(candidate);
         let mut limits=self.physical_limits(&[])?;
-        if let Some(max)=table.physical_data_limit {
-            if table.storage_usage(fs,MAX_QUOTA_ENTRIES)?.data_blocks>max {
-                return Err(FsError::NoSpace.into());
-            }
+        if table.has_storage_limits() {
+            table.check_usage(table.storage_usage(fs,MAX_QUOTA_ENTRIES)?)?;
             limits.try_reserve(1).map_err(|_|FsError::NoSpace)?;
             limits.push(table.clone());
         }
@@ -2594,7 +2613,7 @@ impl DescriptorTable {
     fn physical_limits(&self,exclude:&[u64])->Result<Vec<OverlayMountTable>> {
         let mut limits=Vec::new();
         for (&namespace,entry) in &self.overlays {
-            if exclude.contains(&namespace) || entry.table.physical_data_limit.is_none(){continue;}
+            if exclude.contains(&namespace) || !entry.table.has_storage_limits(){continue;}
             limits.try_reserve(1).map_err(|_|FsError::NoSpace)?;
             limits.push(entry.table.clone());
         }
