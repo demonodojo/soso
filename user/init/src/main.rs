@@ -34,7 +34,10 @@ fn main(args: &[String]) -> u8 {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
     let op = args.get(1).map(|s| s.as_str()).unwrap_or("");
     if args.is_empty() {
-        return lanzar_shell();
+        return lanzar_shell(false);
+    }
+    if cmd == "v12-candidate" && args.len()==1 {
+        return lanzar_shell(true);
     }
     if cmd == "test" {
         return suite();
@@ -1077,7 +1080,7 @@ fn recuperar_compose() {
 
 /// Bucle de PID 1: sosh en marcha siempre. Si la shell sale limpia
 /// (exit 0), init termina y el kernel vuelve a su shell de emergencia.
-fn lanzar_shell() -> u8 {
+fn lanzar_shell(candidate: bool) -> u8 {
     if !rootfs_accesible() {
         println!("init: rootfs no accesible (/etc/soso-release)");
         return 1;
@@ -1085,20 +1088,24 @@ fn lanzar_shell() -> u8 {
     let _ = sys::mkdir("/tmp");
     let _ = sys::unlink("/tmp/sosh-ready");
     lanzar_soso_tls();
-    recuperar_compose();
+    if !candidate { recuperar_compose(); }
     let mut pid = sys::spawn("/bin/sosh", "");
     if pid < 0 {
         println!("init: no puedo lanzar /bin/sosh (errno {pid})");
         return 1;
     }
-    let mut ota_hecho = false;
+    let mut ota_hecho = candidate;
     if esperar_sosh_lista(pid) {
+        if candidate {
+            println!("V12_CANDIDATE_SHELL_READY");
+        } else {
         confirmar_pareja();
         if !confirmar_actualizacion() {
             println!("init: no pude confirmar actualización en buzón");
             return 1;
         }
         ota_hecho = true;
+        }
     } else if !sosh_sigue_viva(pid) {
         println!("init: sosh murió al arrancar (pid {pid}); no confirmo OTA");
         return 1;
@@ -1127,7 +1134,7 @@ fn lanzar_shell() -> u8 {
                         notificar_crash_sosh(code);
                     }
                     let _ = sys::unlink("/tmp/sosh-ready");
-                    ota_hecho = false;
+                    ota_hecho = candidate;
                     pid = sys::spawn("/bin/sosh", "");
                     if pid < 0 {
                         println!("init: no puedo relanzar /bin/sosh (errno {pid})");
