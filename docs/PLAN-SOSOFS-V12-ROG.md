@@ -250,9 +250,34 @@ el token de overlay a cada namespace del kernel, rutas dirfd/cwd,
 leases de directorio fusionado y escrituras. No habilita overlays
 reales; pendiente compilación y ejecución.
 
-**Abierto:** integrar el overlay en VFS/kernel y leases, protección
-de datos de lowers compartidos y su ciclo de vida, hardlinks inferiores
-y límites de rename de directorios, montajes múltiples, contabilidad física
+**Noveno bloque #233 — imágenes inmutables y apertura de escritura:**
+guardas volátiles por identidad de inodo y antecesores, reconstruidas
+desde las reservas lower RO vivas bajo bloqueo exclusivo del volumen.
+El conjunto nuevo se construye antes de reemplazar el antiguo; un
+fallo mantiene la protección. Presupuesto de 65 536 referencias/inodos
+y 256 raíces, deduplicación de reservas iguales. Las guardas de escritura
+se aplican en los puntos internos de mutación CoW, incluidos cambios
+de metadatos, dirents, enlaces duros, datos y descriptores previamente
+abiertos. Se rechazan con EROFS las modificaciones de inodos congelados
+y movimientos de antecesores; no se bloquean escrituras disjuntas.
+Tests de rutas host, alias externos, descriptores anteriores, fallo al
+reconstruir guardas y liberación de la última reserva. Aún falta conectar
+el registro con el ciclo de vida real de procesos y leases del kernel.
+
+API de escritura overlay: selecciona el ganador por resolución virtual,
+comprueba DAC, nofollow, exclusividad y cuota antes de modificar;
+materializa los padres y crea/copia el archivo superior en un commit.
+O_TRUNC sobre un archivo inferior crea directamente una copia vacía,
+sin leer los datos descartados. El descriptor siempre pertenece al
+upper; los lowers permanecen intactos. Tests de permisos, symlinks,
+cuota, creación, copy-up y cortes de publicación para copia, truncado
+y creación. Se corrige una prueba previa que abría un directorio con
+la API de archivos regulares.
+
+**Abierto:** integrar el overlay en VFS/kernel y leases (incluidos
+directorios fusionados, cwd/dirfd y ciclo de vida de guardas), hardlinks
+inferiores y límites de rename de directorios, montajes múltiples,
+contabilidad física
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
