@@ -778,6 +778,19 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
 /// production root mount. Identity must come from a trusted kernel caller.
 pub struct RestrictedV12<D: BlockDevice>(Sosofs<D>, crate::permissions::DescriptorTable);
 
+/// A spawn candidate holds the exact committed generation from which
+/// its ELF, DSOs and cwd must be resolved. Publication must compare the
+/// generation again under the same lock as reservation installation.
+/// Any intervening write (even disjoint) causes a conservative retry.
+#[derive(Clone,Debug)]
+pub struct PreparedOverlay {
+    topology:crate::permissions::OverlayRoots,
+    generation:u64,
+}
+impl PreparedOverlay {
+    pub fn topology(&self)->&crate::permissions::OverlayRoots {&self.topology}
+}
+
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
         if limit == 0 || limit > KERNEL_LIMIT { return Err(FsError::NoSpace); }
@@ -825,6 +838,41 @@ impl<D: BlockDevice> RestrictedV12<D> {
         upper:&str,lowers:&[&str],quota:u64)
         -> core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
         crate::permissions::prepare_overlay_roots(&mut self.0,setup,upper,lowers,quota)
+    }
+
+    /// Prepare a generation-bound candidate for a multi-step spawn.
+    pub fn prepare_overlay_spawn(&mut self,setup:crate::permissions::Identity<'_>,
+        upper:&str,lowers:&[&str],quota:u64)
+        ->core::result::Result<PreparedOverlay,crate::permissions::AuthorizationError> {
+        if self.0.dirty || self.0.write_fenced {return Err(FsError::Io.into());}
+        let topology=self.prepare_overlay_roots(setup,upper,lowers,quota)?;
+        Ok(PreparedOverlay{topology,generation:self.0.generation()})
+    }
+    pub fn overlay_spawn_current(&self,candidate:&PreparedOverlay)
+        ->core::result::Result<bool,crate::permissions::AuthorizationError> {
+        if self.0.dirty || self.0.write_fenced {return Err(FsError::Io.into());}
+        Ok(self.0.generation()==candidate.generation)
+    }
+    pub fn prepared_overlay_executable(&mut self,candidate:&PreparedOverlay,
+        identity:crate::permissions::Identity<'_>,path:&str)
+        ->core::result::Result<Vec<u8>,crate::permissions::AuthorizationError> {
+        if !self.overlay_spawn_current(candidate)? {return Err(crate::permissions::AuthorizationError::Denied);}
+        self.overlay_load_executable(identity,candidate.topology(),path)
+    }
+    pub fn prepared_overlay_directory(&mut self,candidate:&PreparedOverlay,
+        identity:crate::permissions::Identity<'_>,path:&str)
+        ->core::result::Result<(u64,alloc::string::String),crate::permissions::AuthorizationError> {
+        if !self.overlay_spawn_current(candidate)? {return Err(crate::permissions::AuthorizationError::Denied);}
+        self.overlay_directory_identity(identity,candidate.topology(),path)
+    }
+    /// A false result means the caller must discard its entire prepared
+    /// task, including loaded executable/DSOs, and retry from scratch.
+    pub fn publish_overlay_spawn(&mut self,namespace:u64,setup:crate::permissions::Identity<'_>,
+        candidate:PreparedOverlay,external:&[crate::permissions::RootReservation])
+        ->core::result::Result<bool,crate::permissions::AuthorizationError> {
+        if !self.overlay_spawn_current(&candidate)? {return Ok(false);}
+        self.admit_overlay_namespace(namespace,setup,candidate.topology,external)?;
+        Ok(true)
     }
 
     /// Revalidate the prepared paths and reservation conflict matrix
