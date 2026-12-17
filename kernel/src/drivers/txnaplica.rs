@@ -27,6 +27,9 @@ const DIR_BASE: &str = "/var/lib/soso-update";
 /// Ejecuta lo que toque. Devuelve `false` si el arranque **no** debe seguir
 /// como normal (pareja incoherente: hace falta diagnóstico desde el live).
 pub fn recuperar() -> bool {
+    if crate::task::v12_io::root_test() {
+        return recuperar_v12_readonly();
+    }
     if crate::fs::FS.get().is_none() {
         return true;
     }
@@ -118,6 +121,38 @@ pub fn recuperar() -> bool {
             false
         }
     }
+}
+
+/// Until the V12 transaction writer is connected, only an unambiguously
+/// clean root may boot. Never silently skip an armed or unreadable update.
+fn recuperar_v12_readonly() -> bool {
+    use crate::task::v12_io::{boot_read,boot_list};
+    let esp=leer_bootrec();
+    let dir=match &esp {
+        EstadoEsp::Registro(r)=>r.dir.clone(),
+        EstadoEsp::Roto=>return false,
+        EstadoEsp::Ausente=>match boot_list(DIR_BASE) {
+            Ok(None)=>return true,
+            Ok(Some(entries)) if entries.is_empty()=>return true,
+            _=>return false,
+        },
+    };
+    let (a,b)=copias(&dir);
+    let (da,db)=match (boot_read(&a),boot_read(&b)) {
+        (Ok(a),Ok(b))=>(a,b),
+        _=>return false,
+    };
+    let diario=match (&da,&db) {
+        (None,None)=>EstadoJournal::Ausente,
+        _=>match Journal::pick(&[da.as_deref().unwrap_or(&[]),db.as_deref().unwrap_or(&[])]) {
+            Ok(j)=>EstadoJournal::Diario(j),
+            Err(_)=>return false,
+        },
+    };
+    if let EstadoEsp::Registro(rec)=&esp {
+        if rec.seq==u64::MAX || !rec.permite_version(rec.version_efectiva()) {return false;}
+    }
+    matches!(reconcile(&esp,&diario),Recuperacion::Normal)
 }
 
 fn ejecutar(dir: &str, diario: EstadoJournal, aplicar: bool) -> bool {
@@ -229,6 +264,8 @@ fn rescatar(
 /// Confirma la pareja: primero la evidencia en sosofs, después la decisión en
 /// la ESP. Si se corta entre las dos, `reconcile` lo completa al arrancar.
 pub fn confirmar() -> bool {
+    // V12 must not publish a confirmation before its journal writer exists.
+    if crate::task::v12_io::root_test() {return matches!(leer_bootrec(),EstadoEsp::Ausente);}
     let esp = leer_bootrec();
     // Sin registro no hay nada que acreditar. Se calla: en una máquina sin
     // hueco en la ESP esto pasa en cada invocación del cliente.
