@@ -1087,6 +1087,14 @@ impl<D: BlockDevice> RestrictedV12<D> {
         table.storage_usage(&mut self.0,limit)
     }
 
+    /// Report committed physical metadata blocks without charging shared
+    /// tree nodes exclusively to any one namespace.
+    pub fn mounted_metadata_block_usage(&mut self,namespace:u64,limit:usize)
+        ->core::result::Result<crate::permissions::MetadataBlockUsage,crate::permissions::AuthorizationError> {
+        let table=self.1.registered_mounts(namespace)?;
+        table.metadata_block_usage(&mut self.0,limit)
+    }
+
     pub fn mount_namespace_for_root(&self,scope:Option<crate::permissions::NamespaceRoot>)
         ->core::result::Result<Option<u64>,crate::permissions::AuthorizationError> {
         self.1.mount_namespace_for_root(scope)
@@ -4520,6 +4528,39 @@ mod tests {
         fs.close_descriptor(a,fd,id).unwrap();
         fs.close_descriptor(b,other,id).unwrap();
         fs.retire_overlay_namespace(12).unwrap();
+    }
+
+    #[test]
+    fn v12_metadata_blocks_distinguish_shared_tree_and_bound_scan() {
+        use crate::permissions::{Identity,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper","/other"] {v.create(p,b"",0,0o755,true).unwrap();}
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(root)).unwrap();
+        assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        let before=fs.verify_integrity(1024).unwrap();
+        let usage=fs.mounted_metadata_block_usage(11,1024).unwrap();
+        assert!(usage.shared_leaf_blocks+usage.shared_internal_blocks>0);
+        assert!(fs.mounted_metadata_block_usage(11,1).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        for i in 0..24 {
+            let path=alloc::format!("/entry{i}");
+            fs.mounted_create(11,id,&path,None,0o755,0o022,0).unwrap();
+        }
+        let usage=fs.mounted_metadata_block_usage(11,1024).unwrap();
+        assert!(usage.exclusive_leaf_blocks>0);
+        assert!(usage.shared_internal_blocks>0);
+        fs.retire_overlay_namespace(11).unwrap();
+        assert!(fs.mounted_metadata_block_usage(11,1024).is_err());
     }
 
     #[test]
