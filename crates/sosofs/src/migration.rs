@@ -841,6 +841,15 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::reservation_conflicts(&mut self.0,candidate,live)
     }
 
+    /// Replace the mount-local immutable-image guard set from the
+    /// authoritative live reservations. The caller must serialize
+    /// publication and last-reference release under its lifecycle lock.
+    /// On failure the previous guards remain in force.
+    pub fn install_image_guards(&mut self, live:&[crate::permissions::RootReservation])
+        -> core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::install_image_guards(&mut self.0,live)
+    }
+
     /// Atomic single-entry copy-up foundation for a trusted layer resolver.
     /// Both scopes refer to this volume. This does not select a winning
     /// layer, create missing parents, interpret whiteouts or admit overlays.
