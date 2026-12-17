@@ -810,10 +810,9 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
     if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
-    // A nonzero root quota must not silently become an unbounded total
-    // namespace quota when extra writable uppers are added.
-    if (!specs.is_empty() || !volumes.is_empty()) && quota!=0 {return Err(-abi::ENOSYS);}
-    if volumes.iter().any(|m|m._export.is_some()) {return Err(-abi::ENOSYS);}
+    // Shared writable data volumes need independent accounting.
+    // Exclusive layers can instead receive fixed slices of the total.
+    if volumes.iter().any(|m|m._export.is_some() || (quota!=0 && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
     #[cfg(feature="drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -832,6 +831,7 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
                 else {fs.prepare_direct_mount(id,&volume.origen,0)}.map_err(errno)?;
             table.add(&volume.destino,topology).map_err(errno)?;
         }
+        if quota!=0 {table.partition_logical_quota(quota).map_err(errno)?;}
         fs.prepare_mounted_spawn(id,table).map_err(errno)
     }
     #[cfg(not(feature="drv-virtio-blk"))]

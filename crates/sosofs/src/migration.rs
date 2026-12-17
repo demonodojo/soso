@@ -4385,6 +4385,45 @@ mod tests {
     }
 
     #[test]
+    fn v12_multimount_partitioned_quota_caps_descriptor_growth() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/upper","/dataupper","/database"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let root=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let data=fs.prepare_overlay_roots(id,"/dataupper",&["/database"],0).unwrap();
+        let mut table=OverlayMountTable::new(root);
+        table.add("/data",data).unwrap();
+        assert!(table.partition_logical_quota(1).is_err());
+        assert_eq!(table.logical_quota().unwrap(),None);
+        table.partition_logical_quota(9).unwrap();
+        assert_eq!(table.logical_quota().unwrap(),Some(9));
+        let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
+        assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let a=fs.open_mounted_mutating_descriptor(owner,id,"/file",FileAccess::ReadWrite,
+            true,false,false,false,0o600,0o022,0).unwrap();
+        let b=fs.open_mounted_mutating_descriptor(owner,id,"/data/file",FileAccess::ReadWrite,
+            true,false,false,false,0o600,0o022,0).unwrap();
+        fs.descriptor(owner,a,id).unwrap().write_at(0,b"12345",0).unwrap();
+        fs.descriptor(owner,b,id).unwrap().write_at(0,b"1234",0).unwrap();
+        assert!(fs.descriptor(owner,a,id).unwrap().write_at(5,b"x",0).is_err());
+        assert!(fs.descriptor(owner,b,id).unwrap().write_at(4,b"x",0).is_err());
+        fs.close_descriptor(owner,a,id).unwrap();
+        fs.close_descriptor(owner,b,id).unwrap();
+    }
+
+    #[test]
     fn v12_prepared_multimount_spawn_revalidates_all_layers() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner};
         let mut src=image_with_blocks(512);

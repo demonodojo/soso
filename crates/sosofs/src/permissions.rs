@@ -146,6 +146,37 @@ impl OverlayMountTable {
         Self{mounts:alloc::vec![(String::from("/"),root)]}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
+    /// Partition a finite logical namespace budget over exclusive writable
+    /// roots. Unused shares are not borrowed: every existing descriptor
+    /// retains a stable per-root ceiling, including after fork.
+    /// Shared writable volumes cannot be charged this way.
+    pub fn partition_logical_quota(&mut self,total:u64)->Result<()> {
+        if total==0 {return Err(AuthorizationError::InvalidPath);}
+        if self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
+            return Err(AuthorizationError::Denied);
+        }
+        let count=self.mounts.iter().filter(|(_,t)|!t.upper.read_only).count() as u64;
+        if count==0 || total<count {return Err(FsError::NoSpace.into());}
+        let share=total/count;
+        let mut remainder=total%count;
+        for (_,t) in &mut self.mounts {
+            if !t.upper.read_only {
+                let extra=u64::from(remainder!=0);
+                remainder-=extra;
+                t.upper=t.upper.with_quota(share+extra);
+            }
+        }
+        Ok(())
+    }
+    pub fn logical_quota(&self)->Result<Option<u64>> {
+        let mut total=0u64;
+        for (_,t) in &self.mounts {
+            if t.upper.read_only {continue;}
+            if t.upper.quota_bytes==0 {return Ok(None);}
+            total=total.checked_add(t.upper.quota_bytes).ok_or(FsError::NoSpace)?;
+        }
+        Ok(Some(total))
+    }
     pub fn mount_path<'a>(&'a self,path:&str)->Result<&'a str> {
         self.mounts.iter().filter(|(p,_)|p=="/" || path==p.as_str() ||
             path.strip_prefix(p.as_str()).is_some_and(|tail|tail.starts_with('/')))
