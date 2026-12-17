@@ -396,7 +396,13 @@ impl<D: BlockDevice> Sosofs<D> {
     pub fn commit(&mut self) -> Result<(), FsError> {
         if self.write_fenced { return Err(FsError::Io); }
         let result = self.commit_inner();
-        if self.sb.magic == MAGIC_V12 && result == Err(FsError::Io) { self.write_fenced = true; }
+        if self.sb.magic == MAGIC_V12 && result.is_err() {
+            // Direct commit callers must not retain an unpublished tree or
+            // bitmap. An I/O error can leave publication ambiguous on disk;
+            // only a fresh mount may resume writes in that case.
+            if result == Err(FsError::Io) { self.write_fenced = true; }
+            self.rollback();
+        }
         result
     }
 
@@ -414,6 +420,8 @@ impl<D: BlockDevice> Sosofs<D> {
                 return Err(e);
             }
         }
+        // Reject generation exhaustion before any publication I/O.
+        let new_gen = self.sb.generation.get().checked_add(1).ok_or(FsError::Corrupt)?;
         // Bitmap CoW: liberar los bloques del bitmap viejo y asignar nuevos.
         let old_start = self.sb.bitmap_start.get();
         let old_blocks = self.sb.bitmap_blocks.get() as u64;
@@ -441,7 +449,6 @@ impl<D: BlockDevice> Sosofs<D> {
         }
         self.dev.flush().map_err(|_| FsError::Io)?;
 
-        let new_gen = self.sb.generation.get().checked_add(1).ok_or(FsError::Corrupt)?;
         let sb = Superblock {
             magic: self.sb.magic,
             crc: 0.into(),
