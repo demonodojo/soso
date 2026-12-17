@@ -421,7 +421,16 @@ impl<D: BlockDevice> Sosofs<D> {
         for i in 0..old_blocks {
             self.free_block(old_start + i);
         }
-        let new_start = self.alloc_run(nblocks)?;
+        let new_start = match self.alloc_run(nblocks) {
+            Ok(start) => start,
+            Err(e) => {
+                // Publication needs its own CoW bitmap reservation. If it
+                // cannot be obtained, never leave the old bitmap freed in
+                // the staged transaction, including direct commit callers.
+                self.rollback();
+                return Err(e);
+            }
+        };
         for i in 0..nblocks {
             let buf: &Block = (&self.bitmap
                 [i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE])
@@ -1724,6 +1733,24 @@ mod tests {
             assert_eq!(fs.lookup(ROOT_INODE, "source").unwrap(), ino);
             assert_eq!(fs.read_file(ino).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn bitmap_reservation_failure_rolls_back_direct_commit() {
+        let mut fs = vacio("bitmap-reservation");
+        let generation = fs.generation();
+        let bitmap = fs.bitmap.clone();
+        let root = fs.tree_root;
+        fs.dirty = true;
+        fs.transaction_block_limit = Some(0);
+        assert!(matches!(fs.commit(), Err(FsError::NoSpace)));
+        assert_eq!(fs.generation(), generation);
+        assert_eq!(fs.bitmap, bitmap);
+        assert_eq!(fs.tree_root, root);
+        assert!(!fs.dirty);
+        assert_eq!(fs.transaction_allocated, 0);
+        fs.transaction_block_limit = None;
+        fs.create_file(ROOT_INODE, "after", b"ok", 0).unwrap();
     }
 
     #[test]
