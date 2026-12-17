@@ -134,7 +134,7 @@ pub struct Servicio {
     pub archivos_ro: Vec<(String, String)>,
     pub entrypoint: Option<Vec<String>>,
     pub nombre_explicito: bool,
-    pub v12_storage: Option<(u64,u64,Option<u64>)>,
+    pub v12_storage: Option<(u64,u64,Option<u64>,Option<u64>)>,
     pub v12_mounts: Vec<String>,
 }
 
@@ -1397,8 +1397,9 @@ mod v12_storage_tests {
     #[test]
     fn compose_storage_is_explicit_and_fail_closed() {
         let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-storage: '0|32'\n";
-        assert_eq!(parsear(yaml,"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,None)));
-        assert_eq!(parsear(&yaml.replace("0|32","0|32|64"),"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,Some(64))));
+        assert_eq!(parsear(yaml,"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,None,None)));
+        assert_eq!(parsear(&yaml.replace("0|32","0|32|64"),"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,Some(64),None)));
+        assert_eq!(parsear(&yaml.replace("0|32","0|32|64|2"),"demo",None).unwrap().servicios[0].v12_storage,Some((0,32,Some(64),Some(2))));
         assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
         assert!(parsear(&yaml.replace("0|32","-1|32"),"demo",None).is_err());
         assert!(parsear(&(String::from(yaml)+"    x-soso-v12-storage: '1|2'\n"),"demo",None).is_err());
