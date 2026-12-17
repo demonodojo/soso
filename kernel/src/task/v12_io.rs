@@ -623,17 +623,17 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
 
 /// Root selection is allowed only on the primary v12 volume. The caller
 /// must have ContainerAdmin and must reject unsupported overlay/mount policy.
-pub(crate) fn admit_namespace(path:&str,credentials:Credentials,read_only:bool)
+pub(crate) fn admit_namespace(path:&str,credentials:Credentials,read_only:bool,quota_bytes:u64)
     -> Result<(NamespaceRoot,alloc::string::String),i64> {
     if !root_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {return Err(-abi::EACCES);}
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() {return Err(-abi::EIO);}
-        fs.namespace_root(credentials.filesystem_identity(),path,read_only).map_err(errno)
+        fs.namespace_root_with_quota(credentials.filesystem_identity(),path,read_only,quota_bytes).map_err(errno)
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
-    {let _=(path,read_only);Err(-abi::ENOSYS)}
+    {let _=(path,read_only,quota_bytes);Err(-abi::ENOSYS)}
 }
 
 fn external_path(inner: alloc::string::String) -> alloc::string::String {
