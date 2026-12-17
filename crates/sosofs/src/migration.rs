@@ -3176,6 +3176,66 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_mutating_open_copy_up_truncate_and_create_are_scoped() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/base/locked","/upper","/tight"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/sub/file",b"lower",0,0o600,false).unwrap();
+            v.create("/base/sub/write-only",b"secret",0,0o200,false).unwrap();
+            v.create("/base/sub/denied",b"secret",0,0o400,false).unwrap();
+            v.create("/base/locked/file",b"locked",0,0o600,false).unwrap();
+            v.chmod("/base/locked",0o555).unwrap();
+            v.symlink("/base/link","/sub/file",0).unwrap();
+            v.symlink("/base/dangling","/sub/new",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topology=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let tight=fs.prepare_overlay_roots(id,"/tight",&["/base"],1).unwrap();
+        fs.install_image_guards(&topology.reservations().unwrap()).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let before=fs.verify_integrity(1024).unwrap();
+        for path in ["/sub/denied","/sub/write-only","/locked/file"] {
+            assert!(fs.open_overlay_mutating_descriptor(owner,id,&topology,path,FileAccess::ReadWrite,
+                false,false,false,false,0o600,0o022,0).is_err());
+        }
+        assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&topology,"/link",FileAccess::Write,
+            false,false,true,true,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::SymlinkLoop)));
+        assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&topology,"/dangling",FileAccess::Write,
+            true,true,false,false,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::Exists)));
+        assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&tight,"/sub/file",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let fd=fs.open_overlay_mutating_descriptor(owner,id,&topology,"/link",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let mut page=[0;16];
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut page).unwrap(),5);
+        assert_eq!(&page[..5],b"lower");
+        fs.descriptor(owner,fd,id).unwrap().write_at(0,b"upper",0).unwrap();
+        let trunc=fs.open_overlay_mutating_descriptor(owner,id,&topology,"/sub/write-only",FileAccess::Write,
+            false,false,true,false,0o600,0o022,0).unwrap();
+        assert_eq!(fs.descriptor(owner,trunc,id).unwrap().metadata().unwrap().1.size.get(),0);
+        fs.descriptor(owner,trunc,id).unwrap().append(b"x",0).unwrap();
+        let new=fs.open_overlay_mutating_descriptor(owner,id,&topology,"/dangling",FileAccess::Write,
+            true,false,false,false,0o600,0o022,0).unwrap();
+        fs.descriptor(owner,new,id).unwrap().append(b"new",0).unwrap();
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(topology.upper())).unwrap().read("/sub/new").unwrap(),b"new");
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(topology.upper())).unwrap().read("/sub/file").unwrap(),b"upper");
+        assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"lower");
+        assert_eq!(fs.authorized(id,0o022).path_metadata("/base/sub/write-only",false).is_err(),true);
+        for fd in [fd,trunc,new] {fs.close_descriptor(owner,fd,id).unwrap();}
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_immutable_lowers_fence_host_mutations_and_preexisting_descriptors() {
         use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError,RootReservation};
         let mut src=image_with_blocks(512);
