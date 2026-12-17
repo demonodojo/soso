@@ -823,6 +823,54 @@ mod tests {
     }
 
     #[test]
+    fn strict_gpt_admission_checks_crc_geometry_all_entries_and_mirror() {
+        let hdr = base_header();
+        let mut entries = base_entries();
+        for i in 0..3 {
+            entry_mut(&mut entries, &hdr, i).unwrap()[16] = (i + 1) as u8;
+        }
+        let backup_hdr = Header { my_lba: USB_SECTORS - 1, alternate_lba: 1,
+            entries_lba: USB_SECTORS - 1 - hdr.entries_sectors(), ..hdr };
+        let sec = hdr.render(&entries);
+        let back = backup_hdr.render(&entries);
+        assert_eq!(validate_header(&sec, USB_SECTORS, 1), Ok(hdr));
+        assert_eq!(validate_header(&back, USB_SECTORS, USB_SECTORS - 1), Ok(backup_hdr));
+        assert_eq!(validate_entries(&sec, &hdr, &entries), Ok(()));
+        assert_eq!(validate_entries(&back, &backup_hdr, &entries), Ok(()));
+        assert_eq!(validate_mirror(&hdr, &entries, &backup_hdr, &entries), Ok(()));
+        // A larger physical disk is not a certified mirrored image until
+        // its backup GPT has been relocated and validated.
+        assert_eq!(validate_header(&sec, USB_SECTORS + 1, 1), Err(ValidationError::Geometry));
+        let mut bad = sec;
+        bad[16] ^= 1;
+        assert_eq!(validate_header(&bad, USB_SECTORS, 1), Err(ValidationError::HeaderCrc));
+        let bad_hdr = Header { entries_lba: 3, ..hdr };
+        assert_eq!(validate_header(&bad_hdr.render(&entries), USB_SECTORS, 1), Err(ValidationError::Geometry));
+        let bad_hdr = Header { entries_lba: u64::MAX, ..hdr };
+        assert_eq!(validate_header(&bad_hdr.render(&entries), USB_SECTORS, 1), Err(ValidationError::Geometry));
+        assert_eq!(validate_entries(&sec, &hdr, &entries[..2048]),
+            Err(ValidationError::Header(Error::ShortEntries)));
+        let mut bad_entries = entries.clone();
+        bad_entries[40 * 128 + 56] ^= 1;
+        assert_eq!(validate_entries(&sec, &hdr, &bad_entries), Err(ValidationError::EntriesCrc));
+
+        // A valid CRC does not authorize an overlapping late entry.
+        let source = entry(&entries, &hdr, 1).unwrap().to_vec();
+        entry_mut(&mut bad_entries, &hdr, 40).unwrap().copy_from_slice(&source);
+        entry_mut(&mut bad_entries, &hdr, 40).unwrap()[16] = 99;
+        assert_eq!(validate_entries(&hdr.render(&bad_entries), &hdr, &bad_entries), Err(ValidationError::Partition));
+        // Nor a duplicate partition GUID with a disjoint valid range.
+        let mut duplicate = entries.clone();
+        let id = entry_unique(entry(&entries, &hdr, 0).unwrap());
+        entry_mut(&mut duplicate, &hdr, 1).unwrap()[16..32].copy_from_slice(&id.0);
+        assert_eq!(validate_entries(&hdr.render(&duplicate), &hdr, &duplicate), Err(ValidationError::Partition));
+        let mut divergent = entries.clone();
+        entry_mut(&mut divergent, &hdr, 1).unwrap()[56] ^= 1;
+        assert_eq!(validate_entries(&backup_hdr.render(&divergent), &backup_hdr, &divergent), Ok(()));
+        assert_eq!(validate_mirror(&hdr, &entries, &backup_hdr, &divergent), Err(ValidationError::Disagreement));
+    }
+
+    #[test]
     fn crc32_vector_conocido() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_ieee(b""), 0);
