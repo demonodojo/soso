@@ -147,16 +147,23 @@ pub(crate) fn mount_secondary() -> bool {
 pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     if cfg!(feature = "v12-test-write")
         || (cfg!(feature = "v12-root") && cfg!(feature = "v12-test-root"))
+        || (cfg!(feature = "v12-test-gpt-root") && cfg!(feature = "v12-test-root-write"))
         || VOLUME.get().is_some() { return false; }
     use sosofs::layout::FormatMarker;
     let backend = match &root {
         crate::fs::RootDev::Virtio(_) => "virtio",
         crate::fs::RootDev::Nvme => "nvme",
         #[cfg(feature = "drv-live-disk")]
-        crate::fs::RootDev::Live(_) => return false,
+        crate::fs::RootDev::Live(part) => {
+            if !cfg!(feature = "v12-test-gpt-root")
+                || crate::drivers::live_disk::validate_v12_geometry(part) != Ok(true) {
+                return false;
+            }
+            "gpt"
+        },
     };
-    // Both VirtIO and NVMe now submit real flushes. Live media remain
-    // excluded; the writable primary is still a disposable-image test.
+    // Only the explicit synthetic GPT fixture can register a Live root.
+    // SecondaryDisk still has no Live write or flush arm.
     let mut disk = SecondaryDisk::Root(root);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
     let Ok(mut fs) = sosofs::migration::RestrictedV12::open_streaming(
