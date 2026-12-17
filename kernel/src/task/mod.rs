@@ -230,7 +230,7 @@ const _: () = {
 /// Descriptores de fichero.
 pub enum Fd {
     Tty,
-    V12Read { lease: alloc::sync::Arc<v12_io::ReadLease>, pos: alloc::sync::Arc<spin::Mutex<usize>> },
+    V12Read { lease: alloc::sync::Arc<v12_io::ReadLease>, pos: alloc::sync::Arc<spin::Mutex<usize>>, cloexec: bool },
     /// Linux-only virtual files. Duplicated descriptors share their cursor.
     Virtual { kind:u8, acc:u8, data:alloc::sync::Arc<[u8]>, pos:alloc::sync::Arc<spin::Mutex<usize>> },
     /// Fichero pequeño. El contenido vive en [`fcache`], no aquí: así dos
@@ -4034,7 +4034,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     // Prepare all replacement leases before altering the old table or
     // address space. A failed authorization/allocation leaves exec atomic.
     // The old epoch is revoked by dropping its last references after switch.
-    let replacements = (|| -> Result<Vec<(usize,Fd)>,i64> {
+    let replacements = (|| -> Result<Vec<(usize,Option<Fd>)>,i64> {
         let owner = sosofs::permissions::DescriptorOwner { process:p.fds.id(),epoch:old_id,namespace };
         let target = sosofs::permissions::DescriptorOwner { epoch:space.id(),..owner };
         let mut leases: alloc::collections::BTreeMap<usize,alloc::sync::Arc<v12_io::ReadLease>> =
@@ -4042,7 +4042,8 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         let mut out = Vec::new();
         out.try_reserve(p.fds.len()).map_err(|_|-abi::ENOMEM)?;
         for (index,slot) in p.fds.iter().enumerate() {
-            if let Some(Fd::V12Read{lease,pos}) = slot {
+            if let Some(Fd::V12Read{lease,pos,cloexec}) = slot {
+                if *cloexec { out.push((index,None)); continue; }
                 let key = alloc::sync::Arc::as_ptr(lease) as usize;
                 let next = if let Some(existing) = leases.get(&key) { existing.clone() }
                     else {
@@ -4050,7 +4051,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
                         leases.insert(key,next.clone());
                         next
                     };
-                out.push((index,Fd::V12Read{lease:next,pos:pos.clone()}));
+                out.push((index,Some(Fd::V12Read{lease:next,pos:pos.clone(),cloexec:false})));
             }
         }
         Ok(out)
@@ -4065,7 +4066,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     let mut stale_v12 = Vec::new();
     for (index,fd) in replacements {
-        stale_v12.extend(p.fds[index].replace(fd));
+        stale_v12.extend(core::mem::replace(&mut p.fds[index], fd));
     }
     addrspace::activate_kernel();
     let old=p.space.replace(space);
@@ -4122,7 +4123,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     let credentials = p.credentials.child();
     let mut delegated: alloc::collections::BTreeMap<usize, alloc::sync::Arc<v12_io::ReadLease>> = alloc::collections::BTreeMap::new();
     for (i, slot) in p.fds.iter().enumerate() {
-        if let Some(Fd::V12Read { lease, pos }) = slot {
+        if let Some(Fd::V12Read { lease, pos, cloexec }) = slot {
             let key = alloc::sync::Arc::as_ptr(lease) as usize;
             let child_lease = if let Some(existing) = delegated.get(&key) {
                 alloc::sync::Arc::clone(existing)
@@ -4131,7 +4132,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
                 delegated.insert(key, child.clone());
                 child
             };
-            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone() });
+            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone(), cloexec: *cloexec });
         }
     }
     for (i, slot) in p.fds.iter().enumerate() {
