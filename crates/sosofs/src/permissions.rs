@@ -302,7 +302,13 @@ pub(crate) fn reservation_conflicts<D:BlockDevice>(fs:&mut Sosofs<D>,
 
 pub(crate) fn prepare_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
     upper:&str, lowers:&[&str], quota:u64)->Result<OverlayRoots> {
-    if lowers.is_empty() || lowers.len()>OVERLAY_MAX_LOWERS {return Err(AuthorizationError::InvalidPath);}
+    if lowers.is_empty() {return Err(AuthorizationError::InvalidPath);}
+    prepare_mount_roots(fs,setup,upper,lowers,quota)
+}
+
+pub(crate) fn prepare_mount_roots<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,
+    upper:&str,lowers:&[&str],quota:u64)->Result<OverlayRoots> {
+    if lowers.len()>OVERLAY_MAX_LOWERS {return Err(AuthorizationError::InvalidPath);}
     let (root,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,upper,false)?;
     let upper=root.with_quota(quota);
     let mut lower_roots=Vec::new();
@@ -327,7 +333,7 @@ pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:I
     // All paths must still denote exactly the previously admitted root.
     // Revalidate aliases/canonical spelling and pairwise disjointness.
     let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
-    let current=prepare_overlay_roots(fs,setup,&prepared.canonical_upper,&lower_names,
+    let current=prepare_mount_roots(fs,setup,&prepared.canonical_upper,&lower_names,
         prepared.upper.quota_bytes)?;
     if current.upper!=prepared.upper || current.lowers!=prepared.lowers
         || current.canonical_upper!=prepared.canonical_upper
@@ -469,7 +475,7 @@ fn whiteout_present<D: BlockDevice>(fs:&mut Sosofs<D>, scope:NamespaceRoot,
 fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str)
     -> Result<Vec<(NamespaceRoot, u64, u8)>> {
-    if upper.read_only || lowers.is_empty() || lowers.len() > OVERLAY_MAX_LOWERS
+    if upper.read_only || lowers.len() > OVERLAY_MAX_LOWERS
         || !path.starts_with('/') || path.len() > 4096 {
         return Err(AuthorizationError::InvalidPath);
     }

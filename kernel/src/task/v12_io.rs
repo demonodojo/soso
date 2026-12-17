@@ -806,13 +806,14 @@ pub(crate) fn valid_mount_spec(spec:&str)->bool {
             !c.contains(['\0','\r','\n','\t'])))
 }
 pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&[&str],
-    credentials:Credentials,quota:u64)->Result<sosofs::migration::PreparedOverlay,i64> {
+    volumes:&[super::path::Montaje],credentials:Credentials,quota:u64)->Result<sosofs::migration::PreparedOverlay,i64> {
     if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
     // A nonzero root quota must not silently become an unbounded total
     // namespace quota when extra writable uppers are added.
-    if !specs.is_empty() && quota!=0 {return Err(-abi::ENOSYS);}
+    if (!specs.is_empty() || !volumes.is_empty()) && quota!=0 {return Err(-abi::ENOSYS);}
+    if volumes.iter().any(|m|m.solo_lectura || m._export.is_some()) {return Err(-abi::ENOSYS);}
     #[cfg(feature="drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -826,10 +827,14 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
             let topology=fs.prepare_overlay_roots(id,fields[1],&fields[2..],0).map_err(errno)?;
             table.add(fields[0],topology).map_err(errno)?;
         }
+        for volume in volumes {
+            let topology=fs.prepare_direct_mount(id,&volume.origen,0).map_err(errno)?;
+            table.add(&volume.destino,topology).map_err(errno)?;
+        }
         fs.prepare_mounted_spawn(id,table).map_err(errno)
     }
     #[cfg(not(feature="drv-virtio-blk"))]
-    {let _=(upper,lowers,specs);Err(-abi::ENOSYS)}
+    {let _=(upper,lowers,specs,volumes);Err(-abi::ENOSYS)}
 }
 
 pub(crate) fn prepare_mounted_spawn(table:sosofs::permissions::OverlayMountTable,credentials:Credentials)

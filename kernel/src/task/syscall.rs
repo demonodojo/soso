@@ -2952,9 +2952,13 @@ fn sys_spawn_io(
                         || (m.origen == origen && (m.solo_lectura || solo_lectura))) {
                     return Err(-abi::EINVAL);
                 }
-                if super::v12_io::root_test() {return Err(-abi::ENOSYS);}
-                let ino = with_vfs(|| crate::vfs::resolve(origen))?;
-                if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
+                if super::v12_io::root_test() {
+                    if !super::v12_io::overlay_test() || solo_lectura {return Err(-abi::ENOSYS);}
+                    // Admission resolves and pins the real v12 inode.
+                } else {
+                    let ino = with_vfs(|| crate::vfs::resolve(origen))?;
+                    if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
+                }
                 montajes.push(super::path::Montaje {
                     destino: destino.to_string(), origen: origen.to_string(), solo_lectura, _export: None,
                 });
