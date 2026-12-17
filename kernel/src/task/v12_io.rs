@@ -205,6 +205,7 @@ pub struct ReadLease {
     mode: FileAccess,
     directory_path: Option<alloc::string::String>,
     scope: Scope,
+    overlay_directory: bool,
 }
 impl ReadLease {
     pub(crate) fn read(&self, owner: DescriptorOwner, credentials: Credentials,
@@ -229,6 +230,9 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            if self.overlay_directory {
+                return fs.overlay_directory_metadata(owner,self.id,credentials.filesystem_identity()).map_err(errno);
+            }
             fs.descriptor(owner, self.id, credentials.filesystem_identity())
                 .map_err(errno)?.metadata().map_err(errno)
         }
@@ -299,6 +303,9 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            if self.overlay_directory {
+                return fs.overlay_directory_page(owner,self.id,credentials.filesystem_identity(),skip,max,false).map_err(errno);
+            }
             fs.descriptor(owner, self.id, credentials.filesystem_identity())
                 .map_err(errno)?.directory_page(skip, max).map_err(errno)
         }
@@ -315,6 +322,9 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            if self.overlay_directory {
+                return fs.overlay_directory_page(owner,self.id,credentials.filesystem_identity(),skip,max,true).map_err(errno);
+            }
             fs.descriptor(owner, self.id, credentials.filesystem_identity())
                 .map_err(errno)?.directory_page_posix(hint, skip, max).map_err(errno)
         }
@@ -368,7 +378,8 @@ impl ReadLease {
             let id = fs.delegate_descriptor(owner, self.id, credentials.filesystem_identity(),
                 target, target_credentials.filesystem_identity()).map_err(errno)?;
             Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
-                mode: self.mode, directory_path: self.directory_path.clone(), scope:self.scope }))
+                mode: self.mode, directory_path: self.directory_path.clone(), scope:self.scope,
+                overlay_directory:self.overlay_directory }))
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
@@ -381,6 +392,9 @@ impl ReadLease {
             if failed() { return Err(-abi::EIO); }
             // All v12 mutations commit synchronously; acknowledge only a live
             // authorized descriptor on an unpoisoned mount.
+            if self.overlay_directory {
+                return fs.overlay_directory_metadata(owner,self.id,credentials.filesystem_identity()).map(|_|()).map_err(errno);
+            }
             fs.descriptor(owner, self.id, credentials.filesystem_identity())
                 .map_err(errno)?.validate().map_err(errno)
         }
@@ -449,7 +463,7 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
             &path, mode, flags & abi::O_CREAT != 0, flags & abi::O_EXCL != 0,
             flags & abi::O_TRUNC != 0, requested, 0o077, crate::time::wall_secs(), scope)
             .map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope }))
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope,overlay_directory:false }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials, requested, mode, nofollow); Err(-abi::ENOSYS) }
@@ -515,7 +529,7 @@ fn open_locked(fs: &mut Volume, path: &str, owner: DescriptorOwner, credentials:
         Some(fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.directory_path(path).map_err(errno)?)
     } else { None };
     let id = fs.open_scoped_descriptor(owner, identity, path, mode,scope).map_err(errno)?;
-    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope }))
+    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope,overlay_directory:false }))
 }
 
 impl ReadLease {
@@ -528,6 +542,9 @@ impl ReadLease {
         }
         let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
         let identity = credentials.filesystem_identity();
+        if self.overlay_directory {
+            return fs.overlay_directory_relative(owner,self.id,identity,relative).map_err(errno);
+        }
         let (anchor, _, _) = fs.descriptor(owner, self.id, identity)
             .map_err(errno)?.metadata().map_err(errno)?;
         let base = fs.authorized_scoped(identity, 0o077,self.scope).map_err(errno)?
@@ -668,6 +685,9 @@ pub(crate) fn validate_namespace_admission(scope: NamespaceRoot, canonical: &str
                 return Err(-abi::EBUSY);
             }
         }
+        for live in fs.live_overlay_reservations().map_err(errno)? {
+            if fs.reservation_conflicts(candidate,live).map_err(errno)? {return Err(-abi::EBUSY);}
+        }
         Ok(())
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
@@ -725,6 +745,13 @@ impl ReadLease {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
             let identity = credentials.filesystem_identity();
+            if self.overlay_directory {
+                let (ino,_,_)=fs.overlay_directory_metadata(owner,self.id,identity).map_err(errno)?;
+                let topology=fs.registered_overlay(owner.namespace).map_err(errno)?.clone();
+                let inner=fs.overlay_directory_path_for_inode(identity,&topology,ino,
+                    self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?).map_err(errno)?;
+                return Ok((ino,external_path(inner)));
+            }
             let (ino, _, _) = fs.descriptor(owner, self.id, identity)
                 .map_err(errno)?.metadata().map_err(errno)?;
             let hint = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
