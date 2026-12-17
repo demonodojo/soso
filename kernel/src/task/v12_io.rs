@@ -775,6 +775,72 @@ pub(crate) fn prepare_overlay_namespace(upper:&str,lowers:&[&str],credentials:Cr
     {let _=(upper,lowers,quota);Err(-abi::ENOSYS)}
 }
 
+/// Snapshot-bound spawn candidate: ELF, DSOs and cwd must be obtained
+/// at the same committed generation, or the whole task must be retried.
+pub(crate) fn prepare_overlay_spawn(upper:&str,lowers:&[&str],credentials:Credentials,quota:u64)
+    ->Result<sosofs::migration::PreparedOverlay,i64> {
+    if !root_test() || !writes_allowed() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        fs.prepare_overlay_spawn(credentials.filesystem_identity(),upper,lowers,quota).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(upper,lowers,quota);Err(-abi::ENOSYS)}
+}
+
+pub(crate) fn prepared_overlay_executable(candidate:&sosofs::migration::PreparedOverlay,
+    credentials:Credentials,path:&str)->Result<alloc::vec::Vec<u8>,i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        if !fs.overlay_spawn_current(candidate).map_err(errno)? {return Err(-abi::EAGAIN);}
+        fs.prepared_overlay_executable(candidate,credentials.filesystem_identity(),path).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(candidate,credentials,path);Err(-abi::ENOSYS)}
+}
+
+pub(crate) fn prepared_overlay_directory(candidate:&sosofs::migration::PreparedOverlay,
+    credentials:Credentials,path:&str)->Result<(u64,alloc::string::String),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        if !fs.overlay_spawn_current(candidate).map_err(errno)? {return Err(-abi::EAGAIN);}
+        fs.prepared_overlay_directory(candidate,credentials.filesystem_identity(),path).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(candidate,credentials,path);Err(-abi::ENOSYS)}
+}
+
+/// Call with PROCS held, only after all fallible task setup. A stale
+/// generation never publishes guards or a runnable process.
+pub(crate) fn publish_overlay_spawn(namespace:u64,candidate:sosofs::migration::PreparedOverlay,
+    credentials:Credentials,exclusive_roots:&[NamespaceRoot])->Result<(),i64> {
+    if !root_test() || !writes_allowed() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+        return Err(-abi::EACCES);
+    }
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        use sosofs::permissions::RootReservation;
+        let mut external=alloc::vec::Vec::new();
+        external.try_reserve_exact(exclusive_roots.len()).map_err(|_|-abi::ENOMEM)?;
+        external.extend(exclusive_roots.iter().copied().map(RootReservation::exclusive));
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed(){return Err(-abi::EIO);}
+        if !fs.publish_overlay_spawn(namespace,credentials.filesystem_identity(),candidate,&external)
+            .map_err(errno)? {return Err(-abi::EAGAIN);}
+        Ok(())
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(namespace,candidate,exclusive_roots);Err(-abi::ENOSYS)}
+}
+
 /// The future spawn publisher must hold PROCS through this call and
 /// insertion of the process. Do not call for a partially built task.
 pub(crate) fn publish_overlay_namespace(namespace:u64,topology:sosofs::permissions::OverlayRoots,
