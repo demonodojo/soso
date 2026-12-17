@@ -679,7 +679,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SET_TLS => sys_set_tls(a1),
         abi::SYS_MPROTECT => sys_mprotect(a1, a2, a3),
         abi::SYS_MREMAP => sys_mremap(a1, a2, a3, a4),
-        abi::SYS_PWRITE => sys_pwrite(a1, a2, a3, a4),
+        abi::SYS_PWRITE => sys_pwrite(a1, a2, a3, a4, false),
         abi::SYS_GETENV => sys_getenv(a1, a2, a3, a4),
         abi::SYS_FS_RESIZE => sys_fs_resize(a1, a2, a3),
         abi::SYS_FATLOG_FLUSH => sys_fatlog_flush(a1),
@@ -5936,14 +5936,23 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
     })
 }
 
-fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64, i64> {
+fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64, linux: bool) -> Result<u64, i64> {
+    if linux && (offset as i64) < 0 { return Err(-abi::EINVAL); }
     if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
         let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
         let data = user_slice(buf, len.min(4096))?;
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
-            Ok(lease.write_at(owner, credentials, offset, &data, crate::time::wall_secs())? as u64)
+            // Linux pwrite on an O_APPEND file appends regardless of offset,
+            // but must not advance the shared open-file-description cursor.
+            // Preserve the stricter native ABI and append-only authority.
+            if linux && lease.writable() && !lease.positioned() {
+                let (n, _) = lease.append(owner, credentials, &data, crate::time::wall_secs())?;
+                Ok(n as u64)
+            } else {
+                Ok(lease.write_at(owner, credentials, offset, &data, crate::time::wall_secs())? as u64)
+            }
         });
     }
     if len == 0 {
@@ -6132,7 +6141,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         14 => linux_sigprocmask(a,b,c,d),
         15 => linux_rt_sigreturn(f),
         17 => linux_v12_pread(a,b,c,d),
-        18 if with_fd(a, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? => sys_pwrite(a,b,c,d),
+        18 if with_fd(a, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? => sys_pwrite(a,b,c,d,true),
         20 => linux_writev(f,a,b,c),
         21 if b==0 => {
             let name=v12_route(&user_str(a,user_cstr_len(a)?)?);
