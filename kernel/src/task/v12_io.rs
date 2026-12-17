@@ -668,6 +668,27 @@ impl ReadLease {
     }
 }
 
+pub(crate) fn access_at(path: AtPath<'_>, mode: u64) -> Result<u64, i64> {
+    if mode & !7 != 0 { return Err(-abi::EINVAL); }
+    let (owner, credentials, scope) = super::current_v12_authority()?;
+    #[cfg(feature = "drv-virtio-blk")]
+    {
+        let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+        if failed() { return Err(-abi::EIO); }
+        let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
+        let mut view = fs.authorized_scoped(credentials.filesystem_identity(), 0o077, scope).map_err(errno)?;
+        // Resolve even on RO mounts before reporting that write is prohibited.
+        if mode & 2 != 0 && (!writes_allowed() || scope.is_some_and(|s| s.read_only())) {
+            view.check_access(&path, 0).map_err(errno)?;
+            return Err(-abi::EROFS);
+        }
+        view.check_access(&path, mode as u8).map_err(errno)?;
+        Ok(0)
+    }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { let _ = (path, owner, credentials, scope); Err(-abi::ENOSYS) }
+}
+
 pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool) -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
     path_metadata_at(AtPath::Request(path), follow)
 }
