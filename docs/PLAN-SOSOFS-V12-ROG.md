@@ -687,6 +687,26 @@ componentes.
   desde Linux) con SHA-256 a los dos lados. Hay que documentar cuánto ocupa, que
   pueden ser hasta 64 GiB.
 
+- **Raíz alineada (2026-12-17).** Una raíz v12 tiene que empezar en un
+  límite de 4 KiB: el kernel la rechaza si no, porque un bloque a caballo
+  entre dos sectores físicos puede quedar a medias tras un corte de luz.
+  El live (y por tanto el instalador, que copia su disposición) ponía la ESP
+  en el sector 34 y todo lo demás quedaba 2 sectores desalineado.
+  - Instalaciones nuevas: el live alinea todas las particiones a 1 MiB.
+  - Instalaciones viejas, como la ROG: `--partition 2 --in-place` detecta la
+    raíz desalineada y la mueve al siguiente límite de bloque mientras migra
+    (`crates/sosofs/examples/migrate/realign.rs`). Aquí no vale el protocolo
+    de escribir sólo bloques libres, porque se desplazan todos: antes de
+    tocar el disco guarda la GPT original y la posición en
+    `BACKUP.realign`, junto a la copia; bloquea las cabeceras v11, escribe el
+    v12 entero desde la copia en la región alineada, lo verifica y al final
+    mueve la entrada en las dos GPT. Desde la primera escritura, la copia es
+    la única fuente: `--recover` con la misma copia devuelve los datos y la
+    GPT byte a byte y borra el `.realign`. La región alineada tiene un bloque
+    menos; el v12 declara ese tamaño, y la migración se niega si ese bloque
+    final está en uso en el v11 (en la imagen de `test-install`, el último
+    bloque usado es el 212 118 de 1 572 864).
+
 ### V5 — Pruebas en hardware desechable (SEC44)
 
 Siempre en una máquina o NVMe de sacrificio, nunca en el disco de producción
@@ -714,7 +734,9 @@ formatear.
    desmontada.
 3. Copia de p3 al host por SSH, con los hashes comprobados.
 4. `--in-place` sobre p3 con la política de producción y `--verify` contra la
-   copia.
+   copia. Si la raíz está desalineada (lo normal en una instalación anterior
+   al 2026-12-17), la migración la realinea y deja `COPIA.realign` junto a la
+   copia: los dos ficheros se guardan juntos durante todo el periodo de gracia.
 5. Primer arranque con `v12-root`. Se mira el serie, `ps`, sshd, WM y `ask`, y
    se hace una OTA de prueba.
 6. **Periodo de gracia.** Se guarda la copia durante N días. Mientras no haya

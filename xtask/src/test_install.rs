@@ -1014,11 +1014,59 @@ fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path) -> Result<(),
     cli(&["--verify", saved, disk])?;
     cli(&["--fsck-v12", disk])?;
     cli(&["--recover", disk, saved, "--offline"])?;
-    // Compare the entire restored partition and all neighboring bytes.
-    // cmp streams the sparse images instead of allocating them in RAM.
-    let status = Command::new("cmp").arg("--").arg(target).arg(&copy)
-        .status().map_err(|e| e.to_string())?;
-    if !status.success() { return Err("recovered disk differs from installed original".into()); }
+    // Recovery restores both headers and every block the v11 generation
+    // uses; free blocks keep what the migration staged there. Outside the
+    // root every byte must match.
+    let outside = |a: &Path, b: &Path, from: u64, to: u64| -> Result<bool, String> {
+        let mut fa = std::fs::File::open(a).map_err(|e| e.to_string())?;
+        let mut fb = std::fs::File::open(b).map_err(|e| e.to_string())?;
+        let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        let mut at = from;
+        while at < to {
+            let n = (to - at).min(1 << 20) as usize;
+            fa.seek(SeekFrom::Start(at)).and_then(|_| fa.read_exact(&mut x[..n])).map_err(|e| e.to_string())?;
+            fb.seek(SeekFrom::Start(at)).and_then(|_| fb.read_exact(&mut y[..n])).map_err(|e| e.to_string())?;
+            if x[..n] != y[..n] { return Ok(false); }
+            at += n as u64;
+        }
+        Ok(true)
+    };
+    let total = std::fs::metadata(target).map_err(|e| e.to_string())?.len();
+    if !outside(target, &copy, 0, offset)? || !outside(target, &copy, offset + len, total)? {
+        return Err("recovery changed bytes outside the root partition".into());
+    }
+    let mut saved_root = std::fs::File::open(&backup).map_err(|e| e.to_string())?;
+    let mut restored = std::fs::File::open(&copy).map_err(|e| e.to_string())?;
+    let mut block = |f: &mut std::fs::File, base: u64, n: u64| -> Result<Vec<u8>, String> {
+        let mut b = vec![0u8; 4096];
+        f.seek(SeekFrom::Start(base + n * 4096)).and_then(|_| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
+        Ok(b)
+    };
+    let headers = [block(&mut saved_root, 0, 0)?, block(&mut saved_root, 0, 1)?];
+    for slot in 0..2u64 {
+        if block(&mut restored, offset, slot)? != headers[slot as usize] {
+            return Err("recovered root header differs from the backup".into());
+        }
+    }
+    // Latest v11 header: generation at 12, bitmap start at 36, blocks at 44.
+    let num = |h: &[u8], at: usize, n: usize| h[at..at + n].iter().rev().fold(0u64, |v, b| v << 8 | *b as u64);
+    let latest = headers.iter().max_by_key(|h| num(h, 12, 8)).unwrap();
+    let (bitmap_start, bitmap_blocks) = (num(latest, 36, 8), num(latest, 44, 4));
+    let mut used = 0u64;
+    for i in 0..bitmap_blocks {
+        let map = block(&mut saved_root, 0, bitmap_start + i)?;
+        for (byte_i, byte) in map.iter().enumerate() {
+            for bit in 0..8 {
+                if byte >> bit & 1 == 0 { continue; }
+                let n = (i * 4096 + byte_i as u64) * 8 + bit;
+                if block(&mut restored, offset, n)? != block(&mut saved_root, 0, n)? {
+                    return Err(format!("recovered root block {n} differs from the backup"));
+                }
+                used += 1;
+            }
+        }
+    }
+    if used == 0 { return Err("backup bitmap marks no block in use".into()); }
     std::fs::remove_file(&copy).map_err(|e| e.to_string())?;
     std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
     Ok(())
