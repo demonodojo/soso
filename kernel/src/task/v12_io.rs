@@ -87,6 +87,7 @@ pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
 pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
+pub(crate) fn overlay_test() -> bool { cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate() }
 pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
 fn writes_allowed() -> bool {
@@ -803,6 +804,27 @@ pub(crate) fn prepared_overlay_executable(candidate:&sosofs::migration::Prepared
     }
     #[cfg(not(feature="drv-virtio-blk"))]
     {let _=(candidate,credentials,path);Err(-abi::ENOSYS)}
+}
+
+pub(crate) fn prepared_overlay_on_path(candidate:&sosofs::migration::PreparedOverlay,
+    credentials:Credentials,name:&str,env:&str)->Result<alloc::vec::Vec<u8>,i64> {
+    if name.is_empty() || name.contains('/') || matches!(name,"."|"..") {return Err(-abi::EINVAL);}
+    let search=env.lines().find_map(|line|line.strip_prefix("PATH=")).unwrap_or("/bin:/sbin");
+    let mut denied=false;
+    for (index,dir) in search.split(':').enumerate() {
+        if index>=64 {return Err(-abi::EINVAL);}
+        // New overlay always starts at its own root. A relative PATH
+        // entry is not resolved against the host's current directory.
+        let path=alloc::format!("/{}/{}",dir.trim_matches('/'),name);
+        if path.len()>4096 {return Err(-abi::ENAMETOOLONG);}
+        match prepared_overlay_executable(candidate,credentials,&path) {
+            Ok(data)=>return Ok(data),
+            Err(e) if e == -abi::ENOENT || e == -abi::ENOTDIR=>{},
+            Err(e) if e == -abi::EACCES=>denied=true,
+            Err(e)=>return Err(e),
+        }
+    }
+    Err(if denied{-abi::EACCES}else{-abi::ENOENT})
 }
 
 pub(crate) fn prepared_overlay_directory(candidate:&sosofs::migration::PreparedOverlay,
