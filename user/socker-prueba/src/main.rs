@@ -68,6 +68,7 @@ fn main(args: &[String]) -> u8 {
         "v12-paths" => v12_paths(),
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
+        "v12-candidate-credentials" => v12_candidate_credentials(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
         "v12-root-namespace" => v12_root_namespace(),
@@ -2258,6 +2259,21 @@ fn v12_paths() -> u8 {
         || chdir("../..") >= 0 || chdir("..") != 0 || stat("./probe", &mut st) != 0
         || chdir("/") != 0 { return 1; }
     println!("V12_NATIVE_PATH_OK");
+    0
+}
+
+fn v12_candidate_credentials() -> u8 {
+    // An authenticated SSH session and its ordinary child must never
+    // inherit PID 0's raw disk or host-update capabilities.
+    for nr in [abi::SYS_DISK_READ,abi::SYS_DISK_WRITE,abi::SYS_LOG_READ] {
+        if sys::raw4(nr,0,0,0,0)!=-abi::EPERM {
+            println!("V12_CANDIDATE_CAPABILITY_LEAK {nr}");
+            return 1;
+        }
+    }
+    let mut st=abi::Stat::default();
+    if sys::stat("/etc/soso-release",&mut st)<0 {return 1;}
+    println!("V12_CANDIDATE_CREDENTIALS_OK");
     0
 }
 
