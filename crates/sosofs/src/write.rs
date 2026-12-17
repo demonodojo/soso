@@ -572,8 +572,8 @@ impl<D: BlockDevice> Sosofs<D> {
     /// No intermediate generation exposes an untruncated copy.
     pub(crate) fn overlay_open_owned(&mut self, anchor:u64,
         parents:&[(u64,&str,InodePermissions)], name:&str, source:Option<u64>,
-        truncate:bool, perms:InodePermissions, mtime:u64) -> Result<u64,FsError> {
-        if self.sb.magic!=MAGIC_V12 || parents.len()>64 {return Err(FsError::Corrupt);}
+        truncate:bool, perms:InodePermissions, mtime:u64, aliases:&[alloc::string::String]) -> Result<u64,FsError> {
+        if self.sb.magic!=MAGIC_V12 || parents.len()>64 || aliases.len()>4096 {return Err(FsError::Corrupt);}
         let r=(|| {
             let mut dir=anchor;
             for &(origin,component,p) in parents {
@@ -586,12 +586,23 @@ impl<D: BlockDevice> Sosofs<D> {
                 Err(FsError::NotFound)=>{},
                 Err(e)=>return Err(e),
             }
-            if let Some(ino)=source {
-                if self.stat_inode(ino)?.file_type!=FT_FILE {return Err(FsError::NotAFile);}
-                if !truncate {return self.copy_up_inner(ino,dir,name,perms);}
-            }
-            let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
-            self.set_permissions_inner(ino,perms)?;
+            let ino=if let Some(source)=source {
+                let st=self.stat_inode(source)?;
+                if st.file_type!=FT_FILE {return Err(FsError::NotAFile);}
+                if st.nlink() as usize!=aliases.len()+1 {return Err(FsError::Corrupt);}
+                if !truncate {self.copy_up_inner(source,dir,name,perms)?}
+                else {
+                    let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
+                    self.set_permissions_inner(ino,perms)?;
+                    ino
+                }
+            } else {
+                if !aliases.is_empty() {return Err(FsError::Corrupt);}
+                let ino=self.create_file_inner(dir,name,&[],mtime,FT_FILE)?;
+                self.set_permissions_inner(ino,perms)?;
+                ino
+            };
+            for alias in aliases {self.link_inner(ino,dir,alias)?;}
             Ok(ino)
         })();
         self.finish(r)

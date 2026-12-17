@@ -2399,7 +2399,6 @@ impl DescriptorTable {
                 if truncate {fs.truncate_file(ino,0,mtime)?;}
                 return self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)});
             }
-            if fs.stat_inode(ino)?.nlink()!=1 {return Err(AuthorizationError::Denied);}
             // Copying contents requires read authority; truncation
             // discards contents and needs only the requested open rights.
             if !truncate && !permits(id,perms,Access::READ){return Err(AuthorizationError::Denied);}
@@ -2418,7 +2417,23 @@ impl DescriptorTable {
         };
         if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
         check_quota_admission(fs,Some(upper),extra,parents.len()+1,MAX_QUOTA_ENTRIES)?;
-        let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime)?;
+        let mut aliases=Vec::new();
+        if let Some(source)=source {
+            let count=fs.stat_inode(source)?.nlink() as usize;
+            if count!=1 {
+                // Initial alias-aware write support is deliberately limited
+                // to complete groups in one merged parent directory.
+                for (other,kind) in overlay_names(fs,id,upper,lowers,prefix)? {
+                    if other==name || kind!=FT_FILE {continue;}
+                    let candidate=alloc::format!("{}/{}",prefix.trim_end_matches('/'),other);
+                    let rows=overlay_resolve(fs,id,upper,lowers,&candidate)?;
+                    if rows[0].1==source {aliases.push(other);}
+                }
+                if aliases.len()+1!=count {return Err(AuthorizationError::Denied);}
+                check_quota_admission(fs,Some(upper),extra,parents.len()+count,MAX_QUOTA_ENTRIES)?;
+            }
+        }
+        let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime,&aliases)?;
         self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)})
     }
 

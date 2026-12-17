@@ -3751,6 +3751,39 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_write_open_preserves_same_parent_hardlinks() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/upper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/sub/file",b"data",0,0o600,false).unwrap();
+            v.link_file("/base/sub/file","/base/sub/alias").unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let fd=fs.open_overlay_mutating_descriptor(owner,id,&topo,"/sub/alias",
+            FileAccess::ReadWrite,false,false,false,false,0o600,0o022,0).unwrap();
+        fs.descriptor(owner,fd,id).unwrap().write_at(0,b"new!",0).unwrap();
+        let (ino,st,_)=fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap();
+        assert_eq!(st.nlink(),2);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/alias",true).unwrap().0,ino);
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().read("/sub/file").unwrap(),b"new!");
+        assert_eq!(fs.authorized(id,0o022).read("/base/sub/file").unwrap(),b"data");
+        fs.close_descriptor(owner,fd,id).unwrap();
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_prepared_overlay_spawn_rejects_stale_elf_and_cwd_generation() {
         use crate::permissions::Identity;
         let mut src=image_with_blocks(512);
