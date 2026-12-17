@@ -334,6 +334,7 @@ fn crear_topes(
     volumenes: Vec<(String, String)>,
     volumenes_ro: &[String],
     v12_mounts: &[String],
+    binds: &[(String,String,bool)],
     red: Red,
     publicar: Vec<(u16, u16)>,
     publicar_udp: Vec<(u16, u16)>,
@@ -393,6 +394,7 @@ fn crear_topes(
             m.agregar_montaje(&format!("{nombre}:{destino}"), ro)?;
         }
         m.set_v12_mounts(v12_mounts)?;
+        m.set_binds(binds)?;
         m.red = red;
         m.publicar = publicar;
         m.publicar_udp = publicar_udp;
@@ -413,6 +415,7 @@ struct Opciones<'a> {
     base: Option<Base>,
     imagen: Vec<String>,
     v12_mounts: Vec<String>,
+    binds: Vec<(String,String,bool)>,
     volumenes: Vec<(String, String)>,
     volumenes_ro: Vec<String>,
     mem_mib: Option<u64>,
@@ -442,6 +445,7 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
         base: None,
         imagen: Vec::new(),
         v12_mounts: Vec::new(),
+        binds: Vec::new(),
         volumenes: Vec::new(),
         volumenes_ro: Vec::new(),
         mem_mib: None,
@@ -499,17 +503,18 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
                 }
-                "--mount" => {
-                    let mount=core_::docker_volume_mount(valor()?)?;
-                    let (spec,ro)=core_::modo_volumen(&mount)?;
-                    core_::agregar_volumen(&mut o.volumenes,spec)?;
-                    if ro {o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone());}
-                }
-                "--volumen" => {
-                    let (spec, ro) = core_::modo_volumen(valor()?)?;
-                    core_::agregar_volumen(&mut o.volumenes, spec)
-                        .map_err(|e| format!("--volumen: {e}"))?;
-                    if ro { o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone()); }
+                "--mount" | "--volumen" => {
+                    let value=valor()?;
+                    let normalized=if a=="--mount" {core_::docker_volume_mount(value)?}
+                        else {String::from(value)};
+                    if normalized.starts_with('/') {
+                        let (source,target,ro)=core_::docker_bind_short(&normalized)?;
+                        core_::agregar_bind(&mut o.binds,&source,&target,ro)?;
+                    }else{
+                        let (spec,ro)=core_::modo_volumen(&normalized)?;
+                        core_::agregar_volumen(&mut o.volumenes,spec)?;
+                        if ro {o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone());}
+                    }
                 }
                 "--env" | "-e" => {
                     let v = valor()?;
@@ -1066,6 +1071,7 @@ fn crear_cmd(args: &[&str]) -> Result<u8, String> {
         o.volumenes.clone(),
         &o.volumenes_ro,
         &o.v12_mounts,
+        &o.binds,
         red,
         o.publicar.clone(),
         o.publicar_udp.clone(),
@@ -1199,6 +1205,7 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             o.volumenes.clone(),
             &o.volumenes_ro,
             &o.v12_mounts,
+        &o.binds,
             red_de(&o, Red::Compartida)?,
             o.publicar.clone(),
             o.publicar_udp.clone(),
@@ -1221,6 +1228,7 @@ fn ejecutar_impl(args: &[&str], servicio: Option<&core_::compose::Servicio>, sol
             return Err("el manifiesto local no coincide con el servicio Compose".into());
         }
     }
+    if !o.binds.is_empty() && o.binds.as_slice()!=m.binds() {return Err("no se pueden sustituir binds de un contenedor existente".into());}
     if !o.v12_mounts.is_empty() && o.v12_mounts.as_slice()!=m.v12_mounts() {
         return Err("no se pueden sustituir montajes v12 de un contenedor existente".into());
     }
@@ -1418,6 +1426,7 @@ fn lanzar_configurado(
     segundo_plano: bool, servicio: Option<&core_::compose::Servicio>,
 ) -> Result<u8, String> {
     m.validar_v12()?;
+    for (source,_,_) in m.binds() {if !es_dir(source){return Err(format!("bind: no existe el directorio {source}"));}}
     if !m.v12_mounts().is_empty() && servicio.is_some() {return Err("montajes v12 experimentales no admitidos en Compose todavía".into());}
     // Never launch a process that we cannot safely identify later.
     boot_id()?;
@@ -1495,6 +1504,10 @@ fn lanzar_configurado(
     for (nombre_vol, destino) in &m.volumenes {
         let clave = if m.volumen_solo_lectura(nombre_vol) { "vol_ro" } else { "vol" };
         bloque.push_str(&format!("\n{clave}={destino}|{}", core_::datos_volumen(nombre_vol)));
+    }
+    for (source,target,ro) in m.binds() {
+        let key=if *ro {"bind_ro"}else{"bind_rw"};
+        bloque.push_str(&format!("\n{key}={target}|{source}"));
     }
     if let Some(s) = servicio {
         for b in &s.binds {

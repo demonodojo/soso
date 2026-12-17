@@ -496,6 +496,7 @@ pub struct Manifiesto {
     pub capas: Vec<String>,
     /// Experimental SosoFS v12 mount specifications, never legacy binds.
     v12_mounts: Vec<String>,
+    binds: Vec<(String,String,bool)>,
     /// Red del contenedor (`red=`, C7). `Propia` = subred virtual suya con
     /// la puerta en el kernel; sin alias en la interfaz del host.
     pub red: Red,
@@ -545,6 +546,7 @@ impl Manifiesto {
             ip: [0; 4],
             capas: Vec::new(),
             v12_mounts: Vec::new(),
+            binds: Vec::new(),
             red: Red::Compartida,
             publicar: Vec::new(),
             publicar_udp: Vec::new(),
@@ -563,6 +565,14 @@ impl Manifiesto {
         Ok(())
     }
 
+    pub fn binds(&self)->&[(String,String,bool)] {&self.binds}
+    pub fn set_binds(&mut self,binds:&[(String,String,bool)])->Result<(),String> {
+        let mut checked=Vec::new();
+        for (source,target,ro) in binds {agregar_bind(&mut checked,source,target,*ro)?;}
+        validar_binds(&checked,&self.volumenes)?;
+        self.binds=checked;
+        Ok(())
+    }
     pub fn v12_mounts(&self)->&[String] { &self.v12_mounts }
     pub fn set_v12_mounts(&mut self,specs:&[String])->Result<(),String> {
         let mut mounts=Vec::new();
@@ -572,6 +582,7 @@ impl Manifiesto {
         Ok(())
     }
     pub fn validar_v12(&self)->Result<(),String> {
+        validar_binds(&self.binds,&self.volumenes)?;
         validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes)
     }
 
@@ -611,6 +622,7 @@ impl Manifiesto {
         let mut ip = [0u8; 4];
         let mut capas: Vec<String> = Vec::new();
         let mut v12_mounts = Vec::new();
+        let mut binds = Vec::new();
         let mut red = Red::Compartida;
         let mut publicar: Vec<(u16, u16)> = Vec::new();
         let mut publicar_udp: Vec<(u16, u16)> = Vec::new();
@@ -663,6 +675,11 @@ impl Manifiesto {
                 "capa" => {
                     capas.push(capa_valida(v)?);
                 }
+                "bind" | "bind_ro" => {
+                    if cabecera!=Some(MAGIC5){return Err("bind requiere SOCKER v5".into());}
+                    let (source,target)=v.split_once('|').ok_or("bind inválido")?;
+                    agregar_bind(&mut binds,source,target,k=="bind_ro")?;
+                }
                 "v12_mount" => {
                     if cabecera != Some(MAGIC5) {return Err("v12_mount requiere SOCKER v5".into());}
                     agregar_v12_mount(&mut v12_mounts,v)?;
@@ -698,6 +715,7 @@ impl Manifiesto {
             env = ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect();
         }
         validar_v12_mounts(&v12_mounts,&capas,disco_mib,&volumenes)?;
+        validar_binds(&binds,&volumenes)?;
         Ok(Manifiesto {
             nombre,
             base,
@@ -710,6 +728,7 @@ impl Manifiesto {
             ip,
             capas,
             v12_mounts,
+            binds,
             red,
             publicar,
             publicar_udp,
@@ -722,7 +741,7 @@ impl Manifiesto {
         // v3 solo si hay red propia o puertos publicados; v2 si sólo hay
         // capas; si no, el v1 de C0/C1 byte a byte. Un socker viejo ignora
         // las claves que no conoce.
-        let magia = if !self.v12_mounts.is_empty() {
+        let magia = if !self.v12_mounts.is_empty() || !self.binds.is_empty() {
             MAGIC5
         } else if self.tiene_volumenes_ro() {
             MAGIC4
@@ -741,6 +760,10 @@ impl Manifiesto {
         );
         for c in &self.capas {
             s.push_str(&format!("capa={c}\n"));
+        }
+        for (source,target,ro) in &self.binds {
+            let key=if *ro {"bind_ro"}else{"bind"};
+            s.push_str(&format!("{key}={source}|{target}\n"));
         }
         for mount in &self.v12_mounts {
             s.push_str(&format!("v12_mount={mount}\n"));
@@ -1193,6 +1216,36 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
 /// Normalize Docker's structured named-volume syntax to the existing
 /// mode-aware volume representation. Never silently reinterpret a bind
 /// as a named volume or discard unsupported mount options.
+pub fn agregar_bind(binds:&mut Vec<(String,String,bool)>,source:&str,target:&str,ro:bool)->Result<(),String> {
+    for p in [source,target] {
+        capa_valida(p)?;
+        if p=="/" || p.contains(['|',':','\0','\t']) || p.trim()!=p {
+            return Err("ruta bind inválida".into());
+        }
+    }
+    if target=="/models" || target.starts_with("/models/") ||
+        binds.iter().any(|(_,t,_)|t==target || target.starts_with(&format!("{t}/")) ||
+            t.starts_with(&format!("{target}/"))) {
+        return Err("destino bind reservado o solapado".into());
+    }
+    binds.push((source.into(),target.into(),ro));
+    Ok(())
+}
+fn validar_binds(binds:&[(String,String,bool)],volumes:&[(String,String)])->Result<(),String> {
+    if binds.iter().any(|(_,t,_)|volumes.iter().any(|(_,v)|v==t ||
+        v.starts_with(&format!("{t}/")) || t.starts_with(&format!("{v}/")))) {
+        return Err("destinos bind y volumen solapados".into());
+    }
+    Ok(())
+}
+pub fn docker_bind_short(value:&str)->Result<(String,String,bool),String> {
+    let (base,ro)=if let Some(v)=value.strip_suffix(":ro"){(v,true)}
+        else{(value.strip_suffix(":rw").unwrap_or(value),false)};
+    let (source,target)=base.split_once(':').ok_or("bind requiere origen:destino")?;
+    let mut out=Vec::new();
+    agregar_bind(&mut out,source,target,ro)?;
+    Ok(out.pop().unwrap())
+}
 pub fn docker_volume_mount(value:&str)->Result<String,String> {
     let mut kind=None;
     let mut source=None;
@@ -1214,14 +1267,15 @@ pub fn docker_volume_mount(value:&str)->Result<String,String> {
             _=>return Err(format!("opción de --mount no admitida o repetida: {key}")),
         }
     }
-    if kind.unwrap_or("volume")!="volume" {
-        return Err("tipo de --mount todavía no soportado; no se sustituirá por un volumen".into());
+    let kind=kind.unwrap_or("volume");
+    if !matches!(kind,"volume"|"bind") {
+        return Err("tipo de --mount todavía no soportado".into());
     }
     let source=source.ok_or("--mount requiere source para un volumen con nombre")?;
     let target=target.ok_or("--mount requiere target")?;
     let spec=format!("{source}:{target}{}",if read_only.unwrap_or(false){":ro"}else{""});
-    let (base,_)=modo_volumen(&spec)?;
-    agregar_volumen(&mut Vec::new(),base)?;
+    if kind=="bind" {docker_bind_short(&spec)?;}
+    else {let (base,_)=modo_volumen(&spec)?; agregar_volumen(&mut Vec::new(),base)?;}
     Ok(spec)
 }
 
@@ -1258,7 +1312,8 @@ mod docker_cli_tests {
         assert_eq!(docker_volume_mount("type=volume,src=datos,dst=/data,readonly").unwrap(),"datos:/data:ro");
         assert_eq!(normalizar_opciones_docker(&["--mount=type=volume,source=datos,target=/data","alpine"]).unwrap(),
             ["--volumen","datos:/data","alpine"]);
-        assert!(docker_volume_mount("type=bind,source=/host,target=/data").is_err());
+        assert_eq!(docker_volume_mount("type=bind,source=/host,target=/data,readonly").unwrap(),"/host:/data:ro");
+        assert!(docker_volume_mount("type=bind,source=host,target=/data").is_err());
         assert!(docker_volume_mount("source=a,src=b,target=/data").is_err());
         assert!(docker_volume_mount("source=a,target=/data,volume-nocopy").is_err());
         assert!(docker_volume_mount("source=a,target=/data/../bad").is_err());

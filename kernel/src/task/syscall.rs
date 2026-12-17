@@ -2913,6 +2913,21 @@ fn sys_spawn_io(
                 let (host, cont) = (puerto(h)?, puerto(c)?);
                 if publicados_udp.iter().any(|&(hh, cc)| hh == host || cc == cont) { return Err(-abi::EINVAL); }
                 publicados_udp.push((host, cont));
+            } else if let Some((ro,spec))=t.strip_prefix("bind_rw=").map(|s|(false,s))
+                .or_else(|| if super::v12_io::root_test(){t.strip_prefix("bind_ro=").map(|s|(true,s))}else{None}) {
+                if !super::v12_io::overlay_test() || !super::with_current(|p|p.credentials.uid()==0) {
+                    return Err(-abi::EPERM);
+                }
+                let (dest,source)=spec.split_once('|').ok_or(-abi::EINVAL)?;
+                let valid=|p:&str|p.starts_with('/') && p!="/" && p.len()<=4096 &&
+                    p[1..].split('/').all(|c|!c.is_empty() && !matches!(c,"."|".."|".socker-ocultos"|"@v12")
+                        && !c.contains(['|',':','\0','\r','\n','\t']));
+                if !valid(dest) || !valid(source) || super::path::sin_raiz(source) ||
+                    dest=="/models" || dest.starts_with("/models/") ||
+                    montajes.iter().any(|m|m.destino==dest || m.destino.starts_with(&format!("{dest}/"))
+                        || dest.starts_with(&format!("{}/",m.destino))) {return Err(-abi::EINVAL);}
+                montajes.push(super::path::Montaje{destino:dest.into(),origen:source.into(),
+                    solo_lectura:ro,_export:None});
             } else if let Some((file, spec)) = t.strip_prefix("bind_ro=").map(|s| (false, s))
                 .or_else(|| t.strip_prefix("file_ro=").map(|s| (true, s))) {
                 if super::v12_io::root_test() || !super::with_current(|p| p.credentials.uid() == 0) {
