@@ -875,8 +875,7 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
 }
 
 /// Link a visible regular file to a new name. A lower source must be
-/// copied first, with both upper aliases published together. Existing
-/// lower multi-link files are rejected until alias indexing is available.
+/// copied first, with every visible alias and the new link published together.
 pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     topology:&OverlayRoots,old:&str,new:&str)->Result<()> {
     let upper=topology.upper();let lowers=topology.lowers();
@@ -897,7 +896,7 @@ pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     }
     let source_upper=scope==upper;
     let st=fs.stat_inode(source)?;
-    if !source_upper && (st.nlink()!=1 || !permits(id,perms,Access::READ)) {
+    if !source_upper && !permits(id,perms,Access::READ) {
         return Err(AuthorizationError::Denied);
     }
     let (op,old_name)=old.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
@@ -912,9 +911,12 @@ pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
         return Err(AuthorizationError::Denied);
     }
     perms.mode &= 0o777;
+    let cost=ops.len()+nps.len()+1+usize::from(!source_upper);
+    let (aliases,cost)=if source_upper {(Vec::new(),cost)}
+        else{plan_overlay_aliases(fs,id,upper,lowers,&old,source,cost)?};
     check_quota_admission(fs,Some(upper),if source_upper{0}else{st.size.get()},
-        ops.len()+nps.len()+1+usize::from(!source_upper),MAX_QUOTA_ENTRIES)?;
-    fs.overlay_link_owned(oa,&ops,old_name,na,&nps,new_name,source,source_upper,perms)?;
+        cost,MAX_QUOTA_ENTRIES)?;
+    fs.overlay_link_owned(oa,&ops,old_name,na,&nps,new_name,source,source_upper,perms,&aliases)?;
     Ok(())
 }
 

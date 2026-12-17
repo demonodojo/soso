@@ -906,7 +906,7 @@ impl<D: BlockDevice> Sosofs<D> {
     pub(crate) fn overlay_link_owned(&mut self,old_anchor:u64,
         old_parents:&[(u64,&str,InodePermissions)],old_name:&str,
         new_anchor:u64,new_parents:&[(u64,&str,InodePermissions)],new_name:&str,
-        source:u64,source_upper:bool,perms:InodePermissions)->Result<(),FsError> {
+        source:u64,source_upper:bool,perms:InodePermissions,aliases:&[crate::permissions::OverlayAliasPlan])->Result<(),FsError> {
         if self.sb.magic!=MAGIC_V12 || old_parents.len()+new_parents.len()>128 {
             return Err(FsError::Corrupt);
         }
@@ -935,7 +935,12 @@ impl<D: BlockDevice> Sosofs<D> {
             let ino=if source_upper {
                 if self.lookup(old_dir,old_name)?!=source {return Err(FsError::Corrupt);}
                 source
-            }else{self.copy_up_inner(source,old_dir,old_name,perms)?};
+            }else{
+                if self.stat_inode(source)?.nlink() as usize!=aliases.len()+1 {return Err(FsError::Corrupt);}
+                self.copy_up_inner(source,old_dir,old_name,perms)?
+            };
+            if source_upper && !aliases.is_empty() {return Err(FsError::Corrupt);}
+            self.materialize_overlay_aliases(ino,aliases,&mut created)?;
             self.link_inner(ino,new_dir,new_name)
         })();
         self.finish(r)
