@@ -274,10 +274,43 @@ cuota, creación, copy-up y cortes de publicación para copia, truncado
 y creación. Se corrige una prueba previa que abría un directorio con
 la API de archivos regulares.
 
-**Abierto:** integrar el overlay en VFS/kernel y leases (incluidos
-directorios fusionados, cwd/dirfd y ciclo de vida de guardas), hardlinks
-inferiores y límites de rename de directorios, montajes múltiples,
-contabilidad física
+**Décimo bloque #233 — registro, directorios y adaptador VFS:** el
+registro de namespaces overlay publica las guardas al admitir el
+namespace bajo el bloqueo del volumen, impide reutilizar IDs y valida
+el token de topología. Las reservas exclusivas existentes entran en la
+matriz de conflictos; los uppers y sus antecesores también se fijan
+contra movimiento. Retirar un namespace impide aperturas/duplicaciones
+nuevas, pero conserva las guardas hasta cerrar o revocar su último
+descriptor. Si reconstruir las guardas falla, se conservan las antiguas
+y la reserva retirada para reintentar. No se puede borrar manualmente
+el conjunto de guardas de un registro activo.
+Leases de directorio fusionado con ancla de inodo/capa y pista virtual;
+la enumeración nativa/POSIX revalida el contribuyente y fusiona nombres,
+respeta whiteouts y devuelve puntos dot virtuales. La ruta relativa se
+recupera por inodo después de mover un directorio superior; la copia
+de un directorio inferior mantiene el ancla si sigue contribuyendo.
+No se sigue un reemplazo en el nombre antiguo. Duplicación/delegación
+mantienen la identidad del ancla, y la API de descriptor físico no
+expone el listado de una sola capa.
+
+El adaptador kernel v12 contiene routing de namespaces ya registrados
+para open/creat/trunc, leases de directorio, stat/access/readlink,
+exec/PATH, cwd y dirfd, y unlink/rmdir/rename. Las mutaciones no
+implementadas en vista fusionada devuelven ENOSYS, no consultan
+directamente el upper. Añadidos hooks de preparación, publicación y
+retirada, y validación de conflicto de una raíz simple con las reservas
+del registro. Tests host de dos namespaces, cierre/revocación final,
+paginación, nofollow, recuperación por identidad, copy-up de directorio,
+stat y permisos.
+**La admisión desde spawn sigue cerrada**: falta conectar los hooks a
+la publicación/exit reales de Process, cubrir mutaciones pendientes
+(mkdir, symlink, link, chmod/chown, utime y truncate por ruta), auditar
+todos los consumidores de scope y añadir pruebas ring3 de overlays.
+No se ha compilado ni ejecutado el CI.
+
+**Abierto:** admisión y retirada real del overlay en el kernel,
+mutaciones restantes y pruebas ring3, hardlinks inferiores y límites de
+rename de directorios, montajes múltiples, contabilidad física
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
