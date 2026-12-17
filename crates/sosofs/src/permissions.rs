@@ -556,6 +556,67 @@ pub(crate) fn overlay_load_executable<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identi
     Ok(bytes)
 }
 
+/// Metadata/access helpers for kernel routing. Keep all resolution in
+/// the virtual namespace, and preserve the ordinary v12 DAC contract.
+pub(crate) fn overlay_path_metadata<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,follow:bool)
+    ->Result<(u64,crate::layout::InodeItem,InodePermissions)> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,follow,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,_)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    let perms=fs.inode_permissions(ino)?;
+    if !permits(id,perms,Access::READ){return Err(AuthorizationError::Denied);}
+    Ok((ino,fs.stat_inode(ino)?,perms))
+}
+pub(crate) fn overlay_check_access<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str,mode:u8)->Result<()> {
+    if mode&!7!=0 {return Err(AuthorizationError::InvalidPath);}
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,true,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,_)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    if !permits(id,fs.inode_permissions(ino)?,Access(mode)){return Err(AuthorizationError::Denied);}
+    Ok(())
+}
+pub(crate) fn overlay_readlink<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str)->Result<String> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,false,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    let (scope,ino,kind)=rows[0];
+    check_scope_inode(fs,scope.ino,ino)?;
+    if kind!=FT_SYMLINK {return Err(AuthorizationError::InvalidPath);}
+    Ok(fs.readlink(ino)?)
+}
+pub(crate) fn overlay_directory_identity<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,path:&str)->Result<(u64,String)> {
+    let path=overlay_canonical(fs,id,topology.upper(),topology.lowers(),path,true,false)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    for &(_,ino,kind) in &rows {
+        if kind!=FT_DIR {return Err(FsError::NotADir.into());}
+        if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH){return Err(AuthorizationError::Denied);}
+    }
+    Ok((rows[0].1,path))
+}
+pub(crate) fn overlay_directory_path_for_inode<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
+    topology:&OverlayRoots,ino:u64,hint:&str)->Result<String> {
+    let mut budget=1usize<<20;
+    let ancestors=directory_ancestors(fs,ino,&mut budget)?;
+    let mut matching=core::iter::once(topology.upper()).chain(topology.lowers().iter().copied())
+        .filter(|root|ancestors.contains(&root.ino));
+    let scope=matching.next().ok_or(AuthorizationError::Denied)?;
+    if matching.next().is_some(){return Err(FsError::Corrupt.into());}
+    let path=AuthorizedV12::scoped(fs,id,0o077,scope)?.directory_path_for_inode(ino,hint)?;
+    let rows=overlay_resolve(fs,id,topology.upper(),topology.lowers(),&path)?;
+    if !rows.contains(&(scope,ino,FT_DIR)){return Err(AuthorizationError::Denied);}
+    for (_,dir,kind) in rows {
+        if kind!=FT_DIR || !permits(id,fs.inode_permissions(dir)?,Access::SEARCH) {
+            return Err(AuthorizationError::Denied);
+        }
+    }
+    Ok(path)
+}
+
 /// Return the winning scope and inode type, not a raw inode authority.
 /// Final symlinks are returned as links, never followed by this resolver.
 pub(crate) fn overlay_entry<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
@@ -1955,6 +2016,16 @@ impl DescriptorTable {
     pub(crate) fn registered_overlay(&self,namespace:u64)->Result<&OverlayRoots> {
         self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.topology)
             .ok_or(AuthorizationError::Denied)
+    }
+    pub(crate) fn overlay_for_upper(&self,scope:Option<NamespaceRoot>)->Result<Option<&OverlayRoots>> {
+        let Some(scope)=scope else{return Ok(None);};
+        for entry in self.overlays.values() {
+            if entry.topology.upper()==scope {
+                if entry.retired {return Err(AuthorizationError::Denied);}
+                return Ok(Some(&entry.topology));
+            }
+        }
+        Ok(None)
     }
     pub(crate) fn has_overlays(&self)->bool { !self.overlays.is_empty() }
     pub(crate) fn retire_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,namespace:u64)->Result<()> {
