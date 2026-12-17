@@ -343,7 +343,7 @@ pub fn mount_models_for_recovery() -> bool {
 fn mount_live() {
     // Device discovery reserves v12 and interrupted migration roots too.
     // Probe before recovery, which may move model partitions or write GPT.
-    // Live v12 activation remains deliberately disabled pending V4.
+    // Live v12 activation remains disabled except the synthetic RO fixture.
     use sosofs::layout::FormatMarker;
     let Some(mut root) = crate::drivers::live_disk::root_dev() else {
         println!("fs: live sin partición root");
@@ -353,14 +353,27 @@ fn mount_live() {
         Ok(markers) if markers.iter().any(|m| matches!(m,
             FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)) => {
             if markers == [FormatMarker::Permissions12; 2] {
-                if let Err(e) = crate::drivers::live_disk::validate_v12_geometry(&root) {
-                    println!("V12_GPT_GEOMETRY_REJECTED: {e}");
-                    println!("V12_GPT_ROOT_NOT_MOUNTED: offline migration/recovery required");
-                    return;
-                }
+                let _fixture = match crate::drivers::live_disk::validate_v12_geometry(&root) {
+                    Ok(fixture) => fixture,
+                    Err(e) => {
+                        println!("V12_GPT_GEOMETRY_REJECTED: {e}");
+                        println!("V12_GPT_ROOT_NOT_MOUNTED: offline migration/recovery required");
+                        return;
+                    }
+                };
                 println!("V12_GPT_GEOMETRY_OK");
                 match crate::task::inspect_v12_boot(&mut root) {
-                    Ok(()) => println!("V12_GPT_BOOT_INSPECTION_OK"),
+                    Ok(()) => {
+                        println!("V12_GPT_BOOT_INSPECTION_OK");
+                        #[cfg(feature = "v12-test-gpt-root")]
+                        if _fixture {
+                            if crate::task::v12_io::mount_root_test(RootDev::Live(root)) {
+                                return;
+                            }
+                            println!("V12_GPT_ROOT_TEST_REJECTED");
+                            return;
+                        }
+                    }
                     Err(e) => println!("V12_GPT_BOOT_INSPECTION_FAILED: {e}"),
                 }
             }
