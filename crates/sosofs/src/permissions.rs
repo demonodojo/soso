@@ -277,6 +277,78 @@ pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:I
     Ok(true)
 }
 
+/// Install the complete set of currently live immutable lowers. The
+/// trusted kernel supplies it under PROCS -> VOLUME, including all
+/// descendants and lease holders. Build a replacement before changing
+/// the existing guard, so failed admission never unpins live layers.
+/// An external hardlink to a frozen inode is frozen as well.
+pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
+    reservations:&[RootReservation])->Result<()> {
+    use crate::layout::{Key,KIND_DIRENT,DirentItem,ITEM_PAYLOAD};
+    use zerocopy::FromBytes;
+    if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
+    let mut roots=Vec::new();
+    let mut frozen=Vec::new();
+    let mut ancestors=Vec::new();
+    let mut seen=alloc::collections::BTreeSet::new();
+    let mut budget=1usize<<16;
+    let mut ancestry_budget=1usize<<20;
+    for reservation in reservations.iter().filter(|r|r.shared_lower) {
+        let root=reservation.root;
+        if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
+        if roots.contains(&root.ino) {continue;}
+        if roots.len()>=256 {return Err(FsError::NoSpace.into());}
+        roots.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+        roots.push(root.ino);
+        let chain=directory_ancestors(fs,root.ino,&mut ancestry_budget)?;
+        ancestors.try_reserve(chain.len()).map_err(|_|FsError::NoSpace)?;
+        ancestors.extend(chain);
+        let mut pending=alloc::vec![root.ino];
+        while let Some(ino)=pending.pop() {
+            if !seen.insert(ino) {continue;}
+            if budget==0 {return Err(FsError::NoSpace.into());}
+            budget-=1;
+            frozen.try_reserve(1).map_err(|_|FsError::NoSpace)?;
+            frozen.push(ino);
+            let st=fs.stat_inode(ino)?;
+            fs.inode_permissions(ino)?;
+            match st.file_type {
+                FT_FILE|FT_SYMLINK=>{},
+                FT_DIR=>{
+                    let (min,end)=Key::range(ino,KIND_DIRENT);
+                    let mut rows:Vec<[u8;ITEM_PAYLOAD]>=Vec::new();
+                    let mut failed=false;
+                    fs.find_first(min,end,&mut |payload|{
+                        if budget==0 || rows.try_reserve(1).is_err(){failed=true;return true;}
+                        budget-=1;
+                        rows.push(*payload);
+                        false
+                    })?;
+                    if failed {return Err(FsError::NoSpace.into());}
+                    pending.try_reserve(rows.len()).map_err(|_|FsError::NoSpace)?;
+                    for row in rows {
+                        let (entry,_)=DirentItem::read_from_prefix(&row).map_err(|_|FsError::Corrupt)?;
+                        if entry.name_len==0 || usize::from(entry.name_len)>NAME_MAX {
+                            return Err(FsError::Corrupt.into());
+                        }
+                        let name=core::str::from_utf8(entry.name_bytes()).map_err(|_|FsError::Corrupt)?;
+                        AuthorizedV12::<D>::component(name)?;
+                        if name==OVERLAY_WHITEOUT_DIR {return Err(AuthorizationError::Denied);}
+                        pending.push(entry.child.get());
+                    }
+                },
+                _=>return Err(FsError::Corrupt.into()),
+            }
+        }
+    }
+    frozen.sort_unstable();
+    ancestors.sort_unstable();
+    ancestors.dedup();
+    fs.frozen_image_inodes=frozen;
+    fs.pinned_image_ancestors=ancestors;
+    Ok(())
+}
+
 const OVERLAY_MAX_LOWERS: usize = 8;
 const OVERLAY_MAX_NAMES: usize = 4096;
 const OVERLAY_WHITEOUT_DIR: &str = ".socker-ocultos";
