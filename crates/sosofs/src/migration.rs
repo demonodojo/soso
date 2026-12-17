@@ -2341,6 +2341,117 @@ mod tests {
     }
 
     #[test]
+    fn v12_copy_up_preserves_data_and_permissions_without_cross_layer_aliases() {
+        use crate::permissions::{Identity, AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let data:Vec<u8>=(0..(17*BLOCK_SIZE+13)).map(|i|(i%251) as u8).collect();
+        {
+            let mut view=editor.authorized(id,0o022);
+            for p in ["/lower","/upper","/lower/sub","/tight","/locked"] {
+                view.create(p,b"",0,0o755,true).unwrap();
+            }
+            view.create("/lower/sub/file",&data,123,0o600,false).unwrap();
+            view.chmod("/lower/sub/file",0o750).unwrap();
+            view.symlink("/lower/sym","/sub/file",456).unwrap();
+            view.symlink("/lower/alias","/sub",0).unwrap();
+            view.create("/lower/private",b"secret",0,0o000,false).unwrap();
+            view.create("/lower/shared",b"shared",0,0o600,false).unwrap();
+            view.link_file("/lower/shared","/shared-outside").unwrap();
+            view.chmod("/locked",0o500).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+        let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+        let (rwlo,_)=fs.namespace_root(id,"/lower",false).unwrap();
+        let (rohi,_)=fs.namespace_root(id,"/upper",true).unwrap();
+        let (tight,_)=fs.namespace_root_with_quota(id,"/tight",false,1).unwrap();
+        let (locked,_)=fs.namespace_root(id,"/locked",false).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        for (lower,upper,path) in [(rwlo,hi,"/sub"),(lo,rohi,"/sub"),(lo,rwlo,"/sub"),
+            (lo,hi,"/private"),(lo,hi,"/shared"),(lo,hi,"/alias/file"),(lo,hi,"/../shared"),
+            (lo,hi,"/sub/file"),(lo,locked,"/sym")] {
+            assert!(fs.copy_up_entry(id,lower,upper,path).is_err(),"{path}");
+        }
+        assert_eq!(fs.copy_up_entry(id,lo,tight,"/sym"),Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.copy_up_entry(id,lo,hi,"/sub").unwrap();
+        assert!(fs.authorized_scoped(id,0o022,Some(hi)).unwrap().list("/sub").unwrap().is_empty());
+        fs.copy_up_entry(id,lo,hi,"/sub/file").unwrap();
+        fs.copy_up_entry(id,lo,hi,"/sym").unwrap();
+        assert_eq!(fs.copy_up_entry(id,lo,hi,"/sym"),Err(AuthorizationError::Filesystem(FsError::Exists)));
+        let lower=fs.authorized_scoped(id,0o022,Some(lo)).unwrap().path_metadata("/sub/file",false).unwrap();
+        let upper=fs.authorized_scoped(id,0o022,Some(hi)).unwrap().path_metadata("/sub/file",false).unwrap();
+        assert_ne!(lower.0,upper.0);
+        assert_eq!(lower.2,upper.2);
+        assert_eq!(upper.1.mtime.get(),123);
+        assert_eq!(upper.1.size.get(),data.len() as u64);
+        {
+            let mut view=fs.authorized_scoped(id,0o022,Some(hi)).unwrap();
+            assert_eq!(view.read("/sub/file").unwrap(),data);
+            assert_eq!(view.readlink("/sym").unwrap(),"/sub/file");
+            view.replace("/sub/file",b"changed",0).unwrap();
+            assert_eq!(view.read("/sym").unwrap(),b"changed");
+        }
+        assert_eq!(fs.authorized_scoped(id,0o022,Some(lo)).unwrap().read("/sym").unwrap(),data);
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_copy_up_survives_each_write_and_flush_cut() {
+        use crate::permissions::Identity;
+        let mut src=image_with_blocks(128);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,128).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let data=alloc::vec![0x5a;BLOCK_SIZE+17];
+        {
+            let mut v=editor.authorized(id,0o022);
+            v.create("/lower",b"",0,0o755,true).unwrap();
+            v.create("/upper",b"",0,0o755,true).unwrap();
+            v.create("/lower/file",&data,77,0o600,false).unwrap();
+        }
+        let generation=editor.fs().generation();
+        let before=editor.into_device();
+        let attempt=|disk:CrashDisk| {
+            let mut fs=RestrictedV12::open(disk,128).unwrap();
+            let (lo,_)=fs.namespace_root(id,"/lower",true).unwrap();
+            let (hi,_)=fs.namespace_root(id,"/upper",false).unwrap();
+            let result=fs.copy_up_entry(id,lo,hi,"/file");
+            (result,fs.0.into_device())
+        };
+        let (ok,complete)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+            ops:0,cut:usize::MAX,torn:false});
+        ok.unwrap();
+        assert!(complete.ops>0 && complete.pending.is_empty());
+        for torn in [false,true] {
+            for cut in 0..complete.ops {
+                let (result,disk)=attempt(CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                    ops:0,cut,torn});
+                assert!(result.is_err(),"cut {cut}");
+                let mut fs=OfflineV12::open(disk.durable,128).unwrap();
+                let observed=fs.fs().generation();
+                assert!(observed==generation || observed==generation+1);
+                let mut v=fs.authorized(id,0o022);
+                assert_eq!(v.read("/lower/file").unwrap(),data);
+                if observed==generation {assert!(v.path_metadata("/upper/file",false).is_err());}
+                else {
+                    assert_eq!(v.read("/upper/file").unwrap(),data);
+                    let (_,st,p)=v.path_metadata("/upper/file",false).unwrap();
+                    assert_eq!(st.mtime.get(),77);
+                    assert_eq!(p,InodePermissions{uid:1000,gid:100,mode:0o600});
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v12_root_overlap_and_topology_guards_use_inodes_not_spelling() {
         use crate::permissions::Identity;
         let mut src = image_with_blocks(512);
