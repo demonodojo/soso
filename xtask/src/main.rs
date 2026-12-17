@@ -160,6 +160,9 @@ fn main() {
         "test-v12-namespace" => {
             test::run_sosofs_v12_namespace();
         }
+        "test-v12-overlay" => {
+            test::run_sosofs_v12_overlay();
+        }
         "test-v12-large" => {
             test::run_sosofs_v12_large();
         }
