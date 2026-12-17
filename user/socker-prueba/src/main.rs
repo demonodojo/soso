@@ -71,6 +71,8 @@ fn main(args: &[String]) -> u8 {
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
         "v12-root-namespace" => v12_root_namespace(),
+        "v12-root-overlay" => v12_root_overlay(),
+        "v12-overlay-guest" => v12_overlay_guest(),
         "v12-namespace-rw" => v12_namespace_guest(false),
         "v12-namespace-ro" => v12_namespace_guest(true),
         "v12-namespace-path-leaf" => 0,
@@ -2368,6 +2370,73 @@ fn v12_root_crash() -> u8 {
     };
     if result != 0 { return 1; }
     println!("V12_CUT_COMPLETE");
+    0
+}
+
+/// Ring3 host verifies shared-image guards, including a writer opened
+/// before admission. Two overlays have disjoint uppers and one lower.
+fn v12_root_overlay()->u8 {
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let exe="/bin/socker-prueba";
+    let host_fd=sys::open("/overlay-base/sub/data",abi::O_RDWR);
+    if host_fd<0 {return 1;}
+    let hold=sys::spawn_io_raiz(exe,&[exe,"v12-namespace-hold"],&[],stdio,"",
+        "/overlay-a\n/overlay-base");
+    if hold<0 {println!("V12_OVERLAY_HOLD_FAIL {hold}");return 1;}
+    let pwrite=||sys::raw4(abi::SYS_PWRITE,host_fd as u64,b"X".as_ptr() as u64,1,0);
+    if pwrite()!=-abi::EROFS || sys::open("/overlay-base/sub/data",abi::O_RDWR)!=-abi::EROFS {
+        return 1;
+    }
+    let second=sys::spawn_io_raiz("socker-prueba",&[exe,"v12-overlay-guest"],&["PATH=bin"],stdio,"",
+        "/overlay-b\n/overlay-base");
+    if second<0 || !matches!(sys::waitpid(second,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {
+        println!("V12_OVERLAY_GUEST_FAIL {second}");return 1;
+    }
+    // The remaining namespace keeps the shared lower frozen.
+    if pwrite()!=-abi::EROFS {return 1;}
+    let release=sys::open("/overlay-a/release",abi::O_WRONLY|abi::O_CREAT|abi::O_EXCL);
+    if release<0 || sys::close(release as u64)<0 {return 1;}
+    if !matches!(sys::waitpid(hold,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    // Last release makes the prior host lease writable again.
+    if pwrite()!=1 || sys::close(host_fd as u64)<0 {return 1;}
+    let fd=sys::open("/overlay-b/moved/data",abi::O_RDONLY);
+    let mut buf=[0;5];
+    if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"upper"
+        || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_OVERLAY_HOST_OK");
+    0
+}
+
+fn v12_overlay_guest()->u8 {
+    let one=|nr,p:&str,arg|sys::raw4(nr,p.as_ptr() as u64,p.len() as u64,arg,0);
+    let pair=|nr,a:&str,b:&str|sys::raw4(nr,a.as_ptr() as u64,a.len() as u64,b.as_ptr() as u64,b.len() as u64);
+    for p in ["/outside","/../outside","/overlay-base/sub/data","/.soso-v12-whiteouts"] {
+        if sys::open(p,abi::O_RDONLY)>=0 {return 1;}
+    }
+    let mut buf=[0;5];
+    let fd=sys::open("/link",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"lower" || sys::close(fd as u64)<0 {return 1;}
+    let fd=sys::open("/sub/data",abi::O_RDWR);
+    if fd<0 || sys::raw4(abi::SYS_PWRITE,fd as u64,b"upper".as_ptr() as u64,5,0)!=5
+        || sys::close(fd as u64)<0 {return 1;}
+    if one(abi::SYS_UNLINK,"/sub/hidden",0)!=0 || sys::open("/sub/hidden",abi::O_RDONLY)>=0
+        || one(abi::SYS_MKDIR,"/sub/newdir",0)!=0
+        || one(abi::SYS_CHMOD,"/sub/data",0o600)!=0
+        || pair(abi::SYS_LINK,"/sub/data","/sub/alias")!=0 {return 1;}
+    if one(abi::SYS_CHDIR,"/sub",0)!=0 || pair(abi::SYS_RENAME,"/sub","/moved")!=0 {
+        return 1;
+    }
+    // cwd must track the upper inode after the rename, not the old name.
+    let fd=sys::open("data",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"upper"
+        || sys::close(fd as u64)<0 {return 1;}
+    if sys::open("/sub/data",abi::O_RDONLY)>=0 || sys::open("/moved/hidden",abi::O_RDONLY)>=0 {return 1;}
+    let exe="/bin/socker-prueba";
+    let stdio=[abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG];
+    let pid=sys::spawn_io_raiz("socker-prueba",&[exe,"v12-namespace-path-leaf"],
+        &["PATH=../bin"],stdio,"","");
+    if pid<0 || !matches!(sys::waitpid(pid,0),Ok(Some((_,abi::WAIT_EXIT,0)))) {return 1;}
+    println!("V12_OVERLAY_GUEST_OK");
     0
 }
 
