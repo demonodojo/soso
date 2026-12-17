@@ -77,9 +77,15 @@ type Result<T> = core::result::Result<T, AuthorizationError>;
 /// Opaque mount-local root capability. Only trusted setup code may obtain
 /// one; never deserialize a root inode from a userspace argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NamespaceRoot { ino: u64, read_only: bool }
+pub struct NamespaceRoot { ino: u64, read_only: bool, quota_bytes: u64 }
 impl NamespaceRoot {
     pub fn read_only(self) -> bool { self.read_only }
+    /// Trusted mount configuration only. Zero means unlimited. The token
+    /// stays kernel-owned and is carried into inherited descriptor leases.
+    pub(crate) fn with_quota(mut self, bytes: u64) -> Self {
+        self.quota_bytes = bytes;
+        self
+    }
 }
 
 /// Verify that every namespace-visible reference to an inode stays under
@@ -130,27 +136,83 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     Ok(())
 }
 
+/// Recount the namespace's live logical data (including inaccessible
+/// files and symlink contents) by inode, without following symlinks.
+/// Hardlinks are charged once; external links do not grant any authority.
+/// Bound both traversal and memory; an incomplete count never permits
+/// growth. This is not a reservation of physical CoW/metadata blocks.
+fn check_quota_growth<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
+    use crate::layout::{Key, KIND_DIRENT, DirentItem};
+    use zerocopy::FromBytes;
+    let Some(scope) = scope else { return Ok(()); };
+    if scope.quota_bytes == 0 || extra == 0 { return Ok(()); }
+    let ceiling = scope.quota_bytes.checked_sub(extra).ok_or(FsError::NoSpace)?;
+    const MAX_ENTRIES: usize = 1 << 16;
+    let mut budget = MAX_ENTRIES;
+    let mut pending = alloc::vec![scope.ino];
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut total = 0u64;
+    while let Some(ino) = pending.pop() {
+        let st = fs.stat_inode(ino)?;
+        if !seen.insert(ino) {
+            if st.file_type == FT_DIR { return Err(FsError::Corrupt.into()); }
+            continue;
+        }
+        match st.file_type {
+            FT_FILE | FT_SYMLINK => {
+                total = total.checked_add(st.size.get()).ok_or(FsError::NoSpace)?;
+                if total > ceiling { return Err(FsError::NoSpace.into()); }
+            }
+            FT_DIR => {
+                let (min, end) = Key::range(ino, KIND_DIRENT);
+                let mut error = None;
+                fs.find_first(min, end, &mut |payload| {
+                    if budget == 0 || pending.try_reserve(1).is_err() {
+                        error = Some(FsError::NoSpace);
+                        return true;
+                    }
+                    budget -= 1;
+                    let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else {
+                        error = Some(FsError::Corrupt);
+                        return true;
+                    };
+                    if entry.name_len == 0 || usize::from(entry.name_len) > NAME_MAX {
+                        error = Some(FsError::Corrupt);
+                        return true;
+                    }
+                    pending.push(entry.child.get());
+                    false
+                })?;
+                if let Some(e) = error { return Err(e.into()); }
+            }
+            _ => return Err(FsError::Corrupt.into()),
+        }
+    }
+    Ok(())
+}
+
 pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     fs: &'a mut Sosofs<D>,
     identity: Identity<'id>,
     umask: u16,
     root: u64,
     read_only: bool,
+    quota_bytes: u64,
 }
 impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub(crate) fn new(fs: &'a mut Sosofs<D>, identity: Identity<'id>, umask: u16) -> Self {
-        Self { fs, identity, umask, root: ROOT_INODE, read_only: false }
+        Self { fs, identity, umask, root: ROOT_INODE, read_only: false, quota_bytes: 0 }
     }
     pub(crate) fn namespace_root(fs: &mut Sosofs<D>, setup: Identity<'_>,
         host_root:&str, read_only:bool) -> Result<(NamespaceRoot,String)> {
         let mut host=AuthorizedV12::new(fs,setup,0o077);
         let (ino,canonical)=host.directory_identity(host_root)?;
         if ino==ROOT_INODE {return Err(AuthorizationError::Denied);}
-        Ok((NamespaceRoot{ino,read_only},canonical))
+        Ok((NamespaceRoot{ino,read_only,quota_bytes:0},canonical))
     }
     pub(crate) fn scoped(fs:&'a mut Sosofs<D>,identity:Identity<'id>,umask:u16,
         root:NamespaceRoot) -> Result<Self> {
-        let mut view=Self{fs,identity,umask,root:root.ino,read_only:root.read_only};
+        let mut view=Self{fs,identity,umask,root:root.ino,read_only:root.read_only,quota_bytes:root.quota_bytes};
         if view.fs.stat_inode(root.ino)?.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
         view.check(root.ino,Access::SEARCH)?;
         Ok(view)
@@ -161,7 +223,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Self::scoped(fs,identity,0o077,root)
     }
     fn scope(&self)->Option<NamespaceRoot> {
-        (self.root!=ROOT_INODE).then_some(NamespaceRoot{ino:self.root,read_only:self.read_only})
+        (self.root!=ROOT_INODE).then_some(NamespaceRoot{ino:self.root,read_only:self.read_only,quota_bytes:self.quota_bytes})
     }
     fn check_scope(&mut self,ino:u64)->Result<()> {
         check_scope_inode(self.fs,self.root,ino)
@@ -434,12 +496,17 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.require_writable()?;
         let ino = self.resolve(path)?;
         self.check(ino, Access::WRITE)?;
+        let old = self.fs.stat_inode(ino)?.size.get();
+        let scope = self.scope();
+        check_quota_growth(self.fs, scope, (data.len() as u64).saturating_sub(old))?;
         Ok(self.fs.replace_contents(ino, data, mtime)?)
     }
     pub fn create(&mut self, path: &str, data: &[u8], mtime: u64, mode: u16, directory: bool) -> Result<()> {
         let (parent, name) = self.parent(path)?;
         let perms = creation_permissions(self.identity, self.fs.inode_permissions(parent)?,
             mode, self.umask, directory).ok_or(AuthorizationError::Denied)?;
+        let scope = self.scope();
+        if !directory { check_quota_growth(self.fs, scope, data.len() as u64)?; }
         self.fs.create_owned(parent, name, data, mtime, perms, directory)?;
         Ok(())
     }
@@ -468,6 +535,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let mut perms = creation_permissions(self.identity, self.fs.inode_permissions(parent)?,
             0o666, self.umask, false).ok_or(AuthorizationError::Denied)?;
         perms.mode = 0o777;
+        let scope = self.scope();
+        check_quota_growth(self.fs, scope, target.len() as u64)?;
         self.fs.symlink_owned(parent, name, target, mtime, perms)?;
         Ok(())
     }
@@ -832,6 +901,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     pub fn append(&mut self, data: &[u8], mtime: u64) -> Result<()> {
         self.check(Access::WRITE)?;
         if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        check_quota_growth(self.fs, self.scope, data.len() as u64)?;
         Ok(self.fs.append_file(self.ino, data, mtime)?)
     }
 
@@ -843,8 +913,9 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         self.check(self.mode.required())?;
         let size = usize::try_from(self.fs.stat_inode(self.ino)?.size.get())
             .map_err(|_| AuthorizationError::InvalidPath)?;
-        offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
+        let end = offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
         if data.len() > 4096 || offset > size { return Err(AuthorizationError::InvalidPath); }
+        check_quota_growth(self.fs, self.scope, end.saturating_sub(size) as u64)?;
         Ok(self.fs.write_v12_at(self.ino, offset, data, mtime)?)
     }
 
@@ -861,6 +932,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         if growth > MAX_GROWTH || usize::try_from(size).is_err() {
             return Err(AuthorizationError::InvalidPath);
         }
+        check_quota_growth(self.fs, self.scope, growth)?;
         let mut zeros = Vec::new();
         zeros.try_reserve_exact(growth as usize).map_err(|_| FsError::NoSpace)?;
         zeros.resize(growth as usize, 0);
