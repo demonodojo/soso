@@ -499,7 +499,12 @@ fn opciones_impl<'a>(args: &[&'a str], run_docker: bool) -> Result<Opciones<'a>,
                     let v = valor()?;
                     o.imagen.push(normalizar_imagen(v)?);
                 }
-                "--v12-mount" => core_::agregar_v12_mount(&mut o.v12_mounts,valor()?)?,
+                "--mount" => {
+                    let mount=core_::docker_volume_mount(valor()?)?;
+                    let (spec,ro)=core_::modo_volumen(&mount)?;
+                    core_::agregar_volumen(&mut o.volumenes,spec)?;
+                    if ro {o.volumenes_ro.push(o.volumenes.last().unwrap().0.clone());}
+                }
                 "--volumen" => {
                     let (spec, ro) = core_::modo_volumen(valor()?)?;
                     core_::agregar_volumen(&mut o.volumenes, spec)

@@ -1155,7 +1155,7 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
             "--memory" | "-m" => "--memory",
             "--env" | "-e" => "--env",
             "--mem" | "--cpu" | "--disco" | "--base" | "--imagen" | "--ip"
-            | "--red" | "--publicar-udp" | "--name" | "--v12-mount" => flag,
+            | "--red" | "--publicar-udp" | "--name" | "--mount" => flag,
             _ => {
                 // El parser existente rechazará las opciones no admitidas.
                 out.push(arg.into());
@@ -1164,6 +1164,10 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
         };
         let value = inline.or_else(|| it.next()).ok_or_else(|| format!("{flag} necesita un valor"))?;
         match destino {
+            "--mount" => {
+                out.push("--volumen".into());
+                out.push(docker_volume_mount(value)?);
+            }
             "--memory" => {
                 out.push("--mem".into());
                 out.push(memoria_docker_mib(value)?.to_string());
@@ -1184,6 +1188,41 @@ pub fn normalizar_opciones_docker(args: &[&str]) -> Result<Vec<String>, String> 
         }
     }
     Ok(out)
+}
+
+/// Normalize Docker's structured named-volume syntax to the existing
+/// mode-aware volume representation. Never silently reinterpret a bind
+/// as a named volume or discard unsupported mount options.
+pub fn docker_volume_mount(value:&str)->Result<String,String> {
+    let mut kind=None;
+    let mut source=None;
+    let mut target=None;
+    let mut read_only=None;
+    for field in value.split(',') {
+        let (key,val)=field.split_once('=').unwrap_or((field,""));
+        match key {
+            "type" if kind.is_none() && !val.is_empty()=>kind=Some(val),
+            "source"|"src" if source.is_none() && !val.is_empty()=>source=Some(val),
+            "target"|"dst"|"destination" if target.is_none() && !val.is_empty()=>target=Some(val),
+            "readonly"|"ro" if read_only.is_none()=>{
+                read_only=Some(match val {
+                    ""|"true"|"1"=>true,
+                    "false"|"0"=>false,
+                    _=>return Err("readonly inválido".into()),
+                });
+            }
+            _=>return Err(format!("opción de --mount no admitida o repetida: {key}")),
+        }
+    }
+    if kind.unwrap_or("volume")!="volume" {
+        return Err("tipo de --mount todavía no soportado; no se sustituirá por un volumen".into());
+    }
+    let source=source.ok_or("--mount requiere source para un volumen con nombre")?;
+    let target=target.ok_or("--mount requiere target")?;
+    let spec=format!("{source}:{target}{}",if read_only.unwrap_or(false){":ro"}else{""});
+    let (base,_)=modo_volumen(&spec)?;
+    agregar_volumen(&mut Vec::new(),base)?;
+    Ok(spec)
 }
 
 /// Docker expresa memoria en bytes (sufijos binarios); Socker en MiB.
@@ -1212,6 +1251,18 @@ fn memoria_docker_mib(value: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod docker_cli_tests {
     use super::*;
+
+    #[test]
+    fn standard_mount_volume_normalization() {
+        assert_eq!(docker_volume_mount("type=volume,source=datos,target=/data").unwrap(),"datos:/data");
+        assert_eq!(docker_volume_mount("type=volume,src=datos,dst=/data,readonly").unwrap(),"datos:/data:ro");
+        assert_eq!(normalizar_opciones_docker(&["--mount=type=volume,source=datos,target=/data","alpine"]).unwrap(),
+            ["--volumen","datos:/data","alpine"]);
+        assert!(docker_volume_mount("type=bind,source=/host,target=/data").is_err());
+        assert!(docker_volume_mount("source=a,src=b,target=/data").is_err());
+        assert!(docker_volume_mount("source=a,target=/data,volume-nocopy").is_err());
+        assert!(docker_volume_mount("source=a,target=/data/../bad").is_err());
+    }
 
     #[test]
     fn aliases_y_argumentos_del_programa() {
