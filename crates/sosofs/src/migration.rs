@@ -3501,6 +3501,7 @@ mod tests {
         let dir=fs.open_overlay_directory_descriptor(other,id,"/",false).unwrap();
         fs.retire_overlay_namespace(11).unwrap();
         assert!(fs.registered_overlay(11).is_err());
+        assert!(fs.overlay_for_upper(Some(a.upper())).is_err());
         assert!(fs.open_overlay_read_descriptor(owner,id,&a,"/file",true).is_err());
         assert!(fs.duplicate_descriptor(owner,fd,id,FileAccess::Read).is_err());
         let mut out=[0u8;8];
@@ -3553,6 +3554,18 @@ mod tests {
         let only=fs.open_overlay_directory_descriptor(owner,id,"/only",false).unwrap();
         let root_ino=fs.overlay_directory_metadata(owner,root,id).unwrap().0;
         let sub_ino=fs.overlay_directory_metadata(owner,fd,id).unwrap().0;
+        assert_eq!(fs.overlay_for_upper(Some(topo.upper())).unwrap(),Some(&topo));
+        assert!(fs.overlay_for_upper(None).unwrap().is_none());
+        assert_eq!(fs.overlay_directory_identity(id,&topo,"/link").unwrap(),
+            (sub_ino,alloc::string::String::from("/sub")));
+        assert_eq!(fs.overlay_readlink(id,&topo,"/link").unwrap(),"/sub");
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/link",false).unwrap().1.file_type,FT_SYMLINK);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/link",true).unwrap().0,sub_ino);
+        assert!(fs.overlay_path_metadata(id,&topo,"/sub/hidden",true).is_err());
+        assert!(fs.overlay_check_access(id,&topo,"/sub/hidden",0).is_err());
+        assert!(fs.overlay_check_access(id,&topo,"/sub/a",4).is_ok());
+        assert!(fs.overlay_check_access(id,&topo,"/sub/a",1).is_err());
+        assert!(fs.overlay_check_access(id,&topo,"/sub/a",8).is_err());
         assert!(fs.descriptor(owner,fd,id).is_err());
         assert_eq!(fs.overlay_directory_page(owner,fd,id,0,1,true).unwrap(),
             alloc::vec![(alloc::string::String::from("."),sub_ino,FT_DIR)]);
@@ -3568,14 +3581,18 @@ mod tests {
         let inherited=fs.delegate_descriptor(owner,fd,id,child,id).unwrap();
         // Copy-up adds an upper contributor without invalidating the
         // original lower directory anchor.
+        let lower_ino=fs.overlay_directory_metadata(owner,only,id).unwrap().0;
         fs.copy_up_visible(id,topo.upper(),topo.lowers(),"/only/file").unwrap();
         assert_eq!(fs.overlay_directory_relative(owner,only,id,"file").unwrap(),"/only/file");
+        assert_eq!(fs.overlay_directory_path_for_inode(id,&topo,lower_ino,"/only").unwrap(),"/only");
         // Upper inode survives rename. Its stale spelling can be reused
         // without redirecting the descriptor to a different directory.
         fs.overlay_rename(id,topo.upper(),topo.lowers(),"/sub","/moved",0).unwrap();
         fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().create("/sub",b"",0,0o755,true).unwrap();
         assert_eq!(fs.overlay_directory_relative(owner,dup,id,"a").unwrap(),"/moved/a");
+        assert_eq!(fs.overlay_directory_path_for_inode(id,&topo,sub_ino,"/sub").unwrap(),"/moved");
         assert_eq!(fs.overlay_directory_metadata(child,inherited,id).unwrap().0,sub_ino);
+        assert!(fs.overlay_directory_path_for_inode(id,&topo,root_ino,"/wrong").is_ok());
         assert_eq!(fs.overlay_directory_page(child,inherited,id,0,64,false).unwrap().len(),2);
         fs.revoke_descriptors(owner);
         fs.revoke_descriptors(child);
