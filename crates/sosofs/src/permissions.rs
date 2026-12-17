@@ -2172,6 +2172,21 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if self.fs.stat_inode(ino)?.file_type != FT_FILE { return Err(AuthorizationError::Denied); }
         self.check(ino, Access::EXECUTE)
     }
+    /// Replace a regular file without following its final symlink or
+    /// modifying other names through a hardlink. Existing ownership and
+    /// mode are preserved; new files use the caller's creation policy.
+    pub fn replace_or_create_regular(&mut self,path:&str,data:&[u8],mtime:u64,mode:u16)->Result<()> {
+        self.require_writable()?;
+        match self.path_metadata(path,false) {
+            Ok((_,st,_))=>{
+                if st.file_type!=FT_FILE || st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+                self.replace(path,data,mtime)
+            },
+            Err(AuthorizationError::Filesystem(FsError::NotFound))=>self.create(path,data,mtime,mode,false),
+            Err(e)=>Err(e),
+        }
+    }
+
     pub fn replace(&mut self, path: &str, data: &[u8], mtime: u64) -> Result<()> {
         self.require_writable()?;
         let ino = self.resolve(path)?;
