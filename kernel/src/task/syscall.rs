@@ -2966,7 +2966,16 @@ fn sys_spawn_io(
         (Some(primera), caps, disco, ip, nombre, red, publicados, publicados_udp, montajes)
     };
     for capa in &capas_pedidas {
-        if super::v12_io::root_test() {return Err(-abi::ENOSYS);}
+        if super::v12_io::root_test() {
+            if !super::v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+            // The prepared v12 topology resolver checks actual inode
+            // identities and permissions; never consult the legacy VFS.
+            if !capa.starts_with('/') || capa=="/" || capa.len()>4096
+                || capa.as_bytes().contains(&0) || super::path::sin_raiz(capa) {
+                return Err(-abi::EINVAL);
+            }
+            continue;
+        }
         if !capa.starts_with('/') || capa.contains("..") {
             return Err(-abi::EINVAL);
         }
