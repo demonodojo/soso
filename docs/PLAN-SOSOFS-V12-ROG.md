@@ -192,9 +192,31 @@ No admite aún rmdir fusionado ni rename overlay. La nueva convención
 reserva ese nombre también fuera del overlay en v12; los whiteouts
 legacy siguen rechazándose. Pendiente compilación y ejecución.
 
-**Abierto:** integrar el overlay en VFS/kernel y leases, resolver enlaces
-en el espacio virtual fusionado, rmdir y rename atómicos, compartir
-capas RO con admisión segura, montajes múltiples, contabilidad física
+**Séptimo bloque #233 — rename, rmdir y enlaces virtuales:** `overlay_rmdir`
+exige vacío fusionado, elimina únicamente metadatos whiteout internos
+de un directorio superior vacío y publica la ocultación en un commit.
+La recreación de ese nombre queda opaca frente a los hijos inferiores.
+`overlay_rename` soporta archivos y enlaces literales: verifica DAC y
+sticky de ambos padres y víctimas, cuota, reemplazo y no-op de mismo
+inodo; materializa ambas cadenas de padres (incluido prefijo común),
+mueve el inodo superior o copia el inferior al nuevo nombre y oculta
+el origen en la misma transacción. No mueve ni escribe capas inferiores.
+Pruebas de hardlinks, rechazo de directorios, ENOSPC, remontaje,
+recreación y cortes de cada escritura/flush. No incluye rename de
+directorios; ese caso necesita tratamiento explícito de subárboles
+fusionados (o EXDEV al activar el ABI).
+Resolución canónica de enlaces absolutos/relativos y componentes dot
+en el espacio virtual fusionado, sin cruzar la raíz. Límites de 40
+enlaces, 256 pasos y 4096 bytes; no se sigue el enlace final en
+unlink/rename/copy-up literal. Los listados siguen el enlace final de
+directorio. Se expone la ruta virtual canónica para futuras leases;
+no se debe reutilizar una ruta sin resolver dentro de una capa física.
+Pruebas de enlaces cruzados, bucles, escape, DAC y ocultación legacy.
+Pendiente compilación/ejecución y optimización de búsquedas inversas.
+
+**Abierto:** integrar el overlay en VFS/kernel y leases, rename de
+directorios fusionados, compartir capas RO con admisión segura,
+montajes múltiples, contabilidad física
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
