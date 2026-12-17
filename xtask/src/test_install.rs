@@ -197,6 +197,13 @@ pub fn run(test_v12: bool) {
         }
     }
 
+    if fallos == 0 && test_v12 {
+        match fase_preparar_v12(&ovmf_code,&vars,&live,&dir,target_bytes,&key,live_p1) {
+            Ok(()) => marca("instalador: preparación v12 explícita sin publicar arranque",true),
+            Err(e) => {marca(&format!("instalador: preparación v12 — {e}"),false);fallos+=1;}
+        }
+    }
+
     if fallos == 0 {
         match comprobar_migracion_gpt(&root, &dir, &target, test_v12) {
             Ok(()) => marca("GPT instalada: migración v12, fsck y recuperación offline", true),
@@ -408,6 +415,45 @@ fn fase_instalar(
         return Err(format!("`status` no ve la petición de arranque; stdout: {salida:?}"));
     }
     Ok(salida)
+}
+
+/// Exercise the opt-in staging path on a fresh disposable NVMe, separately
+/// from the v11 install, migration and recovery acceptance fixtures.
+fn fase_preparar_v12(code:&Path,vars:&Path,live:&Path,dir:&Path,target_bytes:u64,
+    key:&Path,live_p1:u64)->Result<(),String> {
+    let candidate=dir.join("nvme-v12-staging.img");
+    crear_vacia(&candidate,target_bytes);
+    let serial=dir.join("boot-v12-staging.log");
+    let _=std::fs::remove_file(&serial);
+    let guest=Matar(lanzar(code,vars,&serial,Discos::LiveYDestino{
+        live,target:&candidate,ajeno:None,
+    })?);
+    esperar_en_fichero(&serial,"sosh —",Duration::from_secs(240))?;
+    let request=crate::fat32_write::read_root_file(live,live_p1,b"SOSOBOOTTXT")
+        .map_err(|e|format!("read staging request: {e}"))?;
+    let output=ssh_guion(key,SSH_PORT,
+        "soso-install --prepare-v12 --yes\nsoso-install 2 --prepare-v12 --force\nsoso-install 2 --prepare-v12 --yes\nexit\n",
+        Duration::from_secs(1200))?;
+    drop(guest);
+    if output.matches("--prepare-v12 requiere destino explícito y no admite --force").count()!=2
+        || !output.contains("V12_INSTALL_STAGED_V11") || output.matches("copia terminada").count()!=1 {
+        return Err(format!("unexpected staging result: {output}"));
+    }
+    let after=crate::fat32_write::read_root_file(live,live_p1,b"SOSOBOOTTXT")
+        .map_err(|e|format!("read final request: {e}"))?;
+    if request!=after{return Err("staging published a boot request".into());}
+    sgdisk_verify(&candidate)?;
+    let (first,last)=crate::package_live::partition_range(&candidate,2).ok_or("missing staged root")?;
+    if first%8!=0 || (last-first+1)%8!=0
+        || leer_en(&candidate,first*512,8)?!=b"SOSOFS11"
+        || leer_en(&candidate,first*512+4096,8)?!=b"SOSOFS11" {
+        return Err("staged root is not aligned v11".into());
+    }
+    for (name,result) in comprobar_esp_instalada(&candidate) {
+        result.map_err(|e|format!("{name}: {e}"))?;
+    }
+    std::fs::remove_file(candidate).map_err(|e|e.to_string())?;
+    Ok(())
 }
 
 fn fase_protegida(
@@ -1019,12 +1065,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
-    esperar_en_fichero(&serial,"sosh —",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,
-        "echo installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n",
+        "/bin/socker-prueba v12-candidate-credentials\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n",
         Duration::from_secs(120))?;
     drop(guest);
-    if !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
+    if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+        || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
         return Err(format!("candidate write did not complete: {output}"));
     }
     let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
