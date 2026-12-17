@@ -3436,6 +3436,122 @@ mod tests {
     }
 
     #[test]
+    fn v12_registered_overlay_lifecycle_retains_guards_until_last_lease() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,AuthorizationError,RootReservation};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/a","/b","/c"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/base/file",b"lower",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let a=fs.prepare_overlay_roots(id,"/a",&["/base"],0).unwrap();
+        let b=fs.prepare_overlay_roots(id,"/b",&["/base"],0).unwrap();
+        let c=fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let other=DescriptorOwner{process:2,epoch:1,namespace:12};
+        let external=[RootReservation::exclusive(a.upper())];
+        assert!(fs.admit_overlay_namespace(11,id,a.clone(),&external).is_err());
+        fs.admit_overlay_namespace(11,id,a.clone(),&[]).unwrap();
+        fs.admit_overlay_namespace(12,id,b.clone(),&[]).unwrap();
+        assert_eq!(fs.live_overlay_reservations().unwrap().len(),4);
+        assert!(fs.admit_overlay_namespace(13,id,a.clone(),&[]).is_err());
+        assert!(fs.install_image_guards(&[]).is_err());
+        assert!(fs.open_scoped_descriptor(owner,id,"/file",FileAccess::Read,Some(a.lowers()[0])).is_err());
+        assert!(fs.open_overlay_read_descriptor(owner,id,&b,"/file",true).is_err());
+        let fd=fs.open_overlay_read_descriptor(owner,id,&a,"/file",true).unwrap();
+        let dir=fs.open_overlay_directory_descriptor(other,id,"/",false).unwrap();
+        fs.retire_overlay_namespace(11).unwrap();
+        assert!(fs.registered_overlay(11).is_err());
+        assert!(fs.open_overlay_read_descriptor(owner,id,&a,"/file",true).is_err());
+        assert!(fs.duplicate_descriptor(owner,fd,id,FileAccess::Read).is_err());
+        let mut out=[0u8;8];
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"lower");
+        fs.retire_overlay_namespace(12).unwrap();
+        fs.close_descriptor(owner,fd,id).unwrap();
+        assert_eq!(fs.live_overlay_reservations().unwrap().len(),2);
+        assert_eq!(fs.authorized(id,0o022).replace("/base/file",b"bad",0),
+            Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+        assert!(fs.overlay_directory_page(other,dir,id,0,64,true).unwrap().iter().any(|(n,_,_)|n=="file"));
+        fs.revoke_descriptors(other);
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        fs.authorized(id,0o022).replace("/base/file",b"released",0).unwrap();
+        assert!(fs.admit_overlay_namespace(11,id,c.clone(),&[]).is_err());
+        fs.admit_overlay_namespace(13,id,c,&[]).unwrap();
+        fs.retire_overlay_namespace(13).unwrap();
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v12_registered_overlay_directory_lease_anchors_and_merged_pages() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/base/only","/upper","/upper/sub"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/sub/a",b"a",0,0o600,false).unwrap();
+            v.create("/base/sub/hidden",b"h",0,0o600,false).unwrap();
+            v.create("/upper/sub/b",b"b",0,0o600,false).unwrap();
+            v.create("/base/only/file",b"f",0,0o600,false).unwrap();
+            v.symlink("/base/link","/sub",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let child=DescriptorOwner{process:2,epoch:2,namespace:11};
+        fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+        fs.overlay_unlink(id,topo.upper(),topo.lowers(),"/sub/hidden",0).unwrap();
+        assert!(fs.open_overlay_directory_descriptor(owner,id,"/link",true).is_err());
+        let fd=fs.open_overlay_directory_descriptor(owner,id,"/link",false).unwrap();
+        let root=fs.open_overlay_directory_descriptor(owner,id,"/",false).unwrap();
+        let only=fs.open_overlay_directory_descriptor(owner,id,"/only",false).unwrap();
+        let root_ino=fs.overlay_directory_metadata(owner,root,id).unwrap().0;
+        let sub_ino=fs.overlay_directory_metadata(owner,fd,id).unwrap().0;
+        assert!(fs.descriptor(owner,fd,id).is_err());
+        assert_eq!(fs.overlay_directory_page(owner,fd,id,0,1,true).unwrap(),
+            alloc::vec![(alloc::string::String::from("."),sub_ino,FT_DIR)]);
+        assert_eq!(fs.overlay_directory_page(owner,fd,id,1,1,true).unwrap(),
+            alloc::vec![(alloc::string::String::from(".."),root_ino,FT_DIR)]);
+        let names=fs.overlay_directory_page(owner,fd,id,2,64,true).unwrap();
+        assert_eq!(names.iter().map(|(n,_,_)|n.as_str()).collect::<Vec<_>>(),alloc::vec!["a","b"]);
+        assert!(fs.overlay_directory_page(owner,fd,id,4,64,true).unwrap().is_empty());
+        assert_eq!(fs.overlay_directory_relative(owner,fd,id,"../link/a").unwrap(),"/sub/../link/a");
+        assert!(fs.overlay_directory_relative(owner,fd,id,"/a").is_err());
+        assert!(fs.overlay_directory_page(child,fd,id,0,64,false).is_err());
+        let dup=fs.duplicate_descriptor(owner,fd,id,FileAccess::Directory).unwrap();
+        let inherited=fs.delegate_descriptor(owner,fd,id,child,id).unwrap();
+        // Copy-up adds an upper contributor without invalidating the
+        // original lower directory anchor.
+        fs.copy_up_visible(id,topo.upper(),topo.lowers(),"/only/file").unwrap();
+        assert_eq!(fs.overlay_directory_relative(owner,only,id,"file").unwrap(),"/only/file");
+        // Upper inode survives rename. Its stale spelling can be reused
+        // without redirecting the descriptor to a different directory.
+        fs.overlay_rename(id,topo.upper(),topo.lowers(),"/sub","/moved",0).unwrap();
+        fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().create("/sub",b"",0,0o755,true).unwrap();
+        assert_eq!(fs.overlay_directory_relative(owner,dup,id,"a").unwrap(),"/moved/a");
+        assert_eq!(fs.overlay_directory_metadata(child,inherited,id).unwrap().0,sub_ino);
+        assert_eq!(fs.overlay_directory_page(child,inherited,id,0,64,false).unwrap().len(),2);
+        fs.revoke_descriptors(owner);
+        fs.revoke_descriptors(child);
+        fs.retire_overlay_namespace(11).unwrap();
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert_eq!(fs.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
     fn v12_overlay_reservations_share_only_identical_read_only_lower_roots() {
         use crate::permissions::{Identity,RootReservation,AuthorizationError};
         let mut src=image_with_blocks(512);
