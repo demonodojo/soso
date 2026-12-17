@@ -1000,12 +1000,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
         false,&["v12-installed-root"]);
-    let serial=dir.join("boot-v12-installed.log");
-    let _=std::fs::remove_file(&serial);
+    let launch=|serial:&Path, name:&str| -> Result<Matar,String> {
+    let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
     qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
     crate::apply_qemu_accel(&mut qemu);
-    crate::apply_firmware_named(&mut qemu,&boot,"OVMF_VARS-v12-installed.fd");
+    crate::apply_firmware_named(&mut qemu,&boot,name);
     qemu.args(["-drive",&format!("format=raw,if=none,id=candidateboot,file={}",boot.display())])
         .args(["-device","virtio-blk-pci,drive=candidateboot,bootindex=0"])
         .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",candidate.display())])
@@ -1013,7 +1013,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
     qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
         .stdout(Stdio::null()).stderr(Stdio::null());
-    let guest=Matar(qemu.spawn().map_err(|e|e.to_string())?);
+    Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
+    };
+    let serial=dir.join("boot-v12-installed.log");
+    let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"sosh —",Duration::from_secs(240))?;
@@ -1067,8 +1070,29 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             at+=n as u64;
         }
     }
-    std::fs::remove_file(candidate).map_err(|e|e.to_string())?;
-    println!("installed v12: native write, offline CRC and neighbouring partitions OK");
+    // A pending legacy resize must not grant the installed root capability.
+    // Use this same disposable copy, after all positive byte comparisons.
+    drop(a); drop(b);
+    let esp=gpt_part_lba(&candidate,1).ok_or("missing ESP for resize rejection")?;
+    let mut journal=vec![0u8;4096];
+    let mut sector=[0u8;512];
+    soso_resize_core::Journal{phase:soso_resize_core::JOURNAL_INTENT,
+        delta_sectors:8,slide_done:0}.encode(&mut sector);
+    journal[..512].copy_from_slice(&sector);
+    crate::fat32_write::overwrite_in_dir(&candidate,esp,&[],b"SOSORES TXT",&journal)
+        .map_err(|e|format!("prepare pending resize: {e}"))?;
+    let headers=leer_en(&candidate,offset,2*BLOCK_SIZE)?;
+    let reject=dir.join("boot-v12-installed-pending-resize.log");
+    let guest=launch(&reject,"OVMF_VARS-v12-installed-reject.fd")?;
+    esperar_en_fichero(&reject,"V12_INSTALLED_ADMISSION_REJECTED: resize journal",Duration::from_secs(240))?;
+    drop(guest);
+    let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
+    if log.contains("V12_ROOT_CANDIDATE_WRITE") || log.contains("fs: sosofs live (generación")
+        || leer_en(&candidate,offset,2*BLOCK_SIZE)?!=headers {
+        return Err("pending resize allowed root activation or changed superblocks".into());
+    }
+    std::fs::remove_file(&candidate).map_err(|e|e.to_string())?;
+    println!("installed v12: native write, offline CRC, partition bounds and pending-resize rejection OK");
     Ok(())
 }
 
