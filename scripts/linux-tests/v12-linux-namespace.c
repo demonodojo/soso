@@ -20,6 +20,11 @@ void _start(void) {
     for (unsigned i=0;i<6;i++) if (buf[i]!="inside"[i]) finish(3);
     I dir=openat(-100,"/",0x10000,0);
     if (dir<0 || sc(81,dir,0,0)!=0 || openat(dir,"../outside",0,0)>=0) finish(4);
+    if (sc(21,(I)"/inside",4,0)!=0 || sc(21,(I)"/inside",1,0)!=-13
+        || sc(269,dir,(I)"inside",0)!=0
+        || sc5(439,dir,(I)"absolute",4,0,0)!=0
+        || sc(269,dir,(I)"shared",0)>=0 || sc(269,dir,(I)"../outside",0)>=0
+        || sc(269,dir,(I)"inside",8)!=-22) finish(29);
     if (sc(72,dir,3,0)!=0x10000 || sc(72,dir,0,-1)!=-22) finish(26);
     I source=openat(dir,"inside",0x80000,0);
     if (source<0 || sc(72,source,1,0)!=1 || sc(72,source,3,0)!=0) finish(27);
@@ -32,6 +37,7 @@ void _start(void) {
         || sc(0,marked,(I)buf,1)!=1 || buf[0]!='s'
         || sc(3,source,0,0)!=0 || sc(3,copy,0,0)!=0 || sc(3,marked,0,0)!=0) finish(28);
 #ifdef READ_ONLY
+    if (sc(269,dir,(I)"inside",2)!=-30 || sc(21,(I)"/missing",2,0)>=0) finish(30);
     if (openat(dir,"inside",2,0)!=-30 || openat(dir,"linux-denied",0x4c1,0600)!=-30
         || openat(dir,"inside",0x201,0)!=-30
         || openat(dir,"linux-denied",0x42,0600)!=-30
@@ -45,6 +51,7 @@ void _start(void) {
         || sc(266,(I)"inside",dir,(I)"linux-denied")!=-30
         || sc(76,(I)"/inside",0,0)!=-30) finish(5);
 #else
+    if (sc(269,dir,(I)"inside",2)!=0) finish(30);
     // Exercise normal POSIX opens through the pinned directory, without
     // granting the write-only descriptor read rights or dropping the tail.
     fd=openat(dir,"linux-open",0x41,0600);
