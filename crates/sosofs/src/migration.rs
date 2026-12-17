@@ -850,6 +850,22 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::copy_up_entry(&mut self.0,identity,lower,upper,path)
     }
 
+    /// Open a regular-file read lease on the merged winner. Caller must
+    /// bind the admitted topology to the authenticated owner namespace.
+    pub fn open_overlay_read_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        identity:crate::permissions::Identity<'_>,topology:&crate::permissions::OverlayRoots,
+        path:&str,follow_final:bool)->core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_overlay_read(&mut self.0,owner,identity,topology,path,follow_final)
+    }
+
+    /// Load an ELF snapshot from the merged view with both read and
+    /// execute rights on the winning inode.
+    pub fn overlay_load_executable(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str)
+        ->core::result::Result<Vec<u8>,crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_load_executable(&mut self.0,identity,topology,path)
+    }
+
     /// Select a winning layer without following a final symlink. The
     /// same exclusive volume borrow must cover any subsequent operation.
     pub fn overlay_entry(&mut self, identity:crate::permissions::Identity<'_>,
