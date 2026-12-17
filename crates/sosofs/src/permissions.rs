@@ -2439,6 +2439,33 @@ impl DescriptorTable {
             mode:FileAccess::Read,scope:Some(scope)})
     }
 
+    /// Resolve within the entire namespace before selecting a physical
+    /// layer. A caller cannot supply an arbitrary mount-local topology.
+    pub(crate) fn open_mounted_read<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,path:&str,follow_final:bool)->Result<u64> {
+        if !Self::valid(owner){return Err(AuthorizationError::Denied);}
+        let table=self.registered_mounts(owner.namespace)?;
+        let canonical=mount_canonical(fs,id,table,path,follow_final,false)?;
+        let (topology,local)=table.route(&canonical)?;
+        let (scope,ino)=overlay_file_target(fs,id,topology,local,false,Access::READ)?;
+        self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
+            mode:FileAccess::Read,scope:Some(scope)})
+    }
+
+    pub(crate) fn open_mounted_mutating<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,path:&str,mode:FileAccess,
+        create:bool,exclusive:bool,truncate:bool,nofollow:bool,
+        requested:u16,umask:u16,mtime:u64)->Result<u64> {
+        if !Self::valid(owner){return Err(AuthorizationError::Denied);}
+        let table=self.registered_mounts(owner.namespace)?;
+        let canonical=mount_canonical(fs,id,table,path,!nofollow&&!exclusive,create)?;
+        let (topology,local)=table.route(&canonical)?;
+        if local=="/" {return Err(FsError::NotAFile.into());}
+        let topology=topology.clone();
+        self.open_overlay_mutating_local(fs,owner,id,&topology,local,mode,
+            create,exclusive,truncate,true,requested,umask,mtime)
+    }
+
     /// Open a directory using a registered overlay, retaining its
     /// winning physical identity and virtual hint. Subsequent lookup
     /// must revalidate that the anchor still contributes to the merged
@@ -2538,6 +2565,14 @@ impl DescriptorTable {
         owner:DescriptorOwner,id:Identity<'_>,topology:&OverlayRoots,path:&str,
         mode:FileAccess,create:bool,exclusive:bool,truncate:bool,nofollow:bool,
         requested:u16,umask:u16,mtime:u64)->Result<u64> {
+        self.check_overlay_topology(owner.namespace,topology)?;
+        self.open_overlay_mutating_local(fs,owner,id,topology,path,mode,
+            create,exclusive,truncate,nofollow,requested,umask,mtime)
+    }
+    fn open_overlay_mutating_local<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
+        owner:DescriptorOwner,id:Identity<'_>,topology:&OverlayRoots,path:&str,
+        mode:FileAccess,create:bool,exclusive:bool,truncate:bool,nofollow:bool,
+        requested:u16,umask:u16,mtime:u64)->Result<u64> {
         if !Self::valid(owner) || owner.namespace==0 || exclusive&&!create
             || !matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {
             return Err(AuthorizationError::Denied);
@@ -2545,7 +2580,6 @@ impl DescriptorTable {
         if self.entries.len()>=Self::LIMIT || self.next.checked_add(1).is_none() {
             return Err(FsError::NoSpace.into());
         }
-        self.check_overlay_topology(owner.namespace,topology)?;
         let upper=topology.upper();
         let lowers=topology.lowers();
         let path=overlay_canonical(fs,id,upper,lowers,path,!nofollow&&!exclusive,create)?;

@@ -937,6 +937,19 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::mount_canonical(&mut self.0,identity,table,path,follow_final,allow_missing)
     }
 
+    pub fn open_mounted_read_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        identity:crate::permissions::Identity<'_>,path:&str,follow_final:bool)
+        ->core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_mounted_read(&mut self.0,owner,identity,path,follow_final)
+    }
+    pub fn open_mounted_mutating_descriptor(&mut self,owner:crate::permissions::DescriptorOwner,
+        identity:crate::permissions::Identity<'_>,path:&str,mode:crate::permissions::FileAccess,
+        create:bool,exclusive:bool,truncate:bool,nofollow:bool,requested:u16,umask:u16,mtime:u64)
+        ->core::result::Result<u64,crate::permissions::AuthorizationError> {
+        self.1.open_mounted_mutating(&mut self.0,owner,identity,path,mode,
+            create,exclusive,truncate,nofollow,requested,umask,mtime)
+    }
+
     /// Active and retired-but-still-pinned overlay roots for the kernel's
     /// exclusive single-root admission and directory relocation checks.
     pub fn live_overlay_reservations(&self)
@@ -4025,6 +4038,21 @@ mod tests {
         assert_eq!(fs.canonical_overlay_mount_path(1,id,"/mnt/new",true,true).unwrap(),"/mnt/new");
         assert!(fs.canonical_overlay_mount_path(1,id,"/locked/file",true,true).is_err());
         assert!(fs.canonical_overlay_mount_path(1,id,"/mnt/../../file",true,false).is_err());
+        use crate::permissions::{DescriptorOwner,FileAccess};
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let fd=fs.open_mounted_read_descriptor(owner,id,"/link",true).unwrap();
+        let mut buf=[0u8;4];
+        fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut buf).unwrap();
+        assert_eq!(&buf,b"data");
+        fs.close_descriptor(owner,fd,id).unwrap();
+        let fd=fs.open_mounted_mutating_descriptor(owner,id,"/mnt/back",FileAccess::ReadWrite,
+            false,false,true,false,0o600,0o022,0).unwrap();
+        fs.descriptor(owner,fd,id).unwrap().write_at(0,b"new",0).unwrap();
+        fs.close_descriptor(owner,fd,id).unwrap();
+        assert_eq!(fs.authorized(id,0o022).read("/root/file").unwrap(),b"new");
+        assert_eq!(fs.authorized(id,0o022).read("/data/file").unwrap(),b"data");
+        assert!(fs.open_mounted_mutating_descriptor(owner,id,"/locked/new",FileAccess::ReadWrite,
+            true,false,false,false,0o600,0o022,0).is_err());
     }
 
     #[test]
