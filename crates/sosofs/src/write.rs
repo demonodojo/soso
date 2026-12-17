@@ -196,6 +196,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn tree_insert_raw(&mut self, key: Key, payload: &[u8; ITEM_PAYLOAD]) -> Result<(), FsError> {
+        self.guard_image_write(key.inode)?;
         let root = self.tree_root;
         let level = self.node_level(root)?;
         let cow = self.insert_rec(root, level, key, payload)?;
@@ -267,6 +268,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     pub(crate) fn tree_delete(&mut self, key: Key) -> Result<(), FsError> {
+        self.guard_image_write(key.inode)?;
         let root = self.tree_root;
         let level = self.node_level(root)?;
         match self.delete_rec(root, level, key)? {
@@ -1009,6 +1011,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn mkdir_inner(&mut self, dir: u64, name: &str, mtime: u64) -> Result<u64, FsError> {
+        self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         match self.lookup(dir, name) {
             Ok(_) => return Err(FsError::Exists),
@@ -1034,6 +1037,7 @@ impl<D: BlockDevice> Sosofs<D> {
         mtime: u64,
         kind: u8,
     ) -> Result<u64, FsError> {
+        self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         match self.lookup(dir, name) {
             Ok(existing) => {
@@ -1112,6 +1116,7 @@ impl<D: BlockDevice> Sosofs<D> {
 
     fn write_v12_at_inner(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
         -> Result<usize, FsError> {
+        self.guard_image_write(ino)?;
         let mut st = self.stat_inode(ino)?;
         if st.file_type != FT_FILE { return Err(FsError::NotAFile); }
         let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
@@ -1174,6 +1179,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
     fn replace_contents_inner(&mut self,ino:u64,data:&[u8],mtime:u64)->Result<(),FsError>{
+        self.guard_image_write(ino)?;
         let mut st=self.stat_inode(ino)?;
         if st.file_type!=FT_FILE{return Err(FsError::NotAFile)}
         self.release_extents(ino)?;
@@ -1203,6 +1209,8 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
     fn link_inner(&mut self,ino:u64,dir:u64,name:&str)->Result<(),FsError>{
+        self.guard_image_write(ino)?;
+        self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         if name.is_empty()||name=="."||name==".."||name.contains('/')||name.as_bytes().contains(&0)||name.len()>NAME_MAX{return Err(FsError::NameTooLong)}
         match self.lookup(dir,name){Ok(_)=>return Err(FsError::Exists),Err(FsError::NotFound)=>{},Err(e)=>return Err(e)}
@@ -1214,6 +1222,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn append_file_inner(&mut self, ino: u64, data: &[u8], mtime: u64) -> Result<u64, FsError> {
+        self.guard_image_write(ino)?;
         if data.is_empty() {
             return Ok(ino);
         }
@@ -1289,8 +1298,10 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn unlink_inner(&mut self, dir: u64, name: &str) -> Result<(), FsError> {
+        self.guard_image_write(dir)?;
         let dirent_key = self.dirent_key(dir, name)?;
         let ino = self.lookup(dir, name)?;
+        self.guard_image_remove(ino)?;
         let st = self.stat_inode(ino)?;
 
         if st.file_type==FT_FILE && st.nlink()>1 {
@@ -1334,6 +1345,10 @@ impl<D: BlockDevice> Sosofs<D> {
         new_name: &str,
         mtime: u64,
     ) -> Result<(), FsError> {
+        self.guard_image_write(old_dir)?;
+        self.guard_image_write(new_dir)?;
+        let guarded_source=self.lookup(old_dir,old_name)?;
+        self.guard_image_remove(guarded_source)?;
         self.check_dir(old_dir)?;
         self.check_dir(new_dir)?;
         if new_name.is_empty() || old_name.is_empty() {
@@ -1362,6 +1377,7 @@ impl<D: BlockDevice> Sosofs<D> {
     }
 
     fn truncate_inner(&mut self, ino: u64, new_size: u64, mtime: u64) -> Result<(), FsError> {
+        self.guard_image_write(ino)?;
         let st = self.stat_inode(ino)?;
         if st.file_type != FT_FILE {
             return Err(FsError::NotAFile);
