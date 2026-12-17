@@ -756,7 +756,12 @@ fn plan_upper_path<'p,D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
             _ => return Err(FsError::Corrupt.into()),
         }
         perms.mode &= if kind == FT_DIR {0o1777} else {0o777};
-        if kind != FT_DIR {extra = fs.stat_inode(ino)?.size.get();}
+        if kind != FT_DIR {
+            let st = fs.stat_inode(ino)?;
+            // Until alias-aware copy-up exists, never split a lower inode.
+            if st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+            extra = st.size.get();
+        }
         entries.try_reserve(1).map_err(|_|FsError::NoSpace)?;
         entries.push((ino,name,perms));
         parent_perms = perms;
@@ -842,6 +847,7 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
         fs.overlay_update_owned(upper.ino,&[],ino,perms,mtime,size,now)?;
         return Ok(());
     }
+    if kind!=FT_DIR && old.nlink()!=1 {return Err(AuthorizationError::Denied);}
     // A lower write-only file may be truncated to zero without reading
     // its data. Every other copy must obey existing read/list policy.
     let (anchor,entries,extra)=if size==Some(0) {
@@ -1178,6 +1184,7 @@ pub(crate) fn copy_up_entry<D: BlockDevice>(fs: &mut Sosofs<D>, identity: Identi
             FT_SYMLINK => {},
             _ => return Err(FsError::Corrupt.into()),
         }
+        if st.file_type!=FT_DIR && st.nlink()!=1 {return Err(AuthorizationError::Denied);}
         // Never introduce set-ID semantics on a copied inode.
         perms.mode &= if st.file_type == FT_DIR { 0o1777 } else { 0o777 };
         (ino, st, perms)
@@ -2378,6 +2385,7 @@ impl DescriptorTable {
                 if truncate {fs.truncate_file(ino,0,mtime)?;}
                 return self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)});
             }
+            if fs.stat_inode(ino)?.nlink()!=1 {return Err(AuthorizationError::Denied);}
             // Copying contents requires read authority; truncation
             // discards contents and needs only the requested open rights.
             if !truncate && !permits(id,perms,Access::READ){return Err(AuthorizationError::Denied);}

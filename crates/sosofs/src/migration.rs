@@ -3676,6 +3676,43 @@ mod tests {
     }
 
     #[test]
+    fn v12_overlay_rejects_split_lower_hardlinks_before_publication() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/sub","/upper"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/base/sub/file",b"data",0,0o600,false).unwrap();
+            v.link_file("/base/sub/file","/base/alias").unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let before=fs.verify_integrity(1024).unwrap();
+        for truncate in [false,true] {
+            assert!(fs.open_overlay_mutating_descriptor(owner,id,&topo,"/alias",
+                FileAccess::ReadWrite,false,false,truncate,false,0o600,0o022,0).is_err());
+        }
+        for update in [OverlayUpdate::Truncate(0),OverlayUpdate::Chmod(0o640)] {
+            assert!(fs.overlay_update(id,&topo,"/sub/file",update,0).is_err());
+        }
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let (ino,st,_)=fs.overlay_path_metadata(id,&topo,"/alias",true).unwrap();
+        assert_eq!(st.nlink(),2);
+        assert_eq!(st.size.get(),4);
+        assert_eq!(fs.overlay_path_metadata(id,&topo,"/sub/file",true).unwrap().0,ino);
+        assert!(fs.authorized_scoped(id,0o022,Some(topo.upper())).unwrap().read("/alias").is_err());
+    }
+
+    #[test]
     fn v12_prepared_overlay_spawn_rejects_stale_elf_and_cwd_generation() {
         use crate::permissions::Identity;
         let mut src=image_with_blocks(512);
