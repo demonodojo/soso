@@ -72,7 +72,11 @@ pub fn blob_redirect(image: &ImageRef, origin: &str, current: &str, location: &s
     let canonical = host.to_ascii_lowercase();
     let hub_cdn = image.registry == "docker.io" && port == 443
         && (matches!(canonical.as_str(), "production.cloudflare.docker.com" | "production.cloudfront.docker.com")
-            || canonical == "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com");
+            || canonical == "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
+            // Docker Hub's production S3 bucket (bucket names are global).
+            // The blob digest is verified regardless of the serving origin.
+            || matches!(canonical.as_str(), "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com"
+                | "docker-images-prod.s3.us-east-1.amazonaws.com"));
     if !same_https_origin(&next, origin) && !hub_cdn {
         // Only a validated hostname and port; never log a signed query,
         // bearer token, path or arbitrary header content.
@@ -240,6 +244,7 @@ mod tests {
             "//production.cloudfront.docker.com/blob",
             "https://production.cloudflare.docker.com/blob",
             "https://docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com/blob",
+            "https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/blob?X-Amz-Signature=secret",
             "/other/blob",
             "https://registry-1.docker.io:443/blob",
         ] {
@@ -252,6 +257,8 @@ mod tests {
             "https://production.cloudfront.docker.com@evil.example/blob",
             "//127.0.0.1/blob",
             "https://docker-images-prod.attacker.r2.cloudflarestorage.com/blob",
+            "https://docker-images-prod-evil.s3.dualstack.us-east-1.amazonaws.com/blob",
+            "https://evil.s3.dualstack.us-east-1.amazonaws.com/blob",
             "https://evil.example/blob?signature=secret",
             "https://production.cloudfront.docker.com/blob#fragment",
         ] {
