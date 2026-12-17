@@ -2372,6 +2372,18 @@ impl DescriptorTable {
         }
         Ok(None)
     }
+    pub(crate) fn mount_namespace_for_root(&self,scope:Option<NamespaceRoot>)->Result<Option<u64>> {
+        let Some(scope)=scope else{return Ok(None);};
+        for (&namespace,entry) in &self.overlays {
+            for (index,(_,topology)) in entry.table.mounts.iter().enumerate() {
+                if topology.upper()==scope {
+                    if entry.retired || index!=0 {return Err(AuthorizationError::Denied);}
+                    return Ok(Some(namespace));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub(crate) fn has_overlays(&self)->bool { !self.overlays.is_empty() }
     pub(crate) fn retire_overlay<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,namespace:u64)->Result<()> {
         let entry=self.overlays.get_mut(&namespace).ok_or(AuthorizationError::Denied)?;

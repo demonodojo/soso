@@ -1016,6 +1016,11 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::overlay_link(&mut self.0,identity,source,old,new)
     }
 
+    pub fn mount_namespace_for_root(&self,scope:Option<crate::permissions::NamespaceRoot>)
+        ->core::result::Result<Option<u64>,crate::permissions::AuthorizationError> {
+        self.1.mount_namespace_for_root(scope)
+    }
+
     /// Active and retired-but-still-pinned overlay roots for the kernel's
     /// exclusive single-root admission and directory relocation checks.
     pub fn live_overlay_reservations(&self)
@@ -4057,6 +4062,8 @@ mod tests {
         assert_eq!(fs.registered_overlay_mounts(1).unwrap(),&table);
         assert_eq!(fs.live_overlay_reservations().unwrap().len(),6);
         assert!(fs.registered_overlay(1).is_err());
+        assert_eq!(fs.mount_namespace_for_root(Some(root.upper())).unwrap(),Some(1));
+        assert!(fs.mount_namespace_for_root(Some(data.upper())).is_err());
         assert!(fs.overlay_for_upper(Some(data.upper())).is_err());
         assert!(fs.admit_overlay_namespace(2,id,root.clone(),&[]).is_err());
         fs.retire_overlay_namespace(1).unwrap();
