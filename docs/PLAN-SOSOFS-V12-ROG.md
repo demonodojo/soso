@@ -1,7 +1,7 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222 y #229 fusionados; #230 concentra la integración pendiente
+Seguimiento: #222, #229, #230 y #232 fusionados; #233 continúa la integración
 V1–V4, sin certificar las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
@@ -118,9 +118,14 @@ rechazo de mutaciones RO. Se comprueba persistencia offline. Pendiente CI.
 
 **Avance #232:** búsqueda de ejecutables por PATH sobre la raíz v12, con
 autorización y lectura bajo un único bloqueo y sin fallback al VFS legacy.
-Las entradas PATH relativas se omiten hasta integrarlas con el cwd anclado.
 Regresión de búsqueda confinada (ruta inexistente, ruta de host y ruta
 virtual correcta) en el fixture de namespace.
+
+**Avance #233:** las entradas PATH relativas y vacías resuelven desde
+el cwd autenticado por inodo bajo el mismo bloqueo del volumen; una raíz
+nueva parte de su raíz virtual. No se normaliza `..` fuera del resolvedor
+confinado. Regresiones RW/RO, cwd movido, entradas vacías y búsqueda que
+no puede escapar a la raíz del host. Pendiente ejecución.
 
 **Abierto:** capas/copy-up, montajes múltiples, cuotas y compatibilidad
 completa de socker/Compose sobre v12. Estas configuraciones no soportadas
@@ -269,8 +274,16 @@ con derechos del descriptor y creación implícita nativa en raíz candidata.
 Las operaciones que modifican el namespace reservan primero el FD y no
 reemplazan symlinks colgantes. Se rechaza convertir un descriptor append
 en escritor posicional al duplicarlo. Regresiones host y de ambos ABI
-incorporadas; no ejecutadas. Siguen fuera O_CLOEXEC, otros flags POSIX y
-pwrite sobre un descriptor append; no se pretende compatibilidad POSIX total.
+incorporadas; no ejecutadas.
+
+**Avance #233:** `pwrite` Linux sobre `O_APPEND` usa la autoridad append y
+publica al final sin mover el cursor compartido (el ABI nativo mantiene
+su restricción). Se añade `O_CLOEXEC` de Linux por descriptor v12, y
+`fcntl(F_GETFD/F_SETFD)`: fork conserva el flag, dup/dup2 a otro FD lo
+limpian; exec prepara primero las delegaciones y sólo al publicar cierra
+los marcados. Las regresiones prueban apertura, exec fallido, cierre
+selectivo, cursor compartido y append de solo escritura y lectura/escritura.
+Otros flags POSIX siguen pendientes; no se pretende compatibilidad total.
 
 **Cierre V2 pendiente:** ejecutar y aprobar las suites, validar estrés de
 fragmentación/ENOSPC y recursos sobre volúmenes representativos. No hay
@@ -352,6 +365,13 @@ componentes.
   sobre formatos protegidos. No se monta aún v12 GPT en producción.
 - **`test-update` sobre v12.** Corre todas las fases, también la de vuelta
   atrás, y una fase nueva: «OTA a una release anterior a N rechazada».
+  **Avance #233:** `cargo xtask test-update suelo` añade una fase en la
+  imagen GPT v11 desechable con un registro estable de suelo sintético.
+  Prueba rechazo de una versión numérica inferior y una versión ambigua,
+  incluso con `--forzar`; compara el marcador administrado y SOSOTXN
+  antes/después. El cliente rechaza antes de descargar o crear el punto
+  de recuperación y mantiene la comprobación al armar. Aún no es una
+  prueba OTA con raíz v12 ni acredita la release frontera; pendiente CI.
 - **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12
   directamente, que es el camino B, o se queda en v11 y migra luego. También
   hay que auditar `gptdisk` y el redimensionado con una p3 en v12, y que
