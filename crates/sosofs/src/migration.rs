@@ -881,6 +881,39 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.registered_overlay(namespace)
     }
 
+    /// Resolve a live overlay by its exclusive upper scope. Retired
+    /// namespaces cannot silently fall back to physical upper lookup.
+    pub fn overlay_for_upper(&self,scope:Option<crate::permissions::NamespaceRoot>)
+        ->core::result::Result<Option<&crate::permissions::OverlayRoots>,crate::permissions::AuthorizationError> {
+        self.1.overlay_for_upper(scope)
+    }
+
+    pub fn overlay_path_metadata(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str,follow:bool)
+        ->core::result::Result<(u64,InodeItem,InodePermissions),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_path_metadata(&mut self.0,identity,topology,path,follow)
+    }
+    pub fn overlay_check_access(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str,mode:u8)
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_check_access(&mut self.0,identity,topology,path,mode)
+    }
+    pub fn overlay_readlink(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str)
+        ->core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_readlink(&mut self.0,identity,topology,path)
+    }
+    pub fn overlay_directory_identity(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,path:&str)
+        ->core::result::Result<(u64,alloc::string::String),crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_directory_identity(&mut self.0,identity,topology,path)
+    }
+    pub fn overlay_directory_path_for_inode(&mut self,identity:crate::permissions::Identity<'_>,
+        topology:&crate::permissions::OverlayRoots,ino:u64,hint:&str)
+        ->core::result::Result<alloc::string::String,crate::permissions::AuthorizationError> {
+        crate::permissions::overlay_directory_path_for_inode(&mut self.0,identity,topology,ino,hint)
+    }
+
     /// Atomic single-entry copy-up foundation for a trusted layer resolver.
     /// Both scopes refer to this volume. This does not select a winning
     /// layer, create missing parents, interpret whiteouts or admit overlays.
