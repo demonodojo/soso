@@ -1555,6 +1555,16 @@ impl RootStorageUsage {
     pub fn data_bytes(&self)->Option<u64> {
         self.data_blocks.checked_mul(block_dev::BLOCK_SIZE as u64)
     }
+    /// Stable metadata charge in packed leaf-block equivalents. This is
+    /// independent of unrelated B-tree splits, merges and record placement.
+    /// Internal nodes and bitmap blocks remain volume-wide overhead, with
+    /// transient allocations bounded by the transaction budget.
+    pub fn metadata_leaf_equivalents(&self)->Option<u64> {
+        let items=self.inode_items.checked_add(self.dirent_items)?
+            .checked_add(self.extent_items)?;
+        let capacity=crate::layout::LEAF_CAP as u64;
+        Some(items.div_ceil(capacity))
+    }
     pub fn metadata_payload_bytes(&self)->Option<u64> {
         self.inode_items.checked_add(self.dirent_items)?
             .checked_add(self.extent_items)?
@@ -3272,5 +3282,24 @@ mod tests {
         assert!(creation_permissions(user, p(0, 0, 0o755), 0o666, 0, false).is_none());
         assert!(creation_permissions(user, p(0, 20, 0o2770), 0o666, 0, false).is_none());
         assert!(creation_permissions(user, p(0, 20, 0o770), 0o4777, 0, false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod metadata_charge_tests {
+    use super::*;
+    #[test]
+    fn packed_metadata_charge_rounds_up_and_checks_overflow() {
+        let cap=crate::layout::LEAF_CAP as u64;
+        let mut usage=RootStorageUsage::default();
+        assert_eq!(usage.metadata_leaf_equivalents(),Some(0));
+        usage.inode_items=1;
+        assert_eq!(usage.metadata_leaf_equivalents(),Some(1));
+        usage.dirent_items=cap-1;
+        assert_eq!(usage.metadata_leaf_equivalents(),Some(1));
+        usage.extent_items=1;
+        assert_eq!(usage.metadata_leaf_equivalents(),Some(2));
+        usage.inode_items=u64::MAX;
+        assert_eq!(usage.metadata_leaf_equivalents(),None);
     }
 }
