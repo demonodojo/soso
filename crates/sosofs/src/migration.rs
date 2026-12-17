@@ -819,6 +819,13 @@ impl<D: BlockDevice> RestrictedV12<D> {
         Ok((root.with_quota(quota_bytes),canonical))
     }
 
+    /// Compare mount-local capabilities by verified directory ancestry.
+    /// Kernel admission keeps the process-table lock until publication.
+    pub fn roots_overlap(&mut self, a:crate::permissions::NamespaceRoot, b:crate::permissions::NamespaceRoot)
+        -> core::result::Result<bool,crate::permissions::AuthorizationError> {
+        crate::permissions::roots_overlap(&mut self.0,a,b)
+    }
+
     pub fn authorized_scoped<'a,'id>(&'a mut self,id:crate::permissions::Identity<'id>,umask:u16,
         scope:Option<crate::permissions::NamespaceRoot>)
         -> core::result::Result<crate::permissions::AuthorizedV12<'a,'id,D>,crate::permissions::AuthorizationError> {
