@@ -415,7 +415,9 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_at(&mut fs, owner, credentials, path, scope)?;
-        if nofollow {
+        // Exclusive creation already rejects any existing final entry with
+        // EEXIST, including symlinks, without following it.
+        if nofollow && flags & abi::O_EXCL == 0 {
             fs.authorized_scoped(credentials.filesystem_identity(),0o077,scope).map_err(errno)?
                 .reject_final_symlink(&path, flags & abi::O_CREAT != 0).map_err(errno)?;
         }
