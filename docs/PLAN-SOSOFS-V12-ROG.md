@@ -214,9 +214,45 @@ no se debe reutilizar una ruta sin resolver dentro de una capa física.
 Pruebas de enlaces cruzados, bucles, escape, DAC y ocultación legacy.
 Pendiente compilación/ejecución y optimización de búsquedas inversas.
 
-**Abierto:** integrar el overlay en VFS/kernel y leases, rename de
-directorios fusionados, compartir capas RO con admisión segura,
-montajes múltiples, contabilidad física
+**Octavo bloque #233 — rename de directorios, admisión y leases:** el
+rename de un directorio fusionado planifica antes de mutar sus hijos
+inferiores visibles; conserva inodos y hardlinks superiores, copia
+literalmente enlaces y materializa el subárbol en el mismo commit que
+el movimiento, reemplazo de destino vacío y whiteouts de origen/destino.
+El nuevo directorio queda opaco para no mezclar hijos inferiores ajenos.
+Rechaza ciclos por ruta virtual canónica, destino fusionado no vacío,
+DAC/sticky insuficiente y exceso de cuota. Presupuesto conservador de
+512 nombres inspeccionados, 64 niveles y 16 MiB de datos inferiores por
+transacción; hardlinks inferiores con nlink > 1 requieren indexación
+antes de poder copiarse sin cambiar semántica y se rechazan.
+Pruebas de directorio inferior puro y fusionado, identidad superior,
+reemplazo opaco, enlaces, cuotas y cortes en cada escritura/flush.
+
+Se añade `RootReservation` con roles exclusivos y lower RO compartido:
+sólo dos reservas de lower RO con exactamente la misma raíz pueden
+coexistir; raíces anidadas, alias duplicados dentro del mismo overlay
+y cualquier solapamiento con una reserva exclusiva se rechazan.
+`OverlayRoots` prepara tokens canónicos y revalida identidad y conflictos
+antes de publicación. La admisión simple del kernel utiliza el rol
+exclusivo, sin relajar la política previa. Pruebas de alias, raíces
+anidadas, dos uppers y sustitución del nombre entre preparación y
+publicación. No se activan aún reservas compartidas en procesos: es
+necesario inmovilizar también el contenido de los lowers frente a
+mutaciones del host (incluidos descriptores ya abiertos).
+
+La biblioteca ofrece apertura de lease de lectura de archivo regular
+sobre el ganador fusionado y snapshot de ejecutable con READ+EXECUTE,
+sin volver a resolver dentro de una capa física. La lease conserva
+identidad y scope físico; delegación sólo dentro del namespace y sin
+ampliar derechos. Tests de dos overlays con la misma imagen, copy-up
+después de abrir, nofollow, permisos y delegación. Pendiente asociar
+el token de overlay a cada namespace del kernel, rutas dirfd/cwd,
+leases de directorio fusionado y escrituras. No habilita overlays
+reales; pendiente compilación y ejecución.
+
+**Abierto:** integrar el overlay en VFS/kernel y leases, protección
+de datos de lowers compartidos y su ciclo de vida, hardlinks inferiores
+y límites de rename de directorios, montajes múltiples, contabilidad física
 y compatibilidad completa de socker/Compose
 sobre v12. Las configuraciones de capas/montajes no soportadas se
 rechazan con ENOSYS. Completar auditoría legacy de SEC26–29 y validar las
