@@ -1122,6 +1122,25 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         view.create("/bin/v12-linux-models", &elf, 0, 0o755, false)
             .map_err(|e| format!("install Linux model ELF: {e:?}"))?;
         view.chmod("/bin/v12-linux-models", 0o755).map_err(|e| format!("{e:?}"))?;
+        // Exercise the synthetic insertion case independently of the
+        // physical placeholder shipped by some releases. Only modify the
+        // disposable candidate; refuse to remove a nonempty directory,
+        // symlink or unrelated file.
+        if std::env::var("SOSO_V12_TEST_NO_MODELS_PLACEHOLDER").as_deref() == Ok("1") {
+            match view.path_metadata("/models", false) {
+                Ok((_, st, _)) if st.file_type == sosofs::layout::FT_DIR => {
+                    view.remove_directory("/models")
+                        .map_err(|e| format!("remove empty models fixture placeholder: {e:?}"))?;
+                }
+                Ok(_) => return Err("models fixture placeholder is not a directory".into()),
+                Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound)) => {},
+                Err(e) => return Err(format!("inspect models fixture placeholder: {e:?}")),
+            }
+            if !matches!(view.path_metadata("/models", false),
+                Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))) {
+                return Err("models fixture placeholder still exists".into());
+            }
+        }
         drop(view);
         let report = editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
             .map_err(|e| format!("candidate integrity after fixture installation: {e:?}"))?;
