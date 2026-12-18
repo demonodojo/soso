@@ -178,6 +178,13 @@ fn main() {
         "test-install-v12" => {
             test_install::run(true);
         }
+        "ota-expand-record" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if let Err(e) = ota_expand_record(&args) {
+                eprintln!("xtask ota-expand-record: {e}");
+                exit(1);
+            }
+        }
         "test-update" => {
             // Un argumento suelto filtra las fases por nombre: cada ciclo
             // completo son cuatro arranques largos, y depurar una sola fase a
@@ -2477,4 +2484,40 @@ pub(crate) fn run_qemu(img: &Path, gdb: bool) {
     }
     let status = qemu.status().expect("no se pudo ejecutar qemu-system-x86_64 (¿está instalado?)");
     exit(status.code().unwrap_or(0));
+}
+
+/** Prepare an expanded record file, never mutate an ESP or disk image.
+ * The output is a new regular file, not an installed transaction. */
+fn ota_expand_record(args: &[String]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use soso_update_core::txn::bootrec::{expand_legacy_offline, BootLayout, BootRecord, BOOTREC_SIZE};
+    let [source, target, release, offline] = args else {
+        return Err("uso: cargo xtask ota-expand-record ORIGEN DESTINO RELEASE --offline".into());
+    };
+    if offline != "--offline" || release.is_empty() {
+        return Err("requiere --offline y la release instalada".into());
+    }
+    let input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let meta = input.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() != BOOTREC_SIZE as u64 {
+        return Err("el origen debe ser un fichero regular de 4096 bytes".into());
+    }
+    let mut before = Vec::new();
+    input.take(BOOTREC_SIZE as u64 + 1).read_to_end(&mut before).map_err(|e| e.to_string())?;
+    let expanded = expand_legacy_offline(&before, release)
+        .map_err(|e| format!("migración rechazada: {e:?}"))?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(target).map_err(|e| e.to_string())?;
+    output.write_all(&expanded).and_then(|_| output.sync_all()).map_err(|e| e.to_string())?;
+    drop(output);
+    let after = std::fs::read(target).map_err(|e| e.to_string())?;
+    if after != expanded {
+        return Err("la relectura no coincide; no usar el destino".into());
+    }
+    let old = BootRecord::pick(&before);
+    let new = BootRecord::pick_layout(BootLayout::Native, &after);
+    if old != new { return Err("la decisión no coincide; no usar el destino".into()); }
+    println!("Registro preparado: {} bytes. NO instalado en la ESP.", after.len());
+    println!("Requiere acreditación del shim, kernel, diario inactivo y alineación de 4 KiB antes de instalar.");
+    Ok(())
 }
