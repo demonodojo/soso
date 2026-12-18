@@ -2377,6 +2377,31 @@ fn v12_candidate_models() -> u8 {
         || sys::munmap(partial + 4096, 4096) < 0 {
         return 1;
     }
+    // Copyin from two untouched pages of an immutable model mapping:
+    // the write must prefault both pages and preserve the source bytes.
+    let fd = sys::open(&path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let mut cross = [0u8; 32];
+    if sys::seek(fd, 4080, 0) != 4080 || sys::read(fd, &mut cross) != 32 {
+        return 1;
+    }
+    let mapping = sys::mmap(0, 8192, fd, 0);
+    if mapping < 0 || sys::close(fd) < 0 { return 1; }
+    let output = alloc::format!("/v12-model-copy-{}", sys::getpid());
+    let out = sys::open(&output, abi::O_RDWR | abi::O_CREAT | abi::O_EXCL);
+    if out < 0 { return 1; }
+    let out = out as u64;
+    let mut copied = [0u8; 32];
+    let ok = sys::raw4(abi::SYS_WRITE, out, mapping as u64 + 4080, 32, 0) == 32
+        && sys::seek(out, 0, 0) == 0
+        && sys::read(out, &mut copied) == 32
+        && copied == cross;
+    let closed = sys::close(out) == 0;
+    let removed = sys::unlink(&output) == 0;
+    let unmapped = sys::munmap(mapping as u64, 8192) == 0;
+    if !(ok && closed && removed && unmapped) { return 1; }
+    println!("V12_CANDIDATE_MODELS_COPYIN_OK");
     println!("V12_CANDIDATE_MODELS_LAZY_OK bytes={len}");
     println!("V12_CANDIDATE_MODELS_IO_OK");
     0
