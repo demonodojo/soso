@@ -1096,6 +1096,15 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     let ino=editor.fs().resolve("/v12-installed-probe").map_err(|e|format!("{e:?}"))?;
     let data=editor.fs().read_file(ino).map_err(|e|format!("{e:?}"))?;
     if data!=b"installed-v12-persisted\n" {return Err("probe did not survive reboot boundary".into());}
+    for name in ["kernel.log","aplicaciones.log","actualizaciones.log"] {
+        let path=format!("/var/log/{name}");
+        let ino=editor.fs().resolve(&path).map_err(|e|format!("{path}: {e:?}"))?;
+        let p=editor.fs().inode_permissions(ino).map_err(|e|format!("{path}: {e:?}"))?;
+        let data=editor.fs().read_file(ino).map_err(|e|format!("{path}: {e:?}"))?;
+        if p.uid!=0 || p.mode!=0o600 || !data.windows(b"flujo".len()).any(|w|w==b"flujo") {
+            return Err(format!("private persistent boot log missing: {path}"));
+        }
+    }
     let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
     if report.unreferenced_blocks!=0 {return Err("candidate leaked allocations".into());}
     drop(editor);
