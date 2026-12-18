@@ -19,6 +19,13 @@ static mut AP_STACKS: [ApStack; MAX_CPUS - 1] =
 
 /// CPUs en línea (incluida la BSP).
 pub static CPUS_ONLINE: AtomicU32 = AtomicU32::new(1);
+// Membership, not a count: publish after APIC identity and before scheduling.
+static ONLINE_MASK: AtomicU32 = AtomicU32::new(1);
+const _: () = assert!(MAX_CPUS <= 32);
+
+pub(crate) fn online_mask() -> u32 {
+    ONLINE_MASK.load(Ordering::Acquire)
+}
 static AP_APIC_ID: AtomicU64 = AtomicU64::new(0);
 /// APIC id por índice de CPU (`u32::MAX` = desconocido).
 static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
@@ -157,6 +164,8 @@ extern "C" fn ap_entry() -> ! {
     let id = apic::id();
     set_apic_id(cpu, id);
     crate::println!("smp: cpu apic {id} en línea");
+    // No user address space has run on this AP before membership publication.
+    ONLINE_MASK.fetch_or(1u32 << cpu, Ordering::AcqRel);
     CPUS_ONLINE.fetch_add(1, Ordering::SeqCst);
     AP_APIC_ID.store(id as u64 | (1 << 63), Ordering::SeqCst);
     apic::timer_periodico(AP_TIMER_HZ);
