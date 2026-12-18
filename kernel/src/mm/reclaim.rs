@@ -58,10 +58,18 @@ pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool
 }
 
 pub(crate) fn drain_retired(){
-    let mut queue=RETIRED.lock();
+    // Scheduler may call this frequently. Bound each pass and never wait
+    // for a remote CPU or a competing drainer.
+    let Some(mut queue)=RETIRED.try_lock() else{return;};
     let mut i=0;
-    while i<queue.len(){
-        if !queue[i].ticket.complete(){i+=1;continue;}
+    let mut scanned=0;
+    while i<queue.len() && scanned<256{
+        scanned+=1;
+        if !queue[i].ticket.complete(){
+            // Rotate pending tickets so a stalled CPU cannot hide later completed ones.
+            if let Some(entry)=queue.remove(i){queue.push_back(entry);}
+            continue;
+        }
         let Some(entry)=queue.remove(i) else{break;};
         let mut alloc=crate::mm::FRAME_ALLOC.get().unwrap().lock();
         unsafe{
