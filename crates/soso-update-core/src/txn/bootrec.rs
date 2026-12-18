@@ -20,6 +20,35 @@ pub const BOOTREC_MAGIC: &str = "SOSOTXN arranque";
 pub const BOOTREC_FORMATO: u16 = 3;
 /// Tamaño del fichero completo en la ESP.
 pub const BOOTREC_SIZE: usize = SLOT_SIZE * SLOTS;
+pub const NATIVE_SLOT_SIZE: usize = 4096;
+pub const NATIVE_BOOTREC_SIZE: usize = NATIVE_SLOT_SIZE * SLOTS;
+
+/// Physical layout is independent of the existing logical record format.
+/// Do not change the legacy ABI constants. A 16 KiB image contains four
+/// separately aligned 4 KiB slots; no mixed or guessed sizes are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootLayout { Legacy, Native }
+
+impl BootLayout {
+    pub fn from_size(size: usize) -> Result<Self, BootRecError> {
+        match size {
+            BOOTREC_SIZE => Ok(Self::Legacy),
+            NATIVE_BOOTREC_SIZE => Ok(Self::Native),
+            _ => Err(RecordError::CampoInvalido("tamaño").into()),
+        }
+    }
+    pub const fn slot_size(self) -> usize {
+        match self { Self::Legacy => SLOT_SIZE, Self::Native => NATIVE_SLOT_SIZE }
+    }
+    pub const fn size(self) -> usize { self.slot_size() * SLOTS }
+
+    pub fn independent_slots(self, file_start_bytes: u64, failure_unit: u64) -> bool {
+        failure_unit >= 512 && failure_unit.is_power_of_two()
+            && self.slot_size() as u64 % failure_unit == 0
+            && file_start_bytes % failure_unit == 0
+            && file_start_bytes.checked_add(self.size() as u64).is_some()
+    }
+}
 
 /// Decisión durable sobre la pareja kernel+rootfs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,6 +150,7 @@ impl From<RecordError> for BootRecError {
 #[derive(Debug)]
 pub struct BootPublication {
     offset: usize,
+    layout: BootLayout,
     image: Vec<u8>,
     next: BootRecord,
 }
@@ -129,11 +159,12 @@ impl BootPublication {
     pub fn prepare(before: &[u8], offset: usize, bytes: &[u8])
         -> Result<Self, BootRecError>
     {
-        let next = BootRecord::validar_publicacion(before, offset, bytes)?;
+        let layout = BootLayout::from_size(before.len())?;
+        let next = BootRecord::validar_publicacion_layout(layout, before, offset, bytes)?;
         // Do not overwrite the only valid current record if it is in
         // the wrong physical slot. A CRC-valid but misplaced slot needs
         // explicit offline repair, not another publication.
-        for (index, raw) in before.chunks_exact(SLOT_SIZE).enumerate() {
+        for (index, raw) in before.chunks_exact(layout.slot_size()).enumerate() {
             if let Ok(record) = BootRecord::parse(raw) {
                 if record.ranura() != index {
                     return Err(RecordError::CampoInvalido("ranura anterior").into());
@@ -146,10 +177,10 @@ impl BootPublication {
             .copy_from_slice(bytes);
         // Reject a prospective image that would not select exactly this
         // record (e.g. contradictory retained records) before writing.
-        if BootRecord::pick(&image)? != next {
+        if BootRecord::pick_layout(layout, &image)? != next {
             return Err(RecordError::CampoInvalido("publicacion").into());
         }
-        Ok(Self { offset, image, next })
+        Ok(Self { offset, layout, image, next })
     }
 
     /// Geometry check for a future native writer: each decision slot must
@@ -158,23 +189,20 @@ impl BootPublication {
     /// advertised logical sector size is sufficient. The current 1 KiB
     /// slot format cannot safely publish on 4Kn (or 4 KiB failure units).
     pub fn independent_slots(file_start_bytes: u64, failure_unit: u64) -> bool {
-        failure_unit >= 512 && failure_unit.is_power_of_two()
-            && SLOT_SIZE as u64 % failure_unit == 0
-            && file_start_bytes % failure_unit == 0
-            && file_start_bytes.checked_add(BOOTREC_SIZE as u64).is_some()
+        BootLayout::Legacy.independent_slots(file_start_bytes, failure_unit)
     }
 
     pub fn offset(&self) -> usize { self.offset }
 
     pub fn slot(&self) -> &[u8] {
-        &self.image[self.offset..self.offset + SLOT_SIZE]
+        &self.image[self.offset..self.offset + self.layout.slot_size()]
     }
 
     /// Check only after a successful durable flush. This is a byte-for-byte
     /// comparison, so collateral changes to old slots cannot pass just
     /// because the new slot still parses.
     pub fn verify(&self, after: &[u8]) -> Result<(), BootRecError> {
-        if after != self.image.as_slice() || BootRecord::pick(after)? != self.next {
+        if after != self.image.as_slice() || BootRecord::pick_layout(self.layout, after)? != self.next {
             return Err(RecordError::CampoInvalido("relectura").into());
         }
         Ok(())
@@ -203,6 +231,10 @@ impl BootRecord {
     }
 
     pub fn format(&self) -> Result<Vec<u8>, BootRecError> {
+        self.format_layout(BootLayout::Legacy)
+    }
+
+    pub fn format_layout(&self, layout: BootLayout) -> Result<Vec<u8>, BootRecError> {
         let mut body = format!(
             "decision={}\nid={}\nversion_nueva={}\nversion_anterior={}\ndir={}\n",
             self.decision.as_str(),
@@ -220,7 +252,7 @@ impl BootRecord {
             }
             body.push_str(&format!("version_minima={}\n", floor));
         }
-        record::frame_slot(BOOTREC_MAGIC, if self.version_minima.is_some() { 3 } else { 2 }, self.seq, &body, SLOT_SIZE)
+        record::frame_slot(BOOTREC_MAGIC, if self.version_minima.is_some() { 3 } else { 2 }, self.seq, &body, layout.slot_size())
             .map_err(BootRecError::Registro)
     }
 
@@ -236,10 +268,14 @@ impl BootRecord {
 
     /// Divide los 4 KiB del fichero en ranuras y elige la buena.
     pub fn pick(fichero: &[u8]) -> Result<Self, BootRecError> {
-        if fichero.len() != BOOTREC_SIZE {
+        Self::pick_layout(BootLayout::Legacy, fichero)
+    }
+
+    pub fn pick_layout(layout: BootLayout, fichero: &[u8]) -> Result<Self, BootRecError> {
+        if fichero.len() != layout.size() {
             return Err(RecordError::CampoInvalido("tamaño").into());
         }
-        let slots: Vec<&[u8]> = fichero.chunks_exact(SLOT_SIZE).collect();
+        let slots: Vec<&[u8]> = fichero.chunks_exact(layout.slot_size()).collect();
         // Inspect CRC-valid future records too: never silently fall back to
         // an older format after a newer writer has published a decision.
         let (_, f) = record::pick(BOOTREC_MAGIC, u16::MAX, &slots)?;
@@ -247,8 +283,11 @@ impl BootRecord {
             return Err(RecordError::FormatoDesconocido(f.formato).into());
         }
         let selected = Self::from_framed(&f)?;
-        for raw in slots {
+        for (index, raw) in slots.into_iter().enumerate() {
             if let Ok(other) = record::parse(BOOTREC_MAGIC, u16::MAX, raw) {
+                if layout == BootLayout::Native && record::ranura(other.seq, SLOTS) != index {
+                    return Err(RecordError::CampoInvalido("ranura").into());
+                }
                 if other.seq == f.seq && other != f {
                     return Err(RecordError::CampoInvalido("seq").into());
                 }
@@ -272,14 +311,20 @@ impl BootRecord {
     pub fn validar_publicacion(fichero: &[u8], offset: usize, bytes: &[u8])
         -> Result<Self, BootRecError>
     {
-        if bytes.len() != SLOT_SIZE {
+        Self::validar_publicacion_layout(BootLayout::Legacy, fichero, offset, bytes)
+    }
+
+    pub fn validar_publicacion_layout(layout: BootLayout, fichero: &[u8], offset: usize, bytes: &[u8])
+        -> Result<Self, BootRecError>
+    {
+        if bytes.len() != layout.slot_size() || fichero.len() != layout.size() {
             return Err(RecordError::CampoInvalido("tamaño").into());
         }
         let next = Self::parse(bytes)?;
-        if offset != next.ranura() * SLOT_SIZE {
+        if offset != next.ranura() * layout.slot_size() {
             return Err(RecordError::CampoInvalido("ranura").into());
         }
-        match Self::pick(fichero) {
+        match Self::pick_layout(layout, fichero) {
             Ok(current) => {
                 if current.seq.checked_add(1) != Some(next.seq) {
                     return Err(RecordError::CampoInvalido("seq").into());
