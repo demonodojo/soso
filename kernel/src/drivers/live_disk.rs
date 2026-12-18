@@ -566,6 +566,71 @@ impl BlockDevice for InstalledV12RootDev {
     }
 }
 
+/// Certified, pinned decision file on the same installed disk as the
+/// native root. No public raw LBA or arbitrary-sector write operation.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) struct NativeOtaDecision {
+    part: LivePart,
+    slot: espfat_core::Slot,
+}
+
+#[cfg(feature = "v12-installed-root")]
+struct PinnedEspRead(LivePart);
+
+#[cfg(feature = "v12-installed-root")]
+impl espfat_core::Sectores for PinnedEspRead {
+    fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), espfat_core::FatError> {
+        self.0.read_sectors(lba, buf).map_err(|_| espfat_core::FatError::Io)
+    }
+    fn escribir(&mut self, _: u64, _: &[u8]) -> Result<(), espfat_core::FatError> {
+        Err(espfat_core::FatError::Io)
+    }
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl NativeOtaDecision {
+    pub(crate) fn certify() -> Result<Self, &'static str> {
+        if !protected_root() || !crate::task::v12_io::root_candidate()
+            || crate::task::current_pid() != 0
+        {
+            return Err("not early installed native recovery");
+        }
+        let root = root_dev().ok_or("no installed root")?;
+        let _ = installed_v12_root(&root)?;
+        let part = current_part(GPT_ESP).ok_or("missing installed ESP")?;
+        let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(part))
+            .map_err(|_| "invalid installed FAT")?;
+        let slot = volume.certificar_exclusivo(b"SOSOTXN ", b"BIN",
+            soso_update_core::txn::bootrec::BOOTREC_SIZE, part.sectors)
+            .map_err(|_| "uncertified OTA decision slot")?;
+        part.checked_lba(slot.data_lba, slot.size as usize)
+            .map_err(|_| "OTA slot outside ESP")?;
+        Ok(Self { part, slot })
+    }
+
+    pub(crate) fn read(&self) -> Result<alloc::vec::Vec<u8>, BlockError> {
+        if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+            || current_part(GPT_ESP) != Some(self.part)
+        {
+            return Err(BlockError::Io);
+        }
+        let mut bytes = alloc::vec![0; soso_update_core::txn::bootrec::BOOTREC_SIZE];
+        self.part.read_sectors(self.slot.data_lba, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Necessary but not sufficient for publication. In particular 4Kn
+    /// cannot safely write a 1 KiB slot without sharing a failure unit.
+    /// No writer is exposed until the actual power-loss unit is certified.
+    #[allow(dead_code)]
+    fn independent_logical_slots(&self) -> bool {
+        let Some(unit) = crate::drivers::nvme::lba_size_slot(0) else { return false; };
+        let Some(start) = self.part.first_lba.checked_add(self.slot.data_lba)
+            .and_then(|lba| lba.checked_mul(SECTOR as u64)) else { return false; };
+        soso_update_core::txn::bootrec::BootPublication::independent_slots(start, unit as u64)
+    }
+}
+
 /// A read-only pinned model partition, deliberately not a LiveModelsDev.
 #[cfg(feature="v12-installed-root")]
 pub(crate) struct CandidateModelsDev { part:LivePart }
