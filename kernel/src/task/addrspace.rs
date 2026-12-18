@@ -111,6 +111,8 @@ pub struct MmapBook {
 struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,
+    // Serializes page-table operations within this address space.
+    page_tables: Mutex<()>,
     mmap: Mutex<MmapBook>,
     brk: Mutex<Brk>,
     /// Páginas de usuario vivas en este espacio (socker C1: tope de memoria).
@@ -256,6 +258,7 @@ impl AddrSpace {
             inner: Arc::new(AddrSpaceInner {
                 id,
                 pml4: frame,
+                page_tables: Mutex::new(()),
                 mmap: Mutex::new(MmapBook {
                     regions: Vec::new(),
                     next: soso_abi::MMAP_BASE,
@@ -421,6 +424,7 @@ impl AddrSpace {
     }
 
     pub fn ensure_mapped_prot(&self, va: u64, prot: UserProt) -> Option<PhysFrame> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         if let Some(frame) = mapper.translate_page(page).ok() {
@@ -450,6 +454,7 @@ impl AddrSpace {
 
     /// Lee `out.len()` bytes desde `va` del espacio.
     pub fn read(&self, va: u64, out: &mut [u8]) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let mapper = self.mapper();
         let mut off = 0usize;
         while off < out.len() {
@@ -479,6 +484,7 @@ impl AddrSpace {
     /// (`user_range_ok_bulk`) y tenerlo fijado mientras el DMA lo lee.
     #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
     pub fn phys_pages(&self, va: u64, len: u64, out: &mut [u64]) -> Option<usize> {
+        let _tables = self.inner.page_tables.lock();
         if va % 4096 != 0 || len % 4096 != 0 || len == 0 {
             return None;
         }
@@ -496,6 +502,7 @@ impl AddrSpace {
 
     /// Escribe `data` en `va` del espacio (sin necesidad de activarlo).
     pub fn write(&self, va: u64, data: &[u8]) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let mapper = self.mapper();
         let mut off = 0usize;
         while off < data.len() {
@@ -517,6 +524,7 @@ impl AddrSpace {
 
     /// Mapea una página de usuario con el frame dado.
     pub fn map_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         let flags = prot.leaf_flags();
@@ -549,6 +557,7 @@ impl AddrSpace {
     /// frame remains owned by the caller.
     #[cfg(feature = "v12-installed-root")]
     pub fn map_new_model_page(&self, va: u64, frame: PhysFrame) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         if !matches!(
@@ -569,6 +578,7 @@ impl AddrSpace {
 
     /// Mapea una página de usuario de 2 MiB con el bloque físico dado.
     pub fn map_page_2m(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
         let frame2m = PhysFrame::<Size2MiB>::containing_address(frame.start_address());
         let mut mapper = self.mapper();
@@ -628,12 +638,14 @@ impl AddrSpace {
     }
 
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
+        let _tables = self.inner.page_tables.lock();
         let n = unmap_keep_frames(self.inner.pml4, start, len);
         self.paginas_suma(n, true);
     }
 
     /// Desmapea un rango de páginas (4 KiB o 2 MiB) y libera sus frames.
     pub fn unmap_range(&self, start: u64, len: u64) {
+        let _tables = self.inner.page_tables.lock();
         const HUGE: u64 = 2 * 1024 * 1024;
         let mut mapper = self.mapper();
         let Some(end) = start.checked_add(len) else { return; };
@@ -662,6 +674,7 @@ impl AddrSpace {
 
     /// ¿Está mapeada la página que contiene `va`?
     pub fn is_mapped(&self, va: u64) -> bool {
+        let _tables = self.inner.page_tables.lock();
         use x86_64::structures::paging::mapper::TranslateResult;
         matches!(
             self.mapper().translate(VirtAddr::new(va & !0xfff)),
@@ -703,6 +716,7 @@ impl AddrSpace {
     }
 
     pub fn translate_flags(&self, va: u64) -> Option<PageTableFlags> {
+        let _tables = self.inner.page_tables.lock();
         use x86_64::structures::paging::mapper::TranslateResult;
         match self.mapper().translate(VirtAddr::new(va)) {
             TranslateResult::Mapped { flags, .. } => Some(flags),
@@ -742,9 +756,10 @@ impl AddrSpace {
         };
         let end = addr.saturating_add(len);
         let mut va = addr & !0xfff;
+        let _tables = self.inner.page_tables.lock();
         let mut mapper = self.mapper();
         while va < end {
-            if !self.is_mapped(va) {
+            if !matches!(mapper.translate(VirtAddr::new(va)), x86_64::structures::paging::mapper::TranslateResult::Mapped { .. }) {
                 // mmap perezoso: los permisos se aplican al fault-in vía
                 // MmapRegion::writable / sin_acceso (que actualiza
                 // `sys_mprotect`). Una guarda sobre una página nunca tocada no
