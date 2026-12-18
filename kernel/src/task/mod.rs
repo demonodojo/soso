@@ -1812,6 +1812,13 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                         }
                     }
                 }
+                // Retirement may finish asynchronously on SMP. Report it
+                // from this or a later model fault, never under allocator
+                // or retirement-queue locks.
+                #[cfg(feature = "v12-test-model-pressure")]
+                if crate::mm::reclaim::take_pressure_return_observation() {
+                    crate::println!("V12_MODEL_TEST_PRESSURE_FRAME_RETURNED");
+                }
             }
             return true;
         }
