@@ -112,6 +112,8 @@ pub fn register(space: &AddrSpace, va: u64, is_2m: bool) {
         va & !0xfff
     };
     let mut st = RECLAIM.lock();
+    // Under memory pressure, failure to track a page leaves it resident.
+    if st.queue.try_reserve(1).is_err() { return; }
     st.queue.push_back(CachedPage {
         space: space.downgrade(),
         pml4: space.pml4_phys(),
