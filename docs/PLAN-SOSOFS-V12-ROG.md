@@ -855,6 +855,35 @@ WM, OTA/rescate y la instalación directa. Sin cambios en la fase B,
 las capacidades de producción, el formato por defecto ni la
 configuración global de CI.
 
+### Avance #246 — admisión OTA y rescate antes de init
+
+La raíz v12 candidata todavía no ejecuta la recuperación OTA ni
+publica confirmaciones. Se endurece la admisión de sólo lectura:
+sólo se admiten decisiones cerradas (Idle, Confirmado, Revertido),
+sin agotamiento de secuencia y con reconciliación normal del diario.
+Si hay suelo persistente, se lee la versión real de /etc/soso-release
+mediante la vista nativa autorizada y se exige que sea inequívoca,
+cumpla el suelo y coincida con la versión efectiva del registro.
+No basta con comparar dos valores declarados por la propia ESP.
+
+Tests unitarios de las decisiones, suelo y versiones incorrectas.
+En test-install-v12 se fabrican cuatro registros sintéticos sobre
+la copia GPT desechable: armado, rescate, suelo futuro y registro
+ilegible. Se exige el motivo de rechazo y el bloqueo de init, sin
+shell, modelos, fallback legacy ni cambios de los superbloques o
+del registro. Tras las pruebas se restaura el registro original y
+se comparan los bytes fuera de la raíz.
+
+No se ha compilado ni ejecutado ninguna de estas pruebas. La ausencia
+de suelo sigue permitida en las imágenes experimentales; falta
+acreditar la release frontera, comprobar la identidad/version del
+kernel y distinguir de forma estricta un hueco ESP inaccesible de
+uno vacío (incluida la reposición temprana legacy). Queda pendiente
+conectar y validar el escritor transaccional v12, la publicación
+durable ESP y el ciclo completo aplicar/confirmar/revertir/rescatar
+con cortes. No se conceden capacidades nuevas ni se habilita OTA
+de producción.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
