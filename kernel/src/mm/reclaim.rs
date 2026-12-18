@@ -12,6 +12,9 @@
 use alloc::collections::VecDeque;
 use crate::task::addrspace::{AddrSpace, WeakAddrSpace};
 use spin::Mutex;
+use x86_64::structures::paging::FrameDeallocator;
+#[cfg(feature = "v12-test-model-pressure")]
+use x86_64::structures::paging::{FrameAllocator, PhysFrame};
 
 /// Reserva mínima de frames libres (4 MiB).
 const WATERMARK_FRAMES: usize = 1024;
