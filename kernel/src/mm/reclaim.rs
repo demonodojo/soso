@@ -383,6 +383,52 @@ pub(crate) fn test_model_pin_exclusion(space: &AddrSpace, va: u64) -> bool {
     rejected && unchanged && mutation_rejected && released
 }
 
+/// Real allocator pressure in a disposable guest. Hold unexposed physical
+/// frames temporarily; leave a safety reserve for interrupts and I/O.
+/// Exercise ordinary pressure-driven victim selection, not the forced
+/// single-page helper. All held frames are returned even on test failure.
+#[cfg(feature = "v12-test-model-pressure")]
+pub(crate) fn test_model_physical_pressure(space: &AddrSpace, victim: u64, keep: u64) -> bool {
+    const REMAIN: usize = WATERMARK_FRAMES - 32;
+    const MAX_HELD: usize = 512 * 1024; // at most 2 GiB
+    if victim == keep || space.reclaim_identity(victim, false).is_none() {
+        return false;
+    }
+    let Some(_pin) = DmaPinGuard::new(space, keep, 4096) else { return false; };
+    let Some(allocator) = crate::mm::FRAME_ALLOC.get() else { return false; };
+    let before = allocator.lock().free_frames();
+    let count = before.saturating_sub(REMAIN);
+    if count == 0 || count > MAX_HELD { return false; }
+    let mut held: alloc::vec::Vec<PhysFrame> = alloc::vec::Vec::new();
+    if held.try_reserve_exact(count).is_err() { return false; }
+    {
+        let mut alloc = allocator.lock();
+        if !alloc.reserve_pressure_return_slots(count) { return false; }
+        for _ in 0..count {
+            // Other CPUs may have allocated since the initial snapshot.
+            if alloc.free_frames() <= REMAIN { break; }
+            let Some(frame) = alloc.allocate_frame() else { break; };
+            held.push(frame);
+        }
+    }
+    let low = allocator.lock().free_frames();
+    let result = !held.is_empty() && low < WATERMARK_FRAMES
+        && ensure_free_frames(1)
+        && !space.is_mapped(victim)
+        && space.is_mapped(keep);
+    {
+        let mut alloc = allocator.lock();
+        for frame in held.drain(..) {
+            // No held frame was ever published in a PTE or to a device.
+            unsafe { alloc.deallocate_frame(frame); }
+        }
+    }
+    if result {
+        crate::println!("V12_MODEL_TEST_PHYSICAL_PRESSURE_OK held={} low={}", count, low);
+    }
+    result
+}
+
 /// Evicta un lote explícito. Lo usa `drivers::dma::alloc_pages` cuando se queda
 /// sin memoria contigua, que es el caso para el que se escribió.
 pub fn evict_batch(max_pages: usize) {
