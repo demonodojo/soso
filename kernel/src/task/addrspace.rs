@@ -520,20 +520,22 @@ impl AddrSpace {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         let flags = prot.leaf_flags();
-        let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             let replaced = mapper.unmap(page);
             if let Ok((old, flush)) = replaced {
                 flush.flush();
                 if old != frame {
-                    fa.deallocate_frame(old);
+                    crate::mm::reclaim::retire_frame(old, false);
                 }
-                // Reemplazar no suma: la página ya estaba contada.
+                self.paginas_suma(1, true);
+                let mut fa = mm::FRAME_ALLOC.get()?.lock();
                 mapper
                     .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
                     .ok()?;
+                self.paginas_suma(1, false);
                 return Some(());
             }
+            let mut fa = mm::FRAME_ALLOC.get()?.lock();
             mapper
                 .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
                 .ok()?;
