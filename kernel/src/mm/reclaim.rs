@@ -315,22 +315,14 @@ pub fn ensure_free_frames(need: usize) -> bool {
 /// Evicta un lote explícito. Lo usa `drivers::dma::alloc_pages` cuando se queda
 /// sin memoria contigua, que es el caso para el que se escribió.
 pub fn evict_batch(max_pages: usize) {
-    let mut victims = alloc::vec::Vec::new();
-    {
+    for _ in 0..max_pages {
         let mut st = RECLAIM.lock();
-        for _ in 0..max_pages {
-            match primera_no_pinchada(&mut st) {
-                Some(e) => victims.push(e),
-                None => break,
-            }
+        let Some(e) = primera_no_pinchada(&mut st) else { break; };
+        let held = e.space.upgrade();
+        if let Some(sp) = held.as_ref() {
+            sp.evict_page(e.va, e.is_2m);
         }
-        let mut held=alloc::vec::Vec::new();
-        for e in victims {
-            if let Some(sp)=e.space.upgrade(){
-                sp.evict_page(e.va,e.is_2m);
-                held.push(sp);
-            }
-        }
+        // Drop the strong reference only outside the queue lock.
         drop(st);
         drop(held);
     }
