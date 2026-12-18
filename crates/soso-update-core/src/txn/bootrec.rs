@@ -209,6 +209,45 @@ impl BootPublication {
     }
 }
 
+/// Offline image conversion only. No disk I/O, no authorisation to replace
+/// the live FAT file. Preserve every valid historical record byte for byte
+/// (including its original logical format and floor), at the same index.
+/// The caller must certify the installed release, shim and quiescent journal
+/// independently, and must publish only on a disposable/offline copy.
+pub fn expand_legacy_offline(before: &[u8], installed_release: &str)
+    -> Result<Vec<u8>, BootRecError>
+{
+    let selected = match BootRecord::pick(before) {
+        Ok(r) => Some(r),
+        Err(BootRecError::Registro(RecordError::Vacia)) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(r) = &selected {
+        if installed_release.is_empty() || installed_release != r.version_efectiva()
+            || !r.permite_arranque_sin_recuperacion(Some(installed_release))
+        {
+            return Err(RecordError::CampoInvalido("migracion pendiente").into());
+        }
+    }
+    let mut expanded = alloc::vec![0u8; NATIVE_BOOTREC_SIZE];
+    for (index, raw) in before.chunks_exact(SLOT_SIZE).enumerate() {
+        // Preserve valid records without serializing them again (format 1
+        // would otherwise be silently upgraded). Torn slots are discarded.
+        if let Ok(r) = BootRecord::parse(raw) {
+            if r.ranura() != index {
+                return Err(RecordError::CampoInvalido("ranura anterior").into());
+            }
+            let at = index * NATIVE_SLOT_SIZE;
+            expanded[at..at + SLOT_SIZE].copy_from_slice(raw);
+        }
+    }
+    match (selected, BootRecord::pick_layout(BootLayout::Native, &expanded)) {
+        (Some(old), Ok(new)) if old == new => Ok(expanded),
+        (None, Err(BootRecError::Registro(RecordError::Vacia))) => Ok(expanded),
+        _ => Err(RecordError::CampoInvalido("migracion relectura").into()),
+    }
+}
+
 impl BootRecord {
     pub fn nuevo(decision: Decision, id: TxnId, nueva: &str, anterior: &str, seq: u64) -> Self {
         Self {
@@ -552,5 +591,69 @@ mod publication_tests {
         next.version_minima = None;
         assert!(BootPublication::prepare(&before, next.ranura() * SLOT_SIZE,
             &next.format().unwrap()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod native_layout_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn fixture() -> BootRecord {
+        let id = TxnId::from_manifest(b"native layout");
+        let mut r = BootRecord::nuevo(Decision::Confirmado, id, "0.9.1", "0.9.0", 5).con_punto(id);
+        r.elevar_suelo("0.9.0").unwrap();
+        r
+    }
+
+    fn image(r: &BootRecord, layout: BootLayout) -> Vec<u8> {
+        let mut out = vec![0; layout.size()];
+        let at = r.ranura() * layout.slot_size();
+        out[at..at+layout.slot_size()].copy_from_slice(&r.format_layout(layout).unwrap());
+        out
+    }
+
+    #[test]
+    fn native_layout_preserves_legacy_contract_and_isolates_slots() {
+        let r = fixture();
+        let old = image(&r, BootLayout::Legacy);
+        let mut native = expand_legacy_offline(&old, "0.9.1").unwrap();
+        assert_eq!(native.len(), 16 * 1024);
+        assert!(BootLayout::Native.independent_slots(4096, 4096));
+        assert!(!BootLayout::Native.independent_slots(512, 4096));
+        assert!(!BootLayout::Legacy.independent_slots(4096, 4096));
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native, &native).unwrap(), r);
+        assert!(BootRecord::pick(&native).is_err());
+        assert_eq!(BootRecord::pick(&old).unwrap(), r);
+        let mut next = r.clone();
+        next.seq += 1;
+        let p = BootPublication::prepare(&native, next.ranura()*NATIVE_SLOT_SIZE,
+            &next.format_layout(BootLayout::Native).unwrap()).unwrap();
+        let at = p.offset();
+        let previous = native.clone();
+        native[at..at+NATIVE_SLOT_SIZE].copy_from_slice(p.slot());
+        assert_eq!(p.verify(&native), Ok(()));
+        // A torn new physical sector cannot invalidate the previous one.
+        native[at..at+NATIVE_SLOT_SIZE].fill(0xa5);
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native, &native).unwrap(), r);
+        assert_eq!(&native[..at], &previous[..at]);
+        assert_eq!(&native[at+NATIVE_SLOT_SIZE..], &previous[at+NATIVE_SLOT_SIZE..]);
+        assert!(p.verify(&native).is_err());
+    }
+
+    #[test]
+    fn migration_rejects_pending_mismatched_and_misplaced_records() {
+        let mut r = fixture();
+        let old = image(&r, BootLayout::Legacy);
+        assert!(expand_legacy_offline(&old, "0.9.0").is_err());
+        r.decision = Decision::Armado;
+        assert!(expand_legacy_offline(&image(&r, BootLayout::Legacy), "0.9.0").is_err());
+        let mut wrong = vec![0; BOOTREC_SIZE];
+        wrong[..SLOT_SIZE].copy_from_slice(&fixture().format().unwrap());
+        assert!(expand_legacy_offline(&wrong, "0.9.1").is_err());
+        assert!(expand_legacy_offline(&vec![0xa5; BOOTREC_SIZE], "0.9.1").is_err());
+        let empty = expand_legacy_offline(&vec![0; BOOTREC_SIZE], "0.9.1").unwrap();
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native, &empty),
+            Err(BootRecError::Registro(RecordError::Vacia)));
     }
 }
