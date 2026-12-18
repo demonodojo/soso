@@ -46,6 +46,7 @@ __attribute__((used,noreturn)) void model_main(const U *stack) {
     if (va<=0) finish(4);
     if (map(va,4096,1,0x12,fd,0)>=0
         || map(va,4096,1,0x100002,fd,0)>=0
+        || map(va,4096,3,0x32,-1,0)>=0
         || sc(10,va,4096,3,0,0,0)>=0
         || sc(10,va,4096,5,0,0,0)>=0
         || sc(25,va,8192,12288,0,0,0)>=0) finish(5);
@@ -53,7 +54,13 @@ __attribute__((used,noreturn)) void model_main(const U *stack) {
      * Linux exposes the whole rounded page, even with a short length. */
     I hinted=map(va,1,1,2,fd,0);
     if (hinted<=0 || hinted==va || !same((unsigned char*)hinted,first,32)) finish(6);
-    if (sc(0,fd,va,1,0,0,0)!=-14) finish(7);
+    /* Both lazy and resident copyout must reject immutable user pages.
+     * Failed read must not advance the open-file-description offset. */
+    if (sc(5,fd,va,0,0,0,0)!=-14 || sc(0,fd,va,1,0,0,0)!=-14
+        || !same((unsigned char*)va,second,32)
+        || sc(5,fd,va,0,0,0,0)!=-14 || sc(0,fd,va,1,0,0,0)!=-14
+        || sc(8,fd,0,1,0,0,0)!=0
+        || !same((unsigned char*)va,second,32)) finish(7);
     if (sc(3,fd,0,0,0,0,0)!=0) finish(8);
     /* Independent of the descriptor, including a split before first fault. */
     if (sc(11,va,4096,0,0,0,0)!=0
