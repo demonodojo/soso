@@ -16,7 +16,7 @@
 //! La NVRAM es una copia propia de `OVMF_VARS` (`target/test-install/`), así
 //! que no se pisa con la de `cargo xtask run`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
