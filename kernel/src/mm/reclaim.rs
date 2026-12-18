@@ -37,6 +37,8 @@ struct CachedPage {
     is_2m: bool,
     /// Segunda oportunidad (clock).
     referenced: bool,
+    #[cfg(feature = "v12-test-model-reclaim")]
+    model: bool,
 }
 
 struct ReclaimState {
@@ -139,6 +141,15 @@ pub fn reclaimable_frames() -> usize {
 /// obsoletas se dan de baja en `forget_range` (munmap) y `forget_space` (muerte
 /// del proceso). Sin esas dos bajas el escaneo sólo tapaba la fuga.
 pub fn register(space: &AddrSpace, va: u64, is_2m: bool) {
+    register_impl(space, va, is_2m, false);
+}
+
+#[cfg(feature = "v12-test-model-reclaim")]
+pub(crate) fn register_model(space: &AddrSpace, va: u64) {
+    register_impl(space, va, false, true);
+}
+
+fn register_impl(space: &AddrSpace, va: u64, is_2m: bool, _model: bool) {
     let va = if is_2m {
         va & !(2 * 1024 * 1024 - 1)
     } else {
@@ -155,6 +166,8 @@ pub fn register(space: &AddrSpace, va: u64, is_2m: bool) {
         phys,
         is_2m,
         referenced: true,
+        #[cfg(feature = "v12-test-model-reclaim")]
+        model: _model,
     });
 }
 
@@ -360,11 +373,28 @@ pub fn ensure_free_frames(need: usize) -> bool {
                 else { return free >= need; };
             // No temporary Vec allocations while reclaiming memory.
             let held = e.space.upgrade();
+            #[cfg(feature = "v12-test-model-reclaim")]
+            let mut model_detached = false;
             if let Some(sp) = held.as_ref() {
                 sp.evict_page_if_identity(e.va, e.is_2m, e.phys);
+                #[cfg(feature = "v12-test-model-reclaim")]
+                {
+                    // New model registration also takes RECLAIM. A missing
+                    // leaf here is observed before it can be re-registered.
+                    model_detached = e.model && !sp.is_mapped(e.va);
+                }
             }
             drop(st);
             drop(held);
+            #[cfg(feature = "v12-test-model-reclaim")]
+            if model_detached {
+                use core::sync::atomic::{AtomicU64, Ordering};
+                static MODEL_PRESSURE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+                let n = MODEL_PRESSURE_EVICTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n % 4096 == 0 {
+                    crate::println!("V12_MODEL_STREAM_PRESSURE_EVICTIONS={n}");
+                }
+            }
         }
         drain_retired();
     }
