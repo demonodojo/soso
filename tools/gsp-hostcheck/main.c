@@ -146,6 +146,9 @@ static uint32_t fake_pramin_win;
 static uint32_t fake_mmu_inval_pdb;
 static uint32_t fake_mmu_inval_upper;
 static uint32_t fake_mmu_inval;
+/* Fail the Nth subsequent invalidation, with a PRI error or stuck trigger. */
+static unsigned fake_mmu_fail_after;
+static uint32_t fake_mmu_failure;
 
 static void fake_fsp_reset(void)
 {
@@ -160,6 +163,8 @@ static void fake_fsp_reset(void)
     fake_recover_ret = -1;
     fake_pramin_win = 0;
     fake_mmu_inval_pdb = fake_mmu_inval_upper = fake_mmu_inval = 0;
+    fake_mmu_fail_after = 0;
+    fake_mmu_failure = 0;
 }
 
 /* Escribir QUEUE_HEAD es el timbre: el FSP lee el mensaje y contesta. */
@@ -400,7 +405,10 @@ static void gsp_mmio_wr32(uint32_t off, uint32_t val)
         fake_mmu_inval_upper = val;
         break;
     case FAKE_MMU_INVAL:
-        fake_mmu_inval = val & ~0x80000000u;
+        if (fake_mmu_fail_after && --fake_mmu_fail_after == 0)
+            fake_mmu_inval = fake_mmu_failure;
+        else
+            fake_mmu_inval = val & ~0x80000000u;
         break;
     default:
         if (off >= FAKE_PRAMIN_BASE &&
@@ -5673,6 +5681,35 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         /* Reset only this simulated fixture; never do this on live hardware. */
         buf.dma_window_state = 0;
         printf("OK: DMA rechaza ventana ocupada y bloqueada en ambos sentidos\n");
+
+        /* Exercise real failure paths: first invalidate (before CE), or
+         * second invalidate (after CE completion), with PRI error or timeout. */
+        for (unsigned fail_at = 1; fail_at <= 2; fail_at++) {
+            for (unsigned mode = 0; mode < 2; mode++) {
+                unsigned before_seq = ce.seq;
+                fake_mmu_fail_after = fail_at;
+                fake_mmu_failure = mode ? 0x80000001u : 0xbadf0000u;
+                if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -2 ||
+                    buf.dma_window_state != 2 || fake_mmu_fail_after != 0 ||
+                    ce.seq - before_seq != fail_at - 1) {
+                    printf("FALLO: DMA no cerca fallo MMU (%u/%u)\n", fail_at, mode);
+                    return -1;
+                }
+                before_seq = ce.seq;
+                if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                    gsp_buf_download_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                    ce.seq != before_seq || buf.dma_window_state != 2) {
+                    printf("FALLO: DMA reutiliza ventana tras fallo MMU\n");
+                    return -1;
+                }
+                /* Mock-only recovery: no physical device or outstanding DMA. */
+                fake_mmu_failure = 0;
+                if (gsp_vmm_unmap(&v, G6_SRC_VA, 3u * 4096u) != 0)
+                    return -1;
+                buf.dma_window_state = 0;
+            }
+        }
+        printf("OK: DMA cerca errores PRI y timeout antes/después de copia\n");
 
         /* Ventana G6 ampliada (>8 GiB): reservar y traducir más allá del límite
          * anterior (8 GiB). */
