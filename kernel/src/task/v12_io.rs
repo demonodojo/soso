@@ -891,6 +891,7 @@ pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Creden
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
         let path = resolve_request(&mut fs, credentials, path,scope)?;
+        if model_route(&path,scope) {return Err(-abi::EACCES);}
         let identity=credentials.filesystem_identity();
         if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
             return fs.mounted_load_executable(namespace,identity,&path).map_err(errno);
