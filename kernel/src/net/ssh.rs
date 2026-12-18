@@ -61,6 +61,7 @@ const MLDSA65_PUBKEY_BYTES: usize = 1952;
 // network polling (which may execute in another process context).
 static V12_BOOT_ALLOWED: AtomicBool = AtomicBool::new(false);
 static V12_MLDSA_SEED: Mutex<Option<[u8;32]>> = Mutex::new(None);
+static V12_MOTD: Once<Option<alloc::vec::Vec<u8>>> = Once::new();
 
 pub(crate) fn set_v12_boot_allowed(allowed:bool) {
     V12_BOOT_ALLOWED.store(allowed,Ordering::Release);
@@ -223,6 +224,14 @@ pub fn init() {
     AUTHORIZED_MLDSA.call_once(|| auth_mldsa);
     if task::v12_io::root_candidate() {
         *V12_MLDSA_SEED.lock()=boot_key("/etc/ssh_host_mldsa",32).and_then(|v|v.as_slice().try_into().ok());
+        // Optional banner, bounded and read in the boot context, never
+        // through the legacy router or the task interrupted by polling.
+        #[cfg(feature="drv-virtio-blk")]
+        V12_MOTD.call_once(|| {
+            if !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return None; }
+            let bytes=task::v12_io::boot_read_prefix("/etc/motd",4097).ok()?;
+            (bytes.len()<=4096).then_some(bytes)
+        });
     }
 }
 
@@ -303,6 +312,7 @@ pub struct SshSession {
     runner: Runner<'static, Server>,
     chan: Option<ChanHandle>,
     shell_pid: Option<u64>,
+    authenticated: bool,
     /// La shell llegó a lanzarse (para cerrar el socket cuando muera).
     tuvo_shell: bool,
     /// El cliente pidió pty: la sesión es un terminal, no un tubo.
@@ -331,6 +341,7 @@ impl SshSession {
             runner: Runner::new_server_owned(),
             chan: None,
             shell_pid: None,
+            authenticated: false,
             tuvo_shell: false,
             pty: false,
             es_exec: false,
@@ -520,7 +531,7 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                         a.reject()?;
                     }
                 }
-                Event::Serv(ServEvent::Authenticated) => {}
+                Event::Serv(ServEvent::Authenticated) => { sess.authenticated = true; }
                 Event::Serv(ServEvent::OpenSession(o)) => {
                     sess.chan = Some(o.accept()?);
                 }
@@ -533,7 +544,8 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                     e.succeed()?;
                 }
                 Event::Serv(ServEvent::SessionShell(r)) => {
-                    if sess.tuvo_shell {
+                    if sess.tuvo_shell || (task::v12_io::root_candidate()
+                        && (!sess.authenticated || !V12_BOOT_ALLOWED.load(Ordering::Acquire))) {
                         r.fail()?;
                     } else {
                         r.succeed()?;
@@ -543,7 +555,8 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                 Event::Serv(ServEvent::SessionExec(r)) => {
                     // Una orden por canal, como en OpenSSH.
                     match r.command() {
-                        Ok(c) if !sess.tuvo_shell => {
+                        Ok(c) if !sess.tuvo_shell && (!task::v12_io::root_candidate()
+                            || (sess.authenticated && V12_BOOT_ALLOWED.load(Ordering::Acquire))) => {
                             orden = Some(String::from(c));
                             r.succeed()?;
                         }
@@ -553,7 +566,8 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                 Event::Serv(ServEvent::SessionSubsystem(r)) => {
                     // `sftp` (y `scp`, que va por SFTP desde OpenSSH 9): un servidor en userspace atado al canal, como un exec.
                     match r.command() {
-                        Ok("sftp") if !sess.tuvo_shell => {
+                        Ok("sftp") if !sess.tuvo_shell && (!task::v12_io::root_candidate()
+                            || (sess.authenticated && V12_BOOT_ALLOWED.load(Ordering::Acquire))) => {
                             orden = Some(String::from("/bin/sftp-server"));
                             r.succeed()?;
                         }
@@ -719,7 +733,11 @@ fn lanzar_shell(sess: &mut SshSession) {
     }
     let slot = sess.slot as usize;
     let console = Console::Ssh(sess.slot);
-    if let Some(motd) = leer_fichero("/etc/motd") {
+    if task::v12_io::root_candidate() {
+        if let Some(motd) = V12_MOTD.get().and_then(|m| m.as_ref()) {
+            tx_push(slot, motd);
+        }
+    } else if let Some(motd) = leer_fichero("/etc/motd") {
         tx_push(slot, &motd);
     }
     match task::spawn_console("/bin/sosh", "", 0, console) {
