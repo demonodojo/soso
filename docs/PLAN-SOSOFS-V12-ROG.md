@@ -332,6 +332,29 @@ Pendientes compilación, ejecución, prueba Linux y pruebas SMP.
 Siguiente bloque: reclamación segura y pruebas con fixture grande
 dedicado, después aceptación de aplicaciones y escritorio.
 
+### Avance #239 — límites de fault y preparación de reclaim
+
+La cuarentena de frames y los tickets de invalidación TLB ya están en
+la rama; las copias de usuario validan y acceden bajo el mismo candado
+de tablas. El fault de modelos comprueba ahora el intervalo exacto
+dentro de la región, alineación, offset sin desbordamiento, permisos
+RO/NX y ausencia de memoria compartida. Conserva el límite original
+de bytes solicitados al partir una región; el resto de la última
+página queda a cero. Antes de asignar el frame consulta el reclaim
+existente para recuperar memoria de otros mappings evictables.
+
+Regresiones añadidas: intervalos inválidos y desbordamiento, offset
+no nulo, unmap de la primera página antes del fault de la segunda,
+lectura correcta y cola a cero tras cierre de FD. La prueba nativa
+forma parte de test-install-v12. No se han ejecutado ni compilado.
+
+Los frames de modelos v12 siguen fuera de la cola de reclaim y se
+mantiene EBUSY en munmap de modelos compartidos por hilos. Antes de
+relajar estas restricciones se debe validar la cuarentena bajo SMP,
+los caminos de acceso directo a buffers de usuario y DMA, el
+agotamiento bajo presión y la recarga tras expulsión. No se certifica
+inferencia out-of-core ni se cambia el formato predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
