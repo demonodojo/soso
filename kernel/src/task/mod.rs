@@ -1729,9 +1729,9 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             let Some((off, n)) = mmap::model_page_range(&region, va) else {
                 return false;
             };
-            // Recover frames from the existing reclaimable cache before
-            // allocating payload. Protected v12 pages remain non-evictable
-            // until the user-buffer and SMP paths have been validated.
+            // Recover frames from the reclaimable cache before allocating
+            // payload. Under the explicit test feature this may include
+            // previously faulted immutable model pages.
             if !crate::mm::reclaim::ensure_free_frames(1) {
                 return false;
             }
@@ -1744,9 +1744,13 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                 unsafe{crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);}
                 return false;
             }
-            // Until the global reclaim queue has an SMP-safe invalidation
-            // protocol, do not register these pages as evictable. They are
-            // released by munmap/exec/exit, never recycled under stale TLBs.
+            // Register only after the CRC-checked data has been installed
+            // as an immutable user leaf. The reclaim queue verifies the
+            // physical identity, excludes pinned DMA windows and retires
+            // detached frames through the TLB acknowledgement protocol.
+            // A failed registration leaves this page resident.
+            #[cfg(feature = "v12-test-model-reclaim")]
+            crate::mm::reclaim::register(&space, va, false);
             return true;
         }
         if region.v12_snapshot {
