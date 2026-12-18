@@ -284,12 +284,12 @@ fn rescatar(
             // `rescatar` y el arranque siguiente repite el rescate entero, que
             // es idempotente. Al revés quedaría una pareja incoherente.
             if let EstadoJournal::Diario(mut j) = diario {
-                if soso_update_core::txn::rescate::cerrar_diario(&mut j) {
-                    if escribir_diario(dir_op, &j).is_err() {
-                        crate::println!("txn: no pude cerrar el diario tras el rescate");
-                        crate::otalog!("arranque: diario abierto tras rescatar");
-                        return false;
-                    }
+                if soso_update_core::txn::rescate::cerrar_diario_durable(
+                    &mut j, |next| escribir_diario(dir_op, next),
+                ).is_err() {
+                    crate::println!("txn: no pude cerrar el diario tras el rescate");
+                    crate::otalog!("arranque: diario abierto tras rescatar");
+                    return false;
                 }
             }
             // A prueba: falta que este arranque llegue a init. Si no llega, el
