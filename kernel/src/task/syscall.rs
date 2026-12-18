@@ -881,10 +881,23 @@ pub(crate) fn user_slice(ptr: u64, len: u64) -> Result<alloc::boxed::Box<[u8]>, 
     if len == 0 {
         return Ok(alloc::boxed::Box::default());
     }
+    if ptr == 0 || len > MAX_SYSCALL_BUF || ptr.checked_add(len).is_none_or(|end| end > USER_MAX) {
+        return Err(-abi::EFAULT);
+    }
+    // In the experimental reclaim kernel, pin the complete input window
+    // before prefaulting so earlier pages cannot be evicted while bringing
+    // later ones in. The guard owns no locks during the fault or copy.
+    #[cfg(feature = "v12-test-model-reclaim")]
+    let space = super::current_space().ok_or(-abi::EFAULT)?;
+    #[cfg(feature = "v12-test-model-reclaim")]
+    let _pin = crate::mm::reclaim::DmaPinGuard::new(&space, ptr, len)
+        .ok_or(-abi::ENOMEM)?;
     if !user_range_ok(ptr, len, false) {
         return Err(-abi::EFAULT);
     }
-    let mut v = alloc::vec![0u8; len as usize];
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(len as usize).map_err(|_| -abi::ENOMEM)?;
+    v.resize(len as usize, 0u8);
     super::uaccess::copy_from_user(ptr, &mut v)?;
     Ok(v.into_boxed_slice())
 }
