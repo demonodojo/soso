@@ -2301,7 +2301,52 @@ fn v12_candidate_models() -> u8 {
     if map<0{return 1;}
     if sys::close(fd)<0 || sys::close(dup as u64)<0{return 1;}
     let mapped=unsafe{core::slice::from_raw_parts(map as *const u8,32)};
-    if mapped!=bytes || sys::munmap(map as u64,32)<0 || sys::chdir("/")<0{return 1;}
+    if mapped!=bytes || unsafe{core::ptr::read_volatile((map as *const u8).add(32))}!=0
+        || sys::mprotect(map as u64,4096,abi::PROT_READ|abi::PROT_WRITE)>=0
+        || sys::mprotect(map as u64,4096,abi::PROT_READ|abi::PROT_EXEC)>=0
+        || sys::mremap(map as u64,4096,8192,0)>=0
+        || sys::munmap(map as u64,32)<0 || sys::chdir("/")<0{return 1;}
+    // Find a real shard rather than assuming a model name. Exercise
+    // nonsequential faults, a hole in the middle and FD-independent lifetime.
+    let shards=alloc::format!("{model}/shards");
+    let dir=sys::open(&shards,abi::O_RDONLY);
+    if dir<0{return 1;}
+    let mut largest=None;
+    loop {
+        let n=sys::getdents(dir as u64,&mut entry);
+        if n==0{break;}
+        if n!=abi::DIRENT_SIZE as i64{return 1;}
+        if entry[0].file_type!=abi::FT_FILE{continue;}
+        let Ok(name)=core::str::from_utf8(entry[0].name_bytes())else{return 1;};
+        let path=alloc::format!("{shards}/{name}");
+        let mut st=abi::Stat::default();
+        if sys::stat(&path,&mut st)<0{return 1;}
+        if st.size>=3*4096 && largest.as_ref().is_none_or(|(_,size):&(alloc::string::String,u64)|st.size>*size) {
+            largest=Some((path,st.size));
+        }
+    }
+    if sys::close(dir as u64)<0{return 1;}
+    let Some((path,size))=largest else{return 1;};
+    let len=(size.min(64*1024*1024)/4096)*4096;
+    let fd=sys::open(&path,abi::O_RDONLY);
+    if fd<0{return 1;}
+    let fd=fd as u64;
+    let mut first=[0u8;32];
+    let mut last=[0u8;32];
+    if sys::read(fd,&mut first)!=32
+        || sys::seek(fd,(len-4096) as i64,0)!=(len-4096) as i64
+        || sys::read(fd,&mut last)!=32{return 1;}
+    let base=sys::mmap(0,len,fd,0);
+    if base<0 || sys::close(fd)<0{return 1;}
+    let base=base as u64;
+    // Touch the last page first: the integrity check must not depend on
+    // a previous fault in the first page of the extent.
+    if unsafe{core::slice::from_raw_parts((base+len-4096) as *const u8,32)}!=last
+        || unsafe{core::slice::from_raw_parts(base as *const u8,32)}!=first{return 1;}
+    if sys::munmap(base+4096,4096)<0
+        || unsafe{core::slice::from_raw_parts((base+len-4096) as *const u8,32)}!=last
+        || sys::munmap(base,4096)<0 || sys::munmap(base+8192,len-8192)<0{return 1;}
+    println!("V12_CANDIDATE_MODELS_LAZY_OK bytes={len}");
     println!("V12_CANDIDATE_MODELS_IO_OK");
     0
 }
