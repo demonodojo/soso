@@ -162,6 +162,13 @@ pub fn wall_secs() -> u64 {
     }
 }
 
+/// Realtime clock shares the same subsecond tick source as monotonic.
+/// The boot epoch is fixed (there is no clock_settime ABI).
+pub fn realtime_ns() -> u64 {
+    EPOCH_AT_BOOT.load(Ordering::Relaxed).saturating_mul(1_000_000_000)
+        .saturating_add(monotonic_ns())
+}
+
 /// Nanosegundos monótonos desde el arranque.
 pub fn monotonic_ns() -> u64 {
     crate::arch::tsc::now_ns()
