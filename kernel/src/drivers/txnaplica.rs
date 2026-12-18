@@ -130,12 +130,13 @@ fn recuperar_v12_readonly() -> bool {
     #[cfg(feature = "v12-installed-root")]
     let esp = if crate::task::v12_io::root_candidate()
         && crate::drivers::live_disk::protected_root()
+        && crate::drivers::live_disk::esp_available()
     {
         match crate::drivers::live_disk::NativeOtaDecision::certify() {
             Ok(slot) => match slot.read() {
                 Ok(bytes) => {
                     crate::println!("V12_OTA_ESP_CERTIFIED");
-                    interpretar_bootrec(&bytes)
+                    interpretar_bootrec_layout(slot.layout(), &bytes)
                 }
                 Err(_) => EstadoEsp::Roto,
             },
@@ -501,7 +502,8 @@ fn leer_bootrec() -> EstadoEsp {
         // record. Missing, fragmented, wrong-sized and unreadable FAT
         // slots are not evidence of an empty transaction.
         if crate::task::v12_io::root_candidate()
-            && crate::drivers::live_disk::protected_root() {
+            && crate::drivers::live_disk::protected_root()
+            && crate::drivers::live_disk::esp_available() {
             return EstadoEsp::Roto;
         }
         // Preserve the legacy and ESP-less standalone test behavior.
@@ -517,7 +519,11 @@ fn leer_bootrec() -> EstadoEsp {
 }
 
 fn interpretar_bootrec(buf: &[u8]) -> EstadoEsp {
-    match BootRecord::pick(buf) {
+    interpretar_bootrec_layout(soso_update_core::txn::bootrec::BootLayout::Legacy, buf)
+}
+
+fn interpretar_bootrec_layout(layout: soso_update_core::txn::bootrec::BootLayout, buf: &[u8]) -> EstadoEsp {
+    match BootRecord::pick_layout(layout, buf) {
         Ok(r) => EstadoEsp::Registro(r),
         Err(BootRecError::Registro(RecordError::Vacia)) => EstadoEsp::Ausente,
         Err(_) => EstadoEsp::Roto,
