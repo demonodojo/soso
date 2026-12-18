@@ -1375,6 +1375,43 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     Ok(())
     };
     compare_neighbours()?;
+    // The offline mount above is not a boot test. Start the same installed
+    // image with a fresh guest and require the native executable to read
+    // the committed bytes through VFS, not just through the host library.
+    let reboot_log = dir.join("boot-v12-installed-reboot.log");
+    let guest = launch(&reboot_log, "OVMF_VARS-v12-installed-reboot.fd")?;
+    esperar_en_fichero(&reboot_log, "V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme", Duration::from_secs(240))?;
+    esperar_en_fichero(&reboot_log, "V12_CANDIDATE_SHELL_READY", Duration::from_secs(240))?;
+    if desktop {
+        esperar_en_fichero(&reboot_log, "V12_DESKTOP_TEST_EXIT code=0", Duration::from_secs(180))?;
+        esperar_en_fichero(&reboot_log, "V12_DESKTOP_TEST_FB_RELEASED", Duration::from_secs(60))?;
+        if desktop_apps {
+            esperar_en_fichero(&reboot_log, "V12_DESKTOP_TEST_CLEANUP_OK", Duration::from_secs(60))?;
+        }
+    }
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+        "/bin/cat /v12-installed-probe", b"", Duration::from_secs(60))?;
+    if code != 0 || out != b"installed-v12-persisted\n" {
+        return Err(format!("candidate reboot persistence: status {code}, output {:?}",
+            String::from_utf8_lossy(&out)));
+    }
+    probe("v12-candidate-credentials", &["V12_CANDIDATE_CREDENTIALS_OK"], 60)?;
+    drop(guest);
+    let log = std::fs::read_to_string(&reboot_log).map_err(|e| e.to_string())?;
+    if log.contains("fs: sosofs live (generación") {
+        return Err("unexpected legacy root fallback after reboot".into());
+    }
+    let mut editor = sosofs::migration::OfflineV12::open(CandidateRoot {
+        file: std::fs::File::open(&candidate).map_err(|e|e.to_string())?,
+        offset, blocks: length / BLOCK_SIZE as u64, writable: false,
+    }, sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    let report = editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("candidate reboot integrity: {e:?}"))?;
+    if report.unreferenced_blocks != 0 {
+        return Err("candidate reboot leaked allocations".into());
+    }
+    drop(editor);
+    compare_neighbours()?;
     if let Some((name,expected)) = desktop_libs.iter().next() {
         let path=format!("/lib/{name}");
         // Modify only a dependency, not the pinned main executable. Keep
