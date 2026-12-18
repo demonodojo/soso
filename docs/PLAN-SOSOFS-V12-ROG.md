@@ -300,6 +300,38 @@ Compilación y ejecución pendientes. Próximo bloque: mappings grandes
 acotados y perezosos con validación de integridad, sin abrir el VFS
 legacy; después aceptación de aplicaciones reales y WM.
 
+### Avance #239 — mmap perezoso de modelos
+
+Los descriptores de modelos autorizados reservan ahora una región
+privada RO/NX de tamaño acotado por el fichero, la ventana virtual y
+la cuota existente, sin el límite de snapshot de 16 MiB. No leen ni
+reservan frames de payload al crear el mapa. El fault dedicado toma
+la identidad inmutable del modelo, valida la región y el namespace,
+comprueba CRC a través de Sosomfs y publica la página de 4 KiB sólo
+si la lectura tuvo éxito. No utiliza los caminos huge/racimo legacy.
+La última página se rellena con ceros fuera de la longitud solicitada.
+Cerrar el descriptor no elimina el mapa; munmap parcial conserva los
+offsets. mprotect, crecimiento, MAP_FIXED y fork privado conservan
+los bloqueos de mappings protegidos. Linux utiliza MAP_PRIVATE RO.
+
+Límite importante: no se conecta este backing a reclaim todavía.
+El TLB shootdown global actual es asíncrono y la cola legacy puede
+reciclar un frame antes de la invalidación remota. Las páginas tocadas
+permanecen residentes hasta munmap/exec/exit; munmap de modelos en
+un espacio compartido devuelve EBUSY. Se pueden reservar mappings de
+varios GB, pero recorrer todo el fichero todavía puede agotar RAM.
+Hace falta invalidación SMP confirmada y coordinación reclaim/munmap
+antes de habilitar expulsión o prometer inferencia out-of-core.
+
+Prueba nativa ampliada: página final parcial con ceros, rechazo de
+mprotect W/X y mremap, selección del mayor shard del primer modelo,
+mmap de hasta 64 MiB (según fixture), faults primero al final y luego
+al principio, datos correctos tras cerrar FD y munmap interior.
+No garantiza que el fixture actual tenga un shard mayor de 16 MiB.
+Pendientes compilación, ejecución, prueba Linux y pruebas SMP.
+Siguiente bloque: reclamación segura y pruebas con fixture grande
+dedicado, después aceptación de aplicaciones y escritorio.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
