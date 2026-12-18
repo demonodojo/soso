@@ -159,6 +159,23 @@ pub fn forget_space(space: &AddrSpace) {
 /// subida sería O(n); ventanas hay una por subida en vuelo.
 static PINCHADAS: Mutex<alloc::vec::Vec<(u64, u64, u64)>> = Mutex::new(alloc::vec::Vec::new());
 
+// Serialize explicit mapping mutations with admission of new DMA pins.
+// Lock order: mutation gate -> RECLAIM -> PINCHADAS.
+static PIN_MUTATION: Mutex<()> = Mutex::new(());
+
+pub(crate) fn guard_unpinned_range(space: &AddrSpace, start: u64, len: u64)
+    -> Option<spin::MutexGuard<'static, ()>>
+{
+    let guard = PIN_MUTATION.lock();
+    let end = start.checked_add(len)?;
+    if len != 0 && PINCHADAS.lock().iter().any(|&(p, a, b)|
+        p == space.pml4_phys() && a < end && start < b && a < b)
+    {
+        return None;
+    }
+    Some(guard)
+}
+
 /// Fija `[va, va+len)` de este espacio hasta el `unpin`. Reentrante: dos subidas
 /// solapadas añaden dos ventanas y cada `unpin` quita la suya.
 #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
@@ -166,6 +183,7 @@ pub fn pin_range(space: &AddrSpace, va: u64, len: u64) {
     // Match victim selection's RECLAIM -> PINCHADAS lock order. Once
     // this returns, no previously selected victim can still detach a PTE
     // in the newly pinned range. Callers must translate AFTER pinning.
+    let _mutation = PIN_MUTATION.lock();
     let _selection = RECLAIM.lock();
     PINCHADAS
         .lock()
