@@ -1412,6 +1412,54 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     drop(editor);
     compare_neighbours()?;
+    // Do not let an installed native root start init, firmware or models
+    // with an OTA decision that its recovery writer cannot handle yet.
+    // These are synthetic records on the disposable candidate only.
+    {
+        use soso_update_core::txn::bootrec::{BootRecord, Decision, BOOTREC_SIZE};
+        use soso_update_core::txn::TxnId;
+        let esp = gpt_part_lba(&candidate, 1).ok_or("missing ESP for OTA rejection")?;
+        let original = crate::fat32_write::read_root_file(&candidate, esp, b"SOSOTXN BIN")?;
+        if original.len() != BOOTREC_SIZE { return Err("invalid OTA fixture slot size".into()); }
+        let encode = |rec: &BootRecord| -> Result<Vec<u8>, String> {
+            let slot = rec.format().map_err(|e| format!("OTA fixture: {e:?}"))?;
+            let mut raw = vec![0u8; BOOTREC_SIZE];
+            let at = rec.ranura() * slot.len();
+            raw[at..at + slot.len()].copy_from_slice(&slot);
+            Ok(raw)
+        };
+        let id = TxnId::from_manifest(b"v12 installed rejection");
+        let pending = BootRecord::nuevo(Decision::Armado, id, "0.9.1", "0.9.0", 1);
+        let mut future = BootRecord::nuevo(Decision::Idle, id, "4294967295.0.0", "4294967295.0.0", 1);
+        future.elevar_suelo("4294967295.0.0").map_err(|e| format!("{e:?}"))?;
+        let rescue = BootRecord::nuevo(Decision::Rescatar, id, "0.9.1", "0.9.0", 1).con_punto(id);
+        for (name, raw, marker) in [
+            ("armed", encode(&pending)?, "decision or release floor"),
+            ("rescue", encode(&rescue)?, "decision or release floor"),
+            ("floor", encode(&future)?, "decision or release floor"),
+            ("corrupt", vec![0xa5; BOOTREC_SIZE], "unreadable decision"),
+        ] {
+            crate::fat32_write::overwrite_in_dir(&candidate, esp, &[], b"SOSOTXN BIN", &raw)?;
+            let headers = leer_en(&candidate, offset, 2 * BLOCK_SIZE)?;
+            let serial = dir.join(format!("boot-v12-ota-{name}.log"));
+            let guest = launch(&serial, &format!("OVMF_VARS-v12-ota-{name}.fd"))?;
+            esperar_en_fichero(&serial, &format!("V12_OTA_BOOT_REJECTED: {marker}"), Duration::from_secs(240))?;
+            esperar_en_fichero(&serial, "V12_ROOT_INIT_BLOCKED", Duration::from_secs(240))?;
+            drop(guest);
+            let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+            if !log.contains("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme")
+                || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                || log.contains("V12_MODELS_RO_MOUNTED")
+                || log.contains("V12_CANDIDATE_SHELL_READY")
+                || log.contains("fs: sosofs live (generación")
+                || leer_en(&candidate, offset, 2 * BLOCK_SIZE)? != headers
+                || crate::fat32_write::read_root_file(&candidate, esp, b"SOSOTXN BIN")? != raw {
+                return Err(format!("unsafe installed OTA rejection: {name}"));
+            }
+        }
+        crate::fat32_write::overwrite_in_dir(&candidate, esp, &[], b"SOSOTXN BIN", &original)?;
+        compare_neighbours()?;
+    }
     if let Some((name,expected)) = desktop_libs.iter().next() {
         let path=format!("/lib/{name}");
         // Modify only a dependency, not the pinned main executable. Keep
