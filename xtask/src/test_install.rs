@@ -1148,15 +1148,22 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     };
     let model_reclaim = model_pressure || stream_mib.is_some()
         || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
-    let features: &[&str] = if model_pressure {
-        &["v12-test-model-pressure"]
+    let desktop = std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
+    let mut features = vec![if model_pressure {
+        "v12-test-model-pressure"
     } else if model_reclaim {
-        &["v12-test-model-reclaim"]
+        "v12-test-model-reclaim"
     } else {
-        &["v12-installed-root"]
-    };
+        "v12-installed-root"
+    }];
+    if desktop {
+        if !root.join("rootfs/bin/soso-wm").is_file() {
+            return Err("desktop probe requires rootfs/bin/soso-wm (cargo xtask sal-build)".into());
+        }
+        features.push("v12-test-desktop");
+    }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
-        false,features);
+        false,&features);
     let launch=|serial:&Path, name:&str| -> Result<Matar,String> {
     let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
@@ -1178,6 +1185,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
+    if desktop {
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_STARTED",Duration::from_secs(60))?;
+        esperar_en_fichero(&serial,"soso-wm: fotograma OK",Duration::from_secs(120))?;
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
+    }
     // Exercise the non-PTY channel as well as the interactive SSH script.
     // The session has parent PID 0 but must keep ordinary credentials.
     let key = root.join("target/soso_test_key");
