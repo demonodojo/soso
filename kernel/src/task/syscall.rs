@@ -5486,7 +5486,7 @@ fn linux_nanosleep(
             duration
         } else {
             // Fixed realtime epoch; relative waits always use monotonic time.
-            now.saturating_add(duration.saturating_sub(crate::arch::rtc::realtime_ns()))
+            duration.saturating_sub(crate::arch::rtc::realtime_offset_ns())
         }
     } else {
         now.checked_add(duration).ok_or(-abi::EINVAL)?
