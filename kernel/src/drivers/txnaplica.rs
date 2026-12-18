@@ -129,7 +129,16 @@ fn recuperar_v12_readonly() -> bool {
     use crate::task::v12_io::{boot_read,boot_list};
     let esp=leer_bootrec();
     let dir=match &esp {
-        EstadoEsp::Registro(r)=>r.dir.clone(),
+        EstadoEsp::Registro(r)=>{
+            // Rescue may refer to a retained point distinct from the
+            // operation directory, but directory names are always the
+            // canonical 16 lowercase hex digits, never an arbitrary path.
+            if r.dir.len()!=16 || !r.dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                crate::println!("V12_OTA_BOOT_REJECTED: invalid operation directory");
+                return false;
+            }
+            r.dir.clone()
+        },
         EstadoEsp::Roto=>{
             crate::println!("V12_OTA_BOOT_REJECTED: unreadable decision");
             return false;
@@ -147,12 +156,21 @@ fn recuperar_v12_readonly() -> bool {
     };
     let diario=match (&da,&db) {
         (None,None)=>EstadoJournal::Ausente,
-        _=>match Journal::pick(&[da.as_deref().unwrap_or(&[]),db.as_deref().unwrap_or(&[])]) {
-            Ok(j)=>EstadoJournal::Diario(j),
-            Err(_)=>return false,
+        _=>match Journal::pick_native([da.as_deref(),db.as_deref()]) {
+            Ok(j) if j.id.dir()==dir && j.seq!=u64::MAX => EstadoJournal::Diario(j),
+            _=>{
+                crate::println!("V12_OTA_BOOT_REJECTED: invalid journal copies");
+                return false;
+            },
         },
     };
     if let EstadoEsp::Registro(rec)=&esp {
+        if let EstadoJournal::Diario(j)=&diario {
+            if j.version_nueva!=rec.version_nueva || j.version_anterior!=rec.version_anterior {
+                crate::println!("V12_OTA_BOOT_REJECTED: journal versions disagree");
+                return false;
+            }
+        }
         // With a floor, read the actual root release, not just the two
         // versions declared by the ESP. Never admit a pending decision.
         let release = if rec.version_minima.is_some() {
@@ -505,10 +523,26 @@ fn leer_diario(dir: &str) -> EstadoJournal {
 /// cortada no puede llevarse por delante la anterior.
 fn escribir_diario(dir: &str, j: &Journal) -> Result<(), ()> {
     let (a, b) = copias(dir);
-    let destino = if j.seq % 2 == 0 { a } else { b };
     if crate::task::v12_io::root_test() {
-        return crate::task::v12_io::boot_write(&destino,&j.format(),0o600).map_err(|_|());
+        use crate::task::v12_io::{boot_read, boot_write};
+        // Only early kernel recovery may enter this path; the native
+        // boot_read/write helpers enforce PID 0 and the authorized root.
+        if dir != j.id.dir() { return Err(()); }
+        let paths = [&a, &b];
+        let before = [boot_read(&a).map_err(|_|())?, boot_read(&b).map_err(|_|())?];
+        let bytes = j.prepare_native_advance([before[0].as_deref(),before[1].as_deref()])
+            .map_err(|_|())?;
+        let index = (j.seq % 2) as usize;
+        boot_write(paths[index], &bytes, 0o600).map_err(|_|())?;
+        let after = [boot_read(&a).map_err(|_|())?, boot_read(&b).map_err(|_|())?];
+        if after[index].as_deref()!=Some(bytes.as_slice())
+            || after[1-index]!=before[1-index]
+            || Journal::pick_native([after[0].as_deref(),after[1].as_deref()]).map_err(|_|())? != *j {
+            return Err(());
+        }
+        return Ok(());
     }
+    let destino = if j.seq % 2 == 0 { a } else { b };
     let (padre, nombre) = split_padre(&destino).ok_or(())?;
     let ino_padre = crate::vfs::resolve(padre).map_err(|_| ())?;
     let mtime = crate::time::wall_secs();
