@@ -1107,6 +1107,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             if !log[pressured..].contains("V12_MODEL_TEST_PRESSURE_REFILLED") {
                 return Err("model page was not refilled after physical pressure".into());
             }
+            if !log[pressured..].contains("V12_MODEL_TEST_PRESSURE_FRAME_RETURNED") {
+                return Err("pressure victim was not returned after all TLB acknowledgements".into());
+            }
         }
     }
     if log.contains("fs: sosofs live (generación") {
