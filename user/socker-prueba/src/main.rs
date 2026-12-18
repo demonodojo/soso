@@ -2325,7 +2325,12 @@ fn v12_model_shared_probe(path: &str, expected: [u8; 32]) -> bool {
     // Shared protected mappings cannot be explicitly unmapped yet. Check
     // both guards before releasing the workers into the same lazy pages.
     let ready = handles.len() == 4 && probe.ready.load(Ordering::Acquire) == 4;
-    let guarded = ready && sys::munmap(base, 4096) == -abi::EBUSY
+    // Make the first page resident before attempting mprotect: a rejected
+    // request must preserve its reclaim entry. The second page stays lazy.
+    let first_ok = ready && probe.expected[..16].iter().enumerate().all(|(i, &byte)| {
+        (unsafe { core::ptr::read_volatile((base + 4080 + i as u64) as *const u8) }) == byte
+    });
+    let guarded = first_ok && sys::munmap(base, 4096) == -abi::EBUSY
         && sys::mprotect(base, 8192, abi::PROT_READ | abi::PROT_WRITE) < 0;
     probe.start.store(if guarded { 1 } else { 2 }, Ordering::Release);
     let mut joined = true;
