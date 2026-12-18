@@ -496,10 +496,12 @@ impl AddrSpace {
     #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
     pub fn phys_pages(&self, va: u64, len: u64, out: &mut [u64]) -> Option<usize> {
         let _tables = self.inner.page_tables.lock();
-        if va % 4096 != 0 || len % 4096 != 0 || len == 0 {
+        if va % 4096 != 0 || len % 4096 != 0 || len == 0
+            || !self.range_ok_locked(va, len, false)
+        {
             return None;
         }
-        let n = (len / 4096) as usize;
+        let n = usize::try_from(len / 4096).ok()?;
         if n > out.len() {
             return None;
         }
