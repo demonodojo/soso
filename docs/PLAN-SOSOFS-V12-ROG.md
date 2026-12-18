@@ -1112,6 +1112,50 @@ QEMU/4Kn. Los binarios ya publicados pueden interpretar mal
 el fichero ampliado o intentar reprovisionarlo: no desplegarlo
 todavía. La publicación nativa EFI permanece deshabilitada.
 
+### Avance #246 — preparación offline de la imagen OTA ampliada
+
+replace_aligned_offline (sólo feature std) selecciona clusters
+contiguos libres alineados respecto al LBA absoluto de la ESP.
+Exige certificar el fichero original, conserva su cadena hasta
+que la referencia nueva está certificada y comprueba los datos
+releídos antes de liberar la anterior. Rechaza falta de espacio
+alineado y alias, incluso referencias a clusters marcados libres.
+No es una operación FAT atómica: todo fallo invalida la copia.
+
+Nuevo comando experimental de host:
+cargo xtask ota-prepare-image ORIGEN DESTINO --offline-test-copy
+Sólo admite un fichero regular de origen offline y un destino
+inexistente. Crea una copia dispersa y verifica ambas tablas
+GPT (CRC, geometría, particiones y coherencia), integridad de
+la raíz v12, identidad instalada de ESP, release real, resize
+inactivo y buzón/meta de kernel estrictamente inactivos.
+Por ahora requiere ausencia de directorios de operaciones OTA,
+incluidos puntos retenidos: no se acredita migración de un
+historial con diarios presentes. Conserva los registros válidos
+del fichero de decisiones; instala el ampliado únicamente
+en la copia, sincroniza, relee y compara todos los bytes fuera
+de la ESP con el origen. En error elimina el destino propio,
+sin sobrescribir ni modificar el origen.
+
+Se añade cobertura host de asignación alineada, alias, falta
+de espacio, destinos preexistentes y comandos OTA pendientes.
+El arnés test-install-v12 puede incluir el nuevo escenario
+SOSO_V12_TEST_OTA_NATIVE_LAYOUT=1: prepara otra copia, exige
+arranque nativo con ESP certificada y sin cambios, y verifica
+rechazo de una decisión ARMADO sin escrituras. Se arranca con
+kernel de prueba desde un disco de arranque separado; no
+acredita el shim que contiene la imagen convertida.
+
+Aún sin compilación ni ejecución. El GPT/BPB de esta herramienta
+usa sectores lógicos de 512 B; la alineación de 4 KiB es una
+precondición del registro, no una prueba de arranque de un disco
+con GPT 4Kn ni de independencia ante fallos reales de energía.
+No es el instalador definitivo ni una autorización de despliegue:
+requiere verificar también los binarios instalados, impedir
+downgrade, ampliar el alcance a diarios/puntos coherentes y
+certificar la publicación EFI de una sola ranura. La escritura
+OTA nativa sigue deshabilitada y no cambia la geometría por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
