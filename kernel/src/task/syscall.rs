@@ -3647,6 +3647,13 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let end = addr.checked_add(len_aligned).ok_or(-abi::EINVAL)?;
+        // The current cross-CPU shootdown is asynchronous. Do not recycle
+        // candidate model frames while another task can use this space.
+        if space.compartido() && space.with_mmap_mut(|book|book.regions.iter().any(|r|
+            r.v12_snapshot && r.inode>=crate::fs::MODEL_INODE_BASE
+                && r.virt_start<end && r.virt_start.saturating_add(r.len)>addr)) {
+            return Err(-abi::EBUSY);
+        }
         if addr % 4096 != 0 && space.with_mmap_mut(|book|
             book.regions.iter().any(|r| r.v12_snapshot && r.virt_start < end
                 && r.virt_start.saturating_add(r.len) > (addr & !0xfff))) {
