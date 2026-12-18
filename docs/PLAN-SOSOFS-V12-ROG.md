@@ -884,6 +884,35 @@ durable ESP y el ciclo completo aplicar/confirmar/revertir/rescatar
 con cortes. No se conceden capacidades nuevas ni se habilita OTA
 de producción.
 
+### Avance #246 — protección EFI antes de montar v12
+
+El descubrimiento GPT fija una guarda irreversible durante el arranque
+si encuentra un marcador protegido (v12, migración interrumpida o
+formato SosoFS desconocido). El backend de escritura de la ESP la
+comprueba antes de emitir E/S, incluso cuando aún no se ha montado
+la raíz o se rechaza su geometría. La inicialización de huecos OTA
+sólo localiza las entradas existentes, sin reposición, asignación ni
+reubicación FAT. El escritor updslot devuelve EROFS en este caso.
+
+La lectura de SOSOTXN.BIN en una raíz candidata GPT protegida exige
+un hueco preexistente, de tamaño correcto, contiguo y legible. Un
+fallo de localización no se interpreta como registro vacío. Se
+conserva la semántica legacy y de fixtures autónomos sin ESP.
+
+El arnés test-install-v12 exige la marca de descubrimiento de sólo
+lectura y añade una copia desechable independiente con dos casos:
+entrada SOSOTXN.BIN ausente y de 512 bytes. Se exige rechazo antes
+de init/modelos y conservación de la entrada, los superbloques y
+los hashes de todos los bloques de la ESP. La copia positiva no se
+modifica para construir estos casos.
+
+Pendientes compilación y ejecución, auditoría de otros caminos de
+escritura (incluido el shim), certificación del suelo y diseño de
+una capacidad de publicación OTA v12 estrecha y explícita con
+barreras y relectura. No se ha habilitado el escritor OTA ni la
+recuperación automática; el bloqueo temprano no constituye una
+protección del disco frente a escritores externos.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
