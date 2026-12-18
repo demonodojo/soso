@@ -3646,7 +3646,11 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
     let len_aligned = len.next_multiple_of(4096);
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
-        let end = addr.checked_add(len_aligned).ok_or(-abi::EINVAL)?;
+        let end = addr.checked_add(len_aligned).filter(|end| *end <= USER_MAX).ok_or(-abi::EINVAL)?;
+        let pin_start = addr & !0xfff;
+        let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+        let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, pin_start, pin_end - pin_start)
+            .ok_or(-abi::EBUSY)?;
         // The current cross-CPU shootdown is asynchronous. Do not recycle
         // candidate model frames while another task can use this space.
         if space.compartido() && space.with_mmap_mut(|book|book.regions.iter().any(|r|
@@ -5988,6 +5992,10 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
+        let pin_start = addr & !0xfff;
+        let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+        let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, pin_start, pin_end - pin_start)
+            .ok_or(-abi::EBUSY)?;
         if exec
             && space.with_mmap_mut(|book| {
                 book.regions.iter().any(|r| {
@@ -7060,6 +7068,8 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
     let end=addr.checked_add(len).filter(|e|*e<=abi::MMAP_LIMIT).ok_or(-abi::EINVAL)?;
     super::with_current_memoria(|p, available|{
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, addr, len)
+            .ok_or(-abi::EBUSY)?;
         // Reject foreign mappings (including shared memory, huge pages and
         // image pages), rather than freeing frames owned by another mapping.
         let mut reclaimed=0;
