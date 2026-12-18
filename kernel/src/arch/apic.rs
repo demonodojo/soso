@@ -170,14 +170,13 @@ pub(crate) fn request_tlb_retirement()->Option<TlbTicket>{
     if pcid_enabled() { return None; }
     let epoch=TLB_EPOCH.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).ok()?.checked_add(1)?;
     let me=crate::arch::percpu::cpu_index();
-    let n=crate::arch::smp::CPUS_ONLINE.load(Ordering::Acquire) as usize;
-    if n>crate::arch::smp::MAX_CPUS || me>=n{return None;}
-    let mut targets=0u32;
-    for cpu in 0..n {
-        if cpu==me {continue;}
-        let id=crate::arch::smp::apic_id_of(cpu)?;
-        targets|=1u32<<cpu;
-        send_ipi(id,TLB_SHOOTDOWN_VECTOR);
+    let online = crate::arch::smp::online_mask();
+    if me >= crate::arch::smp::MAX_CPUS || online & (1u32 << me) == 0 { return None; }
+    let targets = online & !(1u32 << me);
+    for cpu in 0..crate::arch::smp::MAX_CPUS {
+        if targets & (1u32 << cpu) == 0 { continue; }
+        let id = crate::arch::smp::apic_id_of(cpu)?;
+        send_ipi(id, TLB_SHOOTDOWN_VECTOR);
     }
     Some(TlbTicket{epoch,targets})
 }
