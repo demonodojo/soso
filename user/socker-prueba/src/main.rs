@@ -71,6 +71,7 @@ fn main(args: &[String]) -> u8 {
         "v12-candidate-credentials" => v12_candidate_credentials(),
         "v12-candidate-models" => v12_candidate_models(false, None),
         "v12-candidate-models-shared" => v12_candidate_models(true, None),
+        "v12-candidate-models-linux" => v12_candidate_models_linux(),
         "v12-candidate-models-stream" => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
             Some(mib @ 1..=4096) => v12_candidate_models(false, Some(mib)),
             _ => 1,
@@ -2407,6 +2408,63 @@ fn v12_model_stream_probe(path: &str, size: u64, mib: u64) -> bool {
         if sys::munmap(base, len) != 0 { return false; }
     }
     true
+}
+
+// Pass the discovered model path to a genuinely Linux-marked ELF. Its
+// exit status is authoritative even when stdout is not inherited.
+fn v12_candidate_models_linux() -> u8 {
+    let dir = sys::open("/models", abi::O_RDONLY);
+    if dir < 0 { return 1; }
+    let mut entry = [abi::Dirent::default(); 1];
+    let mut models = alloc::vec::Vec::new();
+    loop {
+        let n = sys::getdents(dir as u64, &mut entry);
+        if n == 0 { break; }
+        if n != abi::DIRENT_SIZE as i64 { return 1; }
+        if entry[0].file_type != abi::FT_DIR { continue; }
+        let Ok(name) = core::str::from_utf8(entry[0].name_bytes()) else { return 1; };
+        if name != "." && name != ".." {
+            models.push(alloc::format!("/models/{name}/shards"));
+        }
+    }
+    if sys::close(dir as u64) != 0 { return 1; }
+    let mut selected = None;
+    for shards in models {
+        let fd = sys::open(&shards, abi::O_RDONLY);
+        if fd < 0 { return 1; }
+        loop {
+            let n = sys::getdents(fd as u64, &mut entry);
+            if n == 0 { break; }
+            if n != abi::DIRENT_SIZE as i64 { return 1; }
+            if entry[0].file_type != abi::FT_FILE { continue; }
+            let Ok(name) = core::str::from_utf8(entry[0].name_bytes()) else { return 1; };
+            let path = alloc::format!("{shards}/{name}");
+            let mut st = abi::Stat::default();
+            if sys::stat(&path, &mut st) != 0 { return 1; }
+            if st.size >= 3 * 4096 {
+                selected = Some(path);
+                break;
+            }
+        }
+        if sys::close(fd as u64) != 0 { return 1; }
+        if selected.is_some() { break; }
+    }
+    let Some(path) = selected else { return 1; };
+    let exe = "/bin/v12-linux-models";
+    let args = [exe, path.as_str()];
+    let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
+    let pid = sys::spawn_io_raiz(exe, &args, &[], stdio, "", "");
+    if pid < 0 { println!("V12_LINUX_MODELS_SPAWN_FAILED {pid}"); return 1; }
+    match sys::waitpid(pid, 0) {
+        Ok(Some((_, abi::WAIT_EXIT, 0))) => {
+            println!("V12_CANDIDATE_LINUX_MODELS_OK");
+            0
+        }
+        status => {
+            println!("V12_LINUX_MODELS_FAILED {status:?}");
+            1
+        }
+    }
 }
 
 fn v12_candidate_models(shared: bool, stream_mib: Option<u64>) -> u8 {
