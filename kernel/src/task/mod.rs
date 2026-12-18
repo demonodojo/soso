@@ -2204,6 +2204,20 @@ pub fn spawn_console_io_cwd(
     // C17: el llamante conserva la paternidad (waitpid y descriptores).
     // Sólo la identidad y los recursos proceden de la semilla viva.
     let contexto = entrar.map_or(parent, |(semilla, _)| semilla);
+    // A real master descriptor is required when entering a different PTY.
+    // Pin it over the potentially lengthy executable load: otherwise a
+    // sibling thread could close and reopen the same numbered slot.
+    let _pty_admission = if let Console::Pty(slot) = console {
+        let procs = PROCS.lock();
+        let caller = procs.iter().find(|p| p.pid == parent).ok_or(-abi::EACCES)?;
+        if caller.console == console {
+            None
+        } else if caller.fds.iter().flatten().any(|fd| matches!(fd, Fd::PtyMaster(s) if *s == slot)) {
+            Some(pty::MasterPin::new(slot))
+        } else {
+            return Err(-abi::EACCES);
+        }
+    } else { None };
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
     let (inherited, cwd_padre, cwd_v12_padre, scope_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
@@ -2751,7 +2765,7 @@ pub fn spawn_console_io_cwd(
     // concurrently closed/recycled master cannot admit a late slave.
     if let Console::Pty(slot) = console {
         if !pty::accepting_slave(slot) || (new_pty_session
-            && !procs.iter().any(|p| p.pid == contexto && p.fds.iter().flatten()
+            && !procs.iter().any(|p| p.pid == parent && p.fds.iter().flatten()
                 .any(|fd| matches!(fd, Fd::PtyMaster(s) if *s == slot)))) {
             return Err(-abi::EACCES);
         }
