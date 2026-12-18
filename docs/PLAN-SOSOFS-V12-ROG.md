@@ -1066,6 +1066,52 @@ La guarda de escritura EFI sigue intacta; quedan pendientes
 la publicación restringida, el nuevo formato para 4Kn,
 la protección del shim y pruebas de cortes reales.
 
+### Avance #246 — geometría OTA de 16 KiB y preparación offline
+
+BootLayout distingue explícitamente el fichero legacy de 4 KiB
+(cuatro ranuras de 1 KiB) y el nativo de 16 KiB (cuatro ranuras
+de 4 KiB), sin cambiar las constantes del ABI anterior ni la
+versión lógica de los registros. La selección y publicación
+compartidas comprueban tamaño exacto, posición, secuencia,
+suelo y relectura completa en ambas geometrías.
+
+expand_legacy_offline prepara un registro ampliado preservando
+los bytes de todas las ranuras válidas, incluidos formatos
+antiguos y suelo, en el mismo índice. Rechaza decisiones
+pendientes, release distinta, registros ilegibles y posiciones
+incorrectas. Las ranuras cortadas se descartan sólo en la copia
+de salida. El comando de host
+cargo xtask ota-expand-record ORIGEN DESTINO RELEASE --offline
+lee un fichero regular extraído de 4096 bytes, crea un fichero
+nuevo (no sobrescribe), sincroniza y comprueba la relectura.
+No instala ni altera una ESP, ni acredita por sí mismo el
+diario, shim o kernel que le acompañan.
+
+El recuperador temprano nativo certifica cualquiera de los
+dos tamaños y exige inicio alineado a 4 KiB para la geometría
+nueva, también en dispositivos de sectores lógicos de 512 B.
+Los fixtures GPT sin ESP no necesitan el registro de instalación.
+El shim reconoce el tamaño ampliado y no ejecuta sobre él
+el buzón, rescate o provisión legacy. El kernel impide
+reprovisionar el registro ampliado, incluso fragmentado.
+El cliente de recuperación desde live reconoce el registro
+nativo para diagnóstico y rechaza restaurar o pedir provisión
+legacy en dicho destino. La ABI legacy no concede acceso
+a las nuevas ranuras.
+
+Pruebas host de expansión, igualdad de decisión y suelo,
+independencia de ranuras y corte en una ranura de 4 KiB.
+No se han compilado ni ejecutado. No se ha modificado el
+formato que genera el instalador ni ninguna imagen real.
+La conversión de un fichero NO equivale a una migración
+de disco certificada: faltan el instalador offline alineado,
+verificación GPT/FAT y diario, acreditación y sustitución
+de todos los lectores antiguos (incluidos medios de rescate),
+protección contra downgrade a binarios anteriores y pruebas
+QEMU/4Kn. Los binarios ya publicados pueden interpretar mal
+el fichero ampliado o intentar reprovisionarlo: no desplegarlo
+todavía. La publicación nativa EFI permanece deshabilitada.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
