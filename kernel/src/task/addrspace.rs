@@ -436,15 +436,14 @@ impl AddrSpace {
             mm::phys_to_virt(frame.start_address().as_u64())
                 .as_mut_ptr::<[u8; 4096]>()
                 .write([0; 4096]);
-            mapper
-                .map_to_with_table_flags(
-                    page,
-                    frame,
-                    prot.leaf_flags(),
-                    PARENT_FLAGS,
-                    &mut *fa,
-                )
-                .ok()?;
+            if mapper.map_to_with_table_flags(
+                page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa,
+            ).is_err() {
+                // No leaf was installed. Return the data frame even if
+                // allocation of an intermediate page table failed.
+                fa.deallocate_frame(frame);
+                return None;
+            }
             // .ignore() descartaba el flush; la página nueva no la ha tocado
             // ningún otro core, así que no hay TLB que purgar.
         }
@@ -872,6 +871,15 @@ impl AddrSpace {
             return None;
         }
         let start = addr.checked_add(old_len)?;
+        // This path eagerly allocates physical pages, without reclaim.
+        // Reject impossible growth before reserving VA or exhausting RAM
+        // and filling the TLB retirement queue with a huge rollback.
+        if new_len > old_len {
+            let needed = (new_len - old_len) / 4096;
+            if needed > mm::FRAME_ALLOC.get()?.lock().free_frames() as u64 {
+                return None;
+            }
+        }
 
         // Fase 1 — validar y reservar. Mientras la región mida `new_len`,
         // `next_addr` no puede repartir nada del intervalo.
