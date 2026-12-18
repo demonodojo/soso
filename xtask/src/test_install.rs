@@ -1179,9 +1179,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
     let script = if model_reclaim {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     } else {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     };
     let script = match stream_mib {
         Some(mib) => script.replace("echo installed-v12-persisted", &format!(
@@ -1190,9 +1190,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         None => script.to_owned(),
     };
     let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,&script,
-        Duration::from_secs(if stream_mib.is_some() { 7200 } else if model_pressure { 600 } else if model_reclaim { 300 } else { 120 }))?;
+        Duration::from_secs(if stream_mib.is_some() { 7200 } else if model_pressure { 600 } else if model_reclaim { 420 } else { 240 }))?;
     drop(guest);
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_NATIVE_APPS_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_TLS_SERVICE_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_LINUX_MODELS_OK")
