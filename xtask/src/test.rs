@@ -2578,7 +2578,7 @@ fn ssh_dos_sesiones(key: &Path, ssh_port: u16) -> Result<(), String> {
 /// `ssh soso 'orden'`: una orden por `exec`, sin pty y con stdin propio.
 /// Devuelve el código de salida y lo que salió por stdout, o error si no
 /// acabó en `limite` (el fallo típico de exec es colgarse sin EOF).
-fn ssh_exec(
+pub(crate) fn ssh_exec(
     key: &Path,
     ssh_port: u16,
     orden: &str,
