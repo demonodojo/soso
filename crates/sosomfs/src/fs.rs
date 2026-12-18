@@ -172,6 +172,28 @@ impl<V: VolumeSet> Sosomfs<V> {
         })
     }
 
+    /// Strict admission for an installed read-only single partition.
+    /// Bound allocation before reading the catalog, and validate every
+    /// extent before publishing the mount. Never fall back to a malformed
+    /// older geometry after selecting the newest CRC-valid superblock.
+    pub fn mount_checked_single(mut vol:V,cache_cap:usize)->Result<Self,FsError>{
+        if vol.volume_count()!=1 {return Err(FsError::Corrupt);}
+        let mut best:Option<Superblock>=None;
+        for slot in 0..SUPERBLOCK_SLOTS {
+            if let Ok(sb)=read_super_raw(&mut vol,slot) {
+                if best.as_ref().is_none_or(|b|sb.generation>b.generation) {best=Some(sb);}
+            }
+        }
+        let sb=best.ok_or(FsError::SinSuperbloque)?;
+        validate_single_geometry(&sb,vol.total_blocks())?;
+        let catalog_bytes=read_catalog_bytes(&mut vol,sb.catalog_bucket_root,sb.catalog_blocks)
+            .map_err(|_|FsError::Io)?;
+        let catalog=Catalog::parse(&catalog_bytes).map_err(|_|FsError::Corrupt)?;
+        validate_single_catalog(&sb,&catalog)?;
+        Ok(Self{cache:BlockCache::new(vol,cache_cap),sb,catalog,
+            catalog_blocks:sb.catalog_blocks,segmentos_ok:BTreeSet::new()})
+    }
+
     pub fn mount(vol: V) -> Result<Self, FsError> {
         Self::mount_with_cache(vol, 2048)
     }
@@ -511,12 +533,68 @@ pub fn mount<D: BlockDevice>(dev: D) -> Result<Sosomfs<SingleDev<D>>, FsError> {
 }
 
 
+fn validate_single_geometry(sb:&Superblock,capacity:u64)->Result<(),FsError>{
+    // Candidate bound: at most 16 MiB of serialized catalog.
+    if sb.block_size!=BLOCK_SIZE as u32 || sb.volume_count!=1
+        || sb.total_blocks>capacity || sb.total_blocks<SUPERBLOCK_SLOTS
+        || sb.catalog_blocks==0 || sb.catalog_blocks>4096
+        || sb.catalog_bucket_root<SUPERBLOCK_SLOTS
+        || sb.catalog_bucket_root.checked_add(sb.catalog_blocks).is_none_or(|n|n>sb.total_blocks)
+        || sb.data_start<SUPERBLOCK_SLOTS || sb.data_start>sb.total_blocks
+        || sb.volumes[0].volume_id!=0 || sb.volumes[0].device_slot!=0
+        || sb.volumes[0].start_lba!=0 || sb.volumes[0].block_count!=sb.total_blocks {
+        return Err(FsError::Corrupt);
+    }
+    Ok(())
+}
+
+fn validate_single_catalog(sb:&Superblock,catalog:&Catalog)->Result<(),FsError>{
+    let cat_end=sb.catalog_bucket_root+sb.catalog_blocks;
+    let valid_range=|start:u64,count:u64| {
+        count!=0 && start>=sb.data_start && start.checked_add(count).is_some_and(|end|
+            end<=sb.total_blocks && (end<=sb.catalog_bucket_root || start>=cat_end))
+    };
+    let component=|p:&str|!p.is_empty() && !matches!(p,"."|"..") && !p.contains(['/', '\\', '\0']);
+    let mut names=BTreeSet::new();
+    for model in &catalog.models {
+        if !component(&model.name) || !names.insert(model.name.as_str()) {return Err(FsError::Corrupt);}
+        for (start,count) in [(model.manifest_lba,model.manifest_blocks),(model.index_lba,model.index_blocks)]{
+            if count!=0 && !valid_range(start,count) {return Err(FsError::Corrupt);}
+        }
+        let mut paths=BTreeSet::new();
+        for shard in &model.shards {
+            if !shard.rel_path.split('/').all(component) || !paths.insert(shard.rel_path.as_str())
+                || shard.cache_policy>CACHE_PIN || shard.align_requirement>ALIGN_GPU_DMA_64K {
+                return Err(FsError::Corrupt);
+            }
+            let mut blocks=0u64;
+            for e in &shard.extents {
+                if e.volume_id!=0 || e.stripe_width!=0 || e.stripe_index!=0
+                    || e.block_count>SEGMENT_BLOCKS || !valid_range(e.start_lba,e.block_count) {
+                    return Err(FsError::Corrupt);
+                }
+                blocks=blocks.checked_add(e.block_count).ok_or(FsError::Corrupt)?;
+            }
+            if blocks!=shard.byte_len.div_ceil(BLOCK_SIZE as u64)
+                || usize::try_from(shard.byte_len).is_err() {return Err(FsError::Corrupt);}
+            if shard.prefetch_next_lba!=0 && !valid_range(shard.prefetch_next_lba,
+                u64::from(shard.prefetch_bytes).div_ceil(BLOCK_SIZE as u64).max(1)){
+                return Err(FsError::Corrupt);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_catalog_bytes<V: VolumeSet>(
     vol: &mut V,
     root: u64,
     blocks: u64,
 ) -> Result<Vec<u8>, BlockError> {
-    let mut data = Vec::with_capacity((blocks as usize) * BLOCK_SIZE);
+    let len=usize::try_from(blocks).ok().and_then(|n|n.checked_mul(BLOCK_SIZE)).ok_or(BlockError::OutOfRange)?;
+    if root.checked_add(blocks).is_none_or(|end|end>vol.total_blocks()) {return Err(BlockError::OutOfRange);}
+    let mut data=Vec::new();
+    data.try_reserve_exact(len).map_err(|_|BlockError::Io)?;
     for i in 0..blocks {
         let mut buf = [0u8; BLOCK_SIZE];
         vol.read_lba(root + i, &mut buf)?;
