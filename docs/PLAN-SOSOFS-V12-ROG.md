@@ -589,6 +589,24 @@ inferencia/GPU, Linux dinámico y OTA/rescate. No se amplían las
 capacidades globales de los procesos candidatos ni se habilita
 el root v12 por defecto.
 
+### Avance #239 — vida de los extremos de pipeline
+
+Los pipes se transfieren al hijo por movimiento (no por delegación de
+lease v12). Sosh deja de registrar los extremos transferidos y los
+extremos descartados al sustituir stdin/stdout con una redirección.
+Así el camino de error sólo cierra extremos todavía propios, nunca una
+ranura antigua que haya podido reutilizar un open posterior. Si stdout
+se duplica hacia stderr, se cierra el escritor del tubo no utilizado
+antes de arrancar al consumidor, para que éste pueda observar EOF.
+
+La regresión de aplicaciones nativas del root instalado comprueba un
+pipeline cuyo stdin se sustituye por un fichero, y otro que desvía
+stdout a stderr redirigido: exige el contenido binario esperado, la
+salida desviada exacta y un fichero de salida del consumidor vacío.
+Conserva las comprobaciones anteriores de copia, append y limpieza.
+Compilación y ejecución pendientes. No se modifica la semántica de
+transferencia del kernel ni se cambia el formato predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
