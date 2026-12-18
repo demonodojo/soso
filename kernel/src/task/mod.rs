@@ -833,8 +833,16 @@ pub fn olvidar_salida(pid: u64) {
     });
 }
 
+// Observe the probe's exit in the kernel; log outside PROCS.
+static V12_WM_PID: AtomicU64 = AtomicU64::new(0);
+static V12_WM_EXIT: AtomicU64 = AtomicU64::new(0);
+
 fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> bool {
     let (parent, hpid, hpgid) = (procs[idx].parent, procs[idx].pid, procs[idx].pgid);
+    if cfg!(feature="v12-test-desktop") && tipo == soso_abi::WAIT_EXIT
+        && hpid == V12_WM_PID.load(Ordering::Acquire) {
+        V12_WM_EXIT.store(u64::from(code)+1,Ordering::Release);
+    }
     if tipo == soso_abi::WAIT_EXIT
         && let Some(v) = SALIDAS_VIGILADAS.lock().get_mut(&hpid)
     {
@@ -2182,8 +2190,7 @@ pub fn spawn_console_io_cwd(
     // run in an unrelated task's context. Admit only the fixed shell on an
     // SSH console with kernel sentinels, never descriptors from that task.
     // User spawn always supplies its own nonzero parent PID.
-    let candidate_ssh = v12_io::root_candidate() && parent == 0
-        && matches!(console, Console::Ssh(_)) && path == "/bin/sosh"
+    let candidate_kernel_stdio = v12_io::root_candidate() && parent == 0
         && stdio == [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY,
             abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG]
         && raiz_pedida.is_none() && entrar.is_none() && cwd_pedido.is_none()
@@ -2193,7 +2200,14 @@ pub fn spawn_console_io_cwd(
         && !red_propia_pedida && ip_pedida == [0; 4]
         && nombre_pedido.is_empty() && publicados_pedidos.is_empty()
         && publicados_udp_pedidos.is_empty();
-    let kernel_v12_entry = root_bootstrap || candidate_ssh;
+    let candidate_ssh = candidate_kernel_stdio
+        && matches!(console, Console::Ssh(_)) && path == "/bin/sosh";
+    // Disposable boot test only. Verify the loaded ELF snapshot against
+    // the trusted build digest, before issuing any device capability.
+    let candidate_wm = cfg!(feature="v12-test-desktop") && candidate_kernel_stdio
+        && current_pid() == 0 && console == Console::Serial && path == "/bin/soso-wm"
+        && argv.len() == 2 && argv[0] == path && argv[1] == "--fotograma";
+    let kernel_v12_entry = root_bootstrap || candidate_ssh || candidate_wm;
     let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
         else { parent == current_pid() };
     // Kernel-originated sessions (including SSH) must not acquire all
@@ -2339,6 +2353,14 @@ pub fn spawn_console_io_cwd(
             return Err(-abi::EACCES);
         } else { None }
     } else { None };
+    if candidate_wm {
+        let data = v12_data.as_ref().ok_or(-abi::EACCES)?;
+        let expected = option_env!("SOSO_V12_WM_SHA256").ok_or(-abi::EACCES)?;
+        if soso_update_core::hex_sha256(data) != expected
+            || elf::linux::marked(data) || elf::has_interp(data) {
+            return Err(-abi::EACCES);
+        }
+    }
     let (ino, file_size) = if let Some(data) = v12_data.as_ref() {
         // No legacy raw inode or lazy ELF mapping is ever created.
         (0, data.len() as u64)
@@ -2451,6 +2473,7 @@ pub fn spawn_console_io_cwd(
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
+        if candidate_wm { return Err("unverified desktop test DSO"); }
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
         if let Some(candidate)=prepared_overlay.as_ref() {
             return v12_io::prepared_overlay_executable(candidate,credentials_padre.child(),&abs)
@@ -2647,7 +2670,11 @@ pub fn spawn_console_io_cwd(
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
-    let child_credentials=if contenedor!=0 {credentials_padre.confined()} else {credentials_padre.child()};
+    let child_credentials=if candidate_wm {
+        if contenedor != 0 { return Err(-abi::EPERM); }
+        Credentials::boot().delegate(0,credentials_padre.child(),0,abi::CAP_DISPLAY_INPUT)
+            .ok_or(-abi::EPERM)?
+    } else if contenedor!=0 {credentials_padre.confined()} else {credentials_padre.child()};
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
     stdio_fds.reissue_v12(source,target,child_credentials)?;
@@ -2669,8 +2696,12 @@ pub fn spawn_console_io_cwd(
     let pid_vista = if !nueva_raiz && contenedor != 0 {
         siguiente_vista_en(&procs, contenedor, pid_vista_padre)
     } else { pid_vista };
+    if candidate_wm {
+        V12_WM_PID.compare_exchange(0,pid,Ordering::AcqRel,Ordering::Acquire)
+            .map_err(|_|-abi::EBUSY)?;
+    }
     procs.push(Process {
-        credentials: if contenedor != 0 { credentials_padre.confined() } else { credentials_padre.child() },
+        credentials: child_credentials,
         pid,
         parent,
         name: String::from(path),
@@ -3221,6 +3252,10 @@ extern "C" fn schedule_inner() -> ! {
         let es_bsp = crate::arch::percpu::cpu_index() == 0;
         crate::drivers::diag_entrada::pasada(crate::arch::percpu::cpu_index());
         if es_bsp {
+            if cfg!(feature="v12-test-desktop") {
+                let code = V12_WM_EXIT.swap(0,Ordering::AcqRel);
+                if code != 0 { crate::println!("V12_DESKTOP_TEST_EXIT code={}",code-1); }
+            }
             // Centinela: nadie debería escribir por encima de la cima de
             // KSTACK. Se comprueba aquí porque es el sitio por el que se pasa
             // constantemente y está a profundidad conocida (`schedule_inner`
@@ -4293,7 +4328,10 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     let space=AddrSpace::new().ok_or(-abi::ENOMEM)?;
     if v12 { space.set_v12_executable(); }
-    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,credentials,fetch).map_err(|_|-8)?;
+    // An exec replaces the verified code; a non-inheritable v12
+    // service grant must not survive it.
+    let next_credentials = if v12_io::root_test() { credentials.child() } else { credentials };
+    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,next_credentials,fetch).map_err(|_|-8)?;
     space.fijar_brk(brk);
     if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
     // No thread may run on this address space while it is being replaced.
@@ -4330,7 +4368,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
                 let key = alloc::sync::Arc::as_ptr(lease) as usize;
                 let next = if let Some(existing) = leases.get(&key) { existing.clone() }
                     else {
-                        let next = lease.delegate(owner,credentials,target,credentials)?;
+                        let next = lease.delegate(owner,credentials,target,next_credentials)?;
                         leases.insert(key,next.clone());
                         next
                     };
@@ -4362,6 +4400,11 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     let old=p.space.replace(space);
     p.ctx=ctx;
     p.tls_base=tls_base;
+    if credentials.allows(namespace,Capability::DisplayInput)
+        && !next_credentials.allows(namespace,Capability::DisplayInput) {
+        crate::drivers::fb::release_owner_if(pid);
+    }
+    p.credentials=next_credentials;
     p.name=String::from(name);
     p.env=env;
     p.join_uaddr=0;
