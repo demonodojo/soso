@@ -1092,6 +1092,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     if offset%BLOCK_SIZE as u64!=0 || length%BLOCK_SIZE as u64!=0 {
         return Err("candidate root is not aligned".into());
     }
+    let disk_len = std::fs::metadata(&candidate).map_err(|e| e.to_string())?.len();
+    if length == 0 || offset.checked_add(length).is_none_or(|end| end > disk_len) {
+        return Err("candidate root extent is outside the disk".into());
+    }
     // Install a trusted Linux ABI regression only into the disposable
     // candidate root. Keep the migration source and neighboring partitions
     // byte-identical; grant execute explicitly through the offline editor.
@@ -1118,6 +1122,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         view.create("/bin/v12-linux-models", &elf, 0, 0o755, false)
             .map_err(|e| format!("install Linux model ELF: {e:?}"))?;
         view.chmod("/bin/v12-linux-models", 0o755).map_err(|e| format!("{e:?}"))?;
+        drop(view);
+        let report = editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+            .map_err(|e| format!("candidate integrity after fixture installation: {e:?}"))?;
+        if report.unreferenced_blocks != 0 {
+            return Err("Linux fixture installation leaked candidate allocations".into());
+        }
     }
     // Explicit disposable-guest exercise of the experimental reclaim path.
     // The usual installed-root candidate remains unchanged.
