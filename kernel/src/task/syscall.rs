@@ -778,8 +778,9 @@ fn al_volver_de_syscall(f: &SyscallFrame, ret: i64) {
 }
 
 // ---- acceso a memoria de usuario ----
-// CR3 es el del proceso durante toda la syscall: validado el rango, se
-// puede desreferenciar directamente.
+// Prefaulting is not a permission grant: another thread may change the
+// mapping before a copy. Use read_user/write_user for caller buffers so
+// the final permission check and physical copy share the page-table lock.
 
 /// Las páginas del rango están mapeadas y con los permisos pedidos. Un solo
 /// candado para todo el rango: es el camino rápido y el habitual.
@@ -2639,7 +2640,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -2789,9 +2790,9 @@ fn sys_getcwd(buf_ptr: u64, len: u64) -> Result<u64, i64> {
     }
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf_ptr, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(buf_ptr, bytes).ok_or(-abi::EFAULT)?;
         space
-            .write(buf_ptr + bytes.len() as u64, &[0u8])
+            .write_user(buf_ptr + bytes.len() as u64, &[0u8])
             .ok_or(-abi::EFAULT)?;
         Ok(buf_ptr)
     })
@@ -3732,7 +3733,7 @@ fn sys_gpu_info(out: u64) -> Result<u64, i64> {
     // Copia bajo PROCS: ver `sys_stat`.
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3762,7 +3763,7 @@ fn sys_netinfo(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3777,7 +3778,7 @@ fn sys_bateria(out: u64, modo: u64) -> Result<u64, i64> {
     let bytes = unsafe { core::slice::from_raw_parts((&b as *const abi::Bateria).cast::<u8>(), n as usize) };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3796,7 +3797,7 @@ fn sys_netcfg(op: u64, ptr: u64, len: u64) -> Result<u64, i64> {
             };
             super::with_current(|p| {
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(ptr, bytes).ok_or(-abi::EFAULT)?;
+                space.write_user(ptr, bytes).ok_or(-abi::EFAULT)?;
                 Ok(0)
             })
         }
@@ -3830,7 +3831,7 @@ fn sys_netcfg(op: u64, ptr: u64, len: u64) -> Result<u64, i64> {
             let bytes = unsafe { core::slice::from_raw_parts((&c as *const abi::NetContadores).cast::<u8>(), n) };
             super::with_current(|p| {
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(ptr, bytes).ok_or(-abi::EFAULT)?;
+                space.write_user(ptr, bytes).ok_or(-abi::EFAULT)?;
                 Ok(0)
             })
         }
@@ -3856,7 +3857,7 @@ fn sys_meminfo(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3887,7 +3888,7 @@ fn sys_iostat(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -4024,7 +4025,7 @@ fn sys_pslist(out: u64, max: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(count as u64)
     })
 }
@@ -4044,7 +4045,7 @@ fn sys_disk_list(out: u64, max: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(count as u64)
     })
 }
@@ -4060,7 +4061,7 @@ fn sys_disk_read(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
     crate::drivers::raw_disk::read(id as u32, lba, &mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf).ok_or(-abi::EFAULT)?;
         Ok(len)
     })
 }
@@ -4075,7 +4076,7 @@ fn sys_disk_write(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::raw_disk::write(id as u32, lba, &kbuf)?;
@@ -4162,7 +4163,7 @@ fn sys_version(buf: u64, len: u64) -> Result<u64, i64> {
     }
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &bytes[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &bytes[..n]).ok_or(-abi::EFAULT)?;
         Ok(n as u64)
     })
 }
@@ -4181,7 +4182,7 @@ fn sys_upd_write(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::updslot::write(which, offset, &kbuf)?;
@@ -4205,7 +4206,7 @@ fn sys_upd_read(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64>
     let n = crate::drivers::updslot::read(which, offset, &mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
         Ok(n as u64)
     })
 }
@@ -4225,7 +4226,7 @@ fn sys_bootreq_write(buf: u64, len: u64) -> Result<u64, i64> {
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::bootreq::write(&kbuf)?;
@@ -4244,7 +4245,7 @@ fn sys_bootreq_read(buf: u64, len: u64) -> Result<u64, i64> {
     let n = crate::drivers::bootreq::read(&mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
         Ok(n as u64)
     })
 }
@@ -4823,7 +4824,7 @@ fn sys_wifi_scan(out: u64, max: u64) -> Result<u64, i64> {
         let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
         super::with_current(|p| {
             let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-            space.write(out, bytes).ok_or(-abi::EFAULT)?;
+            space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
             Ok(count as u64)
         })
     }
@@ -4867,7 +4868,7 @@ fn sys_wifi_status(out: u64) -> Result<u64, i64> {
         };
         super::with_current(|p| {
             let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-            space.write(out, bytes).ok_or(-abi::EFAULT)?;
+            space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
             Ok(0)
         })
     }
@@ -4900,11 +4901,11 @@ fn sys_audio_read(buf: u64, len: u64, overrun_ptr: u64) -> Result<u64, i64> {
     let (n, ov) = crate::drivers::hda::read(&mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
         if overrun_ptr != 0 {
             let flag = if ov { 1u32 } else { 0u32 };
             space
-                .write(overrun_ptr, &flag.to_le_bytes())
+                .write_user(overrun_ptr, &flag.to_le_bytes())
                 .ok_or(-abi::EFAULT)?;
         }
         Ok(n as u64)
@@ -4974,7 +4975,7 @@ fn sys_fb_info(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -5000,7 +5001,7 @@ fn sys_fb_present(buf: u64, len: u64) -> Result<u64, i64> {
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::fb::present_from_user(&kbuf).map_err(|_| -abi::EIO)?;
@@ -5041,7 +5042,7 @@ fn sys_fb_present_rect(buf: u64, len: u64, xy: u64, wh: u64) -> Result<u64, i64>
         for row in 0..rh {
             let off = (y as usize + row) * stride + x as usize * bpp;
             space
-                .read(
+                .read_user(
                     buf + off as u64,
                     &mut packed[row * row_bytes..row * row_bytes + row_bytes],
                 )
@@ -5103,7 +5104,7 @@ fn sys_esperar(f: &mut SyscallFrame, lista: u64, n: u64, plazo_ms: u64) -> Resul
             .space
             .as_ref()
             .ok_or(-abi::EFAULT)?
-            .read(lista, &mut raw)
+            .read_user(lista, &mut raw)
             .ok_or(-abi::EFAULT)?;
         let fuentes: Vec<(u32, super::espera::Fuente)> = raw
             .chunks_exact(4)
@@ -5123,7 +5124,7 @@ fn sys_esperar(f: &mut SyscallFrame, lista: u64, n: u64, plazo_ms: u64) -> Resul
             p.space
                 .as_ref()
                 .ok_or(-abi::EFAULT)?
-                .write(lista, &marcada)
+                .write_user(lista, &marcada)
                 .ok_or(-abi::EFAULT)
         })?;
         return Ok(listos);
@@ -5304,7 +5305,7 @@ fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, slice).ok_or(-abi::EFAULT)?;
+        space.write_user(out, slice).ok_or(-abi::EFAULT)?;
         Ok(got as u64)
     })
 }
@@ -5442,7 +5443,7 @@ fn sys_clock_gettime(clock_id: u64, out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -5648,7 +5649,7 @@ fn sys_fsinfo(out: u64) -> Result<u64, i64> {
                 core::mem::size_of::<abi::FsInfo>(),
             )
         };
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -5736,7 +5737,7 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0u64)
     })
 }
@@ -6153,7 +6154,7 @@ fn sys_getenv(key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64) -> Result<
         return super::with_current(|p| {
             let n = p.env.len().min(val_len as usize);
             let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-            space.write(val_ptr, &p.env.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
+            space.write_user(val_ptr, &p.env.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
             Ok(p.env.len() as u64)
         });
     }
@@ -6166,7 +6167,7 @@ fn sys_getenv(key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64) -> Result<
             if k == key {
                 let n = v.len().min(val_len as usize);
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(val_ptr, &v.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
+                space.write_user(val_ptr, &v.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
                 return Ok(n as u64);
             }
         }
@@ -6188,7 +6189,7 @@ fn sys_fs_resize(op: u64, arg: u64, out: u64) -> Result<u64, i64> {
             };
             super::with_current(|p| {
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(out, bytes).ok_or(-abi::EFAULT)?;
+                space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
                 Ok(0)
             })
         }
@@ -6622,7 +6623,7 @@ fn linux_v12_chown_at(fd: u64, ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> 
 fn linux_copyout(ptr:u64,bytes:&[u8])->Result<u64,i64>{
     if !user_range_ok(ptr,bytes.len() as u64,true) {return Err(-abi::EFAULT)}
     super::with_current(|p|{
-        p.space.as_ref().ok_or(-abi::EFAULT)?.write(ptr,bytes).ok_or(-abi::EFAULT)?;
+        p.space.as_ref().ok_or(-abi::EFAULT)?.write_user(ptr,bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -7124,7 +7125,7 @@ fn linux_wait4(f:&mut SyscallFrame,pid:i64,status:u64,flags:u64,rusage:u64)->Res
     let result=if let Some(i)=procs.iter().position(|p|child(p)&&matches!(p.state,State::Zombie(_))){
         let code=match procs[i].state{State::Zombie(c)=>c,_=>unreachable!()};
         let seen=super::vista_de_pid(&procs,cont,procs[i].pid);
-        if status!=0 && !procs[idx].space.as_ref().is_some_and(|s|s.write(status,&((code as u32)<<8).to_le_bytes()).is_some()){
+        if status!=0 && !procs[idx].space.as_ref().is_some_and(|s|s.write_user(status,&((code as u32)<<8).to_le_bytes()).is_some()){
             Some(Err(-abi::EFAULT))
         }else{procs.remove(i);Some(Ok(seen))}
     }else if !procs.iter().any(child){Some(Err(-abi::ECHILD))}
