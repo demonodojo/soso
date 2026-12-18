@@ -228,6 +228,20 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     true
 }
 
+/// Only the fixed kernel log channels use this entry point. The scheduler
+/// may run it with another task current: never consult that task or PROCS.
+pub(crate) fn append_service_log(name:&str,data:&[u8])->Result<(u64,bool),i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_candidate() || !writes_allowed() || failed() {return Err(-abi::EROFS);}
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.try_lock().ok_or(-abi::EAGAIN)?;
+        fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+            .append_private_log(name,data,crate::time::wall_secs()).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=(name,data);Err(-abi::ENOSYS)}
+}
+
 /// Bounded boot-time service configuration. No raw inode handles and no
 /// read through the legacy router. Only trusted PID 0 may call this.
 #[cfg(feature="drv-virtio-blk")]
