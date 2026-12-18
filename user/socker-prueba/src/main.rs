@@ -2783,7 +2783,9 @@ fn v12_candidate_credentials() -> u8 {
     // An authenticated SSH session and its ordinary child must never
     // inherit PID 0's raw disk or host-update capabilities.
     for nr in [abi::SYS_DISK_READ,abi::SYS_DISK_WRITE,abi::SYS_LOG_READ,
-        abi::SYS_SOM_BEGIN,abi::SYS_SOM_SCRATCH_ALLOC] {
+        abi::SYS_SOM_BEGIN,abi::SYS_SOM_SCRATCH_ALLOC,abi::SYS_FB_INFO,
+        abi::SYS_FB_SET_MODE,abi::SYS_FB_PRESENT,abi::SYS_INPUT_POLL,
+        abi::SYS_GPU_INFO,abi::SYS_GPU_ALLOC,abi::SYS_GPU_SUBMIT,abi::SYS_AUDIO_OPEN] {
         if sys::raw4(nr,0,0,0,0)!=-abi::EPERM {
             println!("V12_CANDIDATE_CAPABILITY_LEAK {nr}");
             return 1;
