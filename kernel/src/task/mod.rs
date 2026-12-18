@@ -856,7 +856,7 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     let vistos = vista_de_pid(procs, procs[pi].contenedor, hpid);
     procs[pi].state = State::Runnable;
     procs[pi].ctx.rax = if let Some(status)=linux_status {
-        if status!=0 && !procs[pi].space.as_ref().is_some_and(|sp|sp.range_ok(status,4,true) && sp.write(status,&((code as u32)<<8).to_le_bytes()).is_some()){
+        if status!=0 && !procs[pi].space.as_ref().is_some_and(|sp|sp.write_user(status,&((code as u32)<<8).to_le_bytes()).is_some()){
             procs[pi].ctx.rax=(-soso_abi::EFAULT) as u64;
             return false;
         }
@@ -2897,7 +2897,7 @@ pub fn exit_current(code: u8) -> ! {
             let linux=procs[idx].space.as_ref().is_some_and(|sp|sp.is_linux_abi());
             // Clear a Linux TID while the page tables are protected by PROCS.
             let cleared=linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
-                sp.range_ok(join_uaddr,4,true) && sp.write(join_uaddr,&0u32.to_le_bytes()).is_some());
+                sp.write_user(join_uaddr,&0u32.to_le_bytes()).is_some());
             syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
             retire_v12_overlay_if_last(&procs,overlay_namespace);
@@ -2908,9 +2908,10 @@ pub fn exit_current(code: u8) -> ! {
             } else if !linux && join_uaddr != 0 {
                 if let Some(ref sp) = space {
                     let one = 1u32.to_le_bytes();
-                    let _ = sp.write(join_uaddr, &one);
-                    if let Some(pml4) = join_pml4 {
-                        futex::wake(pml4, join_uaddr, 1);
+                    if sp.write_user(join_uaddr, &one).is_some() {
+                        if let Some(pml4) = join_pml4 {
+                            futex::wake(pml4, join_uaddr, 1);
+                        }
                     }
                 }
             }
@@ -4360,8 +4361,8 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
         if ptr!=0 && !space.range_ok(ptr,4,true){return Err(-abi::EFAULT)}
     }
     let bytes=(result as u32).to_le_bytes();
-    if ptid!=0{space.write(ptid,&bytes).ok_or(-abi::EFAULT)?;}
-    if ctid!=0{space.write(ctid,&bytes).ok_or(-abi::EFAULT)?;}
+    if ptid!=0{space.write_user(ptid,&bytes).ok_or(-abi::EFAULT)?;}
+    if ctid!=0{space.write_user(ctid,&bytes).ok_or(-abi::EFAULT)?;}
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
     unsafe{crate::arch::fpu::save(&mut fpu)};
     let child=Process{
