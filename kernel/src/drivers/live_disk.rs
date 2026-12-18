@@ -4,7 +4,7 @@
 //! (QEMU `SOSO_QEMU_LIVE`).
 
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
 const SECTOR: usize = 512;
@@ -41,6 +41,12 @@ static LIVE_ESP: Mutex<Option<LivePart>> = Mutex::new(None);
 static LIVE_ROOT: Mutex<Option<LivePart>> = Mutex::new(None);
 static LIVE_MODELS: Mutex<Option<LivePart>> = Mutex::new(None);
 static GPT_RELOADS: AtomicU64 = AtomicU64::new(0);
+// Sticky from discovery, before any FAT provisioning or root mount.
+static PROTECTED_ROOT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn protected_root() -> bool {
+    PROTECTED_ROOT.load(Ordering::Acquire)
+}
 
 pub fn init() {
     crate::drivers::usb_storage::rescan();
@@ -236,6 +242,9 @@ fn try_backend(backend: LiveBackend) -> Option<()> {
         p3.map_or(0, |p| p.first_lba),
         p3.map_or(0, |p| p.sectors.saturating_mul(SECTOR as u64) / (1024 * 1024))
     );
+    if protected {
+        PROTECTED_ROOT.store(true, Ordering::Release);
+    }
     LIVE_BACKEND.call_once(|| Some(backend));
     if let Some(esp) = p1 {
         *LIVE_ESP.lock() = Some(esp);
@@ -764,6 +773,10 @@ pub fn esp_read_sectors(lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
 
 /// Escribe sectores de la partición 1 (ESP FAT).
 pub fn esp_write_sectors(lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+    // Never let early legacy FAT provisioning, log or mailbox writers
+    // alter the ESP of a discovered v12/interrupted/unknown root, even
+    // if mount or GPT certification fails later in this boot.
+    if protected_root() { return Err(BlockError::Io); }
     let part = LIVE_ESP.lock().ok_or(BlockError::Io)?;
     part.write_sectors(lba, buf)
 }
