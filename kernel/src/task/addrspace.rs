@@ -908,6 +908,8 @@ impl AddrSpace {
         let (regions,next)=self.with_mmap_mut(|b|(b.regions.clone(),b.next));
         if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0 || r.v12_snapshot){return None}
         let child=Self::new()?;
+        // Parent table traversal and physical reads must exclude reclaim.
+        let parent_tables = self.inner.page_tables.lock();
         let root=table_mut(self.pml4());
         let e=&root[0];
         if !e.is_unused(){
@@ -935,6 +937,7 @@ impl AddrSpace {
                 }
             }
         }
+        drop(parent_tables);
         child.with_mmap_mut(|b|{b.regions=regions;b.next=next;});
         // Copia propia: a partir de aquí cada proceso mueve la suya.
         let brk=*self.inner.brk.lock();
