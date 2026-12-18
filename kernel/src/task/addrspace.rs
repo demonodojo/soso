@@ -698,13 +698,14 @@ impl AddrSpace {
         let mut mapper = self.mapper();
         let Some(end) = start.checked_add(len) else { return; };
         if len == 0 { return; }
+        let mut batch = crate::mm::reclaim::RetirementBatch::new();
         let mut va = start & !0xfff;
         while va < end {
             if va % HUGE == 0 && va + HUGE <= end {
                 let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
                 if let Ok((frame, flush)) = mapper.unmap(page2m) {
                     flush.flush();
-                    crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()), true);
+                    batch.push(PhysFrame::containing_address(frame.start_address()), true);
                     self.paginas_suma(512, true);
                     va += HUGE;
                     continue;
@@ -713,7 +714,7 @@ impl AddrSpace {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
             if let Ok((frame, flush)) = mapper.unmap(page) {
                 flush.flush();
-                crate::mm::reclaim::retire_frame(frame, false);
+                batch.push(frame, false);
                 self.paginas_suma(1, true);
             }
             va += 4096;
@@ -939,12 +940,12 @@ impl AddrSpace {
     }
 
     pub fn activate(&self) {
-        unsafe { Cr3::write(self.pml4(), Cr3Flags::empty()) };
+        unsafe { crate::arch::apic::switch_cr3_acknowledge(self.pml4(), Cr3Flags::empty()) };
     }
 }
 
 pub fn activate_kernel() {
-    unsafe { Cr3::write(mm::kernel_pml4(), Cr3Flags::empty()) };
+    unsafe { crate::arch::apic::switch_cr3_acknowledge(mm::kernel_pml4(), Cr3Flags::empty()) };
 }
 
 impl AddrSpace {
