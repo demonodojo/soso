@@ -928,6 +928,12 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
                 // Do not normalize '..' lexically: scoped lookup must check
                 // each traversed directory and clamp traversal at its root.
                 let base = match cwd {
+                    #[cfg(feature="v12-installed-root")]
+                    Some((ino,hint)) if model_route(hint,scope)=>{
+                        let path=crate::fs::candidate_model_path(ino)?;
+                        if path!=hint{return Err(-abi::EACCES);}
+                        path
+                    },
                     Some((ino,hint))=>match namespace {
                         Some(n)=>fs.mounted_directory_path_for_inode(n,identity,ino,hint).map_err(errno)?,
                         None=>fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
@@ -942,6 +948,7 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
                 }
             };
             if candidate.len() > 4096 { return Err(-abi::ENAMETOOLONG); }
+            if model_route(&candidate,scope) {denied=true;continue;}
             let result=match namespace {
                 Some(n)=>fs.mounted_load_executable(n,identity,&candidate),
                 None=>fs.authorized_scoped(identity,0o777,scope).map_err(errno)?
