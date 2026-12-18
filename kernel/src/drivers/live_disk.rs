@@ -641,7 +641,12 @@ impl NativeOtaDecision {
         let Some(unit) = crate::drivers::nvme::lba_size_slot(0) else { return false; };
         let Some(start) = self.part.first_lba.checked_add(self.slot.data_lba)
             .and_then(|lba| lba.checked_mul(SECTOR as u64)) else { return false; };
+        // Native layout is always 4 KiB aligned, including on 512-byte
+        // logical media (which may be 512e). This is not a power-loss
+        // guarantee by itself.
         self.layout.independent_slots(start, unit as u64)
+            && (self.layout != soso_update_core::txn::bootrec::BootLayout::Native
+                || start % 4096 == 0)
     }
 }
 
