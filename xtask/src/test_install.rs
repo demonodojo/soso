@@ -1068,10 +1068,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
     let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,
-        "/bin/socker-prueba v12-candidate-credentials\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n",
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n",
         Duration::from_secs(120))?;
     drop(guest);
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
         || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
         return Err(format!("candidate write did not complete: {output}"));
     }
