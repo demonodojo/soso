@@ -130,6 +130,16 @@ impl BootPublication {
         -> Result<Self, BootRecError>
     {
         let next = BootRecord::validar_publicacion(before, offset, bytes)?;
+        // Do not overwrite the only valid current record if it is in
+        // the wrong physical slot. A CRC-valid but misplaced slot needs
+        // explicit offline repair, not another publication.
+        for (index, raw) in before.chunks_exact(SLOT_SIZE).enumerate() {
+            if let Ok(record) = BootRecord::parse(raw) {
+                if record.ranura() != index {
+                    return Err(RecordError::CampoInvalido("ranura anterior").into());
+                }
+            }
+        }
         let mut image = before.to_vec();
         let end = offset.checked_add(bytes.len()).ok_or(RecordError::Desbordado)?;
         image.get_mut(offset..end).ok_or(RecordError::CampoInvalido("ranura"))?
@@ -449,6 +459,18 @@ mod publication_tests {
         after[BOOTREC_SIZE - 1] ^= 1;
         assert!(p.verify(&after).is_err());
         assert!(p.verify(&after[..SLOT_SIZE]).is_err());
+    }
+
+    #[test]
+    fn publication_cannot_overwrite_misplaced_current_record() {
+        let (_, mut next) = fixture();
+        let mut before = vec![0; BOOTREC_SIZE];
+        next.seq += 1;
+        let target = next.ranura() * SLOT_SIZE;
+        next.seq -= 1;
+        before[target..target + SLOT_SIZE].copy_from_slice(&next.format().unwrap());
+        next.seq += 1;
+        assert!(BootPublication::prepare(&before, target, &next.format().unwrap()).is_err());
     }
 
     #[test]
