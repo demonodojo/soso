@@ -2178,6 +2178,24 @@ pub fn spawn_console_io_cwd(
     // The test bootstrap is deliberately unprivileged (UID zero alone
     // grants no bypass). Normal production boot credentials are unchanged.
     let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
+    // SSH's authenticated channel handler is kernel-owned, but polling can
+    // run in an unrelated task's context. Admit only the fixed shell on an
+    // SSH console with kernel sentinels, never descriptors from that task.
+    // User spawn always supplies its own nonzero parent PID.
+    let candidate_ssh = v12_io::root_candidate() && parent == 0
+        && matches!(console, Console::Ssh(_)) && path == "/bin/sosh"
+        && stdio == [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY,
+            abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG]
+        && raiz_pedida.is_none() && entrar.is_none() && cwd_pedido.is_none()
+        && capas_pedidas.is_empty() && montajes_pedidos.is_empty()
+        && env.is_empty() && servicio.is_empty() && redes.is_empty()
+        && mem_tope_paginas == 0 && cpu_pct == 0 && disco_tope_bytes == 0
+        && !red_propia_pedida && ip_pedida == [0; 4]
+        && nombre_pedido.is_empty() && publicados_pedidos.is_empty()
+        && publicados_udp_pedidos.is_empty();
+    let kernel_v12_entry = root_bootstrap || candidate_ssh;
+    let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
+        else { parent == current_pid() };
     // Kernel-originated sessions (including SSH) must not acquire all
     // legacy host capabilities just because their parent is PID 0.
     let credentials_padre = if v12_io::root_candidate() && parent == 0 {
@@ -2283,7 +2301,7 @@ pub fn spawn_console_io_cwd(
             Some(v12_io::prepared_overlay_on_path(candidate,credentials,path,&env_block)?)
         }
     } else if v12_io::root_test() && !path.contains('/') {
-        if (parent == 0 && !root_bootstrap) || parent != current_pid()
+        if !v12_caller_allowed
             || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
             || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
@@ -2309,12 +2327,16 @@ pub fn spawn_console_io_cwd(
                 hint:v12_io::path(&cwd_padre).ok_or(-abi::EINVAL)?,tail:path})
         } else {v12_io::path(joined.as_deref().unwrap_or(path)).map(v12_io::PathRequest::Absolute)};
         if let Some(request) = request {
-            if (parent == 0 && !root_bootstrap) || parent != current_pid()
+            if !v12_caller_allowed
                 || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
                 || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
                 return Err(-abi::EACCES);
             }
             Some(v12_io::load_executable_request(request, credentials_padre.child(),v12_scope)?)
+        } else if v12_io::root_test() {
+            // No legacy executable lookup on a mounted v12 root, even
+            // when the supplied path cannot be represented by its router.
+            return Err(-abi::EACCES);
         } else { None }
     } else { None };
     let (ino, file_size) = if let Some(data) = v12_data.as_ref() {
