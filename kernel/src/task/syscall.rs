@@ -6853,10 +6853,27 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
     const FIXED_NOREPLACE:u64=0x100000;
     const ANON:u64=0x20;
     const FIXED:u64=0x10;
-    if fd != u64::MAX && with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
-        // Only the existing resident private RO/NX snapshot implementation.
-        if addr != 0 || flags != 2 || prot != 1 { return Err(-abi::EACCES); }
-        return sys_mmap(addr,len,fd,off);
+    if fd != u64::MAX {
+        let lease = with_fd(fd, |slot| Ok(match slot {
+            Fd::V12Read { lease, .. } => Some(lease.clone()),
+            _ => None,
+        }))?;
+        if let Some(lease) = lease {
+            // Only private RO/NX mappings. Do not interpret a nonfixed
+            // model hint as authority to replace any existing region.
+            if flags != 2 || prot != 1 { return Err(-abi::EACCES); }
+            let (owner, credentials) = super::current_file_authority()?;
+            if let Some((ino, size)) = lease.model_mapping(owner, credentials)? {
+                let (payload, aligned) = super::mmap::linux_model_extent(off, len, size)
+                    .ok_or(-abi::EINVAL)?;
+                return mmap_model_readonly(0, payload, aligned, off, ino, size, owner, credentials);
+            }
+            if addr != 0 || len == 0 { return Err(-abi::EINVAL); }
+            let aligned = len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+            // Keep the existing bounded eager snapshot policy, using the
+            // captured lease rather than resolving a potentially reused FD.
+            return mmap_v12_snapshot(addr, len, aligned, off, lease);
+        }
     }
     if flags&FIXED!=0 {
         if flags==2|ANON|FIXED && fd==u64::MAX && off==0 {return linux_fixed_anon(addr,len,prot)}
