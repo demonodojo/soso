@@ -13,10 +13,9 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
 use soso_update_core::record::SLOT_SIZE;
-use soso_update_core::txn::bootrec::{BootRecord, BOOTREC_SIZE};
+use soso_update_core::txn::bootrec::{BootLayout, BootRecord, BootPublication};
 use soso_update_core::txn::rescate::{es_senal, planear, Plan, Sin};
 use uefi::boot;
 use uefi::proto::loaded_image::LoadedImage;
@@ -60,9 +59,13 @@ pub fn atender() -> Option<String> {
 }
 
 fn pedir_rescate() -> Result<String, String> {
-    let raw = leer(TXN, BOOTREC_SIZE)
+    let raw = crate::actualiza::read_decision_image()?
         .ok_or_else(|| "no encuentro SOSOTXN.BIN en la ESP".to_string())?;
-    let rec = BootRecord::pick(&raw)
+    let layout = BootLayout::from_size(raw.len()).map_err(|_| "registro de tamaño desconocido".to_string())?;
+    if layout == BootLayout::Native {
+        return Err("rescate EFI nativo todavía no habilitado; no se modifica el registro".into());
+    }
+    let rec = BootRecord::pick_layout(layout, &raw)
         .map_err(|e| format!("registro de arranque ilegible ({e:?})"))?;
 
     let (registro, desde, hasta) = match planear(&rec) {
@@ -95,8 +98,14 @@ fn pedir_rescate() -> Result<String, String> {
     let bytes = registro
         .format()
         .map_err(|e| format!("no pude formar el registro ({e:?})"))?;
-    escribir_en(TXN, (registro.ranura() * SLOT_SIZE) as u64, &bytes)
+    let offset = registro.ranura() * SLOT_SIZE;
+    let publication = BootPublication::prepare(&raw, offset, &bytes)
+        .map_err(|e| format!("publicación de rescate inválida ({e:?})"))?;
+    escribir_en(TXN, offset as u64, publication.slot())
         .map_err(|e| format!("no pude escribir SOSOTXN.BIN: {e}"))?;
+    let after = crate::actualiza::read_decision_image()?
+        .ok_or_else(|| "registro desaparecido tras publicar".to_string())?;
+    publication.verify(&after).map_err(|e| format!("relectura del rescate falló ({e:?})"))?;
 
     // La pareja vuelve entera o no vuelve: el rootfs lo restaura el kernel
     // leyendo el punto, y el kernel se restaura desde el hueco de la ESP por
@@ -117,24 +126,6 @@ fn pedir_rescate() -> Result<String, String> {
     Ok(format!(
         "rescate: pedido {desde} → {hasta} ({kernel}); el kernel comprobará la copia antes de restaurar"
     ))
-}
-
-fn leer(path: &CStr16, max: usize) -> Option<Vec<u8>> {
-    let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
-    let mut root = fs.open_volume().ok()?;
-    let handle = root.open(path, FileMode::Read, FileAttribute::empty()).ok()?;
-    let mut f = handle.into_regular_file()?;
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    while data.len() < max {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        let cabe = n.min(max - data.len());
-        data.extend_from_slice(&buf[..cabe]);
-    }
-    Some(data)
 }
 
 /// Escribe en su sitio, sin tocar el resto ni el tamaño: las otras ranuras del
