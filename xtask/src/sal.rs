@@ -91,6 +91,17 @@ fn descargar(url: &str, destino: &Path) {
     );
 }
 
+/// Las releases anteriores a 0.9.0 sólo publicaron su paquete en el
+/// catálogo. Para el resto no hay fallback silencioso a main: una release
+/// sin los dos adjuntos nativos está incompleta y debe fallar.
+fn url_paquete_nativo(v: &str, ext: &str) -> String {
+    if matches!(v, "0.6.1" | "0.7.1" | "0.8.0" | "0.8.1") {
+        format!("https://raw.githubusercontent.com/{REPO_SAL}/main/paquetes/sal/{v}/paquete.{ext}")
+    } else {
+        format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-soso-x86_64.{ext}")
+    }
+}
+
 fn sha256_hex(datos: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(datos)
@@ -106,9 +117,9 @@ fn sha256_hex(datos: &[u8]) -> String {
 ///   runtime de C entra en el SDK de soso y el compilador lo busca en
 ///   `<directorio actual>/runtime` al compilar para Linux (pruebas de host);
 /// - `native/sal` y `native/sal-llc`: el compilador nativo de soso, del
-///   paquete `sal` del catálogo de Sal (comprobado contra su manifiesto).
+///   paquete de la release de Sal (catálogo sólo para las versiones antiguas),
+///   comprobado contra su manifiesto.
 ///
-/// Con `cross` sólo prepara el compilador Linux y las fuentes de la etiqueta.
 /// Nunca mira el checkout `../sal`.
 pub fn preparar_version(root: &Path, v: &str, cross: bool) -> std::path::PathBuf {
     let dir = root.join("target/sal").join(format!("v{v}"));
@@ -117,37 +128,37 @@ pub fn preparar_version(root: &Path, v: &str, cross: bool) -> std::path::PathBuf
     if listo.is_file() || (cross && listo_cross.is_file()) {
         return dir;
     }
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("raiz")).unwrap();
-    // Compilador para Linux.
-    let sal = dir.join("sal");
-    descargar(
-        &format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-linux-x86_64"),
-        &sal,
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sal, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    // Fuentes de la etiqueta: runtime/ y std/.
-    let tgz = dir.join("fuente.tar.gz");
-    descargar(
-        &format!("https://codeload.github.com/{REPO_SAL}/tar.gz/refs/tags/v{v}"),
-        &tgz,
-    );
-    ejecutar(
-        Command::new("tar")
-            .arg("-xzf")
-            .arg(&tgz)
-            .arg("-C")
-            .arg(dir.join("raiz"))
-            .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
-    );
-    let _ = fs::remove_file(&tgz);
-    // La release del host puede publicarse antes que el paquete nativo.
-    // No consultar el catálogo en modo cruzado ni marcarlo como completo.
-    if cross {
+    if !listo_cross.is_file() {
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("raiz")).unwrap();
+        // Compilador para Linux.
+        let sal = dir.join("sal");
+        descargar(
+            &format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-linux-x86_64"),
+            &sal,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sal, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Fuentes de la etiqueta: runtime/ y std/.
+        let tgz = dir.join("fuente.tar.gz");
+        descargar(
+            &format!("https://codeload.github.com/{REPO_SAL}/tar.gz/refs/tags/v{v}"),
+            &tgz,
+        );
+        ejecutar(
+            Command::new("tar")
+                .arg("-xzf")
+                .arg(&tgz)
+                .arg("-C")
+                .arg(dir.join("raiz"))
+                .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
+        );
+        let _ = fs::remove_file(&tgz);
+        // La release de Linux y las fuentes de la etiqueta son suficientes
+        // para compilar las aplicaciones sin el paquete nativo del catálogo.
         let tag = format!("refs/tags/v{v}");
         let peeled = format!("{tag}^{{}}");
         let remoto = format!("https://github.com/{REPO_SAL}.git");
@@ -167,14 +178,15 @@ pub fn preparar_version(root: &Path, v: &str, cross: bool) -> std::path::PathBuf
         fs::write(dir.join("origen.txt"),
             format!("sal-version=1\nversion={v}\ncommit={commit}\nrepositorio=https://github.com/{REPO_SAL}\n")).unwrap();
         fs::write(&listo_cross, b"").unwrap();
+    }
+    if cross {
         return dir;
     }
-    // Paquete `sal` de su catálogo: compilador nativo y sal-llc.
-    let base = format!("https://raw.githubusercontent.com/{REPO_SAL}/main/paquetes/sal/{v}");
+    // Paquete nativo de la misma release que el compilador Linux.
     let txt_p = dir.join("paquete.txt");
     let pack_p = dir.join("paquete.pack");
-    descargar(&format!("{base}/paquete.txt"), &txt_p);
-    descargar(&format!("{base}/paquete.pack"), &pack_p);
+    descargar(&url_paquete_nativo(v, "txt"), &txt_p);
+    descargar(&url_paquete_nativo(v, "pack"), &pack_p);
     let txt = fs::read_to_string(&txt_p).unwrap();
     let pack = fs::read(&pack_p).unwrap();
     let man = soso_pkg_core::Manifest::parse(&txt)
@@ -205,6 +217,9 @@ pub fn preparar_version(root: &Path, v: &str, cross: bool) -> std::path::PathBuf
                 .to_string();
         }
     }
+    let cross_origin = fs::read_to_string(dir.join("origen.txt")).unwrap();
+    let expected_commit = cross_origin.lines().find_map(|l| l.strip_prefix("commit=")).unwrap();
+    assert_eq!(commit, expected_commit, "el paquete nativo no corresponde a la etiqueta Sal {v}");
     let _ = fs::remove_file(&pack_p);
     for n in ["native/sal", "native/sal-llc"] {
         assert!(dir.join(n).is_file(), "el paquete sal {v} no trae {n}");
@@ -273,6 +288,7 @@ pub fn build(args: &[String]) {
     };
     // Un fallo a medias no debe dejar artefactos marcados como listos.
     quitar(&root.join("target/sal/version"));
+    quitar(&root.join("target/sal/cross-only"));
     let std_io = root.join("target/sal/std/io");
     let _ = fs::remove_dir_all(&std_io);
     fs::create_dir_all(&std_io).unwrap();
@@ -353,6 +369,9 @@ pub fn build(args: &[String]) {
                 "target/sal/runtime",
             ]),
     );
+    if cross {
+        fs::write(root.join("target/sal/cross-only"), b"").expect("modo Sal");
+    }
     fs::write(root.join("target/sal/version"), procedencia).expect("procedencia Sal");
     install(&root);
 }
@@ -405,7 +424,11 @@ pub fn install(root: &Path) -> bool {
             if let (Some(f), b) = (fecha(&root.join(fuente)), fecha(&prepared.join(nombre))) {
                 if b.is_none_or(|b| f > b) {
                     println!("sal: {fuente} es más nuevo que target/sal/{nombre}: rehago sal-build");
-                    build(&[]);
+                    if prepared.join("cross-only").is_file() {
+                        build(&["--cross-only".to_string()]);
+                    } else {
+                        build(&[]);
+                    }
                     return true;
                 }
             }
@@ -689,6 +712,18 @@ fn paquete_en(fuente: &Path, out: &Path, forzar: bool) -> Result<(), String> {
         files.push((format!("lib/sal/{file}"), leer(area.join("sdk").join(file))?));
     }
     files.push(("lib/sal/bin/sal-llc".into(), leer(area.join("native/sal-llc"))?));
+    // Standard está escrito en Sal; compilarlo directamente para soso
+    // evita depender del wrapper Rust y de un árbol de fuentes en el guest.
+    let host = compilar_sal(&root, &fuente);
+    ejecutar(
+        Command::new("bash")
+            .current_dir(&root)
+            .env("SOSO_SAL_SOURCE", &fuente)
+            .env("SOSO_SAL_OUT", &area)
+            .arg("scripts/sal-standard.sh")
+            .arg(host),
+    );
+    files.push(("bin/standard".into(), leer(area.join("native/standard"))?));
     let repo = git_salida(&fuente, &["remote", "get-url", "origin"]).unwrap_or_default();
     files.push((
         "lib/sal/origen.txt".into(),
@@ -719,4 +754,33 @@ fn paquete_en(fuente: &Path, out: &Path, forzar: bool) -> Result<(), String> {
         pack.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_paquete_nativo;
+
+    #[test]
+    fn paquete_nativo_usa_la_release_versionada() {
+        for v in ["0.9.0", "0.10.0", "1.0.0"] {
+            for ext in ["txt", "pack"] {
+                assert_eq!(
+                    url_paquete_nativo(v, ext),
+                    format!("https://github.com/demonodojo/sal/releases/download/v{v}/sal-{v}-soso-x86_64.{ext}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paquetes_anteriores_conservan_su_origen() {
+        for v in ["0.6.1", "0.7.1", "0.8.0", "0.8.1"] {
+            for ext in ["txt", "pack"] {
+                assert_eq!(
+                    url_paquete_nativo(v, ext),
+                    format!("https://raw.githubusercontent.com/demonodojo/sal/main/paquetes/sal/{v}/paquete.{ext}")
+                );
+            }
+        }
+    }
 }
