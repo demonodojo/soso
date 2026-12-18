@@ -989,6 +989,42 @@ secuencia necesaria antes de iniciar una recuperación, capacidad
 EFI estrecha y durabilidad sobre 4Kn. No se levanta la guarda
 de escritura EFI de v12 ni se activa OTA de producción.
 
+### Avance #246 — reserva de secuencias e identidad de rescate
+
+El aplicador reserva antes de cualquier escritura el rango de
+secuencias necesario para completar la aplicación y una posible
+reversión completa, incluidos los cambios de estado y el progreso
+por fichero. Una reversión iniciada reserva sus pasos restantes;
+la cancelación previa a la aplicación sólo requiere un paso.
+Se excluye u64::MAX como valor de agotamiento. No se reserva
+espacio físico mediante este cálculo.
+
+El cierre legacy del diario de rescate comprueba todos sus pasos
+por adelantado. El recuperador comprueba también que quedan dos
+publicaciones EFI (restaurado a prueba y acreditación) antes
+de restaurar contenido.
+
+La admisión del punto nativo requiere el mismo ID completo que
+el diario y el punto referenciado por EFI, la versión anterior
+compatible con el suelo, el GUID de la ESP real, hash y tamaño
+del kernel anterior conocidos y exactamente el inventario de
+rollback del diario: acción y respaldo por cada ruta. Rechaza
+duplicados, rutas no canónicas y modificaciones de los diarios
+OTA o de /models. Puntos de otra operación y kernels sin hash
+siguen sin acreditarse; no se presupone que puedan recuperarse.
+
+Se incorporan tests de los límites exactos del contador sin
+escrituras en el rechazo, inventarios incompletos, destinos
+ajenos y rutas reservadas. No se han ejecutado ni compilado.
+
+El recuperador nativo comprueba estas condiciones pero aún
+rechaza la ejecución de rescate: falta comprobar el contenido
+y progreso por entrada, la identidad del kernel restaurado y
+conectar una capacidad EFI estrecha con durabilidad. La reserva
+de secuencias EFI para aplicación/confirmación/reversión y
+el tratamiento 4Kn siguen pendientes. No se habilita OTA v12
+ni se cambia el formato predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
