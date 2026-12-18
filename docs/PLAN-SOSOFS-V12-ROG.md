@@ -634,6 +634,42 @@ ejecutado la suite. La admisión de escritorio y GPU necesita una
 política explícita de capacidades de servicio; no se debe resolver
 otorgando privilegios globales a init, sosh o sesiones SSH.
 
+### Avance #239 — prueba de admisión gráfica con autoridad mínima
+
+Se añade la feature opt-in v12-test-desktop (sólo imágenes de prueba
+instaladas). El host fija el SHA-256 del binario soso-wm construido
+fuera del guest. Después de admitir una pareja de arranque coherente
+y publicar init como primer proceso, PID 0 puede iniciar una sola
+sonda local /bin/soso-wm --fotograma, con stdio por centinelas y sin
+opciones de namespace ni red. Se verifica el snapshot ELF exacto
+antes de conceder exclusivamente DisplayInput, no heredable. No se
+admiten intérpretes ELF ni dependencias DSO sin verificar. Una ruta,
+UID 0 o un nombre de proceso por sí solos nunca otorgan esa autoridad.
+Los hijos no heredan la capacidad; el exec Linux en v12 atenúa la
+autoridad no heredable y devuelve el framebuffer si pierde DisplayInput.
+
+Prueba en imagen desechable (requiere el binario SAL previamente
+construido en rootfs/bin/soso-wm):
+
+```sh
+SOSO_V12_TEST_DESKTOP=1 SOSO_QEMU_SMP=2 cargo xtask test-install-v12
+SOSO_V12_TEST_DESKTOP=1 SOSO_QEMU_SMP=4 cargo xtask test-install-v12
+```
+
+El arnés exige la marca de inicio, el resultado real de un fotograma
+WM y el exit-status 0 observado por el kernel, fuera del bloqueo de
+procesos. La regresión de credenciales SSH exige además EPERM para
+operaciones de pantalla, entrada, audio y GPU, incluso con UID 0.
+Se añaden aserciones estáticas de aislamiento de la capacidad.
+
+No se han compilado ni ejecutado las pruebas. Si el WM empaquetado
+requiere DSOs, la prueba falla cerrada hasta autenticar esas dependencias.
+La sonda no habilita el escritorio interactivo, la GPU ni la inferencia,
+no concede capacidad al init ni a SSH y no forma parte de producción.
+Faltan pruebas negativas de manipulación del binario, validación de
+liberación/propiedad del framebuffer y una política de servicios de
+producción ligada al manifiesto de release y a sus dependencias.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
