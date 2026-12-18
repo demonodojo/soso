@@ -209,9 +209,9 @@ pub(crate) fn tlb_acknowledge_reload(){
 
 fn broadcast_ipi_except_me(vector: u8) {
     let me = crate::arch::percpu::cpu_index();
-    let n = crate::arch::smp::CPUS_ONLINE.load(Ordering::Relaxed) as usize;
-    for cpu in 0..n.min(crate::arch::smp::MAX_CPUS) {
-        if cpu == me {
+    let online = crate::arch::smp::online_mask();
+    for cpu in 0..crate::arch::smp::MAX_CPUS {
+        if cpu == me || online & (1u32 << cpu) == 0 {
             continue;
         }
         if let Some(apic_id) = crate::arch::smp::apic_id_of(cpu) {
