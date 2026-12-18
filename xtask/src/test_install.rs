@@ -1066,6 +1066,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
     let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,
         "/bin/socker-prueba v12-candidate-credentials\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n",
         Duration::from_secs(120))?;
@@ -1143,7 +1144,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&reject,"V12_INSTALLED_ADMISSION_REJECTED: resize journal",Duration::from_secs(240))?;
     drop(guest);
     let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
-    if log.contains("V12_ROOT_CANDIDATE_WRITE") || log.contains("fs: sosofs live (generación")
+    if log.contains("V12_ROOT_CANDIDATE_WRITE") || log.contains("V12_MODELS_RO_MOUNTED") || log.contains("fs: sosofs live (generación")
         || leer_en(&candidate,offset,2*BLOCK_SIZE)?!=headers {
         return Err("pending resize allowed root activation or changed superblocks".into());
     }
