@@ -426,8 +426,21 @@ fn modo_mremap_oom() -> u8 {
     // Más de lo que hay, con margen para que ni el reclaim lo salve.
     let paginas = mi.free_frames + mi.free_frames / 4 + 1024;
     let grande = paginas.saturating_mul(4096);
-    if sys::mremap(base as u64, 4096, grande, 0) >= 0 {
+    let result = sys::mremap(base as u64, 4096, grande, 0);
+    if result != -abi::ENOMEM {
+        println!("mremap-oom: expected ENOMEM, got {result}");
         return 3;
+    }
+    // An impossible eager allocation must not drain the frame pool into
+    // pending TLB retirement tickets. Retain the original mapping and
+    // leave enough headroom for the immediate small growth below.
+    let mut after = abi::MemInfo::default();
+    if sys::meminfo(&mut after) < 0 {
+        return 7;
+    }
+    if after.free_frames.saturating_add(1024) < mi.free_frames {
+        println!("mremap-oom: free frames collapsed {} -> {}",mi.free_frames,after.free_frames);
+        return 8;
     }
     // El contenido y los permisos de la región original siguen ahí…
     if unsafe { *((base as u64) as *const u8) } != 0xa5 {
@@ -1708,9 +1721,10 @@ fn suite() -> u8 {
             abi::FD_INHERIT_TTY,
         );
         check!(pid > 0, "spawn mremap-oom (pid={pid})");
+        let oom_result = sys::wait();
         check!(
-            sys::wait() == Ok((pid as u64, 0)),
-            "mremap sin memoria: rollback conserva mapa y contenido"
+            oom_result == Ok((pid as u64, 0)),
+            "mremap sin memoria: rollback conserva mapa y contenido ({oom_result:?})"
         );
         let pid = sys::spawn_io_ex(
             "/bin/init",
