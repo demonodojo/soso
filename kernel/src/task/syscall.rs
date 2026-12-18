@@ -3670,6 +3670,9 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         if shm_touch.iter().any(|r| r.virt_start < addr || r.virt_start.saturating_add(r.len) > end) {
             return Err(-abi::EINVAL);
         }
+        // PROCS prevents new user faults/registrations during removal.
+        // Wait for any selected victim to finish detaching before reuse.
+        crate::mm::reclaim::forget_range(space,addr,len_aligned);
         let ok = space.with_mmap_mut(|book| {
             super::mmap::remove_region(&mut book.regions, addr, len_aligned)
         });
@@ -3698,7 +3701,7 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         // no existen y que el asignador de mmap puede reutilizar para otra cosa
         // (`mmap::next_addr` es first-fit). Además es lo que mantiene la cola del
         // tamaño del working set en vez de crecer con cada shard que se libera.
-        crate::mm::reclaim::forget_range(space, addr, len_aligned);
+
         // `unmap_range` sólo invalida el TLB de esta CPU. Otro hilo vivo puede
         // conservar la traducción —el que creó un hilo escribió en su bloque—
         // y, si `mmap` reparte la misma dirección, escribiría en un marco ajeno.
@@ -6011,6 +6014,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
             }
             va += 4096;
         }
+        crate::mm::reclaim::forget_range(space,addr & !0xfff,end-(addr & !0xfff));
         space
             .set_prot(addr, len, user_prot, sin_acceso)
             .ok_or(-abi::EINVAL)?;
@@ -7073,8 +7077,8 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
         space.with_mmap_mut(|book|{
             super::mmap::remove_region(&mut book.regions,addr,len);
         });
-        space.unmap_range(addr,len);
         crate::mm::reclaim::forget_range(space,addr,len);
+        space.unmap_range(addr,len);
         crate::arch::apic::tlb_shootdown_all();
         space.with_mmap_mut(|book|{
             book.regions.push(super::mmap::MmapRegion{
