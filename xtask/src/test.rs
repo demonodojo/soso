@@ -349,7 +349,10 @@ impl Report {
         nombre: &str,
         mut f: F,
     ) {
-        let max = if std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") { 1 } else { 3 };
+        // Compose mutates persistent named fixtures. Rebooting the same
+        // image does not reset them; a retry would test contaminated state.
+        let max = if nombre == "socker: compose y volumenes"
+            || std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") { 1 } else { 3 };
         for intento in 1..=max {
             match f() {
                 Ok(()) => {
@@ -4939,10 +4942,10 @@ exit
 }
 
 fn ssh_socker_compose(key: &Path, ssh_port: u16) -> Result<(), String> {
-    let texto = ssh_guion(
-        key,
-        ssh_port,
-        r#"socker volumen crear prueba11
+    // Each phase has its own bounded SSH session. Keep all existing
+    // assertions and fixture state, but avoid a single 300-command deadline
+    // on TCG. Later phases explicitly restore the working directory.
+    let script = r#"socker volumen crear prueba11
 socker run --name uno11 --red compartida -v prueba11:/datos soso-minimal sosh -c 'echo persistente11 > /datos/marca'
 socker volumen borrar prueba11
 socker rm uno11
@@ -5245,9 +5248,25 @@ socker compose down
 socker rm demo-servidor
 echo FIN_C12
 exit
-"#,
-        Duration::from_secs(240),
-    )?;
+"#;
+    let (first, rest) = script.split_once("echo 'name: wait12' > ../wait.yml")
+        .ok_or("missing Compose wait phase")?;
+    let (second, third) = rest.split_once("echo 'name: lifecycle12' > ../lifecycle.yml")
+        .ok_or("missing Compose lifecycle phase")?;
+    let phases = [
+        format!("{first}echo COMPOSE_PHASE_1_DONE\nexit\n"),
+        format!("cd /tmp/compose-discovery/child\necho 'name: wait12' > ../wait.yml{second}echo COMPOSE_PHASE_2_DONE\nexit\n"),
+        format!("cd /tmp/compose-discovery/child\necho 'name: lifecycle12' > ../lifecycle.yml{third}"),
+    ];
+    let mut texto = String::new();
+    for (phase, marker) in phases.iter().zip(["COMPOSE_PHASE_1_DONE","COMPOSE_PHASE_2_DONE","FIN_C12"]) {
+        let out = ssh_guion(key, ssh_port, phase, Duration::from_secs(300))?;
+        if !out.lines().any(|l| l.trim() == marker) {
+            return Err(format!("Compose phase did not complete ({marker}): {out:?}"));
+        }
+        texto.push_str(&out);
+        texto.push('\n');
+    }
     for marca in [
         "proyecto fallback",
         "proyecto preferred",
