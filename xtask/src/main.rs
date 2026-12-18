@@ -780,6 +780,15 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
             cmd.env("SOSO_LXDDE_MODE", mode);
         }
     }
+    // Only explicit disposable desktop builds pin a host-built executable.
+    // The guest must load exactly these bytes from its v12 root.
+    if extra.contains(&"v12-test-desktop") {
+        let wm = root.join("rootfs/bin/soso-wm");
+        let bytes = std::fs::read(&wm).expect("desktop probe requires rootfs/bin/soso-wm (cargo xtask sal-build)");
+        cmd.env("SOSO_V12_WM_SHA256", soso_update_core::hex_sha256(&bytes));
+    } else {
+        cmd.env_remove("SOSO_V12_WM_SHA256");
+    }
     cmd.env("SOSO_VERSION", version::read_version(&root));
     cmd.env("SOSO_BUILD", version::git_build(&root));
     // `SOSO_FB_ROT=0|90|180|270|auto`: rotación de la consola framebuffer.
