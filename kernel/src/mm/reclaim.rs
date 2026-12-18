@@ -307,9 +307,7 @@ pub fn ensure_free_frames(need: usize) -> bool {
             // No temporary Vec allocations while reclaiming memory.
             let held = e.space.upgrade();
             if let Some(sp) = held.as_ref() {
-                if sp.reclaim_identity(e.va, e.is_2m) == Some(e.phys) {
-                    sp.evict_page(e.va, e.is_2m);
-                }
+                sp.evict_page_if_identity(e.va, e.is_2m, e.phys);
             }
             drop(st);
             drop(held);
@@ -326,9 +324,7 @@ pub fn evict_batch(max_pages: usize) {
         let Some(e) = primera_no_pinchada(&mut st) else { break; };
         let held = e.space.upgrade();
         if let Some(sp) = held.as_ref() {
-            if sp.reclaim_identity(e.va, e.is_2m) == Some(e.phys) {
-                    sp.evict_page(e.va, e.is_2m);
-                }
+            sp.evict_page_if_identity(e.va, e.is_2m, e.phys);
         }
         // Drop the strong reference only outside the queue lock.
         drop(st);
