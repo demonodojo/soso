@@ -699,6 +699,7 @@ fn subir_por_trozos_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result
             SUBIDAS_DMA.fetch_add(1, Ordering::Relaxed);
             return Ok(0);
         }
+        Err(Motivo::DmaIncierto) => return Err(gpu_eio(line!())),
         Err(motivo) => aviso_rebote(motivo, user_ptr, n),
     }
     SUBIDAS_REBOTE.fetch_add(1, Ordering::Relaxed);
@@ -747,6 +748,7 @@ enum Motivo {
     SinEspacio,
     PhysPages,
     CapaC,
+    DmaIncierto,
 }
 
 /// Una línea de serie la primera vez y sólo la primera: son cientos de subidas
@@ -763,6 +765,7 @@ fn aviso_rebote(motivo: Motivo, user_ptr: u64, n: usize) {
         Motivo::SinEspacio => "el proceso no tiene espacio de direcciones",
         Motivo::PhysPages => "páginas del origen sin materializar",
         Motivo::CapaC => "el CE rechazó el lote",
+        Motivo::DmaIncierto => "DMA sin confirmación de finalización",
     };
     klogln!(
         "gpu: subida a VRAM por rebote — {} (origen en +{}, {} B). El camino DMA sin copia NO se está usando",
@@ -843,6 +846,13 @@ fn subir_por_dma_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result<()
                 )
                 .map_err(|()| Motivo::CapaC)
             });
+        if matches!(r, Err(Motivo::CapaC)) {
+            // The C ABI conflates pre-submit rejection and timeout after
+            // submission. Until it proves quiescence, never unpin these
+            // frames or retry the transfer through the bounce path.
+            core::mem::forget(pin);
+            return Err(Motivo::DmaIncierto);
+        }
         drop(pin);
         r?;
         off += c;
