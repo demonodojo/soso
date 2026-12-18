@@ -435,6 +435,14 @@ fn crear_arbol(dir: &str) {
 
 fn leer_bootrec() -> EstadoEsp {
     let Some(slot) = espfat::locate(b"SOSOTXN ", b"BIN", BOOTREC_SIZE) else {
+        // A mounted installed candidate must have the complete pre-created
+        // record. Missing, fragmented, wrong-sized and unreadable FAT
+        // slots are not evidence of an empty transaction.
+        if crate::task::v12_io::root_candidate()
+            && crate::drivers::live_disk::protected_root() {
+            return EstadoEsp::Roto;
+        }
+        // Preserve the legacy and ESP-less standalone test behavior.
         return EstadoEsp::Ausente;
     };
     let mut buf = alloc::vec![0u8; BOOTREC_SIZE];
