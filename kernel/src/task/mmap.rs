@@ -69,7 +69,7 @@ pub(super) fn linux_model_extent(offset: u64, len: u64, size: u64) -> Option<(u6
     if aligned > remaining.checked_next_multiple_of(4096)? {
         return None;
     }
-    Some((len.min(remaining), aligned))
+    Some((aligned.min(remaining), aligned))
 }
 
 pub fn region_prot(r: &MmapRegion) -> UserProt {
@@ -267,7 +267,8 @@ mod tests {
     #[test]
     fn linux_model_extent_allows_only_the_partial_eof_page() {
         assert_eq!(linux_model_extent(4096, 4096, 4096 + 17), Some((17, 4096)));
-        assert_eq!(linux_model_extent(4096, 12, 4096 + 17), Some((12, 4096)));
+        assert_eq!(linux_model_extent(4096, 12, 4096 + 17), Some((17, 4096)));
+        assert_eq!(linux_model_extent(0, 12, 8192), Some((4096, 4096)));
         assert_eq!(linux_model_extent(0, 8192, 4096 + 17), Some((4113, 8192)));
         assert_eq!(linux_model_extent(4096, 4097, 4096 + 17), None);
         assert_eq!(linux_model_extent(8192, 1, 8192), None);
