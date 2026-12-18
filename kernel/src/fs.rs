@@ -439,6 +439,7 @@ pub(crate) fn candidate_model_read(ino:u64,offset:usize,out:&mut [u8])->Result<u
     let (mi,si)=models.node(ino)?.shard.ok_or(-soso_abi::EISDIR)?;
     let shard=models.fs.catalog_ref().models[mi].shards[si].clone();
     let n=shard.byte_len.saturating_sub(offset as u64).min(out.len() as u64) as usize;
+    if n==0 {return Ok(0);}
     models.fs.read_range_checked(&shard,offset,&mut out[..n]).map_err(|_|-soso_abi::EIO)?;
     Ok(n)
 }
