@@ -1210,6 +1210,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     let serial=dir.join("boot-v12-installed.log");
     let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
     esperar_en_fichero(&serial,"V12_OTA_ESP_READ_ONLY",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
@@ -1497,6 +1498,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let serial = dir.join(format!("boot-v12-ota-slot-{name}.log"));
             let guest = launch_disk(&damaged, &serial, &format!("OVMF_VARS-v12-ota-slot-{name}.fd"))?;
             esperar_en_fichero(&serial, "V12_OTA_ESP_READ_ONLY", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial, "V12_OTA_ESP_REJECTED:", Duration::from_secs(240))?;
             esperar_en_fichero(&serial, "V12_OTA_BOOT_REJECTED: unreadable decision", Duration::from_secs(240))?;
             esperar_en_fichero(&serial, "V12_ROOT_INIT_BLOCKED", Duration::from_secs(240))?;
             drop(guest);
