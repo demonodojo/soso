@@ -32,6 +32,8 @@ v12-installed-root = ["v12-root", "drv-live-disk"]
 v12-test-model-reclaim = ["v12-installed-root"]
 # Separate opt-in: reserve physical frames temporarily in a disposable guest.
 v12-test-model-pressure = ["v12-test-model-reclaim"]
+# Disposable installed-root boot probe; pinned self-contained WM ELF only.
+v12-test-desktop = ["v12-installed-root"]
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam
