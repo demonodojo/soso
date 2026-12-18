@@ -600,6 +600,11 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
         }
     }
 
+    /* A stuck engine may still access the previous DMA window. Never remap it. */
+    if (!b->ce || b->ce->stuck) {
+        return -1;
+    }
+
     /* Mapear el origen: son páginas del proceso, dispersas por definición, y lo
      * que las vuelve contiguas para el CE es justo esta ventana. `gsp_vmm_map_pages`
      * invalida la TLB de la MMU UNA vez al final, así que remapear la misma VA en
@@ -616,7 +621,7 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
     if (gsp_vmm_map_pages(b->vmm, G6_SRC_VA, phys, npages, GSP_VMM_SYSMEM) != 0) {
         lx_printk("nouveau-lx: G6 — DMA: fallo al mapear el origen (%u páginas)\n",
                   npages);
-        return -1;
+        return -2;
     }
 
     /* Trocear como `gsp_buf_upload_at`: un LAUNCH_DMA de varios MiB desde sysmem
@@ -639,7 +644,7 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
             if (chunk == 0) {
                 lx_printk("nouveau-lx: G6 — DMA: troceo inválido en off=%llu\n",
                           (unsigned long long)off);
-                return -1;
+                return -2;
             }
             if (gsp_ce_copy_sync(b->ce, va + offset + off,
                                  G6_SRC_VA + (uint64_t)src_off + off,
@@ -651,7 +656,7 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
                               (unsigned long long)chunk,
                               (unsigned long long)size);
                 }
-                return -1;
+                return -2;
             }
         }
     }
