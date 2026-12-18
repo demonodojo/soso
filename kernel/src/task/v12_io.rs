@@ -368,6 +368,15 @@ pub struct ReadLease {
 }
 /// Only the unconfined candidate sees this immutable virtual mount.
 /// Do not lexically collapse a traversal through an unrelated directory.
+/// Called only from the dedicated model fault path under PROCS. Never
+/// resolve a pathname or consult the legacy VFS on a fault.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn read_model_mapping(ino:u64,offset:usize,out:&mut [u8])->Result<(),i64>{
+    if !root_candidate() || failed() || ino<crate::fs::MODEL_INODE_BASE{return Err(-abi::EACCES);}
+    if crate::fs::candidate_model_read(ino,offset,out)?!=out.len(){return Err(-abi::EIO);}
+    Ok(())
+}
+
 fn model_route(path:&str,scope:Scope)->bool {
     scope.is_none() && cfg!(feature="v12-installed-root") && root_candidate()
         && path.starts_with('/') && path.split('/').find(|c|!c.is_empty() && *c!=".")==Some("models")
@@ -404,6 +413,17 @@ fn open_model(path:&str,flags:u64,owner:DescriptorOwner,credentials:Credentials)
         overlay_directory:false,model:true}))
 }
 impl ReadLease {
+    /// Capture the immutable backing identity while the live lease is
+    /// authorized. The mapping belongs to the address space, not the FD.
+    pub(crate) fn model_mapping(&self,owner:DescriptorOwner,credentials:Credentials)
+        ->Result<Option<(u64,u64)>,i64>{
+        if !self.model {return Ok(None);}
+        self.check_model(owner,credentials)?;
+        let (ino,st,_)=self.metadata(owner,credentials)?;
+        if st.file_type!=sosofs::layout::FT_FILE{return Err(-abi::EISDIR);}
+        Ok(Some((ino,st.size.get())))
+    }
+
     fn check_model(&self,owner:DescriptorOwner,credentials:Credentials)->Result<(),i64>{
         if !self.model || owner!=self.owner || owner.namespace!=0 || credentials!=self.credentials
             || !root_candidate() || failed(){return Err(-abi::EACCES);}
