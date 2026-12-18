@@ -693,6 +693,38 @@ requiere que el WM autocontenido use la syscall de fotograma completo;
 no acredita renderizado de ventanas, dependencias dinámicas autenticadas,
 interacción gráfica ni GPU. La feature continúa siendo opt-in.
 
+### Avance #239 — dependencias ELF nativas autenticadas
+
+La restricción anterior a un WM autocontenido se amplía al enlazador
+nativo eager: xtask enumera DT_NEEDED con readelf en el host de build,
+recorre transitivamente rootfs/lib y fija los SHA-256 por basename en
+el kernel candidato. Se admiten hasta siete DSOs más el ejecutable,
+16 MiB por artefacto, nombres simples y objetos ELF64 x86-64 ET_DYN.
+Los artefactos deben proceder del rootfs de construcción de confianza;
+no se ejecuta el ELF en el host ni se consulta su cargador dinámico.
+
+Cada petición del enlazador, incluidas las transitivas, obtiene el
+snapshot autorizado de /lib en v12 y verifica el digest y formato
+antes de mapearlo. Un nombre no fijado, dependencia ausente o digest
+incorrecto aborta el spawn con EACCES antes de otorgar DisplayInput.
+No se aceptan PT_INTERP ni objetos Linux en esta ruta, ni se abre
+el VFS legacy. El manifiesto de prueba reside en el kernel y no
+se carga desde la raíz escribible; no es aún un manifiesto OTA firmado.
+
+El arnés exige una marca del kernel por cada DSO esperado durante
+la prueba positiva. Si hay dependencias, añade un arranque con un
+DSO alterado por CoW y CRC válidos, sin tocar el ELF principal.
+Comprueba rechazo de la dependencia, ausencia de inicio y presentación,
+SSH ordinario operativo, restauración del digest original e integridad
+fuera de p2. Después conserva el caso de manipulación del WM principal.
+Si el WM es estático, la prueba negativa de DSO se omite explícitamente.
+Se añaden tests host del parser de nombres DT_NEEDED.
+
+No se ha compilado ni ejecutado. Se requiere readelf en el host y
+un WM nativo previamente construido. Falta certificar un fixture
+realmente dinámico, escritorio interactivo, admisión de GPU y política
+de producción ligada a releases. La feature sigue siendo experimental.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
