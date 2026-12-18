@@ -1025,6 +1025,47 @@ de secuencias EFI para aplicación/confirmación/reversión y
 el tratamiento 4Kn siguen pendientes. No se habilita OTA v12
 ni se cambia el formato predeterminado.
 
+### Avance #246 — certificación de la capacidad EFI nativa
+
+La certificación de SOSOTXN.BIN comprueba la geometría FAT
+contra la partición GPT, la cadena contigua exacta y todas las
+copias de la FAT; rechaza enlaces entrantes externos a la cadena,
+alias de entradas de directorio (también en subdirectorios),
+nombres duplicados y recorridos cíclicos o excesivos. El análisis
+es de sólo lectura y está acotado: hasta dos FAT, 4.194.304
+clusters, 128 directorios y 65.536 sectores de directorio.
+Superar cualquiera de estos límites no concede autoridad de
+escritura. No es un fsck general ni una autenticación del disco.
+
+NativeOtaDecision fija la partición y la entrada certificadas
+en el mismo NVMe que la raíz instalada; vuelve a exigir GPT
+coherente, identidad instalada y resize inactivo. Sólo se puede
+construir y leer en el contexto temprano del kernel (PID 0).
+La admisión nativa utiliza la lectura acotada y emite
+V12_OTA_ESP_CERTIFIED o V12_OTA_ESP_REJECTED; no recurre
+al localizador legacy si falla la certificación. La capacidad
+no expone escrituras ni LBA arbitrarias.
+
+El formato actual de SOSOTXN.BIN tiene cuatro ranuras de
+1 KiB dentro de 4 KiB. No garantiza independencia de ranuras
+ante cortes de alimentación en 4Kn ni en medios cuyo dominio
+real de fallo sea de 4 KiB (incluido 512e si no hay otra garantía).
+BootPublication::independent_slots exige alineación y tamaño
+compatible con el dominio de fallo acreditado. La geometría
+lógica NVMe es sólo una condición necesaria, no una prueba
+de atomicidad ante pérdida de energía. Se necesita un formato
+de registro con ranuras separadas físicamente (p. ej. 4 KiB
+por ranura), migración offline y compatibilidad del shim,
+cliente y herramientas antes de habilitar publicaciones allí.
+
+Tests host de geometría, FAT discordantes, enlaces cruzados,
+alias anidados y duplicados, y dominio de fallo. El arnés QEMU
+de instalación exige certificación positiva y rechazo de huecos
+ausentes o truncados. Sin compilación ni ejecución todavía.
+La guarda de escritura EFI sigue intacta; quedan pendientes
+la publicación restringida, el nuevo formato para 4Kn,
+la protección del shim y pruebas de cortes reales.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
