@@ -6032,6 +6032,15 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
         }) {
             return Err(-abi::EINVAL);
         }
+        // Reject protected snapshots before removing their reclaim records.
+        // set_prot also enforces this policy, but calling it after forget_range
+        // would silently make a rejected mprotect pin resident model pages.
+        if space.with_mmap_mut(|book| book.regions.iter().any(|r|
+            r.v12_snapshot && r.virt_start < end
+                && r.virt_start.saturating_add(r.len) > pin_start))
+        {
+            return Err(-abi::EINVAL);
+        }
         let mut va = addr & !0xfff;
         while va < end {
             let in_mmap = space.find_mmap_region(va).is_some();
