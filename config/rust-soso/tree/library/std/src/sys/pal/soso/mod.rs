@@ -295,49 +295,31 @@ mod bootstrap {
     /// se llama al resolvedor. Sin el `_start` de glibc nadie lo hace, y la
     /// primera llamada salta a la dirección 0.
     fn aplicar_ifunc() {
-        const SHT_RELA: u32 = 4;
         const R_X86_64_IRELATIVE: u64 = 37;
+        // La tabla de cabeceras de sección (e_shoff) NO forma parte de
+        // los PT_LOAD en todos los ELF. Wild proporciona los límites de
+        // .rela.plt incluso cuando está vacía; no dependemos de .shdr.
         unsafe extern "C" {
-            static __ehdr_start: u8;
+            static __rela_iplt_start: u8;
+            static __rela_iplt_end: u8;
         }
         unsafe {
-            let ehdr = &raw const __ehdr_start;
-            let shoff = ptr::read_unaligned(ehdr.byte_add(40).cast::<u64>());
-            let shentsize = ptr::read_unaligned(ehdr.byte_add(58).cast::<u16>());
-            let shnum = ptr::read_unaligned(ehdr.byte_add(60).cast::<u16>());
-            if shoff == 0 || shentsize < 64 || shnum == 0 {
-                return;
-            }
-            let shdrs = ehdr.byte_add(shoff as usize);
-            for i in 0..shnum as usize {
-                let sh = shdrs.byte_add(i * shentsize as usize);
-                let ty = ptr::read_unaligned(sh.byte_add(4).cast::<u32>());
-                if ty != SHT_RELA {
-                    continue;
-                }
-                let addr = ptr::read_unaligned(sh.byte_add(16).cast::<u64>());
-                let size = ptr::read_unaligned(sh.byte_add(32).cast::<u64>());
-                let entsize = ptr::read_unaligned(sh.byte_add(56).cast::<u64>());
-                if addr == 0 || entsize < 24 || size < entsize {
-                    continue;
-                }
-                let n = size / entsize;
-                let base = ptr::with_exposed_provenance::<u8>(addr as usize);
-                for j in 0..n {
-                    let ent = base.add((j * entsize) as usize);
-                    let r_offset = ptr::read_unaligned(ent.cast::<u64>());
-                    let r_info = ptr::read_unaligned(ent.byte_add(8).cast::<u64>());
-                    let r_addend = ptr::read_unaligned(ent.byte_add(16).cast::<u64>());
-                    if r_info & 0xffff_ffff != R_X86_64_IRELATIVE || r_addend == 0 {
-                        continue;
-                    }
+            let start = (&raw const __rela_iplt_start).addr();
+            let end = (&raw const __rela_iplt_end).addr();
+            let mut addr = start;
+            while end.saturating_sub(addr) >= 24 {
+                let ent = ptr::with_exposed_provenance::<u8>(addr);
+                let r_offset = ptr::read_unaligned(ent.cast::<u64>());
+                let r_info = ptr::read_unaligned(ent.byte_add(8).cast::<u64>());
+                let r_addend = ptr::read_unaligned(ent.byte_add(16).cast::<u64>());
+                if r_info & 0xffff_ffff == R_X86_64_IRELATIVE && r_addend != 0 {
                     let resolver = core::mem::transmute::<usize, extern "C" fn() -> usize>(
                         r_addend as usize,
                     );
-                    let fp = resolver();
                     let slot = ptr::with_exposed_provenance_mut::<usize>(r_offset as usize);
-                    *slot = fp;
+                    *slot = resolver();
                 }
+                addr += 24;
             }
         }
     }
@@ -396,40 +378,22 @@ mod bootstrap {
 
     /// `.init_array`: constructores de C++ y de `crtbegin`.
     fn aplicar_init() {
-        const SHT_INIT_ARRAY: u32 = 14;
+        // Los límites de .init_array son direcciones virtuales de la
+        // imagen cargada, no offsets de metadatos del fichero ELF.
         unsafe extern "C" {
-            static __ehdr_start: u8;
+            static __init_array_start: u8;
+            static __init_array_end: u8;
         }
         unsafe {
-            let ehdr = &raw const __ehdr_start;
-            let shoff = ptr::read_unaligned(ehdr.byte_add(40).cast::<u64>());
-            let shentsize = ptr::read_unaligned(ehdr.byte_add(58).cast::<u16>());
-            let shnum = ptr::read_unaligned(ehdr.byte_add(60).cast::<u16>());
-            if shoff == 0 || shentsize < 64 || shnum == 0 {
-                return;
-            }
-            let shdrs = ehdr.byte_add(shoff as usize);
-            for i in 0..shnum as usize {
-                let sh = shdrs.byte_add(i * shentsize as usize);
-                let ty = ptr::read_unaligned(sh.byte_add(4).cast::<u32>());
-                if ty != SHT_INIT_ARRAY {
-                    continue;
-                }
-                let addr = ptr::read_unaligned(sh.byte_add(16).cast::<u64>());
-                let size = ptr::read_unaligned(sh.byte_add(32).cast::<u64>());
-                if addr == 0 || size < 8 {
-                    continue;
-                }
-                let n = size / 8;
-                let base = ptr::with_exposed_provenance::<u64>(addr as usize);
-                for j in 0..n {
-                    let fp = ptr::read_unaligned(base.add(j as usize));
-                    if fp == 0 {
-                        continue;
-                    }
+            let mut addr = (&raw const __init_array_start).addr();
+            let end = (&raw const __init_array_end).addr();
+            while end.saturating_sub(addr) >= 8 {
+                let fp = ptr::read_unaligned(ptr::with_exposed_provenance::<u64>(addr));
+                if fp != 0 {
                     let ctor = core::mem::transmute::<usize, extern "C" fn()>(fp as usize);
                     ctor();
                 }
+                addr += 8;
             }
         }
     }
