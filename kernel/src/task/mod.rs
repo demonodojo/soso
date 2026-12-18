@@ -836,6 +836,17 @@ pub fn olvidar_salida(pid: u64) {
 // Observe the probe's exit in the kernel; log outside PROCS.
 static V12_WM_PID: AtomicU64 = AtomicU64::new(0);
 static V12_WM_EXIT: AtomicU64 = AtomicU64::new(0);
+static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+// Called only after a successful framebuffer presentation syscall.
+pub(super) fn note_v12_desktop_present() {
+    if cfg!(feature="v12-test-desktop") && current_pid() != 0
+        && current_pid() == V12_WM_PID.load(Ordering::Acquire)
+        && crate::drivers::fb::framebuffer_owner() == current_pid() {
+        V12_WM_PRESENTED.store(true,Ordering::Release);
+    }
+}
 
 fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> bool {
     let (parent, hpid, hpgid) = (procs[idx].parent, procs[idx].pid, procs[idx].pgid);
@@ -2356,8 +2367,11 @@ pub fn spawn_console_io_cwd(
     if candidate_wm {
         let data = v12_data.as_ref().ok_or(-abi::EACCES)?;
         let expected = option_env!("SOSO_V12_WM_SHA256").ok_or(-abi::EACCES)?;
-        if soso_update_core::hex_sha256(data) != expected
-            || elf::linux::marked(data) || elf::has_interp(data) {
+        if soso_update_core::hex_sha256(data) != expected {
+            crate::println!("V12_DESKTOP_TEST_DIGEST_MISMATCH");
+            return Err(-abi::EACCES);
+        }
+        if elf::linux::marked(data) || elf::has_interp(data) {
             return Err(-abi::EACCES);
         }
     }
@@ -3254,7 +3268,16 @@ extern "C" fn schedule_inner() -> ! {
         if es_bsp {
             if cfg!(feature="v12-test-desktop") {
                 let code = V12_WM_EXIT.swap(0,Ordering::AcqRel);
-                if code != 0 { crate::println!("V12_DESKTOP_TEST_EXIT code={}",code-1); }
+                if code != 0 {
+                    if V12_WM_PRESENTED.load(Ordering::Acquire) {
+                        crate::println!("V12_DESKTOP_TEST_FRAME_PRESENTED");
+                    }
+                    crate::println!("V12_DESKTOP_TEST_EXIT code={}",code-1);
+                    if crate::drivers::fb::framebuffer_owner() == 0
+                        && !crate::drivers::fb::graphics_mode() {
+                        crate::println!("V12_DESKTOP_TEST_FB_RELEASED");
+                    }
+                }
             }
             // Centinela: nadie debería escribir por encima de la cima de
             // KSTACK. Se comprueba aquí porque es el sitio por el que se pasa
