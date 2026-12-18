@@ -953,6 +953,42 @@ publicación nativa rechaza deliberadamente. También queda pendiente
 el tratamiento del diario PREPARADO tras un corte entre armado EFI
 y diario ARMADO.
 
+### Avance #246 — transiciones durables OTA y cortes de armado
+
+El aplicador compartido resuelve explícitamente el corte con EFI
+ARMADO y diario PREPARADO: publica primero el diario ARMADO,
+después APLICANDO y sólo entonces modifica la raíz. Las
+transiciones inválidas dejan de ignorarse. La cancelación de un
+diario ARMADO publica REVERTIDO sin reescribir los ficheros
+activos, ya que el contrato impide tocarlos antes de APLICANDO.
+La secuencia usa suma comprobada al cambiar de estado y antes
+de cada operación de fichero, para no envolver el contador.
+
+La publicación nativa del diario valida que cada incremento sea
+un único evento permitido sin modificaciones de progreso, o el
+avance de exactamente un fichero dentro de APLICANDO o
+REVIRTIENDO. No admite acreditar PROBANDO/CONFIRMADO sin todos
+los ficheros aplicados ni cerrar una reversión normal antes de
+restaurarlos. Se distingue la cancelación previa al primer
+cambio de raíz.
+
+El cierre del diario de rescate legacy publica cada transición
+por separado (REVIRTIENDO y REVERTIDO), sin saltar secuencias
+ni sobreescribir la copia activa. El recuperador no publica la
+decisión final en EFI si algún paso falla. El adaptador nativo
+todavía no se habilita para rescate: debe verificar la relación
+entre el punto retenido y el inventario de la operación, y
+acreditar los progresos necesarios antes de cerrar.
+
+Pruebas de cortes simulados en el armado y aplicación, rechazo
+sin escrituras de estados inválidos, cancelación previa,
+agotamiento del contador, transiciones nativas y reanudación
+tras fallo del segundo paso de cierre de rescate.
+Pendientes compilación, ejecución host/QEMU, reserva de toda la
+secuencia necesaria antes de iniciar una recuperación, capacidad
+EFI estrecha y durabilidad sobre 4Kn. No se levanta la guarda
+de escritura EFI de v12 ni se activa OTA de producción.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
