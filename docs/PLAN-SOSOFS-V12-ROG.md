@@ -238,6 +238,37 @@ lectura y pruebas de autorización de los servicios que lo consumen.
 No se amplía el ABI raw ni se otorga ModelStore al init candidato.
 No se activa v12 por defecto.
 
+### Avance #239 — admisión Sosomfs de solo lectura
+
+Tras admitir la raíz candidata instalada y comprobar la coherencia del
+arranque, se certifican ambas GPT y la identidad de p3. El dispositivo
+de modelos fija su extensión en NVMe 0, comprueba los rangos antes de
+cada lectura, excluye cualquier bloque parcial de cola y rechaza toda
+escritura y flush. El volumen se monta en CANDIDATE_MODELS, separado
+del MODELS legacy y sin grow, scratch ni importación. Un fallo de
+admisión no impide que arranque la raíz.
+
+El montaje Sosomfs estricto selecciona el superbloque CRC-válido más
+reciente y comprueba su geometría de volumen único, capacidad y
+catálogo (máximo 16 MiB de catálogo serializado). Valida nombres,
+rutas, duplicados, extents, prefetch y límites antes de publicar el
+volumen. El parser general también rechaza contadores imposibles y
+registros truncados antes de reservar memoria.
+
+Tests host: catálogo válido y lectura, superbloque nuevo inválido,
+desbordamientos, extents fuera de volumen, escapes y duplicados,
+contadores malformados y registros truncados. El arnés de instalación
+exige V12_MODELS_RO_MOUNTED y compara todos los bytes fuera de p2;
+comprueba que un resize pendiente no admita p3 y que la sesión SSH
+no pueda importar ni reservar scratch.
+
+Pendientes compilación y ejecución. El montaje interno aún no expone
+/models a los procesos: falta enrutamiento y descriptores autorizados
+para ambos ABI, incluyendo mmap e integridad en lectura no secuencial.
+No se habilitan escrituras ni se conceden capacidades ModelStore a
+init o SSH. Los límites de catálogo y geometría deben validarse con
+los modelos empaquetados reales antes de activar v12 por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
