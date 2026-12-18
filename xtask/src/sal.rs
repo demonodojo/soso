@@ -108,11 +108,13 @@ fn sha256_hex(datos: &[u8]) -> String {
 /// - `native/sal` y `native/sal-llc`: el compilador nativo de soso, del
 ///   paquete `sal` del catálogo de Sal (comprobado contra su manifiesto).
 ///
+/// Con `cross` sólo prepara el compilador Linux y las fuentes de la etiqueta.
 /// Nunca mira el checkout `../sal`.
-pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
+pub fn preparar_version(root: &Path, v: &str, cross: bool) -> std::path::PathBuf {
     let dir = root.join("target/sal").join(format!("v{v}"));
     let listo = dir.join("listo");
-    if listo.is_file() {
+    let listo_cross = dir.join("listo-cross");
+    if listo.is_file() || (cross && listo_cross.is_file()) {
         return dir;
     }
     let _ = fs::remove_dir_all(&dir);
@@ -143,6 +145,30 @@ pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
             .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
     );
     let _ = fs::remove_file(&tgz);
+    // La release del host puede publicarse antes que el paquete nativo.
+    // No consultar el catálogo en modo cruzado ni marcarlo como completo.
+    if cross {
+        let tag = format!("refs/tags/v{v}");
+        let peeled = format!("{tag}^{{}}");
+        let remoto = format!("https://github.com/{REPO_SAL}.git");
+        let out = Command::new("git")
+            .args(["ls-remote", "--exit-code", &remoto, &tag, &peeled])
+            .output()
+            .expect("git ls-remote (Sal)");
+        assert!(out.status.success(), "no se pudo resolver la etiqueta Sal {v}");
+        let refs = String::from_utf8(out.stdout).expect("refs Sal UTF-8");
+        let commit = refs.lines().filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == peeled.as_str())
+            .or_else(|| refs.lines().filter_map(|line| line.split_once('\t'))
+                .find(|(_, name)| *name == tag.as_str()))
+            .map(|(sha, _)| sha)
+            .expect("la etiqueta Sal no tiene commit");
+        fs::write(dir.join("raiz/ORIGEN-SAL"), format!("sal {v} {commit}\n")).unwrap();
+        fs::write(dir.join("origen.txt"),
+            format!("sal-version=1\nversion={v}\ncommit={commit}\nrepositorio=https://github.com/{REPO_SAL}\n")).unwrap();
+        fs::write(&listo_cross, b"").unwrap();
+        return dir;
+    }
     // Paquete `sal` de su catálogo: compilador nativo y sal-llc.
     let base = format!("https://raw.githubusercontent.com/{REPO_SAL}/main/paquetes/sal/{v}");
     let txt_p = dir.join("paquete.txt");
@@ -288,7 +314,7 @@ pub fn build(args: &[String]) {
         }
     } else {
         let v = version_fijada(&root);
-        let dir = preparar_version(&root, &v);
+        let dir = preparar_version(&root, &v, cross);
         println!("sal: versión {v} ({})", dir.display());
         procedencia = procedencia_fijada(&root);
         ejecutar(
@@ -301,9 +327,11 @@ pub fn build(args: &[String]) {
         copiar_std_io(&dir.join("raiz/std/io"), &std_io);
         let native = root.join("target/sal/native");
         let _ = fs::remove_dir_all(&native);
-        fs::create_dir_all(&native).unwrap();
-        for n in ["sal", "sal-llc"] {
-            fs::copy(dir.join("native").join(n), native.join(n)).unwrap();
+        if !cross {
+            fs::create_dir_all(&native).unwrap();
+            for n in ["sal", "sal-llc"] {
+                fs::copy(dir.join("native").join(n), native.join(n)).unwrap();
+            }
         }
         fs::copy(dir.join("origen.txt"), root.join("target/sal/sdk/origen.txt")).unwrap();
     }
