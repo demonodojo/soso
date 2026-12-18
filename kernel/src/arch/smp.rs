@@ -228,7 +228,11 @@ pub fn init(rsdp_phys: u64) {
             espera += 1;
         }
         if CPUS_ONLINE.load(Ordering::SeqCst) == antes {
-            crate::println!("smp: apic {apic_id} no respondió");
+            crate::println!("smp: apic {apic_id} no respondió; se detiene el arranque de APs");
+            // A late AP may still read the shared trampoline. Never patch it
+            // for another CPU after a timeout: that could duplicate a stack,
+            // per-CPU index and TLB acknowledgement slot.
+            break;
         } else {
             arrancadas += 1;
         }
