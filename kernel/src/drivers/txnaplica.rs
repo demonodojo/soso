@@ -130,7 +130,10 @@ fn recuperar_v12_readonly() -> bool {
     let esp=leer_bootrec();
     let dir=match &esp {
         EstadoEsp::Registro(r)=>r.dir.clone(),
-        EstadoEsp::Roto=>return false,
+        EstadoEsp::Roto=>{
+            crate::println!("V12_OTA_BOOT_REJECTED: unreadable decision");
+            return false;
+        },
         EstadoEsp::Ausente=>match boot_list(DIR_BASE) {
             Ok(None)=>return true,
             Ok(Some(entries)) if entries.is_empty()=>return true,
@@ -150,9 +153,31 @@ fn recuperar_v12_readonly() -> bool {
         },
     };
     if let EstadoEsp::Registro(rec)=&esp {
-        if rec.seq==u64::MAX || !rec.permite_version(rec.version_efectiva()) {return false;}
+        // With a floor, read the actual root release, not just the two
+        // versions declared by the ESP. Never admit a pending decision.
+        let release = if rec.version_minima.is_some() {
+            match boot_read("/etc/soso-release") {
+                Ok(Some(bytes)) => Some(bytes),
+                _ => return false,
+            }
+        } else { None };
+        let version = release.as_deref().and_then(|bytes| {
+            let text = core::str::from_utf8(bytes).ok()?;
+            let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
+            let version = versions.next()?;
+            if versions.next().is_some() { return None; }
+            Some(version)
+        });
+        if !rec.permite_arranque_sin_recuperacion(version) {
+            crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
+            return false;
+        }
     }
-    matches!(reconcile(&esp,&diario),Recuperacion::Normal)
+    if !matches!(reconcile(&esp,&diario),Recuperacion::Normal) {
+        crate::println!("V12_OTA_BOOT_REJECTED: journal requires recovery");
+        return false;
+    }
+    true
 }
 
 fn ejecutar(dir: &str, diario: EstadoJournal, aplicar: bool) -> bool {
