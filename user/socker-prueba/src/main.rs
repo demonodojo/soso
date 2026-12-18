@@ -2338,7 +2338,15 @@ fn v12_model_shared_probe(path: &str, expected: [u8; 32]) -> bool {
         if h.join().is_err() { joined = false; }
     }
     let ok = guarded && joined && probe.passed.load(Ordering::Acquire) == 4;
-    let removed = sys::munmap(base, 8192) == 0;
+    // The last exiting thread can still hold its kernel Arc briefly after
+    // publishing the join word. Do not treat that safe EBUSY as corruption.
+    let deadline = sys::uptime_ms().saturating_add(5_000);
+    let removed = loop {
+        let rc = sys::munmap(base, 8192);
+        if rc == 0 { break true; }
+        if rc != -abi::EBUSY || sys::uptime_ms() >= deadline { break false; }
+        let _ = sys::sched_yield();
+    };
     ok && removed
 }
 
