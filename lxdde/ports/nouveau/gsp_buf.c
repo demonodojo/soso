@@ -607,9 +607,15 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
 
     /* Map only for this transfer. After confirmed CE completion, clear
      * the source PTEs and confirm GPU MMU invalidation before unpinning. */
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&b->dma_window_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return -1;
+    }
     if (gsp_vmm_map_pages(b->vmm, G6_SRC_VA, phys, npages, GSP_VMM_SYSMEM) != 0) {
         lx_printk("nouveau-lx: G6 — DMA: fallo al mapear el origen (%u páginas)\n",
                   npages);
+        __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
         return -2;
     }
 
@@ -633,7 +639,8 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
             if (chunk == 0) {
                 lx_printk("nouveau-lx: G6 — DMA: troceo inválido en off=%llu\n",
                           (unsigned long long)off);
-                return -2;
+                __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
+        return -2;
             }
             if (gsp_ce_copy_sync(b->ce, va + offset + off,
                                  G6_SRC_VA + (uint64_t)src_off + off,
@@ -645,14 +652,17 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
                               (unsigned long long)chunk,
                               (unsigned long long)size);
                 }
-                return -2;
+                __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
+        return -2;
             }
         }
     }
     if (gsp_vmm_unmap(b->vmm, G6_SRC_VA, (uint64_t)npages * VRAM_PAGE) != 0) {
         lx_printk("nouveau-lx: G6 — DMA source invalidation failed\n");
+        __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
         return -2;
     }
+    __atomic_store_n(&b->dma_window_state, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -699,9 +709,18 @@ int gsp_buf_download_dma(struct gsp_buf *b, uint64_t src_va, uint64_t src_offset
             return -1;
         }
     }
+    if (!b->ce || b->ce->stuck) {
+        return -1;
+    }
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&b->dma_window_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return -1;
+    }
     if (gsp_vmm_map_pages(b->vmm, G6_SRC_VA, phys, npages, GSP_VMM_SYSMEM) != 0) {
         lx_printk("nouveau-lx: G6 — present DMA: fallo al mapear destino (%u páginas)\n",
                   npages);
+        __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
         return -1;
     }
     {
@@ -720,7 +739,8 @@ int gsp_buf_download_dma(struct gsp_buf *b, uint64_t src_va, uint64_t src_offset
                 chunk &= ~(VRAM_PAGE - 1ull);
             }
             if (chunk == 0) {
-                return -1;
+                __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
+        return -1;
             }
             if (gsp_ce_copy_sync(b->ce, G6_SRC_VA + (uint64_t)dst_off + off,
                                  src_va + src_offset + off, (uint32_t)chunk,
@@ -731,10 +751,16 @@ int gsp_buf_download_dma(struct gsp_buf *b, uint64_t src_va, uint64_t src_offset
                               (unsigned long long)off, (unsigned long long)chunk,
                               (unsigned long long)size);
                 }
-                return -1;
+                __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
+        return -1;
             }
         }
     }
+    if (gsp_vmm_unmap(b->vmm, G6_SRC_VA, (uint64_t)npages * VRAM_PAGE) != 0) {
+        __atomic_store_n(&b->dma_window_state, 2, __ATOMIC_RELEASE);
+        return -1;
+    }
+    __atomic_store_n(&b->dma_window_state, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
