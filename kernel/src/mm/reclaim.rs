@@ -228,14 +228,14 @@ pub fn unpin_range(space: &AddrSpace, va: u64, len: u64) {
 
 /// Scope-bound pin for synchronous DMA. Construct before translating user
 /// pages and keep alive until the device has stopped accessing them.
-#[cfg(feature = "lxdde")]
+#[cfg(any(feature = "lxdde", feature = "v12-test-model-reclaim"))]
 pub(crate) struct DmaPinGuard<'a> {
     space: &'a AddrSpace,
     start: u64,
     len: u64,
 }
 
-#[cfg(feature = "lxdde")]
+#[cfg(any(feature = "lxdde", feature = "v12-test-model-reclaim"))]
 impl<'a> DmaPinGuard<'a> {
     pub(crate) fn new(space: &'a AddrSpace, start: u64, len: u64) -> Option<Self> {
         if len == 0 || start.checked_add(len)? > crate::task::addrspace::USER_MAX {
@@ -246,7 +246,7 @@ impl<'a> DmaPinGuard<'a> {
     }
 }
 
-#[cfg(feature = "lxdde")]
+#[cfg(any(feature = "lxdde", feature = "v12-test-model-reclaim"))]
 impl Drop for DmaPinGuard<'_> {
     fn drop(&mut self) {
         unpin_range(self.space, self.start, self.len);
