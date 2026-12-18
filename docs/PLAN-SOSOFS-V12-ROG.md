@@ -557,6 +557,38 @@ validación integral con y sin reclaim experimental, Linux dinámico
 (PT_INTERP no admitido en este root), DMA real, aplicaciones nativas,
 escritorio y recuperación/OTA. No se activa reclaim por defecto.
 
+### Avance #239 — aplicaciones nativas y servicio TLS
+
+La aceptación de root instalado incluye la ejecución real de mkdir,
+cp, mv, cat, echo, ls, rm, sosh y soso-std-test. El fixture crea un
+fichero binario de 12 KiB + 17 bytes, lo copia y renombra, comprueba
+un pipeline con redirección de entrada/salida y append, verifica
+cada byte del resultado y del original, comprueba el listado y
+elimina el árbol. Se exigen códigos de salida y contenido correcto,
+no sólo que sea posible lanzar los ejecutables.
+
+La shell libera inmediatamente los descriptores de redirección
+propios tras spawn exitoso: en v12 la delegación crea un lease para
+el hijo y conserva el original en el padre, a diferencia de la
+transferencia legacy. El cierre antes del siguiente open evita
+retener leases en la shell o cerrar un slot legacy reutilizado.
+Coreutils reserva buffers de lectura de forma fallible y conserva
+el errno de escritura y cierre, incluido ENOSPC. El test de soso-std
+ya no ignora errores de escritura/cierre y limpia su fichero.
+
+La regresión TLS conecta por loopback al servicio iniciado por init,
+envía una petición de puerto inválido y exige la respuesta exacta
+del proceso de túnel. No utiliza DNS ni servidores externos; prueba
+listener, spawn, transferencia del socket y protocolo inicial, no
+un handshake TLS real. Ambas regresiones son obligatorias en
+test-install-v12, con o sin reclaim experimental.
+
+Implementación sin compilación ni ejecución. Quedan por validar la
+suite, la autenticación TLS real, las aplicaciones de escritorio,
+inferencia/GPU, Linux dinámico y OTA/rescate. No se amplían las
+capacidades globales de los procesos candidatos ni se habilita
+el root v12 por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
