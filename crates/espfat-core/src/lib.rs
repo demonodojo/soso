@@ -1077,6 +1077,57 @@ mod exclusive_slot_tests {
         assert!(certify(img).is_err());
     }
 
+    #[cfg(feature = "std")]
+    struct WritableImage(Image);
+    #[cfg(feature = "std")]
+    impl Sectores for WritableImage {
+        fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError> {
+            self.0.leer(lba, buf)
+        }
+        fn escribir(&mut self, lba: u64, buf: &[u8]) -> Result<(), FatError> {
+            let sec = self.0.0.get_mut(lba as usize).ok_or(FatError::Io)?;
+            if buf.len() != SECTOR { return Err(FatError::Io); }
+            sec.copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn offline_replacement_is_aligned_disjoint_and_releases_old_chain() {
+        let mut vol = Volumen::abrir(WritableImage(fixture())).unwrap();
+        let data = [0x42; 4096];
+        let slot = vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", 1024, &data, 0, 32, 8).unwrap();
+        assert_eq!(slot.data_lba, 8);
+        assert_eq!(slot.size, 4096);
+        assert_eq!(vol.leer_fat(2).unwrap(), 0);
+        assert_eq!(vol.leer_fat(3).unwrap(), 0);
+        for i in 0..8 {
+            assert_eq!(vol.dispositivo().0.0[8+i], [0x42; SECTOR]);
+        }
+        assert_eq!(vol.certificar_exclusivo(b"SOSOTXN ", b"BIN", 4096, 32).unwrap(), slot);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn offline_replacement_refuses_no_aligned_space_and_aliases() {
+        let mut img = fixture();
+        for copy in 0..2 {
+            for cluster in [6, 14, 22] { set_fat(&mut img, copy, cluster, 0xffff); }
+        }
+        let mut vol = Volumen::abrir(WritableImage(img)).unwrap();
+        assert_eq!(vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", 1024,
+            &[0; 4096], 0, 32, 8), Err(FatError::SinEspacio));
+        assert_eq!(vol.localizar(b"SOSOTXN ", b"BIN", 1024).unwrap().cluster, 2);
+        let mut img = fixture();
+        // Corrupt directory entry refers to an apparently free cluster.
+        dirent(&mut img, 6, 0, b"OTHER   BIN", 0x20, 6, 512);
+        let mut vol = Volumen::abrir(WritableImage(img)).unwrap();
+        assert!(vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", 1024,
+            &[0; 4096], 0, 32, 8).is_err());
+        assert_eq!(vol.dispositivo().0.0[8], [0; SECTOR]);
+    }
+
     #[test]
     fn exclusive_slot_rejects_geometry_outside_partition() {
         let mut vol = Volumen::abrir(fixture()).unwrap();
