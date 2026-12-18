@@ -17,7 +17,7 @@ use spin::Mutex;
 
 static NEXT_ADDR_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 use super::mmap::{self, MmapRegion};
-use x86_64::registers::control::{Cr3, Cr3Flags};
+use x86_64::registers::control::Cr3Flags;
 use x86_64::structures::paging::{
     FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
     PhysFrame, Size2MiB, Size4KiB, Translate,
