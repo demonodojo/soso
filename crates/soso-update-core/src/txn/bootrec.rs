@@ -114,6 +114,51 @@ impl From<RecordError> for BootRecError {
     }
 }
 
+/// A checked single-slot publication. The complete expected image permits
+/// readback of *all* slots, not just the new decision. Callers must hold
+/// their writer lock from preparation through write, durable flush and
+/// verification. This value never performs I/O or grants disk authority.
+#[derive(Debug)]
+pub struct BootPublication {
+    offset: usize,
+    image: Vec<u8>,
+    next: BootRecord,
+}
+
+impl BootPublication {
+    pub fn prepare(before: &[u8], offset: usize, bytes: &[u8])
+        -> Result<Self, BootRecError>
+    {
+        let next = BootRecord::validar_publicacion(before, offset, bytes)?;
+        let mut image = before.to_vec();
+        let end = offset.checked_add(bytes.len()).ok_or(RecordError::Desbordado)?;
+        image.get_mut(offset..end).ok_or(RecordError::CampoInvalido("ranura"))?
+            .copy_from_slice(bytes);
+        // Reject a prospective image that would not select exactly this
+        // record (e.g. contradictory retained records) before writing.
+        if BootRecord::pick(&image)? != next {
+            return Err(RecordError::CampoInvalido("publicacion").into());
+        }
+        Ok(Self { offset, image, next })
+    }
+
+    pub fn offset(&self) -> usize { self.offset }
+
+    pub fn slot(&self) -> &[u8] {
+        &self.image[self.offset..self.offset + SLOT_SIZE]
+    }
+
+    /// Check only after a successful durable flush. This is a byte-for-byte
+    /// comparison, so collateral changes to old slots cannot pass just
+    /// because the new slot still parses.
+    pub fn verify(&self, after: &[u8]) -> Result<(), BootRecError> {
+        if after != self.image.as_slice() || BootRecord::pick(after)? != self.next {
+            return Err(RecordError::CampoInvalido("relectura").into());
+        }
+        Ok(())
+    }
+}
+
 impl BootRecord {
     pub fn nuevo(decision: Decision, id: TxnId, nueva: &str, anterior: &str, seq: u64) -> Self {
         Self {
@@ -367,5 +412,55 @@ mod native_boot_tests {
             r.seq = u64::MAX;
             assert!(!r.permite_arranque_sin_recuperacion(Some(r.version_efectiva())));
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn fixture() -> (Vec<u8>, BootRecord) {
+        let id = TxnId::from_manifest(b"publication");
+        let mut old = BootRecord::nuevo(Decision::Idle, id, "0.9.0", "0.9.0", 1);
+        old.elevar_suelo("0.9.0").unwrap();
+        let mut before = vec![0; BOOTREC_SIZE];
+        let at = old.ranura() * SLOT_SIZE;
+        before[at..at + SLOT_SIZE].copy_from_slice(&old.format().unwrap());
+        (before, old)
+    }
+
+    #[test]
+    fn exact_publication_and_readback() {
+        let (before, mut next) = fixture();
+        next.seq += 1;
+        let p = BootPublication::prepare(&before, next.ranura() * SLOT_SIZE,
+            &next.format().unwrap()).unwrap();
+        let mut after = before.clone();
+        after[p.offset()..p.offset() + SLOT_SIZE].copy_from_slice(p.slot());
+        assert_eq!(p.verify(&after), Ok(()));
+        assert_eq!(BootRecord::pick(&after).unwrap(), next);
+        // A torn new slot or even a change in unused bytes of an old
+        // slot is not a successful publication.
+        assert!(p.verify(&before).is_err());
+        let mut damaged = after.clone();
+        damaged[p.offset() + 8] ^= 1;
+        assert!(p.verify(&damaged).is_err());
+        after[BOOTREC_SIZE - 1] ^= 1;
+        assert!(p.verify(&after).is_err());
+        assert!(p.verify(&after[..SLOT_SIZE]).is_err());
+    }
+
+    #[test]
+    fn publication_rejects_stale_wrong_slot_and_floor_loss() {
+        let (before, mut next) = fixture();
+        let raw = next.format().unwrap();
+        assert!(BootPublication::prepare(&before, next.ranura() * SLOT_SIZE, &raw).is_err());
+        next.seq += 1;
+        let raw = next.format().unwrap();
+        assert!(BootPublication::prepare(&before, 0, &raw).is_err());
+        next.version_minima = None;
+        assert!(BootPublication::prepare(&before, next.ranura() * SLOT_SIZE,
+            &next.format().unwrap()).is_err());
     }
 }
