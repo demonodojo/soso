@@ -1726,11 +1726,15 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                 return error_bits&1==0;
             }
             if available==0 || error_bits&1!=0 {return false;}
-            let Some(delta)=va.checked_sub(region.virt_start) else{return false;};
-            let Some(off)=region.file_offset.checked_add(delta) else{return false;};
-            let n=region.file_len.saturating_sub(off).min(4096) as usize;
-            if n==0{return false;}
-            let Ok(off)=usize::try_from(off) else{return false;};
+            let Some((off, n)) = mmap::model_page_range(&region, va) else {
+                return false;
+            };
+            // Recover frames from the existing reclaimable cache before
+            // allocating payload. Protected v12 pages remain non-evictable
+            // until the user-buffer and SMP paths have been validated.
+            if !crate::mm::reclaim::ensure_free_frames(1) {
+                return false;
+            }
             let Some(frame)=crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame()
                 else{return false;};
             let dst=unsafe{&mut *crate::mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr::<[u8;4096]>()};
