@@ -5458,13 +5458,14 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         }
         for (i = 0; i < 3u; i++) {
             if (gsp_vmm_translate(&v, G6_SRC_VA + (uint64_t)i * 4096ull,
-                                  &phys_leida, &pte) != 0 ||
-                phys_leida != phys[i]) {
-                printf("FALLO: la ventana del origen traduce la página %u a 0x%llx "
-                       "(esperaba 0x%llx)\n", i, (unsigned long long)phys_leida,
-                       (unsigned long long)phys[i]);
+                                  &phys_leida, &pte) == 0) {
+                printf("FALLO: DMA deja mapeada la página de origen %u\n", i);
                 return -1;
             }
+        }
+        if (buf.dma_window_state != 0) {
+            printf("FALLO: DMA correcto no libera la ventana\n");
+            return -1;
         }
         pb = (const uint32_t *)((const unsigned char *)chan.pushbuf.va + antes);
         if (pb_method_value(pb, (chan.pb_pos - antes) / 4u, NVC6B5_OFFSET_IN_UPPER, &hi) != 0 ||
@@ -5656,6 +5657,22 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         }
         printf("OK: el DMA rechaza src_off >= 4096, lista corta para el footprint "
                "del CE y ventana pasada\n");
+
+        /* Simulate an already occupied or poisoned window. Neither direction
+         * may submit a new command or clear that state. */
+        for (i = 1; i <= 2; i++) {
+            unsigned before_seq = ce.seq;
+            buf.dma_window_state = i;
+            if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                gsp_buf_download_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                ce.seq != before_seq || buf.dma_window_state != i) {
+                printf("FALLO: DMA reutiliza ventana ocupada o bloqueada\n");
+                return -1;
+            }
+        }
+        /* Reset only this simulated fixture; never do this on live hardware. */
+        buf.dma_window_state = 0;
+        printf("OK: DMA rechaza ventana ocupada y bloqueada en ambos sentidos\n");
 
         /* Ventana G6 ampliada (>8 GiB): reservar y traducir más allá del límite
          * anterior (8 GiB). */
