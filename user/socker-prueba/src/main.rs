@@ -69,6 +69,7 @@ fn main(args: &[String]) -> u8 {
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
         "v12-candidate-credentials" => v12_candidate_credentials(),
+        "v12-candidate-desktop-reuse" => v12_candidate_desktop_reuse(),
         "v12-candidate-models" => v12_candidate_models(false, None),
         "v12-candidate-models-shared" => v12_candidate_models(true, None),
         "v12-candidate-models-linux" => v12_candidate_models_linux(),
@@ -2804,6 +2805,42 @@ fn v12_candidate_tls() -> u8 {
         return 1;
     }
     println!("V12_CANDIDATE_TLS_SERVICE_OK");
+    0
+}
+
+/// After the installed-root desktop probe exits, an ordinary SSH child
+/// must be able to acquire every PTY and the old WM listener again.
+fn v12_candidate_desktop_reuse() -> u8 {
+    // All eight PTYs must be free. Duplicate a master, close its original
+    // and prove the slot cannot be allocated while the copy survives.
+    let mut masters = [0u64; 8];
+    let mut slots = 0u16;
+    for fd in &mut masters {
+        let Ok((master, slot)) = sys::pty_open() else { return 1; };
+        if slot >= 8 || slots & (1u16 << slot) != 0 { return 1; }
+        slots |= 1u16 << slot;
+        *fd = master;
+    }
+    if slots != 0xff || sys::pty_open() != Err(-abi::EMFILE) { return 1; }
+    let dup = sys::dup(masters[0]);
+    if dup < 0 || sys::close(masters[0]) < 0
+        || sys::pty_resize(dup as u64, 81, 25) < 0
+        || sys::pty_open() != Err(-abi::EMFILE) { return 1; }
+    if sys::close(dup as u64) < 0 { return 1; }
+    let Ok((replacement, _)) = sys::pty_open() else { return 1; };
+    masters[0] = replacement;
+    // A dup2 onto another master releases only the replaced slot.
+    if sys::dup2(masters[0], masters[1]) != masters[1] as i64 { return 1; }
+    let Ok((extra, _)) = sys::pty_open() else { return 1; };
+    if sys::pty_open() != Err(-abi::EMFILE) { return 1; }
+    if sys::close(extra) < 0 { return 1; }
+    for fd in masters { if sys::close(fd) < 0 { return 1; } }
+    // Same port as proto.sal::puerto_wm; no display capability is required
+    // to reclaim an ordinary listener after the test desktop has exited.
+    let listener = sys::tcp_listen(7430);
+    if listener < 0 || sys::close(listener as u64) < 0 { return 1; }
+    if sys::raw4(abi::SYS_FB_SET_MODE,0,0,0,0) != -abi::EPERM { return 1; }
+    println!("V12_CANDIDATE_DESKTOP_REUSE_OK");
     0
 }
 
