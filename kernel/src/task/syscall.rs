@@ -1902,9 +1902,12 @@ fn sys_write_plazo(
             // metadata». 256 MiB cubre rlibs y rmetas; los modelos de
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
-            let end = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            let offset = *pos.lock();
+            let end = offset.checked_add(data.len()).ok_or(-abi::EINVAL)?;
             if buffer_limit < THRESH { check_file_buffer(end as u64, buffer_limit)?; }
             if end > THRESH {
+                // Streaming conversion cannot split a shared open description.
+                if alloc::sync::Arc::strong_count(pos) != 1 { return Err(-abi::ENOMEM); }
                 if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
@@ -1922,8 +1925,8 @@ fn sys_write_plazo(
                     .unwrap_or(0);
                 comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             }
-            super::fcache::escribir(*inode, *pos, &data).ok_or(-abi::EIO)?;
-            *pos += data.len();
+            super::fcache::escribir(*inode, offset, &data).ok_or(-abi::EIO)?;
+            *pos.lock() = end;
             Ok(len)
         }
         Fd::StreamWrite {
@@ -2145,6 +2148,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         // imagen con `read(true).write(true)` y relee lo que acaba de formatear.
         // El contenido vive en la caché por inodo, así que se lee de ahí.
         Fd::WriteBuf { inode, pos, .. } => {
+            let mut pos = pos.lock();
             let n = super::fcache::leer(*inode, *pos, dst.as_mut_slice()).ok_or(-abi::EIO)?;
             *pos += n;
             dst.flush()?;
@@ -2353,7 +2357,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                 let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(data.len())} else {0};
                 super::fcache::abrir(ino,dir,&name,||data);
                 if flags & abi::O_TRUNC!=0 {super::fcache::truncar(ino,0).ok_or(-abi::EIO)?;}
-                let fd=Fd::WriteBuf{inode:ino,dir,name,pos:if flags & abi::O_TRUNC!=0{0}else{pos},protegida:soso_update_core::es_administrada(&path)};
+                let fd=Fd::WriteBuf{inode:ino,dir,name,pos:alloc::sync::Arc::new(spin::Mutex::new(if flags & abi::O_TRUNC!=0{0}else{pos})),protegida:soso_update_core::es_administrada(&path)};
                 return super::with_current(|p|alloc_fd(p,fd));
             }
         }
@@ -2420,7 +2424,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             {
                 let ino = lookup.unwrap();
                 super::fcache::abrir(ino, dir, &name, || data);
-                Fd::WriteBuf { inode: ino, dir, name, pos, protegida }
+                Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(pos)), protegida }
             }
         } else if (!exists || flags & abi::O_TRUNC != 0)
             && flags & abi::O_APPEND == 0
@@ -2450,7 +2454,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                 // contenido: `O_TRUNC` lo vacía igualmente.
                 super::fcache::truncar(ino, 0).ok_or(-abi::EIO)?;
             }
-            Fd::WriteBuf { inode: ino, dir, name, pos: 0, protegida }
+            Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), protegida }
         } else {
             Fd::StreamWrite {
                 dir,
@@ -2574,8 +2578,16 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
             }
             Fd::LazyFile { size, pos, .. } => (pos, *size),
             Fd::WriteBuf { inode, pos, .. } => {
-                let len = super::fcache::largo(*inode).unwrap_or(0);
-                (pos, len)
+                let mut pos = pos.lock();
+                let base = match whence {
+                    abi::SEEK_SET => 0,
+                    abi::SEEK_CUR => i64::try_from(*pos).map_err(|_| -abi::EINVAL)?,
+                    abi::SEEK_END => i64::try_from(super::fcache::largo(*inode).unwrap_or(0)).map_err(|_| -abi::EINVAL)?,
+                    _ => return Err(-abi::EINVAL),
+                };
+                let next = base.checked_add(off).filter(|n| *n >= 0).ok_or(-abi::EINVAL)?;
+                *pos = next as usize;
+                return Ok(next as u64);
             }
             Fd::StreamWrite { pos, buf, .. } => {
                 let len = *pos + buf.len();
@@ -4118,7 +4130,8 @@ fn convert_writebuf_to_stream(cuota: &CuotaDisco, f: &mut Fd, data: &[u8]) -> Re
     let dir_val = *dir;
     let name_val = name.clone();
     let protegida_val = *protegida;
-    let written = *pos;
+    if alloc::sync::Arc::strong_count(pos) != 1 { return Err(-abi::ENOMEM); }
+    let written = *pos.lock();
     let ino_val = *inode;
     // El prefijo vive en la caché desde N-001. Se saca una copia y se suelta la
     // entrada: a partir de aquí el fichero lo lleva `StreamWrite`.
@@ -5574,7 +5587,7 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
                 inode: *inode,
                 dir: *dir,
                 name: name.clone(),
-                pos: *pos,
+                pos: pos.clone(),
                 protegida: *protegida,
             }
         }
@@ -6403,10 +6416,11 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
             let old = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
             if arg >= MAX_FDS as u64 { return Err(-abi::EINVAL); }
             let Fd::V12Read { lease, pos, .. } = old else {
-                // Legacy file cursors and stream/PTY ownership do not
-                // implement Linux shared open-description duplication yet.
+                // Buffered writers share the cursor and cached inode. Other
+                // legacy file cursors and stream/PTY ownership are not ready.
                 if !matches!(old, Fd::Tty | Fd::PipeRead(_) | Fd::PipeWrite(_)
-                    | Fd::Tcp { .. } | Fd::Udp { .. } | Fd::Virtual { .. } | Fd::Log) {
+                    | Fd::Tcp { .. } | Fd::Udp { .. } | Fd::Virtual { .. } | Fd::Log
+                    | Fd::WriteBuf { .. }) {
                     return Err(-abi::ENOSYS);
                 }
                 if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
