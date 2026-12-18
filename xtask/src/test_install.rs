@@ -1191,7 +1191,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
         false,&features);
-    let launch=|serial:&Path, name:&str| -> Result<Matar,String> {
+    let launch_disk=|disk:&Path, serial:&Path, name:&str| -> Result<Matar,String> {
     let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
     qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
@@ -1199,15 +1199,17 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     crate::apply_firmware_named(&mut qemu,&boot,name);
     qemu.args(["-drive",&format!("format=raw,if=none,id=candidateboot,file={}",boot.display())])
         .args(["-device","virtio-blk-pci,drive=candidateboot,bootindex=0"])
-        .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",candidate.display())])
+        .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",disk.display())])
         .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"]);
     crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
     qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
         .stdout(Stdio::null()).stderr(Stdio::null());
     Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
     };
+    let launch=|serial:&Path, name:&str| launch_disk(&candidate, serial, name);
     let serial=dir.join("boot-v12-installed.log");
     let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
+    esperar_en_fichero(&serial,"V12_OTA_ESP_READ_ONLY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
@@ -1459,6 +1461,57 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         }
         crate::fat32_write::overwrite_in_dir(&candidate, esp, &[], b"SOSOTXN BIN", &original)?;
         compare_neighbours()?;
+    }
+    // A missing or wrong-sized FAT directory entry must not be silently
+    // recreated by legacy provisioning. Use a separate disposable disk,
+    // and hash every ESP chunk before and after each rejected boot.
+    {
+        let damaged = dir.join("nvme-v12-ota-slot-damaged.img");
+        crate::copy_sparse(&candidate, &damaged);
+        let (first, last) = crate::package_live::partition_range(&damaged, 1)
+            .ok_or("missing ESP for damaged slot fixture")?;
+        let esp_digest = || -> Result<Vec<String>, String> {
+            let mut file = std::fs::File::open(&damaged).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(first.checked_mul(512).ok_or("ESP offset overflow")?))
+                .map_err(|e| e.to_string())?;
+            let mut remaining = last.checked_sub(first).and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_mul(512)).ok_or("ESP length overflow")?;
+            let mut hashes = Vec::new();
+            let mut buf = vec![0u8; 1024 * 1024];
+            while remaining != 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+                hashes.push(soso_update_core::hex_sha256(&buf[..n]));
+                remaining -= n as u64;
+            }
+            Ok(hashes)
+        };
+        crate::fat32_write::delete_root_file(&damaged, first, b"SOSOTXN BIN")?;
+        for (name, expected_size) in [("missing", None), ("short", Some(512u32))] {
+            if let Some(size) = expected_size {
+                crate::fat32_write::write_root_file(&damaged, first, b"SOSOTXN ", b"BIN",
+                    &vec![0u8; size as usize])?;
+            }
+            let before = esp_digest()?;
+            let headers = leer_en(&damaged, offset, 2 * BLOCK_SIZE)?;
+            let serial = dir.join(format!("boot-v12-ota-slot-{name}.log"));
+            let guest = launch_disk(&damaged, &serial, &format!("OVMF_VARS-v12-ota-slot-{name}.fd"))?;
+            esperar_en_fichero(&serial, "V12_OTA_ESP_READ_ONLY", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial, "V12_OTA_BOOT_REJECTED: unreadable decision", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial, "V12_ROOT_INIT_BLOCKED", Duration::from_secs(240))?;
+            drop(guest);
+            let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
+            let size = crate::fat32_write::find_root_entry(&damaged, first, b"SOSOTXN BIN")?
+                .map(|(_, size)| size);
+            if size != expected_size || esp_digest()? != before
+                || leer_en(&damaged, offset, 2 * BLOCK_SIZE)? != headers
+                || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                || log.contains("V12_MODELS_RO_MOUNTED")
+                || log.contains("fs: sosofs live (generación") {
+                return Err(format!("unsafe OTA slot rejection: {name}"));
+            }
+        }
+        std::fs::remove_file(&damaged).map_err(|e| e.to_string())?;
     }
     if let Some((name,expected)) = desktop_libs.iter().next() {
         let path=format!("/lib/{name}");
