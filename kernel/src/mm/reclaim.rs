@@ -133,7 +133,7 @@ pub fn forget_range(space: &AddrSpace, start: u64, len: u64) {
     let pml4 = space.pml4_phys();
     let mut st = RECLAIM.lock();
     st.queue
-        .retain(|e| !(e.pml4 == pml4 && e.va >= start && e.va < fin));
+        .retain(|e| !(e.pml4 == pml4 && e.va < fin && e.va.saturating_add(if e.is_2m {2*1024*1024}else{4096}) > start));
 }
 
 /// Da de baja todo lo de un espacio que se muere.
@@ -244,14 +244,18 @@ pub fn ensure_free_frames(need: usize) -> bool {
                     victims.push(e);
                 }
             }
-        }
-        if victims.is_empty() {
-            return free >= need;
-        }
-        for e in victims {
-            if let Some(sp) = e.space.upgrade() {
-                sp.evict_page(e.va, e.is_2m);
+            // Keep selection and PTE detachment in the same critical
+            // section as forget_range. Do not drop the last space Arc here.
+            if victims.is_empty() {return free>=need;}
+            let mut held=alloc::vec::Vec::new();
+            for e in victims {
+                if let Some(sp)=e.space.upgrade(){
+                    sp.evict_page(e.va,e.is_2m);
+                    held.push(sp);
+                }
             }
+            drop(st);
+            drop(held);
         }
         drain_retired();
     }
@@ -269,14 +273,15 @@ pub fn evict_batch(max_pages: usize) {
                 None => break,
             }
         }
-    }
-    if victims.is_empty() {
-        return;
-    }
-    for e in victims {
-        if let Some(sp) = e.space.upgrade() {
-            sp.evict_page(e.va, e.is_2m);
+        let mut held=alloc::vec::Vec::new();
+        for e in victims {
+            if let Some(sp)=e.space.upgrade(){
+                sp.evict_page(e.va,e.is_2m);
+                held.push(sp);
+            }
         }
+        drop(st);
+        drop(held);
     }
     drain_retired();
 }
