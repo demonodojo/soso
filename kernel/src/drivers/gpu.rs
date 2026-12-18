@@ -844,12 +844,14 @@ fn subir_por_dma_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result<()
                     lead_in as u32,
                     c as u64,
                 )
-                .map_err(|()| Motivo::CapaC)
+                .map_err(|error| match error {
+                    crate::lxdde::DmaUploadError::Rejected => Motivo::CapaC,
+                    crate::lxdde::DmaUploadError::Uncertain => Motivo::DmaIncierto,
+                })
             });
-        if matches!(r, Err(Motivo::CapaC)) {
-            // The C ABI conflates pre-submit rejection and timeout after
-            // submission. Until it proves quiescence, never unpin these
-            // frames or retry the transfer through the bounce path.
+        if matches!(r, Err(Motivo::DmaIncierto)) {
+            // Native completion is uncertain. Keep the source pinned and
+            // never retry through the bounce path until quiescence is proven.
             core::mem::forget(pin);
             return Err(Motivo::DmaIncierto);
         }
