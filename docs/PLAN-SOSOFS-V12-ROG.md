@@ -913,6 +913,46 @@ barreras y relectura. No se ha habilitado el escritor OTA ni la
 recuperación automática; el bloqueo temprano no constituye una
 protección del disco frente a escritores externos.
 
+### Avance #246 — publicación comprobada del registro y diario OTA
+
+El núcleo compartido BootPublication prepara una sola ranura de
+SOSOTXN.BIN, valida la secuencia, el suelo y la posición física de
+las ranuras anteriores, construye la imagen esperada de los 4 KiB
+y exige que el registro seleccionado sea exactamente el nuevo.
+La relectura posterior al flush compara todos los bytes, también
+las ranuras no modificadas. El escritor EFI existente (legacy)
+usa esta comprobación bajo su mutex y bloquea nuevas publicaciones
+durante el mismo arranque si una escritura, flush o relectura falla.
+
+Para el diario nativo, pick_native exige que las copias legibles
+tengan formato soportado, inventario válido y paridad de secuencia
+correcta; una copia cortada puede quedar detrás de otra íntegra.
+prepare_native_advance exige un único incremento de secuencia,
+identidad, versiones, hashes de kernel e inventario inmutables.
+El adaptador del recuperador temprano v12 prepara ese avance,
+reemplaza por CoW sólo la copia alterna y relee las dos copias
+para verificar la nueva y la conservación exacta de la anterior.
+La admisión v12 también rechaza directorios de operación no
+canónicos, diarios inválidos, agotamiento de secuencia y versiones
+del diario que no coincidan con el registro EFI.
+
+Se añaden pruebas unitarias de publicación exacta, escritura
+cortada, alteración colateral, ranura incorrecta, secuencia
+obsoleta, pérdida del suelo, formato futuro y salto de secuencia.
+No se han compilado ni ejecutado.
+
+El recuperador v12 sigue en sólo lectura; no se ha conectado este
+adaptador a una recuperación activa ni levantado la guarda EFI.
+Faltan una capacidad de escritura EFI específica (no el syscall
+genérico), certificar propiedad y no solapamiento de los clusters,
+separación física de ranuras en medios 4Kn, validación de todas las
+transiciones y pruebas de cortes. Antes de habilitar rescate, su
+cierre de diario debe publicar cada avance por separado: el cierre
+legacy puede incrementar dos veces la secuencia, que la nueva
+publicación nativa rechaza deliberadamente. También queda pendiente
+el tratamiento del diario PREPARADO tras un corte entre armado EFI
+y diario ARMADO.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
