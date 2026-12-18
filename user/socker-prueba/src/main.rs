@@ -2364,6 +2364,9 @@ fn v12_candidate_models() -> u8 {
     }
     if sys::munmap(base+4096,4096)<0
         || !matches_page(base+len-4096, &last)
+        // The physical-pressure fixture may now have reclaimed the first
+        // page. Re-read it before removing its mapping.
+        || !matches_page(base, &first)
         || sys::munmap(base,4096)<0 || sys::munmap(base+8192,len-8192)<0{return 1;}
     // Map a nonzero file offset and a partial final page. Remove the
     // first virtual page before faulting the second: the surviving region
