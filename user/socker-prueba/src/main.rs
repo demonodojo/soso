@@ -69,7 +69,8 @@ fn main(args: &[String]) -> u8 {
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
         "v12-candidate-credentials" => v12_candidate_credentials(),
-        "v12-candidate-models" => v12_candidate_models(),
+        "v12-candidate-models" => v12_candidate_models(false),
+        "v12-candidate-models-shared" => v12_candidate_models(true),
         "v12-candidate-models-concurrent" => v12_candidate_models_concurrent(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
@@ -2264,7 +2265,79 @@ fn v12_paths() -> u8 {
     0
 }
 
-fn v12_candidate_models() -> u8 {
+// Threads share the mapping, not just its backing inode. The parent
+// owns this context until every started worker has been joined.
+struct SharedModelProbe {
+    base: u64,
+    expected: [u8; 32],
+    ready: core::sync::atomic::AtomicU32,
+    start: core::sync::atomic::AtomicU32,
+    passed: core::sync::atomic::AtomicU32,
+}
+
+extern "C" fn shared_model_worker(arg: u64) {
+    use core::sync::atomic::Ordering;
+    let probe = unsafe { &*(arg as *const SharedModelProbe) };
+    probe.ready.fetch_add(1, Ordering::Release);
+    while probe.start.load(Ordering::Acquire) == 0 {
+        let _ = sys::sched_yield();
+    }
+    if probe.start.load(Ordering::Acquire) != 1 { return; }
+    for _ in 0..64 {
+        for (i, &expected) in probe.expected.iter().enumerate() {
+            let at = probe.base + 4080 + i as u64;
+            if unsafe { core::ptr::read_volatile(at as *const u8) } != expected {
+                return;
+            }
+        }
+        let _ = sys::sched_yield();
+    }
+    probe.passed.fetch_add(1, Ordering::Release);
+}
+
+fn v12_model_shared_probe(path: &str, expected: [u8; 32]) -> bool {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return false; }
+    let base = sys::mmap(0, 8192, fd as u64, 0);
+    if sys::close(fd as u64) < 0 || base < 0 { return false; }
+    let base = base as u64;
+    let probe = SharedModelProbe {
+        base, expected,
+        ready: AtomicU32::new(0),
+        start: AtomicU32::new(0),
+        passed: AtomicU32::new(0),
+    };
+    let mut handles = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        match libsoso::thread::spawn_que_vuelve(
+            shared_model_worker, &probe as *const SharedModelProbe as u64, 64 * 1024
+        ) {
+            Ok(h) => handles.push(h),
+            Err(_) => break,
+        }
+    }
+    let deadline = sys::uptime_ms().saturating_add(10_000);
+    while probe.ready.load(Ordering::Acquire) != handles.len() as u32
+        && sys::uptime_ms() < deadline {
+        let _ = sys::sched_yield();
+    }
+    // Shared protected mappings cannot be explicitly unmapped yet. Check
+    // both guards before releasing the workers into the same lazy pages.
+    let ready = handles.len() == 4 && probe.ready.load(Ordering::Acquire) == 4;
+    let guarded = ready && sys::munmap(base, 4096) == -abi::EBUSY
+        && sys::mprotect(base, 8192, abi::PROT_READ | abi::PROT_WRITE) < 0;
+    probe.start.store(if guarded { 1 } else { 2 }, Ordering::Release);
+    let mut joined = true;
+    for h in handles {
+        if h.join().is_err() { joined = false; }
+    }
+    let ok = guarded && joined && probe.passed.load(Ordering::Acquire) == 4;
+    let removed = sys::munmap(base, 8192) == 0;
+    ok && removed
+}
+
+fn v12_candidate_models(shared: bool) -> u8 {
     let dir=sys::open("/models",abi::O_RDONLY);
     if dir<0{return 1;}
     let mut entry=[abi::Dirent::default();1];
@@ -2414,6 +2487,10 @@ fn v12_candidate_models() -> u8 {
     let unmapped = sys::munmap(mapping as u64, 8192) == 0;
     if !(ok && closed && removed && unmapped) { return 1; }
     println!("V12_CANDIDATE_MODELS_COPYIN_OK");
+    if shared {
+        if !v12_model_shared_probe(&path, cross) { return 1; }
+        println!("V12_CANDIDATE_MODELS_SHARED_OK");
+    }
     println!("V12_CANDIDATE_MODELS_LAZY_OK bytes={len}");
     println!("V12_CANDIDATE_MODELS_IO_OK");
     0
