@@ -1156,6 +1156,14 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
             return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
         }
         pids.push(pid);
+        // Legacy stdio transfer moves descriptors; v12 delegates a fresh
+        // lease and deliberately retains the original in the parent.
+        // Close only descriptors opened for this command, immediately
+        // after spawn and before another open can reuse a moved slot.
+        // EBADF is expected for moved legacy descriptors.
+        for fd in abiertos.drain(..) {
+            let _ = sys::close(fd);
+        }
     }
 
     if !servicio && let Some(&first) = pids.first() {
