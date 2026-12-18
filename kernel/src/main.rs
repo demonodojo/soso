@@ -293,6 +293,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         // admission. The installed GPT candidate is explicitly opted in,
         // with only the certified root partition writable. Models and OTA
         // recovery remain disabled until their own acceptance tests pass.
+        #[cfg(feature="v12-test-desktop")]
+        if task::v12_io::root_candidate() {
+            match task::spawn("/bin/soso-wm", "--fotograma", 0) {
+                Ok(pid) => println!("V12_DESKTOP_TEST_STARTED {pid}"),
+                Err(e) => println!("V12_DESKTOP_TEST_REJECTED {e}"),
+            }
+        }
         let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
             else if cfg!(feature="v12-test-overlay") {"v12-root-overlay"}
             else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
