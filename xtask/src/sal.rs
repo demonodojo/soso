@@ -121,40 +121,67 @@ fn sha256_hex(datos: &[u8]) -> String {
 ///   comprobado contra su manifiesto.
 ///
 /// Nunca mira el checkout `../sal`.
-pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
+pub fn preparar_version(root: &Path, v: &str, cross: bool) -> std::path::PathBuf {
     let dir = root.join("target/sal").join(format!("v{v}"));
     let listo = dir.join("listo");
-    if listo.is_file() {
+    let listo_cross = dir.join("listo-cross");
+    if listo.is_file() || (cross && listo_cross.is_file()) {
         return dir;
     }
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("raiz")).unwrap();
-    // Compilador para Linux.
-    let sal = dir.join("sal");
-    descargar(
-        &format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-linux-x86_64"),
-        &sal,
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sal, fs::Permissions::from_mode(0o755)).unwrap();
+    if !listo_cross.is_file() {
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("raiz")).unwrap();
+        // Compilador para Linux.
+        let sal = dir.join("sal");
+        descargar(
+            &format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-linux-x86_64"),
+            &sal,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sal, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Fuentes de la etiqueta: runtime/ y std/.
+        let tgz = dir.join("fuente.tar.gz");
+        descargar(
+            &format!("https://codeload.github.com/{REPO_SAL}/tar.gz/refs/tags/v{v}"),
+            &tgz,
+        );
+        ejecutar(
+            Command::new("tar")
+                .arg("-xzf")
+                .arg(&tgz)
+                .arg("-C")
+                .arg(dir.join("raiz"))
+                .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
+        );
+        let _ = fs::remove_file(&tgz);
+        // La release de Linux y las fuentes de la etiqueta son suficientes
+        // para compilar las aplicaciones sin el paquete nativo del catálogo.
+        let tag = format!("refs/tags/v{v}");
+        let peeled = format!("{tag}^{{}}");
+        let remoto = format!("https://github.com/{REPO_SAL}.git");
+        let out = Command::new("git")
+            .args(["ls-remote", "--exit-code", &remoto, &tag, &peeled])
+            .output()
+            .expect("git ls-remote (Sal)");
+        assert!(out.status.success(), "no se pudo resolver la etiqueta Sal {v}");
+        let refs = String::from_utf8(out.stdout).expect("refs Sal UTF-8");
+        let commit = refs.lines().filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == peeled.as_str())
+            .or_else(|| refs.lines().filter_map(|line| line.split_once('\t'))
+                .find(|(_, name)| *name == tag.as_str()))
+            .map(|(sha, _)| sha)
+            .expect("la etiqueta Sal no tiene commit");
+        fs::write(dir.join("raiz/ORIGEN-SAL"), format!("sal {v} {commit}\n")).unwrap();
+        fs::write(dir.join("origen.txt"),
+            format!("sal-version=1\nversion={v}\ncommit={commit}\nrepositorio=https://github.com/{REPO_SAL}\n")).unwrap();
+        fs::write(&listo_cross, b"").unwrap();
     }
-    // Fuentes de la etiqueta: runtime/ y std/.
-    let tgz = dir.join("fuente.tar.gz");
-    descargar(
-        &format!("https://codeload.github.com/{REPO_SAL}/tar.gz/refs/tags/v{v}"),
-        &tgz,
-    );
-    ejecutar(
-        Command::new("tar")
-            .arg("-xzf")
-            .arg(&tgz)
-            .arg("-C")
-            .arg(dir.join("raiz"))
-            .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
-    );
-    let _ = fs::remove_file(&tgz);
+    if cross {
+        return dir;
+    }
     // Paquete nativo de la misma release que el compilador Linux.
     let txt_p = dir.join("paquete.txt");
     let pack_p = dir.join("paquete.pack");
@@ -190,6 +217,9 @@ pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
                 .to_string();
         }
     }
+    let cross_origin = fs::read_to_string(dir.join("origen.txt")).unwrap();
+    let expected_commit = cross_origin.lines().find_map(|l| l.strip_prefix("commit=")).unwrap();
+    assert_eq!(commit, expected_commit, "el paquete nativo no corresponde a la etiqueta Sal {v}");
     let _ = fs::remove_file(&pack_p);
     for n in ["native/sal", "native/sal-llc"] {
         assert!(dir.join(n).is_file(), "el paquete sal {v} no trae {n}");
@@ -258,6 +288,7 @@ pub fn build(args: &[String]) {
     };
     // Un fallo a medias no debe dejar artefactos marcados como listos.
     quitar(&root.join("target/sal/version"));
+    quitar(&root.join("target/sal/cross-only"));
     let std_io = root.join("target/sal/std/io");
     let _ = fs::remove_dir_all(&std_io);
     fs::create_dir_all(&std_io).unwrap();
@@ -299,7 +330,7 @@ pub fn build(args: &[String]) {
         }
     } else {
         let v = version_fijada(&root);
-        let dir = preparar_version(&root, &v);
+        let dir = preparar_version(&root, &v, cross);
         println!("sal: versión {v} ({})", dir.display());
         procedencia = procedencia_fijada(&root);
         ejecutar(
@@ -312,9 +343,11 @@ pub fn build(args: &[String]) {
         copiar_std_io(&dir.join("raiz/std/io"), &std_io);
         let native = root.join("target/sal/native");
         let _ = fs::remove_dir_all(&native);
-        fs::create_dir_all(&native).unwrap();
-        for n in ["sal", "sal-llc"] {
-            fs::copy(dir.join("native").join(n), native.join(n)).unwrap();
+        if !cross {
+            fs::create_dir_all(&native).unwrap();
+            for n in ["sal", "sal-llc"] {
+                fs::copy(dir.join("native").join(n), native.join(n)).unwrap();
+            }
         }
         fs::copy(dir.join("origen.txt"), root.join("target/sal/sdk/origen.txt")).unwrap();
     }
@@ -336,6 +369,9 @@ pub fn build(args: &[String]) {
                 "target/sal/runtime",
             ]),
     );
+    if cross {
+        fs::write(root.join("target/sal/cross-only"), b"").expect("modo Sal");
+    }
     fs::write(root.join("target/sal/version"), procedencia).expect("procedencia Sal");
     install(&root);
 }
@@ -388,7 +424,11 @@ pub fn install(root: &Path) -> bool {
             if let (Some(f), b) = (fecha(&root.join(fuente)), fecha(&prepared.join(nombre))) {
                 if b.is_none_or(|b| f > b) {
                     println!("sal: {fuente} es más nuevo que target/sal/{nombre}: rehago sal-build");
-                    build(&[]);
+                    if prepared.join("cross-only").is_file() {
+                        build(&["--cross-only".to_string()]);
+                    } else {
+                        build(&[]);
+                    }
                     return true;
                 }
             }
