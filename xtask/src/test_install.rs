@@ -1079,7 +1079,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
     let script = if model_reclaim {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-concurrent\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     } else {
         "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     };
@@ -1090,6 +1090,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
         || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_CONCURRENT_OK"))
+        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_SHARED_OK"))
         || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
         return Err(format!("candidate write did not complete: {output}"));
     }
