@@ -596,6 +596,11 @@ impl AddrSpace {
     /// Desmapea una página ya mapeada y libera su frame, **sin** tocar el
     /// libro mmap (reclaim). El siguiente acceso vuelve a page-fault.
     pub(crate) fn reclaim_identity(&self, va: u64, is_2m: bool) -> Option<u64> {
+        let _tables = self.inner.page_tables.lock();
+        self.reclaim_identity_locked(va, is_2m)
+    }
+
+    fn reclaim_identity_locked(&self, va: u64, is_2m: bool) -> Option<u64> {
         use x86_64::structures::paging::mapper::TranslateResult;
         let mapper = self.mapper();
         let TranslateResult::Mapped { flags, .. } = mapper.translate(VirtAddr::new(va)) else {
@@ -617,6 +622,18 @@ impl AddrSpace {
     }
 
     pub fn evict_page(&self, va: u64, is_2m: bool) {
+        let _tables = self.inner.page_tables.lock();
+        self.evict_page_locked(va, is_2m);
+    }
+
+    pub(crate) fn evict_page_if_identity(&self, va: u64, is_2m: bool, phys: u64) {
+        let _tables = self.inner.page_tables.lock();
+        if self.reclaim_identity_locked(va, is_2m) == Some(phys) {
+            self.evict_page_locked(va, is_2m);
+        }
+    }
+
+    fn evict_page_locked(&self, va: u64, is_2m: bool) {
         // Detach first, then quarantine until all target CPUs acknowledge.
         // Never hold the allocator lock across IPI delivery.
         let mut mapper=self.mapper();
