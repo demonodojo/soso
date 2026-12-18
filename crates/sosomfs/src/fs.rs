@@ -335,7 +335,13 @@ impl<V: VolumeSet> Sosomfs<V> {
                 for b in 0..ext.block_count {
                     self.cache.read_lba(ext.start_lba.checked_add(b).ok_or(FsError::Corrupt)?,
                         shard.cache_policy,&mut block).map_err(|_|FsError::Io)?;
-                    digest.update(&block);
+                    // Builder CRC covers the padded logical shard length,
+                    // not unused bytes beyond its final partial block.
+                    let logical=usize::try_from(shard.byte_len).map_err(|_|FsError::Corrupt)?;
+                    let at=start.checked_add((b as usize).checked_mul(BLOCK_SIZE).ok_or(FsError::Corrupt)?)
+                        .ok_or(FsError::Corrupt)?;
+                    let n=logical.saturating_sub(at).min(BLOCK_SIZE);
+                    digest.update(&block[..n]);
                 }
                 if digest.finalize()!=ext.segment_crc32c {return Err(FsError::Corrupt);}
                 self.segmentos_ok.insert(ext.start_lba);
@@ -702,6 +708,26 @@ mod checked_single_tests {
         fs.read_range(&shard,0,16,&mut out).unwrap();
         assert_eq!(out,[7;16]);
     }
+    #[test]
+    fn checked_random_read_verifies_first_touched_extent_and_partial_tail(){
+        let (sb,mut cat)=fixture();
+        let data=[7u8;BLOCK_SIZE];
+        cat.models[0].shards[0].byte_len=100;
+        cat.models[0].shards[0].extents[0].segment_crc32c=crc32c(&data[..100]);
+        let mut disk=MemBlockDevice::new(128);
+        write_image(&mut disk,&cat,&sb).unwrap();
+        disk.write_block(66,&data).unwrap();
+        let mut fs=Sosomfs::mount_checked_single(SingleDev::new(disk.clone()),4).unwrap();
+        let shard=fs.shard_for_path("/models/test/shards/test").unwrap();
+        let mut out=[0;16];
+        fs.read_range_checked(&shard,32,&mut out).unwrap();
+        assert_eq!(out,[7;16]);
+        let mut bad=data;bad[0]=1;
+        disk.write_block(66,&bad).unwrap();
+        let mut fs=Sosomfs::mount_checked_single(SingleDev::new(disk),4).unwrap();
+        assert_eq!(fs.read_range_checked(&shard,32,&mut out),Err(FsError::Corrupt));
+    }
+
     #[test]
     fn checked_mount_rejects_bad_newest_geometry_without_fallback(){
         let (sb,cat)=fixture();
