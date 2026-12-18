@@ -2258,6 +2258,38 @@ mod tests {
     }
 
     #[test]
+    fn v12_firmware_reader_rejects_escape_aliases_and_untrusted_permissions() {
+        use crate::permissions::Identity;
+        let mut src=image_with_blocks(256);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,1024).unwrap();
+        let mut view=editor.authorized(Identity{uid:0,gid:0,groups:&[]},0);
+        for dir in ["/lib","/lib/firmware","/lib/firmware/device"] {
+            view.create(dir,&[],1,0o755,true).unwrap();
+        }
+        let blob="/lib/firmware/device/blob";
+        view.create(blob,b"firmware",2,0o644,false).unwrap();
+        assert_eq!(view.read_service_firmware(blob).unwrap(),b"firmware");
+        assert!(view.read_service_firmware("/original").is_err());
+        assert!(view.read_service_firmware("/lib/firmware/../../original").is_err());
+        view.symlink("/lib/firmware/escape","/original",3).unwrap();
+        assert!(view.read_service_firmware("/lib/firmware/escape").is_err());
+        view.link_file(blob,"/lib/firmware/alias").unwrap();
+        assert!(view.read_service_firmware(blob).is_err());
+        view.unlink_file("/lib/firmware/alias").unwrap();
+        view.chmod("/lib/firmware/device",0o777).unwrap();
+        assert!(view.read_service_firmware(blob).is_err());
+        view.chmod("/lib/firmware/device",0o755).unwrap();
+        view.chmod(blob,0o600).unwrap();
+        assert!(view.read_service_firmware(blob).is_err());
+        view.chmod(blob,0o644).unwrap();
+        assert_eq!(view.read_service_firmware(blob).unwrap(),b"firmware");
+        let mut ordinary=editor.authorized(Identity{uid:1000,gid:1000,groups:&[]},0);
+        assert!(ordinary.read_service_firmware(blob).is_err());
+    }
+
+    #[test]
     fn v12_service_logs_rotate_and_reject_links_without_mutating_target() {
         use crate::permissions::{Identity,AuthorizationError};
         let mut src=image_with_blocks(2048);
