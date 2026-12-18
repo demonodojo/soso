@@ -489,6 +489,40 @@ con working sets superiores a la RAM, DMA real y ABI Linux.
 No se habilita el reclaim experimental en producción y se conserva
 la restricción de munmap explícito de modelos compartidos.
 
+### Avance #239 — streaming por encima de RAM y mmap Linux
+
+El arnés opcional `SOSO_V12_TEST_MODEL_STREAM_MIB` exige una huella
+virtual al menos 64 MiB mayor que la RAM configurada de QEMU (máximo
+4 GiB). Requiere un árbol .som materializado con un shard de al menos
+16 MiB. El guest mantiene aliases privados del mismo shard abiertos
+simultáneamente, cierra el descriptor, recorre todas las páginas dos
+veces y compara muestras de cada página con la lectura por descriptor.
+No desmapea entre pasadas. El kernel experimental contabiliza sólo
+expulsiones efectivas de modelos por el camino de presión ordinario,
+no por la inyección determinista. El arnés exige al menos 4096
+expulsiones y ambas pasadas correctas. Ejemplo:
+
+```sh
+SOSO_MODELS_DIR=/ruta/al/modelo-som SOSO_QEMU_MEM=2G SOSO_QEMU_SMP=4 \
+  SOSO_V12_TEST_MODEL_STREAM_MIB=2304 cargo xtask test-install-v12
+```
+
+El directorio debe contener un modelo válido; si no se fija el tamaño
+de su partición, se calcula a partir de ese árbol. Es una prueba de
+working set superior a RAM, no una inferencia ni una garantía de que
+un modelo físicamente mayor que RAM funcione. Puede ser costosa por
+el camino de verificación CRC de los faults. No ejecutada ni compilada.
+
+El ABI Linux utiliza el lease capturado para crear mappings privados
+RO/NX de modelos, permite hints no fijos sin reemplazar regiones,
+alinea la extensión de fichero a páginas y rellena con ceros sólo
+la cola final tras EOF. Se rechazan páginas completas fuera del fichero
+porque no se implementa SIGBUS para este backing. Se mantienen los
+rechazos de MAP_FIXED, MAP_SHARED, escritura y ejecución y la política
+anterior para snapshots residentes. Tests unitarios de extensión
+incluidos; pendiente una prueba ELF Linux en el guest y validación
+integral. No se habilita reclaim en producción.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
