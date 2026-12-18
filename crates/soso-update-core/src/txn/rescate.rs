@@ -105,19 +105,76 @@ pub fn planear(rec: &BootRecord) -> Plan {
 ///
 /// Devuelve `true` si el diario cambió y hay que volver a escribirlo.
 pub fn cerrar_diario(j: &mut crate::txn::journal::Journal) -> bool {
+    let before = j.seq;
+    let _ = cerrar_diario_durable(j, |_| Ok(()));
+    j.seq != before
+}
+
+/// After the retained point has been fully restored, close the old journal
+/// one durable state at a time. Never skip a sequence or overwrite the
+/// latest alternating copy. The callback must publish exactly one step.
+/// If it fails, do not advance the in-memory journal or publish the ESP
+/// decision; recovery must reload the actual durable state after reboot.
+///
+/// This is the legacy retained-point closure: it does not attest individual
+/// inventory entries of a possibly different operation. A strict native
+/// writer must additionally establish that evidence before closing.
+pub fn cerrar_diario_durable(
+    j: &mut crate::txn::journal::Journal,
+    mut guardar: impl FnMut(&crate::txn::journal::Journal) -> Result<(), ()>,
+) -> Result<(), ()> {
     use crate::txn::{TxnEvent, TxnState};
-    match j.estado {
-        // Ya cerrado: repetir el rescate no debe moverlo.
-        TxnState::Revertido | TxnState::Descartado => false,
-        // Nada se había escrito en el sistema activo; su preparación ya no
-        // sirve, porque el sistema de debajo no es el que tenía delante.
-        TxnState::Descargando | TxnState::Preparado => j.avanzar(TxnEvent::Abortada).is_ok(),
-        _ => {
-            let mut cambio = j.avanzar(TxnEvent::ReversionSolicitada).is_ok();
-            if j.estado == TxnState::Revirtiendo {
-                cambio |= j.avanzar(TxnEvent::ReversionCompleta).is_ok();
-            }
-            cambio
-        }
+    loop {
+        let event = match j.estado {
+            TxnState::Revertido | TxnState::Descartado => return Ok(()),
+            TxnState::Descargando | TxnState::Preparado => TxnEvent::Abortada,
+            TxnState::Revirtiendo => TxnEvent::ReversionCompleta,
+            _ => TxnEvent::ReversionSolicitada,
+        };
+        let mut next = j.clone();
+        next.avanzar(event).map_err(|_| ())?;
+        guardar(&next)?;
+        *j = next;
+    }
+}
+
+#[cfg(test)]
+mod durable_closure_tests {
+    use super::*;
+    use crate::txn::{journal::Journal, TxnId, TxnState};
+    use alloc::vec::Vec;
+
+    #[test]
+    fn retained_point_closes_one_durable_sequence_at_a_time() {
+        let mut j = Journal::nuevo(TxnId::from_manifest(b"rescue"), "0.9.1", "0.9.0");
+        j.estado = TxnState::Probando;
+        j.seq = 5;
+        let mut writes = Vec::new();
+        assert_eq!(cerrar_diario_durable(&mut j, |next| {
+            writes.push((next.seq, next.estado));
+            Ok(())
+        }), Ok(()));
+        assert_eq!(writes, [(6, TxnState::Revirtiendo), (7, TxnState::Revertido)]);
+        assert_eq!(cerrar_diario_durable(&mut j, |_| panic!("already closed")), Ok(()));
+    }
+
+    #[test]
+    fn failed_second_publication_restarts_from_first_durable_step() {
+        let mut j = Journal::nuevo(TxnId::from_manifest(b"rescue"), "0.9.1", "0.9.0");
+        j.estado = TxnState::Confirmado;
+        j.seq = 10;
+        let mut persisted = j.clone();
+        assert!(cerrar_diario_durable(&mut j, |next| {
+            if next.seq == 12 { return Err(()); }
+            persisted = next.clone();
+            Ok(())
+        }).is_err());
+        assert_eq!(j, persisted);
+        assert_eq!((j.seq, j.estado), (11, TxnState::Revirtiendo));
+        cerrar_diario_durable(&mut persisted, |next| {
+            assert_eq!(next.seq, 12);
+            Ok(())
+        }).unwrap();
+        assert_eq!(persisted.estado, TxnState::Revertido);
     }
 }
