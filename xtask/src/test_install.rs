@@ -1178,6 +1178,20 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
+    // Exercise the non-PTY channel as well as the interactive SSH script.
+    // The session has parent PID 0 but must keep ordinary credentials.
+    let key = root.join("target/soso_test_key");
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+        "echo v12-ssh-exec; exit 3", b"", Duration::from_secs(60))?;
+    if code != 3 || out != b"v12-ssh-exec\n" {
+        return Err(format!("candidate SSH exec: status {code}, output {:?}", String::from_utf8_lossy(&out)));
+    }
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+        "/bin/socker-prueba v12-candidate-credentials", b"", Duration::from_secs(60))?;
+    if code != 0 || !String::from_utf8_lossy(&out).lines()
+        .any(|line| line.trim()=="V12_CANDIDATE_CREDENTIALS_OK") {
+        return Err(format!("candidate SSH exec credentials: status {code}, output {:?}", String::from_utf8_lossy(&out)));
+    }
     let script = if model_reclaim {
         "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     } else {
