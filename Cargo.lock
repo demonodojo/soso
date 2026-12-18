@@ -2214,6 +2214,7 @@ dependencies = [
  "bootloader",
  "chrono",
  "espfat-core",
+ "gptdisk",
  "serde",
  "serde_json",
  "sha2",
