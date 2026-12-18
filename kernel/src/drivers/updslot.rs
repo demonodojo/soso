@@ -16,9 +16,21 @@ static TXN_WRITE: spin::Mutex<()> = spin::Mutex::new(());
 // An I/O error can mean a decision reached the medium despite the error.
 // Never retry a publication in the same boot after an uncertain outcome.
 static TXN_UNCERTAIN: AtomicBool = AtomicBool::new(false);
+// An expanded decision record must never be repaired back to legacy size.
+static NATIVE_DECISION: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
+        return;
+    }
+    // Do not resize or operate the legacy mailbox on a newer layout,
+    // even if this boot selected a legacy root. Native recovery reads its
+    // own certified capability, not the legacy update ABI.
+    if espfat::locate(b"SOSOTXN ", b"BIN",
+        soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE).is_some()
+    {
+        NATIVE_DECISION.store(true, Ordering::Release);
+        crate::println!("V12_OTA_NATIVE_LAYOUT_READ_ONLY");
         return;
     }
     // The v12 recovery writer is not enabled. Discover existing slots
@@ -153,7 +165,9 @@ fn nombre(which: u64) -> &'static str {
 }
 
 pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
-    if crate::drivers::live_disk::protected_root() { return Err(-abi::EROFS); }
+    if crate::drivers::live_disk::protected_root() || NATIVE_DECISION.load(Ordering::Acquire) {
+        return Err(-abi::EROFS);
+    }
     if data.is_empty() {
         return Ok(());
     }
