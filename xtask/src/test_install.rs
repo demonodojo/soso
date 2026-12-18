@@ -1046,8 +1046,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     // Explicit disposable-guest exercise of the experimental reclaim path.
     // The usual installed-root candidate remains unchanged.
-    let model_reclaim = std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
-    let features: &[&str] = if model_reclaim {
+    let model_pressure = std::env::var("SOSO_V12_TEST_MODEL_PRESSURE").as_deref() == Ok("1");
+    let model_reclaim = model_pressure || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let features: &[&str] = if model_pressure {
+        &["v12-test-model-pressure"]
+    } else if model_reclaim {
         &["v12-test-model-reclaim"]
     } else {
         &["v12-installed-root"]
@@ -1081,7 +1084,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     };
     let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,script,
-        Duration::from_secs(if model_reclaim { 300 } else { 120 }))?;
+        Duration::from_secs(if model_pressure { 600 } else if model_reclaim { 300 } else { 120 }))?;
     drop(guest);
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
@@ -1096,8 +1099,14 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             .ok_or("experimental model reclaim did not verify DMA pin exclusion")?;
         let evicted = pinned + log[pinned..].find("V12_MODEL_TEST_EVICTED")
             .ok_or("experimental model reclaim did not detach a fixture page after unpin")?;
-        if !log[evicted..].contains("V12_MODEL_TEST_REFILLED") {
-            return Err("experimental model reclaim did not refill the detached page".into());
+        let refilled = evicted + log[evicted..].find("V12_MODEL_TEST_REFILLED")
+            .ok_or("experimental model reclaim did not refill the detached page")?;
+        if model_pressure {
+            let pressured = refilled + log[refilled..].find("V12_MODEL_TEST_PHYSICAL_PRESSURE_OK")
+                .ok_or("physical pressure did not reclaim a model page below the watermark")?;
+            if !log[pressured..].contains("V12_MODEL_TEST_PRESSURE_REFILLED") {
+                return Err("model page was not refilled after physical pressure".into());
+            }
         }
     }
     if log.contains("fs: sosofs live (generación") {
