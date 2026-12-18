@@ -376,12 +376,10 @@ pub fn ensure_free_frames(need: usize) -> bool {
             #[cfg(feature = "v12-test-model-reclaim")]
             let mut model_detached = false;
             if let Some(sp) = held.as_ref() {
-                sp.evict_page_if_identity(e.va, e.is_2m, e.phys);
+                let _detached = sp.evict_page_if_identity(e.va, e.is_2m, e.phys);
                 #[cfg(feature = "v12-test-model-reclaim")]
                 {
-                    // New model registration also takes RECLAIM. A missing
-                    // leaf here is observed before it can be re-registered.
-                    model_detached = e.model && !sp.is_mapped(e.va);
+                    model_detached = e.model && _detached;
                 }
             }
             drop(st);
@@ -416,8 +414,7 @@ pub(crate) fn evict_model_test_page(space: &AddrSpace, va: u64) -> bool {
     let Some(e) = st.queue.remove(i) else { return false; };
     // This address space is strongly held by the caller.
     if !space.is_mapped(va) { return false; }
-    space.evict_page_if_identity(e.va, false, e.phys);
-    !space.is_mapped(va)
+    space.evict_page_if_identity(e.va, false, e.phys)
 }
 
 /// Exercise both DMA exclusion and the explicit mutation gate without a
