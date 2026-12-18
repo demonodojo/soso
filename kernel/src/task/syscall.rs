@@ -6868,7 +6868,8 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
                     .ok_or(-abi::EINVAL)?;
                 return mmap_model_readonly(0, payload, aligned, off, ino, size, owner, credentials);
             }
-            if addr != 0 || len == 0 { return Err(-abi::EINVAL); }
+            if addr != 0 { return Err(-abi::EACCES); }
+            if len == 0 { return Err(-abi::EINVAL); }
             let aligned = len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
             // Keep the existing bounded eager snapshot policy, using the
             // captured lease rather than resolving a potentially reused FD.
