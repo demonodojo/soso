@@ -2664,6 +2664,9 @@ fn v12_candidate_native_apps() -> u8 {
     let moved = alloc::format!("{dir}/moved");
     let piped = alloc::format!("{dir}/pipe");
     let listing = alloc::format!("{dir}/listing");
+    let overridden = alloc::format!("{dir}/overridden");
+    let diverted = alloc::format!("{dir}/diverted");
+    let empty = alloc::format!("{dir}/empty");
     let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
     let run = |exe: &str, args: &[&str]| {
         let pid = sys::spawn_io_raiz(exe, args, &[], stdio, "", "");
@@ -2687,6 +2690,24 @@ fn v12_candidate_native_apps() -> u8 {
         "cat < {moved} | cat > {piped} && echo v12-tail >> {piped} && ls {dir} > {listing}"
     );
     if !run("/bin/sosh", &["/bin/sosh", "-c", &cmd]) { return 1; }
+    // A replacement stdin must release the unused reader before opening
+    // the file; a replacement stdout must release the unused writer so
+    // the downstream cat reaches EOF instead of waiting on the shell.
+    let cmd = alloc::format!(
+        "echo ignored | cat < {src} > {overridden} && echo v12-tail 1>&2 2> {diverted} | cat > {empty}"
+    );
+    if !run("/bin/sosh", &["/bin/sosh", "-c", &cmd]) { return 1; }
+    let exact = |path: &str, expected: &[u8]| {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd < 0 { return false; }
+        let mut buf = [0u8; 32];
+        let n = sys::read(fd as u64, &mut buf);
+        let matches = n >= 0 && n as usize <= buf.len() && &buf[..n as usize] == expected;
+        let eof = sys::read(fd as u64, &mut buf) == 0;
+        let closed = sys::close(fd as u64) == 0;
+        matches && eof && closed
+    };
+    if !exact(&diverted, b"v12-tail\n") || !exact(&empty, b"") { return 1; }
     let verify = |path: &str, suffix: &[u8]| {
         let fd = sys::open(path, abi::O_RDONLY);
         if fd < 0 { return false; }
@@ -2718,6 +2739,7 @@ fn v12_candidate_native_apps() -> u8 {
     if !["source", "moved", "pipe"].iter().all(|name|
         listed.lines().any(|line| line.split_whitespace().last() == Some(*name)))
         || !verify(&src, b"") || !verify(&moved, b"") || !verify(&piped, b"v12-tail\n")
+        || !verify(&overridden, b"")
         || !run("/bin/soso-std-test", &["/bin/soso-std-test"])
         || !run("/bin/rm", &["/bin/rm", "-r", &dir])
         || sys::open(&dir, abi::O_RDONLY) != -abi::ENOENT
