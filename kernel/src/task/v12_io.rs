@@ -228,6 +228,30 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     true
 }
 
+#[cfg(feature="lxdde")]
+static FIRMWARE_ADMITTED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature="lxdde")]
+pub(crate) fn admit_firmware_at_boot(coherent:bool) {
+    FIRMWARE_ADMITTED.store(coherent && root_candidate(),core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature="lxdde")]
+pub(crate) fn read_service_firmware(path:&str)->Result<alloc::vec::Vec<u8>,i64> {
+    #[cfg(feature="drv-virtio-blk")]
+    {
+        if !root_candidate() || failed()
+            || !FIRMWARE_ADMITTED.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(-abi::EACCES);
+        }
+        let mut fs=VOLUME.get().ok_or(-abi::EIO)?.try_lock().ok_or(-abi::EAGAIN)?;
+        fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+            .read_service_firmware(path).map_err(errno)
+    }
+    #[cfg(not(feature="drv-virtio-blk"))]
+    {let _=path;Err(-abi::ENOSYS)}
+}
+
 /// Only the fixed kernel log channels use this entry point. The scheduler
 /// may run it with another task current: never consult that task or PROCS.
 pub(crate) fn append_service_log(name:&str,data:&[u8])->Result<(u64,bool),i64> {
