@@ -172,9 +172,13 @@ pub(crate) fn request_tlb_retirement()->Option<TlbTicket>{
     let me=crate::arch::percpu::cpu_index();
     let online = crate::arch::smp::online_mask();
     if me >= crate::arch::smp::MAX_CPUS || online & (1u32 << me) == 0 { return None; }
-    let targets = online & !(1u32 << me);
+    // Explicitly reload locally too: the caller may have detached a PTE
+    // in a different address space, and retirement must not depend on it
+    // having performed a sufficient local invalidation.
+    tlb_acknowledge_reload();
+    let targets = online;
     for cpu in 0..crate::arch::smp::MAX_CPUS {
-        if targets & (1u32 << cpu) == 0 { continue; }
+        if cpu == me || targets & (1u32 << cpu) == 0 { continue; }
         let id = crate::arch::smp::apic_id_of(cpu)?;
         send_ipi(id, TLB_SHOOTDOWN_VECTOR);
     }
