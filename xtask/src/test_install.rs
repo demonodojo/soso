@@ -1148,7 +1148,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     };
     let model_reclaim = model_pressure || stream_mib.is_some()
         || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
-    let desktop = std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
+    let desktop_apps = std::env::var("SOSO_V12_TEST_DESKTOP_APPS").as_deref() == Ok("1");
+    let desktop = desktop_apps || std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
     let mut features = vec![if model_pressure {
         "v12-test-model-pressure"
     } else if model_reclaim {
@@ -1162,6 +1163,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             return Err("desktop probe requires rootfs/bin/soso-wm (cargo xtask sal-build)".into());
         }
         features.push("v12-test-desktop");
+        if desktop_apps {
+            if !root.join("rootfs/bin/demo-cliente").is_file() {
+                return Err("desktop application probe requires rootfs/bin/demo-cliente (cargo xtask sal-build)".into());
+            }
+            features.push("v12-test-desktop-apps");
+        }
     }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
         false,&features);
@@ -1192,6 +1199,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FRAME_PRESENTED",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FB_RELEASED",Duration::from_secs(60))?;
+        if desktop_apps {
+            for marker in ["soso-wm: prueba-v12 OK","V12_DESKTOP_TEST_CHILDREN pty=2 client=1"] {
+                esperar_en_fichero(&serial,marker,Duration::from_secs(60))?;
+            }
+        }
         let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
         for name in desktop_libs.keys() {
             if !log.lines().any(|line|line.trim()==format!("V12_DESKTOP_TEST_DSO_VERIFIED {name}")) {
