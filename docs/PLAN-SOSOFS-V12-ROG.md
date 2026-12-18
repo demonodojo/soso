@@ -607,6 +607,33 @@ Conserva las comprobaciones anteriores de copia, append y limpieza.
 Compilación y ejecución pendientes. No se modifica la semántica de
 transferencia del kernel ni se cambia el formato predeterminado.
 
+### Avance #239 — entrada SSH nativa y autorización de arranque
+
+La auditoría del arranque encontró que el cargador v12 sólo admitía
+init cuando el padre era PID 0; también rechazaba una sesión SSH
+legítima cuando el polling se ejecutaba en contexto de otra tarea.
+La admisión candidata permite ahora exclusivamente /bin/sosh en la
+consola SSH, con los cuatro centinelas de stdio, sin configuración de
+namespace, cuotas, montajes o red, ni descriptores de la tarea actual.
+Conserva las credenciales ordinarias sin capacidades globales. Una
+ruta de ejecutable no representable por el router v12 ya no puede
+caer al cargador legacy cuando la raíz es v12.
+
+La sesión candidata exige el evento de autenticación y pareja de
+arranque coherente antes de aceptar shell, exec o subsistema SFTP.
+El motd opcional se obtiene una vez en contexto de arranque, con tope
+de 4096 bytes; no se consulta el VFS legacy ni se vuelve a leer desde
+el polling. Los cambios no conceden privilegios de dispositivos ni
+modifican el comportamiento de autenticación de la raíz legacy.
+
+El arnés test-install-v12 exige además una conexión SSH exec sin PTY
+con stdout exacto y exit-status 3, y otra que verifica la denegación
+de capacidades en sus descendientes con código de salida cero. Se
+conserva la prueba interactiva posterior. No se ha compilado ni
+ejecutado la suite. La admisión de escritorio y GPU necesita una
+política explícita de capacidades de servicio; no se debe resolver
+otorgando privilegios globales a init, sosh o sesiones SSH.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
