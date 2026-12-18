@@ -22,6 +22,39 @@ static int same(const volatile unsigned char *a, const unsigned char *b, U n) {
     for (U i=0;i<n;i++) if (a[i]!=b[i]) return 0;
     return 1;
 }
+/* Read linux_dirent64 using byte copies: the wire buffer is not required
+ * to be naturally aligned. Compare the synthetic inode against fstat. */
+static U load_le(const unsigned char *p, U n) {
+    U v=0; for(U i=0;i<n;i++) v|=(U)p[i]<<(8*i); return v;
+}
+static int root_models_listing(void) {
+    I m=open_model("/models"), root=open_model("/");
+    unsigned char st[144], buf[256];
+    if(m<0 || root<0 || sc(5,m,(I)st,0,0,0,0)!=0) return 0;
+    U ino=load_le(st,8), seen=0;
+    for(U round=0;round<4096;round++) {
+        I n=sc(217,root,(I)buf,sizeof(buf),0,0,0);
+        if(n<0) return 0;
+        if(n==0) {
+            I dot=sc(257,m,(I)".",0x10000,0,0,0);
+            if(dot<0 || sc(257,m,(I)"..",0x10000,0,0,0)!=-13
+                || sc(3,dot,0,0,0,0,0)!=0
+                || sc(3,m,0,0,0,0,0)!=0 || sc(3,root,0,0,0,0,0)!=0) return 0;
+            return seen==1;
+        }
+        for(I i=0;i<n;) {
+            if(n-i<24) return 0;
+            U reclen=load_le(buf+i+16,2);
+            if(reclen<24 || (reclen&7) || reclen>(U)(n-i)) return 0;
+            if(reclen>=26 && same(buf+i+19,(const unsigned char*)"models",7)) {
+                if(load_le(buf+i,8)!=ino || buf[i+18]!=4) return 0;
+                seen++;
+            }
+            i+=(I)reclen;
+        }
+    }
+    return 0;
+}
 /* Read argc/argv from the actual Linux initial stack, before any C prologue. */
 __asm__(".global _start\n"
         "_start:\n"
@@ -32,6 +65,7 @@ __asm__(".global _start\n"
 
 __attribute__((used,noreturn)) void model_main(const U *stack) {
     if (stack[0]!=2 || !stack[2]) finish(1);
+    if (!root_models_listing()) finish(17);
     const char *path=(const char *)stack[2];
     I fd=open_model(path);
     unsigned char first[32], second[32], tail[32];
