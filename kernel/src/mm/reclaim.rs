@@ -365,6 +365,21 @@ pub(crate) fn evict_model_test_page(space: &AddrSpace, va: u64) -> bool {
     !space.is_mapped(va)
 }
 
+/// Exercise both DMA exclusion and the explicit mutation gate without a
+/// physical GPU. The caller serializes model faults and mapping mutations
+/// with PROCS. Release the synthetic pin on every return path.
+#[cfg(feature = "v12-test-model-reclaim")]
+pub(crate) fn test_model_pin_exclusion(space: &AddrSpace, va: u64) -> bool {
+    let Some(phys) = space.reclaim_identity(va, false) else { return false; };
+    if pin_range(space, va, 4096).is_none() { return false; }
+    let rejected = !evict_model_test_page(space, va);
+    let unchanged = space.reclaim_identity(va, false) == Some(phys);
+    let mutation_rejected = guard_unpinned_range(space, va, 4096).is_none();
+    unpin_range(space, va, 4096);
+    let released = guard_unpinned_range(space, va, 4096).is_some();
+    rejected && unchanged && mutation_rejected && released
+}
+
 /// Evicta un lote explícito. Lo usa `drivers::dma::alloc_pages` cuando se queda
 /// sin memoria contigua, que es el caso para el que se escribió.
 pub fn evict_batch(max_pages: usize) {
