@@ -656,14 +656,13 @@ impl AddrSpace {
         self.evict_page_locked(va, is_2m);
     }
 
-    pub(crate) fn evict_page_if_identity(&self, va: u64, is_2m: bool, phys: u64) {
+    pub(crate) fn evict_page_if_identity(&self, va: u64, is_2m: bool, phys: u64) -> bool {
         let _tables = self.inner.page_tables.lock();
-        if self.reclaim_identity_locked(va, is_2m) == Some(phys) {
-            self.evict_page_locked(va, is_2m);
-        }
+        self.reclaim_identity_locked(va, is_2m) == Some(phys)
+            && self.evict_page_locked(va, is_2m)
     }
 
-    fn evict_page_locked(&self, va: u64, is_2m: bool) {
+    fn evict_page_locked(&self, va: u64, is_2m: bool) -> bool {
         // Detach first, then quarantine until all target CPUs acknowledge.
         // Never hold the allocator lock across IPI delivery.
         let mut mapper=self.mapper();
@@ -673,6 +672,7 @@ impl AddrSpace {
                 flush.flush();
                 self.paginas_suma(512,true);
                 crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()),true);
+                return true;
             }
         }else{
             let page=Page::<Size4KiB>::containing_address(VirtAddr::new(va));
@@ -680,8 +680,10 @@ impl AddrSpace {
                 flush.flush();
                 self.paginas_suma(1,true);
                 crate::mm::reclaim::retire_frame(frame,false);
+                return true;
             }
         }
+        false
     }
 
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
