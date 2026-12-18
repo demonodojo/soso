@@ -157,7 +157,14 @@ pub fn forget_space(space: &AddrSpace) {
 /// fallo de página, es leer lo que ya haya escrito otro. Es una lista, no un bit
 /// por entrada: la cola llega a cientos de miles de páginas y recorrerla en cada
 /// subida sería O(n); ventanas hay una por subida en vuelo.
-static PINCHADAS: Mutex<alloc::vec::Vec<(u64, u64, u64)>> = Mutex::new(alloc::vec::Vec::new());
+// A DMA pin owns a strong reference: exec/exit may remove the process,
+// but cannot destroy its page tables or release its frames mid-transfer.
+struct DmaPin {
+    space: AddrSpace,
+    start: u64,
+    end: u64,
+}
+static PINCHADAS: Mutex<alloc::vec::Vec<DmaPin>> = Mutex::new(alloc::vec::Vec::new());
 
 // Serialize explicit mapping mutations with admission of new DMA pins.
 // Lock order: mutation gate -> RECLAIM -> PINCHADAS.
@@ -168,8 +175,8 @@ pub(crate) fn guard_unpinned_range(space: &AddrSpace, start: u64, len: u64)
 {
     let guard = PIN_MUTATION.lock();
     let end = start.checked_add(len)?;
-    if len != 0 && PINCHADAS.lock().iter().any(|&(p, a, b)|
-        p == space.pml4_phys() && a < end && start < b && a < b)
+    if len != 0 && PINCHADAS.lock().iter().any(|pin|
+        pin.space.id() == space.id() && pin.start < end && start < pin.end && pin.start < pin.end)
     {
         return None;
     }
@@ -187,16 +194,19 @@ pub fn pin_range(space: &AddrSpace, va: u64, len: u64) {
     let _selection = RECLAIM.lock();
     PINCHADAS
         .lock()
-        .push((space.pml4_phys(), va, va.saturating_add(len)));
+        .push(DmaPin { space: space.clone(), start: va, end: va.saturating_add(len) });
 }
 
 #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
 pub fn unpin_range(space: &AddrSpace, va: u64, len: u64) {
-    let clave = (space.pml4_phys(), va, va.saturating_add(len));
-    let mut st = PINCHADAS.lock();
-    if let Some(i) = st.iter().position(|e| *e == clave) {
-        st.remove(i);
-    }
+    let removed = {
+        let mut st = PINCHADAS.lock();
+        let i = st.iter().position(|pin| pin.space.id() == space.id()
+            && pin.start == va && pin.end == va.saturating_add(len));
+        i.map(|i| st.swap_remove(i))
+    };
+    // Never run address-space destruction with the pin-list lock held.
+    drop(removed);
 }
 
 /// `true` si esta página cae en alguna ventana fijada. Con la lista vacía —el
@@ -209,7 +219,7 @@ fn pinchada(e: &CachedPage) -> bool {
     let fin = e.va.saturating_add(if e.is_2m { 2 * 1024 * 1024 } else { 4096 });
     let pml4 = e.pml4;
     st.iter()
-        .any(|&(p, ini, f)| p == pml4 && e.va < f && fin > ini)
+        .any(|pin| pin.space.pml4_phys() == pml4 && e.va < pin.end && fin > pin.start && pin.start < pin.end)
 }
 
 /// Saca de la cola la primera candidata que no esté fijada, rotando las que sí.
