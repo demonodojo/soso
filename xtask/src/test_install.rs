@@ -1102,6 +1102,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             .ok_or("experimental model reclaim did not detach a fixture page after unpin")?;
         let refilled = evicted + log[evicted..].find("V12_MODEL_TEST_REFILLED")
             .ok_or("experimental model reclaim did not refill the detached page")?;
+        let shared_evicted = refilled + log[refilled..].find("V12_MODEL_TEST_SHARED_EVICTED")
+            .ok_or("shared model workers did not detach a registered page")?;
+        if !log[shared_evicted..].contains("V12_MODEL_TEST_SHARED_REFILLED") {
+            return Err("shared model workers did not refill the detached page".into());
+        }
         if model_pressure {
             let pressured = refilled + log[refilled..].find("V12_MODEL_TEST_PHYSICAL_PRESSURE_OK")
                 .ok_or("physical pressure did not reclaim a model page below the watermark")?;
