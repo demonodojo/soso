@@ -842,6 +842,44 @@ static V12_WM_PID: AtomicU64 = AtomicU64::new(0);
 static V12_WM_EXIT: AtomicU64 = AtomicU64::new(0);
 static V12_WM_PTY_CHILDREN: AtomicU64 = AtomicU64::new(0);
 static V12_WM_CLIENT_CHILDREN: AtomicU64 = AtomicU64::new(0);
+// Disposable acceptance probe: retain kernel identities, never PID names
+// or a userspace assertion that resources have been released.
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_CLEANUP_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_AS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_CHILD_PIDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_CHILD_SPACES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(feature="v12-test-desktop-apps")]
+fn v12_desktop_resources_released(procs: &[Process]) -> bool {
+    let wm = V12_WM_PID.load(Ordering::Acquire);
+    let wm_as = V12_WM_AS.load(Ordering::Acquire);
+    let pids = V12_WM_CHILD_PIDS.each_ref().map(|p| p.load(Ordering::Acquire));
+    let spaces = V12_WM_CHILD_SPACES.each_ref().map(|p| p.load(Ordering::Acquire));
+    if wm == 0 || wm_as == 0 || pids.contains(&0) || spaces.contains(&0) {
+        return false;
+    }
+    // Require reaping, not just kill_pending or Zombie. Session IDs
+    // catch children of the two PTY shells, including orphaned tasks.
+    if procs.iter().any(|p| p.pid == wm || p.sid == wm
+        || pids.contains(&p.pid) || pids.contains(&p.sid)
+        || matches!(p.console, Console::Pty(_))) {
+        return false;
+    }
+    if crate::arch::percpu::pid_en_ejecucion(wm)
+        || pids.iter().any(|&pid| crate::arch::percpu::pid_en_ejecucion(pid)) {
+        return false;
+    }
+    pty::probe_all_masters_released()
+        && !shm::probe_has_creator(wm_as)
+        && !spaces.iter().any(|&id| shm::probe_has_creator(id))
+        && crate::drivers::fb::framebuffer_owner() == 0
+        && !crate::drivers::fb::graphics_mode()
+}
 static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -859,6 +897,10 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     if cfg!(feature="v12-test-desktop") && tipo == soso_abi::WAIT_EXIT
         && hpid == V12_WM_PID.load(Ordering::Acquire) {
         V12_WM_EXIT.store(u64::from(code)+1,Ordering::Release);
+        #[cfg(feature="v12-test-desktop-apps")]
+        if code == 0 {
+            V12_WM_CLEANUP_PENDING.store(true, Ordering::Release);
+        }
     }
     if tipo == soso_abi::WAIT_EXIT
         && let Some(v) = SALIDAS_VIGILADAS.lock().get_mut(&hpid)
@@ -2765,6 +2807,30 @@ pub fn spawn_console_io_cwd(
     if candidate_wm {
         // PROCS serializes publication, so this cannot race another grant.
         V12_WM_PID.store(pid,Ordering::Release);
+        #[cfg(feature="v12-test-desktop-apps")]
+        V12_WM_AS.store(space.id(), Ordering::Release);
+    }
+    // Record the child before publication under PROCS. Never inspect a
+    // mutable window slot to identify a previously launched process.
+    if desktop_child {
+        if path == "/bin/sosh" && matches!(console, Console::Pty(_)) {
+            let index = V12_WM_PTY_CHILDREN.fetch_add(1,Ordering::Release);
+            #[cfg(feature="v12-test-desktop-apps")]
+            if index < 2 {
+                V12_WM_CHILD_PIDS[index as usize].store(pid, Ordering::Release);
+                V12_WM_CHILD_SPACES[index as usize].store(space.id(), Ordering::Release);
+            }
+            let _ = index;
+        }
+        if path == "/bin/demo-cliente" {
+            let index = V12_WM_CLIENT_CHILDREN.fetch_add(1,Ordering::Release);
+            #[cfg(feature="v12-test-desktop-apps")]
+            if index == 0 {
+                V12_WM_CHILD_PIDS[2].store(pid, Ordering::Release);
+                V12_WM_CHILD_SPACES[2].store(space.id(), Ordering::Release);
+            }
+            let _ = index;
+        }
     }
     procs.push(Process {
         credentials: child_credentials,
@@ -2809,14 +2875,6 @@ pub fn spawn_console_io_cwd(
         espera: Vec::new(),
     });
     drop(procs);
-    if desktop_child {
-        if path == "/bin/sosh" && matches!(console, Console::Pty(_)) {
-            V12_WM_PTY_CHILDREN.fetch_add(1,Ordering::Release);
-        }
-        if path == "/bin/demo-cliente" {
-            V12_WM_CLIENT_CHILDREN.fetch_add(1,Ordering::Release);
-        }
-    }
     // Sesión nueva sólo al **entrar** en el PTY (el WM lanza la shell de una
     // terminal). Lo que esa shell lanza dentro del mismo PTY sigue en su
     // sesión: si no, cada programa era líder de sesión y se le aplicaba la
@@ -3394,6 +3452,7 @@ extern "C" fn schedule_inner() -> ! {
             crate::drivers::diag_entrada::quizas_volcar();
         }
         syscall::drenar_fds_aplazados();
+        pty::drenar_cierres();
         crate::mm::reclaim::drain_retired();
         x86_64::instructions::interrupts::disable();
         let now = crate::arch::pit::uptime_ms();
@@ -3429,6 +3488,17 @@ extern "C" fn schedule_inner() -> ! {
                     i += 1;
                 }
             }
+        }
+
+        #[cfg(feature="v12-test-desktop-apps")]
+        if es_bsp && V12_WM_CLEANUP_PENDING.load(Ordering::Acquire)
+            && v12_desktop_resources_released(&procs) {
+            V12_WM_CLEANUP_PENDING.store(false, Ordering::Release);
+            // Print outside PROCS: serial diagnostics must not acquire
+            // another device lock while holding the process table.
+            drop(procs);
+            crate::println!("V12_DESKTOP_TEST_CLEANUP_OK");
+            continue;
         }
 
         if procs.is_empty() {
