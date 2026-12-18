@@ -72,6 +72,7 @@ fn main(args: &[String]) -> u8 {
         "v12-candidate-models" => v12_candidate_models(false, None),
         "v12-candidate-models-shared" => v12_candidate_models(true, None),
         "v12-candidate-models-linux" => v12_candidate_models_linux(),
+        "v12-candidate-native-apps" => v12_candidate_native_apps(),
         "v12-candidate-models-stream" => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
             Some(mib @ 1..=4096) => v12_candidate_models(false, Some(mib)),
             _ => 1,
@@ -2650,6 +2651,66 @@ fn v12_candidate_models_concurrent() -> u8 {
         }
     }
     println!("V12_CANDIDATE_MODELS_CONCURRENT_OK");
+    0
+}
+
+// Run actual distributed binaries, not equivalent syscalls in the test.
+// Child exit status and file contents must both be correct.
+fn v12_candidate_native_apps() -> u8 {
+    let dir = alloc::format!("/tmp/v12-apps-{}", sys::getpid());
+    let src = alloc::format!("{dir}/source");
+    let dst = alloc::format!("{dir}/copy");
+    let moved = alloc::format!("{dir}/moved");
+    let piped = alloc::format!("{dir}/pipe");
+    let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
+    let run = |exe: &str, args: &[&str]| {
+        let pid = sys::spawn_io_raiz(exe, args, &[], stdio, "", "");
+        let ok = pid > 0 && matches!(sys::waitpid(pid, 0), Ok(Some((_, abi::WAIT_EXIT, 0))));
+        if !ok { println!("V12_NATIVE_APP_FAILED {exe}"); }
+        ok
+    };
+    if !run("/bin/mkdir", &["/bin/mkdir", &dir]) { return 1; }
+    let fd = sys::open(&src, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+    if fd < 0 { return 1; }
+    let mut payload = [0u8; 12 * 1024 + 17];
+    for (i, b) in payload.iter_mut().enumerate() { *b = (i.wrapping_mul(31) ^ (i >> 8)) as u8; }
+    let written = sys::write_all(fd as u64, &payload).is_ok();
+    let closed = sys::close(fd as u64) == 0;
+    if !written || !closed
+        || !run("/bin/cp", &["/bin/cp", &src, &dst])
+        || !run("/bin/mv", &["/bin/mv", &dst, &moved])
+        || sys::open(&dst, abi::O_RDONLY) != -abi::ENOENT
+    { return 1; }
+    let cmd = alloc::format!("cat < {moved} | cat > {piped} && echo v12-tail >> {piped}");
+    if !run("/bin/sosh", &["/bin/sosh", "-c", &cmd]) { return 1; }
+    let verify = |path: &str, suffix: &[u8]| {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd < 0 { return false; }
+        let mut buf = [0u8; 1024];
+        let mut off = 0usize;
+        let mut ok = true;
+        loop {
+            let n = sys::read(fd as u64, &mut buf);
+            if n < 0 { ok = false; break; }
+            if n == 0 { break; }
+            for &b in &buf[..n as usize] {
+                let expected = if off < payload.len() { payload.get(off) }
+                    else { suffix.get(off - payload.len()) };
+                if expected != Some(&b) { ok = false; break; }
+                off += 1;
+            }
+            if !ok { break; }
+        }
+        let closed = sys::close(fd as u64) == 0;
+        ok && closed && off == payload.len() + suffix.len()
+    };
+    if !verify(&src, b"") || !verify(&moved, b"") || !verify(&piped, b"v12-tail\n")
+        || !run("/bin/ls", &["/bin/ls", &dir])
+        || !run("/bin/soso-std-test", &["/bin/soso-std-test"])
+        || !run("/bin/rm", &["/bin/rm", "-r", &dir])
+        || sys::open(&dir, abi::O_RDONLY) != -abi::ENOENT
+    { return 1; }
+    println!("V12_CANDIDATE_NATIVE_APPS_OK");
     0
 }
 
