@@ -1292,6 +1292,26 @@ fn suite() -> u8 {
         == -abi::ENOENT, "L6 missing parent rejected");
     check!(sys::unlink(name) == 0, "L6 native cleanup");
 
+    // Duplicated buffered writers must share an open-description cursor,
+    // including across closing the original fd. An independent open
+    // starts with its own offset, as before.
+    let name = "/tmp/init-dup-writer";
+    let _ = sys::unlink(name);
+    let fd = sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    check!(fd >= 0 && fd != 21, "dup writer open");
+    check!(sys::write(fd as u64, b"a") == 1, "dup writer first byte");
+    check!(sys::dup2(fd as u64, 21) == 21, "dup writer clone");
+    check!(sys::write(21, b"b") == 1, "dup writer second byte");
+    check!(sys::write(fd as u64, b"c") == 1, "dup writer shared cursor");
+    check!(sys::close(fd as u64) == 0, "dup writer close original");
+    check!(sys::write(21, b"d") == 1, "dup writer remains live");
+    check!(sys::close(21) == 0, "dup writer final close");
+    let fd = sys::open(name, abi::O_RDONLY);
+    check!(fd >= 0, "dup writer reopen");
+    let n = sys::read(fd as u64, &mut buf);
+    check!(n == 4 && &buf[..4] == b"abcd", "dup writer exact shared bytes");
+    check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "dup writer cleanup");
+
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
     check!(base > 0, "sbrk(+8192) (base {base:#x})");
