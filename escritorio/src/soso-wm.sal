@@ -29,27 +29,22 @@ fn prueba_pixel_ok(compos: Int, clen: Int, stride: Int, bpp: Int, fmt: Int, x: I
         ok = 0
     ok
 
-fn term_busca_cp(grid: Int, glen: Int, w: Int, h: Int, cp: Int) -> Int ! alloc
-    row = 0
+# Require a complete output line, not a letter in the greeting or the
+# echoed command "$ echo uno". The three letters must start at column 0.
+fn prueba_term_echo(st: &mut Estado, i: Int, a: Int, b: Int, c: Int) -> Int ! alloc
     found = 0
-    while row < h
-        col = 0
-        while col < w
-            if found == 0
-                if term_leer_cp(grid, glen, w, col, row) == cp
-                    found = 1
-            col = col + 1
-        row = row + 1
-    found
-
-fn prueba_term_echo(st: &mut Estado, i: Int, cp: Int) -> Int ! alloc
-    if st.tab.tipo(i) != tab_tipo_term()
-        0
-    else
+    if st.tab.tipo(i) == tab_tipo_term()
         grid = st.tab.shm_ptr(i)
         cols = st.tab.term_cols(i)
         rows = st.tab.term_rows(i)
-        term_busca_cp(grid, cols * rows * celda_bytes(), cols, rows, cp)
+        glen = cols * rows * celda_bytes()
+        if cols >= 4
+            row = 0
+            while row < rows
+                if term_leer_cp(grid, glen, cols, 0, row) == a && term_leer_cp(grid, glen, cols, 1, row) == b && term_leer_cp(grid, glen, cols, 2, row) == c && term_leer_cp(grid, glen, cols, 3, row) == 32
+                    found = 1
+                row = row + 1
+    found
 
 fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! io, alloc
     listener = tcp_listen(puerto_wm())
@@ -63,15 +58,19 @@ fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, 
         _r = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
         _t1 = wm_abrir_terminal(&mut st, sw, sh)
         t0i = -1
+        pid0 = -1
         if _t1 != 0
             t0i = st.focus
+            pid0 = st.tab.pid(t0i)
         if t0i >= 0
             fd0 = st.tab.fd(t0i)
             _w0 = write_str_fd(fd0, d"echo uno\n")
         _t2 = wm_abrir_terminal(&mut st, sw, sh)
         t1i = -1
+        pid1 = -1
         if _t2 != 0
             t1i = st.focus
+            pid1 = st.tab.pid(t1i)
         if t1i >= 0
             fd1 = st.tab.fd(t1i)
             _w1 = write_str_fd(fd1, d"echo dos\n")
@@ -91,11 +90,11 @@ fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, 
             if ok == 0
                 if uno == 0
                     if t0i >= 0
-                        if prueba_term_echo(&mut st, t0i, 117) != 0
+                        if prueba_term_echo(&mut st, t0i, 117, 110, 111) != 0
                             uno = 1
                 if dos == 0
                     if t1i >= 0
-                        if prueba_term_echo(&mut st, t1i, 100) != 0
+                        if prueba_term_echo(&mut st, t1i, 100, 111, 115) != 0
                             dos = 1
                 if demo == 0
                     fi = st.focus
@@ -124,23 +123,21 @@ fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, 
                             elsif vstage == 2
                                 if st.tab.vis(demo_i) == 1
                                     ok = 1
-        # El cliente no es hijo de nadie que lo vaya a esperar: si se queda,
-        # sobrevive a la prueba y a la sesión que la lanzó.
+        # Kill the original children, even if a panel was disconnected
+        # or its slot changed during the test. Then close all active panels
+        # including partially negotiated clients and their shared memory.
         if demo_pid > 0
             _k = kill_pid(demo_pid, 9)
-        # Close both terminal masters and their children before returning
-        # to the boot probe. Never leave a PTY shell behind on failure.
-        if t0i >= 0
-            tp0 = st.tab.pid(t0i)
-            if tp0 > 0
-                _kt0 = kill_pid(tp0, 9)
-            _ct0 = wm_cerrar_indice(&mut st, t0i)
-        if t1i >= 0
-            tp1 = st.tab.pid(t1i)
-            if tp1 > 0
-                _kt1 = kill_pid(tp1, 9)
-            _ct1 = wm_cerrar_indice(&mut st, t1i)
-        close_fd(listener)
+        if pid0 > 0
+            _kt0 = kill_pid(pid0, 9)
+        if pid1 > 0
+            _kt1 = kill_pid(pid1, 9)
+        slot = 0
+        while slot < tab_cap()
+            if st.tab.slot_activo(slot) != 0
+                _ct = st.tab.cerrar_slot(slot)
+            slot = slot + 1
+        _cl = close_fd(listener)
         if ok == 2
             _d1 = print_str(d"soso-wm: prueba plazo agotado; faltan:")
             if uno == 0
