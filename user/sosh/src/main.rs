@@ -963,7 +963,8 @@ fn abrir_redir(spec: &RedirSpec, abiertos: &mut Vec<u64>) -> Result<u64, i64> {
 }
 
 /// Informa del fallo y suelta los descriptores y tubos que la shell abrió
-/// para este pipeline (los que ya pasaron a un hijo dan `EBADF` y no importan).
+/// para este pipeline. Las ranuras de pipes ya transferidas no se cierran:
+/// su número puede haberse reutilizado para otro descriptor.
 fn abortar_pipeline(
     msg: &str,
     ctx: Option<usize>,
@@ -975,10 +976,20 @@ fn abortar_pipeline(
         let _ = sys::close(fd);
     }
     for &(lectura, escritura) in pipes {
-        let _ = sys::close(lectura);
-        let _ = sys::close(escritura);
+        if lectura != abi::FD_CLOSED { let _ = sys::close(lectura); }
+        if escritura != abi::FD_CLOSED { let _ = sys::close(escritura); }
     }
     1
+}
+
+/// Retira un extremo al terminar el spawn de su etapa. Los pipes (a
+/// diferencia de los leases v12 de fichero) se mueven al hijo. Si una
+/// redirección sustituyó el extremo, sigue siendo nuestro y hay que cerrarlo.
+fn terminar_extremo_pipe(extremo: &mut u64, stdio: &[u64; 4]) {
+    let fd = core::mem::replace(extremo, abi::FD_CLOSED);
+    if fd != abi::FD_CLOSED && !stdio.contains(&fd) {
+        let _ = sys::close(fd);
+    }
 }
 
 fn resolver_ejecutable(prog: &str) -> String {
@@ -1076,7 +1087,7 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
             // cierra el extremo de lectura que ya no usa nadie para que el
             // paso de la izquierda reciba SIGPIPE en vez de quedarse
             // bloqueado escribiendo a un tubo sin lectores.
-            let _ = sys::close(pipes[i - 1].0);
+            terminar_extremo_pipe(&mut pipes[i - 1].0, &[abi::FD_CLOSED; 4]);
             match abrir_redir(&cmd.stdin, &mut abiertos) {
                 Ok(fd) => fd,
                 Err(e) => {
@@ -1150,12 +1161,19 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         let stdout_fd = resolver_dup(&cmd.stdout, montados, stdout_fd);
         let env = entorno_para(&cmd.env);
         let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
-        let pid = sys::spawn_io_full(&path, &argv, &env, [stdin_fd, stdout_fd, stderr_fd, log_fd]);
+        let stdio = [stdin_fd, stdout_fd, stderr_fd, log_fd];
+        let pid = sys::spawn_io_full(&path, &argv, &env, stdio);
         if pid < 0 {
             let msg = format!("{}: {}", cmd.prog, errno_str(pid));
             return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);
         }
         pids.push(pid);
+        if i > 0 {
+            terminar_extremo_pipe(&mut pipes[i - 1].0, &stdio);
+        }
+        if i + 1 < n {
+            terminar_extremo_pipe(&mut pipes[i].1, &stdio);
+        }
         // Legacy stdio transfer moves descriptors; v12 delegates a fresh
         // lease and deliberately retains the original in the parent.
         // Close only descriptors opened for this command, immediately
