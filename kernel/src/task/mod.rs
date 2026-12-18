@@ -1755,14 +1755,26 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                 // The disposable fixture touches the last page before the
                 // first. Force one real detach so the next last-page read
                 // exercises a refill, even when QEMU has ample RAM.
-                static FORCED: core::sync::atomic::AtomicBool =
-                    core::sync::atomic::AtomicBool::new(false);
+                use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+                static FORCED: AtomicBool = AtomicBool::new(false);
+                static EXPECT_SPACE: AtomicU64 = AtomicU64::new(0);
+                static EXPECT_VA: AtomicU64 = AtomicU64::new(0);
+                // PROCS serializes these fixture transitions. Require a
+                // new CRC-checked fault, not merely a read of a stale TLB.
+                if EXPECT_SPACE.load(Ordering::Relaxed) == space.id()
+                    && EXPECT_VA.load(Ordering::Relaxed) == va
+                {
+                    EXPECT_SPACE.store(0, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_REFILLED");
+                }
                 if va == region.virt_start && region.len >= 3 * 4096
                     && !FORCED.load(core::sync::atomic::Ordering::Relaxed)
                 {
                     if let Some(last) = region.virt_start.checked_add(region.len - 4096) {
                         if crate::mm::reclaim::evict_model_test_page(&space, last) {
-                            FORCED.store(true, core::sync::atomic::Ordering::Relaxed);
+                            EXPECT_VA.store(last, Ordering::Relaxed);
+                            EXPECT_SPACE.store(space.id(), Ordering::Relaxed);
+                            FORCED.store(true, Ordering::Relaxed);
                             crate::println!("V12_MODEL_TEST_EVICTED");
                         }
                     }
