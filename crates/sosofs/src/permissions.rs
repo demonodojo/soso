@@ -2643,6 +2643,24 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok((self.ino, self.fs.stat_inode(self.ino)?, self.fs.inode_permissions(self.ino)?))
     }
 
+    /// Check the presence of a visible direct child through the directory
+    /// descriptor. Listing does not require READ permission on the child,
+    /// and never follows a symlink or returns a raw inode handle.
+    pub fn directory_contains(&mut self, name: &str) -> Result<bool> {
+        if self.mode != FileAccess::Directory { return Err(FsError::NotADir.into()); }
+        self.check(Access::LIST_DIRECTORY)?;
+        if name.is_empty() || name.len() > NAME_MAX || name == "." || name == ".."
+            || name.contains('/') || name.as_bytes().contains(&0) {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        if name == V12_WHITEOUT_DIR { return Ok(false); }
+        match self.fs.lookup(self.ino, name) {
+            Ok(_) => Ok(true),
+            Err(FsError::NotFound) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Bounded directory enumeration. Recheck permissions on every call,
     /// and never turn the returned inode numbers into legacy VFS handles.
     /// The cursor is an ordinal in the current tree order; concurrent
