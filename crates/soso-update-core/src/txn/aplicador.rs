@@ -58,16 +58,24 @@ pub fn aplicar<S: Sistema>(j: &mut Journal, s: &mut S) -> Result<(), Fallo> {
     if matches!(j.estado, TxnState::Probando | TxnState::Confirmado) {
         return Ok(());
     }
+    // Reconcile permits ESP=Armado with a still Preparado journal:
+    // power may have failed between the two publications. Make Armado
+    // durable before entering Aplicando, never ignore a failed transition.
+    if j.estado == TxnState::Preparado {
+        j.avanzar(TxnEvent::RegistroArranquePublicado).map_err(|_| Fallo::Diario)?;
+        s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
+    }
     if j.estado != TxnState::Aplicando {
-        let _ = j.avanzar(TxnEvent::AplicacionIniciada);
+        j.avanzar(TxnEvent::AplicacionIniciada).map_err(|_| Fallo::Diario)?;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
     }
     for i in 0..j.entradas.len() {
         if j.entradas[i].progreso == Progreso::Aplicado {
             continue;
         }
+        let seq = j.seq.checked_add(1).ok_or(Fallo::Diario)?;
         paso_aplicar(j, i, s)?;
-        j.seq += 1;
+        j.seq = seq;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
     }
     if j.estado != TxnState::Probando {
@@ -116,15 +124,19 @@ pub fn revertir<S: Sistema>(j: &mut Journal, s: &mut S) -> Result<(), Fallo> {
         return Ok(());
     }
     if j.estado != TxnState::Revirtiendo {
-        let _ = j.avanzar(TxnEvent::ReversionSolicitada);
+        j.avanzar(TxnEvent::ReversionSolicitada).map_err(|_| Fallo::Diario)?;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
+        // Armado -> Revertido is a cancellation before any active-root
+        // write. Do not start rewriting files after publishing completion.
+        if j.estado == TxnState::Revertido { return Ok(()); }
     }
     for i in 0..j.entradas.len() {
         if j.entradas[i].progreso == Progreso::Restaurado {
             continue;
         }
+        let seq = j.seq.checked_add(1).ok_or(Fallo::Diario)?;
         paso_revertir(j, i, s)?;
-        j.seq += 1;
+        j.seq = seq;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
     }
     if j.estado != TxnState::Revertido {
