@@ -3869,6 +3869,9 @@ fn sys_meminfo(out: u64) -> Result<u64, i64> {
     if !user_range_ok(out, n, true) {
         return Err(-abi::EFAULT);
     }
+    // Report physically available frames, including completed retirement
+    // tickets. Pending acknowledgements remain excluded from free_frames.
+    crate::mm::reclaim::drain_retired();
     let fa = crate::mm::FRAME_ALLOC.get().ok_or(-abi::ENOMEM)?;
     // RECLAIM can acquire page-table locks; mapping paths can acquire the
     // frame allocator. Never acquire RECLAIM while holding FRAME_ALLOC.
