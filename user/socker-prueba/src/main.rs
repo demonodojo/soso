@@ -73,6 +73,7 @@ fn main(args: &[String]) -> u8 {
         "v12-candidate-models-shared" => v12_candidate_models(true, None),
         "v12-candidate-models-linux" => v12_candidate_models_linux(),
         "v12-candidate-native-apps" => v12_candidate_native_apps(),
+        "v12-candidate-tls" => v12_candidate_tls(),
         "v12-candidate-models-stream" => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
             Some(mib @ 1..=4096) => v12_candidate_models(false, Some(mib)),
             _ => 1,
@@ -2711,6 +2712,37 @@ fn v12_candidate_native_apps() -> u8 {
         || sys::open(&dir, abi::O_RDONLY) != -abi::ENOENT
     { return 1; }
     println!("V12_CANDIDATE_NATIVE_APPS_OK");
+    0
+}
+
+// Test the real listener and its per-connection executable on loopback.
+// An invalid destination is rejected by the child before any DNS or
+// outbound connection. This is service readiness, not a TLS handshake.
+fn v12_candidate_tls() -> u8 {
+    let addr = sys::sock_addr(127, 0, 0, 1, 7443);
+    let deadline = sys::uptime_ms().saturating_add(15_000);
+    let fd = loop {
+        let rc = sys::tcp_connect(&addr, 1000);
+        if rc >= 0 { break rc as u64; }
+        if sys::uptime_ms() >= deadline { return 1; }
+        let _ = sys::sleep_ms(100);
+    };
+    let expected = b"ERR destino inv\xc3\xa1lido\n";
+    let mut response = [0u8; 64];
+    let mut used = 0usize;
+    let mut ok = sys::write_all(fd, b"localhost:0\n").is_ok();
+    while ok && used < response.len() {
+        let n = sys::read_timeout(fd, &mut response[used..], 5000);
+        if n <= 0 { ok = false; break; }
+        used += n as usize;
+        if response[..used].contains(&b'\n') { break; }
+    }
+    let closed = sys::close(fd) == 0;
+    if !ok || !closed || &response[..used] != expected {
+        println!("V12_CANDIDATE_TLS_BAD_RESPONSE bytes={used}");
+        return 1;
+    }
+    println!("V12_CANDIDATE_TLS_SERVICE_OK");
     0
 }
 
