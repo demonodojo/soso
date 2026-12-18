@@ -26,8 +26,8 @@ pub fn init() {
     // Do not resize or operate the legacy mailbox on a newer layout,
     // even if this boot selected a legacy root. Native recovery reads its
     // own certified capability, not the legacy update ABI.
-    if espfat::locate(b"SOSOTXN ", b"BIN",
-        soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE).is_some()
+    if espfat::declared_size(b"SOSOTXN ", b"BIN")
+        .is_some_and(|size| size >= soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE)
     {
         NATIVE_DECISION.store(true, Ordering::Release);
         crate::println!("V12_OTA_NATIVE_LAYOUT_READ_ONLY");
