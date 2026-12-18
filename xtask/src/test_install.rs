@@ -1044,8 +1044,16 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     if offset%BLOCK_SIZE as u64!=0 || length%BLOCK_SIZE as u64!=0 {
         return Err("candidate root is not aligned".into());
     }
+    // Explicit disposable-guest exercise of the experimental reclaim path.
+    // The usual installed-root candidate remains unchanged.
+    let model_reclaim = std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let features: &[&str] = if model_reclaim {
+        &["v12-test-model-reclaim"]
+    } else {
+        &["v12-installed-root"]
+    };
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
-        false,&["v12-installed-root"]);
+        false,features);
     let launch=|serial:&Path, name:&str| -> Result<Matar,String> {
     let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
@@ -1077,6 +1085,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         return Err(format!("candidate write did not complete: {output}"));
     }
     let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+    if model_reclaim && !log.contains("V12_MODEL_TEST_EVICTED") {
+        return Err("experimental model reclaim did not detach a fixture page".into());
+    }
     if log.contains("fs: sosofs live (generación") {
         return Err("unexpected legacy root fallback".into());
     }
