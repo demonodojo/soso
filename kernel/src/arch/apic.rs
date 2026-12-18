@@ -154,6 +154,48 @@ pub fn tlb_shootdown_all() {
     broadcast_ipi_except_me(TLB_SHOOTDOWN_VECTOR);
 }
 
+// A ticket is issued AFTER clearing PTEs. Each CPU acknowledges only a
+// ticket sampled BEFORE its CR3 reload. Coalesced IPIs are therefore safe.
+// No waiting under PROCS, page-table or allocator locks.
+static TLB_EPOCH: core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+static TLB_ACK: [core::sync::atomic::AtomicU64;crate::arch::smp::MAX_CPUS]=
+    [const {core::sync::atomic::AtomicU64::new(0)};crate::arch::smp::MAX_CPUS];
+
+#[derive(Clone,Copy)]
+pub(crate) struct TlbTicket { epoch:u64, targets:u32 }
+
+pub(crate) fn request_tlb_retirement()->Option<TlbTicket>{
+    let epoch=TLB_EPOCH.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).ok()?.checked_add(1)?;
+    let me=crate::arch::percpu::cpu_index();
+    let n=crate::arch::smp::CPUS_ONLINE.load(Ordering::Acquire) as usize;
+    if n>crate::arch::smp::MAX_CPUS || me>=n{return None;}
+    let mut targets=0u32;
+    for cpu in 0..n {
+        if cpu==me {continue;}
+        let id=crate::arch::smp::apic_id_of(cpu)?;
+        targets|=1u32<<cpu;
+        send_ipi(id,TLB_SHOOTDOWN_VECTOR);
+    }
+    Some(TlbTicket{epoch,targets})
+}
+
+impl TlbTicket {
+    pub(crate) fn complete(self)->bool{
+        (0..crate::arch::smp::MAX_CPUS).all(|cpu|
+            self.targets&(1u32<<cpu)==0 || TLB_ACK[cpu].load(Ordering::Acquire)>=self.epoch)
+    }
+}
+
+/// Interrupt context: no locks, allocation or scheduler calls.
+pub(crate) fn tlb_acknowledge_reload(){
+    use x86_64::registers::control::Cr3;
+    let epoch=TLB_EPOCH.load(Ordering::Acquire);
+    let (frame,flags)=Cr3::read();
+    unsafe{Cr3::write(frame,flags);}
+    let cpu=crate::arch::percpu::cpu_index();
+    if let Some(ack)=TLB_ACK.get(cpu){ack.fetch_max(epoch,Ordering::Release);}
+}
+
 fn broadcast_ipi_except_me(vector: u8) {
     let me = crate::arch::percpu::cpu_index();
     let n = crate::arch::smp::CPUS_ONLINE.load(Ordering::Relaxed) as usize;
