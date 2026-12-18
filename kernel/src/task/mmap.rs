@@ -29,8 +29,9 @@ pub struct MmapRegion {
     pub sin_acceso: bool,
     /// Segmento compartido (`SYS_SHM_*`); 0 si no aplica.
     pub shm_id: u64,
-    /// Eager private v12 snapshot; must never be faulted from legacy inodes,
-    /// made writable/executable, or grown as anonymous memory.
+    /// Protected private v12 mapping: inode 0 is an eager resident snapshot;
+    /// a synthetic model inode selects the dedicated lazy RO fault path.
+    /// Neither may use legacy file faults, change protection or grow.
     pub v12_snapshot: bool,
 }
 
