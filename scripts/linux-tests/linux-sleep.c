@@ -1,6 +1,8 @@
 #include "raw.h"
 
-/* Linux x86-64 timespec; use guest monotonic time, not host wall time. */
+/* Linux x86-64 timespec; use guest monotonic time, not host wall time.
+ * This regression must run before Alpine OCI acceptance: BusyBox sleep
+ * must keep its service alive rather than silently return on ENOSYS. */
 struct ts { long sec, nsec; };
 static u64 ns(struct ts t) {
     return (u64)t.sec * 1000000000UL + (u64)t.nsec;
