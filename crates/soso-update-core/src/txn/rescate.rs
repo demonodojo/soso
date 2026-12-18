@@ -110,6 +110,19 @@ pub fn cerrar_diario(j: &mut crate::txn::journal::Journal) -> bool {
     j.seq != before
 }
 
+/// Preflight the entire legacy closure before restoring any file.
+pub fn reserva_cierre(j: &crate::txn::journal::Journal) -> Result<(), ()> {
+    use crate::txn::TxnState::*;
+    let steps = match j.estado {
+        Revertido | Descartado => 0,
+        Descargando | Preparado | Armado | Revirtiendo => 1,
+        Aplicando | Probando | Confirmado => 2,
+    };
+    if j.seq.checked_add(steps).is_some_and(|last| last < u64::MAX) {
+        Ok(())
+    } else { Err(()) }
+}
+
 /// After the retained point has been fully restored, close the old journal
 /// one durable state at a time. Never skip a sequence or overwrite the
 /// latest alternating copy. The callback must publish exactly one step.
@@ -124,6 +137,7 @@ pub fn cerrar_diario_durable(
     mut guardar: impl FnMut(&crate::txn::journal::Journal) -> Result<(), ()>,
 ) -> Result<(), ()> {
     use crate::txn::{TxnEvent, TxnState};
+    reserva_cierre(j)?;
     loop {
         let event = match j.estado {
             TxnState::Revertido | TxnState::Descartado => return Ok(()),
@@ -156,6 +170,17 @@ mod durable_closure_tests {
         }), Ok(()));
         assert_eq!(writes, [(6, TxnState::Revirtiendo), (7, TxnState::Revertido)]);
         assert_eq!(cerrar_diario_durable(&mut j, |_| panic!("already closed")), Ok(()));
+    }
+
+    #[test]
+    fn exhausted_closure_is_rejected_before_first_publication() {
+        let mut j = Journal::nuevo(TxnId::from_manifest(b"rescue"), "0.9.1", "0.9.0");
+        j.estado = TxnState::Probando;
+        j.seq = u64::MAX - 2;
+        let old = j.clone();
+        assert_eq!(reserva_cierre(&j), Err(()));
+        assert!(cerrar_diario_durable(&mut j, |_| panic!("no write permitted")).is_err());
+        assert_eq!(j, old);
     }
 
     #[test]
