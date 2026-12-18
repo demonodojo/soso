@@ -1254,6 +1254,16 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         .any(|line| line.trim()=="V12_CANDIDATE_CREDENTIALS_OK") {
         return Err(format!("candidate SSH exec credentials: status {code}, output {:?}", String::from_utf8_lossy(&out)));
     }
+    // Exercise binary channel data and EOF independently of the PTY.
+    // More than one SSH packet, with all byte values and control characters.
+    let binary: Vec<u8> = (0..(96 * 1024 + 17))
+        .map(|i| ((i * 31) ^ (i >> 8)) as u8).collect();
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT, "cat", &binary,
+        Duration::from_secs(120))?;
+    if code != 0 || out != binary {
+        return Err(format!("candidate SSH binary roundtrip: status {code}, expected {} bytes, got {}",
+            binary.len(), out.len()));
+    }
     let script = if model_reclaim {
         "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     } else {
