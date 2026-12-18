@@ -17,12 +17,16 @@ use spin::Mutex;
 const WATERMARK_FRAMES: usize = 1024;
 /// Páginas a considerar por ronda de clock antes de forzar.
 const CLOCK_SCAN: usize = 32;
+/// Bound work in a fault path: PROCS may be held and remote TLB
+/// acknowledgements may not arrive until after the caller returns.
+const MAX_PRESSURE_VICTIMS: usize = 4096;
+
 
 struct CachedPage {
     /// Débil: ver `WeakAddrSpace`.
     space: WeakAddrSpace,
-    /// PML4 del espacio (clave estable aunque el espacio ya no exista).
-    pml4: u64,
+    /// Monotonic address-space identity; physical PML4 frames can be reused.
+    space_id: u64,
     va: u64,
     /// Physical identity at registration; never evict a replacement frame.
     phys: u64,
@@ -121,7 +125,7 @@ pub fn register(space: &AddrSpace, va: u64, is_2m: bool) {
     if st.queue.try_reserve(1).is_err() { return; }
     st.queue.push_back(CachedPage {
         space: space.downgrade(),
-        pml4: space.pml4_phys(),
+        space_id: space.id(),
         va,
         phys,
         is_2m,
@@ -140,10 +144,10 @@ pub fn forget_range(space: &AddrSpace, start: u64, len: u64) {
         return;
     }
     let fin = start.saturating_add(len);
-    let pml4 = space.pml4_phys();
+    let space_id = space.id();
     let mut st = RECLAIM.lock();
     st.queue
-        .retain(|e| !(e.pml4 == pml4 && e.va < fin && e.va.saturating_add(if e.is_2m {2*1024*1024}else{4096}) > start));
+        .retain(|e| !(e.space_id == space_id && e.va < fin && e.va.saturating_add(if e.is_2m {2*1024*1024}else{4096}) > start));
 }
 
 /// Da de baja todo lo de un espacio que se muere.
@@ -152,9 +156,9 @@ pub fn forget_range(space: &AddrSpace, start: u64, len: u64) {
 /// una, el espacio del proceso muerto NO se libera y sus tablas de páginas siguen
 /// ocupando memoria. Un proceso por token de `soso-llm` y la cuenta sale sola.
 pub fn forget_space(space: &AddrSpace) {
-    let pml4 = space.pml4_phys();
+    let space_id = space.id();
     let mut st = RECLAIM.lock();
-    st.queue.retain(|e| e.pml4 != pml4);
+    st.queue.retain(|e| e.space_id != space_id);
 }
 
 /// Ventanas intocables mientras un dispositivo lee de ellas por DMA.
@@ -252,9 +256,8 @@ fn pinchada(e: &CachedPage) -> bool {
         return false;
     }
     let fin = e.va.saturating_add(if e.is_2m { 2 * 1024 * 1024 } else { 4096 });
-    let pml4 = e.pml4;
     st.iter()
-        .any(|pin| pin.space.pml4_phys() == pml4 && e.va < pin.end && fin > pin.start && pin.start < pin.end)
+        .any(|pin| pin.space.id() == e.space_id && e.va < pin.end && fin > pin.start && pin.start < pin.end)
 }
 
 /// Saca de la cola la primera candidata que no esté fijada, rotando las que sí.
@@ -274,7 +277,7 @@ fn primera_no_pinchada(st: &mut ReclaimState) -> Option<CachedPage> {
 pub fn ensure_free_frames(need: usize) -> bool {
     let target = WATERMARK_FRAMES.saturating_add(need);
     drain_retired();
-    loop {
+    for _ in 0..MAX_PRESSURE_VICTIMS {
         let free = crate::mm::FRAME_ALLOC
             .get()
             .map(|a| a.lock().free_frames())
@@ -314,6 +317,9 @@ pub fn ensure_free_frames(need: usize) -> bool {
         }
         drain_retired();
     }
+    // Pending retirement is not free memory. Never spin waiting for it.
+    drain_retired();
+    crate::mm::FRAME_ALLOC.get().is_some_and(|a| a.lock().free_frames() >= need)
 }
 
 /// Evicta un lote explícito. Lo usa `drivers::dma::alloc_pages` cuando se queda
