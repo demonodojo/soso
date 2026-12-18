@@ -725,6 +725,41 @@ un WM nativo previamente construido. Falta certificar un fixture
 realmente dinámico, escritorio interactivo, admisión de GPU y política
 de producción ligada a releases. La feature sigue siendo experimental.
 
+### Avance #239 — terminales y cliente nativo bajo el WM fijado
+
+Se corrige la evidencia de presentación: el WM nativo usa
+FB_PRESENT_RECT incluso para la primera pantalla completa. El kernel
+registra el éxito de un rectángulo que cubre todo el framebuffer
+lógico, no el de una actualización parcial ni un resultado fallido.
+Se conserva la observación de FB_PRESENT completo.
+
+La variante v12-test-desktop-apps (opt-in) admite un único WM fijado
+con el argumento exacto --prueba-v12. Tras el fotograma inicial,
+reutiliza la prueba de dos terminales PTY, composición de un cliente
+nativo demo-cliente y transición de visibilidad de sus ventanas.
+Comprueba las aperturas de terminal por separado y cierra sus PTY
+matrices y mata sus hijos al finalizar, también en caso de timeout.
+La sonda vuelve a consola y no necesita compositor GPU.
+
+El kernel verifica antes de publicar descriptores que los hijos
+directos del WM de prueba no tengan capacidades globales ni namespace
+nuevo. Registra el número de shells PTY y clientes publicados; el
+arnés exige exactamente dos shells y un cliente, éxito de la prueba,
+fotograma, código de salida cero y devolución de framebuffer.
+La modalidad corta --fotograma continúa disponible. Se conservan
+los casos negativos de manipulación del WM y de sus DSOs.
+
+```sh
+cargo xtask sal-build
+SOSO_V12_TEST_DESKTOP_APPS=1 SOSO_QEMU_SMP=4 cargo xtask test-install-v12
+```
+
+Implementación y pruebas aún sin compilar ni ejecutar. No es un
+escritorio interactivo permanente: no certifica entrada física,
+compositor GPU, navegador ni inicio de sesión de producción. La
+siguiente aceptación debe comprobar más aplicaciones, salida por
+fallo y ausencia de recursos huérfanos después de la prueba.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
