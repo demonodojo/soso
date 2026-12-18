@@ -615,3 +615,61 @@ pub fn write_image<D: BlockDevice>(dev: &mut D, catalog: &Catalog, sb: &Superblo
     write_super_raw(dev, other, &sb)?;
     dev.flush()
 }
+
+#[cfg(test)]
+mod checked_single_tests {
+    use super::*;
+    use block_dev::MemBlockDevice;
+    fn fixture()->(Superblock,Catalog){
+        let sb=Superblock{generation:1,block_size:BLOCK_SIZE as u32,total_blocks:128,
+            catalog_bucket_count:1,catalog_bucket_root:2,data_start:66,volume_count:1,
+            catalog_blocks:1,volumes:[VolumeDesc{volume_id:0,device_slot:0,start_lba:0,block_count:128};16]};
+        let shard=ShardEntry{rel_path:"shards/test".into(),byte_len:4096,
+            extents:alloc::vec![Extent{volume_id:0,start_lba:66,block_count:1,segment_crc32c:0,stripe_width:0,stripe_index:0}],
+            prefetch_next_lba:0,prefetch_bytes:0,cache_policy:CACHE_NORMAL,
+            align_requirement:ALIGN_PAGE_4K,flags:0,shard_crc32c:0};
+        (sb,Catalog{models:alloc::vec![ModelEntry{name:"test".into(),manifest_lba:0,
+            manifest_blocks:0,index_lba:0,index_blocks:0,shards:alloc::vec![shard]}]})
+    }
+    #[test]
+    fn checked_mount_accepts_valid_catalog_and_reads_payload(){
+        let (sb,cat)=fixture();
+        let mut disk=MemBlockDevice::new(128);
+        write_image(&mut disk,&cat,&sb).unwrap();
+        disk.write_block(66,&[7;BLOCK_SIZE]).unwrap();
+        let mut fs=Sosomfs::mount_checked_single(SingleDev::new(disk),4).unwrap();
+        let shard=fs.shard_for_path("/models/test/shards/test").unwrap();
+        let mut out=[0;16];
+        fs.read_range(&shard,0,16,&mut out).unwrap();
+        assert_eq!(out,[7;16]);
+    }
+    #[test]
+    fn checked_mount_rejects_bad_newest_geometry_without_fallback(){
+        let (sb,cat)=fixture();
+        let mut disk=MemBlockDevice::new(128);
+        write_image(&mut disk,&cat,&sb).unwrap();
+        let mut invalid=sb;
+        invalid.generation=2;
+        invalid.catalog_blocks=u64::MAX;
+        write_super_raw(&mut disk,0,&invalid).unwrap();
+        assert!(matches!(Sosomfs::mount_checked_single(SingleDev::new(disk),4),Err(FsError::Corrupt)));
+        let mut invalid=sb;
+        invalid.total_blocks=129;
+        assert!(validate_single_geometry(&invalid,128).is_err());
+    }
+    #[test]
+    fn checked_catalog_rejects_partition_escape_and_duplicate_names(){
+        let (sb,mut cat)=fixture();
+        assert!(validate_single_catalog(&sb,&cat).is_ok());
+        cat.models[0].shards[0].extents[0].start_lba=128;
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+        cat.models[0].shards[0].extents[0].start_lba=2;
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+        cat.models[0].shards[0].extents[0].start_lba=66;
+        cat.models[0].shards[0].rel_path="../root".into();
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+        cat.models[0].shards[0].rel_path="shards/test".into();
+        cat.models.push(cat.models[0].clone());
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+    }
+}
