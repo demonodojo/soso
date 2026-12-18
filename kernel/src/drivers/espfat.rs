@@ -49,6 +49,12 @@ pub fn locate(name: &[u8; 8], ext: &[u8; 3], expect_size: usize) -> Option<Slot>
     volumen()?.localizar(name, ext, expect_size).ok()
 }
 
+/// Read the declared size without claiming the chain is contiguous or safe
+/// to write. Used to keep a damaged expanded record from legacy repair.
+pub(crate) fn declared_size(name: &[u8; 8], ext: &[u8; 3]) -> Option<usize> {
+    volumen()?.localizar_cualquiera(name, ext).ok().map(|slot| slot.size as usize)
+}
+
 /// ¿Existe el fichero, mida lo que mida?
 pub fn existe(name: &[u8; 8], ext: &[u8; 3]) -> bool {
     volumen().is_some_and(|mut v| v.existe(name, ext))
