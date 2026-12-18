@@ -327,6 +327,23 @@ pub fn ensure_free_frames(need: usize) -> bool {
     crate::mm::FRAME_ALLOC.get().is_some_and(|a| a.lock().free_frames() >= need)
 }
 
+/// Deterministic eviction for the disposable v12 model fixture only.
+/// The caller holds PROCS and has verified the protected backing region.
+/// Use exactly the same queue identity, DMA exclusion and retirement
+/// path as pressure-driven eviction, without exhausting guest RAM.
+#[cfg(feature = "v12-test-model-reclaim")]
+pub(crate) fn evict_model_test_page(space: &AddrSpace, va: u64) -> bool {
+    let mut st = RECLAIM.lock();
+    let Some(i) = st.queue.iter().position(|e|
+        e.space_id == space.id() && e.va == va && !e.is_2m && !pinchada(e))
+    else { return false; };
+    let Some(e) = st.queue.remove(i) else { return false; };
+    // This address space is strongly held by the caller.
+    if !space.is_mapped(va) { return false; }
+    space.evict_page_if_identity(e.va, false, e.phys);
+    !space.is_mapped(va)
+}
+
 /// Evicta un lote explícito. Lo usa `drivers::dma::alloc_pages` cuando se queda
 /// sin memoria contigua, que es el caso para el que se escribió.
 pub fn evict_batch(max_pages: usize) {
