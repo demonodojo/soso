@@ -274,6 +274,24 @@ pub fn leer_marco(space: &AddrSpace, user_rsp: u64) -> Option<(Context, crate::a
 /// ¿Está este proceso bloqueado en algo que una señal deba interrumpir?
 /// Si lo está, lo despierta con `EINTR`.
 pub fn interrumpir_bloqueo(p: &mut Process) {
+    // Linux relative sleep returns the remaining time on interruption.
+    // Revalidate the user buffer (a sibling may have unmapped it) without
+    // faulting or taking PROCS recursively during signal delivery.
+    if let State::LinuxSleeping { deadline_ns, remaining } = p.state {
+        let ns = deadline_ns.saturating_sub(crate::time::monotonic_ns());
+        let mut result = -abi::EINTR;
+        if remaining != 0 {
+            let mut wire = [0u8; 16];
+            wire[..8].copy_from_slice(&((ns / 1_000_000_000) as i64).to_le_bytes());
+            wire[8..].copy_from_slice(&((ns % 1_000_000_000) as i64).to_le_bytes());
+            if !p.space.as_ref().is_some_and(|sp| sp.write_user(remaining, &wire).is_some()) {
+                result = -abi::EFAULT;
+            }
+        }
+        p.ctx.rax = result as u64;
+        p.state = State::Runnable;
+        return;
+    }
     let interrumpible = match p.state {
         State::Sleeping(_)
         | State::WaitingTty { .. }
