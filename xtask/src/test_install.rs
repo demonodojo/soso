@@ -1188,7 +1188,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     if desktop {
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_STARTED",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"soso-wm: fotograma OK",Duration::from_secs(120))?;
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FRAME_PRESENTED",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FB_RELEASED",Duration::from_secs(60))?;
     }
     // Exercise the non-PTY channel as well as the interactive SSH script.
     // The session has parent PID 0 but must keep ordinary credentials.
@@ -1300,9 +1302,45 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             at+=n as u64;
         }
     }
-    // A pending legacy resize must not grant the installed root capability.
-    // Use this same disposable copy, after all positive byte comparisons.
     drop(a); drop(b);
+    if desktop {
+        // Change just one byte via a normal CoW transaction, with valid
+        // filesystem CRCs, after the positive run. Appending a byte leaves
+        // the ELF headers and executable permissions intact.
+        {
+            let file=std::fs::OpenOptions::new().read(true).write(true)
+                .open(&candidate).map_err(|e|e.to_string())?;
+            let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+            },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+            let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+            let mut wm=view.open_file("/bin/soso-wm",sosofs::permissions::FileAccess::ReadWriteAppend)
+                .map_err(|e|format!("open WM for negative fixture: {e:?}"))?;
+            wm.append(b"\x00",0).map_err(|e|format!("alter WM fixture: {e:?}"))?;
+            drop(wm); drop(view);
+            let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+                .map_err(|e|format!("altered WM fixture integrity: {e:?}"))?;
+            if report.unreferenced_blocks!=0 {return Err("altered WM fixture leaked allocations".into());}
+        }
+        let reject=dir.join("boot-v12-desktop-tampered.log");
+        let guest=launch(&reject,"OVMF_VARS-v12-desktop-tampered.fd")?;
+        esperar_en_fichero(&reject,"V12_DESKTOP_TEST_DIGEST_MISMATCH",Duration::from_secs(240))?;
+        esperar_en_fichero(&reject,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,
+            "/bin/socker-prueba v12-candidate-credentials",b"",Duration::from_secs(60))?;
+        drop(guest);
+        let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
+        if code!=0 || !String::from_utf8_lossy(&out).lines()
+            .any(|l|l.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+            || !log.contains(&format!("V12_DESKTOP_TEST_REJECTED {}",-soso_abi::EACCES))
+            || log.contains("V12_DESKTOP_TEST_STARTED")
+            || log.contains("V12_DESKTOP_TEST_FRAME_PRESENTED")
+            || log.contains("soso-wm: fotograma OK") {
+            return Err("altered WM was not rejected cleanly".into());
+        }
+    }
+    // A pending legacy resize must not grant the installed root capability.
+    // Use this same disposable copy, after the positive and negative checks.
     let esp=gpt_part_lba(&candidate,1).ok_or("missing ESP for resize rejection")?;
     let mut journal=vec![0u8;4096];
     let mut sector=[0u8;512];
