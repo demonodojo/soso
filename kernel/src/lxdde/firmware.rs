@@ -33,7 +33,13 @@ pub extern "C" fn lx_request_firmware(
     } else {
         alloc::format!("/lib/firmware/{path}")
     };
-    match vfs::resolve(&vfs_path).and_then(|ino| vfs::read_file(ino)) {
+    let loaded=if crate::task::v12_io::root_test() {
+        // Never retry through legacy VFS after an authorization/I/O failure.
+        crate::task::v12_io::read_service_firmware(&vfs_path).map_err(|_|())
+    } else {
+        vfs::resolve(&vfs_path).and_then(|ino|vfs::read_file(ino)).map_err(|_|())
+    };
+    match loaded {
         Ok(buf) => {
             let len = buf.len();
             let mut cache = FIRMWARE_CACHE.lock();
