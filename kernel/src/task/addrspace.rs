@@ -561,27 +561,23 @@ impl AddrSpace {
     /// Desmapea una página ya mapeada y libera su frame, **sin** tocar el
     /// libro mmap (reclaim). El siguiente acceso vuelve a page-fault.
     pub fn evict_page(&self, va: u64, is_2m: bool) {
-        const HUGE: u64 = 2 * 1024 * 1024;
-        let mut mapper = self.mapper();
-        let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
+        // Detach first, then quarantine until all target CPUs acknowledge.
+        // Never hold the allocator lock across IPI delivery.
+        let mut mapper=self.mapper();
         if is_2m {
-            let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va & !(HUGE - 1)));
-            if let Ok((frame, flush)) = mapper.unmap(page2m) {
+            let page=Page::<Size2MiB>::containing_address(VirtAddr::new(va));
+            if let Ok((frame,flush))=mapper.unmap(page){
                 flush.flush();
-                unsafe {
-                    fa.deallocate_2m(PhysFrame::containing_address(frame.start_address()));
-                }
-                self.paginas_suma(512, true);
+                self.paginas_suma(512,true);
+                crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()),true);
             }
-            return;
-        }
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va & !0xfff));
-        if let Ok((frame, flush)) = mapper.unmap(page) {
-            flush.flush();
-            unsafe {
-                fa.deallocate_frame(frame);
+        }else{
+            let page=Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            if let Ok((frame,flush))=mapper.unmap(page){
+                flush.flush();
+                self.paginas_suma(1,true);
+                crate::mm::reclaim::retire_frame(frame,false);
             }
-            self.paginas_suma(1, true);
         }
     }
 
