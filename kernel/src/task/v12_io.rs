@@ -572,15 +572,12 @@ impl ReadLease {
         let (ino, _, _) = fs.descriptor(owner, self.id, identity)
             .map_err(errno)?.metadata().map_err(errno)?;
         if ino != sosofs::layout::ROOT_INODE { return Ok(None); }
-        let placeholder = match fs.authorized_scoped(identity, 0o077, None)
-            .map_err(errno)?.path_metadata("/models", false).map_err(errno) {
-            Ok(_) => true,
-            Err(e) if e == -abi::ENOENT => false,
-            Err(e) => return Err(e),
-        };
+        let mut file = fs.descriptor(owner, self.id, identity).map_err(errno)?;
+        // A shadowed placeholder's own READ permission is irrelevant:
+        // enumerate the root through the already authorized directory lease.
+        let placeholder = file.directory_contains("models").map_err(errno)?;
         let prefix = if posix { 2 } else { 0 };
         let physical_skip = if !placeholder && skip > prefix { skip - 1 } else { skip };
-        let mut file = fs.descriptor(owner, self.id, identity).map_err(errno)?;
         // Always call the ordinary listing first, even for a synthetic-only
         // page, so the lease and LIST_DIRECTORY permission are revalidated.
         let mut page = if posix {
