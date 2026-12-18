@@ -550,6 +550,63 @@ impl ReadLease {
     pub(crate) fn positioned(&self) -> bool { matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) }
     pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
 
+    /// Publish the mounted models directory in both directory ABIs. The
+    /// on-disk placeholder, if present, is shadowed by the synthetic inode.
+    /// Without a placeholder insert a single ordinal after the Linux dots
+    /// (or first for native getdents). No mutation of the writable root.
+    #[cfg(all(feature="v12-installed-root", feature="drv-virtio-blk"))]
+    fn root_models_page(&self, fs: &mut Volume, owner: DescriptorOwner,
+        credentials: Credentials, skip: usize, max: usize, posix: bool)
+        -> Result<Option<alloc::vec::Vec<(alloc::string::String, u64, u8)>>, i64> {
+        if !root_candidate() || self.scope.is_some() || owner.namespace != 0
+            || self.overlay_directory || self.directory_path.as_deref() != Some("/") {
+            return Ok(None);
+        }
+        let synthetic = match crate::fs::candidate_model_lookup("/models") {
+            Ok(ino) => ino,
+            Err(e) if e == -abi::ENOENT => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if max == 0 || max > 64 { return Err(-abi::EINVAL); }
+        let identity = credentials.filesystem_identity();
+        let (ino, _, _) = fs.descriptor(owner, self.id, identity)
+            .map_err(errno)?.metadata().map_err(errno)?;
+        if ino != sosofs::layout::ROOT_INODE { return Ok(None); }
+        let placeholder = match fs.authorized_scoped(identity, 0o077, None)
+            .map_err(errno)?.path_metadata("/models", false).map_err(errno) {
+            Ok(_) => true,
+            Err(e) if e == -abi::ENOENT => false,
+            Err(e) => return Err(e),
+        };
+        let prefix = if posix { 2 } else { 0 };
+        let physical_skip = if !placeholder && skip > prefix { skip - 1 } else { skip };
+        let mut file = fs.descriptor(owner, self.id, identity).map_err(errno)?;
+        // Always call the ordinary listing first, even for a synthetic-only
+        // page, so the lease and LIST_DIRECTORY permission are revalidated.
+        let mut page = if posix {
+            file.directory_page_posix("/", physical_skip, max)
+        } else {
+            file.directory_page(physical_skip, max)
+        }.map_err(errno)?;
+        if placeholder {
+            for (name, ino, kind) in &mut page {
+                if name == "models" {
+                    *ino = synthetic;
+                    *kind = sosofs::layout::FT_DIR;
+                }
+            }
+        } else if skip <= prefix {
+            let at = prefix - skip;
+            if at < max && at <= page.len() {
+                if page.len() == max { page.pop(); }
+                page.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
+                page.insert(at, (alloc::string::String::from("models"),
+                    synthetic, sosofs::layout::FT_DIR));
+            }
+        }
+        Ok(Some(page))
+    }
+
     pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
         skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
@@ -560,6 +617,10 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            #[cfg(feature="v12-installed-root")]
+            if let Some(page) = self.root_models_page(&mut fs, owner, credentials, skip, max, false)? {
+                return Ok(page);
+            }
             if self.overlay_directory {
                 return fs.overlay_directory_page(owner,self.id,credentials.filesystem_identity(),skip,max,false).map_err(errno);
             }
@@ -581,6 +642,10 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            #[cfg(feature="v12-installed-root")]
+            if let Some(page) = self.root_models_page(&mut fs, owner, credentials, skip, max, true)? {
+                return Ok(page);
+            }
             if self.overlay_directory {
                 return fs.overlay_directory_page(owner,self.id,credentials.filesystem_identity(),skip,max,true).map_err(errno);
             }
