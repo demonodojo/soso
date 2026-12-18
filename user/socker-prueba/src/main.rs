@@ -70,6 +70,7 @@ fn main(args: &[String]) -> u8 {
         "v12-root" => v12_root(),
         "v12-candidate-credentials" => v12_candidate_credentials(),
         "v12-candidate-models" => v12_candidate_models(),
+        "v12-candidate-models-concurrent" => v12_candidate_models_concurrent(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
         "v12-root-namespace" => v12_root_namespace(),
@@ -2404,6 +2405,28 @@ fn v12_candidate_models() -> u8 {
     println!("V12_CANDIDATE_MODELS_COPYIN_OK");
     println!("V12_CANDIDATE_MODELS_LAZY_OK bytes={len}");
     println!("V12_CANDIDATE_MODELS_IO_OK");
+    0
+}
+
+// Independent address spaces repeatedly fault the same immutable backing.
+fn v12_candidate_models_concurrent() -> u8 {
+    let exe = "/bin/socker-prueba";
+    let args = [exe, "v12-candidate-models"];
+    let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
+    for _ in 0..3 {
+        let first = sys::spawn_io_raiz(exe, &args, &[], stdio, "", "");
+        if first < 0 { return 1; }
+        let second = sys::spawn_io_raiz(exe, &args, &[], stdio, "", "");
+        let a = sys::waitpid(first, 0);
+        if second < 0 { return 1; }
+        let b = sys::waitpid(second, 0);
+        if !matches!(a, Ok(Some((_, abi::WAIT_EXIT, 0))))
+            || !matches!(b, Ok(Some((_, abi::WAIT_EXIT, 0))))
+        {
+            return 1;
+        }
+    }
+    println!("V12_CANDIDATE_MODELS_CONCURRENT_OK");
     0
 }
 
