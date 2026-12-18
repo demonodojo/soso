@@ -1285,6 +1285,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     if report.unreferenced_blocks!=0 {return Err("candidate leaked allocations".into());}
     drop(editor);
     // Compare every byte outside the admitted root, including both GPTs.
+    let compare_neighbours=|| -> Result<(),String> {
     let mut a=std::fs::File::open(migrated).map_err(|e|e.to_string())?;
     let mut b=std::fs::File::open(&candidate).map_err(|e|e.to_string())?;
     let total=a.metadata().map_err(|e|e.to_string())?.len();
@@ -1302,7 +1303,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             at+=n as u64;
         }
     }
-    drop(a); drop(b);
+    Ok(())
+    };
+    compare_neighbours()?;
     if desktop {
         // Change just one byte via a normal CoW transaction, with valid
         // filesystem CRCs, after the positive run. Appending a byte leaves
@@ -1338,6 +1341,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             || log.contains("soso-wm: fotograma OK") {
             return Err("altered WM was not rejected cleanly".into());
         }
+        compare_neighbours()?;
     }
     // A pending legacy resize must not grant the installed root capability.
     // Use this same disposable copy, after the positive and negative checks.
