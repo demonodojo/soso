@@ -209,6 +209,33 @@ pub fn unpin_range(space: &AddrSpace, va: u64, len: u64) {
     drop(removed);
 }
 
+/// Scope-bound pin for synchronous DMA. Construct before translating user
+/// pages and keep alive until the device has stopped accessing them.
+#[cfg(feature = "lxdde")]
+pub(crate) struct DmaPinGuard<'a> {
+    space: &'a AddrSpace,
+    start: u64,
+    len: u64,
+}
+
+#[cfg(feature = "lxdde")]
+impl<'a> DmaPinGuard<'a> {
+    pub(crate) fn new(space: &'a AddrSpace, start: u64, len: u64) -> Option<Self> {
+        if len == 0 || start.checked_add(len)? > crate::task::addrspace::USER_MAX {
+            return None;
+        }
+        pin_range(space, start, len);
+        Some(Self { space, start, len })
+    }
+}
+
+#[cfg(feature = "lxdde")]
+impl Drop for DmaPinGuard<'_> {
+    fn drop(&mut self) {
+        unpin_range(self.space, self.start, self.len);
+    }
+}
+
 /// `true` si esta página cae en alguna ventana fijada. Con la lista vacía —el
 /// caso normal— es una comparación y fuera.
 fn pinchada(e: &CachedPage) -> bool {
