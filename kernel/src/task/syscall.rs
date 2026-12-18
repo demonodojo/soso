@@ -5580,7 +5580,6 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
         if oldfd == newfd { return Ok((newfd, None)); }
-        let cloned = clone_fd(old);
         while p.fds.len() <= newfd as usize {
             p.fds.push(None);
         }
@@ -5593,6 +5592,9 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
                 fd => drop_fd_con(&cuota, fd)?,
             }
         }
+        // Clone only after any fallible publication of the old target.
+        // On failure no extra PTY/pipe/socket/cache reference is leaked.
+        let cloned = clone_fd(p.fds[oldfd as usize].as_ref().ok_or(-abi::EBADF)?);
         // Keep replacement atomic with respect to the shared FD table.
         p.fds[newfd as usize] = Some(cloned);
         p.fds.set_legacy_cloexec(newfd as usize, false);
