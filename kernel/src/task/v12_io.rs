@@ -384,15 +384,36 @@ fn model_route(path:&str,scope:Scope)->bool {
 #[cfg(feature="v12-installed-root")]
 fn model_lookup(path:&str)->Result<u64,i64>{
     if path.len()>4096 || path.as_bytes().contains(&0) {return Err(-abi::EINVAL);}
-    let mut canonical=alloc::string::String::new();
-    for component in path.split('/').filter(|c|!c.is_empty() && *c!=".") {
-        // Never allow a synthetic directory anchor to traverse into the
-        // real root. Crossing the mount boundary needs explicit VFS work.
-        if component==".." {return Err(-abi::EACCES);}
-        canonical.push('/');canonical.push_str(component);
+    // Resolve each component against the immutable index, rather than
+    // lexically deleting a missing name or traversing through a file.
+    let mut parts = path.split('/').filter(|c| !c.is_empty() && *c != ".");
+    if parts.next() != Some("models") { return Err(-abi::EACCES); }
+    let mut canonical = alloc::string::String::from("/models");
+    let mut ino = crate::fs::candidate_model_lookup(&canonical)?;
+    // Preserve dot components after the mount anchor for ENOTDIR.
+    let mut inside = false;
+    for component in path.split('/').filter(|c| !c.is_empty()) {
+        if !inside {
+            if component == "models" { inside = true; }
+            continue;
+        }
+        if crate::fs::candidate_model_metadata(ino)?.1.file_type != sosofs::layout::FT_DIR {
+            return Err(-abi::ENOTDIR);
+        }
+        match component {
+            "." => continue,
+            ".." => {
+                // In-mount parent navigation is safe; escape into the real
+                // root still requires an explicit absolute path.
+                if canonical == "/models" { return Err(-abi::EACCES); }
+                let parent = canonical.rfind('/').ok_or(-abi::EIO)?;
+                canonical.truncate(parent);
+            }
+            name => { canonical.push('/'); canonical.push_str(name); }
+        }
+        ino = crate::fs::candidate_model_lookup(&canonical)?;
     }
-    let ino=crate::fs::candidate_model_lookup(&canonical)?;
-    if (path.ends_with('/') || path.ends_with("/.")) && crate::fs::candidate_model_metadata(ino)?.1.file_type!=sosofs::layout::FT_DIR {
+    if path.ends_with('/') && crate::fs::candidate_model_metadata(ino)?.1.file_type != sosofs::layout::FT_DIR {
         return Err(-abi::ENOTDIR);
     }
     Ok(ino)
@@ -848,7 +869,9 @@ impl ReadLease {
             self.check_model(owner,credentials)?;
             let joined=alloc::format!("{base}/{relative}");
             // Check traversal even when the caller intends a mutation.
-            if relative.split('/').any(|p|p==".."){return Err(-abi::EACCES);}
+            // Every resolved path remains inside /models; mutation routing
+            // still rejects it, including paths involving in-mount '..'.
+            if relative.split('/').any(|p| p == "..") { model_lookup(&joined)?; }
             return Ok(joined);
         }
         let identity = credentials.filesystem_identity();
