@@ -35,6 +35,27 @@ pub struct MmapRegion {
     pub v12_snapshot: bool,
 }
 
+/// Compute the exact file interval for a lazy protected page, including
+/// the last partial page. Reject malformed or out-of-region requests
+/// before allocating a frame or issuing I/O.
+#[cfg(any(feature = "v12-installed-root", test))]
+pub(super) fn model_page_range(r: &MmapRegion, va: u64) -> Option<(usize, usize)> {
+    if !r.v12_snapshot || r.inode == 0 || r.writable || r.exec
+        || r.sin_acceso || r.shm_id != 0 || va % 4096 != 0 {
+        return None;
+    }
+    let delta = va.checked_sub(r.virt_start)?;
+    if delta >= r.len || r.len - delta < 4096 {
+        return None;
+    }
+    let off = r.file_offset.checked_add(delta)?;
+    let n = r.file_len.checked_sub(off)?.min(4096);
+    if n == 0 || off % 4096 != 0 {
+        return None;
+    }
+    Some((usize::try_from(off).ok()?, usize::try_from(n).ok()?))
+}
+
 pub fn region_prot(r: &MmapRegion) -> UserProt {
     if r.exec {
         if r.writable {
@@ -253,6 +274,35 @@ mod tests {
         assert_eq!(regions[1].file_offset, 16384);
         assert!(regions.iter().all(|r| r.v12_snapshot && r.inode == 42 && !r.writable && !r.exec));
         assert!(find_region(&regions, MMAP_BASE + 4096).is_none());
+    }
+
+    #[test]
+    fn model_page_ranges_respect_requested_end_and_split() {
+        let mut r = model_region();
+        r.file_len -= 17;
+        assert_eq!(model_page_range(&r, MMAP_BASE), Some((8192, 4096)));
+        assert_eq!(model_page_range(&r, MMAP_BASE + 8192), Some((16384, 4079)));
+        assert_eq!(model_page_range(&r, MMAP_BASE + 12288), None);
+        assert_eq!(model_page_range(&r, MMAP_BASE - 4096), None);
+        assert_eq!(model_page_range(&r, MMAP_BASE + 1), None);
+        let mut regions = alloc::vec![r];
+        assert!(remove_region(&mut regions, MMAP_BASE + 4096, 4096));
+        assert_eq!(model_page_range(&regions[1], MMAP_BASE + 8192), Some((16384, 4079)));
+        assert_eq!(model_page_range(&regions[0], MMAP_BASE + 4096), None);
+    }
+
+    #[test]
+    fn model_page_ranges_reject_invalid_backing() {
+        let mut r = model_region();
+        r.writable = true;
+        assert_eq!(model_page_range(&r, MMAP_BASE), None);
+        r.writable = false;
+        r.file_offset = u64::MAX - 4095;
+        r.file_len = u64::MAX;
+        assert_eq!(model_page_range(&r, MMAP_BASE + 4096), None);
+        r.file_offset = 8192;
+        r.file_len = 8192;
+        assert_eq!(model_page_range(&r, MMAP_BASE), None);
     }
 
     #[test]
