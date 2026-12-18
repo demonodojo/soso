@@ -635,7 +635,7 @@ pub fn map_to_user(handle: u64, user_ptr: u64, len: u64, off: u64) -> Result<u64
     let (o, n) = (off as usize, len as usize);
     crate::task::with_current(|p| {
         let space = p.space.as_ref().ok_or(abi::EFAULT)?;
-        space.write(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[o..o + n]).ok_or(abi::EFAULT)?;
+        space.write_user(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[o..o + n]).ok_or(abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -657,7 +657,7 @@ fn bajar_de_vram(va: u64, desde: u64, user_ptr: u64, n: usize) -> Result<u64, i6
         crate::task::with_current(|p| {
             let space = p.space.as_ref().ok_or(abi::EFAULT)?;
             space
-                .write(user_ptr + hecho as u64, util)
+                .write_user(user_ptr + hecho as u64, util)
                 .ok_or(abi::EFAULT)
         })?;
         hecho += util.len();
@@ -711,7 +711,7 @@ fn subir_por_trozos_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result
         crate::task::with_current(|p| -> Result<u64, i64> {
             let space = p.space.as_ref().ok_or(abi::EFAULT)?;
             space
-                .read(user_ptr + off as u64, &mut tmp[..c])
+                .read_user(user_ptr + off as u64, &mut tmp[..c])
                 .ok_or(abi::EFAULT)?;
             Ok(0)
         })?;
@@ -958,7 +958,7 @@ fn upload_compositor_rect_from_user(
             for k in 0..n as u64 {
                 let o = (k * row_bytes) as usize;
                 space
-                    .read(src_ptr + primera + k * pitch as u64, &mut tmp[o..o + row_bytes as usize])
+                    .read_user(src_ptr + primera + k * pitch as u64, &mut tmp[o..o + row_bytes as usize])
                     .ok_or(abi::EFAULT)?;
             }
             Ok(())
@@ -1208,7 +1208,7 @@ pub fn upload_from_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64
     crate::task::with_current(|p| -> Result<u64, i64> {
         let space = p.space.as_ref().ok_or(abi::EFAULT)?;
         space
-            .read(user_ptr, &mut slot.bytes_mut().ok_or(abi::EFAULT)?[..n])
+            .read_user(user_ptr, &mut slot.bytes_mut().ok_or(abi::EFAULT)?[..n])
             .ok_or(abi::EFAULT)?;
         Ok(0)
     })?;
@@ -2700,7 +2700,7 @@ fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> R
             }
             crate::task::with_current(|p| {
                 let space = p.space.as_ref().ok_or(abi::EFAULT)?;
-                space.write(out_ptr, &ventana[out_off..out_off + out_len]).ok_or(abi::EFAULT)
+                space.write_user(out_ptr, &ventana[out_off..out_off + out_len]).ok_or(abi::EFAULT)
             })?;
             Ok(submit_bits(true))
         }
