@@ -19,8 +19,8 @@ const TXN: &CStr16 = cstr16!("SOSOTXN.BIN");
 
 /// Missing legacy ESP records are allowed only when the file is absent.
 /// A present, invalid record cannot authorize changes to the kernel.
-fn registro() -> Result<Option<soso_update_core::txn::bootrec::BootRecord>, String> {
-    use soso_update_core::txn::bootrec::{BootRecord, BootRecError, BOOTREC_SIZE};
+pub(crate) fn read_decision_image() -> Result<Option<Vec<u8>>, String> {
+    use soso_update_core::txn::bootrec::{BootLayout, NATIVE_BOOTREC_SIZE};
     let mut fs = boot::get_image_file_system(boot::image_handle())
         .map_err(|_| "ESP inaccesible".to_string())?;
     let mut root = fs.open_volume().map_err(|_| "ESP inaccesible".to_string())?;
@@ -30,18 +30,25 @@ fn registro() -> Result<Option<soso_update_core::txn::bootrec::BootRecord>, Stri
         Err(_) => return Err("registro de arranque inaccesible".into()),
     };
     let mut f = handle.into_regular_file().ok_or_else(|| "registro no regular".to_string())?;
-    let mut raw = alloc::vec![0u8; BOOTREC_SIZE];
+    // Read one byte beyond the maximum so a truncated prefix cannot
+    // masquerade as an old-format file.
+    let mut raw = alloc::vec![0u8; NATIVE_BOOTREC_SIZE + 1];
     let mut off = 0;
     while off < raw.len() {
         let n = f.read(&mut raw[off..]).map_err(|_| "registro ilegible".to_string())?;
-        if n == 0 { return Err("registro incompleto".into()); }
+        if n == 0 { break; }
         off += n;
     }
-    let mut extra = [0u8; 1];
-    if f.read(&mut extra).map_err(|_| "registro ilegible".to_string())? != 0 {
-        return Err("registro demasiado grande".into());
-    }
-    match BootRecord::pick(&raw) {
+    raw.truncate(off);
+    BootLayout::from_size(raw.len()).map_err(|_| "tamaño de registro no soportado".to_string())?;
+    Ok(Some(raw))
+}
+
+fn registro() -> Result<Option<soso_update_core::txn::bootrec::BootRecord>, String> {
+    use soso_update_core::txn::bootrec::{BootRecord, BootRecError, BootLayout};
+    let Some(raw) = read_decision_image()? else { return Ok(None); };
+    let layout = BootLayout::from_size(raw.len()).map_err(|_| "tamaño no soportado".to_string())?;
+    match BootRecord::pick_layout(layout, &raw) {
         Ok(r) => Ok(Some(r)),
         Err(BootRecError::Registro(soso_update_core::RecordError::Vacia)) => Ok(None),
         Err(e) => Err(format!("registro inválido: {e:?}")),
@@ -52,6 +59,21 @@ const KERNEL: &CStr16 = cstr16!("kernel-x86_64");
 
 /// Atiende el buzón de actualización. Devuelve una línea para el log.
 pub fn atender() -> Option<String> {
+    use soso_update_core::txn::bootrec::{BootLayout, BootRecord, BootRecError};
+    // Until the native kernel-pair recovery contract is implemented, never
+    // run the legacy mailbox/metadata writer on an expanded decision file.
+    // Even an empty expanded record is an explicit layout boundary.
+    match read_decision_image() {
+        Ok(Some(raw)) if raw.len() == BootLayout::Native.size() => {
+            return Some(match BootRecord::pick_layout(BootLayout::Native, &raw) {
+                Ok(_) | Err(BootRecError::Registro(soso_update_core::RecordError::Vacia)) =>
+                    "actualiza: registro nativo reconocido; OTA EFI en solo lectura".into(),
+                Err(e) => format!("actualiza: registro nativo inválido ({e:?}); sin escritura"),
+            });
+        }
+        Err(e) => return Some(format!("actualiza: {e}; sin escritura")),
+        _ => {}
+    }
     let mb = leer_fichero(BUZON)
         .as_deref()
         .map(Mailbox::parse)
