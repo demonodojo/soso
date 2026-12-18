@@ -2,10 +2,7 @@
 //! Enlace nativo inicial de dependencias mediante DT_NEEDED; PT_INTERP queda pendiente.
 
 use super::addrspace::{AddrSpace, UserProt, BRK_MAX, USER_BASE};
-use crate::mm;
 use alloc::collections::BTreeMap;
-use x86_64::structures::paging::{FrameAllocator, Mapper, Page, Size4KiB};
-use x86_64::VirtAddr;
 use xmas_elf::ElfFile;
 use xmas_elf::header;
 use xmas_elf::program::Type;
