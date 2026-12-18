@@ -364,3 +364,40 @@ fn secuencia_agotada_no_permite_escritura_de_ficheros() {
     assert_eq!(m.ops, 0);
     assert!(sistema_anterior(&m));
 }
+
+#[test]
+fn reserva_aplicacion_incluye_reversion_completa() {
+    // Three entries, Armado: 1 start + 3 progress + 1 trial +
+    // 1 rollback start + 3 progress + 1 completion = 10 slots.
+    let (mut m, mut j) = escenario();
+    j.seq = u64::MAX - 10;
+    let before = j.clone();
+    assert_eq!(aplicador::aplicar(&mut j, &mut m), Err(Fallo::Diario));
+    assert_eq!(m.ops, 0);
+    assert_eq!(j, before);
+    assert!(sistema_anterior(&m));
+
+    j.seq -= 1;
+    aplicador::aplicar(&mut j, &mut m).unwrap();
+    assert!(sistema_nuevo(&m));
+    aplicador::revertir(&mut j, &mut m).unwrap();
+    assert!(sistema_anterior(&m));
+    assert_eq!(j.seq, u64::MAX - 1);
+}
+
+#[test]
+fn reserva_reversion_rechaza_antes_de_cualquier_escritura() {
+    let (mut m, mut j) = escenario();
+    aplicador::aplicar(&mut j, &mut m).unwrap();
+    j.seq = u64::MAX - 5; // Needs five publications plus the reserved sentinel.
+    let before = j.clone();
+    let ops = m.ops;
+    assert_eq!(aplicador::revertir(&mut j, &mut m), Err(Fallo::Diario));
+    assert_eq!(m.ops, ops);
+    assert_eq!(j, before);
+    assert!(sistema_nuevo(&m));
+    j.seq -= 1;
+    aplicador::revertir(&mut j, &mut m).unwrap();
+    assert!(sistema_anterior(&m));
+    assert_eq!(j.seq, u64::MAX - 1);
+}
