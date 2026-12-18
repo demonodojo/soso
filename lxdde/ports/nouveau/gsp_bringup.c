@@ -91,6 +91,8 @@ enum gsp_phase {
 };
 
 static enum gsp_phase g_phase = GSP_NONE;
+/* A failed shutdown must never become a successful acknowledgement. */
+static int g_fini_result = -1;
 static struct gsp_rm_fw g_rm;   /* imagen GSP-RM + radix3, viva hasta el boot */
 static struct gsp_wpr g_wpr;    /* bootloader + GspFwWprMeta (FMC y Ampere) */
 static struct gsp_libos g_libos;    /* colas, logs, RMARGS y boot params */
@@ -1352,11 +1354,19 @@ int lx_nouveau_gsp_fini(void)
     int rc;
 
     if (g_phase == GSP_FINI) {
-        lx_printk("nouveau-lx: GSP ya estaba apagado\n");
-        return 0;
+        lx_printk("nouveau-lx: GSP cierre ya intentado\n");
+        return g_fini_result;
     }
     if (!lx_nouveau_gsp_ready()) {
         lx_printk("nouveau-lx: nada que apagar (fase=%s)\n", lx_nouveau_gsp_status());
+        return -1;
+    }
+    /* Exclude new direct DMA before teardown. A poisoned or busy window
+     * is not proof of quiescence: do not free any device resources here. */
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&g_buf.dma_window_state, &expected, 2, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        lx_printk("nouveau-lx: fini — DMA window busy or uncertain; teardown refused\n");
         return -1;
     }
     /* Primero el vaspace: mientras RM tenga apuntado nuestro directorio de
@@ -1379,6 +1389,7 @@ int lx_nouveau_gsp_fini(void)
     rc = gsp_fini(&g_rm_obj, &g_cmdq, &g_rpc, g_pdev);
     /* La fase cambia haya salido bien o mal: el bus master está quitado en los
      * dos casos, así que la tarjeta ya no es utilizable de todas formas. */
+    g_fini_result = rc;
     g_phase = GSP_FINI;
     return rc;
 }
