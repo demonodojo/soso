@@ -2147,6 +2147,46 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::READ)?;
         Ok(self.fs.read_file(ino)?)
     }
+    /// Driver blobs, not arbitrary privileged reads. The candidate accepts
+    /// only regular, root-owned firmware under a literal protected tree.
+    /// No intermediate or final symlink and no hardlink alias is followed.
+    pub fn read_service_firmware(&mut self,path:&str)->Result<Vec<u8>> {
+        const MAX:usize=64*1024*1024;
+        if self.root!=ROOT_INODE || self.identity.uid!=0 || path.len()>4096 {
+            return Err(AuthorizationError::Denied);
+        }
+        let rest=path.strip_prefix("/lib/firmware/").ok_or(AuthorizationError::InvalidPath)?;
+        if rest.is_empty() || rest.split('/').any(|p|matches!(p,""|"."|"..") || p.as_bytes().contains(&0)) {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        let mut current=String::new();
+        let mut components=path[1..].split('/').peekable();
+        while let Some(part)=components.next(){
+            current.push('/');
+            current.push_str(part);
+            let (ino,st,p)=self.path_metadata(&current,false)?;
+            if p.uid!=0 || p.mode&0o022!=0 {
+                return Err(AuthorizationError::Denied);
+            }
+            if components.peek().is_some() {
+                if st.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
+                continue;
+            }
+            if st.file_type!=FT_FILE || st.nlink()!=1 || p.mode&0o004==0 {
+                return Err(AuthorizationError::Denied);
+            }
+            self.check(ino,Access::READ)?;
+            let size=usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+            if size==0 || size>MAX {return Err(FsError::NoSpace.into());}
+            let mut out=Vec::new();
+            out.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
+            out.resize(size,0);
+            self.fs.read_file_range(ino,0,size,&mut out)?;
+            return Ok(out);
+        }
+        Err(AuthorizationError::InvalidPath)
+    }
+
     pub fn read_prefix(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
         if max > 4096 { return Err(AuthorizationError::InvalidPath); }
         let ino = self.resolve(path)?;
