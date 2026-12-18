@@ -1759,6 +1759,17 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                 static FORCED: AtomicBool = AtomicBool::new(false);
                 static EXPECT_SPACE: AtomicU64 = AtomicU64::new(0);
                 static EXPECT_VA: AtomicU64 = AtomicU64::new(0);
+                #[cfg(feature = "v12-test-model-pressure")]
+                static PRESSURE_VICTIM: AtomicU64 = AtomicU64::new(0);
+                #[cfg(feature = "v12-test-model-pressure")]
+                static PRESSURE_SPACE: AtomicU64 = AtomicU64::new(0);
+                #[cfg(feature = "v12-test-model-pressure")]
+                if PRESSURE_SPACE.load(Ordering::Relaxed) == space.id()
+                    && PRESSURE_VICTIM.load(Ordering::Relaxed) == va
+                {
+                    PRESSURE_SPACE.store(0, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_PRESSURE_REFILLED");
+                }
                 // PROCS serializes these fixture transitions. Require a
                 // new CRC-checked fault, not merely a read of a stale TLB.
                 if EXPECT_SPACE.load(Ordering::Relaxed) == space.id()
@@ -1766,6 +1777,16 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                 {
                     EXPECT_SPACE.store(0, Ordering::Relaxed);
                     crate::println!("V12_MODEL_TEST_REFILLED");
+                    #[cfg(feature = "v12-test-model-pressure")]
+                    {
+                        // The guest may have split the mapping since the
+                        // forced eviction. Keep the original first VA.
+                        let victim = PRESSURE_VICTIM.load(Ordering::Relaxed);
+                        if !crate::mm::reclaim::test_model_physical_pressure(&space, victim, va) {
+                            return false;
+                        }
+                        PRESSURE_SPACE.store(space.id(), Ordering::Relaxed);
+                    }
                 }
                 // A synthetic syscall prefault can already hold a pin on
                 // the entire input window. Only inject the fixture on a
@@ -1782,6 +1803,8 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                             crate::println!("V12_MODEL_TEST_PIN_EXCLUSION_OK");
                         }
                         if crate::mm::reclaim::evict_model_test_page(&space, last) {
+                            #[cfg(feature = "v12-test-model-pressure")]
+                            PRESSURE_VICTIM.store(va, Ordering::Relaxed);
                             EXPECT_VA.store(last, Ordering::Relaxed);
                             EXPECT_SPACE.store(space.id(), Ordering::Relaxed);
                             FORCED.store(true, Ordering::Relaxed);
