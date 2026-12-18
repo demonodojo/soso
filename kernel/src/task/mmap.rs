@@ -56,6 +56,22 @@ pub(super) fn model_page_range(r: &MmapRegion, va: u64) -> Option<(usize, usize)
     Some((usize::try_from(off).ok()?, usize::try_from(n).ok()?))
 }
 
+/// Linux private model mapping may include the zero-filled tail of the
+/// final file page, but not a whole page beyond EOF (SIGBUS is not
+/// implemented for these protected mappings). Return the real byte count
+/// and virtual page-aligned length separately.
+pub(super) fn linux_model_extent(offset: u64, len: u64, size: u64) -> Option<(u64, u64)> {
+    if len == 0 || offset % 4096 != 0 || offset >= size {
+        return None;
+    }
+    let aligned = len.checked_next_multiple_of(4096)?;
+    let remaining = size.checked_sub(offset)?;
+    if aligned > remaining.checked_next_multiple_of(4096)? {
+        return None;
+    }
+    Some((len.min(remaining), aligned))
+}
+
 pub fn region_prot(r: &MmapRegion) -> UserProt {
     if r.exec {
         if r.writable {
@@ -246,6 +262,18 @@ mod tests {
             shm_id: 0,
             v12_snapshot: true,
         }
+    }
+
+    #[test]
+    fn linux_model_extent_allows_only_the_partial_eof_page() {
+        assert_eq!(linux_model_extent(4096, 4096, 4096 + 17), Some((17, 4096)));
+        assert_eq!(linux_model_extent(4096, 12, 4096 + 17), Some((12, 4096)));
+        assert_eq!(linux_model_extent(0, 8192, 4096 + 17), Some((4113, 8192)));
+        assert_eq!(linux_model_extent(4096, 4097, 4096 + 17), None);
+        assert_eq!(linux_model_extent(8192, 1, 8192), None);
+        assert_eq!(linux_model_extent(1, 4096, 8192), None);
+        assert_eq!(linux_model_extent(0, 0, 8192), None);
+        assert_eq!(linux_model_extent(0, u64::MAX, 8192), None);
     }
 
     #[test]
