@@ -91,6 +91,17 @@ fn descargar(url: &str, destino: &Path) {
     );
 }
 
+/// Las releases anteriores a 0.9.0 sólo publicaron su paquete en el
+/// catálogo. Para el resto no hay fallback silencioso a main: una release
+/// sin los dos adjuntos nativos está incompleta y debe fallar.
+fn url_paquete_nativo(v: &str, ext: &str) -> String {
+    if matches!(v, "0.6.1" | "0.7.1" | "0.8.0" | "0.8.1") {
+        format!("https://raw.githubusercontent.com/{REPO_SAL}/main/paquetes/sal/{v}/paquete.{ext}")
+    } else {
+        format!("https://github.com/{REPO_SAL}/releases/download/v{v}/sal-{v}-soso-x86_64.{ext}")
+    }
+}
+
 fn sha256_hex(datos: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(datos)
@@ -106,7 +117,8 @@ fn sha256_hex(datos: &[u8]) -> String {
 ///   runtime de C entra en el SDK de soso y el compilador lo busca en
 ///   `<directorio actual>/runtime` al compilar para Linux (pruebas de host);
 /// - `native/sal` y `native/sal-llc`: el compilador nativo de soso, del
-///   paquete `sal` del catálogo de Sal (comprobado contra su manifiesto).
+///   paquete de la release de Sal (catálogo sólo para las versiones antiguas),
+///   comprobado contra su manifiesto.
 ///
 /// Nunca mira el checkout `../sal`.
 pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
@@ -143,12 +155,11 @@ pub fn preparar_version(root: &Path, v: &str) -> std::path::PathBuf {
             .args(["--strip-components=1", "--wildcards", "*/runtime/*", "*/std/*"]),
     );
     let _ = fs::remove_file(&tgz);
-    // Paquete `sal` de su catálogo: compilador nativo y sal-llc.
-    let base = format!("https://raw.githubusercontent.com/{REPO_SAL}/main/paquetes/sal/{v}");
+    // Paquete nativo de la misma release que el compilador Linux.
     let txt_p = dir.join("paquete.txt");
     let pack_p = dir.join("paquete.pack");
-    descargar(&format!("{base}/paquete.txt"), &txt_p);
-    descargar(&format!("{base}/paquete.pack"), &pack_p);
+    descargar(&url_paquete_nativo(v, "txt"), &txt_p);
+    descargar(&url_paquete_nativo(v, "pack"), &pack_p);
     let txt = fs::read_to_string(&txt_p).unwrap();
     let pack = fs::read(&pack_p).unwrap();
     let man = soso_pkg_core::Manifest::parse(&txt)
@@ -691,4 +702,33 @@ fn paquete_en(fuente: &Path, out: &Path, forzar: bool) -> Result<(), String> {
         pack.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_paquete_nativo;
+
+    #[test]
+    fn paquete_nativo_usa_la_release_versionada() {
+        for v in ["0.9.0", "0.10.0", "1.0.0"] {
+            for ext in ["txt", "pack"] {
+                assert_eq!(
+                    url_paquete_nativo(v, ext),
+                    format!("https://github.com/demonodojo/sal/releases/download/v{v}/sal-{v}-soso-x86_64.{ext}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paquetes_anteriores_conservan_su_origen() {
+        for v in ["0.6.1", "0.7.1", "0.8.0", "0.8.1"] {
+            for ext in ["txt", "pack"] {
+                assert_eq!(
+                    url_paquete_nativo(v, ext),
+                    format!("https://raw.githubusercontent.com/demonodojo/sal/main/paquetes/sal/{v}/paquete.{ext}")
+                );
+            }
+        }
+    }
 }
