@@ -2265,7 +2265,8 @@ fn v12_paths() -> u8 {
 fn v12_candidate_credentials() -> u8 {
     // An authenticated SSH session and its ordinary child must never
     // inherit PID 0's raw disk or host-update capabilities.
-    for nr in [abi::SYS_DISK_READ,abi::SYS_DISK_WRITE,abi::SYS_LOG_READ] {
+    for nr in [abi::SYS_DISK_READ,abi::SYS_DISK_WRITE,abi::SYS_LOG_READ,
+        abi::SYS_SOM_BEGIN,abi::SYS_SOM_SCRATCH_ALLOC] {
         if sys::raw4(nr,0,0,0,0)!=-abi::EPERM {
             println!("V12_CANDIDATE_CAPABILITY_LEAK {nr}");
             return 1;
