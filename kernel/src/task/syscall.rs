@@ -3496,6 +3496,10 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
             _ => None,
         }))?;
         if let Some(lease) = lease {
+            let (owner,credentials)=super::current_file_authority()?;
+            if let Some((ino,size))=lease.model_mapping(owner,credentials)? {
+                return mmap_model_readonly(addr,len,len_aligned,offset,ino,size,owner,credentials);
+            }
             return mmap_v12_snapshot(addr, len, len_aligned, offset, lease);
         }
     }
@@ -3551,6 +3555,39 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
             Ok::<u64, i64>(virt)
         })?;
         Ok(virt)
+    })
+}
+
+/// Reserve a lazy, private, immutable mapping. No payload allocation or
+/// disk I/O here. v12_snapshot protects the region against mprotect,
+/// mremap, fork and legacy file faults; a nonzero synthetic inode selects
+/// the separate checked model fault path.
+fn mmap_model_readonly(addr:u64,len:u64,aligned:u64,offset:u64,ino:u64,size:u64,
+    owner:sosofs::permissions::DescriptorOwner,credentials:super::credentials::Credentials)->Result<u64,i64>{
+    if addr!=0 || offset%4096!=0 || ino<crate::fs::MODEL_INODE_BASE{return Err(-abi::EINVAL);}
+    let end=offset.checked_add(len).filter(|&n|n<=size).ok_or(-abi::EINVAL)?;
+    super::with_current_memoria(|p,available|{
+        let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        if p.fds.id()!=owner.process || p.contenedor!=0 || owner.namespace!=0
+            || p.v12_scope.is_some() || space.id()!=owner.epoch || p.credentials!=credentials{
+            return Err(-abi::EACCES);
+        }
+        if aligned/4096>available{return Err(-abi::ENOMEM);}
+        space.with_mmap_mut(|book|{
+            let base=super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?;
+            // The allocator owns this window; still reject existing PTEs
+            // before inserting a new backing identity.
+            if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){
+                return Err(-abi::EEXIST);
+            }
+            book.regions.try_reserve(1).map_err(|_|-abi::ENOMEM)?;
+            book.regions.push(super::mmap::MmapRegion{
+                virt_start:base,len:aligned,inode:ino,file_offset:offset,file_len:end,
+                writable:false,exec:false,sin_acceso:false,shm_id:0,v12_snapshot:true,
+            });
+            book.next=book.next.max(base+aligned);
+            Ok(base)
+        })
     })
 }
 
