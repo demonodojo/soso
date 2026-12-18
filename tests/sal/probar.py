@@ -13,6 +13,17 @@ OUT = REPO / "target/sal/test"
 ROOT = OUT / "rootfs"
 STANDARD_ONLY = os.environ.get("SOSO_STANDARD_ONLY") == "1"
 STANDARD_SOURCE = os.environ.get("SOSO_STANDARD_SOURCE")
+STANDARD_BINARY = pathlib.Path(os.environ.get("SOSO_STANDARD_BINARY",
+                                             str(REPO / "target/sal/native/standard")))
+VALIDATION = os.environ.get("SOSO_SAL_VALIDATION")
+THREAD_CASES = [
+    ("spawn_join_sum", 25, ()),
+    ("mutex_counter", 208, ()),
+    ("semaphore_workers", 60, ()),
+    ("channel_producer", 6, ("012",)),
+    ("parallel_sum_halves", 10, ()),
+    ("parallel_moves_strings", 7, ("hola mundo",)),
+]
 
 def compilar_hilos():
     """`sal_os_thread_*` desde C, enlazado como un programa Sal."""
@@ -38,7 +49,7 @@ def preparar():
         if source.exists(): shutil.copy2(source, ROOT / "bin" / name)
     shutil.copy2(REPO / "user/target/x86_64-soso-user/release/examples/sonda", ROOT / "bin/sal-sonda")
     if STANDARD_SOURCE:
-        shutil.copy2(REPO / "target/sal/native/standard", ROOT / "bin/standard")
+        shutil.copy2(STANDARD_BINARY, ROOT / "bin/standard")
         shutil.copy2(pathlib.Path(STANDARD_SOURCE) / "standard/fixtures/dupstring_in.sal",
                      ROOT / "tests/standard.sal")
     if STANDARD_ONLY:
@@ -61,6 +72,14 @@ def preparar():
     for p in (REPO / "tests/sal").glob("*.sal"):
         shutil.copy2(p, ROOT / "tests" / p.name)
     shutil.copy2(REPO / "user/sal/sal-contar.sal", ROOT / "tests/sal-contar.sal")
+    if VALIDATION:
+        area = pathlib.Path(VALIDATION)
+        shutil.copy2(REPO / "rootfs/bin/soso-pkg", ROOT / "bin/soso-pkg")
+        shutil.copytree(area / "catalog", ROOT / "catalog")
+        for name, _, _ in THREAD_CASES:
+            shutil.copy2(area / "threads" / name, ROOT / "tests" / name)
+        for name in ("spawn_join_sum", "parallel_moves_strings"):
+            shutil.copy2(area / "threads" / (name + ".sal"), ROOT / "tests" / (name + ".sal"))
     fixtures = {"vacio": b"", "utf8": "ñ€🙂\nfin".encode(), "nul": b"a\0b", "invalido": b"\xc0\xaf", "truncado": b"\xf0\x9f", "surrogate": b"\xed\xa0\x80"}
     for name, content in fixtures.items(): (ROOT / "tests" / name).write_bytes(content)
     subprocess.run([str(REPO / "target/release/mkfs-soso"), str(ROOT), str(OUT / "data.img"), "512"], check=True)
@@ -117,6 +136,25 @@ def probar():
             for name in ["test_sha3", "test_ml_kem", "test_ml_dsa", "soso-crypto"]:
                 ejecutar(f"/bin/sal-sonda 0 /tests/{name}", ["SAL_OK código 0"], 600)
             return
+        if VALIDATION:
+            # Real published catalog bytes, mirrored locally to keep the guest
+            # offline and deterministic. The dependency is resolved by soso-pkg.
+            ejecutar("/bin/sal-sonda 0 /bin/soso-pkg instalar sal --origen /catalog/sal --origen /catalog/soso",
+                     ["SAL_OK código 0"], 600)
+            version = (REPO / "config/sal-version").read_text().strip().split("=", 1)[1]
+            ejecutar("/bin/sal-sonda 0 /bin/sal --version",
+                     [version, "SAL_OK código 0"])
+            ejecutar("cat /var/paquetes/sal/paquete.txt", ["version=" + version])
+            for name, status, expected in THREAD_CASES:
+                ejecutar(f"/bin/sal-sonda {status} /tests/{name}",
+                         [f"SAL_OK código {status}", *expected], 180)
+            for name in ("spawn_join_sum", "parallel_moves_strings"):
+                status, expected = next((status, expected) for case, status, expected in THREAD_CASES
+                                        if case == name)
+                ejecutar(f"/bin/sal-sonda 0 /bin/sal build /tests/{name}.sal -o /tmp/{name}",
+                         ["SAL_OK código 0"], 300)
+                ejecutar(f"/bin/sal-sonda {status} /tmp/{name}",
+                         [f"SAL_OK código {status}", *expected], 180)
         ejecutar("/bin/sal-sonda 42 /tests/hello", ["SAL_OK código 42"])
         ejecutar('/bin/sal-sonda 0 /tests/runtime "dos palabras"', ["SAL_OK código 0", "hola ñ"])
         ejecutar("/bin/sal-sonda 0 /tests/hilos", ["hilos correctos", "SAL_OK código 0"])

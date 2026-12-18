@@ -1,0 +1,57 @@
+name: Sal native acceptance
+on:
+  pull_request:
+    paths:
+      - 'config/sal-version'
+      - 'xtask/src/sal.rs'
+      - 'scripts/sal-*'
+      - 'user/sal-runtime/**'
+      - 'user/libsoso/**'
+      - 'user/soso-pkg/**'
+      - 'crates/soso-pkg-core/**'
+      - 'tests/sal/**'
+      - '.github/workflows/sal-native.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sal-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read pinned SAL version
+        id: sal
+        run: |
+          version=$(sed -n 's/^sal=//p' config/sal-version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: demonodojo/sal
+          ref: v${{ steps.sal.outputs.version }}
+          path: target/sal-validation-source
+          persist-credentials: false
+      - name: Toolchain and dependencies
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk clang zstd
+      - name: Download full release and build SDK and applications
+        run: cargo xtask sal-build
+      - name: Verify published package catalog and compile concurrency fixtures
+        run: python3 tests/sal/preparar_release.py target/sal-validation-source
+      - name: Execute native compiler, Standard, package installation and threads in Soso
+        env:
+          SOSO_REQUIRE_SAL: '1'
+          SOSO_SAL_VALIDATION: ${{ github.workspace }}/target/sal/validation
+          SOSO_STANDARD_SOURCE: ${{ github.workspace }}/target/sal-validation-source
+          SOSO_STANDARD_BINARY: ${{ github.workspace }}/target/sal/validation/standard
+        run: cargo xtask test-sal
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sal-native-serial
+          path: target/sal/test/serial.log
+          if-no-files-found: warn
