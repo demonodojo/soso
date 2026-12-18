@@ -2486,8 +2486,44 @@ pub fn spawn_console_io_cwd(
     let mut stdio_fds = syscall::build_child_fds(stdio, &cruce)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
+    // The pinned service admits only the exact host-built dependency bytes.
+    // The native linker requests transitive dependencies through this same
+    // closure before the process receives its display capability.
+    let desktop_dso_rejected = core::cell::Cell::new(false);
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
-        if candidate_wm { return Err("unverified desktop test DSO"); }
+        if candidate_wm {
+            let checked = (|| -> Result<Vec<u8>, &'static str> {
+                if name.is_empty() || name.len() > 128 || matches!(name, "." | "..")
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'.'|b'_'|b'-')) {
+                    return Err("invalid desktop DSO basename");
+                }
+                let manifest = option_env!("SOSO_V12_WM_DSOS").ok_or("missing desktop DSO manifest")?;
+                let mut expected = None;
+                for line in manifest.lines() {
+                    let (key,digest) = line.split_once('=').ok_or("invalid desktop DSO manifest")?;
+                    if key == name {
+                        if expected.replace(digest).is_some() { return Err("duplicate desktop DSO digest"); }
+                    }
+                }
+                let expected = expected.ok_or("desktop DSO not pinned")?;
+                let path = alloc::format!("/lib/{name}");
+                let bytes = v12_io::load_executable(&path,credentials_padre.child(),v12_scope)
+                    .map_err(|_|"desktop DSO denied or absent")?;
+                if bytes.len() > 16*1024*1024
+                    || elf::linux::marked(&bytes) || elf::has_interp(&bytes)
+                    || !elf::is_pie(&bytes)
+                    || soso_update_core::hex_sha256(&bytes) != expected {
+                    return Err("desktop DSO digest or format mismatch");
+                }
+                crate::println!("V12_DESKTOP_TEST_DSO_VERIFIED {name}");
+                Ok(bytes)
+            })();
+            if checked.is_err() {
+                desktop_dso_rejected.set(true);
+                crate::println!("V12_DESKTOP_TEST_DSO_REJECTED");
+            }
+            return checked;
+        }
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
         if let Some(candidate)=prepared_overlay.as_ref() {
             return v12_io::prepared_overlay_executable(candidate,credentials_padre.child(),&abs)
@@ -2520,7 +2556,10 @@ pub fn spawn_console_io_cwd(
             if elf::has_interp(data) { return Err(-abi::ENOSYS); }
             elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), |_| Err("v12 Linux interpreter disabled")).map_err(|_|-abi::EINVAL)?
         } else {
-            spawn_into_linked(&space, data, argv, &fetch_library)?
+            match spawn_into_linked(&space, data, argv, &fetch_library) {
+                Err(_) if candidate_wm && desktop_dso_rejected.get() => return Err(-abi::EACCES),
+                result => result?,
+            }
         }
     } else if file_size > abi::LAZY_FILE_THRESHOLD {
         let head_len = core::cmp::min(file_size as usize, 65536);
