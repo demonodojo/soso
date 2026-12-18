@@ -3845,13 +3845,17 @@ fn sys_meminfo(out: u64) -> Result<u64, i64> {
         return Err(-abi::EFAULT);
     }
     let fa = crate::mm::FRAME_ALLOC.get().ok_or(-abi::ENOMEM)?;
-    let alloc = fa.lock();
+    // RECLAIM can acquire page-table locks; mapping paths can acquire the
+    // frame allocator. Never acquire RECLAIM while holding FRAME_ALLOC.
+    let (total_frames, free_frames) = {
+        let alloc = fa.lock();
+        (alloc.total_usable_frames() as u64, alloc.free_frames() as u64)
+    };
     let info = abi::MemInfo {
-        total_frames: alloc.total_usable_frames() as u64,
-        free_frames: alloc.free_frames() as u64,
+        total_frames,
+        free_frames,
         reclaimable_frames: crate::mm::reclaim::reclaimable_frames() as u64,
     };
-    drop(alloc);
     let bytes = unsafe {
         core::slice::from_raw_parts((&info as *const abi::MemInfo).cast::<u8>(), n as usize)
     };
