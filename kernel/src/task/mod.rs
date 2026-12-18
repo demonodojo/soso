@@ -1767,8 +1767,12 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                     EXPECT_SPACE.store(0, Ordering::Relaxed);
                     crate::println!("V12_MODEL_TEST_REFILLED");
                 }
-                if va == region.virt_start && region.len >= 3 * 4096
-                    && !FORCED.load(core::sync::atomic::Ordering::Relaxed)
+                // A synthetic syscall prefault can already hold a pin on
+                // the entire input window. Only inject the fixture on a
+                // hardware fault from ring 3, not during copyin.
+                if error_bits & (1 << 2) != 0
+                    && va == region.virt_start && region.len >= 3 * 4096
+                    && !FORCED.load(Ordering::Relaxed)
                 {
                     if let Some(last) = region.virt_start.checked_add(region.len - 4096) {
                         if space.is_mapped(last) {
