@@ -198,15 +198,20 @@ pub(crate) fn guard_unpinned_range(space: &AddrSpace, start: u64, len: u64)
 /// Fija `[va, va+len)` de este espacio hasta el `unpin`. Reentrante: dos subidas
 /// solapadas añaden dos ventanas y cada `unpin` quita la suya.
 #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
-pub fn pin_range(space: &AddrSpace, va: u64, len: u64) {
+pub fn pin_range(space: &AddrSpace, va: u64, len: u64) -> Option<()> {
+    let end = va.checked_add(len)?;
+    if va == 0 || len == 0 || end > crate::task::addrspace::USER_MAX {
+        return None;
+    }
     // Match victim selection's RECLAIM -> PINCHADAS lock order. Once
     // this returns, no previously selected victim can still detach a PTE
     // in the newly pinned range. Callers must translate AFTER pinning.
     let _mutation = PIN_MUTATION.lock();
     let _selection = RECLAIM.lock();
-    PINCHADAS
-        .lock()
-        .push(DmaPin { space: space.clone(), start: va, end: va.saturating_add(len) });
+    let mut pins = PINCHADAS.lock();
+    pins.try_reserve(1).ok()?;
+    pins.push(DmaPin { space: space.clone(), start: va, end });
+    Some(())
 }
 
 #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
@@ -236,7 +241,7 @@ impl<'a> DmaPinGuard<'a> {
         if len == 0 || start.checked_add(len)? > crate::task::addrspace::USER_MAX {
             return None;
         }
-        pin_range(space, start, len);
+        pin_range(space, start, len)?;
         Some(Self { space, start, len })
     }
 }
