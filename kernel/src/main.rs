@@ -195,7 +195,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Logs nativos en cuanto hay sosofs y **antes** del bring-up de firmware:
     // lo capturado en RAM desde el primer `println!` se vuelca aquí, que es lo
     // que hace útil el fichero cuando el arranque siguiente no llega tan lejos.
-    drivers::logfs::init();
+    if !task::v12_io::root_candidate() { drivers::logfs::init(); }
     // Recuperador de actualizaciones: **antes** de cargar firmware de `/lib` y
     // de arrancar `/bin/init`. Si una actualización se quedó a medias, nadie
     // puede consumir un `/lib` mezclado ni ejecutar un `/bin/init` que quizá
@@ -204,6 +204,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let pareja_coherente = drivers::txnaplica::recuperar();
     #[cfg(not(feature = "drv-live-disk"))]
     let pareja_coherente = true;
+    if pareja_coherente && task::v12_io::root_candidate() { drivers::logfs::init(); }
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
     println!("boot: ethernet");
