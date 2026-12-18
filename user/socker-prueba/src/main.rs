@@ -2299,6 +2299,16 @@ fn v12_candidate_models() -> u8 {
         || sys::read(dup as u64,&mut bytes[16..])!=16{return 1;}
     let map=sys::mmap(0,32,fd,0);
     if map<0{return 1;}
+    // An untouched protected mapping is not a valid syscall output
+    // buffer, and faulting it in must not grant write access either.
+    if sys::raw4(abi::SYS_FSTAT, fd, map as u64, 0, 0) != -abi::EFAULT {
+        return 1;
+    }
+    if unsafe { core::ptr::read_volatile(map as *const u8) } != bytes[0]
+        || sys::raw4(abi::SYS_FSTAT, fd, map as u64, 0, 0) != -abi::EFAULT
+        || sys::raw4(abi::SYS_READ, fd, map as u64, 1, 0) != -abi::EFAULT {
+        return 1;
+    }
     if sys::close(fd)<0 || sys::close(dup as u64)<0{return 1;}
     let mapped=unsafe{core::slice::from_raw_parts(map as *const u8,32)};
     if mapped!=bytes || unsafe{core::ptr::read_volatile((map as *const u8).add(32))}!=0
