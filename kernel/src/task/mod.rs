@@ -1771,6 +1771,12 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                     && !FORCED.load(core::sync::atomic::Ordering::Relaxed)
                 {
                     if let Some(last) = region.virt_start.checked_add(region.len - 4096) {
+                        if space.is_mapped(last) {
+                            if !crate::mm::reclaim::test_model_pin_exclusion(&space, last) {
+                                return false;
+                            }
+                            crate::println!("V12_MODEL_TEST_PIN_EXCLUSION_OK");
+                        }
                         if crate::mm::reclaim::evict_model_test_page(&space, last) {
                             EXPECT_VA.store(last, Ordering::Relaxed);
                             EXPECT_SPACE.store(space.id(), Ordering::Relaxed);
