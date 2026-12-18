@@ -17,8 +17,11 @@ desarrollo: [`config/sal-version`](../config/sal-version) dice cuál
   `runtime/` se arma el SDK de soso (`scripts/sal-sdk.sh`, que añade
   `libsal-soso.a` y `link.ld` del propio soso), y el compilador lo busca en
   `<directorio actual>/runtime` al compilar para Linux (pruebas de host);
-- el compilador nativo y `sal-llc` del paquete `sal` del catálogo de Sal
-  (`paquetes/sal/X.Y.Z/`, comprobado contra su manifiesto), para la imagen.
+- el compilador nativo y `sal-llc` del paquete publicado en los adjuntos
+  `sal-X.Y.Z-soso-x86_64.{txt,pack}` de la misma release (desde 0.9.0),
+  comprobado contra su manifiesto y commit, para la imagen. Las versiones
+  antiguas conservan el origen del catálogo. Dentro del guest, `soso-pkg`
+  usa el catálogo de Sal configurado en `/etc/paquetes.conf`.
 
 El `runtime.o` que sale es el mismo, byte a byte, que el del paquete publicado.
 La imagen anota la versión en `/lib/sal/origen.txt`. Hasta el 2026-11-29 se
@@ -56,9 +59,11 @@ La std actual necesita las cabeceras de sección mapeadas: el compilador Rust
 se enlaza con Wild del host, forzando las bibliotecas estáticas. Se usa
 `panic=abort`; `__register_frame` tiene el mismo stub que en el enlazador nativo.
 
-El runtime v1 de Sal es monohilo; `user/sal-runtime` ya exporta lo que necesita
-uno con hilos (`sal_os_thread_*`, `sal_os_futex_*`, `sal_os_tls_*`, contrato en
-`tests/sal/hilos.c`) y falta declararlo en `runtime/soso/platform.h` de Sal. Se rechazan instrumentación, GPU y TPU, incluso en
+Desde Sal 0.9.0, el destino soso habilita hilos y sincronización; el runtime
+usa arenas por hilo y declara la ABI en `runtime/soso/platform.h`.
+`user/sal-runtime` exporta `sal_os_thread_*`, `sal_os_futex_*` y
+`sal_os_tls_*` (contrato en `tests/sal/hilos.c`). La ejecución de la nueva
+concurrencia en QEMU debe validarse antes de darla por comprobada. Se rechazan instrumentación, GPU y TPU, incluso en
 imports. `exec_capture` acepta argumentos separados por espacios, sin sintaxis
 de shell. `sal run archivo.sal -- "dos palabras"` conserva los argumentos y
 el código de salida. Las utilidades conservan las representaciones de cadenas
@@ -75,6 +80,28 @@ cargo xtask sal-build --cross-only  # utilidad y SDK
 cargo xtask sal-build               # añade compilador y backend nativos
 cargo xtask test-sal                # construye y prueba offline en QEMU
 ```
+
+Con una release publicada, `--cross-only` descarga sólo el compilador Linux
+y las fuentes de la etiqueta; no exige el paquete nativo. El marcador
+`listo-cross` no sustituye a `listo`: una construcción completa posterior
+todavía debe obtener y verificar el paquete nativo de la release. La compilación
+cruzada no instala los binarios nativos de una versión anterior.
+
+### Actualización a 0.9.0 (18-12-2026)
+
+- Release: [v0.9.0](https://github.com/demonodojo/sal/releases/tag/v0.9.0).
+- Compilación cruzada: `cargo xtask sal-build --cross-only` construye las
+  aplicaciones y valida sus ELF; las pruebas host del escritorio se ejecutan
+  con `SOSO_REQUIRE_SAL=1 python3 escritorio/tests/probar_host.py`.
+- El workflow PQC prueba también `soso-crypto` y los vectores de la release.
+- Publicados el paquete nativo en la release y la entrada del catálogo
+  `paquetes/sal/0.9.0/`. Dentro de Soso: `soso-pkg instalar sal`, o
+  `soso-pkg actualizar sal` si ya está registrado.
+- CI anterior a la integración: compilación de aplicaciones y pruebas de
+  escritorio en verde (#241, #242); PQC en verde (#242).
+- Pendientes: validación completa de los adjuntos, compilación nativa y
+  concurrencia en QEMU, instalación remota real por soso-pkg. Véase
+  [seguimiento de SAL 0.9.0](SAL-0.9.0.md).
 
 Para usar otra versión de Sal se cambia `config/sal-version` y se vuelve a
 ejecutar `cargo xtask sal-build`; `install` se niega a meter en la imagen lo

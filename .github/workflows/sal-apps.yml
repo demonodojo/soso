@@ -1,0 +1,51 @@
+name: Sal application compatibility
+on:
+  pull_request:
+    paths:
+      - 'config/sal-version'
+      - 'xtask/src/sal.rs'
+      - 'scripts/sal-*.sh'
+      - 'scripts/sal-elf.py'
+      - 'user/libsoso/**'
+      - 'user/sal/**'
+      - 'user/sal-runtime/**'
+      - 'escritorio/**'
+      - 'tests/sal/**'
+      - '.github/workflows/sal-apps.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sal-apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and dependencies
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          sudo apt-get update
+          sudo apt-get install -y clang gcc zstd
+      - name: Build all bundled Sal applications and verify static ELF
+        run: cargo xtask sal-build --cross-only
+      - name: Desktop host regression tests
+        env:
+          SOSO_REQUIRE_SAL: '1'
+        run: python3 escritorio/tests/probar_host.py
+      - name: Compile experimental cryptography application
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          version=$(sed -n 's/^sal=//p' config/sal-version)
+          release="$root/target/sal/v$version"
+          export SAL_SDK="$root/target/sal/sdk"
+          export SAL_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          cd "$release/raiz"
+          cp "$root/user/sal/soso-crypto.sal" ./soso-crypto.sal
+          "$release/sal" build soso-crypto.sal --target soso -o "$root/target/sal/soso-crypto"
+          python3 "$root/scripts/sal-elf.py" "$root/target/sal/soso-crypto"
+      - name: Validate full published package and native ELF
+        run: |
+          cargo xtask sal-build
+          python3 scripts/sal-elf.py target/sal/native/sal target/sal/native/sal-llc
