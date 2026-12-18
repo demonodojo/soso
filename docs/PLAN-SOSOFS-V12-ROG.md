@@ -355,6 +355,26 @@ los caminos de acceso directo a buffers de usuario y DMA, el
 agotamiento bajo presión y la recarga tras expulsión. No se certifica
 inferencia out-of-core ni se cambia el formato predeterminado.
 
+### Avance #239 — autorización de buffers y DMA antes de reclaim v12
+
+Los copyin/copyout de syscalls, notificaciones de wait/clone/exit y
+copias CPU de la GPU que usaban AddrSpace::read/write directamente
+comprueban ahora permisos de usuario bajo el mismo candado que la
+copia. Se mantienen las escrituras internas de inicialización de
+snapshots, que no son copyout al llamante. La notificación de join
+nativa sólo despierta el futex cuando ha podido escribir el resultado.
+La traducción de una ventana DMA ya fijada comprueba rango de usuario
+completo y permisos de las PTE bajo el candado de tablas; el fallo
+impide entregar las direcciones físicas al dispositivo.
+
+El fixture nativo de modelos comprueba EFAULT al usar la vista RO
+como destino de fstat antes y después del primer fault y de read tras
+materializarla; se comprueba que los bytes originales se conservan.
+No se han compilado ni ejecutado los tests. Estos cambios no
+certifican todavía los caminos de DMA ni la concurrencia de fallos
+con reclaim. Sigue desactivada la expulsión de páginas de modelos
+v12 y no se cambia el formato predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
