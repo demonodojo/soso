@@ -5070,6 +5070,10 @@ fn sys_fb_present_rect(buf: u64, len: u64, xy: u64, wh: u64) -> Result<u64, i64>
     })?;
     crate::drivers::fb::present_from_user_rect(&packed, x, y, rw as u32, rh as u32)
         .map_err(|_| -abi::EIO)?;
+    // WM flushes dirty rectangles, including the first full-screen frame.
+    if x == 0 && y == 0 && rw == log_w && rh == log_h {
+        super::note_v12_desktop_present();
+    }
     Ok(0)
 }
 
