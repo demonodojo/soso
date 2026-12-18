@@ -825,7 +825,8 @@ fn subir_por_dma_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result<()
         let paginas = (lead_in + ce_io_bytes(c)).div_ceil(4096);
         let ventana = (paginas * 4096) as u64;
         let ini = base + off as u64;
-        crate::mm::reclaim::pin_range(&space, ini, ventana);
+        let pin = crate::mm::reclaim::DmaPinGuard::new(&space, ini, ventana)
+            .ok_or(Motivo::PhysPages)?;
         let r = space
             .phys_pages(ini, ventana, &mut phys[..paginas])
             .ok_or(Motivo::PhysPages)
@@ -842,7 +843,7 @@ fn subir_por_dma_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result<()
                 )
                 .map_err(|()| Motivo::CapaC)
             });
-        crate::mm::reclaim::unpin_range(&space, ini, ventana);
+        drop(pin);
         r?;
         off += c;
     }
