@@ -2470,6 +2470,27 @@ fn v12_candidate_models_linux() -> u8 {
 }
 
 fn v12_candidate_models(shared: bool, stream_mib: Option<u64>) -> u8 {
+    // The mounted inode, not an on-disk placeholder, must be visible
+    // through paginated root getdents. One entry per call catches duplicates
+    // and skips at the synthetic entry boundary.
+    let mut mount_stat = abi::Stat::default();
+    if sys::stat("/models", &mut mount_stat) < 0 || mount_stat.file_type != abi::FT_DIR { return 1; }
+    let root = sys::open("/", abi::O_RDONLY);
+    if root < 0 { return 1; }
+    let mut row = [abi::Dirent::default(); 1];
+    let mut seen = 0;
+    let mut ended = false;
+    for _ in 0..4096 {
+        let n = sys::getdents(root as u64, &mut row);
+        if n == 0 { ended = true; break; }
+        if n != abi::DIRENT_SIZE as i64 { return 1; }
+        if row[0].name_bytes() == b"models" {
+            if row[0].ino != mount_stat.ino || row[0].file_type != abi::FT_DIR { return 1; }
+            seen += 1;
+        }
+    }
+    if !ended || seen != 1 || sys::getdents(root as u64, &mut row) != 0
+        || sys::close(root as u64) < 0 { return 1; }
     let dir=sys::open("/models",abi::O_RDONLY);
     if dir<0{return 1;}
     let mut entry=[abi::Dirent::default();1];
@@ -2493,6 +2514,13 @@ fn v12_candidate_models(shared: bool, stream_mib: Option<u64>) -> u8 {
         || sys::open(&path,abi::O_RDWR|abi::O_TRUNC)!=-abi::EROFS
         || sys::open("/models/../etc/soso-release",abi::O_RDONLY)>=0 {return 1;}
     if sys::chdir(&model)<0{return 1;}
+    let mut parent = abi::Stat::default();
+    if sys::stat("..", &mut parent) < 0 || parent.ino != mount_stat.ino
+        || sys::stat("manifest.som/..", &mut parent) != -abi::ENOTDIR
+        || sys::stat("manifest.som/.", &mut parent) != -abi::ENOTDIR
+        || sys::stat("absent-model-navigation-fixture/..", &mut parent) != -abi::ENOENT
+        || sys::chdir("..") < 0 || sys::chdir("..") != -abi::EACCES
+        || sys::chdir(&model) < 0 { return 1; }
     let fd=sys::open("manifest.som",abi::O_RDONLY);
     if fd<0{return 1;}
     let fd=fd as u64;
