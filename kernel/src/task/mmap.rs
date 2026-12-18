@@ -57,10 +57,11 @@ const HUGE_ALIGN: u64 = 2 * 1024 * 1024;
 /// al final de la región que colisiona (no de 4 KiB en 4 KiB: la ventana es
 /// de cientos de GiB).
 pub fn next_addr(regions: &[MmapRegion], hint: u64, len: u64) -> Option<u64> {
-    let len = len.next_multiple_of(4096);
+    if len == 0 { return None; }
+    let len = len.checked_add(4095)? & !4095;
     let align = if len >= HUGE_ALIGN { HUGE_ALIGN } else { 4096 };
-    let start = if hint == 0 { MMAP_BASE } else { hint };
-    let mut addr = start.next_multiple_of(align);
+    let start = hint.max(MMAP_BASE);
+    let mut addr = start.checked_add(align - 1)? & !(align - 1);
     loop {
         if addr.checked_add(len).is_none_or(|end| end > MMAP_LIMIT) {
             return None;
@@ -68,7 +69,7 @@ pub fn next_addr(regions: &[MmapRegion], hint: u64, len: u64) -> Option<u64> {
         match first_overlap(regions, addr, len) {
             None => return Some(addr),
             Some(region_end) => {
-                addr = region_end.next_multiple_of(align);
+                addr = region_end.checked_add(align - 1)? & !(align - 1);
             }
         }
     }
