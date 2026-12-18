@@ -395,7 +395,11 @@ pub(crate) fn test_model_physical_pressure(space: &AddrSpace, victim: u64, keep:
         return false;
     }
     let Some(_pin) = DmaPinGuard::new(space, keep, 4096) else { return false; };
+    let Some(keep_phys) = space.reclaim_identity(keep, false) else { return false; };
     let Some(allocator) = crate::mm::FRAME_ALLOC.get() else { return false; };
+    // Do not mistake already-completed retirement from the earlier fixture
+    // for the reclaim of a page under the pressure imposed below.
+    drain_retired();
     let before = allocator.lock().free_frames();
     let count = before.saturating_sub(REMAIN);
     if count == 0 || count > MAX_HELD { return false; }
@@ -411,11 +415,12 @@ pub(crate) fn test_model_physical_pressure(space: &AddrSpace, victim: u64, keep:
             held.push(frame);
         }
     }
+    let actual_held = held.len();
     let low = allocator.lock().free_frames();
-    let result = !held.is_empty() && low < WATERMARK_FRAMES
+    let result = actual_held != 0 && low < WATERMARK_FRAMES
         && ensure_free_frames(1)
         && !space.is_mapped(victim)
-        && space.is_mapped(keep);
+        && space.reclaim_identity(keep, false) == Some(keep_phys);
     {
         let mut alloc = allocator.lock();
         for frame in held.drain(..) {
@@ -424,7 +429,7 @@ pub(crate) fn test_model_physical_pressure(space: &AddrSpace, victim: u64, keep:
         }
     }
     if result {
-        crate::println!("V12_MODEL_TEST_PHYSICAL_PRESSURE_OK held={} low={}", count, low);
+        crate::println!("V12_MODEL_TEST_PHYSICAL_PRESSURE_OK held={} low={}", actual_held, low);
     }
     result
 }
