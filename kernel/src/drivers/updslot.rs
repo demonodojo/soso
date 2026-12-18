@@ -16,6 +16,17 @@ pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
         return;
     }
+    // The v12 recovery writer is not enabled. Discover existing slots
+    // without repairing, allocating or relocating anything in FAT.
+    if crate::drivers::live_disk::protected_root() {
+        MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ", b"TXT", abi::UPD_MAILBOX_SIZE));
+        KERNEL.call_once(|| espfat::locate(b"SOSOKRN ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
+        TXN.call_once(|| espfat::locate(b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE));
+        MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
+        META.call_once(|| espfat::locate(b"SOSOKRN ", b"MET", abi::UPD_KERNEL_META_SIZE));
+        crate::println!("V12_OTA_ESP_READ_ONLY");
+        return;
+    }
     // Los huecos imprescindibles se reponen aquí, en la máquina instalada.
     // Una actualización de kernel recortaba `SOSOKRN.BIN` al tamaño del ELF y
     // la siguiente ya no lo reconocía; reponerlo no puede depender del live.
@@ -137,6 +148,7 @@ fn nombre(which: u64) -> &'static str {
 }
 
 pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
+    if crate::drivers::live_disk::protected_root() { return Err(-abi::EROFS); }
     if data.is_empty() {
         return Ok(());
     }
