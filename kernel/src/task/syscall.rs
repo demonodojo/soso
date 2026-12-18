@@ -1876,12 +1876,12 @@ fn sys_write_plazo(
     let data = user_slice(buf, len)?;
     let pty_slot = with_fd(fd, |slot| {
         Ok(match slot {
-            Fd::PtyMaster(s) => Some(*s),
+            Fd::PtyMaster(s) => Some(super::pty::MasterPin::new(*s)),
             _ => None,
         })
     })?;
     if let Some(slot) = pty_slot {
-        super::pty::master_write(slot, &data);
+        super::pty::master_write(slot.slot(), &data);
         return Ok(len);
     }
     // La consola y la cuota C4 se leen fuera de with_fd (que ya tiene
@@ -2003,7 +2003,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
     })?;
     let pty_slot = with_fd(fd, |slot| {
         Ok(match slot {
-            Fd::PtyMaster(s) => Some(*s),
+            Fd::PtyMaster(s) => Some(super::pty::MasterPin::new(*s)),
             _ => None,
         })
     })?;
@@ -2012,7 +2012,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
             return Ok(0);
         }
         let mut dst = user_slice_mut(buf, len)?;
-        let n = super::pty::master_try_read(slot, dst.as_mut_slice());
+        let n = super::pty::master_try_read(slot.slot(), dst.as_mut_slice());
         if n > 0 {
             dst.flush()?;
             return Ok(n as u64);
@@ -5103,10 +5103,10 @@ fn sys_pty_open() -> Result<u64, i64> {
 
 fn sys_pty_resize(fd: u64, cols: u64, rows: u64) -> Result<u64, i64> {
     let slot = with_fd(fd, |f| match f {
-        Fd::PtyMaster(slot) => Ok(*slot),
+        Fd::PtyMaster(slot) => Ok(super::pty::MasterPin::new(*slot)),
         _ => Err(-abi::EBADF),
     })?;
-    super::pty::set_size(slot, cols as u32, rows as u32)?;
+    super::pty::set_size(slot.slot(), cols as u32, rows as u32)?;
     Ok(0)
 }
 
@@ -5673,7 +5673,10 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
         }
         Fd::Tty => Fd::Tty,
         Fd::Log => Fd::Log,
-        Fd::PtyMaster(s) => Fd::PtyMaster(*s),
+        Fd::PtyMaster(s) => {
+            super::pty::retain_master(*s);
+            Fd::PtyMaster(*s)
+        },
     }
 }
 
