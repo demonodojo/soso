@@ -1751,7 +1751,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             // A failed registration leaves this page resident.
             #[cfg(feature = "v12-test-model-reclaim")]
             {
-                crate::mm::reclaim::register(&space, va, false);
+                crate::mm::reclaim::register_model(&space, va);
                 // The disposable fixture touches the last page before the
                 // first. Force one real detach so the next last-page read
                 // exercises a refill, even when QEMU has ample RAM.
