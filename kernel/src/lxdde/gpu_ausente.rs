@@ -86,8 +86,8 @@ pub fn device_buf_upload_dma(
     _phys: &[u64],
     _src_off: u32,
     _size: u64,
-) -> Result<(), ()> {
-    Err(())
+) -> Result<(), super::DmaUploadError> {
+    Err(super::DmaUploadError::Rejected)
 }
 
 pub fn device_buf_download_dma(

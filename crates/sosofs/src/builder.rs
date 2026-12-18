@@ -22,6 +22,8 @@ pub enum BuildError {
     /// A layer's mount path is invalid, its parent is not a directory of
     /// the base tree, or something already exists there.
     Layer(String),
+    /// A v12 build requires an unused destination and valid permission policy.
+    InvalidV12,
 }
 
 impl From<std::io::Error> for BuildError {
@@ -47,6 +49,7 @@ struct Builder<'d, D: BlockDevice> {
     /// Directories written so far, by relative path, to check that every
     /// layer ended up mounted.
     dirs: std::collections::BTreeSet<String>,
+    policy: Option<&'d crate::policy::ProductionPolicy>,
 }
 
 pub fn build_image<D: BlockDevice>(src: &Path, dev: &mut D) -> Result<BuildStats, BuildError> {
@@ -64,6 +67,24 @@ pub fn build_image_with_layers<D: BlockDevice>(
     layers: &[(&str, &Path)],
     dev: &mut D,
 ) -> Result<BuildStats, BuildError> {
+    build_format(src, layers, dev, None)
+}
+
+/// Build a new v12 image directly, with no intermediate v11 publication.
+/// The destination must be fresh. The caller must exclusively own it.
+pub fn build_v12_image_with_layers<D: BlockDevice>(
+    src: &Path,
+    layers: &[(&str, &Path)],
+    dev: &mut D,
+    policy: &crate::policy::ProductionPolicy,
+) -> Result<BuildStats, BuildError> {
+    build_format(src, layers, dev, Some(policy))
+}
+
+fn build_format<D: BlockDevice>(
+    src: &Path, layers: &[(&str, &Path)], dev: &mut D,
+    policy: Option<&crate::policy::ProductionPolicy>,
+) -> Result<BuildStats, BuildError> {
     let mut validated = Vec::new();
     for (mount, dir) in layers {
         let bad = || BuildError::Layer(format!("{mount}: invalid mount path"));
@@ -76,6 +97,25 @@ pub fn build_image_with_layers<D: BlockDevice>(
         }
         validated.push((mount.to_string(), dir.to_path_buf()));
     }
+    let magic = if policy.is_some() { MAGIC_V12 } else { MAGIC };
+    let bitmap_blocks = dev.block_count().div_ceil(BLOCK_SIZE as u64 * 8);
+    if dev.block_count() < 4 || u32::try_from(bitmap_blocks).is_err() {
+        return Err(BuildError::DiskFull);
+    }
+    if policy.is_some() {
+        // Never overwrite an existing or interrupted filesystem. Publish
+        // a fence before data, and no usable superblock until data is durable.
+        let mut block = [0; BLOCK_SIZE];
+        for slot in 0..2 {
+            dev.read_block(slot, &mut block).map_err(|_| BuildError::Device)?;
+            if block.iter().any(|b| *b != 0) { return Err(BuildError::InvalidV12); }
+        }
+        block[..8].copy_from_slice(&MAGIC_MIGRATING);
+        for slot in 0..2 {
+            dev.write_block(slot, &block).map_err(|_| BuildError::Device)?;
+        }
+        dev.flush().map_err(|_| BuildError::Device)?;
+    }
     let mut b = Builder {
         dev,
         next_block: 2, // tras los superbloques A/B
@@ -83,6 +123,7 @@ pub fn build_image_with_layers<D: BlockDevice>(
         items: BTreeMap::new(),
         layers: validated,
         dirs: Default::default(),
+        policy,
     };
 
     let root = b.alloc_inode();
@@ -97,8 +138,9 @@ pub fn build_image_with_layers<D: BlockDevice>(
     let tree_root = b.write_tree()?;
     let (bitmap_start, bitmap_blocks) = b.write_bitmap()?;
 
+    if policy.is_some() { b.dev.flush().map_err(|_| BuildError::Device)?; }
     let sb = Superblock {
-        magic: MAGIC,
+        magic,
         crc: 0.into(),
         generation: 1.into(),
         block_count: b.dev.block_count().into(),
@@ -142,7 +184,26 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
         self.items.insert(key, buf);
     }
 
+    fn put_inode(&mut self, ino: u64, inode: &InodeItem, rel: &str, executable: bool)
+        -> Result<(), BuildError> {
+        let mut payload = [0; ITEM_PAYLOAD];
+        payload[..inode.as_bytes().len()].copy_from_slice(inode.as_bytes());
+        if let Some(policy) = self.policy {
+            let facts = crate::policy::InodeFacts {
+                paths: vec![format!("/{rel}")], executable,
+            };
+            let perms = policy.permissions_for_facts(&facts, inode)
+                .map_err(|_| BuildError::InvalidV12)?;
+            if !perms.encode(&mut payload) { return Err(BuildError::InvalidV12); }
+        }
+        self.put(Key::inode(ino), &payload);
+        Ok(())
+    }
+
     fn put_dirent(&mut self, dir: u64, name: &str, child: u64) -> Result<(), BuildError> {
+        if self.policy.is_some() && name == crate::permissions::V12_WHITEOUT_DIR {
+            return Err(BuildError::InvalidV12);
+        }
         if name.len() > NAME_MAX {
             return Err(BuildError::NameTooLong(name.into()));
         }
@@ -200,7 +261,7 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             size: 0.into(),
             mtime: Self::mtime_of(&md).into(),
         };
-        self.put(Key::inode(ino), inode.as_bytes());
+        self.put_inode(ino, &inode, rel, false)?;
         self.dirs.insert(rel.to_string());
 
         // Name -> (host path, file type); later sources override earlier ones.
@@ -239,7 +300,7 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             if tipo.is_dir() {
                 self.add_dir_tree(base, child, &ruta)?;
             } else if tipo.is_file() {
-                self.add_file(&path, child)?;
+                self.add_file(&path, child, &ruta)?;
             } else {
                 let target=std::fs::read_link(&path)?;
                 let target=target.to_str().ok_or_else(||BuildError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,"non-UTF8 symlink")))?;
@@ -247,29 +308,30 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
                     return Err(BuildError::NameTooLong(target.into()));
                 }
                 let md=std::fs::symlink_metadata(&path)?;
-                self.add_bytes(child,FT_SYMLINK,target.as_bytes(),Self::mtime_of(&md))?;
+                self.add_bytes(child,FT_SYMLINK,target.as_bytes(),Self::mtime_of(&md),&ruta)?;
             }
         }
         Ok(())
     }
 
-    fn add_file(&mut self, path: &Path, ino: u64) -> Result<(), BuildError> {
+    fn add_file(&mut self, path: &Path, ino: u64, rel: &str) -> Result<(), BuildError> {
         let md = std::fs::metadata(path)?;
         let mut file = std::fs::File::open(path)?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
 
-        self.add_bytes(ino,FT_FILE,&data,Self::mtime_of(&md))
+        self.add_bytes(ino,FT_FILE,&data,Self::mtime_of(&md),rel)
     }
 
-    fn add_bytes(&mut self,ino:u64,kind:u8,data:&[u8],mtime:u64)->Result<(),BuildError>{
+    fn add_bytes(&mut self,ino:u64,kind:u8,data:&[u8],mtime:u64,rel:&str)->Result<(),BuildError>{
         let inode = InodeItem {
             file_type: kind,
             _pad: [0; 7],
             size: (data.len() as u64).into(),
             mtime: mtime.into(),
         };
-        self.put(Key::inode(ino), inode.as_bytes());
+        let executable=kind==FT_FILE && (data.starts_with(b"\x7fELF") || data.starts_with(b"#!"));
+        self.put_inode(ino,&inode,rel,executable)?;
 
         let max = EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE;
         for (i, trozo) in data.chunks(max).enumerate() {
@@ -402,6 +464,61 @@ mod layer_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn fresh_v12_matches_production_policy_and_refuses_existing_image() {
+        use crate::migration::{OfflineV12,check_v12,publish_copy};
+        use crate::policy::{ProductionPolicy,HomeOwner,classify};
+        let base=tmp("fresh-v12");
+        let layer=tmp("fresh-v12-layer");
+        for d in ["etc","bin","home/ana","share"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::fs::write(base.join("etc/ssh_host_key"),b"secret").unwrap();
+        std::fs::write(base.join("bin/init"),b"\x7fELFtest").unwrap();
+        std::fs::write(base.join("home/ana/notes"),b"private notes").unwrap();
+        std::fs::write(layer.join("tool"),b"#!/bin/sosh\n").unwrap();
+        let layers=[("share/tools",layer.as_path())];
+        let policy=ProductionPolicy{homes:vec![HomeOwner::parse("ana:1000:100").unwrap()]};
+        let mut direct=MemBlockDevice::new(256);
+        build_v12_image_with_layers(&base,&layers,&mut direct,&policy).unwrap();
+        assert!(Sosofs::mount(direct.clone()).is_err());
+        assert_eq!(check_v12(direct.clone(),1024).unwrap().unreferenced_blocks,0);
+        let before=direct.data().to_vec();
+        assert!(matches!(build_v12_image_with_layers(&base,&layers,&mut direct,&policy),
+            Err(BuildError::InvalidV12)));
+        assert_eq!(direct.data(),before.as_slice());
+        let mut legacy=MemBlockDevice::new(256);
+        build_image_with_layers(&base,&layers,&mut legacy).unwrap();
+        let facts=classify(&mut legacy,1024).unwrap();
+        let mut migrated=MemBlockDevice::new(256);
+        publish_copy(&mut legacy,&mut migrated,1024,|ino,st|policy.permissions(&facts,ino,st)).unwrap();
+        let mut fresh=OfflineV12::open(direct,1024).unwrap();
+        let mut old=OfflineV12::open(migrated,1024).unwrap();
+        for path in ["/","/etc/ssh_host_key","/bin/init","/home/ana","/home/ana/notes","/share/tools/tool"] {
+            let a=fresh.fs().resolve(path).unwrap();
+            let b=old.fs().resolve(path).unwrap();
+            assert_eq!(fresh.fs().inode_permissions(a).unwrap(),old.fs().inode_permissions(b).unwrap(),"{path}");
+            if fresh.fs().stat_inode(a).unwrap().file_type==FT_FILE {
+                assert_eq!(fresh.fs().read_file(a).unwrap(),old.fs().read_file(b).unwrap(),"{path}");
+            }
+        }
+        for d in [base,layer] {std::fs::remove_dir_all(d).unwrap();}
+    }
+
+    #[test]
+    fn fresh_v12_failed_build_is_fenced() {
+        let base=tmp("fresh-v12-full");
+        std::fs::write(base.join("big"),vec![1u8;8*BLOCK_SIZE]).unwrap();
+        let mut disk=MemBlockDevice::new(4);
+        assert!(build_v12_image_with_layers(&base,&[],&mut disk,
+            &crate::policy::ProductionPolicy::default()).is_err());
+        assert_eq!(&disk.data()[..8],&MAGIC_MIGRATING);
+        assert_eq!(&disk.data()[BLOCK_SIZE..BLOCK_SIZE+8],&MAGIC_MIGRATING);
+        assert!(Sosofs::mount(disk.clone()).is_err());
+        assert!(crate::migration::check_v12(disk,1024).is_err());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

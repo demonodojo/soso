@@ -19,10 +19,7 @@ pub fn copy_from_space(space: &AddrSpace, ptr: u64, out: &mut [u8]) -> Result<()
     if ptr == 0 || ptr.checked_add(out.len() as u64).is_none_or(|e| e > USER_MAX) {
         return Err(-abi::EFAULT);
     }
-    if !space.range_ok(ptr, out.len() as u64, false) {
-        return Err(-abi::EFAULT);
-    }
-    space.read(ptr, out).ok_or(-abi::EFAULT)
+    space.read_user(ptr, out).ok_or(-abi::EFAULT)
 }
 
 pub fn copy_from_user(ptr: u64, out: &mut [u8]) -> Result<(), i64> {
@@ -47,10 +44,7 @@ pub fn copy_to_space(space: &AddrSpace, ptr: u64, data: &[u8]) -> Result<(), i64
     if ptr == 0 || ptr.checked_add(data.len() as u64).is_none_or(|e| e > USER_MAX) {
         return Err(-abi::EFAULT);
     }
-    if !space.range_ok(ptr, data.len() as u64, true) {
-        return Err(-abi::EFAULT);
-    }
-    space.write(ptr, data).ok_or(-abi::EFAULT)
+    space.write_user(ptr, data).ok_or(-abi::EFAULT)
 }
 
 pub fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {

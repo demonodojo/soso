@@ -2,10 +2,7 @@
 //! Enlace nativo inicial de dependencias mediante DT_NEEDED; PT_INTERP queda pendiente.
 
 use super::addrspace::{AddrSpace, UserProt, BRK_MAX, USER_BASE};
-use crate::mm;
 use alloc::collections::BTreeMap;
-use x86_64::structures::paging::{FrameAllocator, Mapper, Page, Size4KiB};
-use x86_64::VirtAddr;
 use xmas_elf::ElfFile;
 use xmas_elf::header;
 use xmas_elf::program::Type;
@@ -317,32 +314,16 @@ fn map_image(space: &AddrSpace, data: &[u8], elf: &ElfFile<'_>, bias: u64,
         let mut page = first_page;
         while page < vaddr + memsz {
             let prot = page_prot.get(&page).copied().unwrap_or(UserProt::Rw);
-            let page_idx = Page::<Size4KiB>::containing_address(VirtAddr::new(page));
-            let mapper = space.mapper();
-            let frame = if let Ok(f) = mapper.translate_page(page_idx) {
-                f
-            } else {
-                drop(mapper);
-                let mut fa = mm::FRAME_ALLOC.get().ok_or("sin memoria")?.lock();
-                let f = FrameAllocator::<Size4KiB>::allocate_frame(&mut *fa).ok_or("sin memoria")?;
-                unsafe {
-                    mm::phys_to_virt(f.start_address().as_u64())
-                        .as_mut_ptr::<[u8; 4096]>()
-                        .write([0; 4096]);
-                }
-                f
-            };
+            // The final permissions are computed across all overlapping
+            // PT_LOAD segments. Populate through the serialized AddrSpace API.
+            space.ensure_mapped_prot(page, prot).ok_or("sin memoria")?;
             let seg_start = vaddr.max(page);
             let seg_end = (vaddr + filesz).min(page + 4096);
             if seg_start < seg_end {
                 let src = &data[(offset + (seg_start - vaddr)) as usize
                     ..(offset + (seg_end - vaddr)) as usize];
-                let dst = mm::phys_to_virt(frame.start_address().as_u64() + (seg_start - page));
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len())
-                };
+                space.write(seg_start, src).ok_or("escritura ELF")?;
             }
-            space.map_page(page, frame, prot).ok_or("map_page")?;
             page += 4096;
         }
         brk = brk.max(vaddr + memsz);

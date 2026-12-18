@@ -68,6 +68,17 @@ fn main(args: &[String]) -> u8 {
         "v12-paths" => v12_paths(),
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
+        "v12-candidate-credentials" => v12_candidate_credentials(),
+        "v12-candidate-models" => v12_candidate_models(false, None),
+        "v12-candidate-models-shared" => v12_candidate_models(true, None),
+        "v12-candidate-models-linux" => v12_candidate_models_linux(),
+        "v12-candidate-native-apps" => v12_candidate_native_apps(),
+        "v12-candidate-tls" => v12_candidate_tls(),
+        "v12-candidate-models-stream" => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+            Some(mib @ 1..=4096) => v12_candidate_models(false, Some(mib)),
+            _ => 1,
+        },
+        "v12-candidate-models-concurrent" => v12_candidate_models_concurrent(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
         "v12-root-namespace" => v12_root_namespace(),
@@ -2258,6 +2269,531 @@ fn v12_paths() -> u8 {
         || chdir("../..") >= 0 || chdir("..") != 0 || stat("./probe", &mut st) != 0
         || chdir("/") != 0 { return 1; }
     println!("V12_NATIVE_PATH_OK");
+    0
+}
+
+// Threads share the mapping, not just its backing inode. The parent
+// owns this context until every started worker has been joined.
+struct SharedModelProbe {
+    base: u64,
+    expected: [u8; 32],
+    ready: core::sync::atomic::AtomicU32,
+    start: core::sync::atomic::AtomicU32,
+    passed: core::sync::atomic::AtomicU32,
+}
+
+extern "C" fn shared_model_worker(arg: u64) {
+    use core::sync::atomic::Ordering;
+    let probe = unsafe { &*(arg as *const SharedModelProbe) };
+    probe.ready.fetch_add(1, Ordering::Release);
+    while probe.start.load(Ordering::Acquire) == 0 {
+        let _ = sys::sched_yield();
+    }
+    if probe.start.load(Ordering::Acquire) != 1 { return; }
+    for _ in 0..64 {
+        for (i, &expected) in probe.expected.iter().enumerate() {
+            let at = probe.base + 4080 + i as u64;
+            if unsafe { core::ptr::read_volatile(at as *const u8) } != expected {
+                return;
+            }
+        }
+        let _ = sys::sched_yield();
+    }
+    probe.passed.fetch_add(1, Ordering::Release);
+}
+
+fn v12_model_shared_probe(path: &str, expected: [u8; 32]) -> bool {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return false; }
+    let base = sys::mmap(0, 8192, fd as u64, 0);
+    if sys::close(fd as u64) < 0 || base < 0 { return false; }
+    let base = base as u64;
+    let probe = SharedModelProbe {
+        base, expected,
+        ready: AtomicU32::new(0),
+        start: AtomicU32::new(0),
+        passed: AtomicU32::new(0),
+    };
+    let mut handles = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        match libsoso::thread::spawn_que_vuelve(
+            shared_model_worker, &probe as *const SharedModelProbe as u64, 64 * 1024
+        ) {
+            Ok(h) => handles.push(h),
+            Err(_) => break,
+        }
+    }
+    let deadline = sys::uptime_ms().saturating_add(10_000);
+    while probe.ready.load(Ordering::Acquire) != handles.len() as u32
+        && sys::uptime_ms() < deadline {
+        let _ = sys::sched_yield();
+    }
+    // Shared protected mappings cannot be explicitly unmapped yet. Check
+    // both guards before releasing the workers into the same lazy pages.
+    let ready = handles.len() == 4 && probe.ready.load(Ordering::Acquire) == 4;
+    // Make the first page resident before attempting mprotect: a rejected
+    // request must preserve its reclaim entry. The second page stays lazy.
+    let first_ok = ready && probe.expected[..16].iter().enumerate().all(|(i, &byte)| {
+        (unsafe { core::ptr::read_volatile((base + 4080 + i as u64) as *const u8) }) == byte
+    });
+    let guarded = first_ok && sys::munmap(base, 4096) == -abi::EBUSY
+        && sys::mprotect(base, 8192, abi::PROT_READ | abi::PROT_WRITE) < 0;
+    probe.start.store(if guarded { 1 } else { 2 }, Ordering::Release);
+    let mut joined = true;
+    for h in handles {
+        if h.join().is_err() { joined = false; }
+    }
+    let ok = guarded && joined && probe.passed.load(Ordering::Acquire) == 4;
+    // The last exiting thread can still hold its kernel Arc briefly after
+    // publishing the join word. Do not treat that safe EBUSY as corruption.
+    let deadline = sys::uptime_ms().saturating_add(5_000);
+    let removed = loop {
+        let rc = sys::munmap(base, 8192);
+        if rc == 0 { break true; }
+        if rc != -abi::EBUSY || sys::uptime_ms() >= deadline { break false; }
+        let _ = sys::sched_yield();
+    };
+    ok && removed
+}
+
+// Keep independent virtual aliases resident together, with no explicit
+// munmap between passes. This tests the real allocator watermark, rather
+// than the deterministic one-page fixture. Requires a sufficiently large
+// supplied shard; do not silently substitute the tiny smoke-test model.
+fn v12_model_stream_probe(path: &str, size: u64, mib: u64) -> bool {
+    const PAGE: u64 = 4096;
+    let len = (size.min(64 * 1024 * 1024) / PAGE) * PAGE;
+    if len < 16 * 1024 * 1024 {
+        println!("V12_MODEL_STREAM_SHARD_TOO_SMALL bytes={len}");
+        return false;
+    }
+    let Some(target) = mib.checked_mul(1024 * 1024) else { return false; };
+    let aliases = target.div_ceil(len);
+    if aliases == 0 || aliases > 256 { return false; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return false; }
+    let fd = fd as u64;
+    let mut expected = alloc::vec::Vec::new();
+    if expected.try_reserve_exact((len / PAGE) as usize).is_err() { return false; }
+    let mut page = [0u8; PAGE as usize];
+    for _ in 0..len / PAGE {
+        if sys::read(fd, &mut page) != PAGE as i64 { return false; }
+        expected.push([page[0], page[PAGE as usize - 1]]);
+    }
+    let mut maps = alloc::vec::Vec::new();
+    if maps.try_reserve_exact(aliases as usize).is_err() { return false; }
+    for _ in 0..aliases {
+        let base = sys::mmap(0, len, fd, 0);
+        if base < 0 { return false; }
+        maps.push(base as u64);
+    }
+    if sys::close(fd) != 0 { return false; }
+    println!("V12_MODEL_STREAM_BEGIN bytes={} aliases={aliases}", aliases * len);
+    // Two full sweeps, same order: the first working set exceeds RAM;
+    // the second must revisit pages that have already been reclaimed.
+    for pass in 0..2 {
+        for &base in &maps {
+            for (i, &pair) in expected.iter().enumerate() {
+                let ptr = (base + i as u64 * PAGE) as *const u8;
+                if (unsafe { core::ptr::read_volatile(ptr) }) != pair[0]
+                    || (unsafe { core::ptr::read_volatile(ptr.add(PAGE as usize - 1)) }) != pair[1]
+                {
+                    println!("V12_MODEL_STREAM_MISMATCH pass={pass} page={i}");
+                    return false;
+                }
+            }
+        }
+        println!("V12_MODEL_STREAM_PASS_OK pass={pass}");
+    }
+    for base in maps {
+        if sys::munmap(base, len) != 0 { return false; }
+    }
+    true
+}
+
+// Pass the discovered model path to a genuinely Linux-marked ELF. Its
+// exit status is authoritative even when stdout is not inherited.
+fn v12_candidate_models_linux() -> u8 {
+    let dir = sys::open("/models", abi::O_RDONLY);
+    if dir < 0 { return 1; }
+    let mut entry = [abi::Dirent::default(); 1];
+    let mut models = alloc::vec::Vec::new();
+    loop {
+        let n = sys::getdents(dir as u64, &mut entry);
+        if n == 0 { break; }
+        if n != abi::DIRENT_SIZE as i64 { return 1; }
+        if entry[0].file_type != abi::FT_DIR { continue; }
+        let Ok(name) = core::str::from_utf8(entry[0].name_bytes()) else { return 1; };
+        if name != "." && name != ".." {
+            models.push(alloc::format!("/models/{name}/shards"));
+        }
+    }
+    if sys::close(dir as u64) != 0 { return 1; }
+    let mut selected = None;
+    for shards in models {
+        let fd = sys::open(&shards, abi::O_RDONLY);
+        if fd < 0 { return 1; }
+        loop {
+            let n = sys::getdents(fd as u64, &mut entry);
+            if n == 0 { break; }
+            if n != abi::DIRENT_SIZE as i64 { return 1; }
+            if entry[0].file_type != abi::FT_FILE { continue; }
+            let Ok(name) = core::str::from_utf8(entry[0].name_bytes()) else { return 1; };
+            let path = alloc::format!("{shards}/{name}");
+            let mut st = abi::Stat::default();
+            if sys::stat(&path, &mut st) != 0 { return 1; }
+            if st.size >= 3 * 4096 {
+                selected = Some(path);
+                break;
+            }
+        }
+        if sys::close(fd as u64) != 0 { return 1; }
+        if selected.is_some() { break; }
+    }
+    let Some(path) = selected else { return 1; };
+    let exe = "/bin/v12-linux-models";
+    let args = [exe, path.as_str()];
+    let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
+    let pid = sys::spawn_io_raiz(exe, &args, &[], stdio, "", "");
+    if pid < 0 { println!("V12_LINUX_MODELS_SPAWN_FAILED {pid}"); return 1; }
+    match sys::waitpid(pid, 0) {
+        Ok(Some((_, abi::WAIT_EXIT, 0))) => {
+            println!("V12_CANDIDATE_LINUX_MODELS_OK");
+            0
+        }
+        status => {
+            println!("V12_LINUX_MODELS_FAILED {status:?}");
+            1
+        }
+    }
+}
+
+fn v12_candidate_models(shared: bool, stream_mib: Option<u64>) -> u8 {
+    let dir=sys::open("/models",abi::O_RDONLY);
+    if dir<0{return 1;}
+    let mut entry=[abi::Dirent::default();1];
+    let mut model=None;
+    loop {
+        let n=sys::getdents(dir as u64,&mut entry);
+        if n==0{break;}
+        if n!=abi::DIRENT_SIZE as i64{return 1;}
+        if entry[0].file_type==abi::FT_DIR && !matches!(entry[0].name_bytes(),b"."|b"..") {
+            if let Ok(name)=core::str::from_utf8(entry[0].name_bytes()){
+                model=Some(alloc::format!("/models/{name}"));break;
+            }
+        }
+    }
+    if sys::close(dir as u64)<0{return 1;}
+    let Some(model)=model else{return 1;};
+    let path=alloc::format!("{model}/manifest.som");
+    let mut st=abi::Stat::default();
+    if sys::stat(&path,&mut st)<0 || st.file_type!=abi::FT_FILE || st.size<32
+        || sys::open(&path,abi::O_WRONLY)!=-abi::EROFS
+        || sys::open(&path,abi::O_RDWR|abi::O_TRUNC)!=-abi::EROFS
+        || sys::open("/models/../etc/soso-release",abi::O_RDONLY)>=0 {return 1;}
+    if sys::chdir(&model)<0{return 1;}
+    let fd=sys::open("manifest.som",abi::O_RDONLY);
+    if fd<0{return 1;}
+    let fd=fd as u64;
+    let dup=sys::dup(fd);
+    if dup<0{return 1;}
+    let mut bytes=[0u8;32];
+    let mut desc=abi::Stat::default();
+    if sys::fstat(fd,&mut desc)<0 || desc.ino!=st.ino || desc.size!=st.size
+        || sys::read(fd,&mut bytes[..16])!=16
+        || sys::read(dup as u64,&mut bytes[16..])!=16{return 1;}
+    let map=sys::mmap(0,32,fd,0);
+    if map<0{return 1;}
+    // An untouched protected mapping is not a valid syscall output
+    // buffer, and faulting it in must not grant write access either.
+    if sys::raw4(abi::SYS_FSTAT, fd, map as u64, 0, 0) != -abi::EFAULT {
+        return 1;
+    }
+    if unsafe { core::ptr::read_volatile(map as *const u8) } != bytes[0]
+        || sys::raw4(abi::SYS_FSTAT, fd, map as u64, 0, 0) != -abi::EFAULT
+        || sys::raw4(abi::SYS_READ, fd, map as u64, 1, 0) != -abi::EFAULT {
+        return 1;
+    }
+    if sys::close(fd)<0 || sys::close(dup as u64)<0{return 1;}
+    let mapped=unsafe{core::slice::from_raw_parts(map as *const u8,32)};
+    if mapped!=bytes || unsafe{core::ptr::read_volatile((map as *const u8).add(32))}!=0
+        || sys::mprotect(map as u64,4096,abi::PROT_READ|abi::PROT_WRITE)>=0
+        || sys::mprotect(map as u64,4096,abi::PROT_READ|abi::PROT_EXEC)>=0
+        || sys::mremap(map as u64,4096,8192,0)>=0
+        || sys::munmap(map as u64,32)<0 || sys::chdir("/")<0{return 1;}
+    // Find a real shard rather than assuming a model name. Exercise
+    // nonsequential faults, a hole in the middle and FD-independent lifetime.
+    let shards=alloc::format!("{model}/shards");
+    let dir=sys::open(&shards,abi::O_RDONLY);
+    if dir<0{return 1;}
+    let mut largest=None;
+    loop {
+        let n=sys::getdents(dir as u64,&mut entry);
+        if n==0{break;}
+        if n!=abi::DIRENT_SIZE as i64{return 1;}
+        if entry[0].file_type!=abi::FT_FILE{continue;}
+        let Ok(name)=core::str::from_utf8(entry[0].name_bytes())else{return 1;};
+        let path=alloc::format!("{shards}/{name}");
+        let mut st=abi::Stat::default();
+        if sys::stat(&path,&mut st)<0{return 1;}
+        if st.size>=3*4096 && largest.as_ref().is_none_or(|(_,size):&(alloc::string::String,u64)|st.size>*size) {
+            largest=Some((path,st.size));
+        }
+    }
+    if sys::close(dir as u64)<0{return 1;}
+    let Some((path,size))=largest else{return 1;};
+    if let Some(mib) = stream_mib {
+        if !v12_model_stream_probe(&path, size, mib) { return 1; }
+        println!("V12_CANDIDATE_MODELS_STREAM_OK");
+        return 0;
+    }
+    let len=(size.min(64*1024*1024)/4096)*4096;
+    let fd=sys::open(&path,abi::O_RDONLY);
+    if fd<0{return 1;}
+    let fd=fd as u64;
+    let mut first=[0u8;32];
+    let mut last=[0u8;32];
+    if sys::read(fd,&mut first)!=32
+        || sys::seek(fd,(len-4096) as i64,0)!=(len-4096) as i64
+        || sys::read(fd,&mut last)!=32{return 1;}
+    let base=sys::mmap(0,len,fd,0);
+    if base<0 || sys::close(fd)<0{return 1;}
+    let base=base as u64;
+    // Volatile reads make the post-eviction access observable even with
+    // LTO: reusing the first comparison could hide a missing refill.
+    let matches_page = |va: u64, expected: &[u8; 32]| {
+        expected.iter().enumerate().all(|(i, &byte)| {
+            (unsafe { core::ptr::read_volatile((va as *const u8).add(i)) }) == byte
+        })
+    };
+    // Touch the last page first: the integrity check must not depend on
+    // a previous fault in the first page of the extent.
+    if !matches_page(base+len-4096, &last) || !matches_page(base, &first) {
+        return 1;
+    }
+    if sys::munmap(base+4096,4096)<0
+        || !matches_page(base+len-4096, &last)
+        // The physical-pressure fixture may now have reclaimed the first
+        // page. Re-read it before removing its mapping.
+        || !matches_page(base, &first)
+        || sys::munmap(base,4096)<0 || sys::munmap(base+8192,len-8192)<0{return 1;}
+    // Map a nonzero file offset and a partial final page. Remove the
+    // first virtual page before faulting the second: the surviving region
+    // must keep its file offset and original requested byte boundary.
+    let fd = sys::open(&path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let mut expected = [0u8; 17];
+    if sys::seek(fd, 8192, 0) != 8192 || sys::read(fd, &mut expected) != 17 {
+        return 1;
+    }
+    let partial = sys::mmap(0, 4096 + 17, fd, 4096);
+    if partial < 0 || sys::close(fd) < 0 { return 1; }
+    let partial = partial as u64;
+    if sys::munmap(partial, 4096) < 0 { return 1; }
+    let tail = (partial + 4096) as *const u8;
+    if unsafe { core::slice::from_raw_parts(tail, 17) } != expected
+        || unsafe { core::slice::from_raw_parts(tail.add(17), 4096 - 17) }
+            .iter().any(|&b| b != 0)
+        || sys::munmap(partial + 4096, 4096) < 0 {
+        return 1;
+    }
+    // Copyin from two untouched pages of an immutable model mapping:
+    // the write must prefault both pages and preserve the source bytes.
+    let fd = sys::open(&path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let mut cross = [0u8; 32];
+    if sys::seek(fd, 4080, 0) != 4080 || sys::read(fd, &mut cross) != 32 {
+        return 1;
+    }
+    let mapping = sys::mmap(0, 8192, fd, 0);
+    if mapping < 0 || sys::close(fd) < 0 { return 1; }
+    let output = alloc::format!("/v12-model-copy-{}", sys::getpid());
+    let out = sys::open(&output, abi::O_RDWR | abi::O_CREAT | abi::O_EXCL);
+    if out < 0 { return 1; }
+    let out = out as u64;
+    let mut copied = [0u8; 32];
+    let ok = sys::raw4(abi::SYS_WRITE, out, mapping as u64 + 4080, 32, 0) == 32
+        && sys::seek(out, 0, 0) == 0
+        && sys::read(out, &mut copied) == 32
+        && copied == cross;
+    let closed = sys::close(out) == 0;
+    let removed = sys::unlink(&output) == 0;
+    let unmapped = sys::munmap(mapping as u64, 8192) == 0;
+    if !(ok && closed && removed && unmapped) { return 1; }
+    println!("V12_CANDIDATE_MODELS_COPYIN_OK");
+    if shared {
+        if !v12_model_shared_probe(&path, cross) { return 1; }
+        println!("V12_CANDIDATE_MODELS_SHARED_OK");
+    }
+    println!("V12_CANDIDATE_MODELS_LAZY_OK bytes={len}");
+    println!("V12_CANDIDATE_MODELS_IO_OK");
+    0
+}
+
+// Independent address spaces repeatedly fault the same immutable backing.
+fn v12_candidate_models_concurrent() -> u8 {
+    let exe = "/bin/socker-prueba";
+    let args = [exe, "v12-candidate-models"];
+    let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
+    for _ in 0..3 {
+        let first = sys::spawn_io_raiz(exe, &args, &[], stdio, "", "");
+        if first < 0 { return 1; }
+        let second = sys::spawn_io_raiz(exe, &args, &[], stdio, "", "");
+        let a = sys::waitpid(first, 0);
+        if second < 0 { return 1; }
+        let b = sys::waitpid(second, 0);
+        if !matches!(a, Ok(Some((_, abi::WAIT_EXIT, 0))))
+            || !matches!(b, Ok(Some((_, abi::WAIT_EXIT, 0))))
+        {
+            return 1;
+        }
+    }
+    println!("V12_CANDIDATE_MODELS_CONCURRENT_OK");
+    0
+}
+
+// Run actual distributed binaries, not equivalent syscalls in the test.
+// Child exit status and file contents must both be correct.
+fn v12_candidate_native_apps() -> u8 {
+    let dir = alloc::format!("/tmp/v12-apps-{}", sys::getpid());
+    let src = alloc::format!("{dir}/source");
+    let dst = alloc::format!("{dir}/copy");
+    let moved = alloc::format!("{dir}/moved");
+    let piped = alloc::format!("{dir}/pipe");
+    let listing = alloc::format!("{dir}/listing");
+    let overridden = alloc::format!("{dir}/overridden");
+    let diverted = alloc::format!("{dir}/diverted");
+    let empty = alloc::format!("{dir}/empty");
+    let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
+    let run = |exe: &str, args: &[&str]| {
+        let pid = sys::spawn_io_raiz(exe, args, &[], stdio, "", "");
+        let ok = pid > 0 && matches!(sys::waitpid(pid, 0), Ok(Some((_, abi::WAIT_EXIT, 0))));
+        if !ok { println!("V12_NATIVE_APP_FAILED {exe}"); }
+        ok
+    };
+    if !run("/bin/mkdir", &["/bin/mkdir", &dir]) { return 1; }
+    let fd = sys::open(&src, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
+    if fd < 0 { return 1; }
+    let mut payload = [0u8; 12 * 1024 + 17];
+    for (i, b) in payload.iter_mut().enumerate() { *b = (i.wrapping_mul(31) ^ (i >> 8)) as u8; }
+    let written = sys::write_all(fd as u64, &payload).is_ok();
+    let closed = sys::close(fd as u64) == 0;
+    if !written || !closed
+        || !run("/bin/cp", &["/bin/cp", &src, &dst])
+        || !run("/bin/mv", &["/bin/mv", &dst, &moved])
+        || sys::open(&dst, abi::O_RDONLY) != -abi::ENOENT
+    { return 1; }
+    let cmd = alloc::format!(
+        "cat < {moved} | cat > {piped} && echo v12-tail >> {piped} && ls {dir} > {listing}"
+    );
+    if !run("/bin/sosh", &["/bin/sosh", "-c", &cmd]) { return 1; }
+    // A replacement stdin must release the unused reader before opening
+    // the file; a replacement stdout must release the unused writer so
+    // the downstream cat reaches EOF instead of waiting on the shell.
+    let cmd = alloc::format!(
+        "echo ignored | cat < {src} > {overridden} && echo v12-tail 1>&2 2> {diverted} | cat > {empty}"
+    );
+    if !run("/bin/sosh", &["/bin/sosh", "-c", &cmd]) { return 1; }
+    let exact = |path: &str, expected: &[u8]| {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd < 0 { return false; }
+        let mut buf = [0u8; 32];
+        let n = sys::read(fd as u64, &mut buf);
+        let matches = n >= 0 && n as usize <= buf.len() && &buf[..n as usize] == expected;
+        let eof = sys::read(fd as u64, &mut buf) == 0;
+        let closed = sys::close(fd as u64) == 0;
+        matches && eof && closed
+    };
+    if !exact(&diverted, b"v12-tail\n") || !exact(&empty, b"") { return 1; }
+    let verify = |path: &str, suffix: &[u8]| {
+        let fd = sys::open(path, abi::O_RDONLY);
+        if fd < 0 { return false; }
+        let mut buf = [0u8; 1024];
+        let mut off = 0usize;
+        let mut ok = true;
+        loop {
+            let n = sys::read(fd as u64, &mut buf);
+            if n < 0 { ok = false; break; }
+            if n == 0 { break; }
+            for &b in &buf[..n as usize] {
+                let expected = if off < payload.len() { payload.get(off) }
+                    else { suffix.get(off - payload.len()) };
+                if expected != Some(&b) { ok = false; break; }
+                off += 1;
+            }
+            if !ok { break; }
+        }
+        let closed = sys::close(fd as u64) == 0;
+        ok && closed && off == payload.len() + suffix.len()
+    };
+    let fd = sys::open(&listing, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut text = [0u8; 1024];
+    let n = sys::read(fd as u64, &mut text);
+    let closed = sys::close(fd as u64) == 0;
+    if n <= 0 || !closed { return 1; }
+    let Ok(listed) = core::str::from_utf8(&text[..n as usize]) else { return 1; };
+    if !["source", "moved", "pipe"].iter().all(|name|
+        listed.lines().any(|line| line.split_whitespace().last() == Some(*name)))
+        || !verify(&src, b"") || !verify(&moved, b"") || !verify(&piped, b"v12-tail\n")
+        || !verify(&overridden, b"")
+        || !run("/bin/soso-std-test", &["/bin/soso-std-test"])
+        || !run("/bin/rm", &["/bin/rm", "-r", &dir])
+        || sys::open(&dir, abi::O_RDONLY) != -abi::ENOENT
+    { return 1; }
+    println!("V12_CANDIDATE_NATIVE_APPS_OK");
+    0
+}
+
+// Test the real listener and its per-connection executable on loopback.
+// An invalid destination is rejected by the child before any DNS or
+// outbound connection. This is service readiness, not a TLS handshake.
+fn v12_candidate_tls() -> u8 {
+    let addr = sys::sock_addr(127, 0, 0, 1, 7443);
+    let deadline = sys::uptime_ms().saturating_add(15_000);
+    let fd = loop {
+        let rc = sys::tcp_connect(&addr, 1000);
+        if rc >= 0 { break rc as u64; }
+        if sys::uptime_ms() >= deadline { return 1; }
+        let _ = sys::sleep_ms(100);
+    };
+    let expected = b"ERR destino inv\xc3\xa1lido\n";
+    let mut response = [0u8; 64];
+    let mut used = 0usize;
+    let mut ok = sys::write_all(fd, b"localhost:0\n").is_ok();
+    while ok && used < response.len() {
+        let n = sys::read_timeout(fd, &mut response[used..], 5000);
+        if n <= 0 { ok = false; break; }
+        used += n as usize;
+        if response[..used].contains(&b'\n') { break; }
+    }
+    let closed = sys::close(fd) == 0;
+    if !ok || !closed || &response[..used] != expected {
+        println!("V12_CANDIDATE_TLS_BAD_RESPONSE bytes={used}");
+        return 1;
+    }
+    println!("V12_CANDIDATE_TLS_SERVICE_OK");
+    0
+}
+
+fn v12_candidate_credentials() -> u8 {
+    // An authenticated SSH session and its ordinary child must never
+    // inherit PID 0's raw disk or host-update capabilities.
+    for nr in [abi::SYS_DISK_READ,abi::SYS_DISK_WRITE,abi::SYS_LOG_READ,
+        abi::SYS_SOM_BEGIN,abi::SYS_SOM_SCRATCH_ALLOC,abi::SYS_FB_INFO,
+        abi::SYS_FB_SET_MODE,abi::SYS_FB_PRESENT,abi::SYS_INPUT_POLL,
+        abi::SYS_GPU_INFO,abi::SYS_GPU_ALLOC,abi::SYS_GPU_SUBMIT,abi::SYS_AUDIO_OPEN] {
+        if sys::raw4(nr,0,0,0,0)!=-abi::EPERM {
+            println!("V12_CANDIDATE_CAPABILITY_LEAK {nr}");
+            return 1;
+        }
+    }
+    let mut st=abi::Stat::default();
+    if sys::stat("/etc/soso-release",&mut st)<0 {return 1;}
+    println!("V12_CANDIDATE_CREDENTIALS_OK");
     0
 }
 

@@ -282,6 +282,88 @@ fn publish_floor(path: &Path, running: &str, required: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lock an existing image before selecting its filesystem geometry.
+#[cfg(unix)]
+fn open_maintenance_image(path: &Path, partition: Option<usize>) -> Result<Image> {
+    use std::os::unix::fs::MetadataExt;
+    let before=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !before.is_file() || before.nlink()!=1 || before.len()%BLOCK_SIZE as u64!=0 {
+        return Err("only unaliased, block-aligned regular image files are supported".into());
+    }
+    let file=OpenOptions::new().read(true).write(true).open(path).map_err(|e|e.to_string())?;
+    let actual=file.metadata().map_err(|e|e.to_string())?;
+    if !actual.is_file() || actual.nlink()!=1 ||
+        (actual.dev(),actual.ino(),actual.len())!=(before.dev(),before.ino(),before.len()) {
+        return Err("image identity changed while opening".into());
+    }
+    file.try_lock().map_err(|e|format!("image lock: {e:?}"))?;
+    let mut image=Image{file,offset:0,blocks:actual.len()/BLOCK_SIZE as u64,writable:true};
+    image.select_partition(partition)?;
+    Ok(image)
+}
+
+/// Initialize a new, empty root partition in an offline regular GPT image.
+/// This is candidate-image preparation, not a physical disk installer.
+#[cfg(unix)]
+fn create_v12_root(src: &Path, path: &Path, partition: usize) -> Result<()> {
+    let mut image=open_maintenance_image(path,Some(partition))?;
+    // The operator selected a new partition, not an existing installation.
+    // Refuse even a volume with wiped headers if it still contains data.
+    let mut block=[0;BLOCK_SIZE];
+    for b in 0..image.blocks {
+        image.read_block(b,&mut block).map_err(|e|format!("blank partition check: {e:?}"))?;
+        if block.iter().any(|&v|v!=0) {
+            return Err("selected partition is not empty; refusing to overwrite".into());
+        }
+    }
+    let stats=sosofs::builder::build_v12_image_with_layers(src,&[],&mut image,
+        &sosofs::policy::ProductionPolicy::default())
+        .map_err(|e|format!("fresh root build stopped: {e:?}; discard the candidate image"))?;
+    let report=sosofs::migration::check_v12(image,LIMIT).map_err(fs_error)?;
+    if report.unreferenced_blocks!=0 {return Err("fresh root verification found leaked blocks".into());}
+    println!("fresh v12 root: {stats:?}; verified {report:?}; experimental, not boot-certified");
+    Ok(())
+}
+
+/// Grow within already available capacity. Never change GPT or file length.
+#[cfg(unix)]
+fn grow_v12(path: &Path, blocks: u64, partition: Option<usize>) -> Result<()> {
+    let image=open_maintenance_image(path,partition)?;
+    if blocks>image.blocks { return Err("requested size exceeds selected image or partition capacity".into()); }
+    let mut editor=sosofs::migration::OfflineV12::open(image,LIMIT).map_err(fs_error)?;
+    let old=editor.fs().block_count();
+    if blocks<old { return Err("shrinking a v12 filesystem is not supported".into()); }
+    editor.grow_checked(blocks,LIMIT)
+        .map_err(|e|format!("grow stopped: {e:?}; retain backup and inspect offline before retrying"))?;
+    // Verify a fresh mount on the same exclusively locked file handle.
+    let mut editor=sosofs::migration::OfflineV12::open(editor.into_device(),LIMIT).map_err(fs_error)?;
+    let report=editor.verify_integrity(LIMIT).map_err(fs_error)?;
+    if editor.fs().block_count()!=blocks || report.unreferenced_blocks!=0 {
+        return Err("post-grow verification failed; retain backup and inspect offline".into());
+    }
+    println!("v12 grew from {old} to {blocks} blocks ({} bytes/block); verified {report:?}",BLOCK_SIZE);
+    Ok(())
+}
+
+/// Explicit, offline repair of unreachable allocation bits only.
+#[cfg(unix)]
+fn reclaim_v12(path: &Path, partition: Option<usize>) -> Result<()> {
+    let image=open_maintenance_image(path,partition)?;
+    let mut editor=sosofs::migration::OfflineV12::open(image,LIMIT).map_err(fs_error)?;
+    let before=editor.verify_integrity(LIMIT).map_err(fs_error)?;
+    let reclaimed=editor.reclaim_unreferenced(LIMIT)
+        .map_err(|e|format!("repair stopped: {e:?}; retain backup and inspect offline before retrying"))?;
+    let mut editor=sosofs::migration::OfflineV12::open(editor.into_device(),LIMIT).map_err(fs_error)?;
+    let after=editor.verify_integrity(LIMIT).map_err(fs_error)?;
+    if reclaimed!=before.unreferenced_blocks || after.unreferenced_blocks!=0
+        || after.inodes!=before.inodes || after.dirents!=before.dirents
+        || after.extents!=before.extents || after.data_blocks!=before.data_blocks {
+        return Err("post-repair verification failed; retain backup and inspect offline".into());
+    }
+    println!("reclaimed {reclaimed} unreferenced blocks; verified {after:?}");
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let (partition, args) = match args {
         [flag, number, rest @ ..] if flag == "--partition" => {
@@ -332,6 +414,17 @@ fn run(args: &[String]) -> Result<()> {
         #[cfg(unix)]
         [cmd, target, backup, offline] if cmd == "--recover" && offline == "--offline" =>
             in_place_selected(Path::new(target), Path::new(backup), None, partition),
+        #[cfg(unix)]
+        [cmd, src, target, offline] if cmd == "--create-v12-root" && offline == "--offline" && partition.is_some() =>
+            create_v12_root(Path::new(src),Path::new(target),partition.unwrap()),
+        #[cfg(unix)]
+        [cmd, src, blocks, offline] if cmd == "--grow-v12" && offline == "--offline" => {
+            let blocks=blocks.parse::<u64>().map_err(|_|"invalid target block count")?;
+            grow_v12(Path::new(src),blocks,partition)
+        }
+        #[cfg(unix)]
+        [cmd, src, offline] if cmd == "--reclaim-v12" && offline == "--offline" =>
+            reclaim_v12(Path::new(src),partition),
         [cmd, src] if cmd == "--fsck-v12" => {
             let image = Image::open_selected(Path::new(src), partition)?;
             let report = sosofs::migration::check_v12(image, LIMIT).map_err(fs_error)?;
@@ -354,7 +447,7 @@ fn run(args: &[String]) -> Result<()> {
                 &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify; backup is a standalone partition image; v12 output is NOT production-certified".into()),
+        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --partition N --create-v12-root ROOTFS IMAGE --offline | --reclaim-v12 SRC --offline | --grow-v12 IMAGE BLOCKS --offline | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify/grow/reclaim/create-v12-root; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {
@@ -370,6 +463,96 @@ mod tests {
     use block_dev::FileBlockDevice;
     use sosofs::{builder::build_image, Sosofs};
     use sosofs::layout::ROOT_INODE;
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_v12_root_only_initializes_blank_selected_partition() {
+        let dir=std::env::temp_dir().join(format!("sosofs-fresh-gpt-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree=dir.join("tree");
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        std::fs::write(tree.join("bin/init"),b"\x7fELFtest").unwrap();
+        let disk=dir.join("disk.img");
+        let at=64*512;
+        let end=1088*512;
+        let mut original=gpt::fixture(false);
+        // Nonzero data outside the selected root must remain untouched.
+        original[2048*512..3072*512].fill(0xa5);
+        let mut not_blank=original.clone();
+        not_blank[at+3*BLOCK_SIZE]=1;
+        std::fs::write(&disk,&not_blank).unwrap();
+        assert!(create_v12_root(&tree,&disk,3).is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(),not_blank);
+        std::fs::write(&disk,&original).unwrap();
+        create_v12_root(&tree,&disk,3).unwrap();
+        let after=std::fs::read(&disk).unwrap();
+        assert_eq!(&after[..at],&original[..at]);
+        assert_eq!(&after[end..],&original[end..]);
+        let mut editor=sosofs::migration::OfflineV12::open(
+            Image::open_selected(&disk,Some(3)).unwrap(),LIMIT).unwrap();
+        let init=editor.fs().resolve("/bin/init").unwrap();
+        assert_eq!(editor.fs().inode_permissions(init).unwrap().mode,0o755);
+        assert_eq!(editor.fs().read_file(init).unwrap(),b"\x7fELFtest");
+        assert_eq!(editor.verify_integrity(LIMIT).unwrap().unreferenced_blocks,0);
+        drop(editor);
+        assert!(create_v12_root(&tree,&disk,3).is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(),after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_v12_grow_respects_partition_bounds_and_rejects_unsafe_inputs() {
+        let dir=std::env::temp_dir().join(format!("sosofs-grow-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree=dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let legacy=dir.join("legacy.img");
+        let v12=dir.join("v12.img");
+        let disk=dir.join("disk.img");
+        let mut dev=FileBlockDevice::create(&legacy,64).unwrap();
+        build_image(&tree,&mut dev).unwrap();
+        let mut fs=Sosofs::mount(dev).unwrap();
+        fs.create_file(ROOT_INODE,"hello",b"preserved",0).unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        copy(&legacy,&v12,Policy::Locked).unwrap();
+        let original=std::fs::read(&v12).unwrap();
+        // GPT fixture: p3 is 128 blocks and p5 is a neighbour.
+        let mut image=gpt::fixture(false);
+        let at=64*512;
+        let end=1088*512;
+        image[at..at+original.len()].copy_from_slice(&original);
+        std::fs::write(&disk,&image).unwrap();
+        assert!(grow_v12(&disk,129,Some(3)).is_err());
+        assert!(grow_v12(&disk,63,Some(3)).is_err());
+        assert!(grow_v12(&legacy,64,None).is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(),image);
+        let alias=dir.join("alias.img");
+        std::fs::hard_link(&disk,&alias).unwrap();
+        assert!(grow_v12(&disk,128,Some(3)).is_err());
+        std::fs::remove_file(alias).unwrap();
+        let lock=OpenOptions::new().read(true).write(true).open(&disk).unwrap();
+        lock.try_lock().unwrap();
+        assert!(grow_v12(&disk,128,Some(3)).is_err());
+        drop(lock);
+        grow_v12(&disk,128,Some(3)).unwrap();
+        let after=std::fs::read(&disk).unwrap();
+        assert_eq!(&after[..at],&image[..at]);
+        assert_eq!(&after[end..],&image[end..]);
+        let mut editor=sosofs::migration::OfflineV12::open(
+            Image::open_selected(&disk,Some(3)).unwrap(),LIMIT).unwrap();
+        assert_eq!(editor.fs().block_count(),128);
+        let ino=editor.fs().resolve("/hello").unwrap();
+        assert_eq!(editor.fs().read_file(ino).unwrap(),b"preserved");
+        assert_eq!(editor.verify_integrity(LIMIT).unwrap().unreferenced_blocks,0);
+        drop(editor);
+        grow_v12(&disk,128,Some(3)).unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(),after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// An older installer left the root two sectors past a block boundary.
     /// Migration moves it to the boundary; recovery puts every byte back.

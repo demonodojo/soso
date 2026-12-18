@@ -1488,12 +1488,6 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     let contenedor = crate::task::current_contenedor();
     let ip_llamante = crate::task::current_ip();
     let red_llamante = crate::task::current_red_propia();
-    // La vigilancia del heap (soso-pf-red) sigue la red de verdad, no el
-    // loopback: en un kernel `debug` bajo TCG sus auditorías en cada
-    // `net::poll` se comían el tick entero, y tras los connect a 127.0.0.1 de
-    // `init test` ningún proceso volvía a avanzar. Dura `VIGILAR_MS` desde el
-    // último DNS o connect.
-    crate::mm::heap::vigilar();
     let net = NET.get().ok_or(-soso_abi::EIO)?;
     let mut n = net.lock();
     // Destinos que viven **dentro del kernel**: IP alias de un contenedor
@@ -1525,6 +1519,12 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
         let origen = if ip_llamante == [0; 4] { host_ip } else { ip_llamante };
         return tcp_connect_a(&mut n, remote, slot, destino, contenedor, origen);
     }
+    // La vigilancia del heap (soso-pf-red) sigue la red de verdad: ni el
+    // loopback ni los destinos dentro del kernel (contenedores, su puerta, la
+    // IP del host). Bajo TCG sus auditorías en cada `net::poll` se comían el
+    // tick entero y ningún proceso avanzaba. Dura `VIGILAR_MS` desde el
+    // último DNS o connect. Es un atómico: no toca el candado de red.
+    crate::mm::heap::vigilar();
     let NetStack {
         sockets,
         user_tcp,

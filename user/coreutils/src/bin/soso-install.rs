@@ -64,12 +64,15 @@ fn main(args: &[String]) -> u8 {
 
     let mut yes = false;
     let mut force = false;
+    let mut prepare_v12 = false;
     let mut target: Option<String> = None;
     for p in &parts {
         if *p == "--yes" || *p == "-y" {
             yes = true;
         } else if *p == "--force" {
             force = true;
+        } else if *p == "--prepare-v12" {
+            prepare_v12 = true;
         } else if p.starts_with('-') {
             println!("soso-install: argumento desconocido {p}");
             return 2;
@@ -81,6 +84,10 @@ fn main(args: &[String]) -> u8 {
         }
     }
 
+    if prepare_v12 && (force || target.is_none()) {
+        println!("soso-install: --prepare-v12 requiere destino explícito y no admite --force");
+        return 2;
+    }
     let disks = match cargar_discos() {
         Ok(d) => d,
         Err(c) => return c,
@@ -114,7 +121,7 @@ fn main(args: &[String]) -> u8 {
         }
     };
 
-    cmd_install(dst, yes, force)
+    cmd_install(dst, yes, force, prepare_v12)
 }
 
 fn help() {
@@ -126,6 +133,7 @@ fn help() {
            soso-install list           # discos, uso y particiones (sin instalar)\n\
            soso-install status         # estado de la entrada de arranque UEFI\n\
            soso-install <id|nombre> [--yes]\n\
+           soso-install nvme0 --prepare-v12 [--yes]  # prepara v11 para conversión offline; no registra arranque\n\
            soso-install nvme1 [--yes]\n\
            soso-install <id|nombre> --force   # sobrescribir disco con otro SO\n\
          \n\
@@ -481,7 +489,7 @@ fn write_sectors(id: u32, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
 
 // ------------------------------------------------------------------ instalar
 
-fn cmd_install(dst_id: u32, yes: bool, force: bool) -> u8 {
+fn cmd_install(dst_id: u32, yes: bool, force: bool, prepare_v12: bool) -> u8 {
     let mut disks = [DiskInfo::default(); 8];
     let n = sys::disk_list(&mut disks);
     if n < 0 {
@@ -516,6 +524,11 @@ fn cmd_install(dst_id: u32, yes: bool, force: bool) -> u8 {
         return 1;
     }
 
+    if prepare_v12 && (disk_name(dst)!="nvme0" || dst.flags & DISK_FLAG_EMPTY==0
+        || src.kind!=DISK_KIND_USB) {
+        println!("soso-install: preparación v12 sólo desde USB hacia nvme0 vacío");
+        return 1;
+    }
     let ajenas = foreign_partitions(dst);
     if !disk_safe(dst) || !ajenas.is_empty() {
         let name = disk_name(dst);
@@ -572,6 +585,19 @@ fn cmd_install(dst_id: u32, yes: bool, force: bool) -> u8 {
     }
 
     let crecer = plan_crecimiento(src.id, dst.sectors, sectors);
+    if prepare_v12 {
+        let Some((first,count))=root_range(src.id) else {
+            println!("soso-install: raíz de origen inválida");
+            return 1;
+        };
+        if first%SOSOFS_BLOCK_SECTORES!=0
+            || count.checked_add(crecer.delta).is_none_or(|n|n%SOSOFS_BLOCK_SECTORES!=0)
+            || legacy_headers(src.id,first,count).is_none() {
+            println!("soso-install: preparación v12 requiere raíz v11 válida y alineada a 4 KiB");
+            return 1;
+        }
+        println!("soso-install: preparando destino v11; conversión v12 posterior offline");
+    }
     println!(
         "soso-install: {} (id {}) → {} (id {}), {} MiB",
         disk_name(src),
@@ -620,8 +646,22 @@ fn cmd_install(dst_id: u32, yes: bool, force: bool) -> u8 {
     let pausado = sys::log_quiesce(true) >= 0;
     if !pausado {
         println!("soso-install: aviso: no pude pausar el log; el clon puede salir incoherente");
+        if prepare_v12 { return 1; }
     }
-    let copiado = clonar(src.id, dst.id, copy_bytes, crecer);
+    let before=if prepare_v12 {
+        root_range(src.id).and_then(|(first,count)|legacy_headers(src.id,first,count).map(|h|(first,count,h)))
+    } else {None};
+    if prepare_v12 && before.is_none() {
+        sys::log_quiesce(false);
+        println!("soso-install: no pude certificar los superbloques del origen");
+        return 1;
+    }
+    let mut copiado = clonar(src.id, dst.id, copy_bytes, crecer);
+    if let Some((first,count,headers))=before.as_ref() {
+        copiado &= legacy_headers(src.id,*first,*count).as_ref()==Some(headers)
+            && legacy_headers(dst.id,*first,*count).as_ref()==Some(headers);
+        if !copiado {println!("soso-install: el clon no conserva los superbloques estables del origen");}
+    }
     if pausado {
         sys::log_quiesce(false);
     }
@@ -648,7 +688,20 @@ fn cmd_install(dst_id: u32, yes: bool, force: bool) -> u8 {
         dst.sectors / 2048
     );
 
+    if prepare_v12 && !certified_staging_gpt(dst.id,dst.sectors) {
+        println!("soso-install: GPT destino no certificada para v12; no registro arranque");
+        return 1;
+    }
     finalizar_instalacion(dst.id, esp_lba, &esp);
+    if prepare_v12 {
+        if !verify_installed_identity(dst.id,esp_lba,&esp) {
+            println!("soso-install: identidad de instalación no verificable; no registro arranque");
+            return 1;
+        }
+        println!("V12_INSTALL_STAGED_V11: destino preparado, no convertido ni registrado");
+        println!("Apaga el equipo. La conversión v12 y el kernel candidato requieren mantenimiento offline.");
+        return 0;
+    }
 
     println!();
     pedir_arranque(&esp, dst);
@@ -674,6 +727,65 @@ fn ota_pendiente() -> Option<&'static str> {
         MailboxCmd::Revertir => Some("reversión pedida, sin reiniciar"),
         MailboxCmd::Idle | MailboxCmd::Ok { .. } | MailboxCmd::Revertido { .. } => None,
     }
+}
+
+/// Preparation is intentionally not conversion. Generic raw writes must
+/// never be allowed to continue after v12 protection markers appear.
+fn root_range(id:u32)->Option<(u64,u64)> {
+    let (h,e)=read_gpt(id)?;
+    let root=gptdisk::entry(&e,&h,GPT_ROOT)?;
+    if !gptdisk::entry_used(root) {return None;}
+    let first=gptdisk::entry_first_lba(root);
+    let count=gptdisk::entry_last_lba(root).checked_sub(first)?.checked_add(1)?;
+    Some((first,count))
+}
+
+fn legacy_headers(id:u32,first:u64,count:u64)->Option<Vec<u8>> {
+    if count<2*SOSOFS_BLOCK_SECTORES {return None;}
+    let mut data=vec![0u8;8192];
+    if sys::disk_read(id,first,&mut data)!=8192 {return None;}
+    for slot in data.chunks_exact(4096) {
+        let sb=sosofs::layout::Superblock::parse(slot.try_into().ok()?)?;
+        if sb.block_count.get()>count/SOSOFS_BLOCK_SECTORES {return None;}
+    }
+    Some(data)
+}
+
+fn certified_staging_gpt(id:u32,sectors:u64)->bool {
+    let read=|lba:u64|->Option<(Header,Vec<u8>)> {
+        let mut sec=[0u8;SECTOR];
+        if sys::disk_read(id,lba,&mut sec)!=SECTOR as i64 {return None;}
+        let h=gptdisk::validate_header(&sec,sectors,lba).ok()?;
+        // Bound memory and the transfer size before trusting on-disk fields.
+        if h.num_entries==0 || h.num_entries>512 {return None;}
+        let len=usize::try_from(h.entries_sectors()).ok()?.checked_mul(SECTOR)?;
+        if len>CHUNK {return None;}
+        let mut e=vec![0u8;len];
+        if sys::disk_read(id,h.entries_lba,&mut e)!=len as i64 {return None;}
+        gptdisk::validate_entries(&sec,&h,&e).ok()?;
+        Some((h,e))
+    };
+    let Some((a,e))=read(1) else {return false;};
+    let Some((b,f))=sectors.checked_sub(1).and_then(read) else {return false;};
+    if gptdisk::validate_mirror(&a,&e,&b,&f).is_err(){return false;}
+    let Some(root)=gptdisk::entry(&e,&a,GPT_ROOT) else {return false;};
+    let Some(esp)=gptdisk::entry(&e,&a,0) else {return false;};
+    if !gptdisk::entry_used(root) || !gptdisk::entry_used(esp)
+        || Some(gptdisk::entry_type(root))!=Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+        || Some(gptdisk::entry_type(esp))!=Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B") {return false;}
+    let first=gptdisk::entry_first_lba(root);
+    let Some(count)=gptdisk::entry_last_lba(root).checked_sub(first).and_then(|n|n.checked_add(1))
+        else {return false;};
+    first%SOSOFS_BLOCK_SECTORES==0 && count%SOSOFS_BLOCK_SECTORES==0
+        && legacy_headers(id,first,count).is_some()
+}
+
+fn verify_installed_identity(id:u32,esp_lba:u64,esp:&Guid)->bool {
+    let Ok(mut vol)=Volumen::abrir(ParticionDisco{id,primera_lba:esp_lba}) else {return false;};
+    let Ok(slot)=vol.localizar(b"SOSOMODE",b"TXT",soso_update_core::UPD_MODE_SIZE) else {return false;};
+    let mut buf=vec![0u8;soso_update_core::UPD_MODE_SIZE];
+    if vol.dispositivo().leer(slot.data_lba,&mut buf).is_err(){return false;}
+    soso_update_core::identity::resolver(Some(&buf),&alloc::format!("{esp}")).puede_retirar_fatlog()
 }
 
 // ------------------------------------------------- finalizar la instalación

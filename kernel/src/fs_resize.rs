@@ -370,6 +370,13 @@ fn reload_models() -> Result<(), i64> {
     Ok(())
 }
 
+/// Installed v12 never resumes the legacy resize protocol. Require a
+/// readable, explicitly idle journal before granting writable admission.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn v12_installed_resize_idle() -> bool {
+    journal_read().is_ok_and(|j| j == Journal::idle())
+}
+
 #[cfg(feature = "drv-live-disk")]
 fn journal_read() -> Result<Journal, i64> {
     use crate::drivers::espfat::{self, SECTOR as ESP_SEC};

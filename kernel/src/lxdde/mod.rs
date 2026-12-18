@@ -304,13 +304,19 @@ pub fn device_buf_download_at(va: u64, offset: u64, out: &mut [u8]) -> Result<()
     gpu::device_buf_download_at(va, offset, out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaUploadError {
+    Rejected,
+    Uncertain,
+}
+
 pub fn device_buf_upload_dma(
     va: u64,
     offset: u64,
     phys: &[u64],
     src_off: u32,
     size: u64,
-) -> Result<(), ()> {
+) -> Result<(), DmaUploadError> {
     gpu::device_buf_upload_dma(va, offset, phys, src_off, size)
 }
 

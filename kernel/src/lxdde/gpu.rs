@@ -355,9 +355,9 @@ pub fn device_buf_upload_dma(
     phys: &[u64],
     src_off: u32,
     size: u64,
-) -> Result<(), ()> {
+) -> Result<(), super::DmaUploadError> {
     if phys.is_empty() || size == 0 || src_off >= 4096 {
-        return Err(());
+        return Err(super::DmaUploadError::Rejected);
     }
     let rc = unsafe {
         lx_nouveau_device_buf_upload_dma(
@@ -369,7 +369,11 @@ pub fn device_buf_upload_dma(
             size,
         )
     };
-    if rc < 0 { Err(()) } else { Ok(()) }
+    match rc {
+        0 => Ok(()),
+        -1 => Err(super::DmaUploadError::Rejected),
+        _ => Err(super::DmaUploadError::Uncertain),
+    }
 }
 
 /// CE VRAM → páginas físicas del shadow del GOP (F1 `GPRES`).

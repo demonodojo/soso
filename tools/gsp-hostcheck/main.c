@@ -89,9 +89,13 @@ static void lx_udelay(unsigned us)
     (void)us;
 }
 
+/* Advance the fine clock only for tests exercising a bounded wait. */
+static uint64_t fake_ktime_step;
+static uint64_t fake_ktime_now;
 uint64_t lx_ktime_get_ns(void)
 {
-    return 0;
+    fake_ktime_now += fake_ktime_step;
+    return fake_ktime_now;
 }
 
 /* El apagado quita el bus master; aquí solo se cuenta que lo pida. */
@@ -146,6 +150,9 @@ static uint32_t fake_pramin_win;
 static uint32_t fake_mmu_inval_pdb;
 static uint32_t fake_mmu_inval_upper;
 static uint32_t fake_mmu_inval;
+/* Fail the Nth subsequent invalidation, with a PRI error or stuck trigger. */
+static unsigned fake_mmu_fail_after;
+static uint32_t fake_mmu_failure;
 
 static void fake_fsp_reset(void)
 {
@@ -160,6 +167,8 @@ static void fake_fsp_reset(void)
     fake_recover_ret = -1;
     fake_pramin_win = 0;
     fake_mmu_inval_pdb = fake_mmu_inval_upper = fake_mmu_inval = 0;
+    fake_mmu_fail_after = 0;
+    fake_mmu_failure = 0;
 }
 
 /* Escribir QUEUE_HEAD es el timbre: el FSP lee el mensaje y contesta. */
@@ -400,7 +409,10 @@ static void gsp_mmio_wr32(uint32_t off, uint32_t val)
         fake_mmu_inval_upper = val;
         break;
     case FAKE_MMU_INVAL:
-        fake_mmu_inval = val & ~0x80000000u;
+        if (fake_mmu_fail_after && --fake_mmu_fail_after == 0)
+            fake_mmu_inval = fake_mmu_failure;
+        else
+            fake_mmu_inval = val & ~0x80000000u;
         break;
     default:
         if (off >= FAKE_PRAMIN_BASE &&
@@ -5458,13 +5470,14 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         }
         for (i = 0; i < 3u; i++) {
             if (gsp_vmm_translate(&v, G6_SRC_VA + (uint64_t)i * 4096ull,
-                                  &phys_leida, &pte) != 0 ||
-                phys_leida != phys[i]) {
-                printf("FALLO: la ventana del origen traduce la página %u a 0x%llx "
-                       "(esperaba 0x%llx)\n", i, (unsigned long long)phys_leida,
-                       (unsigned long long)phys[i]);
+                                  &phys_leida, &pte) == 0) {
+                printf("FALLO: DMA deja mapeada la página de origen %u\n", i);
                 return -1;
             }
+        }
+        if (buf.dma_window_state != 0) {
+            printf("FALLO: DMA correcto no libera la ventana\n");
+            return -1;
         }
         pb = (const uint32_t *)((const unsigned char *)chan.pushbuf.va + antes);
         if (pb_method_value(pb, (chan.pb_pos - antes) / 4u, NVC6B5_OFFSET_IN_UPPER, &hi) != 0 ||
@@ -5656,6 +5669,83 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
         }
         printf("OK: el DMA rechaza src_off >= 4096, lista corta para el footprint "
                "del CE y ventana pasada\n");
+
+        /* Simulate an already occupied or poisoned window. Neither direction
+         * may submit a new command or clear that state. */
+        for (i = 1; i <= 2; i++) {
+            unsigned before_seq = ce.seq;
+            buf.dma_window_state = i;
+            if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                gsp_buf_download_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                ce.seq != before_seq || buf.dma_window_state != i) {
+                printf("FALLO: DMA reutiliza ventana ocupada o bloqueada\n");
+                return -1;
+            }
+        }
+        /* Reset only this simulated fixture; never do this on live hardware. */
+        buf.dma_window_state = 0;
+        printf("OK: DMA rechaza ventana ocupada y bloqueada en ambos sentidos\n");
+
+        /* Exercise real failure paths: first invalidate (before CE), or
+         * second invalidate (after CE completion), with PRI error or timeout. */
+        for (unsigned fail_at = 1; fail_at <= 2; fail_at++) {
+            for (unsigned mode = 0; mode < 2; mode++) {
+                unsigned before_seq = ce.seq;
+                fake_mmu_fail_after = fail_at;
+                fake_mmu_failure = mode ? 0x80000001u : 0xbadf0000u;
+                if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -2 ||
+                    buf.dma_window_state != 2 || fake_mmu_fail_after != 0 ||
+                    ce.seq - before_seq != fail_at - 1) {
+                    printf("FALLO: DMA no cerca fallo MMU (%u/%u)\n", fail_at, mode);
+                    return -1;
+                }
+                before_seq = ce.seq;
+                if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                    gsp_buf_download_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                    ce.seq != before_seq || buf.dma_window_state != 2) {
+                    printf("FALLO: DMA reutiliza ventana tras fallo MMU\n");
+                    return -1;
+                }
+                /* Mock-only recovery: no physical device or outstanding DMA. */
+                fake_mmu_failure = 0;
+                if (gsp_vmm_unmap(&v, G6_SRC_VA, 3u * 4096u) != 0)
+                    return -1;
+                buf.dma_window_state = 0;
+            }
+        }
+        printf("OK: DMA cerca errores PRI y timeout antes/después de copia\n");
+
+        /* Submit a real CE command in the mock, but withhold its semaphore.
+         * The elapsed fine clock must allow the polling loop to terminate. */
+        {
+            unsigned before_seq = ce.seq;
+            unsigned before_doorbell = fake_doorbell_writes;
+            uint32_t saved_sem = *(volatile uint32_t *)chan.notifier.va;
+            *(volatile uint32_t *)chan.notifier.va = ce.seq;
+            fake_ktime_step = 1000000ull;
+            int rc = gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u);
+            fake_ktime_step = fake_ktime_now = 0;
+            if (rc != -2 || buf.dma_window_state != 2 || !ce.stuck ||
+                ce.seq != before_seq + 1 || fake_doorbell_writes != before_doorbell + 1) {
+                printf("FALLO: timeout CE no conserva ventana incierta\n");
+                return -1;
+            }
+            before_doorbell = fake_doorbell_writes;
+            if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                gsp_buf_download_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                fake_doorbell_writes != before_doorbell) {
+                printf("FALLO: nuevo DMA tras timeout CE\n");
+                return -1;
+            }
+            /* Only the simulated device can be declared idle by the test. */
+            *(volatile uint32_t *)chan.notifier.va = saved_sem;
+            ce.stuck = 0;
+            gsp_chan_ack_progress(&chan);
+            if (gsp_vmm_unmap(&v, G6_SRC_VA, 3u * 4096u) != 0)
+                return -1;
+            buf.dma_window_state = 0;
+        }
+        printf("OK: timeout CE tras submit bloquea DMA posterior\n");
 
         /* Ventana G6 ampliada (>8 GiB): reservar y traducir más allá del límite
          * anterior (8 GiB). */

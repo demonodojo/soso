@@ -111,6 +111,8 @@ pub struct MmapBook {
 struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,
+    // Serializes page-table operations within this address space.
+    page_tables: Mutex<()>,
     mmap: Mutex<MmapBook>,
     brk: Mutex<Brk>,
     /// Páginas de usuario vivas en este espacio (socker C1: tope de memoria).
@@ -256,6 +258,7 @@ impl AddrSpace {
             inner: Arc::new(AddrSpaceInner {
                 id,
                 pml4: frame,
+                page_tables: Mutex::new(()),
                 mmap: Mutex::new(MmapBook {
                     regions: Vec::new(),
                     next: soso_abi::MMAP_BASE,
@@ -421,6 +424,7 @@ impl AddrSpace {
     }
 
     pub fn ensure_mapped_prot(&self, va: u64, prot: UserProt) -> Option<PhysFrame> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         if let Some(frame) = mapper.translate_page(page).ok() {
@@ -450,6 +454,18 @@ impl AddrSpace {
 
     /// Lee `out.len()` bytes desde `va` del espacio.
     pub fn read(&self, va: u64, out: &mut [u8]) -> Option<()> {
+        self.read_locked_copy(va, out, false)
+    }
+
+    pub(crate) fn read_user(&self, va: u64, out: &mut [u8]) -> Option<()> {
+        self.read_locked_copy(va, out, true)
+    }
+
+    fn read_locked_copy(&self, va: u64, out: &mut [u8], user_checked: bool) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
+        if user_checked && !self.range_ok_locked(va, out.len() as u64, false) {
+            return None;
+        }
         let mapper = self.mapper();
         let mut off = 0usize;
         while off < out.len() {
@@ -479,10 +495,13 @@ impl AddrSpace {
     /// (`user_range_ok_bulk`) y tenerlo fijado mientras el DMA lo lee.
     #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
     pub fn phys_pages(&self, va: u64, len: u64, out: &mut [u64]) -> Option<usize> {
-        if va % 4096 != 0 || len % 4096 != 0 || len == 0 {
+        let _tables = self.inner.page_tables.lock();
+        if va % 4096 != 0 || len % 4096 != 0 || len == 0
+            || !self.range_ok_locked(va, len, false)
+        {
             return None;
         }
-        let n = (len / 4096) as usize;
+        let n = usize::try_from(len / 4096).ok()?;
         if n > out.len() {
             return None;
         }
@@ -496,6 +515,18 @@ impl AddrSpace {
 
     /// Escribe `data` en `va` del espacio (sin necesidad de activarlo).
     pub fn write(&self, va: u64, data: &[u8]) -> Option<()> {
+        self.write_locked_copy(va, data, false)
+    }
+
+    pub(crate) fn write_user(&self, va: u64, data: &[u8]) -> Option<()> {
+        self.write_locked_copy(va, data, true)
+    }
+
+    fn write_locked_copy(&self, va: u64, data: &[u8], user_checked: bool) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
+        if user_checked && !self.range_ok_locked(va, data.len() as u64, true) {
+            return None;
+        }
         let mapper = self.mapper();
         let mut off = 0usize;
         while off < data.len() {
@@ -517,23 +548,26 @@ impl AddrSpace {
 
     /// Mapea una página de usuario con el frame dado.
     pub fn map_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         let flags = prot.leaf_flags();
-        let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             let replaced = mapper.unmap(page);
             if let Ok((old, flush)) = replaced {
                 flush.flush();
                 if old != frame {
-                    fa.deallocate_frame(old);
+                    crate::mm::reclaim::retire_frame(old, false);
                 }
-                // Reemplazar no suma: la página ya estaba contada.
+                self.paginas_suma(1, true);
+                let mut fa = mm::FRAME_ALLOC.get()?.lock();
                 mapper
                     .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
                     .ok()?;
+                self.paginas_suma(1, false);
                 return Some(());
             }
+            let mut fa = mm::FRAME_ALLOC.get()?.lock();
             mapper
                 .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
                 .ok()?;
@@ -542,8 +576,39 @@ impl AddrSpace {
         Some(())
     }
 
+    /// Install a new leaf without replacing or freeing an existing mapping.
+    /// Caller serializes address-space mutations; on failure the supplied
+    /// frame remains owned by the caller.
+    #[cfg(feature = "v12-installed-root")]
+    pub fn map_new_model_page(&self, va: u64, frame: PhysFrame) -> Option<()> {
+        if va == 0 || va % 4096 != 0
+            || va.checked_add(4096).is_none_or(|end| end > USER_MAX)
+        {
+            return None;
+        }
+        let _tables = self.inner.page_tables.lock();
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+        let mut mapper = self.mapper();
+        if !matches!(
+            mapper.translate(VirtAddr::new(va)),
+            x86_64::structures::paging::mapper::TranslateResult::NotMapped
+        ) {
+            return None;
+        }
+        let mut fa = mm::FRAME_ALLOC.get()?.lock();
+        unsafe {
+            mapper
+                .map_to_with_table_flags(page, frame, UserProt::R.leaf_flags(), PARENT_FLAGS, &mut *fa)
+                .ok()?
+                .flush();
+        }
+        self.paginas_suma(1, false);
+        Some(())
+    }
+
     /// Mapea una página de usuario de 2 MiB con el bloque físico dado.
     pub fn map_page_2m(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        let _tables = self.inner.page_tables.lock();
         let page = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
         let frame2m = PhysFrame::<Size2MiB>::containing_address(frame.start_address());
         let mut mapper = self.mapper();
@@ -560,49 +625,87 @@ impl AddrSpace {
 
     /// Desmapea una página ya mapeada y libera su frame, **sin** tocar el
     /// libro mmap (reclaim). El siguiente acceso vuelve a page-fault.
-    pub fn evict_page(&self, va: u64, is_2m: bool) {
-        const HUGE: u64 = 2 * 1024 * 1024;
-        let mut mapper = self.mapper();
-        let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
-        if is_2m {
-            let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va & !(HUGE - 1)));
-            if let Ok((frame, flush)) = mapper.unmap(page2m) {
-                flush.flush();
-                unsafe {
-                    fa.deallocate_2m(PhysFrame::containing_address(frame.start_address()));
-                }
-                self.paginas_suma(512, true);
-            }
-            return;
+    pub(crate) fn reclaim_identity(&self, va: u64, is_2m: bool) -> Option<u64> {
+        let _tables = self.inner.page_tables.lock();
+        self.reclaim_identity_locked(va, is_2m)
+    }
+
+    fn reclaim_identity_locked(&self, va: u64, is_2m: bool) -> Option<u64> {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let mapper = self.mapper();
+        let TranslateResult::Mapped { flags, .. } = mapper.translate(VirtAddr::new(va)) else {
+            return None;
+        };
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || flags.intersects(PageTableFlags::WRITABLE | PageTableFlags::GLOBAL)
+            || flags.contains(PageTableFlags::HUGE_PAGE) != is_2m
+        {
+            return None;
         }
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va & !0xfff));
-        if let Ok((frame, flush)) = mapper.unmap(page) {
-            flush.flush();
-            unsafe {
-                fa.deallocate_frame(frame);
-            }
-            self.paginas_suma(1, true);
+        if is_2m {
+            mapper.translate_page(Page::<Size2MiB>::containing_address(VirtAddr::new(va)))
+                .ok().map(|frame| frame.start_address().as_u64())
+        } else {
+            mapper.translate_page(Page::<Size4KiB>::containing_address(VirtAddr::new(va)))
+                .ok().map(|frame| frame.start_address().as_u64())
         }
     }
 
+    pub fn evict_page(&self, va: u64, is_2m: bool) {
+        let _tables = self.inner.page_tables.lock();
+        self.evict_page_locked(va, is_2m);
+    }
+
+    pub(crate) fn evict_page_if_identity(&self, va: u64, is_2m: bool, phys: u64) -> bool {
+        let _tables = self.inner.page_tables.lock();
+        self.reclaim_identity_locked(va, is_2m) == Some(phys)
+            && self.evict_page_locked(va, is_2m)
+    }
+
+    fn evict_page_locked(&self, va: u64, is_2m: bool) -> bool {
+        // Detach first, then quarantine until all target CPUs acknowledge.
+        // Never hold the allocator lock across IPI delivery.
+        let mut mapper=self.mapper();
+        if is_2m {
+            let page=Page::<Size2MiB>::containing_address(VirtAddr::new(va));
+            if let Ok((frame,flush))=mapper.unmap(page){
+                flush.flush();
+                self.paginas_suma(512,true);
+                crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()),true);
+                return true;
+            }
+        }else{
+            let page=Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            if let Ok((frame,flush))=mapper.unmap(page){
+                flush.flush();
+                self.paginas_suma(1,true);
+                crate::mm::reclaim::retire_frame(frame,false);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
+        let _tables = self.inner.page_tables.lock();
         let n = unmap_keep_frames(self.inner.pml4, start, len);
         self.paginas_suma(n, true);
     }
 
     /// Desmapea un rango de páginas (4 KiB o 2 MiB) y libera sus frames.
     pub fn unmap_range(&self, start: u64, len: u64) {
+        let _tables = self.inner.page_tables.lock();
         const HUGE: u64 = 2 * 1024 * 1024;
         let mut mapper = self.mapper();
-        let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
-        let end = start + len;
+        let Some(end) = start.checked_add(len) else { return; };
+        if len == 0 { return; }
         let mut va = start & !0xfff;
         while va < end {
             if va % HUGE == 0 && va + HUGE <= end {
                 let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
                 if let Ok((frame, flush)) = mapper.unmap(page2m) {
                     flush.flush();
-                    unsafe { fa.deallocate_2m(PhysFrame::containing_address(frame.start_address())) };
+                    crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()), true);
                     self.paginas_suma(512, true);
                     va += HUGE;
                     continue;
@@ -611,7 +714,7 @@ impl AddrSpace {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
             if let Ok((frame, flush)) = mapper.unmap(page) {
                 flush.flush();
-                unsafe { fa.deallocate_frame(frame) };
+                crate::mm::reclaim::retire_frame(frame, false);
                 self.paginas_suma(1, true);
             }
             va += 4096;
@@ -620,6 +723,7 @@ impl AddrSpace {
 
     /// ¿Está mapeada la página que contiene `va`?
     pub fn is_mapped(&self, va: u64) -> bool {
+        let _tables = self.inner.page_tables.lock();
         use x86_64::structures::paging::mapper::TranslateResult;
         matches!(
             self.mapper().translate(VirtAddr::new(va & !0xfff)),
@@ -629,9 +733,7 @@ impl AddrSpace {
 
     /// Traduce una dirección de usuario a flags de la PTE.
     /// `true` si todo el rango está mapeado para el usuario con los permisos
-    /// pedidos. **No toma ningún candado**: es un recorrido de tablas sobre este
-    /// espacio, y por eso se puede llamar desde el planificador (que ya tiene
-    /// `PROCS`) igual que desde una syscall.
+    /// pedidos. Toma el mutex de tablas de este espacio, sin adquirir PROCS.
     ///
     /// Existe porque tres caminos —`write` a pipe, `write` a socket y
     /// `read_timeout` de socket— usaban el puntero del usuario SIN comprobarlo, y
@@ -641,6 +743,11 @@ impl AddrSpace {
     /// escritura bloqueada: entre la entrada y el desbloqueo, otro hilo del proceso
     /// puede haber hecho `munmap` de ese rango.
     pub fn range_ok(&self, ptr: u64, len: u64, need_write: bool) -> bool {
+        let _tables = self.inner.page_tables.lock();
+        self.range_ok_locked(ptr, len, need_write)
+    }
+
+    fn range_ok_locked(&self, ptr: u64, len: u64, need_write: bool) -> bool {
         if len == 0 {
             return true;
         }
@@ -649,9 +756,9 @@ impl AddrSpace {
         }
         let mut page = ptr & !0xfff;
         while page < ptr + len {
-            match self.translate_flags(page) {
+            match self.translate_flags_locked(page) {
                 Some(fl)
-                    if fl.contains(PageTableFlags::USER_ACCESSIBLE)
+                    if fl.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
                         && (!need_write || fl.contains(PageTableFlags::WRITABLE)) => {}
                 _ => return false,
             }
@@ -661,6 +768,11 @@ impl AddrSpace {
     }
 
     pub fn translate_flags(&self, va: u64) -> Option<PageTableFlags> {
+        let _tables = self.inner.page_tables.lock();
+        self.translate_flags_locked(va)
+    }
+
+    fn translate_flags_locked(&self, va: u64) -> Option<PageTableFlags> {
         use x86_64::structures::paging::mapper::TranslateResult;
         match self.mapper().translate(VirtAddr::new(va)) {
             TranslateResult::Mapped { flags, .. } => Some(flags),
@@ -700,9 +812,10 @@ impl AddrSpace {
         };
         let end = addr.saturating_add(len);
         let mut va = addr & !0xfff;
+        let _tables = self.inner.page_tables.lock();
         let mut mapper = self.mapper();
         while va < end {
-            if !self.is_mapped(va) {
+            if !matches!(mapper.translate(VirtAddr::new(va)), x86_64::structures::paging::mapper::TranslateResult::Mapped { .. }) {
                 // mmap perezoso: los permisos se aplican al fault-in vía
                 // MmapRegion::writable / sin_acceso (que actualiza
                 // `sys_mprotect`). Una guarda sobre una página nunca tocada no
@@ -712,10 +825,11 @@ impl AddrSpace {
             }
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
             if sin_acceso {
-                if let Ok((_marco, flush)) = mapper.unmap(page) {
+                if let Ok((marco, flush)) = mapper.unmap(page) {
                     flush.flush();
                     // La página sale del espacio: deja de contar para el tope.
                     self.paginas_suma(1, true);
+                    crate::mm::reclaim::retire_frame(marco, false);
                 }
             } else {
                 let flush = unsafe { mapper.update_flags(page, flags).ok()? };
@@ -834,6 +948,8 @@ impl AddrSpace {
         let (regions,next)=self.with_mmap_mut(|b|(b.regions.clone(),b.next));
         if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0 || r.v12_snapshot){return None}
         let child=Self::new()?;
+        // Parent table traversal and physical reads must exclude reclaim.
+        let parent_tables = self.inner.page_tables.lock();
         let root=table_mut(self.pml4());
         let e=&root[0];
         if !e.is_unused(){
@@ -861,6 +977,7 @@ impl AddrSpace {
                 }
             }
         }
+        drop(parent_tables);
         child.with_mmap_mut(|b|{b.regions=regions;b.next=next;});
         // Copia propia: a partir de aquí cada proceso mueve la suya.
         let brk=*self.inner.brk.lock();

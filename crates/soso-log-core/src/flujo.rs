@@ -87,13 +87,20 @@ impl Flujo {
     /// `ring_escritos` y `ring_minimo` vienen del ring bajo su propio lock; el
     /// cálculo se hace ya fuera, para no hacer E/S con el candado tomado.
     pub fn planificar(&self, ring_escritos: u64, ring_minimo: u64) -> Option<Trabajo> {
+        self.planificar_acotado(ring_escritos,ring_minimo,LOTE_MAX)
+    }
+
+    /// Smaller native v12 batches leave room for the lost-byte marker
+    /// in a single bounded publication.
+    pub fn planificar_acotado(&self,ring_escritos:u64,ring_minimo:u64,limit:usize)->Option<Trabajo>{
+        if limit==0 {return None;}
         let cursor = self.cursor.max(ring_minimo);
         let pendientes = ring_escritos.saturating_sub(cursor);
         let marcar_perdida = ring_minimo.saturating_sub(self.cursor);
         if pendientes == 0 && marcar_perdida == 0 {
             return None;
         }
-        let bytes = pendientes.min(LOTE_MAX as u64) as usize;
+        let bytes = pendientes.min(limit.min(LOTE_MAX) as u64) as usize;
         Some(Trabajo {
             accion: rotacion::decidir(self.activo_bytes, bytes),
             bytes,
@@ -128,5 +135,20 @@ impl Flujo {
     pub fn activar(&mut self, activo_bytes: u64) {
         self.estado = Estado::Activo;
         self.activo_bytes = activo_bytes;
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    #[test]
+    fn bounded_batch_retains_pending_and_loss_accounting() {
+        let f=Flujo::nuevo("kernel.log");
+        let p=f.planificar_acotado(10000,500,4000).unwrap();
+        assert_eq!(p.bytes,4000);
+        assert_eq!(p.marcar_perdida,500);
+        assert!(p.mas_pendiente);
+        assert_eq!(f.planificar(10000,500).unwrap().bytes,9500);
+        assert!(f.planificar_acotado(10000,500,0).is_none());
     }
 }

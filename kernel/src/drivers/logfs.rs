@@ -73,6 +73,7 @@ struct Canal {
 
 struct Escritor {
     dir: u64,
+    v12: bool,
     canales: [Canal; 3],
     /// Buffer del lote, reservado una vez: el volcado no reserva memoria.
     lote: Vec<u8>,
@@ -147,12 +148,14 @@ pub fn pausado() -> bool {
 /// se vuelca aquí, que es lo que hace útil el fichero cuando el arranque
 /// siguiente no llega tan lejos.
 pub fn init() {
-    if crate::fs::FS.get().is_none() {
-        return;
-    }
-    let Some(dir) = asegurar_dir() else {
-        crate::println!("logfs: sin {DIR_LOG}; los logs se quedan en RAM");
-        return;
+    let v12=crate::task::v12_io::root_candidate();
+    let dir=if v12 {0} else {
+        if crate::fs::FS.get().is_none(){return;}
+        let Some(dir)=asegurar_dir() else {
+            crate::println!("logfs: sin {DIR_LOG}; los logs se quedan en RAM");
+            return;
+        };
+        dir
     };
     BOOT_ID.store(boot_id(), Ordering::Relaxed);
 
@@ -163,7 +166,10 @@ pub fn init() {
     ];
     let mut abiertos = 0;
     for c in &mut canales {
-        match abrir(dir, c.flujo.nombre) {
+        let opened=if v12 {
+            crate::task::v12_io::append_service_log(c.flujo.nombre,&[]).ok().map(|(size,_)|(0,size))
+        } else {abrir(dir,c.flujo.nombre)};
+        match opened {
             Some((ino, size)) => {
                 c.ino = ino;
                 c.flujo.activar(size);
@@ -176,12 +182,12 @@ pub fn init() {
         return;
     }
 
-    *ESCRITOR.lock() = Some(Escritor { dir, canales, lote: vec![0u8; LOTE_MAX] });
+    *ESCRITOR.lock() = Some(Escritor { dir, v12, canales, lote: vec![0u8; LOTE_MAX] });
     ACTIVO.store(true, Ordering::Relaxed);
     cabeceras();
     drenar_todo();
     crate::println!("logfs: {DIR_LOG} activo ({abiertos}/3 flujos)");
-    retirar_log_fat();
+    if !v12 { retirar_log_fat(); }
 }
 
 /// U6: con `/var/log` funcionando en una instalación declarada, `SOSOLOG.TXT`
@@ -264,7 +270,7 @@ fn pasada_canal(esc: &mut Escritor, idx: usize, ahora_ms: u64) -> bool {
     }
     let Some(trabajo) = esc.canales[idx]
         .flujo
-        .planificar(fuente.escritos(), fuente.cursor_minimo())
+        .planificar_acotado(fuente.escritos(), fuente.cursor_minimo(),if esc.v12 {4000} else {LOTE_MAX})
     else {
         return false;
     };
@@ -286,11 +292,22 @@ fn pasada_canal(esc: &mut Escritor, idx: usize, ahora_ms: u64) -> bool {
         return false;
     }
 
-    let rotar = trabajo.accion == Accion::RotarYAnexar;
+    let mut rotar = trabajo.accion == Accion::RotarYAnexar;
+    let mut actual_size=None;
     // Todo lo que sigue imprime por consola si falla, pero no se captura: un
     // error del escritor que acabara en el ring que estamos vaciando sería una
     // escritura recursiva.
     let resultado = crate::drivers::logbuf::run_without_capture(|| {
+        if esc.v12 {
+            let mut batch=[0u8;4096];
+            batch[..marca_len].copy_from_slice(&marca[..marca_len]);
+            batch[marca_len..total].copy_from_slice(&esc.lote[..lectura.copiados]);
+            let (size,rotated)=crate::task::v12_io::append_service_log(
+                esc.canales[idx].flujo.nombre,&batch[..total]).map_err(|_|())?;
+            actual_size=Some(size);
+            rotar=rotated;
+            return Ok(());
+        }
         if rotar {
             let nombre = esc.canales[idx].flujo.nombre;
             rotar_flujo(dir, nombre)?;
@@ -311,6 +328,7 @@ fn pasada_canal(esc: &mut Escritor, idx: usize, ahora_ms: u64) -> bool {
     match resultado {
         Ok(()) => {
             esc.canales[idx].flujo.exito(&lectura, total as u64, rotar);
+            if let Some(size)=actual_size {esc.canales[idx].flujo.activo_bytes=size;}
             trabajo.mas_pendiente
         }
         Err(()) => {
@@ -416,12 +434,16 @@ fn cabeceras() {
                 fecha: fecha.as_ref().map(|f| f.as_str()),
             },
         );
-        let ok = crate::drivers::logbuf::run_without_capture(|| {
-            crate::vfs::append_file(c.ino, &buf[..n], dir_mtime).is_ok()
+        let result=crate::drivers::logbuf::run_without_capture(|| {
+            if esc.v12 {
+                crate::task::v12_io::append_service_log(c.flujo.nombre,&buf[..n]).ok().map(|(size,_)|size)
+            } else {
+                crate::vfs::append_file(c.ino,&buf[..n],dir_mtime).ok().map(|_|c.flujo.activo_bytes+n as u64)
+            }
         });
-        if ok {
-            c.flujo.activo_bytes += n as u64;
-            c.flujo.escritos += n as u64;
+        if let Some(size)=result {
+            c.flujo.activo_bytes=size;
+            c.flujo.escritos+=n as u64;
         }
     }
 }

@@ -63,6 +63,703 @@ auditoría siguen pendientes. Los commits intermedios pueden usar
 sin omitir checks. La fase A no espera a completar la fase B, pero sí a
 resolver cualquier regresión que el código ya incluido cause al núcleo.
 
+### Avance #239 — ampliación offline de la raíz v12
+
+PR dependiente de #235; sólo fase A. La biblioteca publica la geometría
+ampliada en el superbloque alterno después de escribir y sincronizar el
+nuevo bitmap CoW; restaura geometría y bitmaps en ENOSPC y cerca el montaje
+ante E/S ambigua. Se comprueba el agotamiento de generación antes de
+asignar bloques. Pruebas de cruce de límite de bitmap, cortes, remontaje,
+integridad y conservación de datos añadidas; todavía sin ejecutar.
+
+Herramienta offline (Unix, imagen regular no enlazada, backup recomendado):
+
+```sh
+cargo run -p sosofs --features std --example migrate -- \
+    --partition 2 --grow-v12 disco.img 262144 --offline
+```
+
+El número indica bloques de 4096 bytes. Omitir `--partition N` para una
+imagen SosoFS independiente. La capacidad del fichero o de la partición
+debe existir previamente; no se cambia GPT ni el tamaño del fichero.
+Se valida GPT después de bloquear el fichero, se verifica toda la
+integridad antes de publicar y se comprueba de nuevo tras remontar.
+No se admite reducción ni reparación implícita de bloques huérfanos.
+No ejecutar con QEMU u otro escritor activo: el bloqueo es consultivo.
+No se habilita ampliación de dispositivos físicos ni redimensionado
+automático del instalador. Pendientes compilación, pruebas y aceptación.
+
+### Avance #239 — fsck y reparación conservadora del bitmap
+
+`--fsck-v12` continúa siendo exclusivamente de lectura. Se añade una
+operación explícita de mantenimiento offline:
+
+```sh
+cargo run -p sosofs --features std --example migrate -- \
+    --partition 2 --reclaim-v12 disco.img --offline
+```
+
+Sólo recupera bloques marcados como ocupados sin referencia desde la
+generación comprometida, después de comprobar el árbol completo, las
+referencias, los inodos y CRC de datos. No reconstruye inodos, directorios
+ni bloques vivos marcados como libres. Publica el mapa por CoW y verifica
+un nuevo montaje bajo el mismo bloqueo de imagen. Si no hay espacio
+libre previo para el bitmap alternativo, falla sin reutilizar los bloques
+que pretende recuperar. Un error de E/S exige remontaje e inspección.
+No se modifica la geometría GPT ni se admiten dispositivos físicos.
+Conservar una copia verificada y detener todo escritor antes de utilizarlo.
+Pruebas de idempotencia, ENOSPC, cortes y rechazo de asignaciones vivas
+ausentes añadidas; pendientes de compilación y ejecución.
+
+### Avance #239 — creación directa de una raíz nueva
+
+El builder de host escribe directamente inodos v12 con la misma política
+de permisos que la migración (rutas virtuales, ejecutables, secretos y
+propietarios de homes explícitos). Antes de escribir datos exige ambos
+superbloques vacíos y publica marcadores de protección; los superbloques
+v12 sólo se publican tras sincronizar árbol, datos y bitmap.
+
+```sh
+cargo run -p mkfs-soso -- --v12 rootfs root-v12.img 4096
+cargo run -p sosofs --features std --example migrate -- \
+    --partition 2 --create-v12-root rootfs disco.img --offline
+```
+
+El primer comando publica una imagen nueva verificada sin sobrescribir
+destinos; el segundo prepara una raíz dentro de una partición GPT
+completamente vacía de una imagen regular desechable y bloqueada.
+No crea ni cambia GPT, no toca otras particiones, no acepta discos
+físicos ni reemplaza una instalación existente. Si la construcción GPT
+falla, se descarta la imagen candidata. Los tests comparan la política
+con la ruta de migración, comprueban ENOSPC, protección de formatos y
+que GPT y las demás particiones no cambian.
+
+Todavía no hay instalación física v12. v11 sigue siendo el formato
+predeterminado. No se certifica v12 ni se escribe la ROG.
+Compilación y pruebas de estos cambios pendientes.
+
+### Avance #239 — admisión candidata de raíz GPT instalada
+
+La feature explícita `v12-installed-root` (incluye `v12-root`, nunca por
+defecto) añade la raíz escribible sobre NVMe slot 0. Se validan ambas
+copias GPT, identidad de raíz y ESP, alineación 4 KiB, declaración
+installed ligada a la ESP y journal de resize exactamente idle. Se
+fija una capacidad de partición p2; cada escritura comprueba los 8
+sectores completos antes de emitir E/S y el flush va al mismo NVMe.
+La capacidad no se expone a usuariospace ni se usa en el VFS legacy.
+Se conservan los bloqueos del ABI raw, cambios GPT y escrituras ESP
+y modelos; el backend v12 conserva el fencing ante error de E/S.
+USB, NVMe slot 1 y otros backends GPT siguen rechazados para escritura.
+
+```sh
+cargo xtask test-install-v12
+```
+
+Arnés opt-in: realiza la instalación v11 en QEMU, migra una copia y
+arranca otra copia independiente con el kernel candidato, intenta
+escribir por SSH, comprueba los datos y CRC en un montaje offline y
+compara cada byte fuera de p2. Después comprueba rechazo de un
+journal de resize pendiente, sin alterar los superbloques. La copia
+reservada para verificar la recuperación v11 permanece separada.
+Pendientes compilación y ejecución; no se ha demostrado aún el
+arranque completo. OTA con cambios pendientes sigue bloqueada; tampoco
+se amplían modelos ni se activa resize GPT online. Quedan por cerrar
+servicios nativos, OTA/rescate y el instalador físico antes de cambiar
+el formato predeterminado.
+
+### Avance #239 — preparación nativa y servicios de arranque
+
+El instalador nativo dispone de `soso-install nvme0 --prepare-v12`.
+Este modo sólo prepara un destino vacío desde un USB legacy: requiere
+destino explícito, no acepta `--force`, exige raíz v11 alineada y
+superbloques válidos e iguales antes/después de clonar, pausa de logs,
+GPT destino certificada y lectura de vuelta de la identidad installed.
+No publica una petición UEFI ni convierte a v12. La conversión final
+sigue siendo offline y requiere backup verificado y kernel candidato.
+No se modifica el ABI raw para saltarse la protección v12.
+El instalador ordinario y el formato predeterminado siguen siendo v11.
+
+El kernel candidato pasa un argumento de arranque explícito a init:
+`v12-candidate` inicia sosh y TLS, sin recuperación Compose, envío de
+avisos de crash ni confirmaciones OTA. La marca
+`V12_CANDIDATE_SHELL_READY` sólo acredita la disponibilidad de la shell.
+SSH obtiene claves mediante lecturas acotadas y autorizadas de la raíz
+v12 en el arranque coherente, sin consultar VFS legacy ni leer la semilla
+ML-DSA desde el contexto de otra tarea. Una pareja incoherente no admite
+autenticación SSH. Los procesos con padre kernel en la raíz candidata,
+incluidas las sesiones SSH, no heredan las capacidades globales de
+arranque; UID 0 no implica permiso raw ni administración del host.
+
+`test-install-v12` añade un destino independiente para comprobar la
+preparación, el rechazo de flags incompatibles, ausencia de nueva
+petición de arranque, integridad GPT y la identidad instalada. También
+exige la marca de shell, autenticación SSH y rechazo de capacidades
+raw/log en un descendiente antes de comprobar escritura persistente.
+Todos estos tests siguen sin compilar ni ejecutar. No se acredita
+todavía el funcionamiento de TLS, WM, modelos, logs persistentes,
+servicios privilegiados, OTA, ni una instalación física directa v12.
+La conversión física in situ requerirá un camino de mantenimiento
+específico, no una excepción a las escrituras raw.
+
+### Avance #239 — logs nativos y firmware de la distribución
+
+La raíz candidata v12 dispone de un escritor de los tres flujos nativos
+en `/var/log`. Conserva los cursores, marcas de pérdida y suspensión
+por fallo del log legacy, con lotes de hasta 4000 bytes de ring más
+marca (máximo 4096 bytes por append). Sólo se inicia tras la comprobación
+de coherencia OTA, usa try_lock del volumen sin consultar PROCS y no
+retira ni escribe el log de la ESP. Los nombres están cerrados; se
+comprueban los ancestros y los cuatro ficheros de cada flujo, sin
+seguir enlaces ni aceptar aliases, propietarios ajenos o permisos de
+escritura para grupo/otros. El modo de ficheros activos e históricos
+es 0600; la política de migración también protege los logs existentes.
+La rotación mantiene tres históricos mediante transacciones CoW
+individuales; un corte puede dejar huecos en el histórico, no una
+rotación global atómica. No se fuerza E/S en panic.
+
+El camino lxdde de firmware utiliza la vista autorizada v12 tras
+admisión de una pareja de arranque coherente, sin fallback legacy.
+Sólo admite ficheros regulares bajo `/lib/firmware/`, raíz y
+ancestros protegidos, blobs públicos root-owned sin aliases ni
+symlinks, hasta 64 MiB por petición, con reserva de memoria comprobada.
+Los paquetes que usan symlinks deberán materializar y verificar esos
+blobs o recibir un resolvedor confinado explícito antes de certificarse.
+
+Tests host añadidos: lotes y pérdidas, privacidad de logs, rotación,
+remontaje, rechazo de enlaces y escapes de firmware. El arnés de
+instalación comprueba cabeceras y permisos de los tres logs persistidos
+desde el host. Compilación, ejecución, pruebas reales GPU/WiFi y cortes
+durante rotación pendientes.
+
+Modelos: el camino legacy de montaje puede ampliar el volumen y no
+queda habilitado al montar v12. Se mantiene bloqueado hasta disponer
+de una capacidad fijada a la partición de modelos, admisión de sólo
+lectura y pruebas de autorización de los servicios que lo consumen.
+No se amplía el ABI raw ni se otorga ModelStore al init candidato.
+No se activa v12 por defecto.
+
+### Avance #239 — admisión Sosomfs de solo lectura
+
+Tras admitir la raíz candidata instalada y comprobar la coherencia del
+arranque, se certifican ambas GPT y la identidad de p3. El dispositivo
+de modelos fija su extensión en NVMe 0, comprueba los rangos antes de
+cada lectura, excluye cualquier bloque parcial de cola y rechaza toda
+escritura y flush. El volumen se monta en CANDIDATE_MODELS, separado
+del MODELS legacy y sin grow, scratch ni importación. Un fallo de
+admisión no impide que arranque la raíz.
+
+El montaje Sosomfs estricto selecciona el superbloque CRC-válido más
+reciente y comprueba su geometría de volumen único, capacidad y
+catálogo (máximo 16 MiB de catálogo serializado). Valida nombres,
+rutas, duplicados, extents, prefetch y límites antes de publicar el
+volumen. El parser general también rechaza contadores imposibles y
+registros truncados antes de reservar memoria.
+
+Tests host: catálogo válido y lectura, superbloque nuevo inválido,
+desbordamientos, extents fuera de volumen, escapes y duplicados,
+contadores malformados y registros truncados. El arnés de instalación
+exige V12_MODELS_RO_MOUNTED y compara todos los bytes fuera de p2;
+comprueba que un resize pendiente no admita p3 y que la sesión SSH
+no pueda importar ni reservar scratch.
+
+Pendientes compilación y ejecución. No se habilitan escrituras ni se
+conceden capacidades ModelStore a init o SSH. Los límites de catálogo
+y geometría deben validarse con los modelos empaquetados reales antes
+de activar v12 por defecto.
+
+### Avance #239 — descriptores de modelos
+
+El volumen candidato construye un índice inmutable acotado de archivos
+y directorios bajo /models (máximo 65536 nodos, identidades sintéticas).
+Sólo el namespace raíz no confinado accede a ese montaje; no se
+introduce acceso implícito desde contenedores. Los leases v12 mantienen
+identidad de tabla de descriptores, epoch, namespace y credenciales,
+incluidos duplicación, delegación a procesos no confinados y cierre.
+Se exponen open/read/stat/fstat/getdents, acceso relativo a directorio
+y cwd mediante la ruta común de ambos ABI. Los ficheros son 0444 y
+los directorios 0555. El camino explícito de modelos rechaza creación,
+truncado, cambios de metadatos y ejecución. No usa VFS legacy ni
+expone el dispositivo al importador.
+
+Las lecturas aleatorias verifican el CRC de cada extent tocado antes
+de devolver datos, incluso si empiezan a mitad del extent; se rechazan
+rangos solapados (incluidos extents compartidos, pendientes de soporte).
+El mmap reutiliza exclusivamente snapshots residentes privados RO/NX
+de hasta 16 MiB por llamada. No se habilitan aún mappings perezosos
+para shards grandes, escrituras, mappings compartidos ni ejecutables.
+El recorrido explícito no sigue symlinks al montaje ni admite '..'
+desde el interior; queda pendiente la semántica general de montaje
+VFS (incluidos alias y la entrada sintética en el listado de /).
+
+Pruebas añadidas: CRC aleatorio y cola parcial, prueba nativa de
+listado, stat/fstat, dup con offset compartido, cwd, rechazo de
+escritura y mmap persistente tras cerrar el FD. test-install-v12 exige
+la marca V12_CANDIDATE_MODELS_IO_OK. El ABI Linux comparte los leases
+y el camino mmap, pero aún necesita un test de aceptación específico.
+Compilación y ejecución pendientes. Próximo bloque: mappings grandes
+acotados y perezosos con validación de integridad, sin abrir el VFS
+legacy; después aceptación de aplicaciones reales y WM.
+
+### Avance #239 — mmap perezoso de modelos
+
+Los descriptores de modelos autorizados reservan ahora una región
+privada RO/NX de tamaño acotado por el fichero, la ventana virtual y
+la cuota existente, sin el límite de snapshot de 16 MiB. No leen ni
+reservan frames de payload al crear el mapa. El fault dedicado toma
+la identidad inmutable del modelo, valida la región y el namespace,
+comprueba CRC a través de Sosomfs y publica la página de 4 KiB sólo
+si la lectura tuvo éxito. No utiliza los caminos huge/racimo legacy.
+La última página se rellena con ceros fuera de la longitud solicitada.
+Cerrar el descriptor no elimina el mapa; munmap parcial conserva los
+offsets. mprotect, crecimiento, MAP_FIXED y fork privado conservan
+los bloqueos de mappings protegidos. Linux utiliza MAP_PRIVATE RO.
+
+Límite importante: no se conecta este backing a reclaim todavía.
+El TLB shootdown global actual es asíncrono y la cola legacy puede
+reciclar un frame antes de la invalidación remota. Las páginas tocadas
+permanecen residentes hasta munmap/exec/exit; munmap de modelos en
+un espacio compartido devuelve EBUSY. Se pueden reservar mappings de
+varios GB, pero recorrer todo el fichero todavía puede agotar RAM.
+Hace falta invalidación SMP confirmada y coordinación reclaim/munmap
+antes de habilitar expulsión o prometer inferencia out-of-core.
+
+Prueba nativa ampliada: página final parcial con ceros, rechazo de
+mprotect W/X y mremap, selección del mayor shard del primer modelo,
+mmap de hasta 64 MiB (según fixture), faults primero al final y luego
+al principio, datos correctos tras cerrar FD y munmap interior.
+No garantiza que el fixture actual tenga un shard mayor de 16 MiB.
+Pendientes compilación, ejecución, prueba Linux y pruebas SMP.
+Siguiente bloque: reclamación segura y pruebas con fixture grande
+dedicado, después aceptación de aplicaciones y escritorio.
+
+### Avance #239 — límites de fault y preparación de reclaim
+
+La cuarentena de frames y los tickets de invalidación TLB ya están en
+la rama; las copias de usuario validan y acceden bajo el mismo candado
+de tablas. El fault de modelos comprueba ahora el intervalo exacto
+dentro de la región, alineación, offset sin desbordamiento, permisos
+RO/NX y ausencia de memoria compartida. Conserva el límite original
+de bytes solicitados al partir una región; el resto de la última
+página queda a cero. Antes de asignar el frame consulta el reclaim
+existente para recuperar memoria de otros mappings evictables.
+
+Regresiones añadidas: intervalos inválidos y desbordamiento, offset
+no nulo, unmap de la primera página antes del fault de la segunda,
+lectura correcta y cola a cero tras cierre de FD. La prueba nativa
+forma parte de test-install-v12. No se han ejecutado ni compilado.
+
+Los frames de modelos v12 siguen fuera de la cola de reclaim y se
+mantiene EBUSY en munmap de modelos compartidos por hilos. Antes de
+relajar estas restricciones se debe validar la cuarentena bajo SMP,
+los caminos de acceso directo a buffers de usuario y DMA, el
+agotamiento bajo presión y la recarga tras expulsión. No se certifica
+inferencia out-of-core ni se cambia el formato predeterminado.
+
+### Avance #239 — autorización de buffers y DMA antes de reclaim v12
+
+Los copyin/copyout de syscalls, notificaciones de wait/clone/exit y
+copias CPU de la GPU que usaban AddrSpace::read/write directamente
+comprueban ahora permisos de usuario bajo el mismo candado que la
+copia. Se mantienen las escrituras internas de inicialización de
+snapshots, que no son copyout al llamante. La notificación de join
+nativa sólo despierta el futex cuando ha podido escribir el resultado.
+La traducción de una ventana DMA ya fijada comprueba rango de usuario
+completo y permisos de las PTE bajo el candado de tablas; el fallo
+impide entregar las direcciones físicas al dispositivo.
+
+El fixture nativo de modelos comprueba EFAULT al usar la vista RO
+como destino de fstat antes y después del primer fault y de read tras
+materializarla; se comprueba que los bytes originales se conservan.
+No se han compilado ni ejecutado los tests. Estos cambios no
+certifican todavía los caminos de DMA ni la concurrencia de fallos
+con reclaim. Sigue desactivada la expulsión de páginas de modelos
+v12 y no se cambia el formato predeterminado.
+
+### Avance #239 — reclaim experimental de modelos y prueba de refill
+
+La cola identifica espacios por ID monotónico, no por el marco PML4
+reutilizable. El trabajo bajo presión tiene un presupuesto de 4096
+víctimas; los frames en cuarentena no cuentan como libres. La admisión
+DMA valida el intervalo y reserva su registro de forma fallible. Se
+elimina la inversión FRAME_ALLOC → RECLAIM en meminfo.
+
+La feature explícita `v12-test-model-reclaim` habilita el registro de
+páginas de modelos RO/NX verificadas por CRC. La expulsión conserva el
+backing y el offset; sólo separa la PTE si su identidad física coincide,
+no está fijada por DMA y retira el frame mediante el ticket TLB. La
+feature incluye una única expulsión determinista para el fixture: al
+tocar la primera página tras la última, separa esta última y exige
+un fault posterior con recarga verificada. El arnés comprueba las
+marcas ordenadas V12_MODEL_TEST_EVICTED y V12_MODEL_TEST_REFILLED,
+además de los bytes comprobados por el guest.
+
+```sh
+SOSO_V12_TEST_MODEL_RECLAIM=1 cargo xtask test-install-v12
+```
+
+Ejecutar sobre la copia desechable y repetir con 2 y 4 CPUs. Prueba
+incorporada, no compilada ni ejecutada. Sin la variable y la feature
+se conserva el comportamiento residente anterior. Falta validar
+presión real, concurrencia SMP/DMA, prefault de buffers grandes
+(que puede devolver EFAULT bajo presión) y el ABI Linux. La expulsión
+forzada es exclusivamente de prueba; no habilitar en producción.
+
+### Avance #239 — exclusión de pins y copyin bajo reclaim experimental
+
+Los intervalos de pin usan una única comprobación semiabierta, con
+regresiones de extremos coincidentes, intervalos vacíos y solapamientos.
+Antes de la expulsión determinista, la prueba del kernel fija la
+página, comprueba que tanto la expulsión como la mutación explícita
+se rechazan y que la identidad física no cambia; libera el pin y
+exige que vuelva a permitirse la mutación. El arnés requiere las
+marcas PIN_EXCLUSION_OK, EVICTED y REFILLED en ese orden. No utiliza
+hardware DMA real.
+
+En la feature experimental, user_slice fija el intervalo de entrada
+antes de materializarlo y conserva el pin hasta terminar la copia.
+Se valida el límite de syscall antes de reservar y la reserva del
+buffer de kernel es fallible. La inyección determinista sólo se
+dispara en faults de ring 3, no en prefaults de syscall. La prueba
+guest copia bytes que cruzan dos páginas de modelo no materializadas
+a un fichero v12, verifica su contenido y elimina el fichero. Las
+lecturas de comprobación de la página expulsada son volátiles.
+
+El arnés experimental añade tres rondas de dos procesos independientes
+que mapean y leen modelos y comprueban copyin y limpieza al salir.
+Ejecutar en copias desechables con `SOSO_QEMU_SMP=2` y luego con
+`SOSO_QEMU_SMP=4`, junto a `SOSO_V12_TEST_MODEL_RECLAIM=1`.
+No se ha compilado ni ejecutado el arnés. Falta prueba de presión
+física de memoria, DMA real, concurrencia de hilos en un mismo espacio,
+validación Linux y auditoría de las demás rutas de prefault/transferencia.
+No se habilita reclaim v12 por defecto.
+
+### Avance #239 — presión física de memoria y devolución del frame
+
+La feature separada `v12-test-model-pressure` (incluye la de reclaim)
+reserva temporalmente frames del asignador físico hasta quedar por
+debajo de su marca de agua, con un máximo de 2 GiB de reserva y
+capacidad de devolución preparada previamente. No publica los frames
+reservados en PTE ni en dispositivos. Invoca el reclaim ordinario,
+exige la expulsión de una página de modelo y que la página fijada
+conserve exactamente su identidad física. Devuelve todos los frames
+reservados aun cuando falle una comprobación.
+
+La prueba guest vuelve a leer los bytes originales de la víctima.
+El arnés exige tanto el fault con recarga verificada como una
+observación de la devolución de su frame al asignador tras completar
+el ticket de invalidación TLB en todas las CPU objetivo. La observación
+se emite fuera de los candados de la cola y del asignador.
+
+```sh
+SOSO_V12_TEST_MODEL_PRESSURE=1 SOSO_QEMU_SMP=2 cargo xtask test-install-v12
+SOSO_V12_TEST_MODEL_PRESSURE=1 SOSO_QEMU_SMP=4 cargo xtask test-install-v12
+```
+
+Usar el guest desechable y el tamaño de memoria habitual de 2 GiB;
+una memoria mayor puede superar el presupuesto explícito del fixture.
+Prueba incorporada, no compilada ni ejecutada. La reserva física
+controlada no equivale todavía a ejecutar una inferencia con un modelo
+mayor que la RAM. Pendientes validación SMP real, presión sostenida,
+hilos del mismo espacio, DMA real, ABI Linux y aplicaciones nativas.
+La feature permanece desactivada por defecto.
+
+### Avance #239 — reclaim en espacios compartidos por hilos
+
+El rechazo de mprotect sobre snapshots v12 se hace antes de borrar
+registros de reclaim; anteriormente una petición denegada podía dejar
+una página de modelo residente sin registro. La instalación de PTE de
+modelo comprueba dirección de usuario, alineación y límite y realiza
+la invalidación local al instalar una nueva hoja.
+
+La prueba guest crea un mapping RO de dos páginas, cierra el descriptor
+y arranca cuatro hilos del mismo espacio. El padre materializa la primera
+página, verifica que munmap compartido sigue rechazándose con EBUSY
+y que mprotect no puede convertir el modelo en escribible. Los hilos
+comprueban repetidamente 32 bytes que cruzan el límite de página.
+La feature experimental provoca una única expulsión de la primera
+página al materializar la segunda desde un hilo y exige una nueva
+recarga verificada. El arnés requiere las marcas SHARED_EVICTED,
+SHARED_REFILLED y la finalización correcta de los cuatro workers.
+El padre espera a todos antes de desmapear, con reintento acotado
+si todavía queda una referencia temporal de salida de hilo.
+
+Pruebas incorporadas, no compiladas ni ejecutadas. Queda por validar
+la ejecución con varias CPU reales/virtuales, la presión sostenida
+con working sets superiores a la RAM, DMA real y ABI Linux.
+No se habilita el reclaim experimental en producción y se conserva
+la restricción de munmap explícito de modelos compartidos.
+
+### Avance #239 — streaming por encima de RAM y mmap Linux
+
+El arnés opcional `SOSO_V12_TEST_MODEL_STREAM_MIB` exige una huella
+virtual al menos 64 MiB mayor que la RAM configurada de QEMU (máximo
+4 GiB). Requiere un árbol .som materializado con un shard de al menos
+16 MiB. El guest mantiene aliases privados del mismo shard abiertos
+simultáneamente, cierra el descriptor, recorre todas las páginas dos
+veces y compara muestras de cada página con la lectura por descriptor.
+No desmapea entre pasadas. El kernel experimental contabiliza sólo
+expulsiones efectivas de modelos por el camino de presión ordinario,
+no por la inyección determinista. El arnés exige al menos 4096
+expulsiones y ambas pasadas correctas. Ejemplo:
+
+```sh
+SOSO_MODELS_DIR=/ruta/al/modelo-som SOSO_QEMU_MEM=2G SOSO_QEMU_SMP=4 \
+  SOSO_V12_TEST_MODEL_STREAM_MIB=2304 cargo xtask test-install-v12
+```
+
+El directorio debe contener un modelo válido; si no se fija el tamaño
+de su partición, se calcula a partir de ese árbol. Es una prueba de
+working set superior a RAM, no una inferencia ni una garantía de que
+un modelo físicamente mayor que RAM funcione. Puede ser costosa por
+el camino de verificación CRC de los faults. No ejecutada ni compilada.
+
+El ABI Linux utiliza el lease capturado para crear mappings privados
+RO/NX de modelos, permite hints no fijos sin reemplazar regiones,
+alinea la extensión de fichero a páginas y rellena con ceros sólo
+la cola final tras EOF. Se rechazan páginas completas fuera del fichero
+porque no se implementa SIGBUS para este backing. Se mantienen los
+rechazos de MAP_FIXED, MAP_SHARED, escritura y ejecución y la política
+anterior para snapshots residentes. Tests unitarios de extensión
+incluidos; pendiente una prueba ELF Linux en el guest y validación
+integral. No se habilita reclaim en producción.
+
+### Avance #239 — aceptación Linux ELF de modelos instalados
+
+Se incorpora `scripts/linux-tests/v12-linux-models.c`, un ELF x86-64
+estático sin libc marcado explícitamente con el ABI Linux. El guest
+nativo descubre un shard del catálogo de modelos y pasa su ruta al
+ejecutable como argv[1]; exige el código de salida 0, no sólo una
+marca escrita por el hijo. La regresión usa syscalls Linux reales:
+openat, pread64, mmap, fstat, read, lseek, munmap y close.
+
+Comprueba offsets no nulos, hints no fijos sin reemplazo, longitud
+redondeada a página, último bloque del fichero, rechazo de páginas
+completas más allá de EOF, cierre de descriptor antes del acceso,
+split antes del fault de la región superviviente, rechazo de
+MAP_SHARED, MAP_FIXED (también anónimo), MAP_FIXED_NOREPLACE,
+mprotect W/X, mremap y copyout sobre páginas RO tanto lazy como
+residentes. Un read denegado no puede avanzar el offset. Los
+shards empaquetados normalmente tienen tamaño alineado: la cola EOF
+no alineada queda cubierta también por las pruebas unitarias de
+extensión, pero falta un fixture de disco con EOF no alineado real.
+
+El arnés test-install-v12 compila el ELF, lo instala y concede
+ejecución exclusivamente en la copia desechable del root candidato
+mediante un adaptador de bloques limitado a p2. Comprueba los límites
+de la partición e integridad tras instalarlo, y exige la marca
+V12_CANDIDATE_LINUX_MODELS_OK en la sesión SSH. No cambia la imagen
+origen, el rootfs distribuido, las otras particiones ni las políticas
+de ejecución del kernel. Se mantiene la comparación posterior de
+todos los bytes ajenos a p2.
+
+Prueba incorporada, no compilada ni ejecutada. Sigue pendiente
+validación integral con y sin reclaim experimental, Linux dinámico
+(PT_INTERP no admitido en este root), DMA real, aplicaciones nativas,
+escritorio y recuperación/OTA. No se activa reclaim por defecto.
+
+### Avance #239 — aplicaciones nativas y servicio TLS
+
+La aceptación de root instalado incluye la ejecución real de mkdir,
+cp, mv, cat, echo, ls, rm, sosh y soso-std-test. El fixture crea un
+fichero binario de 12 KiB + 17 bytes, lo copia y renombra, comprueba
+un pipeline con redirección de entrada/salida y append, verifica
+cada byte del resultado y del original, comprueba el listado y
+elimina el árbol. Se exigen códigos de salida y contenido correcto,
+no sólo que sea posible lanzar los ejecutables.
+
+La shell libera inmediatamente los descriptores de redirección
+propios tras spawn exitoso: en v12 la delegación crea un lease para
+el hijo y conserva el original en el padre, a diferencia de la
+transferencia legacy. El cierre antes del siguiente open evita
+retener leases en la shell o cerrar un slot legacy reutilizado.
+Coreutils reserva buffers de lectura de forma fallible y conserva
+el errno de escritura y cierre, incluido ENOSPC. El test de soso-std
+ya no ignora errores de escritura/cierre y limpia su fichero.
+
+La regresión TLS conecta por loopback al servicio iniciado por init,
+envía una petición de puerto inválido y exige la respuesta exacta
+del proceso de túnel. No utiliza DNS ni servidores externos; prueba
+listener, spawn, transferencia del socket y protocolo inicial, no
+un handshake TLS real. Ambas regresiones son obligatorias en
+test-install-v12, con o sin reclaim experimental.
+
+Implementación sin compilación ni ejecución. Quedan por validar la
+suite, la autenticación TLS real, las aplicaciones de escritorio,
+inferencia/GPU, Linux dinámico y OTA/rescate. No se amplían las
+capacidades globales de los procesos candidatos ni se habilita
+el root v12 por defecto.
+
+### Avance #239 — vida de los extremos de pipeline
+
+Los pipes se transfieren al hijo por movimiento (no por delegación de
+lease v12). Sosh deja de registrar los extremos transferidos y los
+extremos descartados al sustituir stdin/stdout con una redirección.
+Así el camino de error sólo cierra extremos todavía propios, nunca una
+ranura antigua que haya podido reutilizar un open posterior. Si stdout
+se duplica hacia stderr, se cierra el escritor del tubo no utilizado
+antes de arrancar al consumidor, para que éste pueda observar EOF.
+
+La regresión de aplicaciones nativas del root instalado comprueba un
+pipeline cuyo stdin se sustituye por un fichero, y otro que desvía
+stdout a stderr redirigido: exige el contenido binario esperado, la
+salida desviada exacta y un fichero de salida del consumidor vacío.
+Conserva las comprobaciones anteriores de copia, append y limpieza.
+Compilación y ejecución pendientes. No se modifica la semántica de
+transferencia del kernel ni se cambia el formato predeterminado.
+
+### Avance #239 — entrada SSH nativa y autorización de arranque
+
+La auditoría del arranque encontró que el cargador v12 sólo admitía
+init cuando el padre era PID 0; también rechazaba una sesión SSH
+legítima cuando el polling se ejecutaba en contexto de otra tarea.
+La admisión candidata permite ahora exclusivamente /bin/sosh en la
+consola SSH, con los cuatro centinelas de stdio, sin configuración de
+namespace, cuotas, montajes o red, ni descriptores de la tarea actual.
+Conserva las credenciales ordinarias sin capacidades globales. Una
+ruta de ejecutable no representable por el router v12 ya no puede
+caer al cargador legacy cuando la raíz es v12.
+
+La sesión candidata exige el evento de autenticación y pareja de
+arranque coherente antes de aceptar shell, exec o subsistema SFTP.
+El motd opcional se obtiene una vez en contexto de arranque, con tope
+de 4096 bytes; no se consulta el VFS legacy ni se vuelve a leer desde
+el polling. Los cambios no conceden privilegios de dispositivos ni
+modifican el comportamiento de autenticación de la raíz legacy.
+
+El arnés test-install-v12 exige además una conexión SSH exec sin PTY
+con stdout exacto y exit-status 3, y otra que verifica la denegación
+de capacidades en sus descendientes con código de salida cero. Se
+conserva la prueba interactiva posterior. No se ha compilado ni
+ejecutado la suite. La admisión de escritorio y GPU necesita una
+política explícita de capacidades de servicio; no se debe resolver
+otorgando privilegios globales a init, sosh o sesiones SSH.
+
+### Avance #239 — prueba de admisión gráfica con autoridad mínima
+
+Se añade la feature opt-in v12-test-desktop (sólo imágenes de prueba
+instaladas). El host fija el SHA-256 del binario soso-wm construido
+fuera del guest. Después de admitir una pareja de arranque coherente
+y publicar init como primer proceso, PID 0 puede iniciar una sola
+sonda local /bin/soso-wm --fotograma, con stdio por centinelas y sin
+opciones de namespace ni red. Se verifica el snapshot ELF exacto
+antes de conceder exclusivamente DisplayInput, no heredable. No se
+admiten intérpretes ELF ni dependencias DSO sin verificar. Una ruta,
+UID 0 o un nombre de proceso por sí solos nunca otorgan esa autoridad.
+Los hijos no heredan la capacidad; el exec Linux en v12 atenúa la
+autoridad no heredable y devuelve el framebuffer si pierde DisplayInput.
+
+Prueba en imagen desechable (requiere el binario SAL previamente
+construido en rootfs/bin/soso-wm):
+
+```sh
+SOSO_V12_TEST_DESKTOP=1 SOSO_QEMU_SMP=2 cargo xtask test-install-v12
+SOSO_V12_TEST_DESKTOP=1 SOSO_QEMU_SMP=4 cargo xtask test-install-v12
+```
+
+El arnés exige la marca de inicio, el resultado real de un fotograma
+WM y el exit-status 0 observado por el kernel, fuera del bloqueo de
+procesos. La regresión de credenciales SSH exige además EPERM para
+operaciones de pantalla, entrada, audio y GPU, incluso con UID 0.
+Se añaden aserciones estáticas de aislamiento de la capacidad.
+
+No se han compilado ni ejecutado las pruebas. Si el WM empaquetado
+requiere DSOs, la prueba falla cerrada hasta autenticar esas dependencias.
+La sonda no habilita el escritorio interactivo, la GPU ni la inferencia,
+no concede capacidad al init ni a SSH y no forma parte de producción.
+Faltan pruebas negativas de manipulación del binario, validación de
+liberación/propiedad del framebuffer y una política de servicios de
+producción ligada al manifiesto de release y a sus dependencias.
+
+### Avance #239 — rechazo de WM manipulado y evidencia del framebuffer
+
+La aceptación gráfica positiva exige una presentación de framebuffer
+completo observada por el kernel desde el PID autorizado mientras es
+su dueño, el código de salida cero y la devolución del framebuffer
+a modo texto (sin dueño). No basta una marca impresa por el WM.
+
+Después de esa pasada y de verificar la integridad y los límites de
+p2, el arnés modifica la copia desechable del binario soso-wm con un
+byte adicional mediante una transacción CoW autorizada. Mantiene la
+cabecera ELF y permisos originales y verifica los CRC y el árbol.
+Arranca con exactamente el mismo kernel y digest esperado, usando
+una NVRAM separada. Exige rechazo explícito por SHA-256, EACCES,
+ausencia de inicio/presentación WM y funcionamiento de init y de una
+sesión SSH exec sin privilegios. Vuelve a comparar todos los bytes
+fuera de p2 con la copia migrada antes de la prueba de resize pendiente.
+No se modifica el artefacto original del WM ni el disco de producción.
+
+Pruebas incorporadas, no compiladas ni ejecutadas. El caso positivo
+requiere que el WM autocontenido use la syscall de fotograma completo;
+no acredita renderizado de ventanas, dependencias dinámicas autenticadas,
+interacción gráfica ni GPU. La feature continúa siendo opt-in.
+
+### Avance #239 — dependencias ELF nativas autenticadas
+
+La restricción anterior a un WM autocontenido se amplía al enlazador
+nativo eager: xtask enumera DT_NEEDED con readelf en el host de build,
+recorre transitivamente rootfs/lib y fija los SHA-256 por basename en
+el kernel candidato. Se admiten hasta siete DSOs más el ejecutable,
+16 MiB por artefacto, nombres simples y objetos ELF64 x86-64 ET_DYN.
+Los artefactos deben proceder del rootfs de construcción de confianza;
+no se ejecuta el ELF en el host ni se consulta su cargador dinámico.
+
+Cada petición del enlazador, incluidas las transitivas, obtiene el
+snapshot autorizado de /lib en v12 y verifica el digest y formato
+antes de mapearlo. Un nombre no fijado, dependencia ausente o digest
+incorrecto aborta el spawn con EACCES antes de otorgar DisplayInput.
+No se aceptan PT_INTERP ni objetos Linux en esta ruta, ni se abre
+el VFS legacy. El manifiesto de prueba reside en el kernel y no
+se carga desde la raíz escribible; no es aún un manifiesto OTA firmado.
+
+El arnés exige una marca del kernel por cada DSO esperado durante
+la prueba positiva. Si hay dependencias, añade un arranque con un
+DSO alterado por CoW y CRC válidos, sin tocar el ELF principal.
+Comprueba rechazo de la dependencia, ausencia de inicio y presentación,
+SSH ordinario operativo, restauración del digest original e integridad
+fuera de p2. Después conserva el caso de manipulación del WM principal.
+Si el WM es estático, la prueba negativa de DSO se omite explícitamente.
+Se añaden tests host del parser de nombres DT_NEEDED.
+
+No se ha compilado ni ejecutado. Se requiere readelf en el host y
+un WM nativo previamente construido. Falta certificar un fixture
+realmente dinámico, escritorio interactivo, admisión de GPU y política
+de producción ligada a releases. La feature sigue siendo experimental.
+
+### Avance #239 — terminales y cliente nativo bajo el WM fijado
+
+Se corrige la evidencia de presentación: el WM nativo usa
+FB_PRESENT_RECT incluso para la primera pantalla completa. El kernel
+registra el éxito de un rectángulo que cubre todo el framebuffer
+lógico, no el de una actualización parcial ni un resultado fallido.
+Se conserva la observación de FB_PRESENT completo.
+
+La variante v12-test-desktop-apps (opt-in) admite un único WM fijado
+con el argumento exacto --prueba-v12. Tras el fotograma inicial,
+reutiliza la prueba de dos terminales PTY, composición de un cliente
+nativo demo-cliente y transición de visibilidad de sus ventanas.
+Comprueba las aperturas de terminal por separado y cierra sus PTY
+matrices y mata sus hijos al finalizar, también en caso de timeout.
+La sonda vuelve a consola y no necesita compositor GPU.
+
+El kernel verifica antes de publicar descriptores que los hijos
+directos del WM de prueba no tengan capacidades globales ni namespace
+nuevo. Registra el número de shells PTY y clientes publicados; el
+arnés exige exactamente dos shells y un cliente, éxito de la prueba,
+fotograma, código de salida cero y devolución de framebuffer.
+La modalidad corta --fotograma continúa disponible. Se conservan
+los casos negativos de manipulación del WM y de sus DSOs.
+
+```sh
+cargo xtask sal-build
+SOSO_V12_TEST_DESKTOP_APPS=1 SOSO_QEMU_SMP=4 cargo xtask test-install-v12
+```
+
+Implementación y pruebas aún sin compilar ni ejecutar. No es un
+escritorio interactivo permanente: no certifica entrada física,
+compositor GPU, navegador ni inicio de sesión de producción. La
+siguiente aceptación debe comprobar más aplicaciones, salida por
+fallo y ausencia de recursos huérfanos después de la prueba.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de

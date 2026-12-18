@@ -387,14 +387,17 @@ static struct gsp_vmm_pt *pt_get(struct gsp_vmm *v, unsigned lvl, uint64_t va,
 /* Paridad con tu102_vmm_flush: tras cada mapeo hay que barrer la TLB y las
  * cachés de PDE, o la GPU puede seguir viendo entradas inválidas (GR_FAULT_DURING
  * _CTXSW con mmuFaultType=PDE en una VA ya mapeada, ciclo 2026-07-29). */
-static void gsp_vmm_invalidate(struct gsp_vmm *v)
+static int gsp_vmm_invalidate(struct gsp_vmm *v)
 {
     uint64_t root_phys;
     uint32_t type = VMM_INVAL_ALL_VA;
     unsigned waited = 0;
 
-    if (!v || !v->bound || !v->pt_nr) {
-        return;
+    if (!v || !v->pt_nr) {
+        return -1;
+    }
+    if (!v->bound) {
+        return 0;
     }
     root_phys = v->pt[0].mem.phys;
     gsp_mmio_wr32(VMM_INVAL_PDB, (uint32_t)(root_phys >> 8));
@@ -406,14 +409,14 @@ static void gsp_vmm_invalidate(struct gsp_vmm *v)
 
         if (gsp_mmio_pri_error(busy)) {
             lx_printk("nouveau-lx: MMU invalidate PRI error 0x%08x\n", busy);
-            return;
+            return -1;
         }
         if (!(busy & VMM_INVAL_TRIGGER)) {
-            return;
+            return 0;
         }
         if (waited >= VMM_INVAL_POLL_MS) {
             lx_printk("nouveau-lx: MMU invalidate timeout (0x%08x)\n", busy);
-            return;
+            return -1;
         }
         lx_mdelay(1);
         waited++;
@@ -543,8 +546,7 @@ int gsp_vmm_map_flags(struct gsp_vmm *v, uint64_t va, uint64_t phys, uint64_t si
         }
     }
 
-    gsp_vmm_invalidate(v);
-    return 0;
+    return gsp_vmm_invalidate(v);
 }
 
 /* AVERÍA DE RENDIMIENTO (2026-08-17): la subida por DMA mapeaba el origen con una
@@ -584,8 +586,7 @@ int gsp_vmm_map_big(struct gsp_vmm *v, uint64_t va, uint64_t phys, uint64_t size
         }
     }
 
-    gsp_vmm_invalidate(v);
-    return 0;
+    return gsp_vmm_invalidate(v);
 }
 
 int gsp_vmm_map_pages(struct gsp_vmm *v, uint64_t va, const uint64_t *phys,
@@ -621,8 +622,7 @@ int gsp_vmm_map_pages(struct gsp_vmm *v, uint64_t va, const uint64_t *phys,
         }
     }
 
-    gsp_vmm_invalidate(v);
-    return 0;
+    return gsp_vmm_invalidate(v);
 }
 
 static int unmap_one(struct gsp_vmm *v, uint64_t at)
@@ -702,8 +702,7 @@ int gsp_vmm_unmap(struct gsp_vmm *v, uint64_t va, uint64_t size)
             return -1;
         }
     }
-    gsp_vmm_invalidate(v);
-    return 0;
+    return gsp_vmm_invalidate(v);
 }
 
 int gsp_vmm_unmap_big(struct gsp_vmm *v, uint64_t va, uint64_t size)
@@ -721,8 +720,7 @@ int gsp_vmm_unmap_big(struct gsp_vmm *v, uint64_t va, uint64_t size)
             return -1;
         }
     }
-    gsp_vmm_invalidate(v);
-    return 0;
+    return gsp_vmm_invalidate(v);
 }
 
 static uint64_t vmm_pte_phys(const struct gsp_vmm *v, uint64_t entry)

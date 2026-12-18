@@ -285,7 +285,7 @@ pub enum Fd {
 /// referencia a la tabla de dos hilos del mismo proceso.
 pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
 
-pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>);
+pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>, core::cell::UnsafeCell<[bool; MAX_FDS]>);
 
 // SAFETY: sólo se accede con `PROCS` cogido (ver `TablaFds`).
 unsafe impl Send for TablaFdsDentro {}
@@ -293,7 +293,16 @@ unsafe impl Sync for TablaFdsDentro {}
 
 impl TablaFds {
     pub fn nueva(fds: Vec<Option<Fd>>) -> TablaFds {
-        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds))))
+        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds), core::cell::UnsafeCell::new([false; MAX_FDS]))))
+    }
+
+    // Per-slot flags for non-v12 descriptors, under the same PROCS lock.
+    pub(super) fn legacy_cloexec(&self, index: usize) -> bool {
+        unsafe { (&*self.0.1.get()).get(index).copied().unwrap_or(false) }
+    }
+
+    pub(super) fn set_legacy_cloexec(&mut self, index: usize, value: bool) {
+        if let Some(flag) = unsafe { (&mut *self.0.1.get()).get_mut(index) } { *flag = value; }
     }
 
     /// La misma tabla para un hilo nuevo del proceso.
@@ -824,8 +833,29 @@ pub fn olvidar_salida(pid: u64) {
     });
 }
 
+// Observe the probe's exit in the kernel; log outside PROCS.
+static V12_WM_PID: AtomicU64 = AtomicU64::new(0);
+static V12_WM_EXIT: AtomicU64 = AtomicU64::new(0);
+static V12_WM_PTY_CHILDREN: AtomicU64 = AtomicU64::new(0);
+static V12_WM_CLIENT_CHILDREN: AtomicU64 = AtomicU64::new(0);
+static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+// Called only after a successful framebuffer presentation syscall.
+pub(super) fn note_v12_desktop_present() {
+    if cfg!(feature="v12-test-desktop") && current_pid() != 0
+        && current_pid() == V12_WM_PID.load(Ordering::Acquire)
+        && crate::drivers::fb::framebuffer_owner() == current_pid() {
+        V12_WM_PRESENTED.store(true,Ordering::Release);
+    }
+}
+
 fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> bool {
     let (parent, hpid, hpgid) = (procs[idx].parent, procs[idx].pid, procs[idx].pgid);
+    if cfg!(feature="v12-test-desktop") && tipo == soso_abi::WAIT_EXIT
+        && hpid == V12_WM_PID.load(Ordering::Acquire) {
+        V12_WM_EXIT.store(u64::from(code)+1,Ordering::Release);
+    }
     if tipo == soso_abi::WAIT_EXIT
         && let Some(v) = SALIDAS_VIGILADAS.lock().get_mut(&hpid)
     {
@@ -847,7 +877,7 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     let vistos = vista_de_pid(procs, procs[pi].contenedor, hpid);
     procs[pi].state = State::Runnable;
     procs[pi].ctx.rax = if let Some(status)=linux_status {
-        if status!=0 && !procs[pi].space.as_ref().is_some_and(|sp|sp.range_ok(status,4,true) && sp.write(status,&((code as u32)<<8).to_le_bytes()).is_some()){
+        if status!=0 && !procs[pi].space.as_ref().is_some_and(|sp|sp.write_user(status,&((code as u32)<<8).to_le_bytes()).is_some()){
             procs[pi].ctx.rax=(-soso_abi::EFAULT) as u64;
             return false;
         }
@@ -1628,10 +1658,10 @@ fn racimo(space: &AddrSpace, region: &mmap::MmapRegion, addr: u64) -> bool {
 /// mata al proceso justo después). Sin esto en placa sólo queda la VA.
 fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
     let pid = current_pid();
-    let (free, evict) = crate::mm::FRAME_ALLOC
-        .get()
-        .map(|a| (a.lock().free_frames(), crate::mm::reclaim::reclaimable_frames()))
-        .unwrap_or((0, 0));
+    // Never acquire RECLAIM while holding FRAME_ALLOC: eviction takes
+    // RECLAIM -> page tables -> allocator/retirement state.
+    let free = crate::mm::FRAME_ALLOC.get().map(|a| a.lock().free_frames()).unwrap_or(0);
+    let evict = crate::mm::reclaim::reclaimable_frames();
     crate::println!(
         "mmap-fault: pid={pid} va={addr:#x} wr={} {reason} (frames={free} evict={evict})",
         is_write as u8
@@ -1703,6 +1733,139 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         // N-002: una región sin acceso **no se mapea nunca**. Es lo que
         // convierte una página en guarda: tocarla mata al proceso en vez de
         // dejarle escribir en lo que haya debajo.
+        #[cfg(feature="v12-installed-root")]
+        if region.v12_snapshot && region.inode>=crate::fs::MODEL_INODE_BASE {
+            // The mapping was admitted into this address space by the
+            // authorized model lease. It survives close, not exec or fork.
+            // Never hand the synthetic inode to the legacy fault paths.
+            if p.contenedor!=0 || p.v12_scope.is_some() || region.writable
+                || region.exec || region.sin_acceso || is_write
+                || error_bits & (1<<3 | 1<<4) != 0 {return false;}
+            let va=addr & !0xfff;
+            if space.is_mapped(va) {
+                // A protection fault is never satisfied by an existing PTE.
+                return error_bits&1==0;
+            }
+            if available==0 || error_bits&1!=0 {return false;}
+            let Some((off, n)) = mmap::model_page_range(&region, va) else {
+                return false;
+            };
+            // Recover frames from the reclaimable cache before allocating
+            // payload. Under the explicit test feature this may include
+            // previously faulted immutable model pages.
+            if !crate::mm::reclaim::ensure_free_frames(1) {
+                return false;
+            }
+            let Some(frame)=crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame()
+                else{return false;};
+            let dst=unsafe{&mut *crate::mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr::<[u8;4096]>()};
+            dst.fill(0);
+            if v12_io::read_model_mapping(region.inode,off,&mut dst[..n]).is_err()
+                || space.map_new_model_page(va,frame).is_none(){
+                unsafe{crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);}
+                return false;
+            }
+            // Register only after the CRC-checked data has been installed
+            // as an immutable user leaf. The reclaim queue verifies the
+            // physical identity, excludes pinned DMA windows and retires
+            // detached frames through the TLB acknowledgement protocol.
+            // A failed registration leaves this page resident.
+            #[cfg(feature = "v12-test-model-reclaim")]
+            {
+                crate::mm::reclaim::register_model(&space, va);
+                // The disposable fixture touches the last page before the
+                // first. Force one real detach so the next last-page read
+                // exercises a refill, even when QEMU has ample RAM.
+                use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+                static FORCED: AtomicBool = AtomicBool::new(false);
+                static EXPECT_SPACE: AtomicU64 = AtomicU64::new(0);
+                static EXPECT_VA: AtomicU64 = AtomicU64::new(0);
+                #[cfg(feature = "v12-test-model-pressure")]
+                static PRESSURE_VICTIM: AtomicU64 = AtomicU64::new(0);
+                #[cfg(feature = "v12-test-model-pressure")]
+                static PRESSURE_SPACE: AtomicU64 = AtomicU64::new(0);
+                #[cfg(feature = "v12-test-model-pressure")]
+                if PRESSURE_SPACE.load(Ordering::Relaxed) == space.id()
+                    && PRESSURE_VICTIM.load(Ordering::Relaxed) == va
+                {
+                    PRESSURE_SPACE.store(0, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_PRESSURE_REFILLED");
+                }
+                // PROCS serializes these fixture transitions. Require a
+                // new CRC-checked fault, not merely a read of a stale TLB.
+                if EXPECT_SPACE.load(Ordering::Relaxed) == space.id()
+                    && EXPECT_VA.load(Ordering::Relaxed) == va
+                {
+                    EXPECT_SPACE.store(0, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_REFILLED");
+                    #[cfg(feature = "v12-test-model-pressure")]
+                    {
+                        // The guest may have split the mapping since the
+                        // forced eviction. Keep the original first VA.
+                        let victim = PRESSURE_VICTIM.load(Ordering::Relaxed);
+                        if !crate::mm::reclaim::test_model_physical_pressure(&space, victim, va) {
+                            return false;
+                        }
+                        PRESSURE_SPACE.store(space.id(), Ordering::Relaxed);
+                    }
+                }
+                // A synthetic syscall prefault can already hold a pin on
+                // the entire input window. Only inject the fixture on a
+                // hardware fault from ring 3, not during copyin.
+                if error_bits & (1 << 2) != 0
+                    && va == region.virt_start && region.len >= 3 * 4096
+                    && !FORCED.load(Ordering::Relaxed)
+                {
+                    if let Some(last) = region.virt_start.checked_add(region.len - 4096) {
+                        if space.is_mapped(last) {
+                            if !crate::mm::reclaim::test_model_pin_exclusion(&space, last) {
+                                return false;
+                            }
+                            crate::println!("V12_MODEL_TEST_PIN_EXCLUSION_OK");
+                        }
+                        if crate::mm::reclaim::evict_model_test_page(&space, last) {
+                            #[cfg(feature = "v12-test-model-pressure")]
+                            PRESSURE_VICTIM.store(va, Ordering::Relaxed);
+                            EXPECT_VA.store(last, Ordering::Relaxed);
+                            EXPECT_SPACE.store(space.id(), Ordering::Relaxed);
+                            FORCED.store(true, Ordering::Relaxed);
+                            crate::println!("V12_MODEL_TEST_EVICTED");
+                        }
+                    }
+                }
+                // A separate one-shot shared-address-space fixture. Only
+                // actual native worker faults trigger this, not prefaults
+                // or an Arc count inflated by a temporary kernel reference.
+                static SHARED_FORCED: AtomicBool = AtomicBool::new(false);
+                static SHARED_SPACE: AtomicU64 = AtomicU64::new(0);
+                static SHARED_VA: AtomicU64 = AtomicU64::new(0);
+                if SHARED_SPACE.load(Ordering::Relaxed) == space.id()
+                    && SHARED_VA.load(Ordering::Relaxed) == va
+                {
+                    SHARED_SPACE.store(0, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_SHARED_REFILLED");
+                }
+                if p.is_thread && error_bits & (1 << 2) != 0
+                    && region.len == 8192
+                    && region.virt_start.checked_add(4096) == Some(va)
+                    && !SHARED_FORCED.load(Ordering::Relaxed)
+                    && crate::mm::reclaim::evict_model_test_page(&space, region.virt_start)
+                {
+                    SHARED_SPACE.store(space.id(), Ordering::Relaxed);
+                    SHARED_VA.store(region.virt_start, Ordering::Relaxed);
+                    SHARED_FORCED.store(true, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_SHARED_EVICTED");
+                }
+                // Retirement may finish asynchronously on SMP. Report it
+                // from this or a later model fault, never under allocator
+                // or retirement-queue locks.
+                #[cfg(feature = "v12-test-model-pressure")]
+                if crate::mm::reclaim::take_pressure_return_observation() {
+                    crate::println!("V12_MODEL_TEST_PRESSURE_FRAME_RETURNED");
+                }
+            }
+            return true;
+        }
         if region.v12_snapshot {
             // These pages were populated eagerly and are never reclaimable
             // file pages. A fault is not permission to reload or remap them.
@@ -1826,15 +1989,10 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         let page_va = addr & !0xfff;
         let page_off = page_va - region.virt_start;
         let file_off = (region.file_offset + page_off) as usize;
-        let frame = {
-            let mut fa = crate::mm::FRAME_ALLOC.get().unwrap().lock();
-            match fa.allocate_frame() {
-                Some(f) => f,
-                None => {
-                    mmap_fault_fail(addr, is_write, "allocate_frame vacío");
-                    return false;
-                }
-            }
+        let allocated = crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame();
+        let Some(frame) = allocated else {
+            mmap_fault_fail(addr, is_write, "allocate_frame vacío");
+            return false;
         };
         // rellenar el frame directamente (sin buffer de 4 KiB en la pila);
         // la lectura se recorta al tamaño del fichero (última página
@@ -2041,7 +2199,37 @@ pub fn spawn_console_io_cwd(
     // The test bootstrap is deliberately unprivileged (UID zero alone
     // grants no bypass). Normal production boot credentials are unchanged.
     let root_bootstrap = v12_io::root_test() && parent == 0 && current_pid() == 0 && path == "/bin/init";
-    let credentials_padre = if root_bootstrap {
+    // SSH's authenticated channel handler is kernel-owned, but polling can
+    // run in an unrelated task's context. Admit only the fixed shell on an
+    // SSH console with kernel sentinels, never descriptors from that task.
+    // User spawn always supplies its own nonzero parent PID.
+    let candidate_kernel_stdio = v12_io::root_candidate() && parent == 0
+        && stdio == [abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY,
+            abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG]
+        && raiz_pedida.is_none() && entrar.is_none() && cwd_pedido.is_none()
+        && capas_pedidas.is_empty() && montajes_pedidos.is_empty()
+        && env.is_empty() && servicio.is_empty() && redes.is_empty()
+        && mem_tope_paginas == 0 && cpu_pct == 0 && disco_tope_bytes == 0
+        && !red_propia_pedida && ip_pedida == [0; 4]
+        && nombre_pedido.is_empty() && publicados_pedidos.is_empty()
+        && publicados_udp_pedidos.is_empty();
+    let candidate_ssh = candidate_kernel_stdio
+        && matches!(console, Console::Ssh(_)) && path == "/bin/sosh";
+    // Disposable boot test only. Verify the loaded ELF snapshot against
+    // the trusted build digest, before issuing any device capability.
+    let candidate_wm = cfg!(feature="v12-test-desktop") && candidate_kernel_stdio
+        && current_pid() == 0 && console == Console::Serial && path == "/bin/soso-wm"
+        && argv.len() == 2 && argv[0] == path
+        && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" };
+    let kernel_v12_entry = root_bootstrap || candidate_ssh || candidate_wm;
+    let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
+        else { parent == current_pid() };
+    // Kernel-originated sessions (including SSH) must not acquire all
+    // legacy host capabilities just because their parent is PID 0.
+    let credentials_padre = if v12_io::root_candidate() && parent == 0 {
+        if raiz_pedida.is_some() || entrar.is_some() { return Err(-abi::EPERM); }
+        Credentials::ordinary(0,0,&[]).ok_or(-abi::EINVAL)?
+    } else if root_bootstrap {
         if cfg!(feature="v12-test-namespace") {
             Credentials::boot().revoke(!(1u64<<Capability::ContainerAdmin as u8))
         } else {Credentials::ordinary(0, 0, &[]).ok_or(-abi::EINVAL)?}
@@ -2141,7 +2329,7 @@ pub fn spawn_console_io_cwd(
             Some(v12_io::prepared_overlay_on_path(candidate,credentials,path,&env_block)?)
         }
     } else if v12_io::root_test() && !path.contains('/') {
-        if (parent == 0 && !root_bootstrap) || parent != current_pid()
+        if !v12_caller_allowed
             || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
             || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
@@ -2167,14 +2355,29 @@ pub fn spawn_console_io_cwd(
                 hint:v12_io::path(&cwd_padre).ok_or(-abi::EINVAL)?,tail:path})
         } else {v12_io::path(joined.as_deref().unwrap_or(path)).map(v12_io::PathRequest::Absolute)};
         if let Some(request) = request {
-            if (parent == 0 && !root_bootstrap) || parent != current_pid()
+            if !v12_caller_allowed
                 || (v12_scope.is_none() && (contenedor_padre != 0 || raiz_pedida.is_some() || entrar.is_some() || !raiz.is_empty()))
                 || (!capas.is_empty() && !v12_layered) || !montajes.is_empty() {
                 return Err(-abi::EACCES);
             }
             Some(v12_io::load_executable_request(request, credentials_padre.child(),v12_scope)?)
+        } else if v12_io::root_test() {
+            // No legacy executable lookup on a mounted v12 root, even
+            // when the supplied path cannot be represented by its router.
+            return Err(-abi::EACCES);
         } else { None }
     } else { None };
+    if candidate_wm {
+        let data = v12_data.as_ref().ok_or(-abi::EACCES)?;
+        let expected = option_env!("SOSO_V12_WM_SHA256").ok_or(-abi::EACCES)?;
+        if soso_update_core::hex_sha256(data) != expected {
+            crate::println!("V12_DESKTOP_TEST_DIGEST_MISMATCH");
+            return Err(-abi::EACCES);
+        }
+        if elf::linux::marked(data) || elf::has_interp(data) {
+            return Err(-abi::EACCES);
+        }
+    }
     let (ino, file_size) = if let Some(data) = v12_data.as_ref() {
         // No legacy raw inode or lazy ELF mapping is ever created.
         (0, data.len() as u64)
@@ -2286,7 +2489,44 @@ pub fn spawn_console_io_cwd(
     let mut stdio_fds = syscall::build_child_fds(stdio, &cruce)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
     // Native shared objects are resolved in the child's root and layer view.
+    // The pinned service admits only the exact host-built dependency bytes.
+    // The native linker requests transitive dependencies through this same
+    // closure before the process receives its display capability.
+    let desktop_dso_rejected = core::cell::Cell::new(false);
     let fetch_library = |name: &str| -> Result<Vec<u8>, &'static str> {
+        if candidate_wm {
+            let checked = (|| -> Result<Vec<u8>, &'static str> {
+                if name.is_empty() || name.len() > 128 || matches!(name, "." | "..")
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'.'|b'_'|b'-')) {
+                    return Err("invalid desktop DSO basename");
+                }
+                let manifest = option_env!("SOSO_V12_WM_DSOS").ok_or("missing desktop DSO manifest")?;
+                let mut expected = None;
+                for line in manifest.lines() {
+                    let (key,digest) = line.split_once('=').ok_or("invalid desktop DSO manifest")?;
+                    if key == name {
+                        if expected.replace(digest).is_some() { return Err("duplicate desktop DSO digest"); }
+                    }
+                }
+                let expected = expected.ok_or("desktop DSO not pinned")?;
+                let path = alloc::format!("/lib/{name}");
+                let bytes = v12_io::load_executable(&path,credentials_padre.child(),v12_scope)
+                    .map_err(|_|"desktop DSO denied or absent")?;
+                if bytes.len() > 16*1024*1024
+                    || elf::linux::marked(&bytes) || elf::has_interp(&bytes)
+                    || !elf::is_pie(&bytes)
+                    || soso_update_core::hex_sha256(&bytes) != expected {
+                    return Err("desktop DSO digest or format mismatch");
+                }
+                crate::println!("V12_DESKTOP_TEST_DSO_VERIFIED {name}");
+                Ok(bytes)
+            })();
+            if checked.is_err() {
+                desktop_dso_rejected.set(true);
+                crate::println!("V12_DESKTOP_TEST_DSO_REJECTED");
+            }
+            return checked;
+        }
         let abs = if name.starts_with('/') { String::from(name) } else { alloc::format!("/lib/{name}") };
         if let Some(candidate)=prepared_overlay.as_ref() {
             return v12_io::prepared_overlay_executable(candidate,credentials_padre.child(),&abs)
@@ -2319,7 +2559,10 @@ pub fn spawn_console_io_cwd(
             if elf::has_interp(data) { return Err(-abi::ENOSYS); }
             elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), |_| Err("v12 Linux interpreter disabled")).map_err(|_|-abi::EINVAL)?
         } else {
-            spawn_into_linked(&space, data, argv, &fetch_library)?
+            match spawn_into_linked(&space, data, argv, &fetch_library) {
+                Err(_) if candidate_wm && desktop_dso_rejected.get() => return Err(-abi::EACCES),
+                result => result?,
+            }
         }
     } else if file_size > abi::LAZY_FILE_THRESHOLD {
         let head_len = core::cmp::min(file_size as usize, 65536);
@@ -2483,7 +2726,17 @@ pub fn spawn_console_io_cwd(
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
-    let child_credentials=if contenedor!=0 {credentials_padre.confined()} else {credentials_padre.child()};
+    let child_credentials=if candidate_wm {
+        if contenedor != 0 { return Err(-abi::EPERM); }
+        Credentials::boot().delegate(0,credentials_padre.child(),0,abi::CAP_DISPLAY_INPUT)
+            .ok_or(-abi::EPERM)?
+    } else if contenedor!=0 {credentials_padre.confined()} else {credentials_padre.child()};
+    let desktop_child = cfg!(feature="v12-test-desktop-apps")
+        && parent != 0 && parent == V12_WM_PID.load(Ordering::Acquire);
+    if desktop_child && (contenedor != 0 || child_credentials != child_credentials.confined()) {
+        return Err(-abi::EPERM);
+    }
+    if candidate_wm && V12_WM_PID.load(Ordering::Acquire) != 0 { return Err(-abi::EBUSY); }
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
     stdio_fds.reissue_v12(source,target,child_credentials)?;
@@ -2505,8 +2758,12 @@ pub fn spawn_console_io_cwd(
     let pid_vista = if !nueva_raiz && contenedor != 0 {
         siguiente_vista_en(&procs, contenedor, pid_vista_padre)
     } else { pid_vista };
+    if candidate_wm {
+        // PROCS serializes publication, so this cannot race another grant.
+        V12_WM_PID.store(pid,Ordering::Release);
+    }
     procs.push(Process {
-        credentials: if contenedor != 0 { credentials_padre.confined() } else { credentials_padre.child() },
+        credentials: child_credentials,
         pid,
         parent,
         name: String::from(path),
@@ -2548,6 +2805,14 @@ pub fn spawn_console_io_cwd(
         espera: Vec::new(),
     });
     drop(procs);
+    if desktop_child {
+        if path == "/bin/sosh" && matches!(console, Console::Pty(_)) {
+            V12_WM_PTY_CHILDREN.fetch_add(1,Ordering::Release);
+        }
+        if path == "/bin/demo-cliente" {
+            V12_WM_CLIENT_CHILDREN.fetch_add(1,Ordering::Release);
+        }
+    }
     // Sesión nueva sólo al **entrar** en el PTY (el WM lanza la shell de una
     // terminal). Lo que esa shell lanza dentro del mismo PTY sigue en su
     // sesión: si no, cada programa era líder de sesión y se le aplicaba la
@@ -2851,7 +3116,7 @@ pub fn exit_current(code: u8) -> ! {
             let linux=procs[idx].space.as_ref().is_some_and(|sp|sp.is_linux_abi());
             // Clear a Linux TID while the page tables are protected by PROCS.
             let cleared=linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
-                sp.range_ok(join_uaddr,4,true) && sp.write(join_uaddr,&0u32.to_le_bytes()).is_some());
+                sp.write_user(join_uaddr,&0u32.to_le_bytes()).is_some());
             syscall::soltar_fds(&mut procs[idx].fds);
             space = procs.remove(idx).space;
             retire_v12_overlay_if_last(&procs,overlay_namespace);
@@ -2862,9 +3127,10 @@ pub fn exit_current(code: u8) -> ! {
             } else if !linux && join_uaddr != 0 {
                 if let Some(ref sp) = space {
                     let one = 1u32.to_le_bytes();
-                    let _ = sp.write(join_uaddr, &one);
-                    if let Some(pml4) = join_pml4 {
-                        futex::wake(pml4, join_uaddr, 1);
+                    if sp.write_user(join_uaddr, &one).is_some() {
+                        if let Some(pml4) = join_pml4 {
+                            futex::wake(pml4, join_uaddr, 1);
+                        }
                     }
                 }
             }
@@ -3056,6 +3322,24 @@ extern "C" fn schedule_inner() -> ! {
         let es_bsp = crate::arch::percpu::cpu_index() == 0;
         crate::drivers::diag_entrada::pasada(crate::arch::percpu::cpu_index());
         if es_bsp {
+            if cfg!(feature="v12-test-desktop") {
+                let code = V12_WM_EXIT.swap(0,Ordering::AcqRel);
+                if code != 0 {
+                    if V12_WM_PRESENTED.load(Ordering::Acquire) {
+                        crate::println!("V12_DESKTOP_TEST_FRAME_PRESENTED");
+                    }
+                    if cfg!(feature="v12-test-desktop-apps") {
+                        crate::println!("V12_DESKTOP_TEST_CHILDREN pty={} client={}",
+                            V12_WM_PTY_CHILDREN.load(Ordering::Acquire),
+                            V12_WM_CLIENT_CHILDREN.load(Ordering::Acquire));
+                    }
+                    crate::println!("V12_DESKTOP_TEST_EXIT code={}",code-1);
+                    if crate::drivers::fb::framebuffer_owner() == 0
+                        && !crate::drivers::fb::graphics_mode() {
+                        crate::println!("V12_DESKTOP_TEST_FB_RELEASED");
+                    }
+                }
+            }
             // Centinela: nadie debería escribir por encima de la cima de
             // KSTACK. Se comprueba aquí porque es el sitio por el que se pasa
             // constantemente y está a profundidad conocida (`schedule_inner`
@@ -3101,6 +3385,7 @@ extern "C" fn schedule_inner() -> ! {
             crate::drivers::diag_entrada::quizas_volcar();
         }
         syscall::drenar_fds_aplazados();
+        crate::mm::reclaim::drain_retired();
         x86_64::instructions::interrupts::disable();
         let now = crate::arch::pit::uptime_ms();
         let mut procs = PROCS.lock();
@@ -4127,7 +4412,10 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     let space=AddrSpace::new().ok_or(-abi::ENOMEM)?;
     if v12 { space.set_v12_executable(); }
-    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,credentials,fetch).map_err(|_|-8)?;
+    // An exec replaces the verified code; a non-inheritable v12
+    // service grant must not survive it.
+    let next_credentials = if v12_io::root_test() { credentials.child() } else { credentials };
+    let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,next_credentials,fetch).map_err(|_|-8)?;
     space.fijar_brk(brk);
     if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
     // No thread may run on this address space while it is being replaced.
@@ -4164,11 +4452,13 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
                 let key = alloc::sync::Arc::as_ptr(lease) as usize;
                 let next = if let Some(existing) = leases.get(&key) { existing.clone() }
                     else {
-                        let next = lease.delegate(owner,credentials,target,credentials)?;
+                        let next = lease.delegate(owner,credentials,target,next_credentials)?;
                         leases.insert(key,next.clone());
                         next
                     };
                 out.push((index,Some(Fd::V12Read{lease:next,pos:pos.clone(),cloexec:false})));
+            } else if slot.is_some() && p.fds.legacy_cloexec(index) {
+                out.push((index,None));
             }
         }
         Ok(out)
@@ -4182,13 +4472,23 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         }
     };
     let mut stale_v12 = Vec::new();
+    let close_quota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
     for (index,fd) in replacements {
-        stale_v12.extend(core::mem::replace(&mut p.fds[index], fd));
+        p.fds.set_legacy_cloexec(index, false);
+        if let Some(old) = core::mem::replace(&mut p.fds[index], fd) {
+            if matches!(old, Fd::V12Read { .. }) { stale_v12.push(old); }
+            else { syscall::defer_exec_close(p, old, &close_quota); }
+        }
     }
     addrspace::activate_kernel();
     let old=p.space.replace(space);
     p.ctx=ctx;
     p.tls_base=tls_base;
+    if credentials.allows(namespace,Capability::DisplayInput)
+        && !next_credentials.allows(namespace,Capability::DisplayInput) {
+        crate::drivers::fb::release_owner_if(pid);
+    }
+    p.credentials=next_credentials;
     p.name=String::from(name);
     p.env=env;
     p.join_uaddr=0;
@@ -4255,6 +4555,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     for (i, slot) in p.fds.iter().enumerate() {
         if !matches!(slot, Some(Fd::V12Read { .. })) {
             fds[i] = slot.as_ref().map(syscall::clone_fd);
+            fds.set_legacy_cloexec(i, p.fds.legacy_cloexec(i));
         }
     }
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
@@ -4305,8 +4606,8 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
         if ptr!=0 && !space.range_ok(ptr,4,true){return Err(-abi::EFAULT)}
     }
     let bytes=(result as u32).to_le_bytes();
-    if ptid!=0{space.write(ptid,&bytes).ok_or(-abi::EFAULT)?;}
-    if ctid!=0{space.write(ctid,&bytes).ok_or(-abi::EFAULT)?;}
+    if ptid!=0{space.write_user(ptid,&bytes).ok_or(-abi::EFAULT)?;}
+    if ctid!=0{space.write_user(ctid,&bytes).ok_or(-abi::EFAULT)?;}
     let mut fpu=crate::arch::fpu::FpuArea::inicial();
     unsafe{crate::arch::fpu::save(&mut fpu)};
     let child=Process{

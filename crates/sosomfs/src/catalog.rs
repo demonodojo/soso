@@ -51,7 +51,10 @@ impl Catalog {
         }
         let nmodels = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
         let mut off = 4usize;
-        let mut models = Vec::with_capacity(nmodels);
+        const MIN_MODEL:usize=1+NAME_MAX+36;
+        if nmodels>(data.len()-4)/MIN_MODEL {return Err(());}
+        let mut models=Vec::new();
+        models.try_reserve_exact(nmodels).map_err(|_|())?;
         for _ in 0..nmodels {
             let (m, used) = read_model(&data[off..])?;
             off += used;
@@ -99,11 +102,12 @@ fn write_extent(out: &mut Vec<u8>, e: &Extent) {
 }
 
 fn read_model(data: &[u8]) -> Result<(ModelEntry, usize), ()> {
-    if data.len() < NAME_MAX + 32 {
+    if data.len() < 1 + NAME_MAX + 36 {
         return Err(());
     }
     let nlen = data[0] as usize;
-    let name = core::str::from_utf8(&data[1..1 + nlen.min(NAME_MAX)]).map_err(|_| ())?;
+    if nlen==0 || nlen>NAME_MAX {return Err(());}
+    let name = core::str::from_utf8(&data[1..1 + nlen]).map_err(|_| ())?;
     let mut off = NAME_MAX + 1;
     let manifest_lba = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
     off += 8;
@@ -115,7 +119,10 @@ fn read_model(data: &[u8]) -> Result<(ModelEntry, usize), ()> {
     off += 8;
     let nshards = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
     off += 4;
-    let mut shards = Vec::with_capacity(nshards);
+    const MIN_SHARD:usize=1+PATH_MAX+10+20;
+    if nshards>(data.len()-off)/MIN_SHARD {return Err(());}
+    let mut shards=Vec::new();
+    shards.try_reserve_exact(nshards).map_err(|_|())?;
     for _ in 0..nshards {
         let (s, used) = read_shard(&data[off..])?;
         off += used;
@@ -135,17 +142,20 @@ fn read_model(data: &[u8]) -> Result<(ModelEntry, usize), ()> {
 }
 
 fn read_shard(data: &[u8]) -> Result<(ShardEntry, usize), ()> {
-    if data.len() < PATH_MAX + 20 {
+    if data.len() < 1 + PATH_MAX + 10 + 20 {
         return Err(());
     }
     let plen = data[0] as usize;
-    let rel_path = core::str::from_utf8(&data[1..1 + plen.min(PATH_MAX)]).map_err(|_| ())?;
+    if plen==0 || plen>PATH_MAX {return Err(());}
+    let rel_path = core::str::from_utf8(&data[1..1 + plen]).map_err(|_| ())?;
     let mut off = PATH_MAX + 1;
     let byte_len = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
     off += 8;
     let nextents = u16::from_le_bytes(data[off..off + 2].try_into().unwrap()) as usize;
     off += 2;
-    let mut extents = Vec::with_capacity(nextents);
+    if nextents>(data.len()-off-20)/28 {return Err(());}
+    let mut extents=Vec::new();
+    extents.try_reserve_exact(nextents).map_err(|_|())?;
     for _ in 0..nextents {
         let e = read_extent(&data[off..])?;
         off += 28;
@@ -217,4 +227,26 @@ pub fn read_catalog_bytes<D: BlockDevice>(
         data.extend_from_slice(&buf);
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod corrupt_catalog_tests {
+    use super::*;
+    #[test]
+    fn rejects_counts_and_truncated_records() {
+        assert!(Catalog::parse(&u32::MAX.to_le_bytes()).is_err());
+        let mut data=alloc::vec![0;4+1+NAME_MAX+36];
+        data[..4].copy_from_slice(&1u32.to_le_bytes());
+        data[4]=1;data[5]=b'x';
+        let n=data.len();
+        data[n-4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Catalog::parse(&data).is_err());
+        for len in 0..1+PATH_MAX+10+20 {
+            assert!(read_shard(&alloc::vec![0;len]).is_err());
+        }
+        let mut shard=alloc::vec![0;1+PATH_MAX+10+20];
+        shard[0]=1;shard[1]=b'x';
+        shard[1+PATH_MAX+8..1+PATH_MAX+10].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(read_shard(&shard).is_err());
+    }
 }

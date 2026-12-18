@@ -195,7 +195,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Logs nativos en cuanto hay sosofs y **antes** del bring-up de firmware:
     // lo capturado en RAM desde el primer `println!` se vuelca aquí, que es lo
     // que hace útil el fichero cuando el arranque siguiente no llega tan lejos.
-    drivers::logfs::init();
+    if !task::v12_io::root_candidate() { drivers::logfs::init(); }
     // Recuperador de actualizaciones: **antes** de cargar firmware de `/lib` y
     // de arrancar `/bin/init`. Si una actualización se quedó a medias, nadie
     // puede consumir un `/lib` mezclado ni ejecutar un `/bin/init` que quizá
@@ -204,6 +204,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let pareja_coherente = drivers::txnaplica::recuperar();
     #[cfg(not(feature = "drv-live-disk"))]
     let pareja_coherente = true;
+    if pareja_coherente && task::v12_io::root_candidate() { drivers::logfs::init(); }
+    #[cfg(feature="v12-installed-root")]
+    if pareja_coherente { fs::mount_candidate_models(); }
+    #[cfg(feature="lxdde")]
+    task::v12_io::admit_firmware_at_boot(pareja_coherente);
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
     println!("boot: ethernet");
@@ -246,6 +251,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "drv-rtl8169")]
     let _ = drivers::rtl8169::init();
     println!("boot: red");
+    net::ssh::set_v12_boot_allowed(pareja_coherente);
     net::init();
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
@@ -284,17 +290,28 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
         // The candidate boots the actual init entry point, but remains
         // unprivileged until V3 defines and validates service capability
-        // admission. The synthetic GPT test is read-only, with no ESP,
-        // models or OTA state; normal installed activation is still disabled.
+        // admission. The installed GPT candidate is explicitly opted in,
+        // with only the certified root partition writable. Models and OTA
+        // recovery remain disabled until their own acceptance tests pass.
         let arg = if cfg!(feature = "v12-test-crash") { "v12-root-crash" }
             else if cfg!(feature="v12-test-overlay") {"v12-root-overlay"}
             else if cfg!(feature="v12-test-namespace") {"v12-root-namespace"}
-            else if task::v12_io::root_candidate() { "" }
+            else if task::v12_io::root_candidate() { "v12-candidate" }
             else if task::v12_io::root_write_test() { "v12-root-write" }
             else { "v12-root" };
         match task::spawn("/bin/init", arg, 0) {
             Ok(pid) => {
                 println!("V12_ROOT_TEST_INIT_STARTED {pid}");
+                // Keep init as the first user process (PID 1). The probe
+                // does not inherit init's descriptors or capabilities.
+                #[cfg(feature="v12-test-desktop")]
+                if task::v12_io::root_candidate() {
+                    let mode = if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" };
+                    match task::spawn("/bin/soso-wm", mode, 0) {
+                        Ok(pid) => println!("V12_DESKTOP_TEST_STARTED {pid}"),
+                        Err(e) => println!("V12_DESKTOP_TEST_REJECTED {e}"),
+                    }
+                }
                 task::schedule();
             }
             Err(e) => println!("V12_ROOT_TEST_INIT_FAILED {e}"),

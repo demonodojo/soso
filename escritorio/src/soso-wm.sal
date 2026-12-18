@@ -62,12 +62,16 @@ fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, 
         st = Estado.new(evt, msg)
         _r = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
         _t1 = wm_abrir_terminal(&mut st, sw, sh)
-        t0i = st.focus
+        t0i = -1
+        if _t1 != 0
+            t0i = st.focus
         if t0i >= 0
             fd0 = st.tab.fd(t0i)
             _w0 = write_str_fd(fd0, d"echo uno\n")
         _t2 = wm_abrir_terminal(&mut st, sw, sh)
-        t1i = st.focus
+        t1i = -1
+        if _t2 != 0
+            t1i = st.focus
         if t1i >= 0
             fd1 = st.tab.fd(t1i)
             _w1 = write_str_fd(fd1, d"echo dos\n")
@@ -124,6 +128,18 @@ fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, 
         # sobrevive a la prueba y a la sesión que la lanzó.
         if demo_pid > 0
             _k = kill_pid(demo_pid, 9)
+        # Close both terminal masters and their children before returning
+        # to the boot probe. Never leave a PTY shell behind on failure.
+        if t0i >= 0
+            tp0 = st.tab.pid(t0i)
+            if tp0 > 0
+                _kt0 = kill_pid(tp0, 9)
+            _ct0 = wm_cerrar_indice(&mut st, t0i)
+        if t1i >= 0
+            tp1 = st.tab.pid(t1i)
+            if tp1 > 0
+                _kt1 = kill_pid(tp1, 9)
+            _ct1 = wm_cerrar_indice(&mut st, t1i)
         close_fd(listener)
         if ok == 2
             _d1 = print_str(d"soso-wm: prueba plazo agotado; faltan:")
@@ -653,10 +669,18 @@ fn fotograma() -> Int ! io, alloc
                 _pr = print_str(d"soso-wm: fotograma OK\n")
                 rc = 0
                 close_fd(listener)
+                # Additional bounded native application integration test
+                # with the same framebuffer owner and no GPU compositor.
+                if arg_flag(d"--prueba-v12") != 0
+                    rc = prueba_modo(compos, plen, sw, sh, stride, bpp, fmt)
+                    if rc == 0
+                        _pv = print_str(d"soso-wm: prueba-v12 OK\n")
             _c = fb_set_mode(fb_mode_consola())
     rc
 
 fn main() -> Int ! io, alloc
+    if arg_flag(d"--prueba-v12") != 0
+        return fotograma()
     rc = 0
     if arg_flag(d"--prueba-web") != 0
         info = fb_info_nuevo()

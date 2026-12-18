@@ -778,8 +778,9 @@ fn al_volver_de_syscall(f: &SyscallFrame, ret: i64) {
 }
 
 // ---- acceso a memoria de usuario ----
-// CR3 es el del proceso durante toda la syscall: validado el rango, se
-// puede desreferenciar directamente.
+// Prefaulting is not a permission grant: another thread may change the
+// mapping before a copy. Use read_user/write_user for caller buffers so
+// the final permission check and physical copy share the page-table lock.
 
 /// Las páginas del rango están mapeadas y con los permisos pedidos. Un solo
 /// candado para todo el rango: es el camino rápido y el habitual.
@@ -880,10 +881,23 @@ pub(crate) fn user_slice(ptr: u64, len: u64) -> Result<alloc::boxed::Box<[u8]>, 
     if len == 0 {
         return Ok(alloc::boxed::Box::default());
     }
+    if ptr == 0 || len > MAX_SYSCALL_BUF || ptr.checked_add(len).is_none_or(|end| end > USER_MAX) {
+        return Err(-abi::EFAULT);
+    }
+    // In the experimental reclaim kernel, pin the complete input window
+    // before prefaulting so earlier pages cannot be evicted while bringing
+    // later ones in. The guard owns no locks during the fault or copy.
+    #[cfg(feature = "v12-test-model-reclaim")]
+    let space = super::current_space().ok_or(-abi::EFAULT)?;
+    #[cfg(feature = "v12-test-model-reclaim")]
+    let _pin = crate::mm::reclaim::DmaPinGuard::new(&space, ptr, len)
+        .ok_or(-abi::ENOMEM)?;
     if !user_range_ok(ptr, len, false) {
         return Err(-abi::EFAULT);
     }
-    let mut v = alloc::vec![0u8; len as usize];
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(len as usize).map_err(|_| -abi::ENOMEM)?;
+    v.resize(len as usize, 0u8);
     super::uaccess::copy_from_user(ptr, &mut v)?;
     Ok(v.into_boxed_slice())
 }
@@ -1112,11 +1126,14 @@ fn alloc_fd(p: &mut super::Process, fd: Fd) -> Result<u64, i64> {
     match p.fds.iter().position(|s| s.is_none()) {
         Some(i) => {
             p.fds[i] = Some(fd);
+            p.fds.set_legacy_cloexec(i, false);
             Ok(i as u64)
         }
         None if p.fds.len() < MAX_FDS => {
+            let index = p.fds.len();
             p.fds.push(Some(fd));
-            Ok((p.fds.len() - 1) as u64)
+            p.fds.set_legacy_cloexec(index, false);
+            Ok(index as u64)
         }
         None => Err(-abi::EMFILE),
     }
@@ -1288,8 +1305,8 @@ fn fds_from_sentinels(stdio: [u64; 4]) -> Result<alloc::vec::Vec<Option<Fd>>, i6
 /// padre vuelve a su sitio: un ENOENT/ENOMEM no debe vaciar stdin de sosh.
 pub struct ChildStdio {
     fds: alloc::vec::Vec<Option<Fd>>,
-    /// (índice en el padre, slot 0–3 del hijo)
-    taken: alloc::vec::Vec<(usize, usize)>,
+    /// (índice en el padre, slot 0–3 del hijo, CLOEXEC original)
+    taken: alloc::vec::Vec<(usize, usize, bool)>,
     /// Slots del hijo que son duplicados (`2>&1`): si el spawn se aborta hay
     /// que soltarlos para devolver las referencias de pipes.
     dups: alloc::vec::Vec<usize>,
@@ -1351,7 +1368,7 @@ impl Drop for ChildStdio {
             }
         }
         super::with_current(|p| {
-            for (parent_slot, child_slot) in taken {
+            for (parent_slot, child_slot, cloexec) in taken {
                 let Some(fd) = fds.get_mut(child_slot).and_then(|s| s.take()) else {
                     continue;
                 };
@@ -1360,7 +1377,15 @@ impl Drop for ChildStdio {
                         p.fds.push(None);
                     }
                 }
+                // A sibling may have reused the slot while spawn was in
+                // progress. Do not overwrite that descriptor or its flags.
+                if p.fds[parent_slot].is_some() {
+                    let cuota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
+                    defer_exec_close(p, fd, &cuota);
+                    continue;
+                }
                 p.fds[parent_slot] = Some(fd);
+                p.fds.set_legacy_cloexec(parent_slot, cloexec);
             }
         });
     }
@@ -1434,7 +1459,7 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
             Some(Fd::Tty),
             Some(Fd::Log),
         ];
-        let mut taken: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+        let mut taken: alloc::vec::Vec<(usize, usize, bool)> = alloc::vec::Vec::new();
         let mut dups = alloc::vec::Vec::new();
         for (slot, spec) in stdio.into_iter().enumerate() {
             if abi::stdio_es_tty(spec) {
@@ -1459,16 +1484,18 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
             // Mismo fd del padre en dos ranuras (`2>&1`): el original se
             // mueve a la primera y las demás reciben un duplicado. Con un
             // `take()` más, la segunda se quedaba cerrada.
-            if let Some(&(_, first)) = taken.iter().find(|&&(ps, _)| ps == parent_slot) {
+            if let Some(&(_, first, _)) = taken.iter().find(|&&(ps, _, _)| ps == parent_slot) {
                 out[slot] = out[first].as_ref().map(clone_fd);
                 if out[slot].is_some() {
                     dups.push(slot);
                 }
                 continue;
             }
+            let cloexec = p.fds.legacy_cloexec(parent_slot);
             out[slot] = p.fds.get_mut(parent_slot).and_then(|s| s.take());
             if out[slot].is_some() {
-                taken.push((parent_slot, slot));
+                p.fds.set_legacy_cloexec(parent_slot, false);
+                taken.push((parent_slot, slot, cloexec));
             }
         }
         Ok(ChildStdio {
@@ -1534,6 +1561,7 @@ pub(super) fn defer_close_tcp_fd(p: &mut super::Process, fd: u64, expected_slot:
     };
     if matches!(entry.as_ref(), Some(Fd::Tcp { slot }) if *slot == expected_slot) {
         if let Some(closed) = entry.take() {
+            p.fds.set_legacy_cloexec(fd as usize, false);
             aplazar_cierre(closed);
         }
     }
@@ -1585,7 +1613,8 @@ fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
 /// Cierra todos los fds abiertos de un proceso (p. ej. al hacer exit).
 /// Descriptores de procesos muertos cuyo cierre se aplaza (ver
 /// [`aplazar_cierre_fds`]).
-static FDS_APLAZADOS: spin::Mutex<Vec<Fd>> = spin::Mutex::new(Vec::new());
+// Exec closes carry the live process quota; teardown closes retain the legacy policy.
+static FDS_APLAZADOS: spin::Mutex<Vec<(Fd, Option<alloc::sync::Arc<CuotaDisco>>)>> = spin::Mutex::new(Vec::new());
 static HAY_FDS_APLAZADOS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1609,9 +1638,16 @@ pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
 /// Encola un descriptor para [`drenar_fds_aplazados`]. Con las interrupciones
 /// cerradas: también se llega aquí desde el temporizador (un proceso muerto
 /// que se desaloja), y la lista la vacía el planificador en el mismo core.
-fn aplazar_cierre(fd: Fd) {
+pub(super) fn defer_exec_close(p: &super::Process, fd: Fd, cuota: &alloc::sync::Arc<CuotaDisco>) {
+    release_last_flock(p, &fd);
+    queue_fd_close(fd, Some(cuota.clone()));
+}
+
+fn aplazar_cierre(fd: Fd) { queue_fd_close(fd, None); }
+
+fn queue_fd_close(fd: Fd, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        FDS_APLAZADOS.lock().push(fd);
+        FDS_APLAZADOS.lock().push((fd, cuota));
         HAY_FDS_APLAZADOS.store(true, core::sync::atomic::Ordering::Release);
     });
 }
@@ -1629,12 +1665,12 @@ pub fn drenar_fds_aplazados() {
     // Cuota C4: aquí el dueño ya murió; lo aplazado se publica sin
     // preguntar (los `write` ya cortaron con ENOSPC al escribir).
     let sin_cuota: CuotaDisco = (0, alloc::string::String::new());
-    for fd in lista {
+    for (fd, cuota) in lista {
         if let Fd::PtyMaster(pty) = fd {
             super::pty::cerrar_master_diferido(pty);
             continue;
         }
-        let _ = drop_fd_con(&sin_cuota, fd);
+        let _ = drop_fd_con(cuota.as_deref().unwrap_or(&sin_cuota), fd);
     }
 }
 
@@ -2218,6 +2254,7 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloe
             let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope, nofollow)?;
             let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec });
             if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
+            p.fds.set_legacy_cloexec(slot, false);
             Ok(slot as u64)
         });
     }
@@ -2498,11 +2535,8 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
         // El cerrojo de `flock` se va con el último descriptor del proceso
         // sobre ese fichero (en Linux, con el de la descripción abierta; sin
         // `fork`, aquí son lo mismo salvo `dup`, que también lo comparte).
-        if let Some(ino) = inodo_de(&cerrado)
-            && !p.fds.iter().flatten().any(|d| inodo_de(d) == Some(ino))
-        {
-            super::cerrojo::soltar(ino, p.fds.id());
-        }
+        release_last_flock(p, &cerrado);
+        p.fds.set_legacy_cloexec(fd as usize, false);
         Ok::<_, i64>(cerrado)
     })?;
     drop_fd_con(&cuota_syscall(), cerrado)?;
@@ -2619,7 +2653,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -2769,9 +2803,9 @@ fn sys_getcwd(buf_ptr: u64, len: u64) -> Result<u64, i64> {
     }
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf_ptr, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(buf_ptr, bytes).ok_or(-abi::EFAULT)?;
         space
-            .write(buf_ptr + bytes.len() as u64, &[0u8])
+            .write_user(buf_ptr + bytes.len() as u64, &[0u8])
             .ok_or(-abi::EFAULT)?;
         Ok(buf_ptr)
     })
@@ -3476,6 +3510,10 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
             _ => None,
         }))?;
         if let Some(lease) = lease {
+            let (owner,credentials)=super::current_file_authority()?;
+            if let Some((ino,size))=lease.model_mapping(owner,credentials)? {
+                return mmap_model_readonly(addr,len,len_aligned,offset,ino,size,owner,credentials);
+            }
             return mmap_v12_snapshot(addr, len, len_aligned, offset, lease);
         }
     }
@@ -3534,6 +3572,39 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
     })
 }
 
+/// Reserve a lazy, private, immutable mapping. No payload allocation or
+/// disk I/O here. v12_snapshot protects the region against mprotect,
+/// mremap, fork and legacy file faults; a nonzero synthetic inode selects
+/// the separate checked model fault path.
+fn mmap_model_readonly(addr:u64,len:u64,aligned:u64,offset:u64,ino:u64,size:u64,
+    owner:sosofs::permissions::DescriptorOwner,credentials:super::credentials::Credentials)->Result<u64,i64>{
+    if addr!=0 || offset%4096!=0 || ino<crate::fs::MODEL_INODE_BASE{return Err(-abi::EINVAL);}
+    let end=offset.checked_add(len).filter(|&n|n<=size).ok_or(-abi::EINVAL)?;
+    super::with_current_memoria(|p,available|{
+        let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        if p.fds.id()!=owner.process || p.contenedor!=0 || owner.namespace!=0
+            || p.v12_scope.is_some() || space.id()!=owner.epoch || p.credentials!=credentials{
+            return Err(-abi::EACCES);
+        }
+        if aligned/4096>available{return Err(-abi::ENOMEM);}
+        space.with_mmap_mut(|book|{
+            let base=super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?;
+            // The allocator owns this window; still reject existing PTEs
+            // before inserting a new backing identity.
+            if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){
+                return Err(-abi::EEXIST);
+            }
+            book.regions.try_reserve(1).map_err(|_|-abi::ENOMEM)?;
+            book.regions.push(super::mmap::MmapRegion{
+                virt_start:base,len:aligned,inode:ino,file_offset:offset,file_len:end,
+                writable:false,exec:false,sin_acceso:false,shm_id:0,v12_snapshot:true,
+            });
+            book.next=book.next.max(base+aligned);
+            Ok(base)
+        })
+    })
+}
+
 /// Map a bounded authorized snapshot, never a legacy inode. The mapping
 /// has private resident frames, read-only and NX for its whole lifetime.
 fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
@@ -3589,7 +3660,18 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
     let len_aligned = len.next_multiple_of(4096);
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
-        let end = addr.checked_add(len_aligned).ok_or(-abi::EINVAL)?;
+        let end = addr.checked_add(len_aligned).filter(|end| *end <= USER_MAX).ok_or(-abi::EINVAL)?;
+        let pin_start = addr & !0xfff;
+        let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+        let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, pin_start, pin_end - pin_start)
+            .ok_or(-abi::EBUSY)?;
+        // The current cross-CPU shootdown is asynchronous. Do not recycle
+        // candidate model frames while another task can use this space.
+        if space.compartido() && space.with_mmap_mut(|book|book.regions.iter().any(|r|
+            r.v12_snapshot && r.inode>=crate::fs::MODEL_INODE_BASE
+                && r.virt_start<end && r.virt_start.saturating_add(r.len)>addr)) {
+            return Err(-abi::EBUSY);
+        }
         if addr % 4096 != 0 && space.with_mmap_mut(|book|
             book.regions.iter().any(|r| r.v12_snapshot && r.virt_start < end
                 && r.virt_start.saturating_add(r.len) > (addr & !0xfff))) {
@@ -3606,6 +3688,9 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         if shm_touch.iter().any(|r| r.virt_start < addr || r.virt_start.saturating_add(r.len) > end) {
             return Err(-abi::EINVAL);
         }
+        // PROCS prevents new user faults/registrations during removal.
+        // Wait for any selected victim to finish detaching before reuse.
+        crate::mm::reclaim::forget_range(space,addr,len_aligned);
         let ok = space.with_mmap_mut(|book| {
             super::mmap::remove_region(&mut book.regions, addr, len_aligned)
         });
@@ -3634,7 +3719,7 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         // no existen y que el asignador de mmap puede reutilizar para otra cosa
         // (`mmap::next_addr` es first-fit). Además es lo que mantiene la cola del
         // tamaño del working set en vez de crecer con cada shard que se libera.
-        crate::mm::reclaim::forget_range(space, addr, len_aligned);
+
         // `unmap_range` sólo invalida el TLB de esta CPU. Otro hilo vivo puede
         // conservar la traducción —el que creó un hilo escribió en su bloque—
         // y, si `mmap` reparte la misma dirección, escribiría en un marco ajeno.
@@ -3661,7 +3746,7 @@ fn sys_gpu_info(out: u64) -> Result<u64, i64> {
     // Copia bajo PROCS: ver `sys_stat`.
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3691,7 +3776,7 @@ fn sys_netinfo(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3706,7 +3791,7 @@ fn sys_bateria(out: u64, modo: u64) -> Result<u64, i64> {
     let bytes = unsafe { core::slice::from_raw_parts((&b as *const abi::Bateria).cast::<u8>(), n as usize) };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3725,7 +3810,7 @@ fn sys_netcfg(op: u64, ptr: u64, len: u64) -> Result<u64, i64> {
             };
             super::with_current(|p| {
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(ptr, bytes).ok_or(-abi::EFAULT)?;
+                space.write_user(ptr, bytes).ok_or(-abi::EFAULT)?;
                 Ok(0)
             })
         }
@@ -3759,7 +3844,7 @@ fn sys_netcfg(op: u64, ptr: u64, len: u64) -> Result<u64, i64> {
             let bytes = unsafe { core::slice::from_raw_parts((&c as *const abi::NetContadores).cast::<u8>(), n) };
             super::with_current(|p| {
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(ptr, bytes).ok_or(-abi::EFAULT)?;
+                space.write_user(ptr, bytes).ok_or(-abi::EFAULT)?;
                 Ok(0)
             })
         }
@@ -3773,19 +3858,23 @@ fn sys_meminfo(out: u64) -> Result<u64, i64> {
         return Err(-abi::EFAULT);
     }
     let fa = crate::mm::FRAME_ALLOC.get().ok_or(-abi::ENOMEM)?;
-    let alloc = fa.lock();
+    // RECLAIM can acquire page-table locks; mapping paths can acquire the
+    // frame allocator. Never acquire RECLAIM while holding FRAME_ALLOC.
+    let (total_frames, free_frames) = {
+        let alloc = fa.lock();
+        (alloc.total_usable_frames() as u64, alloc.free_frames() as u64)
+    };
     let info = abi::MemInfo {
-        total_frames: alloc.total_usable_frames() as u64,
-        free_frames: alloc.free_frames() as u64,
+        total_frames,
+        free_frames,
         reclaimable_frames: crate::mm::reclaim::reclaimable_frames() as u64,
     };
-    drop(alloc);
     let bytes = unsafe {
         core::slice::from_raw_parts((&info as *const abi::MemInfo).cast::<u8>(), n as usize)
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3816,7 +3905,7 @@ fn sys_iostat(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -3953,7 +4042,7 @@ fn sys_pslist(out: u64, max: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(count as u64)
     })
 }
@@ -3973,7 +4062,7 @@ fn sys_disk_list(out: u64, max: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(count as u64)
     })
 }
@@ -3989,7 +4078,7 @@ fn sys_disk_read(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
     crate::drivers::raw_disk::read(id as u32, lba, &mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf).ok_or(-abi::EFAULT)?;
         Ok(len)
     })
 }
@@ -4004,7 +4093,7 @@ fn sys_disk_write(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::raw_disk::write(id as u32, lba, &kbuf)?;
@@ -4091,7 +4180,7 @@ fn sys_version(buf: u64, len: u64) -> Result<u64, i64> {
     }
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &bytes[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &bytes[..n]).ok_or(-abi::EFAULT)?;
         Ok(n as u64)
     })
 }
@@ -4110,7 +4199,7 @@ fn sys_upd_write(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::updslot::write(which, offset, &kbuf)?;
@@ -4134,7 +4223,7 @@ fn sys_upd_read(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64>
     let n = crate::drivers::updslot::read(which, offset, &mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
         Ok(n as u64)
     })
 }
@@ -4154,7 +4243,7 @@ fn sys_bootreq_write(buf: u64, len: u64) -> Result<u64, i64> {
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::bootreq::write(&kbuf)?;
@@ -4173,7 +4262,7 @@ fn sys_bootreq_read(buf: u64, len: u64) -> Result<u64, i64> {
     let n = crate::drivers::bootreq::read(&mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
         Ok(n as u64)
     })
 }
@@ -4752,7 +4841,7 @@ fn sys_wifi_scan(out: u64, max: u64) -> Result<u64, i64> {
         let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
         super::with_current(|p| {
             let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-            space.write(out, bytes).ok_or(-abi::EFAULT)?;
+            space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
             Ok(count as u64)
         })
     }
@@ -4796,7 +4885,7 @@ fn sys_wifi_status(out: u64) -> Result<u64, i64> {
         };
         super::with_current(|p| {
             let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-            space.write(out, bytes).ok_or(-abi::EFAULT)?;
+            space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
             Ok(0)
         })
     }
@@ -4829,11 +4918,11 @@ fn sys_audio_read(buf: u64, len: u64, overrun_ptr: u64) -> Result<u64, i64> {
     let (n, ov) = crate::drivers::hda::read(&mut kbuf)?;
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
+        space.write_user(buf, &kbuf[..n]).ok_or(-abi::EFAULT)?;
         if overrun_ptr != 0 {
             let flag = if ov { 1u32 } else { 0u32 };
             space
-                .write(overrun_ptr, &flag.to_le_bytes())
+                .write_user(overrun_ptr, &flag.to_le_bytes())
                 .ok_or(-abi::EFAULT)?;
         }
         Ok(n as u64)
@@ -4903,7 +4992,7 @@ fn sys_fb_info(out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -4929,10 +5018,11 @@ fn sys_fb_present(buf: u64, len: u64) -> Result<u64, i64> {
     let mut kbuf = alloc::vec![0u8; len as usize];
     super::with_current(|p| -> Result<(), i64> {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.read(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
+        space.read_user(buf, &mut kbuf).ok_or(-abi::EFAULT)?;
         Ok(())
     })?;
     crate::drivers::fb::present_from_user(&kbuf).map_err(|_| -abi::EIO)?;
+    super::note_v12_desktop_present();
     Ok(0)
 }
 
@@ -4970,7 +5060,7 @@ fn sys_fb_present_rect(buf: u64, len: u64, xy: u64, wh: u64) -> Result<u64, i64>
         for row in 0..rh {
             let off = (y as usize + row) * stride + x as usize * bpp;
             space
-                .read(
+                .read_user(
                     buf + off as u64,
                     &mut packed[row * row_bytes..row * row_bytes + row_bytes],
                 )
@@ -4980,6 +5070,10 @@ fn sys_fb_present_rect(buf: u64, len: u64, xy: u64, wh: u64) -> Result<u64, i64>
     })?;
     crate::drivers::fb::present_from_user_rect(&packed, x, y, rw as u32, rh as u32)
         .map_err(|_| -abi::EIO)?;
+    // WM flushes dirty rectangles, including the first full-screen frame.
+    if x == 0 && y == 0 && rw == log_w && rh == log_h {
+        super::note_v12_desktop_present();
+    }
     Ok(0)
 }
 
@@ -5032,7 +5126,7 @@ fn sys_esperar(f: &mut SyscallFrame, lista: u64, n: u64, plazo_ms: u64) -> Resul
             .space
             .as_ref()
             .ok_or(-abi::EFAULT)?
-            .read(lista, &mut raw)
+            .read_user(lista, &mut raw)
             .ok_or(-abi::EFAULT)?;
         let fuentes: Vec<(u32, super::espera::Fuente)> = raw
             .chunks_exact(4)
@@ -5052,7 +5146,7 @@ fn sys_esperar(f: &mut SyscallFrame, lista: u64, n: u64, plazo_ms: u64) -> Resul
             p.space
                 .as_ref()
                 .ok_or(-abi::EFAULT)?
-                .write(lista, &marcada)
+                .write_user(lista, &marcada)
                 .ok_or(-abi::EFAULT)
         })?;
         return Ok(listos);
@@ -5233,7 +5327,7 @@ fn sys_input_poll(out: u64, max: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, slice).ok_or(-abi::EFAULT)?;
+        space.write_user(out, slice).ok_or(-abi::EFAULT)?;
         Ok(got as u64)
     })
 }
@@ -5371,7 +5465,7 @@ fn sys_clock_gettime(clock_id: u64, out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -5444,6 +5538,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         }
         // Keep replacement atomic with respect to the shared FD table.
         p.fds[newfd as usize] = Some(cloned);
+        p.fds.set_legacy_cloexec(newfd as usize, false);
         Ok((newfd, close_outside))
     })?;
     // PROCS is released. Preserve synchronous close semantics for dup2.
@@ -5576,7 +5671,7 @@ fn sys_fsinfo(out: u64) -> Result<u64, i64> {
                 core::mem::size_of::<abi::FsInfo>(),
             )
         };
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -5664,7 +5759,7 @@ fn sys_fstat(fd: u64, out: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-        space.write(out, bytes).ok_or(-abi::EFAULT)?;
+        space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
         Ok(0u64)
     })
 }
@@ -5693,6 +5788,14 @@ fn sys_utime(path_ptr: u64, path_len: u64, mtime: u64) -> Result<u64, i64> {
 /// Inodo de un descriptor de fichero, si ya lo tiene. Un `StreamWrite` de un
 /// fichero nuevo no lo tiene hasta su primer volcado; un directorio no se
 /// puede bloquear (`Fd::Dir` no guarda el suyo).
+fn release_last_flock(p: &super::Process, fd: &Fd) {
+    if let Some(ino) = inodo_de(fd)
+        && !p.fds.iter().flatten().any(|d| inodo_de(d) == Some(ino))
+    {
+        super::cerrojo::soltar(ino, p.fds.id());
+    }
+}
+
 fn inodo_de(f: &Fd) -> Option<u64> {
     match f {
         Fd::File { inode, .. } | Fd::LazyFile { inode, .. } | Fd::WriteBuf { inode, .. } => Some(*inode),
@@ -5912,6 +6015,10 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
     };
     super::with_current(|p| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
+        let pin_start = addr & !0xfff;
+        let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+        let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, pin_start, pin_end - pin_start)
+            .ok_or(-abi::EBUSY)?;
         if exec
             && space.with_mmap_mut(|book| {
                 book.regions.iter().any(|r| {
@@ -5930,6 +6037,15 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
         }) {
             return Err(-abi::EINVAL);
         }
+        // Reject protected snapshots before removing their reclaim records.
+        // set_prot also enforces this policy, but calling it after forget_range
+        // would silently make a rejected mprotect pin resident model pages.
+        if space.with_mmap_mut(|book| book.regions.iter().any(|r|
+            r.v12_snapshot && r.virt_start < end
+                && r.virt_start.saturating_add(r.len) > pin_start))
+        {
+            return Err(-abi::EINVAL);
+        }
         let mut va = addr & !0xfff;
         while va < end {
             let in_mmap = space.find_mmap_region(va).is_some();
@@ -5938,6 +6054,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
             }
             va += 4096;
         }
+        crate::mm::reclaim::forget_range(space,addr & !0xfff,end-(addr & !0xfff));
         space
             .set_prot(addr, len, user_prot, sin_acceso)
             .ok_or(-abi::EINVAL)?;
@@ -6068,7 +6185,7 @@ fn sys_getenv(key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64) -> Result<
         return super::with_current(|p| {
             let n = p.env.len().min(val_len as usize);
             let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-            space.write(val_ptr, &p.env.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
+            space.write_user(val_ptr, &p.env.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
             Ok(p.env.len() as u64)
         });
     }
@@ -6081,7 +6198,7 @@ fn sys_getenv(key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64) -> Result<
             if k == key {
                 let n = v.len().min(val_len as usize);
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(val_ptr, &v.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
+                space.write_user(val_ptr, &v.as_bytes()[..n]).ok_or(-abi::EFAULT)?;
                 return Ok(n as u64);
             }
         }
@@ -6103,7 +6220,7 @@ fn sys_fs_resize(op: u64, arg: u64, out: u64) -> Result<u64, i64> {
             };
             super::with_current(|p| {
                 let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
-                space.write(out, bytes).ok_or(-abi::EFAULT)?;
+                space.write_user(out, bytes).ok_or(-abi::EFAULT)?;
                 Ok(0)
             })
         }
@@ -6284,8 +6401,32 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
     if cmd == 0 || cmd == 1030 {
         return super::with_current(|p| {
             let old = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
-            let Fd::V12Read { lease, pos, .. } = old else { return Err(-abi::ENOSYS); };
             if arg >= MAX_FDS as u64 { return Err(-abi::EINVAL); }
+            let Fd::V12Read { lease, pos, .. } = old else {
+                // Legacy file cursors and stream/PTY ownership do not
+                // implement Linux shared open-description duplication yet.
+                if !matches!(old, Fd::Tty | Fd::PipeRead(_) | Fd::PipeWrite(_)
+                    | Fd::Tcp { .. } | Fd::Udp { .. } | Fd::Virtual { .. } | Fd::Log) {
+                    return Err(-abi::ENOSYS);
+                }
+                if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {
+                    return Err(-abi::EPERM);
+                }
+                let start = arg as usize;
+                let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
+                    .unwrap_or(p.fds.len().max(start));
+                if index >= MAX_FDS { return Err(-abi::EMFILE); }
+                // Reserve before cloning: clone_fd bumps pipe/socket counts.
+                if index >= p.fds.len() {
+                    let extra = index + 1 - p.fds.len();
+                    p.fds.try_reserve(extra).map_err(|_| -abi::ENOMEM)?;
+                }
+                let copia = clone_fd(p.fds[fd as usize].as_ref().ok_or(-abi::EBADF)?);
+                if index >= p.fds.len() { p.fds.resize_with(index + 1, || None); }
+                p.fds[index] = Some(copia);
+                p.fds.set_legacy_cloexec(index, cmd == 1030);
+                return Ok(index as u64);
+            };
             let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
             let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(), epoch, namespace: p.contenedor };
             lease.sync(owner, p.credentials)?;
@@ -6300,7 +6441,20 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
                 p.fds.resize_with(index + 1, || None);
             }
             p.fds[index] = Some(duplicate);
+            p.fds.set_legacy_cloexec(index, false);
             Ok(index as u64)
+        });
+    }
+    if cmd == 1 || cmd == 2 {
+        return super::with_current(|p| {
+            let slot = p.fds.get_mut(fd as usize).and_then(|s| s.as_mut()).ok_or(-abi::EBADF)?;
+            if cmd == 2 && arg & !1 != 0 { return Err(-abi::EINVAL); }
+            if let Fd::V12Read { cloexec, .. } = slot {
+                if cmd == 2 { *cloexec = arg != 0; return Ok(0); }
+                return Ok(u64::from(*cloexec));
+            }
+            if cmd == 2 { p.fds.set_legacy_cloexec(fd as usize, arg != 0); return Ok(0); }
+            Ok(u64::from(p.fds.legacy_cloexec(fd as usize)))
         });
     }
     with_fd(fd, |slot| {
@@ -6500,7 +6654,7 @@ fn linux_v12_chown_at(fd: u64, ptr: u64, uid: u64, gid: u64) -> Result<u64,i64> 
 fn linux_copyout(ptr:u64,bytes:&[u8])->Result<u64,i64>{
     if !user_range_ok(ptr,bytes.len() as u64,true) {return Err(-abi::EFAULT)}
     super::with_current(|p|{
-        p.space.as_ref().ok_or(-abi::EFAULT)?.write(ptr,bytes).ok_or(-abi::EFAULT)?;
+        p.space.as_ref().ok_or(-abi::EFAULT)?.write_user(ptr,bytes).ok_or(-abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -6704,10 +6858,28 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
     const FIXED_NOREPLACE:u64=0x100000;
     const ANON:u64=0x20;
     const FIXED:u64=0x10;
-    if fd != u64::MAX && with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
-        // Only the existing resident private RO/NX snapshot implementation.
-        if addr != 0 || flags != 2 || prot != 1 { return Err(-abi::EACCES); }
-        return sys_mmap(addr,len,fd,off);
+    if fd != u64::MAX {
+        let lease = with_fd(fd, |slot| Ok(match slot {
+            Fd::V12Read { lease, .. } => Some(lease.clone()),
+            _ => None,
+        }))?;
+        if let Some(lease) = lease {
+            // Only private RO/NX mappings. Do not interpret a nonfixed
+            // model hint as authority to replace any existing region.
+            if flags != 2 || prot != 1 { return Err(-abi::EACCES); }
+            let (owner, credentials) = super::current_file_authority()?;
+            if let Some((ino, size)) = lease.model_mapping(owner, credentials)? {
+                let (payload, aligned) = super::mmap::linux_model_extent(off, len, size)
+                    .ok_or(-abi::EINVAL)?;
+                return mmap_model_readonly(0, payload, aligned, off, ino, size, owner, credentials);
+            }
+            if addr != 0 { return Err(-abi::EACCES); }
+            if len == 0 { return Err(-abi::EINVAL); }
+            let aligned = len.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+            // Keep the existing bounded eager snapshot policy, using the
+            // captured lease rather than resolving a potentially reused FD.
+            return mmap_v12_snapshot(addr, len, aligned, off, lease);
+        }
     }
     if flags&FIXED!=0 {
         if flags==2|ANON|FIXED && fd==u64::MAX && off==0 {return linux_fixed_anon(addr,len,prot)}
@@ -6946,6 +7118,8 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
     let end=addr.checked_add(len).filter(|e|*e<=abi::MMAP_LIMIT).ok_or(-abi::EINVAL)?;
     super::with_current_memoria(|p, available|{
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
+        let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, addr, len)
+            .ok_or(-abi::EBUSY)?;
         // Reject foreign mappings (including shared memory, huge pages and
         // image pages), rather than freeing frames owned by another mapping.
         let mut reclaimed=0;
@@ -6963,8 +7137,8 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
         space.with_mmap_mut(|book|{
             super::mmap::remove_region(&mut book.regions,addr,len);
         });
-        space.unmap_range(addr,len);
         crate::mm::reclaim::forget_range(space,addr,len);
+        space.unmap_range(addr,len);
         crate::arch::apic::tlb_shootdown_all();
         space.with_mmap_mut(|book|{
             book.regions.push(super::mmap::MmapRegion{
@@ -7000,7 +7174,7 @@ fn linux_wait4(f:&mut SyscallFrame,pid:i64,status:u64,flags:u64,rusage:u64)->Res
     let result=if let Some(i)=procs.iter().position(|p|child(p)&&matches!(p.state,State::Zombie(_))){
         let code=match procs[i].state{State::Zombie(c)=>c,_=>unreachable!()};
         let seen=super::vista_de_pid(&procs,cont,procs[i].pid);
-        if status!=0 && !procs[idx].space.as_ref().is_some_and(|s|s.write(status,&((code as u32)<<8).to_le_bytes()).is_some()){
+        if status!=0 && !procs[idx].space.as_ref().is_some_and(|s|s.write_user(status,&((code as u32)<<8).to_le_bytes()).is_some()){
             Some(Err(-abi::EFAULT))
         }else{procs.remove(i);Some(Ok(seen))}
     }else if !procs.iter().any(child){Some(Err(-abi::ECHILD))}

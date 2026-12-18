@@ -22,9 +22,14 @@ pub fn leer_fichero(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
         if n == 0 {
             break;
         }
+        if n as usize > buf.len() || out.try_reserve(n as usize).is_err() {
+            let _ = sys::close(fd as u64);
+            return Err(-abi::ENOMEM);
+        }
         out.extend_from_slice(&buf[..n as usize]);
     }
-    sys::close(fd as u64);
+    let rc = sys::close(fd as u64);
+    if rc < 0 { return Err(rc); }
     Ok(out)
 }
 
@@ -34,13 +39,12 @@ pub fn escribir_fichero(path: &str, data: &[u8]) -> Result<(), i64> {
     if fd < 0 {
         return Err(fd);
     }
-    if !data.is_empty() && sys::write_all(fd as u64, data).is_err() {
-        sys::close(fd as u64);
-        return Err(-abi::EIO);
-    }
-    if sys::close(fd as u64) < 0 {
-        return Err(-abi::EIO);
-    }
+    // v12 transactions deliberately admit bounded writes. write_all
+    // handles short writes; preserve the real errno (ENOSPC, EROFS, etc.).
+    let written = sys::write_all(fd as u64, data);
+    let closed = sys::close(fd as u64);
+    written?;
+    if closed < 0 { return Err(closed); }
     Ok(())
 }
 

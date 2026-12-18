@@ -1,6 +1,6 @@
 //! mkfs-soso: crea una imagen sosofs a partir de un directorio.
 //!
-//! Uso: mkfs-soso [--capa RUTA=DIR]... <directorio> <imagen> [tamaño_MiB] [clave_pública_autorizada]
+//! Uso: mkfs-soso [--v12] [--capa RUTA=DIR]... <directorio> <imagen> [tamaño_MiB] [clave_pública_autorizada]
 //!
 //! `--capa share/paquetes-prueba=target/capas/paquetes-prueba` monta un
 //! directorio del host en esa ruta de la imagen sin copiarlo al árbol base:
@@ -13,7 +13,7 @@
 //! - `authorized_key`: los 32 bytes de la clave pública ed25519 indicada
 //!   (extraídos de su formato OpenSSH), si se pasa una.
 
-use block_dev::{BLOCK_SIZE, FileBlockDevice};
+use block_dev::{BLOCK_SIZE, FileBlockDevice, BlockDevice};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::exit;
@@ -21,9 +21,14 @@ use std::process::exit;
 fn main() {
     let mut capas: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut args: Vec<String> = Vec::new();
+    let mut v12 = false;
     let mut it = std::env::args();
     args.extend(it.next());
     while let Some(a) = it.next() {
+        if a == "--v12" {
+            v12 = true;
+            continue;
+        }
         let spec = if a == "--capa" {
             it.next()
         } else if let Some(v) = a.strip_prefix("--capa=") {
@@ -38,22 +43,34 @@ fn main() {
         };
         capas.push((ruta.to_string(), dir.into()));
     }
-    if args.len() < 3 {
-        eprintln!("uso: mkfs-soso [--capa RUTA=DIR]... <directorio> <imagen> [tamaño_MiB] [clave_pública]");
+    if args.len() < 3 || args.len() > 5 || args.iter().skip(1).any(|s| s.starts_with("--")) {
+        eprintln!("uso: mkfs-soso [--v12] [--capa RUTA=DIR]... <directorio> <imagen> [tamaño_MiB] [clave_pública]");
         exit(2);
     }
     let src = Path::new(&args[1]);
     let img = Path::new(&args[2]);
     let mib: u64 = args.get(3).map_or(64, |s| s.parse().expect("tamaño inválido"));
-    let blocks = mib * 1024 * 1024 / BLOCK_SIZE as u64;
+    let blocks = mib.checked_mul(1024 * 1024 / BLOCK_SIZE as u64).filter(|b| *b >= 4).unwrap_or_else(|| {
+        eprintln!("mkfs-soso: tamaño inválido"); exit(2);
+    });
 
+    if v12 && std::fs::symlink_metadata(img).is_ok() {
+        eprintln!("mkfs-soso: --v12 requiere una imagen nueva"); exit(1);
+    }
     inyectar_claves(src, args.get(4).map(String::as_str));
+    let capas: Vec<(&str, &Path)> = capas.iter().map(|(r, d)| (r.as_str(), d.as_path())).collect();
+    if v12 {
+        match fresh_v12(src, &capas, img, blocks) {
+            Ok(stats) => println!("sosofs v12: {} inodes, {}/{} bloques usados -> {} (experimental)",stats.inodes,stats.blocks_used,stats.block_count,img.display()),
+            Err(e) => { eprintln!("mkfs-soso: {e}"); exit(1); }
+        }
+        return;
+    }
 
     let mut dev = FileBlockDevice::create_checked(img, blocks, reject_protected_image).unwrap_or_else(|e| {
         eprintln!("mkfs-soso: no se pudo crear {}: {e}", img.display());
         exit(1);
     });
-    let capas: Vec<(&str, &Path)> = capas.iter().map(|(r, d)| (r.as_str(), d.as_path())).collect();
     match sosofs::builder::build_image_with_layers(src, &capas, &mut dev) {
         Ok(stats) => {
             println!(
@@ -70,6 +87,60 @@ fn main() {
             exit(1);
         }
     }
+}
+
+/// Publish a verified fresh image without ever truncating the destination.
+fn fresh_v12(src: &Path, capas: &[(&str,&Path)], img: &Path, blocks:u64)
+    -> Result<sosofs::builder::BuildStats,String> {
+    use std::fs::{File,OpenOptions};
+    let parent=img.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _=std::fs::remove_file(&self.0); } }
+    let bytes=blocks.checked_mul(BLOCK_SIZE as u64).ok_or("image size overflow")?;
+    let mut temporary=None;
+    for n in 0..128 {
+        let path=parent.join(format!(".mkfs-v12-{}-{n}.tmp",std::process::id()));
+        let mut opts=OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        match opts.open(&path) {
+            Ok(file)=>{temporary=Some((Temp(path),file));break;}
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(e.to_string()),
+        }
+    }
+    let (temp,file)=temporary.ok_or("cannot create staging image")?;
+    file.set_len(bytes).map_err(|e|e.to_string())?;
+    // The staging handle is private; never reopen or truncate the output.
+    struct Disk { file:File, blocks:u64 }
+    impl BlockDevice for Disk {
+        fn block_count(&self)->u64 {self.blocks}
+        fn read_block(&mut self,b:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+            if b>=self.blocks{return Err(block_dev::BlockError::OutOfRange);}
+            self.file.seek(SeekFrom::Start(b*BLOCK_SIZE as u64)).and_then(|_|self.file.read_exact(out))
+                .map_err(|_|block_dev::BlockError::Io)
+        }
+        fn write_block(&mut self,b:u64,data:&block_dev::Block)->Result<(),block_dev::BlockError>{
+            use std::io::Write;
+            if b>=self.blocks{return Err(block_dev::BlockError::OutOfRange);}
+            self.file.seek(SeekFrom::Start(b*BLOCK_SIZE as u64)).and_then(|_|self.file.write_all(data))
+                .map_err(|_|block_dev::BlockError::Io)
+        }
+        fn flush(&mut self)->Result<(),block_dev::BlockError>{
+            self.file.sync_all().map_err(|_|block_dev::BlockError::Io)
+        }
+    }
+    let mut disk=Disk{file,blocks};
+    let stats=sosofs::builder::build_v12_image_with_layers(src,capas,&mut disk,
+        &sosofs::policy::ProductionPolicy::default()).map_err(|e|format!("{e:?}"))?;
+    let report=sosofs::migration::check_v12(disk,sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("verification: {e:?}"))?;
+    if report.unreferenced_blocks!=0 {return Err("unexpected leaked allocations".into());}
+    std::fs::hard_link(&temp.0,img).map_err(|e|format!("publish new image: {e}"))?;
+    #[cfg(unix)]
+    File::open(parent).and_then(|f|f.sync_all()).map_err(|e|format!("image published; directory sync failed: {e}"))?;
+    Ok(stats)
 }
 
 /// Refuse to reinitialize protected formats, even with a torn CRC or a
@@ -92,6 +163,26 @@ fn reject_protected_image(file: &mut std::fs::File) -> std::io::Result<()> {
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+    #[test]
+    fn mkfs_fresh_v12_publishes_only_verified_new_image() {
+        let dir=std::env::temp_dir().join(format!("mkfs-fresh-v12-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let tree=dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("data"),b"preserved").unwrap();
+        let image=dir.join("new.img");
+        fresh_v12(&tree,&[],&image,128).unwrap();
+        let before=std::fs::read(&image).unwrap();
+        assert!(fresh_v12(&tree,&[],&image,128).is_err());
+        assert_eq!(std::fs::read(&image).unwrap(),before);
+        let invalid=dir.join("invalid.img");
+        assert!(fresh_v12(&tree,&[],&invalid,2).is_err());
+        assert!(!invalid.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn mkfs_does_not_truncate_either_protected_superblock() {
         let path = std::env::temp_dir().join(format!("mkfs-protected-{}.img", std::process::id()));

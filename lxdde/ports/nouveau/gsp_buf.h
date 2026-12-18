@@ -59,8 +59,8 @@
 
 /* Ventana para el ORIGEN de las subidas por DMA: aquí se mapean las páginas del
  * propio búfer del proceso y el CE lee de ellas, sin copia intermedia. Se
- * remapea en cada lote (`gsp_vmm_map` ya invalida la TLB de la MMU al terminar,
- * y no hay `unmap` que hacer).
+ * reserva exclusivamente por lote y se desmapea antes de confirmar éxito.
+ * Si la finalización o la invalidación falla, queda bloqueada.
  *
  * El hueco: el rebote acaba en +0x30500000 y el grctx empieza en +0x40000000,
  * así que 16 MiB en +0x31000000 quedan lejos de los dos. NO usar la zona de
@@ -83,6 +83,8 @@ struct gsp_buf {
     uint64_t va_next;
     uint64_t va_small_next;
     int ready;
+    /* 0 = free, 1 = in use, 2 = poisoned; atomic shared DMA window state. */
+    unsigned dma_window_state;
 };
 
 struct gsp_buf_slot {
@@ -151,8 +153,8 @@ int gsp_buf_upload_at(struct gsp_buf *b, uint64_t va, uint64_t offset,
  * CE (`gsp_ce_encode_copy`). Si el llamante no puede cumplirlo, tiene
  * `gsp_buf_upload_at`, que rebota por sysmem propia.
  *
- * Devuelve 0, o -1 sin haber tocado el CE si algo no encaja (y entonces el
- * llamante puede rebotar). */
+ * Devuelve 0 tras confirmar copia e invalidación; -1 si se rechaza antes
+ * de mapear (permite rebote); -2 si la ventana queda en estado incierto. */
 int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
                        const uint64_t *phys, unsigned npages, unsigned src_off,
                        uint64_t size);

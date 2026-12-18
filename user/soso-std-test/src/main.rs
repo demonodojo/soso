@@ -26,8 +26,12 @@ fn main(args: &[String]) -> u8 {
         libsoso::println!("std-test: open escribir fallo");
         return 1;
     }
-    let _ = libsoso::sys::write_all(fd as u64, b"soso-std");
-    libsoso::sys::close(fd as u64);
+    let written = libsoso::sys::write_all(fd as u64, b"soso-std");
+    let closed = libsoso::sys::close(fd as u64);
+    if written.is_err() || closed != 0 {
+        libsoso::println!("std-test: escritura/cierre falló");
+        return 1;
+    }
 
     match fs::File::open(path) {
         Ok(f) => match f.read_to_end() {
@@ -75,6 +79,10 @@ fn main(args: &[String]) -> u8 {
         fallo = 1;
     }
 
+    if sys::unlink(path) != 0 || sys::unlink("/tmp/std-test") != 0 {
+        libsoso::println!("std-test: limpieza falló");
+        fallo = 1;
+    }
     if fallo == 0 {
         libsoso::println!("soso-std-test: OK");
     }

@@ -172,6 +172,28 @@ impl<V: VolumeSet> Sosomfs<V> {
         })
     }
 
+    /// Strict admission for an installed read-only single partition.
+    /// Bound allocation before reading the catalog, and validate every
+    /// extent before publishing the mount. Never fall back to a malformed
+    /// older geometry after selecting the newest CRC-valid superblock.
+    pub fn mount_checked_single(mut vol:V,cache_cap:usize)->Result<Self,FsError>{
+        if vol.volume_count()!=1 {return Err(FsError::Corrupt);}
+        let mut best:Option<Superblock>=None;
+        for slot in 0..SUPERBLOCK_SLOTS {
+            if let Ok(sb)=read_super_raw(&mut vol,slot) {
+                if best.as_ref().is_none_or(|b|sb.generation>b.generation) {best=Some(sb);}
+            }
+        }
+        let sb=best.ok_or(FsError::SinSuperbloque)?;
+        validate_single_geometry(&sb,vol.total_blocks())?;
+        let catalog_bytes=read_catalog_bytes(&mut vol,sb.catalog_bucket_root,sb.catalog_blocks)
+            .map_err(|_|FsError::Io)?;
+        let catalog=Catalog::parse(&catalog_bytes).map_err(|_|FsError::Corrupt)?;
+        validate_single_catalog(&sb,&catalog)?;
+        Ok(Self{cache:BlockCache::new(vol,cache_cap),sb,catalog,
+            catalog_blocks:sb.catalog_blocks,segmentos_ok:BTreeSet::new()})
+    }
+
     pub fn mount(vol: V) -> Result<Self, FsError> {
         Self::mount_with_cache(vol, 2048)
     }
@@ -295,6 +317,64 @@ impl<V: VolumeSet> Sosomfs<V> {
 
     /// Lectura por la caché de bloques, verificando el CRC del extent la
     /// primera vez que se toca.
+    /// Candidate reads verify the complete touched extent before returning
+    /// any bytes, even if the request starts in its middle. The verification
+    /// cache is valid only on the pinned, immutable read-only device.
+    pub fn read_range_checked(&mut self,shard:&ShardEntry,offset:usize,out:&mut [u8])
+        ->Result<(),FsError>{
+        let end=offset.checked_add(out.len()).ok_or(FsError::Corrupt)?;
+        if end as u64>shard.byte_len {return Err(FsError::Corrupt);}
+        if out.is_empty(){return Ok(());}
+        let mut start=0usize;
+        for ext in &shard.extents {
+            let bytes=usize::try_from(ext.block_count).ok().and_then(|n|n.checked_mul(BLOCK_SIZE)).ok_or(FsError::Corrupt)?;
+            let next=start.checked_add(bytes).ok_or(FsError::Corrupt)?;
+            if offset<next && end>start && !self.segmentos_ok.contains(&ext.start_lba) {
+                let mut digest=CRC32C.digest();
+                let mut block=[0;BLOCK_SIZE];
+                for b in 0..ext.block_count {
+                    self.cache.read_lba(ext.start_lba.checked_add(b).ok_or(FsError::Corrupt)?,
+                        shard.cache_policy,&mut block).map_err(|_|FsError::Io)?;
+                    // Builder CRC covers the padded logical shard length,
+                    // not unused bytes beyond its final partial block.
+                    let logical=usize::try_from(shard.byte_len).map_err(|_|FsError::Corrupt)?;
+                    let at=start.checked_add((b as usize).checked_mul(BLOCK_SIZE).ok_or(FsError::Corrupt)?)
+                        .ok_or(FsError::Corrupt)?;
+                    let n=logical.saturating_sub(at).min(BLOCK_SIZE);
+                    digest.update(&block[..n]);
+                }
+                if digest.finalize()!=ext.segment_crc32c {return Err(FsError::Corrupt);}
+                self.segmentos_ok.insert(ext.start_lba);
+            }
+            start=next;
+            if start>=end {break;}
+        }
+        // No prefetch from untrusted hints on this strict path.
+        let mut read=0usize;
+        let mut start=0usize;
+        for ext in &shard.extents {
+            let bytes=usize::try_from(ext.block_count).ok().and_then(|n|n.checked_mul(BLOCK_SIZE)).ok_or(FsError::Corrupt)?;
+            let next=start.checked_add(bytes).ok_or(FsError::Corrupt)?;
+            if offset<next && end>start {
+                let mut pos=offset.max(start)-start;
+                let limit=end.min(next)-start;
+                while pos<limit {
+                    let mut block=[0;BLOCK_SIZE];
+                    let lba=ext.start_lba.checked_add((pos/BLOCK_SIZE) as u64).ok_or(FsError::Corrupt)?;
+                    self.cache.read_lba(lba,shard.cache_policy,&mut block).map_err(|_|FsError::Io)?;
+                    let within=pos%BLOCK_SIZE;
+                    let n=(BLOCK_SIZE-within).min(limit-pos);
+                    out[read..read+n].copy_from_slice(&block[within..within+n]);
+                    pos+=n;read+=n;
+                }
+            }
+            start=next;
+            if start>=end {break;}
+        }
+        if read!=out.len(){return Err(FsError::Corrupt);}
+        Ok(())
+    }
+
     pub fn read_range(
         &mut self,
         shard: &ShardEntry,
@@ -511,12 +591,75 @@ pub fn mount<D: BlockDevice>(dev: D) -> Result<Sosomfs<SingleDev<D>>, FsError> {
 }
 
 
+fn validate_single_geometry(sb:&Superblock,capacity:u64)->Result<(),FsError>{
+    // Candidate bound: at most 16 MiB of serialized catalog.
+    if sb.block_size!=BLOCK_SIZE as u32 || sb.volume_count!=1
+        || sb.total_blocks>capacity || sb.total_blocks<SUPERBLOCK_SLOTS
+        || sb.catalog_blocks==0 || sb.catalog_blocks>4096
+        || sb.catalog_bucket_root<SUPERBLOCK_SLOTS
+        || sb.catalog_bucket_root.checked_add(sb.catalog_blocks).is_none_or(|n|n>sb.total_blocks)
+        || sb.data_start<SUPERBLOCK_SLOTS || sb.data_start>sb.total_blocks
+        || sb.volumes[0].volume_id!=0 || sb.volumes[0].device_slot!=0
+        || sb.volumes[0].start_lba!=0 || sb.volumes[0].block_count!=sb.total_blocks {
+        return Err(FsError::Corrupt);
+    }
+    Ok(())
+}
+
+fn validate_single_catalog(sb:&Superblock,catalog:&Catalog)->Result<(),FsError>{
+    let cat_end=sb.catalog_bucket_root+sb.catalog_blocks;
+    let valid_range=|start:u64,count:u64| {
+        count!=0 && start>=sb.data_start && start.checked_add(count).is_some_and(|end|
+            end<=sb.total_blocks && (end<=sb.catalog_bucket_root || start>=cat_end))
+    };
+    let component=|p:&str|!p.is_empty() && !matches!(p,"."|"..") && !p.contains(['/', '\\', '\0']);
+    let mut names=BTreeSet::new();
+    let mut ranges=alloc::collections::BTreeMap::<u64,u64>::new();
+    for model in &catalog.models {
+        if !component(&model.name) || !names.insert(model.name.as_str()) {return Err(FsError::Corrupt);}
+        for (start,count) in [(model.manifest_lba,model.manifest_blocks),(model.index_lba,model.index_blocks)]{
+            if count!=0 && !valid_range(start,count) {return Err(FsError::Corrupt);}
+        }
+        let mut paths=BTreeSet::new();
+        for shard in &model.shards {
+            if !shard.rel_path.split('/').all(component) || !paths.insert(shard.rel_path.as_str())
+                || shard.cache_policy>CACHE_PIN || shard.align_requirement>ALIGN_GPU_DMA_64K {
+                return Err(FsError::Corrupt);
+            }
+            let mut blocks=0u64;
+            for e in &shard.extents {
+                if e.volume_id!=0 || e.stripe_width!=0 || e.stripe_index!=0
+                    || e.block_count>SEGMENT_BLOCKS || !valid_range(e.start_lba,e.block_count) {
+                    return Err(FsError::Corrupt);
+                }
+                let end=e.start_lba+e.block_count;
+                if ranges.range(..=e.start_lba).next_back().is_some_and(|(_,old_end)|*old_end>e.start_lba)
+                    || ranges.range(e.start_lba..).next().is_some_and(|(next,_)|*next<end) {
+                    return Err(FsError::Corrupt);
+                }
+                ranges.insert(e.start_lba,end);
+                blocks=blocks.checked_add(e.block_count).ok_or(FsError::Corrupt)?;
+            }
+            if blocks!=shard.byte_len.div_ceil(BLOCK_SIZE as u64)
+                || usize::try_from(shard.byte_len).is_err() {return Err(FsError::Corrupt);}
+            if shard.prefetch_next_lba!=0 && !valid_range(shard.prefetch_next_lba,
+                u64::from(shard.prefetch_bytes).div_ceil(BLOCK_SIZE as u64).max(1)){
+                return Err(FsError::Corrupt);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_catalog_bytes<V: VolumeSet>(
     vol: &mut V,
     root: u64,
     blocks: u64,
 ) -> Result<Vec<u8>, BlockError> {
-    let mut data = Vec::with_capacity((blocks as usize) * BLOCK_SIZE);
+    let len=usize::try_from(blocks).ok().and_then(|n|n.checked_mul(BLOCK_SIZE)).ok_or(BlockError::OutOfRange)?;
+    if root.checked_add(blocks).is_none_or(|end|end>vol.total_blocks()) {return Err(BlockError::OutOfRange);}
+    let mut data=Vec::new();
+    data.try_reserve_exact(len).map_err(|_|BlockError::Io)?;
     for i in 0..blocks {
         let mut buf = [0u8; BLOCK_SIZE];
         vol.read_lba(root + i, &mut buf)?;
@@ -536,4 +679,82 @@ pub fn write_image<D: BlockDevice>(dev: &mut D, catalog: &Catalog, sb: &Superblo
     let other = 1 - slot;
     write_super_raw(dev, other, &sb)?;
     dev.flush()
+}
+
+#[cfg(test)]
+mod checked_single_tests {
+    use super::*;
+    use block_dev::MemBlockDevice;
+    fn fixture()->(Superblock,Catalog){
+        let sb=Superblock{generation:1,block_size:BLOCK_SIZE as u32,total_blocks:128,
+            catalog_bucket_count:1,catalog_bucket_root:2,data_start:66,volume_count:1,
+            catalog_blocks:1,volumes:[VolumeDesc{volume_id:0,device_slot:0,start_lba:0,block_count:128};16]};
+        let shard=ShardEntry{rel_path:"shards/test".into(),byte_len:4096,
+            extents:alloc::vec![Extent{volume_id:0,start_lba:66,block_count:1,segment_crc32c:0,stripe_width:0,stripe_index:0}],
+            prefetch_next_lba:0,prefetch_bytes:0,cache_policy:CACHE_NORMAL,
+            align_requirement:ALIGN_PAGE_4K,flags:0,shard_crc32c:0};
+        (sb,Catalog{models:alloc::vec![ModelEntry{name:"test".into(),manifest_lba:0,
+            manifest_blocks:0,index_lba:0,index_blocks:0,shards:alloc::vec![shard]}]})
+    }
+    #[test]
+    fn checked_mount_accepts_valid_catalog_and_reads_payload(){
+        let (sb,cat)=fixture();
+        let mut disk=MemBlockDevice::new(128);
+        write_image(&mut disk,&cat,&sb).unwrap();
+        disk.write_block(66,&[7;BLOCK_SIZE]).unwrap();
+        let mut fs=Sosomfs::mount_checked_single(SingleDev::new(disk),4).unwrap();
+        let shard=fs.shard_for_path("/models/test/shards/test").unwrap();
+        let mut out=[0;16];
+        fs.read_range(&shard,0,16,&mut out).unwrap();
+        assert_eq!(out,[7;16]);
+    }
+    #[test]
+    fn checked_random_read_verifies_first_touched_extent_and_partial_tail(){
+        let (sb,mut cat)=fixture();
+        let data=[7u8;BLOCK_SIZE];
+        cat.models[0].shards[0].byte_len=100;
+        cat.models[0].shards[0].extents[0].segment_crc32c=crc32c(&data[..100]);
+        let mut disk=MemBlockDevice::new(128);
+        write_image(&mut disk,&cat,&sb).unwrap();
+        disk.write_block(66,&data).unwrap();
+        let mut fs=Sosomfs::mount_checked_single(SingleDev::new(disk.clone()),4).unwrap();
+        let shard=fs.shard_for_path("/models/test/shards/test").unwrap();
+        let mut out=[0;16];
+        fs.read_range_checked(&shard,32,&mut out).unwrap();
+        assert_eq!(out,[7;16]);
+        let mut bad=data;bad[0]=1;
+        disk.write_block(66,&bad).unwrap();
+        let mut fs=Sosomfs::mount_checked_single(SingleDev::new(disk),4).unwrap();
+        assert_eq!(fs.read_range_checked(&shard,32,&mut out),Err(FsError::Corrupt));
+    }
+
+    #[test]
+    fn checked_mount_rejects_bad_newest_geometry_without_fallback(){
+        let (sb,cat)=fixture();
+        let mut disk=MemBlockDevice::new(128);
+        write_image(&mut disk,&cat,&sb).unwrap();
+        let mut invalid=sb;
+        invalid.generation=2;
+        invalid.catalog_blocks=u64::MAX;
+        write_super_raw(&mut disk,0,&invalid).unwrap();
+        assert!(matches!(Sosomfs::mount_checked_single(SingleDev::new(disk),4),Err(FsError::Corrupt)));
+        let mut invalid=sb;
+        invalid.total_blocks=129;
+        assert!(validate_single_geometry(&invalid,128).is_err());
+    }
+    #[test]
+    fn checked_catalog_rejects_partition_escape_and_duplicate_names(){
+        let (sb,mut cat)=fixture();
+        assert!(validate_single_catalog(&sb,&cat).is_ok());
+        cat.models[0].shards[0].extents[0].start_lba=128;
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+        cat.models[0].shards[0].extents[0].start_lba=2;
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+        cat.models[0].shards[0].extents[0].start_lba=66;
+        cat.models[0].shards[0].rel_path="../root".into();
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+        cat.models[0].shards[0].rel_path="shards/test".into();
+        cat.models.push(cat.models[0].clone());
+        assert!(validate_single_catalog(&sb,&cat).is_err());
+    }
 }

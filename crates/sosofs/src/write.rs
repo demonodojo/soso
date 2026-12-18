@@ -45,16 +45,22 @@ impl<D: BlockDevice> Sosofs<D> {
 
     /// Asigna `n` bloques consecutivos libres en AMBOS bitmaps.
     fn alloc_run(&mut self, n: u64) -> Result<u64, FsError> {
+        self.alloc_run_with_geometry(n, self.sb.block_count.get())
+    }
+
+    // Only the bitmap publication of an offline grow may use a geometry
+    // larger than the last committed superblock.
+    fn alloc_run_with_geometry(&mut self, n: u64, total: u64) -> Result<u64, FsError> {
         if self.write_fenced { return Err(FsError::Io); }
+        if self.sb.generation.get() == u64::MAX { return Err(FsError::Corrupt); }
         let charged=if let Some(limit)=self.transaction_block_limit {
             let next=self.transaction_allocated.checked_add(n).ok_or(FsError::NoSpace)?;
             if next>limit {return Err(FsError::NoSpace);}
             next
         }else{0};
-        let total = self.sb.block_count.get();
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
-            'candidato: while b + n <= total {
+            'candidato: while b.checked_add(n).is_some_and(|end| end <= total) {
                 for i in 0..n {
                     if Self::bit(&self.bitmap, b + i) || Self::bit(&self.frozen, b + i) {
                         b = b + i + 1;
@@ -395,7 +401,7 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Publica la transacción: bitmap CoW + superbloque en el slot alterno.
     pub fn commit(&mut self) -> Result<(), FsError> {
         if self.write_fenced { return Err(FsError::Io); }
-        let result = self.commit_inner();
+        let result = self.commit_inner(self.sb.block_count.get());
         if self.sb.magic == MAGIC_V12 && result.is_err() {
             // Direct commit callers must not retain an unpublished tree or
             // bitmap. An I/O error can leave publication ambiguous on disk;
@@ -406,7 +412,7 @@ impl<D: BlockDevice> Sosofs<D> {
         result
     }
 
-    fn commit_inner(&mut self) -> Result<(), FsError> {
+    fn commit_inner(&mut self, block_count: u64) -> Result<(), FsError> {
         if !self.dirty {
             return Ok(());
         }
@@ -429,7 +435,7 @@ impl<D: BlockDevice> Sosofs<D> {
         for i in 0..old_blocks {
             self.free_block(old_start + i);
         }
-        let new_start = match self.alloc_run(nblocks) {
+        let new_start = match self.alloc_run_with_geometry(nblocks, block_count) {
             Ok(start) => start,
             Err(e) => {
                 // Publication needs its own CoW bitmap reservation. If it
@@ -453,7 +459,7 @@ impl<D: BlockDevice> Sosofs<D> {
             magic: self.sb.magic,
             crc: 0.into(),
             generation: new_gen.into(),
-            block_count: self.sb.block_count,
+            block_count: block_count.into(),
             tree_root: self.tree_root.into(),
             bitmap_start: new_start.into(),
             bitmap_blocks: (nblocks as u32).into(),
@@ -487,8 +493,7 @@ impl<D: BlockDevice> Sosofs<D> {
     /// superbloque, igual que sosomfs `commit_grow`.
     pub fn grow_to(&mut self, new_block_count: u64) -> Result<(), FsError> {
         if self.write_fenced { return Err(FsError::Io); }
-        // v12 resize needs its own transactional geometry publication.
-        if self.sb.magic == MAGIC_V12 { return Err(FsError::Corrupt); }
+        if self.sb.magic == MAGIC_V12 { return self.grow_v12(new_block_count); }
         let current = self.sb.block_count.get();
         if new_block_count <= current {
             return Ok(());
@@ -510,6 +515,46 @@ impl<D: BlockDevice> Sosofs<D> {
         self.sb.block_count = new_block_count.into();
         self.dirty = true;
         self.commit()
+    }
+
+    /// Offline v12 geometry change. Keep the committed superblock and
+    /// frozen bitmap intact until the alternate slot is durable. A failed
+    /// publication restores the original in-memory geometry; I/O failures
+    /// fence the mount, since the alternate slot may already be durable.
+    fn grow_v12(&mut self, new_block_count: u64) -> Result<(), FsError> {
+        let current = self.sb.block_count.get();
+        if self.dirty { return Err(FsError::Corrupt); }
+        if new_block_count <= current { return Ok(()); }
+        if new_block_count > self.dev.block_count() { return Err(FsError::NoSpace); }
+        self.sb.generation.get().checked_add(1).ok_or(FsError::Corrupt)?;
+        let bitmap_blocks = new_block_count.div_ceil(BLOCK_SIZE as u64 * 8);
+        u32::try_from(bitmap_blocks).map_err(|_| FsError::NoSpace)?;
+        let len = usize::try_from(bitmap_blocks).ok()
+            .and_then(|n| n.checked_mul(BLOCK_SIZE)).ok_or(FsError::NoSpace)?;
+        // Allocate before changing the mount. The old bitmap may have
+        // arbitrary padding outside its geometry; do not expose those bits.
+        let mut bitmap = Vec::new();
+        bitmap.try_reserve_exact(len).map_err(|_| FsError::NoSpace)?;
+        bitmap.resize(len, 0);
+        let full = usize::try_from(current / 8).map_err(|_| FsError::Corrupt)?;
+        bitmap[..full].copy_from_slice(&self.bitmap[..full]);
+        if current % 8 != 0 {
+            bitmap[full] = self.bitmap[full] & ((1u8 << (current % 8)) - 1);
+        }
+        let mut frozen = Vec::new();
+        frozen.try_reserve_exact(len).map_err(|_| FsError::NoSpace)?;
+        frozen.extend_from_slice(&bitmap);
+        let old_bitmap = core::mem::replace(&mut self.bitmap, bitmap);
+        let old_frozen = core::mem::replace(&mut self.frozen, frozen);
+        self.dirty = true;
+        let result = self.commit_inner(new_block_count);
+        if let Err(e) = result {
+            self.bitmap = old_bitmap;
+            self.frozen = old_frozen;
+            self.rollback();
+            if e == FsError::Io { self.write_fenced = true; }
+        }
+        result
     }
 
     fn finish<T>(&mut self, r: Result<T, FsError>) -> Result<T, FsError> {

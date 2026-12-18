@@ -154,11 +154,101 @@ pub fn tlb_shootdown_all() {
     broadcast_ipi_except_me(TLB_SHOOTDOWN_VECTOR);
 }
 
+// A ticket is issued AFTER clearing PTEs. Each CPU acknowledges only a
+// ticket sampled BEFORE its CR3 reload. Coalesced IPIs are therefore safe.
+// No waiting under PROCS, page-table or allocator locks.
+static TLB_EPOCH: core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+static TLB_ACK: [core::sync::atomic::AtomicU64;crate::arch::smp::MAX_CPUS]=
+    [const {core::sync::atomic::AtomicU64::new(0)};crate::arch::smp::MAX_CPUS];
+
+#[derive(Clone,Copy)]
+pub(crate) struct TlbTicket { epoch:u64, targets:u32 }
+
+pub(crate) fn request_tlb_retirement()->Option<TlbTicket>{
+    // CR3 reload is sufficient only for non-global pages without PCID.
+    // Refuse retirement if this CPU uses PCID rather than risk stale contexts.
+    if pcid_enabled() { return None; }
+    let epoch=TLB_EPOCH.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).ok()?.checked_add(1)?;
+    let me=crate::arch::percpu::cpu_index();
+    let online = crate::arch::smp::online_mask();
+    if me >= crate::arch::smp::MAX_CPUS || online & (1u32 << me) == 0 { return None; }
+    // Explicitly reload locally too: the caller may have detached a PTE
+    // in a different address space, and retirement must not depend on it
+    // having performed a sufficient local invalidation.
+    tlb_acknowledge_reload();
+    let targets = online;
+    for cpu in 0..crate::arch::smp::MAX_CPUS {
+        if cpu == me || targets & (1u32 << cpu) == 0 { continue; }
+        let id = crate::arch::smp::apic_id_of(cpu)?;
+        send_ipi(id, TLB_SHOOTDOWN_VECTOR);
+    }
+    Some(TlbTicket{epoch,targets})
+}
+
+impl TlbTicket {
+    pub(crate) fn complete(self)->bool{
+        ticket_complete(self.epoch, self.targets, |cpu| TLB_ACK[cpu].load(Ordering::Acquire))
+    }
+}
+
+// Keep the acknowledgement predicate independent of MMIO and CPU state.
+fn ticket_complete(epoch: u64, targets: u32, ack: impl Fn(usize) -> u64) -> bool {
+    epoch != 0 && targets != 0 &&
+        (0..32).all(|cpu| {
+            targets & (1u32 << cpu) == 0 ||
+                (cpu < crate::arch::smp::MAX_CPUS && ack(cpu) >= epoch)
+        })
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::ticket_complete;
+
+    #[test]
+    fn all_target_cpus_must_acknowledge() {
+        let targets = 0b1011;
+        assert!(!ticket_complete(7, targets, |cpu| if cpu == 3 { 6 } else { 7 }));
+        assert!(ticket_complete(7, targets, |_| 7));
+    }
+
+    #[test]
+    fn later_epoch_covers_earlier_ticket_and_ignores_nonmembers() {
+        assert!(ticket_complete(7, 0b101, |cpu| if cpu == 1 { 0 } else { 9 }));
+        assert!(!ticket_complete(9, 0b101, |_| 7));
+    }
+
+    #[test]
+    fn malformed_tickets_fail_closed() {
+        assert!(!ticket_complete(0, 1, |_| 99));
+        assert!(!ticket_complete(1, 0, |_| 99));
+        assert!(!ticket_complete(1, 1u32 << 31, |_| 99));
+    }
+}
+
+fn pcid_enabled() -> bool {
+    let cr4: u64;
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)); }
+    cr4 & (1 << 17) != 0
+}
+
+/// Interrupt context: no locks, allocation or scheduler calls.
+pub(crate) fn tlb_acknowledge_reload(){
+    // A CPU with PCID cannot acknowledge a flush of every user context
+    // through an ordinary CR3 reload. Keep retired frames quarantined.
+    if pcid_enabled() { return; }
+    use x86_64::registers::control::Cr3;
+    let epoch=TLB_EPOCH.load(Ordering::Acquire);
+    let (frame,flags)=Cr3::read();
+    unsafe{Cr3::write(frame,flags);}
+    let cpu=crate::arch::percpu::cpu_index();
+    if let Some(ack)=TLB_ACK.get(cpu){ack.fetch_max(epoch,Ordering::Release);}
+}
+
 fn broadcast_ipi_except_me(vector: u8) {
     let me = crate::arch::percpu::cpu_index();
-    let n = crate::arch::smp::CPUS_ONLINE.load(Ordering::Relaxed) as usize;
-    for cpu in 0..n.min(crate::arch::smp::MAX_CPUS) {
-        if cpu == me {
+    let online = crate::arch::smp::online_mask();
+    for cpu in 0..crate::arch::smp::MAX_CPUS {
+        if cpu == me || online & (1u32 << cpu) == 0 {
             continue;
         }
         if let Some(apic_id) = crate::arch::smp::apic_id_of(cpu) {

@@ -2147,6 +2147,46 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.check(ino, Access::READ)?;
         Ok(self.fs.read_file(ino)?)
     }
+    /// Driver blobs, not arbitrary privileged reads. The candidate accepts
+    /// only regular, root-owned firmware under a literal protected tree.
+    /// No intermediate or final symlink and no hardlink alias is followed.
+    pub fn read_service_firmware(&mut self,path:&str)->Result<Vec<u8>> {
+        const MAX:usize=64*1024*1024;
+        if self.root!=ROOT_INODE || self.identity.uid!=0 || path.len()>4096 {
+            return Err(AuthorizationError::Denied);
+        }
+        let rest=path.strip_prefix("/lib/firmware/").ok_or(AuthorizationError::InvalidPath)?;
+        if rest.is_empty() || rest.split('/').any(|p|matches!(p,""|"."|"..") || p.as_bytes().contains(&0)) {
+            return Err(AuthorizationError::InvalidPath);
+        }
+        let mut current=String::new();
+        let mut components=path[1..].split('/').peekable();
+        while let Some(part)=components.next(){
+            current.push('/');
+            current.push_str(part);
+            let (ino,st,p)=self.path_metadata(&current,false)?;
+            if p.uid!=0 || p.mode&0o022!=0 {
+                return Err(AuthorizationError::Denied);
+            }
+            if components.peek().is_some() {
+                if st.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
+                continue;
+            }
+            if st.file_type!=FT_FILE || st.nlink()!=1 || p.mode&0o004==0 {
+                return Err(AuthorizationError::Denied);
+            }
+            self.check(ino,Access::READ)?;
+            let size=usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
+            if size==0 || size>MAX {return Err(FsError::NoSpace.into());}
+            let mut out=Vec::new();
+            out.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
+            out.resize(size,0);
+            self.fs.read_file_range(ino,0,size,&mut out)?;
+            return Ok(out);
+        }
+        Err(AuthorizationError::InvalidPath)
+    }
+
     pub fn read_prefix(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
         if max > 4096 { return Err(AuthorizationError::InvalidPath); }
         let ino = self.resolve(path)?;
@@ -2189,6 +2229,64 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// Replace a regular file without following its final symlink or
     /// modifying other names through a hardlink. Existing ownership and
     /// mode are preserved; new files use the caller's creation policy.
+    /// Bounded native log append. Validate every ancestor and historical
+    /// entry without following final links, under the same volume lock.
+    /// No arbitrary kernel-selected path or raw inode is returned.
+    /// Rotation is a sequence of individually atomic namespace updates;
+    /// after a cut, missing historical entries are allowed.
+    pub fn append_private_log(&mut self, name:&str, data:&[u8], mtime:u64)
+        -> Result<(u64,bool)> {
+        const MAX:u64=1024*1024;
+        if self.root!=ROOT_INODE || self.identity.uid!=0 || data.len()>4096
+            || !matches!(name,"kernel.log"|"aplicaciones.log"|"actualizaciones.log") {
+            return Err(AuthorizationError::Denied);
+        }
+        self.require_writable()?;
+        for dir in ["/var","/var/log"] {
+            match self.path_metadata(dir,false) {
+                Ok((_,st,p)) if st.file_type==FT_DIR && p.uid==0 && p.mode&0o022==0 => {},
+                Err(AuthorizationError::Filesystem(FsError::NotFound)) =>
+                    self.create(dir,&[],mtime,0o700,true)?,
+                Ok(_)=>return Err(AuthorizationError::Denied),
+                Err(e)=>return Err(e),
+            }
+        }
+        let paths=[alloc::format!("/var/log/{name}"),
+            alloc::format!("/var/log/{name}.1"),alloc::format!("/var/log/{name}.2"),
+            alloc::format!("/var/log/{name}.3")];
+        let mut sizes=[None;4];
+        // Inspect all entries before changing any of them. Reject aliasing,
+        // symlinks, non-root ownership and group/other writable targets.
+        for (i,path) in paths.iter().enumerate() {
+            match self.path_metadata(path,false) {
+                Ok((_,st,p)) if st.file_type==FT_FILE && st.nlink()==1
+                    && p.uid==0 && p.mode&0o022==0 => {sizes[i]=Some(st.size.get());},
+                Err(AuthorizationError::Filesystem(FsError::NotFound))=>{},
+                Ok(_)=>return Err(AuthorizationError::Denied),
+                Err(e)=>return Err(e),
+            }
+        }
+        for (i,path) in paths.iter().enumerate() {
+            if sizes[i].is_some() && self.path_metadata(path,false)?.2.mode!=0o600 {
+                self.chmod(path,0o600)?;
+            }
+        }
+        let old=sizes[0].unwrap_or(0);
+        let rotate=!data.is_empty() && old.saturating_add(data.len() as u64)>MAX;
+        if rotate {
+            if sizes[3].is_some(){self.unlink_file(&paths[3])?;}
+            for i in (0..3).rev() {
+                if sizes[i].is_some(){self.rename_replace_file(&paths[i],&paths[i+1],mtime)?;}
+            }
+        }
+        if rotate || sizes[0].is_none() {
+            self.create(&paths[0],data,mtime,0o600,false)?;
+        } else if !data.is_empty() {
+            self.open_file(&paths[0],FileAccess::Write)?.append(data,mtime)?;
+        }
+        Ok(((if rotate {0} else {old})+data.len() as u64,rotate))
+    }
+
     pub fn replace_or_create_regular(&mut self,path:&str,data:&[u8],mtime:u64,mode:u16)->Result<()> {
         self.require_writable()?;
         match self.path_metadata(path,false) {
@@ -2792,6 +2890,12 @@ impl DescriptorTable {
         if table.mounts.len()!=1 {return Err(AuthorizationError::Denied);}
         Ok(&table.mounts[0].1)
     }
+    // Only use after checking ownership of an existing descriptor.
+    // Retired entries remain pinned by reap_overlays until all leases close.
+    fn overlay_lease_mounts(&self,namespace:u64)->Result<&OverlayMountTable> {
+        self.overlays.get(&namespace).map(|o|&o.table)
+            .ok_or(AuthorizationError::Denied)
+    }
     pub(crate) fn registered_mounts(&self,namespace:u64)->Result<&OverlayMountTable> {
         self.overlays.get(&namespace).filter(|o|!o.retired).map(|o|&o.table)
             .ok_or(AuthorizationError::Denied)
@@ -2962,7 +3066,7 @@ impl DescriptorTable {
         owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<String> {
         let entry=self.entry(owner,fd,id)?;
         let anchor=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?;
-        let table=self.registered_mounts(owner.namespace)?;
+        let table=self.overlay_lease_mounts(owner.namespace)?;
         let (topology,_)=table.route(&anchor.mount)?;
         if entry.ino!=anchor.ino || entry.scope!=Some(anchor.scope) || entry.mode!=FileAccess::Directory {
             return Err(AuthorizationError::Denied);
@@ -3007,7 +3111,7 @@ impl DescriptorTable {
         ->Result<Vec<(String,u64,u8)>> {
         if max==0 || max>64 {return Err(AuthorizationError::InvalidPath);}
         let canonical=self.overlay_directory_path(fs,owner,fd,id)?;
-        let table=self.registered_mounts(owner.namespace)?;
+        let table=self.overlay_lease_mounts(owner.namespace)?;
         let (topology,local)=table.route(&canonical)?;
         let upper=topology.upper();let lowers=topology.lowers();
         let names=overlay_names(fs,id,upper,lowers,local)?;

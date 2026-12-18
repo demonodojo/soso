@@ -16,7 +16,7 @@
 //! La NVRAM es una copia propia de `OVMF_VARS` (`target/test-install/`), así
 //! que no se pisa con la de `cargo xtask run`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -42,10 +42,27 @@ fn tamano_destino(live_bytes: u64, live_p2_bytes: u64) -> u64 {
     (live_bytes + TARGET_MARGIN_BYTES).max(4 * live_p2_bytes + 4 * GIB)
 }
 
-pub fn run() {
+pub fn run(test_v12: bool) {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
     std::fs::create_dir_all(&dir).expect("target/test-install");
+
+    // The over-RAM fixture must be intentional: do not spend a complete
+    // installation cycle only to discover that the default tiny model
+    // cannot supply sufficiently large streaming windows.
+    if test_v12 && std::env::var_os("SOSO_V12_TEST_MODEL_STREAM_MIB").is_some() {
+        let custom = std::env::var_os("SOSO_MODELS_DIR").map(PathBuf::from)
+            .expect("model stream requires SOSO_MODELS_DIR pointing to a materialized .som model");
+        let suitable = std::fs::read_dir(custom.join("shards"))
+            .expect("model stream requires a shards directory")
+            .filter_map(Result::ok)
+            .any(|e| e.metadata().is_ok_and(|m| m.is_file() && m.len() >= 16 * 1024 * 1024));
+        assert!(suitable, "model stream requires a shard of at least 16 MiB");
+        if std::env::var_os("SOSO_MODELS_SIZE").is_none() {
+            let size = crate::live_models::suggest_models_image_size_one(&custom);
+            unsafe { std::env::set_var("SOSO_MODELS_SIZE", size); }
+        }
+    }
 
     // El live tiene que existir y llevar SOSOBOOT.TXT: siempre se reempaqueta.
     // Imagen mínima (256M modelos): tiny + whisper caben; qwen3.8-27b no.
@@ -197,8 +214,15 @@ pub fn run() {
         }
     }
 
+    if fallos == 0 && test_v12 {
+        match fase_preparar_v12(&ovmf_code,&vars,&live,&dir,target_bytes,&key,live_p1) {
+            Ok(()) => marca("instalador: preparación v12 explícita sin publicar arranque",true),
+            Err(e) => {marca(&format!("instalador: preparación v12 — {e}"),false);fallos+=1;}
+        }
+    }
+
     if fallos == 0 {
-        match comprobar_migracion_gpt(&root, &dir, &target) {
+        match comprobar_migracion_gpt(&root, &dir, &target, test_v12) {
             Ok(()) => marca("GPT instalada: migración v12, fsck y recuperación offline", true),
             Err(e) => {
                 marca(&format!("GPT instalada: migración v12 — {e}"), false);
@@ -408,6 +432,45 @@ fn fase_instalar(
         return Err(format!("`status` no ve la petición de arranque; stdout: {salida:?}"));
     }
     Ok(salida)
+}
+
+/// Exercise the opt-in staging path on a fresh disposable NVMe, separately
+/// from the v11 install, migration and recovery acceptance fixtures.
+fn fase_preparar_v12(code:&Path,vars:&Path,live:&Path,dir:&Path,target_bytes:u64,
+    key:&Path,live_p1:u64)->Result<(),String> {
+    let candidate=dir.join("nvme-v12-staging.img");
+    crear_vacia(&candidate,target_bytes);
+    let serial=dir.join("boot-v12-staging.log");
+    let _=std::fs::remove_file(&serial);
+    let guest=Matar(lanzar(code,vars,&serial,Discos::LiveYDestino{
+        live,target:&candidate,ajeno:None,
+    })?);
+    esperar_en_fichero(&serial,"sosh —",Duration::from_secs(240))?;
+    let request=crate::fat32_write::read_root_file(live,live_p1,b"SOSOBOOTTXT")
+        .map_err(|e|format!("read staging request: {e}"))?;
+    let output=ssh_guion(key,SSH_PORT,
+        "soso-install --prepare-v12 --yes\nsoso-install 2 --prepare-v12 --force\nsoso-install 2 --prepare-v12 --yes\nexit\n",
+        Duration::from_secs(1200))?;
+    drop(guest);
+    if output.matches("--prepare-v12 requiere destino explícito y no admite --force").count()!=2
+        || !output.contains("V12_INSTALL_STAGED_V11") || output.matches("copia terminada").count()!=1 {
+        return Err(format!("unexpected staging result: {output}"));
+    }
+    let after=crate::fat32_write::read_root_file(live,live_p1,b"SOSOBOOTTXT")
+        .map_err(|e|format!("read final request: {e}"))?;
+    if request!=after{return Err("staging published a boot request".into());}
+    sgdisk_verify(&candidate)?;
+    let (first,last)=crate::package_live::partition_range(&candidate,2).ok_or("missing staged root")?;
+    if first%8!=0 || (last-first+1)%8!=0
+        || leer_en(&candidate,first*512,8)?!=b"SOSOFS11"
+        || leer_en(&candidate,first*512+4096,8)?!=b"SOSOFS11" {
+        return Err("staged root is not aligned v11".into());
+    }
+    for (name,result) in comprobar_esp_instalada(&candidate) {
+        result.map_err(|e|format!("{name}: {e}"))?;
+    }
+    std::fs::remove_file(candidate).map_err(|e|e.to_string())?;
+    Ok(())
 }
 
 fn fase_protegida(
@@ -983,7 +1046,403 @@ Number  Start (sector)    End (sector)  Size       Code  Name\n\
 
 /// Exercise the public migration CLI on a disposable copy of the actual
 /// installer output, never the running guest or the original installation.
-fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path) -> Result<(), String> {
+/// Optional V3 acceptance test. Use an independently cloned, migrated
+/// installed disk; never boot the copy reserved for v11 recovery.
+fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<(),String> {
+    use block_dev::{Block,BlockDevice,BlockError,BLOCK_SIZE};
+    use std::io::{Read,Seek,SeekFrom,Write};
+    struct CandidateRoot {
+        file: std::fs::File,
+        offset: u64,
+        blocks: u64,
+        writable: bool,
+    }
+    impl CandidateRoot {
+        fn position(&self, b: u64) -> Result<u64, BlockError> {
+            if b >= self.blocks { return Err(BlockError::OutOfRange); }
+            b.checked_mul(BLOCK_SIZE as u64).and_then(|off| self.offset.checked_add(off))
+                .ok_or(BlockError::OutOfRange)
+        }
+    }
+    impl BlockDevice for CandidateRoot {
+        fn block_count(&self) -> u64 { self.blocks }
+        fn read_block(&mut self, b:u64, out:&mut Block) -> Result<(),BlockError> {
+            let at = self.position(b)?;
+            self.file.seek(SeekFrom::Start(at)).and_then(|_| self.file.read_exact(out))
+                .map_err(|_| BlockError::Io)
+        }
+        fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
+            if !self.writable { return Err(BlockError::Io); }
+            let at = self.position(b)?;
+            self.file.seek(SeekFrom::Start(at)).and_then(|_| self.file.write_all(data))
+                .map_err(|_| BlockError::Io)
+        }
+        fn flush(&mut self) -> Result<(),BlockError> {
+            if !self.writable { return Err(BlockError::Io); }
+            self.file.sync_all().map_err(|_| BlockError::Io)
+        }
+    }
+    let candidate=dir.join("nvme-v12-candidate.img");
+    crate::copy_sparse(migrated,&candidate);
+    let (first,last)=crate::package_live::partition_range(&candidate,2)
+        .ok_or("missing candidate root")?;
+    let offset=first.checked_mul(512).ok_or("root offset overflow")?;
+    let length=last.checked_sub(first).and_then(|n|n.checked_add(1))
+        .and_then(|n|n.checked_mul(512)).ok_or("root length overflow")?;
+    if offset%BLOCK_SIZE as u64!=0 || length%BLOCK_SIZE as u64!=0 {
+        return Err("candidate root is not aligned".into());
+    }
+    let disk_len = std::fs::metadata(&candidate).map_err(|e| e.to_string())?.len();
+    if length == 0 || offset.checked_add(length).is_none_or(|end| end > disk_len) {
+        return Err("candidate root extent is outside the disk".into());
+    }
+    // Install a trusted Linux ABI regression only into the disposable
+    // candidate root. Keep the migration source and neighboring partitions
+    // byte-identical; grant execute explicitly through the offline editor.
+    let elf_path = dir.join("v12-linux-models");
+    let status = Command::new("gcc")
+        .args(["-nostdlib", "-static", "-ffreestanding", "-fno-pie", "-no-pie",
+            "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-Wl,--build-id=none", "-O2"])
+        .arg(root.join("scripts/linux-tests/v12-linux-models.c"))
+        .arg("-o").arg(&elf_path).status().map_err(|e| e.to_string())?;
+    if !status.success() { return Err("build Linux model ELF fixture failed".into()); }
+    let mut elf = std::fs::read(&elf_path).map_err(|e| e.to_string())?;
+    if elf.get(..7) != Some(b"\x7fELF\x02\x01\x01") || elf.get(18..20) != Some(b"\x3e\x00") {
+        return Err("invalid x86-64 Linux model ELF fixture".into());
+    }
+    elf[7] = 3;
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true)
+            .open(&candidate).map_err(|e| e.to_string())?;
+        let mut editor = sosofs::migration::OfflineV12::open(CandidateRoot {
+            file, offset, blocks: length / BLOCK_SIZE as u64, writable: true,
+        }, sosofs::migration::OFFLINE_LIMIT).map_err(|e| format!("{e:?}"))?;
+        let identity = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+        let mut view = editor.authorized(identity, 0o022);
+        view.create("/bin/v12-linux-models", &elf, 0, 0o755, false)
+            .map_err(|e| format!("install Linux model ELF: {e:?}"))?;
+        view.chmod("/bin/v12-linux-models", 0o755).map_err(|e| format!("{e:?}"))?;
+        drop(view);
+        let report = editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+            .map_err(|e| format!("candidate integrity after fixture installation: {e:?}"))?;
+        if report.unreferenced_blocks != 0 {
+            return Err("Linux fixture installation leaked candidate allocations".into());
+        }
+    }
+    // Explicit disposable-guest exercise of the experimental reclaim path.
+    // The usual installed-root candidate remains unchanged.
+    let model_pressure = std::env::var("SOSO_V12_TEST_MODEL_PRESSURE").as_deref() == Ok("1");
+    let stream_mib = match std::env::var("SOSO_V12_TEST_MODEL_STREAM_MIB") {
+        Ok(raw) => {
+            let mib = raw.parse::<u64>().map_err(|_| "invalid model stream MiB")?;
+            let ram = crate::live_models::parse_capacity_env(&crate::qemu_mem())?;
+            if !(1..=4096).contains(&mib)
+                || mib * 1024 * 1024 < ram.saturating_add(64 * 1024 * 1024)
+            {
+                return Err("model stream must exceed guest RAM by at least 64 MiB (max 4096 MiB)".into());
+            }
+            Some(mib)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let model_reclaim = model_pressure || stream_mib.is_some()
+        || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let desktop_apps = std::env::var("SOSO_V12_TEST_DESKTOP_APPS").as_deref() == Ok("1");
+    let desktop = desktop_apps || std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
+    let mut features = vec![if model_pressure {
+        "v12-test-model-pressure"
+    } else if model_reclaim {
+        "v12-test-model-reclaim"
+    } else {
+        "v12-installed-root"
+    }];
+    let desktop_libs = if desktop { crate::desktop_digests(root)?.1 } else { Default::default() };
+    if desktop {
+        if !root.join("rootfs/bin/soso-wm").is_file() {
+            return Err("desktop probe requires rootfs/bin/soso-wm (cargo xtask sal-build)".into());
+        }
+        features.push("v12-test-desktop");
+        if desktop_apps {
+            if !root.join("rootfs/bin/demo-cliente").is_file() {
+                return Err("desktop application probe requires rootfs/bin/demo-cliente (cargo xtask sal-build)".into());
+            }
+            features.push("v12-test-desktop-apps");
+        }
+    }
+    let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
+        false,&features);
+    let launch=|serial:&Path, name:&str| -> Result<Matar,String> {
+    let _=std::fs::remove_file(serial);
+    let mut qemu=Command::new("qemu-system-x86_64");
+    qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+    crate::apply_qemu_accel(&mut qemu);
+    crate::apply_firmware_named(&mut qemu,&boot,name);
+    qemu.args(["-drive",&format!("format=raw,if=none,id=candidateboot,file={}",boot.display())])
+        .args(["-device","virtio-blk-pci,drive=candidateboot,bootindex=0"])
+        .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",candidate.display())])
+        .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"]);
+    crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
+    qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
+    };
+    let serial=dir.join("boot-v12-installed.log");
+    let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
+    esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
+    if desktop {
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_STARTED",Duration::from_secs(60))?;
+        esperar_en_fichero(&serial,"soso-wm: fotograma OK",Duration::from_secs(120))?;
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FRAME_PRESENTED",Duration::from_secs(60))?;
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
+        esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FB_RELEASED",Duration::from_secs(60))?;
+        if desktop_apps {
+            for marker in ["soso-wm: prueba-v12 OK","V12_DESKTOP_TEST_CHILDREN pty=2 client=1"] {
+                esperar_en_fichero(&serial,marker,Duration::from_secs(60))?;
+            }
+        }
+        let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+        for name in desktop_libs.keys() {
+            if !log.lines().any(|line|line.trim()==format!("V12_DESKTOP_TEST_DSO_VERIFIED {name}")) {
+                return Err(format!("desktop dependency was not verified: {name}"));
+            }
+        }
+    }
+    // Exercise the non-PTY channel as well as the interactive SSH script.
+    // The session has parent PID 0 but must keep ordinary credentials.
+    let key = root.join("target/soso_test_key");
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+        "echo v12-ssh-exec; exit 3", b"", Duration::from_secs(60))?;
+    if code != 3 || out != b"v12-ssh-exec\n" {
+        return Err(format!("candidate SSH exec: status {code}, output {:?}", String::from_utf8_lossy(&out)));
+    }
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+        "/bin/socker-prueba v12-candidate-credentials", b"", Duration::from_secs(60))?;
+    if code != 0 || !String::from_utf8_lossy(&out).lines()
+        .any(|line| line.trim()=="V12_CANDIDATE_CREDENTIALS_OK") {
+        return Err(format!("candidate SSH exec credentials: status {code}, output {:?}", String::from_utf8_lossy(&out)));
+    }
+    let script = if model_reclaim {
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+    } else {
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+    };
+    let script = match stream_mib {
+        Some(mib) => script.replace("echo installed-v12-persisted", &format!(
+            "/bin/socker-prueba v12-candidate-models-stream {mib}\necho installed-v12-persisted"
+        )),
+        None => script.to_owned(),
+    };
+    let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,&script,
+        Duration::from_secs(if stream_mib.is_some() { 7200 } else if model_pressure { 600 } else if model_reclaim { 420 } else { 240 }))?;
+    drop(guest);
+    if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_NATIVE_APPS_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_TLS_SERVICE_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_LINUX_MODELS_OK")
+        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_CONCURRENT_OK"))
+        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_SHARED_OK"))
+        || (stream_mib.is_some() && (
+            !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_STREAM_OK")
+            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=0")
+            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=1")))
+        || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
+        return Err(format!("candidate write did not complete: {output}"));
+    }
+    let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+    if model_reclaim {
+        let pinned = log.find("V12_MODEL_TEST_PIN_EXCLUSION_OK")
+            .ok_or("experimental model reclaim did not verify DMA pin exclusion")?;
+        let evicted = pinned + log[pinned..].find("V12_MODEL_TEST_EVICTED")
+            .ok_or("experimental model reclaim did not detach a fixture page after unpin")?;
+        let refilled = evicted + log[evicted..].find("V12_MODEL_TEST_REFILLED")
+            .ok_or("experimental model reclaim did not refill the detached page")?;
+        let shared_evicted = refilled + log[refilled..].find("V12_MODEL_TEST_SHARED_EVICTED")
+            .ok_or("shared model workers did not detach a registered page")?;
+        if !log[shared_evicted..].contains("V12_MODEL_TEST_SHARED_REFILLED") {
+            return Err("shared model workers did not refill the detached page".into());
+        }
+        if model_pressure {
+            let pressured = refilled + log[refilled..].find("V12_MODEL_TEST_PHYSICAL_PRESSURE_OK")
+                .ok_or("physical pressure did not reclaim a model page below the watermark")?;
+            if !log[pressured..].contains("V12_MODEL_TEST_PRESSURE_REFILLED") {
+                return Err("model page was not refilled after physical pressure".into());
+            }
+            if !log[pressured..].contains("V12_MODEL_TEST_PRESSURE_FRAME_RETURNED") {
+                return Err("pressure victim was not returned after all TLB acknowledgements".into());
+            }
+        }
+    }
+    if stream_mib.is_some() && !log.contains("V12_MODEL_STREAM_PRESSURE_EVICTIONS=4096") {
+        return Err("oversubscribed model mapping did not exhibit at least 4096 ordinary pressure evictions".into());
+    }
+    if log.contains("fs: sosofs live (generación") {
+        return Err("unexpected legacy root fallback".into());
+    }
+    // Reopen the root on the host without granting writes to its neighbours.
+    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+        file:std::fs::File::open(&candidate).map_err(|e|e.to_string())?,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    let ino=editor.fs().resolve("/v12-installed-probe").map_err(|e|format!("{e:?}"))?;
+    let data=editor.fs().read_file(ino).map_err(|e|format!("{e:?}"))?;
+    if data!=b"installed-v12-persisted\n" {return Err("probe did not survive reboot boundary".into());}
+    for name in ["kernel.log","aplicaciones.log","actualizaciones.log"] {
+        let path=format!("/var/log/{name}");
+        let ino=editor.fs().resolve(&path).map_err(|e|format!("{path}: {e:?}"))?;
+        let p=editor.fs().inode_permissions(ino).map_err(|e|format!("{path}: {e:?}"))?;
+        let data=editor.fs().read_file(ino).map_err(|e|format!("{path}: {e:?}"))?;
+        if p.uid!=0 || p.mode!=0o600 || !data.windows(b"flujo".len()).any(|w|w==b"flujo") {
+            return Err(format!("private persistent boot log missing: {path}"));
+        }
+    }
+    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    if report.unreferenced_blocks!=0 {return Err("candidate leaked allocations".into());}
+    drop(editor);
+    // Compare every byte outside the admitted root, including both GPTs.
+    let compare_neighbours=|| -> Result<(),String> {
+    let mut a=std::fs::File::open(migrated).map_err(|e|e.to_string())?;
+    let mut b=std::fs::File::open(&candidate).map_err(|e|e.to_string())?;
+    let total=a.metadata().map_err(|e|e.to_string())?.len();
+    if b.metadata().map_err(|e|e.to_string())?.len()!=total{return Err("candidate disk size changed".into());}
+    let (mut x,mut y)=(vec![0u8;1<<20],vec![0u8;1<<20]);
+    for (from,to) in [(0,offset),(offset+length,total)] {
+        a.seek(SeekFrom::Start(from)).map_err(|e|e.to_string())?;
+        b.seek(SeekFrom::Start(from)).map_err(|e|e.to_string())?;
+        let mut at=from;
+        while at<to {
+            let n=(to-at).min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n]).map_err(|e|e.to_string())?;
+            b.read_exact(&mut y[..n]).map_err(|e|e.to_string())?;
+            if x[..n]!=y[..n]{return Err(format!("write outside candidate root at {at}"));}
+            at+=n as u64;
+        }
+    }
+    Ok(())
+    };
+    compare_neighbours()?;
+    if let Some((name,expected)) = desktop_libs.iter().next() {
+        let path=format!("/lib/{name}");
+        // Modify only a dependency, not the pinned main executable. Keep
+        // all filesystem checksums valid and restore the original size
+        // after the negative boot before testing main ELF tampering.
+        let edit_dso=|restore:Option<u64>| -> Result<u64,String> {
+            let file=std::fs::OpenOptions::new().read(true).write(true)
+                .open(&candidate).map_err(|e|e.to_string())?;
+            let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+            },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+            let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+            let mut dso=view.open_file(&path,sosofs::permissions::FileAccess::ReadWriteAppend)
+                .map_err(|e|format!("open DSO fixture: {e:?}"))?;
+            let size=dso.metadata().map_err(|e|format!("{e:?}"))?.1.size.get();
+            if let Some(original)=restore {
+                if original.checked_add(1)!=Some(size) {return Err("unexpected DSO fixture size".into());}
+                dso.truncate(original,0).map_err(|e|format!("restore DSO fixture: {e:?}"))?;
+                drop(dso);
+                let bytes=view.read(&path).map_err(|e|format!("{e:?}"))?;
+                if soso_update_core::hex_sha256(&bytes)!=*expected {
+                    return Err("DSO fixture restoration digest mismatch".into());
+                }
+            } else {
+                dso.append(b"\x00",0).map_err(|e|format!("alter DSO fixture: {e:?}"))?;
+                drop(dso);
+            }
+            drop(view);
+            let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+                .map_err(|e|format!("DSO fixture integrity: {e:?}"))?;
+            if report.unreferenced_blocks!=0 {return Err("DSO fixture leaked allocations".into());}
+            Ok(size)
+        };
+        let original=edit_dso(None)?;
+        let reject=dir.join("boot-v12-desktop-tampered-dso.log");
+        let guest=launch(&reject,"OVMF_VARS-v12-desktop-tampered-dso.fd")?;
+        esperar_en_fichero(&reject,"V12_DESKTOP_TEST_DSO_REJECTED",Duration::from_secs(240))?;
+        esperar_en_fichero(&reject,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,
+            "/bin/socker-prueba v12-candidate-credentials",b"",Duration::from_secs(60))?;
+        drop(guest);
+        let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
+        if code!=0 || !String::from_utf8_lossy(&out).lines()
+            .any(|l|l.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+            || !log.contains(&format!("V12_DESKTOP_TEST_REJECTED {}",-soso_abi::EACCES))
+            || log.contains("V12_DESKTOP_TEST_DIGEST_MISMATCH")
+            || log.contains("V12_DESKTOP_TEST_STARTED")
+            || log.contains("V12_DESKTOP_TEST_FRAME_PRESENTED") {
+            return Err("altered DSO was not rejected cleanly".into());
+        }
+        edit_dso(Some(original))?;
+        compare_neighbours()?;
+    } else if desktop {
+        println!("desktop WM is self-contained: no native DSO tampering fixture");
+    }
+    if desktop {
+        // Change just one byte via a normal CoW transaction, with valid
+        // filesystem CRCs, after the positive run. Appending a byte leaves
+        // the ELF headers and executable permissions intact.
+        {
+            let file=std::fs::OpenOptions::new().read(true).write(true)
+                .open(&candidate).map_err(|e|e.to_string())?;
+            let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+            },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+            let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+            let mut wm=view.open_file("/bin/soso-wm",sosofs::permissions::FileAccess::ReadWriteAppend)
+                .map_err(|e|format!("open WM for negative fixture: {e:?}"))?;
+            wm.append(b"\x00",0).map_err(|e|format!("alter WM fixture: {e:?}"))?;
+            drop(wm); drop(view);
+            let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+                .map_err(|e|format!("altered WM fixture integrity: {e:?}"))?;
+            if report.unreferenced_blocks!=0 {return Err("altered WM fixture leaked allocations".into());}
+        }
+        let reject=dir.join("boot-v12-desktop-tampered.log");
+        let guest=launch(&reject,"OVMF_VARS-v12-desktop-tampered.fd")?;
+        esperar_en_fichero(&reject,"V12_DESKTOP_TEST_DIGEST_MISMATCH",Duration::from_secs(240))?;
+        esperar_en_fichero(&reject,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,
+            "/bin/socker-prueba v12-candidate-credentials",b"",Duration::from_secs(60))?;
+        drop(guest);
+        let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
+        if code!=0 || !String::from_utf8_lossy(&out).lines()
+            .any(|l|l.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+            || !log.contains(&format!("V12_DESKTOP_TEST_REJECTED {}",-soso_abi::EACCES))
+            || log.contains("V12_DESKTOP_TEST_STARTED")
+            || log.contains("V12_DESKTOP_TEST_FRAME_PRESENTED")
+            || log.contains("soso-wm: fotograma OK") {
+            return Err("altered WM was not rejected cleanly".into());
+        }
+        compare_neighbours()?;
+    }
+    // A pending legacy resize must not grant the installed root capability.
+    // Use this same disposable copy, after the positive and negative checks.
+    let esp=gpt_part_lba(&candidate,1).ok_or("missing ESP for resize rejection")?;
+    let mut journal=vec![0u8;4096];
+    let mut sector=[0u8;512];
+    soso_resize_core::Journal{phase:soso_resize_core::JOURNAL_INTENT,
+        delta_sectors:8,slide_done:0}.encode(&mut sector);
+    journal[..512].copy_from_slice(&sector);
+    crate::fat32_write::overwrite_in_dir(&candidate,esp,&[],b"SOSORES TXT",&journal)
+        .map_err(|e|format!("prepare pending resize: {e}"))?;
+    let headers=leer_en(&candidate,offset,2*BLOCK_SIZE)?;
+    let reject=dir.join("boot-v12-installed-pending-resize.log");
+    let guest=launch(&reject,"OVMF_VARS-v12-installed-reject.fd")?;
+    esperar_en_fichero(&reject,"V12_INSTALLED_ADMISSION_REJECTED: resize journal",Duration::from_secs(240))?;
+    drop(guest);
+    let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
+    if log.contains("V12_ROOT_CANDIDATE_WRITE") || log.contains("V12_MODELS_RO_MOUNTED") || log.contains("fs: sosofs live (generación")
+        || leer_en(&candidate,offset,2*BLOCK_SIZE)?!=headers {
+        return Err("pending resize allowed root activation or changed superblocks".into());
+    }
+    std::fs::remove_file(&candidate).map_err(|e|e.to_string())?;
+    println!("installed v12: native write, offline CRC, partition bounds and pending-resize rejection OK");
+    Ok(())
+}
+
+fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path, test_v12: bool) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
     let copy = dir.join("nvme-v12-migration.img");
     let backup = dir.join("nvme-v11-root.img");
@@ -1013,6 +1472,9 @@ fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path) -> Result<(),
     cli(&["--in-place", disk, saved, "--production-policy", "--offline"])?;
     cli(&["--verify", saved, disk])?;
     cli(&["--fsck-v12", disk])?;
+    if test_v12 {
+        comprobar_arranque_v12(root,dir,&copy)?;
+    }
     cli(&["--recover", disk, saved, "--offline"])?;
     // Recovery restores both headers and every block the v11 generation
     // uses; free blocks keep what the migration staged there. Outside the

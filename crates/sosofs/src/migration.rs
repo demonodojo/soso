@@ -237,6 +237,13 @@ pub struct IntegrityReport {
 }
 
 fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<IntegrityReport, FsError> {
+    verified_allocation(fs, limit).map(|(report, _)| report)
+}
+
+/// Return the exact set of claimed blocks only after complete validation.
+/// A missing allocation, duplicate reference or invalid data CRC is fatal.
+fn verified_allocation<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize)
+    -> Result<(IntegrityReport, Vec<u8>), FsError> {
     use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::vec::Vec;
     use zerocopy::FromBytes;
@@ -377,7 +384,7 @@ fn verify_integrity<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize) -> Result<
             report.unreferenced_blocks += 1;
         }
     }
-    Ok(report)
+    Ok((report, claimed))
 }
 
 /// Read-only verification of the committed generation, including data CRCs.
@@ -1469,6 +1476,40 @@ impl<D: BlockDevice> OfflineV12<D> {
         Ok(Self(fs))
     }
     pub fn fs(&mut self) -> &mut Sosofs<D> { &mut self.0 }
+
+    /// Check the entire committed filesystem before and after maintenance.
+    pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
+        verify_integrity(&mut self.0, limit)
+    }
+
+    /// Expand within existing device capacity only. Do not repair a damaged
+    /// filesystem implicitly; the caller must investigate fsck findings.
+    pub fn grow_checked(&mut self, blocks: u64, limit: usize) -> Result<(), FsError> {
+        let report = self.verify_integrity(limit)?;
+        if report.unreferenced_blocks != 0 { return Err(FsError::Corrupt); }
+        self.0.grow_to(blocks)
+    }
+
+    /// Reclaim only allocated blocks proven unreachable from the committed
+    /// tree. Never allocate from those blocks before publishing a new
+    /// superblock: frozen still contains the original on-disk allocation.
+    /// Requires a trusted, exclusively opened offline device.
+    pub fn reclaim_unreferenced(&mut self, limit: usize) -> Result<u64, FsError> {
+        self.0.dev.invalidate_all();
+        let (report, claimed) = verified_allocation(&mut self.0, limit)?;
+        if report.unreferenced_blocks == 0 { return Ok(0); }
+        for b in 2..self.0.block_count() {
+            let byte = (b / 8) as usize;
+            let bit = 1u8 << (b % 8);
+            if claimed[byte] & bit == 0 {
+                self.0.bitmap[byte] &= !bit;
+            }
+        }
+        self.0.dirty = true;
+        self.0.commit()?;
+        Ok(report.unreferenced_blocks)
+    }
+
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
@@ -2098,6 +2139,313 @@ mod tests {
         let mut fs = RestrictedV12::open_streaming(disk, 4096).unwrap();
         assert_eq!(fs.verify_integrity(4096).unwrap(), report);
         assert_eq!(report.unreferenced_blocks, 0);
+    }
+
+    // A device with spare capacity beyond the committed filesystem.
+    // Avoid allocating a full 128 MiB image merely to cross the first
+    // bitmap-block boundary.
+    struct ExpandedDisk {
+        original: MemBlockDevice,
+        capacity: u64,
+        extra: alloc::collections::BTreeMap<u64, Block>,
+    }
+    impl BlockDevice for ExpandedDisk {
+        fn block_count(&self) -> u64 { self.capacity }
+        fn read_block(&mut self, b:u64, out:&mut Block) -> Result<(),BlockError> {
+            if b>=self.capacity { return Err(BlockError::Io); }
+            if b<self.original.block_count() { return self.original.read_block(b,out); }
+            if let Some(data)=self.extra.get(&b) { *out=*data; }
+            else { out.fill(0); }
+            Ok(())
+        }
+        fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
+            if b>=self.capacity { return Err(BlockError::Io); }
+            if b<self.original.block_count() { return self.original.write_block(b,data); }
+            self.extra.insert(b,*data);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(),BlockError> { self.original.flush() }
+    }
+
+    #[test]
+    fn v12_grow_across_bitmap_boundary_preserves_tree_and_free_space() {
+        let mut src=image_with_blocks(129);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let disk=ExpandedDisk{original:dst,capacity:BLOCK_SIZE as u64*8+9,
+            extra:alloc::collections::BTreeMap::new()};
+        let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+        let generation=fs.generation();
+        let free=fs.free_blocks();
+        let root=fs.tree_root;
+        let ino=fs.resolve("/original").unwrap();
+        let target=fs.dev.block_count();
+        assert_eq!(fs.grow_to(target+1),Err(FsError::NoSpace));
+        assert_eq!(fs.block_count(),129);
+        // Force a reservation failure without allowing writes.
+        fs.transaction_block_limit=Some(0);
+        let bitmap=fs.bitmap.clone();
+        assert_eq!(fs.grow_to(target),Err(FsError::NoSpace));
+        assert_eq!(fs.bitmap,bitmap);
+        assert_eq!(fs.frozen,bitmap);
+        assert_eq!(fs.generation(),generation);
+        assert!(!fs.dirty && !fs.write_fenced);
+        fs.transaction_block_limit=None;
+        fs.grow_to(target).unwrap();
+        assert_eq!(fs.block_count(),target);
+        assert_eq!(fs.bitmap_blocks(),2);
+        assert_eq!(fs.generation(),generation+1);
+        assert_eq!(fs.tree_root,root);
+        assert_eq!(fs.free_blocks(),free+target-129-1);
+        // Idempotence, and never shrink the volume.
+        fs.grow_to(target).unwrap();
+        fs.grow_to(129).unwrap();
+        assert_eq!(fs.generation(),generation+1);
+        let mut fs=Sosofs::mount_format(fs.into_device(),MAGIC_V12).unwrap();
+        assert_eq!(fs.block_count(),target);
+        assert_eq!(fs.resolve("/alias").unwrap(),ino);
+        assert_eq!(fs.read_file(ino).unwrap(),b"existing content");
+        assert_eq!(verify_integrity(&mut fs,1024).unwrap().unreferenced_blocks,0);
+    }
+
+    #[test]
+    fn v12_grow_survives_every_bitmap_and_superblock_publication_cut() {
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut extended=MemBlockDevice::new(256);
+        let mut block=[0;BLOCK_SIZE];
+        for b in 0..dst.block_count() {
+            dst.read_block(b,&mut block).unwrap();
+            extended.write_block(b,&block).unwrap();
+        }
+        let generation=Sosofs::mount_format(extended.clone(),MAGIC_V12).unwrap().generation();
+        let attempt=|cut,torn| {
+            let disk=CrashDisk{durable:extended.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut,torn};
+            let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+            let bitmap=fs.bitmap.clone();
+            let result=fs.grow_to(256);
+            if result.is_err() {
+                assert_eq!(result,Err(FsError::Io));
+                assert_eq!(fs.block_count(),128);
+                assert_eq!(fs.generation(),generation);
+                assert_eq!(fs.bitmap,bitmap);
+                assert_eq!(fs.frozen,bitmap);
+                assert!(!fs.dirty && fs.write_fenced);
+                assert_eq!(fs.grow_to(256),Err(FsError::Io));
+            }
+            (result,fs.into_device())
+        };
+        let (ok,complete)=attempt(usize::MAX,false);
+        ok.unwrap();
+        assert!(complete.ops>0 && complete.pending.is_empty());
+        for torn in [false,true] {
+            for cut in 0..complete.ops {
+                let (result,disk)=attempt(cut,torn);
+                assert!(result.is_err(),"cut {cut}");
+                let mut fs=Sosofs::mount_format(disk.durable,MAGIC_V12).unwrap();
+                assert!(matches!((fs.block_count(),fs.generation()),
+                    (128,g) if g==generation) || matches!((fs.block_count(),fs.generation()),
+                    (256,g) if g==generation+1));
+                let ino=fs.resolve("/original").unwrap();
+                assert_eq!(fs.read_file(ino).unwrap(),b"existing content");
+                assert_eq!(verify_integrity(&mut fs,1024).unwrap().unreferenced_blocks,0);
+                fs.grow_to(256).unwrap();
+                assert_eq!(fs.block_count(),256);
+            }
+        }
+    }
+
+    #[test]
+    fn v12_firmware_reader_rejects_escape_aliases_and_untrusted_permissions() {
+        use crate::permissions::Identity;
+        let mut src=image_with_blocks(256);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,1024).unwrap();
+        let mut view=editor.authorized(Identity{uid:0,gid:0,groups:&[]},0);
+        for dir in ["/lib","/lib/firmware","/lib/firmware/device"] {
+            view.create(dir,&[],1,0o755,true).unwrap();
+        }
+        let blob="/lib/firmware/device/blob";
+        view.create(blob,b"firmware",2,0o644,false).unwrap();
+        assert_eq!(view.read_service_firmware(blob).unwrap(),b"firmware");
+        assert!(view.read_service_firmware("/original").is_err());
+        assert!(view.read_service_firmware("/lib/firmware/../../original").is_err());
+        view.symlink("/lib/firmware/escape","/original",3).unwrap();
+        assert!(view.read_service_firmware("/lib/firmware/escape").is_err());
+        view.link_file(blob,"/lib/firmware/alias").unwrap();
+        assert!(view.read_service_firmware(blob).is_err());
+        view.unlink_file("/lib/firmware/alias").unwrap();
+        view.chmod("/lib/firmware/device",0o777).unwrap();
+        assert!(view.read_service_firmware(blob).is_err());
+        view.chmod("/lib/firmware/device",0o755).unwrap();
+        view.chmod(blob,0o600).unwrap();
+        assert!(view.read_service_firmware(blob).is_err());
+        view.chmod(blob,0o644).unwrap();
+        assert_eq!(view.read_service_firmware(blob).unwrap(),b"firmware");
+        let mut ordinary=editor.authorized(Identity{uid:1000,gid:1000,groups:&[]},0);
+        assert!(ordinary.read_service_firmware(blob).is_err());
+    }
+
+    #[test]
+    fn v12_service_logs_rotate_and_reject_links_without_mutating_target() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(2048);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,1024,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,4096).unwrap();
+        let root=Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut view=editor.authorized(root,0);
+            assert_eq!(view.append_private_log("kernel.log",b"first",1).unwrap(),(5,false));
+            assert_eq!(view.path_metadata("/var/log/kernel.log",false).unwrap().2.mode,0o600);
+            assert_eq!(view.append_private_log("kernel.log",b" second",2).unwrap(),(12,false));
+            assert_eq!(view.read("/var/log/kernel.log").unwrap(),b"first second");
+            assert!(view.append_private_log("../original",b"x",3).is_err());
+            assert!(view.append_private_log("kernel.log",&[0;4097],3).is_err());
+            // A historical symlink must not redirect even a normal append.
+            view.symlink("/var/log/kernel.log.1","/original",4).unwrap();
+            assert!(matches!(view.append_private_log("kernel.log",b"bad",5),Err(AuthorizationError::Denied)));
+            assert_eq!(view.read("/original").unwrap(),b"existing content");
+            view.unlink_file("/var/log/kernel.log.1").unwrap();
+            view.link_file("/original","/var/log/kernel.log.1").unwrap();
+            assert!(matches!(view.append_private_log("kernel.log",b"bad",5),Err(AuthorizationError::Denied)));
+            view.unlink_file("/var/log/kernel.log.1").unwrap();
+            view.replace("/var/log/kernel.log",&alloc::vec![b'a';1024*1024],6).unwrap();
+            assert_eq!(view.append_private_log("kernel.log",b"new",7).unwrap(),(3,true));
+            assert_eq!(view.read("/var/log/kernel.log.1").unwrap().len(),1024*1024);
+        }
+        let mut editor=OfflineV12::open(editor.into_device(),4096).unwrap();
+        assert_eq!(editor.verify_integrity(4096).unwrap().unreferenced_blocks,0);
+        let mut view=editor.authorized(root,0);
+        assert_eq!(view.read("/var/log/kernel.log").unwrap(),b"new");
+        let mut ordinary=editor.authorized(Identity{uid:1000,gid:1000,groups:&[]},0);
+        assert!(ordinary.read("/var/log/kernel.log").is_err());
+        assert!(ordinary.append_private_log("kernel.log",b"bad",8).is_err());
+    }
+
+    // Simulate leaked allocation bits in an otherwise valid committed map.
+    fn v12_leaked_image() -> (MemBlockDevice,u64) {
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut fs=Sosofs::mount_format(dst,MAGIC_V12).unwrap();
+        let leak=(2..fs.block_count()).rev().find(|&b|!fs.bloque_en_uso(b)).unwrap();
+        fs.bitmap[(leak/8) as usize]|=1u8<<(leak%8);
+        fs.dirty=true;
+        fs.commit().unwrap();
+        assert_eq!(verify_integrity(&mut fs,1024).unwrap().unreferenced_blocks,1);
+        (fs.into_device(),leak)
+    }
+
+    #[test]
+    fn v12_reclaim_leaked_bitmap_is_idempotent_and_preserves_data() {
+        let (disk,leak)=v12_leaked_image();
+        let mut editor=OfflineV12::open(disk,128).unwrap();
+        let before=editor.verify_integrity(1024).unwrap();
+        let root=editor.fs().tree_root;
+        let free=editor.fs().free_blocks();
+        editor.fs().transaction_block_limit=Some(0);
+        assert_eq!(editor.reclaim_unreferenced(1024),Err(FsError::NoSpace));
+        assert_eq!(editor.verify_integrity(1024).unwrap(),before);
+        editor.fs().transaction_block_limit=None;
+        assert_eq!(editor.reclaim_unreferenced(1024).unwrap(),1);
+        assert_eq!(editor.fs().free_blocks(),free+1);
+        assert!(!editor.fs().bloque_en_uso(leak));
+        assert_eq!(editor.fs().tree_root,root);
+        let mut editor=OfflineV12::open(editor.into_device(),128).unwrap();
+        let after=editor.verify_integrity(1024).unwrap();
+        assert_eq!(after,IntegrityReport{generation:before.generation+1,unreferenced_blocks:0,..before});
+        let ino=editor.fs().resolve("/original").unwrap();
+        assert_eq!(editor.fs().resolve("/alias").unwrap(),ino);
+        assert_eq!(editor.fs().read_file(ino).unwrap(),b"existing content");
+        assert_eq!(editor.reclaim_unreferenced(1024).unwrap(),0);
+        assert_eq!(editor.verify_integrity(1024).unwrap(),after);
+    }
+
+    #[test]
+    fn v12_reclaim_survives_every_publication_cut() {
+        let (before,_)=v12_leaked_image();
+        let attempt=|cut,torn| {
+            let disk=CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut,torn};
+            let mut editor=OfflineV12::open(disk,128).unwrap();
+            let original=editor.fs().bitmap.clone();
+            let result=editor.reclaim_unreferenced(1024);
+            if result.is_err() {
+                assert_eq!(result,Err(FsError::Io));
+                assert_eq!(editor.fs().bitmap,original);
+                assert!(editor.fs().write_fenced);
+            }
+            (result,editor.into_device())
+        };
+        let (ok,complete)=attempt(usize::MAX,false);
+        assert_eq!(ok,Ok(1));
+        assert!(complete.ops>0 && complete.pending.is_empty());
+        for torn in [false,true] {
+            for cut in 0..complete.ops {
+                let (result,disk)=attempt(cut,torn);
+                assert!(result.is_err(),"cut {cut}");
+                let mut editor=OfflineV12::open(disk.durable,128).unwrap();
+                let observed=editor.verify_integrity(1024).unwrap();
+                assert!(observed.unreferenced_blocks<=1);
+                let ino=editor.fs().resolve("/original").unwrap();
+                assert_eq!(editor.fs().read_file(ino).unwrap(),b"existing content");
+                assert_eq!(editor.reclaim_unreferenced(1024).unwrap(),observed.unreferenced_blocks);
+                assert_eq!(editor.verify_integrity(1024).unwrap().unreferenced_blocks,0);
+            }
+        }
+    }
+
+    #[test]
+    fn v12_reclaim_refuses_missing_live_allocation_without_writes() {
+        let (disk,_)=v12_leaked_image();
+        let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+        // Clear the allocation of the published bitmap itself on disk.
+        let b=fs.bitmap_start();
+        let index=(b/8) as usize;
+        let physical=b+(index/BLOCK_SIZE) as u64;
+        let mut block=[0;BLOCK_SIZE];
+        fs.dev.read_block(physical,&mut block).unwrap();
+        block[index%BLOCK_SIZE]&=!(1u8<<(b%8));
+        fs.dev.write_block(physical,&block).unwrap();
+        let disk=CrashDisk{durable:fs.into_device(),pending:alloc::collections::BTreeMap::new(),
+            ops:0,cut:usize::MAX,torn:false};
+        let mut editor=OfflineV12::open(disk,128).unwrap();
+        assert_eq!(editor.reclaim_unreferenced(1024),Err(FsError::Corrupt));
+        assert_eq!(editor.fs().dev.ops,0);
+    }
+
+    #[test]
+    fn v12_generation_exhaustion_rejects_mutation_and_publication_without_io() {
+        let mut src=image();
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        // Install a valid final-generation superblock in both slots.
+        let mut fs=Sosofs::mount_format(dst,MAGIC_V12).unwrap();
+        let mut sb=fs.sb;
+        sb.generation=u64::MAX.into();
+        let mut block=[0;BLOCK_SIZE];
+        sb.write_to_block(&mut block);
+        for slot in 0..2 { fs.dev.write_block(slot,&block).unwrap(); }
+        fs.dev.flush().unwrap();
+        let disk=CrashDisk{durable:fs.into_device(),pending:alloc::collections::BTreeMap::new(),
+            ops:0,cut:usize::MAX,torn:false};
+        let mut fs=Sosofs::mount_format(disk,MAGIC_V12).unwrap();
+        let bitmap=fs.bitmap.clone();
+        let root=fs.tree_root;
+        assert_eq!(fs.create_owned(ROOT_INODE,"exhausted",b"data",0,
+            InodePermissions{uid:0,gid:0,mode:0o600},false),Err(FsError::Corrupt));
+        fs.dirty=true;
+        assert_eq!(fs.commit(),Err(FsError::Corrupt));
+        assert_eq!(fs.generation(),u64::MAX);
+        assert_eq!(fs.tree_root,root);
+        assert_eq!(fs.bitmap,bitmap);
+        assert!(!fs.dirty && !fs.write_fenced);
+        assert_eq!(fs.dev.ops,0);
+        assert_eq!(fs.resolve("/exhausted"),Err(FsError::NotFound));
     }
 
     #[test]
@@ -2994,10 +3342,17 @@ mod tests {
             Err(AuthorizationError::Filesystem(FsError::DirNotEmpty)));
         assert_eq!(fs.overlay_rename(id,hi,&layers,"/tree","/into-tree/cycle",0),
             Err(AuthorizationError::InvalidPath));
-        assert_eq!(fs.overlay_rename(id,hi,&layers,"/linked","/new-linked",0),Err(AuthorizationError::Denied));
+        // Complete visible alias groups now move together, tested after the failed operations.
         assert_eq!(fs.overlay_rename(id,tight,&layers,"/only","/new-only",0),
             Err(AuthorizationError::Filesystem(FsError::NoSpace)));
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.overlay_rename(id,hi,&layers,"/linked","/new-linked",0).unwrap();
+        {
+            let mut view=fs.authorized_scoped(id,0o022,Some(hi)).unwrap();
+            assert_eq!(view.path_metadata("/new-linked/file",false).unwrap().0,
+                view.path_metadata("/linked-alias",false).unwrap().0);
+            assert_eq!(view.read("/linked-alias").unwrap(),b"link");
+        }
         // Whiteout of the last destination child makes the merged victim
         // empty. Moving into it must not resurrect its lower contents.
         fs.overlay_unlink(id,hi,&layers,"/dest/foreign",0).unwrap();
@@ -3637,7 +3992,8 @@ mod tests {
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
         let topology=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
         let tight=fs.prepare_overlay_roots(id,"/tight",&["/base"],1).unwrap();
-        fs.install_image_guards(&topology.reservations().unwrap()).unwrap();
+        fs.admit_overlay_namespace(11,id,topology.clone(),&[]).unwrap();
+        fs.admit_overlay_namespace(12,id,tight.clone(),&[]).unwrap();
         let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
         let before=fs.verify_integrity(1024).unwrap();
         for path in ["/sub/denied","/sub/write-only","/locked/file"] {
@@ -3648,7 +4004,7 @@ mod tests {
             false,false,true,true,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::SymlinkLoop)));
         assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&topology,"/dangling",FileAccess::Write,
             true,true,false,false,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::Exists)));
-        assert_eq!(fs.open_overlay_mutating_descriptor(owner,id,&tight,"/sub/file",FileAccess::ReadWrite,
+        assert_eq!(fs.open_overlay_mutating_descriptor(DescriptorOwner{namespace:12,..owner},id,&tight,"/sub/file",FileAccess::ReadWrite,
             false,false,false,false,0o600,0o022,0),Err(AuthorizationError::Filesystem(FsError::NoSpace)));
         assert_eq!(fs.verify_integrity(1024).unwrap(),before);
         let fd=fs.open_overlay_mutating_descriptor(owner,id,&topology,"/link",FileAccess::ReadWrite,
@@ -3773,7 +4129,7 @@ mod tests {
             let attempt=|disk:CrashDisk| {
                 let mut fs=RestrictedV12::open(disk,256).unwrap();
                 let topo=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
-                fs.install_image_guards(&topo.reservations().unwrap()).unwrap();
+                fs.admit_overlay_namespace(11,id,topo.clone(),&[]).unwrap();
                 let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
                 let path=if op==2{"/sub/new"}else{"/sub/file"};
                 let result=fs.open_overlay_mutating_descriptor(owner,id,&topo,path,FileAccess::ReadWrite,
@@ -4758,6 +5114,7 @@ mod tests {
                 v.create(p,b"",0,0o755,true).unwrap();
             }
             v.create("/tools/tool",b"old",0,0o700,false).unwrap();
+            v.chmod("/tools/tool",0o700).unwrap();
             v.symlink("/base/tool","/bin/tool",0).unwrap();
         }
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
@@ -4822,6 +5179,12 @@ mod tests {
         assert_eq!(fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut out).unwrap(),5);
         assert_eq!(&out[..5],b"lower");
         fs.retire_overlay_namespace(12).unwrap();
+        // Existing directory leases remain usable, but cannot mint a new
+        // lease or be used by a different owner after retirement.
+        assert!(fs.open_overlay_directory_descriptor(other,id,"/",false).is_err());
+        assert!(fs.duplicate_descriptor(other,dir,id,FileAccess::Directory).is_err());
+        assert!(fs.overlay_directory_page(owner,dir,id,0,64,true).is_err());
+        assert_eq!(fs.overlay_directory_metadata(other,dir,id).unwrap().1.file_type,crate::layout::FT_DIR);
         fs.close_descriptor(owner,fd,id).unwrap();
         assert_eq!(fs.live_overlay_reservations().unwrap().len(),2);
         assert_eq!(fs.authorized(id,0o022).replace("/base/file",b"bad",0),

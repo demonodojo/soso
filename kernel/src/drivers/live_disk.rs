@@ -119,7 +119,7 @@ fn read_gpt_entries(backend: LiveBackend, quiet: bool) -> Option<[u8; SECTOR * 4
     Some(ents)
 }
 
-/// Read-only, strict admission for a future installed v12 mount. Unlike
+/// Strict geometry validation for v12 admission. Unlike
 /// legacy recovery discovery, require both complete GPT copies to agree.
 /// Never repair or publish geometry from this path.
 fn backend_sectors(backend: LiveBackend) -> Option<u64> {
@@ -156,6 +156,10 @@ fn read_certified_table(backend: LiveBackend, sectors: u64, lba: u64)
 /// ring3 fixture layout: p2 alone, no ESP/models, on a controller whose
 /// raw access is already blocked by the root-test guard.
 pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<bool, &'static str> {
+    validate_v12_partition(root, false).map(|(_, fixture)| fixture)
+}
+
+fn validate_v12_partition(root: &LiveRootDev, installed: bool) -> Result<(LivePart,bool), &'static str> {
     let part = root.part().ok_or("missing cached root")?;
     let sectors = backend_sectors(root.backend).ok_or("unknown disk capacity")?;
     let final_lba = sectors.checked_sub(1).ok_or("empty disk")?;
@@ -176,9 +180,31 @@ pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<bool, &'static
     if part.first_lba != first || part.sectors != count || part.guid != gptdisk::entry_unique(entry) {
         return Err("GPT root changed since discovery");
     }
-    // A strict read does not relax the existing live-write prohibition.
-    Ok(gptdisk::used_count(&entries, &a) == 1
-        && matches!(root.backend, LiveBackend::Virtio0 | LiveBackend::Nvme(0)))
+    let fixture = gptdisk::used_count(&entries, &a) == 1
+        && matches!(root.backend, LiveBackend::Virtio0 | LiveBackend::Nvme(0));
+    if installed {
+        // Only NVMe slot 0 for now: the raw disk ABI already protects this
+        // controller for mounted v12, and its flush is a real NVMe command.
+        if root.backend != LiveBackend::Nvme(0) || fixture {
+            return Err("unsupported installed v12 backend/layout");
+        }
+        let esp = gptdisk::entry(&entries, &a, GPT_ESP).ok_or("missing ESP entry")?;
+        let esp_type = gptdisk::Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+            .ok_or("invalid ESP GUID")?;
+        if !gptdisk::entry_used(esp) || gptdisk::entry_type(esp) != esp_type {
+            return Err("installed ESP type invalid");
+        }
+        let cached = current_part(GPT_ESP).ok_or("missing cached ESP")?;
+        if cached.backend != part.backend || cached.first_lba != gptdisk::entry_first_lba(esp)
+            || cached.first_lba.checked_add(cached.sectors).and_then(|n| n.checked_sub(1)) != Some(gptdisk::entry_last_lba(esp))
+            || cached.guid != gptdisk::entry_unique(esp) {
+            return Err("ESP changed since discovery");
+        }
+        // GPT bit 60 is the read-only attribute for basic data partitions.
+        let attr = u64::from_le_bytes(entry[48..56].try_into().map_err(|_| "invalid root attributes")?);
+        if attr & (1u64 << 60) != 0 { return Err("root partition is read-only"); }
+    }
+    Ok((part, fixture))
 }
 
 fn try_backend(backend: LiveBackend) -> Option<()> {
@@ -483,6 +509,101 @@ pub fn disk_slide_sectors(src_lba: u64, dst_lba: u64, sectors: u64) -> Result<()
 
 pub struct LiveRootDev {
     backend: LiveBackend,
+}
+
+/// A pinned root-only capability. It cannot be constructed from arbitrary
+/// LBAs or used to write the ESP, GPT or models. The legacy device paths
+/// retain their root_test guards.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) struct InstalledV12RootDev {
+    part: LivePart,
+}
+
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn installed_v12_root(root: &LiveRootDev) -> Result<InstalledV12RootDev, &'static str> {
+    let (part, _) = validate_v12_partition(root, true)?;
+    if !super::modo::instalado_declarado() {
+        return Err("installed identity missing or belongs to another ESP");
+    }
+    if !crate::fs_resize::v12_installed_resize_idle() {
+        return Err("resize journal missing, corrupt or not idle");
+    }
+    Ok(InstalledV12RootDev { part })
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl BlockDevice for InstalledV12RootDev {
+    fn block_count(&self) -> u64 { self.part.sectors / (BLOCK_SIZE / SECTOR) as u64 }
+
+    fn read_block(&mut self, b:u64, out:&mut Block) -> Result<(),BlockError> {
+        read_block_512(&self.part,b,out)
+    }
+
+    fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
+        if !crate::task::v12_io::root_candidate() { return Err(BlockError::Io); }
+        let relative=b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+        let absolute=self.part.checked_lba(relative,BLOCK_SIZE)?;
+        // The entire aligned 4 KiB request is checked before any I/O. For
+        // NVMe 4Kn this is a full native LBA, not read-modify-write.
+        if self.part.backend != LiveBackend::Nvme(0) { return Err(BlockError::Io); }
+        nvme_write_sectors(0,absolute,data).map_err(|_| BlockError::Io)
+    }
+
+    fn flush(&mut self) -> Result<(),BlockError> {
+        if !crate::task::v12_io::root_candidate() || self.part.backend != LiveBackend::Nvme(0) {
+            return Err(BlockError::Io);
+        }
+        crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
+    }
+}
+
+/// A read-only pinned model partition, deliberately not a LiveModelsDev.
+#[cfg(feature="v12-installed-root")]
+pub(crate) struct CandidateModelsDev { part:LivePart }
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_models_dev()->Result<CandidateModelsDev,&'static str>{
+    if !crate::task::v12_io::root_candidate(){return Err("no candidate root");}
+    let root=root_dev().ok_or("no installed root")?;
+    let (root_part,_)=validate_v12_partition(&root,true)?;
+    let sectors=backend_sectors(root_part.backend).ok_or("unknown capacity")?;
+    let (a,entries)=read_certified_table(root_part.backend,sectors,1)?;
+    let (b,backup)=read_certified_table(root_part.backend,sectors,sectors.checked_sub(1).ok_or("empty disk")?)?;
+    gptdisk::validate_mirror(&a,&entries,&b,&backup).map_err(|_|"GPT copies disagree")?;
+    let e=gptdisk::entry(&entries,&a,GPT_MODELS).ok_or("missing models entry")?;
+    let linux=gptdisk::Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").ok_or("invalid GUID")?;
+    if !gptdisk::entry_used(e) || gptdisk::entry_type(e)!=linux {return Err("invalid models partition type");}
+    let first=gptdisk::entry_first_lba(e);
+    let count=gptdisk::entry_last_lba(e).checked_sub(first).and_then(|n|n.checked_add(1)).ok_or("models range overflow")?;
+    let part=current_part(GPT_MODELS).ok_or("no cached models partition")?;
+    let per=(BLOCK_SIZE/SECTOR) as u64;
+    // A final partial block is never exposed by block_count/read bounds.
+    if first%per!=0 || count<2*per
+        || part.backend!=root_part.backend || part.first_lba!=first || part.sectors!=count
+        || part.guid!=gptdisk::entry_unique(e) {
+        return Err("models partition changed or not aligned");
+    }
+    Ok(CandidateModelsDev{part})
+}
+
+#[cfg(feature="v12-installed-root")]
+impl BlockDevice for CandidateModelsDev {
+    fn block_count(&self)->u64{self.part.sectors/(BLOCK_SIZE/SECTOR) as u64}
+    fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{read_block_512(&self.part,b,out)}
+    fn read_blocks(&mut self,b:u64,out:&mut [u8])->Result<(),BlockError>{
+        if out.len()%BLOCK_SIZE!=0 || out.len()/BLOCK_SIZE>self.max_blocks_per_request(){
+            return Err(BlockError::OutOfRange);
+        }
+        if b.checked_add((out.len()/BLOCK_SIZE) as u64).is_none_or(|end|end>self.block_count()) {
+            return Err(BlockError::OutOfRange);
+        }
+        read_blocks_512(&self.part,b,out)
+    }
+    fn max_blocks_per_request(&self)->usize {
+        crate::drivers::nvme::max_blocks4k_slot(0).clamp(1,sosomfs::MAX_REQ_BLOCKS)
+    }
+    fn write_block(&mut self,_:u64,_:&Block)->Result<(),BlockError>{Err(BlockError::Io)}
+    fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}
 }
 
 pub struct LiveModelsDev {

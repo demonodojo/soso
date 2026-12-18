@@ -105,8 +105,21 @@ impl ProductionPolicy {
     pub fn permissions(&self, facts: &BTreeMap<u64, InodeFacts>, ino: u64, inode: &InodeItem)
         -> Result<InodePermissions, FsError> {
         let f = facts.get(&ino).ok_or(FsError::Corrupt)?;
+        self.permissions_for_facts(f, inode)
+    }
+
+    /// The fresh-image builder uses the same policy as migration, on the
+    /// final virtual path rather than the host file's ownership and mode.
+    pub(crate) fn permissions_for_facts(&self, f: &InodeFacts, inode: &InodeItem)
+        -> Result<InodePermissions, FsError> {
         let first = f.paths.first().ok_or(FsError::Corrupt)?;
-        let private = f.paths.iter().any(|p| PRIVATE_PATHS.contains(&p.as_str()));
+        let private = f.paths.iter().any(|p| {
+            if PRIVATE_PATHS.contains(&p.as_str()) { return true; }
+            let Some(name)=p.strip_prefix("/var/log/") else { return false; };
+            let base=name.strip_suffix(".1").or_else(||name.strip_suffix(".2"))
+                .or_else(||name.strip_suffix(".3")).unwrap_or(name);
+            matches!(base,"kernel.log"|"aplicaciones.log"|"actualizaciones.log")
+        });
         // One owner only if every name agrees; any disagreement keeps root.
         let owner = self.owner_of(first)
             .filter(|o| f.paths.iter().all(|p| self.owner_of(p).is_some_and(|q| q == *o)));

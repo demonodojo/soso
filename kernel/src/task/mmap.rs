@@ -29,9 +29,47 @@ pub struct MmapRegion {
     pub sin_acceso: bool,
     /// Segmento compartido (`SYS_SHM_*`); 0 si no aplica.
     pub shm_id: u64,
-    /// Eager private v12 snapshot; must never be faulted from legacy inodes,
-    /// made writable/executable, or grown as anonymous memory.
+    /// Protected private v12 mapping: inode 0 is an eager resident snapshot;
+    /// a synthetic model inode selects the dedicated lazy RO fault path.
+    /// Neither may use legacy file faults, change protection or grow.
     pub v12_snapshot: bool,
+}
+
+/// Compute the exact file interval for a lazy protected page, including
+/// the last partial page. Reject malformed or out-of-region requests
+/// before allocating a frame or issuing I/O.
+#[cfg(any(feature = "v12-installed-root", test))]
+pub(super) fn model_page_range(r: &MmapRegion, va: u64) -> Option<(usize, usize)> {
+    if !r.v12_snapshot || r.inode == 0 || r.writable || r.exec
+        || r.sin_acceso || r.shm_id != 0 || va % 4096 != 0 {
+        return None;
+    }
+    let delta = va.checked_sub(r.virt_start)?;
+    if delta >= r.len || r.len - delta < 4096 {
+        return None;
+    }
+    let off = r.file_offset.checked_add(delta)?;
+    let n = r.file_len.checked_sub(off)?.min(4096);
+    if n == 0 || off % 4096 != 0 {
+        return None;
+    }
+    Some((usize::try_from(off).ok()?, usize::try_from(n).ok()?))
+}
+
+/// Linux private model mapping may include the zero-filled tail of the
+/// final file page, but not a whole page beyond EOF (SIGBUS is not
+/// implemented for these protected mappings). Return the real byte count
+/// and virtual page-aligned length separately.
+pub(super) fn linux_model_extent(offset: u64, len: u64, size: u64) -> Option<(u64, u64)> {
+    if len == 0 || offset % 4096 != 0 || offset >= size {
+        return None;
+    }
+    let aligned = len.checked_next_multiple_of(4096)?;
+    let remaining = size.checked_sub(offset)?;
+    if aligned > remaining.checked_next_multiple_of(4096)? {
+        return None;
+    }
+    Some((aligned.min(remaining), aligned))
 }
 
 pub fn region_prot(r: &MmapRegion) -> UserProt {
@@ -56,10 +94,13 @@ const HUGE_ALIGN: u64 = 2 * 1024 * 1024;
 /// al final de la región que colisiona (no de 4 KiB en 4 KiB: la ventana es
 /// de cientos de GiB).
 pub fn next_addr(regions: &[MmapRegion], hint: u64, len: u64) -> Option<u64> {
-    let len = len.next_multiple_of(4096);
+    if len == 0 {
+        return None;
+    }
+    let len = len.checked_add(4095)? & !4095;
     let align = if len >= HUGE_ALIGN { HUGE_ALIGN } else { 4096 };
-    let start = if hint == 0 { MMAP_BASE } else { hint };
-    let mut addr = start.next_multiple_of(align);
+    let start = hint.max(MMAP_BASE);
+    let mut addr = start.checked_add(align - 1)? & !(align - 1);
     loop {
         if addr.checked_add(len).is_none_or(|end| end > MMAP_LIMIT) {
             return None;
@@ -67,7 +108,7 @@ pub fn next_addr(regions: &[MmapRegion], hint: u64, len: u64) -> Option<u64> {
         match first_overlap(regions, addr, len) {
             None => return Some(addr),
             Some(region_end) => {
-                addr = region_end.next_multiple_of(align);
+                addr = region_end.checked_add(align - 1)? & !(align - 1);
             }
         }
     }
@@ -104,6 +145,9 @@ pub fn split_prot(
     exec: bool,
     sin_acceso: bool,
 ) -> bool {
+    if len == 0 {
+        return false;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
@@ -170,6 +214,9 @@ pub fn split_prot(
 /// desmapeando los extremos y se queda con el medio, y borrar la región entera
 /// dejaba ese medio sin registro («sin región mmap» en la primera escritura).
 pub fn remove_region(regions: &mut Vec<MmapRegion>, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
@@ -196,4 +243,105 @@ pub fn remove_region(regions: &mut Vec<MmapRegion>, addr: u64, len: u64) -> bool
     }
     *regions = out;
     hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_region() -> MmapRegion {
+        MmapRegion {
+            virt_start: MMAP_BASE,
+            len: 3 * 4096,
+            inode: 42,
+            file_offset: 8192,
+            file_len: 5 * 4096,
+            writable: false,
+            exec: false,
+            sin_acceso: false,
+            shm_id: 0,
+            v12_snapshot: true,
+        }
+    }
+
+    #[test]
+    fn linux_model_extent_allows_only_the_partial_eof_page() {
+        assert_eq!(linux_model_extent(4096, 4096, 4096 + 17), Some((17, 4096)));
+        assert_eq!(linux_model_extent(4096, 12, 4096 + 17), Some((17, 4096)));
+        assert_eq!(linux_model_extent(0, 12, 8192), Some((4096, 4096)));
+        assert_eq!(linux_model_extent(0, 8192, 4096 + 17), Some((4113, 8192)));
+        assert_eq!(linux_model_extent(4096, 4097, 4096 + 17), None);
+        assert_eq!(linux_model_extent(8192, 1, 8192), None);
+        assert_eq!(linux_model_extent(1, 4096, 8192), None);
+        assert_eq!(linux_model_extent(0, 0, 8192), None);
+        assert_eq!(linux_model_extent(0, u64::MAX, 8192), None);
+    }
+
+    #[test]
+    fn address_allocation_rejects_invalid_ranges() {
+        assert_eq!(next_addr(&[], 0, 0), None);
+        assert_eq!(next_addr(&[], 0, u64::MAX), None);
+        assert_eq!(next_addr(&[], u64::MAX, 4096), None);
+        assert_eq!(next_addr(&[], MMAP_LIMIT, 4096), None);
+        assert_eq!(next_addr(&[], 1, 1), next_addr(&[], 0, 1));
+    }
+
+    #[test]
+    fn allocation_skips_existing_model_region() {
+        let r = model_region();
+        assert_eq!(next_addr(&[r], MMAP_BASE, 4096), Some(MMAP_BASE + 3 * 4096));
+    }
+
+    #[test]
+    fn partial_unmap_preserves_model_identity_and_offset() {
+        let mut regions = Vec::new();
+        regions.push(model_region());
+        assert!(remove_region(&mut regions, MMAP_BASE + 4096, 4096));
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].len, 4096);
+        assert_eq!(regions[1].virt_start, MMAP_BASE + 8192);
+        assert_eq!(regions[1].file_offset, 16384);
+        assert!(regions.iter().all(|r| r.v12_snapshot && r.inode == 42 && !r.writable && !r.exec));
+        assert!(find_region(&regions, MMAP_BASE + 4096).is_none());
+    }
+
+    #[test]
+    fn model_page_ranges_respect_requested_end_and_split() {
+        let mut r = model_region();
+        r.file_len -= 17;
+        assert_eq!(model_page_range(&r, MMAP_BASE), Some((8192, 4096)));
+        assert_eq!(model_page_range(&r, MMAP_BASE + 8192), Some((16384, 4079)));
+        assert_eq!(model_page_range(&r, MMAP_BASE + 12288), None);
+        assert_eq!(model_page_range(&r, MMAP_BASE - 4096), None);
+        assert_eq!(model_page_range(&r, MMAP_BASE + 1), None);
+        let mut regions = alloc::vec![r];
+        assert!(remove_region(&mut regions, MMAP_BASE + 4096, 4096));
+        assert_eq!(model_page_range(&regions[1], MMAP_BASE + 8192), Some((16384, 4079)));
+        assert_eq!(model_page_range(&regions[0], MMAP_BASE + 4096), None);
+    }
+
+    #[test]
+    fn model_page_ranges_reject_invalid_backing() {
+        let mut r = model_region();
+        r.writable = true;
+        assert_eq!(model_page_range(&r, MMAP_BASE), None);
+        r.writable = false;
+        r.file_offset = u64::MAX - 4095;
+        r.file_len = u64::MAX;
+        assert_eq!(model_page_range(&r, MMAP_BASE + 4096), None);
+        r.file_offset = 8192;
+        r.file_len = 8192;
+        assert_eq!(model_page_range(&r, MMAP_BASE), None);
+    }
+
+    #[test]
+    fn empty_ranges_leave_model_book_unchanged() {
+        let mut regions = Vec::new();
+        regions.push(model_region());
+        assert!(!remove_region(&mut regions, MMAP_BASE + 4096, 0));
+        assert!(!split_prot(&mut regions, MMAP_BASE + 4096, 0, true, true, false));
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].len, 3 * 4096);
+        assert!(!regions[0].writable);
+    }
 }

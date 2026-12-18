@@ -635,7 +635,7 @@ pub fn map_to_user(handle: u64, user_ptr: u64, len: u64, off: u64) -> Result<u64
     let (o, n) = (off as usize, len as usize);
     crate::task::with_current(|p| {
         let space = p.space.as_ref().ok_or(abi::EFAULT)?;
-        space.write(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[o..o + n]).ok_or(abi::EFAULT)?;
+        space.write_user(user_ptr, &buf.bytes().ok_or(abi::EFAULT)?[o..o + n]).ok_or(abi::EFAULT)?;
         Ok(0)
     })
 }
@@ -657,7 +657,7 @@ fn bajar_de_vram(va: u64, desde: u64, user_ptr: u64, n: usize) -> Result<u64, i6
         crate::task::with_current(|p| {
             let space = p.space.as_ref().ok_or(abi::EFAULT)?;
             space
-                .write(user_ptr + hecho as u64, util)
+                .write_user(user_ptr + hecho as u64, util)
                 .ok_or(abi::EFAULT)
         })?;
         hecho += util.len();
@@ -699,6 +699,7 @@ fn subir_por_trozos_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result
             SUBIDAS_DMA.fetch_add(1, Ordering::Relaxed);
             return Ok(0);
         }
+        Err(Motivo::DmaIncierto) => return Err(gpu_eio(line!())),
         Err(motivo) => aviso_rebote(motivo, user_ptr, n),
     }
     SUBIDAS_REBOTE.fetch_add(1, Ordering::Relaxed);
@@ -710,7 +711,7 @@ fn subir_por_trozos_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result
         crate::task::with_current(|p| -> Result<u64, i64> {
             let space = p.space.as_ref().ok_or(abi::EFAULT)?;
             space
-                .read(user_ptr + off as u64, &mut tmp[..c])
+                .read_user(user_ptr + off as u64, &mut tmp[..c])
                 .ok_or(abi::EFAULT)?;
             Ok(0)
         })?;
@@ -747,6 +748,7 @@ enum Motivo {
     SinEspacio,
     PhysPages,
     CapaC,
+    DmaIncierto,
 }
 
 /// Una línea de serie la primera vez y sólo la primera: son cientos de subidas
@@ -763,6 +765,7 @@ fn aviso_rebote(motivo: Motivo, user_ptr: u64, n: usize) {
         Motivo::SinEspacio => "el proceso no tiene espacio de direcciones",
         Motivo::PhysPages => "páginas del origen sin materializar",
         Motivo::CapaC => "el CE rechazó el lote",
+        Motivo::DmaIncierto => "DMA sin confirmación de finalización",
     };
     klogln!(
         "gpu: subida a VRAM por rebote — {} (origen en +{}, {} B). El camino DMA sin copia NO se está usando",
@@ -825,7 +828,8 @@ fn subir_por_dma_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result<()
         let paginas = (lead_in + ce_io_bytes(c)).div_ceil(4096);
         let ventana = (paginas * 4096) as u64;
         let ini = base + off as u64;
-        crate::mm::reclaim::pin_range(&space, ini, ventana);
+        let pin = crate::mm::reclaim::DmaPinGuard::new(&space, ini, ventana)
+            .ok_or(Motivo::PhysPages)?;
         let r = space
             .phys_pages(ini, ventana, &mut phys[..paginas])
             .ok_or(Motivo::PhysPages)
@@ -840,9 +844,18 @@ fn subir_por_dma_at(va: u64, dev_off: u64, user_ptr: u64, n: usize) -> Result<()
                     lead_in as u32,
                     c as u64,
                 )
-                .map_err(|()| Motivo::CapaC)
+                .map_err(|error| match error {
+                    crate::lxdde::DmaUploadError::Rejected => Motivo::CapaC,
+                    crate::lxdde::DmaUploadError::Uncertain => Motivo::DmaIncierto,
+                })
             });
-        crate::mm::reclaim::unpin_range(&space, ini, ventana);
+        if matches!(r, Err(Motivo::DmaIncierto)) {
+            // Native completion is uncertain. Keep the source pinned and
+            // never retry through the bounce path until quiescence is proven.
+            core::mem::forget(pin);
+            return Err(Motivo::DmaIncierto);
+        }
+        drop(pin);
         r?;
         off += c;
     }
@@ -945,7 +958,7 @@ fn upload_compositor_rect_from_user(
             for k in 0..n as u64 {
                 let o = (k * row_bytes) as usize;
                 space
-                    .read(src_ptr + primera + k * pitch as u64, &mut tmp[o..o + row_bytes as usize])
+                    .read_user(src_ptr + primera + k * pitch as u64, &mut tmp[o..o + row_bytes as usize])
                     .ok_or(abi::EFAULT)?;
             }
             Ok(())
@@ -1195,7 +1208,7 @@ pub fn upload_from_user(handle: u64, user_ptr: u64, len: u64) -> Result<u64, i64
     crate::task::with_current(|p| -> Result<u64, i64> {
         let space = p.space.as_ref().ok_or(abi::EFAULT)?;
         space
-            .read(user_ptr, &mut slot.bytes_mut().ok_or(abi::EFAULT)?[..n])
+            .read_user(user_ptr, &mut slot.bytes_mut().ok_or(abi::EFAULT)?[..n])
             .ok_or(abi::EFAULT)?;
         Ok(0)
     })?;
@@ -2687,7 +2700,7 @@ fn grafo_cmd(mut g: spin::MutexGuard<'_, GpuState>, soft: bool, cmd: &[u8]) -> R
             }
             crate::task::with_current(|p| {
                 let space = p.space.as_ref().ok_or(abi::EFAULT)?;
-                space.write(out_ptr, &ventana[out_off..out_off + out_len]).ok_or(abi::EFAULT)
+                space.write_user(out_ptr, &ventana[out_off..out_off + out_len]).ok_or(abi::EFAULT)
             })?;
             Ok(submit_bits(true))
         }

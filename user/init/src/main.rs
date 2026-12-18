@@ -34,7 +34,10 @@ fn main(args: &[String]) -> u8 {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
     let op = args.get(1).map(|s| s.as_str()).unwrap_or("");
     if args.is_empty() {
-        return lanzar_shell();
+        return lanzar_shell(false);
+    }
+    if cmd == "v12-candidate" && args.len()==1 {
+        return lanzar_shell(true);
     }
     if cmd == "test" {
         return suite();
@@ -1077,7 +1080,7 @@ fn recuperar_compose() {
 
 /// Bucle de PID 1: sosh en marcha siempre. Si la shell sale limpia
 /// (exit 0), init termina y el kernel vuelve a su shell de emergencia.
-fn lanzar_shell() -> u8 {
+fn lanzar_shell(candidate: bool) -> u8 {
     if !rootfs_accesible() {
         println!("init: rootfs no accesible (/etc/soso-release)");
         return 1;
@@ -1085,20 +1088,16 @@ fn lanzar_shell() -> u8 {
     let _ = sys::mkdir("/tmp");
     let _ = sys::unlink("/tmp/sosh-ready");
     lanzar_soso_tls();
-    recuperar_compose();
+    if !candidate { recuperar_compose(); }
     let mut pid = sys::spawn("/bin/sosh", "");
     if pid < 0 {
         println!("init: no puedo lanzar /bin/sosh (errno {pid})");
         return 1;
     }
-    let mut ota_hecho = false;
+    let mut shell_ready = false;
     if esperar_sosh_lista(pid) {
-        confirmar_pareja();
-        if !confirmar_actualizacion() {
-            println!("init: no pude confirmar actualización en buzón");
-            return 1;
-        }
-        ota_hecho = true;
+        if !shell_ready_action(candidate) { return 1; }
+        shell_ready = true;
     } else if !sosh_sigue_viva(pid) {
         println!("init: sosh murió al arrancar (pid {pid}); no confirmo OTA");
         return 1;
@@ -1106,14 +1105,9 @@ fn lanzar_shell() -> u8 {
         println!("init: sosh viva sin marca válida; seguiré comprobando");
     }
     loop {
-        if !ota_hecho && sosh_sigue_viva(pid) && sosh_ready_de(pid) {
-            confirmar_pareja();
-            if confirmar_actualizacion() {
-                ota_hecho = true;
-            } else {
-                println!("init: no pude confirmar actualización en buzón");
-                return 1;
-            }
+        if !shell_ready && sosh_sigue_viva(pid) && sosh_ready_de(pid) {
+            if !shell_ready_action(candidate) { return 1; }
+            shell_ready = true;
         }
         if !sosh_sigue_viva(pid) {
             match wait_pid(pid as u64) {
@@ -1123,11 +1117,11 @@ fn lanzar_shell() -> u8 {
                 }
                 Ok((_, code)) => {
                     println!("init: sosh murió con código {code}; relanzando");
-                    if matches!(code, 101 | 255) {
+                    if !candidate && matches!(code, 101 | 255) {
                         notificar_crash_sosh(code);
                     }
                     let _ = sys::unlink("/tmp/sosh-ready");
-                    ota_hecho = false;
+                    shell_ready = false;
                     pid = sys::spawn("/bin/sosh", "");
                     if pid < 0 {
                         println!("init: no puedo relanzar /bin/sosh (errno {pid})");
@@ -1142,6 +1136,19 @@ fn lanzar_shell() -> u8 {
             continue;
         }
         let _ = sys::sleep_ms(50);
+    }
+}
+
+/// Candidate readiness is not release/OTA accreditation.
+fn shell_ready_action(candidate:bool)->bool {
+    if candidate {
+        println!("V12_CANDIDATE_SHELL_READY");
+        return true;
+    }
+    confirmar_pareja();
+    if confirmar_actualizacion() { true } else {
+        println!("init: no pude confirmar actualización en buzón");
+        false
     }
 }
 
