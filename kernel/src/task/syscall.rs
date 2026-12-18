@@ -5022,6 +5022,7 @@ fn sys_fb_present(buf: u64, len: u64) -> Result<u64, i64> {
         Ok(())
     })?;
     crate::drivers::fb::present_from_user(&kbuf).map_err(|_| -abi::EIO)?;
+    super::note_v12_desktop_present();
     Ok(0)
 }
 
