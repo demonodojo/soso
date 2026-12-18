@@ -205,6 +205,58 @@ impl Journal {
         Self::from_framed(&f)
     }
 
+    /// Strict native recovery selection. A torn copy can be ignored if the
+    /// other is valid, but a CRC-valid unsupported or malformed record cannot
+    /// be hidden by an older copy. The sequence must identify its physical
+    /// copy, so publishing the successor never overwrites the selected copy.
+    pub fn pick_native(copies: [Option<&[u8]>; 2]) -> Result<Self, JournalError> {
+        let mut selected: Option<Self> = None;
+        for (index, raw) in copies.into_iter().enumerate() {
+            let Some(raw) = raw else { continue; };
+            let Ok(frame) = record::parse(JOURNAL_MAGIC, u16::MAX, raw) else { continue; };
+            if frame.formato != JOURNAL_FORMATO {
+                return Err(RecordError::FormatoDesconocido(frame.formato).into());
+            }
+            let candidate = Self::from_framed(&frame)?;
+            candidate.validate()?;
+            if candidate.seq % 2 != index as u64 {
+                return Err(RecordError::CampoInvalido("ranura diario").into());
+            }
+            if selected.as_ref().is_none_or(|old| candidate.seq > old.seq) {
+                selected = Some(candidate);
+            }
+        }
+        selected.ok_or_else(|| RecordError::CampoInvalido("diario").into())
+    }
+
+    /// Prepare a single native recovery journal advance. The caller must
+    /// serialize reads, the CoW replacement and verification. No creation of
+    /// a transaction, inventory changes or skipped sequence is permitted.
+    pub fn prepare_native_advance(&self, copies: [Option<&[u8]>; 2])
+        -> Result<Vec<u8>, JournalError>
+    {
+        let old = Self::pick_native(copies)?;
+        self.validate()?;
+        if old.seq.checked_add(1) != Some(self.seq)
+            || old.id != self.id
+            || old.version_nueva != self.version_nueva
+            || old.version_anterior != self.version_anterior
+            || old.kernel_nuevo != self.kernel_nuevo
+            || old.kernel_anterior != self.kernel_anterior
+            || old.entradas.len() != self.entradas.len()
+            || old.entradas.iter().zip(&self.entradas).any(|(a, b)|
+                a.path != b.path || a.accion != b.accion
+                    || a.nuevo != b.nuevo || a.respaldo != b.respaldo)
+        {
+            return Err(RecordError::CampoInvalido("avance diario").into());
+        }
+        let bytes = self.format();
+        if Self::parse(&bytes)? != *self {
+            return Err(RecordError::CampoInvalido("serializacion diario").into());
+        }
+        Ok(bytes)
+    }
+
     fn from_framed(f: &Framed) -> Result<Self, JournalError> {
         let id = TxnId::from_hex(f.requerido("id")?).ok_or(JournalError::IdInvalido)?;
         let estado = TxnState::parse(f.requerido("estado")?).ok_or(JournalError::EstadoInvalido)?;
@@ -327,5 +379,45 @@ impl Journal {
         self.estado = siguiente;
         self.seq += 1;
         Ok(siguiente)
+    }
+}
+
+#[cfg(test)]
+mod native_publication_tests {
+    use super::*;
+    use crate::txn::TxnEvent;
+
+    fn fixture() -> Journal {
+        let mut j = Journal::nuevo(TxnId::from_manifest(b"native journal"), "0.9.1", "0.9.0");
+        j.kernel_nuevo = Some(Contenido { size: 1, hash: "a".repeat(64) });
+        j.avanzar(TxnEvent::DescargaVerificada).unwrap();
+        j
+    }
+
+    #[test]
+    fn native_journal_selects_good_copy_and_rejects_misplaced_or_future() {
+        let old = fixture();
+        let raw = old.format();
+        assert_eq!(Journal::pick_native([Some(b"torn"), Some(&raw)]).unwrap(), old);
+        assert!(Journal::pick_native([Some(&raw), None]).is_err());
+        let future = record::frame(JOURNAL_MAGIC, JOURNAL_FORMATO + 1, 2, "");
+        assert!(Journal::pick_native([Some(&future), Some(&raw)]).is_err());
+        assert!(Journal::pick_native([None, None]).is_err());
+    }
+
+    #[test]
+    fn native_journal_publication_preserves_identity_and_alternates() {
+        let old = fixture();
+        let raw = old.format();
+        let mut next = old.clone();
+        next.avanzar(TxnEvent::RegistroArranquePublicado).unwrap();
+        let bytes = next.prepare_native_advance([None, Some(&raw)]).unwrap();
+        assert_eq!(Journal::pick_native([Some(&bytes), Some(&raw)]).unwrap(), next);
+        assert!(old.prepare_native_advance([None, Some(&raw)]).is_err());
+        let mut jump = next.clone();
+        jump.seq += 1;
+        assert!(jump.prepare_native_advance([None, Some(&raw)]).is_err());
+        next.version_nueva = "0.9.2".into();
+        assert!(next.prepare_native_advance([None, Some(&raw)]).is_err());
     }
 }
