@@ -2834,7 +2834,15 @@ exit
                 .any(|l| l.trim() == "ALPINE_COMPOSE_PERSIST");
             let second = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
                 .skip(1).any(|l| l.trim() == "ALPINE_COMPOSE_UPDATED");
-            if !first || !second
+            let first_log: Vec<_> = compose.lines()
+                .skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST").skip(1)
+                .take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+                .map(str::trim).filter(|l| matches!(*l, "ALPINE_STDOUT_BEFORE" | "ALPINE_STDOUT_AFTER")).collect();
+            // The background writer's fd 1 is a buffered log. BusyBox saves
+            // and restores it around the file redirection via F_DUPFD/dup2.
+            // Both lines must survive, in order, at the same shared offset.
+            if first_log != ["ALPINE_STDOUT_BEFORE", "ALPINE_STDOUT_AFTER"]
+                || !first || !second
                 || !compose.lines().any(|l| l.trim() == "ALPINE_COMPOSE_PROFILE") {
                 return Err(format!("Alpine multi-service Compose acceptance: {compose:?}"));
             }
