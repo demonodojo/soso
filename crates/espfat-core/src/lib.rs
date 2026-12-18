@@ -352,6 +352,65 @@ impl<S: Sectores> Volumen<S> {
         Ok(Slot { data_lba: p.cluster_to_lba(entry.cluster)?, size: entry.size, cluster: entry.cluster })
     }
 
+    /// Replace an existing certified file with an aligned, disjoint
+    /// allocation on a disposable offline image. Host-only: this is NOT
+    /// a crash-atomic FAT operation or an installed-disk write capability.
+    /// On any error the entire output image must be discarded.
+    #[cfg(feature = "std")]
+    pub fn replace_aligned_offline(
+        &mut self, nombre: &[u8; 8], ext: &[u8; 3], old_size: usize,
+        data: &[u8], partition_first: u64, partition_sectors: u64,
+        alignment_sectors: u64,
+    ) -> Result<Slot, FatError> {
+        if alignment_sectors == 0 || !alignment_sectors.is_power_of_two()
+            || data.is_empty() || data.len() > u32::MAX as usize
+            || data.len() % SECTOR != 0
+            || (data.len() / SECTOR) as u64 % alignment_sectors != 0
+            || partition_first.checked_add(partition_sectors).is_none()
+        { return Err(FatError::NoSoportado); }
+        let old = self.certificar_exclusivo(nombre, ext, old_size, partition_sectors)?;
+        let entry = self.buscar(nombre, ext)?;
+        let count = self.p.clusters_para(data.len() as u32);
+        let last = self.p.ultimo_cluster();
+        if count == 0 || count > last - 1 { return Err(FatError::SinEspacio); }
+        let mut cache = FatCache::vacia();
+        let mut run = 0u32;
+        let mut start = 0u32;
+        let mut found = None;
+        for cluster in 2..=last {
+            if self.leer_fat_cache(&mut cache, cluster)? != 0 {
+                run = 0;
+                continue;
+            }
+            if run == 0 {
+                let absolute = partition_first.checked_add(self.p.cluster_to_lba(cluster)?)
+                    .ok_or(FatError::NoSoportado)?;
+                if absolute % alignment_sectors != 0 { continue; }
+                start = cluster;
+            }
+            run += 1;
+            if run == count { found = Some(start); break; }
+        }
+        let start = found.ok_or(FatError::SinEspacio)?;
+        // Keep the old allocation until the new directory reference is
+        // certified. Detect aliases into the new allocation before touching
+        // its data; any intermediate failure invalidates the disposable copy.
+        self.marcar_cadena(start, count)?;
+        self.fijar_entrada(&entry, start, data.len() as u32)?;
+        let slot = self.certificar_exclusivo(nombre, ext, data.len(), partition_sectors)?;
+        if slot.cluster != start || (partition_first + slot.data_lba) % alignment_sectors != 0 {
+            return Err(FatError::CadenaRota);
+        }
+        self.escribir_en_run(start, 0, data)?;
+        let mut sector = [0u8; SECTOR];
+        for (i, expected) in data.chunks_exact(SECTOR).enumerate() {
+            self.s.leer(slot.data_lba + i as u64, &mut sector)?;
+            if sector != expected { return Err(FatError::Io); }
+        }
+        self.liberar_cadena(old.cluster)?;
+        self.certificar_exclusivo(nombre, ext, data.len(), partition_sectors)
+    }
+
     /// Igual, pero sin exigir un tamaño concreto.
     pub fn localizar_cualquiera(
         &mut self,
