@@ -29,6 +29,12 @@ int test_main(void) {
     CHECK(sc(228,1,(long)&after,0,0,0,0)==0);
     CHECK(ns(after) >= ns(req));
 
+    CHECK(sc(228,0,(long)&before,0,0,0,0)==0);
+    req = from_ns(ns(before) + 25000000UL);
+    CHECK(sc(230,0,1,(long)&req,1,0,0)==0);
+    CHECK(sc(228,0,(long)&after,0,0,0,0)==0);
+    CHECK(ns(after) >= ns(req));
+
     /* Zero durations and past deadlines return immediately. */
     req = (struct ts){0,0};
     CHECK(sc(35,(long)&req,0,0,0,0,0)==0);
@@ -43,7 +49,8 @@ int test_main(void) {
     CHECK(sc(230,1,2,(long)&req,0,0,0)==-22);
     CHECK(sc(230,99,0,(long)&req,0,0,0)==-22);
     CHECK(sc(35,0,0,0,0,0,0)==-14);
-    CHECK(sc(35,(long)&req,1,0,0,0,0)==-14);
+    /* rem is unused on successful completion, even if unmapped. */
+    CHECK(sc(35,(long)&req,1,0,0,0,0)==0);
     SAY("LINUX_SLEEP_OK\n");
     return 0;
 }
