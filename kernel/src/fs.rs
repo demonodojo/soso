@@ -324,7 +324,125 @@ pub static MODELS: Once<Mutex<ModelsFs>> = Once::new();
 #[cfg(feature="v12-installed-root")]
 type CandidateModelsFs=Sosomfs<sosomfs::SingleDev<crate::drivers::live_disk::CandidateModelsDev>>;
 #[cfg(feature="v12-installed-root")]
-static CANDIDATE_MODELS:Once<Mutex<CandidateModelsFs>>=Once::new();
+struct CandidateModelNode {
+    path:alloc::string::String,
+    parent:usize,
+    children:alloc::vec::Vec<usize>,
+    shard:Option<(usize,usize)>,
+}
+#[cfg(feature="v12-installed-root")]
+struct CandidateModels {
+    fs:CandidateModelsFs,
+    nodes:alloc::vec::Vec<CandidateModelNode>,
+    paths:alloc::collections::BTreeMap<alloc::string::String,usize>,
+}
+#[cfg(feature="v12-installed-root")]
+static CANDIDATE_MODELS:Once<Mutex<CandidateModels>>=Once::new();
+
+pub(crate) const MODEL_INODE_BASE:u64=1<<63;
+
+#[cfg(feature="v12-installed-root")]
+impl CandidateModels {
+    fn new(fs:CandidateModelsFs)->Result<Self,&'static str>{
+        use alloc::string::String;
+        let mut nodes=alloc::vec![CandidateModelNode{path:String::from("/models"),parent:0,
+            children:alloc::vec::Vec::new(),shard:None}];
+        let mut paths=alloc::collections::BTreeMap::new();
+        paths.insert(String::from("/models"),0);
+        fn insert(nodes:&mut alloc::vec::Vec<CandidateModelNode>,
+            paths:&mut alloc::collections::BTreeMap<String,usize>,
+            parent:usize,name:&str,shard:Option<(usize,usize)>)->Result<usize,&'static str>{
+            if name.len()>sosofs::layout::NAME_MAX || nodes[parent].shard.is_some(){
+                return Err("invalid model tree component");
+            }
+            let path=alloc::format!("{}/{}",nodes[parent].path,name);
+            if let Some(&id)=paths.get(&path){
+                if shard.is_some() || nodes[id].shard.is_some(){return Err("model tree collision");}
+                return Ok(id);
+            }
+            if nodes.len()>=65536{return Err("model tree node limit");}
+            let id=nodes.len();
+            nodes.push(CandidateModelNode{path:path.clone(),parent,children:alloc::vec::Vec::new(),shard});
+            paths.insert(path,id);
+            nodes[parent].children.push(id);
+            Ok(id)
+        }
+        for (mi,model) in fs.catalog_ref().models.iter().enumerate(){
+            let model_id=insert(&mut nodes,&mut paths,0,&model.name,None)?;
+            for (si,shard) in model.shards.iter().enumerate(){
+                let mut parent=model_id;
+                let mut parts=shard.rel_path.split('/').peekable();
+                while let Some(part)=parts.next(){
+                    parent=insert(&mut nodes,&mut paths,parent,part,
+                        if parts.peek().is_none(){Some((mi,si))}else{None})?;
+                }
+            }
+        }
+        Ok(Self{fs,nodes,paths})
+    }
+    fn node(&self,ino:u64)->Result<&CandidateModelNode,i64>{
+        let index=ino.checked_sub(MODEL_INODE_BASE).and_then(|n|usize::try_from(n).ok()).ok_or(-soso_abi::ENOENT)?;
+        self.nodes.get(index).ok_or(-soso_abi::ENOENT)
+    }
+    fn metadata(&self,ino:u64)->Result<(u64,sosofs::layout::InodeItem,sosofs::layout::InodePermissions),i64>{
+        let node=self.node(ino)?;
+        let (kind,size,mode)=match node.shard{
+            Some((m,s))=>(sosofs::layout::FT_FILE,self.fs.catalog_ref().models[m].shards[s].byte_len,0o444),
+            None=>(sosofs::layout::FT_DIR,0,0o555),
+        };
+        Ok((ino,sosofs::layout::InodeItem{file_type:kind,_pad:[0;7],size:size.into(),mtime:0u64.into()},
+            sosofs::layout::InodePermissions{uid:0,gid:0,mode}))
+    }
+}
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_lookup(path:&str)->Result<u64,i64>{
+    let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+    models.paths.get(path).map(|&n|MODEL_INODE_BASE+n as u64).ok_or(-soso_abi::ENOENT)
+}
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_metadata(ino:u64)->Result<(u64,sosofs::layout::InodeItem,sosofs::layout::InodePermissions),i64>{
+    CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock().metadata(ino)
+}
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_path(ino:u64)->Result<alloc::string::String,i64>{
+    let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+    let node=models.node(ino)?;
+    if node.shard.is_some(){return Err(-soso_abi::ENOTDIR);}
+    Ok(node.path.clone())
+}
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_page(ino:u64,skip:usize,max:usize,posix:bool)
+    ->Result<alloc::vec::Vec<(alloc::string::String,u64,u8)>,i64>{
+    let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+    let node=models.node(ino)?;
+    if node.shard.is_some(){return Err(-soso_abi::ENOTDIR);}
+    let mut out=alloc::vec::Vec::new();
+    for i in skip..skip.saturating_add(max.min(64)){
+        if posix && i<2 {
+            let id=if i==0{ino}else{MODEL_INODE_BASE+node.parent as u64};
+            out.push((alloc::string::String::from(if i==0{"."}else{".."}),id,sosofs::layout::FT_DIR));
+            continue;
+        }
+        let Some(&child)=node.children.get(i-if posix{2}else{0}) else{break;};
+        let child_ino=MODEL_INODE_BASE+child as u64;
+        let entry=&models.nodes[child];
+        let name=entry.path.rsplit('/').next().ok_or(-soso_abi::EIO)?;
+        out.push((alloc::string::String::from(name),child_ino,
+            if entry.shard.is_some(){sosofs::layout::FT_FILE}else{sosofs::layout::FT_DIR}));
+    }
+    Ok(out)
+}
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_read(ino:u64,offset:usize,out:&mut [u8])->Result<usize,i64>{
+    let mut models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+    let (mi,si)=models.node(ino)?.shard.ok_or(-soso_abi::EISDIR)?;
+    let shard=models.fs.catalog_ref().models[mi].shards[si].clone();
+    let n=shard.byte_len.saturating_sub(offset as u64).min(out.len() as u64) as usize;
+    models.fs.read_range_checked(&shard,offset,&mut out[..n]).map_err(|_|-soso_abi::EIO)?;
+    Ok(n)
+}
+
 
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn mount_candidate_models() {
@@ -336,8 +454,13 @@ pub(crate) fn mount_candidate_models() {
     match Sosomfs::mount_checked_single(sosomfs::SingleDev::new(dev),cache_blocks_modelos()){
         Ok(mfs)=>{
             let models=mfs.catalog_ref().models.len();
-            CANDIDATE_MODELS.call_once(||Mutex::new(mfs));
-            println!("V12_MODELS_RO_MOUNTED models={models}");
+            match CandidateModels::new(mfs){
+                Ok(volume)=>{
+                    CANDIDATE_MODELS.call_once(||Mutex::new(volume));
+                    println!("V12_MODELS_RO_MOUNTED models={models}");
+                }
+                Err(e)=>println!("V12_MODELS_RO_REJECTED: {e}"),
+            }
         }
         Err(e)=>println!("V12_MODELS_RO_REJECTED: {e:?}"),
     }
