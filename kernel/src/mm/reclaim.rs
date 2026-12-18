@@ -60,7 +60,10 @@ pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool
 pub(crate) fn drain_retired(){
     // Scheduler may call this frequently. Bound each pass and never wait
     // for a remote CPU or a competing drainer.
+    let Some(allocator) = crate::mm::FRAME_ALLOC.get() else { return; };
     let Some(mut queue)=RETIRED.try_lock() else{return;};
+    // Never block on the allocator while holding the retirement queue.
+    let Some(mut alloc) = allocator.try_lock() else { return; };
     // Visit each entry at most once per pass, even when every ticket is pending.
     let budget = queue.len().min(256);
     for _ in 0..budget {
@@ -70,7 +73,6 @@ pub(crate) fn drain_retired(){
             queue.push_back(entry);
             continue;
         }
-        let mut alloc=crate::mm::FRAME_ALLOC.get().unwrap().lock();
         unsafe{
             if entry.huge{alloc.deallocate_2m(entry.frame);}
             else{alloc.deallocate_frame(entry.frame);}
