@@ -404,6 +404,35 @@ presión real, concurrencia SMP/DMA, prefault de buffers grandes
 (que puede devolver EFAULT bajo presión) y el ABI Linux. La expulsión
 forzada es exclusivamente de prueba; no habilitar en producción.
 
+### Avance #239 — exclusión de pins y copyin bajo reclaim experimental
+
+Los intervalos de pin usan una única comprobación semiabierta, con
+regresiones de extremos coincidentes, intervalos vacíos y solapamientos.
+Antes de la expulsión determinista, la prueba del kernel fija la
+página, comprueba que tanto la expulsión como la mutación explícita
+se rechazan y que la identidad física no cambia; libera el pin y
+exige que vuelva a permitirse la mutación. El arnés requiere las
+marcas PIN_EXCLUSION_OK, EVICTED y REFILLED en ese orden. No utiliza
+hardware DMA real.
+
+En la feature experimental, user_slice fija el intervalo de entrada
+antes de materializarlo y conserva el pin hasta terminar la copia.
+Se valida el límite de syscall antes de reservar y la reserva del
+buffer de kernel es fallible. La inyección determinista sólo se
+dispara en faults de ring 3, no en prefaults de syscall. La prueba
+guest copia bytes que cruzan dos páginas de modelo no materializadas
+a un fichero v12, verifica su contenido y elimina el fichero. Las
+lecturas de comprobación de la página expulsada son volátiles.
+
+El arnés experimental añade tres rondas de dos procesos independientes
+que mapean y leen modelos y comprueban copyin y limpieza al salir.
+Ejecutar en copias desechables con `SOSO_QEMU_SMP=2` y luego con
+`SOSO_QEMU_SMP=4`, junto a `SOSO_V12_TEST_MODEL_RECLAIM=1`.
+No se ha compilado ni ejecutado el arnés. Falta prueba de presión
+física de memoria, DMA real, concurrencia de hilos en un mismo espacio,
+validación Linux y auditoría de las demás rutas de prefault/transferencia.
+No se habilita reclaim v12 por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
