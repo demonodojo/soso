@@ -250,6 +250,41 @@ impl Journal {
         {
             return Err(RecordError::CampoInvalido("avance diario").into());
         }
+        // A state change is one event, with no simultaneous progress
+        // changes. A per-file publication changes exactly one entry in
+        // the appropriate direction, never invents completed work.
+        use crate::txn::TxnEvent as E;
+        use TxnState as S;
+        let mut changed = 0usize;
+        for (a, b) in old.entradas.iter().zip(&self.entradas) {
+            if a.progreso == b.progreso { continue; }
+            changed += 1;
+            let allowed = old.estado == self.estado && match self.estado {
+                S::Aplicando => a.progreso == Progreso::Respaldado && b.progreso == Progreso::Aplicado,
+                S::Revirtiendo => matches!(a.progreso, Progreso::Respaldado | Progreso::Aplicado)
+                    && b.progreso == Progreso::Restaurado,
+                _ => false,
+            };
+            if !allowed { return Err(RecordError::CampoInvalido("progreso diario").into()); }
+        }
+        let all = |p| self.entradas.iter().all(|e| e.progreso == p);
+        let valid = if old.estado == self.estado {
+            changed == 1 && matches!(self.estado, S::Aplicando | S::Revirtiendo)
+        } else {
+            changed == 0 && [
+                E::RegistroArranquePublicado, E::AplicacionIniciada,
+                E::AplicacionCompleta, E::PruebaSuperada, E::PruebaFallida,
+                E::ReversionSolicitada, E::ReversionCompleta, E::Abortada,
+            ].iter().any(|&event| old.estado.next(event).ok() == Some(self.estado))
+                && match self.estado {
+                    S::Armado => all(Progreso::Respaldado),
+                    S::Probando | S::Confirmado => all(Progreso::Aplicado),
+                    S::Revertido if old.estado == S::Armado => all(Progreso::Respaldado),
+                    S::Revertido => all(Progreso::Restaurado),
+                    _ => true,
+                }
+        };
+        if !valid { return Err(RecordError::CampoInvalido("transicion diario").into()); }
         let bytes = self.format();
         if Self::parse(&bytes)? != *self {
             return Err(RecordError::CampoInvalido("serializacion diario").into());
@@ -376,8 +411,11 @@ impl Journal {
     /// secuencia nueva, y la ranura se elige por turnos.
     pub fn avanzar(&mut self, ev: crate::txn::TxnEvent) -> Result<TxnState, crate::txn::TransicionInvalida> {
         let siguiente = self.estado.next(ev)?;
+        let seq = self.seq.checked_add(1).ok_or(crate::txn::TransicionInvalida {
+            desde: self.estado, evento: ev,
+        })?;
         self.estado = siguiente;
-        self.seq += 1;
+        self.seq = seq;
         Ok(siguiente)
     }
 }
@@ -403,6 +441,46 @@ mod native_publication_tests {
         let future = record::frame(JOURNAL_MAGIC, JOURNAL_FORMATO + 1, 2, "");
         assert!(Journal::pick_native([Some(&future), Some(&raw)]).is_err());
         assert!(Journal::pick_native([None, None]).is_err());
+    }
+
+    #[test]
+    fn native_journal_cannot_skip_state_or_claim_unwritten_progress() {
+        let mut old = fixture();
+        old.entradas.push(Entrada {
+            accion: Accion::Crear, progreso: Progreso::Respaldado,
+            path: "bin/new".into(),
+            nuevo: Some(Contenido { size: 1, hash: "b".repeat(64) }),
+            respaldo: None,
+        });
+        let raw = old.format();
+        let mut next = old.clone();
+        next.seq += 1;
+        next.estado = TxnState::Confirmado;
+        assert!(next.prepare_native_advance([None, Some(&raw)]).is_err());
+        next.estado = TxnState::Armado;
+        next.entradas[0].progreso = Progreso::Aplicado;
+        assert!(next.prepare_native_advance([None, Some(&raw)]).is_err());
+        next.entradas[0].progreso = Progreso::Respaldado;
+        let armed = next.prepare_native_advance([None, Some(&raw)]).unwrap();
+        next.avanzar(TxnEvent::AplicacionIniciada).unwrap();
+        let applying = next.prepare_native_advance([Some(&armed), Some(&raw)]).unwrap();
+        let mut premature = next.clone();
+        premature.avanzar(TxnEvent::AplicacionCompleta).unwrap();
+        assert!(premature.prepare_native_advance([Some(&armed), Some(&applying)]).is_err());
+        next.seq += 1;
+        next.entradas[0].progreso = Progreso::Aplicado;
+        let applied = next.prepare_native_advance([Some(&armed), Some(&applying)]).unwrap();
+        next.avanzar(TxnEvent::AplicacionCompleta).unwrap();
+        assert!(next.prepare_native_advance([Some(&applied), Some(&applying)]).is_ok());
+    }
+
+    #[test]
+    fn exhausted_sequence_does_not_change_journal() {
+        let mut j = fixture();
+        j.seq = u64::MAX;
+        let before = j.clone();
+        assert!(j.avanzar(TxnEvent::RegistroArranquePublicado).is_err());
+        assert_eq!(j, before);
     }
 
     #[test]
