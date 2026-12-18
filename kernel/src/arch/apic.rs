@@ -187,8 +187,41 @@ pub(crate) fn request_tlb_retirement()->Option<TlbTicket>{
 
 impl TlbTicket {
     pub(crate) fn complete(self)->bool{
-        (0..crate::arch::smp::MAX_CPUS).all(|cpu|
-            self.targets&(1u32<<cpu)==0 || TLB_ACK[cpu].load(Ordering::Acquire)>=self.epoch)
+        ticket_complete(self.epoch, self.targets, |cpu| TLB_ACK[cpu].load(Ordering::Acquire))
+    }
+}
+
+// Keep the acknowledgement predicate independent of MMIO and CPU state.
+fn ticket_complete(epoch: u64, targets: u32, ack: impl Fn(usize) -> u64) -> bool {
+    epoch != 0 && targets != 0 &&
+        (0..32).all(|cpu| {
+            targets & (1u32 << cpu) == 0 ||
+                (cpu < crate::arch::smp::MAX_CPUS && ack(cpu) >= epoch)
+        })
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::ticket_complete;
+
+    #[test]
+    fn all_target_cpus_must_acknowledge() {
+        let targets = 0b1011;
+        assert!(!ticket_complete(7, targets, |cpu| if cpu == 3 { 6 } else { 7 }));
+        assert!(ticket_complete(7, targets, |_| 7));
+    }
+
+    #[test]
+    fn later_epoch_covers_earlier_ticket_and_ignores_nonmembers() {
+        assert!(ticket_complete(7, 0b101, |cpu| if cpu == 1 { 0 } else { 9 }));
+        assert!(!ticket_complete(9, 0b101, |_| 7));
+    }
+
+    #[test]
+    fn malformed_tickets_fail_closed() {
+        assert!(!ticket_complete(0, 1, |_| 99));
+        assert!(!ticket_complete(1, 0, |_| 99));
+        assert!(!ticket_complete(1, 1u32 << 31, |_| 99));
     }
 }
 
