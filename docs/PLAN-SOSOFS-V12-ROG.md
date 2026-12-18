@@ -375,6 +375,35 @@ certifican todavía los caminos de DMA ni la concurrencia de fallos
 con reclaim. Sigue desactivada la expulsión de páginas de modelos
 v12 y no se cambia el formato predeterminado.
 
+### Avance #239 — reclaim experimental de modelos y prueba de refill
+
+La cola identifica espacios por ID monotónico, no por el marco PML4
+reutilizable. El trabajo bajo presión tiene un presupuesto de 4096
+víctimas; los frames en cuarentena no cuentan como libres. La admisión
+DMA valida el intervalo y reserva su registro de forma fallible. Se
+elimina la inversión FRAME_ALLOC → RECLAIM en meminfo.
+
+La feature explícita `v12-test-model-reclaim` habilita el registro de
+páginas de modelos RO/NX verificadas por CRC. La expulsión conserva el
+backing y el offset; sólo separa la PTE si su identidad física coincide,
+no está fijada por DMA y retira el frame mediante el ticket TLB. La
+feature incluye una única expulsión determinista para el fixture: al
+tocar la primera página tras la última, separa esta última y exige
+un fault posterior con recarga verificada. El arnés comprueba las
+marcas ordenadas V12_MODEL_TEST_EVICTED y V12_MODEL_TEST_REFILLED,
+además de los bytes comprobados por el guest.
+
+```sh
+SOSO_V12_TEST_MODEL_RECLAIM=1 cargo xtask test-install-v12
+```
+
+Ejecutar sobre la copia desechable y repetir con 2 y 4 CPUs. Prueba
+incorporada, no compilada ni ejecutada. Sin la variable y la feature
+se conserva el comportamiento residente anterior. Falta validar
+presión real, concurrencia SMP/DMA, prefault de buffers grandes
+(que puede devolver EFAULT bajo presión) y el ABI Linux. La expulsión
+forzada es exclusivamente de prueba; no habilitar en producción.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
