@@ -128,6 +128,9 @@ pub fn register(space: &AddrSpace, va: u64, is_2m: bool) {
 /// región (el asignador de mmap es first-fit), con lo que un desalojo posterior
 /// tiraría la página de OTRA cosa.
 pub fn forget_range(space: &AddrSpace, start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
     let fin = start.saturating_add(len);
     let pml4 = space.pml4_phys();
     let mut st = RECLAIM.lock();
@@ -160,6 +163,10 @@ static PINCHADAS: Mutex<alloc::vec::Vec<(u64, u64, u64)>> = Mutex::new(alloc::ve
 /// solapadas añaden dos ventanas y cada `unpin` quita la suya.
 #[cfg_attr(not(feature = "lxdde"), allow(dead_code))]
 pub fn pin_range(space: &AddrSpace, va: u64, len: u64) {
+    // Match victim selection's RECLAIM -> PINCHADAS lock order. Once
+    // this returns, no previously selected victim can still detach a PTE
+    // in the newly pinned range. Callers must translate AFTER pinning.
+    let _selection = RECLAIM.lock();
     PINCHADAS
         .lock()
         .push((space.pml4_phys(), va, va.saturating_add(len)));
@@ -181,7 +188,7 @@ fn pinchada(e: &CachedPage) -> bool {
     if st.is_empty() {
         return false;
     }
-    let fin = e.va + if e.is_2m { 2 * 1024 * 1024 } else { 4096 };
+    let fin = e.va.saturating_add(if e.is_2m { 2 * 1024 * 1024 } else { 4096 });
     let pml4 = e.pml4;
     st.iter()
         .any(|&(p, ini, f)| p == pml4 && e.va < f && fin > ini)
