@@ -670,6 +670,29 @@ Faltan pruebas negativas de manipulación del binario, validación de
 liberación/propiedad del framebuffer y una política de servicios de
 producción ligada al manifiesto de release y a sus dependencias.
 
+### Avance #239 — rechazo de WM manipulado y evidencia del framebuffer
+
+La aceptación gráfica positiva exige una presentación de framebuffer
+completo observada por el kernel desde el PID autorizado mientras es
+su dueño, el código de salida cero y la devolución del framebuffer
+a modo texto (sin dueño). No basta una marca impresa por el WM.
+
+Después de esa pasada y de verificar la integridad y los límites de
+p2, el arnés modifica la copia desechable del binario soso-wm con un
+byte adicional mediante una transacción CoW autorizada. Mantiene la
+cabecera ELF y permisos originales y verifica los CRC y el árbol.
+Arranca con exactamente el mismo kernel y digest esperado, usando
+una NVRAM separada. Exige rechazo explícito por SHA-256, EACCES,
+ausencia de inicio/presentación WM y funcionamiento de init y de una
+sesión SSH exec sin privilegios. Vuelve a comparar todos los bytes
+fuera de p2 con la copia migrada antes de la prueba de resize pendiente.
+No se modifica el artefacto original del WM ni el disco de producción.
+
+Pruebas incorporadas, no compiladas ni ejecutadas. El caso positivo
+requiere que el WM autocontenido use la syscall de fotograma completo;
+no acredita renderizado de ventanas, dependencias dinámicas autenticadas,
+interacción gráfica ni GPU. La feature continúa siendo opt-in.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
