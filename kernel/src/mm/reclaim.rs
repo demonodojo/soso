@@ -38,6 +38,39 @@ static RECLAIM: Mutex<ReclaimState> = Mutex::new(ReclaimState {
     queue: VecDeque::new(),
 });
 
+// Detached frames are not allocatable until every target has flushed.
+// A missing acknowledgement deliberately retains the frame.
+struct RetiredFrame {
+    frame:x86_64::structures::paging::PhysFrame,
+    huge:bool,
+    ticket:crate::arch::apic::TlbTicket,
+}
+static RETIRED:Mutex<VecDeque<RetiredFrame>>=Mutex::new(VecDeque::new());
+
+pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool){
+    if let Some(ticket)=crate::arch::apic::request_tlb_retirement(){
+        let mut queue=RETIRED.lock();
+        if queue.try_reserve(1).is_ok(){
+            queue.push_back(RetiredFrame{frame,huge,ticket});
+        }
+        // On allocation failure intentionally leak rather than recycle.
+    }
+}
+
+pub(crate) fn drain_retired(){
+    let mut queue=RETIRED.lock();
+    let mut i=0;
+    while i<queue.len(){
+        if !queue[i].ticket.complete(){i+=1;continue;}
+        let Some(entry)=queue.remove(i) else{break;};
+        let mut alloc=crate::mm::FRAME_ALLOC.get().unwrap().lock();
+        unsafe{
+            if entry.huge{alloc.deallocate_2m(entry.frame);}
+            else{alloc.deallocate_frame(entry.frame);}
+        }
+    }
+}
+
 /// Frames registrados como evictables (4 KiB cada entrada; 2 MiB cuenta 512).
 pub fn reclaimable_frames() -> usize {
     RECLAIM
@@ -163,6 +196,7 @@ fn primera_no_pinchada(st: &mut ReclaimState) -> Option<CachedPage> {
 /// Libera frames hasta que haya al menos `watermark + need` libres.
 pub fn ensure_free_frames(need: usize) -> bool {
     let target = WATERMARK_FRAMES.saturating_add(need);
+    drain_retired();
     loop {
         let free = crate::mm::FRAME_ALLOC
             .get()
@@ -211,7 +245,7 @@ pub fn ensure_free_frames(need: usize) -> bool {
                 sp.evict_page(e.va, e.is_2m);
             }
         }
-        crate::arch::apic::tlb_shootdown_all();
+        drain_retired();
     }
 }
 
@@ -236,5 +270,5 @@ pub fn evict_batch(max_pages: usize) {
             sp.evict_page(e.va, e.is_2m);
         }
     }
-    crate::arch::apic::tlb_shootdown_all();
+    drain_retired();
 }
