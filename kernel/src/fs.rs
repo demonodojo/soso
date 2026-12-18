@@ -319,8 +319,34 @@ pub type ModelsFs = Sosomfs<sosomfs::SingleDev<ModelsDev>>;
 pub static FS: Once<Mutex<Fs>> = Once::new();
 pub static MODELS: Once<Mutex<ModelsFs>> = Once::new();
 
+// No legacy VFS or importer receives this volume. Descriptor routing for
+// candidate model consumers will use a separate authorized read-only API.
+#[cfg(feature="v12-installed-root")]
+type CandidateModelsFs=Sosomfs<sosomfs::SingleDev<crate::drivers::live_disk::CandidateModelsDev>>;
+#[cfg(feature="v12-installed-root")]
+static CANDIDATE_MODELS:Once<Mutex<CandidateModelsFs>>=Once::new();
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn mount_candidate_models() {
+    if !crate::task::v12_io::root_candidate() || CANDIDATE_MODELS.get().is_some(){return;}
+    let dev=match crate::drivers::live_disk::candidate_models_dev(){
+        Ok(d)=>d,
+        Err(e)=>{println!("V12_MODELS_RO_REJECTED: {e}");return;}
+    };
+    match Sosomfs::mount_checked_single(sosomfs::SingleDev::new(dev),cache_blocks_modelos()){
+        Ok(mfs)=>{
+            let models=mfs.catalog_ref().models.len();
+            CANDIDATE_MODELS.call_once(||Mutex::new(mfs));
+            println!("V12_MODELS_RO_MOUNTED models={models}");
+        }
+        Err(e)=>println!("V12_MODELS_RO_REJECTED: {e:?}"),
+    }
+}
+
+
 #[cfg(feature = "drv-live-disk")]
 pub fn mount_models_for_recovery() -> bool {
+    if crate::task::v12_io::root_test() {return false;}
     if MODELS.get().is_some() {
         return true;
     }
