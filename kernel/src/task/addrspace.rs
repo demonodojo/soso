@@ -454,7 +454,18 @@ impl AddrSpace {
 
     /// Lee `out.len()` bytes desde `va` del espacio.
     pub fn read(&self, va: u64, out: &mut [u8]) -> Option<()> {
+        self.read_locked_copy(va, out, false)
+    }
+
+    pub(crate) fn read_user(&self, va: u64, out: &mut [u8]) -> Option<()> {
+        self.read_locked_copy(va, out, true)
+    }
+
+    fn read_locked_copy(&self, va: u64, out: &mut [u8], user_checked: bool) -> Option<()> {
         let _tables = self.inner.page_tables.lock();
+        if user_checked && !self.range_ok_locked(va, out.len() as u64, false) {
+            return None;
+        }
         let mapper = self.mapper();
         let mut off = 0usize;
         while off < out.len() {
@@ -502,7 +513,18 @@ impl AddrSpace {
 
     /// Escribe `data` en `va` del espacio (sin necesidad de activarlo).
     pub fn write(&self, va: u64, data: &[u8]) -> Option<()> {
+        self.write_locked_copy(va, data, false)
+    }
+
+    pub(crate) fn write_user(&self, va: u64, data: &[u8]) -> Option<()> {
+        self.write_locked_copy(va, data, true)
+    }
+
+    fn write_locked_copy(&self, va: u64, data: &[u8], user_checked: bool) -> Option<()> {
         let _tables = self.inner.page_tables.lock();
+        if user_checked && !self.range_ok_locked(va, data.len() as u64, true) {
+            return None;
+        }
         let mapper = self.mapper();
         let mut off = 0usize;
         while off < data.len() {
@@ -701,9 +723,7 @@ impl AddrSpace {
 
     /// Traduce una dirección de usuario a flags de la PTE.
     /// `true` si todo el rango está mapeado para el usuario con los permisos
-    /// pedidos. **No toma ningún candado**: es un recorrido de tablas sobre este
-    /// espacio, y por eso se puede llamar desde el planificador (que ya tiene
-    /// `PROCS`) igual que desde una syscall.
+    /// pedidos. Toma el mutex de tablas de este espacio, sin adquirir PROCS.
     ///
     /// Existe porque tres caminos —`write` a pipe, `write` a socket y
     /// `read_timeout` de socket— usaban el puntero del usuario SIN comprobarlo, y
@@ -713,6 +733,11 @@ impl AddrSpace {
     /// escritura bloqueada: entre la entrada y el desbloqueo, otro hilo del proceso
     /// puede haber hecho `munmap` de ese rango.
     pub fn range_ok(&self, ptr: u64, len: u64, need_write: bool) -> bool {
+        let _tables = self.inner.page_tables.lock();
+        self.range_ok_locked(ptr, len, need_write)
+    }
+
+    fn range_ok_locked(&self, ptr: u64, len: u64, need_write: bool) -> bool {
         if len == 0 {
             return true;
         }
@@ -721,9 +746,9 @@ impl AddrSpace {
         }
         let mut page = ptr & !0xfff;
         while page < ptr + len {
-            match self.translate_flags(page) {
+            match self.translate_flags_locked(page) {
                 Some(fl)
-                    if fl.contains(PageTableFlags::USER_ACCESSIBLE)
+                    if fl.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
                         && (!need_write || fl.contains(PageTableFlags::WRITABLE)) => {}
                 _ => return false,
             }
@@ -734,6 +759,10 @@ impl AddrSpace {
 
     pub fn translate_flags(&self, va: u64) -> Option<PageTableFlags> {
         let _tables = self.inner.page_tables.lock();
+        self.translate_flags_locked(va)
+    }
+
+    fn translate_flags_locked(&self, va: u64) -> Option<PageTableFlags> {
         use x86_64::structures::paging::mapper::TranslateResult;
         match self.mapper().translate(VirtAddr::new(va)) {
             TranslateResult::Mapped { flags, .. } => Some(flags),
