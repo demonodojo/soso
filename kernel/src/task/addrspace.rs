@@ -542,6 +542,29 @@ impl AddrSpace {
         Some(())
     }
 
+    /// Install a new leaf without replacing or freeing an existing mapping.
+    /// Caller serializes address-space mutations; on failure the supplied
+    /// frame remains owned by the caller.
+    #[cfg(feature = "v12-installed-root")]
+    pub fn map_new_model_page(&self, va: u64, frame: PhysFrame) -> Option<()> {
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+        let mut mapper = self.mapper();
+        if !matches!(
+            mapper.translate(VirtAddr::new(va)),
+            x86_64::structures::paging::mapper::TranslateResult::NotMapped
+        ) {
+            return None;
+        }
+        let mut fa = mm::FRAME_ALLOC.get()?.lock();
+        unsafe {
+            mapper
+                .map_to_with_table_flags(page, frame, UserProt::R.leaf_flags(), PARENT_FLAGS, &mut *fa)
+                .ok()?;
+        }
+        self.paginas_suma(1, false);
+        Some(())
+    }
+
     /// Mapea una página de usuario de 2 MiB con el bloque físico dado.
     pub fn map_page_2m(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
         let page = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
