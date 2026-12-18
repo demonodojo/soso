@@ -187,8 +187,8 @@ pub(crate) fn guard_unpinned_range(space: &AddrSpace, start: u64, len: u64)
 {
     let guard = PIN_MUTATION.lock();
     let end = start.checked_add(len)?;
-    if len != 0 && PINCHADAS.lock().iter().any(|pin|
-        pin.space.id() == space.id() && pin.start < end && start < pin.end && pin.start < pin.end)
+    if PINCHADAS.lock().iter().any(|pin|
+        pin.space.id() == space.id() && overlaps(start, end, pin.start, pin.end))
     {
         return None;
     }
@@ -255,6 +255,27 @@ impl Drop for DmaPinGuard<'_> {
 
 /// `true` si esta página cae en alguna ventana fijada. Con la lista vacía —el
 /// caso normal— es una comparación y fuera.
+// Half-open intervals: touching endpoints, empty intervals and other
+// address spaces never block reclaim or an explicit mapping mutation.
+fn overlaps(start: u64, end: u64, other_start: u64, other_end: u64) -> bool {
+    start < end && other_start < other_end && start < other_end && other_start < end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlaps;
+
+    #[test]
+    fn pin_overlap_is_half_open_and_handles_empty_ranges() {
+        assert!(overlaps(4096, 8192, 8191, 12288));
+        assert!(overlaps(4096, 8192, 4096, 8192));
+        assert!(!overlaps(4096, 8192, 8192, 12288));
+        assert!(!overlaps(4096, 8192, 0, 4096));
+        assert!(!overlaps(4096, 8192, 5000, 5000));
+        assert!(!overlaps(5000, 5000, 4096, 8192));
+    }
+}
+
 fn pinchada(e: &CachedPage) -> bool {
     let st = PINCHADAS.lock();
     if st.is_empty() {
@@ -262,7 +283,7 @@ fn pinchada(e: &CachedPage) -> bool {
     }
     let fin = e.va.saturating_add(if e.is_2m { 2 * 1024 * 1024 } else { 4096 });
     st.iter()
-        .any(|pin| pin.space.id() == e.space_id && e.va < pin.end && fin > pin.start && pin.start < pin.end)
+        .any(|pin| pin.space.id() == e.space_id && overlaps(e.va, fin, pin.start, pin.end))
 }
 
 /// Saca de la cola la primera candidata que no esté fijada, rotando las que sí.
