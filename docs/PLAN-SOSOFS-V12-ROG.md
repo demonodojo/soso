@@ -796,6 +796,38 @@ instalado ni se cambia el formato predeterminado. Próximos bloques:
 aceptación y limpieza de recursos del escritorio, aplicaciones nativas,
 OTA/rescate e instalación directa.
 
+### Avance #246 — cierre y reutilización de recursos del escritorio
+
+La prueba WM exige líneas completas de salida de ambas terminales, no
+caracteres aislados del saludo o del comando escrito. Conserva los PID
+originales, cierra todos los paneles activos (incluidos clientes con
+negociación incompleta), sus descriptores y segmentos SHM, también en
+caso de timeout. El kernel registra los PID y espacios de direcciones
+de los hijos antes de publicarlos. Tras una salida exitosa espera a que
+hayan desaparecido las tareas del WM y las sesiones PTY, todos los
+maestros estén liberados, no queden segmentos SHM de los espacios
+registrados y la consola haya recuperado el framebuffer. La marca
+V12_DESKTOP_TEST_CLEANUP_OK se emite fuera de PROCS.
+
+Se corrige el ciclo de vida de maestros PTY: dup/dup2 e I/O en vuelo
+mantienen referencias, el cierre último reserva la ranura durante la
+muerte de sus esclavos, y no se reutiliza mientras un esclavo previo
+siga vivo o ejecutándose. Los cierres diferidos se drenan también en
+el planificador. La admisión a otra PTY exige un maestro del llamante,
+fijado durante la carga ELF y revalidado bajo PROCS; la publicación
+de la nueva sesión y su primer plano se hace bajo el mismo candado.
+No se añaden capacidades de dispositivos a las tareas ordinarias.
+
+El arnés exige, después del cierre, que un hijo SSH ordinario pueda
+abrir las ocho ranuras, detectar agotamiento, duplicar/cerrar sin
+liberación prematura, sustituir un maestro con dup2 y recuperar el
+puerto del WM sin ganar autoridad gráfica. Estas regresiones forman
+parte de SOSO_V12_TEST_DESKTOP_APPS=1 cargo xtask test-install-v12.
+No se han compilado ni ejecutado los cambios; se mantiene pendiente
+la aceptación SMP del nuevo ciclo de vida, la salida por fallo del
+WM y el escritorio permanente. No cambia la configuración de CI,
+el formato de raíz predeterminado ni la política de migración.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
