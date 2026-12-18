@@ -1661,6 +1661,16 @@ fn pedir_provision(disco: u32) -> u8 {
         println!("  que es justo el que todavía no sabe hacerlo");
         return 1;
     }
+    if let Some((esp_lba, _, _)) = particiones_de(disco) {
+        let mut sectors = SectoresDisco { disco, base: esp_lba };
+        let expanded = espfat_core::Volumen::abrir(&mut sectors).ok()
+            .and_then(|mut vol| vol.localizar_cualquiera(b"SOSOTXN ", b"BIN").ok())
+            .is_some_and(|slot| slot.size as usize >= soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE);
+        if expanded {
+            println!("soso-update: transición legacy prohibida sobre registro OTA nativo");
+            return 1;
+        }
+    }
     let Some(esp) = esp_guid_de(disco) else {
         println!("soso-update: no encuentro una ESP en el disco {disco}");
         println!("  «soso-install» lista los discos y sus particiones");
@@ -2074,6 +2084,32 @@ fn cmd_recuperar(args: &[String]) -> u8 {
 
     // 1) El registro de arranque de esa máquina: qué dice y a qué punto apunta.
     let mut sectores = SectoresDisco { disco, base: esp_lba };
+    use soso_update_core::txn::bootrec::BootLayout;
+    let declared_size = espfat_core::Volumen::abrir(&mut sectores).ok()
+        .and_then(|mut vol| vol.localizar_cualquiera(b"SOSOTXN ", b"BIN").ok())
+        .map(|slot| slot.size as usize);
+    if declared_size.is_some_and(|size| size >= BootLayout::Native.size()) {
+        // Diagnostic only. Do not mount the foreign native root with the
+        // legacy FS adapter or request a legacy ESP provisioning operation.
+        if let Some(raw) = leer_hueco_esp(&mut sectores, b"SOSOTXN ", b"BIN", BootLayout::Native.size()) {
+            match BootRecord::pick_layout(BootLayout::Native, &raw) {
+                Ok(rec) => println!("disco {disco}: {} → decisión nativa «{}»",
+                    rec.version_efectiva(), rec.decision.as_str()),
+                Err(soso_update_core::txn::bootrec::BootRecError::Registro(
+                    soso_update_core::RecordError::Vacia)) =>
+                    println!("disco {disco}: registro nativo vacío"),
+                Err(e) => {
+                    println!("disco {disco}: registro nativo inválido ({e:?})");
+                    return 1;
+                }
+            }
+        } else {
+            println!("disco {disco}: registro nativo no utilizable; no se modifica");
+            return 1;
+        }
+        println!("  recuperación nativa en solo lectura; transición legacy prohibida");
+        return if pedir || restaurar { 1 } else { 0 };
+    }
     let Some(raw) = leer_hueco_esp(&mut sectores, b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE) else {
         println!("soso-update: esa ESP no tiene SOSOTXN.BIN utilizable");
         println!("  ponla al día primero: soso-update transicion --disco {disco}");
