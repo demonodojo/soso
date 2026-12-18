@@ -165,6 +165,9 @@ static TLB_ACK: [core::sync::atomic::AtomicU64;crate::arch::smp::MAX_CPUS]=
 pub(crate) struct TlbTicket { epoch:u64, targets:u32 }
 
 pub(crate) fn request_tlb_retirement()->Option<TlbTicket>{
+    // CR3 reload is sufficient only for non-global pages without PCID.
+    // Refuse retirement if this CPU uses PCID rather than risk stale contexts.
+    if pcid_enabled() { return None; }
     let epoch=TLB_EPOCH.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).ok()?.checked_add(1)?;
     let me=crate::arch::percpu::cpu_index();
     let n=crate::arch::smp::CPUS_ONLINE.load(Ordering::Acquire) as usize;
@@ -186,8 +189,17 @@ impl TlbTicket {
     }
 }
 
+fn pcid_enabled() -> bool {
+    let cr4: u64;
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)); }
+    cr4 & (1 << 17) != 0
+}
+
 /// Interrupt context: no locks, allocation or scheduler calls.
 pub(crate) fn tlb_acknowledge_reload(){
+    // A CPU with PCID cannot acknowledge a flush of every user context
+    // through an ordinary CR3 reload. Keep retired frames quarantined.
+    if pcid_enabled() { return; }
     use x86_64::registers::control::Cr3;
     let epoch=TLB_EPOCH.load(Ordering::Acquire);
     let (frame,flags)=Cr3::read();
