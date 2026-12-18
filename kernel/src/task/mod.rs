@@ -1637,10 +1637,10 @@ fn racimo(space: &AddrSpace, region: &mmap::MmapRegion, addr: u64) -> bool {
 /// mata al proceso justo después). Sin esto en placa sólo queda la VA.
 fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
     let pid = current_pid();
-    let (free, evict) = crate::mm::FRAME_ALLOC
-        .get()
-        .map(|a| (a.lock().free_frames(), crate::mm::reclaim::reclaimable_frames()))
-        .unwrap_or((0, 0));
+    // Never acquire RECLAIM while holding FRAME_ALLOC: eviction takes
+    // RECLAIM -> page tables -> allocator/retirement state.
+    let free = crate::mm::FRAME_ALLOC.get().map(|a| a.lock().free_frames()).unwrap_or(0);
+    let evict = crate::mm::reclaim::reclaimable_frames();
     crate::println!(
         "mmap-fault: pid={pid} va={addr:#x} wr={} {reason} (frames={free} evict={evict})",
         is_write as u8
@@ -1868,15 +1868,10 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         let page_va = addr & !0xfff;
         let page_off = page_va - region.virt_start;
         let file_off = (region.file_offset + page_off) as usize;
-        let frame = {
-            let mut fa = crate::mm::FRAME_ALLOC.get().unwrap().lock();
-            match fa.allocate_frame() {
-                Some(f) => f,
-                None => {
-                    mmap_fault_fail(addr, is_write, "allocate_frame vacío");
-                    return false;
-                }
-            }
+        let allocated = crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame();
+        let Some(frame) = allocated else {
+            mmap_fault_fail(addr, is_write, "allocate_frame vacío");
+            return false;
         };
         // rellenar el frame directamente (sin buffer de 4 KiB en la pila);
         // la lectura se recorta al tamaño del fichero (última página
