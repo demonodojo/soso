@@ -2731,7 +2731,10 @@ pub fn spawn_console_io_cwd(
     // propio que `socker parar` puede matar entero (C1) sin tocar al grupo
     // de la shell que lo lanzó, y Ctrl-C sobre su consola no le cae a nadie
     // más. Sin raíz nueva se hereda, como hasta ahora.
-    let (pgid, sid) = if let Some((semilla, sonda)) = entrar {
+    let new_pty_session = matches!(console, Console::Pty(_)) && parent_console != Some(console);
+    let (pgid, sid) = if new_pty_session {
+        (pid, pid)
+    } else if let Some((semilla, sonda)) = entrar {
         // Las sondas forman un grupo cancelable al vencer el
         // plazo, incluidos los hijos de CMD-SHELL.
         let grupo = if sonda { pid } else { semilla };
@@ -2744,6 +2747,15 @@ pub fn spawn_console_io_cwd(
     space.fijar_brk(brk);
     let mut fds = TablaFds::nueva(Vec::new());
     let mut procs = PROCS.lock();
+    // Validate the terminal capability again after ELF loading. A
+    // concurrently closed/recycled master cannot admit a late slave.
+    if let Console::Pty(slot) = console {
+        if !pty::accepting_slave(slot) || (new_pty_session
+            && !procs.iter().any(|p| p.pid == contexto && p.fds.iter().flatten()
+                .any(|fd| matches!(fd, Fd::PtyMaster(s) if *s == slot)))) {
+            return Err(-abi::EACCES);
+        }
+    }
     if entrar.is_some() && !procs.iter().any(|p| p.pid == contexto
         && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
         return Err(-abi::ESRCH);
@@ -2874,15 +2886,12 @@ pub fn spawn_console_io_cwd(
         join_uaddr: 0,
         espera: Vec::new(),
     });
-    drop(procs);
-    // Sesión nueva sólo al **entrar** en el PTY (el WM lanza la shell de una
-    // terminal). Lo que esa shell lanza dentro del mismo PTY sigue en su
-    // sesión: si no, cada programa era líder de sesión y se le aplicaba la
-    // protección de «shell en primer plano» —Ctrl-Z no lo paraba y Ctrl-C le
-    // daba `EINTR` en vez de terminarlo— y además se ponía solo en primer plano.
-    if matches!(console, Console::Pty(_)) && parent_console != Some(console) {
-        session_leader(pid, console);
+    // Set foreground ownership before releasing PROCS. The child cannot
+    // run or the master be killed/reused between publication and setup.
+    if new_pty_session {
+        console.set_fg_pgid(pid);
     }
+    drop(procs);
     crate::arch::apic::kick_idle_cpus();
     Ok(pid)
 }
