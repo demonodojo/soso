@@ -17,8 +17,11 @@ desarrollo: [`config/sal-version`](../config/sal-version) dice cuál
   `runtime/` se arma el SDK de soso (`scripts/sal-sdk.sh`, que añade
   `libsal-soso.a` y `link.ld` del propio soso), y el compilador lo busca en
   `<directorio actual>/runtime` al compilar para Linux (pruebas de host);
-- el compilador nativo y `sal-llc` del paquete `sal` del catálogo de Sal
-  (`paquetes/sal/X.Y.Z/`, comprobado contra su manifiesto), para la imagen.
+- el compilador nativo y `sal-llc` del paquete publicado en los adjuntos
+  `sal-X.Y.Z-soso-x86_64.{txt,pack}` de la misma release (desde 0.9.0),
+  comprobado contra su manifiesto y commit, para la imagen. Las versiones
+  antiguas conservan el origen del catálogo. Dentro del guest, `soso-pkg`
+  usa el catálogo de Sal configurado en `/etc/paquetes.conf`.
 
 El `runtime.o` que sale es el mismo, byte a byte, que el del paquete publicado.
 La imagen anota la versión en `/lib/sal/origen.txt`. Hasta el 2026-11-29 se
@@ -81,7 +84,7 @@ cargo xtask test-sal                # construye y prueba offline en QEMU
 Con una release publicada, `--cross-only` descarga sólo el compilador Linux
 y las fuentes de la etiqueta; no exige el paquete nativo. El marcador
 `listo-cross` no sustituye a `listo`: una construcción completa posterior
-todavía debe obtener y verificar el paquete del catálogo. La compilación
+todavía debe obtener y verificar el paquete nativo de la release. La compilación
 cruzada no instala los binarios nativos de una versión anterior.
 
 ### Actualización a 0.9.0 (18-12-2026)
@@ -91,11 +94,14 @@ cruzada no instala los binarios nativos de una versión anterior.
   aplicaciones y valida sus ELF; las pruebas host del escritorio se ejecutan
   con `SOSO_REQUIRE_SAL=1 python3 escritorio/tests/probar_host.py`.
 - El workflow PQC prueba también `soso-crypto` y los vectores de la release.
-- Pendiente de publicación upstream: `paquetes/sal/0.9.0/` con el compilador
-  nativo y su backend. Hasta entonces no se acredita la construcción completa
-  ni el autohospedaje, y no debe fusionarse esta actualización de versión.
-- Resultados de CI: pendientes; ninguna compilación o ejecución se da por
-  superada hasta disponer de sus logs.
+- Publicados el paquete nativo en la release y la entrada del catálogo
+  `paquetes/sal/0.9.0/`. Dentro de Soso: `soso-pkg instalar sal`, o
+  `soso-pkg actualizar sal` si ya está registrado.
+- CI anterior a la integración: compilación de aplicaciones y pruebas de
+  escritorio en verde (#241, #242); PQC en verde (#242).
+- Pendientes: validación completa de los adjuntos, compilación nativa y
+  concurrencia en QEMU, instalación remota real por soso-pkg. Véase
+  [seguimiento de SAL 0.9.0](SAL-0.9.0.md).
 
 Para usar otra versión de Sal se cambia `config/sal-version` y se vuelve a
 ejecutar `cargo xtask sal-build`; `install` se niega a meter en la imagen lo
