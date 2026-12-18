@@ -2731,6 +2731,12 @@ pub fn spawn_console_io_cwd(
         Credentials::boot().delegate(0,credentials_padre.child(),0,abi::CAP_DISPLAY_INPUT)
             .ok_or(-abi::EPERM)?
     } else if contenedor!=0 {credentials_padre.confined()} else {credentials_padre.child()};
+    let desktop_child = cfg!(feature="v12-test-desktop-apps")
+        && parent != 0 && parent == V12_WM_PID.load(Ordering::Acquire);
+    if desktop_child && (contenedor != 0 || child_credentials != child_credentials.confined()) {
+        return Err(-abi::EPERM);
+    }
+    if candidate_wm && V12_WM_PID.load(Ordering::Acquire) != 0 { return Err(-abi::EBUSY); }
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
     stdio_fds.reissue_v12(source,target,child_credentials)?;
@@ -2752,14 +2758,9 @@ pub fn spawn_console_io_cwd(
     let pid_vista = if !nueva_raiz && contenedor != 0 {
         siguiente_vista_en(&procs, contenedor, pid_vista_padre)
     } else { pid_vista };
-    let desktop_child = cfg!(feature="v12-test-desktop-apps")
-        && parent != 0 && parent == V12_WM_PID.load(Ordering::Acquire);
-    if desktop_child && (contenedor != 0 || child_credentials != child_credentials.confined()) {
-        return Err(-abi::EPERM);
-    }
     if candidate_wm {
-        V12_WM_PID.compare_exchange(0,pid,Ordering::AcqRel,Ordering::Acquire)
-            .map_err(|_|-abi::EBUSY)?;
+        // PROCS serializes publication, so this cannot race another grant.
+        V12_WM_PID.store(pid,Ordering::Release);
     }
     procs.push(Process {
         credentials: child_credentials,
