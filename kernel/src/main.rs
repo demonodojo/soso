@@ -306,7 +306,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 // does not inherit init's descriptors or capabilities.
                 #[cfg(feature="v12-test-desktop")]
                 if task::v12_io::root_candidate() {
-                    match task::spawn("/bin/soso-wm", "--fotograma", 0) {
+                    let mode = if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" };
+                    match task::spawn("/bin/soso-wm", mode, 0) {
                         Ok(pid) => println!("V12_DESKTOP_TEST_STARTED {pid}"),
                         Err(e) => println!("V12_DESKTOP_TEST_REJECTED {e}"),
                     }
