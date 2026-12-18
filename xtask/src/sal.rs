@@ -672,6 +672,18 @@ fn paquete_en(fuente: &Path, out: &Path, forzar: bool) -> Result<(), String> {
         files.push((format!("lib/sal/{file}"), leer(area.join("sdk").join(file))?));
     }
     files.push(("lib/sal/bin/sal-llc".into(), leer(area.join("native/sal-llc"))?));
+    // Standard está escrito en Sal; compilarlo directamente para soso
+    // evita depender del wrapper Rust y de un árbol de fuentes en el guest.
+    let host = compilar_sal(&root, &fuente);
+    ejecutar(
+        Command::new("bash")
+            .current_dir(&root)
+            .env("SOSO_SAL_SOURCE", &fuente)
+            .env("SOSO_SAL_OUT", &area)
+            .arg("scripts/sal-standard.sh")
+            .arg(host),
+    );
+    files.push(("bin/standard".into(), leer(area.join("native/standard"))?));
     let repo = git_salida(&fuente, &["remote", "get-url", "origin"]).unwrap_or_default();
     files.push((
         "lib/sal/origen.txt".into(),

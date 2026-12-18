@@ -11,6 +11,8 @@ import time
 REPO = pathlib.Path(__file__).resolve().parents[2]
 OUT = REPO / "target/sal/test"
 ROOT = OUT / "rootfs"
+STANDARD_ONLY = os.environ.get("SOSO_STANDARD_ONLY") == "1"
+STANDARD_SOURCE = os.environ.get("SOSO_STANDARD_SOURCE")
 
 def compilar_hilos():
     """`sal_os_thread_*` desde C, enlazado como un programa Sal."""
@@ -35,6 +37,15 @@ def preparar():
         source = REPO / "rootfs/bin" / name
         if source.exists(): shutil.copy2(source, ROOT / "bin" / name)
     shutil.copy2(REPO / "user/target/x86_64-soso-user/release/examples/sonda", ROOT / "bin/sal-sonda")
+    if STANDARD_SOURCE:
+        shutil.copy2(REPO / "target/sal/native/standard", ROOT / "bin/standard")
+        shutil.copy2(pathlib.Path(STANDARD_SOURCE) / "standard/fixtures/dupstring_in.sal",
+                     ROOT / "tests/standard.sal")
+    if STANDARD_ONLY:
+        if not STANDARD_SOURCE:
+            raise RuntimeError("SOSO_STANDARD_ONLY requiere SOSO_STANDARD_SOURCE")
+        subprocess.run([str(REPO / "target/release/mkfs-soso"), str(ROOT), str(OUT / "data.img"), "512"], check=True)
+        return
     if os.environ.get("SOSO_PQC_ONLY") != "1":
         shutil.copy2(REPO / "target/sal/native/sal", ROOT / "bin/sal")
         shutil.copy2(REPO / "target/sal/native/sal-llc", ROOT / "lib/sal/bin/sal-llc")
@@ -91,6 +102,17 @@ def probar():
         print(text, flush=True)
     try:
         esperar(rb"\$ ", 120)
+        if STANDARD_SOURCE:
+            ejecutar("/bin/sal-sonda 1 /bin/standard check /tests/standard.sal",
+                     ["Style/DupString", "SAL_OK código 1"])
+            ejecutar("/bin/sal-sonda 0 /bin/standard fix /tests/standard.sal", ["SAL_OK código 0"])
+            ejecutar('cat /tests/standard.sal', ['d"hi"'])
+            ejecutar("/bin/sal-sonda 0 /bin/standard check /tests/standard.sal", ["SAL_OK código 0"])
+            ejecutar("/bin/sal-sonda 0 /bin/standard fix /tests/standard.sal", ["SAL_OK código 0"])
+            ejecutar('cat /tests/standard.sal', ['d"hi"'])
+            print("Standard: check y fix offline superados", flush=True)
+            if STANDARD_ONLY:
+                return
         if os.environ.get("SOSO_PQC_ONLY") == "1":
             for name in ["test_sha3", "test_ml_kem", "test_ml_dsa", "soso-crypto"]:
                 ejecutar(f"/bin/sal-sonda 0 /tests/{name}", ["SAL_OK código 0"], 600)
