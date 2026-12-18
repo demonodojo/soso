@@ -178,6 +178,22 @@ fn main() {
         "test-install-v12" => {
             test_install::run(true);
         }
+        "ota-prepare-image" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [source, target, flag] = args.as_slice() else {
+                eprintln!("uso: cargo xtask ota-prepare-image ORIGEN DESTINO --offline-test-copy");
+                exit(2);
+            };
+            if flag != "--offline-test-copy" {
+                eprintln!("requiere --offline-test-copy; no instalar ni arrancar con binarios antiguos");
+                exit(2);
+            }
+            if let Err(e) = ota_image::prepare_copy(Path::new(source), Path::new(target)) {
+                eprintln!("xtask ota-prepare-image: {e}");
+                exit(1);
+            }
+            println!("Copia de pruebas preparada; NO acreditada para despliegue. Usar sólo con lectores compatibles.");
+        }
         "ota-expand-record" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             if let Err(e) = ota_expand_record(&args) {
@@ -307,6 +323,7 @@ mod sosomfs_check;
 mod test_install;
 mod test_resize;
 mod sosofs_img;
+mod ota_image;
 mod test_probe;
 mod test_update;
 mod version;
