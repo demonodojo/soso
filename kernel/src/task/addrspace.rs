@@ -613,15 +613,15 @@ impl AddrSpace {
     pub fn unmap_range(&self, start: u64, len: u64) {
         const HUGE: u64 = 2 * 1024 * 1024;
         let mut mapper = self.mapper();
-        let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
-        let end = start + len;
+        let Some(end) = start.checked_add(len) else { return; };
+        if len == 0 { return; }
         let mut va = start & !0xfff;
         while va < end {
             if va % HUGE == 0 && va + HUGE <= end {
                 let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
                 if let Ok((frame, flush)) = mapper.unmap(page2m) {
                     flush.flush();
-                    unsafe { fa.deallocate_2m(PhysFrame::containing_address(frame.start_address())) };
+                    crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()), true);
                     self.paginas_suma(512, true);
                     va += HUGE;
                     continue;
@@ -630,7 +630,7 @@ impl AddrSpace {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
             if let Ok((frame, flush)) = mapper.unmap(page) {
                 flush.flush();
-                unsafe { fa.deallocate_frame(frame) };
+                crate::mm::reclaim::retire_frame(frame, false);
                 self.paginas_suma(1, true);
             }
             va += 4096;
