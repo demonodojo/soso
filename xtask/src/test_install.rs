@@ -1047,7 +1047,22 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     // Explicit disposable-guest exercise of the experimental reclaim path.
     // The usual installed-root candidate remains unchanged.
     let model_pressure = std::env::var("SOSO_V12_TEST_MODEL_PRESSURE").as_deref() == Ok("1");
-    let model_reclaim = model_pressure || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let stream_mib = match std::env::var("SOSO_V12_TEST_MODEL_STREAM_MIB") {
+        Ok(raw) => {
+            let mib = raw.parse::<u64>().map_err(|_| "invalid model stream MiB")?;
+            let ram = crate::live_models::parse_capacity_env(&crate::qemu_mem())?;
+            if !(1..=4096).contains(&mib)
+                || mib * 1024 * 1024 < ram.saturating_add(64 * 1024 * 1024)
+            {
+                return Err("model stream must exceed guest RAM by at least 64 MiB (max 4096 MiB)".into());
+            }
+            Some(mib)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let model_reclaim = model_pressure || stream_mib.is_some()
+        || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
     let features: &[&str] = if model_pressure {
         &["v12-test-model-pressure"]
     } else if model_reclaim {
@@ -1083,14 +1098,24 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     } else {
         "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     };
-    let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,script,
-        Duration::from_secs(if model_pressure { 600 } else if model_reclaim { 300 } else { 120 }))?;
+    let script = match stream_mib {
+        Some(mib) => script.replace("echo installed-v12-persisted", &format!(
+            "/bin/socker-prueba v12-candidate-models-stream {mib}\necho installed-v12-persisted"
+        )),
+        None => script.to_owned(),
+    };
+    let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,&script,
+        Duration::from_secs(if stream_mib.is_some() { 7200 } else if model_pressure { 600 } else if model_reclaim { 300 } else { 120 }))?;
     drop(guest);
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
         || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_CONCURRENT_OK"))
         || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_SHARED_OK"))
+        || (stream_mib.is_some() && (
+            !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_STREAM_OK")
+            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=0")
+            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=1")))
         || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
         return Err(format!("candidate write did not complete: {output}"));
     }
@@ -1117,6 +1142,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 return Err("pressure victim was not returned after all TLB acknowledgements".into());
             }
         }
+    }
+    if stream_mib.is_some() && !log.contains("V12_MODEL_STREAM_PRESSURE_EVICTIONS=4096") {
+        return Err("oversubscribed model mapping did not exhibit at least 4096 ordinary pressure evictions".into());
     }
     if log.contains("fs: sosofs live (generación") {
         return Err("unexpected legacy root fallback".into());
