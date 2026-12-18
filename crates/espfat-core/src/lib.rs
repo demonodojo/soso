@@ -935,3 +935,95 @@ enum Escaneo {
     Sigue,
     Fin,
 }
+
+#[cfg(test)]
+mod exclusive_slot_tests {
+    use super::*;
+
+    struct Image([[u8; SECTOR]; 32]);
+    impl Sectores for Image {
+        fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError> {
+            let sec = self.0.get(lba as usize).ok_or(FatError::Io)?;
+            if buf.len() != SECTOR { return Err(FatError::Io); }
+            buf.copy_from_slice(sec);
+            Ok(())
+        }
+        fn escribir(&mut self, _: u64, _: &[u8]) -> Result<(), FatError> {
+            panic!("exclusive certification must not write")
+        }
+    }
+
+    fn set_fat(img: &mut Image, copy: usize, cluster: usize, next: u16) {
+        img.0[1 + copy][cluster * 2..cluster * 2 + 2].copy_from_slice(&next.to_le_bytes());
+    }
+
+    fn dirent(img: &mut Image, sector: usize, index: usize, name: &[u8; 11],
+              attr: u8, cluster: u16, size: u32) {
+        let e = &mut img.0[sector][index * 32..index * 32 + 32];
+        e[..11].copy_from_slice(name);
+        e[11] = attr;
+        e[26..28].copy_from_slice(&cluster.to_le_bytes());
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn fixture() -> Image {
+        let mut img = Image([[0; SECTOR]; 32]);
+        let b = &mut img.0[0];
+        b[510..512].copy_from_slice(&[0x55, 0xaa]);
+        b[11..13].copy_from_slice(&512u16.to_le_bytes());
+        b[13] = 1;
+        b[14..16].copy_from_slice(&1u16.to_le_bytes());
+        b[16] = 2;
+        b[17..19].copy_from_slice(&16u16.to_le_bytes());
+        b[19..21].copy_from_slice(&32u16.to_le_bytes());
+        b[22..24].copy_from_slice(&1u16.to_le_bytes());
+        for copy in 0..2 {
+            set_fat(&mut img, copy, 2, 3);
+            set_fat(&mut img, copy, 3, 0xffff);
+            set_fat(&mut img, copy, 4, 0xffff);
+        }
+        dirent(&mut img, 3, 0, b"SOSOTXN BIN", 0x20, 2, 1024);
+        dirent(&mut img, 3, 1, b"EFI        ", 0x10, 4, 0);
+        img
+    }
+
+    fn certify(img: Image) -> Result<Slot, FatError> {
+        Volumen::abrir(img)?.certificar_exclusivo(b"SOSOTXN ", b"BIN", 1024, 32)
+    }
+
+    #[test]
+    fn exclusive_slot_checks_mirrors_and_incoming_links() {
+        assert_eq!(certify(fixture()).unwrap(), Slot { data_lba: 4, size: 1024, cluster: 2 });
+        let mut img = fixture();
+        set_fat(&mut img, 1, 2, 0xffff);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        for copy in 0..2 { set_fat(&mut img, copy, 5, 3); }
+        assert!(certify(img).is_err());
+    }
+
+    #[test]
+    fn exclusive_slot_rejects_root_and_nested_aliases() {
+        let mut img = fixture();
+        dirent(&mut img, 3, 2, b"OTHER   BIN", 0x20, 3, 512);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        dirent(&mut img, 6, 0, b"OTHER   BIN", 0x20, 2, 1024);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        dirent(&mut img, 3, 2, b"SOSOTXN BIN", 0x20, 4, 512);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        dirent(&mut img, 6, 0, b"LOOP       ", 0x10, 4, 0);
+        assert!(certify(img).is_err());
+    }
+
+    #[test]
+    fn exclusive_slot_rejects_geometry_outside_partition() {
+        let mut vol = Volumen::abrir(fixture()).unwrap();
+        assert!(vol.certificar_exclusivo(b"SOSOTXN ", b"BIN", 1024, 31).is_err());
+        let mut img = fixture();
+        img.0[0][13] = 3;
+        assert!(certify(img).is_err());
+    }
+}
