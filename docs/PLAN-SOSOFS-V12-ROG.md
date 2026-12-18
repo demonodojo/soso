@@ -433,6 +433,36 @@ física de memoria, DMA real, concurrencia de hilos en un mismo espacio,
 validación Linux y auditoría de las demás rutas de prefault/transferencia.
 No se habilita reclaim v12 por defecto.
 
+### Avance #239 — presión física de memoria y devolución del frame
+
+La feature separada `v12-test-model-pressure` (incluye la de reclaim)
+reserva temporalmente frames del asignador físico hasta quedar por
+debajo de su marca de agua, con un máximo de 2 GiB de reserva y
+capacidad de devolución preparada previamente. No publica los frames
+reservados en PTE ni en dispositivos. Invoca el reclaim ordinario,
+exige la expulsión de una página de modelo y que la página fijada
+conserve exactamente su identidad física. Devuelve todos los frames
+reservados aun cuando falle una comprobación.
+
+La prueba guest vuelve a leer los bytes originales de la víctima.
+El arnés exige tanto el fault con recarga verificada como una
+observación de la devolución de su frame al asignador tras completar
+el ticket de invalidación TLB en todas las CPU objetivo. La observación
+se emite fuera de los candados de la cola y del asignador.
+
+```sh
+SOSO_V12_TEST_MODEL_PRESSURE=1 SOSO_QEMU_SMP=2 cargo xtask test-install-v12
+SOSO_V12_TEST_MODEL_PRESSURE=1 SOSO_QEMU_SMP=4 cargo xtask test-install-v12
+```
+
+Usar el guest desechable y el tamaño de memoria habitual de 2 GiB;
+una memoria mayor puede superar el presupuesto explícito del fixture.
+Prueba incorporada, no compilada ni ejecutada. La reserva física
+controlada no equivale todavía a ejecutar una inferencia con un modelo
+mayor que la RAM. Pendientes validación SMP real, presión sostenida,
+hilos del mismo espacio, DMA real, ABI Linux y aplicaciones nativas.
+La feature permanece desactivada por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
