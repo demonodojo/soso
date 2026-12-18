@@ -263,6 +263,31 @@ fn rescatar(
             return false;
         }
     }
+    // Reserve both remaining EFI decisions (restored-at-trial and
+    // accreditation) and the legacy journal closure before touching data.
+    let EstadoEsp::Registro(rec) = esp else { return false; };
+    if !rec.seq.checked_add(2).is_some_and(|last| last < u64::MAX) {
+        crate::println!("txn: secuencia de rescate agotada");
+        return false;
+    }
+    if let EstadoJournal::Diario(j) = &diario {
+        if soso_update_core::txn::rescate::reserva_cierre(j).is_err() {
+            crate::println!("txn: secuencia de diario insuficiente para rescate");
+            return false;
+        }
+    }
+    if crate::task::v12_io::root_test() {
+        let EstadoJournal::Diario(j) = &diario else { return false; };
+        let Some(guid) = crate::drivers::live_disk::esp_guid() else { return false; };
+        if let Err(e) = p.validar_rescate_nativo(rec, j, &alloc::string::ToString::to_string(&guid)) {
+            crate::println!("txn: punto nativo no acreditado ({e:?})");
+            return false;
+        }
+        // The native retained-point executor still needs per-entry
+        // evidence and a dedicated EFI publisher. Do not enter the
+        // legacy restoration/closure sequence on this root.
+        return false;
+    }
     let mut sis = Vfs { dir: String::from(&dir) };
     // Se comprueba **entero antes** de escribir nada: restaurar a medias desde
     // un punto roto deja una pareja mezclada, que es lo que se quiere evitar.
