@@ -1515,6 +1515,67 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         }
         std::fs::remove_file(&damaged).map_err(|e| e.to_string())?;
     }
+    // Optional full-disk offline expansion, never the main candidate.
+    // The guest uses the newly built kernel on its separate boot disk;
+    // this does not certify the old shim on the converted installation.
+    if std::env::var("SOSO_V12_TEST_OTA_NATIVE_LAYOUT").as_deref() == Ok("1") {
+        use soso_update_core::txn::bootrec::{BootLayout, BootRecord, Decision};
+        use soso_update_core::txn::TxnId;
+        let expanded = dir.join("nvme-v12-ota-native-layout.img");
+        if expanded.exists() { std::fs::remove_file(&expanded).map_err(|e| e.to_string())?; }
+        crate::ota_image::prepare_copy(&candidate, &expanded)?;
+        let (first,last) = crate::package_live::partition_range(&expanded,1)
+            .ok_or("missing expanded ESP")?;
+        let esp_len = last.checked_sub(first).and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(512)).ok_or("ESP length overflow")?;
+        let esp_hash = || -> Result<Vec<String>,String> {
+            let mut file = std::fs::File::open(&expanded).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(first*512)).map_err(|e|e.to_string())?;
+            let mut remaining = esp_len;
+            let mut buf = vec![0; 1024*1024];
+            let mut hashes = Vec::new();
+            while remaining != 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+                hashes.push(soso_update_core::hex_sha256(&buf[..n]));
+                remaining -= n as u64;
+            }
+            Ok(hashes)
+        };
+        let original = crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+        if original.len()!=BootLayout::Native.size() { return Err("wrong native layout size".into()); }
+        let before = esp_hash()?;
+        let serial = dir.join("boot-v12-ota-native-layout.log");
+        let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-layout.fd")?;
+        esperar_en_fichero(&serial,"V12_OTA_NATIVE_LAYOUT_READ_ONLY",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        drop(guest);
+        if esp_hash()? != before { return Err("native layout ESP changed at boot".into()); }
+        let pending = BootRecord::nuevo(Decision::Armado,TxnId::from_manifest(b"expanded pending"),
+            "0.9.1","0.9.0",1);
+        let mut raw = vec![0; BootLayout::Native.size()];
+        let at = pending.ranura()*BootLayout::Native.slot_size();
+        raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+            &pending.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+        crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+        let before = esp_hash()?;
+        let headers = leer_en(&expanded,offset,2*BLOCK_SIZE)?;
+        let serial = dir.join("boot-v12-ota-native-pending.log");
+        let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-pending.fd")?;
+        esperar_en_fichero(&serial,"V12_OTA_BOOT_REJECTED: decision or release floor",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+        drop(guest);
+        if esp_hash()?!=before || leer_en(&expanded,offset,2*BLOCK_SIZE)?!=headers {
+            return Err("native pending decision modified disk".into());
+        }
+        let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
+        if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED") {
+            return Err("native pending decision allowed init".into());
+        }
+        std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
+        compare_neighbours()?;
+    }
     if let Some((name,expected)) = desktop_libs.iter().next() {
         let path=format!("/lib/{name}");
         // Modify only a dependency, not the pinned main executable. Keep
