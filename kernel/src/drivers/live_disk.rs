@@ -577,7 +577,8 @@ pub(crate) fn candidate_models_dev()->Result<CandidateModelsDev,&'static str>{
     let count=gptdisk::entry_last_lba(e).checked_sub(first).and_then(|n|n.checked_add(1)).ok_or("models range overflow")?;
     let part=current_part(GPT_MODELS).ok_or("no cached models partition")?;
     let per=(BLOCK_SIZE/SECTOR) as u64;
-    if first%per!=0 || count%per!=0 || count<2*per
+    // A final partial block is never exposed by block_count/read bounds.
+    if first%per!=0 || count<2*per
         || part.backend!=root_part.backend || part.first_lba!=first || part.sectors!=count
         || part.guid!=gptdisk::entry_unique(e) {
         return Err("models partition changed or not aligned");
@@ -591,6 +592,9 @@ impl BlockDevice for CandidateModelsDev {
     fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{read_block_512(&self.part,b,out)}
     fn read_blocks(&mut self,b:u64,out:&mut [u8])->Result<(),BlockError>{
         if out.len()%BLOCK_SIZE!=0 || out.len()/BLOCK_SIZE>self.max_blocks_per_request(){
+            return Err(BlockError::OutOfRange);
+        }
+        if b.checked_add((out.len()/BLOCK_SIZE) as u64).is_none_or(|end|end>self.block_count()) {
             return Err(BlockError::OutOfRange);
         }
         read_blocks_512(&self.part,b,out)
