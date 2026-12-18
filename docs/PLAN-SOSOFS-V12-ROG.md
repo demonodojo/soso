@@ -262,12 +262,43 @@ exige V12_MODELS_RO_MOUNTED y compara todos los bytes fuera de p2;
 comprueba que un resize pendiente no admita p3 y que la sesión SSH
 no pueda importar ni reservar scratch.
 
-Pendientes compilación y ejecución. El montaje interno aún no expone
-/models a los procesos: falta enrutamiento y descriptores autorizados
-para ambos ABI, incluyendo mmap e integridad en lectura no secuencial.
-No se habilitan escrituras ni se conceden capacidades ModelStore a
-init o SSH. Los límites de catálogo y geometría deben validarse con
-los modelos empaquetados reales antes de activar v12 por defecto.
+Pendientes compilación y ejecución. No se habilitan escrituras ni se
+conceden capacidades ModelStore a init o SSH. Los límites de catálogo
+y geometría deben validarse con los modelos empaquetados reales antes
+de activar v12 por defecto.
+
+### Avance #239 — descriptores de modelos
+
+El volumen candidato construye un índice inmutable acotado de archivos
+y directorios bajo /models (máximo 65536 nodos, identidades sintéticas).
+Sólo el namespace raíz no confinado accede a ese montaje; no se
+introduce acceso implícito desde contenedores. Los leases v12 mantienen
+identidad de tabla de descriptores, epoch, namespace y credenciales,
+incluidos duplicación, delegación a procesos no confinados y cierre.
+Se exponen open/read/stat/fstat/getdents, acceso relativo a directorio
+y cwd mediante la ruta común de ambos ABI. Los ficheros son 0444 y
+los directorios 0555. El camino explícito de modelos rechaza creación,
+truncado, cambios de metadatos y ejecución. No usa VFS legacy ni
+expone el dispositivo al importador.
+
+Las lecturas aleatorias verifican el CRC de cada extent tocado antes
+de devolver datos, incluso si empiezan a mitad del extent; se rechazan
+rangos solapados (incluidos extents compartidos, pendientes de soporte).
+El mmap reutiliza exclusivamente snapshots residentes privados RO/NX
+de hasta 16 MiB por llamada. No se habilitan aún mappings perezosos
+para shards grandes, escrituras, mappings compartidos ni ejecutables.
+El recorrido explícito no sigue symlinks al montaje ni admite '..'
+desde el interior; queda pendiente la semántica general de montaje
+VFS (incluidos alias y la entrada sintética en el listado de /).
+
+Pruebas añadidas: CRC aleatorio y cola parcial, prueba nativa de
+listado, stat/fstat, dup con offset compartido, cwd, rechazo de
+escritura y mmap persistente tras cerrar el FD. test-install-v12 exige
+la marca V12_CANDIDATE_MODELS_IO_OK. El ABI Linux comparte los leases
+y el camino mmap, pero aún necesita un test de aceptación específico.
+Compilación y ejecución pendientes. Próximo bloque: mappings grandes
+acotados y perezosos con validación de integridad, sin abrir el VFS
+legacy; después aceptación de aplicaciones reales y WM.
 
 ## Objetivo y lo que no entra
 
