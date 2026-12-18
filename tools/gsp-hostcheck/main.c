@@ -89,9 +89,13 @@ static void lx_udelay(unsigned us)
     (void)us;
 }
 
+/* Advance the fine clock only for tests exercising a bounded wait. */
+static uint64_t fake_ktime_step;
+static uint64_t fake_ktime_now;
 uint64_t lx_ktime_get_ns(void)
 {
-    return 0;
+    fake_ktime_now += fake_ktime_step;
+    return fake_ktime_now;
 }
 
 /* El apagado quita el bus master; aquí solo se cuenta que lo pida. */
@@ -5710,6 +5714,38 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
             }
         }
         printf("OK: DMA cerca errores PRI y timeout antes/después de copia\n");
+
+        /* Submit a real CE command in the mock, but withhold its semaphore.
+         * The elapsed fine clock must allow the polling loop to terminate. */
+        {
+            unsigned before_seq = ce.seq;
+            unsigned before_doorbell = fake_doorbell_writes;
+            uint32_t saved_sem = *(volatile uint32_t *)chan.notifier.va;
+            *(volatile uint32_t *)chan.notifier.va = ce.seq;
+            fake_ktime_step = 1000000ull;
+            int rc = gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u);
+            fake_ktime_step = fake_ktime_now = 0;
+            if (rc != -2 || buf.dma_window_state != 2 || !ce.stuck ||
+                ce.seq != before_seq + 1 || fake_doorbell_writes != before_doorbell + 1) {
+                printf("FALLO: timeout CE no conserva ventana incierta\n");
+                return -1;
+            }
+            before_doorbell = fake_doorbell_writes;
+            if (gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                gsp_buf_download_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u) != -1 ||
+                fake_doorbell_writes != before_doorbell) {
+                printf("FALLO: nuevo DMA tras timeout CE\n");
+                return -1;
+            }
+            /* Only the simulated device can be declared idle by the test. */
+            *(volatile uint32_t *)chan.notifier.va = saved_sem;
+            ce.stuck = 0;
+            gsp_chan_ack_progress(&chan);
+            if (gsp_vmm_unmap(&v, G6_SRC_VA, 3u * 4096u) != 0)
+                return -1;
+            buf.dma_window_state = 0;
+        }
+        printf("OK: timeout CE tras submit bloquea DMA posterior\n");
 
         /* Ventana G6 ampliada (>8 GiB): reservar y traducir más allá del límite
          * anterior (8 GiB). */
