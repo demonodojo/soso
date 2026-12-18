@@ -2663,6 +2663,7 @@ fn v12_candidate_native_apps() -> u8 {
     let dst = alloc::format!("{dir}/copy");
     let moved = alloc::format!("{dir}/moved");
     let piped = alloc::format!("{dir}/pipe");
+    let listing = alloc::format!("{dir}/listing");
     let stdio = [abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_CLOSED, abi::FD_KERNEL_LOG];
     let run = |exe: &str, args: &[&str]| {
         let pid = sys::spawn_io_raiz(exe, args, &[], stdio, "", "");
@@ -2682,7 +2683,9 @@ fn v12_candidate_native_apps() -> u8 {
         || !run("/bin/mv", &["/bin/mv", &dst, &moved])
         || sys::open(&dst, abi::O_RDONLY) != -abi::ENOENT
     { return 1; }
-    let cmd = alloc::format!("cat < {moved} | cat > {piped} && echo v12-tail >> {piped}");
+    let cmd = alloc::format!(
+        "cat < {moved} | cat > {piped} && echo v12-tail >> {piped} && ls {dir} > {listing}"
+    );
     if !run("/bin/sosh", &["/bin/sosh", "-c", &cmd]) { return 1; }
     let verify = |path: &str, suffix: &[u8]| {
         let fd = sys::open(path, abi::O_RDONLY);
@@ -2705,8 +2708,16 @@ fn v12_candidate_native_apps() -> u8 {
         let closed = sys::close(fd as u64) == 0;
         ok && closed && off == payload.len() + suffix.len()
     };
-    if !verify(&src, b"") || !verify(&moved, b"") || !verify(&piped, b"v12-tail\n")
-        || !run("/bin/ls", &["/bin/ls", &dir])
+    let fd = sys::open(&listing, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let mut text = [0u8; 1024];
+    let n = sys::read(fd as u64, &mut text);
+    let closed = sys::close(fd as u64) == 0;
+    if n <= 0 || !closed { return 1; }
+    let Ok(listed) = core::str::from_utf8(&text[..n as usize]) else { return 1; };
+    if !["source", "moved", "pipe"].iter().all(|name|
+        listed.lines().any(|line| line.split_whitespace().last() == Some(*name)))
+        || !verify(&src, b"") || !verify(&moved, b"") || !verify(&piped, b"v12-tail\n")
         || !run("/bin/soso-std-test", &["/bin/soso-std-test"])
         || !run("/bin/rm", &["/bin/rm", "-r", &dir])
         || sys::open(&dir, abi::O_RDONLY) != -abi::ENOENT
