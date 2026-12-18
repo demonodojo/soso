@@ -47,6 +47,23 @@ pub fn run(test_v12: bool) {
     let dir = root.join("target/test-install");
     std::fs::create_dir_all(&dir).expect("target/test-install");
 
+    // The over-RAM fixture must be intentional: do not spend a complete
+    // installation cycle only to discover that the default tiny model
+    // cannot supply sufficiently large streaming windows.
+    if test_v12 && std::env::var_os("SOSO_V12_TEST_MODEL_STREAM_MIB").is_some() {
+        let custom = std::env::var_os("SOSO_MODELS_DIR").map(PathBuf::from)
+            .expect("model stream requires SOSO_MODELS_DIR pointing to a materialized .som model");
+        let suitable = std::fs::read_dir(custom.join("shards"))
+            .expect("model stream requires a shards directory")
+            .filter_map(Result::ok)
+            .any(|e| e.metadata().is_ok_and(|m| m.is_file() && m.len() >= 16 * 1024 * 1024));
+        assert!(suitable, "model stream requires a shard of at least 16 MiB");
+        if std::env::var_os("SOSO_MODELS_SIZE").is_none() {
+            let size = crate::live_models::suggest_models_image_size_one(&custom);
+            unsafe { std::env::set_var("SOSO_MODELS_SIZE", size); }
+        }
+    }
+
     // El live tiene que existir y llevar SOSOBOOT.TXT: siempre se reempaqueta.
     // Imagen mínima (256M modelos): tiny + whisper caben; qwen3.8-27b no.
     let _tiny = crate::live_models::ensure_tiny(&root);
