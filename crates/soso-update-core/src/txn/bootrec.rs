@@ -275,6 +275,21 @@ impl BootRecord {
         self.version_minima.as_deref().is_none_or(|floor| crate::semver::meets_floor(version, floor))
     }
 
+    /// A native root without a transaction writer may only boot a closed
+    /// decision. When a persistent floor exists, the root's actual release
+    /// must agree with the effective record and satisfy the floor.
+    /// This does not certify the running kernel or authorize OTA writes.
+    pub fn permite_arranque_sin_recuperacion(&self, release: Option<&str>) -> bool {
+        if self.seq == u64::MAX
+            || !matches!(self.decision, Decision::Idle | Decision::Confirmado | Decision::Revertido)
+        {
+            return false;
+        }
+        if self.version_minima.is_none() { return true; }
+        let Some(version) = release else { return false; };
+        self.permite_version(version) && version == self.version_efectiva()
+    }
+
     /// Conserva o eleva el suelo; nunca lo reduce.
     pub fn elevar_suelo(&mut self, floor: &str) -> Result<(), BootRecError> {
         if crate::semver::parse_floor(floor).is_none() || !self.permite_version(floor) {
@@ -321,5 +336,36 @@ impl BootRecord {
     /// tratarlo como «no consta», no como «no hay».
     pub fn conoce_puntos(&self) -> bool {
         self.formato >= 2
+    }
+}
+
+#[cfg(test)]
+mod native_boot_tests {
+    use super::*;
+
+    #[test]
+    fn native_boot_rejects_pending_decisions_even_without_floor() {
+        for decision in [Decision::Armado, Decision::Probando, Decision::Revertir,
+            Decision::Rescatar, Decision::RestauradoAPrueba] {
+            let r = BootRecord::nuevo(decision, TxnId::from_manifest(b"native"),
+                "0.9.1", "0.9.0", 1);
+            assert!(!r.permite_arranque_sin_recuperacion(Some("0.9.0")));
+        }
+    }
+
+    #[test]
+    fn native_boot_checks_the_actual_release_against_the_durable_decision() {
+        for decision in [Decision::Idle, Decision::Confirmado, Decision::Revertido] {
+            let mut r = BootRecord::nuevo(decision, TxnId::from_manifest(b"native"),
+                "0.9.1", "0.9.0", 1);
+            assert!(r.permite_arranque_sin_recuperacion(None));
+            r.elevar_suelo("0.9.0").unwrap();
+            assert!(r.permite_arranque_sin_recuperacion(Some(r.version_efectiva())));
+            for wrong in [None, Some("0.8.9"), Some("0.9.2"), Some("0.9.0-rc1")] {
+                assert!(!r.permite_arranque_sin_recuperacion(wrong));
+            }
+            r.seq = u64::MAX;
+            assert!(!r.permite_arranque_sin_recuperacion(Some(r.version_efectiva())));
+        }
     }
 }
