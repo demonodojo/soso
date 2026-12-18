@@ -30,6 +30,8 @@ v12-installed-root = ["v12-root", "drv-live-disk"]
 # Disposable candidate only: enable reclaim of checked immutable model pages.
 # Keep disabled in release profiles until SMP, DMA and pressure tests pass.
 v12-test-model-reclaim = ["v12-installed-root"]
+# Separate opt-in: reserve physical frames temporarily in a disposable guest.
+v12-test-model-pressure = ["v12-test-model-reclaim"]
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam
