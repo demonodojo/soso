@@ -61,16 +61,15 @@ pub(crate) fn drain_retired(){
     // Scheduler may call this frequently. Bound each pass and never wait
     // for a remote CPU or a competing drainer.
     let Some(mut queue)=RETIRED.try_lock() else{return;};
-    let mut i=0;
-    let mut scanned=0;
-    while i<queue.len() && scanned<256{
-        scanned+=1;
-        if !queue[i].ticket.complete(){
+    // Visit each entry at most once per pass, even when every ticket is pending.
+    let budget = queue.len().min(256);
+    for _ in 0..budget {
+        let Some(entry) = queue.pop_front() else { break; };
+        if !entry.ticket.complete() {
             // Rotate pending tickets so a stalled CPU cannot hide later completed ones.
-            if let Some(entry)=queue.remove(i){queue.push_back(entry);}
+            queue.push_back(entry);
             continue;
         }
-        let Some(entry)=queue.remove(i) else{break;};
         let mut alloc=crate::mm::FRAME_ALLOC.get().unwrap().lock();
         unsafe{
             if entry.huge{alloc.deallocate_2m(entry.frame);}
