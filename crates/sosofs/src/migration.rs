@@ -2257,6 +2257,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v12_service_logs_rotate_and_reject_links_without_mutating_target() {
+        use crate::permissions::{Identity,AuthorizationError};
+        let mut src=image_with_blocks(2048);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,1024,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,4096).unwrap();
+        let root=Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut view=editor.authorized(root,0);
+            assert_eq!(view.append_private_log("kernel.log",b"first",1).unwrap(),(5,false));
+            assert_eq!(view.path_metadata("/var/log/kernel.log",false).unwrap().2.mode,0o600);
+            assert_eq!(view.append_private_log("kernel.log",b" second",2).unwrap(),(12,false));
+            assert_eq!(view.read("/var/log/kernel.log").unwrap(),b"first second");
+            assert!(view.append_private_log("../original",b"x",3).is_err());
+            assert!(view.append_private_log("kernel.log",&[0;4097],3).is_err());
+            // A historical symlink must not redirect even a normal append.
+            view.symlink("/var/log/kernel.log.1","/original",4).unwrap();
+            assert!(matches!(view.append_private_log("kernel.log",b"bad",5),Err(AuthorizationError::Denied)));
+            assert_eq!(view.read("/original").unwrap(),b"existing content");
+            view.unlink_file("/var/log/kernel.log.1").unwrap();
+            view.link_file("/original","/var/log/kernel.log.1").unwrap();
+            assert!(matches!(view.append_private_log("kernel.log",b"bad",5),Err(AuthorizationError::Denied)));
+            view.unlink_file("/var/log/kernel.log.1").unwrap();
+            view.replace("/var/log/kernel.log",&alloc::vec![b'a';1024*1024],6).unwrap();
+            assert_eq!(view.append_private_log("kernel.log",b"new",7).unwrap(),(3,true));
+            assert_eq!(view.read("/var/log/kernel.log.1").unwrap().len(),1024*1024);
+        }
+        let mut editor=OfflineV12::open(editor.into_device(),4096).unwrap();
+        assert_eq!(editor.verify_integrity(4096).unwrap().unreferenced_blocks,0);
+        let mut view=editor.authorized(root,0);
+        assert_eq!(view.read("/var/log/kernel.log").unwrap(),b"new");
+        let mut ordinary=editor.authorized(Identity{uid:1000,gid:1000,groups:&[]},0);
+        assert!(ordinary.read("/var/log/kernel.log").is_err());
+        assert!(ordinary.append_private_log("kernel.log",b"bad",8).is_err());
+    }
+
     // Simulate leaked allocation bits in an otherwise valid committed map.
     fn v12_leaked_image() -> (MemBlockDevice,u64) {
         let mut src=image();
