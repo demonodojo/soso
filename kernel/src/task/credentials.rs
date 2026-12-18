@@ -224,6 +224,22 @@ const _: () = {
     assert!(grant.uid() == 1000 && grant.gid() == 1000);
     assert!(grant.allows(0, Capability::SystemUpdate));
     assert!(!grant.allows(0, Capability::Shutdown));
+    // The pinned desktop probe gets only display/input, never a general
+    // hardware or administrator grant. A spawned or exec-replaced image
+    // uses child() and cannot recover that bit.
+    let display = match boot.delegate(0, ordinary, 0, soso_abi::CAP_DISPLAY_INPUT) {
+        Some(g) => g, None => panic!("desktop delegation rejected"),
+    };
+    assert!(display.allows(0, Capability::DisplayInput));
+    assert!(!display.allows(0, Capability::Gpu));
+    assert!(!display.allows(0, Capability::Audio));
+    assert!(!display.allows(0, Capability::DiskRead));
+    assert!(!display.allows(0, Capability::DiskWrite));
+    assert!(!display.allows(0, Capability::SecurityAdmin));
+    assert!(!display.allows(0, Capability::ProcessAdmin));
+    assert!(!display.allows(1, Capability::DisplayInput));
+    assert!(!display.child().allows(0, Capability::DisplayInput));
+    assert!(!display.confined().allows(0, Capability::DisplayInput));
     let resource = ResourceId { kind: 1, slot: 7, generation: 1 };
     let other = ResourceId { slot: 8, ..resource };
     let reused = ResourceId { generation: 2, ..resource };
