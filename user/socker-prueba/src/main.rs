@@ -2350,12 +2350,20 @@ fn v12_candidate_models() -> u8 {
     let base=sys::mmap(0,len,fd,0);
     if base<0 || sys::close(fd)<0{return 1;}
     let base=base as u64;
+    // Volatile reads make the post-eviction access observable even with
+    // LTO: reusing the first comparison could hide a missing refill.
+    let matches_page = |va: u64, expected: &[u8; 32]| {
+        expected.iter().enumerate().all(|(i, &byte)| {
+            (unsafe { core::ptr::read_volatile((va as *const u8).add(i)) }) == byte
+        })
+    };
     // Touch the last page first: the integrity check must not depend on
     // a previous fault in the first page of the extent.
-    if unsafe{core::slice::from_raw_parts((base+len-4096) as *const u8,32)}!=last
-        || unsafe{core::slice::from_raw_parts(base as *const u8,32)}!=first{return 1;}
+    if !matches_page(base+len-4096, &last) || !matches_page(base, &first) {
+        return 1;
+    }
     if sys::munmap(base+4096,4096)<0
-        || unsafe{core::slice::from_raw_parts((base+len-4096) as *const u8,32)}!=last
+        || !matches_page(base+len-4096, &last)
         || sys::munmap(base,4096)<0 || sys::munmap(base+8192,len-8192)<0{return 1;}
     // Map a nonzero file offset and a partial final page. Remove the
     // first virtual page before faulting the second: the surviving region
