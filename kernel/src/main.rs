@@ -205,6 +205,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(not(feature = "drv-live-disk"))]
     let pareja_coherente = true;
     if pareja_coherente && task::v12_io::root_candidate() { drivers::logfs::init(); }
+    #[cfg(feature="v12-installed-root")]
+    if pareja_coherente { fs::mount_candidate_models(); }
     #[cfg(feature="lxdde")]
     task::v12_io::admit_firmware_at_boot(pareja_coherente);
     #[cfg(feature = "drv-live-disk")]
