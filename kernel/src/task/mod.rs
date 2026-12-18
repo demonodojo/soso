@@ -1812,6 +1812,29 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                         }
                     }
                 }
+                // A separate one-shot shared-address-space fixture. Only
+                // actual native worker faults trigger this, not prefaults
+                // or an Arc count inflated by a temporary kernel reference.
+                static SHARED_FORCED: AtomicBool = AtomicBool::new(false);
+                static SHARED_SPACE: AtomicU64 = AtomicU64::new(0);
+                static SHARED_VA: AtomicU64 = AtomicU64::new(0);
+                if SHARED_SPACE.load(Ordering::Relaxed) == space.id()
+                    && SHARED_VA.load(Ordering::Relaxed) == va
+                {
+                    SHARED_SPACE.store(0, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_SHARED_REFILLED");
+                }
+                if p.is_thread && error_bits & (1 << 2) != 0
+                    && region.len == 8192
+                    && region.virt_start.checked_add(4096) == Some(va)
+                    && !SHARED_FORCED.load(Ordering::Relaxed)
+                    && crate::mm::reclaim::evict_model_test_page(&space, region.virt_start)
+                {
+                    SHARED_SPACE.store(space.id(), Ordering::Relaxed);
+                    SHARED_VA.store(region.virt_start, Ordering::Relaxed);
+                    SHARED_FORCED.store(true, Ordering::Relaxed);
+                    crate::println!("V12_MODEL_TEST_SHARED_EVICTED");
+                }
                 // Retirement may finish asynchronously on SMP. Report it
                 // from this or a later model fault, never under allocator
                 // or retirement-queue locks.
