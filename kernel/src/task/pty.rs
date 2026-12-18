@@ -181,6 +181,15 @@ pub fn close_master(slot: u8) {
     task::kill_console(Console::Pty(slot));
 }
 
+/// Only used by the disposable desktop probe, which is the sole PTY
+/// consumer before the SSH acceptance session. Pending closes do not
+/// count as released.
+#[cfg(feature="v12-test-desktop-apps")]
+pub(super) fn probe_all_masters_released() -> bool {
+    CIERRES_PENDIENTES.load(core::sync::atomic::Ordering::Acquire) == 0
+        && COLAS.iter().all(|c| !*c.master_open.lock())
+}
+
 /// ¿Tiene el maestro algo que leer? Con el candado ocupado, «sí»: despertar de
 /// más sólo cuesta una lectura vacía.
 pub fn master_legible(slot: u8) -> bool {
