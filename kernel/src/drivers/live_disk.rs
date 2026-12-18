@@ -557,6 +557,51 @@ impl BlockDevice for InstalledV12RootDev {
     }
 }
 
+/// A read-only pinned model partition, deliberately not a LiveModelsDev.
+#[cfg(feature="v12-installed-root")]
+pub(crate) struct CandidateModelsDev { part:LivePart }
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_models_dev()->Result<CandidateModelsDev,&'static str>{
+    if !crate::task::v12_io::root_candidate(){return Err("no candidate root");}
+    let root=root_dev().ok_or("no installed root")?;
+    let (root_part,_)=validate_v12_partition(&root,true)?;
+    let sectors=backend_sectors(root_part.backend).ok_or("unknown capacity")?;
+    let (a,entries)=read_certified_table(root_part.backend,sectors,1)?;
+    let (b,backup)=read_certified_table(root_part.backend,sectors,sectors.checked_sub(1).ok_or("empty disk")?)?;
+    gptdisk::validate_mirror(&a,&entries,&b,&backup).map_err(|_|"GPT copies disagree")?;
+    let e=gptdisk::entry(&entries,&a,GPT_MODELS).ok_or("missing models entry")?;
+    let linux=gptdisk::Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").ok_or("invalid GUID")?;
+    if !gptdisk::entry_used(e) || gptdisk::entry_type(e)!=linux {return Err("invalid models partition type");}
+    let first=gptdisk::entry_first_lba(e);
+    let count=gptdisk::entry_last_lba(e).checked_sub(first).and_then(|n|n.checked_add(1)).ok_or("models range overflow")?;
+    let part=current_part(GPT_MODELS).ok_or("no cached models partition")?;
+    let per=(BLOCK_SIZE/SECTOR) as u64;
+    if first%per!=0 || count%per!=0 || count<2*per
+        || part.backend!=root_part.backend || part.first_lba!=first || part.sectors!=count
+        || part.guid!=gptdisk::entry_unique(e) {
+        return Err("models partition changed or not aligned");
+    }
+    Ok(CandidateModelsDev{part})
+}
+
+#[cfg(feature="v12-installed-root")]
+impl BlockDevice for CandidateModelsDev {
+    fn block_count(&self)->u64{self.part.sectors/(BLOCK_SIZE/SECTOR) as u64}
+    fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{read_block_512(&self.part,b,out)}
+    fn read_blocks(&mut self,b:u64,out:&mut [u8])->Result<(),BlockError>{
+        if out.len()%BLOCK_SIZE!=0 || out.len()/BLOCK_SIZE>self.max_blocks_per_request(){
+            return Err(BlockError::OutOfRange);
+        }
+        read_blocks_512(&self.part,b,out)
+    }
+    fn max_blocks_per_request(&self)->usize {
+        crate::drivers::nvme::max_blocks4k_slot(0).clamp(1,sosomfs::MAX_REQ_BLOCKS)
+    }
+    fn write_block(&mut self,_:u64,_:&Block)->Result<(),BlockError>{Err(BlockError::Io)}
+    fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}
+}
+
 pub struct LiveModelsDev {
     backend: LiveBackend,
 }
