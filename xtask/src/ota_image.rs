@@ -211,3 +211,44 @@ pub(crate) fn prepare_copy(source: &Path, target: &Path) -> Result<(), String> {
     if result.is_err() { let _ = std::fs::remove_file(target); }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!("soso-ota-image-{}-{n}", std::process::id());
+        let dir = std::env::temp_dir();
+        (dir.join(format!("{prefix}-source.img")), dir.join(format!("{prefix}-target.img")))
+    }
+
+    #[test]
+    fn idle_text_does_not_accept_unknown_or_pending_commands() {
+        assert!(idle_text(&[0;512], "SOSOUPD v1", None));
+        assert!(idle_text(b"SOSOUPD v1\n\n", "SOSOUPD v1", None));
+        assert!(!idle_text(b"SOSOUPD v1\nUNKNOWN\n", "SOSOUPD v1", None));
+        assert!(!idle_text(b"SOSOUPD v1\nREVERTIR\n", "SOSOUPD v1", None));
+        assert!(idle_text(b"SOSOKRN v1\nphase=idle\n", "SOSOKRN v1", Some("phase=idle")));
+        assert!(!idle_text(b"SOSOKRN v1\nphase=idle\nphase=probando\n", "SOSOKRN v1", Some("phase=idle")));
+        assert!(!idle_text(b"SOSOKRN v1\nphase=applying\n", "SOSOKRN v1", Some("phase=idle")));
+    }
+
+    #[test]
+    fn failed_preparation_never_overwrites_or_leaves_output() {
+        let (src, dst) = temp_paths();
+        let data = vec![0x42; 512*128];
+        std::fs::write(&src, &data).unwrap();
+        std::fs::write(&dst, b"existing output").unwrap();
+        assert!(prepare_copy(&src, &dst).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing output");
+        assert!(prepare_copy(&src, &src).is_err());
+        std::fs::remove_file(&dst).unwrap();
+        assert!(prepare_copy(&src, &dst).is_err());
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), data);
+        std::fs::remove_file(&src).unwrap();
+    }
+}
