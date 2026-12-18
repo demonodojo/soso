@@ -69,8 +69,12 @@ fn main(args: &[String]) -> u8 {
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
         "v12-candidate-credentials" => v12_candidate_credentials(),
-        "v12-candidate-models" => v12_candidate_models(false),
-        "v12-candidate-models-shared" => v12_candidate_models(true),
+        "v12-candidate-models" => v12_candidate_models(false, None),
+        "v12-candidate-models-shared" => v12_candidate_models(true, None),
+        "v12-candidate-models-stream" => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+            Some(mib @ 1..=4096) => v12_candidate_models(false, Some(mib)),
+            _ => 1,
+        },
         "v12-candidate-models-concurrent" => v12_candidate_models_concurrent(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
@@ -2350,7 +2354,62 @@ fn v12_model_shared_probe(path: &str, expected: [u8; 32]) -> bool {
     ok && removed
 }
 
-fn v12_candidate_models(shared: bool) -> u8 {
+// Keep independent virtual aliases resident together, with no explicit
+// munmap between passes. This tests the real allocator watermark, rather
+// than the deterministic one-page fixture. Requires a sufficiently large
+// supplied shard; do not silently substitute the tiny smoke-test model.
+fn v12_model_stream_probe(path: &str, size: u64, mib: u64) -> bool {
+    const PAGE: u64 = 4096;
+    let len = (size.min(64 * 1024 * 1024) / PAGE) * PAGE;
+    if len < 16 * 1024 * 1024 {
+        println!("V12_MODEL_STREAM_SHARD_TOO_SMALL bytes={len}");
+        return false;
+    }
+    let Some(target) = mib.checked_mul(1024 * 1024) else { return false; };
+    let aliases = target.div_ceil(len);
+    if aliases == 0 || aliases > 256 { return false; }
+    let fd = sys::open(path, abi::O_RDONLY);
+    if fd < 0 { return false; }
+    let fd = fd as u64;
+    let mut expected = alloc::vec::Vec::new();
+    if expected.try_reserve_exact((len / PAGE) as usize).is_err() { return false; }
+    let mut page = [0u8; PAGE as usize];
+    for _ in 0..len / PAGE {
+        if sys::read(fd, &mut page) != PAGE as i64 { return false; }
+        expected.push([page[0], page[PAGE as usize - 1]]);
+    }
+    let mut maps = alloc::vec::Vec::new();
+    if maps.try_reserve_exact(aliases as usize).is_err() { return false; }
+    for _ in 0..aliases {
+        let base = sys::mmap(0, len, fd, 0);
+        if base < 0 { return false; }
+        maps.push(base as u64);
+    }
+    if sys::close(fd) != 0 { return false; }
+    println!("V12_MODEL_STREAM_BEGIN bytes={} aliases={aliases}", aliases * len);
+    // Two full sweeps, same order: the first working set exceeds RAM;
+    // the second must revisit pages that have already been reclaimed.
+    for pass in 0..2 {
+        for &base in &maps {
+            for (i, &pair) in expected.iter().enumerate() {
+                let ptr = (base + i as u64 * PAGE) as *const u8;
+                if (unsafe { core::ptr::read_volatile(ptr) }) != pair[0]
+                    || (unsafe { core::ptr::read_volatile(ptr.add(PAGE as usize - 1)) }) != pair[1]
+                {
+                    println!("V12_MODEL_STREAM_MISMATCH pass={pass} page={i}");
+                    return false;
+                }
+            }
+        }
+        println!("V12_MODEL_STREAM_PASS_OK pass={pass}");
+    }
+    for base in maps {
+        if sys::munmap(base, len) != 0 { return false; }
+    }
+    true
+}
+
+fn v12_candidate_models(shared: bool, stream_mib: Option<u64>) -> u8 {
     let dir=sys::open("/models",abi::O_RDONLY);
     if dir<0{return 1;}
     let mut entry=[abi::Dirent::default();1];
@@ -2424,6 +2483,11 @@ fn v12_candidate_models(shared: bool) -> u8 {
     }
     if sys::close(dir as u64)<0{return 1;}
     let Some((path,size))=largest else{return 1;};
+    if let Some(mib) = stream_mib {
+        if !v12_model_stream_probe(&path, size, mib) { return 1; }
+        println!("V12_CANDIDATE_MODELS_STREAM_OK");
+        return 0;
+    }
     let len=(size.min(64*1024*1024)/4096)*4096;
     let fd=sys::open(&path,abi::O_RDONLY);
     if fd<0{return 1;}
