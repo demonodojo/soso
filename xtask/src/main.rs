@@ -749,6 +749,77 @@ pub(crate) fn build_image_with_profile(
     build_image_with_extra_features(profile, reserve_update_slots, &[])
 }
 
+// The native linker resolves DT_NEEDED by basename under /lib, with at
+// most eight objects including the executable. Discover the same closure
+// on the trusted build host; never run the guest ELF or use host ld.so.
+fn desktop_needed(output: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for line in output.lines() {
+        let Some((_, rest)) = line.split_once("(NEEDED)") else { continue; };
+        let name = rest.split_once('[').and_then(|(_, n)| n.strip_suffix(']'))
+            .ok_or("malformed readelf NEEDED entry")?;
+        if name.is_empty() || name.len() > 128 || matches!(name, "." | "..")
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'.'|b'_'|b'-')) {
+            return Err("invalid desktop dependency basename".into());
+        }
+        names.push(name.to_owned());
+        if names.len() > 8 { return Err("too many desktop dependency entries".into()); }
+    }
+    Ok(names)
+}
+
+fn desktop_digests(root: &Path) -> Result<(String, std::collections::BTreeMap<String,String>),String> {
+    let rootfs = root.join("rootfs").canonicalize().map_err(|e|e.to_string())?;
+    let mut todo = vec![(String::new(),rootfs.join("bin/soso-wm"))];
+    let mut main = String::new();
+    let mut libs = std::collections::BTreeMap::new();
+    while let Some((name,path)) = todo.pop() {
+        if !name.is_empty() && libs.contains_key(&name) { continue; }
+        if !name.is_empty() && libs.len() >= 7 { return Err("desktop ELF closure exceeds 8 objects".into()); }
+        let path = path.canonicalize().map_err(|e|format!("{}: {e}",path.display()))?;
+        let meta = path.metadata().map_err(|e|e.to_string())?;
+        if !path.starts_with(&rootfs) || !meta.is_file() || meta.len() > 16*1024*1024 {
+            return Err(format!("invalid desktop ELF artifact {}",path.display()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e|e.to_string())?;
+        if bytes.len() < 64 || bytes.len() > 16*1024*1024
+            || bytes.get(..7) != Some(b"\x7fELF\x02\x01\x01")
+            || bytes.get(18..20) != Some(b"\x3e\x00") {
+            return Err(format!("invalid x86-64 ELF {}",path.display()));
+        }
+        let out = Command::new("readelf").env("LC_ALL","C").args(["-dW","--"])
+            .arg(&path).output().map_err(|e|format!("readelf: {e}"))?;
+        if !out.status.success() { return Err(format!("readelf failed for {}",path.display())); }
+        let deps = desktop_needed(std::str::from_utf8(&out.stdout).map_err(|e|e.to_string())?)?;
+        if (!name.is_empty() || !deps.is_empty()) && bytes.get(16..18) != Some(b"\x03\x00") {
+            return Err("desktop dynamic objects must be ET_DYN".into());
+        }
+        let digest = soso_update_core::hex_sha256(&bytes);
+        if name.is_empty() { main = digest; } else { libs.insert(name,digest); }
+        for dep in deps {
+            if !libs.contains_key(&dep) {
+                todo.push((dep.clone(),rootfs.join("lib").join(dep)));
+            }
+        }
+    }
+    Ok((main,libs))
+}
+
+#[cfg(test)]
+mod desktop_digest_tests {
+    use super::desktop_needed;
+    #[test]
+    fn native_needed_basename_only() {
+        assert_eq!(desktop_needed(" 0x1 (NEEDED) Shared library: [liba.so.1]\n").unwrap(),
+            vec!["liba.so.1".to_owned()]);
+        for bad in ["../liba.so","/lib/a.so",".","..","x=y","x y",""] {
+            assert!(desktop_needed(&format!(" 0x1 (NEEDED) Shared library: [{bad}]")).is_err());
+        }
+        assert!(desktop_needed(" 0x1 (NEEDED) malformed").is_err());
+        assert!(desktop_needed(&" 0x1 (NEEDED) [a.so]\n".repeat(9)).is_err());
+    }
+}
+
 // Explicitly used by disposable-image tests; normal images pass no extra features.
 fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     reserve_update_slots: bool, extra: &[&str]) -> PathBuf {
@@ -783,11 +854,15 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // Only explicit disposable desktop builds pin a host-built executable.
     // The guest must load exactly these bytes from its v12 root.
     if extra.contains(&"v12-test-desktop") {
-        let wm = root.join("rootfs/bin/soso-wm");
-        let bytes = std::fs::read(&wm).expect("desktop probe requires rootfs/bin/soso-wm (cargo xtask sal-build)");
-        cmd.env("SOSO_V12_WM_SHA256", soso_update_core::hex_sha256(&bytes));
+        let (main, libs) = desktop_digests(&root)
+            .expect("desktop probe requires trusted host-built WM and native DSO closure");
+        let manifest = libs.iter().map(|(name,digest)| format!("{name}={digest}"))
+            .collect::<Vec<_>>().join("\n");
+        cmd.env("SOSO_V12_WM_SHA256", main);
+        cmd.env("SOSO_V12_WM_DSOS", manifest);
     } else {
         cmd.env_remove("SOSO_V12_WM_SHA256");
+        cmd.env_remove("SOSO_V12_WM_DSOS");
     }
     cmd.env("SOSO_VERSION", version::read_version(&root));
     cmd.env("SOSO_BUILD", version::git_build(&root));
