@@ -56,6 +56,20 @@ struct RetiredFrame {
 }
 static RETIRED:Mutex<VecDeque<RetiredFrame>>=Mutex::new(VecDeque::new());
 
+// Disposable pressure fixture: observe the exact victim's return to the
+// allocator, after the retirement ticket has completed on every target CPU.
+#[cfg(feature = "v12-test-model-pressure")]
+static PRESSURE_WATCH: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "v12-test-model-pressure")]
+static PRESSURE_RETURNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "v12-test-model-pressure")]
+pub(crate) fn take_pressure_return_observation() -> bool {
+    PRESSURE_RETURNED.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
+
 pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool){
     if let Some(ticket)=crate::arch::apic::request_tlb_retirement(){
         let mut queue=RETIRED.lock();
@@ -85,6 +99,14 @@ pub(crate) fn drain_retired(){
         unsafe{
             if entry.huge{alloc.deallocate_2m(entry.frame);}
             else{alloc.deallocate_frame(entry.frame);}
+        }
+        #[cfg(feature = "v12-test-model-pressure")]
+        if !entry.huge && PRESSURE_WATCH.compare_exchange(
+            entry.frame.start_address().as_u64(), 0,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        ).is_ok() {
+            PRESSURE_RETURNED.store(true, core::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -391,9 +413,8 @@ pub(crate) fn test_model_pin_exclusion(space: &AddrSpace, va: u64) -> bool {
 pub(crate) fn test_model_physical_pressure(space: &AddrSpace, victim: u64, keep: u64) -> bool {
     const REMAIN: usize = WATERMARK_FRAMES - 32;
     const MAX_HELD: usize = 512 * 1024; // at most 2 GiB
-    if victim == keep || space.reclaim_identity(victim, false).is_none() {
-        return false;
-    }
+    if victim == keep { return false; }
+    let Some(victim_phys) = space.reclaim_identity(victim, false) else { return false; };
     let Some(_pin) = DmaPinGuard::new(space, keep, 4096) else { return false; };
     let Some(keep_phys) = space.reclaim_identity(keep, false) else { return false; };
     let Some(allocator) = crate::mm::FRAME_ALLOC.get() else { return false; };
@@ -417,6 +438,9 @@ pub(crate) fn test_model_physical_pressure(space: &AddrSpace, victim: u64, keep:
     }
     let actual_held = held.len();
     let low = allocator.lock().free_frames();
+    if actual_held != 0 && low < WATERMARK_FRAMES {
+        PRESSURE_WATCH.store(victim_phys, core::sync::atomic::Ordering::Release);
+    }
     let result = actual_held != 0 && low < WATERMARK_FRAMES
         && ensure_free_frames(1)
         && !space.is_mapped(victim)
