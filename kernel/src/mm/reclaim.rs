@@ -24,6 +24,8 @@ struct CachedPage {
     /// PML4 del espacio (clave estable aunque el espacio ya no exista).
     pml4: u64,
     va: u64,
+    /// Physical identity at registration; never evict a replacement frame.
+    phys: u64,
     /// `true` si el mapeo es de 2 MiB.
     is_2m: bool,
     /// Segunda oportunidad (clock).
@@ -114,12 +116,14 @@ pub fn register(space: &AddrSpace, va: u64, is_2m: bool) {
         va & !0xfff
     };
     let mut st = RECLAIM.lock();
+    let Some(phys) = space.reclaim_identity(va, is_2m) else { return; };
     // Under memory pressure, failure to track a page leaves it resident.
     if st.queue.try_reserve(1).is_err() { return; }
     st.queue.push_back(CachedPage {
         space: space.downgrade(),
         pml4: space.pml4_phys(),
         va,
+        phys,
         is_2m,
         referenced: true,
     });
@@ -303,7 +307,9 @@ pub fn ensure_free_frames(need: usize) -> bool {
             // No temporary Vec allocations while reclaiming memory.
             let held = e.space.upgrade();
             if let Some(sp) = held.as_ref() {
-                sp.evict_page(e.va, e.is_2m);
+                if sp.reclaim_identity(e.va, e.is_2m) == Some(e.phys) {
+                    sp.evict_page(e.va, e.is_2m);
+                }
             }
             drop(st);
             drop(held);
@@ -320,7 +326,9 @@ pub fn evict_batch(max_pages: usize) {
         let Some(e) = primera_no_pinchada(&mut st) else { break; };
         let held = e.space.upgrade();
         if let Some(sp) = held.as_ref() {
-            sp.evict_page(e.va, e.is_2m);
+            if sp.reclaim_identity(e.va, e.is_2m) == Some(e.phys) {
+                    sp.evict_page(e.va, e.is_2m);
+                }
         }
         // Drop the strong reference only outside the queue lock.
         drop(st);
