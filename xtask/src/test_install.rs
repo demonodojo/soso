@@ -1264,34 +1264,45 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         return Err(format!("candidate SSH binary roundtrip: status {code}, expected {} bytes, got {}",
             binary.len(), out.len()));
     }
-    let script = if model_reclaim {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
-    } else {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+    // Each expensive probe gets its own bounded non-PTY channel and exit
+    // status. A marker printed before a later failure cannot pass the test.
+    // Do not retry on this persistent guest: failed probes may leave state.
+    let probe = |name: &str, markers: &[&str], seconds: u64| -> Result<(), String> {
+        let command = format!("/bin/socker-prueba {name}");
+        let (code, out) = crate::test::ssh_exec(&key, SSH_PORT, &command,
+            b"", Duration::from_secs(seconds))?;
+        let output = String::from_utf8_lossy(&out);
+        if code != 0 || !markers.iter().all(|marker|
+            output.lines().any(|line| line.trim() == *marker)) {
+            return Err(format!("candidate probe {name}: status {code}, output {output}"));
+        }
+        Ok(())
     };
-    let script = match stream_mib {
-        Some(mib) => script.replace("echo installed-v12-persisted", &format!(
-            "/bin/socker-prueba v12-candidate-models-stream {mib}\necho installed-v12-persisted"
-        )),
-        None => script.to_owned(),
-    };
-    let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,&script,
-        Duration::from_secs(if stream_mib.is_some() { 7200 } else if model_pressure { 600 } else if model_reclaim { 420 } else { 240 }))?;
+    probe("v12-candidate-native-apps", &["V12_CANDIDATE_NATIVE_APPS_OK"], 240)?;
+    probe("v12-candidate-tls", &["V12_CANDIDATE_TLS_SERVICE_OK"], 60)?;
+    probe("v12-candidate-models", &["V12_CANDIDATE_MODELS_IO_OK",
+        "V12_CANDIDATE_MODELS_COPYIN_OK"], 240)?;
+    probe("v12-candidate-models-linux", &["V12_CANDIDATE_LINUX_MODELS_OK"], 240)?;
+    if model_reclaim {
+        let seconds = if model_pressure { 600 } else { 420 };
+        probe("v12-candidate-models-concurrent",
+            &["V12_CANDIDATE_MODELS_CONCURRENT_OK"], seconds)?;
+        probe("v12-candidate-models-shared",
+            &["V12_CANDIDATE_MODELS_SHARED_OK"], seconds)?;
+    }
+    if let Some(mib) = stream_mib {
+        probe(&format!("v12-candidate-models-stream {mib}"),
+            &["V12_CANDIDATE_MODELS_STREAM_OK", "V12_MODEL_STREAM_PASS_OK pass=0",
+                "V12_MODEL_STREAM_PASS_OK pass=1"], 7200)?;
+    }
+    // Retain a separate interactive PTY session, including ordinary
+    // credentials and the durable write checked by the offline verifier.
+    let script = "/bin/socker-prueba v12-candidate-credentials\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n";
+    let output=ssh_guion(&key,SSH_PORT,script,Duration::from_secs(120))?;
     drop(guest);
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_NATIVE_APPS_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_TLS_SERVICE_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_LINUX_MODELS_OK")
-        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_CONCURRENT_OK"))
-        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_SHARED_OK"))
-        || (stream_mib.is_some() && (
-            !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_STREAM_OK")
-            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=0")
-            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=1")))
         || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
-        return Err(format!("candidate write did not complete: {output}"));
+        return Err(format!("candidate interactive write did not complete: {output}"));
     }
     let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
     if model_reclaim {
