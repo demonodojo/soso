@@ -836,6 +836,8 @@ pub fn olvidar_salida(pid: u64) {
 // Observe the probe's exit in the kernel; log outside PROCS.
 static V12_WM_PID: AtomicU64 = AtomicU64::new(0);
 static V12_WM_EXIT: AtomicU64 = AtomicU64::new(0);
+static V12_WM_PTY_CHILDREN: AtomicU64 = AtomicU64::new(0);
+static V12_WM_CLIENT_CHILDREN: AtomicU64 = AtomicU64::new(0);
 static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -2217,7 +2219,8 @@ pub fn spawn_console_io_cwd(
     // the trusted build digest, before issuing any device capability.
     let candidate_wm = cfg!(feature="v12-test-desktop") && candidate_kernel_stdio
         && current_pid() == 0 && console == Console::Serial && path == "/bin/soso-wm"
-        && argv.len() == 2 && argv[0] == path && argv[1] == "--fotograma";
+        && argv.len() == 2 && argv[0] == path
+        && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" };
     let kernel_v12_entry = root_bootstrap || candidate_ssh || candidate_wm;
     let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
         else { parent == current_pid() };
@@ -2749,6 +2752,11 @@ pub fn spawn_console_io_cwd(
     let pid_vista = if !nueva_raiz && contenedor != 0 {
         siguiente_vista_en(&procs, contenedor, pid_vista_padre)
     } else { pid_vista };
+    let desktop_child = cfg!(feature="v12-test-desktop-apps")
+        && parent != 0 && parent == V12_WM_PID.load(Ordering::Acquire);
+    if desktop_child && (contenedor != 0 || child_credentials != child_credentials.confined()) {
+        return Err(-abi::EPERM);
+    }
     if candidate_wm {
         V12_WM_PID.compare_exchange(0,pid,Ordering::AcqRel,Ordering::Acquire)
             .map_err(|_|-abi::EBUSY)?;
@@ -2796,6 +2804,14 @@ pub fn spawn_console_io_cwd(
         espera: Vec::new(),
     });
     drop(procs);
+    if desktop_child {
+        if path == "/bin/sosh" && matches!(console, Console::Pty(_)) {
+            V12_WM_PTY_CHILDREN.fetch_add(1,Ordering::Release);
+        }
+        if path == "/bin/demo-cliente" {
+            V12_WM_CLIENT_CHILDREN.fetch_add(1,Ordering::Release);
+        }
+    }
     // Sesión nueva sólo al **entrar** en el PTY (el WM lanza la shell de una
     // terminal). Lo que esa shell lanza dentro del mismo PTY sigue en su
     // sesión: si no, cada programa era líder de sesión y se le aplicaba la
@@ -3310,6 +3326,11 @@ extern "C" fn schedule_inner() -> ! {
                 if code != 0 {
                     if V12_WM_PRESENTED.load(Ordering::Acquire) {
                         crate::println!("V12_DESKTOP_TEST_FRAME_PRESENTED");
+                    }
+                    if cfg!(feature="v12-test-desktop-apps") {
+                        crate::println!("V12_DESKTOP_TEST_CHILDREN pty={} client={}",
+                            V12_WM_PTY_CHILDREN.load(Ordering::Acquire),
+                            V12_WM_CLIENT_CHILDREN.load(Ordering::Acquire));
                     }
                     crate::println!("V12_DESKTOP_TEST_EXIT code={}",code-1);
                     if crate::drivers::fb::framebuffer_owner() == 0
