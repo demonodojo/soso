@@ -3935,7 +3935,7 @@ fn proc_state_abi(s: super::State) -> u8 {
     match s {
         State::Runnable => PROC_STATE_RUNNABLE,
         State::Running => PROC_STATE_RUNNING,
-        State::Sleeping(_) => PROC_STATE_SLEEPING,
+        State::Sleeping(_) | State::LinuxSleeping { .. } => PROC_STATE_SLEEPING,
         State::WaitingChild { .. } => PROC_STATE_WAIT_CHILD,
         State::WaitingTty { .. } => PROC_STATE_WAIT_TTY,
         State::WaitingPipe { .. } => PROC_STATE_WAIT_PIPE,
@@ -5454,14 +5454,52 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// Linux x86-64 nanosleep and clock_nanosleep. Copy the signed wire
+/// timespec before blocking; never retain an allocation on the abandoned
+/// syscall stack. Absolute deadlines do not use the remainder pointer.
+fn linux_nanosleep(
+    f: &mut SyscallFrame, clock: u64, flags: u64, req: u64, rem: u64,
+) -> Result<u64, i64> {
+    if !matches!(clock, abi::CLOCK_REALTIME | abi::CLOCK_MONOTONIC) || flags > 1 {
+        return Err(-abi::EINVAL);
+    }
+    let duration = {
+        let wire = user_slice(req, 16)?;
+        let sec = i64::from_le_bytes(wire[..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(wire[8..].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(-abi::EINVAL);
+        }
+        (sec as u64).checked_mul(1_000_000_000)
+            .and_then(|v| v.checked_add(nsec as u64)).ok_or(-abi::EINVAL)?
+    };
+    let remaining = if flags == 0 { rem } else { 0 };
+    if remaining != 0 && !user_range_ok(remaining, 16, true) {
+        return Err(-abi::EFAULT);
+    }
+    let now = crate::time::monotonic_ns();
+    let deadline_ns = if flags == 1 {
+        if clock == abi::CLOCK_MONOTONIC {
+            duration
+        } else {
+            // Fixed realtime epoch; relative waits always use monotonic time.
+            now.saturating_add(duration.saturating_sub(crate::arch::rtc::realtime_ns()))
+        }
+    } else {
+        now.checked_add(duration).ok_or(-abi::EINVAL)?
+    };
+    if deadline_ns <= now { return Ok(0); }
+    super::block_current(ctx_from_frame(f), State::LinuxSleeping { deadline_ns, remaining })
+}
+
 fn sys_clock_gettime(clock_id: u64, out: u64) -> Result<u64, i64> {
     if !user_range_ok(out, core::mem::size_of::<abi::Timespec>() as u64, true) {
         return Err(-abi::EFAULT);
     }
     let (sec, nsec) = match clock_id {
         abi::CLOCK_REALTIME => {
-            let s = crate::time::wall_secs() as i64;
-            (s, 0i64)
+            let ns = crate::arch::rtc::realtime_ns();
+            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         abi::CLOCK_MONOTONIC => {
             let ns = crate::time::monotonic_ns() as i64;
@@ -6300,9 +6338,9 @@ fn sys_dlclose(handle: u64) -> Result<u64,i64> {
 /// Keep ENOSYS for unimplemented Linux operations, as expected by libc.
 fn container_linux_syscall_allowed(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
-        | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 72 | 74 | 77
+        | 20 | 21 | 24 | 32 | 33 | 35 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 72 | 74 | 77
         | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
-        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
+        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 230 | 231 | 257 | 262 | 265 | 266
         | 267 | 318) || (matches!(nr,17|18|76|81|84|90|92|258|260|263|264|268|269|316|439)
         && super::with_current(|p|p.v12_scope.is_some()))
 }
@@ -6342,6 +6380,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         24 => sys_sched_yield(f),
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
+        35 => linux_nanosleep(f, abi::CLOCK_MONOTONIC, 0, a, b),
         39 => Ok(super::linux_group_identity().0),
         186 => Ok(super::current_vista()),
         56 if a==17 && b==0 && c==0 && d==0 && e==0 => linux_fork(f),
@@ -6389,6 +6428,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
             Ok(super::current_vista())
         },
         228 => sys_clock_gettime(a,b),
+        230 => linux_nanosleep(f, a, b, c, d),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c,d),
         258 if c <= 0o777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Mkdir(path,c as u16)),
