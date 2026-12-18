@@ -2718,12 +2718,25 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         if !status.success() { return Err("generador PIE falló".into()); }
         let status=Command::new("python3").arg("scripts/make-linux-extra-tests.py").arg(&dir).status().map_err(|e|e.to_string())?;
         if !status.success(){return Err("Linux ABI fixture build failed".into())}
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen", "linux-symlink-hardlink", "linux-symlink-oci-hardlink", "linux-mmap", "linux-exec", "linux-exec-target", "linux-signal", "linux-virtual", "linux-fixed", "linux-fork", "linux-handler", "linux-proc-dev", "linux-thread"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen", "linux-symlink-hardlink", "linux-symlink-oci-hardlink", "linux-mmap", "linux-exec", "linux-exec-target", "linux-signal", "linux-virtual", "linux-fixed", "linux-fork", "linux-handler", "linux-proc-dev", "linux-thread", "linux-sleep"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
                 .arg(format!("soso@localhost:/tmp/{name}"));
             cliente_ssh(c, "scp PIE", Duration::from_secs(60))?;
+        }
+        // Exercise real blocking semantics before the much longer OCI
+        // acceptance, both on the host root and in a confined container.
+        let sleep = ssh_guion(key, ssh_port,
+            "socker rm --forzar linux-sleep-test\n/tmp/pie-linux-sleep && echo LINUX_SLEEP_HOST_PASS\nsocker create --name linux-sleep-test scratch /bin/test\nmkdir /var/contenedores/linux-sleep-test/rootfs/bin\ncp /tmp/pie-linux-sleep /var/contenedores/linux-sleep-test/rootfs/bin/test\nsocker start -a linux-sleep-test && echo LINUX_SLEEP_CONTAINER_PASS\nsocker rm --forzar linux-sleep-test\nexit\n",
+            Duration::from_secs(90))?;
+        for marker in ["LINUX_SLEEP_HOST_PASS", "LINUX_SLEEP_CONTAINER_PASS"] {
+            if !sleep.lines().any(|line| line.trim() == marker) {
+                return Err(format!("missing Linux sleep marker {marker}: {sleep}"));
+            }
+        }
+        if sleep.lines().filter(|line| line.trim() == "LINUX_SLEEP_OK").count() != 2 {
+            return Err(format!("Linux sleep ABI regression failed: {sleep}"));
         }
         if std::env::var("SOSO_LINUX_REAL_FIXTURES").as_deref()==Ok("1") {
             let status=Command::new("python3").arg("scripts/prepare-linux-real-fixtures.py").arg(&dir)
