@@ -1086,8 +1086,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
     if model_reclaim {
-        let evicted = log.find("V12_MODEL_TEST_EVICTED")
-            .ok_or("experimental model reclaim did not detach a fixture page")?;
+        let pinned = log.find("V12_MODEL_TEST_PIN_EXCLUSION_OK")
+            .ok_or("experimental model reclaim did not verify DMA pin exclusion")?;
+        let evicted = pinned + log[pinned..].find("V12_MODEL_TEST_EVICTED")
+            .ok_or("experimental model reclaim did not detach a fixture page after unpin")?;
         if !log[evicted..].contains("V12_MODEL_TEST_REFILLED") {
             return Err("experimental model reclaim did not refill the detached page".into());
         }
