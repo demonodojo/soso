@@ -1,0 +1,35 @@
+name: Sal application builds
+on:
+  pull_request:
+    paths:
+      - 'config/sal-version'
+      - 'scripts/sal-sdk.sh'
+      - 'scripts/sal-elf.py'
+      - 'xtask/src/sal.rs'
+      - 'user/sal/**'
+      - 'user/sal-runtime/**'
+      - 'user/libsoso/**'
+      - 'escritorio/**'
+      - 'tests/sal/**'
+      - '.github/workflows/sal-apps.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sal-apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and dependencies
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          sudo apt-get update
+          sudo apt-get install -y clang gcc zstd
+      - name: Build every bundled Sal application and verify static ELFs
+        run: cargo xtask sal-build --cross-only
+      - name: Run desktop host regression tests
+        env:
+          SOSO_REQUIRE_SAL: '1'
+        run: python3 escritorio/tests/probar_host.py

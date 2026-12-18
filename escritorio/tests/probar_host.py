@@ -56,7 +56,7 @@ def sal_bin():
     if not version:
         return None, None
     dir_v = REPO / "target" / "sal" / f"v{version}"
-    if not (dir_v / "listo").is_file():
+    if not ((dir_v / "listo").is_file() or (dir_v / "listo-cross").is_file()):
         return None, None
     return dir_v / "sal", dir_v / "raiz"
 
@@ -88,7 +88,7 @@ def main() -> int:
             "ejecuta cargo xtask sal-build)",
             file=sys.stderr,
         )
-        return 0
+        return 1 if os.environ.get("SOSO_REQUIRE_SAL") == "1" else 0
     OUT.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["SAL_SDK"] = str(SDK)

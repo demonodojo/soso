@@ -2,6 +2,10 @@ name: Sal PQC experimental
 on:
   pull_request:
     paths:
+      - 'config/sal-version'
+      - 'scripts/sal-sdk.sh'
+      - 'xtask/src/sal.rs'
+      - 'user/sal-runtime/**'
       - 'user/sal/soso-crypto.sal'
       - 'tests/sal/probar.py'
       - '.github/workflows/pqc.yml'
@@ -14,10 +18,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Read pinned Sal version
+        id: sal
+        run: |
+          version=$(sed -n 's/^sal=//p' config/sal-version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: demonodojo/sal
-          ref: 6a4b4031b8568e6cc9f3c20f7b965b7e72d12375
+          ref: v${{ steps.sal.outputs.version }}
           path: target/pqc-sal-source
           persist-credentials: false
       - name: Toolchain and dependencies
@@ -28,21 +38,21 @@ jobs:
           sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk clang zstd
       - name: Move Sal outside Soso Cargo workspace
         run: mv target/pqc-sal-source "$RUNNER_TEMP/pqc-sal-source"
-      - name: Build experimental SDK
-        run: SOSO_SAL_SOURCE="$RUNNER_TEMP/pqc-sal-source" cargo xtask sal-build --cross-only
+      - name: Build release SDK and applications
+        run: cargo xtask sal-build --cross-only
       - name: Cross compile cryptographic tests
         run: |
           set -euo pipefail
           root="$PWD"
           source="$RUNNER_TEMP/pqc-sal-source"
-          sal_target=$(cargo metadata --format-version 1 --manifest-path "$source/Cargo.toml" --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          sal="$root/target/sal/v${{ steps.sal.outputs.version }}/sal"
           export SAL_SDK="$root/target/sal/sdk"
           export SAL_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
           cd "$source"
           cp "$root/user/sal/soso-crypto.sal" ./soso-crypto.sal
-          "$sal_target/release/sal" build soso-crypto.sal --target soso -o "$root/target/sal/soso-crypto"
+          "$sal" build soso-crypto.sal --target soso -o "$root/target/sal/soso-crypto"
           for test in test_sha3 test_ml_kem test_ml_dsa; do
-            "$sal_target/release/sal" build "tests/sal/$test.sal" --target soso -o "$root/target/sal/$test"
+            "$sal" build "tests/sal/$test.sal" --target soso -o "$root/target/sal/$test"
           done
       - name: Prepare QEMU guest
         run: |

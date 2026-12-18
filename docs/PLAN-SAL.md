@@ -56,9 +56,11 @@ La std actual necesita las cabeceras de sección mapeadas: el compilador Rust
 se enlaza con Wild del host, forzando las bibliotecas estáticas. Se usa
 `panic=abort`; `__register_frame` tiene el mismo stub que en el enlazador nativo.
 
-El runtime v1 de Sal es monohilo; `user/sal-runtime` ya exporta lo que necesita
-uno con hilos (`sal_os_thread_*`, `sal_os_futex_*`, `sal_os_tls_*`, contrato en
-`tests/sal/hilos.c`) y falta declararlo en `runtime/soso/platform.h` de Sal. Se rechazan instrumentación, GPU y TPU, incluso en
+Desde Sal 0.9.0, el destino soso habilita hilos y sincronización; el runtime
+usa arenas por hilo y declara la ABI en `runtime/soso/platform.h`.
+`user/sal-runtime` exporta `sal_os_thread_*`, `sal_os_futex_*` y
+`sal_os_tls_*` (contrato en `tests/sal/hilos.c`). La ejecución de la nueva
+concurrencia en QEMU debe validarse antes de darla por comprobada. Se rechazan instrumentación, GPU y TPU, incluso en
 imports. `exec_capture` acepta argumentos separados por espacios, sin sintaxis
 de shell. `sal run archivo.sal -- "dos palabras"` conserva los argumentos y
 el código de salida. Las utilidades conservan las representaciones de cadenas
@@ -75,6 +77,25 @@ cargo xtask sal-build --cross-only  # utilidad y SDK
 cargo xtask sal-build               # añade compilador y backend nativos
 cargo xtask test-sal                # construye y prueba offline en QEMU
 ```
+
+Con una release publicada, `--cross-only` descarga sólo el compilador Linux
+y las fuentes de la etiqueta; no exige el paquete nativo. El marcador
+`listo-cross` no sustituye a `listo`: una construcción completa posterior
+todavía debe obtener y verificar el paquete del catálogo. La compilación
+cruzada no instala los binarios nativos de una versión anterior.
+
+### Actualización a 0.9.0 (18-12-2026)
+
+- Release: [v0.9.0](https://github.com/demonodojo/sal/releases/tag/v0.9.0).
+- Compilación cruzada: `cargo xtask sal-build --cross-only` construye las
+  aplicaciones y valida sus ELF; las pruebas host del escritorio se ejecutan
+  con `SOSO_REQUIRE_SAL=1 python3 escritorio/tests/probar_host.py`.
+- El workflow PQC prueba también `soso-crypto` y los vectores de la release.
+- Pendiente de publicación upstream: `paquetes/sal/0.9.0/` con el compilador
+  nativo y su backend. Hasta entonces no se acredita la construcción completa
+  ni el autohospedaje, y no debe fusionarse esta actualización de versión.
+- Resultados de CI: pendientes; ninguna compilación o ejecución se da por
+  superada hasta disponer de sus logs.
 
 Para usar otra versión de Sal se cambia `config/sal-version` y se vuelve a
 ejecutar `cargo xtask sal-build`; `install` se niega a meter en la imagen lo
