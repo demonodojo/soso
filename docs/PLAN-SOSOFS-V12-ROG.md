@@ -523,6 +523,40 @@ anterior para snapshots residentes. Tests unitarios de extensión
 incluidos; pendiente una prueba ELF Linux en el guest y validación
 integral. No se habilita reclaim en producción.
 
+### Avance #239 — aceptación Linux ELF de modelos instalados
+
+Se incorpora `scripts/linux-tests/v12-linux-models.c`, un ELF x86-64
+estático sin libc marcado explícitamente con el ABI Linux. El guest
+nativo descubre un shard del catálogo de modelos y pasa su ruta al
+ejecutable como argv[1]; exige el código de salida 0, no sólo una
+marca escrita por el hijo. La regresión usa syscalls Linux reales:
+openat, pread64, mmap, fstat, read, lseek, munmap y close.
+
+Comprueba offsets no nulos, hints no fijos sin reemplazo, longitud
+redondeada a página, último bloque del fichero, rechazo de páginas
+completas más allá de EOF, cierre de descriptor antes del acceso,
+split antes del fault de la región superviviente, rechazo de
+MAP_SHARED, MAP_FIXED (también anónimo), MAP_FIXED_NOREPLACE,
+mprotect W/X, mremap y copyout sobre páginas RO tanto lazy como
+residentes. Un read denegado no puede avanzar el offset. Los
+shards empaquetados normalmente tienen tamaño alineado: la cola EOF
+no alineada queda cubierta también por las pruebas unitarias de
+extensión, pero falta un fixture de disco con EOF no alineado real.
+
+El arnés test-install-v12 compila el ELF, lo instala y concede
+ejecución exclusivamente en la copia desechable del root candidato
+mediante un adaptador de bloques limitado a p2. Comprueba los límites
+de la partición e integridad tras instalarlo, y exige la marca
+V12_CANDIDATE_LINUX_MODELS_OK en la sesión SSH. No cambia la imagen
+origen, el rootfs distribuido, las otras particiones ni las políticas
+de ejecución del kernel. Se mantiene la comparación posterior de
+todos los bytes ajenos a p2.
+
+Prueba incorporada, no compilada ni ejecutada. Sigue pendiente
+validación integral con y sin reclaim experimental, Linux dinámico
+(PT_INTERP no admitido en este root), DMA real, aplicaciones nativas,
+escritorio y recuperación/OTA. No se activa reclaim por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
