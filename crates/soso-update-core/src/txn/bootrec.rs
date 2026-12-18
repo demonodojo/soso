@@ -152,6 +152,18 @@ impl BootPublication {
         Ok(Self { offset, image, next })
     }
 
+    /// Geometry check for a future native writer: each decision slot must
+    /// be composed of whole, independent write-failure units. The caller
+    /// must establish the actual power-loss failure unit, not assume the
+    /// advertised logical sector size is sufficient. The current 1 KiB
+    /// slot format cannot safely publish on 4Kn (or 4 KiB failure units).
+    pub fn independent_slots(file_start_bytes: u64, failure_unit: u64) -> bool {
+        failure_unit >= 512 && failure_unit.is_power_of_two()
+            && SLOT_SIZE as u64 % failure_unit == 0
+            && file_start_bytes % failure_unit == 0
+            && file_start_bytes.checked_add(BOOTREC_SIZE as u64).is_some()
+    }
+
     pub fn offset(&self) -> usize { self.offset }
 
     pub fn slot(&self) -> &[u8] {
@@ -438,6 +450,17 @@ mod publication_tests {
         let at = old.ranura() * SLOT_SIZE;
         before[at..at + SLOT_SIZE].copy_from_slice(&old.format().unwrap());
         (before, old)
+    }
+
+    #[test]
+    fn native_publication_requires_independent_failure_units() {
+        assert!(BootPublication::independent_slots(4096, 512));
+        assert!(BootPublication::independent_slots(4096, 1024));
+        assert!(!BootPublication::independent_slots(4096, 4096));
+        assert!(!BootPublication::independent_slots(4096, 2048));
+        assert!(!BootPublication::independent_slots(512, 1024));
+        assert!(!BootPublication::independent_slots(4096, 0));
+        assert!(!BootPublication::independent_slots(u64::MAX - 511, 512));
     }
 
     #[test]
