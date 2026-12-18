@@ -581,6 +581,11 @@ impl AddrSpace {
     /// frame remains owned by the caller.
     #[cfg(feature = "v12-installed-root")]
     pub fn map_new_model_page(&self, va: u64, frame: PhysFrame) -> Option<()> {
+        if va == 0 || va % 4096 != 0
+            || va.checked_add(4096).is_none_or(|end| end > USER_MAX)
+        {
+            return None;
+        }
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
@@ -594,7 +599,8 @@ impl AddrSpace {
         unsafe {
             mapper
                 .map_to_with_table_flags(page, frame, UserProt::R.leaf_flags(), PARENT_FLAGS, &mut *fa)
-                .ok()?;
+                .ok()?
+                .flush();
         }
         self.paginas_suma(1, false);
         Some(())
