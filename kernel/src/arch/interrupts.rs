@@ -304,11 +304,7 @@ extern "x86-interrupt" fn resched_handler(_stack_frame: InterruptStackFrame) {
 
 /// IPI de shootdown TLB: recarga CR3 del proceso actual en este core.
 extern "x86-interrupt" fn tlb_shootdown_handler(_stack_frame: InterruptStackFrame) {
-    use x86_64::registers::control::Cr3;
-    let (frame, flags) = Cr3::read();
-    unsafe {
-        Cr3::write(frame, flags);
-    }
+    apic::tlb_acknowledge_reload();
     apic::eoi();
 }
 
