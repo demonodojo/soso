@@ -463,6 +463,32 @@ mayor que la RAM. Pendientes validación SMP real, presión sostenida,
 hilos del mismo espacio, DMA real, ABI Linux y aplicaciones nativas.
 La feature permanece desactivada por defecto.
 
+### Avance #239 — reclaim en espacios compartidos por hilos
+
+El rechazo de mprotect sobre snapshots v12 se hace antes de borrar
+registros de reclaim; anteriormente una petición denegada podía dejar
+una página de modelo residente sin registro. La instalación de PTE de
+modelo comprueba dirección de usuario, alineación y límite y realiza
+la invalidación local al instalar una nueva hoja.
+
+La prueba guest crea un mapping RO de dos páginas, cierra el descriptor
+y arranca cuatro hilos del mismo espacio. El padre materializa la primera
+página, verifica que munmap compartido sigue rechazándose con EBUSY
+y que mprotect no puede convertir el modelo en escribible. Los hilos
+comprueban repetidamente 32 bytes que cruzan el límite de página.
+La feature experimental provoca una única expulsión de la primera
+página al materializar la segunda desde un hilo y exige una nueva
+recarga verificada. El arnés requiere las marcas SHARED_EVICTED,
+SHARED_REFILLED y la finalización correcta de los cuatro workers.
+El padre espera a todos antes de desmapear, con reintento acotado
+si todavía queda una referencia temporal de salida de hilo.
+
+Pruebas incorporadas, no compiladas ni ejecutadas. Queda por validar
+la ejecución con varias CPU reales/virtuales, la presión sostenida
+con working sets superiores a la RAM, DMA real y ABI Linux.
+No se habilita el reclaim experimental en producción y se conserva
+la restricción de munmap explícito de modelos compartidos.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
