@@ -231,17 +231,28 @@ fn pcid_enabled() -> bool {
     cr4 & (1 << 17) != 0
 }
 
+/// A context switch is also a full non-global TLB flush when PCID is off.
+/// Sample before writing CR3, never after: a newer epoch may describe a
+/// PTE detached after the flush. No locks, allocation or scheduler calls.
+pub(crate) unsafe fn switch_cr3_acknowledge(
+    frame: x86_64::structures::paging::PhysFrame,
+    flags: x86_64::registers::control::Cr3Flags,
+) {
+    use x86_64::registers::control::Cr3;
+    let can_ack = !pcid_enabled();
+    let epoch = TLB_EPOCH.load(Ordering::Acquire);
+    unsafe { Cr3::write(frame, flags); }
+    if can_ack {
+        let cpu = crate::arch::percpu::cpu_index();
+        if let Some(ack) = TLB_ACK.get(cpu) { ack.fetch_max(epoch, Ordering::Release); }
+    }
+}
+
 /// Interrupt context: no locks, allocation or scheduler calls.
 pub(crate) fn tlb_acknowledge_reload(){
-    // A CPU with PCID cannot acknowledge a flush of every user context
-    // through an ordinary CR3 reload. Keep retired frames quarantined.
     if pcid_enabled() { return; }
-    use x86_64::registers::control::Cr3;
-    let epoch=TLB_EPOCH.load(Ordering::Acquire);
-    let (frame,flags)=Cr3::read();
-    unsafe{Cr3::write(frame,flags);}
-    let cpu=crate::arch::percpu::cpu_index();
-    if let Some(ack)=TLB_ACK.get(cpu){ack.fetch_max(epoch,Ordering::Release);}
+    let (frame,flags)=x86_64::registers::control::Cr3::read();
+    unsafe { switch_cr3_acknowledge(frame, flags); }
 }
 
 fn broadcast_ipi_except_me(vector: u8) {
