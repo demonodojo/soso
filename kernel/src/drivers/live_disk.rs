@@ -572,6 +572,7 @@ impl BlockDevice for InstalledV12RootDev {
 pub(crate) struct NativeOtaDecision {
     part: LivePart,
     slot: espfat_core::Slot,
+    layout: soso_update_core::txn::bootrec::BootLayout,
 }
 
 #[cfg(feature = "v12-installed-root")]
@@ -600,13 +601,26 @@ impl NativeOtaDecision {
         let part = current_part(GPT_ESP).ok_or("missing installed ESP")?;
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(part))
             .map_err(|_| "invalid installed FAT")?;
+        use soso_update_core::txn::bootrec::BootLayout;
+        let found = volume.localizar_cualquiera(b"SOSOTXN ", b"BIN")
+            .map_err(|_| "missing OTA decision slot")?;
+        let layout = BootLayout::from_size(found.size as usize)
+            .map_err(|_| "unsupported OTA decision layout")?;
         let slot = volume.certificar_exclusivo(b"SOSOTXN ", b"BIN",
-            soso_update_core::txn::bootrec::BOOTREC_SIZE, part.sectors)
+            layout.size(), part.sectors)
             .map_err(|_| "uncertified OTA decision slot")?;
         part.checked_lba(slot.data_lba, slot.size as usize)
             .map_err(|_| "OTA slot outside ESP")?;
-        Ok(Self { part, slot })
+        let capability = Self { part, slot, layout };
+        // Expanded files must already have the physical alignment
+        // required by the format. Legacy files remain read-only.
+        if layout == BootLayout::Native && !capability.independent_logical_slots() {
+            return Err("native OTA decision slot is not aligned");
+        }
+        Ok(capability)
     }
+
+    pub(crate) fn layout(&self) -> soso_update_core::txn::bootrec::BootLayout { self.layout }
 
     pub(crate) fn read(&self) -> Result<alloc::vec::Vec<u8>, BlockError> {
         if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
@@ -614,7 +628,7 @@ impl NativeOtaDecision {
         {
             return Err(BlockError::Io);
         }
-        let mut bytes = alloc::vec![0; soso_update_core::txn::bootrec::BOOTREC_SIZE];
+        let mut bytes = alloc::vec![0; self.layout.size()];
         self.part.read_sectors(self.slot.data_lba, &mut bytes)?;
         Ok(bytes)
     }
@@ -627,7 +641,7 @@ impl NativeOtaDecision {
         let Some(unit) = crate::drivers::nvme::lba_size_slot(0) else { return false; };
         let Some(start) = self.part.first_lba.checked_add(self.slot.data_lba)
             .and_then(|lba| lba.checked_mul(SECTOR as u64)) else { return false; };
-        soso_update_core::txn::bootrec::BootPublication::independent_slots(start, unit as u64)
+        self.layout.independent_slots(start, unit as u64)
     }
 }
 
