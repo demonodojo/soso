@@ -2,6 +2,8 @@
 
 use crate::drivers::espfat::{self, SECTOR, Slot};
 use spin::Once;
+use core::sync::atomic::{AtomicBool, Ordering};
+use soso_update_core::txn::bootrec::BootPublication;
 use soso_abi as abi;
 
 static MAILBOX: Once<Option<Slot>> = Once::new();
@@ -11,6 +13,9 @@ static TXN: Once<Option<Slot>> = Once::new();
 static MODE: Once<Option<Slot>> = Once::new();
 // Serialize the read/validate/write/flush sequence for boot decisions.
 static TXN_WRITE: spin::Mutex<()> = spin::Mutex::new(());
+// An I/O error can mean a decision reached the medium despite the error.
+// Never retry a publication in the same boot after an uncertain outcome.
+static TXN_UNCERTAIN: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
@@ -167,16 +172,16 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
     } else {
         None
     };
-    if which == abi::UPD_WHICH_TXN {
+    let publication = if which == abi::UPD_WHICH_TXN {
+        if TXN_UNCERTAIN.load(Ordering::Acquire) { return Err(-abi::EIO); }
         if !crate::drivers::live_disk::backend_supports_durable_flush() {
             return Err(-abi::ENOTSUP);
         }
         let mut current = alloc::vec![0u8; soso_update_core::UPD_BOOTREC_SIZE];
-        read(which, 0, &mut current)?;
-        soso_update_core::txn::bootrec::BootRecord::validar_publicacion(
-            &current, offset as usize, data,
-        ).map_err(|_| -abi::EINVAL)?;
-    }
+        if read(which, 0, &mut current)? != current.len() { return Err(-abi::EIO); }
+        Some(BootPublication::prepare(&current, offset as usize, data)
+            .map_err(|_| -abi::EINVAL)?)
+    } else { None };
     let ok = crate::drivers::logbuf::run_without_capture(|| {
         let mut lba = slot.data_lba + offset / SECTOR as u64;
         for chunk in data.chunks(SECTOR) {
@@ -192,6 +197,19 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
         }
         true
     });
+    // The writer lock still covers readback of the complete record, not
+    // merely the slot we wrote. A failed write, flush or verification
+    // leaves the durable decision uncertain until recovery on next boot.
+    let ok = if let Some(publication) = publication {
+        let mut after = alloc::vec![0u8; soso_update_core::UPD_BOOTREC_SIZE];
+        let verified = ok && read(which, 0, &mut after).ok() == Some(after.len())
+            && publication.verify(&after).is_ok();
+        if !verified {
+            TXN_UNCERTAIN.store(true, Ordering::Release);
+            crate::println!("updslot: decision publication uncertain; reboot for recovery");
+        }
+        verified
+    } else { ok };
     // Los huecos pequeños son las decisiones durables de la actualización, así
     // que se registran enteros. El kernel llega en miles de trozos: sólo se
     // anotan el principio, el final y un hito cada 16 MiB, para no ahogar el
