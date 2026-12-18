@@ -605,19 +605,8 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
         return -1;
     }
 
-    /* Mapear el origen: son páginas del proceso, dispersas por definición, y lo
-     * que las vuelve contiguas para el CE es justo esta ventana. `gsp_vmm_map_pages`
-     * invalida la TLB de la MMU UNA vez al final, así que remapear la misma VA en
-     * el lote siguiente sigue siendo legítimo. (Antes era una llamada —y una
-     * invalidación, con su sondeo de milisegundos— por página: ver el comentario
-     * de `gsp_vmm_map_pages`.)
-     *
-     * Al terminar la ventana NO se desmapea (no hay `gsp_vmm_unmap`, y cada lote
-     * reescribe las entradas que va a usar). Consecuencia a tener presente: entre
-     * dos subidas quedan páginas de un proceso mapeadas en el espacio de la GPU.
-     * Ninguna copia lee de ahí sin haberlas remapeado antes, así que no es un
-     * error de datos; si algún día hace falta cerrarlo del todo, el sitio es aquí
-     * con un unmap de verdad. */
+    /* Map only for this transfer. After confirmed CE completion, clear
+     * the source PTEs and confirm GPU MMU invalidation before unpinning. */
     if (gsp_vmm_map_pages(b->vmm, G6_SRC_VA, phys, npages, GSP_VMM_SYSMEM) != 0) {
         lx_printk("nouveau-lx: G6 — DMA: fallo al mapear el origen (%u páginas)\n",
                   npages);
@@ -659,6 +648,10 @@ int gsp_buf_upload_dma(struct gsp_buf *b, uint64_t va, uint64_t offset,
                 return -2;
             }
         }
+    }
+    if (gsp_vmm_unmap(b->vmm, G6_SRC_VA, (uint64_t)npages * VRAM_PAGE) != 0) {
+        lx_printk("nouveau-lx: G6 — DMA source invalidation failed\n");
+        return -2;
     }
     return 0;
 }
