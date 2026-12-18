@@ -5474,8 +5474,11 @@ fn linux_nanosleep(
             .and_then(|v| v.checked_add(nsec as u64)).ok_or(-abi::EINVAL)?
     };
     let remaining = if flags == 0 { rem } else { 0 };
-    if remaining != 0 && !user_range_ok(remaining, 16, true) {
-        return Err(-abi::EFAULT);
+    if remaining != 0 {
+        // Linux only writes rem on interruption. Prefault a valid lazy
+        // destination now, but defer EFAULT until a signal actually needs
+        // to write it. Signal delivery rechecks the mapping under PROCS.
+        let _ = user_range_ok(remaining, 16, true);
     }
     let now = crate::time::monotonic_ns();
     let deadline_ns = if flags == 1 {
