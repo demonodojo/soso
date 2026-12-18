@@ -1726,7 +1726,8 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                 return error_bits&1==0;
             }
             if available==0 || error_bits&1!=0 {return false;}
-            let Some(off)=region.file_offset.checked_add(va-region.virt_start) else{return false;};
+            let Some(delta)=va.checked_sub(region.virt_start) else{return false;};
+            let Some(off)=region.file_offset.checked_add(delta) else{return false;};
             let n=region.file_len.saturating_sub(off).min(4096) as usize;
             if n==0{return false;}
             let Ok(off)=usize::try_from(off) else{return false;};
@@ -1735,7 +1736,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             let dst=unsafe{&mut *crate::mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr::<[u8;4096]>()};
             dst.fill(0);
             if v12_io::read_model_mapping(region.inode,off,&mut dst[..n]).is_err()
-                || space.map_page(va,frame,addrspace::UserProt::R).is_none(){
+                || space.map_new_model_page(va,frame).is_none(){
                 unsafe{crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);}
                 return false;
             }
