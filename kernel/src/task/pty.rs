@@ -8,10 +8,17 @@ use crate::task;
 
 pub const PTY_MAX: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MasterState {
+    Free,
+    Open(u32),
+    Closing,
+}
+
 struct Colas {
     rx: Mutex<VecDeque<u8>>,
     tx: Mutex<VecDeque<u8>>,
-    master_open: Mutex<bool>,
+    master_open: Mutex<MasterState>,
     size: Mutex<(u32, u32)>, // columnas, filas
 }
 
@@ -19,49 +26,49 @@ static COLAS: [Colas; PTY_MAX] = [
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
     Colas {
         rx: Mutex::new(VecDeque::new()),
         tx: Mutex::new(VecDeque::new()),
-        master_open: Mutex::new(false),
+        master_open: Mutex::new(MasterState::Free),
         size: Mutex::new((80, 24)),
     },
 ];
@@ -128,21 +135,69 @@ pub fn tx_push(slot: u8, data: &[u8]) {
 }
 
 pub fn alloc_slot() -> Result<u8, i64> {
+    // PROCS -> slot state. A killed slave may still be Running on
+    // another CPU. Do not reuse its console until it has stopped.
+    let procs = super::PROCS.lock();
     for slot in 0..PTY_MAX {
-        let Some(c) = colas(slot) else {
-            continue;
-        };
+        let Some(c) = colas(slot) else { continue; };
         let mut open = c.master_open.lock();
-        if *open {
+        if *open != MasterState::Free || procs.iter().any(|p|
+            p.console == Console::Pty(slot as u8) &&
+            (!matches!(p.state, super::State::Zombie(_))
+                || crate::arch::percpu::pid_en_ejecucion(p.pid))) {
             continue;
         }
         c.rx.lock().clear();
         c.tx.lock().clear();
         *c.size.lock() = (80, 24);
-        *open = true;
+        set_fg_pgid(slot as u8, 0);
+        *open = MasterState::Open(1);
         return Ok(slot as u8);
     }
     Err(-soso_abi::EMFILE)
+}
+
+/// Called under PROCS at slave publication. Closing never holds the
+/// slot state while acquiring PROCS.
+pub(super) fn accepting_slave(slot: u8) -> bool {
+    colas(slot as usize).is_some_and(|c| matches!(*c.master_open.lock(), MasterState::Open(_)))
+}
+
+/// A copied master descriptor or an in-flight I/O holds one reference.
+pub(super) fn retain_master(slot: u8) {
+    if let Some(c) = colas(slot as usize) {
+        let mut state = c.master_open.lock();
+        if let MasterState::Open(n) = *state {
+            // Saturation is fail-closed (a leaked reference, not early close).
+            *state = MasterState::Open(n.saturating_add(1));
+        }
+    }
+}
+
+fn release_master(slot: u8) -> bool {
+    let Some(c) = colas(slot as usize) else { return false; };
+    let mut state = c.master_open.lock();
+    match *state {
+        MasterState::Open(1) => { *state = MasterState::Closing; true }
+        MasterState::Open(n) if n > 1 && n < u32::MAX => {
+            *state = MasterState::Open(n - 1); false
+        }
+        _ => false,
+    }
+}
+
+/// Keep an I/O's slot alive after dropping PROCS. Drop only queues a
+/// final close; it never obtains PROCS or waits on a console.
+pub(super) struct MasterPin(u8);
+impl MasterPin {
+    pub(super) fn new(slot: u8) -> Self {
+        retain_master(slot);
+        Self(slot)
+    }
+    pub(super) fn slot(&self) -> u8 { self.0 }
+}
+impl Drop for MasterPin {
+    fn drop(&mut self) { cerrar_master_diferido(self.0); }
 }
 
 /// Maestros cuyo cierre se aplazó: un bit por ranura.
@@ -155,7 +210,9 @@ static CIERRES_PENDIENTES: core::sync::atomic::AtomicU32 = core::sync::atomic::A
 
 /// Anota el cierre de un maestro para hacerlo sin candados (`drenar_cierres`).
 pub fn cerrar_master_diferido(slot: u8) {
-    CIERRES_PENDIENTES.fetch_or(1 << slot, core::sync::atomic::Ordering::AcqRel);
+    if release_master(slot) {
+        CIERRES_PENDIENTES.fetch_or(1 << slot, core::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Aplica los cierres aplazados. Hay que llamarla **sin** `PROCS` cogido.
@@ -166,19 +223,24 @@ pub fn drenar_cierres() {
     let mask = CIERRES_PENDIENTES.swap(0, core::sync::atomic::Ordering::AcqRel);
     for slot in 0..PTY_MAX as u8 {
         if mask & (1 << slot) != 0 {
-            close_master(slot);
+            finish_close(slot);
         }
     }
 }
 
 pub fn close_master(slot: u8) {
-    let Some(c) = colas(slot as usize) else {
-        return;
-    };
-    *c.master_open.lock() = false;
+    if release_master(slot) { finish_close(slot); }
+}
+
+fn finish_close(slot: u8) {
+    let Some(c) = colas(slot as usize) else { return; };
+    // Closing stays reserved during kill_console; no slot lock crosses
+    // into PROCS. Allocation also checks for old slaves still running.
+    task::kill_console(Console::Pty(slot));
     c.rx.lock().clear();
     c.tx.lock().clear();
-    task::kill_console(Console::Pty(slot));
+    set_fg_pgid(slot, 0);
+    *c.master_open.lock() = MasterState::Free;
 }
 
 /// Only used by the disposable desktop probe, which is the sole PTY
@@ -187,7 +249,7 @@ pub fn close_master(slot: u8) {
 #[cfg(feature="v12-test-desktop-apps")]
 pub(super) fn probe_all_masters_released() -> bool {
     CIERRES_PENDIENTES.load(core::sync::atomic::Ordering::Acquire) == 0
-        && COLAS.iter().all(|c| !*c.master_open.lock())
+        && COLAS.iter().all(|c| *c.master_open.lock() == MasterState::Free)
 }
 
 /// ¿Tiene el maestro algo que leer? Con el candado ocupado, «sí»: despertar de
