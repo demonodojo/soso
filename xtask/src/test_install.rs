@@ -1156,6 +1156,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     } else {
         "v12-installed-root"
     }];
+    let desktop_libs = if desktop { crate::desktop_digests(root)?.1 } else { Default::default() };
     if desktop {
         if !root.join("rootfs/bin/soso-wm").is_file() {
             return Err("desktop probe requires rootfs/bin/soso-wm (cargo xtask sal-build)".into());
@@ -1191,6 +1192,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FRAME_PRESENTED",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FB_RELEASED",Duration::from_secs(60))?;
+        let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+        for name in desktop_libs.keys() {
+            if !log.lines().any(|line|line.trim()==format!("V12_DESKTOP_TEST_DSO_VERIFIED {name}")) {
+                return Err(format!("desktop dependency was not verified: {name}"));
+            }
+        }
     }
     // Exercise the non-PTY channel as well as the interactive SSH script.
     // The session has parent PID 0 but must keep ordinary credentials.
@@ -1306,6 +1313,61 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     Ok(())
     };
     compare_neighbours()?;
+    if let Some((name,expected)) = desktop_libs.iter().next() {
+        let path=format!("/lib/{name}");
+        // Modify only a dependency, not the pinned main executable. Keep
+        // all filesystem checksums valid and restore the original size
+        // after the negative boot before testing main ELF tampering.
+        let edit_dso=|restore:Option<u64>| -> Result<u64,String> {
+            let file=std::fs::OpenOptions::new().read(true).write(true)
+                .open(&candidate).map_err(|e|e.to_string())?;
+            let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+            },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+            let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+            let mut dso=view.open_file(&path,sosofs::permissions::FileAccess::ReadWriteAppend)
+                .map_err(|e|format!("open DSO fixture: {e:?}"))?;
+            let size=dso.metadata().map_err(|e|format!("{e:?}"))?.1.size.get();
+            if let Some(original)=restore {
+                if original.checked_add(1)!=Some(size) {return Err("unexpected DSO fixture size".into());}
+                dso.truncate(original,0).map_err(|e|format!("restore DSO fixture: {e:?}"))?;
+                drop(dso);
+                let bytes=view.read(&path).map_err(|e|format!("{e:?}"))?;
+                if soso_update_core::hex_sha256(&bytes)!=*expected {
+                    return Err("DSO fixture restoration digest mismatch".into());
+                }
+            } else {
+                dso.append(b"\x00",0).map_err(|e|format!("alter DSO fixture: {e:?}"))?;
+                drop(dso);
+            }
+            drop(view);
+            let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+                .map_err(|e|format!("DSO fixture integrity: {e:?}"))?;
+            if report.unreferenced_blocks!=0 {return Err("DSO fixture leaked allocations".into());}
+            Ok(size)
+        };
+        let original=edit_dso(None)?;
+        let reject=dir.join("boot-v12-desktop-tampered-dso.log");
+        let guest=launch(&reject,"OVMF_VARS-v12-desktop-tampered-dso.fd")?;
+        esperar_en_fichero(&reject,"V12_DESKTOP_TEST_DSO_REJECTED",Duration::from_secs(240))?;
+        esperar_en_fichero(&reject,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,
+            "/bin/socker-prueba v12-candidate-credentials",b"",Duration::from_secs(60))?;
+        drop(guest);
+        let log=std::fs::read_to_string(&reject).map_err(|e|e.to_string())?;
+        if code!=0 || !String::from_utf8_lossy(&out).lines()
+            .any(|l|l.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
+            || !log.contains(&format!("V12_DESKTOP_TEST_REJECTED {}",-soso_abi::EACCES))
+            || log.contains("V12_DESKTOP_TEST_DIGEST_MISMATCH")
+            || log.contains("V12_DESKTOP_TEST_STARTED")
+            || log.contains("V12_DESKTOP_TEST_FRAME_PRESENTED") {
+            return Err("altered DSO was not rejected cleanly".into());
+        }
+        edit_dso(Some(original))?;
+        compare_neighbours()?;
+    } else if desktop {
+        println!("desktop WM is self-contained: no native DSO tampering fixture");
+    }
     if desktop {
         // Change just one byte via a normal CoW transaction, with valid
         // filesystem CRCs, after the positive run. Appending a byte leaves
