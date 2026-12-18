@@ -69,6 +69,7 @@ fn main(args: &[String]) -> u8 {
         "v12-mutations" => v12_mutations(),
         "v12-root" => v12_root(),
         "v12-candidate-credentials" => v12_candidate_credentials(),
+        "v12-candidate-models" => v12_candidate_models(),
         "v12-root-write" => v12_root_write(),
         "v12-root-crash" => v12_root_crash(),
         "v12-root-namespace" => v12_root_namespace(),
@@ -2259,6 +2260,49 @@ fn v12_paths() -> u8 {
         || chdir("../..") >= 0 || chdir("..") != 0 || stat("./probe", &mut st) != 0
         || chdir("/") != 0 { return 1; }
     println!("V12_NATIVE_PATH_OK");
+    0
+}
+
+fn v12_candidate_models() -> u8 {
+    let dir=sys::open("/models",abi::O_RDONLY);
+    if dir<0{return 1;}
+    let mut entry=[abi::Dirent::default();1];
+    let mut model=None;
+    loop {
+        let n=sys::getdents(dir as u64,&mut entry);
+        if n==0{break;}
+        if n!=abi::DIRENT_SIZE as i64{return 1;}
+        if entry[0].file_type==abi::FT_DIR && !matches!(entry[0].name_bytes(),b"."|b"..") {
+            if let Ok(name)=core::str::from_utf8(entry[0].name_bytes()){
+                model=Some(alloc::format!("/models/{name}"));break;
+            }
+        }
+    }
+    if sys::close(dir as u64)<0{return 1;}
+    let Some(model)=model else{return 1;};
+    let path=alloc::format!("{model}/manifest.som");
+    let mut st=abi::Stat::default();
+    if sys::stat(&path,&mut st)<0 || st.file_type!=abi::FT_FILE || st.size<32
+        || sys::open(&path,abi::O_WRONLY)!=-abi::EROFS
+        || sys::open(&path,abi::O_RDWR|abi::O_TRUNC)!=-abi::EROFS
+        || sys::open("/models/../etc/soso-release",abi::O_RDONLY)>=0 {return 1;}
+    if sys::chdir(&model)<0{return 1;}
+    let fd=sys::open("manifest.som",abi::O_RDONLY);
+    if fd<0{return 1;}
+    let fd=fd as u64;
+    let dup=sys::dup(fd);
+    if dup<0{return 1;}
+    let mut bytes=[0u8;32];
+    let mut desc=abi::Stat::default();
+    if sys::fstat(fd,&mut desc)<0 || desc.ino!=st.ino || desc.size!=st.size
+        || sys::read(fd,&mut bytes[..16])!=16
+        || sys::read(dup as u64,&mut bytes[16..])!=16{return 1;}
+    let map=sys::mmap(0,32,fd,0);
+    if map<0{return 1;}
+    if sys::close(fd)<0 || sys::close(dup as u64)<0{return 1;}
+    let mapped=unsafe{core::slice::from_raw_parts(map as *const u8,32)};
+    if mapped!=bytes || sys::munmap(map as u64,32)<0 || sys::chdir("/")<0{return 1;}
+    println!("V12_CANDIDATE_MODELS_IO_OK");
     0
 }
 
