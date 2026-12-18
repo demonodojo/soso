@@ -3147,6 +3147,7 @@ extern "C" fn schedule_inner() -> ! {
             crate::drivers::diag_entrada::quizas_volcar();
         }
         syscall::drenar_fds_aplazados();
+        crate::mm::reclaim::drain_retired();
         x86_64::instructions::interrupts::disable();
         let now = crate::arch::pit::uptime_ms();
         let mut procs = PROCS.lock();
