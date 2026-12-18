@@ -1750,7 +1750,24 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             // detached frames through the TLB acknowledgement protocol.
             // A failed registration leaves this page resident.
             #[cfg(feature = "v12-test-model-reclaim")]
-            crate::mm::reclaim::register(&space, va, false);
+            {
+                crate::mm::reclaim::register(&space, va, false);
+                // The disposable fixture touches the last page before the
+                // first. Force one real detach so the next last-page read
+                // exercises a refill, even when QEMU has ample RAM.
+                static FORCED: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
+                if va == region.virt_start && region.len >= 3 * 4096
+                    && !FORCED.load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    if let Some(last) = region.virt_start.checked_add(region.len - 4096) {
+                        if crate::mm::reclaim::evict_model_test_page(&space, last) {
+                            FORCED.store(true, core::sync::atomic::Ordering::Relaxed);
+                            crate::println!("V12_MODEL_TEST_EVICTED");
+                        }
+                    }
+                }
+            }
             return true;
         }
         if region.v12_snapshot {
