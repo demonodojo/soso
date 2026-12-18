@@ -74,6 +74,14 @@ impl BootInfoFrameAllocator {
         self.total_usable - self.cursor_consumed + self.free.len()
     }
 
+    /// Disposable pressure tests temporarily hold many physical frames.
+    /// Reserve their return-list storage before taking ownership so cleanup
+    /// does not normally need to grow the kernel heap under low memory.
+    #[cfg(feature = "v12-test-model-pressure")]
+    pub(crate) fn reserve_pressure_return_slots(&mut self, count: usize) -> bool {
+        self.free.try_reserve(count).is_ok()
+    }
+
     pub fn total_usable_frames(&self) -> usize {
         self.total_usable
     }
