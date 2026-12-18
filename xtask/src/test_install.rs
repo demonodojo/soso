@@ -1050,7 +1050,38 @@ Number  Start (sector)    End (sector)  Size       Code  Name\n\
 /// installed disk; never boot the copy reserved for v11 recovery.
 fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<(),String> {
     use block_dev::{Block,BlockDevice,BlockError,BLOCK_SIZE};
-    use std::io::{Read,Seek,SeekFrom};
+    use std::io::{Read,Seek,SeekFrom,Write};
+    struct CandidateRoot {
+        file: std::fs::File,
+        offset: u64,
+        blocks: u64,
+        writable: bool,
+    }
+    impl CandidateRoot {
+        fn position(&self, b: u64) -> Result<u64, BlockError> {
+            if b >= self.blocks { return Err(BlockError::OutOfRange); }
+            b.checked_mul(BLOCK_SIZE as u64).and_then(|off| self.offset.checked_add(off))
+                .ok_or(BlockError::OutOfRange)
+        }
+    }
+    impl BlockDevice for CandidateRoot {
+        fn block_count(&self) -> u64 { self.blocks }
+        fn read_block(&mut self, b:u64, out:&mut Block) -> Result<(),BlockError> {
+            let at = self.position(b)?;
+            self.file.seek(SeekFrom::Start(at)).and_then(|_| self.file.read_exact(out))
+                .map_err(|_| BlockError::Io)
+        }
+        fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
+            if !self.writable { return Err(BlockError::Io); }
+            let at = self.position(b)?;
+            self.file.seek(SeekFrom::Start(at)).and_then(|_| self.file.write_all(data))
+                .map_err(|_| BlockError::Io)
+        }
+        fn flush(&mut self) -> Result<(),BlockError> {
+            if !self.writable { return Err(BlockError::Io); }
+            self.file.sync_all().map_err(|_| BlockError::Io)
+        }
+    }
     let candidate=dir.join("nvme-v12-candidate.img");
     crate::copy_sparse(migrated,&candidate);
     let (first,last)=crate::package_live::partition_range(&candidate,2)
@@ -1060,6 +1091,33 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         .and_then(|n|n.checked_mul(512)).ok_or("root length overflow")?;
     if offset%BLOCK_SIZE as u64!=0 || length%BLOCK_SIZE as u64!=0 {
         return Err("candidate root is not aligned".into());
+    }
+    // Install a trusted Linux ABI regression only into the disposable
+    // candidate root. Keep the migration source and neighboring partitions
+    // byte-identical; grant execute explicitly through the offline editor.
+    let elf_path = dir.join("v12-linux-models");
+    let status = Command::new("gcc")
+        .args(["-nostdlib", "-static", "-ffreestanding", "-fno-pie", "-no-pie",
+            "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-Wl,--build-id=none", "-O2"])
+        .arg(root.join("scripts/linux-tests/v12-linux-models.c"))
+        .arg("-o").arg(&elf_path).status().map_err(|e| e.to_string())?;
+    if !status.success() { return Err("build Linux model ELF fixture failed".into()); }
+    let mut elf = std::fs::read(&elf_path).map_err(|e| e.to_string())?;
+    if elf.get(..7) != Some(b"\x7fELF\x02\x01\x01") || elf.get(18..20) != Some(b"\x3e\x00") {
+        return Err("invalid x86-64 Linux model ELF fixture".into());
+    }
+    elf[7] = 3;
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true)
+            .open(&candidate).map_err(|e| e.to_string())?;
+        let mut editor = sosofs::migration::OfflineV12::open(CandidateRoot {
+            file, offset, blocks: length / BLOCK_SIZE as u64, writable: true,
+        }, sosofs::migration::OFFLINE_LIMIT).map_err(|e| format!("{e:?}"))?;
+        let identity = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+        let mut view = editor.authorized(identity, 0o022);
+        view.create("/bin/v12-linux-models", &elf, 0, 0o755, false)
+            .map_err(|e| format!("install Linux model ELF: {e:?}"))?;
+        view.chmod("/bin/v12-linux-models", 0o755).map_err(|e| format!("{e:?}"))?;
     }
     // Explicit disposable-guest exercise of the experimental reclaim path.
     // The usual installed-root candidate remains unchanged.
@@ -1111,9 +1169,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_MODELS_RO_MOUNTED models=",Duration::from_secs(240))?;
     let script = if model_reclaim {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     } else {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
     };
     let script = match stream_mib {
         Some(mib) => script.replace("echo installed-v12-persisted", &format!(
@@ -1127,6 +1185,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
         || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
+        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_LINUX_MODELS_OK")
         || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_CONCURRENT_OK"))
         || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_SHARED_OK"))
         || (stream_mib.is_some() && (
@@ -1167,19 +1226,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         return Err("unexpected legacy root fallback".into());
     }
     // Reopen the root on the host without granting writes to its neighbours.
-    struct ReadRoot {file:std::fs::File,offset:u64,blocks:u64}
-    impl BlockDevice for ReadRoot {
-        fn block_count(&self)->u64 {self.blocks}
-        fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{
-            if b>=self.blocks{return Err(BlockError::OutOfRange);}
-            self.file.seek(SeekFrom::Start(self.offset+b*BLOCK_SIZE as u64))
-                .and_then(|_|self.file.read_exact(out)).map_err(|_|BlockError::Io)
-        }
-        fn write_block(&mut self,_:u64,_:&Block)->Result<(),BlockError>{Err(BlockError::Io)}
-        fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}
-    }
-    let mut editor=sosofs::migration::OfflineV12::open(ReadRoot{
-        file:std::fs::File::open(&candidate).map_err(|e|e.to_string())?,offset,blocks:length/BLOCK_SIZE as u64,
+    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+        file:std::fs::File::open(&candidate).map_err(|e|e.to_string())?,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
     },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
     let ino=editor.fs().resolve("/v12-installed-probe").map_err(|e|format!("{e:?}"))?;
     let data=editor.fs().read_file(ino).map_err(|e|format!("{e:?}"))?;
