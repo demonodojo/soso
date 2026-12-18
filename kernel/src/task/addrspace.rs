@@ -786,10 +786,11 @@ impl AddrSpace {
             }
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
             if sin_acceso {
-                if let Ok((_marco, flush)) = mapper.unmap(page) {
+                if let Ok((marco, flush)) = mapper.unmap(page) {
                     flush.flush();
                     // La página sale del espacio: deja de contar para el tope.
                     self.paginas_suma(1, true);
+                    crate::mm::reclaim::retire_frame(marco, false);
                 }
             } else {
                 let flush = unsafe { mapper.update_flags(page, flags).ok()? };
