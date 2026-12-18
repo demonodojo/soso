@@ -383,7 +383,7 @@ fn model_lookup(path:&str)->Result<u64,i64>{
         canonical.push('/');canonical.push_str(component);
     }
     let ino=crate::fs::candidate_model_lookup(&canonical)?;
-    if path.ends_with('/') && crate::fs::candidate_model_metadata(ino)?.1.file_type!=sosofs::layout::FT_DIR {
+    if (path.ends_with('/') || path.ends_with("/.")) && crate::fs::candidate_model_metadata(ino)?.1.file_type!=sosofs::layout::FT_DIR {
         return Err(-abi::ENOTDIR);
     }
     Ok(ino)
@@ -1268,6 +1268,12 @@ pub(crate) fn cwd_path(ino: u64, hint: &str) -> Result<alloc::string::String, i6
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed() { return Err(-abi::EIO); }
+        #[cfg(feature="v12-installed-root")]
+        if model_route(hint,scope) {
+            let path=crate::fs::candidate_model_path(ino)?;
+            if path!=hint{return Err(-abi::EACCES);}
+            return Ok(path);
+        }
         let identity=credentials.filesystem_identity();
         let inner=if let Some(namespace)=fs.mount_namespace_for_root(scope).map_err(errno)? {
             fs.mounted_directory_path_for_inode(namespace,identity,ino,hint).map_err(errno)?
