@@ -278,46 +278,32 @@ pub fn ensure_free_frames(need: usize) -> bool {
         if free >= target {
             return true;
         }
-        let mut victims = alloc::vec::Vec::new();
         {
             let mut st = RECLAIM.lock();
             if st.queue.is_empty() {
                 return free >= need;
             }
-            let mut scanned = 0;
-            while scanned < CLOCK_SCAN && !st.queue.is_empty() && victims.is_empty() {
-                scanned += 1;
-                if let Some(mut e) = st.queue.pop_front() {
-                    if pinchada(&e) {
-                        // Al fondo y con la segunda oportunidad intacta: mientras el
-                        // DMA la esté leyendo no es candidata a nada.
-                        e.referenced = true;
-                        st.queue.push_back(e);
-                    } else if e.referenced {
-                        e.referenced = false;
-                        st.queue.push_back(e);
-                    } else {
-                        victims.push(e);
-                    }
+            let mut victim = None;
+            let budget = CLOCK_SCAN.min(st.queue.len());
+            for _ in 0..budget {
+                let Some(mut e) = st.queue.pop_front() else { break; };
+                if pinchada(&e) {
+                    e.referenced = true;
+                    st.queue.push_back(e);
+                } else if e.referenced {
+                    e.referenced = false;
+                    st.queue.push_back(e);
+                } else {
+                    victim = Some(e);
+                    break;
                 }
             }
-            // Si todo el scan tenía referenced, forzar la más antigua **no fijada**:
-            // forzar a ciegas se saltaría el pin, que es lo único que protege a un
-            // DMA en vuelo.
-            if victims.is_empty() {
-                if let Some(e) = primera_no_pinchada(&mut st) {
-                    victims.push(e);
-                }
-            }
-            // Keep selection and PTE detachment in the same critical
-            // section as forget_range. Do not drop the last space Arc here.
-            if victims.is_empty() {return free>=need;}
-            let mut held=alloc::vec::Vec::new();
-            for e in victims {
-                if let Some(sp)=e.space.upgrade(){
-                    sp.evict_page(e.va,e.is_2m);
-                    held.push(sp);
-                }
+            let Some(e) = victim.or_else(|| primera_no_pinchada(&mut st))
+                else { return free >= need; };
+            // No temporary Vec allocations while reclaiming memory.
+            let held = e.space.upgrade();
+            if let Some(sp) = held.as_ref() {
+                sp.evict_page(e.va, e.is_2m);
             }
             drop(st);
             drop(held);
