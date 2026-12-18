@@ -1712,6 +1712,38 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         // N-002: una región sin acceso **no se mapea nunca**. Es lo que
         // convierte una página en guarda: tocarla mata al proceso en vez de
         // dejarle escribir en lo que haya debajo.
+        #[cfg(feature="v12-installed-root")]
+        if region.v12_snapshot && region.inode>=crate::fs::MODEL_INODE_BASE {
+            // The mapping was admitted into this address space by the
+            // authorized model lease. It survives close, not exec or fork.
+            // Never hand the synthetic inode to the legacy fault paths.
+            if p.contenedor!=0 || p.v12_scope.is_some() || region.writable
+                || region.exec || region.sin_acceso || is_write
+                || error_bits & (1<<3 | 1<<4) != 0 {return false;}
+            let va=addr & !0xfff;
+            if space.is_mapped(va) {
+                // A protection fault is never satisfied by an existing PTE.
+                return error_bits&1==0;
+            }
+            if available==0 || error_bits&1!=0 {return false;}
+            let Some(off)=region.file_offset.checked_add(va-region.virt_start) else{return false;};
+            let n=region.file_len.saturating_sub(off).min(4096) as usize;
+            if n==0{return false;}
+            let Ok(off)=usize::try_from(off) else{return false;};
+            let Some(frame)=crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame()
+                else{return false;};
+            let dst=unsafe{&mut *crate::mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr::<[u8;4096]>()};
+            dst.fill(0);
+            if v12_io::read_model_mapping(region.inode,off,&mut dst[..n]).is_err()
+                || space.map_page(va,frame,addrspace::UserProt::R).is_none(){
+                unsafe{crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);}
+                return false;
+            }
+            // Until the global reclaim queue has an SMP-safe invalidation
+            // protocol, do not register these pages as evictable. They are
+            // released by munmap/exec/exit, never recycled under stale TLBs.
+            return true;
+        }
         if region.v12_snapshot {
             // These pages were populated eagerly and are never reclaimable
             // file pages. A fault is not permission to reload or remap them.
