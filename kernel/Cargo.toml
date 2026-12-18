@@ -34,6 +34,8 @@ v12-test-model-reclaim = ["v12-installed-root"]
 v12-test-model-pressure = ["v12-test-model-reclaim"]
 # Disposable installed-root boot probe; pinned self-contained WM ELF only.
 v12-test-desktop = ["v12-installed-root"]
+# Extended bounded WM test: real PTY terminals and native client.
+v12-test-desktop-apps = ["v12-test-desktop"]
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam
