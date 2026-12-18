@@ -201,6 +201,43 @@ servicios privilegiados, OTA, ni una instalación física directa v12.
 La conversión física in situ requerirá un camino de mantenimiento
 específico, no una excepción a las escrituras raw.
 
+### Avance #239 — logs nativos y firmware de la distribución
+
+La raíz candidata v12 dispone de un escritor de los tres flujos nativos
+en `/var/log`. Conserva los cursores, marcas de pérdida y suspensión
+por fallo del log legacy, con lotes de hasta 4000 bytes de ring más
+marca (máximo 4096 bytes por append). Sólo se inicia tras la comprobación
+de coherencia OTA, usa try_lock del volumen sin consultar PROCS y no
+retira ni escribe el log de la ESP. Los nombres están cerrados; se
+comprueban los ancestros y los cuatro ficheros de cada flujo, sin
+seguir enlaces ni aceptar aliases, propietarios ajenos o permisos de
+escritura para grupo/otros. El modo de ficheros activos e históricos
+es 0600; la política de migración también protege los logs existentes.
+La rotación mantiene tres históricos mediante transacciones CoW
+individuales; un corte puede dejar huecos en el histórico, no una
+rotación global atómica. No se fuerza E/S en panic.
+
+El camino lxdde de firmware utiliza la vista autorizada v12 tras
+admisión de una pareja de arranque coherente, sin fallback legacy.
+Sólo admite ficheros regulares bajo `/lib/firmware/`, raíz y
+ancestros protegidos, blobs públicos root-owned sin aliases ni
+symlinks, hasta 64 MiB por petición, con reserva de memoria comprobada.
+Los paquetes que usan symlinks deberán materializar y verificar esos
+blobs o recibir un resolvedor confinado explícito antes de certificarse.
+
+Tests host añadidos: lotes y pérdidas, privacidad de logs, rotación,
+remontaje, rechazo de enlaces y escapes de firmware. El arnés de
+instalación comprueba cabeceras y permisos de los tres logs persistidos
+desde el host. Compilación, ejecución, pruebas reales GPU/WiFi y cortes
+durante rotación pendientes.
+
+Modelos: el camino legacy de montaje puede ampliar el volumen y no
+queda habilitado al montar v12. Se mantiene bloqueado hasta disponer
+de una capacidad fijada a la partición de modelos, admisión de sólo
+lectura y pruebas de autorización de los servicios que lo consumen.
+No se amplía el ABI raw ni se otorga ModelStore al init candidato.
+No se activa v12 por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
