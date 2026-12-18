@@ -229,6 +229,129 @@ impl<S: Sectores> Volumen<S> {
         })
     }
 
+    /// Read-only certificate for a preallocated root file before granting a
+    /// restricted data writer. Unlike localizar, check FAT geometry, every
+    /// mirrored FAT, incoming cluster links and directory aliases throughout
+    /// the reachable tree. Bounded work/memory: unsupported or suspicious
+    /// layouts fail closed rather than granting an approximate certificate.
+    pub fn certificar_exclusivo(
+        &mut self, nombre: &[u8; 8], ext: &[u8; 3], tam: usize, partition_sectors: u64,
+    ) -> Result<Slot, FatError> {
+        let p = self.p;
+        let last = p.ultimo_cluster();
+        let width = if p.is_fat32 { 4u64 } else { 2 };
+        if !p.sectors_per_cluster.is_power_of_two()
+            || p.sectors_per_cluster > 128 || p.num_fats > 2
+            || p.total_sectors as u64 > partition_sectors
+            || p.data_start() >= p.total_sectors as u64
+            || last < 2 || last > 4_194_304
+            || (!p.is_fat32 && last >= 0xfff0)
+            || (last as u64 + 1) * width > p.sectors_per_fat as u64 * SECTOR as u64
+            || (p.is_fat32 && !(2..=last).contains(&p.root_cluster))
+            || tam == 0 || tam > u32::MAX as usize
+        {
+            return Err(FatError::NoSoportado);
+        }
+        let entry = self.buscar(nombre, ext)?;
+        if entry.size as usize != tam {
+            return Err(FatError::TamanoDistinto { esperado: tam as u64, real: entry.size as u64 });
+        }
+        let count = p.clusters_para(entry.size);
+        let end = entry.cluster.checked_add(count).ok_or(FatError::CadenaRota)?;
+        if entry.cluster < 2 || end <= entry.cluster || end - 1 > last {
+            return Err(FatError::CadenaRota);
+        }
+        let owns = |cluster| (entry.cluster..end).contains(&cluster);
+        // Sequential FAT scan with one cached sector per mirror. Checking
+        // incoming references also catches chains beginning outside the slot.
+        let mut caches = [FatCache::vacia(), FatCache::vacia()];
+        for cluster in 2..=last {
+            let value = self.leer_fat_copia_cache(0, &mut caches[0], cluster)?;
+            for copy in 1..p.num_fats {
+                if self.leer_fat_copia_cache(copy, &mut caches[copy as usize], cluster)? != value {
+                    return Err(FatError::CadenaRota);
+                }
+            }
+            if owns(cluster) {
+                if cluster + 1 < end {
+                    if value != cluster + 1 { return Err(FatError::Fragmentado); }
+                } else if !p.fin_de_cadena(value) {
+                    return Err(FatError::CadenaRota);
+                }
+            } else if owns(value) {
+                return Err(FatError::CadenaRota);
+            }
+        }
+        // FAT chains do not record directory-entry ownership. Walk every
+        // reachable directory, including nested ones, checking start-cluster
+        // aliases and duplicate target names. Limit directories and sectors
+        // explicitly; the certificate is never issued on a partial scan.
+        let mut dirs = [0u32; 128];
+        dirs[0] = if p.is_fat32 { p.root_cluster } else { 0 };
+        let mut queued = 1usize;
+        let mut index = 0usize;
+        let mut visited_sectors = 0u32;
+        let mut target_seen = false;
+        while index < queued {
+            let mut cluster = dirs[index];
+            let mut remaining = last;
+            let mut logical_end = false;
+            loop {
+                let (lba, sectors) = if cluster == 0 && index == 0 && !p.is_fat32 {
+                    (p.reserved_sectors as u64 + p.num_fats as u64 * p.sectors_per_fat as u64,
+                     (p.root_entry_count as u64 * ENTRADA as u64).div_ceil(SECTOR as u64))
+                } else {
+                    if !(2..=last).contains(&cluster) || owns(cluster) || remaining == 0 {
+                        return Err(FatError::CadenaRota);
+                    }
+                    remaining -= 1;
+                    (p.cluster_to_lba(cluster)?, p.sectors_per_cluster as u64)
+                };
+                for sector in lba..lba + sectors {
+                    visited_sectors = visited_sectors.checked_add(1).ok_or(FatError::NoSoportado)?;
+                    if visited_sectors > 65_536 { return Err(FatError::NoSoportado); }
+                    if logical_end { continue; }
+                    let mut raw = [0u8; SECTOR];
+                    self.s.leer(sector, &mut raw)?;
+                    for (i, ent) in raw.chunks_exact(ENTRADA).enumerate() {
+                        if ent[0] == 0 { logical_end = true; break; }
+                        if ent[0] == BORRADA || ent[11] & 0x0f == 0x0f || ent[11] & 8 != 0 { continue; }
+                        let lo = u16::from_le_bytes([ent[26], ent[27]]) as u32;
+                        let hi = u16::from_le_bytes([ent[20], ent[21]]) as u32;
+                        let first = (hi << 16) | lo;
+                        let exact = index == 0 && sector == entry.lba && i * ENTRADA == entry.off;
+                        if exact {
+                            if target_seen || ent[11] & 0x10 != 0 || first != entry.cluster {
+                                return Err(FatError::CadenaRota);
+                            }
+                            target_seen = true;
+                        } else if owns(first) || (index == 0 && &ent[..8] == nombre && &ent[8..11] == ext) {
+                            return Err(FatError::CadenaRota);
+                        }
+                        if ent[11] & 0x10 != 0 {
+                            if &ent[..11] == b".          " || &ent[..11] == b"..         " { continue; }
+                            if !(2..=last).contains(&first) || dirs[..queued].contains(&first) {
+                                return Err(FatError::CadenaRota);
+                            }
+                            if queued == dirs.len() { return Err(FatError::NoSoportado); }
+                            dirs[queued] = first;
+                            queued += 1;
+                        } else if first != 0 && !(2..=last).contains(&first) {
+                            return Err(FatError::CadenaRota);
+                        }
+                    }
+                }
+                if cluster == 0 { break; }
+                let next = self.leer_fat_copia_cache(0, &mut caches[0], cluster)?;
+                if p.fin_de_cadena(next) { break; }
+                cluster = next;
+            }
+            index += 1;
+        }
+        if !target_seen { return Err(FatError::CadenaRota); }
+        Ok(Slot { data_lba: p.cluster_to_lba(entry.cluster)?, size: entry.size, cluster: entry.cluster })
+    }
+
     /// Igual, pero sin exigir un tamaño concreto.
     pub fn localizar_cualquiera(
         &mut self,
@@ -703,7 +826,11 @@ impl<S: Sectores> Volumen<S> {
     }
 
     fn leer_fat_cache(&mut self, cache: &mut FatCache, cluster: u32) -> Result<u32, FatError> {
-        let (lba, off) = self.p.fat_pos(0, cluster);
+        self.leer_fat_copia_cache(0, cache, cluster)
+    }
+
+    fn leer_fat_copia_cache(&mut self, copy: u8, cache: &mut FatCache, cluster: u32) -> Result<u32, FatError> {
+        let (lba, off) = self.p.fat_pos(copy, cluster);
         if !cache.valida || cache.lba != lba {
             self.s.leer(lba, &mut cache.sec)?;
             cache.lba = lba;
