@@ -1,9 +1,9 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222, #229, #230, #232 y #233 fusionados; #234 continúa la
-integración, ahora centrada en cerrar la raíz nativa V12. Sin certificar
-las fases ni habilitar v12 por defecto.
+Seguimiento: #222, #229, #230, #232, #233, #235 y #239 fusionados.
+#246 continúa la estabilización y la fase A de la raíz nativa V12.
+Sin certificar las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
 coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
@@ -759,6 +759,42 @@ escritorio interactivo permanente: no certifica entrada física,
 compositor GPU, navegador ni inicio de sesión de producción. La
 siguiente aceptación debe comprobar más aplicaciones, salida por
 fallo y ausencia de recursos huérfanos después de la prueba.
+
+### Avance #246 — integración del montaje de modelos en la raíz candidata
+
+Se continúa la fase A en el mismo PR de estabilización. El montaje
+inmutable de Sosomfs aparece en el listado de la raíz por ambos ABI,
+con la misma identidad sintética que stat/open/fstat de /models. Si
+existe un directorio marcador en el SosoFS escribible, se sustituye
+su entrada visible sin modificarla; si no existe, se añade una única
+entrada después de los puntos Linux (primera entrada nativa). La
+paginación mantiene el cursor ordinal, valida LIST_DIRECTORY por el
+descriptor autorizado y no exige permiso de lectura sobre el
+marcador oculto. Sólo se aplica al inode raíz, sin scope ni namespace
+de contenedor, tras montar el catálogo candidato.
+
+Se permite la navegación con punto y padre dentro de /models, mediante
+resolución de cada componente contra el índice inmutable. Un nombre
+ausente seguido de ".." falla ENOENT; una hoja regular seguida de
+"." o ".." falla ENOTDIR. Escapar del montaje por ".." sigue
+prohibido; para volver a la raíz se usa una ruta absoluta. No se
+habilitan alias por symlink, escrituras, ejecución ni montajes de
+contenedores.
+
+Regresiones nativas y Linux: identidad de /models en getdents paginado,
+exactamente una entrada, EOF, navegación de padres y rechazo de
+escapes. La variante sin marcador físico sólo modifica una copia
+desechable e íntegra de la instalación:
+
+```sh
+SOSO_V12_TEST_NO_MODELS_PLACEHOLDER=1 cargo xtask test-install-v12
+```
+
+Conservar también una pasada con el marcador habitual. No se han
+compilado ni ejecutado estos cambios. No se certifica el arranque
+instalado ni se cambia el formato predeterminado. Próximos bloques:
+aceptación y limpieza de recursos del escritorio, aplicaciones nativas,
+OTA/rescate e instalación directa.
 
 ## Objetivo y lo que no entra
 
