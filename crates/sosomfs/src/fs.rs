@@ -317,6 +317,58 @@ impl<V: VolumeSet> Sosomfs<V> {
 
     /// Lectura por la caché de bloques, verificando el CRC del extent la
     /// primera vez que se toca.
+    /// Candidate reads verify the complete touched extent before returning
+    /// any bytes, even if the request starts in its middle. The verification
+    /// cache is valid only on the pinned, immutable read-only device.
+    pub fn read_range_checked(&mut self,shard:&ShardEntry,offset:usize,out:&mut [u8])
+        ->Result<(),FsError>{
+        let end=offset.checked_add(out.len()).ok_or(FsError::Corrupt)?;
+        if end as u64>shard.byte_len {return Err(FsError::Corrupt);}
+        if out.is_empty(){return Ok(());}
+        let mut start=0usize;
+        for ext in &shard.extents {
+            let bytes=usize::try_from(ext.block_count).ok().and_then(|n|n.checked_mul(BLOCK_SIZE)).ok_or(FsError::Corrupt)?;
+            let next=start.checked_add(bytes).ok_or(FsError::Corrupt)?;
+            if offset<next && end>start && !self.segmentos_ok.contains(&ext.start_lba) {
+                let mut digest=CRC32C.digest();
+                let mut block=[0;BLOCK_SIZE];
+                for b in 0..ext.block_count {
+                    self.cache.read_lba(ext.start_lba.checked_add(b).ok_or(FsError::Corrupt)?,
+                        shard.cache_policy,&mut block).map_err(|_|FsError::Io)?;
+                    digest.update(&block);
+                }
+                if digest.finalize()!=ext.segment_crc32c {return Err(FsError::Corrupt);}
+                self.segmentos_ok.insert(ext.start_lba);
+            }
+            start=next;
+            if start>=end {break;}
+        }
+        // No prefetch from untrusted hints on this strict path.
+        let mut read=0usize;
+        let mut start=0usize;
+        for ext in &shard.extents {
+            let bytes=usize::try_from(ext.block_count).ok().and_then(|n|n.checked_mul(BLOCK_SIZE)).ok_or(FsError::Corrupt)?;
+            let next=start.checked_add(bytes).ok_or(FsError::Corrupt)?;
+            if offset<next && end>start {
+                let mut pos=offset.max(start)-start;
+                let limit=end.min(next)-start;
+                while pos<limit {
+                    let mut block=[0;BLOCK_SIZE];
+                    let lba=ext.start_lba.checked_add((pos/BLOCK_SIZE) as u64).ok_or(FsError::Corrupt)?;
+                    self.cache.read_lba(lba,shard.cache_policy,&mut block).map_err(|_|FsError::Io)?;
+                    let within=pos%BLOCK_SIZE;
+                    let n=(BLOCK_SIZE-within).min(limit-pos);
+                    out[read..read+n].copy_from_slice(&block[within..within+n]);
+                    pos+=n;read+=n;
+                }
+            }
+            start=next;
+            if start>=end {break;}
+        }
+        if read!=out.len(){return Err(FsError::Corrupt);}
+        Ok(())
+    }
+
     pub fn read_range(
         &mut self,
         shard: &ShardEntry,
@@ -556,6 +608,7 @@ fn validate_single_catalog(sb:&Superblock,catalog:&Catalog)->Result<(),FsError>{
     };
     let component=|p:&str|!p.is_empty() && !matches!(p,"."|"..") && !p.contains(['/', '\\', '\0']);
     let mut names=BTreeSet::new();
+    let mut ranges=alloc::collections::BTreeMap::<u64,u64>::new();
     for model in &catalog.models {
         if !component(&model.name) || !names.insert(model.name.as_str()) {return Err(FsError::Corrupt);}
         for (start,count) in [(model.manifest_lba,model.manifest_blocks),(model.index_lba,model.index_blocks)]{
@@ -573,6 +626,12 @@ fn validate_single_catalog(sb:&Superblock,catalog:&Catalog)->Result<(),FsError>{
                     || e.block_count>SEGMENT_BLOCKS || !valid_range(e.start_lba,e.block_count) {
                     return Err(FsError::Corrupt);
                 }
+                let end=e.start_lba+e.block_count;
+                if ranges.range(..=e.start_lba).next_back().is_some_and(|(_,old_end)|*old_end>e.start_lba)
+                    || ranges.range(e.start_lba..).next().is_some_and(|(next,_)|*next<end) {
+                    return Err(FsError::Corrupt);
+                }
+                ranges.insert(e.start_lba,end);
                 blocks=blocks.checked_add(e.block_count).ok_or(FsError::Corrupt)?;
             }
             if blocks!=shard.byte_len.div_ceil(BLOCK_SIZE as u64)
