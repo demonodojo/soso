@@ -243,7 +243,8 @@ pub enum Fd {
         inode: u64,
         dir: u64,
         name: String,
-        pos: usize,
+        // All dup/fork references to this open description share its cursor.
+        pos: alloc::sync::Arc<spin::Mutex<usize>>,
         /// La ruta la administra una release (ver `txnlock`). Se decide al
         /// abrir, cuando todavía se tiene la ruta entera, y se comprueba otra
         /// vez al publicar: un fichero abierto **antes** de que empezara la
