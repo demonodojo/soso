@@ -295,3 +295,72 @@ fn borrar_algo_que_ya_no_esta_no_es_un_error() {
     aplicador::aplicar(&mut j, &mut m).expect("un borrado repetido es idempotente");
     assert!(sistema_nuevo(&m));
 }
+
+#[test]
+fn corte_entre_armado_efi_y_diario_preparado_se_recupera() {
+    // The durable EFI decision authorizes applying, but the last journal
+    // publication may still be Preparado. Exercise every subsequent cut.
+    use soso_update_core::txn::bootrec::{BootRecord, Decision};
+    use soso_update_core::txn::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
+    for n in 0..14 {
+        let (mut m, mut j) = escenario();
+        j.estado = TxnState::Preparado;
+        j.seq = 1;
+        m.diario = Some(j.format());
+        let esp = EstadoEsp::Registro(BootRecord::nuevo(
+            Decision::Armado, j.id, &j.version_nueva, &j.version_anterior, 1));
+        assert_eq!(reconcile(&esp, &EstadoJournal::Diario(j.clone())), Recuperacion::Aplicar(j.id));
+        m.quedan = Some(n);
+        let _ = aplicador::aplicar(&mut j, &mut m);
+        m.quedan = None;
+        let mut durable = m.diario_leido();
+        match reconcile(&esp, &EstadoJournal::Diario(durable.clone())) {
+            Recuperacion::Aplicar(_) => aplicador::aplicar(&mut durable, &mut m).unwrap(),
+            Recuperacion::PublicarProbando(_) => {},
+            other => panic!("unexpected recovery after cut {n}: {other:?}"),
+        }
+        assert_eq!(durable.estado, TxnState::Probando);
+        assert!(sistema_nuevo(&m), "cut {n}");
+    }
+}
+
+#[test]
+fn transiciones_invalidas_no_escriben_en_raiz_ni_diario() {
+    for estado in [TxnState::Descargando, TxnState::Descartado, TxnState::Revirtiendo, TxnState::Revertido] {
+        let (mut m, mut j) = escenario();
+        j.estado = estado;
+        assert_eq!(aplicador::aplicar(&mut j, &mut m), Err(Fallo::Diario));
+        assert_eq!(m.ops, 0);
+        assert!(sistema_anterior(&m));
+    }
+    for estado in [TxnState::Descargando, TxnState::Preparado, TxnState::Descartado] {
+        let (mut m, mut j) = escenario();
+        j.estado = estado;
+        assert_eq!(aplicador::revertir(&mut j, &mut m), Err(Fallo::Diario));
+        assert_eq!(m.ops, 0);
+        assert!(sistema_anterior(&m));
+    }
+}
+
+#[test]
+fn cancelar_armado_no_toca_la_raiz_activa() {
+    let (mut m, mut j) = escenario();
+    aplicador::revertir(&mut j, &mut m).unwrap();
+    assert_eq!(j.estado, TxnState::Revertido);
+    assert_eq!(m.diario_leido(), j);
+    assert_eq!(m.ops, 1, "only the cancellation journal may be written");
+    assert!(sistema_anterior(&m));
+}
+
+#[test]
+fn secuencia_agotada_no_permite_escritura_de_ficheros() {
+    let (mut m, mut j) = escenario();
+    j.estado = TxnState::Aplicando;
+    j.seq = u64::MAX;
+    assert_eq!(aplicador::aplicar(&mut j, &mut m), Err(Fallo::Diario));
+    assert_eq!(m.ops, 0);
+    j.estado = TxnState::Revirtiendo;
+    assert_eq!(aplicador::revertir(&mut j, &mut m), Err(Fallo::Diario));
+    assert_eq!(m.ops, 0);
+    assert!(sistema_anterior(&m));
+}
