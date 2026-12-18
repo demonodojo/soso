@@ -127,7 +127,26 @@ pub fn recuperar() -> bool {
 /// clean root may boot. Never silently skip an armed or unreadable update.
 fn recuperar_v12_readonly() -> bool {
     use crate::task::v12_io::{boot_read,boot_list};
-    let esp=leer_bootrec();
+    #[cfg(feature = "v12-installed-root")]
+    let esp = if crate::task::v12_io::root_candidate()
+        && crate::drivers::live_disk::protected_root()
+    {
+        match crate::drivers::live_disk::NativeOtaDecision::certify() {
+            Ok(slot) => match slot.read() {
+                Ok(bytes) => {
+                    crate::println!("V12_OTA_ESP_CERTIFIED");
+                    interpretar_bootrec(&bytes)
+                }
+                Err(_) => EstadoEsp::Roto,
+            },
+            Err(e) => {
+                crate::println!("V12_OTA_ESP_REJECTED: {e}");
+                EstadoEsp::Roto
+            }
+        }
+    } else { leer_bootrec() };
+    #[cfg(not(feature = "v12-installed-root"))]
+    let esp = leer_bootrec();
     let dir=match &esp {
         EstadoEsp::Registro(r)=>{
             // Rescue may refer to a retained point distinct from the
@@ -494,7 +513,11 @@ fn leer_bootrec() -> EstadoEsp {
             return EstadoEsp::Roto;
         }
     }
-    match BootRecord::pick(&buf) {
+    interpretar_bootrec(&buf)
+}
+
+fn interpretar_bootrec(buf: &[u8]) -> EstadoEsp {
+    match BootRecord::pick(buf) {
         Ok(r) => EstadoEsp::Registro(r),
         Err(BootRecError::Registro(RecordError::Vacia)) => EstadoEsp::Ausente,
         Err(_) => EstadoEsp::Roto,
