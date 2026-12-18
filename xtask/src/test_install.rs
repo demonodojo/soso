@@ -1219,7 +1219,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FB_RELEASED",Duration::from_secs(60))?;
         if desktop_apps {
-            for marker in ["soso-wm: prueba-v12 OK","V12_DESKTOP_TEST_CHILDREN pty=2 client=1"] {
+            for marker in ["soso-wm: prueba-v12 OK","V12_DESKTOP_TEST_CHILDREN pty=2 client=1",
+                "V12_DESKTOP_TEST_CLEANUP_OK"] {
                 esperar_en_fichero(&serial,marker,Duration::from_secs(60))?;
             }
         }
@@ -1233,6 +1234,15 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     // Exercise the non-PTY channel as well as the interactive SSH script.
     // The session has parent PID 0 but must keep ordinary credentials.
     let key = root.join("target/soso_test_key");
+    if desktop_apps {
+        let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+            "/bin/socker-prueba v12-candidate-desktop-reuse", b"", Duration::from_secs(60))?;
+        if code != 0 || !String::from_utf8_lossy(&out).lines()
+            .any(|line| line.trim() == "V12_CANDIDATE_DESKTOP_REUSE_OK") {
+            return Err(format!("desktop resources not reusable: status {code}, output {:?}",
+                String::from_utf8_lossy(&out)));
+        }
+    }
     let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
         "echo v12-ssh-exec; exit 3", b"", Duration::from_secs(60))?;
     if code != 3 || out != b"v12-ssh-exec\n" {
