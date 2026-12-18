@@ -52,6 +52,8 @@ pub enum State {
     Running,
     /// Hasta uptime_ms >= t.
     Sleeping(u64),
+    /// Linux nanosleep: monotonic absolute deadline and optional relative remainder.
+    LinuxSleeping { deadline_ns: u64, remaining: u64 },
     /// `wait`/`waitpid`. `filtro`: pid (>0), -1 = cualquiera, -pgid (< -1).
     /// `nuevo` = contestar con `waitpid_pack` (si no, el `wait_pack` viejo).
     WaitingChild { filtro: i64, flags: u64, nuevo: bool, linux_status: Option<u64> },
@@ -688,6 +690,7 @@ fn signal_one(procs: &mut Vec<Process>, pid: u64, sig: u8) -> bool {
                         | State::WaitingUdp { .. }
                         | State::WaitingPipe { .. }
                         | State::Sleeping(_)
+                        | State::LinuxSleeping { .. }
                 );
                 if bloqueado {
                     procs[idx].sigint_pendiente = false;
@@ -3219,6 +3222,11 @@ pub fn block_current(ctx: Context, state: State) -> ! {
     with_current(|p| {
         p.ctx = ctx;
         p.state = state;
+        // A caught signal may have arrived after syscall entry but before
+        // publication of the sleep. Resolve that race under PROCS.
+        if matches!(state, State::LinuxSleeping { .. }) && p.senales.entregables() != 0 {
+            senal::interrumpir_bloqueo(p);
+        }
     });
     crate::arch::percpu::set_current_pid(0);
     schedule();
@@ -3439,9 +3447,13 @@ extern "C" fn schedule_inner() -> ! {
 
         // Despertares: temporizadores vencidos y lectores de tty con datos.
         for p in procs.iter_mut() {
-            if let State::Sleeping(t) = p.state
-                && now >= t
-            {
+            let due = match p.state {
+                State::Sleeping(t) => now >= t,
+                State::LinuxSleeping { deadline_ns, .. } =>
+                    now.saturating_mul(1_000_000) >= deadline_ns,
+                _ => false,
+            };
+            if due {
                 p.state = State::Runnable;
                 p.ctx.rax = 0;
             }
@@ -4270,6 +4282,8 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             && match p.state {
                 State::Runnable => true,
                 State::Sleeping(t) => ahora >= t,
+                State::LinuxSleeping { deadline_ns, .. } =>
+                    ahora.saturating_mul(1_000_000) >= deadline_ns,
                 State::WaitingFutex { deadline_ms, .. } => deadline_ms != 0 && ahora >= deadline_ms,
                 _ => false,
             }
