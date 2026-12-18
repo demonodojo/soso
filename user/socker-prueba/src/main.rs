@@ -2346,6 +2346,27 @@ fn v12_candidate_models() -> u8 {
     if sys::munmap(base+4096,4096)<0
         || unsafe{core::slice::from_raw_parts((base+len-4096) as *const u8,32)}!=last
         || sys::munmap(base,4096)<0 || sys::munmap(base+8192,len-8192)<0{return 1;}
+    // Map a nonzero file offset and a partial final page. Remove the
+    // first virtual page before faulting the second: the surviving region
+    // must keep its file offset and original requested byte boundary.
+    let fd = sys::open(&path, abi::O_RDONLY);
+    if fd < 0 { return 1; }
+    let fd = fd as u64;
+    let mut expected = [0u8; 17];
+    if sys::seek(fd, 8192, 0) != 8192 || sys::read(fd, &mut expected) != 17 {
+        return 1;
+    }
+    let partial = sys::mmap(0, 4096 + 17, fd, 4096);
+    if partial < 0 || sys::close(fd) < 0 { return 1; }
+    let partial = partial as u64;
+    if sys::munmap(partial, 4096) < 0 { return 1; }
+    let tail = (partial + 4096) as *const u8;
+    if unsafe { core::slice::from_raw_parts(tail, 17) } != expected
+        || unsafe { core::slice::from_raw_parts(tail.add(17), 4096 - 17) }
+            .iter().any(|&b| b != 0)
+        || sys::munmap(partial + 4096, 4096) < 0 {
+        return 1;
+    }
     println!("V12_CANDIDATE_MODELS_LAZY_OK bytes={len}");
     println!("V12_CANDIDATE_MODELS_IO_OK");
     0
