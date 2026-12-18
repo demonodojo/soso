@@ -828,6 +828,33 @@ la aceptación SMP del nuevo ciclo de vida, la salida por fallo del
 WM y el escritorio permanente. No cambia la configuración de CI,
 el formato de raíz predeterminado ni la política de migración.
 
+### Avance #246 — aceptación SSH y segundo arranque instalado
+
+El arnés de test-install-v12 verifica un canal SSH sin PTY con 96 KiB
+más 17 bytes de datos binarios y EOF, exigiendo igualdad byte a byte
+y código de salida cero. Cada prueba de aplicaciones nativas, TLS,
+modelos nativos/Linux y variantes experimentales de reclaim/stream
+tiene ahora su propia sesión acotada y exige tanto el estado de salida
+como todas sus marcas completas. No se reintentan pruebas fallidas
+sobre el guest persistente. Se conserva una sesión interactiva PTY
+para credenciales y escritura del marcador persistente.
+
+Después del primer montaje offline íntegro, se arranca de nuevo
+la misma copia instalada en un guest nuevo. Se exige raíz GPT v12,
+shell, lectura exacta del marcador mediante cat por SSH y credenciales
+sin capacidades globales. En las variantes de escritorio también se
+espera la salida y liberación del framebuffer, y en la de aplicaciones
+la limpieza de recursos. Se vuelve a verificar la integridad offline,
+los bloques sin referencia y todos los bytes ajenos a la raíz antes
+de alterar los fixtures negativos de DSO/ELF y resize.
+
+Pruebas añadidas, sin compilación ni ejecución todavía. Un reinicio
+QEMU no equivale a certificar durabilidad eléctrica ni la instalación
+en hardware real. Pendientes aceptación SMP, salida por fallo del
+WM, OTA/rescate y la instalación directa. Sin cambios en la fase B,
+las capacidades de producción, el formato por defecto ni la
+configuración global de CI.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
