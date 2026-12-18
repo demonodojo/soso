@@ -57,7 +57,9 @@ const HUGE_ALIGN: u64 = 2 * 1024 * 1024;
 /// al final de la región que colisiona (no de 4 KiB en 4 KiB: la ventana es
 /// de cientos de GiB).
 pub fn next_addr(regions: &[MmapRegion], hint: u64, len: u64) -> Option<u64> {
-    if len == 0 { return None; }
+    if len == 0 {
+        return None;
+    }
     let len = len.checked_add(4095)? & !4095;
     let align = if len >= HUGE_ALIGN { HUGE_ALIGN } else { 4096 };
     let start = hint.max(MMAP_BASE);
@@ -106,6 +108,9 @@ pub fn split_prot(
     exec: bool,
     sin_acceso: bool,
 ) -> bool {
+    if len == 0 {
+        return false;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
@@ -172,6 +177,9 @@ pub fn split_prot(
 /// desmapeando los extremos y se queda con el medio, y borrar la región entera
 /// dejaba ese medio sin registro («sin región mmap» en la primera escritura).
 pub fn remove_region(regions: &mut Vec<MmapRegion>, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
@@ -198,4 +206,63 @@ pub fn remove_region(regions: &mut Vec<MmapRegion>, addr: u64, len: u64) -> bool
     }
     *regions = out;
     hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_region() -> MmapRegion {
+        MmapRegion {
+            virt_start: MMAP_BASE,
+            len: 3 * 4096,
+            inode: 42,
+            file_offset: 8192,
+            file_len: 5 * 4096,
+            writable: false,
+            exec: false,
+            sin_acceso: false,
+            shm_id: 0,
+            v12_snapshot: true,
+        }
+    }
+
+    #[test]
+    fn address_allocation_rejects_invalid_ranges() {
+        assert_eq!(next_addr(&[], 0, 0), None);
+        assert_eq!(next_addr(&[], 0, u64::MAX), None);
+        assert_eq!(next_addr(&[], u64::MAX, 4096), None);
+        assert_eq!(next_addr(&[], MMAP_LIMIT, 4096), None);
+        assert_eq!(next_addr(&[], 1, 1), next_addr(&[], 0, 1));
+    }
+
+    #[test]
+    fn allocation_skips_existing_model_region() {
+        let r = model_region();
+        assert_eq!(next_addr(&[r], MMAP_BASE, 4096), Some(MMAP_BASE + 3 * 4096));
+    }
+
+    #[test]
+    fn partial_unmap_preserves_model_identity_and_offset() {
+        let mut regions = Vec::new();
+        regions.push(model_region());
+        assert!(remove_region(&mut regions, MMAP_BASE + 4096, 4096));
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].len, 4096);
+        assert_eq!(regions[1].virt_start, MMAP_BASE + 8192);
+        assert_eq!(regions[1].file_offset, 16384);
+        assert!(regions.iter().all(|r| r.v12_snapshot && r.inode == 42 && !r.writable && !r.exec));
+        assert!(find_region(&regions, MMAP_BASE + 4096).is_none());
+    }
+
+    #[test]
+    fn empty_ranges_leave_model_book_unchanged() {
+        let mut regions = Vec::new();
+        regions.push(model_region());
+        assert!(!remove_region(&mut regions, MMAP_BASE + 4096, 0));
+        assert!(!split_prot(&mut regions, MMAP_BASE + 4096, 0, true, true, false));
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].len, 3 * 4096);
+        assert!(!regions[0].writable);
+    }
 }
