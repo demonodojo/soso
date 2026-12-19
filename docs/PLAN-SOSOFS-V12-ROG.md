@@ -1240,6 +1240,53 @@ diarios retenidos, publicación EFI nativa y durabilidad 4Kn.
 No se habilita el escritor OTA y no se cambia el formato
 predeterminado. Sin compilación ni ejecución de pruebas.
 
+### Avance #246 — inventario de historial OTA nativo
+
+El selector nativo de diarios verifica identidad entre copias,
+rutas sin alias ni destinos reservados, secuencia no agotada
+y progreso compatible con el estado. Un diario confirmado no
+puede declarar entradas pendientes o sólo respaldadas. Las
+reglas legacy de parseo permanecen disponibles.
+
+history::inspect recorre todos los directorios OTA y exige
+estados terminales, IDs canónicos, reconciliación normal
+para el diario activo y existencia del punto referenciado.
+Un registro vacío no autoriza un historial no vacío. Los
+puntos se comprueban contra el GUID de la ESP, versión anterior,
+kernel declarado e inventario del diario correspondiente;
+se releen y hashean los respaldos de raíz completos. No se
+autoriza un rescate por conservar un punto. No se acredita
+la existencia o hash real del kernel respaldado en EFI:
+ese contenido sigue siendo un requisito independiente.
+
+Los lectores nativos de sosofs exigen propietario root, sin
+escritura de grupo/otros, directorios reales y ficheros
+regulares sin alias de enlaces duros ni symlinks intermedios.
+La lectura comprueba tamaño antes de reservar memoria.
+Presupuestos: 64 directorios, 16.384 entradas, 2 MiB por
+registro, 64 MiB por respaldo y 256 MiB de respaldos totales.
+Superar el presupuesto, un punto sin diario legible o un
+kernel anterior no identificado impide admitir ese historial.
+
+El kernel aplica la inspección bajo un único préstamo de
+la raíz nativa, antes de init (V12_OTA_HISTORY_CERTIFIED).
+La migración offline y ota-check-boot-pins comparten esta
+misma comprobación: ya no requieren siempre un directorio
+OTA vacío; admiten el subconjunto de historial terminal
+acreditado, sin modificarlo. No se han migrado instalaciones
+reales ni comprobado la memoria disponible en hardware.
+Las pruebas host cubren corrupción de respaldos, puntos
+ausentes, GUID ajeno, diarios pendientes y operaciones
+pendientes distintas de la referenciada. El arnés QEMU
+exige el marcador de certificación en el arranque positivo.
+Sin compilación ni ejecución de pruebas todavía.
+
+Pendiente: fixture de disco con historial retenido completo,
+pruebas de enlaces y límites reales, kernel respaldado y
+escritor EFI nativo, además de certificación 4Kn y cortes.
+No se habilita el rescate activo ni se cambia el formato
+predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
