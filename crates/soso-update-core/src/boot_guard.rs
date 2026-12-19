@@ -33,6 +33,37 @@ pub fn idle_kernel_pair(mailbox: &[u8], metadata: &[u8]) -> Result<(), GuardErro
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupError { Size, Digest, Read, Mismatch }
+
+/// Read the exact retained kernel prefix from the fixed-size EFI slot.
+/// Legacy confirmation clears metadata, so the trusted expectation must
+/// instead come from the point bound to the current decision and journal.
+/// Read whole logical sectors but hash only the declared payload, not pad.
+/// No write or recovery authority is granted by a matching digest.
+pub fn verify_retained_kernel(
+    expected: &crate::txn::journal::Contenido,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), ()>,
+) -> Result<(), BackupError> {
+    let size = expected.size;
+    if size == 0 || size > crate::UPD_KERNEL_SLOT_SIZE as u64 {
+        return Err(BackupError::Size);
+    }
+    let digest = crate::hash::decode_hex_sha256(&expected.hash).ok_or(BackupError::Digest)?;
+    let mut hasher = crate::Hasher::new();
+    let mut buf = [0u8; 4096];
+    let mut off = 0u64;
+    while off < size {
+        let n = (size-off).min(buf.len() as u64) as usize;
+        let rounded = n.div_ceil(512) * 512;
+        read(off/512, &mut buf[..rounded]).map_err(|_| BackupError::Read)?;
+        hasher.update(&buf[..n]);
+        off += n as u64;
+    }
+    if hasher.finish() != digest { return Err(BackupError::Mismatch); }
+    Ok(())
+}
+
 /// A native root must match the effective release even before a floor has
 /// been raised. This deliberately does not change legacy boot semantics.
 pub fn native_root_release(record: Option<&BootRecord>, bytes: &[u8]) -> Result<(), GuardError> {
@@ -70,6 +101,32 @@ pub fn native_readonly(record: &[u8], mailbox: &[u8], metadata: &[u8]) -> Result
 mod tests {
     use super::*;
     use crate::txn::TxnId;
+    #[test]
+    fn retained_kernel_hashes_exact_payload_and_bounds_reads() {
+        use crate::txn::journal::Contenido;
+        let mut bytes = alloc::vec![0x42; 8192];
+        let size = 4097;
+        let expected = Contenido { size: size as u64, hash: crate::hex_sha256(&bytes[..size]) };
+        let check = |bytes: &[u8]| verify_retained_kernel(&expected, |lba, out| {
+            assert_eq!(out.len() % 512, 0);
+            let start = lba as usize * 512;
+            out.copy_from_slice(bytes.get(start..start+out.len()).ok_or(())?);
+            Ok(())
+        });
+        assert_eq!(check(&bytes), Ok(()));
+        bytes[size] ^= 1; // padding is not part of the backup
+        assert_eq!(check(&bytes), Ok(()));
+        bytes[size-1] ^= 1;
+        assert_eq!(check(&bytes), Err(BackupError::Mismatch));
+        assert_eq!(verify_retained_kernel(&expected, |_,_| Err(())), Err(BackupError::Read));
+        let mut bad = expected.clone();
+        bad.size = crate::UPD_KERNEL_SLOT_SIZE as u64 + 1;
+        assert_eq!(verify_retained_kernel(&bad, |_,_| panic!("no read")), Err(BackupError::Size));
+        bad.size = 1;
+        bad.hash.clear();
+        assert_eq!(verify_retained_kernel(&bad, |_,_| panic!("no read")), Err(BackupError::Digest));
+    }
+
     #[test]
     fn native_release_is_checked_even_without_floor() {
         let r = BootRecord::nuevo(Decision::Confirmado, TxnId::from_manifest(b"release"), "1.1.0", "1.0.0", 1);
