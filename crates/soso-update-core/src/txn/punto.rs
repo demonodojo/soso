@@ -270,6 +270,9 @@ impl Punto {
             // Lo que la versión nueva añadió no tiene copia: volver atrás es
             // quitarlo, y para eso no hace falta leer nada.
             let Some(resp) = e.respaldo.as_ref() else {
+                if e.accion.exige_respaldo() {
+                    return Err(Fallo::FaltaRespaldo(e.path.clone()));
+                }
                 continue;
             };
             let datos = s
@@ -289,8 +292,7 @@ impl Punto {
         self.entradas
             .iter()
             .filter_map(|e| e.respaldo.as_ref().map(|c| c.size))
-            .sum::<u64>()
-            + self.kernel.size
+            .fold(self.kernel.size, u64::saturating_add)
     }
 }
 
@@ -579,6 +581,15 @@ mod native_rescue_tests {
         let mut wrong = p.clone();
         wrong.version = "0.8.0".into();
         assert!(wrong.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+    }
+
+    #[test]
+    fn retained_reservation_saturates_instead_of_wrapping() {
+        let (mut p,_,_)=fixture();
+        p.kernel.size=u64::MAX-1;
+        p.entradas[0].respaldo.as_mut().unwrap().size=8;
+        assert_eq!(p.bytes_a_restaurar(),u64::MAX);
+        assert_eq!(reserva_efectiva(&p),u64::MAX);
     }
 
     #[test]
