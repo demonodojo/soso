@@ -166,7 +166,7 @@ fn recuperar_v12_readonly() -> bool {
                     }
                     if slot.layout() == soso_update_core::txn::bootrec::BootLayout::Native {
                         let record = BootRecord::pick_layout(slot.layout(), &bytes).ok();
-                        let release = match boot_read("/etc/soso-release") {
+                        let release = match crate::task::v12_io::boot_native_release() {
                             Ok(Some(bytes)) => bytes,
                             _ => {
                                 crate::println!("V12_OTA_BOOT_REJECTED: native root release unreadable");
