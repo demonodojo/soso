@@ -52,6 +52,8 @@ pub enum State {
     Running,
     /// Hasta uptime_ms >= t.
     Sleeping(u64),
+    /// Linux nanosleep: monotonic absolute deadline and optional relative remainder.
+    LinuxSleeping { deadline_ns: u64, remaining: u64 },
     /// `wait`/`waitpid`. `filtro`: pid (>0), -1 = cualquiera, -pgid (< -1).
     /// `nuevo` = contestar con `waitpid_pack` (si no, el `wait_pack` viejo).
     WaitingChild { filtro: i64, flags: u64, nuevo: bool, linux_status: Option<u64> },
@@ -243,7 +245,8 @@ pub enum Fd {
         inode: u64,
         dir: u64,
         name: String,
-        pos: usize,
+        // All dup/fork references to this open description share its cursor.
+        pos: alloc::sync::Arc<spin::Mutex<usize>>,
         /// La ruta la administra una release (ver `txnlock`). Se decide al
         /// abrir, cuando todavía se tiene la ruta entera, y se comprueba otra
         /// vez al publicar: un fichero abierto **antes** de que empezara la
@@ -687,6 +690,7 @@ fn signal_one(procs: &mut Vec<Process>, pid: u64, sig: u8) -> bool {
                         | State::WaitingUdp { .. }
                         | State::WaitingPipe { .. }
                         | State::Sleeping(_)
+                        | State::LinuxSleeping { .. }
                 );
                 if bloqueado {
                     procs[idx].sigint_pendiente = false;
@@ -838,15 +842,55 @@ static V12_WM_PID: AtomicU64 = AtomicU64::new(0);
 static V12_WM_EXIT: AtomicU64 = AtomicU64::new(0);
 static V12_WM_PTY_CHILDREN: AtomicU64 = AtomicU64::new(0);
 static V12_WM_CLIENT_CHILDREN: AtomicU64 = AtomicU64::new(0);
+// Disposable acceptance probe: retain kernel identities, never PID names
+// or a userspace assertion that resources have been released.
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_CLEANUP_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_AS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_CHILD_PIDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(feature="v12-test-desktop-apps")]
+static V12_WM_CHILD_SPACES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(feature="v12-test-desktop-apps")]
+fn v12_desktop_resources_released(procs: &[Process]) -> bool {
+    let wm = V12_WM_PID.load(Ordering::Acquire);
+    let wm_as = V12_WM_AS.load(Ordering::Acquire);
+    let pids = V12_WM_CHILD_PIDS.each_ref().map(|p| p.load(Ordering::Acquire));
+    let spaces = V12_WM_CHILD_SPACES.each_ref().map(|p| p.load(Ordering::Acquire));
+    if wm == 0 || wm_as == 0 || pids.contains(&0) || spaces.contains(&0) {
+        return false;
+    }
+    // Require reaping, not just kill_pending or Zombie. Session IDs
+    // catch children of the two PTY shells, including orphaned tasks.
+    if procs.iter().any(|p| p.pid == wm || p.sid == wm
+        || pids.contains(&p.pid) || pids.contains(&p.sid)
+        || matches!(p.console, Console::Pty(_))) {
+        return false;
+    }
+    if crate::arch::percpu::pid_en_ejecucion(wm)
+        || pids.iter().any(|&pid| crate::arch::percpu::pid_en_ejecucion(pid)) {
+        return false;
+    }
+    pty::probe_all_masters_released()
+        && !shm::probe_has_creator(wm_as)
+        && !spaces.iter().any(|&id| shm::probe_has_creator(id))
+        && crate::drivers::fb::framebuffer_owner() == 0
+        && !crate::drivers::fb::graphics_mode()
+}
 static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 // Called only after a successful framebuffer presentation syscall.
 pub(super) fn note_v12_desktop_present() {
-    if cfg!(feature="v12-test-desktop") && current_pid() != 0
+    if (cfg!(feature="v12-test-desktop") || cfg!(feature="v12-a1-desktop")) && current_pid() != 0
         && current_pid() == V12_WM_PID.load(Ordering::Acquire)
         && crate::drivers::fb::framebuffer_owner() == current_pid() {
-        V12_WM_PRESENTED.store(true,Ordering::Release);
+        if !V12_WM_PRESENTED.swap(true,Ordering::AcqRel) && cfg!(feature="v12-a1-desktop") {
+            crate::println!("V12_A1_DESKTOP_FRAME_PRESENTED");
+        }
     }
 }
 
@@ -855,6 +899,10 @@ fn despertar_padre(procs: &mut [Process], idx: usize, tipo: u8, code: u8) -> boo
     if cfg!(feature="v12-test-desktop") && tipo == soso_abi::WAIT_EXIT
         && hpid == V12_WM_PID.load(Ordering::Acquire) {
         V12_WM_EXIT.store(u64::from(code)+1,Ordering::Release);
+        #[cfg(feature="v12-test-desktop-apps")]
+        if code == 0 {
+            V12_WM_CLEANUP_PENDING.store(true, Ordering::Release);
+        }
     }
     if tipo == soso_abi::WAIT_EXIT
         && let Some(v) = SALIDAS_VIGILADAS.lock().get_mut(&hpid)
@@ -2158,6 +2206,20 @@ pub fn spawn_console_io_cwd(
     // C17: el llamante conserva la paternidad (waitpid y descriptores).
     // Sólo la identidad y los recursos proceden de la semilla viva.
     let contexto = entrar.map_or(parent, |(semilla, _)| semilla);
+    // A real master descriptor is required when entering a different PTY.
+    // Pin it over the potentially lengthy executable load: otherwise a
+    // sibling thread could close and reopen the same numbered slot.
+    let _pty_admission = if let Console::Pty(slot) = console {
+        let procs = PROCS.lock();
+        let caller = procs.iter().find(|p| p.pid == parent).ok_or(-abi::EACCES)?;
+        if caller.console == console {
+            None
+        } else if caller.fds.iter().flatten().any(|fd| matches!(fd, Fd::PtyMaster(s) if *s == slot)) {
+            Some(pty::MasterPin::new(slot))
+        } else {
+            return Err(-abi::EACCES);
+        }
+    } else { None };
     // Un solo vistazo al padre: entorno (si hace falta), cwd y raíz. Nada de
     // resolver rutas con PROCS tomado.
     let (inherited, cwd_padre, cwd_v12_padre, scope_padre, raiz_padre, capas_padre, montajes_padre, contenedor_padre, pid_vista_padre, mem_tope_padre, cpu_padre, disco_padre, ip_padre, nombre_padre, red_padre, publicados_padre, publicados_udp_padre, vida_red_padre, credentials_padre) = {
@@ -2217,10 +2279,13 @@ pub fn spawn_console_io_cwd(
         && matches!(console, Console::Ssh(_)) && path == "/bin/sosh";
     // Disposable boot test only. Verify the loaded ELF snapshot against
     // the trusted build digest, before issuing any device capability.
-    let candidate_wm = cfg!(feature="v12-test-desktop") && candidate_kernel_stdio
+    let candidate_wm = candidate_kernel_stdio
         && current_pid() == 0 && console == Console::Serial && path == "/bin/soso-wm"
-        && argv.len() == 2 && argv[0] == path
-        && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" };
+        && argv.first().is_some_and(|arg| arg == path)
+        && ((cfg!(feature="v12-test-desktop") && argv.len() == 2
+            && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" })
+            || (cfg!(feature="v12-a1-desktop") && !cfg!(feature="v12-test-desktop")
+                && argv.len() == 2 && argv[1] == "--sin-comp"));
     let kernel_v12_entry = root_bootstrap || candidate_ssh || candidate_wm;
     let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
         else { parent == current_pid() };
@@ -2685,7 +2750,10 @@ pub fn spawn_console_io_cwd(
     // propio que `socker parar` puede matar entero (C1) sin tocar al grupo
     // de la shell que lo lanzó, y Ctrl-C sobre su consola no le cae a nadie
     // más. Sin raíz nueva se hereda, como hasta ahora.
-    let (pgid, sid) = if let Some((semilla, sonda)) = entrar {
+    let new_pty_session = matches!(console, Console::Pty(_)) && parent_console != Some(console);
+    let (pgid, sid) = if new_pty_session {
+        (pid, pid)
+    } else if let Some((semilla, sonda)) = entrar {
         // Las sondas forman un grupo cancelable al vencer el
         // plazo, incluidos los hijos de CMD-SHELL.
         let grupo = if sonda { pid } else { semilla };
@@ -2698,6 +2766,15 @@ pub fn spawn_console_io_cwd(
     space.fijar_brk(brk);
     let mut fds = TablaFds::nueva(Vec::new());
     let mut procs = PROCS.lock();
+    // Validate the terminal capability again after ELF loading. A
+    // concurrently closed/recycled master cannot admit a late slave.
+    if let Console::Pty(slot) = console {
+        if !pty::accepting_slave(slot) || (new_pty_session
+            && !procs.iter().any(|p| p.pid == parent && p.fds.iter().flatten()
+                .any(|fd| matches!(fd, Fd::PtyMaster(s) if *s == slot)))) {
+            return Err(-abi::EACCES);
+        }
+    }
     if entrar.is_some() && !procs.iter().any(|p| p.pid == contexto
         && !p.kill_pending && !matches!(p.state, State::Zombie(_))) {
         return Err(-abi::ESRCH);
@@ -2761,6 +2838,30 @@ pub fn spawn_console_io_cwd(
     if candidate_wm {
         // PROCS serializes publication, so this cannot race another grant.
         V12_WM_PID.store(pid,Ordering::Release);
+        #[cfg(feature="v12-test-desktop-apps")]
+        V12_WM_AS.store(space.id(), Ordering::Release);
+    }
+    // Record the child before publication under PROCS. Never inspect a
+    // mutable window slot to identify a previously launched process.
+    if desktop_child {
+        if path == "/bin/sosh" && matches!(console, Console::Pty(_)) {
+            let index = V12_WM_PTY_CHILDREN.fetch_add(1,Ordering::Release);
+            #[cfg(feature="v12-test-desktop-apps")]
+            if index < 2 {
+                V12_WM_CHILD_PIDS[index as usize].store(pid, Ordering::Release);
+                V12_WM_CHILD_SPACES[index as usize].store(space.id(), Ordering::Release);
+            }
+            let _ = index;
+        }
+        if path == "/bin/demo-cliente" {
+            let index = V12_WM_CLIENT_CHILDREN.fetch_add(1,Ordering::Release);
+            #[cfg(feature="v12-test-desktop-apps")]
+            if index == 0 {
+                V12_WM_CHILD_PIDS[2].store(pid, Ordering::Release);
+                V12_WM_CHILD_SPACES[2].store(space.id(), Ordering::Release);
+            }
+            let _ = index;
+        }
     }
     procs.push(Process {
         credentials: child_credentials,
@@ -2804,23 +2905,12 @@ pub fn spawn_console_io_cwd(
         join_uaddr: 0,
         espera: Vec::new(),
     });
+    // Set foreground ownership before releasing PROCS. The child cannot
+    // run or the master be killed/reused between publication and setup.
+    if new_pty_session {
+        console.set_fg_pgid(pid);
+    }
     drop(procs);
-    if desktop_child {
-        if path == "/bin/sosh" && matches!(console, Console::Pty(_)) {
-            V12_WM_PTY_CHILDREN.fetch_add(1,Ordering::Release);
-        }
-        if path == "/bin/demo-cliente" {
-            V12_WM_CLIENT_CHILDREN.fetch_add(1,Ordering::Release);
-        }
-    }
-    // Sesión nueva sólo al **entrar** en el PTY (el WM lanza la shell de una
-    // terminal). Lo que esa shell lanza dentro del mismo PTY sigue en su
-    // sesión: si no, cada programa era líder de sesión y se le aplicaba la
-    // protección de «shell en primer plano» —Ctrl-Z no lo paraba y Ctrl-C le
-    // daba `EINTR` en vez de terminarlo— y además se ponía solo en primer plano.
-    if matches!(console, Console::Pty(_)) && parent_console != Some(console) {
-        session_leader(pid, console);
-    }
     crate::arch::apic::kick_idle_cpus();
     Ok(pid)
 }
@@ -3218,6 +3308,11 @@ pub fn block_current(ctx: Context, state: State) -> ! {
     with_current(|p| {
         p.ctx = ctx;
         p.state = state;
+        // A caught signal may have arrived after syscall entry but before
+        // publication of the sleep. Resolve that race under PROCS.
+        if matches!(state, State::LinuxSleeping { .. }) && p.senales.entregables() != 0 {
+            senal::interrumpir_bloqueo(p);
+        }
     });
     crate::arch::percpu::set_current_pid(0);
     schedule();
@@ -3385,6 +3480,7 @@ extern "C" fn schedule_inner() -> ! {
             crate::drivers::diag_entrada::quizas_volcar();
         }
         syscall::drenar_fds_aplazados();
+        pty::drenar_cierres();
         crate::mm::reclaim::drain_retired();
         x86_64::instructions::interrupts::disable();
         let now = crate::arch::pit::uptime_ms();
@@ -3422,6 +3518,17 @@ extern "C" fn schedule_inner() -> ! {
             }
         }
 
+        #[cfg(feature="v12-test-desktop-apps")]
+        if es_bsp && V12_WM_CLEANUP_PENDING.load(Ordering::Acquire)
+            && v12_desktop_resources_released(&procs) {
+            V12_WM_CLEANUP_PENDING.store(false, Ordering::Release);
+            // Print outside PROCS: serial diagnostics must not acquire
+            // another device lock while holding the process table.
+            drop(procs);
+            crate::println!("V12_DESKTOP_TEST_CLEANUP_OK");
+            continue;
+        }
+
         if procs.is_empty() {
             drop(procs);
             crate::arch::percpu::set_current_pid(0);
@@ -3438,9 +3545,13 @@ extern "C" fn schedule_inner() -> ! {
 
         // Despertares: temporizadores vencidos y lectores de tty con datos.
         for p in procs.iter_mut() {
-            if let State::Sleeping(t) = p.state
-                && now >= t
-            {
+            let due = match p.state {
+                State::Sleeping(t) => now >= t,
+                State::LinuxSleeping { deadline_ns, .. } =>
+                    now.saturating_mul(1_000_000) >= deadline_ns,
+                _ => false,
+            };
+            if due {
                 p.state = State::Runnable;
                 p.ctx.rax = 0;
             }
@@ -3813,7 +3924,12 @@ fn entregar_pendientes(procs: &mut Vec<Process>) {
         }
     }
     let quiza = procs.iter().any(|p| {
-        p.state == State::Running && (p.senales.detenido || p.senales.entregables() != 0)
+        // A fatal default action on a running task is represented by
+        // kill_pending, not by a bit in senales.pendientes. Another CPU
+        // must not clear QUIZA before the target's syscall epilogue sees it
+        // (e.g. write on a broken pipe must not return to user before death).
+        p.state == State::Running
+            && (p.kill_pending || p.senales.detenido || p.senales.entregables() != 0)
     });
     senal::QUIZA.store(quiza, Ordering::Relaxed);
 }
@@ -4269,6 +4385,8 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             && match p.state {
                 State::Runnable => true,
                 State::Sleeping(t) => ahora >= t,
+                State::LinuxSleeping { deadline_ns, .. } =>
+                    ahora.saturating_mul(1_000_000) >= deadline_ns,
                 State::WaitingFutex { deadline_ms, .. } => deadline_ms != 0 && ahora >= deadline_ms,
                 _ => false,
             }

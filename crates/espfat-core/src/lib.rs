@@ -229,6 +229,197 @@ impl<S: Sectores> Volumen<S> {
         })
     }
 
+    /// Read-only certificate for a preallocated root file before granting a
+    /// restricted data writer. Unlike localizar, check FAT geometry, every
+    /// mirrored FAT, incoming cluster links and directory aliases throughout
+    /// the reachable tree. Bounded work/memory: unsupported or suspicious
+    /// layouts fail closed rather than granting an approximate certificate.
+    pub fn certificar_exclusivo(
+        &mut self, nombre: &[u8; 8], ext: &[u8; 3], tam: usize, partition_sectors: u64,
+    ) -> Result<Slot, FatError> {
+        let p = self.p;
+        let last = p.ultimo_cluster();
+        let width = if p.is_fat32 { 4u64 } else { 2 };
+        if !p.sectors_per_cluster.is_power_of_two()
+            || p.sectors_per_cluster > 128 || p.num_fats > 2
+            || p.total_sectors as u64 > partition_sectors
+            || p.data_start() >= p.total_sectors as u64
+            || last < 2 || last > 4_194_304
+            || (!p.is_fat32 && last >= 0xfff0)
+            || (last as u64 + 1) * width > p.sectors_per_fat as u64 * SECTOR as u64
+            || (p.is_fat32 && !(2..=last).contains(&p.root_cluster))
+            || tam == 0 || tam > u32::MAX as usize
+        {
+            return Err(FatError::NoSoportado);
+        }
+        let entry = self.buscar(nombre, ext)?;
+        if entry.size as usize != tam {
+            return Err(FatError::TamanoDistinto { esperado: tam as u64, real: entry.size as u64 });
+        }
+        let count = p.clusters_para(entry.size);
+        let end = entry.cluster.checked_add(count).ok_or(FatError::CadenaRota)?;
+        if entry.cluster < 2 || end <= entry.cluster || end - 1 > last {
+            return Err(FatError::CadenaRota);
+        }
+        let owns = |cluster| (entry.cluster..end).contains(&cluster);
+        // Sequential FAT scan with one cached sector per mirror. Checking
+        // incoming references also catches chains beginning outside the slot.
+        let mut caches = [FatCache::vacia(), FatCache::vacia()];
+        for cluster in 2..=last {
+            let value = self.leer_fat_copia_cache(0, &mut caches[0], cluster)?;
+            for copy in 1..p.num_fats {
+                if self.leer_fat_copia_cache(copy, &mut caches[copy as usize], cluster)? != value {
+                    return Err(FatError::CadenaRota);
+                }
+            }
+            if owns(cluster) {
+                if cluster + 1 < end {
+                    if value != cluster + 1 { return Err(FatError::Fragmentado); }
+                } else if !p.fin_de_cadena(value) {
+                    return Err(FatError::CadenaRota);
+                }
+            } else if owns(value) {
+                return Err(FatError::CadenaRota);
+            }
+        }
+        // FAT chains do not record directory-entry ownership. Walk every
+        // reachable directory, including nested ones, checking start-cluster
+        // aliases and duplicate target names. Limit directories and sectors
+        // explicitly; the certificate is never issued on a partial scan.
+        let mut dirs = [0u32; 128];
+        dirs[0] = if p.is_fat32 { p.root_cluster } else { 0 };
+        let mut queued = 1usize;
+        let mut index = 0usize;
+        let mut visited_sectors = 0u32;
+        let mut target_seen = false;
+        while index < queued {
+            let mut cluster = dirs[index];
+            let mut remaining = last;
+            let mut logical_end = false;
+            loop {
+                let (lba, sectors) = if cluster == 0 && index == 0 && !p.is_fat32 {
+                    (p.reserved_sectors as u64 + p.num_fats as u64 * p.sectors_per_fat as u64,
+                     (p.root_entry_count as u64 * ENTRADA as u64).div_ceil(SECTOR as u64))
+                } else {
+                    if !(2..=last).contains(&cluster) || owns(cluster) || remaining == 0 {
+                        return Err(FatError::CadenaRota);
+                    }
+                    remaining -= 1;
+                    (p.cluster_to_lba(cluster)?, p.sectors_per_cluster as u64)
+                };
+                for sector in lba..lba + sectors {
+                    visited_sectors = visited_sectors.checked_add(1).ok_or(FatError::NoSoportado)?;
+                    if visited_sectors > 65_536 { return Err(FatError::NoSoportado); }
+                    if logical_end { continue; }
+                    let mut raw = [0u8; SECTOR];
+                    self.s.leer(sector, &mut raw)?;
+                    for (i, ent) in raw.chunks_exact(ENTRADA).enumerate() {
+                        if ent[0] == 0 { logical_end = true; break; }
+                        if ent[0] == BORRADA || ent[11] & 0x0f == 0x0f || ent[11] & 8 != 0 { continue; }
+                        let lo = u16::from_le_bytes([ent[26], ent[27]]) as u32;
+                        let hi = u16::from_le_bytes([ent[20], ent[21]]) as u32;
+                        let first = (hi << 16) | lo;
+                        let exact = index == 0 && sector == entry.lba && i * ENTRADA == entry.off;
+                        if exact {
+                            if target_seen || ent[11] & 0x10 != 0 || first != entry.cluster {
+                                return Err(FatError::CadenaRota);
+                            }
+                            target_seen = true;
+                        } else if owns(first) || (index == 0 && &ent[..8] == nombre && &ent[8..11] == ext) {
+                            return Err(FatError::CadenaRota);
+                        }
+                        if ent[11] & 0x10 != 0 {
+                            if &ent[..11] == b".          " || &ent[..11] == b"..         " { continue; }
+                            if !(2..=last).contains(&first) || dirs[..queued].contains(&first) {
+                                return Err(FatError::CadenaRota);
+                            }
+                            if queued == dirs.len() { return Err(FatError::NoSoportado); }
+                            dirs[queued] = first;
+                            queued += 1;
+                        } else if first != 0 && !(2..=last).contains(&first) {
+                            return Err(FatError::CadenaRota);
+                        }
+                    }
+                }
+                if cluster == 0 { break; }
+                let next = self.leer_fat_copia_cache(0, &mut caches[0], cluster)?;
+                if p.fin_de_cadena(next) { break; }
+                cluster = next;
+            }
+            index += 1;
+        }
+        if !target_seen { return Err(FatError::CadenaRota); }
+        Ok(Slot { data_lba: p.cluster_to_lba(entry.cluster)?, size: entry.size, cluster: entry.cluster })
+    }
+
+    /// Replace an existing certified file with an aligned, disjoint
+    /// allocation on a disposable offline image. Host-only: this is NOT
+    /// a crash-atomic FAT operation or an installed-disk write capability.
+    /// On any error the entire output image must be discarded.
+    #[cfg(feature = "std")]
+    pub fn replace_aligned_offline(
+        &mut self, nombre: &[u8; 8], ext: &[u8; 3], old_size: usize,
+        data: &[u8], partition_first: u64, partition_sectors: u64,
+        alignment_sectors: u64,
+    ) -> Result<Slot, FatError> {
+        if alignment_sectors == 0 || !alignment_sectors.is_power_of_two()
+            || data.is_empty() || data.len() > u32::MAX as usize
+            || data.len() % SECTOR != 0
+            || (data.len() / SECTOR) as u64 % alignment_sectors != 0
+            || partition_first.checked_add(partition_sectors).is_none()
+        { return Err(FatError::NoSoportado); }
+        let old = self.certificar_exclusivo(nombre, ext, old_size, partition_sectors)?;
+        let entry = self.buscar(nombre, ext)?;
+        let count = self.p.clusters_para(data.len() as u32);
+        let last = self.p.ultimo_cluster();
+        if count == 0 || count > last - 1 { return Err(FatError::SinEspacio); }
+        let mut cache = FatCache::vacia();
+        let mut run = 0u32;
+        let mut start = 0u32;
+        let mut found = None;
+        for cluster in 2..=last {
+            if self.leer_fat_cache(&mut cache, cluster)? != 0 {
+                run = 0;
+                continue;
+            }
+            if run == 0 {
+                let absolute = partition_first.checked_add(self.p.cluster_to_lba(cluster)?)
+                    .ok_or(FatError::NoSoportado)?;
+                if absolute % alignment_sectors != 0 { continue; }
+                start = cluster;
+            }
+            run += 1;
+            if run == count { found = Some(start); break; }
+        }
+        let start = found.ok_or(FatError::SinEspacio)?;
+        // Keep the old allocation until the new directory reference is
+        // certified. Detect aliases into the new allocation before touching
+        // its data; any intermediate failure invalidates the disposable copy.
+        self.marcar_cadena(start, count)?;
+        self.fijar_entrada(&entry, start, data.len() as u32)?;
+        let slot = self.certificar_exclusivo(nombre, ext, data.len(), partition_sectors)?;
+        if slot.cluster != start || (partition_first + slot.data_lba) % alignment_sectors != 0 {
+            return Err(FatError::CadenaRota);
+        }
+        self.escribir_en_run(start, 0, data)?;
+        let mut sector = [0u8; SECTOR];
+        for (i, expected) in data.chunks_exact(SECTOR).enumerate() {
+            self.s.leer(slot.data_lba + i as u64, &mut sector)?;
+            if sector != expected { return Err(FatError::Io); }
+        }
+        self.liberar_cadena(old.cluster)?;
+        self.certificar_exclusivo(nombre, ext, data.len(), partition_sectors)
+    }
+
+    /// Directory size only, even when the first cluster is invalid.
+    /// A damaged newer allocation must not look absent to a legacy
+    /// provisioning path. This grants no authority to read or write data.
+    pub fn tamano_declarado(&mut self, nombre: &[u8;8], ext: &[u8;3])
+        -> Result<u32, FatError>
+    {
+        self.buscar(nombre, ext).map(|e| e.size)
+    }
+
     /// Igual, pero sin exigir un tamaño concreto.
     pub fn localizar_cualquiera(
         &mut self,
@@ -703,7 +894,11 @@ impl<S: Sectores> Volumen<S> {
     }
 
     fn leer_fat_cache(&mut self, cache: &mut FatCache, cluster: u32) -> Result<u32, FatError> {
-        let (lba, off) = self.p.fat_pos(0, cluster);
+        self.leer_fat_copia_cache(0, cache, cluster)
+    }
+
+    fn leer_fat_copia_cache(&mut self, copy: u8, cache: &mut FatCache, cluster: u32) -> Result<u32, FatError> {
+        let (lba, off) = self.p.fat_pos(copy, cluster);
         if !cache.valida || cache.lba != lba {
             self.s.leer(lba, &mut cache.sec)?;
             cache.lba = lba;
@@ -807,4 +1002,156 @@ enum Escaneo {
     Encontrada(Entrada),
     Sigue,
     Fin,
+}
+
+#[cfg(test)]
+mod exclusive_slot_tests {
+    use super::*;
+
+    struct Image([[u8; SECTOR]; 32]);
+    impl Sectores for Image {
+        fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError> {
+            let sec = self.0.get(lba as usize).ok_or(FatError::Io)?;
+            if buf.len() != SECTOR { return Err(FatError::Io); }
+            buf.copy_from_slice(sec);
+            Ok(())
+        }
+        fn escribir(&mut self, _: u64, _: &[u8]) -> Result<(), FatError> {
+            panic!("exclusive certification must not write")
+        }
+    }
+
+    fn set_fat(img: &mut Image, copy: usize, cluster: usize, next: u16) {
+        img.0[1 + copy][cluster * 2..cluster * 2 + 2].copy_from_slice(&next.to_le_bytes());
+    }
+
+    fn dirent(img: &mut Image, sector: usize, index: usize, name: &[u8; 11],
+              attr: u8, cluster: u16, size: u32) {
+        let e = &mut img.0[sector][index * 32..index * 32 + 32];
+        e[..11].copy_from_slice(name);
+        e[11] = attr;
+        e[26..28].copy_from_slice(&cluster.to_le_bytes());
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn fixture() -> Image {
+        let mut img = Image([[0; SECTOR]; 32]);
+        let b = &mut img.0[0];
+        b[510..512].copy_from_slice(&[0x55, 0xaa]);
+        b[11..13].copy_from_slice(&512u16.to_le_bytes());
+        b[13] = 1;
+        b[14..16].copy_from_slice(&1u16.to_le_bytes());
+        b[16] = 2;
+        b[17..19].copy_from_slice(&16u16.to_le_bytes());
+        b[19..21].copy_from_slice(&32u16.to_le_bytes());
+        b[22..24].copy_from_slice(&1u16.to_le_bytes());
+        for copy in 0..2 {
+            set_fat(&mut img, copy, 2, 3);
+            set_fat(&mut img, copy, 3, 0xffff);
+            set_fat(&mut img, copy, 4, 0xffff);
+        }
+        dirent(&mut img, 3, 0, b"SOSOTXN BIN", 0x20, 2, 1024);
+        dirent(&mut img, 3, 1, b"EFI        ", 0x10, 4, 0);
+        img
+    }
+
+    fn certify(img: Image) -> Result<Slot, FatError> {
+        Volumen::abrir(img)?.certificar_exclusivo(b"SOSOTXN ", b"BIN", 1024, 32)
+    }
+
+    #[test]
+    fn declared_size_survives_invalid_cluster_without_granting_location() {
+        let mut img=fixture();
+        dirent(&mut img,3,0,b"SOSOTXN BIN",0x20,0,16384);
+        let mut vol=Volumen::abrir(img).unwrap();
+        assert_eq!(vol.tamano_declarado(b"SOSOTXN ",b"BIN"),Ok(16384));
+        assert!(vol.localizar_cualquiera(b"SOSOTXN ",b"BIN").is_err());
+    }
+
+    #[test]
+    fn exclusive_slot_checks_mirrors_and_incoming_links() {
+        assert_eq!(certify(fixture()).unwrap(), Slot { data_lba: 4, size: 1024, cluster: 2 });
+        let mut img = fixture();
+        set_fat(&mut img, 1, 2, 0xffff);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        for copy in 0..2 { set_fat(&mut img, copy, 5, 3); }
+        assert!(certify(img).is_err());
+    }
+
+    #[test]
+    fn exclusive_slot_rejects_root_and_nested_aliases() {
+        let mut img = fixture();
+        dirent(&mut img, 3, 2, b"OTHER   BIN", 0x20, 3, 512);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        dirent(&mut img, 6, 0, b"OTHER   BIN", 0x20, 2, 1024);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        dirent(&mut img, 3, 2, b"SOSOTXN BIN", 0x20, 4, 512);
+        assert!(certify(img).is_err());
+        let mut img = fixture();
+        dirent(&mut img, 6, 0, b"LOOP       ", 0x10, 4, 0);
+        assert!(certify(img).is_err());
+    }
+
+    #[cfg(feature = "std")]
+    struct WritableImage(Image);
+    #[cfg(feature = "std")]
+    impl Sectores for WritableImage {
+        fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError> {
+            self.0.leer(lba, buf)
+        }
+        fn escribir(&mut self, lba: u64, buf: &[u8]) -> Result<(), FatError> {
+            let sec = self.0.0.get_mut(lba as usize).ok_or(FatError::Io)?;
+            if buf.len() != SECTOR { return Err(FatError::Io); }
+            sec.copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn offline_replacement_is_aligned_disjoint_and_releases_old_chain() {
+        let mut vol = Volumen::abrir(WritableImage(fixture())).unwrap();
+        let data = [0x42; 4096];
+        let slot = vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", 1024, &data, 0, 32, 8).unwrap();
+        assert_eq!(slot.data_lba, 8);
+        assert_eq!(slot.size, 4096);
+        assert_eq!(vol.leer_fat(2).unwrap(), 0);
+        assert_eq!(vol.leer_fat(3).unwrap(), 0);
+        for i in 0..8 {
+            assert_eq!(vol.dispositivo().0.0[8+i], [0x42; SECTOR]);
+        }
+        assert_eq!(vol.certificar_exclusivo(b"SOSOTXN ", b"BIN", 4096, 32).unwrap(), slot);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn offline_replacement_refuses_no_aligned_space_and_aliases() {
+        let mut img = fixture();
+        for copy in 0..2 {
+            for cluster in [6, 14, 22] { set_fat(&mut img, copy, cluster, 0xffff); }
+        }
+        let mut vol = Volumen::abrir(WritableImage(img)).unwrap();
+        assert_eq!(vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", 1024,
+            &[0; 4096], 0, 32, 8), Err(FatError::SinEspacio));
+        assert_eq!(vol.localizar(b"SOSOTXN ", b"BIN", 1024).unwrap().cluster, 2);
+        let mut img = fixture();
+        // Corrupt directory entry refers to an apparently free cluster.
+        dirent(&mut img, 6, 0, b"OTHER   BIN", 0x20, 6, 512);
+        let mut vol = Volumen::abrir(WritableImage(img)).unwrap();
+        assert!(vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", 1024,
+            &[0; 4096], 0, 32, 8).is_err());
+        assert_eq!(vol.dispositivo().0.0[8], [0; SECTOR]);
+    }
+
+    #[test]
+    fn exclusive_slot_rejects_geometry_outside_partition() {
+        let mut vol = Volumen::abrir(fixture()).unwrap();
+        assert!(vol.certificar_exclusivo(b"SOSOTXN ", b"BIN", 1024, 31).is_err());
+        let mut img = fixture();
+        img.0[0][13] = 3;
+        assert!(certify(img).is_err());
+    }
 }

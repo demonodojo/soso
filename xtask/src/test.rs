@@ -349,7 +349,10 @@ impl Report {
         nombre: &str,
         mut f: F,
     ) {
-        let max = if std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") { 1 } else { 3 };
+        // Compose mutates persistent named fixtures. Rebooting the same
+        // image does not reset them; a retry would test contaminated state.
+        let max = if nombre == "socker: compose y volumenes"
+            || std::env::var("SOSO_TEST_STRICT_SMP").as_deref() == Ok("1") { 1 } else { 3 };
         for intento in 1..=max {
             match f() {
                 Ok(()) => {
@@ -1495,12 +1498,27 @@ fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
         let regs = match std::os::unix::net::UnixStream::connect(path) {
             Ok(mut monitor) => {
                 let _ = monitor.set_write_timeout(Some(Duration::from_secs(2)));
-                volcar_cpus(&mut monitor)
+                // Multiple snapshots distinguish a stable spin from a CPU
+                // that is still making progress. Collect before probing SSH.
+                let mut samples = String::new();
+                for i in 0..3 {
+                    if i != 0 { std::thread::sleep(Duration::from_millis(250)); }
+                    samples.push_str(&format!("sample {i}\n{}\n", volcar_cpus(&mut monitor)));
+                }
+                samples
             }
             Err(e) => format!("cpus: monitor {path:?}: {e}"),
         };
         println!("      [{sid}] estado CPU tras fallar «{nombre}»:\n{regs}");
-        let _ = fs::write(slot.serial.with_extension("cpu.log"), &regs);
+        // Keep the first failure snapshot, including its boot's serial
+        // anchor, rather than overwriting it with downstream SSH timeouts.
+        let cpu_log = slot.serial.with_extension("cpu.log");
+        if !cpu_log.exists() {
+            let _ = fs::write(&cpu_log, &regs);
+            if let Ok(serial) = fs::read(&slot.serial) {
+                let _ = fs::write(slot.serial.with_extension("cpu-serial.log"), serial);
+            }
+        }
     }
     let key = crate::project_root().join("target/soso_test_key");
     match ssh_guion_inner(
@@ -2715,12 +2733,25 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
         if !status.success() { return Err("generador PIE falló".into()); }
         let status=Command::new("python3").arg("scripts/make-linux-extra-tests.py").arg(&dir).status().map_err(|e|e.to_string())?;
         if !status.success(){return Err("Linux ABI fixture build failed".into())}
-        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen", "linux-symlink-hardlink", "linux-symlink-oci-hardlink", "linux-mmap", "linux-exec", "linux-exec-target", "linux-signal", "linux-virtual", "linux-fixed", "linux-fork", "linux-handler", "linux-proc-dev", "linux-thread"] {
+        for kind in ["ok", "large", "needed", "textrel", "symbol", "linked", "missing", "versioned", "bad-version", "lifecycle", "bad-lifecycle", "interp", "interp-missing", "interp-linux", "interp-duplicate", "tls", "tls-bad", "dlopen", "aslr", "linux-static", "linux-invalid", "linux-interp", "linux-glibc", "linux-writev", "linux-symlink", "linux-symlink-seed", "linux-symlink-layer", "linux-symlink-sibling", "linux-symlink-volume", "linux-symlink-volume-reopen", "linux-symlink-hardlink", "linux-symlink-oci-hardlink", "linux-mmap", "linux-exec", "linux-exec-target", "linux-signal", "linux-virtual", "linux-fixed", "linux-fork", "linux-handler", "linux-proc-dev", "linux-thread", "linux-sleep"] {
             let name = format!("pie-{kind}");
             let mut c = Command::new("scp");
             c.args(opciones_ssh_host(key, ssh_port)).arg(dir.join(&name))
                 .arg(format!("soso@localhost:/tmp/{name}"));
             cliente_ssh(c, "scp PIE", Duration::from_secs(60))?;
+        }
+        // Exercise real blocking semantics before the much longer OCI
+        // acceptance, both on the host root and in a confined container.
+        let sleep = ssh_guion(key, ssh_port,
+            "socker rm --forzar linux-sleep-test\n/tmp/pie-linux-sleep && echo LINUX_SLEEP_HOST_PASS\nsocker create --name linux-sleep-test scratch /bin/test\nmkdir /var/contenedores/linux-sleep-test/rootfs/bin\ncp /tmp/pie-linux-sleep /var/contenedores/linux-sleep-test/rootfs/bin/test\nsocker start -a linux-sleep-test && echo LINUX_SLEEP_CONTAINER_PASS\nsocker rm --forzar linux-sleep-test\nexit\n",
+            Duration::from_secs(90))?;
+        for marker in ["LINUX_SLEEP_HOST_PASS", "LINUX_SLEEP_CONTAINER_PASS"] {
+            if !sleep.lines().any(|line| line.trim() == marker) {
+                return Err(format!("missing Linux sleep marker {marker}: {sleep}"));
+            }
+        }
+        if sleep.lines().filter(|line| line.trim() == "LINUX_SLEEP_OK").count() != 2 {
+            return Err(format!("Linux sleep ABI regression failed: {sleep}"));
         }
         if std::env::var("SOSO_LINUX_REAL_FIXTURES").as_deref()==Ok("1") {
             let status=Command::new("python3").arg("scripts/prepare-linux-real-fixtures.py").arg(&dir)
@@ -2831,7 +2862,15 @@ exit
                 .any(|l| l.trim() == "ALPINE_COMPOSE_PERSIST");
             let second = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
                 .skip(1).any(|l| l.trim() == "ALPINE_COMPOSE_UPDATED");
-            if !first || !second
+            let first_log: Vec<_> = compose.lines()
+                .skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST").skip(1)
+                .take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+                .map(str::trim).filter(|l| matches!(*l, "ALPINE_STDOUT_BEFORE" | "ALPINE_STDOUT_AFTER")).collect();
+            // The background writer's fd 1 is a buffered log. BusyBox saves
+            // and restores it around the file redirection via F_DUPFD/dup2.
+            // Both lines must survive, in order, at the same shared offset.
+            if first_log != ["ALPINE_STDOUT_BEFORE", "ALPINE_STDOUT_AFTER"]
+                || !first || !second
                 || !compose.lines().any(|l| l.trim() == "ALPINE_COMPOSE_PROFILE") {
                 return Err(format!("Alpine multi-service Compose acceptance: {compose:?}"));
             }
@@ -4939,10 +4978,10 @@ exit
 }
 
 fn ssh_socker_compose(key: &Path, ssh_port: u16) -> Result<(), String> {
-    let texto = ssh_guion(
-        key,
-        ssh_port,
-        r#"socker volumen crear prueba11
+    // Each phase has its own bounded SSH session. Keep all existing
+    // assertions and fixture state, but avoid a single 300-command deadline
+    // on TCG. Later phases explicitly restore the working directory.
+    let script = r#"socker volumen crear prueba11
 socker run --name uno11 --red compartida -v prueba11:/datos soso-minimal sosh -c 'echo persistente11 > /datos/marca'
 socker volumen borrar prueba11
 socker rm uno11
@@ -5245,9 +5284,25 @@ socker compose down
 socker rm demo-servidor
 echo FIN_C12
 exit
-"#,
-        Duration::from_secs(240),
-    )?;
+"#;
+    let (first, rest) = script.split_once("echo 'name: wait12' > ../wait.yml")
+        .ok_or("missing Compose wait phase")?;
+    let (second, third) = rest.split_once("echo 'name: lifecycle12' > ../lifecycle.yml")
+        .ok_or("missing Compose lifecycle phase")?;
+    let phases = [
+        format!("{first}echo COMPOSE_PHASE_1_DONE\nexit\n"),
+        format!("cd /tmp/compose-discovery/child\necho 'name: wait12' > ../wait.yml{second}echo COMPOSE_PHASE_2_DONE\nexit\n"),
+        format!("cd /tmp/compose-discovery/child\necho 'name: lifecycle12' > ../lifecycle.yml{third}"),
+    ];
+    let mut texto = String::new();
+    for (phase, marker) in phases.iter().zip(["COMPOSE_PHASE_1_DONE","COMPOSE_PHASE_2_DONE","FIN_C12"]) {
+        let out = ssh_guion(key, ssh_port, phase, Duration::from_secs(300))?;
+        if !out.lines().any(|l| l.trim() == marker) {
+            return Err(format!("Compose phase did not complete ({marker}): {out:?}"));
+        }
+        texto.push_str(&out);
+        texto.push('\n');
+    }
     for marca in [
         "proyecto fallback",
         "proyecto preferred",
@@ -7514,7 +7569,7 @@ fn volcar_cpus(mon: &mut std::os::unix::net::UnixStream) -> String {
     let texto = String::from_utf8_lossy(&todo);
     let mut out = String::from("cpus:\n");
     for l in texto.lines() {
-        if l.starts_with("CPU#") || l.starts_with("RIP=") || l.starts_with("RSP=") || l.starts_with("CS =") {
+        if l.starts_with("CPU#") || ["RAX=", "RBX=", "RCX=", "RDX=", "RSI=", "RDI=", "RBP=", "RSP=", "R8 =", "R9 =", "R10=", "R11=", "R12=", "R13=", "R14=", "R15=", "RIP=", "CS =", "CR0=", "CR2=", "CR3=", "CR4=", "FS =", "GS ="].iter().any(|prefix| l.starts_with(prefix)) {
             out.push_str("  ");
             out.push_str(l.trim_end());
             out.push('\n');

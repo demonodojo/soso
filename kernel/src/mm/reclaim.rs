@@ -72,14 +72,58 @@ pub(crate) fn take_pressure_return_observation() -> bool {
     PRESSURE_RETURNED.swap(false, core::sync::atomic::Ordering::AcqRel)
 }
 
-pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool){
-    if let Some(ticket)=crate::arch::apic::request_tlb_retirement(){
-        let mut queue=RETIRED.lock();
-        if queue.try_reserve(1).is_ok(){
-            queue.push_back(RetiredFrame{frame,huge,ticket});
+type DetachedFrame = (x86_64::structures::paging::PhysFrame, bool);
+
+fn retire_frames(frames: impl Iterator<Item=DetachedFrame>, count: usize) {
+    if count == 0 { return; }
+    // The ticket follows *all* detachments. A single broadcast covers
+    // the whole batch; every frame still waits for every target's ack.
+    if let Some(ticket) = crate::arch::apic::request_tlb_retirement() {
+        let mut queue = RETIRED.lock();
+        if queue.try_reserve(count).is_ok() {
+            for (frame, huge) in frames {
+                queue.push_back(RetiredFrame { frame, huge, ticket });
+            }
         }
         // On allocation failure intentionally leak rather than recycle.
     }
+}
+
+pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool){
+    retire_frames(core::iter::once((frame, huge)), 1);
+}
+
+/// Bounded, allocation-free staging for contiguous unmaps. Drop publishes
+/// even a partial batch; never send an acknowledgement request before the
+/// last PTE in that batch is detached.
+pub(crate) struct RetirementBatch {
+    entries: [Option<DetachedFrame>; 32],
+    count: usize,
+}
+
+impl RetirementBatch {
+    pub(crate) fn new() -> Self {
+        Self { entries: [None; 32], count: 0 }
+    }
+
+    pub(crate) fn push(&mut self, frame: x86_64::structures::paging::PhysFrame, huge: bool) {
+        self.entries[self.count] = Some((frame, huge));
+        self.count += 1;
+        if self.count == self.entries.len() { self.flush(); }
+    }
+
+    fn flush(&mut self) {
+        let count = self.count;
+        self.count = 0;
+        retire_frames(self.entries[..count].iter_mut().filter_map(Option::take), count);
+        // If ticket/queue allocation failed, these frames remain retired
+        // permanently; clear the staging slots without freeing them.
+        self.entries[..count].fill(None);
+    }
+}
+
+impl Drop for RetirementBatch {
+    fn drop(&mut self) { self.flush(); }
 }
 
 pub(crate) fn drain_retired(){
@@ -90,7 +134,7 @@ pub(crate) fn drain_retired(){
     // Never block on the allocator while holding the retirement queue.
     let Some(mut alloc) = allocator.try_lock() else { return; };
     // Visit each entry at most once per pass, even when every ticket is pending.
-    let budget = queue.len().min(256);
+    let budget = queue.len().min(1024);
     for _ in 0..budget {
         let Some(entry) = queue.pop_front() else { break; };
         if !entry.ticket.complete() {

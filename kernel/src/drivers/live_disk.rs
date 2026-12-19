@@ -4,7 +4,7 @@
 //! (QEMU `SOSO_QEMU_LIVE`).
 
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
 const SECTOR: usize = 512;
@@ -41,6 +41,19 @@ static LIVE_ESP: Mutex<Option<LivePart>> = Mutex::new(None);
 static LIVE_ROOT: Mutex<Option<LivePart>> = Mutex::new(None);
 static LIVE_MODELS: Mutex<Option<LivePart>> = Mutex::new(None);
 static GPT_RELOADS: AtomicU64 = AtomicU64::new(0);
+// Sticky from discovery, before any FAT provisioning or root mount.
+static PROTECTED_ROOT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn protected_root() -> bool {
+    PROTECTED_ROOT.load(Ordering::Acquire)
+}
+
+/// Legacy geometry, partition and absolute-sector writers must obey the
+/// discovery-time fence even before native mount succeeds.
+fn legacy_writes_blocked() -> bool {
+    protected_root() || super::updslot::native_layout_detected()
+        || crate::task::v12_io::root_test()
+}
 
 pub fn init() {
     crate::drivers::usb_storage::rescan();
@@ -236,6 +249,9 @@ fn try_backend(backend: LiveBackend) -> Option<()> {
         p3.map_or(0, |p| p.first_lba),
         p3.map_or(0, |p| p.sectors.saturating_mul(SECTOR as u64) / (1024 * 1024))
     );
+    if protected {
+        PROTECTED_ROOT.store(true, Ordering::Release);
+    }
     LIVE_BACKEND.call_once(|| Some(backend));
     if let Some(esp) = p1 {
         *LIVE_ESP.lock() = Some(esp);
@@ -386,7 +402,7 @@ impl LivePart {
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
+        if legacy_writes_blocked() { return Err(BlockError::Io); }
         let start = self.checked_lba(lba, buf.len())?;
         range_writer(self.backend, start, buf).map_err(|_| BlockError::Io)
     }
@@ -405,7 +421,7 @@ fn current_part(entry_index: usize) -> Option<LivePart> {
 /// Relee la GPT y sustituye la geometría en RAM. Llamar solo tras un
 /// cambio GPT confirmado (resize/recovery), no en el camino de datos.
 pub fn refresh_geometry() -> bool {
-    if crate::task::v12_io::root_test() { return false; }
+    if legacy_writes_blocked() { return false; }
     let Some(backend) = backend() else {
         return false;
     };
@@ -462,7 +478,7 @@ pub fn disk_write_sector(lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError>
 
 /// Escritura sin barrera. El resize agrupa el `disk_flush` al final del slide.
 pub fn disk_write_sector_nosync(lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
-    if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
+    if legacy_writes_blocked() { return Err(BlockError::Io); }
     let backend = backend().ok_or(BlockError::Io)?;
     match backend {
         LiveBackend::Virtio0 => {
@@ -540,20 +556,470 @@ impl BlockDevice for InstalledV12RootDev {
     }
 
     fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
-        if !crate::task::v12_io::root_candidate() { return Err(BlockError::Io); }
+        if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() { return Err(BlockError::Io); }
         let relative=b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
         let absolute=self.part.checked_lba(relative,BLOCK_SIZE)?;
         // The entire aligned 4 KiB request is checked before any I/O. For
         // NVMe 4Kn this is a full native LBA, not read-modify-write.
         if self.part.backend != LiveBackend::Nvme(0) { return Err(BlockError::Io); }
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if native_recovery_open() {
+            if absolute%8!=0 || crate::task::current_pid()!=0
+                || current_part(GPT_ROOT)!=Some(self.part) {return Err(BlockError::Io);}
+            // During recovery there is no fallback to the ordinary
+            // namespace writer. Only a scoped root window can authorize it.
+            return super::nvme::ota_root_write(absolute/8,data)
+                .ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
+        }
         nvme_write_sectors(0,absolute,data).map_err(|_| BlockError::Io)
     }
 
     fn flush(&mut self) -> Result<(),BlockError> {
-        if !crate::task::v12_io::root_candidate() || self.part.backend != LiveBackend::Nvme(0) {
+        if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() || self.part.backend != LiveBackend::Nvme(0) {
             return Err(BlockError::Io);
         }
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if native_recovery_open() {
+            if crate::task::current_pid()!=0 || current_part(GPT_ROOT)!=Some(self.part) {
+                return Err(BlockError::Io);
+            }
+            return super::nvme::ota_root_flush().ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
+        }
         crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
+    }
+}
+
+/// Certified, pinned decision file on the same installed disk as the
+/// native root. No public raw LBA or arbitrary-sector write operation.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) struct NativeOtaDecision {
+    part: LivePart,
+    slot: espfat_core::Slot,
+    layout: soso_update_core::txn::bootrec::BootLayout,
+}
+
+#[cfg(feature = "v12-installed-root")]
+struct PinnedEspRead(LivePart);
+
+#[cfg(feature = "v12-installed-root")]
+impl espfat_core::Sectores for PinnedEspRead {
+    fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), espfat_core::FatError> {
+        self.0.read_sectors(lba, buf).map_err(|_| espfat_core::FatError::Io)
+    }
+    fn escribir(&mut self, _: u64, _: &[u8]) -> Result<(), espfat_core::FatError> {
+        Err(espfat_core::FatError::Io)
+    }
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl NativeOtaDecision {
+    pub(crate) fn certify() -> Result<Self, &'static str> {
+        if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
+            || crate::task::current_pid() != 0
+        {
+            return Err("not early installed native recovery");
+        }
+        let root = root_dev().ok_or("no installed root")?;
+        let _ = installed_v12_root(&root)?;
+        let part = current_part(GPT_ESP).ok_or("missing installed ESP")?;
+        let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(part))
+            .map_err(|_| "invalid installed FAT")?;
+        use soso_update_core::txn::bootrec::BootLayout;
+        let found = volume.localizar_cualquiera(b"SOSOTXN ", b"BIN")
+            .map_err(|_| "missing OTA decision slot")?;
+        let layout = BootLayout::from_size(found.size as usize)
+            .map_err(|_| "unsupported OTA decision layout")?;
+        let slot = volume.certificar_exclusivo(b"SOSOTXN ", b"BIN",
+            layout.size(), part.sectors)
+            .map_err(|_| "uncertified OTA decision slot")?;
+        part.checked_lba(slot.data_lba, slot.size as usize)
+            .map_err(|_| "OTA slot outside ESP")?;
+        let capability = Self { part, slot, layout };
+        // Expanded files must already have the physical alignment
+        // required by the format. Legacy files remain read-only.
+        if layout == BootLayout::Native && !capability.independent_logical_slots() {
+            return Err("native OTA decision slot is not aligned");
+        }
+        Ok(capability)
+    }
+
+    pub(crate) fn layout(&self) -> soso_update_core::txn::bootrec::BootLayout { self.layout }
+
+    pub(crate) fn read(&self) -> Result<alloc::vec::Vec<u8>, BlockError> {
+        if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+            || current_part(GPT_ESP) != Some(self.part)
+        {
+            return Err(BlockError::Io);
+        }
+        let mut bytes = alloc::vec![0; self.layout.size()];
+        self.part.read_sectors(self.slot.data_lba, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Independently inspect the kernel mailbox and metadata on the same
+    /// certified ESP, even when firmware entered the loader without our
+    /// shim. Do not rely on cached legacy updslot handles.
+    pub(crate) fn verify_native_pair(&self, decision: &[u8]) -> Result<(), &'static str> {
+        use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+        let (raw_mailbox, raw_meta) = self.read_native_pair()?;
+        // A transitional installed v12 disk may still have the legacy
+        // physical decision layout. Even there the kernel mailbox must
+        // be idle; legacy decision/release reconciliation follows below.
+        let guard=if self.layout==BootLayout::Native {
+            boot_guard::native_readonly(decision,&raw_mailbox,&raw_meta)
+        } else {
+            boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
+        };
+        match guard {
+            Ok(()) => Ok(()),
+            Err(boot_guard::GuardError::Pending | boot_guard::GuardError::Floor) =>
+                Err("decision or release floor"),
+            Err(boot_guard::GuardError::Mailbox) => Err("native mailbox not idle"),
+            Err(boot_guard::GuardError::Metadata) => Err("native metadata not idle"),
+            Err(_) => Err("unreadable decision"),
+        }
+    }
+
+    fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
+        use soso_update_core::boot_guard;
+        if !crate::task::v12_io::installed_root() || crate::task::current_pid() != 0
+            || current_part(GPT_ESP) != Some(self.part)
+        { return Err("native ESP context changed"); }
+        let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_| "native ESP unreadable")?;
+        let mailbox = volume.certificar_exclusivo(b"SOSOUPD ", b"TXT",
+            soso_update_core::UPD_MAILBOX_SIZE, self.part.sectors)
+            .map_err(|_| "native mailbox certificate")?;
+        let meta = volume.certificar_exclusivo(b"SOSOKRN ", b"MET",
+            boot_guard::META_SIZE, self.part.sectors)
+            .map_err(|_| "native metadata certificate")?;
+        let mut raw_mailbox = alloc::vec![0; soso_update_core::UPD_MAILBOX_SIZE];
+        let mut raw_meta = [0; boot_guard::META_SIZE];
+        self.part.read_sectors(mailbox.data_lba, &mut raw_mailbox)
+            .map_err(|_| "native mailbox read")?;
+        self.part.read_sectors(meta.data_lba, &mut raw_meta)
+            .map_err(|_| "native metadata read")?;
+        Ok((raw_mailbox, raw_meta))
+    }
+
+    /// Verify the actual EFI backup against the referenced retained point.
+    /// No legacy metadata inference or raw disk authority.
+    pub(crate) fn verify_retained_kernel(&self, expected: &soso_update_core::txn::journal::Contenido)
+        -> Result<(), &'static str>
+    {
+        use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+        if self.layout != BootLayout::Native || !crate::task::v12_io::root_candidate()
+            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(self.part) {
+            return Err("native backup context changed");
+        }
+        let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_| "native ESP unreadable")?;
+        let backup = volume.certificar_exclusivo(b"SOSOKRN ", b"BIN",
+            soso_update_core::UPD_KERNEL_SLOT_SIZE, self.part.sectors)
+            .map_err(|_| "native backup certificate")?;
+        boot_guard::verify_retained_kernel(expected, |lba, buf| {
+            let at = backup.data_lba.checked_add(lba).ok_or(())?;
+            self.part.read_sectors(at, buf).map_err(|_| ())
+        }).map_err(|_| "native backup content mismatch or unreadable")
+    }
+
+    /// Necessary but not sufficient for publication. In particular 4Kn
+    /// cannot safely write a 1 KiB slot without sharing a failure unit.
+    /// No writer is exposed until the actual power-loss unit is certified.
+    #[allow(dead_code)]
+    fn independent_logical_slots(&self) -> bool {
+        let Some(unit) = crate::drivers::nvme::lba_size_slot(0) else { return false; };
+        let Some(start) = self.part.first_lba.checked_add(self.slot.data_lba)
+            .and_then(|lba| lba.checked_mul(SECTOR as u64)) else { return false; };
+        // Native layout is always 4 KiB aligned, including on 512-byte
+        // logical media (which may be 512e). This is not a power-loss
+        // guarantee by itself.
+        self.layout.independent_slots(start, unit as u64)
+            && (self.layout != soso_update_core::txn::bootrec::BootLayout::Native
+                || start % 4096 == 0)
+    }
+}
+
+/// A one-shot, early-boot-only lease. PID 0 alone is insufficient:
+/// diagnostic shell/kernel code may also run under PID 0 after recovery.
+/// The state never returns to unopened during this boot.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_RECOVERY_PHASE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) struct NativeRecoveryWindow { _private: () }
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for NativeRecoveryWindow {
+    fn drop(&mut self) { NATIVE_RECOVERY_PHASE.store(2, Ordering::Release); }
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
+    if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
+        || crate::task::current_pid() != 0 { return None; }
+    NATIVE_RECOVERY_PHASE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    Some(NativeRecoveryWindow { _private: () })
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_recovery_open() -> bool { NATIVE_RECOVERY_PHASE.load(Ordering::Acquire) == 1 }
+
+/// Rehearse terminal publication under the namespace lease. Only the
+/// separate disposable-guest test feature may construct the writer, and
+/// only for a matching tagged emulated device and transaction marker.
+/// Return true if a test publication occurred; still require a reboot.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
+    -> Result<bool, &'static str>
+{
+    use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+    if !native_recovery_open() || slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
+        return Err("unsupported rehearsal layout");
+    }
+    // Exercise the same namespace-wide fence needed for real publication.
+    // Acquiring the lease does not submit a write or flush.
+    let lease = crate::drivers::nvme::acquire_ota_namespace()?;
+    let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
+        .and_then(|n| n.checked_mul(512)).ok_or("rehearsal offset overflow")?;
+    // A read-only rehearsal can validate the remaining evidence even on
+    // emulated hardware without advertised 4 KiB power-fail atomicity.
+    // The writer's check still rejects these devices unconditionally.
+    let advertised = crate::drivers::nvme::ota_atomic_evidence()
+        .is_some_and(|atomic| atomic.permits_decision_file(start));
+    crate::println!("V12_OTA_REHEARSAL_ATOMIC_ADVERTISED={advertised}");
+    let (mailbox, meta) = slot.read_native_pair()?;
+    boot_guard::idle_kernel_pair(&mailbox, &meta).map_err(|_| "kernel pair not idle")?;
+    let guid = alloc::string::ToString::to_string(&slot.part.guid);
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if super::nvme::is_ota_guest_fixture() {
+        use soso_update_core::txn::bootrec::BootRecord;
+        let record=BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|"invalid guest decision")?;
+        if crate::task::v12_io::ota_guest_fixture_matches(&guid,&record.id) {
+            if let Some((report,binding))=crate::task::v12_io::boot_observe_trial(&record,&guid)
+                .map_err(|e| {
+                    crate::println!("V12_OTA_TEST_TRIAL_OBSERVATION_REJECTED: {e:?}");
+                    "trial observation rejected"
+                })?
+            {
+                let retained=report.referenced_kernel.as_ref().ok_or("trial point missing")?;
+                slot.verify_retained_kernel(retained)?;
+                let fresh=NativeOtaDecision::certify()?;
+                if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                    || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    return Err("ESP changed during trial observation");
+                }
+                crate::println!("V12_OTA_TEST_TRIAL_PAIR_OBSERVED seq={}",record.seq);
+                // Exercise the one-shot durable receipt only on an
+                // explicit matching test request. No userspace is run.
+                if crate::task::v12_io::boot_trial_receipt_requested(&binding)
+                    .map_err(|_|"invalid trial receipt or request")?
+                {
+                    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                    let part=pinned.part;
+                    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                        || current_part(GPT_ROOT)!=Some(part) {
+                        return Err("invalid guest receipt geometry");
+                    }
+                    let window=lease.root_window(part.first_lba/8,end/8)?;
+                    let result=crate::task::v12_io::boot_consume_trial_receipt(binding);
+                    drop(window);
+                    if let Err(e)=result {
+                        lease.poison();
+                        crate::println!("V12_OTA_TEST_TRIAL_RECEIPT_FAILED: {e:?}");
+                        return Err("trial receipt failed");
+                    }
+                    let checked=(||->Result<(),&'static str>{
+                        let again=NativeOtaDecision::certify()?;
+                        if again.part!=slot.part || again.slot!=slot.slot || again.layout!=slot.layout
+                            || again.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                            || again.read_native_pair()? != (mailbox,meta) {
+                            return Err("ESP changed during trial receipt");
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e)=checked {lease.poison();return Err(e);}
+                    crate::println!("V12_OTA_TEST_TRIAL_RECEIPT_CONSUMED_NO_LAUNCH");
+                    return Ok(true);
+                }
+                // Consistency and receipt consumption are not successful
+                // userspace boot evidence. Keep init blocked.
+                return Err("trial not accredited");
+            }
+            if let Some((direction,retained))=crate::task::v12_io::boot_root_work(&record)
+                .map_err(|_|"invalid guest root work")?
+            {
+                slot.verify_retained_kernel(&retained)?;
+                let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                let part=pinned.part;
+                let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                    || current_part(GPT_ROOT)!=Some(part) {
+                    return Err("invalid guest root window geometry");
+                }
+                // Root and EFI mutations are deliberately separate boots.
+                let window=lease.root_window(part.first_lba/8,end/8)?;
+                let result=crate::task::v12_io::boot_apply_root(&record,&guid,&retained,direction);
+                drop(window);
+                let journal=result.map_err(|e| {
+                    crate::println!("V12_OTA_TEST_ROOT_FAILED: {e:?}");
+                    lease.poison();
+                    "guest root application failed"
+                })?;
+                let checked=(|| -> Result<(), &'static str> {
+                    let fresh=NativeOtaDecision::certify()?;
+                    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                        || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                        || fresh.read_native_pair()? != (mailbox,meta) {
+                        return Err("ESP changed during root work");
+                    }
+                    Ok(())
+                })();
+                if let Err(e)=checked {
+                    lease.poison();
+                    return Err(e);
+                }
+                crate::println!("V12_OTA_TEST_ROOT_REBOOT_REQUIRED state={} seq={}",journal.estado.as_str(),journal.seq);
+                return Ok(true);
+            }
+        }
+    }
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    let allow_trial=super::nvme::is_ota_guest_fixture()
+        && soso_update_core::BootRecord::pick_layout(BootLayout::Native,before).ok()
+            .is_some_and(|r|crate::task::v12_io::ota_guest_fixture_matches(&guid,&r.id));
+    #[cfg(not(feature = "v12-test-ota-guest-write"))]
+    let allow_trial=false;
+    let (plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid,allow_trial)
+        .map_err(|e| {
+            crate::println!("V12_OTA_TERMINAL_PLAN_REJECTED: {e:?}");
+            "terminal evidence rejected"
+        })?;
+    if let Some(expected) = &history.referenced_kernel {
+        slot.verify_retained_kernel(expected)?;
+    }
+    let fresh = NativeOtaDecision::certify()?;
+    if fresh.part != slot.part || fresh.slot != slot.slot || fresh.layout != slot.layout
+        || fresh.read().map_err(|_| "decision reread failed")?.as_slice() != before
+        || fresh.read_native_pair()? != (mailbox, meta) {
+        return Err("ESP changed during rehearsal");
+    }
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if crate::drivers::nvme::is_ota_guest_fixture()
+        && crate::task::v12_io::ota_guest_fixture_matches(&guid, &plan.prospective_record().id)
+    {
+        let mut writer=NativeDecisionWriter {
+            capability:fresh, lease:&lease, certified_failure_unit:4096,
+            allowed_index:plan.slot_index(), wrote:false, fixture:true,
+        };
+        let mut session=soso_update_core::txn::native_publish::Session::default();
+        session.publish(&plan,&mut writer).map_err(|e| {
+            crate::println!("V12_OTA_TEST_PUBLISH_FAILED: {e:?}");
+            "guest test publication failed"
+        })?;
+        if plan.prospective_record().decision==soso_update_core::txn::bootrec::Decision::Probando {
+            crate::println!("V12_OTA_TEST_TRIAL_PUBLISHED seq={} slot={}",
+                plan.prospective_record().seq,plan.slot_index());
+        } else {
+            crate::println!("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED seq={} slot={}",
+                plan.prospective_record().seq,plan.slot_index());
+        }
+        return Ok(true);
+    }
+    // Normal development builds only rehearse. Even a successful test
+    // publication must return to diagnostics until a fresh boot.
+    let _ = (plan,lease);
+    Ok(false)
+}
+
+/// Private development backend. Only the certified decision allocation
+/// may be addressed. Only the disposable-QEMU test has a constructor;
+/// there is no production or syscall activation.
+/// A future hardware accreditation must bind the failure-unit evidence
+/// to the actual namespace before permitting construction.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+#[allow(dead_code)]
+struct NativeDecisionWriter<'a> {
+    capability: NativeOtaDecision,
+    lease: &'a crate::drivers::nvme::OtaNamespaceLease,
+    // Required even when the device reports logical 4 KiB sectors.
+    certified_failure_unit: u64,
+    allowed_index: usize,
+    wrote: bool,
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    fixture: bool,
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl NativeDecisionWriter<'_> {
+    fn check(&self) -> Result<(), ()> {
+        use soso_update_core::txn::bootrec::BootLayout;
+        let c = &self.capability;
+        if !native_recovery_open() || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
+            || !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
+            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(c.part)
+            || !c.independent_logical_slots() {
+            return Err(());
+        }
+        let start = c.part.first_lba.checked_add(c.slot.data_lba)
+            .and_then(|n| n.checked_mul(512)).ok_or(())?;
+        if !BootLayout::Native.independent_slots(start, self.certified_failure_unit) {
+            return Err(());
+        }
+        // Check the actual namespace's advertised atomic-write capability
+        // in addition to the separately supplied hardware accreditation.
+        let evidence = crate::drivers::nvme::ota_atomic_evidence().ok_or(())?;
+        if !evidence.permits_decision_file(start) {
+            // Deterministic emulated I/O test only. Do not equate this
+            // model assumption with actual power-loss atomicity.
+            #[cfg(feature = "v12-test-ota-guest-write")]
+            let test_override = self.fixture && crate::drivers::nvme::is_ota_guest_fixture()
+                && matches!(evidence.lba_bytes,512|4096)
+                && start.checked_add(16384).is_some_and(|end|
+                    end/evidence.lba_bytes <= evidence.namespace_lbas);
+            #[cfg(not(feature = "v12-test-ota-guest-write"))]
+            let test_override = false;
+            if !test_override {return Err(());}
+        }
+        // Recheck identity, resize journal, GPT and FAT allocation before
+        // every write. Cached LBAs never suffice for granting authority.
+        let fresh = NativeOtaDecision::certify().map_err(|_| ())?;
+        if fresh.part != c.part || fresh.slot != c.slot || fresh.layout != c.layout {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter<'_> {
+    fn read_image(&mut self) -> Result<alloc::vec::Vec<u8>, ()> {
+        self.check()?;
+        self.capability.read().map_err(|_| ())
+    }
+    fn write_slot(&mut self, index: usize, bytes: &[u8; 4096]) -> Result<(), ()> {
+        self.check()?;
+        use soso_update_core::txn::bootrec::BootLayout;
+        let c = &self.capability;
+        if self.wrote || index!=self.allowed_index || index >= BootLayout::Native.size()/4096 {
+            return Err(());
+        }
+        let within = (index as u64).checked_mul(8).ok_or(())?;
+        let relative = c.slot.data_lba.checked_add(within).ok_or(())?;
+        let absolute = c.part.checked_lba(relative, bytes.len()).map_err(|_| ())?;
+        if absolute % 8 != 0 { return Err(()); }
+        self.wrote=true;
+        crate::drivers::nvme::write_ota_page_fua(self.lease, absolute/8, bytes).map_err(|_| ())
+    }
+    fn flush(&mut self) -> Result<(), ()> {
+        // Only the lease holder may issue the corresponding flush.
+        self.lease.flush().map_err(|_| ())
+    }
+    fn fence_uncertain(&mut self) {
+        self.lease.poison();
     }
 }
 
@@ -714,7 +1180,7 @@ fn write_block_512(part: &LivePart, block: u64, buf: &Block) -> Result<(), Block
 }
 
 fn write_sector(part: &LivePart, lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
-    if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
+    if legacy_writes_blocked() { return Err(BlockError::Io); }
     let lba = part.checked_lba(lba, SECTOR)?;
     match part.backend {
         LiveBackend::Virtio0 => crate::drivers::virtio_blk::write_sector(lba, buf)
@@ -764,6 +1230,10 @@ pub fn esp_read_sectors(lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
 
 /// Escribe sectores de la partición 1 (ESP FAT).
 pub fn esp_write_sectors(lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+    // Never let early legacy FAT provisioning, log or mailbox writers
+    // alter the ESP of a discovered v12/interrupted/unknown root, even
+    // if mount or GPT certification fails later in this boot.
+    if protected_root() || super::updslot::native_layout_detected() { return Err(BlockError::Io); }
     let part = LIVE_ESP.lock().ok_or(BlockError::Io)?;
     part.write_sectors(lba, buf)
 }

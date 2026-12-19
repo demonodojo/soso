@@ -9,7 +9,18 @@ Fuentes de verdad (no duplicar números en otros sitios sin citarlas):
 | Plan de entregas A1–A9 | [`PLAN_ASTRA.md`](../PLAN_ASTRA.md) |
 | Ciclo B (B1–B6) | [`PLAN_ASTRA.md`](../PLAN_ASTRA.md) — ver estado por entrega |
 
-Versión en árbol: **0.2.2** (septiembre 2026).
+Versión en árbol: consultar [VERSION](../VERSION); los estados de septiembre
+que siguen son históricos.
+
+## SosoFS v12 — A1 (19 de diciembre de 2026)
+
+PR [#246](https://github.com/demonodojo/soso/pull/246): implementación
+candidata acumulada, alcance congelado y estabilización pendiente.
+No se acredita todavía el arranque instalado ni la migración física.
+Perfil opt-in `live-usb-a1`, OTA deshabilitada, v11 por defecto.
+Prioridad: CI completo, regresiones, copia/restauración verificadas
+y hardware desechable. A2 (OTA) y B (contenedores avanzados) se aplazan.
+[Plan y criterios](PLAN-SOSOFS-V12-ROG.md).
 
 ## Ciclo B (sept 2026)
 

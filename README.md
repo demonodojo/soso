@@ -6,8 +6,9 @@ LLM models (sosomfs), SSH, Ethernet and WiFi drivers, voice recognition, a
 a native graphical desktop written in Sal, a minimal web browser, native install,
 application packages, Socker containers,
 experimental Linux binary compatibility, over-the-air updates, and an NVIDIA GPU
-stack (L6). Single-user by design — no Unix permissions, up to **four** SSH
-sessions at once.
+stack (L6). Single-user by design (up to **four** SSH sessions at once).
+SosoFS v12 adds inode ownership and discretionary access control in the
+opt-in candidate; the default installed format remains v11.
 
 Use it in **QEMU** for development, on a **live USB** on real machines, or
 **installed to NVMe** with UEFI dual-boot alongside Linux.
@@ -20,6 +21,23 @@ End-user guide (Spanish): [`MANUAL-USUARIO.md`](MANUAL-USUARIO.md).
 Operational docs (Spanish): [`docs/GUIA-OPERATIVA.md`](docs/GUIA-OPERATIVA.md),
 [`docs/ESTADO.md`](docs/ESTADO.md). Hardware matrix:
 [`docs/HW-MATRIX.md`](docs/HW-MATRIX.md).
+
+## SosoFS v12: installed-root candidate (A1)
+
+The current priority is stabilizing the existing v12 root implementation in
+[PR #246](https://github.com/demonodojo/soso/pull/246), not adding features.
+The opt-in `live-usb-a1` profile is intended for a future ROG migration:
+writable root, normal boot, shell/SSH, basic desktop (CPU composition), usual
+applications and existing read-only models. OTA is disabled in this profile;
+advanced OTA, GPU optimization and container integration are deferred.
+The default remains v11. No physical migration is certified.
+
+Developers can run `cargo xtask sal-build` followed by
+`cargo xtask test-install-v12-a1` on disposable QEMU images. Full CI and
+verified offline backup/restore and sacrificial hardware acceptance are
+required before production migration.
+See [the roadmap](docs/PLAN-SOSOFS-V12-ROG.md) and
+[the migration guide](docs/SOSOFS-MIGRATION.md).
 
 ## At a glance
 

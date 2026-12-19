@@ -17,7 +17,7 @@ use spin::Mutex;
 
 static NEXT_ADDR_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 use super::mmap::{self, MmapRegion};
-use x86_64::registers::control::{Cr3, Cr3Flags};
+use x86_64::registers::control::Cr3Flags;
 use x86_64::structures::paging::{
     FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
     PhysFrame, Size2MiB, Size4KiB, Translate,
@@ -436,15 +436,14 @@ impl AddrSpace {
             mm::phys_to_virt(frame.start_address().as_u64())
                 .as_mut_ptr::<[u8; 4096]>()
                 .write([0; 4096]);
-            mapper
-                .map_to_with_table_flags(
-                    page,
-                    frame,
-                    prot.leaf_flags(),
-                    PARENT_FLAGS,
-                    &mut *fa,
-                )
-                .ok()?;
+            if mapper.map_to_with_table_flags(
+                page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa,
+            ).is_err() {
+                // No leaf was installed. Return the data frame even if
+                // allocation of an intermediate page table failed.
+                fa.deallocate_frame(frame);
+                return None;
+            }
             // .ignore() descartaba el flush; la página nueva no la ha tocado
             // ningún otro core, así que no hay TLB que purgar.
         }
@@ -699,13 +698,14 @@ impl AddrSpace {
         let mut mapper = self.mapper();
         let Some(end) = start.checked_add(len) else { return; };
         if len == 0 { return; }
+        let mut batch = crate::mm::reclaim::RetirementBatch::new();
         let mut va = start & !0xfff;
         while va < end {
             if va % HUGE == 0 && va + HUGE <= end {
                 let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
                 if let Ok((frame, flush)) = mapper.unmap(page2m) {
                     flush.flush();
-                    crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()), true);
+                    batch.push(PhysFrame::containing_address(frame.start_address()), true);
                     self.paginas_suma(512, true);
                     va += HUGE;
                     continue;
@@ -714,7 +714,7 @@ impl AddrSpace {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
             if let Ok((frame, flush)) = mapper.unmap(page) {
                 flush.flush();
-                crate::mm::reclaim::retire_frame(frame, false);
+                batch.push(frame, false);
                 self.paginas_suma(1, true);
             }
             va += 4096;
@@ -872,6 +872,15 @@ impl AddrSpace {
             return None;
         }
         let start = addr.checked_add(old_len)?;
+        // This path eagerly allocates physical pages, without reclaim.
+        // Reject impossible growth before reserving VA or exhausting RAM
+        // and filling the TLB retirement queue with a huge rollback.
+        if new_len > old_len {
+            let needed = (new_len - old_len) / 4096;
+            if needed > mm::FRAME_ALLOC.get()?.lock().free_frames() as u64 {
+                return None;
+            }
+        }
 
         // Fase 1 — validar y reservar. Mientras la región mida `new_len`,
         // `next_addr` no puede repartir nada del intervalo.
@@ -931,12 +940,12 @@ impl AddrSpace {
     }
 
     pub fn activate(&self) {
-        unsafe { Cr3::write(self.pml4(), Cr3Flags::empty()) };
+        unsafe { crate::arch::apic::switch_cr3_acknowledge(self.pml4(), Cr3Flags::empty()) };
     }
 }
 
 pub fn activate_kernel() {
-    unsafe { Cr3::write(mm::kernel_pml4(), Cr3Flags::empty()) };
+    unsafe { crate::arch::apic::switch_cr3_acknowledge(mm::kernel_pml4(), Cr3Flags::empty()) };
 }
 
 impl AddrSpace {

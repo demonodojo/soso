@@ -100,11 +100,28 @@ fn crash_barrier(kind: &str, block: u64) {
 pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
+static INSTALLED_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+/// Actual mount provenance, not inferred from feature flags or ESP presence.
+pub(crate) fn installed_root() -> bool {
+    INSTALLED_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
 pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
 pub(crate) fn overlay_test() -> bool { cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate() }
 pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
+static OTA_QUARANTINED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+
+/// Recovery rejection is sticky for this boot. Diagnostic reads remain
+/// possible, but no ordinary root mutation may run after failed admission.
+pub(crate) fn quarantine_ota_root() {
+    OTA_QUARANTINED.store(true,core::sync::atomic::Ordering::Release);
+}
+pub(crate) fn ota_quarantined() -> bool {
+    OTA_QUARANTINED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 fn writes_allowed() -> bool {
+    if ota_quarantined() { return false; }
     if root_test() { primary_writable() } else { cfg!(feature = "v12-test-write") }
 }
 pub(crate) fn path(path: &str) -> Option<&str> {
@@ -224,6 +241,7 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
+    INSTALLED_ROOT.store(true,core::sync::atomic::Ordering::Release);
     crate::println!("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme");
     true
 }
@@ -313,6 +331,288 @@ pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string
     {let _=path;Err(-abi::ENOSYS)}
 }
 
+/// Bounded literal release read for native admission, independent of legacy boot_read.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn boot_native_release() -> Result<Option<alloc::vec::Vec<u8>>,i64> {
+    if !root_candidate() || super::current_pid()!=0 || failed() { return Err(-abi::EACCES); }
+    let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+    fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+        .ota_active_read("etc/soso-release",4096).map_err(errno)
+}
+
+/// Inspect the entire native OTA history under one filesystem borrow.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn boot_history(
+    record: Option<&soso_update_core::BootRecord>, guid: &str,
+) -> Result<soso_update_core::txn::history::Report, soso_update_core::txn::history::HistoryError> {
+    use soso_update_core::txn::history::{self, HistoryError};
+    if !root_candidate() || super::current_pid() != 0 || failed() {
+        return Err(HistoryError::Io);
+    }
+    struct Reader<'a, 'id, D: block_dev::BlockDevice>(
+        sosofs::permissions::AuthorizedV12<'a, 'id, D>);
+    impl<D: block_dev::BlockDevice> history::Reader for Reader<'_, '_, D> {
+        fn directories(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, HistoryError> {
+            self.0.ota_history_list().map_err(|_| HistoryError::Io)
+        }
+        fn read(&mut self, path: &str, max: usize) -> Result<Option<alloc::vec::Vec<u8>>, HistoryError> {
+            self.0.ota_history_read(path, max).map_err(|_| HistoryError::Io)
+        }
+    }
+    let mut fs = VOLUME.get().ok_or(HistoryError::Io)?.lock();
+    let mut reader = Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    history::inspect(&mut reader, record, guid)
+}
+
+/// Explicit, root-owned disposable test marker bound to the exact ESP
+/// and transaction. This is not an authorization format for production.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn ota_guest_fixture_matches(guid: &str, id: &soso_update_core::txn::TxnId) -> bool {
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return false;
+    }
+    let Some(volume)=VOLUME.get() else {return false;};
+    let mut fs=volume.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    use soso_update_core::txn::native_publish::guest_fixture;
+    let expected=guest_fixture::marker(guid,*id);
+    matches!(view.ota_active_read(guest_fixture::ROOT_MARKER,256),
+        Ok(Some(bytes)) if bytes==expected.as_bytes())
+}
+
+/// Select only root work for an explicit pending decision. A terminal
+/// journal falls through to the separate EFI publication coordinator.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_root_work(record:&soso_update_core::BootRecord)
+    ->Result<Option<(soso_update_core::txn::native_apply::Direction,
+                      soso_update_core::txn::journal::Contenido)>,()>
+{
+    use soso_update_core::txn::{bootrec::Decision, journal::Journal,
+        native_apply::Direction, history, reconcile::{reconcile,EstadoEsp,EstadoJournal,Recuperacion},TxnState};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return Err(());
+    }
+    if !matches!(record.decision,Decision::Armado|Decision::Revertir) {return Ok(None);}
+    if record.dir!=record.id.dir() {return Err(());}
+    let mut fs=VOLUME.get().ok_or(())?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let base=alloc::format!("{}/{}",history::BASE,record.dir);
+    let a=view.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
+    let b=view.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    let j=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|())?;
+    if j.id!=record.id || j.version_nueva!=record.version_nueva || j.version_anterior!=record.version_anterior {
+        return Err(());
+    }
+    let direction=match (record.decision,reconcile(&EstadoEsp::Registro(record.clone()),&EstadoJournal::Diario(j.clone()))) {
+        (Decision::Armado,Recuperacion::Aplicar(_))=>Direction::Apply,
+        (Decision::Revertir,Recuperacion::Revertir(_)) if j.estado!=TxnState::Armado=>Direction::Revert,
+        _=>return Ok(None),
+    };
+    Ok(Some((direction,j.kernel_anterior.ok_or(())?)))
+}
+
+/// The caller owns the exclusive NVMe root window and has certified the
+/// actual EFI backup. Hold the filesystem lock across all CoW operations
+/// and rechecks. Never publish an EFI decision or admit init here.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
+    retained:&soso_update_core::txn::journal::Contenido,
+    direction:soso_update_core::txn::native_apply::Direction)
+    ->Result<soso_update_core::txn::journal::Journal,soso_update_core::txn::native_apply::Error>
+{
+    use soso_update_core::txn::{history,native_apply::{self,Error}};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || !ota_guest_fixture_matches(guid,&record.id) {return Err(Error::Io);}
+    let measured=crate::ota_boot_identity::measured().ok_or(Error::Kernel)?;
+    struct RootStore<'a,'id,D:BlockDevice> {
+        view:sosofs::permissions::AuthorizedV12<'a,'id,D>,
+        fenced:bool,
+    }
+    impl<D:BlockDevice> history::Reader for RootStore<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.view.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
+        fn active(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.view.ota_active_read(path,max).map_err(|_|())
+        }
+        fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.view.ota_replace_existing(path,data,0).map_err(|_|())
+        }
+        fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.view.ota_save_journal_copy(path,data,0).map_err(|_|())
+        }
+        fn fence_uncertain(&mut self) {
+            self.fenced=true;
+            quarantine_ota_root();
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Io)?.lock();
+    let view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let mut store=RootStore{view,fenced:false};
+    native_apply::run(&mut store,record,guid,&measured,retained,direction)
+}
+
+/// Observe the fully applied pending pair on a fresh boot. No trial
+/// launch, journal advance or confirmation is permitted by this result.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_observe_trial(record:&soso_update_core::BootRecord,guid:&str)
+    ->Result<Option<(soso_update_core::txn::history::Report,soso_update_core::txn::native_trial::Binding)>,
+        soso_update_core::txn::native_publish::PublishError>
+{
+    use soso_update_core::txn::{bootrec::Decision,TxnState,journal::Journal,history,native_trial,
+        native_publish::{observe_trial,PublishError}};
+    if record.decision!=Decision::Probando {return Ok(None);}
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || record.dir!=record.id.dir() {return Err(PublishError::Read);}
+    struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.0.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let base=alloc::format!("{}/{}",history::BASE,record.dir);
+    let a=reader.0.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let b=reader.0.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let j=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|PublishError::Journal)?;
+    if j.estado!=TxnState::Probando {return Ok(None);}
+    let measured=crate::ota_boot_identity::measured().ok_or(PublishError::ActiveKernel)?;
+    let release=reader.0.ota_active_read("etc/soso-release",4096)
+        .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
+    observe_trial(record,&j,&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
+    let report=history::inspect_trial(&mut reader,record,guid).map_err(|_|PublishError::Journal)?;
+    let binding=native_trial::Binding::new(record,&j,guid).map_err(|_|PublishError::Journal)?;
+    Ok(Some((report,binding)))
+}
+
+/// Explicit request for exercising receipt consumption without launching
+/// userspace. A pre-existing receipt always blocks a second consumption.
+/// The request is part of the disposable fixture, not a production permit.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_trial_receipt_requested(binding:&soso_update_core::txn::native_trial::Binding)
+    ->Result<bool,soso_update_core::txn::native_trial::Error>
+{
+    use soso_update_core::txn::native_trial::{Error,Status,MAX_RECEIPT};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return Err(Error::Read);
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Read)?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let existing=view.ota_history_read(&binding.path(),MAX_RECEIPT).map_err(|_|Error::Read)?;
+    if binding.inspect(existing.as_deref())?==Status::Consumed {
+        crate::println!("V12_OTA_TEST_TRIAL_ALREADY_CONSUMED");
+        return Ok(false);
+    }
+    let request=view.ota_history_read(&binding.test_request_path(),MAX_RECEIPT).map_err(|_|Error::Read)?;
+    match request {
+        None=>Ok(false),
+        Some(bytes) if bytes==binding.receipt()=>Ok(true),
+        Some(_)=>Err(Error::Foreign),
+    }
+}
+
+/// Caller holds the certified exclusive root window. No userspace is
+/// started in this test: deliberately drop the volatile launch permit.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_consume_trial_receipt(binding:soso_update_core::txn::native_trial::Binding)
+    ->Result<(),soso_update_core::txn::native_trial::Error>
+{
+    use soso_update_core::txn::native_trial::{self,Error,MAX_RECEIPT};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return Err(Error::Read);
+    }
+    struct ReceiptStore<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> native_trial::Store for ReceiptStore<'_,'_,D> {
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.0.ota_history_read(path,max).map_err(|_|())
+        }
+        fn create_once(&mut self,path:&str,bytes:&[u8])->Result<(),()> {
+            self.0.ota_create_trial_attempt(path,bytes,0).map_err(|_|())
+        }
+        fn fence_uncertain(&mut self) {quarantine_ota_root();}
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Read)?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let request=view.ota_history_read(&binding.test_request_path(),MAX_RECEIPT).map_err(|_|Error::Read)?;
+    if request.as_deref()!=Some(binding.receipt()) {return Err(Error::Foreign);}
+    let permit=native_trial::consume(&mut ReceiptStore(view),binding)?;
+    drop(permit);
+    Ok(())
+}
+
+/// Prepare the prospective terminal decision under one filesystem lock.
+/// Only called by a future exclusive early-recovery coordinator that has
+/// independently accredited the ESP failure unit. This performs no writes.
+#[cfg(feature="v12-native-ota-writer-dev")]
+#[allow(dead_code)]
+pub(crate) fn boot_terminal_plan(
+    before: &[u8], start_bytes: u64, certified_failure_unit: u64, guid: &str,
+    allow_trial: bool,
+) -> Result<(soso_update_core::txn::native_publish::CertifiedPublication,
+             soso_update_core::txn::history::Report), soso_update_core::txn::native_publish::PublishError> {
+    use soso_update_core::txn::{
+        bootrec::{BootLayout, BootRecord},
+        history::{self, HistoryError},
+        native_publish::{TerminalPublication, PublishError},
+    };
+    if !root_candidate() || super::current_pid()!=0 || failed() {
+        return Err(PublishError::Read);
+    }
+    let record = BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|PublishError::Decision)?;
+    if record.dir != record.id.dir() { return Err(PublishError::Journal); }
+    let measured = crate::ota_boot_identity::measured().ok_or(PublishError::ActiveKernel)?;
+    struct Reader<'a,'id,D:block_dev::BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:block_dev::BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,HistoryError> {
+            self.0.ota_history_list().map_err(|_|HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let a=reader.0.ota_history_read(&alloc::format!("{}/{}/diario.0",history::BASE,record.dir),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let b=reader.0.ota_history_read(&alloc::format!("{}/{}/diario.1",history::BASE,record.dir),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let copies=[a.as_deref(),b.as_deref()];
+    let plan=if allow_trial && record.decision==soso_update_core::txn::bootrec::Decision::Armado {
+        // A cancelled operation can still use the ordinary terminal path.
+        match TerminalPublication::trial_from_durable_copies(before,copies,start_bytes,certified_failure_unit) {
+            Ok(p)=>p,
+            Err(PublishError::Decision)=>TerminalPublication::from_durable_copies(before,copies,start_bytes,certified_failure_unit)?,
+            Err(e)=>return Err(e),
+        }
+    } else {
+        TerminalPublication::from_durable_copies(before,copies,start_bytes,certified_failure_unit)?
+    };
+    let report=if plan.prospective_record().decision==soso_update_core::txn::bootrec::Decision::Probando {
+        history::inspect_trial(&mut reader,plan.prospective_record(),guid)
+    } else { history::inspect(&mut reader,Some(plan.prospective_record()),guid) }
+        .map_err(|_|PublishError::Journal)?;
+    let release=reader.0.ota_active_read("etc/soso-release",4096)
+        .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
+    let plan=plan.certify_pair(&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
+    // The coordinator must still check the actual retained EFI kernel,
+    // idle kernel metadata, hardware accreditation and exclusive writer
+    // ownership before consuming this plan in Session::publish.
+    Ok((plan,report))
+}
+
 /// Early OTA mutations use the native authorized view, never the legacy
 /// VFS. Each file publication is one CoW transaction.
 #[cfg(feature="drv-live-disk")]
@@ -384,15 +684,36 @@ fn model_route(path:&str,scope:Scope)->bool {
 #[cfg(feature="v12-installed-root")]
 fn model_lookup(path:&str)->Result<u64,i64>{
     if path.len()>4096 || path.as_bytes().contains(&0) {return Err(-abi::EINVAL);}
-    let mut canonical=alloc::string::String::new();
-    for component in path.split('/').filter(|c|!c.is_empty() && *c!=".") {
-        // Never allow a synthetic directory anchor to traverse into the
-        // real root. Crossing the mount boundary needs explicit VFS work.
-        if component==".." {return Err(-abi::EACCES);}
-        canonical.push('/');canonical.push_str(component);
+    // Resolve each component against the immutable index, rather than
+    // lexically deleting a missing name or traversing through a file.
+    let mut parts = path.split('/').filter(|c| !c.is_empty() && *c != ".");
+    if parts.next() != Some("models") { return Err(-abi::EACCES); }
+    let mut canonical = alloc::string::String::from("/models");
+    let mut ino = crate::fs::candidate_model_lookup(&canonical)?;
+    // Preserve dot components after the mount anchor for ENOTDIR.
+    let mut inside = false;
+    for component in path.split('/').filter(|c| !c.is_empty()) {
+        if !inside {
+            if component == "models" { inside = true; }
+            continue;
+        }
+        if crate::fs::candidate_model_metadata(ino)?.1.file_type != sosofs::layout::FT_DIR {
+            return Err(-abi::ENOTDIR);
+        }
+        match component {
+            "." => continue,
+            ".." => {
+                // In-mount parent navigation is safe; escape into the real
+                // root still requires an explicit absolute path.
+                if canonical == "/models" { return Err(-abi::EACCES); }
+                let parent = canonical.rfind('/').ok_or(-abi::EIO)?;
+                canonical.truncate(parent);
+            }
+            name => { canonical.push('/'); canonical.push_str(name); }
+        }
+        ino = crate::fs::candidate_model_lookup(&canonical)?;
     }
-    let ino=crate::fs::candidate_model_lookup(&canonical)?;
-    if (path.ends_with('/') || path.ends_with("/.")) && crate::fs::candidate_model_metadata(ino)?.1.file_type!=sosofs::layout::FT_DIR {
+    if path.ends_with('/') && crate::fs::candidate_model_metadata(ino)?.1.file_type != sosofs::layout::FT_DIR {
         return Err(-abi::ENOTDIR);
     }
     Ok(ino)
@@ -529,6 +850,60 @@ impl ReadLease {
     pub(crate) fn positioned(&self) -> bool { matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) }
     pub(crate) fn directory(&self) -> bool { self.mode == FileAccess::Directory }
 
+    /// Publish the mounted models directory in both directory ABIs. The
+    /// on-disk placeholder, if present, is shadowed by the synthetic inode.
+    /// Without a placeholder insert a single ordinal after the Linux dots
+    /// (or first for native getdents). No mutation of the writable root.
+    #[cfg(all(feature="v12-installed-root", feature="drv-virtio-blk"))]
+    fn root_models_page(&self, fs: &mut Volume, owner: DescriptorOwner,
+        credentials: Credentials, skip: usize, max: usize, posix: bool)
+        -> Result<Option<alloc::vec::Vec<(alloc::string::String, u64, u8)>>, i64> {
+        if !root_candidate() || self.scope.is_some() || owner.namespace != 0
+            || self.overlay_directory || self.directory_path.as_deref() != Some("/") {
+            return Ok(None);
+        }
+        let synthetic = match crate::fs::candidate_model_lookup("/models") {
+            Ok(ino) => ino,
+            Err(e) if e == -abi::ENOENT => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if max == 0 || max > 64 { return Err(-abi::EINVAL); }
+        let identity = credentials.filesystem_identity();
+        let (ino, _, _) = fs.descriptor(owner, self.id, identity)
+            .map_err(errno)?.metadata().map_err(errno)?;
+        if ino != sosofs::layout::ROOT_INODE { return Ok(None); }
+        let mut file = fs.descriptor(owner, self.id, identity).map_err(errno)?;
+        // A shadowed placeholder's own READ permission is irrelevant:
+        // enumerate the root through the already authorized directory lease.
+        let placeholder = file.directory_contains("models").map_err(errno)?;
+        let prefix = if posix { 2 } else { 0 };
+        let physical_skip = if !placeholder && skip > prefix { skip - 1 } else { skip };
+        // Always call the ordinary listing first, even for a synthetic-only
+        // page, so the lease and LIST_DIRECTORY permission are revalidated.
+        let mut page = if posix {
+            file.directory_page_posix("/", physical_skip, max)
+        } else {
+            file.directory_page(physical_skip, max)
+        }.map_err(errno)?;
+        if placeholder {
+            for (name, ino, kind) in &mut page {
+                if name == "models" {
+                    *ino = synthetic;
+                    *kind = sosofs::layout::FT_DIR;
+                }
+            }
+        } else if skip <= prefix {
+            let at = prefix - skip;
+            if at < max && at <= page.len() {
+                if page.len() == max { page.pop(); }
+                page.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
+                page.insert(at, (alloc::string::String::from("models"),
+                    synthetic, sosofs::layout::FT_DIR));
+            }
+        }
+        Ok(Some(page))
+    }
+
     pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
         skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
@@ -539,6 +914,10 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            #[cfg(feature="v12-installed-root")]
+            if let Some(page) = self.root_models_page(&mut fs, owner, credentials, skip, max, false)? {
+                return Ok(page);
+            }
             if self.overlay_directory {
                 return fs.overlay_directory_page(owner,self.id,credentials.filesystem_identity(),skip,max,false).map_err(errno);
             }
@@ -560,6 +939,10 @@ impl ReadLease {
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
             if failed() { return Err(-abi::EIO); }
+            #[cfg(feature="v12-installed-root")]
+            if let Some(page) = self.root_models_page(&mut fs, owner, credentials, skip, max, true)? {
+                return Ok(page);
+            }
             if self.overlay_directory {
                 return fs.overlay_directory_page(owner,self.id,credentials.filesystem_identity(),skip,max,true).map_err(errno);
             }
@@ -848,7 +1231,9 @@ impl ReadLease {
             self.check_model(owner,credentials)?;
             let joined=alloc::format!("{base}/{relative}");
             // Check traversal even when the caller intends a mutation.
-            if relative.split('/').any(|p|p==".."){return Err(-abi::EACCES);}
+            // Every resolved path remains inside /models; mutation routing
+            // still rejects it, including paths involving in-mount '..'.
+            if relative.split('/').any(|p| p == "..") { model_lookup(&joined)?; }
             return Ok(joined);
         }
         let identity = credentials.filesystem_identity();

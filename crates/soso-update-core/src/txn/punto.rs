@@ -92,6 +92,10 @@ fn contenido_parse(s: &str) -> Result<Contenido, PuntoError> {
     })
 }
 
+fn hash_valido(c: &Contenido) -> bool {
+    c.hash.len() == 64 && c.hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Punto {
     pub fn nuevo(
         id: TxnId,
@@ -188,6 +192,74 @@ impl Punto {
         }
     }
 
+    /// Native retained-point admission: prove identity, destination and
+    /// exact rollback inventory against the transaction before any write.
+    /// A different retained point needs a separate cross-operation contract.
+    pub fn validar_rescate_nativo(
+        &self, rec: &crate::txn::bootrec::BootRecord,
+        journal: &crate::txn::journal::Journal, esp_guid: &str,
+    ) -> Result<(), PuntoError> {
+        use crate::txn::bootrec::Decision;
+        if rec.decision != Decision::Rescatar || rec.punto != Some(self.id)
+            || journal.id != self.id || rec.id != journal.id
+            || rec.dir != journal.id.dir()
+            || self.version != rec.version_anterior
+            || self.version != journal.version_anterior
+            || !rec.permite_version(&self.version)
+            || !rec.permite_version(&rec.version_nueva)
+        {
+            return Err(PuntoError::Campo("identidad rescate"));
+        }
+        self.validar_inventario_nativo(journal, esp_guid)
+    }
+
+    /// Check archival point identity and exact backup inventory without
+    /// pretending a historical point is authorized for active rescue.
+    pub fn validar_inventario_nativo(
+        &self, journal: &crate::txn::journal::Journal, esp_guid: &str,
+    ) -> Result<(), PuntoError> {
+        if self.id != journal.id || self.version != journal.version_anterior
+            || self.formato != PUNTO_FORMATO || self.seq == 0 || self.seq == u64::MAX
+        {
+            return Err(PuntoError::Campo("identidad punto"));
+        }
+        if esp_guid.is_empty() || self.guid_destino.is_empty() {
+            return Err(PuntoError::Campo("guid rescate"));
+        }
+        self.comprobar_destino(esp_guid)?;
+        journal.validate_native().map_err(|_| PuntoError::Campo("diario rescate"))?;
+        if journal.kernel_anterior.as_ref() != Some(&self.kernel)
+            || self.kernel.size == 0 || !hash_valido(&self.kernel)
+        {
+            return Err(PuntoError::Campo("kernel rescate"));
+        }
+        if self.entradas.len() != journal.entradas.len() {
+            return Err(PuntoError::Campo("inventario rescate"));
+        }
+        let mut by_path = alloc::collections::BTreeMap::new();
+        for entry in &journal.entradas {
+            by_path.insert(entry.path.as_str(), entry);
+        }
+        for entry in &self.entradas {
+            let path = entry.path.as_str();
+            if !crate::txn::journal::ruta_nativa(path) {
+                return Err(PuntoError::Campo("ruta rescate"));
+            }
+            let old = by_path.remove(path).ok_or(PuntoError::Campo("inventario rescate"))?;
+            if old.accion != entry.accion || old.respaldo != entry.respaldo
+                || entry.nuevo.is_some()
+                || match entry.accion {
+                    Accion::Crear => entry.respaldo.is_some(),
+                    _ => !entry.respaldo.as_ref().is_some_and(hash_valido),
+                }
+            {
+                return Err(PuntoError::Campo("respaldo rescate"));
+            }
+        }
+        if !by_path.is_empty() { return Err(PuntoError::Campo("inventario rescate")); }
+        Ok(())
+    }
+
     /// Relee el punto entero y comprueba tamaños y hashes.
     ///
     /// Se hace **antes de armar** la actualización siguiente y antes de usarlo
@@ -198,6 +270,9 @@ impl Punto {
             // Lo que la versión nueva añadió no tiene copia: volver atrás es
             // quitarlo, y para eso no hace falta leer nada.
             let Some(resp) = e.respaldo.as_ref() else {
+                if e.accion.exige_respaldo() {
+                    return Err(Fallo::FaltaRespaldo(e.path.clone()));
+                }
                 continue;
             };
             let datos = s
@@ -217,8 +292,7 @@ impl Punto {
         self.entradas
             .iter()
             .filter_map(|e| e.respaldo.as_ref().map(|c| c.size))
-            .sum::<u64>()
-            + self.kernel.size
+            .fold(self.kernel.size, u64::saturating_add)
     }
 }
 
@@ -463,4 +537,68 @@ pub fn candidata_fallida(decision: crate::txn::bootrec::Decision, version_regist
             | crate::txn::bootrec::Decision::RestauradoAPrueba
     ) && !version.is_empty()
         && version_registro == version
+}
+
+#[cfg(test)]
+mod native_rescue_tests {
+    use super::*;
+    use crate::txn::{bootrec::{BootRecord, Decision}, journal::{Journal, Progreso}, TxnState};
+
+    fn fixture() -> (Punto, BootRecord, Journal) {
+        let id = TxnId::from_manifest(b"retained native point");
+        let content = Contenido { size: 1, hash: "a".repeat(64) };
+        let mut j = Journal::nuevo(id, "0.9.1", "0.9.0");
+        j.estado = TxnState::Confirmado;
+        j.kernel_nuevo = Some(content.clone());
+        j.kernel_anterior = Some(content.clone());
+        j.entradas.push(Entrada { accion: Accion::Reemplazar, progreso: Progreso::Aplicado,
+            path: "bin/sosh".into(), nuevo: Some(content.clone()), respaldo: Some(content.clone()) });
+        let mut entries = j.entradas.clone();
+        entries[0].nuevo = None;
+        entries[0].progreso = Progreso::Respaldado;
+        let p = Punto::nuevo(id, "0.9.0", "build", "test-esp", content, entries);
+        let rec = BootRecord::nuevo(Decision::Rescatar, id, "0.9.1", "0.9.0", 2).con_punto(id);
+        (p, rec, j)
+    }
+
+    #[test]
+    fn native_rescue_requires_same_point_and_complete_inventory() {
+        let (p, r, j) = fixture();
+        assert_eq!(p.validar_rescate_nativo(&r, &j, "test-esp"), Ok(()));
+        assert!(p.validar_rescate_nativo(&r, &j, "another-esp").is_err());
+        let mut wrong = p.clone();
+        wrong.id = TxnId::from_manifest(b"another point");
+        assert!(wrong.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+        let mut wrong = p.clone();
+        wrong.entradas.clear();
+        assert!(wrong.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+        let mut wrong = p.clone();
+        wrong.entradas[0].respaldo = None;
+        assert!(wrong.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+        let mut wrong = p.clone();
+        wrong.kernel.hash.clear();
+        assert!(wrong.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+        let mut wrong = p.clone();
+        wrong.version = "0.8.0".into();
+        assert!(wrong.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+    }
+
+    #[test]
+    fn retained_reservation_saturates_instead_of_wrapping() {
+        let (mut p,_,_)=fixture();
+        p.kernel.size=u64::MAX-1;
+        p.entradas[0].respaldo.as_mut().unwrap().size=8;
+        assert_eq!(p.bytes_a_restaurar(),u64::MAX);
+        assert_eq!(reserva_efectiva(&p),u64::MAX);
+    }
+
+    #[test]
+    fn native_rescue_does_not_target_its_own_journal_or_models() {
+        let (mut p, r, mut j) = fixture();
+        for path in ["var/lib/soso-update/abc/diario.0", "models/a", "bin/./sosh"] {
+            p.entradas[0].path = path.into();
+            j.entradas[0].path = path.into();
+            assert!(p.validar_rescate_nativo(&r, &j, "test-esp").is_err());
+        }
+    }
 }

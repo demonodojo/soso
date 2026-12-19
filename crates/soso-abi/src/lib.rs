@@ -410,6 +410,14 @@ pub const UPD_WHICH_TXN: u64 = 3;
 /// el GUID de **esta** ESP, que es lo que ata un punto de recuperación a su
 /// instalación.
 pub const UPD_WHICH_MODE: u64 = 4;
+/// Read-only runtime OTA policy (one 512-byte sector, offset zero).
+/// Older kernels return EINVAL for this selector; the original ABI is
+/// otherwise unchanged. A1 clients must not interpret a disabled policy
+/// as an absent update journal or as permission to stage an operation.
+pub const UPD_WHICH_POLICY: u64 = 5;
+pub const UPD_POLICY_SIZE: usize = 512;
+pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";
+pub const UPD_POLICY_LEGACY: &[u8] = b"SOSO-OTA-POLICY v1\nstate=legacy\n";
 pub const UPD_MAILBOX_SIZE: usize = 4096;
 pub const UPD_KERNEL_META_SIZE: usize = 512;
 pub const UPD_KERNEL_SLOT_SIZE: u64 = 64 * 1024 * 1024;

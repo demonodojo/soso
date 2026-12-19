@@ -1,0 +1,207 @@
+//! Read-only native history admission. A terminal decision alone cannot
+//! prove that another operation directory is not pending.
+use alloc::{format, string::String, vec::Vec, collections::BTreeSet};
+use super::{TxnState, bootrec::BootRecord, journal::Journal, punto::Punto};
+use super::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
+
+pub const BASE: &str = "/var/lib/soso-update";
+pub const MAX_RECORD: usize = 2 * 1024 * 1024;
+pub const MAX_BACKUP: usize = 64 * 1024 * 1024;
+const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+const MAX_DIRS: usize = 64;
+const MAX_ENTRIES: usize = 16384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point, Backup }
+
+/// Implementations must not follow symlinks, accept special files or
+/// allocate more than max bytes. None means a genuinely absent path.
+pub trait Reader {
+    fn directories(&mut self) -> Result<Vec<String>, HistoryError>;
+    fn read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, HistoryError>;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub journals: usize,
+    pub points: usize,
+    pub backup_bytes: u64,
+    /// Only the point referenced by the current EFI decision owns the single kernel slot.
+    pub referenced_kernel: Option<super::journal::Contenido>,
+}
+
+pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
+    -> Result<Report, HistoryError>
+{
+    inspect_inner(reader,record,guid,false)
+}
+
+/// Only the prospective trial record may have a pending journal. This
+/// is publication evidence, not permission to boot that trial.
+pub fn inspect_trial<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str)
+    ->Result<Report,HistoryError>
+{
+    if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
+        return Err(HistoryError::Decision);
+    }
+    inspect_inner(reader,Some(record),guid,true)
+}
+fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool)
+    ->Result<Report,HistoryError>
+{
+    let dirs = reader.directories()?;
+    if dirs.len() > MAX_DIRS { return Err(HistoryError::Limit); }
+    if record.is_none() && !dirs.is_empty() { return Err(HistoryError::Decision); }
+    let mut report = Report::default();
+    let mut seen = BTreeSet::new();
+    let mut found_point = false;
+    let mut found_current = false;
+    let mut entries = 0usize;
+    for dir in dirs {
+        if dir.len() != 16 || !dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !seen.insert(dir.clone()) {
+            return Err(HistoryError::Directory);
+        }
+        let base = format!("{BASE}/{dir}");
+        let a = reader.read(&format!("{base}/diario.0"), MAX_RECORD)?;
+        let b = reader.read(&format!("{base}/diario.1"), MAX_RECORD)?;
+        let j = Journal::pick_native([a.as_deref(), b.as_deref()]).map_err(|_| HistoryError::Journal)?;
+        if j.id.dir() != dir { return Err(HistoryError::Journal); }
+        let current_trial=trial && j.estado==TxnState::Probando
+            && record.is_some_and(|r|r.id==j.id && r.dir==dir);
+        if !current_trial && !matches!(j.estado, TxnState::Confirmado | TxnState::Revertido | TxnState::Descartado) {
+            return Err(HistoryError::Pending);
+        }
+        entries = entries.checked_add(j.entradas.len()).ok_or(HistoryError::Limit)?;
+        if entries > MAX_ENTRIES { return Err(HistoryError::Limit); }
+        report.journals += 1;
+        if let Some(r) = record.filter(|r| r.dir == dir) {
+            if r.id != j.id || r.version_nueva != j.version_nueva || r.version_anterior != j.version_anterior
+                || (!current_trial && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal) {
+                return Err(HistoryError::Decision);
+            }
+            found_current = true;
+        }
+        let point = reader.read(&format!("{base}/punto.rec"), MAX_RECORD)?;
+        let referenced = record.is_some_and(|r| r.punto == Some(j.id));
+        if let Some(bytes) = point {
+            let p = Punto::parse(&bytes).map_err(|_| HistoryError::Point)?;
+            p.validar_inventario_nativo(&j, guid).map_err(|_| HistoryError::Point)?;
+            for e in &p.entradas {
+                if let Some(c) = &e.respaldo {
+                    let max = usize::try_from(c.size).map_err(|_| HistoryError::Limit)?;
+                    report.backup_bytes = report.backup_bytes.checked_add(c.size).ok_or(HistoryError::Limit)?;
+                    if max > MAX_BACKUP || report.backup_bytes > MAX_TOTAL { return Err(HistoryError::Limit); }
+                    let data = reader.read(&format!("{base}/respaldo/{}", e.path), max)?
+                        .ok_or(HistoryError::Backup)?;
+                    if data.len() != max || crate::hex_sha256(&data) != c.hash {
+                        return Err(HistoryError::Backup);
+                    }
+                }
+            }
+            if referenced {
+                found_point = true;
+                report.referenced_kernel = Some(p.kernel.clone());
+            }
+            report.points += 1;
+        } else if referenced {
+            return Err(HistoryError::Point);
+        }
+    }
+    if let Some(r) = record {
+        if r.dir != r.id.dir() || (r.punto.is_some() && !found_point) {
+            return Err(HistoryError::Point);
+        }
+        if !found_current && (trial || reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Ausente) != Recuperacion::Normal) {
+            return Err(HistoryError::Decision);
+        }
+    }
+    // Kernel backup bytes live in EFI. The expectation is exported to the
+    // caller for independent readback; it is not evidence of restoration.
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{TxnId, bootrec::Decision, journal::{Accion, Contenido, Entrada, Progreso}};
+    use alloc::collections::BTreeMap;
+    struct Memory { dirs: Vec<String>, files: BTreeMap<String, Vec<u8>> }
+    impl Reader for Memory {
+        fn directories(&mut self) -> Result<Vec<String>, HistoryError> { Ok(self.dirs.clone()) }
+        fn read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, HistoryError> {
+            match self.files.get(path) {
+                Some(b) if b.len() > max => Err(HistoryError::Limit),
+                b => Ok(b.cloned()),
+            }
+        }
+    }
+    fn fixture() -> (Memory, BootRecord, Journal) {
+        let id = TxnId::from_manifest(b"history");
+        let c = Contenido { size: 3, hash: crate::hex_sha256(b"old") };
+        let mut j = Journal::nuevo(id, "1.1.0", "1.0.0");
+        j.estado = TxnState::Confirmado;
+        j.seq = 5;
+        j.kernel_nuevo = Some(c.clone());
+        j.kernel_anterior = Some(c.clone());
+        j.entradas.push(Entrada { accion: Accion::Reemplazar, progreso: Progreso::Aplicado,
+            path: "bin/app".into(), nuevo: Some(c.clone()), respaldo: Some(c.clone()) });
+        let mut entries = j.entradas.clone();
+        entries[0].nuevo = None;
+        entries[0].progreso = Progreso::Respaldado;
+        let p = Punto::nuevo(id,"1.0.0","build","esp",c,entries);
+        let mut m = Memory { dirs: alloc::vec![id.dir()], files: BTreeMap::new() };
+        let base = format!("{BASE}/{}", id.dir());
+        m.files.insert(format!("{base}/diario.1"), j.format());
+        m.files.insert(format!("{base}/punto.rec"), p.format());
+        m.files.insert(format!("{base}/respaldo/bin/app"), b"old".to_vec());
+        (m, BootRecord::nuevo(Decision::Confirmado,id,"1.1.0","1.0.0",5).con_punto(id), j)
+    }
+    #[test]
+    fn history_requires_terminal_matching_and_complete_backups() {
+        let (mut m,r,mut j)=fixture();
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Ok(Report{journals:1,points:1,backup_bytes:3,referenced_kernel:j.kernel_anterior.clone()}));
+        assert_eq!(inspect(&mut m,None,"esp"),Err(HistoryError::Decision));
+        assert_eq!(inspect(&mut m,Some(&r),"foreign"),Err(HistoryError::Point));
+        let base=format!("{BASE}/{}",j.id.dir());
+        m.files.insert(format!("{base}/respaldo/bin/app"),b"bad".to_vec());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Backup));
+        j.estado=TxnState::Probando;
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Pending));
+    }
+    #[test]
+    fn trial_history_admits_only_current_applied_journal_and_complete_point() {
+        let (mut m,mut r,mut j)=fixture();
+        r.decision=Decision::Probando;
+        j.estado=TxnState::Probando;
+        let base=format!("{BASE}/{}",r.dir);
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Pending));
+        assert!(inspect_trial(&mut m,&r,"esp").is_ok());
+        let other=TxnId::from_manifest(b"other pending trial");
+        let mut foreign=j.clone();foreign.id=other;
+        m.dirs.push(other.dir());
+        m.files.insert(format!("{BASE}/{}/diario.1",other.dir()),foreign.format());
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Pending));
+        m.dirs.pop();
+        m.files.remove(&format!("{base}/punto.rec"));
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Point));
+        r.decision=Decision::Confirmado;
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Decision));
+    }
+
+    #[test]
+    fn history_rejects_missing_referenced_point_and_unrelated_pending_directory() {
+        let (mut m,r,_)=fixture();
+        let other=TxnId::from_manifest(b"another");
+        let mut j=Journal::nuevo(other,"1.2.0","1.1.0");
+        j.seq=1;
+        m.dirs.push(other.dir());
+        m.files.insert(format!("{BASE}/{}/diario.1",other.dir()),j.format());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Pending));
+        m.dirs.pop();
+        m.files.remove(&format!("{BASE}/{}/punto.rec",r.id.dir()));
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Point));
+    }
+}

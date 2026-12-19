@@ -16,6 +16,15 @@ la corrupción del heap del kernel en hardware y que el USB live sólo rehace la
 ESP con un flasheo completo.** El plan manda:
 [`docs/PLAN-ACTUALIZACIONES.md`](../../../docs/PLAN-ACTUALIZACIONES.md).
 
+## SosoFS v12 A1
+
+OTA está explícitamente deshabilitada en A1. Mantener el rechazo temprano
+antes de descargar o preparar una actualización, sin escritura de ESP ni
+confirmación legacy. No ampliar los escritores experimentales ni iniciar
+A2 durante la estabilización del #246; corregir sólo regresiones y
+conservar las pruebas OTA existentes para v11. Ver
+docs/PLAN-SOSOFS-V12-ROG.md.
+
 ## La idea, en una frase
 
 Una actualización es **una pareja kernel + rootfs** que se confirma o se deshace

@@ -5722,9 +5722,21 @@ static int check_g4e_chan_ce(const struct gsp_libos *lo)
             unsigned before_doorbell = fake_doorbell_writes;
             uint32_t saved_sem = *(volatile uint32_t *)chan.notifier.va;
             *(volatile uint32_t *)chan.notifier.va = ce.seq;
+            /* CE timeout drains asynchronous firmware events. The mock
+             * preposts synchronous replies for the subsequent GR0 RPCs;
+             * hide those future replies until their requests are issued.
+             * Otherwise the timeout consumes an unrelated channel reply. */
+            uint32_t future_write = msgq->tx.writePtr;
+            uint32_t event_read = *rpc.rptr;
+            msgq->tx.writePtr = event_read;
             fake_ktime_step = 1000000ull;
             int rc = gsp_buf_upload_dma(&buf, va, 0, phys, 3u, 0u, 3u * 4096u);
             fake_ktime_step = fake_ktime_now = 0;
+            if (*rpc.rptr != event_read) {
+                printf("FALLO: CE timeout advanced an empty event queue\n");
+                return -1;
+            }
+            msgq->tx.writePtr = future_write;
             if (rc != -2 || buf.dma_window_state != 2 || !ce.stuck ||
                 ce.seq != before_seq + 1 || fake_doorbell_writes != before_doorbell + 1) {
                 printf("FALLO: timeout CE no conserva ventana incierta\n");

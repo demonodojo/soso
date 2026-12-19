@@ -2,6 +2,8 @@
 
 use crate::drivers::espfat::{self, SECTOR, Slot};
 use spin::Once;
+use core::sync::atomic::{AtomicBool, Ordering};
+use soso_update_core::txn::bootrec::BootPublication;
 use soso_abi as abi;
 
 static MAILBOX: Once<Option<Slot>> = Once::new();
@@ -11,9 +13,54 @@ static TXN: Once<Option<Slot>> = Once::new();
 static MODE: Once<Option<Slot>> = Once::new();
 // Serialize the read/validate/write/flush sequence for boot decisions.
 static TXN_WRITE: spin::Mutex<()> = spin::Mutex::new(());
+// An I/O error can mean a decision reached the medium despite the error.
+// Never retry a publication in the same boot after an uncertain outcome.
+static TXN_UNCERTAIN: AtomicBool = AtomicBool::new(false);
+// An expanded decision record must never be repaired back to legacy size.
+static NATIVE_DECISION: AtomicBool = AtomicBool::new(false);
+
+/// A native decision cannot be interpreted as an absent legacy record.
+pub(crate) fn native_layout_detected() -> bool {
+    NATIVE_DECISION.load(Ordering::Acquire)
+}
+
+/// Called immediately after disk discovery, before any FAT writer.
+/// A malformed larger-than-legacy file or an unreadable directory is
+/// ambiguous: preserve it instead of attempting a legacy repair.
+pub(crate) fn detect_layout() {
+    if !crate::drivers::live_disk::esp_available() { return; }
+    match espfat::declared_size(b"SOSOTXN ",b"BIN") {
+        Ok(Some(size)) if size > soso_update_core::UPD_BOOTREC_SIZE => {
+            NATIVE_DECISION.store(true, Ordering::Release);
+            crate::println!("V12_OTA_NATIVE_LAYOUT_READ_ONLY");
+        }
+        Err(_) => {
+            NATIVE_DECISION.store(true, Ordering::Release);
+            crate::println!("V12_OTA_LAYOUT_UNCERTAIN_READ_ONLY");
+        }
+        _ => {}
+    }
+}
 
 pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
+        return;
+    }
+    // Keep the installed identity available read-only, without exposing
+    // a legacy-size transaction view of the expanded file.
+    if native_layout_detected() {
+        MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
+        return;
+    }
+    // The v12 recovery writer is not enabled. Discover existing slots
+    // without repairing, allocating or relocating anything in FAT.
+    if crate::drivers::live_disk::protected_root() {
+        MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ", b"TXT", abi::UPD_MAILBOX_SIZE));
+        KERNEL.call_once(|| espfat::locate(b"SOSOKRN ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
+        TXN.call_once(|| espfat::locate(b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE));
+        MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
+        META.call_once(|| espfat::locate(b"SOSOKRN ", b"MET", abi::UPD_KERNEL_META_SIZE));
+        crate::println!("V12_OTA_ESP_READ_ONLY");
         return;
     }
     // Los huecos imprescindibles se reponen aquí, en la máquina instalada.
@@ -136,7 +183,16 @@ fn nombre(which: u64) -> &'static str {
     }
 }
 
+/// A1 keeps every public OTA writer closed even if mount/admission fails.
+pub(crate) fn ota_disabled() -> bool {
+    crate::drivers::live_disk::protected_root() || native_layout_detected()
+        || crate::task::v12_io::root_test()
+}
+
 pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
+    if ota_disabled() {
+        return Err(-abi::EROFS);
+    }
     if data.is_empty() {
         return Ok(());
     }
@@ -155,16 +211,16 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
     } else {
         None
     };
-    if which == abi::UPD_WHICH_TXN {
+    let publication = if which == abi::UPD_WHICH_TXN {
+        if TXN_UNCERTAIN.load(Ordering::Acquire) { return Err(-abi::EIO); }
         if !crate::drivers::live_disk::backend_supports_durable_flush() {
             return Err(-abi::ENOTSUP);
         }
         let mut current = alloc::vec![0u8; soso_update_core::UPD_BOOTREC_SIZE];
-        read(which, 0, &mut current)?;
-        soso_update_core::txn::bootrec::BootRecord::validar_publicacion(
-            &current, offset as usize, data,
-        ).map_err(|_| -abi::EINVAL)?;
-    }
+        if read(which, 0, &mut current)? != current.len() { return Err(-abi::EIO); }
+        Some(BootPublication::prepare(&current, offset as usize, data)
+            .map_err(|_| -abi::EINVAL)?)
+    } else { None };
     let ok = crate::drivers::logbuf::run_without_capture(|| {
         let mut lba = slot.data_lba + offset / SECTOR as u64;
         for chunk in data.chunks(SECTOR) {
@@ -180,6 +236,19 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
         }
         true
     });
+    // The writer lock still covers readback of the complete record, not
+    // merely the slot we wrote. A failed write, flush or verification
+    // leaves the durable decision uncertain until recovery on next boot.
+    let ok = if let Some(publication) = publication {
+        let mut after = alloc::vec![0u8; soso_update_core::UPD_BOOTREC_SIZE];
+        let verified = ok && read(which, 0, &mut after).ok() == Some(after.len())
+            && publication.verify(&after).is_ok();
+        if !verified {
+            TXN_UNCERTAIN.store(true, Ordering::Release);
+            crate::println!("updslot: decision publication uncertain; reboot for recovery");
+        }
+        verified
+    } else { ok };
     // Los huecos pequeños son las decisiones durables de la actualización, así
     // que se registran enteros. El kernel llega en miles de trozos: sólo se
     // anotan el principio, el final y un hito cada 16 MiB, para no ahogar el
@@ -201,6 +270,13 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
 }
 
 pub fn read(which: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+    if which==abi::UPD_WHICH_POLICY {
+        if offset!=0 || out.len()!=abi::UPD_POLICY_SIZE {return Err(-abi::EINVAL);}
+        out.fill(0);
+        let policy=if ota_disabled() {abi::UPD_POLICY_DISABLED} else {abi::UPD_POLICY_LEGACY};
+        out[..policy.len()].copy_from_slice(policy);
+        return Ok(out.len());
+    }
     if out.is_empty() {
         return Ok(0);
     }

@@ -480,8 +480,11 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
             audit_denial(super::current_pid(), contenedor, credentials.uid(), true, f.nr, -abi::ENOSYS);
             Err(-abi::ENOSYS)
         } else { dispatch_linux(f) }
-    } else if host_device_syscall(f.nr)
+    } else if (host_device_syscall(f.nr)
         .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
+        // A fixed, public policy string is not a firmware read capability.
+        // Confined namespaces retain the ordinary syscall restrictions.
+        && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && a1==abi::UPD_WHICH_POLICY))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr))
         || (f.nr == abi::SYS_SECURITY_AUDIT_READ && !credentials.allows(contenedor, super::Capability::SecurityAdmin)) {
         audit_denial(super::current_pid(), contenedor, credentials.uid(), false, f.nr, -abi::EPERM);
@@ -1876,12 +1879,12 @@ fn sys_write_plazo(
     let data = user_slice(buf, len)?;
     let pty_slot = with_fd(fd, |slot| {
         Ok(match slot {
-            Fd::PtyMaster(s) => Some(*s),
+            Fd::PtyMaster(s) => Some(super::pty::MasterPin::new(*s)),
             _ => None,
         })
     })?;
     if let Some(slot) = pty_slot {
-        super::pty::master_write(slot, &data);
+        super::pty::master_write(slot.slot(), &data);
         return Ok(len);
     }
     // La consola y la cuota C4 se leen fuera de with_fd (que ya tiene
@@ -1902,9 +1905,12 @@ fn sys_write_plazo(
             // metadata». 256 MiB cubre rlibs y rmetas; los modelos de
             // `/var/models` no pasan por aquí (ver `sys_open`).
             const THRESH: usize = 256 * 1024 * 1024;
-            let end = pos.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+            let offset = *pos.lock();
+            let end = offset.checked_add(data.len()).ok_or(-abi::EINVAL)?;
             if buffer_limit < THRESH { check_file_buffer(end as u64, buffer_limit)?; }
             if end > THRESH {
+                // Streaming conversion cannot split a shared open description.
+                if alloc::sync::Arc::strong_count(pos) != 1 { return Err(-abi::ENOMEM); }
                 if with_vfs(||crate::vfs::stat_inode(*inode)).is_ok_and(|st|st._pad[..4]!=[0;4]) {return Err(-abi::ENOMEM)}
                 convert_writebuf_to_stream(&cuota, f, &data)?;
                 return Ok(len);
@@ -1922,8 +1928,8 @@ fn sys_write_plazo(
                     .unwrap_or(0);
                 comprobar_cabe_disco(&cuota, fin.saturating_sub(previo))?;
             }
-            super::fcache::escribir(*inode, *pos, &data).ok_or(-abi::EIO)?;
-            *pos += data.len();
+            super::fcache::escribir(*inode, offset, &data).ok_or(-abi::EIO)?;
+            *pos.lock() = end;
             Ok(len)
         }
         Fd::StreamWrite {
@@ -2000,7 +2006,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
     })?;
     let pty_slot = with_fd(fd, |slot| {
         Ok(match slot {
-            Fd::PtyMaster(s) => Some(*s),
+            Fd::PtyMaster(s) => Some(super::pty::MasterPin::new(*s)),
             _ => None,
         })
     })?;
@@ -2009,7 +2015,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
             return Ok(0);
         }
         let mut dst = user_slice_mut(buf, len)?;
-        let n = super::pty::master_try_read(slot, dst.as_mut_slice());
+        let n = super::pty::master_try_read(slot.slot(), dst.as_mut_slice());
         if n > 0 {
             dst.flush()?;
             return Ok(n as u64);
@@ -2145,6 +2151,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
         // imagen con `read(true).write(true)` y relee lo que acaba de formatear.
         // El contenido vive en la caché por inodo, así que se lee de ahí.
         Fd::WriteBuf { inode, pos, .. } => {
+            let mut pos = pos.lock();
             let n = super::fcache::leer(*inode, *pos, dst.as_mut_slice()).ok_or(-abi::EIO)?;
             *pos += n;
             dst.flush()?;
@@ -2353,7 +2360,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                 let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(data.len())} else {0};
                 super::fcache::abrir(ino,dir,&name,||data);
                 if flags & abi::O_TRUNC!=0 {super::fcache::truncar(ino,0).ok_or(-abi::EIO)?;}
-                let fd=Fd::WriteBuf{inode:ino,dir,name,pos:if flags & abi::O_TRUNC!=0{0}else{pos},protegida:soso_update_core::es_administrada(&path)};
+                let fd=Fd::WriteBuf{inode:ino,dir,name,pos:alloc::sync::Arc::new(spin::Mutex::new(if flags & abi::O_TRUNC!=0{0}else{pos})),protegida:soso_update_core::es_administrada(&path)};
                 return super::with_current(|p|alloc_fd(p,fd));
             }
         }
@@ -2420,7 +2427,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             {
                 let ino = lookup.unwrap();
                 super::fcache::abrir(ino, dir, &name, || data);
-                Fd::WriteBuf { inode: ino, dir, name, pos, protegida }
+                Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(pos)), protegida }
             }
         } else if (!exists || flags & abi::O_TRUNC != 0)
             && flags & abi::O_APPEND == 0
@@ -2450,7 +2457,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                 // contenido: `O_TRUNC` lo vacía igualmente.
                 super::fcache::truncar(ino, 0).ok_or(-abi::EIO)?;
             }
-            Fd::WriteBuf { inode: ino, dir, name, pos: 0, protegida }
+            Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), protegida }
         } else {
             Fd::StreamWrite {
                 dir,
@@ -2574,8 +2581,16 @@ fn sys_seek(fd: u64, off: i64, whence: u64) -> Result<u64, i64> {
             }
             Fd::LazyFile { size, pos, .. } => (pos, *size),
             Fd::WriteBuf { inode, pos, .. } => {
-                let len = super::fcache::largo(*inode).unwrap_or(0);
-                (pos, len)
+                let mut pos = pos.lock();
+                let base = match whence {
+                    abi::SEEK_SET => 0,
+                    abi::SEEK_CUR => i64::try_from(*pos).map_err(|_| -abi::EINVAL)?,
+                    abi::SEEK_END => i64::try_from(super::fcache::largo(*inode).unwrap_or(0)).map_err(|_| -abi::EINVAL)?,
+                    _ => return Err(-abi::EINVAL),
+                };
+                let next = base.checked_add(off).filter(|n| *n >= 0).ok_or(-abi::EINVAL)?;
+                *pos = next as usize;
+                return Ok(next as u64);
             }
             Fd::StreamWrite { pos, buf, .. } => {
                 let len = *pos + buf.len();
@@ -3857,6 +3872,9 @@ fn sys_meminfo(out: u64) -> Result<u64, i64> {
     if !user_range_ok(out, n, true) {
         return Err(-abi::EFAULT);
     }
+    // Report physically available frames, including completed retirement
+    // tickets. Pending acknowledgements remain excluded from free_frames.
+    crate::mm::reclaim::drain_retired();
     let fa = crate::mm::FRAME_ALLOC.get().ok_or(-abi::ENOMEM)?;
     // RECLAIM can acquire page-table locks; mapping paths can acquire the
     // frame allocator. Never acquire RECLAIM while holding FRAME_ALLOC.
@@ -3920,7 +3938,7 @@ fn proc_state_abi(s: super::State) -> u8 {
     match s {
         State::Runnable => PROC_STATE_RUNNABLE,
         State::Running => PROC_STATE_RUNNING,
-        State::Sleeping(_) => PROC_STATE_SLEEPING,
+        State::Sleeping(_) | State::LinuxSleeping { .. } => PROC_STATE_SLEEPING,
         State::WaitingChild { .. } => PROC_STATE_WAIT_CHILD,
         State::WaitingTty { .. } => PROC_STATE_WAIT_TTY,
         State::WaitingPipe { .. } => PROC_STATE_WAIT_PIPE,
@@ -4118,7 +4136,8 @@ fn convert_writebuf_to_stream(cuota: &CuotaDisco, f: &mut Fd, data: &[u8]) -> Re
     let dir_val = *dir;
     let name_val = name.clone();
     let protegida_val = *protegida;
-    let written = *pos;
+    if alloc::sync::Arc::strong_count(pos) != 1 { return Err(-abi::ENOMEM); }
+    let written = *pos.lock();
     let ino_val = *inode;
     // El prefijo vive en la caché desde N-001. Se saca una copia y se suelta la
     // entrada: a partir de aquí el fichero lo lleva `StreamWrite`.
@@ -4187,6 +4206,9 @@ fn sys_version(buf: u64, len: u64) -> Result<u64, i64> {
 
 #[cfg(feature = "drv-live-disk")]
 fn sys_upd_write(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64> {
+    // Reject before copying a user-provided buffer or allocating memory.
+    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
+    if which==abi::UPD_WHICH_POLICY {return Err(-abi::EINVAL);}
     if len == 0 {
         return Ok(0);
     }
@@ -4213,6 +4235,9 @@ fn sys_upd_write(_which: u64, _offset: u64, _buf: u64, _len: u64) -> Result<u64,
 
 #[cfg(feature = "drv-live-disk")]
 fn sys_upd_read(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64> {
+    if which==abi::UPD_WHICH_POLICY && (offset!=0 || len!=abi::UPD_POLICY_SIZE as u64) {
+        return Err(-abi::EINVAL);
+    }
     if len == 0 || len % 512 != 0 || offset % 512 != 0 {
         return Err(-abi::EINVAL);
     }
@@ -5087,10 +5112,10 @@ fn sys_pty_open() -> Result<u64, i64> {
 
 fn sys_pty_resize(fd: u64, cols: u64, rows: u64) -> Result<u64, i64> {
     let slot = with_fd(fd, |f| match f {
-        Fd::PtyMaster(slot) => Ok(*slot),
+        Fd::PtyMaster(slot) => Ok(super::pty::MasterPin::new(*slot)),
         _ => Err(-abi::EBADF),
     })?;
-    super::pty::set_size(slot, cols as u32, rows as u32)?;
+    super::pty::set_size(slot.slot(), cols as u32, rows as u32)?;
     Ok(0)
 }
 
@@ -5438,14 +5463,55 @@ fn sys_truncate(path_ptr: u64, path_len: u64, size: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// Linux x86-64 nanosleep and clock_nanosleep. Copy the signed wire
+/// timespec before blocking; never retain an allocation on the abandoned
+/// syscall stack. Absolute deadlines do not use the remainder pointer.
+fn linux_nanosleep(
+    f: &mut SyscallFrame, clock: u64, flags: u64, req: u64, rem: u64,
+) -> Result<u64, i64> {
+    if !matches!(clock, abi::CLOCK_REALTIME | abi::CLOCK_MONOTONIC) || flags > 1 {
+        return Err(-abi::EINVAL);
+    }
+    let duration = {
+        let wire = user_slice(req, 16)?;
+        let sec = i64::from_le_bytes(wire[..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(wire[8..].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(-abi::EINVAL);
+        }
+        (sec as u64).checked_mul(1_000_000_000)
+            .and_then(|v| v.checked_add(nsec as u64)).ok_or(-abi::EINVAL)?
+    };
+    let remaining = if flags == 0 { rem } else { 0 };
+    if remaining != 0 {
+        // Linux only writes rem on interruption. Prefault a valid lazy
+        // destination now, but defer EFAULT until a signal actually needs
+        // to write it. Signal delivery rechecks the mapping under PROCS.
+        let _ = user_range_ok(remaining, 16, true);
+    }
+    let now = crate::time::monotonic_ns();
+    let deadline_ns = if flags == 1 {
+        if clock == abi::CLOCK_MONOTONIC {
+            duration
+        } else {
+            // Fixed realtime epoch; relative waits always use monotonic time.
+            duration.saturating_sub(crate::arch::rtc::realtime_offset_ns())
+        }
+    } else {
+        now.checked_add(duration).ok_or(-abi::EINVAL)?
+    };
+    if deadline_ns <= now { return Ok(0); }
+    super::block_current(ctx_from_frame(f), State::LinuxSleeping { deadline_ns, remaining })
+}
+
 fn sys_clock_gettime(clock_id: u64, out: u64) -> Result<u64, i64> {
     if !user_range_ok(out, core::mem::size_of::<abi::Timespec>() as u64, true) {
         return Err(-abi::EFAULT);
     }
     let (sec, nsec) = match clock_id {
         abi::CLOCK_REALTIME => {
-            let s = crate::time::wall_secs() as i64;
-            (s, 0i64)
+            let ns = crate::arch::rtc::realtime_ns();
+            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         abi::CLOCK_MONOTONIC => {
             let ns = crate::time::monotonic_ns() as i64;
@@ -5523,7 +5589,6 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
         if oldfd == newfd { return Ok((newfd, None)); }
-        let cloned = clone_fd(old);
         while p.fds.len() <= newfd as usize {
             p.fds.push(None);
         }
@@ -5536,6 +5601,9 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
                 fd => drop_fd_con(&cuota, fd)?,
             }
         }
+        // Clone only after any fallible publication of the old target.
+        // On failure no extra PTY/pipe/socket/cache reference is leaked.
+        let cloned = clone_fd(p.fds[oldfd as usize].as_ref().ok_or(-abi::EBADF)?);
         // Keep replacement atomic with respect to the shared FD table.
         p.fds[newfd as usize] = Some(cloned);
         p.fds.set_legacy_cloexec(newfd as usize, false);
@@ -5574,7 +5642,7 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
                 inode: *inode,
                 dir: *dir,
                 name: name.clone(),
-                pos: *pos,
+                pos: pos.clone(),
                 protegida: *protegida,
             }
         }
@@ -5616,7 +5684,10 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
         }
         Fd::Tty => Fd::Tty,
         Fd::Log => Fd::Log,
-        Fd::PtyMaster(s) => Fd::PtyMaster(*s),
+        Fd::PtyMaster(s) => {
+            super::pty::retain_master(*s);
+            Fd::PtyMaster(*s)
+        },
     }
 }
 
@@ -5637,6 +5708,7 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 /// Confirma la pareja kernel+rootfs tras acreditar el arranque.
 #[cfg(feature = "drv-live-disk")]
 fn sys_txn_confirm() -> Result<u64, i64> {
+    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
     if crate::drivers::txnaplica::confirmar() {
         Ok(0)
     } else {
@@ -6284,10 +6356,10 @@ fn sys_dlclose(handle: u64) -> Result<u64,i64> {
 /// Keep ENOSYS for unimplemented Linux operations, as expected by libc.
 fn container_linux_syscall_allowed(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
-        | 20 | 21 | 24 | 32 | 33 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 74 | 77
+        | 20 | 21 | 24 | 32 | 33 | 35 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 72 | 74 | 77
         | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
-        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 231 | 257 | 262 | 265 | 266
-        | 267 | 318) || (matches!(nr,17|18|72|76|81|84|90|92|258|260|263|264|268|269|316|439)
+        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 230 | 231 | 257 | 262 | 265 | 266
+        | 267 | 318) || (matches!(nr,17|18|76|81|84|90|92|258|260|263|264|268|269|316|439)
         && super::with_current(|p|p.v12_scope.is_some()))
 }
 
@@ -6326,6 +6398,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         24 => sys_sched_yield(f),
         32 => sys_dup(a),
         33 => sys_dup2(a,b),
+        35 => linux_nanosleep(f, abi::CLOCK_MONOTONIC, 0, a, b),
         39 => Ok(super::linux_group_identity().0),
         186 => Ok(super::current_vista()),
         56 if a==17 && b==0 && c==0 && d==0 && e==0 => linux_fork(f),
@@ -6373,6 +6446,7 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
             Ok(super::current_vista())
         },
         228 => sys_clock_gettime(a,b),
+        230 => linux_nanosleep(f, a, b, c, d),
         231 => super::exit_group(a as u8),
         257 => sys_linux_openat(a,b,c,d),
         258 if c <= 0o777 => linux_v12_mutation_at(a,b, |path| super::v12_io::PathMutation::Mkdir(path,c as u16)),
@@ -6403,10 +6477,11 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
             let old = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
             if arg >= MAX_FDS as u64 { return Err(-abi::EINVAL); }
             let Fd::V12Read { lease, pos, .. } = old else {
-                // Legacy file cursors and stream/PTY ownership do not
-                // implement Linux shared open-description duplication yet.
+                // Buffered writers share the cursor and cached inode. Other
+                // legacy file cursors and stream/PTY ownership are not ready.
                 if !matches!(old, Fd::Tty | Fd::PipeRead(_) | Fd::PipeWrite(_)
-                    | Fd::Tcp { .. } | Fd::Udp { .. } | Fd::Virtual { .. } | Fd::Log) {
+                    | Fd::Tcp { .. } | Fd::Udp { .. } | Fd::Virtual { .. } | Fd::Log
+                    | Fd::WriteBuf { .. }) {
                     return Err(-abi::ENOSYS);
                 }
                 if matches!(old, Fd::Log) && !host_device_allowed(p.credentials, p.contenedor, HostDevice::KernelLog) {

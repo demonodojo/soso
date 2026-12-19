@@ -1159,6 +1159,83 @@ fn extend_chain(vol: &Vol, fat: &mut [u8], start: u32, old_n: u32, new_n: u32) {
     mark_run(vol, fat, extra, new_n - old_n);
 }
 
+/// Refresh only the advisory FAT32 FSInfo fields on a bounded offline ESP
+/// copy after raw allocation changes. Never repair FAT chains or directories:
+/// the subsequent read-only fsck must still reject structural corruption.
+pub(crate) fn refresh_offline_fsinfo(img: &Path) -> Result<(), String> {
+    let mut f = OpenOptions::new().read(true).write(true).open(img)
+        .map_err(|e| format!("open FSInfo {}: {e}", img.display()))?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 * 1024 {
+        return Err("FSInfo requires a bounded regular ESP copy".into());
+    }
+    let mut boot = [0u8; 512];
+    read_at(&mut f, 0, &mut boot)?;
+    let p = espfat_core::Params::parse(&boot).map_err(|e| format!("FSInfo BPB: {e:?}"))?;
+    if !p.is_fat32 { return Ok(()); }
+    let total = u64::from(p.total_sectors);
+    let reserved = u64::from(p.reserved_sectors);
+    let spf = u64::from(p.sectors_per_fat);
+    let fats = u64::from(p.num_fats);
+    let data_start = reserved + fats * spf;
+    let spc = u64::from(p.sectors_per_cluster);
+    if total * SECTOR > meta.len() || total <= data_start || !spc.is_power_of_two() {
+        return Err("invalid FAT32 FSInfo geometry".into());
+    }
+    let clusters = (total - data_start) / spc;
+    if clusters < 65525 || clusters + 2 > spf * SECTOR / 4
+        || u64::from(p.root_cluster) > clusters + 1 {
+        return Err("invalid FAT32 cluster count".into());
+    }
+    let mut fat = vec![0u8; (spf * SECTOR) as usize];
+    read_at(&mut f, reserved * SECTOR, &mut fat)?;
+    let mut mirror = vec![0u8; fat.len()];
+    for i in 1..fats {
+        read_at(&mut f, (reserved + i * spf) * SECTOR, &mut mirror)?;
+        if mirror != fat { return Err("FAT mirrors disagree; refusing FSInfo refresh".into()); }
+    }
+    let mut free = 0u32;
+    let mut next = u32::MAX;
+    for c in 2..clusters + 2 {
+        let off = c as usize * 4;
+        let v = u32::from_le_bytes(fat[off..off+4].try_into().unwrap()) & 0x0fff_ffff;
+        if v == 0 {
+            free += 1;
+            if next == u32::MAX { next = c as u32; }
+        }
+    }
+    let info = u64::from(u16::from_le_bytes([boot[48], boot[49]]));
+    let backup = u64::from(u16::from_le_bytes([boot[50], boot[51]]));
+    if info == 0 || info >= reserved {
+        return Err("invalid primary FSInfo sector".into());
+    }
+    let mut sectors = vec![info];
+    if backup != 0 && backup != 0xffff {
+        if backup >= reserved || backup + info >= reserved || backup + info == info {
+            return Err("invalid backup FSInfo sector".into());
+        }
+        sectors.push(backup + info);
+    }
+    // Validate both copies before changing either one.
+    let mut updates = Vec::new();
+    for lba in sectors {
+        let mut sec = [0u8; 512];
+        read_at(&mut f, lba * SECTOR, &mut sec)?;
+        if sec[0..4] != 0x4161_5252u32.to_le_bytes()
+            || sec[484..488] != 0x6141_7272u32.to_le_bytes()
+            || sec[508..512] != 0xaa55_0000u32.to_le_bytes() {
+            return Err(format!("invalid FSInfo signatures at sector {lba}"));
+        }
+        sec[488..492].copy_from_slice(&free.to_le_bytes());
+        sec[492..496].copy_from_slice(&next.to_le_bytes());
+        updates.push((lba, sec));
+    }
+    for (lba, sec) in updates {
+        write_at(&mut f, lba * SECTOR, &sec)?;
+    }
+    f.sync_all().map_err(|e| e.to_string())
+}
+
 fn write_fats(f: &mut std::fs::File, vol: &Vol, fat: &[u8]) -> Result<(), String> {
     let fat_off = vol.base + vol.reserved * vol.bps;
     write_at(f, fat_off, fat)?;
@@ -1447,9 +1524,13 @@ fn mkdir_in_dir(
 
     let dot = *b".          ";
     let dotdot = *b"..         ";
-    let parent_num = parent_cluster.unwrap_or_else(|| {
-        ((vol.root_lba - vol.data_start) / (vol.spc * vol.bps)) as u32 + 2
-    });
+    // FAT encodes the root as cluster zero in a child's '..' entry,
+    // including FAT32 (where the root itself occupies a real cluster).
+    let parent_num = if parent_path.is_empty() {
+        0
+    } else {
+        parent_cluster.ok_or("subdirectory without parent cluster")?
+    };
     let new_offsets = dir_sector_offsets(&vol, &fat, Some(start));
     install_entry_in_dir(&mut f, &new_offsets, &dot, start, 0, 0x10, None)?;
     install_entry_in_dir(&mut f, &new_offsets, &dotdot, parent_num, 0, 0x10, None)?;
@@ -1767,6 +1848,61 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a1_offline_fat_metadata() {
+        // The A1 CI job explicitly installs dosfstools and runs this test.
+        if Command::new("mkfs.vfat").arg("-V").output().is_err()
+            || Command::new("fsck.fat").arg("--help").output().is_err() {
+            eprintln!("a1_offline_fat_metadata: dosfstools unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("soso-a1-fat-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let img = dir.join("esp.img");
+        std::fs::File::create(&img).unwrap().set_len(64 * 1024 * 1024).unwrap();
+        assert!(Command::new("mkfs.vfat").args(["-F", "32", "-s", "1"])
+            .arg(&img).status().unwrap().success());
+        let efi = *b"EFI        ";
+        let boot = *b"BOOT       ";
+        mkdir_in_dir(&img, 0, &[], &efi).unwrap();
+        mkdir_in_dir(&img, 0, &[efi], &boot).unwrap();
+        write_in_dir(&img, 0, &[efi, boot], b"BOOTX64 EFI", &[0x5a; 1024], None).unwrap();
+        // Raw allocation deliberately leaves FSInfo stale; only this
+        // advisory metadata is refreshed, then fsck checks all structures.
+        refresh_offline_fsinfo(&img).unwrap();
+        let check = Command::new("fsck.fat").arg("-n").arg(&img).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr));
+        let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let vol = read_vol(&mut f, 0).unwrap();
+        let fat = load_fat(&mut f, &vol).unwrap();
+        let efi_cluster = resolve_dir_cluster(&mut f, &vol, &fat, &[efi]).unwrap().unwrap();
+        let boot_cluster = resolve_dir_cluster(&mut f, &vol, &fat, &[efi, boot]).unwrap().unwrap();
+        for (cluster, parent) in [(efi_cluster, 0), (boot_cluster, efi_cluster)] {
+            let mut sec = [0u8; 512];
+            read_at(&mut f, cluster_off(&vol, cluster), &mut sec).unwrap();
+            assert_eq!(&sec[32..43], b"..         ");
+            let hi = u16::from_le_bytes(sec[52..54].try_into().unwrap()) as u32;
+            let lo = u16::from_le_bytes(sec[58..60].try_into().unwrap()) as u32;
+            assert_eq!((hi << 16) | lo, parent);
+        }
+        // A disagreement in mirrored FATs must never be silently repaired
+        // by the FSInfo helper.
+        let mirror = vol.base + (vol.reserved + vol.spf) * vol.bps;
+        let mut sec = [0u8; 512];
+        read_at(&mut f, mirror, &mut sec).unwrap();
+        sec[8] ^= 1;
+        write_at(&mut f, mirror, &sec).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert!(refresh_offline_fsinfo(&img).unwrap_err().contains("mirrors disagree"));
     }
 
     #[test]

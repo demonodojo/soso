@@ -18,6 +18,8 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/fat32_write.rs'
+      - 'xtask/src/ota_image.rs'
       - 'xtask/src/test.rs'
       - 'kernel/src/task/credentials.rs'
       - 'kernel/src/task/mod.rs'
@@ -43,6 +45,8 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/fat32_write.rs'
+      - 'xtask/src/ota_image.rs'
       - 'xtask/src/test_resize.rs'
       - 'scripts/sosofs-hardware-validation.py'
       - 'scripts/test-sosofs-hardware-validation.py'
@@ -75,6 +79,7 @@ jobs:
       matrix:
         include:
           - {suite: test-install, shard: none}
+          - {suite: test-install-v12-a1, shard: none}
           - {suite: test-resize, shard: none}
           - {suite: test-v12-boot, shard: none}
           - {suite: test-v12-large, shard: none}
@@ -96,10 +101,21 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h /
-      - name: Legacy installation and resize regression
+      - name: Build required A1 desktop applications
+        if: matrix.suite == 'test-install-v12-a1'
+        run: |
+          sudo apt-get install -y clang zstd binutils mtools dosfstools
+          command -v mcopy
+          command -v fsck.fat
+          command -v mkfs.vfat
+          cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
+          cargo xtask sal-build
+          test -s rootfs/bin/soso-wm
+      - name: Installation, resize and v12 regression
         env:
           SOSO_TEST_JOBS: "1"
           SOSO_QEMU_ACCEL: tcg
+          SOSO_QEMU_SMP: ${{ matrix.suite == 'test-install-v12-a1' && '4' || '1' }}
         run: |
           if [ "${{ matrix.shard }}" != "none" ]; then
             export SOSO_V12_CRASH_SHARD="${{ matrix.shard }}"

@@ -28,6 +28,14 @@ enum Bump {
 
 pub fn run(args: &[String]) {
     let (publish, bump) = parse_args(args);
+    let (profile, perfil_nombre) = live_profile();
+    let a1=profile.kernel_features.iter().any(|f|f=="v12-installed-root");
+    // A1 is a frontier candidate until its acceptance is complete.
+    // Do not publish it as the normal/latest OTA release or bump VERSION.
+    if a1 && (publish || bump.is_some()) {
+        eprintln!("release: live-usb-a1 aún es candidata; sólo empaquetado local, sin --publish ni --bump");
+        exit(2);
+    }
     let root = crate::project_root();
     if let Some(kind) = bump {
         aplicar_bump(&root, kind);
@@ -45,12 +53,12 @@ pub fn run(args: &[String]) {
         exit(1);
     }
 
-    let (profile, perfil_nombre) = live_profile();
     crate::build_user();
     let _ = crate::build_image_with_profile(&profile, true);
     crate::mkfs_rootfs_with_profile(true, &profile, crate::RootfsImgMode::PackOnly);
 
-    let out_dir = root.join(format!("target/release-soso/v{ver}"));
+    let out_dir = if a1 { root.join(format!("target/release-soso-a1/v{ver}")) }
+        else { root.join(format!("target/release-soso/v{ver}")) };
     std::fs::create_dir_all(&out_dir).expect("release dir");
 
     let kernel_src = root.join("target/kernel/x86_64-soso/debug/kernel");
