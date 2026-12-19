@@ -1851,6 +1851,61 @@ mod tests {
     }
 
     #[test]
+    fn a1_offline_fat_metadata() {
+        // The A1 CI job explicitly installs dosfstools and runs this test.
+        if Command::new("mkfs.vfat").arg("-V").output().is_err()
+            || Command::new("fsck.fat").arg("--help").output().is_err() {
+            eprintln!("a1_offline_fat_metadata: dosfstools unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("soso-a1-fat-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let img = dir.join("esp.img");
+        std::fs::File::create(&img).unwrap().set_len(64 * 1024 * 1024).unwrap();
+        assert!(Command::new("mkfs.vfat").args(["-F", "32", "-s", "1"])
+            .arg(&img).status().unwrap().success());
+        let efi = *b"EFI        ";
+        let boot = *b"BOOT       ";
+        mkdir_in_dir(&img, 0, &[], &efi).unwrap();
+        mkdir_in_dir(&img, 0, &[efi], &boot).unwrap();
+        write_in_dir(&img, 0, &[efi, boot], b"BOOTX64 EFI", &[0x5a; 1024], None).unwrap();
+        // Raw allocation deliberately leaves FSInfo stale; only this
+        // advisory metadata is refreshed, then fsck checks all structures.
+        refresh_offline_fsinfo(&img).unwrap();
+        let check = Command::new("fsck.fat").arg("-n").arg(&img).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr));
+        let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let vol = read_vol(&mut f, 0).unwrap();
+        let fat = load_fat(&mut f, &vol).unwrap();
+        let efi_cluster = resolve_dir_cluster(&mut f, &vol, &fat, &[efi]).unwrap().unwrap();
+        let boot_cluster = resolve_dir_cluster(&mut f, &vol, &fat, &[efi, boot]).unwrap().unwrap();
+        for (cluster, parent) in [(efi_cluster, 0), (boot_cluster, efi_cluster)] {
+            let mut sec = [0u8; 512];
+            read_at(&mut f, cluster_off(&vol, cluster), &mut sec).unwrap();
+            assert_eq!(&sec[32..43], b"..         ");
+            let hi = u16::from_le_bytes(sec[52..54].try_into().unwrap()) as u32;
+            let lo = u16::from_le_bytes(sec[58..60].try_into().unwrap()) as u32;
+            assert_eq!((hi << 16) | lo, parent);
+        }
+        // A disagreement in mirrored FATs must never be silently repaired
+        // by the FSInfo helper.
+        let mirror = vol.base + (vol.reserved + vol.spf) * vol.bps;
+        let mut sec = [0u8; 512];
+        read_at(&mut f, mirror, &mut sec).unwrap();
+        sec[8] ^= 1;
+        write_at(&mut f, mirror, &sec).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert!(refresh_offline_fsinfo(&img).unwrap_err().contains("mirrors disagree"));
+    }
+
+    #[test]
     fn copy_fat_partition_uefi_a_standalone() {
         let uefi = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/soso-uefi.img");
         if !uefi.exists() {
