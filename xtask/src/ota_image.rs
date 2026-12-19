@@ -101,7 +101,8 @@ fn root_release(file: &mut File, part: Part) -> Result<String, String> {
         .map_err(|e| format!("v12 integrity: {e:?}"))?;
     if report.unreferenced_blocks != 0 { return Err("root has unreferenced blocks".into()); }
     let mut view = fs.authorized(Identity { uid: 0, gid: 0, groups: &[] }, 0o077);
-    let bytes = view.read("/etc/soso-release").map_err(|e| format!("release: {e:?}"))?;
+    let bytes = view.ota_active_read("etc/soso-release",4096).map_err(|e| format!("release: {e:?}"))?
+        .ok_or("missing native release")?;
     soso_update_core::boot_guard::native_root_release(None, &bytes)
         .map_err(|e| format!("native release admission: {e:?}"))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid release text")?;
