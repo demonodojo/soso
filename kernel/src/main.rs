@@ -172,6 +172,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     {
         println!("boot: live-disk");
         drivers::live_disk::init();
+        drivers::updslot::detect_layout();
         // La identidad decide a dónde van los logs, así que se lee antes que
         // el log FAT y antes de montar sosofs.
         drivers::modo::init();
