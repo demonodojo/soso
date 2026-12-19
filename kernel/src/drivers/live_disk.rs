@@ -564,7 +564,8 @@ impl BlockDevice for InstalledV12RootDev {
         if self.part.backend != LiveBackend::Nvme(0) { return Err(BlockError::Io); }
         #[cfg(feature = "v12-test-ota-guest-write")]
         if native_recovery_open() {
-            if absolute%8!=0 {return Err(BlockError::Io);}
+            if absolute%8!=0 || crate::task::current_pid()!=0
+                || current_part(GPT_ROOT)!=Some(self.part) {return Err(BlockError::Io);}
             // During recovery there is no fallback to the ordinary
             // namespace writer. Only a scoped root window can authorize it.
             return super::nvme::ota_root_write(absolute/8,data)
@@ -579,6 +580,9 @@ impl BlockDevice for InstalledV12RootDev {
         }
         #[cfg(feature = "v12-test-ota-guest-write")]
         if native_recovery_open() {
+            if crate::task::current_pid()!=0 || current_part(GPT_ROOT)!=Some(self.part) {
+                return Err(BlockError::Io);
+            }
             return super::nvme::ota_root_flush().ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
         }
         crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
@@ -807,12 +811,18 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     lease.poison();
                     "guest root application failed"
                 })?;
-                let fresh=NativeOtaDecision::certify()?;
-                if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
-                    || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                    || fresh.read_native_pair()? != (mailbox,meta) {
+                let checked=(|| -> Result<(), &'static str> {
+                    let fresh=NativeOtaDecision::certify()?;
+                    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                        || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                        || fresh.read_native_pair()? != (mailbox,meta) {
+                        return Err("ESP changed during root work");
+                    }
+                    Ok(())
+                })();
+                if let Err(e)=checked {
                     lease.poison();
-                    return Err("ESP changed during root work");
+                    return Err(e);
                 }
                 crate::println!("V12_OTA_TEST_ROOT_REBOOT_REQUIRED state={} seq={}",journal.estado.as_str(),journal.seq);
                 return Ok(true);
