@@ -1761,6 +1761,53 @@ arranque, inventarios con metadatos de creación/borrado,
 dos releases reales y cortes QEMU. El modo normal no
 habilita OTA ni cambia el formato predeterminado.
 
+### Avance #246 — aplicador de raíz dentro del invitado desechable
+
+Bajo v12-test-ota-guest-write el coordinador puede ejecutar
+el aplicador compartido sobre la raíz realmente montada.
+Exige el mismo controlador emulado y marcador ligado al GUID
+e ID completo de la transacción, decisión Armado o Revertir
+explícita, diario seleccionado e identidad del kernel medido
+y respaldo EFI verificado. Mantiene el préstamo del volumen
+durante la prevalidación, sustituciones CoW y avances del diario.
+
+Dentro de la reserva exclusiva NVMe se abre una ventana
+temporal limitada a páginas completas de 4 KiB de la partición
+raíz GPT certificada. Sólo la capacidad de raíz fijada, con
+PID 0 y la ventana de recuperación temprana, usa ese transporte
+FUA/Flush. No hay fallback a escritura ordinaria durante la
+ventana. El escritor EFI rechaza escrituras y flush mientras
+está abierta. Al salir se cierra la ventana y se recertifica
+la decisión, buzón y metadatos EFI; si falla la comprobación
+se cerca el namespace hasta reiniciar. El arranque actual
+queda en cuarentena incluso después de una aplicación correcta.
+
+Se distingue aplicación (diario Probando, decisión Armado)
+y reversión (diario Revertido, decisión Revertir). El cierre
+EFI de la reversión se realiza en un arranque distinto,
+mediante el contrato terminal ya existente. No se publica
+automáticamente Probando ni se declara una prueba de arranque
+superada. El aplicador sigue limitado a sustituciones de
+ficheros existentes y una operación; creación y borrado
+requieren metadatos adicionales.
+
+El banco QEMU prepara un diario armado con etapa y respaldo
+reales, prueba el rechazo de un marcador incorrecto,
+ejecuta aplicación desde el invitado y comprueba contenido,
+inode/permisos, integridad, progreso y ausencia de cambios
+fuera de la raíz. El reinicio con aplicación ya hecha no
+debe repetirla. Después se solicita reversión explícita,
+se comprueban los bytes restaurados y se cierra EFI en otro
+arranque; todos los bytes exteriores a la ranura deben
+conservarse. El fixture conserva el mismo ELF/release.
+
+Sin compilación ni ejecución de pruebas en esta tanda.
+Falta comprobar el flujo QEMU y las garantías de persistencia,
+probar cortes durante el CoW del invitado, implementar
+publicación y acreditación de Probando y dos releases reales.
+La reserva de pruebas no acredita exclusividad de hardware
+externo. OTA de producción sigue deshabilitada.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
