@@ -90,6 +90,28 @@ la copia de la ROG y el procedimiento de recuperación completo.
 Todavía no se declara A1 terminada, no se ha compilado ni ejecutado
 la batería, y no se autoriza migrar el disco de producción.
 
+### A1 — lanzamiento del escritorio interactivo con autoridad mínima
+
+Se añade `v12-a1-desktop`, una feature explícita de la candidata A1,
+no una feature de prueba ni un cambio al perfil por defecto. El perfil
+live-usb-a1 y el arnés de instalación A1 incluyen esta opción.
+El build fija el SHA-256 del WM y el manifiesto de dependencias nativas
+transitivas; sin artefactos válidos el build falla. Se reutilizan las
+comprobaciones de los bytes cargados y la delegación no heredable de
+CAP_DISPLAY_INPUT, exclusivamente para el WM lanzado desde el kernel
+en la raíz candidata coherente. Init, SSH y descendientes del WM no
+reciben ese permiso. Se admite sólo la línea exacta --sin-comp para
+el escritorio A1: composición CPU inicial, sin delegar GPU. Las
+sondas experimentales conservan sus argumentos y sus comprobaciones.
+
+El arnés exige lanzamiento y presentación real del framebuffer en
+los dos arranques directos UEFI de la raíz instalada, además de SSH,
+persistencia, política OTA deshabilitada, fsck y aislamiento de las
+particiones. El test de perfiles mantiene las features experimentales
+fuera de A1. No se han ejecutado compilación ni tests; falta acreditar
+interacción, estabilidad del WM, salida y recuperación de consola,
+aplicaciones y hardware. No se habilita OTA ni se escribe la ROG.
+
 ## Decisión de alcance (2026-12-17): primero raíz nativa, después contenedores
 
 Esta decisión prevalece sobre las prioridades históricas de V1–V6 descritas
