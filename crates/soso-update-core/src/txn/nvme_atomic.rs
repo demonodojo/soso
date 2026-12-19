@@ -1,0 +1,93 @@
+//! Conservative interpretation of NVMe Identify Controller and Namespace.
+//! AWUPF/NAWUPF are zero-based logical-block counts, not byte sizes.
+//! Reported atomicity is necessary evidence, not hardware accreditation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomicEvidence {
+    pub lba_bytes: u64,
+    pub namespace_lbas: u64,
+    pub power_fail_lbas: u64,
+    pub boundary_lbas: u64,
+    pub boundary_offset: u64,
+}
+impl AtomicEvidence {
+    pub fn from_identify(ctrl: &[u8;4096], ns: &[u8;4096]) -> Option<Self> {
+        let u16at = |b: &[u8], n: usize| u16::from_le_bytes([b[n], b[n+1]]) as u64;
+        let flbas = ns[26];
+        // Reject extended LBA format indices, protection information,
+        // metadata and shared namespaces in this initial writer.
+        if flbas & 0x70 != 0 || ns[29] & 7 != 0 || ns[30] & 1 != 0 { return None; }
+        let fmt = (flbas & 15) as usize;
+        if fmt > ns[25] as usize { return None; }
+        let off = 128+fmt*4;
+        if u16at(ns,off) != 0 { return None; }
+        let lba_bytes = 1u64.checked_shl(ns[off+2] as u32)?;
+        if !matches!(lba_bytes,512|4096) { return None; }
+        let namespace_lbas = u64::from_le_bytes(ns[..8].try_into().ok()?);
+        if namespace_lbas == 0 { return None; }
+        let awupf = u16at(ctrl,528);
+        let namespace_specific = ns[24] & 2 != 0;
+        let nawupf = u16at(ns,36);
+        let (power_fail_lbas,boundary_lbas,boundary_offset) = if namespace_specific {
+            (if nawupf == 0 { awupf+1 } else { nawupf+1 },u16at(ns,44),u16at(ns,42))
+        } else {
+            // Unexpected namespace boundary fields are not ignored.
+            if u16at(ns,40) != 0 || u16at(ns,42) != 0 || u16at(ns,44) != 0 { return None; }
+            (awupf+1,0,0)
+        };
+        // Offset boundary support deliberately deferred.
+        if boundary_offset != 0 { return None; }
+        Some(Self { lba_bytes,namespace_lbas,power_fail_lbas,boundary_lbas,boundary_offset })
+    }
+
+    /// Check every page in the four-slot file, not just its start. Refuse
+    /// any page crossing a power-fail boundary or namespace end.
+    pub fn permits_decision_file(&self, first_byte: u64) -> bool {
+        if first_byte % 4096 != 0 || !matches!(self.lba_bytes,512|4096)
+            || self.boundary_offset != 0 { return false; }
+        let count = 4096/self.lba_bytes;
+        if self.power_fail_lbas < count { return false; }
+        let first = first_byte/self.lba_bytes;
+        for i in 0..4 {
+            let Some(start) = first.checked_add(i*count) else { return false; };
+            let Some(end) = start.checked_add(count) else { return false; };
+            if end > self.namespace_lbas { return false; }
+            if self.boundary_lbas != 0 && start/self.boundary_lbas != (end-1)/self.boundary_lbas {
+                return false;
+            }
+        }
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture()->([u8;4096],[u8;4096]) {
+        let mut c=[0;4096];let mut n=[0;4096];
+        c[528..530].copy_from_slice(&7u16.to_le_bytes());
+        n[..8].copy_from_slice(&1024u64.to_le_bytes());
+        n[130]=9;
+        (c,n)
+    }
+    #[test]
+    fn checks_atomic_count_and_every_boundary() {
+        let (mut c,mut n)=fixture();
+        assert!(AtomicEvidence::from_identify(&c,&n).unwrap().permits_decision_file(4096));
+        c[528]=0;
+        assert!(!AtomicEvidence::from_identify(&c,&n).unwrap().permits_decision_file(4096));
+        n[24]=2;n[36]=7;n[44]=12;
+        assert!(!AtomicEvidence::from_identify(&c,&n).unwrap().permits_decision_file(4096));
+        n[44]=8;
+        assert!(AtomicEvidence::from_identify(&c,&n).unwrap().permits_decision_file(4096));
+        assert!(!AtomicEvidence::from_identify(&c,&n).unwrap().permits_decision_file(1020*512));
+        n[42]=1;
+        assert!(AtomicEvidence::from_identify(&c,&n).is_none());
+    }
+    #[test]
+    fn rejects_metadata_and_shared_namespaces() {
+        let (c,mut n)=fixture();
+        n[30]=1;
+        assert!(AtomicEvidence::from_identify(&c,&n).is_none());
+        n[30]=0;n[128]=8;
+        assert!(AtomicEvidence::from_identify(&c,&n).is_none());
+    }
+}
