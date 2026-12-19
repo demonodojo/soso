@@ -264,6 +264,23 @@ pub(crate) fn check_boot_pins(image: &Path, release: &str, pins: [&str;3]) -> Re
     let (esp, root) = geometry(&mut file)?;
     if root_release(&mut file, root)? != release { return Err("root release differs from trusted release".into()); }
     let mut vol = Volumen::abrir(Esp { file: &mut file, part: esp }).map_err(|e| format!("{e:?}"))?;
+    let mode = read_slot(&mut vol, esp, b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE)?;
+    if !matches!(soso_update_core::resolver_identidad(Some(&mode), &esp.guid.to_string()),
+        soso_update_core::Identidad::Explicita(r) if r.modo == soso_update_core::BootMode::Installed) {
+        return Err("missing installed ESP identity".into());
+    }
+    let resize = read_slot(&mut vol, esp, b"SOSORES ", b"TXT", 4096)?;
+    let head: &[u8;512] = resize[..512].try_into().map_err(|_| "resize size")?;
+    if soso_resize_core::Journal::decode(head).ok() != Some(soso_resize_core::Journal::idle()) {
+        return Err("resize journal not idle".into());
+    }
+    let slot = vol.certificar_exclusivo(b"SOSOTXN ", b"BIN", BootLayout::Native.size(), esp.sectors)
+        .map_err(|e| format!("decision certificate: {e:?}"))?;
+    let start = esp.first.checked_add(slot.data_lba).and_then(|n| n.checked_mul(512))
+        .ok_or("decision offset overflow")?;
+    if !BootLayout::Native.independent_slots(start, 4096) {
+        return Err("expanded decision not 4 KiB aligned".into());
+    }
     let raw = read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Native.size())?;
     let mailbox = read_slot(&mut vol, esp, b"SOSOUPD ", b"TXT", soso_update_core::UPD_MAILBOX_SIZE)?;
     let meta = read_slot(&mut vol, esp, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE)?;
