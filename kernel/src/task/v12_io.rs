@@ -109,7 +109,19 @@ pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") 
 pub(crate) fn overlay_test() -> bool { cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate() }
 pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
+static OTA_QUARANTINED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+
+/// Recovery rejection is sticky for this boot. Diagnostic reads remain
+/// possible, but no ordinary root mutation may run after failed admission.
+pub(crate) fn quarantine_ota_root() {
+    OTA_QUARANTINED.store(true,core::sync::atomic::Ordering::Release);
+}
+pub(crate) fn ota_quarantined() -> bool {
+    OTA_QUARANTINED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 fn writes_allowed() -> bool {
+    if ota_quarantined() { return false; }
     if root_test() { primary_writable() } else { cfg!(feature = "v12-test-write") }
 }
 pub(crate) fn path(path: &str) -> Option<&str> {
