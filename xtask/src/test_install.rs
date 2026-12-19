@@ -2052,12 +2052,44 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                             return Err(format!("guest root application modified neighbors or metadata: {label}"));
                         }
                         if !reverse {
+                            let mut trial=rec.clone();
+                            trial.decision=Decision::Probando;trial.seq+=1;
+                            // A mismatched selector must not publish the
+                            // trial even if its root and journal are ready.
+                            set_marker(false)?;
                             let before=disk_hash()?;
-                            let serial=dir.join("boot-v12-ota-guest-root-applied-pending.log");
-                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-root-applied-pending.fd")?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-wrong-marker.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-wrong-marker.fd")?;
                             esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
                             drop(guest);
-                            if disk_hash()?!=before {return Err("applied pending root was modified again".into());}
+                            if disk_hash()?!=before {return Err("unselected guest published trial".into());}
+                            set_marker(true)?;
+                            let outside=crate::ota_image::guest_fixture_neighbor_digest(&expanded,trial.ranura())?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-publish.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-publish.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_PUBLISHED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            let actual=crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+                            if BootRecord::pick_layout(BootLayout::Native,&actual).map_err(|e|format!("{e:?}"))?!=trial
+                                || crate::ota_image::guest_fixture_neighbor_digest(&expanded,trial.ranura())?!=outside
+                                || check_root(payload,TxnState::Probando)?!=original {
+                                return Err("guest trial publication changed unexpected bytes".into());
+                            }
+                            rec=trial;
+                            // No boot success evidence yet: the next boot
+                            // must neither repeat publication nor confirm.
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-unaccredited.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-unaccredited.fd")?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                            if disk_hash()?!=before || log.contains("V12_OTA_TEST_TRIAL_PUBLISHED")
+                                || log.contains("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED")
+                                || log.contains("V12_ROOT_TEST_INIT_STARTED") {
+                                return Err("unaccredited trial boot modified disk or started init".into());
+                            }
                         }
                     }
                     // A distinct boot may now close the reverted journal.
