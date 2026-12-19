@@ -704,6 +704,68 @@ impl NativeOtaDecision {
     }
 }
 
+/// Private development backend. Only the certified decision allocation
+/// may be addressed. No constructor is connected to boot or syscalls.
+/// A future hardware accreditation must bind the failure-unit evidence
+/// to the actual namespace before permitting construction.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+#[allow(dead_code)]
+struct NativeDecisionWriter {
+    capability: NativeOtaDecision,
+    // Required even when the device reports logical 4 KiB sectors.
+    certified_failure_unit: u64,
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl NativeDecisionWriter {
+    fn check(&self) -> Result<(), ()> {
+        use soso_update_core::txn::bootrec::BootLayout;
+        let c = &self.capability;
+        if c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
+            || !protected_root() || !crate::task::v12_io::root_candidate()
+            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(c.part)
+            || !c.independent_logical_slots() {
+            return Err(());
+        }
+        let start = c.part.first_lba.checked_add(c.slot.data_lba)
+            .and_then(|n| n.checked_mul(512)).ok_or(())?;
+        if !BootLayout::Native.independent_slots(start, self.certified_failure_unit) {
+            return Err(());
+        }
+        // Recheck identity, resize journal, GPT and FAT allocation before
+        // every write. Cached LBAs never suffice for granting authority.
+        let fresh = NativeOtaDecision::certify().map_err(|_| ())?;
+        if fresh.part != c.part || fresh.slot != c.slot || fresh.layout != c.layout {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter {
+    fn read_image(&mut self) -> Result<alloc::vec::Vec<u8>, ()> {
+        self.check()?;
+        self.capability.read().map_err(|_| ())
+    }
+    fn write_slot(&mut self, index: usize, bytes: &[u8; 4096]) -> Result<(), ()> {
+        self.check()?;
+        use soso_update_core::txn::bootrec::BootLayout;
+        let c = &self.capability;
+        if index >= BootLayout::Native.size()/4096 { return Err(()); }
+        let within = (index as u64).checked_mul(8).ok_or(())?;
+        let relative = c.slot.data_lba.checked_add(within).ok_or(())?;
+        let absolute = c.part.checked_lba(relative, bytes.len()).map_err(|_| ())?;
+        if absolute % 8 != 0 { return Err(()); }
+        crate::drivers::nvme::write_ota_page_fua(absolute/8, bytes).map_err(|_| ())
+    }
+    fn flush(&mut self) -> Result<(), ()> {
+        // Even if a later certificate fails, flush any submitted command;
+        // the Session fences retries until a fresh boot.
+        crate::drivers::nvme::flush_slot(0).map_err(|_| ())
+    }
+}
+
 /// A read-only pinned model partition, deliberately not a LiveModelsDev.
 #[cfg(feature="v12-installed-root")]
 pub(crate) struct CandidateModelsDev { part:LivePart }
