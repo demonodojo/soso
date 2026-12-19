@@ -1808,6 +1808,44 @@ publicación y acreditación de Probando y dos releases reales.
 La reserva de pruebas no acredita exclusividad de hardware
 externo. OTA de producción sigue deshabilitada.
 
+### Avance #246 — publicación y observación de Probando
+
+Se incorpora un contrato separado de publicación Armado ->
+Probando. Sólo admite diario durable completamente aplicado
+y punto propio, reserva secuencias para cierre posterior,
+verifica el suelo de ambas releases y comprueba la pareja
+activa nueva. La inspección del historial para esta decisión
+permite únicamente el diario Probando de la operación actual,
+con todos los respaldos certificados. No cambia la inspección
+normal, que sigue rechazando operaciones pendientes.
+
+El coordinador del invitado desechable selecciona este
+contrato sólo con la feature y los selectores de QEMU
+preexistentes. Publica una única ranura mediante FUA, Flush
+y relectura, y deja el arranque en cuarentena. Una nueva
+observación de Probando verifica diario, release, kernel
+medido, contenidos activos e historial, y vuelve a comprobar
+el respaldo EFI y la decisión. No crea una capacidad de
+publicación ni permite init. El marcador de observación
+V12_OTA_TEST_TRIAL_PAIR_OBSERVED no acredita éxito de
+userspace y no autoriza confirmación.
+
+El banco de pruebas incluye rechazo de marcador incorrecto,
+publicación de la decisión Probando, verificación de todos
+los bytes fuera de la ranura, reinicio de observación sin
+escrituras ni init, y reversión explícita posterior.
+Los tests unitarios comprueban separación de contratos,
+rechazo de release discordante, no repetición y rechazo de
+un diario pendiente ajeno o punto ausente.
+
+Pendiente un permiso de lanzamiento de prueba de un solo
+uso durable y una acreditación de userspace ligada a esa
+prueba; no se confunde consistencia de archivos con éxito
+del arranque. El shim normal continúa rechazando Probando.
+No se han compilado ni ejecutado las pruebas de esta tanda,
+no se acredita atomicidad física ni se activa OTA de
+producción. El fixture conserva el mismo ELF/release.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
