@@ -556,7 +556,7 @@ impl BlockDevice for InstalledV12RootDev {
     }
 
     fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
-        if !crate::task::v12_io::root_candidate() { return Err(BlockError::Io); }
+        if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() { return Err(BlockError::Io); }
         let relative=b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
         let absolute=self.part.checked_lba(relative,BLOCK_SIZE)?;
         // The entire aligned 4 KiB request is checked before any I/O. For
@@ -566,7 +566,7 @@ impl BlockDevice for InstalledV12RootDev {
     }
 
     fn flush(&mut self) -> Result<(),BlockError> {
-        if !crate::task::v12_io::root_candidate() || self.part.backend != LiveBackend::Nvme(0) {
+        if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() || self.part.backend != LiveBackend::Nvme(0) {
             return Err(BlockError::Io);
         }
         crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
@@ -598,7 +598,7 @@ impl espfat_core::Sectores for PinnedEspRead {
 #[cfg(feature = "v12-installed-root")]
 impl NativeOtaDecision {
     pub(crate) fn certify() -> Result<Self, &'static str> {
-        if !protected_root() || !crate::task::v12_io::root_candidate()
+        if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
             || crate::task::current_pid() != 0
         {
             return Err("not early installed native recovery");
@@ -735,7 +735,7 @@ impl Drop for NativeRecoveryWindow {
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
 pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
-    if !protected_root() || !crate::task::v12_io::root_candidate()
+    if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
         || crate::task::current_pid() != 0 { return None; }
     NATIVE_RECOVERY_PHASE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
     Some(NativeRecoveryWindow { _private: () })
@@ -807,7 +807,7 @@ impl NativeDecisionWriter<'_> {
         use soso_update_core::txn::bootrec::BootLayout;
         let c = &self.capability;
         if !native_recovery_open() || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
-            || !protected_root() || !crate::task::v12_io::root_candidate()
+            || !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
             || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(c.part)
             || !c.independent_logical_slots() {
             return Err(());
