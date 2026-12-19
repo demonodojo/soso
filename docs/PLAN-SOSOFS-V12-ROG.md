@@ -1287,6 +1287,46 @@ escritor EFI nativo, además de certificación 4Kn y cortes.
 No se habilita el rescate activo ni se cambia el formato
 predeterminado.
 
+### Avance #246 — kernel retenido y contrato de publicación nativa
+
+La inspección de historial devuelve el tamaño y SHA-256 del
+kernel del punto referenciado por la decisión EFI. Sólo ese
+punto puede reclamar el único hueco SOSOKRN.BIN; otros puntos
+archivados no se consideran recuperables a nivel de kernel.
+La confirmación legacy puede haber borrado SOSOKRN.MET,
+por lo que no se deduce el respaldo a partir de esos metadatos.
+
+El kernel y las herramientas offline certifican la cadena
+FAT exclusiva del hueco de 64 MiB y verifican el contenido
+real contra la expectativa del historial, usando lecturas de
+hasta 4 KiB y hasheando exactamente el tamaño declarado.
+Padding ajeno al payload no forma parte del hash. Un respaldo
+ausente, inválido o ilegible impide admitir la instalación
+con ese punto referenciado. Esto no verifica firma ni concede
+autoridad de restauración. Se incorpora el marcador
+V12_OTA_KERNEL_BACKUP_CERTIFIED.
+
+native_publish define un contrato estrecho de publicación
+terminal: sólo completar una confirmación o reversión
+ya acreditada en el diario, preservando ID, versiones, punto,
+suelo y secuencia. Se exige geometría nativa, alineación 4 KiB
+y dominio de fallo acreditado por el futuro backend. La
+interfaz de E/S sólo acepta una ranura física de 4 KiB;
+relee el fichero completo antes de escribir para detectar
+cambios, sincroniza y verifica todos los bytes después.
+Un fallo tras comenzar una escritura deja la sesión
+bloqueada hasta reconciliar en un nuevo arranque. Se añaden
+pruebas host de límites, estados, hash, fallo de escritura,
+flush y modificación colateral. No se han ejecutado.
+
+El contrato todavía NO tiene backend de escritura en el
+kernel ni UEFI: el dominio de fallo real, la exclusividad
+del escritor y la prueba de que la pareja activa corresponde
+al diario deben acreditarse antes de conectarlo. No se habilita
+OTA ni rescate nativo, ni se cambian formatos por defecto.
+Pendientes fixture QEMU con historial y respaldo reales,
+escritor acotado y pruebas de cortes persistentes.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
