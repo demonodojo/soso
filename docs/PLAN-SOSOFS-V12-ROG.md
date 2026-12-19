@@ -1846,6 +1846,45 @@ No se han compilado ni ejecutado las pruebas de esta tanda,
 no se acredita atomicidad física ni se activa OTA de
 producción. El fixture conserva el mismo ELF/release.
 
+### Avance #246 — reserva durable de arranque de prueba
+
+native_trial liga la reserva a Probando y al diario aplicado,
+GUID de ESP, ID completo y secuencias y SHA-256 de los dos
+registros canónicos. Consume la reserva creando
+trial-attempt.rec de forma CoW, exclusivamente si no existe.
+Se relee el contenido exacto antes de devolver un permiso
+volátil no clonable. Un recibo anterior, incluso vacío,
+corrupto o de otra operación/secuencia, impide reutilizarlo.
+Un fallo tras intentar crear o releer cerca el Store.
+Tras reiniciar, el recibo no permite reconstruir el permiso.
+
+La feature de invitado desechable puede ensayar la reserva
+bajo la ventana exclusiva de raíz, después de observar la
+pareja activa y verificar su respaldo. Exige una petición de
+prueba adicional ligada al mismo registro. Se descarta el
+permiso volátil deliberadamente y se conserva la cuarentena:
+no se lanza init ni se declara éxito. El arnés comprueba
+petición discordante, consumo correcto, recibo durable,
+ausencia de cambios fuera de raíz y reinicio sin escrituras
+ni repetición. Se prueban también pérdida de acuse de creación
+y fallo de relectura mediante Store en memoria.
+
+Se añade el contrato para preparar el avance de diario a
+Confirmado consumiendo el permiso volátil, comparando recibo
+durable y registros actuales. Es una preparación sin E/S,
+para uso futuro tras acreditar salud del proceso exacto y
+recertificar la pareja. No acredita por sí mismo userspace
+ni tiene todavía un llamante en el kernel. No se convierte
+un recibo antiguo en confirmación. Falta integrar el permiso
+con un lanzamiento de prueba restringido, identificar el
+proceso que puede acreditar salud, publicar y verificar el
+diario durable y cerrar EFI por separado. La reversión
+automática tras un intento fallido sigue pendiente.
+
+Los escenarios y contratos no han sido compilados ni
+ejecutados; el CI queda omitido. No cambia la admisión
+normal de Probando ni se activa OTA de producción.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
