@@ -1640,6 +1640,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             }
             let kernel=Contenido{size:elf.len() as u64,hash:soso_update_core::hex_sha256(&elf)};
             let payload=b"native OTA terminal fixture\n";
+            let old_payload=b"previous OTA fixture contents\n";
+            let guid=crate::ota_image::certified_esp_guid(&expanded)?;
+            // The retained kernel is the exact test ELF, not a second
+            // independently built release. This fixture exercises identity
+            // and backup verification, not a real version upgrade.
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&elf)?;
             let id=TxnId::from_manifest(b"v12 terminal rehearsal");
             let base=format!("/var/lib/soso-update/{}",id.dir());
             let active="/var/lib/soso-v12-terminal-fixture";
@@ -1662,7 +1668,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                             _=>return Err(format!("unexpected fixture directory {path}")),
                         }
                     }
+                    for suffix in ["respaldo","respaldo/var","respaldo/var/lib"] {
+                        view.create(&format!("{base}/{suffix}"),&[],0,0o700,true)
+                            .map_err(|e|format!("{e:?}"))?;
+                    }
                     view.create(active,payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                    view.create(&format!("{base}/respaldo/{}",active.trim_start_matches('/')),
+                        old_payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
                 }
                 let mut j=Journal::nuevo(id,release,release);
                 j.seq=5;
@@ -1670,18 +1682,28 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let mut k=kernel.clone();
                 if bad_kernel { k.hash="0".repeat(64); }
                 j.kernel_nuevo=Some(k);
-                j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Aplicado,
-                    path:active.trim_start_matches('/').into(),respaldo:None,
+                j.kernel_anterior=Some(kernel.clone());
+                j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+                    path:active.trim_start_matches('/').into(),
+                    respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)}),
                     nuevo:Some(Contenido{size:payload.len() as u64,
                         hash:if bad_content {"0".repeat(64)} else {soso_update_core::hex_sha256(payload)}})});
                 j.validate_native().map_err(|e|format!("{e:?}"))?;
+                let mut entries=j.entradas.clone();
+                entries[0].nuevo=None;
+                entries[0].progreso=Progreso::Respaldado;
+                let point=soso_update_core::txn::punto::Punto::nuevo(id,release,"terminal-fixture",&guid,
+                    kernel.clone(),entries);
+                point.validar_inventario_nativo(&j,&guid).map_err(|e|format!("{e:?}"))?;
+                view.replace_or_create_regular(&format!("{base}/punto.rec"),&point.format(),0,0o600)
+                    .map_err(|e|format!("{e:?}"))?;
                 view.replace_or_create_regular(&format!("{base}/diario.1"),&j.format(),0,0o600)
                     .map_err(|e|format!("{e:?}"))?;
                 drop(view);
                 let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
                     .map_err(|e|format!("{e:?}"))?;
                 if report.unreferenced_blocks!=0 { return Err("terminal fixture leaked blocks".into()); }
-                Ok(BootRecord::nuevo(Decision::Probando,id,release,release,1))
+                Ok(BootRecord::nuevo(Decision::Probando,id,release,release,1).con_punto(id))
             };
             let disk_hash=|| -> Result<Vec<String>,String> {
                 let mut f=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
@@ -1696,12 +1718,18 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 }
                 Ok(hashes)
             };
-            for (name,bad_kernel,bad_content,marker) in [
-                ("valid",false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
-                ("wrong-kernel",true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
-                ("wrong-root",false,true,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
+            for (name,bad_kernel,bad_content,bad_backup,marker) in [
+                ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                ("wrong-kernel",true,false,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
+                ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
+                ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
             ] {
                 let rec=write_journal(bad_kernel,bad_content,name=="valid")?;
+                if bad_backup {
+                    let mut bad=elf.clone();
+                    bad[0]^=1;
+                    crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&bad)?;
+                }
                 let mut raw=vec![0;BootLayout::Native.size()];
                 let at=rec.ranura()*BootLayout::Native.slot_size();
                 raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
