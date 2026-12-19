@@ -19,6 +19,11 @@ static TXN_UNCERTAIN: AtomicBool = AtomicBool::new(false);
 // An expanded decision record must never be repaired back to legacy size.
 static NATIVE_DECISION: AtomicBool = AtomicBool::new(false);
 
+/// A native decision cannot be interpreted as an absent legacy record.
+pub(crate) fn native_layout_detected() -> bool {
+    NATIVE_DECISION.load(Ordering::Acquire)
+}
+
 pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
         return;
