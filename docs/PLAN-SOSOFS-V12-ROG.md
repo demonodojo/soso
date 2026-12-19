@@ -1411,6 +1411,47 @@ Sin compilación ni ejecución de pruebas. Los casos reales
 autenticación de la cadena de arranque siguen pendientes.
 No se cambia el formato predeterminado ni se activa OTA.
 
+### Avance #246 — coordinador de ensayo y ventana de recuperación
+
+La feature de desarrollo v12-native-ota-writer-dev conecta
+un ensayo de cierre terminal con el recuperador temprano.
+Se usa sólo ante rechazo de una decisión nativa pendiente
+(o por suelo), no como camino alternativo de arranque normal.
+Comprueba geometría y atomicidad anunciada por NVMe, relee
+buzón y metadatos certificados e inactivos, prepara el plan
+con el diario durable y la pareja activa medida, y verifica
+el respaldo EFI del punto referenciado. Recertifica la misma
+asignación GPT/FAT y compara de nuevo decisión, buzón y meta.
+El plan se descarta: un resultado positivo sólo produce
+V12_OTA_TERMINAL_REHEARSED, no habilita init ni escribe EFI.
+Los 4096 bytes del dominio de fallo pasados al plan de ensayo
+son una hipótesis de diseño, no una acreditación del hardware.
+
+Se introduce una ventana de recuperación de un solo uso:
+la feature exige raíz instalada protegida y PID 0; el estado
+pasa de no abierto a abierto y queda sellado al salir del
+recuperador, tanto si acepta como si rechaza. El adaptador
+privado comprueba esta ventana además del contexto y la
+geometría. No basta con ejecutar después código en PID 0.
+La ventana acota el ciclo de vida, pero no sustituye una
+prueba de exclusividad de todos los escritores del namespace.
+
+Nuevas pruebas host modelan la persistencia de cada prefijo
+de 0 a 8 sectores de una publicación de 4 KiB, con pérdida
+del estado volátil y nueva reconciliación. Debe conservarse
+la decisión anterior o seleccionarse la nueva terminal,
+sin alterar las ranuras vecinas. Si sigue pendiente se
+revalida y completa con una nueva sesión; si ya es terminal
+no se vuelve a publicar. Es un modelo, no una prueba física
+ni una simulación completa de todos los fallos de NVMe.
+
+No se habilita el escritor ni se construye su backend desde
+el coordinador. Quedan la prueba de exclusividad completa,
+la acreditación del dispositivo, fixture QEMU con diario
+terminal y kernel medido, cortes de alimentación efectivos
+y validación de la cadena de arranque. Sin compilación ni
+ejecución de pruebas todavía. No cambia el formato por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
