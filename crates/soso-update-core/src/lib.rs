@@ -22,6 +22,8 @@ pub mod compat;
 #[cfg(feature = "full")]
 pub mod descarga;
 #[cfg(feature = "full")]
+pub mod boot_guard;
+#[cfg(feature = "full")]
 pub mod kernel_apply;
 #[cfg(feature = "full")]
 pub mod kernel_meta;
