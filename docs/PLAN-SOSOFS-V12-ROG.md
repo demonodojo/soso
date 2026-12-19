@@ -1708,6 +1708,59 @@ el aplicador transaccional nativo y las actualizaciones
 entre releases distintas siguen pendientes. OTA de
 producción y el formato predeterminado no cambian.
 
+### Avance #246 — aplicador nativo de raíz, sustituciones existentes
+
+native_apply introduce un contrato compartido que ejecuta
+el aplicador sobre una sola operación, con decisión Armado
+para aplicar o Revertir explícita para restaurar. Rechaza
+una versión por debajo del suelo, un ID/directorio/punto
+incoherente, otros directorios de transacción, kernel activo
+o retenido discordante y rutas reservadas. El llamante
+debe acreditar por separado los bytes reales de los kernels
+y mantener exclusividad del Store.
+
+Antes de modificar nada se verifican todos los preparados,
+respaldos y contenidos activos, tamaños, hashes y progreso.
+Un fichero no marcado puede contener ya el resultado de
+una escritura interrumpida; uno marcado debe coincidir con
+el resultado durable. Si cambia la release, el inventario
+debe contener su fichero con las dos versiones correctas.
+Se limitan registros, entradas y contenido. El primer
+subconjunto admite sólo sustitución de ficheros regulares
+existentes, sin alias: los diarios legacy no codifican
+metadatos suficientes para recrear archivos eliminados.
+No se admiten creación/borrado ni rescate arbitrario.
+
+El adaptador reutiliza aplicar/revertir, relee cada contenido
+tras su CoW y publica cada avance en la copia alterna del
+diario, comprobando bytes, copia vecina y selección exacta.
+Ante un fallo tras iniciar una mutación se cerca el Store.
+Al finalizar se verifican de nuevo los contenidos y la
+release; aplicar termina en Probando y revertir en Revertido.
+No se publica EFI ni se autoriza init desde este contrato.
+
+sosofs expone sustitución literal de contenido existente
+sin recrear inode, y escritura de las dos copias canónicas
+de diario con padre existente y sin seguir enlaces. El
+banco terminal ejecuta el aplicador sobre la raíz CoW de
+la imagen desechable con QEMU parado, certifica el kernel
+retenido en la ESP, comprueba preservación de inode/permisos,
+integridad y ausencia de bloques perdidos, y ESP idéntica
+durante la fase de raíz. Al completar la reversión usa
+el cierre terminal host ya implementado. Los tests host
+en memoria usan versiones y kernels diferentes y modelan
+cortes después de cada escritura durable de raíz o diario.
+
+Sin compilación ni ejecución de pruebas. El fixture de
+disco aún utiliza el mismo ELF/release; la aplicación de
+raíz no está conectada al recuperador del invitado.
+Pendientes exclusividad que permita escrituras de raíz
+sin abrir otros escritores del namespace, publicación de
+Probando con pareja nueva, acreditación de la prueba de
+arranque, inventarios con metadatos de creación/borrado,
+dos releases reales y cortes QEMU. El modo normal no
+habilita OTA ni cambia el formato predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
