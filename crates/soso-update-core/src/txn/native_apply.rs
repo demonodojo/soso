@@ -91,7 +91,9 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
         .map_err(|_|Error::Io)?.ok_or(Error::Point)?;
     Punto::parse(&p).map_err(|_|Error::Point)?.validar_inventario_nativo(&j,guid)
         .map_err(|_|Error::Point)?;
-    if j.entradas.is_empty() || j.entradas.len()>16384 {return Err(Error::Limit);}
+    if j.entradas.is_empty() || j.entradas.len()>16384 || j.format().len()>history::MAX_RECORD {
+        return Err(Error::Limit);
+    }
     let mut total=0u64;
     let mut has_release=false;
     for e in &j.entradas {
@@ -111,6 +113,15 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
         let after=store.read(&source(&base,De::Preparado,&e.path),bounded(new)?)
             .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
         if !matches(&before,old) || !matches(&after,new) {return Err(Error::Evidence(e.path.clone()));}
+        if e.path=="etc/soso-release" {
+            has_release=true;
+            if before.len()>4096 || after.len()>4096
+                || !release_matches(record,&before,false) || !release_matches(record,&after,true) {
+                return Err(Error::Evidence(e.path.clone()));
+            }
+        }
+        drop(before);
+        drop(after);
         let active=store.active(&e.path,bounded(old)?.max(bounded(new)?))
             .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
         let old_ok=matches(&active,old);
@@ -120,12 +131,6 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
             || (dir==Direction::Revert && e.progreso==Progreso::Restaurado && !old_ok)
             || (matches!(j.estado,TxnState::Preparado|TxnState::Armado) && !old_ok) {
             return Err(Error::Evidence(e.path.clone()));
-        }
-        if e.path=="etc/soso-release" {
-            has_release=true;
-            if !release_matches(record,&before,false) || !release_matches(record,&after,true) {
-                return Err(Error::Evidence(e.path.clone()));
-            }
         }
     }
     let release=store.active("etc/soso-release",4096).map_err(|_|Error::Io)?
@@ -191,7 +196,7 @@ pub fn run<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Con
             Direction::Revert=>aplicador::revertir(&mut j,&mut adapter),
         }.map_err(Error::Apply)?;
         let forward=direction==Direction::Apply;
-        if j.estado!=if forward {TxnState::Probando} else {TxnState::Revertido} {return Err(Error::Journal);}
+        if j.estado!=(if forward {TxnState::Probando} else {TxnState::Revertido}) {return Err(Error::Journal);}
         for e in &j.entradas {
             let c=if forward {e.nuevo.as_ref()} else {e.respaldo.as_ref()}.ok_or(Error::Journal)?;
             let bytes=adapter.store.active(&e.path,bounded(c)?).map_err(|_|Error::Io)?
