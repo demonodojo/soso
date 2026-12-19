@@ -302,13 +302,8 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         // Test harness chooses a unique serial. Both PCI and Identify
         // must agree with the emulated controller; never infer QEMU
         // merely from a hypervisor bit or an installed root.
-        let field = |bytes: &[u8], expected: &str| {
-            core::str::from_utf8(bytes).is_ok_and(|s|
-                s.trim_end_matches(|c| c == ' ' || c == '\0') == expected)
-        };
-        ctrl.ota_guest_fixture = dev.vendor_id == 0x1b36 && dev.device_id == 0x0010
-            && field(&identify_controller[4..24], "soso-ota-test-only")
-            && field(&identify_controller[24..64], "QEMU NVMe Ctrl");
+        ctrl.ota_guest_fixture = soso_update_core::txn::native_publish::guest_fixture::controller_matches(
+            dev.vendor_id,dev.device_id,&identify_controller);
     }
     dma::free_pages(idc_phys, 1);
     klogln!(
