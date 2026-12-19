@@ -1649,7 +1649,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let id=TxnId::from_manifest(b"v12 terminal rehearsal");
             let base=format!("/var/lib/soso-update/{}",id.dir());
             let active="/var/lib/soso-v12-terminal-fixture";
-            let write_journal=|bad_kernel:bool,bad_content:bool,create:bool| -> Result<BootRecord,String> {
+            let write_journal=|bad_kernel:bool,bad_content:bool,create:bool,reverse:bool| -> Result<BootRecord,String> {
                 let file=std::fs::OpenOptions::new().read(true).write(true)
                     .open(&expanded).map_err(|e|e.to_string())?;
                 let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
@@ -1678,16 +1678,20 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 }
                 let mut j=Journal::nuevo(id,release,release);
                 j.seq=5;
-                j.estado=TxnState::Confirmado;
+                j.estado=if reverse {TxnState::Revertido} else {TxnState::Confirmado};
+                if reverse {
+                    view.replace_or_create_regular(active,if bad_content {payload.as_slice()} else {old_payload.as_slice()},0,0o600)
+                        .map_err(|e|format!("{e:?}"))?;
+                }
                 let mut k=kernel.clone();
                 if bad_kernel { k.hash="0".repeat(64); }
-                j.kernel_nuevo=Some(k);
-                j.kernel_anterior=Some(kernel.clone());
-                j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+                j.kernel_nuevo=Some(if reverse {kernel.clone()} else {k.clone()});
+                j.kernel_anterior=Some(if reverse {k} else {kernel.clone()});
+                j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:if reverse {Progreso::Restaurado} else {Progreso::Aplicado},
                     path:active.trim_start_matches('/').into(),
                     respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)}),
                     nuevo:Some(Contenido{size:payload.len() as u64,
-                        hash:if bad_content {"0".repeat(64)} else {soso_update_core::hex_sha256(payload)}})});
+                        hash:if bad_content && !reverse {"0".repeat(64)} else {soso_update_core::hex_sha256(payload)}})});
                 j.validate_native().map_err(|e|format!("{e:?}"))?;
                 let mut entries=j.entradas.clone();
                 entries[0].nuevo=None;
@@ -1699,7 +1703,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     .map_err(|e|format!("{e:?}"))?;
                 let mut prior=j.clone();
                 prior.seq=4;
-                prior.estado=TxnState::Probando;
+                prior.estado=if reverse {TxnState::Revirtiendo} else {TxnState::Probando};
                 view.replace_or_create_regular(&format!("{base}/diario.0"),&prior.format(),0,0o600)
                     .map_err(|e|format!("{e:?}"))?;
                 view.replace_or_create_regular(&format!("{base}/diario.1"),&j.format(),0,0o600)
@@ -1708,7 +1712,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
                     .map_err(|e|format!("{e:?}"))?;
                 if report.unreferenced_blocks!=0 { return Err("terminal fixture leaked blocks".into()); }
-                Ok(BootRecord::nuevo(Decision::Probando,id,release,release,1).con_punto(id))
+                Ok(BootRecord::nuevo(if reverse {Decision::Revertir} else {Decision::Probando},id,release,release,1).con_punto(id))
             };
             let disk_hash=|| -> Result<Vec<String>,String> {
                 let mut f=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
@@ -1729,7 +1733,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
                 ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
             ] {
-                let rec=write_journal(bad_kernel,bad_content,name=="valid")?;
+                let rec=write_journal(bad_kernel,bad_content,name=="valid",false)?;
                 if bad_backup {
                     let mut bad=elf.clone();
                     bad[0]^=1;
@@ -1755,7 +1759,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             // Restore valid durable evidence after the negative cases.
             // QEMU is stopped; exercise publication on this regular
             // disposable image from the host, never on a real device.
-            let rec=write_journal(false,false,false)?;
+            let rec=write_journal(false,false,false,false)?;
             crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&elf)?;
             let mut raw=vec![0;BootLayout::Native.size()];
             let at=rec.ranura()*BootLayout::Native.slot_size();
@@ -1779,6 +1783,71 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
             drop(guest);
             if esp_hash()?!=before {return Err("closed fixture changed ESP during normal boot".into());}
+            // Exercise persisted uncertain publication on a real file,
+            // then start a fresh session or reject a duplicate closure.
+            use crate::ota_image::FixtureFault;
+            let install_record=|rec:&BootRecord|->Result<(),String> {
+                let mut raw=vec![0;BootLayout::Native.size()];
+                let at=rec.ranura()*BootLayout::Native.slot_size();
+                raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+                    &rec.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+                crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+                Ok(())
+            };
+            for fault in [FixtureFault::Prefix(0),FixtureFault::Prefix(64),FixtureFault::Prefix(512),
+                FixtureFault::Prefix(4096),FixtureFault::FlushAck,FixtureFault::Readback] {
+                install_record(&rec)?;
+                let selected=crate::ota_image::interrupt_terminal_fixture(&expanded,&elf,fault)?;
+                if matches!(fault,FixtureFault::Prefix(0)|FixtureFault::Prefix(64)) && selected!=rec {
+                    return Err(format!("torn prefix selected wrong decision: {fault:?}"));
+                }
+                if matches!(fault,FixtureFault::Prefix(4096)|FixtureFault::FlushAck|FixtureFault::Readback)
+                    && selected!=closed {
+                    return Err(format!("lost acknowledgement lost terminal decision: {fault:?}"));
+                }
+                if selected==rec {
+                    let recovered=crate::ota_image::publish_terminal_fixture(&expanded,&elf)?;
+                    if recovered!=closed {return Err("restart failed to complete confirmation".into());}
+                } else if selected!=closed {return Err("unexpected cut result".into());}
+                let before=disk_hash()?;
+                if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                    return Err(format!("duplicate publication after fault: {fault:?}"));
+                }
+            }
+            // Reversal is already durable on root; the pending EFI
+            // decision must not authorize normal boot until published.
+            let reverse=write_journal(false,true,false,true)?;
+            install_record(&reverse)?;
+            let before=disk_hash()?;
+            if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                return Err("unrestored root allowed reversal closure".into());
+            }
+            let reverse=write_journal(false,false,false,true)?;
+            install_record(&reverse)?;
+            let before=disk_hash()?;
+            let serial=dir.join("boot-v12-ota-terminal-reversal-pending.log");
+            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-reversal-pending.fd")?;
+            esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+            drop(guest);
+            if disk_hash()?!=before {return Err("reversal rehearsal wrote disk".into());}
+            let restored=crate::ota_image::interrupt_terminal_fixture(&expanded,&elf,FixtureFault::FlushAck)?;
+            if restored.decision!=Decision::Revertido || restored.seq!=reverse.seq+1
+                || restored.id!=reverse.id || restored.punto!=reverse.punto {
+                return Err("lost reversal acknowledgement changed identity or outcome".into());
+            }
+            let before=disk_hash()?;
+            if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                return Err("reversal closure published twice".into());
+            }
+            let before=esp_hash()?;
+            let serial=dir.join("boot-v12-ota-terminal-reverted.log");
+            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-reverted.fd")?;
+            esperar_en_fichero(&serial,"V12_OTA_KERNEL_BACKUP_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+            drop(guest);
+            if esp_hash()?!=before {return Err("reverted fixture changed ESP during normal boot".into());}
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
