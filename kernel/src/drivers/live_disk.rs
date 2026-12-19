@@ -732,6 +732,10 @@ impl NativeDecisionWriter {
         if !BootLayout::Native.independent_slots(start, self.certified_failure_unit) {
             return Err(());
         }
+        // Check the actual namespace's advertised atomic-write capability
+        // in addition to the separately supplied hardware accreditation.
+        let evidence = crate::drivers::nvme::ota_atomic_evidence().ok_or(())?;
+        if !evidence.permits_decision_file(start) { return Err(()); }
         // Recheck identity, resize journal, GPT and FAT allocation before
         // every write. Cached LBAs never suffice for granting authority.
         let fresh = NativeOtaDecision::certify().map_err(|_| ())?;
