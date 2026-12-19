@@ -1452,6 +1452,41 @@ terminal y kernel medido, cortes de alimentación efectivos
 y validación de la cadena de arranque. Sin compilación ni
 ejecución de pruebas todavía. No cambia el formato por defecto.
 
+### Avance #246 — exclusividad del namespace y agotamiento de secuencias
+
+El driver NVMe adquiere una reserva exclusiva bajo el mismo
+mutex que serializa las escrituras normales. Durante la reserva,
+write_lba_slot y flush_slot rechazan operaciones ordinarias;
+las lecturas siguen disponibles para certificar GPT, FAT, raíz
+y respaldos. El transporte FUA restringido y su flush exigen
+la referencia a la reserva. El ensayo temprano toma esta
+reserva y la libera al salir sin haber enviado escrituras.
+El backend de publicación continúa sin constructor activo.
+
+Un error de escritura, flush o relectura/verificación posterior
+propaga el estado incierto a todo el controlador seleccionado,
+no sólo a Session. Liberar la reserva no borra el bloqueo:
+tampoco se permite otra reserva o escritura ordinaria en ese
+controlador hasta reiniciar. Se amplían las pruebas de fallo
+de lectura y de intentos directos de escritura posteriores.
+La exclusividad cubre las rutas ordinarias del driver NVMe,
+no acredita todavía agentes externos, DMA ajena al driver,
+ni otros controladores que puedan acceder al mismo medio.
+
+La reserva de secuencias del aplicador incluye ahora la
+confirmación seguida de una reversión completa, en vez de
+sólo una reversión desde Probando. El plan de rescate reserva
+las tres publicaciones pendientes y rechaza el agotamiento
+antes de tocar la ESP. Se añade diagnóstico específico al
+shim y cobertura de límites para ambos casos.
+
+Pendientes: revisar y compilar las interfaces acumuladas,
+ejecutar pruebas host y QEMU, certificar el dominio de fallo
+real, preparar un fixture con cierre terminal durable y
+medición ELF, y conectar el escritor sólo tras esas pruebas.
+Sin compilación ni ejecución en esta tanda; CI omitido.
+No se modifica el formato predeterminado ni se activa OTA.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
