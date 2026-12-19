@@ -1199,6 +1199,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             features.push("v12-test-desktop-apps");
         }
     }
+    if a1 { features.push("v12-a1-desktop"); }
     if guest_write { features.push("v12-test-ota-guest-write"); }
     else if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
@@ -1598,7 +1599,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let serial=dir.join(if reboot {"boot-v12-a1-direct-reboot.log"} else {"boot-v12-a1-direct.log"});
                 let guest=launch_installed(&serial,if reboot {"OVMF_VARS-v12-a1-direct-reboot.fd"} else {"OVMF_VARS-v12-a1-direct.fd"})?;
                 for marker in ["V12_OTA_NATIVE_LAYOUT_READ_ONLY","V12_OTA_NATIVE_PAIR_CERTIFIED",
-                    "V12_OTA_HISTORY_CERTIFIED","V12_CANDIDATE_SHELL_READY","V12_MODELS_RO_MOUNTED models="] {
+                    "V12_OTA_HISTORY_CERTIFIED","V12_CANDIDATE_SHELL_READY","V12_MODELS_RO_MOUNTED models=",
+                    "V12_A1_DESKTOP_STARTED","V12_A1_DESKTOP_FRAME_PRESENTED"] {
                     esperar_en_fichero(&serial,marker,Duration::from_secs(240))?;
                 }
                 let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,"/bin/soso-update estado",b"",Duration::from_secs(60))?;
