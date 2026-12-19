@@ -1167,6 +1167,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     };
     let model_reclaim = model_pressure || stream_mib.is_some()
         || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let a1 = std::env::var("SOSO_V12_TEST_A1").as_deref()==Ok("1");
     let guest_write = std::env::var("SOSO_V12_TEST_OTA_GUEST_WRITE").as_deref() == Ok("1");
     let terminal_rehearsal = guest_write || std::env::var("SOSO_V12_TEST_OTA_TERMINAL").as_deref() == Ok("1");
     if terminal_rehearsal && std::env::var_os("SOSO_KERNEL_ELF").is_some() {
@@ -1174,6 +1175,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     let desktop_apps = std::env::var("SOSO_V12_TEST_DESKTOP_APPS").as_deref() == Ok("1");
     let desktop = desktop_apps || std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
+    if a1 && (terminal_rehearsal || model_reclaim || desktop || stream_mib.is_some()
+        || std::env::var_os("SOSO_KERNEL_ELF").is_some()) {
+        return Err("A1 requires the ordinary installed-root build without experimental guest writers, desktop or model features".into());
+    }
     let mut features = vec![if model_pressure {
         "v12-test-model-pressure"
     } else if model_reclaim {
@@ -1533,7 +1538,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     // Optional full-disk offline expansion, never the main candidate.
     // The guest uses the newly built kernel on its separate boot disk;
     // this does not certify the old shim on the converted installation.
-    if terminal_rehearsal || std::env::var("SOSO_V12_TEST_OTA_NATIVE_LAYOUT").as_deref() == Ok("1") {
+    if a1 || terminal_rehearsal || std::env::var("SOSO_V12_TEST_OTA_NATIVE_LAYOUT").as_deref() == Ok("1") {
         use soso_update_core::txn::bootrec::{BootLayout, BootRecord, Decision};
         use soso_update_core::txn::TxnId;
         let expanded = dir.join("nvme-v12-ota-native-layout.img");
@@ -1569,6 +1574,64 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
         drop(guest);
         if esp_hash()? != before { return Err("native layout ESP changed at boot".into()); }
+        if a1 {
+            // The previous boot used a separate loader disk. For A1 we
+            // also require the actual installed UEFI path, with no second
+            // boot disk that could conceal a stale or broken shim.
+            crate::ota_image::install_a1_fixture_boot(&expanded,&boot,&crate::version::read_version(root))?;
+            let launch_installed=|serial:&Path,name:&str|->Result<Matar,String>{
+                if crate::ovmf_paths().is_none() {return Err("A1 direct boot requires OVMF".into());}
+                let _=std::fs::remove_file(serial);
+                let mut qemu=Command::new("qemu-system-x86_64");
+                qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+                crate::apply_qemu_accel(&mut qemu);
+                crate::apply_firmware_named(&mut qemu,&boot,name);
+                qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",expanded.display())])
+                    .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=0"]);
+                crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
+                qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+                    .stdout(Stdio::null()).stderr(Stdio::null());
+                Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
+            };
+            let outside=crate::ota_image::guest_fixture_outside_root(&expanded)?;
+            for reboot in [false,true] {
+                let serial=dir.join(if reboot {"boot-v12-a1-direct-reboot.log"} else {"boot-v12-a1-direct.log"});
+                let guest=launch_installed(&serial,if reboot {"OVMF_VARS-v12-a1-direct-reboot.fd"} else {"OVMF_VARS-v12-a1-direct.fd"})?;
+                for marker in ["V12_OTA_NATIVE_LAYOUT_READ_ONLY","V12_OTA_NATIVE_PAIR_CERTIFIED",
+                    "V12_OTA_HISTORY_CERTIFIED","V12_CANDIDATE_SHELL_READY","V12_MODELS_RO_MOUNTED models="] {
+                    esperar_en_fichero(&serial,marker,Duration::from_secs(240))?;
+                }
+                let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,"/bin/soso-update estado",b"",Duration::from_secs(60))?;
+                if code!=0 || !String::from_utf8_lossy(&out).contains("OTA: deshabilitada") {
+                    return Err("A1 OTA policy not visible to userspace".into());
+                }
+                for command in ["/bin/soso-update aplicar --forzar --local /nonexistent-a1",
+                    "/bin/soso-update revertir","/bin/soso-update transicion","/bin/soso-update recuperar --disco 0 --pedir"] {
+                    let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(60))?;
+                    if code==0 || !String::from_utf8_lossy(&out).contains("OTA deshabilitada") {
+                        return Err(format!("A1 did not reject OTA command early: {command}"));
+                    }
+                }
+                let command=if reboot {"cat /tmp/v12-a1-direct-persisted"} else {
+                    "echo a1-direct-persisted > /tmp/v12-a1-direct-persisted; cat /tmp/v12-a1-direct-persisted"
+                };
+                let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(60))?;
+                if code!=0 || !String::from_utf8_lossy(&out).lines().any(|l|l.trim()=="a1-direct-persisted") {
+                    return Err("A1 direct boot root write/reboot readback failed".into());
+                }
+                drop(guest);
+                if crate::ota_image::guest_fixture_outside_root(&expanded)?!=outside {
+                    return Err("A1 direct boot modified ESP/GPT or neighboring partition".into());
+                }
+                let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                if report.unreferenced_blocks!=0 {return Err("A1 direct boot leaked blocks".into());}
+            }
+            println!("V12_A1_DIRECT_BOOT_AND_REBOOT_OK");
+        }
         let pending = BootRecord::nuevo(Decision::Armado,TxnId::from_manifest(b"expanded pending"),
             "0.9.1","0.9.0",1);
         let mut raw = vec![0; BootLayout::Native.size()];
