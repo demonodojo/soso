@@ -1550,6 +1550,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         esperar_en_fichero(&serial,"V12_OTA_NATIVE_LAYOUT_READ_ONLY",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_OTA_NATIVE_PAIR_CERTIFIED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
         drop(guest);
         if esp_hash()? != before { return Err("native layout ESP changed at boot".into()); }
