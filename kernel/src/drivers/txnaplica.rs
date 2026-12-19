@@ -160,7 +160,13 @@ fn recuperar_v12_readonly() -> bool {
                         #[cfg(feature = "v12-native-ota-writer-dev")]
                         if e == "decision or release floor" {
                             match crate::drivers::live_disk::rehearse_native_terminal(&slot, &bytes) {
-                                Ok(()) => crate::println!("V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                                Ok(false) => crate::println!("V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                                Ok(true) => {
+                                    // Keep this boot quarantined even after
+                                    // a successful test write. Only a new
+                                    // boot can admit the durable decision.
+                                    return false;
+                                }
                                 Err(reason) => crate::println!("V12_OTA_TERMINAL_REHEARSAL_REJECTED: {reason}"),
                             }
                         }
