@@ -66,6 +66,8 @@ struct NvmeCtrl {
     ota_exclusive: bool,
     #[cfg(feature = "v12-native-ota-writer-dev")]
     ota_uncertain: bool,
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    ota_guest_fixture: bool,
     next_cid: AtomicU16,
     /// Bytes por comando. Sale de MDTS del Identify Controller, acotado a
     /// `REBOTE_PAGINAS`. Antes era **4 KiB fijo** «para simplicidad»: leer
@@ -261,6 +263,8 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         ota_exclusive: false,
         #[cfg(feature = "v12-native-ota-writer-dev")]
         ota_uncertain: false,
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        ota_guest_fixture: false,
         next_cid: AtomicU16::new(1),
         max_req_bytes: 4096,
         rebote_phys: 0,
@@ -293,6 +297,19 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         // DMA completed synchronously; copy while the allocation is live.
         core::ptr::read(idc_v.as_ptr() as *const [u8;4096])
     };
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    {
+        // Test harness chooses a unique serial. Both PCI and Identify
+        // must agree with the emulated controller; never infer QEMU
+        // merely from a hypervisor bit or an installed root.
+        let field = |bytes: &[u8], expected: &str| {
+            core::str::from_utf8(bytes).is_ok_and(|s|
+                s.trim_end_matches(|c| c == ' ' || c == '\0') == expected)
+        };
+        ctrl.ota_guest_fixture = dev.vendor_id == 0x1b36 && dev.device_id == 0x0010
+            && field(&identify_controller[4..24], "soso-ota-test-only")
+            && field(&identify_controller[24..64], "QEMU NVMe Ctrl");
+    }
     dma::free_pages(idc_phys, 1);
     klogln!(
         "nvme[{slot}]: identify ctrl OK (dstrd={dstrd}, MDTS={mdts} → {} KiB/comando)",
@@ -656,6 +673,13 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
 pub(super) fn ota_atomic_evidence() -> Option<soso_update_core::txn::nvme_atomic::AtomicEvidence> {
     let c = slot_ctrl(0)?.lock();
     c.ota_atomic
+}
+
+/// This is only a disposable-test selector, not trusted hardware identity.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(super) fn is_ota_guest_fixture() -> bool {
+    if present_slot(1) { return false; }
+    slot_ctrl(0).is_some_and(|c| c.lock().ota_guest_fixture)
 }
 
 /// The same controller mutex serializes lease acquisition and every
