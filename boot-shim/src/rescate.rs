@@ -82,6 +82,9 @@ fn pedir_rescate() -> Result<String, String> {
         Plan::No(Sin::FormatoAntiguo) => {
             return Err("el registro de arranque no sabe de copias guardadas (formato antiguo)".into())
         }
+        Plan::No(Sin::SecuenciaAgotada) => {
+            return Err("secuencia OTA agotada; rescate no publicado".into());
+        }
         Plan::No(Sin::BajoSuelo) => {
             return Err("la copia es anterior al suelo de compatibilidad".into())
         }
