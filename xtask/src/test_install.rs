@@ -1697,6 +1697,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 point.validar_inventario_nativo(&j,&guid).map_err(|e|format!("{e:?}"))?;
                 view.replace_or_create_regular(&format!("{base}/punto.rec"),&point.format(),0,0o600)
                     .map_err(|e|format!("{e:?}"))?;
+                let mut prior=j.clone();
+                prior.seq=4;
+                prior.estado=TxnState::Probando;
+                view.replace_or_create_regular(&format!("{base}/diario.0"),&prior.format(),0,0o600)
+                    .map_err(|e|format!("{e:?}"))?;
                 view.replace_or_create_regular(&format!("{base}/diario.1"),&j.format(),0,0o600)
                     .map_err(|e|format!("{e:?}"))?;
                 drop(view);
@@ -1747,6 +1752,33 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     return Err(format!("terminal rehearsal modified disk or allowed init: {name}"));
                 }
             }
+            // Restore valid durable evidence after the negative cases.
+            // QEMU is stopped; exercise publication on this regular
+            // disposable image from the host, never on a real device.
+            let rec=write_journal(false,false,false)?;
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&elf)?;
+            let mut raw=vec![0;BootLayout::Native.size()];
+            let at=rec.ranura()*BootLayout::Native.slot_size();
+            raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+                &rec.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+            let closed=crate::ota_image::publish_terminal_fixture(&expanded,&elf)?;
+            if closed.decision!=Decision::Confirmado || closed.seq!=rec.seq+1
+                || closed.id!=rec.id || closed.punto!=rec.punto {
+                return Err("terminal fixture did not close the original transaction".into());
+            }
+            let before=disk_hash()?;
+            if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                return Err("terminal fixture was published twice or repeat changed disk".into());
+            }
+            let before=esp_hash()?;
+            let serial=dir.join("boot-v12-ota-terminal-closed.log");
+            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-closed.fd")?;
+            esperar_en_fichero(&serial,"V12_OTA_KERNEL_BACKUP_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+            drop(guest);
+            if esp_hash()?!=before {return Err("closed fixture changed ESP during normal boot".into());}
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
