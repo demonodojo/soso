@@ -337,6 +337,54 @@ pub(crate) fn boot_history(
     history::inspect(&mut reader, record, guid)
 }
 
+/// Prepare the prospective terminal decision under one filesystem lock.
+/// Only called by a future exclusive early-recovery coordinator that has
+/// independently accredited the ESP failure unit. This performs no writes.
+#[cfg(feature="v12-native-ota-writer-dev")]
+#[allow(dead_code)]
+pub(crate) fn boot_terminal_plan(
+    before: &[u8], start_bytes: u64, certified_failure_unit: u64, guid: &str,
+) -> Result<(soso_update_core::txn::native_publish::CertifiedPublication,
+             soso_update_core::txn::history::Report), soso_update_core::txn::native_publish::PublishError> {
+    use soso_update_core::txn::{
+        bootrec::{BootLayout, BootRecord},
+        history::{self, HistoryError},
+        native_publish::{TerminalPublication, PublishError},
+    };
+    if !root_candidate() || super::current_pid()!=0 || failed() {
+        return Err(PublishError::Read);
+    }
+    let record = BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|PublishError::Decision)?;
+    if record.dir != record.id.dir() { return Err(PublishError::Journal); }
+    let measured = crate::ota_boot_identity::measured().ok_or(PublishError::ActiveKernel)?;
+    struct Reader<'a,'id,D:block_dev::BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:block_dev::BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,HistoryError> {
+            self.0.ota_history_list().map_err(|_|HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let a=reader.0.ota_history_read(&alloc::format!("{}/{}/diario.0",history::BASE,record.dir),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let b=reader.0.ota_history_read(&alloc::format!("{}/{}/diario.1",history::BASE,record.dir),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let plan=TerminalPublication::from_durable_copies(before,[a.as_deref(),b.as_deref()],
+        start_bytes,certified_failure_unit)?;
+    let report=history::inspect(&mut reader,Some(plan.prospective_record()),guid)
+        .map_err(|_|PublishError::Journal)?;
+    let release=reader.0.ota_active_read("etc/soso-release",4096)
+        .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
+    let plan=plan.certify_pair(&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
+    // The coordinator must still check the actual retained EFI kernel,
+    // idle kernel metadata, hardware accreditation and exclusive writer
+    // ownership before consuming this plan in Session::publish.
+    Ok((plan,report))
+}
+
 /// Early OTA mutations use the native authorized view, never the legacy
 /// VFS. Each file publication is one CoW transaction.
 #[cfg(feature="drv-live-disk")]
