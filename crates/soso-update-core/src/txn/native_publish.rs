@@ -6,7 +6,7 @@ use super::{bootrec::{BootLayout, BootPublication, BootRecord, Decision, NATIVE_
     journal::Journal, reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PublishError { Geometry, Decision, Journal, Sequence, Changed, Read, Write, Flush, Verify, Uncertain }
+pub enum PublishError { Geometry, Decision, Journal, Sequence, Changed, Read, Write, Flush, Verify, Uncertain, ActiveRoot, ActiveKernel }
 
 /// An intentionally narrow initial scope: finish a terminal journal whose
 /// corresponding EFI decision was not published. No new transaction,
@@ -14,6 +14,8 @@ pub enum PublishError { Geometry, Decision, Journal, Sequence, Changed, Read, Wr
 pub struct TerminalPublication {
     before: Vec<u8>,
     publication: BootPublication,
+    next: BootRecord,
+    journal: Journal,
 }
 impl TerminalPublication {
     pub fn prepare(before: &[u8], journal: &Journal, start_bytes: u64,
@@ -44,9 +46,53 @@ impl TerminalPublication {
         let bytes = next.format_layout(BootLayout::Native).map_err(|_| PublishError::Decision)?;
         let publication = BootPublication::prepare(before, next.ranura()*NATIVE_SLOT_SIZE, &bytes)
             .map_err(|_| PublishError::Decision)?;
-        Ok(Self { before: before.to_vec(), publication })
+        Ok(Self { before: before.to_vec(), publication, next, journal: journal.clone() })
+    }
+    /// Verify the actual active root after the terminal journal is durable.
+    /// The caller must compute active_kernel from the actual boot kernel
+    /// and maintain exclusive early-boot ownership throughout publication.
+    /// The read callback is required to reject aliases/special files and
+    /// cap its allocation before reading. None means genuinely absent.
+    pub fn certify_pair(self, release: &[u8], active_kernel: &super::journal::Contenido,
+        mut read: impl FnMut(&str, usize) -> Result<Option<Vec<u8>>, ()>)
+        -> Result<CertifiedPublication, PublishError>
+    {
+        use super::journal::Accion;
+        crate::boot_guard::native_root_release(Some(&self.next), release)
+            .map_err(|_| PublishError::ActiveRoot)?;
+        let forward = self.next.decision == Decision::Confirmado;
+        let expected = if forward { &self.journal.kernel_nuevo } else { &self.journal.kernel_anterior };
+        if expected.as_ref() != Some(active_kernel) || active_kernel.size == 0
+            || crate::hash::decode_hex_sha256(&active_kernel.hash).is_none() {
+            return Err(PublishError::ActiveKernel);
+        }
+        let mut total = 0u64;
+        for entry in &self.journal.entradas {
+            let content = if forward { &entry.nuevo } else { &entry.respaldo };
+            let absent = if forward { entry.accion == Accion::Borrar } else { entry.accion == Accion::Crear };
+            if absent {
+                if read(&entry.path, 0).map_err(|_| PublishError::ActiveRoot)?.is_some() {
+                    return Err(PublishError::ActiveRoot);
+                }
+            } else {
+                let c = content.as_ref().ok_or(PublishError::ActiveRoot)?;
+                total = total.checked_add(c.size).ok_or(PublishError::ActiveRoot)?;
+                if c.size > super::history::MAX_BACKUP as u64 || total > 256*1024*1024 {
+                    return Err(PublishError::ActiveRoot);
+                }
+                let bytes = read(&entry.path, c.size as usize).map_err(|_| PublishError::ActiveRoot)?
+                    .ok_or(PublishError::ActiveRoot)?;
+                if bytes.len() as u64 != c.size || crate::hex_sha256(&bytes) != c.hash {
+                    return Err(PublishError::ActiveRoot);
+                }
+            }
+        }
+        Ok(CertifiedPublication(self))
     }
 }
+
+/// A plan without active pair evidence cannot reach the I/O session.
+pub struct CertifiedPublication(TerminalPublication);
 
 /// Only a whole decision image can be read, and only one fixed 4 KiB
 /// physical slot can be written. Implementations must not expose arbitrary
@@ -63,8 +109,9 @@ pub trait DecisionIo {
 pub struct Session { uncertain: bool }
 impl Session {
     pub fn uncertain(&self) -> bool { self.uncertain }
-    pub fn publish(&mut self, plan: &TerminalPublication, io: &mut impl DecisionIo) -> Result<(), PublishError> {
+    pub fn publish(&mut self, plan: &CertifiedPublication, io: &mut impl DecisionIo) -> Result<(), PublishError> {
         if self.uncertain { return Err(PublishError::Uncertain); }
+        let plan = &plan.0;
         let before = io.read_image().map_err(|_| PublishError::Read)?;
         if before != plan.before { return Err(PublishError::Changed); }
         let slot: &[u8; NATIVE_SLOT_SIZE] = plan.publication.slot().try_into().map_err(|_| PublishError::Geometry)?;
@@ -116,7 +163,8 @@ mod tests {
         j.estado=TxnState::Probando;
         assert!(TerminalPublication::prepare(&disk.image,&j,4096,4096).is_err());
         j.estado=TxnState::Confirmado;
-        let plan=TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        let plan=TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap()
+            .certify_pair(b"version=1.1.0\n",j.kernel_nuevo.as_ref().unwrap(),|_,_|Ok(None)).unwrap();
         let mut session=Session::default();
         session.publish(&plan,&mut disk).unwrap();
         assert_eq!(disk.writes,1);
@@ -125,10 +173,27 @@ mod tests {
         assert_eq!(disk.writes,1);
     }
     #[test]
+    fn terminal_publication_requires_actual_root_and_kernel_evidence() {
+        use crate::txn::journal::{Accion, Entrada, Progreso};
+        let (disk,mut j)=fixture();
+        let k=j.kernel_nuevo.clone().unwrap();
+        j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),nuevo:Some(Contenido{size:3,hash:crate::hex_sha256(b"new")}),respaldo:None});
+        let plan=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        assert!(matches!(plan().certify_pair(b"version=1.0.0\n",&k,|_,_|Ok(None)),Err(PublishError::ActiveRoot)));
+        let mut wrong=k.clone(); wrong.size+=1;
+        assert!(matches!(plan().certify_pair(b"version=1.1.0\n",&wrong,|_,_|Ok(None)),Err(PublishError::ActiveKernel)));
+        assert!(matches!(plan().certify_pair(b"version=1.1.0\n",&k,|_,_|Ok(Some(b"bad".to_vec()))),Err(PublishError::ActiveRoot)));
+        assert!(plan().certify_pair(b"version=1.1.0\n",&k,|path,max|{
+            assert_eq!(path,"bin/app"); assert_eq!(max,3); Ok(Some(b"new".to_vec()))
+        }).is_ok());
+    }
+    #[test]
     fn any_uncertain_write_flush_or_collateral_change_fences_retry() {
         for fail in 1..=3 {
             let (mut disk,j)=fixture();
-            let plan=TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+            let plan=TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap()
+            .certify_pair(b"version=1.1.0\n",j.kernel_nuevo.as_ref().unwrap(),|_,_|Ok(None)).unwrap();
             disk.fail=fail;
             let mut session=Session::default();
             assert!(session.publish(&plan,&mut disk).is_err());
