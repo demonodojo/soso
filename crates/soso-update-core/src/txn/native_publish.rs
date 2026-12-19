@@ -189,6 +189,29 @@ mod tests {
         }).is_ok());
     }
     #[test]
+    fn reversal_requires_restored_bytes_and_absence_of_created_files() {
+        use crate::txn::journal::{Accion, Entrada, Progreso};
+        let (mut disk,mut j)=fixture();
+        j.estado=TxnState::Revertido;
+        let old=Contenido{size:3,hash:crate::hex_sha256(b"old")};
+        let new=Contenido{size:3,hash:crate::hex_sha256(b"new")};
+        j.kernel_anterior=Some(old.clone());
+        j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Restaurado,
+            path:"bin/created".into(),nuevo:Some(new.clone()),respaldo:None});
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Restaurado,
+            path:"bin/restored".into(),nuevo:Some(new),respaldo:Some(old.clone())});
+        let prepare=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        assert!(matches!(prepare().certify_pair(b"version=1.0.0\n",&old,|_,_|Ok(Some(b"old".to_vec()))),
+            Err(PublishError::ActiveRoot)));
+        let plan=prepare().certify_pair(b"version=1.0.0\n",&old,|path,max|match path {
+            "bin/created" => {assert_eq!(max,0);Ok(None)},
+            "bin/restored" => {assert_eq!(max,3);Ok(Some(b"old".to_vec()))},
+            _ => Err(()),
+        }).unwrap();
+        Session::default().publish(&plan,&mut disk).unwrap();
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap().decision,Decision::Revertido);
+    }
+    #[test]
     fn any_uncertain_write_flush_or_collateral_change_fences_retry() {
         for fail in 1..=3 {
             let (mut disk,j)=fixture();
