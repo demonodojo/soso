@@ -1498,12 +1498,27 @@ fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
         let regs = match std::os::unix::net::UnixStream::connect(path) {
             Ok(mut monitor) => {
                 let _ = monitor.set_write_timeout(Some(Duration::from_secs(2)));
-                volcar_cpus(&mut monitor)
+                // Multiple snapshots distinguish a stable spin from a CPU
+                // that is still making progress. Collect before probing SSH.
+                let mut samples = String::new();
+                for i in 0..3 {
+                    if i != 0 { std::thread::sleep(Duration::from_millis(250)); }
+                    samples.push_str(&format!("sample {i}\n{}\n", volcar_cpus(&mut monitor)));
+                }
+                samples
             }
             Err(e) => format!("cpus: monitor {path:?}: {e}"),
         };
         println!("      [{sid}] estado CPU tras fallar «{nombre}»:\n{regs}");
-        let _ = fs::write(slot.serial.with_extension("cpu.log"), &regs);
+        // Keep the first failure snapshot, including its boot's serial
+        // anchor, rather than overwriting it with downstream SSH timeouts.
+        let cpu_log = slot.serial.with_extension("cpu.log");
+        if !cpu_log.exists() {
+            let _ = fs::write(&cpu_log, &regs);
+            if let Ok(serial) = fs::read(&slot.serial) {
+                let _ = fs::write(slot.serial.with_extension("cpu-serial.log"), serial);
+            }
+        }
     }
     let key = crate::project_root().join("target/soso_test_key");
     match ssh_guion_inner(
@@ -7554,7 +7569,7 @@ fn volcar_cpus(mon: &mut std::os::unix::net::UnixStream) -> String {
     let texto = String::from_utf8_lossy(&todo);
     let mut out = String::from("cpus:\n");
     for l in texto.lines() {
-        if l.starts_with("CPU#") || l.starts_with("RIP=") || l.starts_with("RSP=") || l.starts_with("CS =") {
+        if l.starts_with("CPU#") || ["RAX=", "RBX=", "RCX=", "RDX=", "RSI=", "RDI=", "RBP=", "RSP=", "R8 =", "R9 =", "R10=", "R11=", "R12=", "R13=", "R14=", "R15=", "RIP=", "CS =", "CR0=", "CR2=", "CR3=", "CR4=", "FS =", "GS ="].iter().any(|prefix| l.starts_with(prefix)) {
             out.push_str("  ");
             out.push_str(l.trim_end());
             out.push('\n');
