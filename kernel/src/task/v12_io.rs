@@ -313,6 +313,30 @@ pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string
     {let _=path;Err(-abi::ENOSYS)}
 }
 
+/// Inspect the entire native OTA history under one filesystem borrow.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn boot_history(
+    record: Option<&soso_update_core::BootRecord>, guid: &str,
+) -> Result<soso_update_core::txn::history::Report, soso_update_core::txn::history::HistoryError> {
+    use soso_update_core::txn::history::{self, HistoryError};
+    if !root_candidate() || super::current_pid() != 0 || failed() {
+        return Err(HistoryError::Io);
+    }
+    struct Reader<'a, 'id, D: block_dev::BlockDevice>(
+        sosofs::permissions::AuthorizedV12<'a, 'id, D>);
+    impl<D: block_dev::BlockDevice> history::Reader for Reader<'_, '_, D> {
+        fn directories(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, HistoryError> {
+            self.0.ota_history_list().map_err(|_| HistoryError::Io)
+        }
+        fn read(&mut self, path: &str, max: usize) -> Result<Option<alloc::vec::Vec<u8>>, HistoryError> {
+            self.0.ota_history_read(path, max).map_err(|_| HistoryError::Io)
+        }
+    }
+    let mut fs = VOLUME.get().ok_or(HistoryError::Io)?.lock();
+    let mut reader = Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    history::inspect(&mut reader, record, guid)
+}
+
 /// Early OTA mutations use the native authorized view, never the legacy
 /// VFS. Each file publication is one CoW transaction.
 #[cfg(feature="drv-live-disk")]
