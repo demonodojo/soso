@@ -542,6 +542,11 @@ fn mount_live() {
             return;
         }
     }
+    if crate::drivers::live_disk::protected_root()
+        || crate::drivers::updslot::native_layout_detected() {
+        println!("V12_GPT_ROOT_NOT_MOUNTED: protected or ambiguous native layout");
+        return;
+    }
     if !crate::fs_resize::recover_before_mount() {
         println!("fs: live abortado — recovery de resize incompleto");
         return;
