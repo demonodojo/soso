@@ -51,6 +51,7 @@ pub fn profile_from_arg(spec: &str) -> DriverProfile {
         "" | "all" => preset_all(),
         "qemu" | "minimal" => preset_qemu(),
         "live-usb" | "live" => preset_live_usb(),
+        "live-usb-a1" => preset_live_usb_a1(),
         "deck" | "steamdeck" => preset_deck(),
         other => profile_from_list(other),
     }
@@ -103,6 +104,15 @@ pub fn preset_live_usb() -> DriverProfile {
         // ahí se usa el preset `deck`.
         firmware_exclude: vec!["lib/firmware/ath11k/**".into()],
     }
+}
+
+/// ROG A1 frontier candidate: same hardware support as the live image,
+/// plus the ordinary installed-root reader/writer. No OTA transport or
+/// test-only privileges. Keep default presets unchanged.
+pub fn preset_live_usb_a1() -> DriverProfile {
+    let mut profile=preset_live_usb();
+    profile.kernel_features.push("v12-installed-root".into());
+    profile
 }
 
 /// Steam Deck OLED: sin NVIDIA ni Intel WiFi, con ath11k.
@@ -525,5 +535,22 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
                 std::fs::copy(e.path(), &to).ok();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod a1_profile_tests {
+    use super::*;
+    #[test]
+    fn frontier_profile_only_adds_installed_root_to_existing_hardware_profile() {
+        let legacy=preset_live_usb();
+        let a1=profile_from_arg("live-usb-a1");
+        let extra:Vec<_>=a1.kernel_features.iter().filter(|f|!legacy.kernel_features.contains(f)).map(String::as_str).collect();
+        assert_eq!(extra,vec!["v12-installed-root"]);
+        assert_eq!(a1.lxdde_ports,legacy.lxdde_ports);
+        assert_eq!(a1.lxdde_mode,legacy.lxdde_mode);
+        assert_eq!(a1.firmware_exclude,legacy.firmware_exclude);
+        assert!(!legacy.kernel_features.iter().any(|f|f.starts_with("v12-")));
+        assert!(!preset_all().kernel_features.iter().any(|f|f.starts_with("v12-")));
     }
 }
