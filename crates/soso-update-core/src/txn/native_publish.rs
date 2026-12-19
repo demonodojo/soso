@@ -113,6 +113,8 @@ pub trait DecisionIo {
     fn read_image(&mut self) -> Result<Vec<u8>, ()>;
     fn write_slot(&mut self, index: usize, bytes: &[u8; NATIVE_SLOT_SIZE]) -> Result<(), ()>;
     fn flush(&mut self) -> Result<(), ()>;
+    /// Fence the underlying device, not only this Session, after any uncertain I/O.
+    fn fence_uncertain(&mut self);
 }
 
 /// Must live for the complete exclusive writer session, never reset after
@@ -130,12 +132,15 @@ impl Session {
         let index = plan.publication.offset()/NATIVE_SLOT_SIZE;
         // Errors may mean that the medium changed despite the error.
         self.uncertain = true;
-        io.write_slot(index, slot).map_err(|_| PublishError::Write)?;
-        io.flush().map_err(|_| PublishError::Flush)?;
-        let after = io.read_image().map_err(|_| PublishError::Read)?;
-        plan.publication.verify(&after).map_err(|_| PublishError::Verify)?;
-        self.uncertain = false;
-        Ok(())
+        let result = (|| {
+            io.write_slot(index, slot).map_err(|_| PublishError::Write)?;
+            io.flush().map_err(|_| PublishError::Flush)?;
+            let after = io.read_image().map_err(|_| PublishError::Read)?;
+            plan.publication.verify(&after).map_err(|_| PublishError::Verify)
+        })();
+        if result.is_err() { io.fence_uncertain(); }
+        else { self.uncertain = false; }
+        result
     }
 }
 
@@ -143,10 +148,11 @@ impl Session {
 mod tests {
     use super::*;
     use crate::txn::{TxnId, TxnState, journal::Contenido};
-    struct Disk { image: Vec<u8>, writes: usize, fail: u8 }
+    struct Disk { image: Vec<u8>, writes: usize, fail: u8, fenced: bool }
     impl DecisionIo for Disk {
         fn read_image(&mut self) -> Result<Vec<u8>, ()> { Ok(self.image.clone()) }
         fn write_slot(&mut self,index:usize,bytes:&[u8;NATIVE_SLOT_SIZE])->Result<(),()> {
+            if self.fenced { return Err(()); }
             self.writes += 1;
             let at=index*NATIVE_SLOT_SIZE;
             self.image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(bytes);
@@ -155,6 +161,7 @@ mod tests {
             Ok(())
         }
         fn flush(&mut self)->Result<(),()> { if self.fail==2 {Err(())} else {Ok(())} }
+        fn fence_uncertain(&mut self) { self.fenced = true; }
     }
     fn fixture()->(Disk,Journal) {
         let id=TxnId::from_manifest(b"terminal publication");
@@ -165,7 +172,7 @@ mod tests {
         journal.estado=TxnState::Confirmado;
         journal.seq=5;
         journal.kernel_nuevo=Some(Contenido{size:1,hash:"a".repeat(64)});
-        (Disk{image,writes:0,fail:0},journal)
+        (Disk{image,writes:0,fail:0,fenced:false},journal)
     }
     #[test]
     fn only_terminal_evidence_and_native_alignment_authorize_plan() {
@@ -258,7 +265,7 @@ mod tests {
                 assert_eq!(action,Recuperacion::CompletarConfirmacion(j.id));
                 let plan=TerminalPublication::from_durable_copies(&persistent,[None,Some(&raw)],4096,4096).unwrap()
                     .certify_pair(b"version=1.1.0\n",j.kernel_nuevo.as_ref().unwrap(),|_,_|Ok(None)).unwrap();
-                let mut restarted=Disk{image:persistent,writes:0,fail:0};
+                let mut restarted=Disk{image:persistent,writes:0,fail:0,fenced:false};
                 Session::default().publish(&plan,&mut restarted).unwrap();
                 assert_eq!(restarted.writes,1);
                 assert_eq!(BootRecord::pick_layout(BootLayout::Native,&restarted.image).unwrap(),next);
@@ -280,6 +287,7 @@ mod tests {
             let mut session=Session::default();
             assert!(session.publish(&plan,&mut disk).is_err());
             assert!(session.uncertain());
+            assert!(disk.fenced, "uncertainty must reach the underlying device");
             disk.fail=0;
             assert_eq!(session.publish(&plan,&mut disk),Err(PublishError::Uncertain));
             assert_eq!(disk.writes,1);
