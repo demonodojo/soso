@@ -47,6 +47,16 @@ fn geometry(file: &mut File) -> Result<(Part, Part), String> {
         part(1, "0FC63DAF-8483-4772-8E79-3D69D8477DE4")?))
 }
 
+/// Test fixtures must bind retained points to the actual GPT identity,
+/// not an unverified string read from a FAT file.
+pub(crate) fn certified_esp_guid(image: &Path) -> Result<String, String> {
+    let mut file = File::open(image).map_err(|e|e.to_string())?;
+    if !file.metadata().map_err(|e|e.to_string())?.is_file() {
+        return Err("expected regular image".into());
+    }
+    Ok(geometry(&mut file)?.0.guid.to_string())
+}
+
 struct Esp<'a> { file: &'a mut File, part: Part }
 impl Esp<'_> {
     fn offset(&self, lba: u64, len: usize) -> Result<u64, FatError> {
