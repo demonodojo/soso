@@ -105,6 +105,11 @@ impl TerminalPublication {
 
 /// A plan without active pair evidence cannot reach the I/O session.
 pub struct CertifiedPublication(TerminalPublication);
+impl CertifiedPublication {
+    /// Bind the restricted backend to the exact prospective physical slot.
+    pub fn prospective_record(&self) -> &BootRecord { &self.0.next }
+    pub fn slot_index(&self) -> usize { self.0.publication.offset()/NATIVE_SLOT_SIZE }
+}
 
 /// Only a whole decision image can be read, and only one fixed 4 KiB
 /// physical slot can be written. Implementations must not expose arbitrary
