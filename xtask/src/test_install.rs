@@ -2001,7 +2001,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                         view.ota_save_journal_copy(&format!("{base}/diario.1"),&j.format(),0)
                             .map_err(|e|format!("{e:?}"))?;
                     }
-                    let check_root=|want:&[u8],state:TxnState|->Result<(u64,sosofs::permissions::InodePermissions),String>{
+                    let check_root=|want:&[u8],state:TxnState|->Result<(u64,sosofs::layout::InodePermissions),String>{
                         let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
                         let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
                             file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
