@@ -829,7 +829,13 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
             }
         }
     }
-    let (plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid)
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    let allow_trial=super::nvme::is_ota_guest_fixture()
+        && soso_update_core::BootRecord::pick_layout(BootLayout::Native,before).ok()
+            .is_some_and(|r|crate::task::v12_io::ota_guest_fixture_matches(&guid,&r.id));
+    #[cfg(not(feature = "v12-test-ota-guest-write"))]
+    let allow_trial=false;
+    let (plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid,allow_trial)
         .map_err(|e| {
             crate::println!("V12_OTA_TERMINAL_PLAN_REJECTED: {e:?}");
             "terminal evidence rejected"
@@ -856,8 +862,13 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
             crate::println!("V12_OTA_TEST_PUBLISH_FAILED: {e:?}");
             "guest test publication failed"
         })?;
-        crate::println!("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED seq={} slot={}",
-            plan.prospective_record().seq,plan.slot_index());
+        if plan.prospective_record().decision==soso_update_core::txn::bootrec::Decision::Probando {
+            crate::println!("V12_OTA_TEST_TRIAL_PUBLISHED seq={} slot={}",
+                plan.prospective_record().seq,plan.slot_index());
+        } else {
+            crate::println!("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED seq={} slot={}",
+                plan.prospective_record().seq,plan.slot_index());
+        }
         return Ok(true);
     }
     // Normal development builds only rehearse. Even a successful test
