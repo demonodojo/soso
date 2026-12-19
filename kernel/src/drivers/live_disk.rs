@@ -791,7 +791,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
         use soso_update_core::txn::bootrec::BootRecord;
         let record=BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|"invalid guest decision")?;
         if crate::task::v12_io::ota_guest_fixture_matches(&guid,&record.id) {
-            if let Some(report)=crate::task::v12_io::boot_observe_trial(&record,&guid)
+            if let Some((report,binding))=crate::task::v12_io::boot_observe_trial(&record,&guid)
                 .map_err(|e| {
                     crate::println!("V12_OTA_TEST_TRIAL_OBSERVATION_REJECTED: {e:?}");
                     "trial observation rejected"
@@ -806,9 +806,41 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     return Err("ESP changed during trial observation");
                 }
                 crate::println!("V12_OTA_TEST_TRIAL_PAIR_OBSERVED seq={}",record.seq);
-                // Consistency does not establish a successful boot.
-                // Keep init blocked until a separate one-shot trial
-                // launch and userspace accreditation are implemented.
+                // Exercise the one-shot durable receipt only on an
+                // explicit matching test request. No userspace is run.
+                if crate::task::v12_io::boot_trial_receipt_requested(&binding)
+                    .map_err(|_|"invalid trial receipt or request")?
+                {
+                    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                    let part=pinned.part;
+                    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                        || current_part(GPT_ROOT)!=Some(part) {
+                        return Err("invalid guest receipt geometry");
+                    }
+                    let window=lease.root_window(part.first_lba/8,end/8)?;
+                    let result=crate::task::v12_io::boot_consume_trial_receipt(binding);
+                    drop(window);
+                    if let Err(e)=result {
+                        lease.poison();
+                        crate::println!("V12_OTA_TEST_TRIAL_RECEIPT_FAILED: {e:?}");
+                        return Err("trial receipt failed");
+                    }
+                    let checked=(||->Result<(),&'static str>{
+                        let again=NativeOtaDecision::certify()?;
+                        if again.part!=slot.part || again.slot!=slot.slot || again.layout!=slot.layout
+                            || again.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                            || again.read_native_pair()? != (mailbox,meta) {
+                            return Err("ESP changed during trial receipt");
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e)=checked {lease.poison();return Err(e);}
+                    crate::println!("V12_OTA_TEST_TRIAL_RECEIPT_CONSUMED_NO_LAUNCH");
+                    return Ok(true);
+                }
+                // Consistency and receipt consumption are not successful
+                // userspace boot evidence. Keep init blocked.
                 return Err("trial not accredited");
             }
             if let Some((direction,retained))=crate::task::v12_io::boot_root_work(&record)
