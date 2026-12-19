@@ -100,7 +100,9 @@ jobs:
       - name: Build required A1 desktop applications
         if: matrix.suite == 'test-install-v12-a1'
         run: |
-          sudo apt-get install -y clang zstd binutils
+          sudo apt-get install -y clang zstd binutils mtools dosfstools
+          command -v mcopy
+          command -v fsck.fat
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
       - name: Installation, resize and v12 regression
