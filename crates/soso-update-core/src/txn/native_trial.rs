@@ -1,0 +1,156 @@
+//! One-shot trial launch reservation. Consuming it is NOT accreditation
+//! of userspace. A caller must first observe the actual pair, then consume
+//! under exclusive durable root ownership, before any trial process runs.
+//! No token is reconstructible from an existing receipt after restart.
+use alloc::{format,string::String,vec::Vec};
+use super::{bootrec::{BootRecord,BootLayout,Decision},journal::Journal,TxnState,history};
+
+pub const ATTEMPT_NAME:&str="trial-attempt.rec";
+pub const TEST_REQUEST_NAME:&str="trial-test-request.rec";
+pub const MAX_RECEIPT:usize=512;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Binding { base:String, receipt:Vec<u8> }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Error { Decision, Journal, Identity, Limit, AlreadyConsumed, Foreign, Read, Write, Verify }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Status { Available, Consumed }
+
+impl Binding {
+    /// Caller independently verifies root, running kernel and retained
+    /// backup. The digest binds the complete canonical records, not just
+    /// an abbreviated operation directory or release label.
+    pub fn new(record:&BootRecord,journal:&Journal,guid:&str)->Result<Self,Error> {
+        if record.decision!=Decision::Probando || record.punto!=Some(record.id)
+            || record.dir!=record.id.dir() || record.seq.checked_add(2).is_none_or(|n|n==u64::MAX)
+            || !record.permite_version(&record.version_anterior)
+            || !record.permite_version(&record.version_nueva) {return Err(Error::Decision);}
+        if journal.id!=record.id || journal.estado!=TxnState::Probando
+            || journal.version_nueva!=record.version_nueva || journal.version_anterior!=record.version_anterior
+            || journal.seq.checked_add(1).is_none_or(|n|n==u64::MAX)
+            || journal.kernel_anterior.is_none() {
+            return Err(Error::Journal);
+        }
+        journal.validate_native().map_err(|_|Error::Journal)?;
+        if guid.is_empty() || guid.len()>64 || !guid.bytes().all(|b|b.is_ascii_hexdigit() || b==b'-') {
+            return Err(Error::Identity);
+        }
+        let j=journal.format();
+        if j.len()>history::MAX_RECORD {return Err(Error::Limit);}
+        let r=record.format_layout(BootLayout::Native).map_err(|_|Error::Decision)?;
+        let receipt=format!("SOSO-OTA-TRIAL-ATTEMPT v1\nesp={guid}\nid={}\nboot_seq={}\njournal_seq={}\nrecord={}\njournal={}\n",
+            record.id.to_hex(),record.seq,journal.seq,crate::hex_sha256(&r),crate::hex_sha256(&j)).into_bytes();
+        if receipt.len()>MAX_RECEIPT {return Err(Error::Limit);}
+        Ok(Self{base:format!("{}/{}",history::BASE,record.dir),receipt})
+    }
+    pub fn path(&self)->String {format!("{}/{}",self.base,ATTEMPT_NAME)}
+    pub fn test_request_path(&self)->String {format!("{}/{}",self.base,TEST_REQUEST_NAME)}
+    pub fn receipt(&self)->&[u8] {&self.receipt}
+    pub fn inspect(&self,existing:Option<&[u8]>)->Result<Status,Error> {
+        match existing {
+            None=>Ok(Status::Available),
+            Some(bytes) if bytes==self.receipt.as_slice()=>Ok(Status::Consumed),
+            Some(_)=>Err(Error::Foreign),
+        }
+    }
+}
+
+/// Caller holds exclusive root ownership; create must be a durable CoW
+/// create-if-absent, never replacement. Even malformed/empty prior
+/// receipts block reuse. Failure after submitting a write fences storage.
+pub trait Store {
+    fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()>;
+    fn create_once(&mut self,path:&str,bytes:&[u8])->Result<(),()>;
+    fn fence_uncertain(&mut self);
+}
+/// Volatile authority for this boot only. Not Clone, no deserializer,
+/// no constructor from a previously consumed receipt. A future trusted
+/// launch path must consume this value, rather than infer launch from disk.
+#[must_use]
+pub struct LaunchPermit { binding:Binding }
+impl LaunchPermit {
+    pub fn binding(&self)->&Binding {&self.binding}
+}
+
+pub fn consume(store:&mut impl Store,binding:Binding)->Result<LaunchPermit,Error> {
+    let path=binding.path();
+    let before=store.read(&path,MAX_RECEIPT).map_err(|_|Error::Read)?;
+    if binding.inspect(before.as_deref())?!=Status::Available {return Err(Error::AlreadyConsumed);}
+    if store.create_once(&path,binding.receipt()).is_err() {
+        store.fence_uncertain();
+        return Err(Error::Write);
+    }
+    match store.read(&path,MAX_RECEIPT) {
+        Ok(Some(bytes)) if bytes==binding.receipt()=>Ok(LaunchPermit{binding}),
+        _=>{store.fence_uncertain();Err(Error::Verify)}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::txn::{TxnId,journal::Contenido};
+    fn fixture()->(BootRecord,Journal) {
+        let id=TxnId::from_manifest(b"trial launch");
+        let r=BootRecord::nuevo(Decision::Probando,id,"1.1.0","1.0.0",7).con_punto(id);
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Probando;j.seq=9;
+        let k=Contenido{size:3,hash:crate::hex_sha256(b"elf")};
+        j.kernel_nuevo=Some(k.clone());j.kernel_anterior=Some(k);
+        (r,j)
+    }
+    #[derive(Default)]
+    struct Mem{bytes:Option<Vec<u8>>,writes:usize,fail:u8,fenced:bool}
+    impl Store for Mem {
+        fn read(&mut self,_:&str,_:usize)->Result<Option<Vec<u8>>,()> {
+            if self.fail==2 && self.writes!=0 {Err(())} else {Ok(self.bytes.clone())}
+        }
+        fn create_once(&mut self,_:&str,b:&[u8])->Result<(),()> {
+            if self.bytes.is_some() || self.fenced {return Err(());}
+            self.writes+=1;
+            self.bytes=Some(b.to_vec());
+            if self.fail==1 {Err(())} else {Ok(())}
+        }
+        fn fence_uncertain(&mut self){self.fenced=true;}
+    }
+    #[test]
+    fn only_one_launch_per_durable_attempt_even_after_restart() {
+        let (r,j)=fixture();
+        let b=Binding::new(&r,&j,"abcd").unwrap();
+        let mut m=Mem::default();
+        let permit=consume(&mut m,b.clone()).unwrap();
+        assert_eq!(permit.binding(),&b);
+        drop(permit);
+        let mut reboot=Mem{bytes:m.bytes,..Default::default()};
+        assert!(matches!(consume(&mut reboot,b),Err(Error::AlreadyConsumed)));
+        assert_eq!(reboot.writes,0);
+    }
+    #[test]
+    fn receipt_binds_full_records_and_foreign_receipts_fail_closed() {
+        let (mut r,mut j)=fixture();
+        let b=Binding::new(&r,&j,"abcd").unwrap();
+        let raw=b.receipt();
+        r.seq+=1;
+        assert_eq!(Binding::new(&r,&j,"abcd").unwrap().inspect(Some(raw)),Err(Error::Foreign));
+        r.seq-=1;j.seq+=2;
+        assert_eq!(Binding::new(&r,&j,"abcd").unwrap().inspect(Some(raw)),Err(Error::Foreign));
+        j.seq-=2;
+        assert_eq!(Binding::new(&r,&j,"ef01").unwrap().inspect(Some(raw)),Err(Error::Foreign));
+        assert_eq!(b.inspect(Some(b"")),Err(Error::Foreign));
+        j.estado=TxnState::Confirmado;
+        assert!(Binding::new(&r,&j,"abcd").is_err());
+    }
+    #[test]
+    fn lost_write_ack_or_readback_never_issues_second_permit() {
+        let (r,j)=fixture();
+        let b=Binding::new(&r,&j,"abcd").unwrap();
+        for fail in [1,2] {
+            let mut m=Mem{fail,..Default::default()};
+            assert!(consume(&mut m,b.clone()).is_err());
+            assert!(m.fenced);
+            let mut reboot=Mem{bytes:m.bytes,..Default::default()};
+            assert!(matches!(consume(&mut reboot,b.clone()),Err(Error::AlreadyConsumed)));
+            assert_eq!(reboot.writes,0);
+        }
+    }
+}
