@@ -102,7 +102,7 @@ fn root_release(file: &mut File, part: Part) -> Result<String, String> {
 }
 
 fn root_history(file: &mut File, part: Part, record: Option<&BootRecord>, guid: &str)
-    -> Result<(), String>
+    -> Result<soso_update_core::txn::history::Report, String>
 {
     use soso_update_core::txn::history::{self, HistoryError};
     struct Reader<'a, 'id, D: BlockDevice>(sosofs::permissions::AuthorizedV12<'a, 'id, D>);
@@ -118,8 +118,24 @@ fn root_history(file: &mut File, part: Part, record: Option<&BootRecord>, guid: 
         sosofs::migration::OFFLINE_LIMIT).map_err(|e| format!("v12 history root: {e:?}"))?;
     let mut reader = Reader(fs.authorized(sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] }, 0o077));
     history::inspect(&mut reader, record, guid)
-        .map_err(|e| format!("native history: {e:?}"))?;
-    Ok(())
+        .map_err(|e| format!("native history: {e:?}"))
+}
+
+fn verify_retained_kernel(vol: &mut Volumen<Esp<'_>>, part: Part,
+    history: &soso_update_core::txn::history::Report) -> Result<(), String>
+{
+    let Some(expected) = &history.referenced_kernel else { return Ok(()); };
+    let slot = vol.certificar_exclusivo(b"SOSOKRN ", b"BIN",
+        soso_update_core::UPD_KERNEL_SLOT_SIZE, part.sectors)
+        .map_err(|e| format!("kernel backup certificate: {e:?}"))?;
+    // The host Esp adapter accepts one 512-byte sector per operation.
+    soso_update_core::boot_guard::verify_retained_kernel(expected, |lba, buf| {
+        for (i, sector) in buf.chunks_exact_mut(512).enumerate() {
+            let at = slot.data_lba.checked_add(lba).and_then(|n| n.checked_add(i as u64)).ok_or(())?;
+            vol.dispositivo().leer(at, sector).map_err(|_| ())?;
+        }
+        Ok(())
+    }).map_err(|e| format!("kernel backup verification: {e:?}"))
 }
 
 fn read_slot(vol: &mut Volumen<Esp<'_>>, part: Part, name: &[u8;8], ext: &[u8;3],
@@ -160,8 +176,9 @@ fn prepare(file: &mut File) -> Result<Part, String> {
         .map_err(|e| format!("native shim admission: {e:?}"))?;
     let record = BootRecord::pick_layout(BootLayout::Native, &expanded).ok();
     drop(vol);
-    root_history(file, root, record.as_ref(), &esp.guid.to_string())?;
+    let history = root_history(file, root, record.as_ref(), &esp.guid.to_string())?;
     let mut vol = Volumen::abrir(Esp { file, part: esp }).map_err(|e| format!("{e:?}"))?;
+    verify_retained_kernel(&mut vol, esp, &history)?;
     if read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Legacy.size())? != before {
         return Err("decision changed during history inspection".into());
     }
@@ -313,7 +330,10 @@ pub(crate) fn check_boot_pins(image: &Path, release: &str, pins: [&str;3]) -> Re
     }
     drop(vol);
     let record = BootRecord::pick_layout(BootLayout::Native, &raw).ok();
-    root_history(&mut file, root, record.as_ref(), &esp.guid.to_string())?;
+    let history = root_history(&mut file, root, record.as_ref(), &esp.guid.to_string())?;
+    let mut vol = Volumen::abrir(Esp { file: &mut file, part: esp }).map_err(|e| format!("{e:?}"))?;
+    verify_retained_kernel(&mut vol, esp, &history)?;
+    drop(vol);
     let len = esp.sectors.checked_mul(512).ok_or("ESP length overflow")?;
     if len == 0 || len > 1024*1024*1024 { return Err("ESP exceeds diagnostic limit".into()); }
     let scratch = Scratch::new()?;
