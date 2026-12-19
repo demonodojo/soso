@@ -178,6 +178,18 @@ fn main() {
         "test-install-v12" => {
             test_install::run(true);
         }
+        "ota-check-boot-pins" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [image, release, shim, loader, kernel] = args.as_slice() else {
+                eprintln!("uso: cargo xtask ota-check-boot-pins IMAGEN RELEASE SHA_SHIM SHA_LOADER SHA_KERNEL");
+                exit(2);
+            };
+            if let Err(e) = ota_image::check_boot_pins(Path::new(image), release, [shim, loader, kernel]) {
+                eprintln!("xtask ota-check-boot-pins: {e}");
+                exit(1);
+            }
+            println!("Los tres binarios coinciden con los hashes externos. No equivale a Secure Boot.");
+        }
         "ota-prepare-image" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [source, target, flag] = args.as_slice() else {
