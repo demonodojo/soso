@@ -13,6 +13,7 @@ pub mod punto;
 pub mod journal;
 pub mod history;
 pub mod native_publish;
+pub mod native_apply;
 pub mod nvme_atomic;
 pub mod metadata;
 pub mod reconcile;
