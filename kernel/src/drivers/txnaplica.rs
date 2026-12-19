@@ -28,6 +28,15 @@ const DIR_BASE: &str = "/var/lib/soso-update";
 /// como normal (pareja incoherente: hace falta diagnóstico desde el live).
 pub fn recuperar() -> bool {
     if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-native-ota-writer-dev")]
+        if crate::task::v12_io::root_candidate() && crate::drivers::live_disk::protected_root() {
+            let Some(_window) = crate::drivers::live_disk::begin_native_recovery() else {
+                crate::println!("V12_OTA_BOOT_REJECTED: early recovery lease unavailable");
+                return false;
+            };
+            // Drop seals the lease on every return, including rejection.
+            return recuperar_v12_readonly();
+        }
         return recuperar_v12_readonly();
     }
     // A protected root that failed native admission, or a native decision
