@@ -29,7 +29,7 @@ const DIR_BASE: &str = "/var/lib/soso-update";
 pub fn recuperar() -> bool {
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-native-ota-writer-dev")]
-        if crate::task::v12_io::root_candidate() && crate::drivers::live_disk::protected_root() {
+        if crate::task::v12_io::installed_root() {
             let Some(_window) = crate::drivers::live_disk::begin_native_recovery() else {
                 crate::println!("V12_OTA_BOOT_REJECTED: early recovery lease unavailable");
                 return false;
@@ -145,10 +145,13 @@ pub fn recuperar() -> bool {
 fn recuperar_v12_readonly() -> bool {
     use crate::task::v12_io::{boot_read,boot_list};
     #[cfg(feature = "v12-installed-root")]
-    let esp = if crate::task::v12_io::root_candidate()
-        && crate::drivers::live_disk::protected_root()
-        && crate::drivers::live_disk::esp_available()
-    {
+    let esp = if crate::task::v12_io::installed_root() {
+        // Missing ESP is not an empty transaction on an installed root.
+        if !crate::drivers::live_disk::protected_root()
+            || !crate::drivers::live_disk::esp_available() {
+            crate::println!("V12_OTA_BOOT_REJECTED: installed ESP absent");
+            return false;
+        }
         match crate::drivers::live_disk::NativeOtaDecision::certify() {
             Ok(slot) => match slot.read() {
                 Ok(bytes) => {
@@ -569,9 +572,8 @@ fn leer_bootrec() -> EstadoEsp {
         // A mounted installed candidate must have the complete pre-created
         // record. Missing, fragmented, wrong-sized and unreadable FAT
         // slots are not evidence of an empty transaction.
-        if crate::task::v12_io::root_candidate()
-            && crate::drivers::live_disk::protected_root()
-            && crate::drivers::live_disk::esp_available() {
+        if crate::task::v12_io::installed_root()
+            || crate::drivers::updslot::native_layout_detected() {
             return EstadoEsp::Roto;
         }
         // Preserve the legacy and ESP-less standalone test behavior.
