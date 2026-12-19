@@ -59,7 +59,21 @@ fn main(args: &[String]) -> u8 {
     }
     let cmd = parts.first().map(|s| s.as_str()).unwrap_or("aplicar");
     let rest: &[String] = parts.get(1..).unwrap_or(&[]);
-    saldar_acreditacion();
+    // Query policy before manifest download, staging or confirmation.
+    // Unknown older kernels keep the legacy path; a known disabled
+    // policy or a malformed response never enables an update.
+    match ota_policy() {
+        OtaPolicy::Disabled | OtaPolicy::Unreadable => {
+            if cmd=="estado" {
+                println!("OTA: deshabilitada (raíz protegida o política no disponible)");
+                return 0;
+            }
+            if matches!(cmd,"help"|"--help"|"-h") { print_usage();return 0; }
+            println!("soso-update: OTA deshabilitada; no se prepara ni modifica ninguna operación");
+            return 1;
+        }
+        OtaPolicy::Legacy => saldar_acreditacion(),
+    }
     match cmd {
         "estado" => cmd_estado(),
         "comprobar" => cmd_comprobar(rest),
@@ -89,6 +103,22 @@ fn main(args: &[String]) -> u8 {
 /// secuencia —init y este programa componiendo cada uno su registro a partir de
 /// la misma lectura y escribiendo los dos en la misma ranura, con lo que la
 /// vuelta atrás que acabábamos de prometer podía perderse—.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum OtaPolicy { Legacy, Disabled, Unreadable }
+fn ota_policy() -> OtaPolicy {
+    use soso_abi::{UPD_WHICH_POLICY,UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
+    let mut bytes=[0;UPD_POLICY_SIZE];
+    let n=sys::upd_read(UPD_WHICH_POLICY,0,&mut bytes);
+    if n==-(soso_abi::EINVAL as i64) || n==-(soso_abi::ENOTSUP as i64) {
+        return OtaPolicy::Legacy; // additive selector on an older kernel
+    }
+    if n!=UPD_POLICY_SIZE as i64 {return OtaPolicy::Unreadable;}
+    let exact=|value:&[u8]|bytes.starts_with(value)&&bytes[value.len()..].iter().all(|&b|b==0);
+    if exact(UPD_POLICY_DISABLED) {OtaPolicy::Disabled}
+    else if exact(UPD_POLICY_LEGACY) {OtaPolicy::Legacy}
+    else {OtaPolicy::Unreadable}
+}
+
 fn saldar_acreditacion() {
     let _ = sys::txn_confirm();
 }
