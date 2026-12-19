@@ -83,6 +83,22 @@ mod tests {
         assert!(AtomicEvidence::from_identify(&c,&n).is_none());
     }
     #[test]
+    fn native_4kn_checks_all_four_slots_and_reserved_formats() {
+        let (mut c,mut n)=fixture();
+        c[528]=0; // one logical block
+        n[130]=12;
+        n[..8].copy_from_slice(&8u64.to_le_bytes());
+        let evidence=AtomicEvidence::from_identify(&c,&n).unwrap();
+        assert_eq!(evidence.lba_bytes,4096);
+        assert!(evidence.permits_decision_file(4*4096));
+        assert!(!evidence.permits_decision_file(5*4096));
+        assert!(!evidence.permits_decision_file(512));
+        n[26]=0x20;
+        assert!(AtomicEvidence::from_identify(&c,&n).is_none());
+        n[26]=0;n[29]=1;
+        assert!(AtomicEvidence::from_identify(&c,&n).is_none());
+    }
+    #[test]
     fn rejects_metadata_and_shared_namespaces() {
         let (c,mut n)=fixture();
         n[30]=1;
