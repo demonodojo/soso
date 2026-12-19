@@ -53,6 +53,43 @@ historial V0–V6 se conserva; sus requisitos de seguridad y aceptación
 física siguen vigentes, pero la OTA funcional no bloquea la primera
 migración A1 si está explícitamente deshabilitada.
 
+### A1 — primer bloque de implementación
+
+El perfil explícito live-usb-a1 conserva los drivers y firmware del
+live-usb y añade únicamente v12-installed-root; no activa escritores
+experimentales, reclaim de modelos ni privilegios de escritorio de
+pruebas. El empaquetado local usa target/release-soso-a1/vVERSION y
+rechaza publicar o subir VERSION mientras sea una candidata. No se
+cambia el perfil predeterminado.
+
+La ABI ofrece una consulta de política de OTA de tamaño fijo, accesible
+a un usuario ordinario del namespace host sin conceder lectura ni
+escritura de firmware. El cliente consulta antes de acreditar, descargar
+o preparar, e informa de la política deshabilitada. El kernel bloquea
+confirmación y escritura de OTA incluso si el montaje protegido falla.
+Se conserva el selector legacy en kernels antiguos y se rechazan
+respuestas malformadas. También se exige buzón/metadatos inactivos en
+la ruta transitoria de raíz instalada con decisión de tamaño legacy.
+
+cargo xtask test-install-v12-a1 añade al banco existente arranque UEFI
+directo desde el NVMe desechable migrado, sin disco de arranque separado.
+Prepara la ESP expandida, copia shim/loader/ELF recién compilados desde
+la imagen UEFI del build, verifica hashes, FAT, decisión y geometría.
+Arranca y reinicia el disco, verifica init/shell/modelos/SSH, una escritura
+persistente, política y rechazo temprano de los comandos OTA, integridad
+offline y hash de todos los bytes fuera de raíz durante el arranque.
+El origen no se toca. El escenario no usa un ELF externo ni features de
+prueba de escritorio/modelos/OTA. Se prepara el test, no se ejecuta.
+
+Siguiente bloque A1: completar lanzamiento normal del escritorio
+con delegación mínima y carga de dependencias certificada; revisar
+dispositivos/servicios necesarios (especialmente GPU, red y audio)
+sin dar capacidades globales a init, shell o sesiones SSH; cerrar
+admisión de la raíz y revisión de interfaces acumuladas; preparar
+la copia de la ROG y el procedimiento de recuperación completo.
+Todavía no se declara A1 terminada, no se ha compilado ni ejecutado
+la batería, y no se autoriza migrar el disco de producción.
+
 ## Decisión de alcance (2026-12-17): primero raíz nativa, después contenedores
 
 Esta decisión prevalece sobre las prioridades históricas de V1–V6 descritas
