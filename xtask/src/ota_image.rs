@@ -278,9 +278,12 @@ impl soso_update_core::txn::native_publish::DecisionIo for FixtureDecisionIo<'_>
     fn fence_uncertain(&mut self) { self.fenced=true; }
 }
 
-fn hash_outside_slot(file:&mut File, start:u64)->Result<soso_update_core::Hash256,String> {
+fn hash_outside_slot(file:&mut File,start:u64)->Result<soso_update_core::Hash256,String> {
+    hash_outside_range(file,start,4096)
+}
+fn hash_outside_range(file:&mut File,start:u64,size:u64)->Result<soso_update_core::Hash256,String> {
     let len=file.metadata().map_err(|e|e.to_string())?.len();
-    let end=start.checked_add(4096).filter(|n|*n<=len).ok_or("slot outside image")?;
+    let end=start.checked_add(size).filter(|n|*n<=len).ok_or("range outside image")?;
     let mut hash=soso_update_core::Hasher::new();
     let mut buf=vec![0;1024*1024];
     for (first,last) in [(0,start),(end,len)] {
@@ -294,6 +297,20 @@ fn hash_outside_slot(file:&mut File, start:u64)->Result<soso_update_core::Hash25
         }
     }
     Ok(hash.finish())
+}
+
+/// Independently certify the GPT root range and hash all bytes outside
+/// it. Root-only guest application must preserve GPT, ESP and neighbors.
+pub(crate) fn guest_fixture_outside_root(image:&Path)->Result<soso_update_core::Hash256,String> {
+    if image.file_name().and_then(|s|s.to_str())!=Some("nvme-v12-ota-native-layout.img")
+        || !std::fs::symlink_metadata(image).map_err(|e|e.to_string())?.file_type().is_file() {
+        return Err("not a disposable guest root fixture".into());
+    }
+    let mut file=File::open(image).map_err(|e|e.to_string())?;
+    let (_,root)=geometry(&mut file)?;
+    let start=root.first.checked_mul(512).ok_or("root start overflow")?;
+    let size=root.sectors.checked_mul(512).ok_or("root size overflow")?;
+    hash_outside_range(&mut file,start,size)
 }
 
 /// Observe the complete image except the exact expected guest-write slot.
