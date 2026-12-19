@@ -1167,7 +1167,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     };
     let model_reclaim = model_pressure || stream_mib.is_some()
         || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
-    let terminal_rehearsal = std::env::var("SOSO_V12_TEST_OTA_TERMINAL").as_deref() == Ok("1");
+    let guest_write = std::env::var("SOSO_V12_TEST_OTA_GUEST_WRITE").as_deref() == Ok("1");
+    let terminal_rehearsal = guest_write || std::env::var("SOSO_V12_TEST_OTA_TERMINAL").as_deref() == Ok("1");
     if terminal_rehearsal && std::env::var_os("SOSO_KERNEL_ELF").is_some() {
         return Err("terminal rehearsal requires the freshly built development ELF".into());
     }
@@ -1193,10 +1194,17 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             features.push("v12-test-desktop-apps");
         }
     }
-    if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
+    if guest_write { features.push("v12-test-ota-guest-write"); }
+    else if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
         false,&features);
     let launch_disk=|disk:&Path, serial:&Path, name:&str| -> Result<Matar,String> {
+    let tagged=guest_write && name.starts_with("OVMF_VARS-v12-ota-guest-tagged-");
+    if tagged && disk!=dir.join("nvme-v12-ota-native-layout.img").as_path() {
+        return Err("guest-write controller tag requires disposable expanded image".into());
+    }
+    let nvme=if tagged {"nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=1"}
+        else {"nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"};
     let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
     qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
@@ -1205,7 +1213,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     qemu.args(["-drive",&format!("format=raw,if=none,id=candidateboot,file={}",boot.display())])
         .args(["-device","virtio-blk-pci,drive=candidateboot,bootindex=0"])
         .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",disk.display())])
-        .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"]);
+        .args(["-device",nvme]);
     crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
     qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
         .stdout(Stdio::null()).stderr(Stdio::null());
@@ -1684,8 +1692,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let mut j=Journal::nuevo(id,release,release);
                 j.seq=5;
                 j.estado=if reverse {TxnState::Revertido} else {TxnState::Confirmado};
-                if reverse {
-                    view.replace_or_create_regular(active,if bad_content {payload.as_slice()} else {old_payload.as_slice()},0,0o600)
+                if !create {
+                    let contents=if reverse && !bad_content {old_payload.as_slice()} else {payload.as_slice()};
+                    view.replace_or_create_regular(active,contents,0,0o600)
                         .map_err(|e|format!("{e:?}"))?;
                 }
                 let mut k=kernel.clone();
@@ -1855,6 +1864,65 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
             drop(guest);
             if esp_hash()?!=before {return Err("reverted fixture changed ESP during normal boot".into());}
+            if guest_write {
+                let set_marker=|correct:bool|->Result<(),String> {
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    let selected=if correct {id.dir()} else {TxnId::from_manifest(b"wrong fixture").dir()};
+                    let body=format!("SOSO-OTA-QEMU-ONLY\nesp={guid}\nid={selected}\n");
+                    view.replace_or_create_regular("/var/lib/soso-v12-ota-guest",body.as_bytes(),0,0o600)
+                        .map_err(|e|format!("{e:?}"))
+                };
+                for reverse in [false,true] {
+                    let rec=write_journal(false,false,false,reverse)?;
+                    let label=if reverse {"revert"} else {"confirm"};
+                    let mut expected=rec.clone();
+                    expected.seq+=1;
+                    expected.decision=if reverse {Decision::Revertido} else {Decision::Confirmado};
+                    install_record(&rec)?;
+                    // Test both halves of the disposable selector independently.
+                    for (correct,tagged,case) in [(false,true,"wrong-marker"),(true,false,"wrong-controller")] {
+                        set_marker(correct)?;
+                        let before=disk_hash()?;
+                        let serial=dir.join(format!("boot-v12-ota-guest-{label}-{case}.log"));
+                        let name=format!("OVMF_VARS-v12-ota-guest-{}{label}-{case}.fd",
+                            if tagged {"tagged-"} else {""});
+                        let guest=launch_disk(&expanded,&serial,&name)?;
+                        esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_OTA_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                        drop(guest);
+                        if disk_hash()?!=before {return Err(format!("unselected guest wrote: {case}"));}
+                    }
+                    set_marker(true)?;
+                    let outside=crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?;
+                    let serial=dir.join(format!("boot-v12-ota-guest-{label}.log"));
+                    let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-guest-tagged-{label}.fd"))?;
+                    esperar_en_fichero(&serial,"V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                    drop(guest);
+                    let actual=crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+                    if BootRecord::pick_layout(BootLayout::Native,&actual).map_err(|e|format!("{e:?}"))?!=expected
+                        || crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?!=outside {
+                        return Err(format!("guest publication wrong decision or collateral write: {label}"));
+                    }
+                    let before=esp_hash()?;
+                    let serial=dir.join(format!("boot-v12-ota-guest-{label}-reboot.log"));
+                    let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-guest-tagged-{label}-reboot.fd"))?;
+                    esperar_en_fichero(&serial,"V12_OTA_KERNEL_BACKUP_CERTIFIED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+                    drop(guest);
+                    let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                    if log.contains("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED") || esp_hash()?!=before {
+                        return Err(format!("guest repeated publication during reboot: {label}"));
+                    }
+                }
+            }
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
