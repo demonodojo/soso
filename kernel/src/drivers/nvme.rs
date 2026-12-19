@@ -68,6 +68,8 @@ struct NvmeCtrl {
     ota_uncertain: bool,
     #[cfg(feature = "v12-test-ota-guest-write")]
     ota_guest_fixture: bool,
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    ota_root_pages: Option<(u64,u64)>,
     next_cid: AtomicU16,
     /// Bytes por comando. Sale de MDTS del Identify Controller, acotado a
     /// `REBOTE_PAGINAS`. Antes era **4 KiB fijo** «para simplicidad»: leer
@@ -265,6 +267,8 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         ota_uncertain: false,
         #[cfg(feature = "v12-test-ota-guest-write")]
         ota_guest_fixture: false,
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        ota_root_pages: None,
         next_cid: AtomicU16::new(1),
         max_req_bytes: 4096,
         rebote_phys: 0,
@@ -694,7 +698,12 @@ pub(super) fn acquire_ota_namespace() -> Result<OtaNamespaceLease, &'static str>
 #[cfg(feature = "v12-native-ota-writer-dev")]
 impl Drop for OtaNamespaceLease {
     fn drop(&mut self) {
-        if let Some(ctrl) = slot_ctrl(0) { ctrl.lock().ota_exclusive = false; }
+        if let Some(ctrl) = slot_ctrl(0) {
+            let mut c=ctrl.lock();
+            #[cfg(feature = "v12-test-ota-guest-write")]
+            { c.ota_root_pages=None; }
+            c.ota_exclusive=false;
+        }
     }
 }
 
@@ -707,6 +716,8 @@ impl OtaNamespaceLease {
     pub(super) fn flush(&self) -> Result<(), &'static str> {
         let mut ctrl = slot_ctrl(0).ok_or("nvme no init")?.lock();
         if !ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease invalid"); }
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if ctrl.ota_root_pages.is_some() {return Err("EFI flush during root window");}
         let mut sqe = [0u8; SQE_SIZE];
         sqe[0] = OPC_IO_FLUSH;
         sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
@@ -718,6 +729,60 @@ impl OtaNamespaceLease {
     }
 }
 
+/// Temporary root-only window nested inside the exclusive namespace
+/// lease. Addresses are 4 KiB pages with an exclusive upper bound.
+/// Only the pinned installed-root device calls the root transport.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(super) struct OtaRootWindow<'a> { lease: &'a OtaNamespaceLease }
+
+#[cfg(feature = "v12-test-ota-guest-write")]
+impl OtaNamespaceLease {
+    pub(super) fn root_window(&self,first:u64,end:u64)->Result<OtaRootWindow<'_>, &'static str> {
+        if !is_ota_guest_fixture() {return Err("not an OTA guest fixture");}
+        let mut c=slot_ctrl(0).ok_or("nvme no init")?.lock();
+        let size=1u64.checked_shl(c.lba_shift as u32).ok_or("invalid LBA")?;
+        if !c.ota_exclusive || c.ota_uncertain || c.ota_root_pages.is_some()
+            || !matches!(size,512|4096) || first>=end
+            || end.checked_mul(4096/size).is_none_or(|n|n>c.n_lba) {
+            return Err("invalid OTA root window");
+        }
+        c.ota_root_pages=Some((first,end));
+        Ok(OtaRootWindow{lease:self})
+    }
+}
+#[cfg(feature = "v12-test-ota-guest-write")]
+impl Drop for OtaRootWindow<'_> {
+    fn drop(&mut self) {
+        if let Some(c)=slot_ctrl(0) {c.lock().ota_root_pages=None;}
+    }
+}
+
+/// None means no namespace lease is active, so the pinned root may use
+/// its normal path. An active lease never falls back to ordinary writes.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(super) fn ota_root_write(block:u64,buf:&[u8;4096])->Option<Result<(), &'static str>> {
+    let mut c=slot_ctrl(0)?.lock();
+    if !c.ota_exclusive {return None;}
+    if c.ota_uncertain || !c.ota_root_pages.is_some_and(|(first,end)|first<=block && block<end) {
+        return Some(Err("OTA root write outside window"));
+    }
+    Some(write_ota_page_locked(&mut c,block,buf))
+}
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(super) fn ota_root_flush()->Option<Result<(), &'static str>> {
+    let mut c=slot_ctrl(0)?.lock();
+    if !c.ota_exclusive {return None;}
+    if c.ota_uncertain || c.ota_root_pages.is_none() {
+        return Some(Err("OTA root flush outside window"));
+    }
+    let mut sqe=[0u8;SQE_SIZE];
+    sqe[0]=OPC_IO_FLUSH;
+    sqe[4..8].copy_from_slice(&c.nsid.to_le_bytes());
+    let result=submit_sync(&mut c,false,&mut sqe).map(|_|());
+    if result.is_err() {c.ota_uncertain=true;}
+    Some(result)
+}
+
 /// One aligned 4 KiB command with FUA, no RMW and no request splitting.
 /// This is a transport primitive, not a power-loss atomicity certificate.
 #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -725,6 +790,13 @@ pub(super) fn write_ota_page_fua(_lease: &OtaNamespaceLease, block: u64, buf: &[
     let ctrl_m = slot_ctrl(0).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
     if !ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease invalid"); }
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if ctrl.ota_root_pages.is_some() {return Err("EFI write during root window");}
+    write_ota_page_locked(&mut ctrl,block,buf)
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn write_ota_page_locked(ctrl:&mut NvmeCtrl,block:u64,buf:&[u8;4096])->Result<(), &'static str> {
     let lba_size = 1usize.checked_shl(ctrl.lba_shift as u32).ok_or("invalid LBA")?;
     if !matches!(lba_size, 512 | 4096) || ctrl.max_req_bytes < 4096
         || ctrl.rebote_virt.is_null() || ctrl.nsid != 1 {
@@ -739,14 +811,14 @@ pub(super) fn write_ota_page_fua(_lease: &OtaNamespaceLease, block: u64, buf: &[
     let mut sqe = [0u8; SQE_SIZE];
     sqe[0] = OPC_IO_WRITE;
     sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
-    let (prp1, prp2) = prp_para(&ctrl, 4096);
+    let (prp1, prp2) = prp_para(ctrl, 4096);
     sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
     sqe[32..40].copy_from_slice(&prp2.to_le_bytes());
     sqe[40..48].copy_from_slice(&lba.to_le_bytes());
     // NLB is zero based; FUA is bit 30 in CDW12.
     let cdw12 = (count as u32 - 1) | (1 << 30);
     sqe[48..52].copy_from_slice(&cdw12.to_le_bytes());
-    if let Err(e) = submit_sync(&mut ctrl, false, &mut sqe) {
+    if let Err(e) = submit_sync(ctrl, false, &mut sqe) {
         ctrl.ota_uncertain = true;
         return Err(e);
     }
