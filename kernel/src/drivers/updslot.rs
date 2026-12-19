@@ -24,18 +24,32 @@ pub(crate) fn native_layout_detected() -> bool {
     NATIVE_DECISION.load(Ordering::Acquire)
 }
 
+/// Called immediately after disk discovery, before any FAT writer.
+/// A malformed larger-than-legacy file or an unreadable directory is
+/// ambiguous: preserve it instead of attempting a legacy repair.
+pub(crate) fn detect_layout() {
+    if !crate::drivers::live_disk::esp_available() { return; }
+    match espfat::declared_size(b"SOSOTXN ",b"BIN") {
+        Ok(Some(size)) if size > soso_update_core::UPD_BOOTREC_SIZE => {
+            NATIVE_DECISION.store(true, Ordering::Release);
+            crate::println!("V12_OTA_NATIVE_LAYOUT_READ_ONLY");
+        }
+        Err(_) => {
+            NATIVE_DECISION.store(true, Ordering::Release);
+            crate::println!("V12_OTA_LAYOUT_UNCERTAIN_READ_ONLY");
+        }
+        _ => {}
+    }
+}
+
 pub fn init() {
     if !crate::drivers::live_disk::esp_available() {
         return;
     }
-    // Do not resize or operate the legacy mailbox on a newer layout,
-    // even if this boot selected a legacy root. Native recovery reads its
-    // own certified capability, not the legacy update ABI.
-    if espfat::declared_size(b"SOSOTXN ", b"BIN")
-        .is_some_and(|size| size >= soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE)
-    {
-        NATIVE_DECISION.store(true, Ordering::Release);
-        crate::println!("V12_OTA_NATIVE_LAYOUT_READ_ONLY");
+    // Keep the installed identity available read-only, without exposing
+    // a legacy-size transaction view of the expanded file.
+    if native_layout_detected() {
+        MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
         return;
     }
     // The v12 recovery writer is not enabled. Discover existing slots
