@@ -100,6 +100,11 @@ fn crash_barrier(kind: &str, block: u64) {
 pub(crate) const PREFIX: &str = "/@v12";
 static ROOT_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn root_test() -> bool { ROOT_TEST.load(core::sync::atomic::Ordering::Acquire) }
+static INSTALLED_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+/// Actual mount provenance, not inferred from feature flags or ESP presence.
+pub(crate) fn installed_root() -> bool {
+    INSTALLED_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
 pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
 pub(crate) fn overlay_test() -> bool { cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate() }
 pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
@@ -224,6 +229,7 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
+    INSTALLED_ROOT.store(true,core::sync::atomic::Ordering::Release);
     crate::println!("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme");
     true
 }
