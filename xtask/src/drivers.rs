@@ -112,6 +112,7 @@ pub fn preset_live_usb() -> DriverProfile {
 pub fn preset_live_usb_a1() -> DriverProfile {
     let mut profile=preset_live_usb();
     profile.kernel_features.push("v12-installed-root".into());
+    profile.kernel_features.push("v12-a1-desktop".into());
     profile
 }
 
@@ -542,11 +543,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 mod a1_profile_tests {
     use super::*;
     #[test]
-    fn frontier_profile_only_adds_installed_root_to_existing_hardware_profile() {
+    fn frontier_profile_only_adds_installed_root_and_desktop_to_existing_hardware_profile() {
         let legacy=preset_live_usb();
         let a1=profile_from_arg("live-usb-a1");
         let extra:Vec<_>=a1.kernel_features.iter().filter(|f|!legacy.kernel_features.contains(f)).map(String::as_str).collect();
-        assert_eq!(extra,vec!["v12-installed-root"]);
+        assert_eq!(extra,vec!["v12-installed-root","v12-a1-desktop"]);
         assert_eq!(a1.lxdde_ports,legacy.lxdde_ports);
         assert_eq!(a1.lxdde_mode,legacy.lxdde_mode);
         assert_eq!(a1.firmware_exclude,legacy.firmware_exclude);
