@@ -584,15 +584,15 @@ pub(crate) fn install_a1_fixture_boot(image:&Path,boot:&Path,release:&str)->Resu
     for (i,name) in ["::/efi/boot/bootx64.efi","::/efi/boot/bootsoso.efi","::/kernel-x86_64"].iter().enumerate() {
         let local=scratch.0.join(format!("fresh-{i}.bin"));
         let extract=std::process::Command::new("mcopy").args(["-i",&spec,name])
-            .arg(&local).status().map_err(|e|e.to_string())?;
+            .arg(&local).status().map_err(|e|format!("A1 mcopy extract {name} from {}: {e}",boot.display()))?;
         if !extract.success() {return Err(format!("fresh UEFI artifact missing: {name}"));}
         pins.push(soso_update_core::hash::hex_of(hash_regular(&local)?));
         let replace=std::process::Command::new("mcopy").arg("-o").arg("-i").arg(&fat)
-            .arg(&local).arg(name).status().map_err(|e|e.to_string())?;
+            .arg(&local).arg(name).status().map_err(|e|format!("A1 mcopy install {name} into {}: {e}",fat.display()))?;
         if !replace.success() {return Err(format!("cannot install A1 boot artifact: {name}"));}
     }
-    let check=std::process::Command::new("fsck.fat").arg("-n").arg(&fat).output().map_err(|e|e.to_string())?;
-    if !check.status.success() {return Err("A1 prepared ESP failed read-only FAT check".into());}
+    let check=std::process::Command::new("fsck.fat").arg("-n").arg(&fat).output().map_err(|e|format!("A1 fsck.fat {}: {e}",fat.display()))?;
+    if !check.status.success() {return Err(format!("A1 prepared ESP failed read-only FAT check: {} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr)));}
     let mut copy=File::open(&fat).map_err(|e|e.to_string())?;
     if copy.metadata().map_err(|e|e.to_string())?.len()!=size {return Err("A1 ESP length changed".into());}
     dst.seek(SeekFrom::Start(first)).map_err(|e|e.to_string())?;
