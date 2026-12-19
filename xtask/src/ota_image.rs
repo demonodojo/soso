@@ -201,6 +201,101 @@ pub(crate) fn prepare_copy(source: &Path, target: &Path) -> Result<(), String> {
     result
 }
 
+struct Scratch(std::path::PathBuf);
+impl Scratch {
+    fn new() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        use std::os::unix::fs::DirBuilderExt;
+        for _ in 0..32 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("soso-ota-pins-{}-{n}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("cannot allocate private scratch directory".into())
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn trusted_pin(s: &str) -> Result<soso_update_core::Hash256, String> {
+    if s.len() != 64 || !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return Err("expected lowercase SHA-256 from independently trusted build".into());
+    }
+    soso_update_core::hash::decode_hex_sha256(s).ok_or("invalid SHA-256".into())
+}
+
+fn hash_regular(path: &Path) -> Result<soso_update_core::Hash256, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 128*1024*1024 {
+        return Err("invalid boot artifact size".into());
+    }
+    let mut hasher = soso_update_core::Hasher::new();
+    let mut remaining = meta.len();
+    let mut buf = vec![0; 1024*1024];
+    while remaining != 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    if file.read(&mut buf[..1]).map_err(|e| e.to_string())? != 0 {
+        return Err("boot artifact changed during read".into());
+    }
+    Ok(hasher.finish())
+}
+
+/// Verify actual firmware-visible paths from a bounded ESP copy. Pin values
+/// must come from an independently trusted release/build, never from the
+/// image being checked. This is a read-only diagnostic, not Secure Boot.
+/// mtools resolves long filenames (not an arbitrary ELF or short alias).
+pub(crate) fn check_boot_pins(image: &Path, release: &str, pins: [&str;3]) -> Result<(), String> {
+    let expected = [trusted_pin(pins[0])?, trusted_pin(pins[1])?, trusted_pin(pins[2])?];
+    let mut file = File::open(image).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("expected an offline regular image".into());
+    }
+    let (esp, root) = geometry(&mut file)?;
+    if root_release(&mut file, root)? != release { return Err("root release differs from trusted release".into()); }
+    let mut vol = Volumen::abrir(Esp { file: &mut file, part: esp }).map_err(|e| format!("{e:?}"))?;
+    let raw = read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Native.size())?;
+    let mailbox = read_slot(&mut vol, esp, b"SOSOUPD ", b"TXT", soso_update_core::UPD_MAILBOX_SIZE)?;
+    let meta = read_slot(&mut vol, esp, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE)?;
+    soso_update_core::boot_guard::native_readonly(&raw, &mailbox, &meta).map_err(|e| format!("native admission: {e:?}"))?;
+    if let Ok(rec) = BootRecord::pick_layout(BootLayout::Native, &raw) {
+        if rec.version_efectiva() != release { return Err("decision release differs from trusted release".into()); }
+    }
+    drop(vol);
+    let len = esp.sectors.checked_mul(512).ok_or("ESP length overflow")?;
+    if len == 0 || len > 1024*1024*1024 { return Err("ESP exceeds diagnostic limit".into()); }
+    let scratch = Scratch::new()?;
+    let fat = scratch.0.join("esp.img");
+    let mut copy = OpenOptions::new().write(true).create_new(true).open(&fat).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(esp.first.checked_mul(512).ok_or("ESP offset overflow")?))
+        .map_err(|e| e.to_string())?;
+    if std::io::copy(&mut (&mut file).take(len), &mut copy).map_err(|e| e.to_string())? != len {
+        return Err("short ESP copy".into());
+    }
+    drop(copy);
+    let check = std::process::Command::new("fsck.fat").arg("-n").arg(&fat)
+        .output().map_err(|e| format!("fsck.fat required: {e}"))?;
+    if !check.status.success() { return Err("ESP failed read-only FAT check".into()); }
+    for (i, name) in ["::/efi/boot/bootx64.efi", "::/efi/boot/bootsoso.efi", "::/kernel-x86_64"].iter().enumerate() {
+        let out = scratch.0.join(format!("boot-{i}.bin"));
+        let status = std::process::Command::new("mcopy").arg("-i").arg(&fat)
+            .arg(name).arg(&out).status().map_err(|e| format!("mcopy required: {e}"))?;
+        if !status.success() { return Err(format!("cannot resolve {name}")); }
+        if hash_regular(&out)? != expected[i] { return Err(format!("trusted SHA-256 mismatch: {name}")); }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +307,20 @@ mod tests {
         let prefix = format!("soso-ota-image-{}-{n}", std::process::id());
         let dir = std::env::temp_dir();
         (dir.join(format!("{prefix}-source.img")), dir.join(format!("{prefix}-target.img")))
+    }
+
+    #[test]
+    fn boot_pin_requires_exact_external_digest() {
+        assert!(trusted_pin(&"a".repeat(64)).is_ok());
+        assert!(trusted_pin(&"A".repeat(64)).is_err());
+        assert!(trusted_pin(&"z".repeat(64)).is_err());
+        assert!(trusted_pin("abc").is_err());
+        let (src, _) = temp_paths();
+        std::fs::write(&src, b"boot binary").unwrap();
+        assert_eq!(hash_regular(&src).unwrap(), soso_update_core::sha256(b"boot binary"));
+        std::fs::write(&src, b"boot binary changed").unwrap();
+        assert_ne!(hash_regular(&src).unwrap(), soso_update_core::sha256(b"boot binary"));
+        std::fs::remove_file(src).unwrap();
     }
 
     #[test]
