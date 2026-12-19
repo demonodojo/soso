@@ -1973,6 +1973,107 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     view.replace_or_create_regular(&path,body.as_bytes(),0,0o600)
                         .map_err(|e|format!("{e:?}"))
                 };
+                // Start with a genuinely pending root transaction.
+                // Stage and backup were installed by the preceding host
+                // applicator fixture. Do not prepare the outcome offline.
+                {
+                    let mut rec=write_journal(false,false,false,true)?;
+                    rec.decision=Decision::Armado;
+                    install_record(&rec)?;
+                    set_marker(true)?;
+                    {
+                        let file=std::fs::OpenOptions::new().read(true).write(true)
+                            .open(&expanded).map_err(|e|e.to_string())?;
+                        let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                            file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                        },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                        let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                        let mut j=Journal::nuevo(id,&rec.version_nueva,&rec.version_anterior);
+                        j.estado=TxnState::Preparado;j.seq=2;
+                        j.kernel_anterior=Some(kernel.clone());j.kernel_nuevo=Some(kernel.clone());
+                        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+                            path:active.trim_start_matches('/').into(),
+                            nuevo:Some(Contenido{size:payload.len() as u64,hash:soso_update_core::hex_sha256(payload)}),
+                            respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)})});
+                        view.ota_save_journal_copy(&format!("{base}/diario.0"),&j.format(),0)
+                            .map_err(|e|format!("{e:?}"))?;
+                        j.estado=TxnState::Armado;j.seq=3;
+                        view.ota_save_journal_copy(&format!("{base}/diario.1"),&j.format(),0)
+                            .map_err(|e|format!("{e:?}"))?;
+                    }
+                    let check_root=|want:&[u8],state:TxnState|->Result<(u64,sosofs::permissions::InodePermissions),String>{
+                        let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                        let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                            file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+                        },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                        let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                        let (ino,_,perms)=view.path_metadata(active,false).map_err(|e|format!("{e:?}"))?;
+                        let a=view.ota_history_read(&format!("{base}/diario.0"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                        let b=view.ota_history_read(&format!("{base}/diario.1"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                        let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|e|format!("{e:?}"))?;
+                        if journal.estado!=state || journal.id!=id ||
+                            view.ota_active_read(active.trim_start_matches('/'),4096).map_err(|e|format!("{e:?}"))?.as_deref()!=Some(want) {
+                            return Err("guest root bytes or durable journal disagree".into());
+                        }
+                        drop(view);
+                        let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                        if report.unreferenced_blocks!=0 {return Err("guest root applicator leaked blocks".into());}
+                        Ok((ino,perms))
+                    };
+                    let original=check_root(old_payload,TxnState::Armado)?;
+                    // Tagged controller alone must not grant root writes.
+                    set_marker(false)?;
+                    let before=disk_hash()?;
+                    let serial=dir.join("boot-v12-ota-guest-root-wrong-marker.log");
+                    let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-root-wrong-marker.fd")?;
+                    esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                    drop(guest);
+                    if disk_hash()?!=before {return Err("unselected guest root wrote disk".into());}
+                    set_marker(true)?;
+                    for reverse in [false,true] {
+                        if reverse {
+                            // Explicit rollback request, not an automatic
+                            // confirmation or a fabricated successful trial.
+                            rec.decision=Decision::Revertir;rec.seq+=1;
+                            install_record(&rec)?;
+                        }
+                        let label=if reverse {"revert"} else {"apply"};
+                        let outside=crate::ota_image::guest_fixture_outside_root(&expanded)?;
+                        let serial=dir.join(format!("boot-v12-ota-guest-root-{label}.log"));
+                        let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-guest-tagged-root-{label}.fd"))?;
+                        esperar_en_fichero(&serial,"V12_OTA_TEST_ROOT_REBOOT_REQUIRED",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                        drop(guest);
+                        let (want,state)=if reverse {(old_payload.as_slice(),TxnState::Revertido)}
+                            else {(payload.as_slice(),TxnState::Probando)};
+                        if crate::ota_image::guest_fixture_outside_root(&expanded)?!=outside
+                            || check_root(want,state)?!=original {
+                            return Err(format!("guest root application modified neighbors or metadata: {label}"));
+                        }
+                        if !reverse {
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-root-applied-pending.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-root-applied-pending.fd")?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            if disk_hash()?!=before {return Err("applied pending root was modified again".into());}
+                        }
+                    }
+                    // A distinct boot may now close the reverted journal.
+                    let mut expected=rec.clone();expected.seq+=1;expected.decision=Decision::Revertido;
+                    let outside=crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?;
+                    let serial=dir.join("boot-v12-ota-guest-root-close.log");
+                    let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-root-close.fd")?;
+                    esperar_en_fichero(&serial,"V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                    drop(guest);
+                    let actual=crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+                    if BootRecord::pick_layout(BootLayout::Native,&actual).map_err(|e|format!("{e:?}"))?!=expected
+                        || crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?!=outside {
+                        return Err("guest root reversal closure changed unexpected bytes".into());
+                    }
+                }
                 for reverse in [false,true] {
                     let rec=write_journal(false,false,false,reverse)?;
                     let label=if reverse {"revert"} else {"confirm"};
