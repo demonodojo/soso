@@ -62,6 +62,10 @@ struct NvmeCtrl {
     n_lba: u64,
     #[cfg(feature = "v12-native-ota-writer-dev")]
     ota_atomic: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    ota_exclusive: bool,
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    ota_uncertain: bool,
     next_cid: AtomicU16,
     /// Bytes por comando. Sale de MDTS del Identify Controller, acotado a
     /// `REBOTE_PAGINAS`. Antes era **4 KiB fijo** «para simplicidad»: leer
@@ -253,6 +257,10 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         n_lba: 0,
         #[cfg(feature = "v12-native-ota-writer-dev")]
         ota_atomic: None,
+        #[cfg(feature = "v12-native-ota-writer-dev")]
+        ota_exclusive: false,
+        #[cfg(feature = "v12-native-ota-writer-dev")]
+        ota_uncertain: false,
         next_cid: AtomicU16::new(1),
         max_req_bytes: 4096,
         rebote_phys: 0,
@@ -607,6 +615,8 @@ pub fn write_lba(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
 pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
     let ctrl_m = slot_ctrl(slot).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA write fence"); }
     let lba_size = 1usize << ctrl.lba_shift;
     if buf.len() % lba_size != 0 {
         return Err("len no alineado a LBA");
@@ -648,12 +658,54 @@ pub(super) fn ota_atomic_evidence() -> Option<soso_update_core::txn::nvme_atomic
     c.ota_atomic
 }
 
+/// The same controller mutex serializes lease acquisition and every
+/// ordinary write. No mutex is held across certificate reads. The lease
+/// fences the entire namespace, not just the decision allocation.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(super) struct OtaNamespaceLease { _private: () }
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(super) fn acquire_ota_namespace() -> Result<OtaNamespaceLease, &'static str> {
+    let mut ctrl = slot_ctrl(0).ok_or("nvme no init")?.lock();
+    if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease unavailable"); }
+    ctrl.ota_exclusive = true;
+    Ok(OtaNamespaceLease { _private: () })
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for OtaNamespaceLease {
+    fn drop(&mut self) {
+        if let Some(ctrl) = slot_ctrl(0) { ctrl.lock().ota_exclusive = false; }
+    }
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl OtaNamespaceLease {
+    pub(super) fn poison(&self) {
+        if let Some(ctrl) = slot_ctrl(0) { ctrl.lock().ota_uncertain = true; }
+    }
+
+    pub(super) fn flush(&self) -> Result<(), &'static str> {
+        let mut ctrl = slot_ctrl(0).ok_or("nvme no init")?.lock();
+        if !ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease invalid"); }
+        let mut sqe = [0u8; SQE_SIZE];
+        sqe[0] = OPC_IO_FLUSH;
+        sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
+        if let Err(e) = submit_sync(&mut ctrl, false, &mut sqe) {
+            ctrl.ota_uncertain = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 /// One aligned 4 KiB command with FUA, no RMW and no request splitting.
 /// This is a transport primitive, not a power-loss atomicity certificate.
 #[cfg(feature = "v12-native-ota-writer-dev")]
-pub(super) fn write_ota_page_fua(block: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
+pub(super) fn write_ota_page_fua(_lease: &OtaNamespaceLease, block: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
     let ctrl_m = slot_ctrl(0).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
+    if !ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease invalid"); }
     let lba_size = 1usize.checked_shl(ctrl.lba_shift as u32).ok_or("invalid LBA")?;
     if !matches!(lba_size, 512 | 4096) || ctrl.max_req_bytes < 4096
         || ctrl.rebote_virt.is_null() || ctrl.nsid != 1 {
@@ -675,7 +727,10 @@ pub(super) fn write_ota_page_fua(block: u64, buf: &[u8; 4096]) -> Result<(), &'s
     // NLB is zero based; FUA is bit 30 in CDW12.
     let cdw12 = (count as u32 - 1) | (1 << 30);
     sqe[48..52].copy_from_slice(&cdw12.to_le_bytes());
-    submit_sync(&mut ctrl, false, &mut sqe)?;
+    if let Err(e) = submit_sync(&mut ctrl, false, &mut sqe) {
+        ctrl.ota_uncertain = true;
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -683,6 +738,8 @@ pub(super) fn write_ota_page_fua(block: u64, buf: &[u8; 4096]) -> Result<(), &'s
 pub fn flush_slot(slot: usize) -> Result<(), &'static str> {
     let ctrl_m = slot_ctrl(slot).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA flush fence"); }
     let mut sqe = [0u8; SQE_SIZE];
     sqe[0] = OPC_IO_FLUSH;
     sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
