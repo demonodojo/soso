@@ -1656,6 +1656,58 @@ desechable y completar el aplicador nativo. No se habilita
 OTA real, no se cambia el formato predeterminado y no se
 ejecuta CI en esta tanda.
 
+### Avance #246 — publicación experimental desde el invitado QEMU
+
+La opción SOSO_V12_TEST_OTA_GUEST_WRITE=1 añade al banco
+test-install-v12 la feature no predeterminada
+v12-test-ota-guest-write. El modo v12-native-ota-writer-dev
+por sí solo permanece en ensayo sin escrituras. La
+construcción del escritor desde el coordinador requiere
+esta nueva feature, un único controlador NVMe0 emulado
+(PCI 1b36:0010, modelo Identify QEMU NVMe Ctrl, serie
+soso-ota-test-only), la raíz instalada protegida y el
+marcador literal root-owned /var/lib/soso-v12-ota-guest.
+El marcador liga GUID de ESP y los 64 dígitos del ID del
+manifiesto, no sólo el nombre abreviado del directorio.
+El arnés sólo asigna la serie especial a la imagen
+expandida desechable y a los arranques de prueba señalados.
+Estos selectores son mecanismos de aislamiento de pruebas,
+no credenciales criptográficas; nunca incluir la feature
+en builds de distribución o usarla con un medio real.
+
+Bajo la reserva exclusiva del namespace, se verifica el
+plan completo, se construye el adaptador para un solo
+índice y un solo intento de 4096 bytes, y se usa el
+transporte NVMe FUA, Flush y relectura completa. Para este
+fixture emulado se permite el supuesto de atomicidad de
+4 KiB aun si Identify no anuncia el tamaño suficiente,
+siempre que el parser de geometría haya tenido éxito
+y el rango quepa en el namespace. La excepción está
+limitada a la feature y controlador de pruebas; no
+acredita persistencia ni se usa en builds normales.
+Tras publicar, se exige reiniciar: el arranque en curso
+permanece en cuarentena y no ejecuta init. El siguiente
+arranque debe certificar de nuevo la decisión durable.
+
+El banco añade confirmación y reversión desde el invitado,
+cada una precedida de casos de marcador incorrecto y
+controlador sin etiqueta. El host certifica por separado
+la ubicación de la ranura, compara SHA-256 de todos los
+bytes restantes del disco, relee la decisión exacta y
+comprueba el arranque posterior sin segunda publicación.
+El fixture conserva la misma release y ELF a ambos lados;
+la restauración del contenido se prepara offline.
+
+Se añaden pruebas unitarias del selector con PCI ajeno,
+serie incorrecta y dos IDs con el mismo prefijo de
+directorio pero distinto digest completo. No se ha
+compilado ni ejecutado el arnés; el identificador de
+QEMU, la medición ELF y la ruta FUA real siguen pendientes
+de validación. Los cortes de alimentación efectivos,
+el aplicador transaccional nativo y las actualizaciones
+entre releases distintas siguen pendientes. OTA de
+producción y el formato predeterminado no cambian.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
