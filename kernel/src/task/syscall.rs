@@ -480,8 +480,11 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
             audit_denial(super::current_pid(), contenedor, credentials.uid(), true, f.nr, -abi::ENOSYS);
             Err(-abi::ENOSYS)
         } else { dispatch_linux(f) }
-    } else if host_device_syscall(f.nr)
+    } else if (host_device_syscall(f.nr)
         .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
+        // A fixed, public policy string is not a firmware read capability.
+        // Confined namespaces retain the ordinary syscall restrictions.
+        && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && a1==abi::UPD_WHICH_POLICY))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr))
         || (f.nr == abi::SYS_SECURITY_AUDIT_READ && !credentials.allows(contenedor, super::Capability::SecurityAdmin)) {
         audit_denial(super::current_pid(), contenedor, credentials.uid(), false, f.nr, -abi::EPERM);
@@ -4232,6 +4235,9 @@ fn sys_upd_write(_which: u64, _offset: u64, _buf: u64, _len: u64) -> Result<u64,
 
 #[cfg(feature = "drv-live-disk")]
 fn sys_upd_read(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64> {
+    if which==abi::UPD_WHICH_POLICY && (offset!=0 || len!=abi::UPD_POLICY_SIZE as u64) {
+        return Err(-abi::EINVAL);
+    }
     if len == 0 || len % 512 != 0 || offset % 512 != 0 {
         return Err(-abi::EINVAL);
     }
