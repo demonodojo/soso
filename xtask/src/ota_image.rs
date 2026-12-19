@@ -149,6 +149,23 @@ fn verify_retained_kernel(vol: &mut Volumen<Esp<'_>>, part: Part,
     }).map_err(|e| format!("kernel backup verification: {e:?}"))
 }
 
+/// Independently certify the retained EFI kernel before the host's
+/// disposable root-only application fixture may begin.
+pub(crate) fn verify_fixture_backup(image:&Path,expected:&soso_update_core::txn::journal::Contenido)
+    ->Result<(),String>
+{
+    if image.file_name().and_then(|s|s.to_str())!=Some("nvme-v12-ota-native-layout.img") {
+        return Err("not a disposable fixture".into());
+    }
+    let mut file=File::open(image).map_err(|e|e.to_string())?;
+    let (esp,_)=geometry(&mut file)?;
+    let mut vol=Volumen::abrir(Esp{file:&mut file,part:esp}).map_err(|e|format!("{e:?}"))?;
+    let report=soso_update_core::txn::history::Report{
+        referenced_kernel:Some(expected.clone()),..Default::default()
+    };
+    verify_retained_kernel(&mut vol,esp,&report)
+}
+
 fn read_slot(vol: &mut Volumen<Esp<'_>>, part: Part, name: &[u8;8], ext: &[u8;3],
              size: usize) -> Result<Vec<u8>, String> {
     let slot = vol.certificar_exclusivo(name, ext, size, part.sectors)
