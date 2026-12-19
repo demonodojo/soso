@@ -764,11 +764,18 @@ fn suite_senales_casos() -> u8 {
     let h = sys::spawn("/bin/init", "sig-alarma-h");
     check!(esperar(h, 0) == salida(42), "alarma con manejador interrumpe el sleep");
 
-    // 9. SIGPIPE.
-    let h = sys::spawn("/bin/init", "sig-pipe");
-    check!(esperar(h, 0) == salida(abi::exit_by_signal(abi::SIGPIPE as u8)), "tubería sin lector mata (141)");
-    let h = sys::spawn("/bin/init", "sig-pipe-ign");
-    check!(esperar(h, 0) == salida(42), "PIPE ignorada: write devuelve EPIPE");
+    // 9. SIGPIPE. Repeat the immediate fatal syscall return across scheduler
+    // passes: another CPU used to clear QUIZA while kill_pending was set.
+    for intento in 1..=16 {
+        let h = sys::spawn("/bin/init", "sig-pipe");
+        let r = esperar(h, 0);
+        check!(r == salida(abi::exit_by_signal(abi::SIGPIPE as u8)),
+            "tubería sin lector mata (141), intento {intento}: pid={h}, wait={r:?}");
+        let h = sys::spawn("/bin/init", "sig-pipe-ign");
+        let r = esperar(h, 0);
+        check!(r == salida(42),
+            "PIPE ignorada: write devuelve EPIPE, intento {intento}: pid={h}, wait={r:?}");
+    }
 
     // 10. STOP / CONT.
     let h = sys::spawn("/bin/init", "sleep 30000");
