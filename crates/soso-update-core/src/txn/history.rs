@@ -171,6 +171,27 @@ mod tests {
         assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Pending));
     }
     #[test]
+    fn trial_history_admits_only_current_applied_journal_and_complete_point() {
+        let (mut m,mut r,mut j)=fixture();
+        r.decision=Decision::Probando;
+        j.estado=TxnState::Probando;
+        let base=format!("{BASE}/{}",r.dir);
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Pending));
+        assert!(inspect_trial(&mut m,&r,"esp").is_ok());
+        let other=TxnId::from_manifest(b"other pending trial");
+        let mut foreign=j.clone();foreign.id=other;
+        m.dirs.push(other.dir());
+        m.files.insert(format!("{BASE}/{}/diario.1",other.dir()),foreign.format());
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Pending));
+        m.dirs.pop();
+        m.files.remove(&format!("{base}/punto.rec"));
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Point));
+        r.decision=Decision::Confirmado;
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Decision));
+    }
+
+    #[test]
     fn history_rejects_missing_referenced_point_and_unrelated_pending_directory() {
         let (mut m,r,_)=fixture();
         let other=TxnId::from_manifest(b"another");
