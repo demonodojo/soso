@@ -711,6 +711,32 @@ impl NativeOtaDecision {
     }
 }
 
+/// A one-shot, early-boot-only lease. PID 0 alone is insufficient:
+/// diagnostic shell/kernel code may also run under PID 0 after recovery.
+/// The state never returns to unopened during this boot.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_RECOVERY_PHASE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) struct NativeRecoveryWindow { _private: () }
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for NativeRecoveryWindow {
+    fn drop(&mut self) { NATIVE_RECOVERY_PHASE.store(2, Ordering::Release); }
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
+    if !protected_root() || !crate::task::v12_io::root_candidate()
+        || crate::task::current_pid() != 0 { return None; }
+    NATIVE_RECOVERY_PHASE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    Some(NativeRecoveryWindow { _private: () })
+}
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_recovery_open() -> bool { NATIVE_RECOVERY_PHASE.load(Ordering::Acquire) == 1 }
+
 /// Read-only rehearsal of a terminal publication. The 4 KiB failure unit
 /// supplied to the planner is a hypothetical test assumption, NOT evidence
 /// from the device. Discard the plan without constructing a writer.
@@ -719,7 +745,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     -> Result<(), &'static str>
 {
     use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
-    if slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
+    if !native_recovery_open() || slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
         return Err("unsupported rehearsal layout");
     }
     let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
@@ -765,7 +791,7 @@ impl NativeDecisionWriter {
     fn check(&self) -> Result<(), ()> {
         use soso_update_core::txn::bootrec::BootLayout;
         let c = &self.capability;
-        if c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
+        if !native_recovery_open() || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
             || !protected_root() || !crate::task::v12_io::root_candidate()
             || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(c.part)
             || !c.independent_logical_slots() {
