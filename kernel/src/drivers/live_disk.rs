@@ -633,6 +633,39 @@ impl NativeOtaDecision {
         Ok(bytes)
     }
 
+    /// Independently inspect the kernel mailbox and metadata on the same
+    /// certified ESP, even when firmware entered the loader without our
+    /// shim. Do not rely on cached legacy updslot handles.
+    pub(crate) fn verify_native_pair(&self, decision: &[u8]) -> Result<(), &'static str> {
+        use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+        if self.layout != BootLayout::Native { return Ok(()); }
+        if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+            || current_part(GPT_ESP) != Some(self.part)
+        { return Err("native ESP context changed"); }
+        let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_| "native ESP unreadable")?;
+        let mailbox = volume.certificar_exclusivo(b"SOSOUPD ", b"TXT",
+            soso_update_core::UPD_MAILBOX_SIZE, self.part.sectors)
+            .map_err(|_| "native mailbox certificate")?;
+        let meta = volume.certificar_exclusivo(b"SOSOKRN ", b"MET",
+            boot_guard::META_SIZE, self.part.sectors)
+            .map_err(|_| "native metadata certificate")?;
+        let mut raw_mailbox = alloc::vec![0; soso_update_core::UPD_MAILBOX_SIZE];
+        let mut raw_meta = [0; boot_guard::META_SIZE];
+        self.part.read_sectors(mailbox.data_lba, &mut raw_mailbox)
+            .map_err(|_| "native mailbox read")?;
+        self.part.read_sectors(meta.data_lba, &mut raw_meta)
+            .map_err(|_| "native metadata read")?;
+        match boot_guard::native_readonly(decision, &raw_mailbox, &raw_meta) {
+            Ok(()) => Ok(()),
+            Err(boot_guard::GuardError::Pending | boot_guard::GuardError::Floor) =>
+                Err("decision or release floor"),
+            Err(boot_guard::GuardError::Mailbox) => Err("native mailbox not idle"),
+            Err(boot_guard::GuardError::Metadata) => Err("native metadata not idle"),
+            Err(_) => Err("unreadable decision"),
+        }
+    }
+
     /// Necessary but not sufficient for publication. In particular 4Kn
     /// cannot safely write a 1 KiB slot without sharing a failure unit.
     /// No writer is exposed until the actual power-loss unit is certified.
