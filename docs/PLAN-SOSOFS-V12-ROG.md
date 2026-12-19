@@ -12,6 +12,47 @@ No se ha inspeccionado el disco físico de la ROG. Identificar la partición
 por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
 cualquier migración; no copiar literalmente números del plan.
 
+## Prioridad vigente (2026-12-19): A1 antes de A2
+
+Por decisión del operador, #246 se concentra ahora en **A1: raíz v12
+instalada y utilizable en la ROG, sin actualizaciones OTA**. Se congela
+la ampliación de OTA experimental (A2) y de contenedores (B).
+El trabajo ya incorporado permanece en la rama, deshabilitado en el
+perfil A1. No se considera que la cantidad de commits sea evidencia de
+aceptación.
+
+Criterios de implementación A1:
+- Arranque instalado con el kernel de release que lee v11 y v12,
+  opt-in de v12 instalada, sin features de escritor OTA o pruebas de
+  escritorio/modelos. Init, shell, SSH, TLS, aplicaciones SAL/Linux,
+  escritorio y modelos existentes; no exigir contenedores avanzados.
+- Política explícita de OTA deshabilitada, visible al cliente antes
+  de descargar o preparar una operación. Sin confirmación legacy,
+  aprovisionamiento ni escrituras de ESP en el sistema v12.
+- Migración offline desde una copia verificada de la ROG, geometría
+  GPT real, release frontera compatible y ruta probada de restauración
+  de la copia completa (incluida ESP/GPT). No convertir el disco activo.
+- Cerrar regresiones y huecos de VFS, DAC, SMP, CoW, ENOSPC y
+  persistencia que impidan el funcionamiento normal; conservar la
+  partición de modelos sin migrar.
+- Preparar arneses de aceptación con el perfil A1 y pruebas de
+  regresión v11, incluidas las suites de componentes y las de A2/B
+  ya incorporadas, aunque esas funcionalidades queden desactivadas.
+
+Hasta completar la implementación A1 se acumulan commits [skip ci].
+Después se ejecuta la batería completa y se estabiliza antes de
+fusionar o migrar. Pasar QEMU no sustituye V5: hardware desechable y
+validación de la geometría/copia real. Sólo entonces se autoriza
+evaluar el cambio del disco de producción. No se activa v12 por
+defecto ni se modifica el disco de la ROG en esta tanda.
+
+A2 queda para completar OTA nativa, lanzamiento de prueba, salud,
+confirmación/reversión, inventarios con metadatos y dos releases
+reales. B queda para la integración avanzada de contenedores. El
+historial V0–V6 se conserva; sus requisitos de seguridad y aceptación
+física siguen vigentes, pero la OTA funcional no bloquea la primera
+migración A1 si está explícitamente deshabilitada.
+
 ## Decisión de alcance (2026-12-17): primero raíz nativa, después contenedores
 
 Esta decisión prevalece sobre las prioridades históricas de V1–V6 descritas
