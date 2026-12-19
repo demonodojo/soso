@@ -374,8 +374,9 @@ pub(crate) fn ota_guest_fixture_matches(guid: &str, id: &soso_update_core::txn::
     let Some(volume)=VOLUME.get() else {return false;};
     let mut fs=volume.lock();
     let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
-    let expected=alloc::format!("SOSO-OTA-QEMU-ONLY\nesp={guid}\nid={}\n",id.dir());
-    matches!(view.ota_active_read("var/lib/soso-v12-ota-guest",256),
+    use soso_update_core::txn::native_publish::guest_fixture;
+    let expected=guest_fixture::marker(guid,*id);
+    matches!(view.ota_active_read(guest_fixture::ROOT_MARKER,256),
         Ok(Some(bytes)) if bytes==expected.as_bytes())
 }
 
