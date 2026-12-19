@@ -1366,6 +1366,51 @@ la publicación. El contrato y adaptador están implementados
 pero no compilados ni ejecutados. No se modifica la geometría
 predeterminada ni se habilita OTA o rescate activos.
 
+### Avance #246 — evidencia de atomicidad NVMe y kernel de arranque
+
+Bajo v12-native-ota-writer-dev se conserva la evidencia
+Identify Controller/Namespace del NVMe seleccionado. El
+parser compartido interpreta AWUPF y NAWUPF como cantidades
+de bloques lógicos codificadas desde cero, aplica la selección
+por NSFEAT y comprueba los límites de atomicidad NABSPF/NABO.
+Exige capacidad y alineación de las cuatro ranuras, descarta
+offsets de frontera no soportados, namespaces compartidos,
+metadatos y protección de información. Tests de 512 B/4Kn,
+límites, falta de capacidad y cruces de frontera. Esta evidencia
+declarada por el dispositivo es una condición necesaria, no
+una acreditación física de su dominio de fallo. El adaptador
+privado exige ambas; no se construye automáticamente.
+
+Referencias de implementación: bootloader_api 0.11.15 BootInfo
+(kernel_addr, kernel_len, physical_memory_offset) y los campos
+Identify NVMe de atomicidad en el NVM Command Set. La medición
+experimental toma el ELF original recibido del bootloader,
+antes del allocator y DMA, con límites y mapa reservado.
+Sólo conserva tamaño y SHA-256, nunca un puntero. No se
+confunde con el hash de un fichero de la ESP leído después.
+Si falta el rango original o no está íntegramente dentro
+de una región del bootloader, no hay evidencia y se rechaza
+la preparación. No sustituye Secure Boot, TPM ni la confianza
+en la ABI y el bootloader que entregó esos datos.
+
+boot_terminal_plan prepara sin escrituras un cierre terminal
+usando las dos copias durables del diario, el historial
+respecto de la decisión prospectiva, release y ficheros
+activos mediante lectura literal bajo el lock de la raíz,
+y el digest del ELF de arranque. Devuelve también el informe
+del punto retenido para que el coordinador compruebe el
+respaldo EFI. Tests de rechazo de diarios ausentes o en
+ranuras equivocadas. El coordinador aún debe acreditar
+hardware, comprobar buzón/meta y backup reales, mantener
+exclusividad entre verificación y publicación y unir una
+sesión única al recuperador. No hay llamada al escritor desde
+el arranque; el modo normal permanece de sólo lectura.
+
+Sin compilación ni ejecución de pruebas. Los casos reales
+4Kn y cortes de alimentación, la medición ELF en QEMU y la
+autenticación de la cadena de arranque siguen pendientes.
+No se cambia el formato predeterminado ni se activa OTA.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
