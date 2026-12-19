@@ -364,6 +364,21 @@ pub(crate) fn boot_history(
     history::inspect(&mut reader, record, guid)
 }
 
+/// Explicit, root-owned disposable test marker bound to the exact ESP
+/// and transaction. This is not an authorization format for production.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn ota_guest_fixture_matches(guid: &str, id: &soso_update_core::txn::TxnId) -> bool {
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return false;
+    }
+    let Some(volume)=VOLUME.get() else {return false;};
+    let mut fs=volume.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let expected=alloc::format!("SOSO-OTA-QEMU-ONLY\nesp={guid}\nid={}\n",id.dir());
+    matches!(view.ota_active_read("var/lib/soso-v12-ota-guest",256),
+        Ok(Some(bytes)) if bytes==expected.as_bytes())
+}
+
 /// Prepare the prospective terminal decision under one filesystem lock.
 /// Only called by a future exclusive early-recovery coordinator that has
 /// independently accredited the ESP failure unit. This performs no writes.
