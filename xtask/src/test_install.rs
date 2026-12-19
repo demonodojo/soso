@@ -1167,6 +1167,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     };
     let model_reclaim = model_pressure || stream_mib.is_some()
         || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let terminal_rehearsal = std::env::var("SOSO_V12_TEST_OTA_TERMINAL").as_deref() == Ok("1");
+    if terminal_rehearsal && std::env::var_os("SOSO_KERNEL_ELF").is_some() {
+        return Err("terminal rehearsal requires the freshly built development ELF".into());
+    }
     let desktop_apps = std::env::var("SOSO_V12_TEST_DESKTOP_APPS").as_deref() == Ok("1");
     let desktop = desktop_apps || std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
     let mut features = vec![if model_pressure {
@@ -1189,6 +1193,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             features.push("v12-test-desktop-apps");
         }
     }
+    if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
         false,&features);
     let launch_disk=|disk:&Path, serial:&Path, name:&str| -> Result<Matar,String> {
@@ -1518,7 +1523,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     // Optional full-disk offline expansion, never the main candidate.
     // The guest uses the newly built kernel on its separate boot disk;
     // this does not certify the old shim on the converted installation.
-    if std::env::var("SOSO_V12_TEST_OTA_NATIVE_LAYOUT").as_deref() == Ok("1") {
+    if terminal_rehearsal || std::env::var("SOSO_V12_TEST_OTA_NATIVE_LAYOUT").as_deref() == Ok("1") {
         use soso_update_core::txn::bootrec::{BootLayout, BootRecord, Decision};
         use soso_update_core::txn::TxnId;
         let expanded = dir.join("nvme-v12-ota-native-layout.img");
@@ -1622,6 +1627,98 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 return Err(format!("unsafe native kernel pair rejection: {name}"));
             }
             crate::fat32_write::overwrite_in_dir(&expanded,first,&[],filename,&saved)?;
+        }
+        if terminal_rehearsal {
+            use soso_update_core::txn::{TxnState, journal::{Journal, Contenido, Entrada, Accion, Progreso}};
+            // The test boot disk is independent of the installed target.
+            // Compare the actual artifact packaged by this build, not a
+            // digest obtained from the guest or the target ESP.
+            let elf=std::fs::read(root.join("target/kernel/x86_64-soso/debug/kernel"))
+                .map_err(|e|e.to_string())?;
+            if !elf.starts_with(b"\x7fELF") || elf.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+                return Err("invalid terminal rehearsal ELF".into());
+            }
+            let kernel=Contenido{size:elf.len() as u64,hash:soso_update_core::hex_sha256(&elf)};
+            let payload=b"native OTA terminal fixture\n";
+            let id=TxnId::from_manifest(b"v12 terminal rehearsal");
+            let base=format!("/var/lib/soso-update/{}",id.dir());
+            let active="/var/lib/soso-v12-terminal-fixture";
+            let write_journal=|bad_kernel:bool,bad_content:bool,create:bool| -> Result<BootRecord,String> {
+                let file=std::fs::OpenOptions::new().read(true).write(true)
+                    .open(&expanded).map_err(|e|e.to_string())?;
+                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                let release=view.read("/etc/soso-release").map_err(|e|format!("{e:?}"))?;
+                let release=std::str::from_utf8(&release).map_err(|e|e.to_string())?
+                    .lines().find_map(|l|l.strip_prefix("version=")).ok_or("missing release")?;
+                if create {
+                    for path in ["/var/lib/soso-update",base.as_str()] {
+                        match view.path_metadata(path,false) {
+                            Ok((_,st,_)) if path!=base.as_str() && st.file_type==sosofs::layout::FT_DIR=>{},
+                            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                                view.create(path,&[],0,0o700,true).map_err(|e|format!("{e:?}"))?,
+                            _=>return Err(format!("unexpected fixture directory {path}")),
+                        }
+                    }
+                    view.create(active,payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                }
+                let mut j=Journal::nuevo(id,release,release);
+                j.seq=5;
+                j.estado=TxnState::Confirmado;
+                let mut k=kernel.clone();
+                if bad_kernel { k.hash="0".repeat(64); }
+                j.kernel_nuevo=Some(k);
+                j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Aplicado,
+                    path:active.trim_start_matches('/').into(),respaldo:None,
+                    nuevo:Some(Contenido{size:payload.len() as u64,
+                        hash:if bad_content {"0".repeat(64)} else {soso_update_core::hex_sha256(payload)}})});
+                j.validate_native().map_err(|e|format!("{e:?}"))?;
+                view.replace_or_create_regular(&format!("{base}/diario.1"),&j.format(),0,0o600)
+                    .map_err(|e|format!("{e:?}"))?;
+                drop(view);
+                let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+                    .map_err(|e|format!("{e:?}"))?;
+                if report.unreferenced_blocks!=0 { return Err("terminal fixture leaked blocks".into()); }
+                Ok(BootRecord::nuevo(Decision::Probando,id,release,release,1))
+            };
+            let disk_hash=|| -> Result<Vec<String>,String> {
+                let mut f=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                let mut left=f.metadata().map_err(|e|e.to_string())?.len();
+                let mut buf=vec![0;1024*1024];
+                let mut hashes=Vec::new();
+                while left!=0 {
+                    let n=left.min(buf.len() as u64) as usize;
+                    f.read_exact(&mut buf[..n]).map_err(|e|e.to_string())?;
+                    hashes.push(soso_update_core::hex_sha256(&buf[..n]));
+                    left-=n as u64;
+                }
+                Ok(hashes)
+            };
+            for (name,bad_kernel,bad_content,marker) in [
+                ("valid",false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                ("wrong-kernel",true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
+                ("wrong-root",false,true,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
+            ] {
+                let rec=write_journal(bad_kernel,bad_content,name=="valid")?;
+                let mut raw=vec![0;BootLayout::Native.size()];
+                let at=rec.ranura()*BootLayout::Native.slot_size();
+                raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+                    &rec.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+                crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+                let before=disk_hash()?;
+                let serial=dir.join(format!("boot-v12-ota-terminal-{name}.log"));
+                let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-terminal-{name}.fd"))?;
+                esperar_en_fichero(&serial,marker,Duration::from_secs(240))?;
+                esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                drop(guest);
+                let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                    || disk_hash()?!=before {
+                    return Err(format!("terminal rehearsal modified disk or allowed init: {name}"));
+                }
+            }
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
