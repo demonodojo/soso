@@ -615,6 +615,26 @@ fn esperar_aviso(h: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// En SMP, el aviso de manejadores listos puede llegar antes de que el
+/// hijo entre en sleep. Para probar EINTR, observar el bloqueo real antes
+/// de enviar la señal, sin asumir un retardo fijo de planificación.
+fn esperar_dormido(h: i64) -> bool {
+    let fin = sys::uptime_ms() + 10_000;
+    let mut procesos = [abi::ProcInfo::default(); 128];
+    loop {
+        let n = sys::pslist(&mut procesos);
+        if n < 0 || n as usize > procesos.len() { return false; }
+        let Some(p) = procesos[..n as usize].iter().find(|p| p.pid == h as u64) else {
+            return false;
+        };
+        if p.state == abi::PROC_STATE_SLEEPING { return true; }
+        if p.state == abi::PROC_STATE_ZOMBIE || sys::uptime_ms() >= fin {
+            return false;
+        }
+        let _ = sys::sleep_ms(1);
+    }
+}
+
 /// Lado del hijo de `esperar_aviso`.
 fn avisar(padre: Option<i64>) {
     if let Some(p) = padre {
@@ -652,7 +672,11 @@ fn suite_senales_casos() -> u8 {
         }
     };
     for i in 0..3 {
-        let _ = sys::kill(h, abi::SIGUSR1);
+        check!(esperar_dormido(h), "sig-usr1: hijo bloqueado antes de USR1 #{i}");
+        check!(sys::kill(h, abi::SIGUSR1) > 0, "sig-usr1: envío #{i}");
+        // La última señal se acredita con la salida 3; en SMP el hijo
+        // puede salir antes de que el padre procese el último USR2.
+        if i == 2 { break; }
         if let Err(e) = esperar_aviso(h) {
             println!("init: FALLO  sig-usr1 tras el USR1 #{i}: {e}");
             return 1;
@@ -668,7 +692,8 @@ fn suite_senales_casos() -> u8 {
             return 1;
         }
     };
-    let _ = sys::kill(h, abi::SIGUSR1);
+    check!(esperar_dormido(h), "sig-eintr: hijo bloqueado en sleep");
+    check!(sys::kill(h, abi::SIGUSR1) > 0, "sig-eintr: envío USR1");
     check!(esperar(h, 0) == salida(42), "sleep interrumpido devuelve EINTR");
 
     // 3. Ignorada no mata; KILL sí.
