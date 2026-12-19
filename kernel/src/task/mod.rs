@@ -885,10 +885,12 @@ static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
 
 // Called only after a successful framebuffer presentation syscall.
 pub(super) fn note_v12_desktop_present() {
-    if cfg!(feature="v12-test-desktop") && current_pid() != 0
+    if (cfg!(feature="v12-test-desktop") || cfg!(feature="v12-a1-desktop")) && current_pid() != 0
         && current_pid() == V12_WM_PID.load(Ordering::Acquire)
         && crate::drivers::fb::framebuffer_owner() == current_pid() {
-        V12_WM_PRESENTED.store(true,Ordering::Release);
+        if !V12_WM_PRESENTED.swap(true,Ordering::AcqRel) && cfg!(feature="v12-a1-desktop") {
+            crate::println!("V12_A1_DESKTOP_FRAME_PRESENTED");
+        }
     }
 }
 
@@ -2277,10 +2279,13 @@ pub fn spawn_console_io_cwd(
         && matches!(console, Console::Ssh(_)) && path == "/bin/sosh";
     // Disposable boot test only. Verify the loaded ELF snapshot against
     // the trusted build digest, before issuing any device capability.
-    let candidate_wm = cfg!(feature="v12-test-desktop") && candidate_kernel_stdio
+    let candidate_wm = candidate_kernel_stdio
         && current_pid() == 0 && console == Console::Serial && path == "/bin/soso-wm"
-        && argv.len() == 2 && argv[0] == path
-        && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" };
+        && argv.first().is_some_and(|arg| arg == path)
+        && ((cfg!(feature="v12-test-desktop") && argv.len() == 2
+            && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" })
+            || (cfg!(feature="v12-a1-desktop") && !cfg!(feature="v12-test-desktop")
+                && argv.len() == 2 && argv[1] == "--sin-comp"));
     let kernel_v12_entry = root_bootstrap || candidate_ssh || candidate_wm;
     let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
         else { parent == current_pid() };
