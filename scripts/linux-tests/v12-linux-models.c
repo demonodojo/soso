@@ -31,7 +31,8 @@ static int root_models_listing(void) {
     I m=open_model("/models"), root=open_model("/");
     unsigned char st[144], buf[256];
     if(m<0 || root<0 || sc(5,m,(I)st,0,0,0,0)!=0) return 0;
-    U ino=load_le(st,8), seen=0;
+    /* x86-64 Linux struct stat: st_dev at 0, st_ino at 8. */
+    U ino=load_le(st+8,8), seen=0;
     for(U round=0;round<4096;round++) {
         I n=sc(217,root,(I)buf,sizeof(buf),0,0,0);
         if(n<0) return 0;
