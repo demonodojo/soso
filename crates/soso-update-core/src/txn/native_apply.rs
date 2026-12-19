@@ -207,3 +207,122 @@ pub fn run<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Con
     if result.is_err() && adapter.touched {adapter.store.fence_uncertain();}
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use crate::txn::{TxnId, journal::Entrada};
+    const FILE:&str="bin/fixture";
+    const RELEASE:&str="etc/soso-release";
+    #[derive(Clone)]
+    struct Mem {
+        dirs:Vec<String>, history:BTreeMap<String,Vec<u8>>, active:BTreeMap<String,Vec<u8>>,
+        writes:usize, cut:Option<usize>, fenced:bool,
+    }
+    impl Mem {
+        fn step(&mut self)->Result<(),()> {
+            self.writes+=1;
+            if self.cut==Some(self.writes) {Err(())} else {Ok(())}
+        }
+    }
+    impl Reader for Mem {
+        fn directories(&mut self)->Result<Vec<String>,history::HistoryError> {Ok(self.dirs.clone())}
+        fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,history::HistoryError> {
+            match self.history.get(path) {
+                Some(b) if b.len()>max=>Err(history::HistoryError::Limit),
+                b=>Ok(b.cloned()),
+            }
+        }
+    }
+    impl Store for Mem {
+        fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()> {
+            match self.active.get(path) {Some(b) if b.len()>max=>Err(()), b=>Ok(b.cloned())}
+        }
+        fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced || !self.active.contains_key(path) {return Err(());}
+            self.active.insert(path.into(),data.to_vec());self.step()
+        }
+        fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.history.insert(path.into(),data.to_vec());self.step()
+        }
+        fn fence_uncertain(&mut self) {self.fenced=true;}
+    }
+    fn content(b:&[u8])->Contenido {Contenido{size:b.len() as u64,hash:crate::hex_sha256(b)}}
+    fn fixture()->(Mem,BootRecord,Contenido,Contenido) {
+        let id=TxnId::from_manifest(b"native root replacement");
+        let base=format!("{}/{}",history::BASE,id.dir());
+        let old=content(b"old kernel"); let new=content(b"new kernel");
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Armado;j.seq=1;
+        j.kernel_anterior=Some(old.clone());j.kernel_nuevo=Some(new.clone());
+        let mut m=Mem{dirs:alloc::vec![id.dir()],history:BTreeMap::new(),active:BTreeMap::new(),
+            writes:0,cut:None,fenced:false};
+        for (path,before,after) in [(FILE,&b"old"[..],&b"new"[..]),
+            (RELEASE,&b"version=1.0.0\n"[..],&b"version=1.1.0\n"[..])] {
+            m.active.insert(path.into(),before.to_vec());
+            m.history.insert(source(&base,De::Respaldo,path),before.to_vec());
+            m.history.insert(source(&base,De::Preparado,path),after.to_vec());
+            j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+                path:path.into(),nuevo:Some(content(after)),respaldo:Some(content(before))});
+        }
+        let mut entries=j.entradas.clone();
+        for e in &mut entries {e.nuevo=None;}
+        let point=Punto::nuevo(id,"1.0.0","fixture","esp",old.clone(),entries);
+        m.history.insert(format!("{base}/punto.rec"),point.format());
+        m.history.insert(format!("{base}/diario.1"),j.format());
+        (m,BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id),old,new)
+    }
+    #[test]
+    fn preflight_rejects_bad_later_backup_before_any_write() {
+        let (mut m,r,old,new)=fixture();
+        let base=format!("{}/{}",history::BASE,r.dir);
+        m.history.insert(source(&base,De::Respaldo,RELEASE),b"bad".to_vec());
+        assert!(run(&mut m,&r,"esp",&new,&old,Direction::Apply).is_err());
+        assert_eq!(m.writes,0); assert!(!m.fenced);
+    }
+    #[test]
+    fn replacement_and_reversal_resume_after_every_durable_step() {
+        let (initial,r,old,new)=fixture();
+        let mut complete=initial.clone();
+        assert_eq!(run(&mut complete,&r,"esp",&new,&old,Direction::Apply).unwrap().estado,TxnState::Probando);
+        let steps=complete.writes;
+        for cut in 1..=steps {
+            let mut m=initial.clone();m.cut=Some(cut);
+            assert!(run(&mut m,&r,"esp",&new,&old,Direction::Apply).is_err());
+            assert!(m.fenced);
+            // Drop volatile fault/fence as on a new boot. A durable final
+            // state requires publication, not another application.
+            m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Probando {
+                assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply).unwrap().estado,TxnState::Probando);
+            }
+            assert_eq!(m.active,complete.active);
+        }
+        let mut reverse=r.clone(); reverse.decision=Decision::Revertir;
+        reverse.seq+=1;
+        complete.writes=0;
+        let mut restored=complete.clone();
+        assert_eq!(run(&mut restored,&reverse,"esp",&old,&old,Direction::Revert).unwrap().estado,TxnState::Revertido);
+        assert_eq!(restored.active,initial.active);
+        for cut in 1..=restored.writes {
+            let mut m=complete.clone();m.cut=Some(cut);
+            assert!(run(&mut m,&reverse,"esp",&old,&old,Direction::Revert).is_err());
+            assert!(m.fenced);m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Revertido {
+                assert_eq!(run(&mut m,&reverse,"esp",&old,&old,Direction::Revert).unwrap().estado,TxnState::Revertido);
+            }
+            assert_eq!(m.active,initial.active);
+        }
+    }
+    #[test]
+    fn cannot_apply_with_previous_kernel_or_revert_without_explicit_decision() {
+        let (mut m,r,old,new)=fixture();
+        assert_eq!(run(&mut m,&r,"esp",&old,&old,Direction::Apply),Err(Error::Kernel));
+        assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Revert),Err(Error::Decision));
+        assert_eq!(m.writes,0);
+    }
+}
