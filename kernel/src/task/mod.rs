@@ -3924,7 +3924,12 @@ fn entregar_pendientes(procs: &mut Vec<Process>) {
         }
     }
     let quiza = procs.iter().any(|p| {
-        p.state == State::Running && (p.senales.detenido || p.senales.entregables() != 0)
+        // A fatal default action on a running task is represented by
+        // kill_pending, not by a bit in senales.pendientes. Another CPU
+        // must not clear QUIZA before the target's syscall epilogue sees it
+        // (e.g. write on a broken pipe must not return to user before death).
+        p.state == State::Running
+            && (p.kill_pending || p.senales.detenido || p.senales.entregables() != 0)
     });
     senal::QUIZA.store(quiza, Ordering::Relaxed);
 }
