@@ -33,6 +33,22 @@ pub struct Report {
 pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
     -> Result<Report, HistoryError>
 {
+    inspect_inner(reader,record,guid,false)
+}
+
+/// Only the prospective trial record may have a pending journal. This
+/// is publication evidence, not permission to boot that trial.
+pub fn inspect_trial<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str)
+    ->Result<Report,HistoryError>
+{
+    if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
+        return Err(HistoryError::Decision);
+    }
+    inspect_inner(reader,Some(record),guid,true)
+}
+fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool)
+    ->Result<Report,HistoryError>
+{
     let dirs = reader.directories()?;
     if dirs.len() > MAX_DIRS { return Err(HistoryError::Limit); }
     if record.is_none() && !dirs.is_empty() { return Err(HistoryError::Decision); }
@@ -51,7 +67,9 @@ pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &st
         let b = reader.read(&format!("{base}/diario.1"), MAX_RECORD)?;
         let j = Journal::pick_native([a.as_deref(), b.as_deref()]).map_err(|_| HistoryError::Journal)?;
         if j.id.dir() != dir { return Err(HistoryError::Journal); }
-        if !matches!(j.estado, TxnState::Confirmado | TxnState::Revertido | TxnState::Descartado) {
+        let current_trial=trial && j.estado==TxnState::Probando
+            && record.is_some_and(|r|r.id==j.id && r.dir==dir);
+        if !current_trial && !matches!(j.estado, TxnState::Confirmado | TxnState::Revertido | TxnState::Descartado) {
             return Err(HistoryError::Pending);
         }
         entries = entries.checked_add(j.entradas.len()).ok_or(HistoryError::Limit)?;
@@ -59,7 +77,7 @@ pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &st
         report.journals += 1;
         if let Some(r) = record.filter(|r| r.dir == dir) {
             if r.id != j.id || r.version_nueva != j.version_nueva || r.version_anterior != j.version_anterior
-                || reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal {
+                || (!current_trial && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal) {
                 return Err(HistoryError::Decision);
             }
             found_current = true;
@@ -94,7 +112,7 @@ pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &st
         if r.dir != r.id.dir() || (r.punto.is_some() && !found_point) {
             return Err(HistoryError::Point);
         }
-        if !found_current && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Ausente) != Recuperacion::Normal {
+        if !found_current && (trial || reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Ausente) != Recuperacion::Normal) {
             return Err(HistoryError::Decision);
         }
     }
