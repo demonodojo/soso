@@ -279,6 +279,28 @@ fn hash_outside_slot(file:&mut File, start:u64)->Result<soso_update_core::Hash25
     Ok(hash.finish())
 }
 
+/// Observe the complete image except the exact expected guest-write slot.
+/// The geometry and FAT allocation are independently certified on the host.
+pub(crate) fn guest_fixture_neighbor_digest(image:&Path,index:usize)
+    ->Result<soso_update_core::Hash256,String>
+{
+    if index>=4 || image.file_name().and_then(|s|s.to_str())!=Some("nvme-v12-ota-native-layout.img")
+        || !std::fs::symlink_metadata(image).map_err(|e|e.to_string())?.file_type().is_file() {
+        return Err("not a disposable guest fixture slot".into());
+    }
+    let mut file=File::open(image).map_err(|e|e.to_string())?;
+    let (esp,_)=geometry(&mut file)?;
+    let mut vol=Volumen::abrir(Esp{file:&mut file,part:esp}).map_err(|e|format!("{e:?}"))?;
+    let slot=vol.certificar_exclusivo(b"SOSOTXN ",b"BIN",BootLayout::Native.size(),esp.sectors)
+        .map_err(|e|format!("{e:?}"))?;
+    let start=esp.first.checked_add(slot.data_lba).and_then(|n|n.checked_mul(512))
+        .ok_or("guest fixture offset overflow")?;
+    if start%4096!=0 {return Err("unaligned guest fixture".into());}
+    let offset=start.checked_add(index as u64*4096).ok_or("guest slot offset overflow")?;
+    drop(vol);
+    hash_outside_slot(&mut file,offset)
+}
+
 /// Close a synthetic terminal transaction in the exclusively owned
 /// test-install image after QEMU has stopped. All bytes except the target
 /// slot must remain unchanged. The 4 KiB failure unit is a fixture
