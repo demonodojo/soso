@@ -21,7 +21,7 @@ pub mod canal;
 pub mod compat;
 #[cfg(feature = "full")]
 pub mod descarga;
-#[cfg(feature = "full")]
+#[cfg(feature = "txn")]
 pub mod boot_guard;
 #[cfg(feature = "full")]
 pub mod kernel_apply;
