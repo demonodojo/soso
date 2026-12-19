@@ -791,6 +791,26 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
         use soso_update_core::txn::bootrec::BootRecord;
         let record=BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|"invalid guest decision")?;
         if crate::task::v12_io::ota_guest_fixture_matches(&guid,&record.id) {
+            if let Some(report)=crate::task::v12_io::boot_observe_trial(&record,&guid)
+                .map_err(|e| {
+                    crate::println!("V12_OTA_TEST_TRIAL_OBSERVATION_REJECTED: {e:?}");
+                    "trial observation rejected"
+                })?
+            {
+                let retained=report.referenced_kernel.as_ref().ok_or("trial point missing")?;
+                slot.verify_retained_kernel(retained)?;
+                let fresh=NativeOtaDecision::certify()?;
+                if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                    || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    return Err("ESP changed during trial observation");
+                }
+                crate::println!("V12_OTA_TEST_TRIAL_PAIR_OBSERVED seq={}",record.seq);
+                // Consistency does not establish a successful boot.
+                // Keep init blocked until a separate one-shot trial
+                // launch and userspace accreditation are implemented.
+                return Err("trial not accredited");
+            }
             if let Some((direction,retained))=crate::task::v12_io::boot_root_work(&record)
                 .map_err(|_|"invalid guest root work")?
             {
