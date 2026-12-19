@@ -162,6 +162,21 @@ fn recuperar_v12_readonly() -> bool {
                             return false;
                         }
                         crate::println!("V12_OTA_NATIVE_PAIR_CERTIFIED");
+                        let Some(guid) = crate::drivers::live_disk::esp_guid() else {
+                            crate::println!("V12_OTA_BOOT_REJECTED: native ESP identity absent");
+                            return false;
+                        };
+                        match crate::task::v12_io::boot_history(record.as_ref(), &alloc::string::ToString::to_string(&guid)) {
+                            Ok(report) => {
+                                crate::println!("V12_OTA_HISTORY_CERTIFIED journals={} points={} bytes={}",
+                                    report.journals, report.points, report.backup_bytes);
+                                return true;
+                            }
+                            Err(e) => {
+                                crate::println!("V12_OTA_BOOT_REJECTED: native history {e:?}");
+                                return false;
+                            }
+                        }
                     }
                     interpretar_bootrec_layout(slot.layout(), &bytes)
                 }
