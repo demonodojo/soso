@@ -4,7 +4,10 @@ use crate::txn::bootrec::{BootLayout, BootRecError, BootRecord, Decision};
 use crate::RecordError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GuardError { Record, Pending, Floor, Mailbox, Metadata }
+pub enum GuardError { Record, Pending, Floor, Mailbox, Metadata, Release }
+
+/// Stable on-disk size, available to txn-only kernel builds.
+pub const META_SIZE: usize = 512;
 
 /// Exact idle text only; the permissive legacy mailbox parser deliberately
 /// ignores unknown commands, and must not serve as an admission check.
@@ -24,8 +27,25 @@ pub fn idle_kernel_pair(mailbox: &[u8], metadata: &[u8]) -> Result<(), GuardErro
     if mailbox.len() != crate::UPD_MAILBOX_SIZE || !idle_text(mailbox, "SOSOUPD v1", None) {
         return Err(GuardError::Mailbox);
     }
-    if metadata.len() != crate::UPD_KERNEL_META_SIZE || !idle_text(metadata, "SOSOKRN v1", Some("phase=idle")) {
+    if metadata.len() != META_SIZE || !idle_text(metadata, "SOSOKRN v1", Some("phase=idle")) {
         return Err(GuardError::Metadata);
+    }
+    Ok(())
+}
+
+/// A native root must match the effective release even before a floor has
+/// been raised. This deliberately does not change legacy boot semantics.
+pub fn native_root_release(record: Option<&BootRecord>, bytes: &[u8]) -> Result<(), GuardError> {
+    let text = core::str::from_utf8(bytes).map_err(|_| GuardError::Release)?;
+    let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
+    let version = versions.next().filter(|v| !v.is_empty()).ok_or(GuardError::Release)?;
+    if versions.next().is_some() || crate::semver::parse_floor(version).is_none() {
+        return Err(GuardError::Release);
+    }
+    if let Some(r) = record {
+        if version != r.version_efectiva() || !r.permite_arranque_sin_recuperacion(Some(version)) {
+            return Err(GuardError::Release);
+        }
     }
     Ok(())
 }
@@ -51,11 +71,20 @@ mod tests {
     use super::*;
     use crate::txn::TxnId;
     #[test]
+    fn native_release_is_checked_even_without_floor() {
+        let r = BootRecord::nuevo(Decision::Confirmado, TxnId::from_manifest(b"release"), "1.1.0", "1.0.0", 1);
+        assert_eq!(native_root_release(Some(&r), b"version=1.1.0\n"), Ok(()));
+        assert_eq!(native_root_release(Some(&r), b"version=1.0.0\n"), Err(GuardError::Release));
+        assert!(native_root_release(None, b"version=1.1.0\nversion=1.1.0\n").is_err());
+        assert!(native_root_release(None, b"version=\n").is_err());
+        assert!(native_root_release(None, b"version=unknown\n").is_err());
+    }
+    #[test]
     fn native_gate_rejects_pending_and_unknown_or_short_mailbox() {
         let layout = BootLayout::Native;
         let mut raw = alloc::vec![0; layout.size()];
         let mailbox = alloc::vec![0; crate::UPD_MAILBOX_SIZE];
-        let meta = alloc::vec![0; crate::UPD_KERNEL_META_SIZE];
+        let meta = alloc::vec![0; META_SIZE];
         assert_eq!(native_readonly(&raw, &mailbox, &meta), Ok(()));
         assert_eq!(native_readonly(&raw, &mailbox[..512], &meta), Err(GuardError::Mailbox));
         let mut bad = mailbox.clone();
