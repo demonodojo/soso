@@ -12,6 +12,7 @@ pub mod bootrec;
 pub mod punto;
 pub mod journal;
 pub mod history;
+pub mod native_publish;
 pub mod metadata;
 pub mod reconcile;
 pub mod rescate;
