@@ -70,6 +70,35 @@ pub trait Store {
 pub struct LaunchPermit { binding:Binding }
 impl LaunchPermit {
     pub fn binding(&self)->&Binding {&self.binding}
+
+    /// Future trusted launch coordinator only, AFTER observing success
+    /// of the exact trial process and re-certifying the active pair.
+    /// The caller's health accreditation is outside this module; having
+    /// a receipt or a permit alone is NOT evidence of that success.
+    /// Consume the volatile permit and prepare one checked journal step.
+    /// No persistence, EFI write or launch is performed here.
+    pub fn prepare_confirmation_after_health(self, record:&BootRecord,
+        copies:[Option<&[u8]>;2],guid:&str,durable_receipt:&[u8])
+        ->Result<ConfirmationStep,Error>
+    {
+        let mut j=Journal::pick_native(copies).map_err(|_|Error::Journal)?;
+        let current=Binding::new(record,&j,guid)?;
+        if current!=self.binding || current.inspect(Some(durable_receipt))?!=Status::Consumed {
+            return Err(Error::Foreign);
+        }
+        j.avanzar(super::TxnEvent::PruebaSuperada).map_err(|_|Error::Journal)?;
+        let bytes=j.prepare_native_advance(copies).map_err(|_|Error::Journal)?;
+        if bytes.len()>history::MAX_RECORD {return Err(Error::Limit);}
+        Ok(ConfirmationStep{index:(j.seq%2) as usize,journal:j,bytes})
+    }
+}
+
+/// Caller must durably write and verify this alternating journal copy,
+/// preserve its neighbor, and reconcile EFI separately after restart.
+pub struct ConfirmationStep {
+    pub index:usize,
+    pub journal:Journal,
+    pub bytes:Vec<u8>,
 }
 
 pub fn consume(store:&mut impl Store,binding:Binding)->Result<LaunchPermit,Error> {
@@ -140,6 +169,27 @@ mod tests {
         j.estado=TxnState::Confirmado;
         assert!(Binding::new(&r,&j,"abcd").is_err());
     }
+    #[test]
+    fn confirmation_step_is_bound_to_consumed_live_permit_and_exact_records() {
+        let (r,j)=fixture();
+        let b=Binding::new(&r,&j,"abcd").unwrap();
+        let raw=j.format();
+        let mut m=Mem::default();
+        let permit=consume(&mut m,b.clone()).unwrap();
+        let mut stale=r.clone();stale.seq+=1;
+        assert!(matches!(permit.prepare_confirmation_after_health(&stale,[None,Some(&raw)],"abcd",b.receipt()),
+            Err(Error::Foreign)));
+        let mut m=Mem::default();
+        let permit=consume(&mut m,b.clone()).unwrap();
+        let step=permit.prepare_confirmation_after_health(&r,[None,Some(&raw)],"abcd",b.receipt()).unwrap();
+        assert_eq!(step.index,0);
+        assert_eq!(step.journal.estado,TxnState::Confirmado);
+        assert_eq!(step.journal.seq,j.seq+1);
+        assert_eq!(Journal::pick_native([Some(&step.bytes),Some(&raw)]).unwrap(),step.journal);
+        // Durable receipt alone is not a new volatile permit.
+        assert!(matches!(consume(&mut m,b),Err(Error::AlreadyConsumed)));
+    }
+
     #[test]
     fn lost_write_ack_or_readback_never_issues_second_permit() {
         let (r,j)=fixture();
