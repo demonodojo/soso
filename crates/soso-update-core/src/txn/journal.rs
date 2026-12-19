@@ -159,7 +159,40 @@ pub fn ruta_valida(p: &str) -> bool {
         && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
 }
 
+/// Stricter native path contract; no alias components, reserved update
+/// storage or synthetic models mount. Legacy parsing remains compatible.
+pub fn ruta_nativa(p: &str) -> bool {
+    ruta_valida(p) && p.len() <= 4000
+        && !p.split('/').any(|seg| seg == "." || seg.chars().any(char::is_control))
+        && p != "var/lib/soso-update" && !p.starts_with("var/lib/soso-update/")
+        && p != "models" && !p.starts_with("models/")
+}
+
 impl Journal {
+    pub fn validate_native(&self) -> Result<(), JournalError> {
+        self.validate()?;
+        use TxnState::*;
+        if self.seq == u64::MAX || crate::semver::parse_floor(&self.version_nueva).is_none()
+            || crate::semver::parse_floor(&self.version_anterior).is_none() {
+            return Err(RecordError::CampoInvalido("identidad diario").into());
+        }
+        let all = |p| self.entradas.iter().all(|e| e.progreso == p);
+        let valid = match self.estado {
+            Descargando | Preparado | Descartado => self.entradas.iter().all(|e|
+                matches!(e.progreso, Progreso::Pendiente | Progreso::Respaldado)),
+            Armado => all(Progreso::Respaldado),
+            Aplicando => self.entradas.iter().all(|e| matches!(e.progreso, Progreso::Respaldado | Progreso::Aplicado)),
+            Probando | Confirmado => all(Progreso::Aplicado),
+            Revirtiendo => self.entradas.iter().all(|e| e.progreso != Progreso::Pendiente),
+            Revertido => all(Progreso::Restaurado) || all(Progreso::Respaldado),
+        };
+        if !valid { return Err(RecordError::CampoInvalido("estado/progreso diario").into()); }
+        for e in &self.entradas {
+            if !ruta_nativa(&e.path) { return Err(JournalError::RutaInvalida(e.path.clone())); }
+        }
+        Ok(())
+    }
+
     pub fn nuevo(id: TxnId, version_nueva: &str, version_anterior: &str) -> Self {
         Self {
             id,
@@ -218,7 +251,10 @@ impl Journal {
                 return Err(RecordError::FormatoDesconocido(frame.formato).into());
             }
             let candidate = Self::from_framed(&frame)?;
-            candidate.validate()?;
+            candidate.validate_native()?;
+            if selected.as_ref().is_some_and(|old| old.id != candidate.id) {
+                return Err(RecordError::CampoInvalido("id copias diario").into());
+            }
             if candidate.seq % 2 != index as u64 {
                 return Err(RecordError::CampoInvalido("ranura diario").into());
             }
@@ -236,7 +272,7 @@ impl Journal {
         -> Result<Vec<u8>, JournalError>
     {
         let old = Self::pick_native(copies)?;
-        self.validate()?;
+        self.validate_native()?;
         if old.seq.checked_add(1) != Some(self.seq)
             || old.id != self.id
             || old.version_nueva != self.version_nueva
@@ -472,6 +508,26 @@ mod native_publication_tests {
         let applied = next.prepare_native_advance([Some(&armed), Some(&applying)]).unwrap();
         next.avanzar(TxnEvent::AplicacionCompleta).unwrap();
         assert!(next.prepare_native_advance([Some(&applied), Some(&applying)]).is_ok());
+    }
+
+    #[test]
+    fn native_selection_rejects_mixed_operations_and_impossible_terminal_progress() {
+        let old = fixture();
+        let raw = old.format();
+        let mut other = old.clone();
+        other.seq += 1;
+        other.id = TxnId::from_manifest(b"foreign");
+        let other_raw = other.format();
+        assert!(Journal::pick_native([Some(&other_raw), Some(&raw)]).is_err());
+        let mut j = old.clone();
+        j.estado = TxnState::Confirmado;
+        j.entradas.push(Entrada { accion: Accion::Crear, progreso: Progreso::Respaldado,
+            path: "bin/new".into(), nuevo: Some(Contenido { size: 1, hash: "b".repeat(64) }), respaldo: None });
+        assert!(j.validate_native().is_err());
+        j.entradas[0].progreso = Progreso::Aplicado;
+        assert!(j.validate_native().is_ok());
+        j.entradas[0].path = "var/lib/soso-update/abc".into();
+        assert!(j.validate_native().is_err());
     }
 
     #[test]
