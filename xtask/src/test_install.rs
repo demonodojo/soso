@@ -1549,6 +1549,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-layout.fd")?;
         esperar_en_fichero(&serial,"V12_OTA_NATIVE_LAYOUT_READ_ONLY",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_NATIVE_PAIR_CERTIFIED",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
         drop(guest);
         if esp_hash()? != before { return Err("native layout ESP changed at boot".into()); }
@@ -1572,6 +1573,31 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
         if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED") {
             return Err("native pending decision allowed init".into());
+        }
+        // Direct loader path on the separate boot disk: the kernel must
+        // detect a dirty mailbox even without the installed shim.
+        crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&original)?;
+        for (name, filename, payload, marker) in [
+            ("mailbox", b"SOSOUPD TXT", soso_update_core::Mailbox::format_revertir(), "native mailbox not idle"),
+            ("metadata", b"SOSOKRN MET", soso_update_core::KernelMeta::staged("0.9.1",1,&"a".repeat(64)).format(), "native metadata not idle"),
+        ] {
+            let saved = crate::fat32_write::read_root_file(&expanded,first,filename)?;
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],filename,&payload)?;
+            let before = esp_hash()?;
+            let headers = leer_en(&expanded,offset,2*BLOCK_SIZE)?;
+            let serial = dir.join(format!("boot-v12-ota-native-{name}.log"));
+            let guest = launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-native-{name}.fd"))?;
+            esperar_en_fichero(&serial,&format!("V12_OTA_BOOT_REJECTED: {marker}"),Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+            drop(guest);
+            let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+            if esp_hash()? != before || leer_en(&expanded,offset,2*BLOCK_SIZE)? != headers
+                || log.contains("V12_CANDIDATE_SHELL_READY")
+                || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                || log.contains("V12_MODELS_RO_MOUNTED") {
+                return Err(format!("unsafe native kernel pair rejection: {name}"));
+            }
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],filename,&saved)?;
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
