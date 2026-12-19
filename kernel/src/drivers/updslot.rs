@@ -183,8 +183,14 @@ fn nombre(which: u64) -> &'static str {
     }
 }
 
+/// A1 keeps every public OTA writer closed even if mount/admission fails.
+pub(crate) fn ota_disabled() -> bool {
+    crate::drivers::live_disk::protected_root() || native_layout_detected()
+        || crate::task::v12_io::root_test()
+}
+
 pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
-    if crate::drivers::live_disk::protected_root() || NATIVE_DECISION.load(Ordering::Acquire) {
+    if ota_disabled() {
         return Err(-abi::EROFS);
     }
     if data.is_empty() {
@@ -264,6 +270,13 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
 }
 
 pub fn read(which: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+    if which==abi::UPD_WHICH_POLICY {
+        if offset!=0 || out.len()!=abi::UPD_POLICY_SIZE {return Err(-abi::EINVAL);}
+        out.fill(0);
+        let policy=if ota_disabled() {abi::UPD_POLICY_DISABLED} else {abi::UPD_POLICY_LEGACY};
+        out[..policy.len()].copy_from_slice(policy);
+        return Ok(out.len());
+    }
     if out.is_empty() {
         return Ok(0);
     }
