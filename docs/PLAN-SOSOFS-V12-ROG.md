@@ -1572,6 +1572,51 @@ acreditar una activación experimental en el invitado.
 Sin cambios al formato predeterminado ni a la política de
 escritura OTA nativa en instalaciones reales.
 
+### Avance #246 — publicación interrumpida y cierre de reversión
+
+El adaptador host del fixture incorpora inyección de fallo
+con prefijos de 0, 64, 512 y 4096 bytes persistidos mediante
+sync_all, pérdida de acuse de flush y fallo de relectura
+posterior. Se exige el error específico, el bloqueo de la
+sesión y del adaptador, un único intento de escritura y
+hash idéntico de todos los bytes exteriores a la ranura.
+Una lectura nueva sin el estado de sesión debe seleccionar
+la decisión anterior o la terminal. Si sigue pendiente,
+se reconstruye el plan y se publica desde una sesión nueva;
+si ya cerró, un nuevo intento debe ser rechazado sin cambios.
+El caso de 512 bytes puede contener el registro completo:
+no se presupone que todo prefijo parcial implique CRC roto.
+
+El mismo fixture incluye diario Revirtiendo -> Revertido,
+restauración sintética del fichero activo desde su contenido
+anterior y decisión EFI Revertir. Un contenido activo no
+restaurado impide cerrar la operación. El ensayo QEMU debe
+bloquear init antes de publicar, y el arranque posterior a
+la publicación host (con pérdida del acuse de flush) debe
+certificar historial y respaldo, iniciar shell y conservar
+la ESP. Se comprueba que no se repite el cierre.
+No se ejecuta todavía el aplicador de rollback real: el
+estado restaurado se prepara offline en la imagen de prueba.
+
+Se separa además la lectura del tamaño declarado de una
+entrada FAT de la traducción de su primer cluster a LBA.
+Un registro ampliado con cluster inválido no se considera
+ausente. La detección se efectúa antes de inicializar logs
+FAT, petición de arranque y provisión legacy; un tamaño
+mayor que el legacy o un error de lectura del directorio
+activa una barrera de escritura temprana. La identidad
+SOSOMODE permanece consultable en modo de sólo lectura.
+Este rechazo conservador puede requerir diagnóstico en
+medios legacy con un directorio FAT ilegible.
+
+Los casos de fallo son inyecciones deterministas en fichero
+regular, no interrupciones eléctricas de un dispositivo NVMe.
+Sin compilación ni ejecución de pruebas en esta tanda.
+Pendientes estabilización de interfaces, pruebas en QEMU,
+escritura experimental en el invitado y aplicación/reversión
+nativas reales entre versiones distintas. No se habilita
+el escritor físico ni se cambia el formato predeterminado.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
