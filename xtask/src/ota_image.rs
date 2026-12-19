@@ -206,6 +206,129 @@ fn prepare(file: &mut File) -> Result<Part, String> {
     Ok(esp)
 }
 
+/// Host-only implementation used by the disposable QEMU fixture. It
+/// exercises the same publication contract on a regular file, not NVMe.
+/// No command-line entry point or device backend is exposed.
+struct FixtureDecisionIo<'a> {
+    file: &'a mut File,
+    start: u64,
+    allowed_index: usize,
+    writes: usize,
+    fenced: bool,
+}
+impl soso_update_core::txn::native_publish::DecisionIo for FixtureDecisionIo<'_> {
+    fn read_image(&mut self) -> Result<Vec<u8>, ()> {
+        let mut bytes=vec![0;BootLayout::Native.size()];
+        at(self.file,self.start,&mut bytes).map_err(|_|())?;
+        Ok(bytes)
+    }
+    fn write_slot(&mut self,index:usize,bytes:&[u8;4096])->Result<(),()> {
+        if self.fenced || self.writes!=0 || index!=self.allowed_index || index>=4 {
+            return Err(());
+        }
+        let off=self.start.checked_add(index as u64*4096).ok_or(())?;
+        self.writes+=1;
+        self.file.seek(SeekFrom::Start(off)).and_then(|_|self.file.write_all(bytes)).map_err(|_|())
+    }
+    fn flush(&mut self)->Result<(),()> { self.file.sync_all().map_err(|_|()) }
+    fn fence_uncertain(&mut self) { self.fenced=true; }
+}
+
+fn hash_outside_slot(file:&mut File, start:u64)->Result<soso_update_core::Hash256,String> {
+    let len=file.metadata().map_err(|e|e.to_string())?.len();
+    let end=start.checked_add(4096).filter(|n|*n<=len).ok_or("slot outside image")?;
+    let mut hash=soso_update_core::Hasher::new();
+    let mut buf=vec![0;1024*1024];
+    for (first,last) in [(0,start),(end,len)] {
+        file.seek(SeekFrom::Start(first)).map_err(|e|e.to_string())?;
+        let mut left=last-first;
+        while left!=0 {
+            let n=left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n]).map_err(|e|e.to_string())?;
+            hash.update(&buf[..n]);
+            left-=n as u64;
+        }
+    }
+    Ok(hash.finish())
+}
+
+/// Close a synthetic terminal transaction in the exclusively owned
+/// test-install image after QEMU has stopped. All bytes except the target
+/// slot must remain unchanged. The 4 KiB failure unit is a fixture
+/// assumption; success does not accredit NVMe or real power-loss behavior.
+pub(crate) fn publish_terminal_fixture(image:&Path, active_elf:&[u8])->Result<BootRecord,String> {
+    use std::os::unix::fs::MetadataExt;
+    use soso_update_core::txn::{native_publish::{TerminalPublication,Session,DecisionIo},journal::Contenido,history};
+    if image.file_name().and_then(|s|s.to_str())!=Some("nvme-v12-ota-native-layout.img")
+        || !std::fs::symlink_metadata(image).map_err(|e|e.to_string())?.file_type().is_file() {
+        return Err("not a disposable terminal fixture".into());
+    }
+    let mut file=OpenOptions::new().read(true).write(true).open(image).map_err(|e|e.to_string())?;
+    let meta=file.metadata().map_err(|e|e.to_string())?;
+    if !meta.is_file() || meta.nlink()!=1 {return Err("fixture is not an exclusive regular file".into());}
+    let (esp,root)=geometry(&mut file)?;
+    let _=root_release(&mut file,root)?;
+    let mut vol=Volumen::abrir(Esp{file:&mut file,part:esp}).map_err(|e|format!("{e:?}"))?;
+    let mode=read_slot(&mut vol,esp,b"SOSOMODE",b"TXT",soso_update_core::UPD_MODE_SIZE)?;
+    if !matches!(soso_update_core::resolver_identidad(Some(&mode),&esp.guid.to_string()),
+        soso_update_core::Identidad::Explicita(r) if r.modo==soso_update_core::BootMode::Installed
+            && !r.esp_guid.is_empty()) {
+        return Err("fixture ESP identity not certified".into());
+    }
+    let resize=read_slot(&mut vol,esp,b"SOSORES ",b"TXT",4096)?;
+    let head:&[u8;512]=resize[..512].try_into().map_err(|_|"resize size")?;
+    if soso_resize_core::Journal::decode(head).ok()!=Some(soso_resize_core::Journal::idle()) {
+        return Err("fixture resize journal not idle".into());
+    }
+    let mailbox=read_slot(&mut vol,esp,b"SOSOUPD ",b"TXT",soso_update_core::UPD_MAILBOX_SIZE)?;
+    let metadata=read_slot(&mut vol,esp,b"SOSOKRN ",b"MET",soso_update_core::UPD_KERNEL_META_SIZE)?;
+    soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&metadata).map_err(|e|format!("{e:?}"))?;
+    let slot=vol.certificar_exclusivo(b"SOSOTXN ",b"BIN",BootLayout::Native.size(),esp.sectors)
+        .map_err(|e|format!("{e:?}"))?;
+    let start=esp.first.checked_add(slot.data_lba).and_then(|n|n.checked_mul(512)).ok_or("slot offset")?;
+    let before=read_slot(&mut vol,esp,b"SOSOTXN ",b"BIN",BootLayout::Native.size())?;
+    drop(vol);
+    let current=BootRecord::pick_layout(BootLayout::Native,&before).map_err(|e|format!("{e:?}"))?;
+    if current.dir!=current.id.dir() {return Err("noncanonical fixture transaction".into());}
+    let mut fs=sosofs::migration::OfflineV12::open(Root{file:&mut file,part:root},
+        sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let base=format!("{}/{}",history::BASE,current.dir);
+    let a=view.ota_history_read(&format!("{base}/diario.0"),history::MAX_RECORD).map_err(|e|format!("{e:?}"))?;
+    let b=view.ota_history_read(&format!("{base}/diario.1"),history::MAX_RECORD).map_err(|e|format!("{e:?}"))?;
+    let plan=TerminalPublication::from_durable_copies(&before,[a.as_deref(),b.as_deref()],start,4096)
+        .map_err(|e|format!("{e:?}"))?;
+    let next=plan.prospective_record().clone();
+    let release=view.ota_active_read("etc/soso-release",4096).map_err(|e|format!("{e:?}"))?
+        .ok_or("fixture release missing")?;
+    let measured=Contenido{size:active_elf.len() as u64,hash:soso_update_core::hex_sha256(active_elf)};
+    let plan=plan.certify_pair(&release,&measured,|path,max|view.ota_active_read(path,max).map_err(|_|()))
+        .map_err(|e|format!("{e:?}"))?;
+    drop(view);
+    drop(fs);
+    let history=root_history(&mut file,root,Some(&next),&esp.guid.to_string())?;
+    let mut vol=Volumen::abrir(Esp{file:&mut file,part:esp}).map_err(|e|format!("{e:?}"))?;
+    verify_retained_kernel(&mut vol,esp,&history)?;
+    if vol.certificar_exclusivo(b"SOSOTXN ",b"BIN",BootLayout::Native.size(),esp.sectors)
+        .map_err(|e|format!("{e:?}"))?!=slot {
+        return Err("fixture allocation changed".into());
+    }
+    drop(vol);
+    let offset=start.checked_add(next.ranura() as u64*4096).ok_or("slot offset")?;
+    let neighbors=hash_outside_slot(&mut file,offset)?;
+    let mut io=FixtureDecisionIo{file:&mut file,start,allowed_index:next.ranura(),writes:0,fenced:false};
+    Session::default().publish(&plan,&mut io).map_err(|e|format!("fixture publish: {e:?}"))?;
+    if io.writes!=1 || BootRecord::pick_layout(BootLayout::Native,&io.read_image().map_err(|_|"readback")?)
+        .map_err(|e|format!("{e:?}"))?!=next {
+        return Err("unexpected fixture publication".into());
+    }
+    drop(io);
+    if hash_outside_slot(&mut file,offset)?!=neighbors || geometry(&mut file)?!=(esp,root) {
+        return Err("fixture publication changed bytes outside its slot".into());
+    }
+    Ok(next)
+}
+
 /// Stream a sparse clone into an exclusively created regular file and
 /// verify all bytes outside the ESP against the still-open source.
 /// On failure remove only the output created by this invocation.
