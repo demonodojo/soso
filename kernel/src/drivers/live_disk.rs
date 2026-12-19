@@ -562,12 +562,24 @@ impl BlockDevice for InstalledV12RootDev {
         // The entire aligned 4 KiB request is checked before any I/O. For
         // NVMe 4Kn this is a full native LBA, not read-modify-write.
         if self.part.backend != LiveBackend::Nvme(0) { return Err(BlockError::Io); }
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if native_recovery_open() {
+            if absolute%8!=0 {return Err(BlockError::Io);}
+            // During recovery there is no fallback to the ordinary
+            // namespace writer. Only a scoped root window can authorize it.
+            return super::nvme::ota_root_write(absolute/8,data)
+                .ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
+        }
         nvme_write_sectors(0,absolute,data).map_err(|_| BlockError::Io)
     }
 
     fn flush(&mut self) -> Result<(),BlockError> {
         if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() || self.part.backend != LiveBackend::Nvme(0) {
             return Err(BlockError::Io);
+        }
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if native_recovery_open() {
+            return super::nvme::ota_root_flush().ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
         }
         crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
     }
@@ -770,6 +782,43 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     let (mailbox, meta) = slot.read_native_pair()?;
     boot_guard::idle_kernel_pair(&mailbox, &meta).map_err(|_| "kernel pair not idle")?;
     let guid = alloc::string::ToString::to_string(&slot.part.guid);
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if super::nvme::is_ota_guest_fixture() {
+        use soso_update_core::txn::bootrec::BootRecord;
+        let record=BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|"invalid guest decision")?;
+        if crate::task::v12_io::ota_guest_fixture_matches(&guid,&record.id) {
+            if let Some((direction,retained))=crate::task::v12_io::boot_root_work(&record)
+                .map_err(|_|"invalid guest root work")?
+            {
+                slot.verify_retained_kernel(&retained)?;
+                let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                let part=pinned.part;
+                let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                    || current_part(GPT_ROOT)!=Some(part) {
+                    return Err("invalid guest root window geometry");
+                }
+                // Root and EFI mutations are deliberately separate boots.
+                let window=lease.root_window(part.first_lba/8,end/8)?;
+                let result=crate::task::v12_io::boot_apply_root(&record,&guid,&retained,direction);
+                drop(window);
+                let journal=result.map_err(|e| {
+                    crate::println!("V12_OTA_TEST_ROOT_FAILED: {e:?}");
+                    lease.poison();
+                    "guest root application failed"
+                })?;
+                let fresh=NativeOtaDecision::certify()?;
+                if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                    || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    lease.poison();
+                    return Err("ESP changed during root work");
+                }
+                crate::println!("V12_OTA_TEST_ROOT_REBOOT_REQUIRED state={} seq={}",journal.estado.as_str(),journal.seq);
+                return Ok(true);
+            }
+        }
+    }
     let (plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid)
         .map_err(|e| {
             crate::println!("V12_OTA_TERMINAL_PLAN_REJECTED: {e:?}");
