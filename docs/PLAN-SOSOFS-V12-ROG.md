@@ -1200,6 +1200,46 @@ si el shim se omite, y política de arranque/rollback autenticada.
 No se activa el escritor OTA nativo ni se instala automáticamente
 ningún binario. Sin compilación ni ejecución de tests todavía.
 
+### Avance #246 — comprobación independiente en el kernel
+
+boot_guard está disponible también con la feature txn, sin
+arrastrar el cliente de actualización completo al kernel.
+La capacidad NativeOtaDecision certifica por separado los
+clusters de SOSOUPD.TXT y SOSOKRN.MET de la misma ESP
+instalada y relee sus tamaños exactos. El recuperador aplica
+la misma admisión de sólo lectura que el shim al registro
+ampliado y a los dos ficheros. No depende de la ejecución
+previa del shim ni de los handles legacy de updslot.
+
+En geometría nativa se exige además una release real canónica
+y única en /etc/soso-release, incluso cuando aún no hay suelo
+persistente. Si existe decisión, debe coincidir con la release
+efectiva. El ID completo debe corresponder al directorio del
+diario; no basta con que su nombre tenga 16 dígitos hex.
+Una raíz protegida no admitida o una geometría nativa sin
+montaje v12 no caen en el recuperador legacy. El diagnóstico
+del rechazo por suelo incluye la release ausente/ilegible.
+No cambia la semántica legacy de comparación de versiones
+cuando el registro de 4 KiB es válido y la raíz no es protegida.
+
+El escenario optativo SOSO_V12_TEST_OTA_NATIVE_LAYOUT=1
+exige V12_OTA_NATIVE_PAIR_CERTIFIED antes de iniciar la shell.
+Arrancando desde el disco de prueba separado, se inyecta una
+decisión pendiente, una release terminal equivocada sin suelo,
+un buzón de reversión y metadatos de kernel staged. Se exige
+rechazo antes de init, sin modificar la ESP ni las cabeceras
+de la raíz. La preparación offline aplica igualmente la
+validación canónica de release.
+
+Estos cambios verifican coherencia de los registros y release,
+no la identidad criptográfica del kernel que se está ejecutando.
+No sustituyen Secure Boot ni impiden que un binario anterior
+que no implemente estas guardas las omita. Falta certificar
+arranque directo por el shim instalado, inventario completo de
+diarios retenidos, publicación EFI nativa y durabilidad 4Kn.
+No se habilita el escritor OTA y no se cambia el formato
+predeterminado. Sin compilación ni ejecución de pruebas.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
