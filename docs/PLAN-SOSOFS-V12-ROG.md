@@ -1487,6 +1487,46 @@ medición ELF, y conectar el escritor sólo tras esas pruebas.
 Sin compilación ni ejecución en esta tanda; CI omitido.
 No se modifica el formato predeterminado ni se activa OTA.
 
+### Avance #246 — fixture QEMU de cierre terminal con respaldo
+
+El escenario optativo SOSO_V12_TEST_OTA_TERMINAL=1 dentro
+de test-install-v12 añade la feature de ensayo del escritor
+y crea una copia desechable de la imagen expandida. Rechaza
+SOSO_KERNEL_ELF externo: el hash esperado proviene del ELF
+que se acaba de compilar y empaquetar en el disco separado
+de arranque. Instala un diario confirmado, una decisión
+Probando aún sin cerrar, un fichero activo y su respaldo
+en sosofs, un punto ligado al GUID GPT certificado y los
+bytes del ELF en SOSOKRN.BIN. Se usa la misma versión y
+el mismo ELF como kernel anterior y nuevo: no representa
+una actualización de release real.
+
+Los cuatro arranques comprueban respectivamente ensayo
+correcto, digest del kernel activo incorrecto, digest del
+fichero activo incorrecto y corrupción del kernel retenido.
+Cada uno exige su marcador específico, bloqueo de init y
+comparación por bloques SHA-256 de toda la imagen antes y
+después. No se toca el candidato principal. El ensayo puede
+validar las demás evidencias aunque QEMU no anuncie
+atomicidad suficiente: imprime el resultado anunciado de
+Identify, pero la comprobación del escritor real no se
+relaja y el coordinador no lo construye.
+
+Se refuerza además el selector de diarios nativos: dos
+copias CRC-válidas deben corresponder al mismo ID/versiones
+y a secuencias contiguas. Tras armar, sus inventarios y
+transición deben respetar el contrato de un paso durable.
+La preparación previa conserva su margen para incorporar
+el inventario. Se añaden casos de copias contradictorias,
+saltos de secuencia y saltos de estado.
+
+No se han ejecutado estos escenarios ni compilado el código.
+Faltan verificar el ABI de medición del ELF en el bootloader
+real, ejecutar el fixture completo, probar el backend con
+escrituras en una imagen desechable y acreditar hardware.
+La escritura OTA continúa deshabilitada incluso en el ensayo.
+No se cambia el formato por defecto.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
