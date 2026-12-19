@@ -210,11 +210,24 @@ impl Punto {
         {
             return Err(PuntoError::Campo("identidad rescate"));
         }
+        self.validar_inventario_nativo(journal, esp_guid)
+    }
+
+    /// Check archival point identity and exact backup inventory without
+    /// pretending a historical point is authorized for active rescue.
+    pub fn validar_inventario_nativo(
+        &self, journal: &crate::txn::journal::Journal, esp_guid: &str,
+    ) -> Result<(), PuntoError> {
+        if self.id != journal.id || self.version != journal.version_anterior
+            || self.formato != PUNTO_FORMATO || self.seq == 0 || self.seq == u64::MAX
+        {
+            return Err(PuntoError::Campo("identidad punto"));
+        }
         if esp_guid.is_empty() || self.guid_destino.is_empty() {
             return Err(PuntoError::Campo("guid rescate"));
         }
         self.comprobar_destino(esp_guid)?;
-        journal.validate().map_err(|_| PuntoError::Campo("diario rescate"))?;
+        journal.validate_native().map_err(|_| PuntoError::Campo("diario rescate"))?;
         if journal.kernel_anterior.as_ref() != Some(&self.kernel)
             || self.kernel.size == 0 || !hash_valido(&self.kernel)
         {
@@ -229,11 +242,7 @@ impl Punto {
         }
         for entry in &self.entradas {
             let path = entry.path.as_str();
-            if !crate::txn::journal::ruta_valida(path)
-                || path.split('/').any(|p| p == "." || p.chars().any(char::is_control))
-                || path == "var/lib/soso-update" || path.starts_with("var/lib/soso-update/")
-                || path == "models" || path.starts_with("models/")
-            {
+            if !crate::txn::journal::ruta_nativa(path) {
                 return Err(PuntoError::Campo("ruta rescate"));
             }
             let old = by_path.remove(path).ok_or(PuntoError::Campo("inventario rescate"))?;
