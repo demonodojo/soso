@@ -666,6 +666,27 @@ impl NativeOtaDecision {
         }
     }
 
+    /// Verify the actual EFI backup against the referenced retained point.
+    /// No legacy metadata inference or raw disk authority.
+    pub(crate) fn verify_retained_kernel(&self, expected: &soso_update_core::txn::journal::Contenido)
+        -> Result<(), &'static str>
+    {
+        use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+        if self.layout != BootLayout::Native || !crate::task::v12_io::root_candidate()
+            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(self.part) {
+            return Err("native backup context changed");
+        }
+        let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_| "native ESP unreadable")?;
+        let backup = volume.certificar_exclusivo(b"SOSOKRN ", b"BIN",
+            soso_update_core::UPD_KERNEL_SLOT_SIZE, self.part.sectors)
+            .map_err(|_| "native backup certificate")?;
+        boot_guard::verify_retained_kernel(expected, |lba, buf| {
+            let at = backup.data_lba.checked_add(lba).ok_or(())?;
+            self.part.read_sectors(at, buf).map_err(|_| ())
+        }).map_err(|_| "native backup content mismatch or unreadable")
+    }
+
     /// Necessary but not sufficient for publication. In particular 4Kn
     /// cannot safely write a 1 KiB slot without sharing a failure unit.
     /// No writer is exposed until the actual power-loss unit is certified.
