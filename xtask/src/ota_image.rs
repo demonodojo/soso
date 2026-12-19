@@ -118,17 +118,6 @@ fn read_slot(vol: &mut Volumen<Esp<'_>>, part: Part, name: &[u8;8], ext: &[u8;3]
     Ok(bytes)
 }
 
-fn idle_text(raw: &[u8], magic: &str, required: Option<&str>) -> bool {
-    let Ok(s) = std::str::from_utf8(raw) else { return false; };
-    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-    if trimmed.is_empty() { return true; }
-    let mut lines = trimmed.lines().map(str::trim).filter(|s| !s.is_empty());
-    if lines.next() != Some(magic) { return false; }
-    match required {
-        None => lines.next().is_none(),
-        Some(line) => lines.next() == Some(line) && lines.next().is_none(),
-    }
-}
 
 fn prepare(file: &mut File) -> Result<Part, String> {
     use soso_update_core::{BootMode, Identidad};
@@ -147,12 +136,12 @@ fn prepare(file: &mut File) -> Result<Part, String> {
     }
     let mailbox = read_slot(&mut vol, esp, b"SOSOUPD ", b"TXT", soso_update_core::UPD_MAILBOX_SIZE)?;
     let meta = read_slot(&mut vol, esp, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE)?;
-    if !idle_text(&mailbox, "SOSOUPD v1", None)
-        || !idle_text(&meta, "SOSOKRN v1", Some("phase=idle")) {
-        return Err("kernel mailbox or metadata not strictly idle".into());
-    }
+    soso_update_core::boot_guard::idle_kernel_pair(&mailbox, &meta)
+        .map_err(|e| format!("kernel pair is not idle: {e:?}"))?;
     let before = read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Legacy.size())?;
     let expanded = expand_legacy_offline(&before, &release).map_err(|e| format!("record expansion: {e:?}"))?;
+    soso_update_core::boot_guard::native_readonly(&expanded, &mailbox, &meta)
+        .map_err(|e| format!("native shim admission: {e:?}"))?;
     vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", before.len(), &expanded,
         esp.first, esp.sectors, 8).map_err(|e| format!("aligned replacement: {e:?}"))?;
     drop(vol);
@@ -223,17 +212,6 @@ mod tests {
         let prefix = format!("soso-ota-image-{}-{n}", std::process::id());
         let dir = std::env::temp_dir();
         (dir.join(format!("{prefix}-source.img")), dir.join(format!("{prefix}-target.img")))
-    }
-
-    #[test]
-    fn idle_text_does_not_accept_unknown_or_pending_commands() {
-        assert!(idle_text(&[0;512], "SOSOUPD v1", None));
-        assert!(idle_text(b"SOSOUPD v1\n\n", "SOSOUPD v1", None));
-        assert!(!idle_text(b"SOSOUPD v1\nUNKNOWN\n", "SOSOUPD v1", None));
-        assert!(!idle_text(b"SOSOUPD v1\nREVERTIR\n", "SOSOUPD v1", None));
-        assert!(idle_text(b"SOSOKRN v1\nphase=idle\n", "SOSOKRN v1", Some("phase=idle")));
-        assert!(!idle_text(b"SOSOKRN v1\nphase=idle\nphase=probando\n", "SOSOKRN v1", Some("phase=idle")));
-        assert!(!idle_text(b"SOSOKRN v1\nphase=applying\n", "SOSOKRN v1", Some("phase=idle")));
     }
 
     #[test]
