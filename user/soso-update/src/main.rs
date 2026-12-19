@@ -106,9 +106,13 @@ fn main(args: &[String]) -> u8 {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum OtaPolicy { Legacy, Disabled, Unreadable }
 fn ota_policy() -> OtaPolicy {
-    use soso_abi::{UPD_WHICH_POLICY,UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
+    use soso_abi::{UPD_WHICH_POLICY,UPD_POLICY_SIZE};
     let mut bytes=[0;UPD_POLICY_SIZE];
     let n=sys::upd_read(UPD_WHICH_POLICY,0,&mut bytes);
+    parse_ota_policy(n,&bytes)
+}
+fn parse_ota_policy(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->OtaPolicy {
+    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
     if n==-(soso_abi::EINVAL as i64) || n==-(soso_abi::ENOTSUP as i64) {
         return OtaPolicy::Legacy; // additive selector on an older kernel
     }
@@ -117,6 +121,26 @@ fn ota_policy() -> OtaPolicy {
     if exact(UPD_POLICY_DISABLED) {OtaPolicy::Disabled}
     else if exact(UPD_POLICY_LEGACY) {OtaPolicy::Legacy}
     else {OtaPolicy::Unreadable}
+}
+
+#[cfg(test)]
+mod a1_policy_tests {
+    use super::*;
+    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
+    #[test]
+    fn exact_policy_and_old_kernel_fallback() {
+        let mut bytes=[0;UPD_POLICY_SIZE];
+        bytes[..UPD_POLICY_DISABLED.len()].copy_from_slice(UPD_POLICY_DISABLED);
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Disabled);
+        bytes[UPD_POLICY_SIZE-1]=1;
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Unreadable);
+        bytes.fill(0);
+        bytes[..UPD_POLICY_LEGACY.len()].copy_from_slice(UPD_POLICY_LEGACY);
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Legacy);
+        assert_eq!(parse_ota_policy(16,&bytes),OtaPolicy::Unreadable);
+        assert_eq!(parse_ota_policy(-soso_abi::EIO,&bytes),OtaPolicy::Unreadable);
+        assert_eq!(parse_ota_policy(-soso_abi::EINVAL,&bytes),OtaPolicy::Legacy);
+    }
 }
 
 fn saldar_acreditacion() {
