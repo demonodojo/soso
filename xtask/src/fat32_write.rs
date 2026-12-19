@@ -1447,9 +1447,13 @@ fn mkdir_in_dir(
 
     let dot = *b".          ";
     let dotdot = *b"..         ";
-    let parent_num = parent_cluster.unwrap_or_else(|| {
-        ((vol.root_lba - vol.data_start) / (vol.spc * vol.bps)) as u32 + 2
-    });
+    // FAT encodes the root as cluster zero in a child's '..' entry,
+    // including FAT32 (where the root itself occupies a real cluster).
+    let parent_num = if parent_path.is_empty() {
+        0
+    } else {
+        parent_cluster.ok_or("subdirectory without parent cluster")?
+    };
     let new_offsets = dir_sector_offsets(&vol, &fat, Some(start));
     install_entry_in_dir(&mut f, &new_offsets, &dot, start, 0, 0x10, None)?;
     install_entry_in_dir(&mut f, &new_offsets, &dotdot, parent_num, 0, 0x10, None)?;
