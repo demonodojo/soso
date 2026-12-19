@@ -67,10 +67,10 @@ fn reserve_apply(j: &Journal) -> Result<(), Fallo> {
     };
     let pending = u64::try_from(j.pendientes_aplicar().count()).map_err(|_| Fallo::Diario)?;
     let total = u64::try_from(j.entradas.len()).map_err(|_| Fallo::Diario)?;
-    // Applying, publishing Probando, then a possible complete rollback
-    // (including both state changes). This also covers confirmation.
+    // Applying, publishing Probando, confirmation, then a possible complete
+    // rollback (including both state changes). Confirmed updates may revert.
     let steps = start.checked_add(pending).and_then(|n| n.checked_add(1))
-        .and_then(|n| n.checked_add(total)).and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(total)).and_then(|n| n.checked_add(3))
         .ok_or(Fallo::Diario)?;
     reserve(j, steps)
 }
