@@ -893,9 +893,9 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
             cmd.env("SOSO_LXDDE_MODE", mode);
         }
     }
-    // Only explicit disposable desktop builds pin a host-built executable.
+    // Explicit desktop profiles pin the host-built executable and its DSOs.
     // The guest must load exactly these bytes from its v12 root.
-    if extra.contains(&"v12-test-desktop") {
+    if feats.iter().any(|f| f == "v12-a1-desktop" || f == "v12-test-desktop" || f == "v12-test-desktop-apps") {
         let (main, libs) = desktop_digests(&root)
             .expect("desktop probe requires trusted host-built WM and native DSO closure");
         let manifest = libs.iter().map(|(name,digest)| format!("{name}={digest}"))
