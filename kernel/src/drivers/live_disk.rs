@@ -748,6 +748,9 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     if !native_recovery_open() || slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
         return Err("unsupported rehearsal layout");
     }
+    // Exercise the same namespace-wide fence needed for real publication.
+    // Acquiring the lease does not submit a write or flush.
+    let _lease = crate::drivers::nvme::acquire_ota_namespace()?;
     let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
         .and_then(|n| n.checked_mul(512)).ok_or("rehearsal offset overflow")?;
     let atomic = crate::drivers::nvme::ota_atomic_evidence().ok_or("no advertised atomic evidence")?;
@@ -780,14 +783,15 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
 /// to the actual namespace before permitting construction.
 #[cfg(feature = "v12-native-ota-writer-dev")]
 #[allow(dead_code)]
-struct NativeDecisionWriter {
+struct NativeDecisionWriter<'a> {
     capability: NativeOtaDecision,
+    lease: &'a crate::drivers::nvme::OtaNamespaceLease,
     // Required even when the device reports logical 4 KiB sectors.
     certified_failure_unit: u64,
 }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
-impl NativeDecisionWriter {
+impl NativeDecisionWriter<'_> {
     fn check(&self) -> Result<(), ()> {
         use soso_update_core::txn::bootrec::BootLayout;
         let c = &self.capability;
@@ -817,7 +821,7 @@ impl NativeDecisionWriter {
 }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
-impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter {
+impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter<'_> {
     fn read_image(&mut self) -> Result<alloc::vec::Vec<u8>, ()> {
         self.check()?;
         self.capability.read().map_err(|_| ())
@@ -831,12 +835,14 @@ impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter 
         let relative = c.slot.data_lba.checked_add(within).ok_or(())?;
         let absolute = c.part.checked_lba(relative, bytes.len()).map_err(|_| ())?;
         if absolute % 8 != 0 { return Err(()); }
-        crate::drivers::nvme::write_ota_page_fua(absolute/8, bytes).map_err(|_| ())
+        crate::drivers::nvme::write_ota_page_fua(self.lease, absolute/8, bytes).map_err(|_| ())
     }
     fn flush(&mut self) -> Result<(), ()> {
-        // Even if a later certificate fails, flush any submitted command;
-        // the Session fences retries until a fresh boot.
-        crate::drivers::nvme::flush_slot(0).map_err(|_| ())
+        // Only the lease holder may issue the corresponding flush.
+        self.lease.flush().map_err(|_| ())
+    }
+    fn fence_uncertain(&mut self) {
+        self.lease.poison();
     }
 }
 
