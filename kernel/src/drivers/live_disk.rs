@@ -1060,7 +1060,7 @@ pub fn esp_write_sectors(lba: u64, buf: &[u8]) -> Result<(), BlockError> {
     // Never let early legacy FAT provisioning, log or mailbox writers
     // alter the ESP of a discovered v12/interrupted/unknown root, even
     // if mount or GPT certification fails later in this boot.
-    if protected_root() { return Err(BlockError::Io); }
+    if protected_root() || super::updslot::native_layout_detected() { return Err(BlockError::Io); }
     let part = LIVE_ESP.lock().ok_or(BlockError::Io)?;
     part.write_sectors(lba, buf)
 }
