@@ -48,6 +48,18 @@ impl TerminalPublication {
             .map_err(|_| PublishError::Decision)?;
         Ok(Self { before: before.to_vec(), publication, next, journal: journal.clone() })
     }
+    /// Reconcile from the actual durable alternating copies, not a journal
+    /// assembled in RAM or selected by the legacy permissive parser.
+    pub fn from_durable_copies(before: &[u8], copies: [Option<&[u8]>;2], start_bytes: u64,
+                               certified_failure_unit: u64) -> Result<Self, PublishError> {
+        let journal = Journal::pick_native(copies).map_err(|_| PublishError::Journal)?;
+        Self::prepare(before, &journal, start_bytes, certified_failure_unit)
+    }
+
+    /// The prospective terminal decision is needed for history admission
+    /// before granting any I/O. It is not yet a durable record.
+    pub fn prospective_record(&self) -> &BootRecord { &self.next }
+
     /// Verify the actual active root after the terminal journal is durable.
     /// The caller must compute active_kernel from the actual boot kernel
     /// and maintain exclusive early-boot ownership throughout publication.
@@ -172,6 +184,16 @@ mod tests {
         assert_eq!(session.publish(&plan,&mut disk),Err(PublishError::Changed));
         assert_eq!(disk.writes,1);
     }
+    #[test]
+    fn terminal_plan_rejects_misplaced_or_missing_durable_journal() {
+        let (disk,j)=fixture();
+        let raw=j.format();
+        assert!(TerminalPublication::from_durable_copies(&disk.image,[None,None],4096,4096).is_err());
+        assert!(TerminalPublication::from_durable_copies(&disk.image,[Some(&raw),None],4096,4096).is_err());
+        let plan=TerminalPublication::from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).unwrap();
+        assert_eq!(plan.prospective_record().decision,Decision::Confirmado);
+    }
+
     #[test]
     fn terminal_publication_requires_actual_root_and_kernel_evidence() {
         use crate::txn::journal::{Accion, Entrada, Progreso};
