@@ -103,6 +103,44 @@ impl TerminalPublication {
     }
 }
 
+/// Test selector shared by the kernel and host fixture. These strings
+/// are not authentication or a production device accreditation.
+pub mod guest_fixture {
+    use crate::txn::TxnId;
+    use alloc::string::String;
+    pub const SERIAL: &str = "soso-ota-test-only";
+    pub const ROOT_MARKER: &str = "var/lib/soso-v12-ota-guest";
+    pub fn marker(guid:&str,id:TxnId)->String {
+        alloc::format!("SOSO-OTA-QEMU-ONLY\nesp={guid}\nid={}\n",id.to_hex())
+    }
+    pub fn controller_matches(vendor:u16,device:u16,identify:&[u8;4096])->bool {
+        let field=|bytes:&[u8],expected:&str| {
+            core::str::from_utf8(bytes).is_ok_and(|s|
+                s.trim_end_matches(|c|c==' ' || c=='\0')==expected)
+        };
+        vendor==0x1b36 && device==0x0010
+            && field(&identify[4..24],SERIAL)
+            && field(&identify[24..64],"QEMU NVMe Ctrl")
+    }
+    #[cfg(test)]
+    #[test]
+    fn selector_requires_exact_controller_and_full_transaction() {
+        let mut identify=[0u8;4096];
+        identify[4..4+SERIAL.len()].copy_from_slice(SERIAL.as_bytes());
+        identify[24..38].copy_from_slice(b"QEMU NVMe Ctrl");
+        assert!(controller_matches(0x1b36,0x0010,&identify));
+        assert!(!controller_matches(0x8086,0x0010,&identify));
+        assert!(!controller_matches(0x1b36,0x0011,&identify));
+        identify[4]^=1;
+        assert!(!controller_matches(0x1b36,0x0010,&identify));
+        let id=TxnId::from_manifest(b"fixture");
+        let mut other=id; other.0[31]^=1;
+        assert_eq!(id.dir(),other.dir());
+        assert_ne!(marker("esp",id),marker("esp",other));
+        assert_ne!(marker("esp",id),marker("foreign",id));
+    }
+}
+
 /// A plan without active pair evidence cannot reach the I/O session.
 pub struct CertifiedPublication(TerminalPublication);
 impl CertifiedPublication {
