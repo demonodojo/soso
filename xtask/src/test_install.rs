@@ -2092,6 +2092,75 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                                 || log.contains("V12_ROOT_TEST_INIT_STARTED") {
                                 return Err("unaccredited trial boot modified disk or started init".into());
                             }
+                            // Explicitly request a receipt-only exercise.
+                            // This is not a successful trial or a request
+                            // to run arbitrary init under a pending pair.
+                            use soso_update_core::txn::native_trial::{Binding,MAX_RECEIPT};
+                            let binding={
+                                let file=std::fs::OpenOptions::new().read(true).write(true)
+                                    .open(&expanded).map_err(|e|e.to_string())?;
+                                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                                let a=view.ota_history_read(&format!("{base}/diario.0"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                                let b=view.ota_history_read(&format!("{base}/diario.1"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                                let j=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|e|format!("{e:?}"))?;
+                                let binding=Binding::new(&rec,&j,&guid).map_err(|e|format!("{e:?}"))?;
+                                // A stale request must fail closed without
+                                // consuming a valid new attempt.
+                                view.create(&binding.test_request_path(),b"foreign receipt",0,0o600,false)
+                                    .map_err(|e|format!("{e:?}"))?;
+                                binding
+                            };
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-stale-request.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-stale-request.fd")?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            if disk_hash()?!=before {return Err("foreign trial request changed disk".into());}
+                            {
+                                let file=std::fs::OpenOptions::new().read(true).write(true)
+                                    .open(&expanded).map_err(|e|e.to_string())?;
+                                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                                view.replace_or_create_regular(&binding.test_request_path(),binding.receipt(),0,0o600)
+                                    .map_err(|e|format!("{e:?}"))?;
+                            }
+                            let outside=crate::ota_image::guest_fixture_outside_root(&expanded)?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-consume.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-consume.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_RECEIPT_CONSUMED_NO_LAUNCH",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            if crate::ota_image::guest_fixture_outside_root(&expanded)?!=outside
+                                || check_root(payload,TxnState::Probando)?!=original {
+                                return Err("receipt changed active content or neighboring partitions".into());
+                            }
+                            {
+                                let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+                                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                                if view.ota_history_read(&binding.path(),MAX_RECEIPT).map_err(|e|format!("{e:?}"))?.as_deref()!=Some(binding.receipt()) {
+                                    return Err("missing or wrong durable trial receipt".into());
+                                }
+                            }
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-consumed-reboot.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-consumed-reboot.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_ALREADY_CONSUMED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                            if disk_hash()?!=before || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                                || log.contains("V12_OTA_TEST_TRIAL_RECEIPT_CONSUMED_NO_LAUNCH") {
+                                return Err("consumed trial was repeated or admitted init".into());
+                            }
                         }
                     }
                     // A distinct boot may now close the reverted journal.
