@@ -17,6 +17,8 @@ mod som_import;
 mod task;
 mod time;
 mod version;
+#[cfg(feature = "v12-native-ota-writer-dev")]
+mod ota_boot_identity;
 
 #[cfg(feature = "lxdde")]
 mod lxdde;
@@ -48,6 +50,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    ota_boot_identity::capture(boot_info);
 
     println!("soso {} ({})", version::version(), version::build());
 
