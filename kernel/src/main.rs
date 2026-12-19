@@ -209,6 +209,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let pareja_coherente = drivers::txnaplica::recuperar();
     #[cfg(not(feature = "drv-live-disk"))]
     let pareja_coherente = true;
+    if !pareja_coherente && task::v12_io::root_test() {
+        task::v12_io::quarantine_ota_root();
+        println!("V12_OTA_ROOT_QUARANTINED");
+    }
     if pareja_coherente && task::v12_io::root_candidate() { drivers::logfs::init(); }
     #[cfg(feature="v12-installed-root")]
     if pareja_coherente { fs::mount_candidate_models(); }
@@ -275,7 +279,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         if drivers::hw_inv::debe_informar() {
             drivers::registry::print_hwscan();
             let _ = drivers::drvlog::flush();
-            drivers::hw_inv::guardar();
+            if pareja_coherente { drivers::hw_inv::guardar(); }
         } else {
             klogln!("hwscan: inventario sin cambios");
         }
