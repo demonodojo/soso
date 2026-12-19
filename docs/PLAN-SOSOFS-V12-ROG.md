@@ -12,7 +12,26 @@ No se ha inspeccionado el disco físico de la ROG. Identificar la partición
 por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
 cualquier migración; no copiar literalmente números del plan.
 
-## Prioridad vigente (2026-12-19): A1 antes de A2
+## SosoFS v12 A1: estabilización (2026-12-19)
+
+El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
+instalada v12 en la ROG conservando su uso habitual, no completar todas las
+funcionalidades de v12. A partir de ahora sólo se admiten correcciones de
+regresión, seguridad, arranque, compatibilidad imprescindible, durabilidad,
+migración/recuperación y pruebas de aceptación. No ampliar GPU, reclaim de
+modelos, OTA (A2), contenedores (B), instalador directo ni resize por iniciativa
+propia. OTA permanece deshabilitada en A1. No activar v12 por defecto.
+
+Ejecutar el CI completo sin [skip ci] ni ocultar fallos; registrar la revisión,
+resultados y logs. A1 exige arranque UEFI instalado, shell/SSH, lectura/escritura
+y persistencia, DAC, aplicaciones habituales, escritorio básico si se utiliza,
+modelos existentes y aislamiento de otras particiones. QEMU no certifica
+hardware: antes de migrar, comprobar la geometría real, copia completa
+verificada (GPT/ESP/root/modelos), restauración en medio desechable y arranque
+de la release frontera. Nunca escribir el disco activo ni aceptar un fallo
+como autorización para formatear. Plan: docs/PLAN-SOSOFS-V12-ROG.md.
+
+## Prioridad anterior (2026-12-19): A1 antes de A2
 
 Por decisión del operador, #246 se concentra ahora en **A1: raíz v12
 instalada y utilizable en la ROG, sin actualizaciones OTA**. Se congela
@@ -39,8 +58,8 @@ Criterios de implementación A1:
   regresión v11, incluidas las suites de componentes y las de A2/B
   ya incorporadas, aunque esas funcionalidades queden desactivadas.
 
-Hasta completar la implementación A1 se acumulan commits [skip ci].
-Después se ejecuta la batería completa y se estabiliza antes de
+Se congela la ampliación de A1 y se ejecuta ahora la batería completa,
+con commits de estabilización sin [skip ci], antes de
 fusionar o migrar. Pasar QEMU no sustituye V5: hardware desechable y
 validación de la geometría/copia real. Sólo entonces se autoriza
 evaluar el cambio del disco de producción. No se activa v12 por

@@ -1,6 +1,6 @@
 # SosoFS11 → SosoFS12 migration (experimental)
 
-The first supported workflow is an offline, non-destructive copy of a standalone filesystem image. Never run it against a mounted filesystem or a device node. Whole-disk regular image files require explicit GPT partition selection (see below). Do not boot or attach a v12 result as a writable volume: the normal kernel intentionally rejects it.
+The first supported workflow is an offline, non-destructive copy of a standalone filesystem image. Never run it against a mounted filesystem or a device node. Whole-disk regular image files require explicit GPT partition selection (see below). The default kernel intentionally rejects a writable v12 root. Only the explicit installed-root A1 candidate is intended for disposable acceptance images; it is not production-certified.
 
 Use a trusted destination directory and keep the original and a verified external backup. `cargo run -p sosofs --features std --example migrate -- --probe ORIGINAL` reports the two raw markers; `--check ORIGINAL` validates basic geometry; `--dry-run ORIGINAL --locked-policy` stages metadata in memory; `--copy ORIGINAL DEST --locked-policy` writes a new verified image without replacing existing files; `--verify ORIGINAL DEST` compares filesystem metadata and data extents. `--production-policy [--home NAME:UID:GID]...` can replace `--locked-policy` in `--dry-run`, `--copy` and `--in-place`. It makes everything root-owned, 0755 for directories and for files starting with ELF or `#!`, 0644 for other files, 0600 for host keys and the WiFi configuration, and gives each named home to its owner. See `docs/PLAN-SOSOFS-V12-ROG.md`. The locked demonstration policy deliberately does not preserve executability or establish a real user database.
 
@@ -10,7 +10,14 @@ Acceptance: source byte identity; matching inode IDs, link counts and extent CRC
 
 Secondary-disk classification is fail-closed: only two successfully read, unrecognized raw markers allow fallback to another filesystem driver. Any SosoFS marker (including legacy, interrupted or unknown formats), or either read failing, prevents the models mount on that boot path. A read failure is not proof that the disk is blank. This does not enable migration or mounting of legacy secondary data.
 
-Remaining activation gates: offline in-place migration with durable recovery or verified deployment procedure, safe v12 inode mutations, kernel DAC enforcement including symlinks/hardlinks and privileged configuration, installer/resize/recovery audit, full-system boot/update tests, backup/rollback strategy and explicit production ownership policy. No automatic migration or writable v12 mount until all gates pass.
+A1 stabilization gates: complete CI, installed UEFI boot and reboot,
+writable root and DAC, ordinary applications and existing models, basic desktop,
+durability, and verified full-disk backup/restore on sacrificial hardware.
+OTA is deliberately disabled in A1; advanced OTA (A2), container integration
+(B), direct v12 installation and resize are not prerequisites. No automatic
+migration, default activation or physical ROG conversion is authorized.
+Run `cargo xtask sal-build` and `cargo xtask test-install-v12-a1` on
+disposable images; see the roadmap for the full acceptance criteria.
 
 ## Experimental in-place image migration
 

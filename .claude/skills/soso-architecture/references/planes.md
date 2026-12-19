@@ -28,6 +28,7 @@ el alcance: consultar o editar documentación no inicia su implementación.
 | Automejora, OpenCode, modelo de soso | Skill **soso-self-improvement**. Plan: [SELF_IMPROVEMENT.md](../../../../SELF_IMPROVEMENT.md) → [índice](../../../../docs/self-improvement/README.md) → [tasks.json](../../../../docs/self-improvement/tasks.json) → ficha Txx |
 | Contratos y fichas derivadas | [CONTRATO.md](../../../../docs/self-improvement/CONTRATO.md), solo secciones de la tarea; [PLANTILLA.md](../../../../docs/self-improvement/PLANTILLA.md) para N-xxx/C-xxx |
 | Entregas generales y pendientes | [PLAN_ASTRA.md](../../../../PLAN_ASTRA.md); comprobar su revisión e IDs actuales |
+| SosoFS v12 / ROG | [PLAN-SOSOFS-V12-ROG.md](../../../../docs/PLAN-SOSOFS-V12-ROG.md): A1 congelada, estabilización #246; A2 y B aplazadas. No confundir con A1 de PLAN_ASTRA. |
 | Actualizaciones de instalaciones y logs en sosofs | [PLAN-ACTUALIZACIONES.md](../../../../docs/PLAN-ACTUALIZACIONES.md), entregas U0–U8; transición legacy y recuperación conjunta kernel/rootfs |
 | Inferencia y modelos grandes | [PLAN-MODELOS-GRANDES.md](../../../../PLAN-MODELOS-GRANDES.md); distinguir etapas históricas de pendientes reales |
 | Optimizaciones de inferencia portadas de DSUF | [PLAN-INFERENCIA-ULTRAFAST.md](../../../../docs/PLAN-INFERENCIA-ULTRAFAST.md), fases F0–F8 (especulación exacta, KV 4 bits, snapshot de KV, kernels AOT) |
