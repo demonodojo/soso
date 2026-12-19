@@ -625,6 +625,37 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
     Ok(())
 }
 
+/// One aligned 4 KiB command with FUA, no RMW and no request splitting.
+/// This is a transport primitive, not a power-loss atomicity certificate.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(super) fn write_ota_page_fua(block: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
+    let ctrl_m = slot_ctrl(0).ok_or("nvme no init")?;
+    let mut ctrl = ctrl_m.lock();
+    let lba_size = 1usize.checked_shl(ctrl.lba_shift as u32).ok_or("invalid LBA")?;
+    if !matches!(lba_size, 512 | 4096) || ctrl.max_req_bytes < 4096
+        || ctrl.rebote_virt.is_null() || ctrl.nsid != 1 {
+        return Err("unsupported OTA NVMe transport");
+    }
+    let count = (4096/lba_size) as u64;
+    let lba = block.checked_mul(count).ok_or("OTA LBA overflow")?;
+    if lba.checked_add(count).is_none_or(|end| end > ctrl.n_lba) {
+        return Err("OTA page outside namespace");
+    }
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), ctrl.rebote_virt, 4096); }
+    let mut sqe = [0u8; SQE_SIZE];
+    sqe[0] = OPC_IO_WRITE;
+    sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
+    let (prp1, prp2) = prp_para(&ctrl, 4096);
+    sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
+    sqe[32..40].copy_from_slice(&prp2.to_le_bytes());
+    sqe[40..48].copy_from_slice(&lba.to_le_bytes());
+    // NLB is zero based; FUA is bit 30 in CDW12.
+    let cdw12 = (count as u32 - 1) | (1 << 30);
+    sqe[48..52].copy_from_slice(&cdw12.to_le_bytes());
+    submit_sync(&mut ctrl, false, &mut sqe)?;
+    Ok(())
+}
+
 /// Flush del namespace (no-op si el controlador no tiene caché volátil).
 pub fn flush_slot(slot: usize) -> Result<(), &'static str> {
     let ctrl_m = slot_ctrl(slot).ok_or("nvme no init")?;
