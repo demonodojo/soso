@@ -20,6 +20,18 @@ pub struct TerminalPublication {
 impl TerminalPublication {
     pub fn prepare(before: &[u8], journal: &Journal, start_bytes: u64,
                    certified_failure_unit: u64) -> Result<Self, PublishError> {
+        Self::prepare_inner(before,journal,start_bytes,certified_failure_unit,false)
+    }
+
+    /// Separate trial publication: does not authorize init or confirmation.
+    /// Only Armado + a fully applied durable journal may enter Probando.
+    pub fn prepare_trial(before:&[u8],journal:&Journal,start_bytes:u64,
+                         certified_failure_unit:u64)->Result<Self,PublishError> {
+        Self::prepare_inner(before,journal,start_bytes,certified_failure_unit,true)
+    }
+
+    fn prepare_inner(before:&[u8],journal:&Journal,start_bytes:u64,
+                     certified_failure_unit:u64,trial:bool)->Result<Self,PublishError> {
         if !BootLayout::Native.independent_slots(start_bytes, certified_failure_unit)
             || start_bytes % 4096 != 0 {
             return Err(PublishError::Geometry);
@@ -33,9 +45,14 @@ impl TerminalPublication {
             return Err(PublishError::Journal);
         }
         let decision = match reconcile(&EstadoEsp::Registro(current.clone()), &EstadoJournal::Diario(journal.clone())) {
-            Recuperacion::CompletarConfirmacion(_) if journal.estado == super::TxnState::Confirmado
+            Recuperacion::PublicarProbando(_) if trial && current.decision==Decision::Armado
+                && current.punto==Some(current.id) && journal.estado==super::TxnState::Probando
+                && current.seq.checked_add(3).is_some_and(|n|n<u64::MAX)
+                && current.permite_version(&current.version_anterior)
+                && current.permite_version(&current.version_nueva) => Decision::Probando,
+            Recuperacion::CompletarConfirmacion(_) if !trial && journal.estado == super::TxnState::Confirmado
                 && current.decision == Decision::Probando => Decision::Confirmado,
-            Recuperacion::CompletarReversion(_) if journal.estado == super::TxnState::Revertido
+            Recuperacion::CompletarReversion(_) if !trial && journal.estado == super::TxnState::Revertido
                 && matches!(current.decision, Decision::Armado | Decision::Probando | Decision::Revertir | Decision::Confirmado)
                 => Decision::Revertido,
             _ => return Err(PublishError::Decision),
@@ -56,6 +73,12 @@ impl TerminalPublication {
         Self::prepare(before, &journal, start_bytes, certified_failure_unit)
     }
 
+    pub fn trial_from_durable_copies(before:&[u8],copies:[Option<&[u8]>;2],start_bytes:u64,
+                                     certified_failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        Self::prepare_trial(before,&journal,start_bytes,certified_failure_unit)
+    }
+
     /// The prospective terminal decision is needed for history admission
     /// before granting any I/O. It is not yet a durable record.
     pub fn prospective_record(&self) -> &BootRecord { &self.next }
@@ -70,9 +93,13 @@ impl TerminalPublication {
         -> Result<CertifiedPublication, PublishError>
     {
         use super::journal::Accion;
-        crate::boot_guard::native_root_release(Some(&self.next), release)
+        // Certify the prospective new release without relaxing the shared
+        // normal-boot guard for pending records.
+        let mut effective=self.next.clone();
+        if effective.decision==Decision::Probando {effective.decision=Decision::Confirmado;}
+        crate::boot_guard::native_root_release(Some(&effective), release)
             .map_err(|_| PublishError::ActiveRoot)?;
-        let forward = self.next.decision == Decision::Confirmado;
+        let forward = matches!(self.next.decision,Decision::Confirmado|Decision::Probando);
         let expected = if forward { &self.journal.kernel_nuevo } else { &self.journal.kernel_anterior };
         if expected.as_ref() != Some(active_kernel) || active_kernel.size == 0
             || crate::hash::decode_hex_sha256(&active_kernel.hash).is_none() {
@@ -236,6 +263,30 @@ mod tests {
         assert_eq!(BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap().decision,Decision::Confirmado);
         assert_eq!(session.publish(&plan,&mut disk),Err(PublishError::Changed));
         assert_eq!(disk.writes,1);
+    }
+    #[test]
+    fn trial_publication_is_separate_and_never_confirms() {
+        let (mut disk,mut j)=fixture();
+        let mut r=BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap();
+        r.decision=Decision::Armado;
+        r.punto=Some(r.id);
+        disk.image[NATIVE_SLOT_SIZE..2*NATIVE_SLOT_SIZE].copy_from_slice(&r.format_layout(BootLayout::Native).unwrap());
+        j.estado=TxnState::Probando;
+        let raw=j.format();
+        assert!(TerminalPublication::from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).is_err());
+        let plan=TerminalPublication::trial_from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).unwrap();
+        assert_eq!(plan.prospective_record().decision,Decision::Probando);
+        let k=j.kernel_nuevo.as_ref().unwrap();
+        assert!(plan.certify_pair(b"version=1.0.0\n",k,|_,_|Ok(None)).is_err());
+        let plan=TerminalPublication::trial_from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).unwrap()
+            .certify_pair(b"version=1.1.0\n",k,|_,_|Ok(None)).unwrap();
+        Session::default().publish(&plan,&mut disk).unwrap();
+        let actual=BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap();
+        assert_eq!(actual.decision,Decision::Probando);
+        assert_eq!(actual.punto,Some(r.id));
+        assert!(TerminalPublication::trial_from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).is_err());
+        assert!(TerminalPublication::from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).is_err());
+        assert_eq!(reconcile(&EstadoEsp::Registro(actual),&EstadoJournal::Diario(j)),Recuperacion::Revertir(r.id));
     }
     #[test]
     fn terminal_plan_rejects_misplaced_or_missing_durable_journal() {
