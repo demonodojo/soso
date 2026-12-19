@@ -208,8 +208,11 @@ pub fn _print(args: core::fmt::Arguments) {
     use core::fmt::Write;
     // Candado global: en SMP varios cores pueden intercalar fragmentos de la
     // misma línea antes de que lleguen a logbuf/consola.
-    let _guard = CONSOLE_LOCK.lock();
+    // Disable local interrupts before acquiring the lock and keep them
+    // disabled until the guard is dropped. An IRQ that logs must not
+    // interrupt a core while it already owns this non-reentrant lock.
     without_interrupts(|| {
+        let _guard = CONSOLE_LOCK.lock();
         DualConsole
             .write_fmt(args)
             .expect("fallo escribiendo en consola");
@@ -219,8 +222,9 @@ pub fn _print(args: core::fmt::Arguments) {
 #[doc(hidden)]
 pub fn _kprint(args: core::fmt::Arguments) {
     use core::fmt::Write;
-    let _guard = CONSOLE_LOCK.lock();
+    // Same IRQ-safe lock ordering as _print.
     without_interrupts(|| {
+        let _guard = CONSOLE_LOCK.lock();
         KernelLogOnly
             .write_fmt(args)
             .expect("fallo escribiendo en log del kernel");
