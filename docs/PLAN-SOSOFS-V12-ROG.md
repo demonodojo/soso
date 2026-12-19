@@ -1527,6 +1527,51 @@ escrituras en una imagen desechable y acreditar hardware.
 La escritura OTA continúa deshabilitada incluso en el ensayo.
 No se cambia el formato por defecto.
 
+### Avance #246 — publicación host en la imagen de pruebas
+
+El escenario optativo SOSO_V12_TEST_OTA_TERMINAL=1 contiene
+ahora las dos copias contiguas del diario (Probando y
+Confirmado). Tras los ensayos de rechazo y con QEMU parado,
+reconstruye la pareja válida y ejecuta el mismo contrato
+TerminalPublication/Session sobre un adaptador host de
+fichero regular, exclusivo de la imagen desechable del test.
+No se expone comando para escribir un dispositivo real.
+
+El adaptador certifica GPT, identidad, resize, FAT, historial,
+respaldo EFI y contenido activo. La evidencia del kernel viene
+del ELF de la compilación del fixture, no de una medición
+nueva por el host del código ejecutado en el invitado.
+Sólo autoriza una escritura de 4096 bytes en el índice
+prospectivo, sincroniza el fichero y verifica la imagen de
+decisiones completa. Se hashean todos los bytes del disco
+fuera de esa ranura antes y después; se exige igualdad y
+la misma geometría. La hipótesis de fallo de 4096 bytes
+sólo pertenece al modelo de prueba host.
+
+Se añade un intento repetido de cierre que debe fallar sin
+cambiar un byte, seguido de un arranque QEMU con la decisión
+ya terminal, historial y respaldo certificados. El arnés
+exige shell y que la ESP permanezca idéntica. Una prueba
+unitaria adicional del adaptador comprueba el rechazo de
+índices ajenos y escrituras repetidas.
+
+La lectura de release de admisión nativa y offline usa
+ahora la ruta literal acotada a 4096 bytes, sin seguir
+enlaces. La verificación de puntos retenidos rechaza
+respaldos imprescindibles ausentes incluso en el camino
+legacy; el cálculo de reserva satura en vez de desbordarse.
+
+No se ha compilado ni ejecutado el fixture. Aún no se
+conecta Session al escritor NVMe del invitado: la prueba
+host no acredita atomicidad, FUA o cortes físicos. El
+fixture sigue siendo una operación sintética de la misma
+release, no una actualización real entre dos versiones.
+Pendiente ejecutar los escenarios y revisar las interfaces
+acumuladas, incorporar casos de reversión y cortes, y
+acreditar una activación experimental en el invitado.
+Sin cambios al formato predeterminado ni a la política de
+escritura OTA nativa en instalaciones reales.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
