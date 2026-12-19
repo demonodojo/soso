@@ -145,6 +145,13 @@ fn recuperar_v12_readonly() -> bool {
                 Ok(bytes) => {
                     crate::println!("V12_OTA_ESP_CERTIFIED");
                     if let Err(e) = slot.verify_native_pair(&bytes) {
+                        #[cfg(feature = "v12-native-ota-writer-dev")]
+                        if e == "decision or release floor" {
+                            match crate::drivers::live_disk::rehearse_native_terminal(&slot, &bytes) {
+                                Ok(()) => crate::println!("V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                                Err(reason) => crate::println!("V12_OTA_TERMINAL_REHEARSAL_REJECTED: {reason}"),
+                            }
+                        }
                         crate::println!("V12_OTA_BOOT_REJECTED: {e}");
                         return false;
                     }
