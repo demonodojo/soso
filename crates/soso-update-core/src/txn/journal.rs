@@ -252,8 +252,22 @@ impl Journal {
             }
             let candidate = Self::from_framed(&frame)?;
             candidate.validate_native()?;
-            if selected.as_ref().is_some_and(|old| old.id != candidate.id) {
-                return Err(RecordError::CampoInvalido("id copias diario").into());
+            if let Some(other) = &selected {
+                let (old,new) = if other.seq < candidate.seq { (other,&candidate) } else { (&candidate,other) };
+                if old.id != new.id || old.version_nueva != new.version_nueva
+                    || old.version_anterior != new.version_anterior
+                    || old.seq.checked_add(1) != Some(new.seq) {
+                    return Err(RecordError::CampoInvalido("identidad/secuencia copias diario").into());
+                }
+                // During preparation the legacy client may still establish
+                // the inventory. Once armed, no two valid adjacent copies
+                // may contradict the native single-step contract.
+                if !matches!(old.estado, TxnState::Descargando | TxnState::Preparado)
+                    || new.estado == TxnState::Armado {
+                    new.validate_native_step(old)?;
+                } else if !matches!(new.estado, TxnState::Descargando | TxnState::Preparado | TxnState::Descartado) {
+                    return Err(RecordError::CampoInvalido("transicion copias diario").into());
+                }
             }
             if candidate.seq % 2 != index as u64 {
                 return Err(RecordError::CampoInvalido("ranura diario").into());
@@ -273,6 +287,15 @@ impl Journal {
     {
         let old = Self::pick_native(copies)?;
         self.validate_native()?;
+        self.validate_native_step(&old)?;
+        let bytes = self.format();
+        if Self::parse(&bytes)? != *self {
+            return Err(RecordError::CampoInvalido("serializacion diario").into());
+        }
+        Ok(bytes)
+    }
+
+    fn validate_native_step(&self, old: &Self) -> Result<(), JournalError> {
         if old.seq.checked_add(1) != Some(self.seq)
             || old.id != self.id
             || old.version_nueva != self.version_nueva
@@ -321,11 +344,7 @@ impl Journal {
                 }
         };
         if !valid { return Err(RecordError::CampoInvalido("transicion diario").into()); }
-        let bytes = self.format();
-        if Self::parse(&bytes)? != *self {
-            return Err(RecordError::CampoInvalido("serializacion diario").into());
-        }
-        Ok(bytes)
+        Ok(())
     }
 
     fn from_framed(f: &Framed) -> Result<Self, JournalError> {
@@ -528,6 +547,25 @@ mod native_publication_tests {
         assert!(j.validate_native().is_ok());
         j.entradas[0].path = "var/lib/soso-update/abc".into();
         assert!(j.validate_native().is_err());
+    }
+
+    #[test]
+    fn native_pair_rejects_individually_valid_but_contradictory_history() {
+        let mut old=fixture();
+        old.avanzar(TxnEvent::RegistroArranquePublicado).unwrap();
+        let a=old.format();
+        let mut next=old.clone();
+        next.avanzar(TxnEvent::AplicacionIniciada).unwrap();
+        assert_eq!(Journal::pick_native([Some(&a),Some(&next.format())]).unwrap(),next);
+        next.kernel_nuevo.as_mut().unwrap().hash="c".repeat(64);
+        assert!(Journal::pick_native([Some(&a),Some(&next.format())]).is_err());
+        next=old.clone();
+        next.seq+=3;
+        assert!(Journal::pick_native([Some(&a),Some(&next.format())]).is_err());
+        next=old.clone();
+        next.seq+=1;
+        next.estado=TxnState::Confirmado;
+        assert!(Journal::pick_native([Some(&a),Some(&next.format())]).is_err());
     }
 
     #[test]
