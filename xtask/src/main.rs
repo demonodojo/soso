@@ -178,6 +178,12 @@ fn main() {
         "test-install-v12" => {
             test_install::run(true);
         }
+        "test-install-v12-a1" => {
+            // Explicit acceptance mode: ordinary installed-root build,
+            // direct UEFI boot and disabled OTA.
+            unsafe { std::env::set_var("SOSO_V12_TEST_A1","1"); }
+            test_install::run(true);
+        }
         "ota-check-boot-pins" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [image, release, shim, loader, kernel] = args.as_slice() else {
@@ -295,7 +301,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-install-v12 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }
