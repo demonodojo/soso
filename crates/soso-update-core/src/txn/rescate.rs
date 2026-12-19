@@ -29,6 +29,7 @@ pub enum Sin {
     /// consta», no «no hay».
     FormatoAntiguo,
     BajoSuelo,
+    SecuenciaAgotada,
     /// El registro sabe de puntos y no trae ninguno.
     SinPunto,
     /// Esa vuelta atrás ya se hizo; el punto no lleva a ningún otro sitio.
@@ -72,6 +73,10 @@ pub fn planear(rec: &BootRecord) -> Plan {
         return Plan::No(Sin::YaRestaurado {
             version: rec.version_efectiva().to_string(),
         });
+    }
+    // Request, restored-at-trial and final decision must all fit.
+    if rec.seq.checked_add(3).is_none_or(|last| last == u64::MAX) {
+        return Plan::No(Sin::SecuenciaAgotada);
     }
     let desde = rec.version_efectiva().to_string();
     let mut registro = BootRecord::nuevo(
@@ -201,5 +206,18 @@ mod durable_closure_tests {
             Ok(())
         }).unwrap();
         assert_eq!(persisted.estado, TxnState::Revertido);
+    }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+    #[test]
+    fn rescue_request_reserves_all_future_decisions() {
+        let id=crate::txn::TxnId::from_manifest(b"rescue sequence");
+        let mut r=BootRecord::nuevo(Decision::Confirmado,id,"1.1.0","1.0.0",u64::MAX-3).con_punto(id);
+        assert_eq!(planear(&r),Plan::No(Sin::SecuenciaAgotada));
+        r.seq-=1;
+        assert!(matches!(planear(&r),Plan::Pedir{..}));
     }
 }
