@@ -81,7 +81,7 @@ impl BlockDevice for Root<'_> {
 }
 
 fn root_release(file: &mut File, part: Part) -> Result<String, String> {
-    use sosofs::permissions::{AuthorizationError, Identity};
+    use sosofs::permissions::Identity;
     if part.first % 8 != 0 || part.sectors % 8 != 0 || BLOCK_SIZE != 4096 {
         return Err("root is not 4 KiB aligned".into());
     }
@@ -91,13 +91,6 @@ fn root_release(file: &mut File, part: Part) -> Result<String, String> {
         .map_err(|e| format!("v12 integrity: {e:?}"))?;
     if report.unreferenced_blocks != 0 { return Err("root has unreferenced blocks".into()); }
     let mut view = fs.authorized(Identity { uid: 0, gid: 0, groups: &[] }, 0o077);
-    // Initial migration scope: no retained/pending operation directories.
-    // Do not infer quiescence from a closed EFI record alone.
-    match view.list("/var/lib/soso-update") {
-        Ok(entries) if entries.is_empty() => {},
-        Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound)) => {},
-        _ => return Err("OTA journal or retained point present; migration not supported".into()),
-    }
     let bytes = view.read("/etc/soso-release").map_err(|e| format!("release: {e:?}"))?;
     soso_update_core::boot_guard::native_root_release(None, &bytes)
         .map_err(|e| format!("native release admission: {e:?}"))?;
@@ -106,6 +99,27 @@ fn root_release(file: &mut File, part: Part) -> Result<String, String> {
     let version = versions.next().filter(|s| !s.is_empty()).ok_or("missing release")?;
     if versions.next().is_some() { return Err("ambiguous release".into()); }
     Ok(version.to_owned())
+}
+
+fn root_history(file: &mut File, part: Part, record: Option<&BootRecord>, guid: &str)
+    -> Result<(), String>
+{
+    use soso_update_core::txn::history::{self, HistoryError};
+    struct Reader<'a, 'id, D: BlockDevice>(sosofs::permissions::AuthorizedV12<'a, 'id, D>);
+    impl<D: BlockDevice> history::Reader for Reader<'_, '_, D> {
+        fn directories(&mut self) -> Result<Vec<String>, HistoryError> {
+            self.0.ota_history_list().map_err(|_| HistoryError::Io)
+        }
+        fn read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, HistoryError> {
+            self.0.ota_history_read(path, max).map_err(|_| HistoryError::Io)
+        }
+    }
+    let mut fs = sosofs::migration::OfflineV12::open(Root { file, part },
+        sosofs::migration::OFFLINE_LIMIT).map_err(|e| format!("v12 history root: {e:?}"))?;
+    let mut reader = Reader(fs.authorized(sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] }, 0o077));
+    history::inspect(&mut reader, record, guid)
+        .map_err(|e| format!("native history: {e:?}"))?;
+    Ok(())
 }
 
 fn read_slot(vol: &mut Volumen<Esp<'_>>, part: Part, name: &[u8;8], ext: &[u8;3],
@@ -144,6 +158,13 @@ fn prepare(file: &mut File) -> Result<Part, String> {
     let expanded = expand_legacy_offline(&before, &release).map_err(|e| format!("record expansion: {e:?}"))?;
     soso_update_core::boot_guard::native_readonly(&expanded, &mailbox, &meta)
         .map_err(|e| format!("native shim admission: {e:?}"))?;
+    let record = BootRecord::pick_layout(BootLayout::Native, &expanded).ok();
+    drop(vol);
+    root_history(file, root, record.as_ref(), &esp.guid.to_string())?;
+    let mut vol = Volumen::abrir(Esp { file, part: esp }).map_err(|e| format!("{e:?}"))?;
+    if read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Legacy.size())? != before {
+        return Err("decision changed during history inspection".into());
+    }
     vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", before.len(), &expanded,
         esp.first, esp.sectors, 8).map_err(|e| format!("aligned replacement: {e:?}"))?;
     drop(vol);
@@ -291,6 +312,8 @@ pub(crate) fn check_boot_pins(image: &Path, release: &str, pins: [&str;3]) -> Re
         if rec.version_efectiva() != release { return Err("decision release differs from trusted release".into()); }
     }
     drop(vol);
+    let record = BootRecord::pick_layout(BootLayout::Native, &raw).ok();
+    root_history(&mut file, root, record.as_ref(), &esp.guid.to_string())?;
     let len = esp.sectors.checked_mul(512).ok_or("ESP length overflow")?;
     if len == 0 || len > 1024*1024*1024 { return Err("ESP exceeds diagnostic limit".into()); }
     let scratch = Scratch::new()?;
