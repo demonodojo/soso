@@ -71,32 +71,22 @@ pub fn list(out: &mut [DiskInfo]) -> usize {
 }
 
 fn boot_source() -> Option<RawId> {
+    // Use the backend actually selected by live_disk, not another probe
+    // with a different enumeration order. A separate boot/fixture disk
+    // must not hide the mounted NVMe root from the raw write fence.
     #[cfg(feature = "drv-live-disk")]
-    if !crate::drivers::live_disk::active() {
-        return None;
-    }
-    #[cfg(not(feature = "drv-live-disk"))]
-    return None;
-
-    #[cfg(all(feature = "drv-live-disk", feature = "drv-usb"))]
-    if crate::drivers::usb_storage::active() && probe_gpt_usb() {
-        return Some(RawId::Usb);
-    }
-    #[cfg(all(feature = "drv-live-disk", feature = "drv-virtio-blk"))]
-    if crate::drivers::virtio_blk::BLK0.get().is_some() && probe_gpt_virtio() {
-        return Some(RawId::Virtio0);
-    }
-    // Instalación dual-boot: el rootfs live vive en un NVMe dedicado, no en USB
-    // ni virtio (`live_disk::init()` prueba NVMe como tercer backend). Sin esto,
-    // `is_boot()`/`writable()` nunca reconocían el NVMe de arranque como tal, y
-    // `sys_disk_write` dejaba escribir sectores crudos del propio disco en marcha.
-    #[cfg(all(feature = "drv-live-disk", feature = "drv-nvme"))]
-    for slot in 0..NVME_SLOTS {
-        if crate::drivers::nvme::present_slot(slot) && probe_gpt_nvme(slot) {
-            return Some(if slot == 0 { RawId::Nvme0 } else { RawId::Nvme1 });
+    {
+        use crate::drivers::live_disk::{self,LiveBackend};
+        match live_disk::backend()? {
+            LiveBackend::Usb=>Some(RawId::Usb),
+            LiveBackend::Virtio0=>Some(RawId::Virtio0),
+            LiveBackend::Nvme(0)=>Some(RawId::Nvme0),
+            LiveBackend::Nvme(1)=>Some(RawId::Nvme1),
+            _=>None,
         }
     }
-    None
+    #[cfg(not(feature = "drv-live-disk"))]
+    { None }
 }
 
 #[cfg(all(feature = "drv-live-disk", feature = "drv-usb"))]
