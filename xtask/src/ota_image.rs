@@ -506,6 +506,30 @@ mod tests {
     }
 
     #[test]
+    fn fixture_backend_writes_only_the_authorized_page_once() {
+        use soso_update_core::txn::native_publish::DecisionIo;
+        let (src, _) = temp_paths();
+        let data=vec![0x42;6*4096];
+        std::fs::write(&src,&data).unwrap();
+        let mut file=OpenOptions::new().read(true).write(true).open(&src).unwrap();
+        let outside=hash_outside_slot(&mut file,3*4096).unwrap();
+        let mut io=FixtureDecisionIo{file:&mut file,start:4096,allowed_index:2,writes:0,fenced:false};
+        assert_eq!(io.read_image().unwrap(),vec![0x42;4*4096]);
+        assert!(io.write_slot(0,&[0x11;4096]).is_err());
+        assert_eq!(io.writes,0);
+        io.write_slot(2,&[0x11;4096]).unwrap();
+        io.flush().unwrap();
+        assert!(io.write_slot(2,&[0x22;4096]).is_err());
+        assert_eq!(io.writes,1);
+        let after=io.read_image().unwrap();
+        assert_eq!(&after[8192..12288],&[0x11;4096]);
+        drop(io);
+        assert_eq!(hash_outside_slot(&mut file,3*4096).unwrap(),outside);
+        drop(file);
+        std::fs::remove_file(src).unwrap();
+    }
+
+    #[test]
     fn boot_pin_requires_exact_external_digest() {
         assert!(trusted_pin(&"a".repeat(64)).is_ok());
         assert!(trusted_pin(&"A".repeat(64)).is_err());
