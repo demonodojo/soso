@@ -463,9 +463,10 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
 /// launch, journal advance or confirmation is permitted by this result.
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn boot_observe_trial(record:&soso_update_core::BootRecord,guid:&str)
-    ->Result<Option<soso_update_core::txn::history::Report>,soso_update_core::txn::native_publish::PublishError>
+    ->Result<Option<(soso_update_core::txn::history::Report,soso_update_core::txn::native_trial::Binding)>,
+        soso_update_core::txn::native_publish::PublishError>
 {
-    use soso_update_core::txn::{bootrec::Decision,TxnState,journal::Journal,history,
+    use soso_update_core::txn::{bootrec::Decision,TxnState,journal::Journal,history,native_trial,
         native_publish::{observe_trial,PublishError}};
     if record.decision!=Decision::Probando {return Ok(None);}
     if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
@@ -493,7 +494,63 @@ pub(crate) fn boot_observe_trial(record:&soso_update_core::BootRecord,guid:&str)
         .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
     observe_trial(record,&j,&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
     let report=history::inspect_trial(&mut reader,record,guid).map_err(|_|PublishError::Journal)?;
-    Ok(Some(report))
+    let binding=native_trial::Binding::new(record,&j,guid).map_err(|_|PublishError::Journal)?;
+    Ok(Some((report,binding)))
+}
+
+/// Explicit request for exercising receipt consumption without launching
+/// userspace. A pre-existing receipt always blocks a second consumption.
+/// The request is part of the disposable fixture, not a production permit.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_trial_receipt_requested(binding:&soso_update_core::txn::native_trial::Binding)
+    ->Result<bool,soso_update_core::txn::native_trial::Error>
+{
+    use soso_update_core::txn::native_trial::{Error,Status,MAX_RECEIPT};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return Err(Error::Read);
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Read)?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let existing=view.ota_history_read(&binding.path(),MAX_RECEIPT).map_err(|_|Error::Read)?;
+    if binding.inspect(existing.as_deref())?==Status::Consumed {
+        crate::println!("V12_OTA_TEST_TRIAL_ALREADY_CONSUMED");
+        return Ok(false);
+    }
+    let request=view.ota_history_read(&binding.test_request_path(),MAX_RECEIPT).map_err(|_|Error::Read)?;
+    match request {
+        None=>Ok(false),
+        Some(bytes) if bytes==binding.receipt()=>Ok(true),
+        Some(_)=>Err(Error::Foreign),
+    }
+}
+
+/// Caller holds the certified exclusive root window. No userspace is
+/// started in this test: deliberately drop the volatile launch permit.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_consume_trial_receipt(binding:soso_update_core::txn::native_trial::Binding)
+    ->Result<(),soso_update_core::txn::native_trial::Error>
+{
+    use soso_update_core::txn::native_trial::{self,Error,MAX_RECEIPT};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return Err(Error::Read);
+    }
+    struct ReceiptStore<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> native_trial::Store for ReceiptStore<'_,'_,D> {
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.0.ota_history_read(path,max).map_err(|_|())
+        }
+        fn create_once(&mut self,path:&str,bytes:&[u8])->Result<(),()> {
+            self.0.ota_create_trial_attempt(path,bytes,0).map_err(|_|())
+        }
+        fn fence_uncertain(&mut self) {quarantine_ota_root();}
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Read)?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let request=view.ota_history_read(&binding.test_request_path(),MAX_RECEIPT).map_err(|_|Error::Read)?;
+    if request.as_deref()!=Some(binding.receipt()) {return Err(Error::Foreign);}
+    let permit=native_trial::consume(&mut ReceiptStore(view),binding)?;
+    drop(permit);
+    Ok(())
 }
 
 /// Prepare the prospective terminal decision under one filesystem lock.
