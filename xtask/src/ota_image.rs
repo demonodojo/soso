@@ -210,15 +210,27 @@ fn prepare(file: &mut File) -> Result<Part, String> {
 /// Host-only implementation used by the disposable QEMU fixture. It
 /// exercises the same publication contract on a regular file, not NVMe.
 /// No command-line entry point or device backend is exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FixtureFault {
+    None,
+    /// Explicitly persist a prefix, then return an uncertain write error.
+    Prefix(usize),
+    /// Persist the complete page but lose the flush acknowledgement.
+    FlushAck,
+    /// Persist the complete page but fail the post-write readback.
+    Readback,
+}
 struct FixtureDecisionIo<'a> {
     file: &'a mut File,
     start: u64,
     allowed_index: usize,
     writes: usize,
     fenced: bool,
+    fault: FixtureFault,
 }
 impl soso_update_core::txn::native_publish::DecisionIo for FixtureDecisionIo<'_> {
     fn read_image(&mut self) -> Result<Vec<u8>, ()> {
+        if self.fault==FixtureFault::Readback && self.writes!=0 { return Err(()); }
         let mut bytes=vec![0;BootLayout::Native.size()];
         at(self.file,self.start,&mut bytes).map_err(|_|())?;
         Ok(bytes)
@@ -228,10 +240,24 @@ impl soso_update_core::txn::native_publish::DecisionIo for FixtureDecisionIo<'_>
             return Err(());
         }
         let off=self.start.checked_add(index as u64*4096).ok_or(())?;
+        let prefix=match self.fault {
+            FixtureFault::Prefix(n) if n<=bytes.len()=>n,
+            FixtureFault::Prefix(_)=>return Err(()),
+            _=>bytes.len(),
+        };
         self.writes+=1;
-        self.file.seek(SeekFrom::Start(off)).and_then(|_|self.file.write_all(bytes)).map_err(|_|())
+        self.file.seek(SeekFrom::Start(off)).and_then(|_|self.file.write_all(&bytes[..prefix])).map_err(|_|())?;
+        if matches!(self.fault,FixtureFault::Prefix(_)) {
+            self.file.sync_all().map_err(|_|())?;
+            return Err(());
+        }
+        Ok(())
     }
-    fn flush(&mut self)->Result<(),()> { self.file.sync_all().map_err(|_|()) }
+    fn flush(&mut self)->Result<(),()> {
+        self.file.sync_all().map_err(|_|())?;
+        if self.fault==FixtureFault::FlushAck {return Err(());}
+        Ok(())
+    }
     fn fence_uncertain(&mut self) { self.fenced=true; }
 }
 
@@ -258,8 +284,21 @@ fn hash_outside_slot(file:&mut File, start:u64)->Result<soso_update_core::Hash25
 /// slot must remain unchanged. The 4 KiB failure unit is a fixture
 /// assumption; success does not accredit NVMe or real power-loss behavior.
 pub(crate) fn publish_terminal_fixture(image:&Path, active_elf:&[u8])->Result<BootRecord,String> {
+    run_terminal_fixture(image,active_elf,FixtureFault::None)
+}
+
+/// Persist a specifically injected incomplete/uncertain publication.
+/// Returns the record selected by a fresh read of the durable file.
+pub(crate) fn interrupt_terminal_fixture(image:&Path,active_elf:&[u8],fault:FixtureFault)
+    ->Result<BootRecord,String>
+{
+    if fault==FixtureFault::None {return Err("fault injection required".into());}
+    run_terminal_fixture(image,active_elf,fault)
+}
+
+fn run_terminal_fixture(image:&Path, active_elf:&[u8],fault:FixtureFault)->Result<BootRecord,String> {
     use std::os::unix::fs::MetadataExt;
-    use soso_update_core::txn::{native_publish::{TerminalPublication,Session,DecisionIo},journal::Contenido,history};
+    use soso_update_core::txn::{native_publish::{TerminalPublication,Session},journal::Contenido,history};
     if image.file_name().and_then(|s|s.to_str())!=Some("nvme-v12-ota-native-layout.img")
         || !std::fs::symlink_metadata(image).map_err(|e|e.to_string())?.file_type().is_file() {
         return Err("not a disposable terminal fixture".into());
@@ -317,17 +356,39 @@ pub(crate) fn publish_terminal_fixture(image:&Path, active_elf:&[u8])->Result<Bo
     drop(vol);
     let offset=start.checked_add(next.ranura() as u64*4096).ok_or("slot offset")?;
     let neighbors=hash_outside_slot(&mut file,offset)?;
-    let mut io=FixtureDecisionIo{file:&mut file,start,allowed_index:next.ranura(),writes:0,fenced:false};
-    Session::default().publish(&plan,&mut io).map_err(|e|format!("fixture publish: {e:?}"))?;
-    if io.writes!=1 || BootRecord::pick_layout(BootLayout::Native,&io.read_image().map_err(|_|"readback")?)
-        .map_err(|e|format!("{e:?}"))?!=next {
-        return Err("unexpected fixture publication".into());
+    let mut io=FixtureDecisionIo{file:&mut file,start,allowed_index:next.ranura(),writes:0,fenced:false,fault};
+    let mut session=Session::default();
+    let result=session.publish(&plan,&mut io);
+    use soso_update_core::txn::native_publish::PublishError;
+    match fault {
+        FixtureFault::None=>result.map_err(|e|format!("fixture publish: {e:?}"))?,
+        _=>{
+            let expected=match fault {
+                FixtureFault::Prefix(_)=>PublishError::Write,
+                FixtureFault::FlushAck=>PublishError::Flush,
+                FixtureFault::Readback=>PublishError::Read,
+                FixtureFault::None=>unreachable!(),
+            };
+            if result!=Err(expected) || !session.uncertain() || !io.fenced
+                || session.publish(&plan,&mut io)!=Err(PublishError::Uncertain) {
+                return Err("fixture did not fence the injected failure".into());
+            }
+        }
     }
+    if io.writes!=1 {return Err("unexpected fixture write count".into());}
     drop(io);
+    // New read after dropping all session state. No synthetic error
+    // remains installed in the backend; observe only persisted bytes.
+    let mut durable=vec![0;BootLayout::Native.size()];
+    at(&mut file,start,&mut durable)?;
+    let selected=BootRecord::pick_layout(BootLayout::Native,&durable).map_err(|e|format!("{e:?}"))?;
+    if (fault==FixtureFault::None && selected!=next) || (selected!=current && selected!=next) {
+        return Err("unexpected durable fixture decision".into());
+    }
     if hash_outside_slot(&mut file,offset)?!=neighbors || geometry(&mut file)?!=(esp,root) {
         return Err("fixture publication changed bytes outside its slot".into());
     }
-    Ok(next)
+    Ok(selected)
 }
 
 /// Stream a sparse clone into an exclusively created regular file and
@@ -513,7 +574,7 @@ mod tests {
         std::fs::write(&src,&data).unwrap();
         let mut file=OpenOptions::new().read(true).write(true).open(&src).unwrap();
         let outside=hash_outside_slot(&mut file,3*4096).unwrap();
-        let mut io=FixtureDecisionIo{file:&mut file,start:4096,allowed_index:2,writes:0,fenced:false};
+        let mut io=FixtureDecisionIo{file:&mut file,start:4096,allowed_index:2,writes:0,fenced:false,fault:FixtureFault::None};
         assert_eq!(io.read_image().unwrap(),vec![0x42;4*4096]);
         assert!(io.write_slot(0,&[0x11;4096]).is_err());
         assert_eq!(io.writes,0);
