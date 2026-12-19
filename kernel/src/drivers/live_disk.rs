@@ -744,12 +744,13 @@ pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
 #[cfg(feature = "v12-native-ota-writer-dev")]
 fn native_recovery_open() -> bool { NATIVE_RECOVERY_PHASE.load(Ordering::Acquire) == 1 }
 
-/// Read-only rehearsal of a terminal publication. The 4 KiB failure unit
-/// supplied to the planner is a hypothetical test assumption, NOT evidence
-/// from the device. Discard the plan without constructing a writer.
+/// Rehearse terminal publication under the namespace lease. Only the
+/// separate disposable-guest test feature may construct the writer, and
+/// only for a matching tagged emulated device and transaction marker.
+/// Return true if a test publication occurred; still require a reboot.
 #[cfg(feature = "v12-native-ota-writer-dev")]
 pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
-    -> Result<(), &'static str>
+    -> Result<bool, &'static str>
 {
     use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
     if !native_recovery_open() || slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
@@ -757,7 +758,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     }
     // Exercise the same namespace-wide fence needed for real publication.
     // Acquiring the lease does not submit a write or flush.
-    let _lease = crate::drivers::nvme::acquire_ota_namespace()?;
+    let lease = crate::drivers::nvme::acquire_ota_namespace()?;
     let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
         .and_then(|n| n.checked_mul(512)).ok_or("rehearsal offset overflow")?;
     // A read-only rehearsal can validate the remaining evidence even on
@@ -769,7 +770,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     let (mailbox, meta) = slot.read_native_pair()?;
     boot_guard::idle_kernel_pair(&mailbox, &meta).map_err(|_| "kernel pair not idle")?;
     let guid = alloc::string::ToString::to_string(&slot.part.guid);
-    let (_plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid)
+    let (plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid)
         .map_err(|e| {
             crate::println!("V12_OTA_TERMINAL_PLAN_REJECTED: {e:?}");
             "terminal evidence rejected"
@@ -783,13 +784,32 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
         || fresh.read_native_pair()? != (mailbox, meta) {
         return Err("ESP changed during rehearsal");
     }
-    // The prospective plan is intentionally dropped. This is diagnostic
-    // only: no Session::publish, no normal boot from a pending record.
-    Ok(())
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if crate::drivers::nvme::is_ota_guest_fixture()
+        && crate::task::v12_io::ota_guest_fixture_matches(&guid, &plan.prospective_record().id)
+    {
+        let mut writer=NativeDecisionWriter {
+            capability:fresh, lease:&lease, certified_failure_unit:4096,
+            allowed_index:plan.slot_index(), wrote:false, fixture:true,
+        };
+        let mut session=soso_update_core::txn::native_publish::Session::default();
+        session.publish(&plan,&mut writer).map_err(|e| {
+            crate::println!("V12_OTA_TEST_PUBLISH_FAILED: {e:?}");
+            "guest test publication failed"
+        })?;
+        crate::println!("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED seq={} slot={}",
+            plan.prospective_record().seq,plan.slot_index());
+        return Ok(true);
+    }
+    // Normal development builds only rehearse. Even a successful test
+    // publication must return to diagnostics until a fresh boot.
+    let _ = (plan,lease);
+    Ok(false)
 }
 
 /// Private development backend. Only the certified decision allocation
-/// may be addressed. No constructor is connected to boot or syscalls.
+/// may be addressed. Only the disposable-QEMU test has a constructor;
+/// there is no production or syscall activation.
 /// A future hardware accreditation must bind the failure-unit evidence
 /// to the actual namespace before permitting construction.
 #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -799,6 +819,10 @@ struct NativeDecisionWriter<'a> {
     lease: &'a crate::drivers::nvme::OtaNamespaceLease,
     // Required even when the device reports logical 4 KiB sectors.
     certified_failure_unit: u64,
+    allowed_index: usize,
+    wrote: bool,
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    fixture: bool,
 }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -820,7 +844,18 @@ impl NativeDecisionWriter<'_> {
         // Check the actual namespace's advertised atomic-write capability
         // in addition to the separately supplied hardware accreditation.
         let evidence = crate::drivers::nvme::ota_atomic_evidence().ok_or(())?;
-        if !evidence.permits_decision_file(start) { return Err(()); }
+        if !evidence.permits_decision_file(start) {
+            // Deterministic emulated I/O test only. Do not equate this
+            // model assumption with actual power-loss atomicity.
+            #[cfg(feature = "v12-test-ota-guest-write")]
+            let test_override = self.fixture && crate::drivers::nvme::is_ota_guest_fixture()
+                && matches!(evidence.lba_bytes,512|4096)
+                && start.checked_add(16384).is_some_and(|end|
+                    end/evidence.lba_bytes <= evidence.namespace_lbas);
+            #[cfg(not(feature = "v12-test-ota-guest-write"))]
+            let test_override = false;
+            if !test_override {return Err(());}
+        }
         // Recheck identity, resize journal, GPT and FAT allocation before
         // every write. Cached LBAs never suffice for granting authority.
         let fresh = NativeOtaDecision::certify().map_err(|_| ())?;
@@ -841,11 +876,14 @@ impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter<
         self.check()?;
         use soso_update_core::txn::bootrec::BootLayout;
         let c = &self.capability;
-        if index >= BootLayout::Native.size()/4096 { return Err(()); }
+        if self.wrote || index!=self.allowed_index || index >= BootLayout::Native.size()/4096 {
+            return Err(());
+        }
         let within = (index as u64).checked_mul(8).ok_or(())?;
         let relative = c.slot.data_lba.checked_add(within).ok_or(())?;
         let absolute = c.part.checked_lba(relative, bytes.len()).map_err(|_| ())?;
         if absolute % 8 != 0 { return Err(()); }
+        self.wrote=true;
         crate::drivers::nvme::write_ota_page_fua(self.lease, absolute/8, bytes).map_err(|_| ())
     }
     fn flush(&mut self) -> Result<(), ()> {
