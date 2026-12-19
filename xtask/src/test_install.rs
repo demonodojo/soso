@@ -1452,7 +1452,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let serial = dir.join(format!("boot-v12-ota-{name}.log"));
             let guest = launch(&serial, &format!("OVMF_VARS-v12-ota-{name}.fd"))?;
             esperar_en_fichero(&serial, &format!("V12_OTA_BOOT_REJECTED: {marker}"), Duration::from_secs(240))?;
-            esperar_en_fichero(&serial, "V12_ROOT_INIT_BLOCKED", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
             drop(guest);
             let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
             if !log.contains("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme")
@@ -1505,7 +1506,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             esperar_en_fichero(&serial, "V12_OTA_ESP_READ_ONLY", Duration::from_secs(240))?;
             esperar_en_fichero(&serial, "V12_OTA_ESP_REJECTED:", Duration::from_secs(240))?;
             esperar_en_fichero(&serial, "V12_OTA_BOOT_REJECTED: unreadable decision", Duration::from_secs(240))?;
-            esperar_en_fichero(&serial, "V12_ROOT_INIT_BLOCKED", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
             drop(guest);
             let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
             let size = crate::fat32_write::find_root_entry(&damaged, first, b"SOSOTXN BIN")?
@@ -1571,6 +1573,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         let serial = dir.join("boot-v12-ota-native-pending.log");
         let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-pending.fd")?;
         esperar_en_fichero(&serial,"V12_OTA_BOOT_REJECTED: decision or release floor",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
         drop(guest);
         if esp_hash()?!=before || leer_en(&expanded,offset,2*BLOCK_SIZE)?!=headers {
@@ -1594,6 +1597,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         let serial = dir.join("boot-v12-ota-native-wrong-release.log");
         let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-wrong-release.fd")?;
         esperar_en_fichero(&serial,"V12_OTA_BOOT_REJECTED: native root release mismatch",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
         esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
         drop(guest);
         if esp_hash()?!=before || leer_en(&expanded,offset,2*BLOCK_SIZE)?!=headers {
@@ -1617,6 +1621,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let serial = dir.join(format!("boot-v12-ota-native-{name}.log"));
             let guest = launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-native-{name}.fd"))?;
             esperar_en_fichero(&serial,&format!("V12_OTA_BOOT_REJECTED: {marker}"),Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
             esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
             drop(guest);
             let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
@@ -1748,6 +1753,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let serial=dir.join(format!("boot-v12-ota-terminal-{name}.log"));
                 let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-terminal-{name}.fd"))?;
                 esperar_en_fichero(&serial,marker,Duration::from_secs(240))?;
+                esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
                 esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
                 drop(guest);
                 let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
@@ -1828,6 +1834,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let serial=dir.join("boot-v12-ota-terminal-reversal-pending.log");
             let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-reversal-pending.fd")?;
             esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
             esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
             drop(guest);
             if disk_hash()?!=before {return Err("reversal rehearsal wrote disk".into());}
