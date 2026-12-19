@@ -571,6 +571,9 @@ pub(crate) fn install_a1_fixture_boot(image:&Path,boot:&Path,release:&str)->Resu
         return Err("short A1 ESP copy".into());
     }
     drop(copy);
+    // Raw legacy FAT writers do not maintain the advisory FSInfo cache.
+    // Recount it on the private ESP copy before mtools allocates clusters.
+    crate::fat32_write::refresh_offline_fsinfo(&fat)?;
     let source=File::open(boot).map_err(|e|e.to_string())?;
     let (src_first,src_last)=crate::package_live::partition_range(boot,1).ok_or("missing fresh UEFI ESP")?;
     let src_offset=src_first.checked_mul(512).ok_or("source ESP offset")?;
@@ -591,6 +594,9 @@ pub(crate) fn install_a1_fixture_boot(image:&Path,boot:&Path,release:&str)->Resu
             .arg(&local).arg(name).status().map_err(|e|format!("A1 mcopy install {name} into {}: {e}",fat.display()))?;
         if !replace.success() {return Err(format!("cannot install A1 boot artifact: {name}"));}
     }
+    // Refresh both FSInfo copies from the actual allocation table. Keep
+    // fsck read-only and strict: no directory/chain repairs are permitted.
+    crate::fat32_write::refresh_offline_fsinfo(&fat)?;
     let check=std::process::Command::new("fsck.fat").arg("-n").arg(&fat).output().map_err(|e|format!("A1 fsck.fat {}: {e}",fat.display()))?;
     if !check.status.success() {return Err(format!("A1 prepared ESP failed read-only FAT check: {} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr)));}
     let mut copy=File::open(&fat).map_err(|e|e.to_string())?;
