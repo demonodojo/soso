@@ -380,6 +380,85 @@ pub(crate) fn ota_guest_fixture_matches(guid: &str, id: &soso_update_core::txn::
         Ok(Some(bytes)) if bytes==expected.as_bytes())
 }
 
+/// Select only root work for an explicit pending decision. A terminal
+/// journal falls through to the separate EFI publication coordinator.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_root_work(record:&soso_update_core::BootRecord)
+    ->Result<Option<(soso_update_core::txn::native_apply::Direction,
+                      soso_update_core::txn::journal::Contenido)>,()>
+{
+    use soso_update_core::txn::{bootrec::Decision, journal::Journal,
+        native_apply::Direction, history, reconcile::{reconcile,EstadoEsp,EstadoJournal,Recuperacion},TxnState};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+        return Err(());
+    }
+    if !matches!(record.decision,Decision::Armado|Decision::Revertir) {return Ok(None);}
+    if record.dir!=record.id.dir() {return Err(());}
+    let mut fs=VOLUME.get().ok_or(())?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let base=alloc::format!("{}/{}",history::BASE,record.dir);
+    let a=view.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
+    let b=view.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    let j=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|())?;
+    if j.id!=record.id || j.version_nueva!=record.version_nueva || j.version_anterior!=record.version_anterior {
+        return Err(());
+    }
+    let direction=match (record.decision,reconcile(&EstadoEsp::Registro(record.clone()),&EstadoJournal::Diario(j.clone()))) {
+        (Decision::Armado,Recuperacion::Aplicar(_))=>Direction::Apply,
+        (Decision::Revertir,Recuperacion::Revertir(_)) if j.estado!=TxnState::Armado=>Direction::Revert,
+        _=>return Ok(None),
+    };
+    Ok(Some((direction,j.kernel_anterior.ok_or(())?)))
+}
+
+/// The caller owns the exclusive NVMe root window and has certified the
+/// actual EFI backup. Hold the filesystem lock across all CoW operations
+/// and rechecks. Never publish an EFI decision or admit init here.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
+    retained:&soso_update_core::txn::journal::Contenido,
+    direction:soso_update_core::txn::native_apply::Direction)
+    ->Result<soso_update_core::txn::journal::Journal,soso_update_core::txn::native_apply::Error>
+{
+    use soso_update_core::txn::{history,native_apply::{self,Error}};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || !ota_guest_fixture_matches(guid,&record.id) {return Err(Error::Io);}
+    let measured=crate::ota_boot_identity::measured().ok_or(Error::Kernel)?;
+    struct RootStore<'a,'id,D:BlockDevice> {
+        view:sosofs::permissions::AuthorizedV12<'a,'id,D>,
+        fenced:bool,
+    }
+    impl<D:BlockDevice> history::Reader for RootStore<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.view.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
+        fn active(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.view.ota_active_read(path,max).map_err(|_|())
+        }
+        fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.view.ota_replace_existing(path,data,0).map_err(|_|())
+        }
+        fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.view.ota_save_journal_copy(path,data,0).map_err(|_|())
+        }
+        fn fence_uncertain(&mut self) {
+            self.fenced=true;
+            quarantine_ota_root();
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Io)?.lock();
+    let view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let mut store=RootStore{view,fenced:false};
+    native_apply::run(&mut store,record,guid,&measured,retained,direction)
+}
+
 /// Prepare the prospective terminal decision under one filesystem lock.
 /// Only called by a future exclusive early-recovery coordinator that has
 /// independently accredited the ESP failure unit. This performs no writes.
