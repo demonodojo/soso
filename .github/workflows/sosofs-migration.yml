@@ -18,6 +18,8 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/fat32_write.rs'
+      - 'xtask/src/ota_image.rs'
       - 'xtask/src/test.rs'
       - 'kernel/src/task/credentials.rs'
       - 'kernel/src/task/mod.rs'
@@ -43,6 +45,8 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/fat32_write.rs'
+      - 'xtask/src/ota_image.rs'
       - 'xtask/src/test_resize.rs'
       - 'scripts/sosofs-hardware-validation.py'
       - 'scripts/test-sosofs-hardware-validation.py'
@@ -103,6 +107,8 @@ jobs:
           sudo apt-get install -y clang zstd binutils mtools dosfstools
           command -v mcopy
           command -v fsck.fat
+          command -v mkfs.vfat
+          cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
       - name: Installation, resize and v12 regression
