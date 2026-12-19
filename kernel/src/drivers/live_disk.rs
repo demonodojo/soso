@@ -661,9 +661,16 @@ impl NativeOtaDecision {
     /// shim. Do not rely on cached legacy updslot handles.
     pub(crate) fn verify_native_pair(&self, decision: &[u8]) -> Result<(), &'static str> {
         use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
-        if self.layout != BootLayout::Native { return Ok(()); }
         let (raw_mailbox, raw_meta) = self.read_native_pair()?;
-        match boot_guard::native_readonly(decision, &raw_mailbox, &raw_meta) {
+        // A transitional installed v12 disk may still have the legacy
+        // physical decision layout. Even there the kernel mailbox must
+        // be idle; legacy decision/release reconciliation follows below.
+        let guard=if self.layout==BootLayout::Native {
+            boot_guard::native_readonly(decision,&raw_mailbox,&raw_meta)
+        } else {
+            boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
+        };
+        match guard {
             Ok(()) => Ok(()),
             Err(boot_guard::GuardError::Pending | boot_guard::GuardError::Floor) =>
                 Err("decision or release floor"),
@@ -674,9 +681,8 @@ impl NativeOtaDecision {
     }
 
     fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
-        use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
-        if self.layout != BootLayout::Native
-            || !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+        use soso_update_core::boot_guard;
+        if !crate::task::v12_io::installed_root() || crate::task::current_pid() != 0
             || current_part(GPT_ESP) != Some(self.part)
         { return Err("native ESP context changed"); }
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
