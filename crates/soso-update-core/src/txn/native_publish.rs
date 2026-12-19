@@ -233,6 +233,43 @@ mod tests {
         Session::default().publish(&plan,&mut disk).unwrap();
         assert_eq!(BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap().decision,Decision::Revertido);
     }
+    /// Persist only a prefix of the attempted new slot. Simulate restart
+    /// with all volatile state lost, including the writer session.
+    #[test]
+    fn restart_after_each_sector_cut_reconciles_old_or_complete_terminal_record() {
+        let (disk,j)=fixture();
+        let original=disk.image;
+        let raw=j.format();
+        let previous=BootRecord::pick_layout(BootLayout::Native,&original).unwrap();
+        let prepared=TerminalPublication::from_durable_copies(&original,[None,Some(&raw)],4096,4096).unwrap();
+        let next=prepared.prospective_record().clone();
+        let offset=prepared.publication.offset();
+        let page=prepared.publication.slot().to_vec();
+        for sectors in 0..=8 {
+            let mut persistent=original.clone();
+            let prefix=sectors*512;
+            persistent[offset..offset+prefix].copy_from_slice(&page[..prefix]);
+            // The previous physical slot and other neighbors are untouched.
+            assert_eq!(&persistent[..offset],&original[..offset]);
+            assert_eq!(&persistent[offset+NATIVE_SLOT_SIZE..],&original[offset+NATIVE_SLOT_SIZE..]);
+            let selected=BootRecord::pick_layout(BootLayout::Native,&persistent).unwrap();
+            let action=reconcile(&EstadoEsp::Registro(selected.clone()),&EstadoJournal::Diario(j.clone()));
+            if selected==previous {
+                assert_eq!(action,Recuperacion::CompletarConfirmacion(j.id));
+                let plan=TerminalPublication::from_durable_copies(&persistent,[None,Some(&raw)],4096,4096).unwrap()
+                    .certify_pair(b"version=1.1.0\n",j.kernel_nuevo.as_ref().unwrap(),|_,_|Ok(None)).unwrap();
+                let mut restarted=Disk{image:persistent,writes:0,fail:0};
+                Session::default().publish(&plan,&mut restarted).unwrap();
+                assert_eq!(restarted.writes,1);
+                assert_eq!(BootRecord::pick_layout(BootLayout::Native,&restarted.image).unwrap(),next);
+            } else {
+                assert_eq!(selected,next);
+                assert_eq!(action,Recuperacion::Normal);
+                assert!(TerminalPublication::from_durable_copies(&persistent,[None,Some(&raw)],4096,4096).is_err());
+            }
+        }
+    }
+
     #[test]
     fn any_uncertain_write_flush_or_collateral_change_fences_retry() {
         for fail in 1..=3 {
