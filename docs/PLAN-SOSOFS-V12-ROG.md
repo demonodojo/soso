@@ -1327,6 +1327,45 @@ OTA ni rescate nativo, ni se cambian formatos por defecto.
 Pendientes fixture QEMU con historial y respaldo reales,
 escritor acotado y pruebas de cortes persistentes.
 
+### Avance #246 — transporte NVMe y evidencia terminal
+
+La feature no predeterminada v12-native-ota-writer-dev compila
+un adaptador privado NativeDecisionWriter. No es un interruptor
+de activación: ninguna ruta de arranque o syscall construye
+el escritor. La E/S restringida comprueba PID 0, raíz instalada,
+NVMe0, geometría nativa, GPT, resize, identidad y certificación
+FAT de la misma asignación antes de cada acceso. Sólo acepta
+un índice de ranura 0..3, escribe 4096 bytes alineados dentro
+del fichero y no expone direcciones arbitrarias al usuario.
+
+El transporte usa un único comando NVMe Write con FUA, sin
+read-modify-write ni división del comando, con comprobación
+de capacidad, tamaño lógico de 512/4096 B y MDTS. El contrato
+superior exige además Flush y relectura completa de las cuatro
+ranuras. FUA y Flush no demuestran por sí solos atomicidad
+frente a pérdida de energía. El futuro constructor debe ligar
+la acreditación del dominio de fallo al namespace concreto;
+no se presupone que el tamaño lógico sea esa acreditación.
+
+TerminalPublication exige ahora certify_pair antes de llegar
+a Session::publish. Además de diario terminal válido, se
+comprueba la release activa, el tamaño/hash del kernel activo
+aportado por el futuro verificador y los bytes de todos los
+ficheros modificados (o su ausencia cuando corresponda).
+El lector de sosofs ota_active_read no sigue enlaces, exige
+propiedad y permisos protegidos, acota las lecturas y rechaza
+rutas reservadas del historial y models. Es sólo evidencia,
+no autoridad de escritura. Se añaden casos de confirmación,
+reversión, contenido discordante y ficheros que debían desaparecer.
+
+Pendiente: conectar el lector y un verificador del kernel
+activo real, acreditar dominio de fallo y exclusividad del
+namespace, construir una sesión única durante recuperación
+temprana y probar cortes de alimentación, antes de habilitar
+la publicación. El contrato y adaptador están implementados
+pero no compilados ni ejecutados. No se modifica la geometría
+predeterminada ni se habilita OTA o rescate activos.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
