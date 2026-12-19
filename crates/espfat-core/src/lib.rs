@@ -411,6 +411,15 @@ impl<S: Sectores> Volumen<S> {
         self.certificar_exclusivo(nombre, ext, data.len(), partition_sectors)
     }
 
+    /// Directory size only, even when the first cluster is invalid.
+    /// A damaged newer allocation must not look absent to a legacy
+    /// provisioning path. This grants no authority to read or write data.
+    pub fn tamano_declarado(&mut self, nombre: &[u8;8], ext: &[u8;3])
+        -> Result<u32, FatError>
+    {
+        self.buscar(nombre, ext).map(|e| e.size)
+    }
+
     /// Igual, pero sin exigir un tamaño concreto.
     pub fn localizar_cualquiera(
         &mut self,
@@ -1048,6 +1057,15 @@ mod exclusive_slot_tests {
 
     fn certify(img: Image) -> Result<Slot, FatError> {
         Volumen::abrir(img)?.certificar_exclusivo(b"SOSOTXN ", b"BIN", 1024, 32)
+    }
+
+    #[test]
+    fn declared_size_survives_invalid_cluster_without_granting_location() {
+        let mut img=fixture();
+        dirent(&mut img,3,0,b"SOSOTXN BIN",0x20,0,16384);
+        let mut vol=Volumen::abrir(img).unwrap();
+        assert_eq!(vol.tamano_declarado(b"SOSOTXN ",b"BIN"),Ok(16384));
+        assert!(vol.localizar_cualquiera(b"SOSOTXN ",b"BIN").is_err());
     }
 
     #[test]
