@@ -639,7 +639,21 @@ impl NativeOtaDecision {
     pub(crate) fn verify_native_pair(&self, decision: &[u8]) -> Result<(), &'static str> {
         use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
         if self.layout != BootLayout::Native { return Ok(()); }
-        if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+        let (raw_mailbox, raw_meta) = self.read_native_pair()?;
+        match boot_guard::native_readonly(decision, &raw_mailbox, &raw_meta) {
+            Ok(()) => Ok(()),
+            Err(boot_guard::GuardError::Pending | boot_guard::GuardError::Floor) =>
+                Err("decision or release floor"),
+            Err(boot_guard::GuardError::Mailbox) => Err("native mailbox not idle"),
+            Err(boot_guard::GuardError::Metadata) => Err("native metadata not idle"),
+            Err(_) => Err("unreadable decision"),
+        }
+    }
+
+    fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
+        use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+        if self.layout != BootLayout::Native
+            || !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
             || current_part(GPT_ESP) != Some(self.part)
         { return Err("native ESP context changed"); }
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
@@ -656,14 +670,7 @@ impl NativeOtaDecision {
             .map_err(|_| "native mailbox read")?;
         self.part.read_sectors(meta.data_lba, &mut raw_meta)
             .map_err(|_| "native metadata read")?;
-        match boot_guard::native_readonly(decision, &raw_mailbox, &raw_meta) {
-            Ok(()) => Ok(()),
-            Err(boot_guard::GuardError::Pending | boot_guard::GuardError::Floor) =>
-                Err("decision or release floor"),
-            Err(boot_guard::GuardError::Mailbox) => Err("native mailbox not idle"),
-            Err(boot_guard::GuardError::Metadata) => Err("native metadata not idle"),
-            Err(_) => Err("unreadable decision"),
-        }
+        Ok((raw_mailbox, raw_meta))
     }
 
     /// Verify the actual EFI backup against the referenced retained point.
@@ -702,6 +709,43 @@ impl NativeOtaDecision {
             && (self.layout != soso_update_core::txn::bootrec::BootLayout::Native
                 || start % 4096 == 0)
     }
+}
+
+/// Read-only rehearsal of a terminal publication. The 4 KiB failure unit
+/// supplied to the planner is a hypothetical test assumption, NOT evidence
+/// from the device. Discard the plan without constructing a writer.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
+    -> Result<(), &'static str>
+{
+    use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
+    if slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
+        return Err("unsupported rehearsal layout");
+    }
+    let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
+        .and_then(|n| n.checked_mul(512)).ok_or("rehearsal offset overflow")?;
+    let atomic = crate::drivers::nvme::ota_atomic_evidence().ok_or("no advertised atomic evidence")?;
+    if !atomic.permits_decision_file(start) { return Err("advertised atomicity insufficient"); }
+    let (mailbox, meta) = slot.read_native_pair()?;
+    boot_guard::idle_kernel_pair(&mailbox, &meta).map_err(|_| "kernel pair not idle")?;
+    let guid = alloc::string::ToString::to_string(&slot.part.guid);
+    let (_plan, history) = crate::task::v12_io::boot_terminal_plan(before, start, 4096, &guid)
+        .map_err(|e| {
+            crate::println!("V12_OTA_TERMINAL_PLAN_REJECTED: {e:?}");
+            "terminal evidence rejected"
+        })?;
+    if let Some(expected) = &history.referenced_kernel {
+        slot.verify_retained_kernel(expected)?;
+    }
+    let fresh = NativeOtaDecision::certify()?;
+    if fresh.part != slot.part || fresh.slot != slot.slot || fresh.layout != slot.layout
+        || fresh.read().map_err(|_| "decision reread failed")?.as_slice() != before
+        || fresh.read_native_pair()? != (mailbox, meta) {
+        return Err("ESP changed during rehearsal");
+    }
+    // The prospective plan is intentionally dropped. This is diagnostic
+    // only: no Session::publish, no normal boot from a pending record.
+    Ok(())
 }
 
 /// Private development backend. Only the certified decision allocation
