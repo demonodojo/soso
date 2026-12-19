@@ -168,6 +168,13 @@ fn recuperar_v12_readonly() -> bool {
                         };
                         match crate::task::v12_io::boot_history(record.as_ref(), &alloc::string::ToString::to_string(&guid)) {
                             Ok(report) => {
+                                if let Some(expected) = &report.referenced_kernel {
+                                    if let Err(e) = slot.verify_retained_kernel(expected) {
+                                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
+                                        return false;
+                                    }
+                                    crate::println!("V12_OTA_KERNEL_BACKUP_CERTIFIED bytes={}", expected.size);
+                                }
                                 crate::println!("V12_OTA_HISTORY_CERTIFIED journals={} points={} bytes={}",
                                     report.journals, report.points, report.backup_bytes);
                                 return true;
