@@ -1156,6 +1156,50 @@ downgrade, ampliar el alcance a diarios/puntos coherentes y
 certificar la publicación EFI de una sola ranura. La escritura
 OTA nativa sigue deshabilitada y no cambia la geometría por defecto.
 
+### Avance #246 — frontera del shim y comprobación de binarios
+
+El shim distingue la geometría ampliada antes de BOOTMARK,
+bootentry/provisión, rescate o recuperación del buzón. En
+geometría nativa sólo permite una decisión cerrada (o registro
+vacío), suelo coherente y metadatos/buzón estrictamente inactivos,
+con sus tamaños exactos. El chainload usa una ruta sin escrituras
+de diagnóstico, incluso al fallar. Una petición de rescate nativo
+se rechaza explícitamente. Un tamaño de registro desconocido o
+un error de lectura detienen el shim nuevo sin reprovisionarlo;
+la ausencia de registro sigue permitida en el arranque legacy.
+Esto modifica deliberadamente la respuesta del shim a registros
+truncados: se deberá verificar la compatibilidad con los medios
+antiguos en la matriz de pruebas.
+
+La admisión pura compartida boot_guard evita confundir comandos
+desconocidos del buzón con idle. Se usa también en la preparación
+offline de imágenes, con pruebas unitarias de estados pendientes,
+suelo, tamaños y contenido inválido.
+
+Nuevo diagnóstico de sólo lectura:
+cargo xtask ota-check-boot-pins IMAGEN RELEASE SHA_SHIM SHA_LOADER SHA_KERNEL
+Exige los tres SHA-256 de una fuente de confianza independiente
+de la imagen inspeccionada. Valida GPT, raíz v12, release, identidad
+instalada, resize inactivo, alineación y registro nativo. Extrae
+una copia acotada de la ESP a un directorio temporal privado,
+comprueba FAT con fsck.fat -n y resuelve las rutas de firmware
+con mcopy (incluido kernel-x86_64, no cualquier ELF de la raíz).
+Compara todos los bytes de bootx64.efi, bootsoso.efi y kernel,
+incluido el padding que pudiera existir. No escribe la imagen
+original. Requiere dos herramientas host: dosfstools y mtools.
+La comprobación todavía exige no tener diarios/puntos retenidos.
+
+Esto no constituye Secure Boot ni protección criptográfica
+contra downgrade. Un shim antiguo o un cargador alternativo
+puede ignorar estas comprobaciones; la confianza en los hashes
+y la exclusividad offline son responsabilidad del operador.
+No se ha añadido una cadena de firmas, clave UEFI ni anclaje
+monótono de firmware. Faltan una prueba directa del shim nuevo
+en la ESP instalada, comprobación independiente por el kernel
+si el shim se omite, y política de arranque/rollback autenticada.
+No se activa el escritor OTA nativo ni se instala automáticamente
+ningún binario. Sin compilación ni ejecución de tests todavía.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
