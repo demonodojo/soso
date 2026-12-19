@@ -2308,6 +2308,24 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         }
     }
 
+    /// One-shot native trial receipt. Never replace or truncate a prior
+    /// receipt, even if it is malformed. The parent must already exist.
+    pub fn ota_create_trial_attempt(&mut self,path:&str,data:&[u8],mtime:u64)->Result<()> {
+        self.require_writable()?;
+        let relative=path.strip_prefix("/var/lib/soso-update/").ok_or(AuthorizationError::Denied)?;
+        let (id,filename)=relative.split_once('/').ok_or(AuthorizationError::Denied)?;
+        if id.len()!=16 || !id.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || filename!="trial-attempt.rec" || data.is_empty() || data.len()>512 {
+            return Err(AuthorizationError::Denied);
+        }
+        let parent=alloc::format!("/var/lib/soso-update/{id}");
+        let (_,st)=self.ota_history_inode(&parent)?.ok_or(FsError::NotFound)?;
+        if st.file_type!=FT_DIR || self.ota_history_inode(path)?.is_some() {
+            return Err(AuthorizationError::Denied);
+        }
+        self.create(path,data,mtime,0o600,false)
+    }
+
     fn ota_read_literal(&mut self, ino: u64, st: crate::layout::InodeItem, max: usize) -> Result<Vec<u8>> {
         if st.file_type != FT_FILE || st.nlink() != 1 { return Err(AuthorizationError::Denied); }
         self.check(ino, Access::READ)?;
