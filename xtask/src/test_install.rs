@@ -2082,6 +2082,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                             let before=disk_hash()?;
                             let serial=dir.join("boot-v12-ota-guest-trial-unaccredited.log");
                             let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-unaccredited.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_PAIR_OBSERVED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
                             esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
                             drop(guest);
                             let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
