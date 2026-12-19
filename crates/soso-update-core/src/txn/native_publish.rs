@@ -150,7 +150,10 @@ mod tests {
     use crate::txn::{TxnId, TxnState, journal::Contenido};
     struct Disk { image: Vec<u8>, writes: usize, fail: u8, fenced: bool }
     impl DecisionIo for Disk {
-        fn read_image(&mut self) -> Result<Vec<u8>, ()> { Ok(self.image.clone()) }
+        fn read_image(&mut self) -> Result<Vec<u8>, ()> {
+            if self.fail == 4 && self.writes != 0 { return Err(()); }
+            Ok(self.image.clone())
+        }
         fn write_slot(&mut self,index:usize,bytes:&[u8;NATIVE_SLOT_SIZE])->Result<(),()> {
             if self.fenced { return Err(()); }
             self.writes += 1;
@@ -279,7 +282,7 @@ mod tests {
 
     #[test]
     fn any_uncertain_write_flush_or_collateral_change_fences_retry() {
-        for fail in 1..=3 {
+        for fail in 1..=4 {
             let (mut disk,j)=fixture();
             let plan=TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap()
             .certify_pair(b"version=1.1.0\n",j.kernel_nuevo.as_ref().unwrap(),|_,_|Ok(None)).unwrap();
@@ -290,6 +293,7 @@ mod tests {
             assert!(disk.fenced, "uncertainty must reach the underlying device");
             disk.fail=0;
             assert_eq!(session.publish(&plan,&mut disk),Err(PublishError::Uncertain));
+            assert!(disk.write_slot(0,&[0;NATIVE_SLOT_SIZE]).is_err());
             assert_eq!(disk.writes,1);
         }
     }
