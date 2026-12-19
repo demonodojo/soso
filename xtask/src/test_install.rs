@@ -1864,6 +1864,100 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
             drop(guest);
             if esp_hash()?!=before {return Err("reverted fixture changed ESP during normal boot".into());}
+            // Exercise the real CoW root applicator on the stopped guest
+            // image. Unlike the preceding terminal-only fixtures, root
+            // bytes and progress are changed by the shared applicator.
+            {
+                use soso_update_core::txn::{native_apply::{self,Direction},history};
+                struct RootStore<'a,'id,D:BlockDevice> {
+                    view:sosofs::permissions::AuthorizedV12<'a,'id,D>,
+                    fenced:bool,
+                }
+                impl<D:BlockDevice> history::Reader for RootStore<'_,'_,D> {
+                    fn directories(&mut self)->Result<Vec<String>,history::HistoryError> {
+                        self.view.ota_history_list().map_err(|_|history::HistoryError::Io)
+                    }
+                    fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,history::HistoryError> {
+                        self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+                    }
+                }
+                impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
+                    fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()> {
+                        self.view.ota_active_read(path,max).map_err(|_|())
+                    }
+                    fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()> {
+                        if self.fenced {return Err(());}
+                        self.view.ota_replace_existing(path,data,0).map_err(|_|())
+                    }
+                    fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+                        if self.fenced {return Err(());}
+                        self.view.ota_save_journal_copy(path,data,0).map_err(|_|())
+                    }
+                    fn fence_uncertain(&mut self) {self.fenced=true;}
+                }
+                let mut rec=write_journal(false,false,false,true)?;
+                rec.decision=Decision::Armado;
+                install_record(&rec)?;
+                {
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    for suffix in ["etapa","etapa/var","etapa/var/lib"] {
+                        view.create(&format!("{base}/{suffix}"),&[],0,0o700,true)
+                            .map_err(|e|format!("{e:?}"))?;
+                    }
+                    view.create(&format!("{base}/etapa/{}",active.trim_start_matches('/')),
+                        payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                    let mut j=Journal::nuevo(id,&rec.version_nueva,&rec.version_anterior);
+                    j.estado=TxnState::Preparado;j.seq=2;
+                    j.kernel_anterior=Some(kernel.clone());j.kernel_nuevo=Some(kernel.clone());
+                    j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+                        path:active.trim_start_matches('/').into(),
+                        nuevo:Some(Contenido{size:payload.len() as u64,hash:soso_update_core::hex_sha256(payload)}),
+                        respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)})});
+                    view.ota_save_journal_copy(&format!("{base}/diario.0"),&j.format(),0)
+                        .map_err(|e|format!("{e:?}"))?;
+                    j.estado=TxnState::Armado;j.seq=3;
+                    view.ota_save_journal_copy(&format!("{base}/diario.1"),&j.format(),0)
+                        .map_err(|e|format!("{e:?}"))?;
+                }
+                for direction in [Direction::Apply,Direction::Revert] {
+                    if direction==Direction::Revert {
+                        rec.decision=Decision::Revertir;rec.seq+=1;
+                        install_record(&rec)?;
+                    }
+                    crate::ota_image::verify_fixture_backup(&expanded,&kernel)?;
+                    let before=esp_hash()?;
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    let mut store=RootStore{view,fenced:false};
+                    let (ino,_,perms)=store.view.path_metadata(active,false).map_err(|e|format!("{e:?}"))?;
+                    let result=native_apply::run(&mut store,&rec,&guid,&kernel,&kernel,direction)
+                        .map_err(|e|format!("native root applicator: {e:?}"))?;
+                    let (actual_ino,_,actual_perms)=store.view.path_metadata(active,false).map_err(|e|format!("{e:?}"))?;
+                    let want=if direction==Direction::Apply {payload.as_slice()} else {old_payload.as_slice()};
+                    if actual_ino!=ino || actual_perms!=perms
+                        || store.view.ota_active_read(active.trim_start_matches('/'),4096)
+                            .map_err(|e|format!("{e:?}"))?.as_deref()!=Some(want)
+                        || result.estado!=(if direction==Direction::Apply {TxnState::Probando} else {TxnState::Revertido}) {
+                        return Err("native root applicator did not preserve metadata or durable outcome".into());
+                    }
+                    drop(store);
+                    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    if report.unreferenced_blocks!=0 {return Err("native root applicator leaked blocks".into());}
+                    drop(editor);
+                    if esp_hash()?!=before {return Err("root-only applicator modified ESP".into());}
+                }
+                let closed=crate::ota_image::publish_terminal_fixture(&expanded,&elf)?;
+                if closed.decision!=Decision::Revertido {return Err("native applicator reversal did not close".into());}
+            }
             if guest_write {
                 let set_marker=|correct:bool|->Result<(),String> {
                     let file=std::fs::OpenOptions::new().read(true).write(true)
