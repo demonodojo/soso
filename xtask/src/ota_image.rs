@@ -542,6 +542,73 @@ fn hash_regular(path: &Path) -> Result<soso_update_core::Hash256, String> {
     Ok(hasher.finish())
 }
 
+/// Install only freshly built UEFI boot artifacts in the disposable A1
+/// expanded fixture, never in the migration source or a physical device.
+/// FAT changes are prepared in a private bounded copy, then checked against
+/// the actual boot source and the pinned GPT/root geometry.
+pub(crate) fn install_a1_fixture_boot(image:&Path,boot:&Path,release:&str)->Result<(),String> {
+    use std::os::unix::fs::MetadataExt;
+    if image.file_name().and_then(|s|s.to_str())!=Some("nvme-v12-ota-native-layout.img")
+        || boot.file_name().and_then(|s|s.to_str())!=Some("soso-uefi.img")
+        || !std::fs::symlink_metadata(image).map_err(|e|e.to_string())?.file_type().is_file() {
+        return Err("A1 requires the disposable expanded image and fresh UEFI build".into());
+    }
+    let mut dst=OpenOptions::new().read(true).write(true).open(image).map_err(|e|e.to_string())?;
+    if dst.metadata().map_err(|e|e.to_string())?.nlink()!=1 {return Err("A1 fixture must be exclusive".into());}
+    let (esp,root)=geometry(&mut dst)?;
+    if root_release(&mut dst,root)?!=release {return Err("A1 release mismatch".into());}
+    let first=esp.first.checked_mul(512).ok_or("ESP offset overflow")?;
+    let size=esp.sectors.checked_mul(512).filter(|n|*n>0 && *n<=1024*1024*1024).ok_or("ESP size")?;
+    let outside=hash_outside_range(&mut dst,first,size)?;
+    let mut vol=Volumen::abrir(Esp{file:&mut dst,part:esp}).map_err(|e|format!("{e:?}"))?;
+    let decision=read_slot(&mut vol,esp,b"SOSOTXN ",b"BIN",BootLayout::Native.size())?;
+    drop(vol);
+    let scratch=Scratch::new()?;
+    let fat=scratch.0.join("esp.img");
+    let mut copy=OpenOptions::new().write(true).create_new(true).open(&fat).map_err(|e|e.to_string())?;
+    dst.seek(SeekFrom::Start(first)).map_err(|e|e.to_string())?;
+    if std::io::copy(&mut (&mut dst).take(size),&mut copy).map_err(|e|e.to_string())?!=size {
+        return Err("short A1 ESP copy".into());
+    }
+    drop(copy);
+    let source=File::open(boot).map_err(|e|e.to_string())?;
+    let (src_first,src_last)=crate::package_live::partition_range(boot,1).ok_or("missing fresh UEFI ESP")?;
+    let src_offset=src_first.checked_mul(512).ok_or("source ESP offset")?;
+    if !source.metadata().map_err(|e|e.to_string())?.is_file()
+        || src_last.checked_add(1).and_then(|n|n.checked_mul(512))
+            .is_none_or(|end|end>source.metadata().map(|m|m.len()).unwrap_or(0)) {
+        return Err("invalid fresh UEFI image".into());
+    }
+    let spec=format!("{}@@{src_offset}",boot.display());
+    let mut pins=Vec::new();
+    for (i,name) in ["::/efi/boot/bootx64.efi","::/efi/boot/bootsoso.efi","::/kernel-x86_64"].iter().enumerate() {
+        let local=scratch.0.join(format!("fresh-{i}.bin"));
+        let extract=std::process::Command::new("mcopy").args(["-i",&spec,name])
+            .arg(&local).status().map_err(|e|e.to_string())?;
+        if !extract.success() {return Err(format!("fresh UEFI artifact missing: {name}"));}
+        pins.push(soso_update_core::hash::hex_of(hash_regular(&local)?));
+        let replace=std::process::Command::new("mcopy").arg("-o").arg("-i").arg(&fat)
+            .arg(&local).arg(name).status().map_err(|e|e.to_string())?;
+        if !replace.success() {return Err(format!("cannot install A1 boot artifact: {name}"));}
+    }
+    let check=std::process::Command::new("fsck.fat").arg("-n").arg(&fat).output().map_err(|e|e.to_string())?;
+    if !check.status.success() {return Err("A1 prepared ESP failed read-only FAT check".into());}
+    let mut copy=File::open(&fat).map_err(|e|e.to_string())?;
+    if copy.metadata().map_err(|e|e.to_string())?.len()!=size {return Err("A1 ESP length changed".into());}
+    dst.seek(SeekFrom::Start(first)).map_err(|e|e.to_string())?;
+    if std::io::copy(&mut copy,&mut dst).map_err(|e|e.to_string())?!=size {return Err("short A1 ESP write".into());}
+    dst.sync_all().map_err(|e|e.to_string())?;
+    if geometry(&mut dst)?!=(esp,root) || hash_outside_range(&mut dst,first,size)?!=outside {
+        return Err("A1 boot preparation changed neighboring partitions".into());
+    }
+    let mut vol=Volumen::abrir(Esp{file:&mut dst,part:esp}).map_err(|e|format!("{e:?}"))?;
+    if read_slot(&mut vol,esp,b"SOSOTXN ",b"BIN",BootLayout::Native.size())?!=decision {
+        return Err("A1 boot preparation changed decision".into());
+    }
+    drop(vol);drop(dst);
+    check_boot_pins(image,release,[&pins[0],&pins[1],&pins[2]])
+}
+
 /// Verify actual firmware-visible paths from a bounded ESP copy. Pin values
 /// must come from an independently trusted release/build, never from the
 /// image being checked. This is a read-only diagnostic, not Secure Boot.
