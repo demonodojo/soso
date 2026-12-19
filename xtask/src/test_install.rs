@@ -1574,6 +1574,29 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED") {
             return Err("native pending decision allowed init".into());
         }
+        // A terminal decision is not sufficient when the actual root has a
+        // different release, even before a persistent floor is established.
+        let wrong = BootRecord::nuevo(Decision::Idle,TxnId::from_manifest(b"expanded wrong release"),
+            "4294967295.0.0","4294967295.0.0",1);
+        let mut raw = vec![0; BootLayout::Native.size()];
+        let at = wrong.ranura()*BootLayout::Native.slot_size();
+        raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+            &wrong.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+        crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+        let before = esp_hash()?;
+        let headers = leer_en(&expanded,offset,2*BLOCK_SIZE)?;
+        let serial = dir.join("boot-v12-ota-native-wrong-release.log");
+        let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-wrong-release.fd")?;
+        esperar_en_fichero(&serial,"V12_OTA_BOOT_REJECTED: native root release mismatch",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+        drop(guest);
+        if esp_hash()?!=before || leer_en(&expanded,offset,2*BLOCK_SIZE)?!=headers {
+            return Err("native release mismatch modified disk".into());
+        }
+        let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+        if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED") {
+            return Err("native release mismatch allowed init".into());
+        }
         // Direct loader path on the separate boot disk: the kernel must
         // detect a dirty mailbox even without the installed shim.
         crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&original)?;
