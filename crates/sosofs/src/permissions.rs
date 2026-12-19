@@ -2263,6 +2263,51 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         self.ota_read_literal(ino, st, max).map(Some)
     }
 
+    /// Replace contents of a literal existing file; preserve its inode,
+    /// ownership, mode and other metadata. No file creation or deletion.
+    /// The caller must hold the exclusive native OTA operation borrow.
+    pub fn ota_replace_existing(&mut self, relative:&str, data:&[u8],mtime:u64)->Result<()> {
+        self.require_writable()?;
+        if relative.is_empty() || relative.starts_with('/') || relative.len()>4000
+            || relative=="var/lib/soso-update" || relative.starts_with("var/lib/soso-update/")
+            || relative=="var/lib/soso-v12-ota-guest"
+            || relative=="models" || relative.starts_with("models/")
+            || data.len()>64*1024*1024 {
+            return Err(AuthorizationError::Denied);
+        }
+        let path=alloc::format!("/{relative}");
+        let (ino,st)=self.ota_literal_inode(&path)?.ok_or(FsError::NotFound)?;
+        if st.file_type!=FT_FILE || st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+        self.check(ino,Access::WRITE)?;
+        let scope=self.scope();
+        check_quota_growth(self.fs,scope,(data.len() as u64).saturating_sub(st.size.get()))?;
+        Ok(self.fs.replace_contents(ino,data,mtime)?)
+    }
+
+    /// Only alternating native journal files under a canonical operation
+    /// directory. Every parent must already exist and be literal/root-owned.
+    pub fn ota_save_journal_copy(&mut self,path:&str,data:&[u8],mtime:u64)->Result<()> {
+        self.require_writable()?;
+        let relative=path.strip_prefix("/var/lib/soso-update/").ok_or(AuthorizationError::Denied)?;
+        let (id,filename)=relative.split_once('/').ok_or(AuthorizationError::Denied)?;
+        if id.len()!=16 || !id.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !matches!(filename,"diario.0"|"diario.1") || data.len()>2*1024*1024 {
+            return Err(AuthorizationError::Denied);
+        }
+        let parent=alloc::format!("/var/lib/soso-update/{id}");
+        let (_,st)=self.ota_history_inode(&parent)?.ok_or(FsError::NotFound)?;
+        if st.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
+        if let Some((ino,st))=self.ota_history_inode(path)? {
+            if st.file_type!=FT_FILE || st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+            self.check(ino,Access::WRITE)?;
+            let scope=self.scope();
+            check_quota_growth(self.fs,scope,(data.len() as u64).saturating_sub(st.size.get()))?;
+            Ok(self.fs.replace_contents(ino,data,mtime)?)
+        } else {
+            self.create(path,data,mtime,0o600,false)
+        }
+    }
+
     fn ota_read_literal(&mut self, ino: u64, st: crate::layout::InodeItem, max: usize) -> Result<Vec<u8>> {
         if st.file_type != FT_FILE || st.nlink() != 1 { return Err(AuthorizationError::Denied); }
         self.check(ino, Access::READ)?;
