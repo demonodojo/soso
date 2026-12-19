@@ -466,6 +466,7 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
 #[allow(dead_code)]
 pub(crate) fn boot_terminal_plan(
     before: &[u8], start_bytes: u64, certified_failure_unit: u64, guid: &str,
+    allow_trial: bool,
 ) -> Result<(soso_update_core::txn::native_publish::CertifiedPublication,
              soso_update_core::txn::history::Report), soso_update_core::txn::native_publish::PublishError> {
     use soso_update_core::txn::{
@@ -494,9 +495,20 @@ pub(crate) fn boot_terminal_plan(
         .map_err(|_|PublishError::Journal)?;
     let b=reader.0.ota_history_read(&alloc::format!("{}/{}/diario.1",history::BASE,record.dir),history::MAX_RECORD)
         .map_err(|_|PublishError::Journal)?;
-    let plan=TerminalPublication::from_durable_copies(before,[a.as_deref(),b.as_deref()],
-        start_bytes,certified_failure_unit)?;
-    let report=history::inspect(&mut reader,Some(plan.prospective_record()),guid)
+    let copies=[a.as_deref(),b.as_deref()];
+    let plan=if allow_trial && record.decision==soso_update_core::txn::bootrec::Decision::Armado {
+        // A cancelled operation can still use the ordinary terminal path.
+        match TerminalPublication::trial_from_durable_copies(before,copies,start_bytes,certified_failure_unit) {
+            Ok(p)=>p,
+            Err(PublishError::Decision)=>TerminalPublication::from_durable_copies(before,copies,start_bytes,certified_failure_unit)?,
+            Err(e)=>return Err(e),
+        }
+    } else {
+        TerminalPublication::from_durable_copies(before,copies,start_bytes,certified_failure_unit)?
+    };
+    let report=if plan.prospective_record().decision==soso_update_core::txn::bootrec::Decision::Probando {
+        history::inspect_trial(&mut reader,plan.prospective_record(),guid)
+    } else { history::inspect(&mut reader,Some(plan.prospective_record()),guid) }
         .map_err(|_|PublishError::Journal)?;
     let release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
