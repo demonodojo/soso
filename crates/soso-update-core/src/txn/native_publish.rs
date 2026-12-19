@@ -89,24 +89,52 @@ impl TerminalPublication {
     /// The read callback is required to reject aliases/special files and
     /// cap its allocation before reading. None means genuinely absent.
     pub fn certify_pair(self, release: &[u8], active_kernel: &super::journal::Contenido,
-        mut read: impl FnMut(&str, usize) -> Result<Option<Vec<u8>>, ()>)
+        read: impl FnMut(&str, usize) -> Result<Option<Vec<u8>>, ()>)
         -> Result<CertifiedPublication, PublishError>
     {
+        verify_pair(&self.next,&self.journal,release,active_kernel,read)?;
+        Ok(CertifiedPublication(self))
+    }
+}
+
+/// Observe an already-published trial without creating any publication
+/// authority. This verifies consistency, NOT successful userspace boot.
+pub fn observe_trial(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,read:impl FnMut(&str,usize)->Result<Option<Vec<u8>>,()>)
+    ->Result<(),PublishError>
+{
+    journal.validate_native().map_err(|_|PublishError::Journal)?;
+    if record.decision!=Decision::Probando || journal.estado!=super::TxnState::Probando
+        || record.id!=journal.id || record.dir!=journal.id.dir()
+        || record.punto!=Some(record.id) || record.version_nueva!=journal.version_nueva
+        || record.version_anterior!=journal.version_anterior
+        || record.seq.checked_add(2).is_none_or(|n|n==u64::MAX)
+        || !record.permite_version(&record.version_anterior) {
+        return Err(PublishError::Decision);
+    }
+    verify_pair(record,journal,release,active_kernel,read)
+}
+
+fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,
+    mut read:impl FnMut(&str,usize)->Result<Option<Vec<u8>>,()>)
+    ->Result<(),PublishError>
+{
         use super::journal::Accion;
         // Certify the prospective new release without relaxing the shared
         // normal-boot guard for pending records.
-        let mut effective=self.next.clone();
+        let mut effective=record.clone();
         if effective.decision==Decision::Probando {effective.decision=Decision::Confirmado;}
         crate::boot_guard::native_root_release(Some(&effective), release)
             .map_err(|_| PublishError::ActiveRoot)?;
-        let forward = matches!(self.next.decision,Decision::Confirmado|Decision::Probando);
-        let expected = if forward { &self.journal.kernel_nuevo } else { &self.journal.kernel_anterior };
+        let forward = matches!(record.decision,Decision::Confirmado|Decision::Probando);
+        let expected = if forward { &journal.kernel_nuevo } else { &journal.kernel_anterior };
         if expected.as_ref() != Some(active_kernel) || active_kernel.size == 0
             || crate::hash::decode_hex_sha256(&active_kernel.hash).is_none() {
             return Err(PublishError::ActiveKernel);
         }
         let mut total = 0u64;
-        for entry in &self.journal.entradas {
+        for entry in &journal.entradas {
             let content = if forward { &entry.nuevo } else { &entry.respaldo };
             let absent = if forward { entry.accion == Accion::Borrar } else { entry.accion == Accion::Crear };
             if absent {
@@ -126,8 +154,7 @@ impl TerminalPublication {
                 }
             }
         }
-        Ok(CertifiedPublication(self))
-    }
+        Ok(())
 }
 
 /// Test selector shared by the kernel and host fixture. These strings
@@ -286,6 +313,8 @@ mod tests {
         assert_eq!(actual.punto,Some(r.id));
         assert!(TerminalPublication::trial_from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).is_err());
         assert!(TerminalPublication::from_durable_copies(&disk.image,[None,Some(&raw)],4096,4096).is_err());
+        assert!(observe_trial(&actual,&j,b"version=1.1.0\n",k,|_,_|Ok(None)).is_ok());
+        assert_eq!(observe_trial(&actual,&j,b"version=1.0.0\n",k,|_,_|Ok(None)),Err(PublishError::ActiveRoot));
         assert_eq!(reconcile(&EstadoEsp::Registro(actual),&EstadoJournal::Diario(j)),Recuperacion::Revertir(r.id));
     }
     #[test]
