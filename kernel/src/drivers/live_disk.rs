@@ -48,6 +48,13 @@ pub(crate) fn protected_root() -> bool {
     PROTECTED_ROOT.load(Ordering::Acquire)
 }
 
+/// Legacy geometry, partition and absolute-sector writers must obey the
+/// discovery-time fence even before native mount succeeds.
+fn legacy_writes_blocked() -> bool {
+    protected_root() || super::updslot::native_layout_detected()
+        || crate::task::v12_io::root_test()
+}
+
 pub fn init() {
     crate::drivers::usb_storage::rescan();
     if try_backend(LiveBackend::Usb).is_some() {
@@ -395,7 +402,7 @@ impl LivePart {
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
+        if legacy_writes_blocked() { return Err(BlockError::Io); }
         let start = self.checked_lba(lba, buf.len())?;
         range_writer(self.backend, start, buf).map_err(|_| BlockError::Io)
     }
@@ -414,7 +421,7 @@ fn current_part(entry_index: usize) -> Option<LivePart> {
 /// Relee la GPT y sustituye la geometría en RAM. Llamar solo tras un
 /// cambio GPT confirmado (resize/recovery), no en el camino de datos.
 pub fn refresh_geometry() -> bool {
-    if crate::task::v12_io::root_test() { return false; }
+    if legacy_writes_blocked() { return false; }
     let Some(backend) = backend() else {
         return false;
     };
@@ -471,7 +478,7 @@ pub fn disk_write_sector(lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError>
 
 /// Escritura sin barrera. El resize agrupa el `disk_flush` al final del slide.
 pub fn disk_write_sector_nosync(lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
-    if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
+    if legacy_writes_blocked() { return Err(BlockError::Io); }
     let backend = backend().ok_or(BlockError::Io)?;
     match backend {
         LiveBackend::Virtio0 => {
@@ -1007,7 +1014,7 @@ fn write_block_512(part: &LivePart, block: u64, buf: &Block) -> Result<(), Block
 }
 
 fn write_sector(part: &LivePart, lba: u64, buf: &[u8; SECTOR]) -> Result<(), BlockError> {
-    if crate::task::v12_io::root_test() { return Err(BlockError::Io); }
+    if legacy_writes_blocked() { return Err(BlockError::Io); }
     let lba = part.checked_lba(lba, SECTOR)?;
     match part.backend {
         LiveBackend::Virtio0 => crate::drivers::virtio_blk::write_sector(lba, buf)
