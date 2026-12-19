@@ -26,6 +26,8 @@ pub struct Report {
     pub journals: usize,
     pub points: usize,
     pub backup_bytes: u64,
+    /// Only the point referenced by the current EFI decision owns the single kernel slot.
+    pub referenced_kernel: Option<super::journal::Contenido>,
 }
 
 pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
@@ -79,7 +81,10 @@ pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &st
                     }
                 }
             }
-            if referenced { found_point = true; }
+            if referenced {
+                found_point = true;
+                report.referenced_kernel = Some(p.kernel.clone());
+            }
             report.points += 1;
         } else if referenced {
             return Err(HistoryError::Point);
@@ -93,8 +98,8 @@ pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &st
             return Err(HistoryError::Decision);
         }
     }
-    // Kernel backup bytes live in EFI, not in this inventory. This report
-    // certifies root backup files, never authorizes kernel restoration.
+    // Kernel backup bytes live in EFI. The expectation is exported to the
+    // caller for independent readback; it is not evidence of restoration.
     Ok(report)
 }
 
@@ -137,7 +142,7 @@ mod tests {
     #[test]
     fn history_requires_terminal_matching_and_complete_backups() {
         let (mut m,r,mut j)=fixture();
-        assert_eq!(inspect(&mut m,Some(&r),"esp"),Ok(Report{journals:1,points:1,backup_bytes:3}));
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Ok(Report{journals:1,points:1,backup_bytes:3,referenced_kernel:j.kernel_anterior.clone()}));
         assert_eq!(inspect(&mut m,None,"esp"),Err(HistoryError::Decision));
         assert_eq!(inspect(&mut m,Some(&r),"foreign"),Err(HistoryError::Point));
         let base=format!("{BASE}/{}",j.id.dir());
