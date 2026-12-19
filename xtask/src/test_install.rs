@@ -1872,9 +1872,11 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                         file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
                     },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
                     let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
-                    let selected=if correct {id.dir()} else {TxnId::from_manifest(b"wrong fixture").dir()};
-                    let body=format!("SOSO-OTA-QEMU-ONLY\nesp={guid}\nid={selected}\n");
-                    view.replace_or_create_regular("/var/lib/soso-v12-ota-guest",body.as_bytes(),0,0o600)
+                    use soso_update_core::txn::native_publish::guest_fixture;
+                    let selected=if correct {id} else {TxnId::from_manifest(b"wrong fixture")};
+                    let body=guest_fixture::marker(&guid,selected);
+                    let path=format!("/{}",guest_fixture::ROOT_MARKER);
+                    view.replace_or_create_regular(&path,body.as_bytes(),0,0o600)
                         .map_err(|e|format!("{e:?}"))
                 };
                 for reverse in [false,true] {
