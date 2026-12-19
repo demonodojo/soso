@@ -60,6 +60,8 @@ struct NvmeCtrl {
     nsid: u32,
     lba_shift: u8,
     n_lba: u64,
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    ota_atomic: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
     next_cid: AtomicU16,
     /// Bytes por comando. Sale de MDTS del Identify Controller, acotado a
     /// `REBOTE_PAGINAS`. Antes era **4 KiB fijo** «para simplicidad»: leer
@@ -249,6 +251,8 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         nsid: 1,
         lba_shift: 9,
         n_lba: 0,
+        #[cfg(feature = "v12-native-ota-writer-dev")]
+        ota_atomic: None,
         next_cid: AtomicU16::new(1),
         max_req_bytes: 4096,
         rebote_phys: 0,
@@ -276,6 +280,11 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         4096usize.saturating_mul(1 << mdts)
     };
     ctrl.max_req_bytes = tope_ctrl.min(REBOTE_PAGINAS * dma::PAGE_SIZE);
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    let identify_controller = unsafe {
+        // DMA completed synchronously; copy while the allocation is live.
+        core::ptr::read(idc_v.as_ptr() as *const [u8;4096])
+    };
     dma::free_pages(idc_phys, 1);
     klogln!(
         "nvme[{slot}]: identify ctrl OK (dstrd={dstrd}, MDTS={mdts} → {} KiB/comando)",
@@ -338,6 +347,13 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         let lbads = *p.add(128 + lba_fmt * 4 + 2);
         ctrl.n_lba = nsze;
         ctrl.lba_shift = lbads;
+    }
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    {
+        let identify_namespace = unsafe { core::ptr::read(id_ptr.as_ptr() as *const [u8;4096]) };
+        ctrl.ota_atomic = soso_update_core::txn::nvme_atomic::AtomicEvidence::from_identify(
+            &identify_controller, &identify_namespace);
+        klogln!("nvme[{slot}]: OTA atomic evidence {:?}", ctrl.ota_atomic);
     }
     dma::free_pages(id_phys, 1);
 
@@ -623,6 +639,13 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
         done += chunk;
     }
     Ok(())
+}
+
+/// Advertised properties only; not a certificate of real hardware behavior.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(super) fn ota_atomic_evidence() -> Option<soso_update_core::txn::nvme_atomic::AtomicEvidence> {
+    let c = slot_ctrl(0)?.lock();
+    c.ota_atomic
 }
 
 /// One aligned 4 KiB command with FUA, no RMW and no request splitting.
