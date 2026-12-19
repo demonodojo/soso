@@ -2191,9 +2191,15 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     /// component without following symlinks; never return a raw inode to
     /// the caller. Missing names are distinguishable from denied paths.
     fn ota_history_inode(&mut self, path: &str) -> Result<Option<(u64, crate::layout::InodeItem)>> {
-        const BASE: &str = "/var/lib/soso-update";
+        if !(path == "/var/lib/soso-update" || path.starts_with("/var/lib/soso-update/")) {
+            return Err(AuthorizationError::Denied);
+        }
+        self.ota_literal_inode(path)
+    }
+
+    fn ota_literal_inode(&mut self, path: &str) -> Result<Option<(u64, crate::layout::InodeItem)>> {
         if self.root != ROOT_INODE || self.identity.uid != 0 || path.len() > 4096
-            || !(path == BASE || path.starts_with("/var/lib/soso-update/"))
+            || !path.starts_with('/') || path.len() < 2 || path.contains('\\')
             || path[1..].split('/').any(|p| matches!(p, "" | "." | "..") || p.chars().any(char::is_control))
         { return Err(AuthorizationError::Denied); }
         let mut current = String::new();
@@ -2239,6 +2245,25 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub fn ota_history_read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
         if max > 64 * 1024 * 1024 { return Err(FsError::NoSpace.into()); }
         let Some((ino, st)) = self.ota_history_inode(path)? else { return Ok(None); };
+        self.ota_read_literal(ino, st, max).map(Some)
+    }
+
+    /// Early recovery evidence only: read a literal managed-root path
+    /// without following aliases, with a hard allocation bound. No write
+    /// authority and no access to the transaction's own inventory.
+    pub fn ota_active_read(&mut self, relative: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        if relative.is_empty() || relative.starts_with('/') || relative.len() > 4000
+            || relative == "var/lib/soso-update" || relative.starts_with("var/lib/soso-update/")
+            || relative == "models" || relative.starts_with("models/")
+            || max > 64*1024*1024 {
+            return Err(AuthorizationError::Denied);
+        }
+        let path = alloc::format!("/{relative}");
+        let Some((ino, st)) = self.ota_literal_inode(&path)? else { return Ok(None); };
+        self.ota_read_literal(ino, st, max).map(Some)
+    }
+
+    fn ota_read_literal(&mut self, ino: u64, st: crate::layout::InodeItem, max: usize) -> Result<Vec<u8>> {
         if st.file_type != FT_FILE || st.nlink() != 1 { return Err(AuthorizationError::Denied); }
         self.check(ino, Access::READ)?;
         let size = usize::try_from(st.size.get()).map_err(|_| FsError::NoSpace)?;
@@ -2247,7 +2272,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         out.try_reserve_exact(size).map_err(|_| FsError::NoSpace)?;
         out.resize(size, 0);
         self.fs.read_file_range(ino, 0, size, &mut out)?;
-        Ok(Some(out))
+        Ok(out)
     }
 
     pub fn read_prefix(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
