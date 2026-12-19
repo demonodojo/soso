@@ -459,6 +459,43 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
     native_apply::run(&mut store,record,guid,&measured,retained,direction)
 }
 
+/// Observe the fully applied pending pair on a fresh boot. No trial
+/// launch, journal advance or confirmation is permitted by this result.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_observe_trial(record:&soso_update_core::BootRecord,guid:&str)
+    ->Result<Option<soso_update_core::txn::history::Report>,soso_update_core::txn::native_publish::PublishError>
+{
+    use soso_update_core::txn::{bootrec::Decision,TxnState,journal::Journal,history,
+        native_publish::{observe_trial,PublishError}};
+    if record.decision!=Decision::Probando {return Ok(None);}
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || record.dir!=record.id.dir() {return Err(PublishError::Read);}
+    struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.0.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let base=alloc::format!("{}/{}",history::BASE,record.dir);
+    let a=reader.0.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let b=reader.0.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let j=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|PublishError::Journal)?;
+    if j.estado!=TxnState::Probando {return Ok(None);}
+    let measured=crate::ota_boot_identity::measured().ok_or(PublishError::ActiveKernel)?;
+    let release=reader.0.ota_active_read("etc/soso-release",4096)
+        .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
+    observe_trial(record,&j,&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
+    let report=history::inspect_trial(&mut reader,record,guid).map_err(|_|PublishError::Journal)?;
+    Ok(Some(report))
+}
+
 /// Prepare the prospective terminal decision under one filesystem lock.
 /// Only called by a future exclusive early-recovery coordinator that has
 /// independently accredited the ESP failure unit. This performs no writes.
