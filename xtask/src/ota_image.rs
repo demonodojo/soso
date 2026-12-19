@@ -99,6 +99,8 @@ fn root_release(file: &mut File, part: Part) -> Result<String, String> {
         _ => return Err("OTA journal or retained point present; migration not supported".into()),
     }
     let bytes = view.read("/etc/soso-release").map_err(|e| format!("release: {e:?}"))?;
+    soso_update_core::boot_guard::native_root_release(None, &bytes)
+        .map_err(|e| format!("native release admission: {e:?}"))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid release text")?;
     let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
     let version = versions.next().filter(|s| !s.is_empty()).ok_or("missing release")?;
