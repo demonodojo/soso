@@ -27,6 +27,14 @@ v12-test-overlay = ["v12-test-namespace"]
 v12-root = ["drv-virtio-blk", "drv-nvme"]
 # Opt-in installed GPT candidate, NVMe slot 0 only. Not a release default.
 v12-installed-root = ["v12-root", "drv-live-disk"]
+# A1 installed-root interactive desktop, pinned WM, no OTA or test privileges.
+v12-a1-desktop = ["v12-installed-root"]
+# Compile the private OTA transport, not an activation switch. No boot path
+# constructs its writer without separately accredited hardware evidence.
+v12-native-ota-writer-dev = ["v12-installed-root"]
+# Test-only publication on a specifically tagged emulated NVMe and root.
+# Never include in a release or a normal installed-root build.
+v12-test-ota-guest-write = ["v12-native-ota-writer-dev"]
 # Disposable candidate only: enable reclaim of checked immutable model pages.
 # Keep disabled in release profiles until SMP, DMA and pressure tests pass.
 v12-test-model-reclaim = ["v12-installed-root"]

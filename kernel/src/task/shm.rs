@@ -224,6 +224,13 @@ pub fn owner_gone(as_id: u64) {
     }
 }
 
+/// Test-only observation. A segment with outstanding mappings counts
+/// as live even if the creator reference has already been released.
+#[cfg(feature="v12-test-desktop-apps")]
+pub(super) fn probe_has_creator(as_id: u64) -> bool {
+    SEGMENTS.lock().iter().flatten().any(|s| s.creador_as == as_id)
+}
+
 pub fn reserved_pages(contenedor: u64) -> u64 {
     SEGMENTS.lock().iter().flatten().filter(|s| s.contenedor == contenedor)
         .fold(0u64, |sum, s| sum.saturating_add(s.len / 4096))

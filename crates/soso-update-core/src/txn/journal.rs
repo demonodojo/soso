@@ -159,7 +159,40 @@ pub fn ruta_valida(p: &str) -> bool {
         && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
 }
 
+/// Stricter native path contract; no alias components, reserved update
+/// storage or synthetic models mount. Legacy parsing remains compatible.
+pub fn ruta_nativa(p: &str) -> bool {
+    ruta_valida(p) && p.len() <= 4000
+        && !p.split('/').any(|seg| seg == "." || seg.chars().any(char::is_control))
+        && p != "var/lib/soso-update" && !p.starts_with("var/lib/soso-update/")
+        && p != "models" && !p.starts_with("models/")
+}
+
 impl Journal {
+    pub fn validate_native(&self) -> Result<(), JournalError> {
+        self.validate()?;
+        use TxnState::*;
+        if self.seq == u64::MAX || crate::semver::parse_floor(&self.version_nueva).is_none()
+            || crate::semver::parse_floor(&self.version_anterior).is_none() {
+            return Err(RecordError::CampoInvalido("identidad diario").into());
+        }
+        let all = |p| self.entradas.iter().all(|e| e.progreso == p);
+        let valid = match self.estado {
+            Descargando | Preparado | Descartado => self.entradas.iter().all(|e|
+                matches!(e.progreso, Progreso::Pendiente | Progreso::Respaldado)),
+            Armado => all(Progreso::Respaldado),
+            Aplicando => self.entradas.iter().all(|e| matches!(e.progreso, Progreso::Respaldado | Progreso::Aplicado)),
+            Probando | Confirmado => all(Progreso::Aplicado),
+            Revirtiendo => self.entradas.iter().all(|e| e.progreso != Progreso::Pendiente),
+            Revertido => all(Progreso::Restaurado) || all(Progreso::Respaldado),
+        };
+        if !valid { return Err(RecordError::CampoInvalido("estado/progreso diario").into()); }
+        for e in &self.entradas {
+            if !ruta_nativa(&e.path) { return Err(JournalError::RutaInvalida(e.path.clone())); }
+        }
+        Ok(())
+    }
+
     pub fn nuevo(id: TxnId, version_nueva: &str, version_anterior: &str) -> Self {
         Self {
             id,
@@ -203,6 +236,115 @@ impl Journal {
     pub fn pick(copias: &[&[u8]]) -> Result<Self, JournalError> {
         let (_, f) = record::pick(JOURNAL_MAGIC, JOURNAL_FORMATO, copias)?;
         Self::from_framed(&f)
+    }
+
+    /// Strict native recovery selection. A torn copy can be ignored if the
+    /// other is valid, but a CRC-valid unsupported or malformed record cannot
+    /// be hidden by an older copy. The sequence must identify its physical
+    /// copy, so publishing the successor never overwrites the selected copy.
+    pub fn pick_native(copies: [Option<&[u8]>; 2]) -> Result<Self, JournalError> {
+        let mut selected: Option<Self> = None;
+        for (index, raw) in copies.into_iter().enumerate() {
+            let Some(raw) = raw else { continue; };
+            let Ok(frame) = record::parse(JOURNAL_MAGIC, u16::MAX, raw) else { continue; };
+            if frame.formato != JOURNAL_FORMATO {
+                return Err(RecordError::FormatoDesconocido(frame.formato).into());
+            }
+            let candidate = Self::from_framed(&frame)?;
+            candidate.validate_native()?;
+            if let Some(other) = &selected {
+                let (old,new) = if other.seq < candidate.seq { (other,&candidate) } else { (&candidate,other) };
+                if old.id != new.id || old.version_nueva != new.version_nueva
+                    || old.version_anterior != new.version_anterior
+                    || old.seq.checked_add(1) != Some(new.seq) {
+                    return Err(RecordError::CampoInvalido("identidad/secuencia copias diario").into());
+                }
+                // During preparation the legacy client may still establish
+                // the inventory. Once armed, no two valid adjacent copies
+                // may contradict the native single-step contract.
+                if !matches!(old.estado, TxnState::Descargando | TxnState::Preparado)
+                    || new.estado == TxnState::Armado {
+                    new.validate_native_step(old)?;
+                } else if !matches!(new.estado, TxnState::Descargando | TxnState::Preparado | TxnState::Descartado) {
+                    return Err(RecordError::CampoInvalido("transicion copias diario").into());
+                }
+            }
+            if candidate.seq % 2 != index as u64 {
+                return Err(RecordError::CampoInvalido("ranura diario").into());
+            }
+            if selected.as_ref().is_none_or(|old| candidate.seq > old.seq) {
+                selected = Some(candidate);
+            }
+        }
+        selected.ok_or_else(|| RecordError::CampoInvalido("diario").into())
+    }
+
+    /// Prepare a single native recovery journal advance. The caller must
+    /// serialize reads, the CoW replacement and verification. No creation of
+    /// a transaction, inventory changes or skipped sequence is permitted.
+    pub fn prepare_native_advance(&self, copies: [Option<&[u8]>; 2])
+        -> Result<Vec<u8>, JournalError>
+    {
+        let old = Self::pick_native(copies)?;
+        self.validate_native()?;
+        self.validate_native_step(&old)?;
+        let bytes = self.format();
+        if Self::parse(&bytes)? != *self {
+            return Err(RecordError::CampoInvalido("serializacion diario").into());
+        }
+        Ok(bytes)
+    }
+
+    fn validate_native_step(&self, old: &Self) -> Result<(), JournalError> {
+        if old.seq.checked_add(1) != Some(self.seq)
+            || old.id != self.id
+            || old.version_nueva != self.version_nueva
+            || old.version_anterior != self.version_anterior
+            || old.kernel_nuevo != self.kernel_nuevo
+            || old.kernel_anterior != self.kernel_anterior
+            || old.entradas.len() != self.entradas.len()
+            || old.entradas.iter().zip(&self.entradas).any(|(a, b)|
+                a.path != b.path || a.accion != b.accion
+                    || a.nuevo != b.nuevo || a.respaldo != b.respaldo)
+        {
+            return Err(RecordError::CampoInvalido("avance diario").into());
+        }
+        // A state change is one event, with no simultaneous progress
+        // changes. A per-file publication changes exactly one entry in
+        // the appropriate direction, never invents completed work.
+        use crate::txn::TxnEvent as E;
+        use TxnState as S;
+        let mut changed = 0usize;
+        for (a, b) in old.entradas.iter().zip(&self.entradas) {
+            if a.progreso == b.progreso { continue; }
+            changed += 1;
+            let allowed = old.estado == self.estado && match self.estado {
+                S::Aplicando => a.progreso == Progreso::Respaldado && b.progreso == Progreso::Aplicado,
+                S::Revirtiendo => matches!(a.progreso, Progreso::Respaldado | Progreso::Aplicado)
+                    && b.progreso == Progreso::Restaurado,
+                _ => false,
+            };
+            if !allowed { return Err(RecordError::CampoInvalido("progreso diario").into()); }
+        }
+        let all = |p| self.entradas.iter().all(|e| e.progreso == p);
+        let valid = if old.estado == self.estado {
+            changed == 1 && matches!(self.estado, S::Aplicando | S::Revirtiendo)
+        } else {
+            changed == 0 && [
+                E::RegistroArranquePublicado, E::AplicacionIniciada,
+                E::AplicacionCompleta, E::PruebaSuperada, E::PruebaFallida,
+                E::ReversionSolicitada, E::ReversionCompleta, E::Abortada,
+            ].iter().any(|&event| old.estado.next(event).ok() == Some(self.estado))
+                && match self.estado {
+                    S::Armado => all(Progreso::Respaldado),
+                    S::Probando | S::Confirmado => all(Progreso::Aplicado),
+                    S::Revertido if old.estado == S::Armado => all(Progreso::Respaldado),
+                    S::Revertido => all(Progreso::Restaurado),
+                    _ => true,
+                }
+        };
+        if !valid { return Err(RecordError::CampoInvalido("transicion diario").into()); }
+        Ok(())
     }
 
     fn from_framed(f: &Framed) -> Result<Self, JournalError> {
@@ -324,8 +466,130 @@ impl Journal {
     /// secuencia nueva, y la ranura se elige por turnos.
     pub fn avanzar(&mut self, ev: crate::txn::TxnEvent) -> Result<TxnState, crate::txn::TransicionInvalida> {
         let siguiente = self.estado.next(ev)?;
+        let seq = self.seq.checked_add(1).ok_or(crate::txn::TransicionInvalida {
+            desde: self.estado, evento: ev,
+        })?;
         self.estado = siguiente;
-        self.seq += 1;
+        self.seq = seq;
         Ok(siguiente)
+    }
+}
+
+#[cfg(test)]
+mod native_publication_tests {
+    use super::*;
+    use crate::txn::TxnEvent;
+
+    fn fixture() -> Journal {
+        let mut j = Journal::nuevo(TxnId::from_manifest(b"native journal"), "0.9.1", "0.9.0");
+        j.kernel_nuevo = Some(Contenido { size: 1, hash: "a".repeat(64) });
+        j.avanzar(TxnEvent::DescargaVerificada).unwrap();
+        j
+    }
+
+    #[test]
+    fn native_journal_selects_good_copy_and_rejects_misplaced_or_future() {
+        let old = fixture();
+        let raw = old.format();
+        assert_eq!(Journal::pick_native([Some(b"torn"), Some(&raw)]).unwrap(), old);
+        assert!(Journal::pick_native([Some(&raw), None]).is_err());
+        let future = record::frame(JOURNAL_MAGIC, JOURNAL_FORMATO + 1, 2, "");
+        assert!(Journal::pick_native([Some(&future), Some(&raw)]).is_err());
+        assert!(Journal::pick_native([None, None]).is_err());
+    }
+
+    #[test]
+    fn native_journal_cannot_skip_state_or_claim_unwritten_progress() {
+        let mut old = fixture();
+        old.entradas.push(Entrada {
+            accion: Accion::Crear, progreso: Progreso::Respaldado,
+            path: "bin/new".into(),
+            nuevo: Some(Contenido { size: 1, hash: "b".repeat(64) }),
+            respaldo: None,
+        });
+        let raw = old.format();
+        let mut next = old.clone();
+        next.seq += 1;
+        next.estado = TxnState::Confirmado;
+        assert!(next.prepare_native_advance([None, Some(&raw)]).is_err());
+        next.estado = TxnState::Armado;
+        next.entradas[0].progreso = Progreso::Aplicado;
+        assert!(next.prepare_native_advance([None, Some(&raw)]).is_err());
+        next.entradas[0].progreso = Progreso::Respaldado;
+        let armed = next.prepare_native_advance([None, Some(&raw)]).unwrap();
+        next.avanzar(TxnEvent::AplicacionIniciada).unwrap();
+        let applying = next.prepare_native_advance([Some(&armed), Some(&raw)]).unwrap();
+        let mut premature = next.clone();
+        premature.avanzar(TxnEvent::AplicacionCompleta).unwrap();
+        assert!(premature.prepare_native_advance([Some(&armed), Some(&applying)]).is_err());
+        next.seq += 1;
+        next.entradas[0].progreso = Progreso::Aplicado;
+        let applied = next.prepare_native_advance([Some(&armed), Some(&applying)]).unwrap();
+        next.avanzar(TxnEvent::AplicacionCompleta).unwrap();
+        assert!(next.prepare_native_advance([Some(&applied), Some(&applying)]).is_ok());
+    }
+
+    #[test]
+    fn native_selection_rejects_mixed_operations_and_impossible_terminal_progress() {
+        let old = fixture();
+        let raw = old.format();
+        let mut other = old.clone();
+        other.seq += 1;
+        other.id = TxnId::from_manifest(b"foreign");
+        let other_raw = other.format();
+        assert!(Journal::pick_native([Some(&other_raw), Some(&raw)]).is_err());
+        let mut j = old.clone();
+        j.estado = TxnState::Confirmado;
+        j.entradas.push(Entrada { accion: Accion::Crear, progreso: Progreso::Respaldado,
+            path: "bin/new".into(), nuevo: Some(Contenido { size: 1, hash: "b".repeat(64) }), respaldo: None });
+        assert!(j.validate_native().is_err());
+        j.entradas[0].progreso = Progreso::Aplicado;
+        assert!(j.validate_native().is_ok());
+        j.entradas[0].path = "var/lib/soso-update/abc".into();
+        assert!(j.validate_native().is_err());
+    }
+
+    #[test]
+    fn native_pair_rejects_individually_valid_but_contradictory_history() {
+        let mut old=fixture();
+        old.avanzar(TxnEvent::RegistroArranquePublicado).unwrap();
+        let a=old.format();
+        let mut next=old.clone();
+        next.avanzar(TxnEvent::AplicacionIniciada).unwrap();
+        assert_eq!(Journal::pick_native([Some(&a),Some(&next.format())]).unwrap(),next);
+        next.kernel_nuevo.as_mut().unwrap().hash="c".repeat(64);
+        assert!(Journal::pick_native([Some(&a),Some(&next.format())]).is_err());
+        next=old.clone();
+        next.seq+=3;
+        assert!(Journal::pick_native([Some(&a),Some(&next.format())]).is_err());
+        next=old.clone();
+        next.seq+=1;
+        next.estado=TxnState::Confirmado;
+        assert!(Journal::pick_native([Some(&a),Some(&next.format())]).is_err());
+    }
+
+    #[test]
+    fn exhausted_sequence_does_not_change_journal() {
+        let mut j = fixture();
+        j.seq = u64::MAX;
+        let before = j.clone();
+        assert!(j.avanzar(TxnEvent::RegistroArranquePublicado).is_err());
+        assert_eq!(j, before);
+    }
+
+    #[test]
+    fn native_journal_publication_preserves_identity_and_alternates() {
+        let old = fixture();
+        let raw = old.format();
+        let mut next = old.clone();
+        next.avanzar(TxnEvent::RegistroArranquePublicado).unwrap();
+        let bytes = next.prepare_native_advance([None, Some(&raw)]).unwrap();
+        assert_eq!(Journal::pick_native([Some(&bytes), Some(&raw)]).unwrap(), next);
+        assert!(old.prepare_native_advance([None, Some(&raw)]).is_err());
+        let mut jump = next.clone();
+        jump.seq += 1;
+        assert!(jump.prepare_native_advance([None, Some(&raw)]).is_err());
+        next.version_nueva = "0.9.2".into();
+        assert!(next.prepare_native_advance([None, Some(&raw)]).is_err());
     }
 }

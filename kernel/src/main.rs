@@ -17,6 +17,8 @@ mod som_import;
 mod task;
 mod time;
 mod version;
+#[cfg(feature = "v12-native-ota-writer-dev")]
+mod ota_boot_identity;
 
 #[cfg(feature = "lxdde")]
 mod lxdde;
@@ -48,8 +50,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
+    #[cfg(feature = "v12-native-ota-writer-dev")]
+    ota_boot_identity::capture(boot_info);
 
     println!("soso {} ({})", version::version(), version::build());
+    // Runtime address of a known ELF symbol, for offline PIE symbolization.
+    // No fixed load address assumption: the bootloader can relocate the kernel.
+    println!("SOSO_KERNEL_SYMBOL kernel_main={:#x}", kernel_main as *const () as u64);
 
     // Copiar RSDP y framebuffer antes de que mm::init tome boot_info.
     let rsdp = match boot_info.rsdp_addr {
@@ -168,6 +175,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     {
         println!("boot: live-disk");
         drivers::live_disk::init();
+        drivers::updslot::detect_layout();
         // La identidad decide a dónde van los logs, así que se lee antes que
         // el log FAT y antes de montar sosofs.
         drivers::modo::init();
@@ -204,6 +212,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let pareja_coherente = drivers::txnaplica::recuperar();
     #[cfg(not(feature = "drv-live-disk"))]
     let pareja_coherente = true;
+    if !pareja_coherente && task::v12_io::root_test() {
+        task::v12_io::quarantine_ota_root();
+        println!("V12_OTA_ROOT_QUARANTINED");
+    }
     if pareja_coherente && task::v12_io::root_candidate() { drivers::logfs::init(); }
     #[cfg(feature="v12-installed-root")]
     if pareja_coherente { fs::mount_candidate_models(); }
@@ -270,7 +282,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         if drivers::hw_inv::debe_informar() {
             drivers::registry::print_hwscan();
             let _ = drivers::drvlog::flush();
-            drivers::hw_inv::guardar();
+            if pareja_coherente { drivers::hw_inv::guardar(); }
         } else {
             klogln!("hwscan: inventario sin cambios");
         }
@@ -310,6 +322,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     match task::spawn("/bin/soso-wm", mode, 0) {
                         Ok(pid) => println!("V12_DESKTOP_TEST_STARTED {pid}"),
                         Err(e) => println!("V12_DESKTOP_TEST_REJECTED {e}"),
+                    }
+                }
+                #[cfg(all(feature="v12-a1-desktop", not(feature="v12-test-desktop")))]
+                if task::v12_io::root_candidate() {
+                    // CPU composition first: do not delegate GPU authority.
+                    match task::spawn("/bin/soso-wm", "--sin-comp", 0) {
+                        Ok(pid) => println!("V12_A1_DESKTOP_STARTED {pid}"),
+                        Err(e) => println!("V12_A1_DESKTOP_REJECTED {e}"),
                     }
                 }
                 task::schedule();

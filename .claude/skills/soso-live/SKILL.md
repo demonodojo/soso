@@ -10,6 +10,25 @@ description: >-
 
 # soso — Live USB, instalación y actualizaciones
 
+## SosoFS v12 A1: estabilización (2026-12-19)
+
+El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
+instalada v12 en la ROG conservando su uso habitual, no completar todas las
+funcionalidades de v12. A partir de ahora sólo se admiten correcciones de
+regresión, seguridad, arranque, compatibilidad imprescindible, durabilidad,
+migración/recuperación y pruebas de aceptación. No ampliar GPU, reclaim de
+modelos, OTA (A2), contenedores (B), instalador directo ni resize por iniciativa
+propia. OTA permanece deshabilitada en A1. No activar v12 por defecto.
+
+Ejecutar el CI completo sin [skip ci] ni ocultar fallos; registrar la revisión,
+resultados y logs. A1 exige arranque UEFI instalado, shell/SSH, lectura/escritura
+y persistencia, DAC, aplicaciones habituales, escritorio básico si se utiliza,
+modelos existentes y aislamiento de otras particiones. QEMU no certifica
+hardware: antes de migrar, comprobar la geometría real, copia completa
+verificada (GPT/ESP/root/modelos), restauración en medio desechable y arranque
+de la release frontera. Nunca escribir el disco activo ni aceptar un fallo
+como autorización para formatear. Plan: docs/PLAN-SOSOFS-V12-ROG.md.
+
 ## Plan aplicable y seguimiento
 
 Al avanzar un plan de instalación, OTA, recuperación o automejora, leer

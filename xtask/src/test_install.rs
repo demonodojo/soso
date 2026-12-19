@@ -1122,6 +1122,25 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         view.create("/bin/v12-linux-models", &elf, 0, 0o755, false)
             .map_err(|e| format!("install Linux model ELF: {e:?}"))?;
         view.chmod("/bin/v12-linux-models", 0o755).map_err(|e| format!("{e:?}"))?;
+        // Exercise the synthetic insertion case independently of the
+        // physical placeholder shipped by some releases. Only modify the
+        // disposable candidate; refuse to remove a nonempty directory,
+        // symlink or unrelated file.
+        if std::env::var("SOSO_V12_TEST_NO_MODELS_PLACEHOLDER").as_deref() == Ok("1") {
+            match view.path_metadata("/models", false) {
+                Ok((_, st, _)) if st.file_type == sosofs::layout::FT_DIR => {
+                    view.remove_directory("/models")
+                        .map_err(|e| format!("remove empty models fixture placeholder: {e:?}"))?;
+                }
+                Ok(_) => return Err("models fixture placeholder is not a directory".into()),
+                Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound)) => {},
+                Err(e) => return Err(format!("inspect models fixture placeholder: {e:?}")),
+            }
+            if !matches!(view.path_metadata("/models", false),
+                Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))) {
+                return Err("models fixture placeholder still exists".into());
+            }
+        }
         drop(view);
         let report = editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
             .map_err(|e| format!("candidate integrity after fixture installation: {e:?}"))?;
@@ -1148,8 +1167,18 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     };
     let model_reclaim = model_pressure || stream_mib.is_some()
         || std::env::var("SOSO_V12_TEST_MODEL_RECLAIM").as_deref() == Ok("1");
+    let a1 = std::env::var("SOSO_V12_TEST_A1").as_deref()==Ok("1");
+    let guest_write = std::env::var("SOSO_V12_TEST_OTA_GUEST_WRITE").as_deref() == Ok("1");
+    let terminal_rehearsal = guest_write || std::env::var("SOSO_V12_TEST_OTA_TERMINAL").as_deref() == Ok("1");
+    if terminal_rehearsal && std::env::var_os("SOSO_KERNEL_ELF").is_some() {
+        return Err("terminal rehearsal requires the freshly built development ELF".into());
+    }
     let desktop_apps = std::env::var("SOSO_V12_TEST_DESKTOP_APPS").as_deref() == Ok("1");
     let desktop = desktop_apps || std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
+    if a1 && (terminal_rehearsal || model_reclaim || desktop || stream_mib.is_some()
+        || std::env::var_os("SOSO_KERNEL_ELF").is_some()) {
+        return Err("A1 requires the ordinary installed-root build without experimental guest writers, desktop or model features".into());
+    }
     let mut features = vec![if model_pressure {
         "v12-test-model-pressure"
     } else if model_reclaim {
@@ -1170,9 +1199,18 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             features.push("v12-test-desktop-apps");
         }
     }
+    if a1 { features.push("v12-a1-desktop"); }
+    if guest_write { features.push("v12-test-ota-guest-write"); }
+    else if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
     let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
         false,&features);
-    let launch=|serial:&Path, name:&str| -> Result<Matar,String> {
+    let launch_disk=|disk:&Path, serial:&Path, name:&str| -> Result<Matar,String> {
+    let tagged=guest_write && name.starts_with("OVMF_VARS-v12-ota-guest-tagged-");
+    if tagged && disk!=dir.join("nvme-v12-ota-native-layout.img").as_path() {
+        return Err("guest-write controller tag requires disposable expanded image".into());
+    }
+    let nvme=if tagged {"nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=1"}
+        else {"nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"};
     let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
     qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
@@ -1180,15 +1218,18 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     crate::apply_firmware_named(&mut qemu,&boot,name);
     qemu.args(["-drive",&format!("format=raw,if=none,id=candidateboot,file={}",boot.display())])
         .args(["-device","virtio-blk-pci,drive=candidateboot,bootindex=0"])
-        .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",candidate.display())])
-        .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=1"]);
+        .args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",disk.display())])
+        .args(["-device",nvme]);
     crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
     qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
         .stdout(Stdio::null()).stderr(Stdio::null());
     Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
     };
+    let launch=|serial:&Path, name:&str| launch_disk(&candidate, serial, name);
     let serial=dir.join("boot-v12-installed.log");
     let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
+    esperar_en_fichero(&serial,"V12_OTA_ESP_READ_ONLY",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
@@ -1200,7 +1241,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_EXIT code=0",Duration::from_secs(60))?;
         esperar_en_fichero(&serial,"V12_DESKTOP_TEST_FB_RELEASED",Duration::from_secs(60))?;
         if desktop_apps {
-            for marker in ["soso-wm: prueba-v12 OK","V12_DESKTOP_TEST_CHILDREN pty=2 client=1"] {
+            for marker in ["soso-wm: prueba-v12 OK","V12_DESKTOP_TEST_CHILDREN pty=2 client=1",
+                "V12_DESKTOP_TEST_CLEANUP_OK"] {
                 esperar_en_fichero(&serial,marker,Duration::from_secs(60))?;
             }
         }
@@ -1214,6 +1256,15 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     // Exercise the non-PTY channel as well as the interactive SSH script.
     // The session has parent PID 0 but must keep ordinary credentials.
     let key = root.join("target/soso_test_key");
+    if desktop_apps {
+        let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+            "/bin/socker-prueba v12-candidate-desktop-reuse", b"", Duration::from_secs(60))?;
+        if code != 0 || !String::from_utf8_lossy(&out).lines()
+            .any(|line| line.trim() == "V12_CANDIDATE_DESKTOP_REUSE_OK") {
+            return Err(format!("desktop resources not reusable: status {code}, output {:?}",
+                String::from_utf8_lossy(&out)));
+        }
+    }
     let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
         "echo v12-ssh-exec; exit 3", b"", Duration::from_secs(60))?;
     if code != 3 || out != b"v12-ssh-exec\n" {
@@ -1225,34 +1276,55 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         .any(|line| line.trim()=="V12_CANDIDATE_CREDENTIALS_OK") {
         return Err(format!("candidate SSH exec credentials: status {code}, output {:?}", String::from_utf8_lossy(&out)));
     }
-    let script = if model_reclaim {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\n/bin/socker-prueba v12-candidate-models-concurrent\n/bin/socker-prueba v12-candidate-models-shared\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
-    } else {
-        "/bin/socker-prueba v12-candidate-credentials\n/bin/socker-prueba v12-candidate-native-apps\n/bin/socker-prueba v12-candidate-tls\n/bin/socker-prueba v12-candidate-models\n/bin/socker-prueba v12-candidate-models-linux\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n"
+    // Exercise binary channel data and EOF independently of the PTY.
+    // More than one SSH packet, with all byte values and control characters.
+    let binary: Vec<u8> = (0..(96 * 1024 + 17))
+        .map(|i| ((i * 31) ^ (i >> 8)) as u8).collect();
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT, "cat", &binary,
+        Duration::from_secs(120))?;
+    if code != 0 || out != binary {
+        return Err(format!("candidate SSH binary roundtrip: status {code}, expected {} bytes, got {}",
+            binary.len(), out.len()));
+    }
+    // Each expensive probe gets its own bounded non-PTY channel and exit
+    // status. A marker printed before a later failure cannot pass the test.
+    // Do not retry on this persistent guest: failed probes may leave state.
+    let probe = |name: &str, markers: &[&str], seconds: u64| -> Result<(), String> {
+        let command = format!("/bin/socker-prueba {name}");
+        let (code, out) = crate::test::ssh_exec(&key, SSH_PORT, &command,
+            b"", Duration::from_secs(seconds))?;
+        let output = String::from_utf8_lossy(&out);
+        if code != 0 || !markers.iter().all(|marker|
+            output.lines().any(|line| line.trim() == *marker)) {
+            return Err(format!("candidate probe {name}: status {code}, output {output}"));
+        }
+        Ok(())
     };
-    let script = match stream_mib {
-        Some(mib) => script.replace("echo installed-v12-persisted", &format!(
-            "/bin/socker-prueba v12-candidate-models-stream {mib}\necho installed-v12-persisted"
-        )),
-        None => script.to_owned(),
-    };
-    let output=ssh_guion(&root.join("target/soso_test_key"),SSH_PORT,&script,
-        Duration::from_secs(if stream_mib.is_some() { 7200 } else if model_pressure { 600 } else if model_reclaim { 420 } else { 240 }))?;
+    probe("v12-candidate-native-apps", &["V12_CANDIDATE_NATIVE_APPS_OK"], 240)?;
+    probe("v12-candidate-tls", &["V12_CANDIDATE_TLS_SERVICE_OK"], 60)?;
+    probe("v12-candidate-models", &["V12_CANDIDATE_MODELS_IO_OK",
+        "V12_CANDIDATE_MODELS_COPYIN_OK"], 240)?;
+    probe("v12-candidate-models-linux", &["V12_CANDIDATE_LINUX_MODELS_OK"], 240)?;
+    if model_reclaim {
+        let seconds = if model_pressure { 600 } else { 420 };
+        probe("v12-candidate-models-concurrent",
+            &["V12_CANDIDATE_MODELS_CONCURRENT_OK"], seconds)?;
+        probe("v12-candidate-models-shared",
+            &["V12_CANDIDATE_MODELS_SHARED_OK"], seconds)?;
+    }
+    if let Some(mib) = stream_mib {
+        probe(&format!("v12-candidate-models-stream {mib}"),
+            &["V12_CANDIDATE_MODELS_STREAM_OK", "V12_MODEL_STREAM_PASS_OK pass=0",
+                "V12_MODEL_STREAM_PASS_OK pass=1"], 7200)?;
+    }
+    // Retain a separate interactive PTY session, including ordinary
+    // credentials and the durable write checked by the offline verifier.
+    let script = "/bin/socker-prueba v12-candidate-credentials\necho installed-v12-persisted > /v12-installed-probe\ncat /v12-installed-probe\nexit\n";
+    let output=ssh_guion(&key,SSH_PORT,script,Duration::from_secs(120))?;
     drop(guest);
     if !output.lines().any(|line|line.trim()=="V12_CANDIDATE_CREDENTIALS_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_NATIVE_APPS_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_TLS_SERVICE_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_IO_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_COPYIN_OK")
-        || !output.lines().any(|line|line.trim()=="V12_CANDIDATE_LINUX_MODELS_OK")
-        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_CONCURRENT_OK"))
-        || (model_reclaim && !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_SHARED_OK"))
-        || (stream_mib.is_some() && (
-            !output.lines().any(|line|line.trim()=="V12_CANDIDATE_MODELS_STREAM_OK")
-            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=0")
-            || !output.lines().any(|line|line.trim()=="V12_MODEL_STREAM_PASS_OK pass=1")))
         || !output.lines().any(|line|line.trim()=="installed-v12-persisted") {
-        return Err(format!("candidate write did not complete: {output}"));
+        return Err(format!("candidate interactive write did not complete: {output}"));
     }
     let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
     if model_reclaim {
@@ -1325,6 +1397,901 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     Ok(())
     };
     compare_neighbours()?;
+    // The offline mount above is not a boot test. Start the same installed
+    // image with a fresh guest and require the native executable to read
+    // the committed bytes through VFS, not just through the host library.
+    let reboot_log = dir.join("boot-v12-installed-reboot.log");
+    let guest = launch(&reboot_log, "OVMF_VARS-v12-installed-reboot.fd")?;
+    esperar_en_fichero(&reboot_log, "V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme", Duration::from_secs(240))?;
+    esperar_en_fichero(&reboot_log, "V12_CANDIDATE_SHELL_READY", Duration::from_secs(240))?;
+    if desktop {
+        esperar_en_fichero(&reboot_log, "V12_DESKTOP_TEST_EXIT code=0", Duration::from_secs(180))?;
+        esperar_en_fichero(&reboot_log, "V12_DESKTOP_TEST_FB_RELEASED", Duration::from_secs(60))?;
+        if desktop_apps {
+            esperar_en_fichero(&reboot_log, "V12_DESKTOP_TEST_CLEANUP_OK", Duration::from_secs(60))?;
+        }
+    }
+    let (code, out) = crate::test::ssh_exec(&key, SSH_PORT,
+        "/bin/cat /v12-installed-probe", b"", Duration::from_secs(60))?;
+    if code != 0 || out != b"installed-v12-persisted\n" {
+        return Err(format!("candidate reboot persistence: status {code}, output {:?}",
+            String::from_utf8_lossy(&out)));
+    }
+    probe("v12-candidate-credentials", &["V12_CANDIDATE_CREDENTIALS_OK"], 60)?;
+    drop(guest);
+    let log = std::fs::read_to_string(&reboot_log).map_err(|e| e.to_string())?;
+    if log.contains("fs: sosofs live (generación") {
+        return Err("unexpected legacy root fallback after reboot".into());
+    }
+    let mut editor = sosofs::migration::OfflineV12::open(CandidateRoot {
+        file: std::fs::File::open(&candidate).map_err(|e|e.to_string())?,
+        offset, blocks: length / BLOCK_SIZE as u64, writable: false,
+    }, sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+    let report = editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("candidate reboot integrity: {e:?}"))?;
+    if report.unreferenced_blocks != 0 {
+        return Err("candidate reboot leaked allocations".into());
+    }
+    drop(editor);
+    compare_neighbours()?;
+    // Do not let an installed native root start init, firmware or models
+    // with an OTA decision that its recovery writer cannot handle yet.
+    // These are synthetic records on the disposable candidate only.
+    {
+        use soso_update_core::txn::bootrec::{BootRecord, Decision, BOOTREC_SIZE};
+        use soso_update_core::txn::TxnId;
+        let esp = gpt_part_lba(&candidate, 1).ok_or("missing ESP for OTA rejection")?;
+        let original = crate::fat32_write::read_root_file(&candidate, esp, b"SOSOTXN BIN")?;
+        if original.len() != BOOTREC_SIZE { return Err("invalid OTA fixture slot size".into()); }
+        let encode = |rec: &BootRecord| -> Result<Vec<u8>, String> {
+            let slot = rec.format().map_err(|e| format!("OTA fixture: {e:?}"))?;
+            let mut raw = vec![0u8; BOOTREC_SIZE];
+            let at = rec.ranura() * slot.len();
+            raw[at..at + slot.len()].copy_from_slice(&slot);
+            Ok(raw)
+        };
+        let id = TxnId::from_manifest(b"v12 installed rejection");
+        let pending = BootRecord::nuevo(Decision::Armado, id, "0.9.1", "0.9.0", 1);
+        let mut future = BootRecord::nuevo(Decision::Idle, id, "4294967295.0.0", "4294967295.0.0", 1);
+        future.elevar_suelo("4294967295.0.0").map_err(|e| format!("{e:?}"))?;
+        let rescue = BootRecord::nuevo(Decision::Rescatar, id, "0.9.1", "0.9.0", 1).con_punto(id);
+        for (name, raw, marker) in [
+            ("armed", encode(&pending)?, "decision or release floor"),
+            ("rescue", encode(&rescue)?, "decision or release floor"),
+            ("floor", encode(&future)?, "decision or release floor"),
+            ("corrupt", vec![0xa5; BOOTREC_SIZE], "unreadable decision"),
+        ] {
+            crate::fat32_write::overwrite_in_dir(&candidate, esp, &[], b"SOSOTXN BIN", &raw)?;
+            let headers = leer_en(&candidate, offset, 2 * BLOCK_SIZE)?;
+            let serial = dir.join(format!("boot-v12-ota-{name}.log"));
+            let guest = launch(&serial, &format!("OVMF_VARS-v12-ota-{name}.fd"))?;
+            esperar_en_fichero(&serial, &format!("V12_OTA_BOOT_REJECTED: {marker}"), Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+            drop(guest);
+            let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+            if !log.contains("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme")
+                || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                || log.contains("V12_MODELS_RO_MOUNTED")
+                || log.contains("V12_CANDIDATE_SHELL_READY")
+                || log.contains("fs: sosofs live (generación")
+                || leer_en(&candidate, offset, 2 * BLOCK_SIZE)? != headers
+                || crate::fat32_write::read_root_file(&candidate, esp, b"SOSOTXN BIN")? != raw {
+                return Err(format!("unsafe installed OTA rejection: {name}"));
+            }
+        }
+        crate::fat32_write::overwrite_in_dir(&candidate, esp, &[], b"SOSOTXN BIN", &original)?;
+        compare_neighbours()?;
+    }
+    // A missing or wrong-sized FAT directory entry must not be silently
+    // recreated by legacy provisioning. Use a separate disposable disk,
+    // and hash every ESP chunk before and after each rejected boot.
+    {
+        let damaged = dir.join("nvme-v12-ota-slot-damaged.img");
+        crate::copy_sparse(&candidate, &damaged);
+        let (first, last) = crate::package_live::partition_range(&damaged, 1)
+            .ok_or("missing ESP for damaged slot fixture")?;
+        let esp_digest = || -> Result<Vec<String>, String> {
+            let mut file = std::fs::File::open(&damaged).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(first.checked_mul(512).ok_or("ESP offset overflow")?))
+                .map_err(|e| e.to_string())?;
+            let mut remaining = last.checked_sub(first).and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_mul(512)).ok_or("ESP length overflow")?;
+            let mut hashes = Vec::new();
+            let mut buf = vec![0u8; 1024 * 1024];
+            while remaining != 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+                hashes.push(soso_update_core::hex_sha256(&buf[..n]));
+                remaining -= n as u64;
+            }
+            Ok(hashes)
+        };
+        crate::fat32_write::delete_root_file(&damaged, first, b"SOSOTXN BIN")?;
+        for (name, expected_size) in [("missing", None), ("short", Some(512u32))] {
+            if let Some(size) = expected_size {
+                crate::fat32_write::write_root_file(&damaged, first, b"SOSOTXN ", b"BIN",
+                    &vec![0u8; size as usize])?;
+            }
+            let before = esp_digest()?;
+            let headers = leer_en(&damaged, offset, 2 * BLOCK_SIZE)?;
+            let serial = dir.join(format!("boot-v12-ota-slot-{name}.log"));
+            let guest = launch_disk(&damaged, &serial, &format!("OVMF_VARS-v12-ota-slot-{name}.fd"))?;
+            esperar_en_fichero(&serial, "V12_OTA_ESP_READ_ONLY", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial, "V12_OTA_ESP_REJECTED:", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial, "V12_OTA_BOOT_REJECTED: unreadable decision", Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+            drop(guest);
+            let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
+            let size = crate::fat32_write::find_root_entry(&damaged, first, b"SOSOTXN BIN")?
+                .map(|(_, size)| size);
+            if size != expected_size || esp_digest()? != before
+                || leer_en(&damaged, offset, 2 * BLOCK_SIZE)? != headers
+                || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                || log.contains("V12_MODELS_RO_MOUNTED")
+                || log.contains("fs: sosofs live (generación") {
+                return Err(format!("unsafe OTA slot rejection: {name}"));
+            }
+        }
+        std::fs::remove_file(&damaged).map_err(|e| e.to_string())?;
+    }
+    // Optional full-disk offline expansion, never the main candidate.
+    // The guest uses the newly built kernel on its separate boot disk;
+    // this does not certify the old shim on the converted installation.
+    if a1 || terminal_rehearsal || std::env::var("SOSO_V12_TEST_OTA_NATIVE_LAYOUT").as_deref() == Ok("1") {
+        use soso_update_core::txn::bootrec::{BootLayout, BootRecord, Decision};
+        use soso_update_core::txn::TxnId;
+        let expanded = dir.join("nvme-v12-ota-native-layout.img");
+        if expanded.exists() { std::fs::remove_file(&expanded).map_err(|e| e.to_string())?; }
+        crate::ota_image::prepare_copy(&candidate, &expanded)?;
+        let (first,last) = crate::package_live::partition_range(&expanded,1)
+            .ok_or("missing expanded ESP")?;
+        let esp_len = last.checked_sub(first).and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(512)).ok_or("ESP length overflow")?;
+        let esp_hash = || -> Result<Vec<String>,String> {
+            let mut file = std::fs::File::open(&expanded).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(first*512)).map_err(|e|e.to_string())?;
+            let mut remaining = esp_len;
+            let mut buf = vec![0; 1024*1024];
+            let mut hashes = Vec::new();
+            while remaining != 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+                hashes.push(soso_update_core::hex_sha256(&buf[..n]));
+                remaining -= n as u64;
+            }
+            Ok(hashes)
+        };
+        let original = crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+        if original.len()!=BootLayout::Native.size() { return Err("wrong native layout size".into()); }
+        let before = esp_hash()?;
+        let serial = dir.join("boot-v12-ota-native-layout.log");
+        let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-layout.fd")?;
+        esperar_en_fichero(&serial,"V12_OTA_NATIVE_LAYOUT_READ_ONLY",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_NATIVE_PAIR_CERTIFIED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        drop(guest);
+        if esp_hash()? != before { return Err("native layout ESP changed at boot".into()); }
+        if a1 {
+            // The previous boot used a separate loader disk. For A1 we
+            // also require the actual installed UEFI path, with no second
+            // boot disk that could conceal a stale or broken shim.
+            crate::ota_image::install_a1_fixture_boot(&expanded,&boot,&crate::version::read_version(root))?;
+            let launch_installed=|serial:&Path,name:&str|->Result<Matar,String>{
+                if crate::ovmf_paths().is_none() {return Err("A1 direct boot requires OVMF".into());}
+                let _=std::fs::remove_file(serial);
+                let mut qemu=Command::new("qemu-system-x86_64");
+                qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+                crate::apply_qemu_accel(&mut qemu);
+                crate::apply_firmware_named(&mut qemu,&boot,name);
+                qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",expanded.display())])
+                    .args(["-device","nvme,serial=soso-v12-installed,drive=nvme0,bootindex=0"]);
+                crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
+                qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+                    .stdout(Stdio::null()).stderr(Stdio::null());
+                Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
+            };
+            let outside=crate::ota_image::guest_fixture_outside_root(&expanded)?;
+            for reboot in [false,true] {
+                let serial=dir.join(if reboot {"boot-v12-a1-direct-reboot.log"} else {"boot-v12-a1-direct.log"});
+                let guest=launch_installed(&serial,if reboot {"OVMF_VARS-v12-a1-direct-reboot.fd"} else {"OVMF_VARS-v12-a1-direct.fd"})?;
+                for marker in ["V12_OTA_NATIVE_LAYOUT_READ_ONLY","V12_OTA_NATIVE_PAIR_CERTIFIED",
+                    "V12_OTA_HISTORY_CERTIFIED","V12_CANDIDATE_SHELL_READY","V12_MODELS_RO_MOUNTED models=",
+                    "V12_A1_DESKTOP_STARTED","V12_A1_DESKTOP_FRAME_PRESENTED"] {
+                    esperar_en_fichero(&serial,marker,Duration::from_secs(240))?;
+                }
+                let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,"/bin/soso-update estado",b"",Duration::from_secs(60))?;
+                if code!=0 || !String::from_utf8_lossy(&out).contains("OTA: deshabilitada") {
+                    return Err("A1 OTA policy not visible to userspace".into());
+                }
+                for command in ["/bin/soso-update aplicar --forzar --local /nonexistent-a1",
+                    "/bin/soso-update revertir","/bin/soso-update transicion","/bin/soso-update recuperar --disco 0 --pedir"] {
+                    let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(60))?;
+                    if code==0 || !String::from_utf8_lossy(&out).contains("OTA deshabilitada") {
+                        return Err(format!("A1 did not reject OTA command early: {command}"));
+                    }
+                }
+                let command=if reboot {"cat /tmp/v12-a1-direct-persisted"} else {
+                    "echo a1-direct-persisted > /tmp/v12-a1-direct-persisted; cat /tmp/v12-a1-direct-persisted"
+                };
+                let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(60))?;
+                if code!=0 || !String::from_utf8_lossy(&out).lines().any(|l|l.trim()=="a1-direct-persisted") {
+                    return Err("A1 direct boot root write/reboot readback failed".into());
+                }
+                drop(guest);
+                if crate::ota_image::guest_fixture_outside_root(&expanded)?!=outside {
+                    return Err("A1 direct boot modified ESP/GPT or neighboring partition".into());
+                }
+                let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                if report.unreferenced_blocks!=0 {return Err("A1 direct boot leaked blocks".into());}
+            }
+            println!("V12_A1_DIRECT_BOOT_AND_REBOOT_OK");
+        }
+        let pending = BootRecord::nuevo(Decision::Armado,TxnId::from_manifest(b"expanded pending"),
+            "0.9.1","0.9.0",1);
+        let mut raw = vec![0; BootLayout::Native.size()];
+        let at = pending.ranura()*BootLayout::Native.slot_size();
+        raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+            &pending.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+        crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+        let before = esp_hash()?;
+        let headers = leer_en(&expanded,offset,2*BLOCK_SIZE)?;
+        let serial = dir.join("boot-v12-ota-native-pending.log");
+        let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-pending.fd")?;
+        esperar_en_fichero(&serial,"V12_OTA_BOOT_REJECTED: decision or release floor",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+        drop(guest);
+        if esp_hash()?!=before || leer_en(&expanded,offset,2*BLOCK_SIZE)?!=headers {
+            return Err("native pending decision modified disk".into());
+        }
+        let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
+        if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED") {
+            return Err("native pending decision allowed init".into());
+        }
+        // A terminal decision is not sufficient when the actual root has a
+        // different release, even before a persistent floor is established.
+        let wrong = BootRecord::nuevo(Decision::Idle,TxnId::from_manifest(b"expanded wrong release"),
+            "4294967295.0.0","4294967295.0.0",1);
+        let mut raw = vec![0; BootLayout::Native.size()];
+        let at = wrong.ranura()*BootLayout::Native.slot_size();
+        raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+            &wrong.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+        crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+        let before = esp_hash()?;
+        let headers = leer_en(&expanded,offset,2*BLOCK_SIZE)?;
+        let serial = dir.join("boot-v12-ota-native-wrong-release.log");
+        let guest = launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-native-wrong-release.fd")?;
+        esperar_en_fichero(&serial,"V12_OTA_BOOT_REJECTED: native root release mismatch",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+        drop(guest);
+        if esp_hash()?!=before || leer_en(&expanded,offset,2*BLOCK_SIZE)?!=headers {
+            return Err("native release mismatch modified disk".into());
+        }
+        let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+        if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED") {
+            return Err("native release mismatch allowed init".into());
+        }
+        // Direct loader path on the separate boot disk: the kernel must
+        // detect a dirty mailbox even without the installed shim.
+        crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&original)?;
+        for (name, filename, payload, marker) in [
+            ("mailbox", b"SOSOUPD TXT", soso_update_core::Mailbox::format_revertir(), "native mailbox not idle"),
+            ("metadata", b"SOSOKRN MET", soso_update_core::KernelMeta::staged("0.9.1",1,&"a".repeat(64)).format(), "native metadata not idle"),
+        ] {
+            let saved = crate::fat32_write::read_root_file(&expanded,first,filename)?;
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],filename,&payload)?;
+            let before = esp_hash()?;
+            let headers = leer_en(&expanded,offset,2*BLOCK_SIZE)?;
+            let serial = dir.join(format!("boot-v12-ota-native-{name}.log"));
+            let guest = launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-native-{name}.fd"))?;
+            esperar_en_fichero(&serial,&format!("V12_OTA_BOOT_REJECTED: {marker}"),Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+            drop(guest);
+            let log = std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+            if esp_hash()? != before || leer_en(&expanded,offset,2*BLOCK_SIZE)? != headers
+                || log.contains("V12_CANDIDATE_SHELL_READY")
+                || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                || log.contains("V12_MODELS_RO_MOUNTED") {
+                return Err(format!("unsafe native kernel pair rejection: {name}"));
+            }
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],filename,&saved)?;
+        }
+        if terminal_rehearsal {
+            use soso_update_core::txn::{TxnState, journal::{Journal, Contenido, Entrada, Accion, Progreso}};
+            // The test boot disk is independent of the installed target.
+            // Compare the actual artifact packaged by this build, not a
+            // digest obtained from the guest or the target ESP.
+            let elf=std::fs::read(root.join("target/kernel/x86_64-soso/debug/kernel"))
+                .map_err(|e|e.to_string())?;
+            if !elf.starts_with(b"\x7fELF") || elf.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+                return Err("invalid terminal rehearsal ELF".into());
+            }
+            let kernel=Contenido{size:elf.len() as u64,hash:soso_update_core::hex_sha256(&elf)};
+            let payload=b"native OTA terminal fixture\n";
+            let old_payload=b"previous OTA fixture contents\n";
+            let guid=crate::ota_image::certified_esp_guid(&expanded)?;
+            // The retained kernel is the exact test ELF, not a second
+            // independently built release. This fixture exercises identity
+            // and backup verification, not a real version upgrade.
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&elf)?;
+            let id=TxnId::from_manifest(b"v12 terminal rehearsal");
+            let base=format!("/var/lib/soso-update/{}",id.dir());
+            let active="/var/lib/soso-v12-terminal-fixture";
+            let write_journal=|bad_kernel:bool,bad_content:bool,create:bool,reverse:bool| -> Result<BootRecord,String> {
+                let file=std::fs::OpenOptions::new().read(true).write(true)
+                    .open(&expanded).map_err(|e|e.to_string())?;
+                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                let release=view.read("/etc/soso-release").map_err(|e|format!("{e:?}"))?;
+                let release=std::str::from_utf8(&release).map_err(|e|e.to_string())?
+                    .lines().find_map(|l|l.strip_prefix("version=")).ok_or("missing release")?;
+                if create {
+                    for path in ["/var/lib/soso-update",base.as_str()] {
+                        match view.path_metadata(path,false) {
+                            Ok((_,st,_)) if path!=base.as_str() && st.file_type==sosofs::layout::FT_DIR=>{},
+                            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                                view.create(path,&[],0,0o700,true).map_err(|e|format!("{e:?}"))?,
+                            _=>return Err(format!("unexpected fixture directory {path}")),
+                        }
+                    }
+                    for suffix in ["respaldo","respaldo/var","respaldo/var/lib"] {
+                        view.create(&format!("{base}/{suffix}"),&[],0,0o700,true)
+                            .map_err(|e|format!("{e:?}"))?;
+                    }
+                    view.create(active,payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                    view.create(&format!("{base}/respaldo/{}",active.trim_start_matches('/')),
+                        old_payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                }
+                let mut j=Journal::nuevo(id,release,release);
+                j.seq=5;
+                j.estado=if reverse {TxnState::Revertido} else {TxnState::Confirmado};
+                if !create {
+                    let contents=if reverse && !bad_content {old_payload.as_slice()} else {payload.as_slice()};
+                    view.replace_or_create_regular(active,contents,0,0o600)
+                        .map_err(|e|format!("{e:?}"))?;
+                }
+                let mut k=kernel.clone();
+                if bad_kernel { k.hash="0".repeat(64); }
+                j.kernel_nuevo=Some(if reverse {kernel.clone()} else {k.clone()});
+                j.kernel_anterior=Some(if reverse {k} else {kernel.clone()});
+                j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:if reverse {Progreso::Restaurado} else {Progreso::Aplicado},
+                    path:active.trim_start_matches('/').into(),
+                    respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)}),
+                    nuevo:Some(Contenido{size:payload.len() as u64,
+                        hash:if bad_content && !reverse {"0".repeat(64)} else {soso_update_core::hex_sha256(payload)}})});
+                j.validate_native().map_err(|e|format!("{e:?}"))?;
+                let mut entries=j.entradas.clone();
+                entries[0].nuevo=None;
+                entries[0].progreso=Progreso::Respaldado;
+                let point=soso_update_core::txn::punto::Punto::nuevo(id,release,"terminal-fixture",&guid,
+                    kernel.clone(),entries);
+                point.validar_inventario_nativo(&j,&guid).map_err(|e|format!("{e:?}"))?;
+                view.replace_or_create_regular(&format!("{base}/punto.rec"),&point.format(),0,0o600)
+                    .map_err(|e|format!("{e:?}"))?;
+                let mut prior=j.clone();
+                prior.seq=4;
+                prior.estado=if reverse {TxnState::Revirtiendo} else {TxnState::Probando};
+                view.replace_or_create_regular(&format!("{base}/diario.0"),&prior.format(),0,0o600)
+                    .map_err(|e|format!("{e:?}"))?;
+                view.replace_or_create_regular(&format!("{base}/diario.1"),&j.format(),0,0o600)
+                    .map_err(|e|format!("{e:?}"))?;
+                drop(view);
+                let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+                    .map_err(|e|format!("{e:?}"))?;
+                if report.unreferenced_blocks!=0 { return Err("terminal fixture leaked blocks".into()); }
+                Ok(BootRecord::nuevo(if reverse {Decision::Revertir} else {Decision::Probando},id,release,release,1).con_punto(id))
+            };
+            let disk_hash=|| -> Result<Vec<String>,String> {
+                let mut f=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                let mut left=f.metadata().map_err(|e|e.to_string())?.len();
+                let mut buf=vec![0;1024*1024];
+                let mut hashes=Vec::new();
+                while left!=0 {
+                    let n=left.min(buf.len() as u64) as usize;
+                    f.read_exact(&mut buf[..n]).map_err(|e|e.to_string())?;
+                    hashes.push(soso_update_core::hex_sha256(&buf[..n]));
+                    left-=n as u64;
+                }
+                Ok(hashes)
+            };
+            for (name,bad_kernel,bad_content,bad_backup,marker) in [
+                ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                ("wrong-kernel",true,false,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
+                ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
+                ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
+            ] {
+                let rec=write_journal(bad_kernel,bad_content,name=="valid",false)?;
+                if bad_backup {
+                    let mut bad=elf.clone();
+                    bad[0]^=1;
+                    crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&bad)?;
+                }
+                let mut raw=vec![0;BootLayout::Native.size()];
+                let at=rec.ranura()*BootLayout::Native.slot_size();
+                raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+                    &rec.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+                crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+                let before=disk_hash()?;
+                let serial=dir.join(format!("boot-v12-ota-terminal-{name}.log"));
+                let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-terminal-{name}.fd"))?;
+                esperar_en_fichero(&serial,marker,Duration::from_secs(240))?;
+                esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                drop(guest);
+                let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                if log.contains("V12_CANDIDATE_SHELL_READY") || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                    || disk_hash()?!=before {
+                    return Err(format!("terminal rehearsal modified disk or allowed init: {name}"));
+                }
+            }
+            // Restore valid durable evidence after the negative cases.
+            // QEMU is stopped; exercise publication on this regular
+            // disposable image from the host, never on a real device.
+            let rec=write_journal(false,false,false,false)?;
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOKRN BIN",&elf)?;
+            let mut raw=vec![0;BootLayout::Native.size()];
+            let at=rec.ranura()*BootLayout::Native.slot_size();
+            raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+                &rec.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+            crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+            let closed=crate::ota_image::publish_terminal_fixture(&expanded,&elf)?;
+            if closed.decision!=Decision::Confirmado || closed.seq!=rec.seq+1
+                || closed.id!=rec.id || closed.punto!=rec.punto {
+                return Err("terminal fixture did not close the original transaction".into());
+            }
+            let before=disk_hash()?;
+            if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                return Err("terminal fixture was published twice or repeat changed disk".into());
+            }
+            let before=esp_hash()?;
+            let serial=dir.join("boot-v12-ota-terminal-closed.log");
+            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-closed.fd")?;
+            esperar_en_fichero(&serial,"V12_OTA_KERNEL_BACKUP_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+            drop(guest);
+            if esp_hash()?!=before {return Err("closed fixture changed ESP during normal boot".into());}
+            // Exercise persisted uncertain publication on a real file,
+            // then start a fresh session or reject a duplicate closure.
+            use crate::ota_image::FixtureFault;
+            let install_record=|rec:&BootRecord|->Result<(),String> {
+                let mut raw=vec![0;BootLayout::Native.size()];
+                let at=rec.ranura()*BootLayout::Native.slot_size();
+                raw[at..at+BootLayout::Native.slot_size()].copy_from_slice(
+                    &rec.format_layout(BootLayout::Native).map_err(|e|format!("{e:?}"))?);
+                crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
+                Ok(())
+            };
+            for fault in [FixtureFault::Prefix(0),FixtureFault::Prefix(64),FixtureFault::Prefix(512),
+                FixtureFault::Prefix(4096),FixtureFault::FlushAck,FixtureFault::Readback] {
+                install_record(&rec)?;
+                let selected=crate::ota_image::interrupt_terminal_fixture(&expanded,&elf,fault)?;
+                if matches!(fault,FixtureFault::Prefix(0)|FixtureFault::Prefix(64)) && selected!=rec {
+                    return Err(format!("torn prefix selected wrong decision: {fault:?}"));
+                }
+                if matches!(fault,FixtureFault::Prefix(4096)|FixtureFault::FlushAck|FixtureFault::Readback)
+                    && selected!=closed {
+                    return Err(format!("lost acknowledgement lost terminal decision: {fault:?}"));
+                }
+                if selected==rec {
+                    let recovered=crate::ota_image::publish_terminal_fixture(&expanded,&elf)?;
+                    if recovered!=closed {return Err("restart failed to complete confirmation".into());}
+                } else if selected!=closed {return Err("unexpected cut result".into());}
+                let before=disk_hash()?;
+                if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                    return Err(format!("duplicate publication after fault: {fault:?}"));
+                }
+            }
+            // Reversal is already durable on root; the pending EFI
+            // decision must not authorize normal boot until published.
+            let reverse=write_journal(false,true,false,true)?;
+            install_record(&reverse)?;
+            let before=disk_hash()?;
+            if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                return Err("unrestored root allowed reversal closure".into());
+            }
+            let reverse=write_journal(false,false,false,true)?;
+            install_record(&reverse)?;
+            let before=disk_hash()?;
+            let serial=dir.join("boot-v12-ota-terminal-reversal-pending.log");
+            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-reversal-pending.fd")?;
+            esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+            drop(guest);
+            if disk_hash()?!=before {return Err("reversal rehearsal wrote disk".into());}
+            let restored=crate::ota_image::interrupt_terminal_fixture(&expanded,&elf,FixtureFault::FlushAck)?;
+            if restored.decision!=Decision::Revertido || restored.seq!=reverse.seq+1
+                || restored.id!=reverse.id || restored.punto!=reverse.punto {
+                return Err("lost reversal acknowledgement changed identity or outcome".into());
+            }
+            let before=disk_hash()?;
+            if crate::ota_image::publish_terminal_fixture(&expanded,&elf).is_ok() || disk_hash()?!=before {
+                return Err("reversal closure published twice".into());
+            }
+            let before=esp_hash()?;
+            let serial=dir.join("boot-v12-ota-terminal-reverted.log");
+            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-terminal-reverted.fd")?;
+            esperar_en_fichero(&serial,"V12_OTA_KERNEL_BACKUP_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+            drop(guest);
+            if esp_hash()?!=before {return Err("reverted fixture changed ESP during normal boot".into());}
+            // Exercise the real CoW root applicator on the stopped guest
+            // image. Unlike the preceding terminal-only fixtures, root
+            // bytes and progress are changed by the shared applicator.
+            {
+                use soso_update_core::txn::{native_apply::{self,Direction},history};
+                struct RootStore<'a,'id,D:BlockDevice> {
+                    view:sosofs::permissions::AuthorizedV12<'a,'id,D>,
+                    fenced:bool,
+                }
+                impl<D:BlockDevice> history::Reader for RootStore<'_,'_,D> {
+                    fn directories(&mut self)->Result<Vec<String>,history::HistoryError> {
+                        self.view.ota_history_list().map_err(|_|history::HistoryError::Io)
+                    }
+                    fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,history::HistoryError> {
+                        self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+                    }
+                }
+                impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
+                    fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()> {
+                        self.view.ota_active_read(path,max).map_err(|_|())
+                    }
+                    fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()> {
+                        if self.fenced {return Err(());}
+                        self.view.ota_replace_existing(path,data,0).map_err(|_|())
+                    }
+                    fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+                        if self.fenced {return Err(());}
+                        self.view.ota_save_journal_copy(path,data,0).map_err(|_|())
+                    }
+                    fn fence_uncertain(&mut self) {self.fenced=true;}
+                }
+                let mut rec=write_journal(false,false,false,true)?;
+                rec.decision=Decision::Armado;
+                install_record(&rec)?;
+                {
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    for suffix in ["etapa","etapa/var","etapa/var/lib"] {
+                        view.create(&format!("{base}/{suffix}"),&[],0,0o700,true)
+                            .map_err(|e|format!("{e:?}"))?;
+                    }
+                    view.create(&format!("{base}/etapa/{}",active.trim_start_matches('/')),
+                        payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                    let mut j=Journal::nuevo(id,&rec.version_nueva,&rec.version_anterior);
+                    j.estado=TxnState::Preparado;j.seq=2;
+                    j.kernel_anterior=Some(kernel.clone());j.kernel_nuevo=Some(kernel.clone());
+                    j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+                        path:active.trim_start_matches('/').into(),
+                        nuevo:Some(Contenido{size:payload.len() as u64,hash:soso_update_core::hex_sha256(payload)}),
+                        respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)})});
+                    view.ota_save_journal_copy(&format!("{base}/diario.0"),&j.format(),0)
+                        .map_err(|e|format!("{e:?}"))?;
+                    j.estado=TxnState::Armado;j.seq=3;
+                    view.ota_save_journal_copy(&format!("{base}/diario.1"),&j.format(),0)
+                        .map_err(|e|format!("{e:?}"))?;
+                }
+                for direction in [Direction::Apply,Direction::Revert] {
+                    if direction==Direction::Revert {
+                        rec.decision=Decision::Revertir;rec.seq+=1;
+                        install_record(&rec)?;
+                    }
+                    crate::ota_image::verify_fixture_backup(&expanded,&kernel)?;
+                    let before=esp_hash()?;
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    let mut store=RootStore{view,fenced:false};
+                    let (ino,_,perms)=store.view.path_metadata(active,false).map_err(|e|format!("{e:?}"))?;
+                    let result=native_apply::run(&mut store,&rec,&guid,&kernel,&kernel,direction)
+                        .map_err(|e|format!("native root applicator: {e:?}"))?;
+                    let (actual_ino,_,actual_perms)=store.view.path_metadata(active,false).map_err(|e|format!("{e:?}"))?;
+                    let want=if direction==Direction::Apply {payload.as_slice()} else {old_payload.as_slice()};
+                    if actual_ino!=ino || actual_perms!=perms
+                        || store.view.ota_active_read(active.trim_start_matches('/'),4096)
+                            .map_err(|e|format!("{e:?}"))?.as_deref()!=Some(want)
+                        || result.estado!=(if direction==Direction::Apply {TxnState::Probando} else {TxnState::Revertido}) {
+                        return Err("native root applicator did not preserve metadata or durable outcome".into());
+                    }
+                    drop(store);
+                    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    if report.unreferenced_blocks!=0 {return Err("native root applicator leaked blocks".into());}
+                    drop(editor);
+                    if esp_hash()?!=before {return Err("root-only applicator modified ESP".into());}
+                }
+                let closed=crate::ota_image::publish_terminal_fixture(&expanded,&elf)?;
+                if closed.decision!=Decision::Revertido {return Err("native applicator reversal did not close".into());}
+            }
+            if guest_write {
+                let set_marker=|correct:bool|->Result<(),String> {
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    use soso_update_core::txn::native_publish::guest_fixture;
+                    let selected=if correct {id} else {TxnId::from_manifest(b"wrong fixture")};
+                    let body=guest_fixture::marker(&guid,selected);
+                    let path=format!("/{}",guest_fixture::ROOT_MARKER);
+                    view.replace_or_create_regular(&path,body.as_bytes(),0,0o600)
+                        .map_err(|e|format!("{e:?}"))
+                };
+                // Start with a genuinely pending root transaction.
+                // Stage and backup were installed by the preceding host
+                // applicator fixture. Do not prepare the outcome offline.
+                {
+                    let mut rec=write_journal(false,false,false,true)?;
+                    rec.decision=Decision::Armado;
+                    install_record(&rec)?;
+                    set_marker(true)?;
+                    {
+                        let file=std::fs::OpenOptions::new().read(true).write(true)
+                            .open(&expanded).map_err(|e|e.to_string())?;
+                        let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                            file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                        },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                        let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                        let mut j=Journal::nuevo(id,&rec.version_nueva,&rec.version_anterior);
+                        j.estado=TxnState::Preparado;j.seq=2;
+                        j.kernel_anterior=Some(kernel.clone());j.kernel_nuevo=Some(kernel.clone());
+                        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+                            path:active.trim_start_matches('/').into(),
+                            nuevo:Some(Contenido{size:payload.len() as u64,hash:soso_update_core::hex_sha256(payload)}),
+                            respaldo:Some(Contenido{size:old_payload.len() as u64,hash:soso_update_core::hex_sha256(old_payload)})});
+                        view.ota_save_journal_copy(&format!("{base}/diario.0"),&j.format(),0)
+                            .map_err(|e|format!("{e:?}"))?;
+                        j.estado=TxnState::Armado;j.seq=3;
+                        view.ota_save_journal_copy(&format!("{base}/diario.1"),&j.format(),0)
+                            .map_err(|e|format!("{e:?}"))?;
+                    }
+                    let check_root=|want:&[u8],state:TxnState|->Result<(u64,sosofs::layout::InodePermissions),String>{
+                        let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                        let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                            file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+                        },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                        let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                        let (ino,_,perms)=view.path_metadata(active,false).map_err(|e|format!("{e:?}"))?;
+                        let a=view.ota_history_read(&format!("{base}/diario.0"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                        let b=view.ota_history_read(&format!("{base}/diario.1"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                        let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|e|format!("{e:?}"))?;
+                        if journal.estado!=state || journal.id!=id ||
+                            view.ota_active_read(active.trim_start_matches('/'),4096).map_err(|e|format!("{e:?}"))?.as_deref()!=Some(want) {
+                            return Err("guest root bytes or durable journal disagree".into());
+                        }
+                        drop(view);
+                        let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                        if report.unreferenced_blocks!=0 {return Err("guest root applicator leaked blocks".into());}
+                        Ok((ino,perms))
+                    };
+                    let original=check_root(old_payload,TxnState::Armado)?;
+                    // Tagged controller alone must not grant root writes.
+                    set_marker(false)?;
+                    let before=disk_hash()?;
+                    let serial=dir.join("boot-v12-ota-guest-root-wrong-marker.log");
+                    let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-root-wrong-marker.fd")?;
+                    esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                    drop(guest);
+                    if disk_hash()?!=before {return Err("unselected guest root wrote disk".into());}
+                    set_marker(true)?;
+                    for reverse in [false,true] {
+                        if reverse {
+                            // Explicit rollback request, not an automatic
+                            // confirmation or a fabricated successful trial.
+                            rec.decision=Decision::Revertir;rec.seq+=1;
+                            install_record(&rec)?;
+                        }
+                        let label=if reverse {"revert"} else {"apply"};
+                        let outside=crate::ota_image::guest_fixture_outside_root(&expanded)?;
+                        let serial=dir.join(format!("boot-v12-ota-guest-root-{label}.log"));
+                        let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-guest-tagged-root-{label}.fd"))?;
+                        esperar_en_fichero(&serial,"V12_OTA_TEST_ROOT_REBOOT_REQUIRED",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                        drop(guest);
+                        let (want,state)=if reverse {(old_payload.as_slice(),TxnState::Revertido)}
+                            else {(payload.as_slice(),TxnState::Probando)};
+                        if crate::ota_image::guest_fixture_outside_root(&expanded)?!=outside
+                            || check_root(want,state)?!=original {
+                            return Err(format!("guest root application modified neighbors or metadata: {label}"));
+                        }
+                        if !reverse {
+                            let mut trial=rec.clone();
+                            trial.decision=Decision::Probando;trial.seq+=1;
+                            // A mismatched selector must not publish the
+                            // trial even if its root and journal are ready.
+                            set_marker(false)?;
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-wrong-marker.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-wrong-marker.fd")?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            if disk_hash()?!=before {return Err("unselected guest published trial".into());}
+                            set_marker(true)?;
+                            let outside=crate::ota_image::guest_fixture_neighbor_digest(&expanded,trial.ranura())?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-publish.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-publish.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_PUBLISHED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            let actual=crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+                            if BootRecord::pick_layout(BootLayout::Native,&actual).map_err(|e|format!("{e:?}"))?!=trial
+                                || crate::ota_image::guest_fixture_neighbor_digest(&expanded,trial.ranura())?!=outside
+                                || check_root(payload,TxnState::Probando)?!=original {
+                                return Err("guest trial publication changed unexpected bytes".into());
+                            }
+                            rec=trial;
+                            // No boot success evidence yet: the next boot
+                            // must neither repeat publication nor confirm.
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-unaccredited.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-unaccredited.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_PAIR_OBSERVED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                            if disk_hash()?!=before || log.contains("V12_OTA_TEST_TRIAL_PUBLISHED")
+                                || log.contains("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED")
+                                || log.contains("V12_ROOT_TEST_INIT_STARTED") {
+                                return Err("unaccredited trial boot modified disk or started init".into());
+                            }
+                            // Explicitly request a receipt-only exercise.
+                            // This is not a successful trial or a request
+                            // to run arbitrary init under a pending pair.
+                            use soso_update_core::txn::native_trial::{Binding,MAX_RECEIPT};
+                            let binding={
+                                let file=std::fs::OpenOptions::new().read(true).write(true)
+                                    .open(&expanded).map_err(|e|e.to_string())?;
+                                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                                let a=view.ota_history_read(&format!("{base}/diario.0"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                                let b=view.ota_history_read(&format!("{base}/diario.1"),2*1024*1024).map_err(|e|format!("{e:?}"))?;
+                                let j=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|e|format!("{e:?}"))?;
+                                let binding=Binding::new(&rec,&j,&guid).map_err(|e|format!("{e:?}"))?;
+                                // A stale request must fail closed without
+                                // consuming a valid new attempt.
+                                view.create(&binding.test_request_path(),b"foreign receipt",0,0o600,false)
+                                    .map_err(|e|format!("{e:?}"))?;
+                                binding
+                            };
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-stale-request.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-stale-request.fd")?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            if disk_hash()?!=before {return Err("foreign trial request changed disk".into());}
+                            {
+                                let file=std::fs::OpenOptions::new().read(true).write(true)
+                                    .open(&expanded).map_err(|e|e.to_string())?;
+                                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                                view.replace_or_create_regular(&binding.test_request_path(),binding.receipt(),0,0o600)
+                                    .map_err(|e|format!("{e:?}"))?;
+                            }
+                            let outside=crate::ota_image::guest_fixture_outside_root(&expanded)?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-consume.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-consume.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_RECEIPT_CONSUMED_NO_LAUNCH",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            if crate::ota_image::guest_fixture_outside_root(&expanded)?!=outside
+                                || check_root(payload,TxnState::Probando)?!=original {
+                                return Err("receipt changed active content or neighboring partitions".into());
+                            }
+                            {
+                                let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                                let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                                    file,offset,blocks:length/BLOCK_SIZE as u64,writable:false,
+                                },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                                let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                                if view.ota_history_read(&binding.path(),MAX_RECEIPT).map_err(|e|format!("{e:?}"))?.as_deref()!=Some(binding.receipt()) {
+                                    return Err("missing or wrong durable trial receipt".into());
+                                }
+                            }
+                            let before=disk_hash()?;
+                            let serial=dir.join("boot-v12-ota-guest-trial-consumed-reboot.log");
+                            let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-trial-consumed-reboot.fd")?;
+                            esperar_en_fichero(&serial,"V12_OTA_TEST_TRIAL_ALREADY_CONSUMED",Duration::from_secs(240))?;
+                            esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                            drop(guest);
+                            let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                            if disk_hash()?!=before || log.contains("V12_ROOT_TEST_INIT_STARTED")
+                                || log.contains("V12_OTA_TEST_TRIAL_RECEIPT_CONSUMED_NO_LAUNCH") {
+                                return Err("consumed trial was repeated or admitted init".into());
+                            }
+                        }
+                    }
+                    // A distinct boot may now close the reverted journal.
+                    let mut expected=rec.clone();expected.seq+=1;expected.decision=Decision::Revertido;
+                    let outside=crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?;
+                    let serial=dir.join("boot-v12-ota-guest-root-close.log");
+                    let guest=launch_disk(&expanded,&serial,"OVMF_VARS-v12-ota-guest-tagged-root-close.fd")?;
+                    esperar_en_fichero(&serial,"V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                    drop(guest);
+                    let actual=crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+                    if BootRecord::pick_layout(BootLayout::Native,&actual).map_err(|e|format!("{e:?}"))?!=expected
+                        || crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?!=outside {
+                        return Err("guest root reversal closure changed unexpected bytes".into());
+                    }
+                }
+                for reverse in [false,true] {
+                    let rec=write_journal(false,false,false,reverse)?;
+                    let label=if reverse {"revert"} else {"confirm"};
+                    let mut expected=rec.clone();
+                    expected.seq+=1;
+                    expected.decision=if reverse {Decision::Revertido} else {Decision::Confirmado};
+                    install_record(&rec)?;
+                    // Test both halves of the disposable selector independently.
+                    for (correct,tagged,case) in [(false,true,"wrong-marker"),(true,false,"wrong-controller")] {
+                        set_marker(correct)?;
+                        let before=disk_hash()?;
+                        let serial=dir.join(format!("boot-v12-ota-guest-{label}-{case}.log"));
+                        let name=format!("OVMF_VARS-v12-ota-guest-{}{label}-{case}.fd",
+                            if tagged {"tagged-"} else {""});
+                        let guest=launch_disk(&expanded,&serial,&name)?;
+                        esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_OTA_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                        drop(guest);
+                        if disk_hash()?!=before {return Err(format!("unselected guest wrote: {case}"));}
+                    }
+                    set_marker(true)?;
+                    let outside=crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?;
+                    let serial=dir.join(format!("boot-v12-ota-guest-{label}.log"));
+                    let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-guest-tagged-{label}.fd"))?;
+                    esperar_en_fichero(&serial,"V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                    drop(guest);
+                    let actual=crate::fat32_write::read_root_file(&expanded,first,b"SOSOTXN BIN")?;
+                    if BootRecord::pick_layout(BootLayout::Native,&actual).map_err(|e|format!("{e:?}"))?!=expected
+                        || crate::ota_image::guest_fixture_neighbor_digest(&expanded,expected.ranura())?!=outside {
+                        return Err(format!("guest publication wrong decision or collateral write: {label}"));
+                    }
+                    let before=esp_hash()?;
+                    let serial=dir.join(format!("boot-v12-ota-guest-{label}-reboot.log"));
+                    let guest=launch_disk(&expanded,&serial,&format!("OVMF_VARS-v12-ota-guest-tagged-{label}-reboot.fd"))?;
+                    esperar_en_fichero(&serial,"V12_OTA_KERNEL_BACKUP_CERTIFIED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_OTA_HISTORY_CERTIFIED",Duration::from_secs(240))?;
+                    esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+                    drop(guest);
+                    let log=std::fs::read_to_string(&serial).map_err(|e|e.to_string())?;
+                    if log.contains("V12_OTA_TEST_PUBLISHED_REBOOT_REQUIRED") || esp_hash()?!=before {
+                        return Err(format!("guest repeated publication during reboot: {label}"));
+                    }
+                }
+            }
+        }
+        std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
+        compare_neighbours()?;
+    }
     if let Some((name,expected)) = desktop_libs.iter().next() {
         let path=format!("/lib/{name}");
         // Modify only a dependency, not the pinned main executable. Keep

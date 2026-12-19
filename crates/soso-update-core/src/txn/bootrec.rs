@@ -20,6 +20,35 @@ pub const BOOTREC_MAGIC: &str = "SOSOTXN arranque";
 pub const BOOTREC_FORMATO: u16 = 3;
 /// Tamaño del fichero completo en la ESP.
 pub const BOOTREC_SIZE: usize = SLOT_SIZE * SLOTS;
+pub const NATIVE_SLOT_SIZE: usize = 4096;
+pub const NATIVE_BOOTREC_SIZE: usize = NATIVE_SLOT_SIZE * SLOTS;
+
+/// Physical layout is independent of the existing logical record format.
+/// Do not change the legacy ABI constants. A 16 KiB image contains four
+/// separately aligned 4 KiB slots; no mixed or guessed sizes are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootLayout { Legacy, Native }
+
+impl BootLayout {
+    pub fn from_size(size: usize) -> Result<Self, BootRecError> {
+        match size {
+            BOOTREC_SIZE => Ok(Self::Legacy),
+            NATIVE_BOOTREC_SIZE => Ok(Self::Native),
+            _ => Err(RecordError::CampoInvalido("tamaño").into()),
+        }
+    }
+    pub const fn slot_size(self) -> usize {
+        match self { Self::Legacy => SLOT_SIZE, Self::Native => NATIVE_SLOT_SIZE }
+    }
+    pub const fn size(self) -> usize { self.slot_size() * SLOTS }
+
+    pub fn independent_slots(self, file_start_bytes: u64, failure_unit: u64) -> bool {
+        failure_unit >= 512 && failure_unit.is_power_of_two()
+            && self.slot_size() as u64 % failure_unit == 0
+            && file_start_bytes % failure_unit == 0
+            && file_start_bytes.checked_add(self.size() as u64).is_some()
+    }
+}
 
 /// Decisión durable sobre la pareja kernel+rootfs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +143,111 @@ impl From<RecordError> for BootRecError {
     }
 }
 
+/// A checked single-slot publication. The complete expected image permits
+/// readback of *all* slots, not just the new decision. Callers must hold
+/// their writer lock from preparation through write, durable flush and
+/// verification. This value never performs I/O or grants disk authority.
+#[derive(Debug)]
+pub struct BootPublication {
+    offset: usize,
+    layout: BootLayout,
+    image: Vec<u8>,
+    next: BootRecord,
+}
+
+impl BootPublication {
+    pub fn prepare(before: &[u8], offset: usize, bytes: &[u8])
+        -> Result<Self, BootRecError>
+    {
+        let layout = BootLayout::from_size(before.len())?;
+        let next = BootRecord::validar_publicacion_layout(layout, before, offset, bytes)?;
+        // Do not overwrite the only valid current record if it is in
+        // the wrong physical slot. A CRC-valid but misplaced slot needs
+        // explicit offline repair, not another publication.
+        for (index, raw) in before.chunks_exact(layout.slot_size()).enumerate() {
+            if let Ok(record) = BootRecord::parse(raw) {
+                if record.ranura() != index {
+                    return Err(RecordError::CampoInvalido("ranura anterior").into());
+                }
+            }
+        }
+        let mut image = before.to_vec();
+        let end = offset.checked_add(bytes.len()).ok_or(RecordError::Desbordado)?;
+        image.get_mut(offset..end).ok_or(RecordError::CampoInvalido("ranura"))?
+            .copy_from_slice(bytes);
+        // Reject a prospective image that would not select exactly this
+        // record (e.g. contradictory retained records) before writing.
+        if BootRecord::pick_layout(layout, &image)? != next {
+            return Err(RecordError::CampoInvalido("publicacion").into());
+        }
+        Ok(Self { offset, layout, image, next })
+    }
+
+    /// Geometry check for a future native writer: each decision slot must
+    /// be composed of whole, independent write-failure units. The caller
+    /// must establish the actual power-loss failure unit, not assume the
+    /// advertised logical sector size is sufficient. The current 1 KiB
+    /// slot format cannot safely publish on 4Kn (or 4 KiB failure units).
+    pub fn independent_slots(file_start_bytes: u64, failure_unit: u64) -> bool {
+        BootLayout::Legacy.independent_slots(file_start_bytes, failure_unit)
+    }
+
+    pub fn offset(&self) -> usize { self.offset }
+
+    pub fn slot(&self) -> &[u8] {
+        &self.image[self.offset..self.offset + self.layout.slot_size()]
+    }
+
+    /// Check only after a successful durable flush. This is a byte-for-byte
+    /// comparison, so collateral changes to old slots cannot pass just
+    /// because the new slot still parses.
+    pub fn verify(&self, after: &[u8]) -> Result<(), BootRecError> {
+        if after != self.image.as_slice() || BootRecord::pick_layout(self.layout, after)? != self.next {
+            return Err(RecordError::CampoInvalido("relectura").into());
+        }
+        Ok(())
+    }
+}
+
+/// Offline image conversion only. No disk I/O, no authorisation to replace
+/// the live FAT file. Preserve every valid historical record byte for byte
+/// (including its original logical format and floor), at the same index.
+/// The caller must certify the installed release, shim and quiescent journal
+/// independently, and must publish only on a disposable/offline copy.
+pub fn expand_legacy_offline(before: &[u8], installed_release: &str)
+    -> Result<Vec<u8>, BootRecError>
+{
+    let selected = match BootRecord::pick(before) {
+        Ok(r) => Some(r),
+        Err(BootRecError::Registro(RecordError::Vacia)) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(r) = &selected {
+        if installed_release.is_empty() || installed_release != r.version_efectiva()
+            || !r.permite_arranque_sin_recuperacion(Some(installed_release))
+        {
+            return Err(RecordError::CampoInvalido("migracion pendiente").into());
+        }
+    }
+    let mut expanded = alloc::vec![0u8; NATIVE_BOOTREC_SIZE];
+    for (index, raw) in before.chunks_exact(SLOT_SIZE).enumerate() {
+        // Preserve valid records without serializing them again (format 1
+        // would otherwise be silently upgraded). Torn slots are discarded.
+        if let Ok(r) = BootRecord::parse(raw) {
+            if r.ranura() != index {
+                return Err(RecordError::CampoInvalido("ranura anterior").into());
+            }
+            let at = index * NATIVE_SLOT_SIZE;
+            expanded[at..at + SLOT_SIZE].copy_from_slice(raw);
+        }
+    }
+    match (selected, BootRecord::pick_layout(BootLayout::Native, &expanded)) {
+        (Some(old), Ok(new)) if old == new => Ok(expanded),
+        (None, Err(BootRecError::Registro(RecordError::Vacia))) => Ok(expanded),
+        _ => Err(RecordError::CampoInvalido("migracion relectura").into()),
+    }
+}
+
 impl BootRecord {
     pub fn nuevo(decision: Decision, id: TxnId, nueva: &str, anterior: &str, seq: u64) -> Self {
         Self {
@@ -136,6 +270,10 @@ impl BootRecord {
     }
 
     pub fn format(&self) -> Result<Vec<u8>, BootRecError> {
+        self.format_layout(BootLayout::Legacy)
+    }
+
+    pub fn format_layout(&self, layout: BootLayout) -> Result<Vec<u8>, BootRecError> {
         let mut body = format!(
             "decision={}\nid={}\nversion_nueva={}\nversion_anterior={}\ndir={}\n",
             self.decision.as_str(),
@@ -153,7 +291,7 @@ impl BootRecord {
             }
             body.push_str(&format!("version_minima={}\n", floor));
         }
-        record::frame_slot(BOOTREC_MAGIC, if self.version_minima.is_some() { 3 } else { 2 }, self.seq, &body, SLOT_SIZE)
+        record::frame_slot(BOOTREC_MAGIC, if self.version_minima.is_some() { 3 } else { 2 }, self.seq, &body, layout.slot_size())
             .map_err(BootRecError::Registro)
     }
 
@@ -169,10 +307,14 @@ impl BootRecord {
 
     /// Divide los 4 KiB del fichero en ranuras y elige la buena.
     pub fn pick(fichero: &[u8]) -> Result<Self, BootRecError> {
-        if fichero.len() != BOOTREC_SIZE {
+        Self::pick_layout(BootLayout::Legacy, fichero)
+    }
+
+    pub fn pick_layout(layout: BootLayout, fichero: &[u8]) -> Result<Self, BootRecError> {
+        if fichero.len() != layout.size() {
             return Err(RecordError::CampoInvalido("tamaño").into());
         }
-        let slots: Vec<&[u8]> = fichero.chunks_exact(SLOT_SIZE).collect();
+        let slots: Vec<&[u8]> = fichero.chunks_exact(layout.slot_size()).collect();
         // Inspect CRC-valid future records too: never silently fall back to
         // an older format after a newer writer has published a decision.
         let (_, f) = record::pick(BOOTREC_MAGIC, u16::MAX, &slots)?;
@@ -180,8 +322,11 @@ impl BootRecord {
             return Err(RecordError::FormatoDesconocido(f.formato).into());
         }
         let selected = Self::from_framed(&f)?;
-        for raw in slots {
+        for (index, raw) in slots.into_iter().enumerate() {
             if let Ok(other) = record::parse(BOOTREC_MAGIC, u16::MAX, raw) {
+                if layout == BootLayout::Native && record::ranura(other.seq, SLOTS) != index {
+                    return Err(RecordError::CampoInvalido("ranura").into());
+                }
                 if other.seq == f.seq && other != f {
                     return Err(RecordError::CampoInvalido("seq").into());
                 }
@@ -205,14 +350,20 @@ impl BootRecord {
     pub fn validar_publicacion(fichero: &[u8], offset: usize, bytes: &[u8])
         -> Result<Self, BootRecError>
     {
-        if bytes.len() != SLOT_SIZE {
+        Self::validar_publicacion_layout(BootLayout::Legacy, fichero, offset, bytes)
+    }
+
+    pub fn validar_publicacion_layout(layout: BootLayout, fichero: &[u8], offset: usize, bytes: &[u8])
+        -> Result<Self, BootRecError>
+    {
+        if bytes.len() != layout.slot_size() || fichero.len() != layout.size() {
             return Err(RecordError::CampoInvalido("tamaño").into());
         }
         let next = Self::parse(bytes)?;
-        if offset != next.ranura() * SLOT_SIZE {
+        if offset != next.ranura() * layout.slot_size() {
             return Err(RecordError::CampoInvalido("ranura").into());
         }
-        match Self::pick(fichero) {
+        match Self::pick_layout(layout, fichero) {
             Ok(current) => {
                 if current.seq.checked_add(1) != Some(next.seq) {
                     return Err(RecordError::CampoInvalido("seq").into());
@@ -275,6 +426,21 @@ impl BootRecord {
         self.version_minima.as_deref().is_none_or(|floor| crate::semver::meets_floor(version, floor))
     }
 
+    /// A native root without a transaction writer may only boot a closed
+    /// decision. When a persistent floor exists, the root's actual release
+    /// must agree with the effective record and satisfy the floor.
+    /// This does not certify the running kernel or authorize OTA writes.
+    pub fn permite_arranque_sin_recuperacion(&self, release: Option<&str>) -> bool {
+        if self.seq == u64::MAX
+            || !matches!(self.decision, Decision::Idle | Decision::Confirmado | Decision::Revertido)
+        {
+            return false;
+        }
+        if self.version_minima.is_none() { return true; }
+        let Some(version) = release else { return false; };
+        self.permite_version(version) && version == self.version_efectiva()
+    }
+
     /// Conserva o eleva el suelo; nunca lo reduce.
     pub fn elevar_suelo(&mut self, floor: &str) -> Result<(), BootRecError> {
         if crate::semver::parse_floor(floor).is_none() || !self.permite_version(floor) {
@@ -321,5 +487,173 @@ impl BootRecord {
     /// tratarlo como «no consta», no como «no hay».
     pub fn conoce_puntos(&self) -> bool {
         self.formato >= 2
+    }
+}
+
+#[cfg(test)]
+mod native_boot_tests {
+    use super::*;
+
+    #[test]
+    fn native_boot_rejects_pending_decisions_even_without_floor() {
+        for decision in [Decision::Armado, Decision::Probando, Decision::Revertir,
+            Decision::Rescatar, Decision::RestauradoAPrueba] {
+            let r = BootRecord::nuevo(decision, TxnId::from_manifest(b"native"),
+                "0.9.1", "0.9.0", 1);
+            assert!(!r.permite_arranque_sin_recuperacion(Some("0.9.0")));
+        }
+    }
+
+    #[test]
+    fn native_boot_checks_the_actual_release_against_the_durable_decision() {
+        for decision in [Decision::Idle, Decision::Confirmado, Decision::Revertido] {
+            let mut r = BootRecord::nuevo(decision, TxnId::from_manifest(b"native"),
+                "0.9.1", "0.9.0", 1);
+            assert!(r.permite_arranque_sin_recuperacion(None));
+            r.elevar_suelo("0.9.0").unwrap();
+            assert!(r.permite_arranque_sin_recuperacion(Some(r.version_efectiva())));
+            for wrong in [None, Some("0.8.9"), Some("0.9.2"), Some("0.9.0-rc1")] {
+                assert!(!r.permite_arranque_sin_recuperacion(wrong));
+            }
+            r.seq = u64::MAX;
+            assert!(!r.permite_arranque_sin_recuperacion(Some(r.version_efectiva())));
+        }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn fixture() -> (Vec<u8>, BootRecord) {
+        let id = TxnId::from_manifest(b"publication");
+        let mut old = BootRecord::nuevo(Decision::Idle, id, "0.9.0", "0.9.0", 1);
+        old.elevar_suelo("0.9.0").unwrap();
+        let mut before = vec![0; BOOTREC_SIZE];
+        let at = old.ranura() * SLOT_SIZE;
+        before[at..at + SLOT_SIZE].copy_from_slice(&old.format().unwrap());
+        (before, old)
+    }
+
+    #[test]
+    fn native_publication_requires_independent_failure_units() {
+        assert!(BootPublication::independent_slots(4096, 512));
+        assert!(BootPublication::independent_slots(4096, 1024));
+        assert!(!BootPublication::independent_slots(4096, 4096));
+        assert!(!BootPublication::independent_slots(4096, 2048));
+        assert!(!BootPublication::independent_slots(512, 1024));
+        assert!(!BootPublication::independent_slots(4096, 0));
+        assert!(!BootPublication::independent_slots(u64::MAX - 511, 512));
+    }
+
+    #[test]
+    fn exact_publication_and_readback() {
+        let (before, mut next) = fixture();
+        next.seq += 1;
+        let p = BootPublication::prepare(&before, next.ranura() * SLOT_SIZE,
+            &next.format().unwrap()).unwrap();
+        let mut after = before.clone();
+        after[p.offset()..p.offset() + SLOT_SIZE].copy_from_slice(p.slot());
+        assert_eq!(p.verify(&after), Ok(()));
+        assert_eq!(BootRecord::pick(&after).unwrap(), next);
+        // A torn new slot or even a change in unused bytes of an old
+        // slot is not a successful publication.
+        assert!(p.verify(&before).is_err());
+        let mut damaged = after.clone();
+        damaged[p.offset() + 8] ^= 1;
+        assert!(p.verify(&damaged).is_err());
+        after[BOOTREC_SIZE - 1] ^= 1;
+        assert!(p.verify(&after).is_err());
+        assert!(p.verify(&after[..SLOT_SIZE]).is_err());
+    }
+
+    #[test]
+    fn publication_cannot_overwrite_misplaced_current_record() {
+        let (_, mut next) = fixture();
+        let mut before = vec![0; BOOTREC_SIZE];
+        next.seq += 1;
+        let target = next.ranura() * SLOT_SIZE;
+        next.seq -= 1;
+        before[target..target + SLOT_SIZE].copy_from_slice(&next.format().unwrap());
+        next.seq += 1;
+        assert!(BootPublication::prepare(&before, target, &next.format().unwrap()).is_err());
+    }
+
+    #[test]
+    fn publication_rejects_stale_wrong_slot_and_floor_loss() {
+        let (before, mut next) = fixture();
+        let raw = next.format().unwrap();
+        assert!(BootPublication::prepare(&before, next.ranura() * SLOT_SIZE, &raw).is_err());
+        next.seq += 1;
+        let raw = next.format().unwrap();
+        assert!(BootPublication::prepare(&before, 0, &raw).is_err());
+        next.version_minima = None;
+        assert!(BootPublication::prepare(&before, next.ranura() * SLOT_SIZE,
+            &next.format().unwrap()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod native_layout_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn fixture() -> BootRecord {
+        let id = TxnId::from_manifest(b"native layout");
+        let mut r = BootRecord::nuevo(Decision::Confirmado, id, "0.9.1", "0.9.0", 5).con_punto(id);
+        r.elevar_suelo("0.9.0").unwrap();
+        r
+    }
+
+    fn image(r: &BootRecord, layout: BootLayout) -> Vec<u8> {
+        let mut out = vec![0; layout.size()];
+        let at = r.ranura() * layout.slot_size();
+        out[at..at+layout.slot_size()].copy_from_slice(&r.format_layout(layout).unwrap());
+        out
+    }
+
+    #[test]
+    fn native_layout_preserves_legacy_contract_and_isolates_slots() {
+        let r = fixture();
+        let old = image(&r, BootLayout::Legacy);
+        let mut native = expand_legacy_offline(&old, "0.9.1").unwrap();
+        assert_eq!(native.len(), 16 * 1024);
+        assert!(BootLayout::Native.independent_slots(4096, 4096));
+        assert!(!BootLayout::Native.independent_slots(512, 4096));
+        assert!(!BootLayout::Legacy.independent_slots(4096, 4096));
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native, &native).unwrap(), r);
+        assert!(BootRecord::pick(&native).is_err());
+        assert_eq!(BootRecord::pick(&old).unwrap(), r);
+        let mut next = r.clone();
+        next.seq += 1;
+        let p = BootPublication::prepare(&native, next.ranura()*NATIVE_SLOT_SIZE,
+            &next.format_layout(BootLayout::Native).unwrap()).unwrap();
+        let at = p.offset();
+        let previous = native.clone();
+        native[at..at+NATIVE_SLOT_SIZE].copy_from_slice(p.slot());
+        assert_eq!(p.verify(&native), Ok(()));
+        // A torn new physical sector cannot invalidate the previous one.
+        native[at..at+NATIVE_SLOT_SIZE].fill(0xa5);
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native, &native).unwrap(), r);
+        assert_eq!(&native[..at], &previous[..at]);
+        assert_eq!(&native[at+NATIVE_SLOT_SIZE..], &previous[at+NATIVE_SLOT_SIZE..]);
+        assert!(p.verify(&native).is_err());
+    }
+
+    #[test]
+    fn migration_rejects_pending_mismatched_and_misplaced_records() {
+        let mut r = fixture();
+        let old = image(&r, BootLayout::Legacy);
+        assert!(expand_legacy_offline(&old, "0.9.0").is_err());
+        r.decision = Decision::Armado;
+        assert!(expand_legacy_offline(&image(&r, BootLayout::Legacy), "0.9.0").is_err());
+        let mut wrong = vec![0; BOOTREC_SIZE];
+        wrong[..SLOT_SIZE].copy_from_slice(&fixture().format().unwrap());
+        assert!(expand_legacy_offline(&wrong, "0.9.1").is_err());
+        assert!(expand_legacy_offline(&vec![0xa5; BOOTREC_SIZE], "0.9.1").is_err());
+        let empty = expand_legacy_offline(&vec![0; BOOTREC_SIZE], "0.9.1").unwrap();
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native, &empty),
+            Err(BootRecError::Registro(RecordError::Vacia)));
     }
 }

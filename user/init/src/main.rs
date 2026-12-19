@@ -426,8 +426,21 @@ fn modo_mremap_oom() -> u8 {
     // Más de lo que hay, con margen para que ni el reclaim lo salve.
     let paginas = mi.free_frames + mi.free_frames / 4 + 1024;
     let grande = paginas.saturating_mul(4096);
-    if sys::mremap(base as u64, 4096, grande, 0) >= 0 {
+    let result = sys::mremap(base as u64, 4096, grande, 0);
+    if result != -abi::ENOMEM {
+        println!("mremap-oom: expected ENOMEM, got {result}");
         return 3;
+    }
+    // An impossible eager allocation must not drain the frame pool into
+    // pending TLB retirement tickets. Retain the original mapping and
+    // leave enough headroom for the immediate small growth below.
+    let mut after = abi::MemInfo::default();
+    if sys::meminfo(&mut after) < 0 {
+        return 7;
+    }
+    if after.free_frames.saturating_add(1024) < mi.free_frames {
+        println!("mremap-oom: free frames collapsed {} -> {}",mi.free_frames,after.free_frames);
+        return 8;
     }
     // El contenido y los permisos de la región original siguen ahí…
     if unsafe { *((base as u64) as *const u8) } != 0xa5 {
@@ -602,6 +615,26 @@ fn esperar_aviso(h: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// En SMP, el aviso de manejadores listos puede llegar antes de que el
+/// hijo entre en sleep. Para probar EINTR, observar el bloqueo real antes
+/// de enviar la señal, sin asumir un retardo fijo de planificación.
+fn esperar_dormido(h: i64) -> bool {
+    let fin = sys::uptime_ms() + 10_000;
+    let mut procesos = [abi::ProcInfo::default(); 128];
+    loop {
+        let n = sys::pslist(&mut procesos);
+        if n < 0 || n as usize > procesos.len() { return false; }
+        let Some(p) = procesos[..n as usize].iter().find(|p| p.pid == h as u64) else {
+            return false;
+        };
+        if p.state == abi::PROC_STATE_SLEEPING { return true; }
+        if p.state == abi::PROC_STATE_ZOMBIE || sys::uptime_ms() >= fin {
+            return false;
+        }
+        let _ = sys::sleep_ms(1);
+    }
+}
+
 /// Lado del hijo de `esperar_aviso`.
 fn avisar(padre: Option<i64>) {
     if let Some(p) = padre {
@@ -639,7 +672,11 @@ fn suite_senales_casos() -> u8 {
         }
     };
     for i in 0..3 {
-        let _ = sys::kill(h, abi::SIGUSR1);
+        check!(esperar_dormido(h), "sig-usr1: hijo bloqueado antes de USR1 #{i}");
+        check!(sys::kill(h, abi::SIGUSR1) > 0, "sig-usr1: envío #{i}");
+        // La última señal se acredita con la salida 3; en SMP el hijo
+        // puede salir antes de que el padre procese el último USR2.
+        if i == 2 { break; }
         if let Err(e) = esperar_aviso(h) {
             println!("init: FALLO  sig-usr1 tras el USR1 #{i}: {e}");
             return 1;
@@ -655,7 +692,8 @@ fn suite_senales_casos() -> u8 {
             return 1;
         }
     };
-    let _ = sys::kill(h, abi::SIGUSR1);
+    check!(esperar_dormido(h), "sig-eintr: hijo bloqueado en sleep");
+    check!(sys::kill(h, abi::SIGUSR1) > 0, "sig-eintr: envío USR1");
     check!(esperar(h, 0) == salida(42), "sleep interrumpido devuelve EINTR");
 
     // 3. Ignorada no mata; KILL sí.
@@ -1279,6 +1317,26 @@ fn suite() -> u8 {
         == -abi::ENOENT, "L6 missing parent rejected");
     check!(sys::unlink(name) == 0, "L6 native cleanup");
 
+    // Duplicated buffered writers must share an open-description cursor,
+    // including across closing the original fd. An independent open
+    // starts with its own offset, as before.
+    let name = "/tmp/init-dup-writer";
+    let _ = sys::unlink(name);
+    let fd = sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+    check!(fd >= 0 && fd != 21, "dup writer open");
+    check!(sys::write(fd as u64, b"a") == 1, "dup writer first byte");
+    check!(sys::dup2(fd as u64, 21) == 21, "dup writer clone");
+    check!(sys::write(21, b"b") == 1, "dup writer second byte");
+    check!(sys::write(fd as u64, b"c") == 1, "dup writer shared cursor");
+    check!(sys::close(fd as u64) == 0, "dup writer close original");
+    check!(sys::write(21, b"d") == 1, "dup writer remains live");
+    check!(sys::close(21) == 0, "dup writer final close");
+    let fd = sys::open(name, abi::O_RDONLY);
+    check!(fd >= 0, "dup writer reopen");
+    let n = sys::read(fd as u64, &mut buf);
+    check!(n == 4 && &buf[..4] == b"abcd", "dup writer exact shared bytes");
+    check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "dup writer cleanup");
+
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
     check!(base > 0, "sbrk(+8192) (base {base:#x})");
@@ -1708,9 +1766,10 @@ fn suite() -> u8 {
             abi::FD_INHERIT_TTY,
         );
         check!(pid > 0, "spawn mremap-oom (pid={pid})");
+        let oom_result = sys::wait();
         check!(
-            sys::wait() == Ok((pid as u64, 0)),
-            "mremap sin memoria: rollback conserva mapa y contenido"
+            oom_result == Ok((pid as u64, 0)),
+            "mremap sin memoria: rollback conserva mapa y contenido ({oom_result:?})"
         );
         let pid = sys::spawn_io_ex(
             "/bin/init",

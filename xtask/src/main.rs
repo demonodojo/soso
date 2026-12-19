@@ -178,6 +178,47 @@ fn main() {
         "test-install-v12" => {
             test_install::run(true);
         }
+        "test-install-v12-a1" => {
+            // Explicit acceptance mode: ordinary installed-root build,
+            // direct UEFI boot and disabled OTA.
+            unsafe { std::env::set_var("SOSO_V12_TEST_A1","1"); }
+            test_install::run(true);
+        }
+        "ota-check-boot-pins" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [image, release, shim, loader, kernel] = args.as_slice() else {
+                eprintln!("uso: cargo xtask ota-check-boot-pins IMAGEN RELEASE SHA_SHIM SHA_LOADER SHA_KERNEL");
+                exit(2);
+            };
+            if let Err(e) = ota_image::check_boot_pins(Path::new(image), release, [shim, loader, kernel]) {
+                eprintln!("xtask ota-check-boot-pins: {e}");
+                exit(1);
+            }
+            println!("Los tres binarios coinciden con los hashes externos. No equivale a Secure Boot.");
+        }
+        "ota-prepare-image" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [source, target, flag] = args.as_slice() else {
+                eprintln!("uso: cargo xtask ota-prepare-image ORIGEN DESTINO --offline-test-copy");
+                exit(2);
+            };
+            if flag != "--offline-test-copy" {
+                eprintln!("requiere --offline-test-copy; no instalar ni arrancar con binarios antiguos");
+                exit(2);
+            }
+            if let Err(e) = ota_image::prepare_copy(Path::new(source), Path::new(target)) {
+                eprintln!("xtask ota-prepare-image: {e}");
+                exit(1);
+            }
+            println!("Copia de pruebas preparada; NO acreditada para despliegue. Usar sólo con lectores compatibles.");
+        }
+        "ota-expand-record" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if let Err(e) = ota_expand_record(&args) {
+                eprintln!("xtask ota-expand-record: {e}");
+                exit(1);
+            }
+        }
         "test-update" => {
             // Un argumento suelto filtra las fases por nombre: cada ciclo
             // completo son cuatro arranques largos, y depurar una sola fase a
@@ -260,7 +301,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-install-v12 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }
@@ -300,6 +341,7 @@ mod sosomfs_check;
 mod test_install;
 mod test_resize;
 mod sosofs_img;
+mod ota_image;
 mod test_probe;
 mod test_update;
 mod version;
@@ -851,9 +893,9 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
             cmd.env("SOSO_LXDDE_MODE", mode);
         }
     }
-    // Only explicit disposable desktop builds pin a host-built executable.
+    // Explicit desktop profiles pin the host-built executable and its DSOs.
     // The guest must load exactly these bytes from its v12 root.
-    if extra.contains(&"v12-test-desktop") {
+    if feats.iter().any(|f| f == "v12-a1-desktop" || f == "v12-test-desktop" || f == "v12-test-desktop-apps") {
         let (main, libs) = desktop_digests(&root)
             .expect("desktop probe requires trusted host-built WM and native DSO closure");
         let manifest = libs.iter().map(|(name,digest)| format!("{name}={digest}"))
@@ -2477,4 +2519,40 @@ pub(crate) fn run_qemu(img: &Path, gdb: bool) {
     }
     let status = qemu.status().expect("no se pudo ejecutar qemu-system-x86_64 (¿está instalado?)");
     exit(status.code().unwrap_or(0));
+}
+
+/** Prepare an expanded record file, never mutate an ESP or disk image.
+ * The output is a new regular file, not an installed transaction. */
+fn ota_expand_record(args: &[String]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use soso_update_core::txn::bootrec::{expand_legacy_offline, BootLayout, BootRecord, BOOTREC_SIZE};
+    let [source, target, release, offline] = args else {
+        return Err("uso: cargo xtask ota-expand-record ORIGEN DESTINO RELEASE --offline".into());
+    };
+    if offline != "--offline" || release.is_empty() {
+        return Err("requiere --offline y la release instalada".into());
+    }
+    let input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let meta = input.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() != BOOTREC_SIZE as u64 {
+        return Err("el origen debe ser un fichero regular de 4096 bytes".into());
+    }
+    let mut before = Vec::new();
+    input.take(BOOTREC_SIZE as u64 + 1).read_to_end(&mut before).map_err(|e| e.to_string())?;
+    let expanded = expand_legacy_offline(&before, release)
+        .map_err(|e| format!("migración rechazada: {e:?}"))?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(target).map_err(|e| e.to_string())?;
+    output.write_all(&expanded).and_then(|_| output.sync_all()).map_err(|e| e.to_string())?;
+    drop(output);
+    let after = std::fs::read(target).map_err(|e| e.to_string())?;
+    if after != expanded {
+        return Err("la relectura no coincide; no usar el destino".into());
+    }
+    let old = BootRecord::pick(&before);
+    let new = BootRecord::pick_layout(BootLayout::Native, &after);
+    if old != new { return Err("la decisión no coincide; no usar el destino".into()); }
+    println!("Registro preparado: {} bytes. NO instalado en la ESP.", after.len());
+    println!("Requiere acreditación del shim, kernel, diario inactivo y alineación de 4 KiB antes de instalar.");
+    Ok(())
 }

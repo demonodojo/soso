@@ -3,6 +3,8 @@ name: SMP TLS and thread regressions
 on:
   pull_request:
     paths:
+      - 'kernel/src/main.rs'
+      - 'kernel/src/net/**'
       - 'kernel/src/arch/interrupts.rs'
       - 'kernel/src/task/mod.rs'
       - 'kernel/src/task/syscall.rs'
@@ -20,11 +22,24 @@ jobs:
       fail-fast: false
       matrix:
         cpus: [2, 4]
+        suite: [combined, tls-only, scheduler-only]
+        include:
+          - suite: combined
+            only: 'init,tls: servicio,tcp-lock,probe: hilos'
+            repeats: 5
+          - suite: tls-only
+            only: 'tls: servicio'
+            repeats: 3
+          - suite: scheduler-only
+            only: 'init,tcp-lock,probe: hilos'
+            repeats: 3
     env:
       SOSO_QEMU_SMP: ${{ matrix.cpus }}
       SOSO_QEMU_ACCEL: tcg
       SOSO_TEST_JOBS: "1"
       SOSO_TEST_STRICT_SMP: "1"
+      SOSO_DIAG_ONLY: ${{ matrix.only }}
+      SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -37,12 +52,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/smp-107
-          for n in 1 2 3 4 5; do
+          for n in $(seq 1 "$SOSO_DIAG_REPEATS"); do
+            rm -f target/test-sys-serial.cpu.log target/test-sys-serial.cpu-serial.log
             echo "SMP ${SOSO_QEMU_SMP}, repetition $n"
             rc=0
-            cargo xtask test -- --guest sys --only 'init,tls: servicio,tcp-lock,probe: hilos' 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
+            cargo xtask test -- --guest sys --only "$SOSO_DIAG_ONLY" 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
             cp -f target/test-sys-serial.log "target/smp-107/serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.cpu.log "target/smp-107/cpu-$n.log" 2>/dev/null || true
+            cp -f target/test-sys-serial.cpu-serial.log "target/smp-107/cpu-serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.qemu-reset.log "target/smp-107/qemu-reset-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.qemu-stderr.log "target/smp-107/qemu-stderr-$n.log" 2>/dev/null || true
             if [ "$rc" -ne 0 ]; then
@@ -52,10 +69,23 @@ jobs:
                 {
                   sha256sum "$elf"
                   readelf -lW "$elf" || true
-                  sed -n 's/.*RIP=\([0-9A-Fa-f]\+\) .*/0x\1/p' "$snapshot" | sort -u |
-                    while read -r rip; do
-                      addr2line -a -f -C -i -e "$elf" "$rip" || true
-                    done
+                  serial="target/smp-107/cpu-serial-$n.log"
+                  runtime=$(sed -n 's/.*SOSO_KERNEL_SYMBOL kernel_main=0x\([0-9a-fA-F]*\).*/\1/p' "$serial" | tail -1 || true)
+                  link=$(nm -n "$elf" | awk '$3 ~ /kernel_main/ && $2 ~ /^[tT]$/ && $3 !~ /closure/ {print $1; exit}')
+                  if [[ -n "$runtime" && -n "$link" ]]; then
+                    bias=$((16#$runtime - 16#$link))
+                    printf 'kernel relocation bias: 0x%x\n' "$bias"
+                    sed -n 's/.*RIP=\([0-9A-Fa-f]\+\) .*/\1/p' "$snapshot" | sort -u |
+                      while read -r rip; do
+                        pc=$((16#$rip))
+                        if (( pc >= bias )); then
+                          printf 'runtime RIP=0x%s ELF address=0x%x\n' "$rip" "$((pc-bias))"
+                          addr2line -a -f -C -i -e "$elf" "$(printf '0x%x' "$((pc-bias))")" || true
+                        fi
+                      done
+                  else
+                    echo "Missing kernel relocation anchor; cannot resolve runtime RIP reliably"
+                  fi
                 } 2>&1 | tee "target/smp-107/symbols-$n.log"
               fi
               exit "$rc"
@@ -64,7 +94,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: smp-107-${{ matrix.cpus }}-cpus
+          name: smp-107-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
           path: |
             target/smp-107/
             target/panico-*.log

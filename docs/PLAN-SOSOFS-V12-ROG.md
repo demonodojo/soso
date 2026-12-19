@@ -1,9 +1,9 @@
 # Plan: la ROG con la raíz en SosoFS v12
 
 Estado: V0 cerrada (2026-12-15). Punto de partida: `origin/main` en 0.4.2.
-Seguimiento: #222, #229, #230, #232 y #233 fusionados; #234 continúa la
-integración, ahora centrada en cerrar la raíz nativa V12. Sin certificar
-las fases ni habilitar v12 por defecto.
+Seguimiento: #222, #229, #230, #232, #233, #235 y #239 fusionados.
+#246 continúa la estabilización y la fase A de la raíz nativa V12.
+Sin certificar las fases ni habilitar v12 por defecto.
 
 **Advertencia de geometría:** la numeración histórica p3/p5 de este plan no
 coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
@@ -11,6 +11,125 @@ coincide con el layout estándar actual del instalador (`GPT_ROOT = 1`,
 No se ha inspeccionado el disco físico de la ROG. Identificar la partición
 por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
 cualquier migración; no copiar literalmente números del plan.
+
+## SosoFS v12 A1: estabilización (2026-12-19)
+
+El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
+instalada v12 en la ROG conservando su uso habitual, no completar todas las
+funcionalidades de v12. A partir de ahora sólo se admiten correcciones de
+regresión, seguridad, arranque, compatibilidad imprescindible, durabilidad,
+migración/recuperación y pruebas de aceptación. No ampliar GPU, reclaim de
+modelos, OTA (A2), contenedores (B), instalador directo ni resize por iniciativa
+propia. OTA permanece deshabilitada en A1. No activar v12 por defecto.
+
+Ejecutar el CI completo sin [skip ci] ni ocultar fallos; registrar la revisión,
+resultados y logs. A1 exige arranque UEFI instalado, shell/SSH, lectura/escritura
+y persistencia, DAC, aplicaciones habituales, escritorio básico si se utiliza,
+modelos existentes y aislamiento de otras particiones. QEMU no certifica
+hardware: antes de migrar, comprobar la geometría real, copia completa
+verificada (GPT/ESP/root/modelos), restauración en medio desechable y arranque
+de la release frontera. Nunca escribir el disco activo ni aceptar un fallo
+como autorización para formatear. Plan: docs/PLAN-SOSOFS-V12-ROG.md.
+
+## Prioridad anterior (2026-12-19): A1 antes de A2
+
+Por decisión del operador, #246 se concentra ahora en **A1: raíz v12
+instalada y utilizable en la ROG, sin actualizaciones OTA**. Se congela
+la ampliación de OTA experimental (A2) y de contenedores (B).
+El trabajo ya incorporado permanece en la rama, deshabilitado en el
+perfil A1. No se considera que la cantidad de commits sea evidencia de
+aceptación.
+
+Criterios de implementación A1:
+- Arranque instalado con el kernel de release que lee v11 y v12,
+  opt-in de v12 instalada, sin features de escritor OTA o pruebas de
+  escritorio/modelos. Init, shell, SSH, TLS, aplicaciones SAL/Linux,
+  escritorio y modelos existentes; no exigir contenedores avanzados.
+- Política explícita de OTA deshabilitada, visible al cliente antes
+  de descargar o preparar una operación. Sin confirmación legacy,
+  aprovisionamiento ni escrituras de ESP en el sistema v12.
+- Migración offline desde una copia verificada de la ROG, geometría
+  GPT real, release frontera compatible y ruta probada de restauración
+  de la copia completa (incluida ESP/GPT). No convertir el disco activo.
+- Cerrar regresiones y huecos de VFS, DAC, SMP, CoW, ENOSPC y
+  persistencia que impidan el funcionamiento normal; conservar la
+  partición de modelos sin migrar.
+- Preparar arneses de aceptación con el perfil A1 y pruebas de
+  regresión v11, incluidas las suites de componentes y las de A2/B
+  ya incorporadas, aunque esas funcionalidades queden desactivadas.
+
+Se congela la ampliación de A1 y se ejecuta ahora la batería completa,
+con commits de estabilización sin [skip ci], antes de
+fusionar o migrar. Pasar QEMU no sustituye V5: hardware desechable y
+validación de la geometría/copia real. Sólo entonces se autoriza
+evaluar el cambio del disco de producción. No se activa v12 por
+defecto ni se modifica el disco de la ROG en esta tanda.
+
+A2 queda para completar OTA nativa, lanzamiento de prueba, salud,
+confirmación/reversión, inventarios con metadatos y dos releases
+reales. B queda para la integración avanzada de contenedores. El
+historial V0–V6 se conserva; sus requisitos de seguridad y aceptación
+física siguen vigentes, pero la OTA funcional no bloquea la primera
+migración A1 si está explícitamente deshabilitada.
+
+### A1 — primer bloque de implementación
+
+El perfil explícito live-usb-a1 conserva los drivers y firmware del
+live-usb y añade únicamente v12-installed-root; no activa escritores
+experimentales, reclaim de modelos ni privilegios de escritorio de
+pruebas. El empaquetado local usa target/release-soso-a1/vVERSION y
+rechaza publicar o subir VERSION mientras sea una candidata. No se
+cambia el perfil predeterminado.
+
+La ABI ofrece una consulta de política de OTA de tamaño fijo, accesible
+a un usuario ordinario del namespace host sin conceder lectura ni
+escritura de firmware. El cliente consulta antes de acreditar, descargar
+o preparar, e informa de la política deshabilitada. El kernel bloquea
+confirmación y escritura de OTA incluso si el montaje protegido falla.
+Se conserva el selector legacy en kernels antiguos y se rechazan
+respuestas malformadas. También se exige buzón/metadatos inactivos en
+la ruta transitoria de raíz instalada con decisión de tamaño legacy.
+
+cargo xtask test-install-v12-a1 añade al banco existente arranque UEFI
+directo desde el NVMe desechable migrado, sin disco de arranque separado.
+Prepara la ESP expandida, copia shim/loader/ELF recién compilados desde
+la imagen UEFI del build, verifica hashes, FAT, decisión y geometría.
+Arranca y reinicia el disco, verifica init/shell/modelos/SSH, una escritura
+persistente, política y rechazo temprano de los comandos OTA, integridad
+offline y hash de todos los bytes fuera de raíz durante el arranque.
+El origen no se toca. El escenario no usa un ELF externo ni features de
+prueba de escritorio/modelos/OTA. Se prepara el test, no se ejecuta.
+
+Siguiente bloque A1: completar lanzamiento normal del escritorio
+con delegación mínima y carga de dependencias certificada; revisar
+dispositivos/servicios necesarios (especialmente GPU, red y audio)
+sin dar capacidades globales a init, shell o sesiones SSH; cerrar
+admisión de la raíz y revisión de interfaces acumuladas; preparar
+la copia de la ROG y el procedimiento de recuperación completo.
+Todavía no se declara A1 terminada, no se ha compilado ni ejecutado
+la batería, y no se autoriza migrar el disco de producción.
+
+### A1 — lanzamiento del escritorio interactivo con autoridad mínima
+
+Se añade `v12-a1-desktop`, una feature explícita de la candidata A1,
+no una feature de prueba ni un cambio al perfil por defecto. El perfil
+live-usb-a1 y el arnés de instalación A1 incluyen esta opción.
+El build fija el SHA-256 del WM y el manifiesto de dependencias nativas
+transitivas; sin artefactos válidos el build falla. Se reutilizan las
+comprobaciones de los bytes cargados y la delegación no heredable de
+CAP_DISPLAY_INPUT, exclusivamente para el WM lanzado desde el kernel
+en la raíz candidata coherente. Init, SSH y descendientes del WM no
+reciben ese permiso. Se admite sólo la línea exacta --sin-comp para
+el escritorio A1: composición CPU inicial, sin delegar GPU. Las
+sondas experimentales conservan sus argumentos y sus comprobaciones.
+
+El arnés exige lanzamiento y presentación real del framebuffer en
+los dos arranques directos UEFI de la raíz instalada, además de SSH,
+persistencia, política OTA deshabilitada, fsck y aislamiento de las
+particiones. El test de perfiles mantiene las features experimentales
+fuera de A1. No se han ejecutado compilación ni tests; falta acreditar
+interacción, estabilidad del WM, salida y recuperación de consola,
+aplicaciones y hardware. No se habilita OTA ni se escribe la ROG.
 
 ## Decisión de alcance (2026-12-17): primero raíz nativa, después contenedores
 
@@ -759,6 +878,1131 @@ escritorio interactivo permanente: no certifica entrada física,
 compositor GPU, navegador ni inicio de sesión de producción. La
 siguiente aceptación debe comprobar más aplicaciones, salida por
 fallo y ausencia de recursos huérfanos después de la prueba.
+
+### Avance #246 — integración del montaje de modelos en la raíz candidata
+
+Se continúa la fase A en el mismo PR de estabilización. El montaje
+inmutable de Sosomfs aparece en el listado de la raíz por ambos ABI,
+con la misma identidad sintética que stat/open/fstat de /models. Si
+existe un directorio marcador en el SosoFS escribible, se sustituye
+su entrada visible sin modificarla; si no existe, se añade una única
+entrada después de los puntos Linux (primera entrada nativa). La
+paginación mantiene el cursor ordinal, valida LIST_DIRECTORY por el
+descriptor autorizado y no exige permiso de lectura sobre el
+marcador oculto. Sólo se aplica al inode raíz, sin scope ni namespace
+de contenedor, tras montar el catálogo candidato.
+
+Se permite la navegación con punto y padre dentro de /models, mediante
+resolución de cada componente contra el índice inmutable. Un nombre
+ausente seguido de ".." falla ENOENT; una hoja regular seguida de
+"." o ".." falla ENOTDIR. Escapar del montaje por ".." sigue
+prohibido; para volver a la raíz se usa una ruta absoluta. No se
+habilitan alias por symlink, escrituras, ejecución ni montajes de
+contenedores.
+
+Regresiones nativas y Linux: identidad de /models en getdents paginado,
+exactamente una entrada, EOF, navegación de padres y rechazo de
+escapes. La variante sin marcador físico sólo modifica una copia
+desechable e íntegra de la instalación:
+
+```sh
+SOSO_V12_TEST_NO_MODELS_PLACEHOLDER=1 cargo xtask test-install-v12
+```
+
+Conservar también una pasada con el marcador habitual. No se han
+compilado ni ejecutado estos cambios. No se certifica el arranque
+instalado ni se cambia el formato predeterminado. Próximos bloques:
+aceptación y limpieza de recursos del escritorio, aplicaciones nativas,
+OTA/rescate e instalación directa.
+
+### Avance #246 — cierre y reutilización de recursos del escritorio
+
+La prueba WM exige líneas completas de salida de ambas terminales, no
+caracteres aislados del saludo o del comando escrito. Conserva los PID
+originales, cierra todos los paneles activos (incluidos clientes con
+negociación incompleta), sus descriptores y segmentos SHM, también en
+caso de timeout. El kernel registra los PID y espacios de direcciones
+de los hijos antes de publicarlos. Tras una salida exitosa espera a que
+hayan desaparecido las tareas del WM y las sesiones PTY, todos los
+maestros estén liberados, no queden segmentos SHM de los espacios
+registrados y la consola haya recuperado el framebuffer. La marca
+V12_DESKTOP_TEST_CLEANUP_OK se emite fuera de PROCS.
+
+Se corrige el ciclo de vida de maestros PTY: dup/dup2 e I/O en vuelo
+mantienen referencias, el cierre último reserva la ranura durante la
+muerte de sus esclavos, y no se reutiliza mientras un esclavo previo
+siga vivo o ejecutándose. Los cierres diferidos se drenan también en
+el planificador. La admisión a otra PTY exige un maestro del llamante,
+fijado durante la carga ELF y revalidado bajo PROCS; la publicación
+de la nueva sesión y su primer plano se hace bajo el mismo candado.
+No se añaden capacidades de dispositivos a las tareas ordinarias.
+
+El arnés exige, después del cierre, que un hijo SSH ordinario pueda
+abrir las ocho ranuras, detectar agotamiento, duplicar/cerrar sin
+liberación prematura, sustituir un maestro con dup2 y recuperar el
+puerto del WM sin ganar autoridad gráfica. Estas regresiones forman
+parte de SOSO_V12_TEST_DESKTOP_APPS=1 cargo xtask test-install-v12.
+No se han compilado ni ejecutado los cambios; se mantiene pendiente
+la aceptación SMP del nuevo ciclo de vida, la salida por fallo del
+WM y el escritorio permanente. No cambia la configuración de CI,
+el formato de raíz predeterminado ni la política de migración.
+
+### Avance #246 — aceptación SSH y segundo arranque instalado
+
+El arnés de test-install-v12 verifica un canal SSH sin PTY con 96 KiB
+más 17 bytes de datos binarios y EOF, exigiendo igualdad byte a byte
+y código de salida cero. Cada prueba de aplicaciones nativas, TLS,
+modelos nativos/Linux y variantes experimentales de reclaim/stream
+tiene ahora su propia sesión acotada y exige tanto el estado de salida
+como todas sus marcas completas. No se reintentan pruebas fallidas
+sobre el guest persistente. Se conserva una sesión interactiva PTY
+para credenciales y escritura del marcador persistente.
+
+Después del primer montaje offline íntegro, se arranca de nuevo
+la misma copia instalada en un guest nuevo. Se exige raíz GPT v12,
+shell, lectura exacta del marcador mediante cat por SSH y credenciales
+sin capacidades globales. En las variantes de escritorio también se
+espera la salida y liberación del framebuffer, y en la de aplicaciones
+la limpieza de recursos. Se vuelve a verificar la integridad offline,
+los bloques sin referencia y todos los bytes ajenos a la raíz antes
+de alterar los fixtures negativos de DSO/ELF y resize.
+
+Pruebas añadidas, sin compilación ni ejecución todavía. Un reinicio
+QEMU no equivale a certificar durabilidad eléctrica ni la instalación
+en hardware real. Pendientes aceptación SMP, salida por fallo del
+WM, OTA/rescate y la instalación directa. Sin cambios en la fase B,
+las capacidades de producción, el formato por defecto ni la
+configuración global de CI.
+
+### Avance #246 — admisión OTA y rescate antes de init
+
+La raíz v12 candidata todavía no ejecuta la recuperación OTA ni
+publica confirmaciones. Se endurece la admisión de sólo lectura:
+sólo se admiten decisiones cerradas (Idle, Confirmado, Revertido),
+sin agotamiento de secuencia y con reconciliación normal del diario.
+Si hay suelo persistente, se lee la versión real de /etc/soso-release
+mediante la vista nativa autorizada y se exige que sea inequívoca,
+cumpla el suelo y coincida con la versión efectiva del registro.
+No basta con comparar dos valores declarados por la propia ESP.
+
+Tests unitarios de las decisiones, suelo y versiones incorrectas.
+En test-install-v12 se fabrican cuatro registros sintéticos sobre
+la copia GPT desechable: armado, rescate, suelo futuro y registro
+ilegible. Se exige el motivo de rechazo y el bloqueo de init, sin
+shell, modelos, fallback legacy ni cambios de los superbloques o
+del registro. Tras las pruebas se restaura el registro original y
+se comparan los bytes fuera de la raíz.
+
+No se ha compilado ni ejecutado ninguna de estas pruebas. La ausencia
+de suelo sigue permitida en las imágenes experimentales; falta
+acreditar la release frontera, comprobar la identidad/version del
+kernel y distinguir de forma estricta un hueco ESP inaccesible de
+uno vacío (incluida la reposición temprana legacy). Queda pendiente
+conectar y validar el escritor transaccional v12, la publicación
+durable ESP y el ciclo completo aplicar/confirmar/revertir/rescatar
+con cortes. No se conceden capacidades nuevas ni se habilita OTA
+de producción.
+
+### Avance #246 — protección EFI antes de montar v12
+
+El descubrimiento GPT fija una guarda irreversible durante el arranque
+si encuentra un marcador protegido (v12, migración interrumpida o
+formato SosoFS desconocido). El backend de escritura de la ESP la
+comprueba antes de emitir E/S, incluso cuando aún no se ha montado
+la raíz o se rechaza su geometría. La inicialización de huecos OTA
+sólo localiza las entradas existentes, sin reposición, asignación ni
+reubicación FAT. El escritor updslot devuelve EROFS en este caso.
+
+La lectura de SOSOTXN.BIN en una raíz candidata GPT protegida exige
+un hueco preexistente, de tamaño correcto, contiguo y legible. Un
+fallo de localización no se interpreta como registro vacío. Se
+conserva la semántica legacy y de fixtures autónomos sin ESP.
+
+El arnés test-install-v12 exige la marca de descubrimiento de sólo
+lectura y añade una copia desechable independiente con dos casos:
+entrada SOSOTXN.BIN ausente y de 512 bytes. Se exige rechazo antes
+de init/modelos y conservación de la entrada, los superbloques y
+los hashes de todos los bloques de la ESP. La copia positiva no se
+modifica para construir estos casos.
+
+Pendientes compilación y ejecución, auditoría de otros caminos de
+escritura (incluido el shim), certificación del suelo y diseño de
+una capacidad de publicación OTA v12 estrecha y explícita con
+barreras y relectura. No se ha habilitado el escritor OTA ni la
+recuperación automática; el bloqueo temprano no constituye una
+protección del disco frente a escritores externos.
+
+### Avance #246 — publicación comprobada del registro y diario OTA
+
+El núcleo compartido BootPublication prepara una sola ranura de
+SOSOTXN.BIN, valida la secuencia, el suelo y la posición física de
+las ranuras anteriores, construye la imagen esperada de los 4 KiB
+y exige que el registro seleccionado sea exactamente el nuevo.
+La relectura posterior al flush compara todos los bytes, también
+las ranuras no modificadas. El escritor EFI existente (legacy)
+usa esta comprobación bajo su mutex y bloquea nuevas publicaciones
+durante el mismo arranque si una escritura, flush o relectura falla.
+
+Para el diario nativo, pick_native exige que las copias legibles
+tengan formato soportado, inventario válido y paridad de secuencia
+correcta; una copia cortada puede quedar detrás de otra íntegra.
+prepare_native_advance exige un único incremento de secuencia,
+identidad, versiones, hashes de kernel e inventario inmutables.
+El adaptador del recuperador temprano v12 prepara ese avance,
+reemplaza por CoW sólo la copia alterna y relee las dos copias
+para verificar la nueva y la conservación exacta de la anterior.
+La admisión v12 también rechaza directorios de operación no
+canónicos, diarios inválidos, agotamiento de secuencia y versiones
+del diario que no coincidan con el registro EFI.
+
+Se añaden pruebas unitarias de publicación exacta, escritura
+cortada, alteración colateral, ranura incorrecta, secuencia
+obsoleta, pérdida del suelo, formato futuro y salto de secuencia.
+No se han compilado ni ejecutado.
+
+El recuperador v12 sigue en sólo lectura; no se ha conectado este
+adaptador a una recuperación activa ni levantado la guarda EFI.
+Faltan una capacidad de escritura EFI específica (no el syscall
+genérico), certificar propiedad y no solapamiento de los clusters,
+separación física de ranuras en medios 4Kn, validación de todas las
+transiciones y pruebas de cortes. Antes de habilitar rescate, su
+cierre de diario debe publicar cada avance por separado: el cierre
+legacy puede incrementar dos veces la secuencia, que la nueva
+publicación nativa rechaza deliberadamente. También queda pendiente
+el tratamiento del diario PREPARADO tras un corte entre armado EFI
+y diario ARMADO.
+
+### Avance #246 — transiciones durables OTA y cortes de armado
+
+El aplicador compartido resuelve explícitamente el corte con EFI
+ARMADO y diario PREPARADO: publica primero el diario ARMADO,
+después APLICANDO y sólo entonces modifica la raíz. Las
+transiciones inválidas dejan de ignorarse. La cancelación de un
+diario ARMADO publica REVERTIDO sin reescribir los ficheros
+activos, ya que el contrato impide tocarlos antes de APLICANDO.
+La secuencia usa suma comprobada al cambiar de estado y antes
+de cada operación de fichero, para no envolver el contador.
+
+La publicación nativa del diario valida que cada incremento sea
+un único evento permitido sin modificaciones de progreso, o el
+avance de exactamente un fichero dentro de APLICANDO o
+REVIRTIENDO. No admite acreditar PROBANDO/CONFIRMADO sin todos
+los ficheros aplicados ni cerrar una reversión normal antes de
+restaurarlos. Se distingue la cancelación previa al primer
+cambio de raíz.
+
+El cierre del diario de rescate legacy publica cada transición
+por separado (REVIRTIENDO y REVERTIDO), sin saltar secuencias
+ni sobreescribir la copia activa. El recuperador no publica la
+decisión final en EFI si algún paso falla. El adaptador nativo
+todavía no se habilita para rescate: debe verificar la relación
+entre el punto retenido y el inventario de la operación, y
+acreditar los progresos necesarios antes de cerrar.
+
+Pruebas de cortes simulados en el armado y aplicación, rechazo
+sin escrituras de estados inválidos, cancelación previa,
+agotamiento del contador, transiciones nativas y reanudación
+tras fallo del segundo paso de cierre de rescate.
+Pendientes compilación, ejecución host/QEMU, reserva de toda la
+secuencia necesaria antes de iniciar una recuperación, capacidad
+EFI estrecha y durabilidad sobre 4Kn. No se levanta la guarda
+de escritura EFI de v12 ni se activa OTA de producción.
+
+### Avance #246 — reserva de secuencias e identidad de rescate
+
+El aplicador reserva antes de cualquier escritura el rango de
+secuencias necesario para completar la aplicación y una posible
+reversión completa, incluidos los cambios de estado y el progreso
+por fichero. Una reversión iniciada reserva sus pasos restantes;
+la cancelación previa a la aplicación sólo requiere un paso.
+Se excluye u64::MAX como valor de agotamiento. No se reserva
+espacio físico mediante este cálculo.
+
+El cierre legacy del diario de rescate comprueba todos sus pasos
+por adelantado. El recuperador comprueba también que quedan dos
+publicaciones EFI (restaurado a prueba y acreditación) antes
+de restaurar contenido.
+
+La admisión del punto nativo requiere el mismo ID completo que
+el diario y el punto referenciado por EFI, la versión anterior
+compatible con el suelo, el GUID de la ESP real, hash y tamaño
+del kernel anterior conocidos y exactamente el inventario de
+rollback del diario: acción y respaldo por cada ruta. Rechaza
+duplicados, rutas no canónicas y modificaciones de los diarios
+OTA o de /models. Puntos de otra operación y kernels sin hash
+siguen sin acreditarse; no se presupone que puedan recuperarse.
+
+Se incorporan tests de los límites exactos del contador sin
+escrituras en el rechazo, inventarios incompletos, destinos
+ajenos y rutas reservadas. No se han ejecutado ni compilado.
+
+El recuperador nativo comprueba estas condiciones pero aún
+rechaza la ejecución de rescate: falta comprobar el contenido
+y progreso por entrada, la identidad del kernel restaurado y
+conectar una capacidad EFI estrecha con durabilidad. La reserva
+de secuencias EFI para aplicación/confirmación/reversión y
+el tratamiento 4Kn siguen pendientes. No se habilita OTA v12
+ni se cambia el formato predeterminado.
+
+### Avance #246 — certificación de la capacidad EFI nativa
+
+La certificación de SOSOTXN.BIN comprueba la geometría FAT
+contra la partición GPT, la cadena contigua exacta y todas las
+copias de la FAT; rechaza enlaces entrantes externos a la cadena,
+alias de entradas de directorio (también en subdirectorios),
+nombres duplicados y recorridos cíclicos o excesivos. El análisis
+es de sólo lectura y está acotado: hasta dos FAT, 4.194.304
+clusters, 128 directorios y 65.536 sectores de directorio.
+Superar cualquiera de estos límites no concede autoridad de
+escritura. No es un fsck general ni una autenticación del disco.
+
+NativeOtaDecision fija la partición y la entrada certificadas
+en el mismo NVMe que la raíz instalada; vuelve a exigir GPT
+coherente, identidad instalada y resize inactivo. Sólo se puede
+construir y leer en el contexto temprano del kernel (PID 0).
+La admisión nativa utiliza la lectura acotada y emite
+V12_OTA_ESP_CERTIFIED o V12_OTA_ESP_REJECTED; no recurre
+al localizador legacy si falla la certificación. La capacidad
+no expone escrituras ni LBA arbitrarias.
+
+El formato actual de SOSOTXN.BIN tiene cuatro ranuras de
+1 KiB dentro de 4 KiB. No garantiza independencia de ranuras
+ante cortes de alimentación en 4Kn ni en medios cuyo dominio
+real de fallo sea de 4 KiB (incluido 512e si no hay otra garantía).
+BootPublication::independent_slots exige alineación y tamaño
+compatible con el dominio de fallo acreditado. La geometría
+lógica NVMe es sólo una condición necesaria, no una prueba
+de atomicidad ante pérdida de energía. Se necesita un formato
+de registro con ranuras separadas físicamente (p. ej. 4 KiB
+por ranura), migración offline y compatibilidad del shim,
+cliente y herramientas antes de habilitar publicaciones allí.
+
+Tests host de geometría, FAT discordantes, enlaces cruzados,
+alias anidados y duplicados, y dominio de fallo. El arnés QEMU
+de instalación exige certificación positiva y rechazo de huecos
+ausentes o truncados. Sin compilación ni ejecución todavía.
+La guarda de escritura EFI sigue intacta; quedan pendientes
+la publicación restringida, el nuevo formato para 4Kn,
+la protección del shim y pruebas de cortes reales.
+
+### Avance #246 — geometría OTA de 16 KiB y preparación offline
+
+BootLayout distingue explícitamente el fichero legacy de 4 KiB
+(cuatro ranuras de 1 KiB) y el nativo de 16 KiB (cuatro ranuras
+de 4 KiB), sin cambiar las constantes del ABI anterior ni la
+versión lógica de los registros. La selección y publicación
+compartidas comprueban tamaño exacto, posición, secuencia,
+suelo y relectura completa en ambas geometrías.
+
+expand_legacy_offline prepara un registro ampliado preservando
+los bytes de todas las ranuras válidas, incluidos formatos
+antiguos y suelo, en el mismo índice. Rechaza decisiones
+pendientes, release distinta, registros ilegibles y posiciones
+incorrectas. Las ranuras cortadas se descartan sólo en la copia
+de salida. El comando de host
+cargo xtask ota-expand-record ORIGEN DESTINO RELEASE --offline
+lee un fichero regular extraído de 4096 bytes, crea un fichero
+nuevo (no sobrescribe), sincroniza y comprueba la relectura.
+No instala ni altera una ESP, ni acredita por sí mismo el
+diario, shim o kernel que le acompañan.
+
+El recuperador temprano nativo certifica cualquiera de los
+dos tamaños y exige inicio alineado a 4 KiB para la geometría
+nueva, también en dispositivos de sectores lógicos de 512 B.
+Los fixtures GPT sin ESP no necesitan el registro de instalación.
+El shim reconoce el tamaño ampliado y no ejecuta sobre él
+el buzón, rescate o provisión legacy. El kernel impide
+reprovisionar el registro ampliado, incluso fragmentado.
+El cliente de recuperación desde live reconoce el registro
+nativo para diagnóstico y rechaza restaurar o pedir provisión
+legacy en dicho destino. La ABI legacy no concede acceso
+a las nuevas ranuras.
+
+Pruebas host de expansión, igualdad de decisión y suelo,
+independencia de ranuras y corte en una ranura de 4 KiB.
+No se han compilado ni ejecutado. No se ha modificado el
+formato que genera el instalador ni ninguna imagen real.
+La conversión de un fichero NO equivale a una migración
+de disco certificada: faltan el instalador offline alineado,
+verificación GPT/FAT y diario, acreditación y sustitución
+de todos los lectores antiguos (incluidos medios de rescate),
+protección contra downgrade a binarios anteriores y pruebas
+QEMU/4Kn. Los binarios ya publicados pueden interpretar mal
+el fichero ampliado o intentar reprovisionarlo: no desplegarlo
+todavía. La publicación nativa EFI permanece deshabilitada.
+
+### Avance #246 — preparación offline de la imagen OTA ampliada
+
+replace_aligned_offline (sólo feature std) selecciona clusters
+contiguos libres alineados respecto al LBA absoluto de la ESP.
+Exige certificar el fichero original, conserva su cadena hasta
+que la referencia nueva está certificada y comprueba los datos
+releídos antes de liberar la anterior. Rechaza falta de espacio
+alineado y alias, incluso referencias a clusters marcados libres.
+No es una operación FAT atómica: todo fallo invalida la copia.
+
+Nuevo comando experimental de host:
+cargo xtask ota-prepare-image ORIGEN DESTINO --offline-test-copy
+Sólo admite un fichero regular de origen offline y un destino
+inexistente. Crea una copia dispersa y verifica ambas tablas
+GPT (CRC, geometría, particiones y coherencia), integridad de
+la raíz v12, identidad instalada de ESP, release real, resize
+inactivo y buzón/meta de kernel estrictamente inactivos.
+Por ahora requiere ausencia de directorios de operaciones OTA,
+incluidos puntos retenidos: no se acredita migración de un
+historial con diarios presentes. Conserva los registros válidos
+del fichero de decisiones; instala el ampliado únicamente
+en la copia, sincroniza, relee y compara todos los bytes fuera
+de la ESP con el origen. En error elimina el destino propio,
+sin sobrescribir ni modificar el origen.
+
+Se añade cobertura host de asignación alineada, alias, falta
+de espacio, destinos preexistentes y comandos OTA pendientes.
+El arnés test-install-v12 puede incluir el nuevo escenario
+SOSO_V12_TEST_OTA_NATIVE_LAYOUT=1: prepara otra copia, exige
+arranque nativo con ESP certificada y sin cambios, y verifica
+rechazo de una decisión ARMADO sin escrituras. Se arranca con
+kernel de prueba desde un disco de arranque separado; no
+acredita el shim que contiene la imagen convertida.
+
+Aún sin compilación ni ejecución. El GPT/BPB de esta herramienta
+usa sectores lógicos de 512 B; la alineación de 4 KiB es una
+precondición del registro, no una prueba de arranque de un disco
+con GPT 4Kn ni de independencia ante fallos reales de energía.
+No es el instalador definitivo ni una autorización de despliegue:
+requiere verificar también los binarios instalados, impedir
+downgrade, ampliar el alcance a diarios/puntos coherentes y
+certificar la publicación EFI de una sola ranura. La escritura
+OTA nativa sigue deshabilitada y no cambia la geometría por defecto.
+
+### Avance #246 — frontera del shim y comprobación de binarios
+
+El shim distingue la geometría ampliada antes de BOOTMARK,
+bootentry/provisión, rescate o recuperación del buzón. En
+geometría nativa sólo permite una decisión cerrada (o registro
+vacío), suelo coherente y metadatos/buzón estrictamente inactivos,
+con sus tamaños exactos. El chainload usa una ruta sin escrituras
+de diagnóstico, incluso al fallar. Una petición de rescate nativo
+se rechaza explícitamente. Un tamaño de registro desconocido o
+un error de lectura detienen el shim nuevo sin reprovisionarlo;
+la ausencia de registro sigue permitida en el arranque legacy.
+Esto modifica deliberadamente la respuesta del shim a registros
+truncados: se deberá verificar la compatibilidad con los medios
+antiguos en la matriz de pruebas.
+
+La admisión pura compartida boot_guard evita confundir comandos
+desconocidos del buzón con idle. Se usa también en la preparación
+offline de imágenes, con pruebas unitarias de estados pendientes,
+suelo, tamaños y contenido inválido.
+
+Nuevo diagnóstico de sólo lectura:
+cargo xtask ota-check-boot-pins IMAGEN RELEASE SHA_SHIM SHA_LOADER SHA_KERNEL
+Exige los tres SHA-256 de una fuente de confianza independiente
+de la imagen inspeccionada. Valida GPT, raíz v12, release, identidad
+instalada, resize inactivo, alineación y registro nativo. Extrae
+una copia acotada de la ESP a un directorio temporal privado,
+comprueba FAT con fsck.fat -n y resuelve las rutas de firmware
+con mcopy (incluido kernel-x86_64, no cualquier ELF de la raíz).
+Compara todos los bytes de bootx64.efi, bootsoso.efi y kernel,
+incluido el padding que pudiera existir. No escribe la imagen
+original. Requiere dos herramientas host: dosfstools y mtools.
+La comprobación todavía exige no tener diarios/puntos retenidos.
+
+Esto no constituye Secure Boot ni protección criptográfica
+contra downgrade. Un shim antiguo o un cargador alternativo
+puede ignorar estas comprobaciones; la confianza en los hashes
+y la exclusividad offline son responsabilidad del operador.
+No se ha añadido una cadena de firmas, clave UEFI ni anclaje
+monótono de firmware. Faltan una prueba directa del shim nuevo
+en la ESP instalada, comprobación independiente por el kernel
+si el shim se omite, y política de arranque/rollback autenticada.
+No se activa el escritor OTA nativo ni se instala automáticamente
+ningún binario. Sin compilación ni ejecución de tests todavía.
+
+### Avance #246 — comprobación independiente en el kernel
+
+boot_guard está disponible también con la feature txn, sin
+arrastrar el cliente de actualización completo al kernel.
+La capacidad NativeOtaDecision certifica por separado los
+clusters de SOSOUPD.TXT y SOSOKRN.MET de la misma ESP
+instalada y relee sus tamaños exactos. El recuperador aplica
+la misma admisión de sólo lectura que el shim al registro
+ampliado y a los dos ficheros. No depende de la ejecución
+previa del shim ni de los handles legacy de updslot.
+
+En geometría nativa se exige además una release real canónica
+y única en /etc/soso-release, incluso cuando aún no hay suelo
+persistente. Si existe decisión, debe coincidir con la release
+efectiva. El ID completo debe corresponder al directorio del
+diario; no basta con que su nombre tenga 16 dígitos hex.
+Una raíz protegida no admitida o una geometría nativa sin
+montaje v12 no caen en el recuperador legacy. El diagnóstico
+del rechazo por suelo incluye la release ausente/ilegible.
+No cambia la semántica legacy de comparación de versiones
+cuando el registro de 4 KiB es válido y la raíz no es protegida.
+
+El escenario optativo SOSO_V12_TEST_OTA_NATIVE_LAYOUT=1
+exige V12_OTA_NATIVE_PAIR_CERTIFIED antes de iniciar la shell.
+Arrancando desde el disco de prueba separado, se inyecta una
+decisión pendiente, una release terminal equivocada sin suelo,
+un buzón de reversión y metadatos de kernel staged. Se exige
+rechazo antes de init, sin modificar la ESP ni las cabeceras
+de la raíz. La preparación offline aplica igualmente la
+validación canónica de release.
+
+Estos cambios verifican coherencia de los registros y release,
+no la identidad criptográfica del kernel que se está ejecutando.
+No sustituyen Secure Boot ni impiden que un binario anterior
+que no implemente estas guardas las omita. Falta certificar
+arranque directo por el shim instalado, inventario completo de
+diarios retenidos, publicación EFI nativa y durabilidad 4Kn.
+No se habilita el escritor OTA y no se cambia el formato
+predeterminado. Sin compilación ni ejecución de pruebas.
+
+### Avance #246 — inventario de historial OTA nativo
+
+El selector nativo de diarios verifica identidad entre copias,
+rutas sin alias ni destinos reservados, secuencia no agotada
+y progreso compatible con el estado. Un diario confirmado no
+puede declarar entradas pendientes o sólo respaldadas. Las
+reglas legacy de parseo permanecen disponibles.
+
+history::inspect recorre todos los directorios OTA y exige
+estados terminales, IDs canónicos, reconciliación normal
+para el diario activo y existencia del punto referenciado.
+Un registro vacío no autoriza un historial no vacío. Los
+puntos se comprueban contra el GUID de la ESP, versión anterior,
+kernel declarado e inventario del diario correspondiente;
+se releen y hashean los respaldos de raíz completos. No se
+autoriza un rescate por conservar un punto. No se acredita
+la existencia o hash real del kernel respaldado en EFI:
+ese contenido sigue siendo un requisito independiente.
+
+Los lectores nativos de sosofs exigen propietario root, sin
+escritura de grupo/otros, directorios reales y ficheros
+regulares sin alias de enlaces duros ni symlinks intermedios.
+La lectura comprueba tamaño antes de reservar memoria.
+Presupuestos: 64 directorios, 16.384 entradas, 2 MiB por
+registro, 64 MiB por respaldo y 256 MiB de respaldos totales.
+Superar el presupuesto, un punto sin diario legible o un
+kernel anterior no identificado impide admitir ese historial.
+
+El kernel aplica la inspección bajo un único préstamo de
+la raíz nativa, antes de init (V12_OTA_HISTORY_CERTIFIED).
+La migración offline y ota-check-boot-pins comparten esta
+misma comprobación: ya no requieren siempre un directorio
+OTA vacío; admiten el subconjunto de historial terminal
+acreditado, sin modificarlo. No se han migrado instalaciones
+reales ni comprobado la memoria disponible en hardware.
+Las pruebas host cubren corrupción de respaldos, puntos
+ausentes, GUID ajeno, diarios pendientes y operaciones
+pendientes distintas de la referenciada. El arnés QEMU
+exige el marcador de certificación en el arranque positivo.
+Sin compilación ni ejecución de pruebas todavía.
+
+Pendiente: fixture de disco con historial retenido completo,
+pruebas de enlaces y límites reales, kernel respaldado y
+escritor EFI nativo, además de certificación 4Kn y cortes.
+No se habilita el rescate activo ni se cambia el formato
+predeterminado.
+
+### Avance #246 — kernel retenido y contrato de publicación nativa
+
+La inspección de historial devuelve el tamaño y SHA-256 del
+kernel del punto referenciado por la decisión EFI. Sólo ese
+punto puede reclamar el único hueco SOSOKRN.BIN; otros puntos
+archivados no se consideran recuperables a nivel de kernel.
+La confirmación legacy puede haber borrado SOSOKRN.MET,
+por lo que no se deduce el respaldo a partir de esos metadatos.
+
+El kernel y las herramientas offline certifican la cadena
+FAT exclusiva del hueco de 64 MiB y verifican el contenido
+real contra la expectativa del historial, usando lecturas de
+hasta 4 KiB y hasheando exactamente el tamaño declarado.
+Padding ajeno al payload no forma parte del hash. Un respaldo
+ausente, inválido o ilegible impide admitir la instalación
+con ese punto referenciado. Esto no verifica firma ni concede
+autoridad de restauración. Se incorpora el marcador
+V12_OTA_KERNEL_BACKUP_CERTIFIED.
+
+native_publish define un contrato estrecho de publicación
+terminal: sólo completar una confirmación o reversión
+ya acreditada en el diario, preservando ID, versiones, punto,
+suelo y secuencia. Se exige geometría nativa, alineación 4 KiB
+y dominio de fallo acreditado por el futuro backend. La
+interfaz de E/S sólo acepta una ranura física de 4 KiB;
+relee el fichero completo antes de escribir para detectar
+cambios, sincroniza y verifica todos los bytes después.
+Un fallo tras comenzar una escritura deja la sesión
+bloqueada hasta reconciliar en un nuevo arranque. Se añaden
+pruebas host de límites, estados, hash, fallo de escritura,
+flush y modificación colateral. No se han ejecutado.
+
+El contrato todavía NO tiene backend de escritura en el
+kernel ni UEFI: el dominio de fallo real, la exclusividad
+del escritor y la prueba de que la pareja activa corresponde
+al diario deben acreditarse antes de conectarlo. No se habilita
+OTA ni rescate nativo, ni se cambian formatos por defecto.
+Pendientes fixture QEMU con historial y respaldo reales,
+escritor acotado y pruebas de cortes persistentes.
+
+### Avance #246 — transporte NVMe y evidencia terminal
+
+La feature no predeterminada v12-native-ota-writer-dev compila
+un adaptador privado NativeDecisionWriter. No es un interruptor
+de activación: ninguna ruta de arranque o syscall construye
+el escritor. La E/S restringida comprueba PID 0, raíz instalada,
+NVMe0, geometría nativa, GPT, resize, identidad y certificación
+FAT de la misma asignación antes de cada acceso. Sólo acepta
+un índice de ranura 0..3, escribe 4096 bytes alineados dentro
+del fichero y no expone direcciones arbitrarias al usuario.
+
+El transporte usa un único comando NVMe Write con FUA, sin
+read-modify-write ni división del comando, con comprobación
+de capacidad, tamaño lógico de 512/4096 B y MDTS. El contrato
+superior exige además Flush y relectura completa de las cuatro
+ranuras. FUA y Flush no demuestran por sí solos atomicidad
+frente a pérdida de energía. El futuro constructor debe ligar
+la acreditación del dominio de fallo al namespace concreto;
+no se presupone que el tamaño lógico sea esa acreditación.
+
+TerminalPublication exige ahora certify_pair antes de llegar
+a Session::publish. Además de diario terminal válido, se
+comprueba la release activa, el tamaño/hash del kernel activo
+aportado por el futuro verificador y los bytes de todos los
+ficheros modificados (o su ausencia cuando corresponda).
+El lector de sosofs ota_active_read no sigue enlaces, exige
+propiedad y permisos protegidos, acota las lecturas y rechaza
+rutas reservadas del historial y models. Es sólo evidencia,
+no autoridad de escritura. Se añaden casos de confirmación,
+reversión, contenido discordante y ficheros que debían desaparecer.
+
+Pendiente: conectar el lector y un verificador del kernel
+activo real, acreditar dominio de fallo y exclusividad del
+namespace, construir una sesión única durante recuperación
+temprana y probar cortes de alimentación, antes de habilitar
+la publicación. El contrato y adaptador están implementados
+pero no compilados ni ejecutados. No se modifica la geometría
+predeterminada ni se habilita OTA o rescate activos.
+
+### Avance #246 — evidencia de atomicidad NVMe y kernel de arranque
+
+Bajo v12-native-ota-writer-dev se conserva la evidencia
+Identify Controller/Namespace del NVMe seleccionado. El
+parser compartido interpreta AWUPF y NAWUPF como cantidades
+de bloques lógicos codificadas desde cero, aplica la selección
+por NSFEAT y comprueba los límites de atomicidad NABSPF/NABO.
+Exige capacidad y alineación de las cuatro ranuras, descarta
+offsets de frontera no soportados, namespaces compartidos,
+metadatos y protección de información. Tests de 512 B/4Kn,
+límites, falta de capacidad y cruces de frontera. Esta evidencia
+declarada por el dispositivo es una condición necesaria, no
+una acreditación física de su dominio de fallo. El adaptador
+privado exige ambas; no se construye automáticamente.
+
+Referencias de implementación: bootloader_api 0.11.15 BootInfo
+(kernel_addr, kernel_len, physical_memory_offset) y los campos
+Identify NVMe de atomicidad en el NVM Command Set. La medición
+experimental toma el ELF original recibido del bootloader,
+antes del allocator y DMA, con límites y mapa reservado.
+Sólo conserva tamaño y SHA-256, nunca un puntero. No se
+confunde con el hash de un fichero de la ESP leído después.
+Si falta el rango original o no está íntegramente dentro
+de una región del bootloader, no hay evidencia y se rechaza
+la preparación. No sustituye Secure Boot, TPM ni la confianza
+en la ABI y el bootloader que entregó esos datos.
+
+boot_terminal_plan prepara sin escrituras un cierre terminal
+usando las dos copias durables del diario, el historial
+respecto de la decisión prospectiva, release y ficheros
+activos mediante lectura literal bajo el lock de la raíz,
+y el digest del ELF de arranque. Devuelve también el informe
+del punto retenido para que el coordinador compruebe el
+respaldo EFI. Tests de rechazo de diarios ausentes o en
+ranuras equivocadas. El coordinador aún debe acreditar
+hardware, comprobar buzón/meta y backup reales, mantener
+exclusividad entre verificación y publicación y unir una
+sesión única al recuperador. No hay llamada al escritor desde
+el arranque; el modo normal permanece de sólo lectura.
+
+Sin compilación ni ejecución de pruebas. Los casos reales
+4Kn y cortes de alimentación, la medición ELF en QEMU y la
+autenticación de la cadena de arranque siguen pendientes.
+No se cambia el formato predeterminado ni se activa OTA.
+
+### Avance #246 — coordinador de ensayo y ventana de recuperación
+
+La feature de desarrollo v12-native-ota-writer-dev conecta
+un ensayo de cierre terminal con el recuperador temprano.
+Se usa sólo ante rechazo de una decisión nativa pendiente
+(o por suelo), no como camino alternativo de arranque normal.
+Comprueba geometría y atomicidad anunciada por NVMe, relee
+buzón y metadatos certificados e inactivos, prepara el plan
+con el diario durable y la pareja activa medida, y verifica
+el respaldo EFI del punto referenciado. Recertifica la misma
+asignación GPT/FAT y compara de nuevo decisión, buzón y meta.
+El plan se descarta: un resultado positivo sólo produce
+V12_OTA_TERMINAL_REHEARSED, no habilita init ni escribe EFI.
+Los 4096 bytes del dominio de fallo pasados al plan de ensayo
+son una hipótesis de diseño, no una acreditación del hardware.
+
+Se introduce una ventana de recuperación de un solo uso:
+la feature exige raíz instalada protegida y PID 0; el estado
+pasa de no abierto a abierto y queda sellado al salir del
+recuperador, tanto si acepta como si rechaza. El adaptador
+privado comprueba esta ventana además del contexto y la
+geometría. No basta con ejecutar después código en PID 0.
+La ventana acota el ciclo de vida, pero no sustituye una
+prueba de exclusividad de todos los escritores del namespace.
+
+Nuevas pruebas host modelan la persistencia de cada prefijo
+de 0 a 8 sectores de una publicación de 4 KiB, con pérdida
+del estado volátil y nueva reconciliación. Debe conservarse
+la decisión anterior o seleccionarse la nueva terminal,
+sin alterar las ranuras vecinas. Si sigue pendiente se
+revalida y completa con una nueva sesión; si ya es terminal
+no se vuelve a publicar. Es un modelo, no una prueba física
+ni una simulación completa de todos los fallos de NVMe.
+
+No se habilita el escritor ni se construye su backend desde
+el coordinador. Quedan la prueba de exclusividad completa,
+la acreditación del dispositivo, fixture QEMU con diario
+terminal y kernel medido, cortes de alimentación efectivos
+y validación de la cadena de arranque. Sin compilación ni
+ejecución de pruebas todavía. No cambia el formato por defecto.
+
+### Avance #246 — exclusividad del namespace y agotamiento de secuencias
+
+El driver NVMe adquiere una reserva exclusiva bajo el mismo
+mutex que serializa las escrituras normales. Durante la reserva,
+write_lba_slot y flush_slot rechazan operaciones ordinarias;
+las lecturas siguen disponibles para certificar GPT, FAT, raíz
+y respaldos. El transporte FUA restringido y su flush exigen
+la referencia a la reserva. El ensayo temprano toma esta
+reserva y la libera al salir sin haber enviado escrituras.
+El backend de publicación continúa sin constructor activo.
+
+Un error de escritura, flush o relectura/verificación posterior
+propaga el estado incierto a todo el controlador seleccionado,
+no sólo a Session. Liberar la reserva no borra el bloqueo:
+tampoco se permite otra reserva o escritura ordinaria en ese
+controlador hasta reiniciar. Se amplían las pruebas de fallo
+de lectura y de intentos directos de escritura posteriores.
+La exclusividad cubre las rutas ordinarias del driver NVMe,
+no acredita todavía agentes externos, DMA ajena al driver,
+ni otros controladores que puedan acceder al mismo medio.
+
+La reserva de secuencias del aplicador incluye ahora la
+confirmación seguida de una reversión completa, en vez de
+sólo una reversión desde Probando. El plan de rescate reserva
+las tres publicaciones pendientes y rechaza el agotamiento
+antes de tocar la ESP. Se añade diagnóstico específico al
+shim y cobertura de límites para ambos casos.
+
+Pendientes: revisar y compilar las interfaces acumuladas,
+ejecutar pruebas host y QEMU, certificar el dominio de fallo
+real, preparar un fixture con cierre terminal durable y
+medición ELF, y conectar el escritor sólo tras esas pruebas.
+Sin compilación ni ejecución en esta tanda; CI omitido.
+No se modifica el formato predeterminado ni se activa OTA.
+
+### Avance #246 — fixture QEMU de cierre terminal con respaldo
+
+El escenario optativo SOSO_V12_TEST_OTA_TERMINAL=1 dentro
+de test-install-v12 añade la feature de ensayo del escritor
+y crea una copia desechable de la imagen expandida. Rechaza
+SOSO_KERNEL_ELF externo: el hash esperado proviene del ELF
+que se acaba de compilar y empaquetar en el disco separado
+de arranque. Instala un diario confirmado, una decisión
+Probando aún sin cerrar, un fichero activo y su respaldo
+en sosofs, un punto ligado al GUID GPT certificado y los
+bytes del ELF en SOSOKRN.BIN. Se usa la misma versión y
+el mismo ELF como kernel anterior y nuevo: no representa
+una actualización de release real.
+
+Los cuatro arranques comprueban respectivamente ensayo
+correcto, digest del kernel activo incorrecto, digest del
+fichero activo incorrecto y corrupción del kernel retenido.
+Cada uno exige su marcador específico, bloqueo de init y
+comparación por bloques SHA-256 de toda la imagen antes y
+después. No se toca el candidato principal. El ensayo puede
+validar las demás evidencias aunque QEMU no anuncie
+atomicidad suficiente: imprime el resultado anunciado de
+Identify, pero la comprobación del escritor real no se
+relaja y el coordinador no lo construye.
+
+Se refuerza además el selector de diarios nativos: dos
+copias CRC-válidas deben corresponder al mismo ID/versiones
+y a secuencias contiguas. Tras armar, sus inventarios y
+transición deben respetar el contrato de un paso durable.
+La preparación previa conserva su margen para incorporar
+el inventario. Se añaden casos de copias contradictorias,
+saltos de secuencia y saltos de estado.
+
+No se han ejecutado estos escenarios ni compilado el código.
+Faltan verificar el ABI de medición del ELF en el bootloader
+real, ejecutar el fixture completo, probar el backend con
+escrituras en una imagen desechable y acreditar hardware.
+La escritura OTA continúa deshabilitada incluso en el ensayo.
+No se cambia el formato por defecto.
+
+### Avance #246 — publicación host en la imagen de pruebas
+
+El escenario optativo SOSO_V12_TEST_OTA_TERMINAL=1 contiene
+ahora las dos copias contiguas del diario (Probando y
+Confirmado). Tras los ensayos de rechazo y con QEMU parado,
+reconstruye la pareja válida y ejecuta el mismo contrato
+TerminalPublication/Session sobre un adaptador host de
+fichero regular, exclusivo de la imagen desechable del test.
+No se expone comando para escribir un dispositivo real.
+
+El adaptador certifica GPT, identidad, resize, FAT, historial,
+respaldo EFI y contenido activo. La evidencia del kernel viene
+del ELF de la compilación del fixture, no de una medición
+nueva por el host del código ejecutado en el invitado.
+Sólo autoriza una escritura de 4096 bytes en el índice
+prospectivo, sincroniza el fichero y verifica la imagen de
+decisiones completa. Se hashean todos los bytes del disco
+fuera de esa ranura antes y después; se exige igualdad y
+la misma geometría. La hipótesis de fallo de 4096 bytes
+sólo pertenece al modelo de prueba host.
+
+Se añade un intento repetido de cierre que debe fallar sin
+cambiar un byte, seguido de un arranque QEMU con la decisión
+ya terminal, historial y respaldo certificados. El arnés
+exige shell y que la ESP permanezca idéntica. Una prueba
+unitaria adicional del adaptador comprueba el rechazo de
+índices ajenos y escrituras repetidas.
+
+La lectura de release de admisión nativa y offline usa
+ahora la ruta literal acotada a 4096 bytes, sin seguir
+enlaces. La verificación de puntos retenidos rechaza
+respaldos imprescindibles ausentes incluso en el camino
+legacy; el cálculo de reserva satura en vez de desbordarse.
+
+No se ha compilado ni ejecutado el fixture. Aún no se
+conecta Session al escritor NVMe del invitado: la prueba
+host no acredita atomicidad, FUA o cortes físicos. El
+fixture sigue siendo una operación sintética de la misma
+release, no una actualización real entre dos versiones.
+Pendiente ejecutar los escenarios y revisar las interfaces
+acumuladas, incorporar casos de reversión y cortes, y
+acreditar una activación experimental en el invitado.
+Sin cambios al formato predeterminado ni a la política de
+escritura OTA nativa en instalaciones reales.
+
+### Avance #246 — publicación interrumpida y cierre de reversión
+
+El adaptador host del fixture incorpora inyección de fallo
+con prefijos de 0, 64, 512 y 4096 bytes persistidos mediante
+sync_all, pérdida de acuse de flush y fallo de relectura
+posterior. Se exige el error específico, el bloqueo de la
+sesión y del adaptador, un único intento de escritura y
+hash idéntico de todos los bytes exteriores a la ranura.
+Una lectura nueva sin el estado de sesión debe seleccionar
+la decisión anterior o la terminal. Si sigue pendiente,
+se reconstruye el plan y se publica desde una sesión nueva;
+si ya cerró, un nuevo intento debe ser rechazado sin cambios.
+El caso de 512 bytes puede contener el registro completo:
+no se presupone que todo prefijo parcial implique CRC roto.
+
+El mismo fixture incluye diario Revirtiendo -> Revertido,
+restauración sintética del fichero activo desde su contenido
+anterior y decisión EFI Revertir. Un contenido activo no
+restaurado impide cerrar la operación. El ensayo QEMU debe
+bloquear init antes de publicar, y el arranque posterior a
+la publicación host (con pérdida del acuse de flush) debe
+certificar historial y respaldo, iniciar shell y conservar
+la ESP. Se comprueba que no se repite el cierre.
+No se ejecuta todavía el aplicador de rollback real: el
+estado restaurado se prepara offline en la imagen de prueba.
+
+Se separa además la lectura del tamaño declarado de una
+entrada FAT de la traducción de su primer cluster a LBA.
+Un registro ampliado con cluster inválido no se considera
+ausente. La detección se efectúa antes de inicializar logs
+FAT, petición de arranque y provisión legacy; un tamaño
+mayor que el legacy o un error de lectura del directorio
+activa una barrera de escritura temprana. La identidad
+SOSOMODE permanece consultable en modo de sólo lectura.
+Este rechazo conservador puede requerir diagnóstico en
+medios legacy con un directorio FAT ilegible.
+
+Los casos de fallo son inyecciones deterministas en fichero
+regular, no interrupciones eléctricas de un dispositivo NVMe.
+Sin compilación ni ejecución de pruebas en esta tanda.
+Pendientes estabilización de interfaces, pruebas en QEMU,
+escritura experimental en el invitado y aplicación/reversión
+nativas reales entre versiones distintas. No se habilita
+el escritor físico ni se cambia el formato predeterminado.
+
+### Avance #246 — cierre de rutas legacy y cuarentena de arranque
+
+La barrera de disco protegido/registro OTA nativo o incierto
+se aplica desde el descubrimiento también a escritores legacy
+de particiones, sectores absolutos y refresco GPT, sin esperar
+a root_test. Se rechaza el montaje legacy y la recuperación
+de resize si la geometría ha quedado protegida. El dispositivo
+raw identifica el disco de arranque por el backend realmente
+seleccionado por live_disk, no por una segunda búsqueda GPT
+en un orden diferente (importante con disco de arranque
+separado y raíz NVMe).
+
+Se distingue la procedencia de un montaje instalado real de
+los fixtures mediante un indicador específico, no deducido
+de features, presencia de ESP o root_candidate. Una raíz
+instalada sin ESP no equivale a una transacción ausente.
+La certificación OTA y la ventana de recuperación exigen
+esta procedencia. Los fixtures sin ESP siguen teniendo
+su camino de prueba separado.
+
+Cuando se rechaza la pareja OTA, la raíz nativa queda en
+cuarentena de escritura durante el resto del arranque.
+El permiso común de mutación y la capacidad del dispositivo
+de raíz fijado rechazan escrituras; se mantienen lecturas
+diagnósticas. La cuarentena se aplica antes de iniciar
+servicios y se omite la persistencia del inventario de
+hardware cuando la pareja no es coherente. Siete escenarios
+negativos existentes exigen ahora V12_OTA_ROOT_QUARANTINED
+además de V12_ROOT_INIT_BLOCKED.
+
+Estos cambios son un endurecimiento previo a la activación
+del escritor. No constituyen una auditoría completa de todas
+las rutas de acceso a dispositivos ni una acreditación de
+exclusividad física. Falta compilar y ejecutar las pruebas
+acumuladas, incorporar publicación dentro del invitado
+desechable y completar el aplicador nativo. No se habilita
+OTA real, no se cambia el formato predeterminado y no se
+ejecuta CI en esta tanda.
+
+### Avance #246 — publicación experimental desde el invitado QEMU
+
+La opción SOSO_V12_TEST_OTA_GUEST_WRITE=1 añade al banco
+test-install-v12 la feature no predeterminada
+v12-test-ota-guest-write. El modo v12-native-ota-writer-dev
+por sí solo permanece en ensayo sin escrituras. La
+construcción del escritor desde el coordinador requiere
+esta nueva feature, un único controlador NVMe0 emulado
+(PCI 1b36:0010, modelo Identify QEMU NVMe Ctrl, serie
+soso-ota-test-only), la raíz instalada protegida y el
+marcador literal root-owned /var/lib/soso-v12-ota-guest.
+El marcador liga GUID de ESP y los 64 dígitos del ID del
+manifiesto, no sólo el nombre abreviado del directorio.
+El arnés sólo asigna la serie especial a la imagen
+expandida desechable y a los arranques de prueba señalados.
+Estos selectores son mecanismos de aislamiento de pruebas,
+no credenciales criptográficas; nunca incluir la feature
+en builds de distribución o usarla con un medio real.
+
+Bajo la reserva exclusiva del namespace, se verifica el
+plan completo, se construye el adaptador para un solo
+índice y un solo intento de 4096 bytes, y se usa el
+transporte NVMe FUA, Flush y relectura completa. Para este
+fixture emulado se permite el supuesto de atomicidad de
+4 KiB aun si Identify no anuncia el tamaño suficiente,
+siempre que el parser de geometría haya tenido éxito
+y el rango quepa en el namespace. La excepción está
+limitada a la feature y controlador de pruebas; no
+acredita persistencia ni se usa en builds normales.
+Tras publicar, se exige reiniciar: el arranque en curso
+permanece en cuarentena y no ejecuta init. El siguiente
+arranque debe certificar de nuevo la decisión durable.
+
+El banco añade confirmación y reversión desde el invitado,
+cada una precedida de casos de marcador incorrecto y
+controlador sin etiqueta. El host certifica por separado
+la ubicación de la ranura, compara SHA-256 de todos los
+bytes restantes del disco, relee la decisión exacta y
+comprueba el arranque posterior sin segunda publicación.
+El fixture conserva la misma release y ELF a ambos lados;
+la restauración del contenido se prepara offline.
+
+Se añaden pruebas unitarias del selector con PCI ajeno,
+serie incorrecta y dos IDs con el mismo prefijo de
+directorio pero distinto digest completo. No se ha
+compilado ni ejecutado el arnés; el identificador de
+QEMU, la medición ELF y la ruta FUA real siguen pendientes
+de validación. Los cortes de alimentación efectivos,
+el aplicador transaccional nativo y las actualizaciones
+entre releases distintas siguen pendientes. OTA de
+producción y el formato predeterminado no cambian.
+
+### Avance #246 — aplicador nativo de raíz, sustituciones existentes
+
+native_apply introduce un contrato compartido que ejecuta
+el aplicador sobre una sola operación, con decisión Armado
+para aplicar o Revertir explícita para restaurar. Rechaza
+una versión por debajo del suelo, un ID/directorio/punto
+incoherente, otros directorios de transacción, kernel activo
+o retenido discordante y rutas reservadas. El llamante
+debe acreditar por separado los bytes reales de los kernels
+y mantener exclusividad del Store.
+
+Antes de modificar nada se verifican todos los preparados,
+respaldos y contenidos activos, tamaños, hashes y progreso.
+Un fichero no marcado puede contener ya el resultado de
+una escritura interrumpida; uno marcado debe coincidir con
+el resultado durable. Si cambia la release, el inventario
+debe contener su fichero con las dos versiones correctas.
+Se limitan registros, entradas y contenido. El primer
+subconjunto admite sólo sustitución de ficheros regulares
+existentes, sin alias: los diarios legacy no codifican
+metadatos suficientes para recrear archivos eliminados.
+No se admiten creación/borrado ni rescate arbitrario.
+
+El adaptador reutiliza aplicar/revertir, relee cada contenido
+tras su CoW y publica cada avance en la copia alterna del
+diario, comprobando bytes, copia vecina y selección exacta.
+Ante un fallo tras iniciar una mutación se cerca el Store.
+Al finalizar se verifican de nuevo los contenidos y la
+release; aplicar termina en Probando y revertir en Revertido.
+No se publica EFI ni se autoriza init desde este contrato.
+
+sosofs expone sustitución literal de contenido existente
+sin recrear inode, y escritura de las dos copias canónicas
+de diario con padre existente y sin seguir enlaces. El
+banco terminal ejecuta el aplicador sobre la raíz CoW de
+la imagen desechable con QEMU parado, certifica el kernel
+retenido en la ESP, comprueba preservación de inode/permisos,
+integridad y ausencia de bloques perdidos, y ESP idéntica
+durante la fase de raíz. Al completar la reversión usa
+el cierre terminal host ya implementado. Los tests host
+en memoria usan versiones y kernels diferentes y modelan
+cortes después de cada escritura durable de raíz o diario.
+
+Sin compilación ni ejecución de pruebas. El fixture de
+disco aún utiliza el mismo ELF/release; la aplicación de
+raíz no está conectada al recuperador del invitado.
+Pendientes exclusividad que permita escrituras de raíz
+sin abrir otros escritores del namespace, publicación de
+Probando con pareja nueva, acreditación de la prueba de
+arranque, inventarios con metadatos de creación/borrado,
+dos releases reales y cortes QEMU. El modo normal no
+habilita OTA ni cambia el formato predeterminado.
+
+### Avance #246 — aplicador de raíz dentro del invitado desechable
+
+Bajo v12-test-ota-guest-write el coordinador puede ejecutar
+el aplicador compartido sobre la raíz realmente montada.
+Exige el mismo controlador emulado y marcador ligado al GUID
+e ID completo de la transacción, decisión Armado o Revertir
+explícita, diario seleccionado e identidad del kernel medido
+y respaldo EFI verificado. Mantiene el préstamo del volumen
+durante la prevalidación, sustituciones CoW y avances del diario.
+
+Dentro de la reserva exclusiva NVMe se abre una ventana
+temporal limitada a páginas completas de 4 KiB de la partición
+raíz GPT certificada. Sólo la capacidad de raíz fijada, con
+PID 0 y la ventana de recuperación temprana, usa ese transporte
+FUA/Flush. No hay fallback a escritura ordinaria durante la
+ventana. El escritor EFI rechaza escrituras y flush mientras
+está abierta. Al salir se cierra la ventana y se recertifica
+la decisión, buzón y metadatos EFI; si falla la comprobación
+se cerca el namespace hasta reiniciar. El arranque actual
+queda en cuarentena incluso después de una aplicación correcta.
+
+Se distingue aplicación (diario Probando, decisión Armado)
+y reversión (diario Revertido, decisión Revertir). El cierre
+EFI de la reversión se realiza en un arranque distinto,
+mediante el contrato terminal ya existente. No se publica
+automáticamente Probando ni se declara una prueba de arranque
+superada. El aplicador sigue limitado a sustituciones de
+ficheros existentes y una operación; creación y borrado
+requieren metadatos adicionales.
+
+El banco QEMU prepara un diario armado con etapa y respaldo
+reales, prueba el rechazo de un marcador incorrecto,
+ejecuta aplicación desde el invitado y comprueba contenido,
+inode/permisos, integridad, progreso y ausencia de cambios
+fuera de la raíz. El reinicio con aplicación ya hecha no
+debe repetirla. Después se solicita reversión explícita,
+se comprueban los bytes restaurados y se cierra EFI en otro
+arranque; todos los bytes exteriores a la ranura deben
+conservarse. El fixture conserva el mismo ELF/release.
+
+Sin compilación ni ejecución de pruebas en esta tanda.
+Falta comprobar el flujo QEMU y las garantías de persistencia,
+probar cortes durante el CoW del invitado, implementar
+publicación y acreditación de Probando y dos releases reales.
+La reserva de pruebas no acredita exclusividad de hardware
+externo. OTA de producción sigue deshabilitada.
+
+### Avance #246 — publicación y observación de Probando
+
+Se incorpora un contrato separado de publicación Armado ->
+Probando. Sólo admite diario durable completamente aplicado
+y punto propio, reserva secuencias para cierre posterior,
+verifica el suelo de ambas releases y comprueba la pareja
+activa nueva. La inspección del historial para esta decisión
+permite únicamente el diario Probando de la operación actual,
+con todos los respaldos certificados. No cambia la inspección
+normal, que sigue rechazando operaciones pendientes.
+
+El coordinador del invitado desechable selecciona este
+contrato sólo con la feature y los selectores de QEMU
+preexistentes. Publica una única ranura mediante FUA, Flush
+y relectura, y deja el arranque en cuarentena. Una nueva
+observación de Probando verifica diario, release, kernel
+medido, contenidos activos e historial, y vuelve a comprobar
+el respaldo EFI y la decisión. No crea una capacidad de
+publicación ni permite init. El marcador de observación
+V12_OTA_TEST_TRIAL_PAIR_OBSERVED no acredita éxito de
+userspace y no autoriza confirmación.
+
+El banco de pruebas incluye rechazo de marcador incorrecto,
+publicación de la decisión Probando, verificación de todos
+los bytes fuera de la ranura, reinicio de observación sin
+escrituras ni init, y reversión explícita posterior.
+Los tests unitarios comprueban separación de contratos,
+rechazo de release discordante, no repetición y rechazo de
+un diario pendiente ajeno o punto ausente.
+
+Pendiente un permiso de lanzamiento de prueba de un solo
+uso durable y una acreditación de userspace ligada a esa
+prueba; no se confunde consistencia de archivos con éxito
+del arranque. El shim normal continúa rechazando Probando.
+No se han compilado ni ejecutado las pruebas de esta tanda,
+no se acredita atomicidad física ni se activa OTA de
+producción. El fixture conserva el mismo ELF/release.
+
+### Avance #246 — reserva durable de arranque de prueba
+
+native_trial liga la reserva a Probando y al diario aplicado,
+GUID de ESP, ID completo y secuencias y SHA-256 de los dos
+registros canónicos. Consume la reserva creando
+trial-attempt.rec de forma CoW, exclusivamente si no existe.
+Se relee el contenido exacto antes de devolver un permiso
+volátil no clonable. Un recibo anterior, incluso vacío,
+corrupto o de otra operación/secuencia, impide reutilizarlo.
+Un fallo tras intentar crear o releer cerca el Store.
+Tras reiniciar, el recibo no permite reconstruir el permiso.
+
+La feature de invitado desechable puede ensayar la reserva
+bajo la ventana exclusiva de raíz, después de observar la
+pareja activa y verificar su respaldo. Exige una petición de
+prueba adicional ligada al mismo registro. Se descarta el
+permiso volátil deliberadamente y se conserva la cuarentena:
+no se lanza init ni se declara éxito. El arnés comprueba
+petición discordante, consumo correcto, recibo durable,
+ausencia de cambios fuera de raíz y reinicio sin escrituras
+ni repetición. Se prueban también pérdida de acuse de creación
+y fallo de relectura mediante Store en memoria.
+
+Se añade el contrato para preparar el avance de diario a
+Confirmado consumiendo el permiso volátil, comparando recibo
+durable y registros actuales. Es una preparación sin E/S,
+para uso futuro tras acreditar salud del proceso exacto y
+recertificar la pareja. No acredita por sí mismo userspace
+ni tiene todavía un llamante en el kernel. No se convierte
+un recibo antiguo en confirmación. Falta integrar el permiso
+con un lanzamiento de prueba restringido, identificar el
+proceso que puede acreditar salud, publicar y verificar el
+diario durable y cerrar EFI por separado. La reversión
+automática tras un intento fallido sigue pendiente.
+
+Los escenarios y contratos no han sido compilados ni
+ejecutados; el CI queda omitido. No cambia la admisión
+normal de Probando ni se activa OTA de producción.
 
 ## Objetivo y lo que no entra
 

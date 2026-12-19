@@ -14,6 +14,13 @@ a `gh release create` aparte y no armes el pack tú.
 
 La compilación es larga. Lánzala una vez y espera.
 
+## Bloqueo de publicación A1
+
+`live-usb-a1` es una candidata local: no usar --publish ni --bump con
+este perfil, no cambiar el formato por defecto y no declarar release
+frontera acreditada sin CI completo y evidencia física revisada.
+Ver docs/PLAN-SOSOFS-V12-ROG.md. Mantener el flujo normal v11.
+
 ## Cuál
 
 | Petición | Comando |

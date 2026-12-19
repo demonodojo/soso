@@ -50,6 +50,43 @@ pub enum Fallo {
     Diario,
 }
 
+/// Reserve the full remaining journal sequence range before any write.
+/// MAX is reserved for exhausted/corrupt state and is never published.
+fn reserve(j: &Journal, steps: u64) -> Result<(), Fallo> {
+    if j.seq.checked_add(steps).is_some_and(|last| last < u64::MAX) {
+        Ok(())
+    } else { Err(Fallo::Diario) }
+}
+
+fn reserve_apply(j: &Journal) -> Result<(), Fallo> {
+    let start: u64 = match j.estado {
+        TxnState::Preparado => 2,
+        TxnState::Armado => 1,
+        TxnState::Aplicando => 0,
+        _ => return Err(Fallo::Diario),
+    };
+    let pending = u64::try_from(j.pendientes_aplicar().count()).map_err(|_| Fallo::Diario)?;
+    let total = u64::try_from(j.entradas.len()).map_err(|_| Fallo::Diario)?;
+    // Applying, publishing Probando, confirmation, then a possible complete
+    // rollback (including both state changes). Confirmed updates may revert.
+    let steps = start.checked_add(pending).and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(total)).and_then(|n| n.checked_add(3))
+        .ok_or(Fallo::Diario)?;
+    reserve(j, steps)
+}
+
+fn reserve_revert(j: &Journal) -> Result<(), Fallo> {
+    let start: u64 = match j.estado {
+        TxnState::Armado => return reserve(j, 1),
+        TxnState::Aplicando | TxnState::Probando | TxnState::Confirmado => 1,
+        TxnState::Revirtiendo => 0,
+        _ => return Err(Fallo::Diario),
+    };
+    let pending = u64::try_from(j.entradas.iter()
+        .filter(|e| e.progreso != Progreso::Restaurado).count()).map_err(|_| Fallo::Diario)?;
+    reserve(j, start.checked_add(pending).and_then(|n| n.checked_add(1)).ok_or(Fallo::Diario)?)
+}
+
 /// Aplica lo que falte. Repetirlo tras un corte no repite trabajo ni rompe
 /// nada: cada entrada se salta si su progreso ya lo dice.
 pub fn aplicar<S: Sistema>(j: &mut Journal, s: &mut S) -> Result<(), Fallo> {
@@ -58,16 +95,25 @@ pub fn aplicar<S: Sistema>(j: &mut Journal, s: &mut S) -> Result<(), Fallo> {
     if matches!(j.estado, TxnState::Probando | TxnState::Confirmado) {
         return Ok(());
     }
+    reserve_apply(j)?;
+    // Reconcile permits ESP=Armado with a still Preparado journal:
+    // power may have failed between the two publications. Make Armado
+    // durable before entering Aplicando, never ignore a failed transition.
+    if j.estado == TxnState::Preparado {
+        j.avanzar(TxnEvent::RegistroArranquePublicado).map_err(|_| Fallo::Diario)?;
+        s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
+    }
     if j.estado != TxnState::Aplicando {
-        let _ = j.avanzar(TxnEvent::AplicacionIniciada);
+        j.avanzar(TxnEvent::AplicacionIniciada).map_err(|_| Fallo::Diario)?;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
     }
     for i in 0..j.entradas.len() {
         if j.entradas[i].progreso == Progreso::Aplicado {
             continue;
         }
+        let seq = j.seq.checked_add(1).ok_or(Fallo::Diario)?;
         paso_aplicar(j, i, s)?;
-        j.seq += 1;
+        j.seq = seq;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
     }
     if j.estado != TxnState::Probando {
@@ -115,16 +161,21 @@ pub fn revertir<S: Sistema>(j: &mut Journal, s: &mut S) -> Result<(), Fallo> {
     if j.estado == TxnState::Revertido {
         return Ok(());
     }
+    reserve_revert(j)?;
     if j.estado != TxnState::Revirtiendo {
-        let _ = j.avanzar(TxnEvent::ReversionSolicitada);
+        j.avanzar(TxnEvent::ReversionSolicitada).map_err(|_| Fallo::Diario)?;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
+        // Armado -> Revertido is a cancellation before any active-root
+        // write. Do not start rewriting files after publishing completion.
+        if j.estado == TxnState::Revertido { return Ok(()); }
     }
     for i in 0..j.entradas.len() {
         if j.entradas[i].progreso == Progreso::Restaurado {
             continue;
         }
+        let seq = j.seq.checked_add(1).ok_or(Fallo::Diario)?;
         paso_revertir(j, i, s)?;
-        j.seq += 1;
+        j.seq = seq;
         s.guardar_diario(j).map_err(|_| Fallo::Diario)?;
     }
     if j.estado != TxnState::Revertido {

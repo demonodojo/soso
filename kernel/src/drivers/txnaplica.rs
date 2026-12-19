@@ -28,7 +28,24 @@ const DIR_BASE: &str = "/var/lib/soso-update";
 /// como normal (pareja incoherente: hace falta diagnóstico desde el live).
 pub fn recuperar() -> bool {
     if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-native-ota-writer-dev")]
+        if crate::task::v12_io::installed_root() {
+            let Some(_window) = crate::drivers::live_disk::begin_native_recovery() else {
+                crate::println!("V12_OTA_BOOT_REJECTED: early recovery lease unavailable");
+                return false;
+            };
+            // Drop seals the lease on every return, including rejection.
+            return recuperar_v12_readonly();
+        }
         return recuperar_v12_readonly();
+    }
+    // A protected root that failed native admission, or a native decision
+    // selected with a legacy kernel mount, must never enter legacy recovery.
+    if crate::drivers::live_disk::protected_root()
+        || crate::drivers::updslot::native_layout_detected()
+    {
+        crate::println!("V12_OTA_BOOT_REJECTED: native root not admitted");
+        return false;
     }
     if crate::fs::FS.get().is_none() {
         return true;
@@ -127,10 +144,99 @@ pub fn recuperar() -> bool {
 /// clean root may boot. Never silently skip an armed or unreadable update.
 fn recuperar_v12_readonly() -> bool {
     use crate::task::v12_io::{boot_read,boot_list};
-    let esp=leer_bootrec();
+    #[cfg(feature = "v12-installed-root")]
+    let esp = if crate::task::v12_io::installed_root() {
+        // Missing ESP is not an empty transaction on an installed root.
+        if !crate::drivers::live_disk::protected_root()
+            || !crate::drivers::live_disk::esp_available() {
+            crate::println!("V12_OTA_BOOT_REJECTED: installed ESP absent");
+            return false;
+        }
+        match crate::drivers::live_disk::NativeOtaDecision::certify() {
+            Ok(slot) => match slot.read() {
+                Ok(bytes) => {
+                    crate::println!("V12_OTA_ESP_CERTIFIED");
+                    if let Err(e) = slot.verify_native_pair(&bytes) {
+                        #[cfg(feature = "v12-native-ota-writer-dev")]
+                        if e == "decision or release floor" {
+                            match crate::drivers::live_disk::rehearse_native_terminal(&slot, &bytes) {
+                                Ok(false) => crate::println!("V12_OTA_TERMINAL_REHEARSED: no write authorized"),
+                                Ok(true) => {
+                                    // Keep this boot quarantined even after
+                                    // a successful test write. Only a new
+                                    // boot can admit the durable decision.
+                                    return false;
+                                }
+                                Err(reason) => crate::println!("V12_OTA_TERMINAL_REHEARSAL_REJECTED: {reason}"),
+                            }
+                        }
+                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
+                        return false;
+                    }
+                    if slot.layout() == soso_update_core::txn::bootrec::BootLayout::Native {
+                        let record = BootRecord::pick_layout(slot.layout(), &bytes).ok();
+                        let release = match crate::task::v12_io::boot_native_release() {
+                            Ok(Some(bytes)) => bytes,
+                            _ => {
+                                crate::println!("V12_OTA_BOOT_REJECTED: native root release unreadable");
+                                return false;
+                            }
+                        };
+                        if soso_update_core::boot_guard::native_root_release(record.as_ref(), &release).is_err() {
+                            crate::println!("V12_OTA_BOOT_REJECTED: native root release mismatch");
+                            return false;
+                        }
+                        crate::println!("V12_OTA_NATIVE_PAIR_CERTIFIED");
+                        let Some(guid) = crate::drivers::live_disk::esp_guid() else {
+                            crate::println!("V12_OTA_BOOT_REJECTED: native ESP identity absent");
+                            return false;
+                        };
+                        match crate::task::v12_io::boot_history(record.as_ref(), &alloc::string::ToString::to_string(&guid)) {
+                            Ok(report) => {
+                                if let Some(expected) = &report.referenced_kernel {
+                                    if let Err(e) = slot.verify_retained_kernel(expected) {
+                                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
+                                        return false;
+                                    }
+                                    crate::println!("V12_OTA_KERNEL_BACKUP_CERTIFIED bytes={}", expected.size);
+                                }
+                                crate::println!("V12_OTA_HISTORY_CERTIFIED journals={} points={} bytes={}",
+                                    report.journals, report.points, report.backup_bytes);
+                                return true;
+                            }
+                            Err(e) => {
+                                crate::println!("V12_OTA_BOOT_REJECTED: native history {e:?}");
+                                return false;
+                            }
+                        }
+                    }
+                    interpretar_bootrec_layout(slot.layout(), &bytes)
+                }
+                Err(_) => EstadoEsp::Roto,
+            },
+            Err(e) => {
+                crate::println!("V12_OTA_ESP_REJECTED: {e}");
+                EstadoEsp::Roto
+            }
+        }
+    } else { leer_bootrec() };
+    #[cfg(not(feature = "v12-installed-root"))]
+    let esp = leer_bootrec();
     let dir=match &esp {
-        EstadoEsp::Registro(r)=>r.dir.clone(),
-        EstadoEsp::Roto=>return false,
+        EstadoEsp::Registro(r)=>{
+            // Rescue may refer to a retained point distinct from the
+            // operation directory, but directory names are always the
+            // canonical 16 lowercase hex digits, never an arbitrary path.
+            if r.dir != r.id.dir() {
+                crate::println!("V12_OTA_BOOT_REJECTED: invalid operation directory");
+                return false;
+            }
+            r.dir.clone()
+        },
+        EstadoEsp::Roto=>{
+            crate::println!("V12_OTA_BOOT_REJECTED: unreadable decision");
+            return false;
+        },
         EstadoEsp::Ausente=>match boot_list(DIR_BASE) {
             Ok(None)=>return true,
             Ok(Some(entries)) if entries.is_empty()=>return true,
@@ -144,15 +250,49 @@ fn recuperar_v12_readonly() -> bool {
     };
     let diario=match (&da,&db) {
         (None,None)=>EstadoJournal::Ausente,
-        _=>match Journal::pick(&[da.as_deref().unwrap_or(&[]),db.as_deref().unwrap_or(&[])]) {
-            Ok(j)=>EstadoJournal::Diario(j),
-            Err(_)=>return false,
+        _=>match Journal::pick_native([da.as_deref(),db.as_deref()]) {
+            Ok(j) if j.id.dir()==dir && j.seq!=u64::MAX => EstadoJournal::Diario(j),
+            _=>{
+                crate::println!("V12_OTA_BOOT_REJECTED: invalid journal copies");
+                return false;
+            },
         },
     };
     if let EstadoEsp::Registro(rec)=&esp {
-        if rec.seq==u64::MAX || !rec.permite_version(rec.version_efectiva()) {return false;}
+        if let EstadoJournal::Diario(j)=&diario {
+            if j.version_nueva!=rec.version_nueva || j.version_anterior!=rec.version_anterior {
+                crate::println!("V12_OTA_BOOT_REJECTED: journal versions disagree");
+                return false;
+            }
+        }
+        // With a floor, read the actual root release, not just the two
+        // versions declared by the ESP. Never admit a pending decision.
+        let release = if rec.version_minima.is_some() {
+            match boot_read("/etc/soso-release") {
+                Ok(Some(bytes)) => Some(bytes),
+                _ => {
+                    crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
+                    return false;
+                }
+            }
+        } else { None };
+        let version = release.as_deref().and_then(|bytes| {
+            let text = core::str::from_utf8(bytes).ok()?;
+            let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
+            let version = versions.next()?;
+            if versions.next().is_some() { return None; }
+            Some(version)
+        });
+        if !rec.permite_arranque_sin_recuperacion(version) {
+            crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
+            return false;
+        }
     }
-    matches!(reconcile(&esp,&diario),Recuperacion::Normal)
+    if !matches!(reconcile(&esp,&diario),Recuperacion::Normal) {
+        crate::println!("V12_OTA_BOOT_REJECTED: journal requires recovery");
+        return false;
+    }
+    true
 }
 
 fn ejecutar(dir: &str, diario: EstadoJournal, aplicar: bool) -> bool {
@@ -220,6 +360,31 @@ fn rescatar(
             return false;
         }
     }
+    // Reserve both remaining EFI decisions (restored-at-trial and
+    // accreditation) and the legacy journal closure before touching data.
+    let EstadoEsp::Registro(rec) = esp else { return false; };
+    if !rec.seq.checked_add(2).is_some_and(|last| last < u64::MAX) {
+        crate::println!("txn: secuencia de rescate agotada");
+        return false;
+    }
+    if let EstadoJournal::Diario(j) = &diario {
+        if soso_update_core::txn::rescate::reserva_cierre(j).is_err() {
+            crate::println!("txn: secuencia de diario insuficiente para rescate");
+            return false;
+        }
+    }
+    if crate::task::v12_io::root_test() {
+        let EstadoJournal::Diario(j) = &diario else { return false; };
+        let Some(guid) = crate::drivers::live_disk::esp_guid() else { return false; };
+        if let Err(e) = p.validar_rescate_nativo(rec, j, &alloc::string::ToString::to_string(&guid)) {
+            crate::println!("txn: punto nativo no acreditado ({e:?})");
+            return false;
+        }
+        // The native retained-point executor still needs per-entry
+        // evidence and a dedicated EFI publisher. Do not enter the
+        // legacy restoration/closure sequence on this root.
+        return false;
+    }
     let mut sis = Vfs { dir: String::from(&dir) };
     // Se comprueba **entero antes** de escribir nada: restaurar a medias desde
     // un punto roto deja una pareja mezclada, que es lo que se quiere evitar.
@@ -241,12 +406,12 @@ fn rescatar(
             // `rescatar` y el arranque siguiente repite el rescate entero, que
             // es idempotente. Al revés quedaría una pareja incoherente.
             if let EstadoJournal::Diario(mut j) = diario {
-                if soso_update_core::txn::rescate::cerrar_diario(&mut j) {
-                    if escribir_diario(dir_op, &j).is_err() {
-                        crate::println!("txn: no pude cerrar el diario tras el rescate");
-                        crate::otalog!("arranque: diario abierto tras rescatar");
-                        return false;
-                    }
+                if soso_update_core::txn::rescate::cerrar_diario_durable(
+                    &mut j, |next| escribir_diario(dir_op, next),
+                ).is_err() {
+                    crate::println!("txn: no pude cerrar el diario tras el rescate");
+                    crate::otalog!("arranque: diario abierto tras rescatar");
+                    return false;
                 }
             }
             // A prueba: falta que este arranque llegue a init. Si no llega, el
@@ -410,6 +575,14 @@ fn crear_arbol(dir: &str) {
 
 fn leer_bootrec() -> EstadoEsp {
     let Some(slot) = espfat::locate(b"SOSOTXN ", b"BIN", BOOTREC_SIZE) else {
+        // A mounted installed candidate must have the complete pre-created
+        // record. Missing, fragmented, wrong-sized and unreadable FAT
+        // slots are not evidence of an empty transaction.
+        if crate::task::v12_io::installed_root()
+            || crate::drivers::updslot::native_layout_detected() {
+            return EstadoEsp::Roto;
+        }
+        // Preserve the legacy and ESP-less standalone test behavior.
         return EstadoEsp::Ausente;
     };
     let mut buf = alloc::vec![0u8; BOOTREC_SIZE];
@@ -418,7 +591,15 @@ fn leer_bootrec() -> EstadoEsp {
             return EstadoEsp::Roto;
         }
     }
-    match BootRecord::pick(&buf) {
+    interpretar_bootrec(&buf)
+}
+
+fn interpretar_bootrec(buf: &[u8]) -> EstadoEsp {
+    interpretar_bootrec_layout(soso_update_core::txn::bootrec::BootLayout::Legacy, buf)
+}
+
+fn interpretar_bootrec_layout(layout: soso_update_core::txn::bootrec::BootLayout, buf: &[u8]) -> EstadoEsp {
+    match BootRecord::pick_layout(layout, buf) {
         Ok(r) => EstadoEsp::Registro(r),
         Err(BootRecError::Registro(RecordError::Vacia)) => EstadoEsp::Ausente,
         Err(_) => EstadoEsp::Roto,
@@ -472,10 +653,26 @@ fn leer_diario(dir: &str) -> EstadoJournal {
 /// cortada no puede llevarse por delante la anterior.
 fn escribir_diario(dir: &str, j: &Journal) -> Result<(), ()> {
     let (a, b) = copias(dir);
-    let destino = if j.seq % 2 == 0 { a } else { b };
     if crate::task::v12_io::root_test() {
-        return crate::task::v12_io::boot_write(&destino,&j.format(),0o600).map_err(|_|());
+        use crate::task::v12_io::{boot_read, boot_write};
+        // Only early kernel recovery may enter this path; the native
+        // boot_read/write helpers enforce PID 0 and the authorized root.
+        if dir != j.id.dir() { return Err(()); }
+        let paths = [&a, &b];
+        let before = [boot_read(&a).map_err(|_|())?, boot_read(&b).map_err(|_|())?];
+        let bytes = j.prepare_native_advance([before[0].as_deref(),before[1].as_deref()])
+            .map_err(|_|())?;
+        let index = (j.seq % 2) as usize;
+        boot_write(paths[index], &bytes, 0o600).map_err(|_|())?;
+        let after = [boot_read(&a).map_err(|_|())?, boot_read(&b).map_err(|_|())?];
+        if after[index].as_deref()!=Some(bytes.as_slice())
+            || after[1-index]!=before[1-index]
+            || Journal::pick_native([after[0].as_deref(),after[1].as_deref()]).map_err(|_|())? != *j {
+            return Err(());
+        }
+        return Ok(());
     }
+    let destino = if j.seq % 2 == 0 { a } else { b };
     let (padre, nombre) = split_padre(&destino).ok_or(())?;
     let ino_padre = crate::vfs::resolve(padre).map_err(|_| ())?;
     let mtime = crate::time::wall_secs();

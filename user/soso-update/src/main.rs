@@ -59,7 +59,21 @@ fn main(args: &[String]) -> u8 {
     }
     let cmd = parts.first().map(|s| s.as_str()).unwrap_or("aplicar");
     let rest: &[String] = parts.get(1..).unwrap_or(&[]);
-    saldar_acreditacion();
+    // Query policy before manifest download, staging or confirmation.
+    // Unknown older kernels keep the legacy path; a known disabled
+    // policy or a malformed response never enables an update.
+    match ota_policy() {
+        OtaPolicy::Disabled | OtaPolicy::Unreadable => {
+            if cmd=="estado" {
+                println!("OTA: deshabilitada (raíz protegida o política no disponible)");
+                return 0;
+            }
+            if matches!(cmd,"help"|"--help"|"-h") { print_usage();return 0; }
+            println!("soso-update: OTA deshabilitada; no se prepara ni modifica ninguna operación");
+            return 1;
+        }
+        OtaPolicy::Legacy => saldar_acreditacion(),
+    }
     match cmd {
         "estado" => cmd_estado(),
         "comprobar" => cmd_comprobar(rest),
@@ -89,6 +103,46 @@ fn main(args: &[String]) -> u8 {
 /// secuencia —init y este programa componiendo cada uno su registro a partir de
 /// la misma lectura y escribiendo los dos en la misma ranura, con lo que la
 /// vuelta atrás que acabábamos de prometer podía perderse—.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum OtaPolicy { Legacy, Disabled, Unreadable }
+fn ota_policy() -> OtaPolicy {
+    use soso_abi::{UPD_WHICH_POLICY,UPD_POLICY_SIZE};
+    let mut bytes=[0;UPD_POLICY_SIZE];
+    let n=sys::upd_read(UPD_WHICH_POLICY,0,&mut bytes);
+    parse_ota_policy(n,&bytes)
+}
+fn parse_ota_policy(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->OtaPolicy {
+    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
+    if n==-(soso_abi::EINVAL as i64) || n==-(soso_abi::ENOTSUP as i64) {
+        return OtaPolicy::Legacy; // additive selector on an older kernel
+    }
+    if n!=UPD_POLICY_SIZE as i64 {return OtaPolicy::Unreadable;}
+    let exact=|value:&[u8]|bytes.starts_with(value)&&bytes[value.len()..].iter().all(|&b|b==0);
+    if exact(UPD_POLICY_DISABLED) {OtaPolicy::Disabled}
+    else if exact(UPD_POLICY_LEGACY) {OtaPolicy::Legacy}
+    else {OtaPolicy::Unreadable}
+}
+
+#[cfg(test)]
+mod a1_policy_tests {
+    use super::*;
+    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
+    #[test]
+    fn exact_policy_and_old_kernel_fallback() {
+        let mut bytes=[0;UPD_POLICY_SIZE];
+        bytes[..UPD_POLICY_DISABLED.len()].copy_from_slice(UPD_POLICY_DISABLED);
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Disabled);
+        bytes[UPD_POLICY_SIZE-1]=1;
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Unreadable);
+        bytes.fill(0);
+        bytes[..UPD_POLICY_LEGACY.len()].copy_from_slice(UPD_POLICY_LEGACY);
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Legacy);
+        assert_eq!(parse_ota_policy(16,&bytes),OtaPolicy::Unreadable);
+        assert_eq!(parse_ota_policy(-soso_abi::EIO,&bytes),OtaPolicy::Unreadable);
+        assert_eq!(parse_ota_policy(-soso_abi::EINVAL,&bytes),OtaPolicy::Legacy);
+    }
+}
+
 fn saldar_acreditacion() {
     let _ = sys::txn_confirm();
 }
@@ -1661,6 +1715,16 @@ fn pedir_provision(disco: u32) -> u8 {
         println!("  que es justo el que todavía no sabe hacerlo");
         return 1;
     }
+    if let Some((esp_lba, _, _)) = particiones_de(disco) {
+        let mut sectors = SectoresDisco { disco, base: esp_lba };
+        let expanded = espfat_core::Volumen::abrir(&mut sectors).ok()
+            .and_then(|mut vol| vol.localizar_cualquiera(b"SOSOTXN ", b"BIN").ok())
+            .is_some_and(|slot| slot.size as usize >= soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE);
+        if expanded {
+            println!("soso-update: transición legacy prohibida sobre registro OTA nativo");
+            return 1;
+        }
+    }
     let Some(esp) = esp_guid_de(disco) else {
         println!("soso-update: no encuentro una ESP en el disco {disco}");
         println!("  «soso-install» lista los discos y sus particiones");
@@ -2074,6 +2138,32 @@ fn cmd_recuperar(args: &[String]) -> u8 {
 
     // 1) El registro de arranque de esa máquina: qué dice y a qué punto apunta.
     let mut sectores = SectoresDisco { disco, base: esp_lba };
+    use soso_update_core::txn::bootrec::BootLayout;
+    let declared_size = espfat_core::Volumen::abrir(&mut sectores).ok()
+        .and_then(|mut vol| vol.localizar_cualquiera(b"SOSOTXN ", b"BIN").ok())
+        .map(|slot| slot.size as usize);
+    if declared_size.is_some_and(|size| size >= BootLayout::Native.size()) {
+        // Diagnostic only. Do not mount the foreign native root with the
+        // legacy FS adapter or request a legacy ESP provisioning operation.
+        if let Some(raw) = leer_hueco_esp(&mut sectores, b"SOSOTXN ", b"BIN", BootLayout::Native.size()) {
+            match BootRecord::pick_layout(BootLayout::Native, &raw) {
+                Ok(rec) => println!("disco {disco}: {} → decisión nativa «{}»",
+                    rec.version_efectiva(), rec.decision.as_str()),
+                Err(soso_update_core::txn::bootrec::BootRecError::Registro(
+                    soso_update_core::RecordError::Vacia)) =>
+                    println!("disco {disco}: registro nativo vacío"),
+                Err(e) => {
+                    println!("disco {disco}: registro nativo inválido ({e:?})");
+                    return 1;
+                }
+            }
+        } else {
+            println!("disco {disco}: registro nativo no utilizable; no se modifica");
+            return 1;
+        }
+        println!("  recuperación nativa en solo lectura; transición legacy prohibida");
+        return if pedir || restaurar { 1 } else { 0 };
+    }
     let Some(raw) = leer_hueco_esp(&mut sectores, b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE) else {
         println!("soso-update: esa ESP no tiene SOSOTXN.BIN utilizable");
         println!("  ponla al día primero: soso-update transicion --disco {disco}");

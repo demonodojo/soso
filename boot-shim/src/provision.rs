@@ -32,6 +32,22 @@ pub fn provisionar(esp: Guid) -> Result<String, String> {
         boot::open_protocol_exclusive(handle).map_err(|e| format!("abrir la ESP: {:?}", e.status()))?;
     let mut raiz = fs.open_volume().map_err(|e| format!("open_volume: {:?}", e.status()))?;
 
+    // Legacy provisioning deletes wrong-sized files before recreating
+    // them. Inspect the decision file before *any* target modification:
+    // an expanded record must not be interpreted as a broken old slot.
+    match raiz.open(cstr16!("SOSOTXN.BIN"), FileMode::Read, FileAttribute::empty()) {
+        Ok(handle) => {
+            let mut file = handle.into_regular_file().ok_or("registro de arranque no regular")?;
+            let info = file.get_boxed_info::<FileInfo>()
+                .map_err(|e| format!("registro de arranque inaccesible: {:?}", e.status()))?;
+            if info.file_size() >= soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE as u64 {
+                return Err("registro OTA nativo; transición legacy prohibida".into());
+            }
+        }
+        Err(e) if e.status() == uefi::Status::NOT_FOUND => {}
+        Err(e) => return Err(format!("no pude certificar el registro: {:?}", e.status())),
+    }
+
     let mut detalle = String::new();
     for h in HUECOS {
         let nombre = CString16::try_from(h.nombre).map_err(|_| "nombre inválido".to_string())?;
