@@ -313,6 +313,15 @@ pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string
     {let _=path;Err(-abi::ENOSYS)}
 }
 
+/// Bounded literal release read for native admission, independent of legacy boot_read.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn boot_native_release() -> Result<Option<alloc::vec::Vec<u8>>,i64> {
+    if !root_candidate() || super::current_pid()!=0 || failed() { return Err(-abi::EACCES); }
+    let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+    fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+        .ota_active_read("etc/soso-release",4096).map_err(errno)
+}
+
 /// Inspect the entire native OTA history under one filesystem borrow.
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn boot_history(
