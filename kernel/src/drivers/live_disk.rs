@@ -753,8 +753,12 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     let _lease = crate::drivers::nvme::acquire_ota_namespace()?;
     let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
         .and_then(|n| n.checked_mul(512)).ok_or("rehearsal offset overflow")?;
-    let atomic = crate::drivers::nvme::ota_atomic_evidence().ok_or("no advertised atomic evidence")?;
-    if !atomic.permits_decision_file(start) { return Err("advertised atomicity insufficient"); }
+    // A read-only rehearsal can validate the remaining evidence even on
+    // emulated hardware without advertised 4 KiB power-fail atomicity.
+    // The writer's check still rejects these devices unconditionally.
+    let advertised = crate::drivers::nvme::ota_atomic_evidence()
+        .is_some_and(|atomic| atomic.permits_decision_file(start));
+    crate::println!("V12_OTA_REHEARSAL_ATOMIC_ADVERTISED={advertised}");
     let (mailbox, meta) = slot.read_native_pair()?;
     boot_guard::idle_kernel_pair(&mailbox, &meta).map_err(|_| "kernel pair not idle")?;
     let guid = alloc::string::ToString::to_string(&slot.part.guid);
