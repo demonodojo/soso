@@ -30,6 +30,14 @@ pub fn recuperar() -> bool {
     if crate::task::v12_io::root_test() {
         return recuperar_v12_readonly();
     }
+    // A protected root that failed native admission, or a native decision
+    // selected with a legacy kernel mount, must never enter legacy recovery.
+    if crate::drivers::live_disk::protected_root()
+        || crate::drivers::updslot::native_layout_detected()
+    {
+        crate::println!("V12_OTA_BOOT_REJECTED: native root not admitted");
+        return false;
+    }
     if crate::fs::FS.get().is_none() {
         return true;
     }
@@ -136,6 +144,25 @@ fn recuperar_v12_readonly() -> bool {
             Ok(slot) => match slot.read() {
                 Ok(bytes) => {
                     crate::println!("V12_OTA_ESP_CERTIFIED");
+                    if let Err(e) = slot.verify_native_pair(&bytes) {
+                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
+                        return false;
+                    }
+                    if slot.layout() == soso_update_core::txn::bootrec::BootLayout::Native {
+                        let record = BootRecord::pick_layout(slot.layout(), &bytes).ok();
+                        let release = match boot_read("/etc/soso-release") {
+                            Ok(Some(bytes)) => bytes,
+                            _ => {
+                                crate::println!("V12_OTA_BOOT_REJECTED: native root release unreadable");
+                                return false;
+                            }
+                        };
+                        if soso_update_core::boot_guard::native_root_release(record.as_ref(), &release).is_err() {
+                            crate::println!("V12_OTA_BOOT_REJECTED: native root release mismatch");
+                            return false;
+                        }
+                        crate::println!("V12_OTA_NATIVE_PAIR_CERTIFIED");
+                    }
                     interpretar_bootrec_layout(slot.layout(), &bytes)
                 }
                 Err(_) => EstadoEsp::Roto,
@@ -153,7 +180,7 @@ fn recuperar_v12_readonly() -> bool {
             // Rescue may refer to a retained point distinct from the
             // operation directory, but directory names are always the
             // canonical 16 lowercase hex digits, never an arbitrary path.
-            if r.dir.len()!=16 || !r.dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            if r.dir != r.id.dir() {
                 crate::println!("V12_OTA_BOOT_REJECTED: invalid operation directory");
                 return false;
             }
@@ -196,7 +223,10 @@ fn recuperar_v12_readonly() -> bool {
         let release = if rec.version_minima.is_some() {
             match boot_read("/etc/soso-release") {
                 Ok(Some(bytes)) => Some(bytes),
-                _ => return false,
+                _ => {
+                    crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
+                    return false;
+                }
             }
         } else { None };
         let version = release.as_deref().and_then(|bytes| {
