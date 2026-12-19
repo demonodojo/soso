@@ -38,6 +38,19 @@ const MARK: &CStr16 = cstr16!("BOOTMARK.TXT");
 #[entry]
 fn main() -> Status {
     let _ = uefi::helpers::init();
+    // Decide before BOOTMARK, provisioning, rescue or kernel mailbox I/O.
+    // Malformed/unknown decision layout is not a legacy repair request.
+    match native_readonly_mode() {
+        Ok(true) => {
+            uefi::println!("V12_SHIM_NATIVE_READ_ONLY");
+            return chainload_readonly();
+        }
+        Ok(false) => {}
+        Err(e) => {
+            uefi::println!("V12_SHIM_BOOT_REJECTED: {e}");
+            return Status::SECURITY_VIOLATION;
+        }
+    }
     uefi::println!("soso-shim: UEFI alcanzado; cargando bootsoso.efi…");
 
     let vendor: String = system::firmware_vendor().to_string();
@@ -122,6 +135,61 @@ fn main() -> Status {
     // El bootloader no debería devolver el control.
     write_mark(&format!("{head}aviso: el bootloader devolvió el control\n"));
     Status::SUCCESS
+}
+
+/// Read an exact preallocated file. A short read or trailing data must
+/// not masquerade as an idle kernel transaction.
+fn read_exact_slot(path: &CStr16, size: usize) -> Result<Vec<u8>, &'static str> {
+    let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|_| "ESP")?;
+    let mut root = fs.open_volume().map_err(|_| "root")?;
+    let handle = root.open(path, FileMode::Read, FileAttribute::empty()).map_err(|_| "slot missing")?;
+    let mut f = handle.into_regular_file().ok_or("slot not regular")?;
+    let mut raw = alloc::vec![0; size+1];
+    let mut off = 0;
+    while off < raw.len() {
+        let n = f.read(&mut raw[off..]).map_err(|_| "slot read")?;
+        if n == 0 { break; }
+        off += n;
+    }
+    if off != size { return Err("slot size"); }
+    raw.truncate(size);
+    Ok(raw)
+}
+
+fn native_readonly_mode() -> Result<bool, String> {
+    use soso_update_core::txn::bootrec::BootLayout;
+    let Some(raw) = actualiza::read_decision_image()? else { return Ok(false); };
+    if raw.len() == BootLayout::Legacy.size() { return Ok(false); }
+    let mailbox = read_exact_slot(cstr16!("SOSOUPD.TXT"), soso_update_core::UPD_MAILBOX_SIZE)?;
+    let meta = read_exact_slot(cstr16!("SOSOKRN.MET"), soso_update_core::UPD_KERNEL_META_SIZE)?;
+    soso_update_core::boot_guard::native_readonly(&raw, &mailbox, &meta)
+        .map_err(|e| format!("native decision: {e:?}"))?;
+    if rescate::pedido() { return Err("native rescue is not enabled".into()); }
+    Ok(true)
+}
+
+/// No FAT diagnostic marks or legacy mailbox activity, including errors.
+/// This branch is a read-only admission path, not authenticated boot.
+fn chainload_readonly() -> Status {
+    let loader = match read_loader() {
+        Ok(data) => data,
+        Err(st) => return st,
+    };
+    let mut dp_buf = Vec::new();
+    let file_path = match loader_device_path(&mut dp_buf) {
+        Ok(path) => path,
+        Err(st) => return st,
+    };
+    let image = match boot::load_image(boot::image_handle(), LoadImageSource::FromBuffer {
+        buffer: &loader, file_path: Some(file_path),
+    }) {
+        Ok(h) => h,
+        Err(e) => return e.status(),
+    };
+    match boot::start_image(image) {
+        Ok(()) => Status::SUCCESS,
+        Err(e) => e.status(),
+    }
 }
 
 /// Escribe el error en BOOTMARK.TXT y en pantalla, y da tiempo a leerlo.
