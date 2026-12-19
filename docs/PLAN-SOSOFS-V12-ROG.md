@@ -1617,6 +1617,45 @@ escritura experimental en el invitado y aplicación/reversión
 nativas reales entre versiones distintas. No se habilita
 el escritor físico ni se cambia el formato predeterminado.
 
+### Avance #246 — cierre de rutas legacy y cuarentena de arranque
+
+La barrera de disco protegido/registro OTA nativo o incierto
+se aplica desde el descubrimiento también a escritores legacy
+de particiones, sectores absolutos y refresco GPT, sin esperar
+a root_test. Se rechaza el montaje legacy y la recuperación
+de resize si la geometría ha quedado protegida. El dispositivo
+raw identifica el disco de arranque por el backend realmente
+seleccionado por live_disk, no por una segunda búsqueda GPT
+en un orden diferente (importante con disco de arranque
+separado y raíz NVMe).
+
+Se distingue la procedencia de un montaje instalado real de
+los fixtures mediante un indicador específico, no deducido
+de features, presencia de ESP o root_candidate. Una raíz
+instalada sin ESP no equivale a una transacción ausente.
+La certificación OTA y la ventana de recuperación exigen
+esta procedencia. Los fixtures sin ESP siguen teniendo
+su camino de prueba separado.
+
+Cuando se rechaza la pareja OTA, la raíz nativa queda en
+cuarentena de escritura durante el resto del arranque.
+El permiso común de mutación y la capacidad del dispositivo
+de raíz fijado rechazan escrituras; se mantienen lecturas
+diagnósticas. La cuarentena se aplica antes de iniciar
+servicios y se omite la persistencia del inventario de
+hardware cuando la pareja no es coherente. Siete escenarios
+negativos existentes exigen ahora V12_OTA_ROOT_QUARANTINED
+además de V12_ROOT_INIT_BLOCKED.
+
+Estos cambios son un endurecimiento previo a la activación
+del escritor. No constituyen una auditoría completa de todas
+las rutas de acceso a dispositivos ni una acreditación de
+exclusividad física. Falta compilar y ejecutar las pruebas
+acumuladas, incorporar publicación dentro del invitado
+desechable y completar el aplicador nativo. No se habilita
+OTA real, no se cambia el formato predeterminado y no se
+ejecuta CI en esta tanda.
+
 ## Objetivo y lo que no entra
 
 **Hecho** quiere decir que la ROG arranca el kernel *normal* (sin features de
