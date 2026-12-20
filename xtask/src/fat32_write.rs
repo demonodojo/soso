@@ -622,6 +622,49 @@ pub(crate) fn read_in_dir_prefix(
     Ok(buf)
 }
 
+/// Exchange two existing files' allocations in a freshly built offline image.
+/// Directory names, FAT chains and free-space accounting remain unchanged.
+/// The caller must discard the image on failure (not a live-update primitive).
+pub fn swap_offline_file_allocations(
+    img: &Path,
+    part_first_lba: u64,
+    dir_path: &[[u8; 11]],
+    first: &[u8; 11],
+    second: &[u8; 11],
+) -> Result<(), String> {
+    if first == second { return Err("identical swap names".into()); }
+    let mut f = OpenOptions::new().read(true).write(true).open(img)
+        .map_err(|e| format!("open: {e}"))?;
+    let vol = read_vol(&mut f, part_first_lba)?;
+    let fat = load_fat(&mut f, &vol)?;
+    let dir = resolve_dir_cluster(&mut f, &vol, &fat, dir_path)?;
+    let offsets = dir_sector_offsets(&vol, &fat, dir);
+    let (a, a_size, a_off, a_ent) = find_entry_loc(&mut f, &offsets, first, false)?
+        .ok_or_else(|| "first swap file missing".to_string())?;
+    let (b, b_size, b_off, b_ent) = find_entry_loc(&mut f, &offsets, second, false)?
+        .ok_or_else(|| "second swap file missing".to_string())?;
+    if a < 2 || b < 2 || a == b || a_size == 0 || b_size == 0 {
+        return Err("invalid swap allocations".into());
+    }
+    let a_data = locate_in_dir(&mut f, part_first_lba, dir_path, first)?;
+    let b_data = locate_in_dir(&mut f, part_first_lba, dir_path, second)?;
+    let a_end = a_data.data_off.checked_add(u64::from(a_size)).ok_or("swap overflow")?;
+    let b_end = b_data.data_off.checked_add(u64::from(b_size)).ok_or("swap overflow")?;
+    if a_data.data_off < b_end && b_data.data_off < a_end {
+        return Err("overlapping swap allocations".into());
+    }
+    write_dirent_cluster_size(&mut f, a_off, a_ent, b, b_size)?;
+    write_dirent_cluster_size(&mut f, b_off, b_ent, a, a_size)?;
+    f.sync_all().map_err(|e| format!("sync offline swap: {e}"))?;
+    let new_a = locate_in_dir(&mut f, part_first_lba, dir_path, first)?;
+    let new_b = locate_in_dir(&mut f, part_first_lba, dir_path, second)?;
+    if new_a.data_off != b_data.data_off || new_a.size != b_size
+        || new_b.data_off != a_data.data_off || new_b.size != a_size {
+        return Err("swap readback mismatch".into());
+    }
+    Ok(())
+}
+
 /// Sobrescribe **in situ** los datos de un fichero existente (`dir_path` son
 /// componentes 8.3 de 11 bytes, p. ej. `EFI` → `b"EFI        "`), rellenando
 /// con ceros hasta el tamaño original. No toca FAT ni directorios: exige que
@@ -1848,6 +1891,31 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn offline_efi_swap_accepts_larger_shim() {
+        let path = std::env::temp_dir().join(format!("soso-efi-swap-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().set_len(64 * 1024 * 1024).unwrap();
+        assert!(Command::new("mkfs.vfat").args(["-F", "32", "-s", "1"])
+            .arg(&path).status().unwrap().success());
+        let efi = *b"EFI        ";
+        let boot = *b"BOOT       ";
+        let dir = [efi, boot];
+        mkdir_in_dir(&path, 0, &[], &efi).unwrap();
+        mkdir_in_dir(&path, 0, &[efi], &boot).unwrap();
+        let loader = vec![0x5a; 156672];
+        let shim = vec![0xa5; 164352];
+        write_in_dir(&path, 0, &dir, b"BOOTX64 EFI", &loader, None).unwrap();
+        write_in_dir(&path, 0, &dir, b"BOOTSOSOEFI", &shim, None).unwrap();
+        refresh_offline_fsinfo(&path).unwrap();
+        swap_offline_file_allocations(&path, 0, &dir, b"BOOTX64 EFI", b"BOOTSOSOEFI").unwrap();
+        assert_eq!(read_in_dir(&path, 0, &dir, b"BOOTX64 EFI").unwrap(), shim);
+        assert_eq!(read_in_dir(&path, 0, &dir, b"BOOTSOSOEFI").unwrap(), loader);
+        let check = Command::new("fsck.fat").arg("-n").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
