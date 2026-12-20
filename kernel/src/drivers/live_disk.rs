@@ -615,7 +615,7 @@ impl espfat_core::Sectores for PinnedEspRead {
 impl NativeOtaDecision {
     pub(crate) fn certify() -> Result<Self, &'static str> {
         if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
-            || crate::task::current_pid() != 0
+            || !native_io_pid_allowed()
         {
             return Err("not early installed native recovery");
         }
@@ -646,7 +646,7 @@ impl NativeOtaDecision {
     pub(crate) fn layout(&self) -> soso_update_core::txn::bootrec::BootLayout { self.layout }
 
     pub(crate) fn read(&self) -> Result<alloc::vec::Vec<u8>, BlockError> {
-        if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+        if !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
             || current_part(GPT_ESP) != Some(self.part)
         {
             return Err(BlockError::Io);
@@ -704,7 +704,7 @@ impl NativeOtaDecision {
 
     fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
         use soso_update_core::boot_guard;
-        if !crate::task::v12_io::installed_root() || crate::task::current_pid() != 0
+        if !crate::task::v12_io::installed_root() || !native_io_pid_allowed()
             || current_part(GPT_ESP) != Some(self.part)
         { return Err("native ESP context changed"); }
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
@@ -731,7 +731,7 @@ impl NativeOtaDecision {
     {
         use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
         if self.layout != BootLayout::Native || !crate::task::v12_io::root_candidate()
-            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(self.part) {
+            || !native_io_pid_allowed() || current_part(GPT_ESP) != Some(self.part) {
             return Err("native backup context changed");
         }
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
@@ -768,6 +768,36 @@ impl NativeOtaDecision {
 #[cfg(feature = "v12-native-ota-writer-dev")]
 static NATIVE_RECOVERY_PHASE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_CONFIRMATION_PHASE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) struct NativeConfirmationWindow { _private: () }
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for NativeConfirmationWindow {
+    fn drop(&mut self) { NATIVE_CONFIRMATION_PHASE.store(2,Ordering::Release); }
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn begin_native_confirmation()->Option<NativeConfirmationWindow> {
+    if !protected_root() || !crate::task::v12_io::installed_root()
+        || crate::task::v12_io::ota_quarantined() || crate::task::current_pid()!=1
+        || !super::nvme::is_ota_guest_fixture() {return None;}
+    NATIVE_CONFIRMATION_PHASE.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).ok()?;
+    Some(NativeConfirmationWindow{_private:()})
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_confirmation_open()->bool {
+    NATIVE_CONFIRMATION_PHASE.load(Ordering::Acquire)==1
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_io_pid_allowed()->bool {
+    crate::task::current_pid()==0 || (crate::task::current_pid()==1 && native_confirmation_open())
+}
+#[cfg(not(feature = "v12-native-ota-writer-dev"))]
+fn native_io_pid_allowed()->bool {crate::task::current_pid()==0}
+
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
 pub(crate) struct NativeRecoveryWindow { _private: () }
@@ -1039,6 +1069,7 @@ struct NativeDecisionWriter<'a> {
     // Required even when the device reports logical 4 KiB sectors.
     certified_failure_unit: u64,
     allowed_index: usize,
+    owner_pid: u64,
     wrote: bool,
     #[cfg(feature = "v12-test-ota-guest-write")]
     fixture: bool,
@@ -1049,10 +1080,15 @@ impl NativeDecisionWriter<'_> {
     fn check(&self) -> Result<(), ()> {
         use soso_update_core::txn::bootrec::BootLayout;
         let c = &self.capability;
-        if !native_recovery_open() || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
+        let phase_ok=match self.owner_pid {
+            0=>native_recovery_open(),
+            1=>native_confirmation_open(),
+            _=>false,
+        };
+        if !phase_ok || crate::task::current_pid()!=self.owner_pid
+            || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
             || !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
-            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(c.part)
-            || !c.independent_logical_slots() {
+            || current_part(GPT_ESP) != Some(c.part) || !c.independent_logical_slots() {
             return Err(());
         }
         let start = c.part.first_lba.checked_add(c.slot.data_lba)
