@@ -946,6 +946,14 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
             "SOSOKRN.MET".into(),
             vec![b'\n'; soso_update_core::KERNEL_META_SIZE],
         );
+        builder.set_file_contents(
+            "SOSONXT.BIN".into(),
+            vec![0u8; soso_update_core::UPD_KERNEL_SLOT_SIZE],
+        );
+        builder.set_file_contents(
+            "SOSONXT.MET".into(),
+            vec![b'\n'; soso_update_core::KERNEL_META_SIZE],
+        );
         println!(
             "ESP: huecos de actualización (SOSOUPD.TXT + SOSOKRN.BIN {} MiB + SOSOKRN.MET)",
             soso_update_core::UPD_KERNEL_SLOT_SIZE / (1024 * 1024)

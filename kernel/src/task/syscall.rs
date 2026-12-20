@@ -4230,7 +4230,10 @@ fn sys_version(buf: u64, len: u64) -> Result<u64, i64> {
 #[cfg(feature = "drv-live-disk")]
 fn sys_upd_write(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64> {
     // Reject before copying a user-provided buffer or allocating memory.
-    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
+    if crate::drivers::updslot::ota_disabled()
+        && !crate::drivers::updslot::native_stage_write_allowed(which) {
+        return Err(-abi::EROFS);
+    }
     if which==abi::UPD_WHICH_POLICY {return Err(-abi::EINVAL);}
     if len == 0 {
         return Ok(0);

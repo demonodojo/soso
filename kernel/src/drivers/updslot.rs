@@ -9,6 +9,8 @@ use soso_abi as abi;
 static MAILBOX: Once<Option<Slot>> = Once::new();
 static KERNEL: Once<Option<Slot>> = Once::new();
 static META: Once<Option<Slot>> = Once::new();
+static NEXT_KERNEL: Once<Option<Slot>> = Once::new();
+static NEXT_META: Once<Option<Slot>> = Once::new();
 static TXN: Once<Option<Slot>> = Once::new();
 static NATIVE_TXN: Once<Option<Slot>> = Once::new();
 static MODE: Once<Option<Slot>> = Once::new();
@@ -54,6 +56,8 @@ pub fn init() {
         MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ",b"TXT",abi::UPD_MAILBOX_SIZE));
         KERNEL.call_once(|| espfat::locate(b"SOSOKRN ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
         META.call_once(|| espfat::locate(b"SOSOKRN ",b"MET",abi::UPD_KERNEL_META_SIZE));
+        NEXT_KERNEL.call_once(|| espfat::locate(b"SOSONXT ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
+        NEXT_META.call_once(|| espfat::locate(b"SOSONXT ",b"MET",abi::UPD_KERNEL_META_SIZE));
         MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
         return;
     }
@@ -89,6 +93,16 @@ pub fn init() {
         );
     } else {
         crate::println!("updslot: SOSOKRN.BIN no se pudo reponer; sin actualización de kernel");
+    }
+    if let Some(slot) = hueco(b"SOSONXT ", b"BIN", ksize, "SOSONXT.BIN") {
+        NEXT_KERNEL.call_once(|| Some(slot));
+    } else {
+        crate::println!("updslot: SOSONXT.BIN no se pudo reponer; A2 desactivada");
+    }
+    if let Some(slot) = hueco(b"SOSONXT ", b"MET", abi::UPD_KERNEL_META_SIZE, "SOSONXT.MET") {
+        NEXT_META.call_once(|| Some(slot));
+    } else {
+        crate::println!("updslot: SOSONXT.MET no se pudo reponer; A2 desactivada");
     }
     // Huecos de la transacción (U5a) y de la identidad (U2). Que falten no es
     // fatal: sólo desactiva esa vía, como el resto.
@@ -145,6 +159,8 @@ fn nombre_83(which: u64) -> (&'static [u8; 8], &'static [u8; 3]) {
         abi::UPD_WHICH_MAILBOX => (b"SOSOUPD ", b"TXT"),
         abi::UPD_WHICH_KERNEL => (b"SOSOKRN ", b"BIN"),
         abi::UPD_WHICH_META => (b"SOSOKRN ", b"MET"),
+        abi::UPD_WHICH_KERNEL_STAGE => (b"SOSONXT ", b"BIN"),
+        abi::UPD_WHICH_KERNEL_STAGE_META => (b"SOSONXT ", b"MET"),
         abi::UPD_WHICH_TXN | abi::UPD_WHICH_TXN_NATIVE => (b"SOSOTXN ", b"BIN"),
         _ => (b"SOSOMODE", b"TXT"),
     }
@@ -158,6 +174,8 @@ fn slot_for(which: u64) -> Result<Slot, i64> {
         abi::UPD_WHICH_TXN_NATIVE => NATIVE_TXN.get().and_then(|s| *s),
         abi::UPD_WHICH_MODE => MODE.get().and_then(|s| *s),
         abi::UPD_WHICH_META => META.get().and_then(|s| *s),
+        abi::UPD_WHICH_KERNEL_STAGE => NEXT_KERNEL.get().and_then(|s| *s),
+        abi::UPD_WHICH_KERNEL_STAGE_META => NEXT_META.get().and_then(|s| *s),
         _ => return Err(-abi::EINVAL),
     };
     encontrado.ok_or_else(|| {
@@ -171,6 +189,8 @@ fn max_size(which: u64) -> Result<usize, i64> {
         abi::UPD_WHICH_MAILBOX => abi::UPD_MAILBOX_SIZE,
         abi::UPD_WHICH_KERNEL => abi::UPD_KERNEL_SLOT_SIZE as usize,
         abi::UPD_WHICH_META => abi::UPD_KERNEL_META_SIZE,
+        abi::UPD_WHICH_KERNEL_STAGE => abi::UPD_KERNEL_SLOT_SIZE as usize,
+        abi::UPD_WHICH_KERNEL_STAGE_META => abi::UPD_KERNEL_META_SIZE,
         abi::UPD_WHICH_TXN => soso_update_core::UPD_BOOTREC_SIZE,
         abi::UPD_WHICH_TXN_NATIVE => soso_update_core::UPD_BOOTREC_NATIVE_SIZE,
         abi::UPD_WHICH_MODE => soso_update_core::UPD_MODE_SIZE,
@@ -186,6 +206,8 @@ fn nombre(which: u64) -> &'static str {
         abi::UPD_WHICH_MODE => "SOSOMODE.TXT",
         abi::UPD_WHICH_KERNEL => "SOSOKRN.BIN",
         abi::UPD_WHICH_META => "SOSOKRN.MET",
+        abi::UPD_WHICH_KERNEL_STAGE => "SOSONXT.BIN",
+        abi::UPD_WHICH_KERNEL_STAGE_META => "SOSONXT.MET",
         _ => "?",
     }
 }
@@ -196,9 +218,32 @@ pub(crate) fn ota_disabled() -> bool {
         || crate::task::v12_io::root_test()
 }
 
+/// Only the disposable A2 guest may write the separate kernel staging slots.
+/// The caller must own the update exclusion; production and installed hardware
+/// remain read-only even when these files are provisioned.
+pub(crate) fn native_stage_write_allowed(which:u64)->bool {
+    if !matches!(which,abi::UPD_WHICH_KERNEL_STAGE|abi::UPD_WHICH_KERNEL_STAGE_META) {
+        return false;
+    }
+    #[cfg(feature="v12-test-ota-guest-write")]
+    {
+        native_layout_detected()
+            && crate::task::v12_io::installed_root()
+            && crate::drivers::nvme::is_ota_guest_fixture()
+            && crate::drivers::txnlock::estado(crate::task::current_pid())==abi::TXN_LOCK_MIA
+            && NEXT_KERNEL.get().and_then(|s|*s).is_some()
+            && NEXT_META.get().and_then(|s|*s).is_some()
+    }
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    { false }
+}
+
 pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
     if which==abi::UPD_WHICH_TXN_NATIVE {return Err(-abi::EROFS);}
-    if ota_disabled() {
+    let staging=matches!(which,abi::UPD_WHICH_KERNEL_STAGE|abi::UPD_WHICH_KERNEL_STAGE_META);
+    if staging {
+        if !native_stage_write_allowed(which) {return Err(-abi::EROFS);}
+    } else if ota_disabled() {
         return Err(-abi::EROFS);
     }
     if data.is_empty() {

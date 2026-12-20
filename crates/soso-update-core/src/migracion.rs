@@ -45,6 +45,18 @@ pub const HUECOS: &[Hueco] = &[
         para: "en qué fase se quedó una actualización de kernel cortada",
     },
     Hueco {
+        nombre: "SOSONXT.BIN",
+        tamano: crate::UPD_KERNEL_SLOT_SIZE,
+        imprescindible: true,
+        para: "la imagen nueva A2, separada del kernel anterior retenido",
+    },
+    Hueco {
+        nombre: "SOSONXT.MET",
+        tamano: crate::kernel_meta::KERNEL_META_SIZE,
+        imprescindible: true,
+        para: "la identidad y fase durable del par de kernels A2",
+    },
+    Hueco {
         nombre: "SOSOUPD.TXT",
         tamano: 4096,
         imprescindible: true,

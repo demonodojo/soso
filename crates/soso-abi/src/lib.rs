@@ -412,6 +412,10 @@ pub struct FsSpaceInfo {
 pub const UPD_WHICH_MAILBOX: u64 = 0;
 pub const UPD_WHICH_KERNEL: u64 = 1;
 pub const UPD_WHICH_META: u64 = 2;
+/// A2-only separate staging image; SOSOKRN.BIN remains the retained kernel backup.
+pub const UPD_WHICH_KERNEL_STAGE: u64 = 7;
+/// A2-only descriptor for the separate staged kernel image.
+pub const UPD_WHICH_KERNEL_STAGE_META: u64 = 8;
 /// Registro de arranque de la transacción (`SOSOTXN.BIN`, contrato U0/U5a).
 pub const UPD_WHICH_TXN: u64 = 3;
 /// Identidad live/instalado (`SOSOMODE.TXT`, U2). El cliente la lee para saber
