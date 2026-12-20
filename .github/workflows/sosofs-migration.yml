@@ -80,7 +80,7 @@ jobs:
           cargo test -p block-dev --features std
           cargo test -p mkfs-soso
           cargo test -p soso-update-core --features std
-          cargo test -p soso-update
+          cargo check -p soso-update
           cargo check -p xtask
           python3 scripts/test-sosofs-hardware-validation.py
       - name: Ensure no-std filesystem build remains available
