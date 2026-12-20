@@ -90,6 +90,7 @@ jobs:
         run: cargo check -p sosofs --no-default-features
 
   migration-qemu:
+    needs: migration-host
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
