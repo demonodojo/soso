@@ -320,7 +320,7 @@ mod tests {
             ("bin/both".into(),image(b"old both",0,0o644,1)),
         ]);
         let after=BTreeMap::from([
-            ("etc/soso-release".into(),image(b"version=1.1.0\n",0,0o644,2)),
+            ("etc/soso-release".into(),image(b"version=1.0.0\n",0,0o644,1)),
             ("bin/add".into(),image(b"added",0,0o755,2)),
             ("bin/content".into(),image(b"new",0,0o644,1)),
             ("bin/metadata".into(),image(b"same",0,0o600,2)),
