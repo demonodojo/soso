@@ -782,6 +782,41 @@ static NATIVE_RECOVERY_PHASE: core::sync::atomic::AtomicU8 =
 #[cfg(feature = "v12-native-ota-writer-dev")]
 static NATIVE_CONFIRMATION_PHASE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_ARM_PHASE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_ARM_OWNER: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) struct NativeArmWindow { _private: () }
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for NativeArmWindow {
+    fn drop(&mut self) {
+        NATIVE_ARM_OWNER.store(0,Ordering::Release);
+        NATIVE_ARM_PHASE.store(2,Ordering::Release);
+    }
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn begin_native_arm()->Option<NativeArmWindow> {
+    let pid=crate::task::current_pid();
+    if pid<=1 || !protected_root() || !crate::task::v12_io::installed_root()
+        || crate::task::v12_io::ota_quarantined() || crate::task::current_uid()!=0
+        || !super::nvme::is_ota_guest_fixture()
+        || crate::drivers::txnlock::estado(pid)!=soso_abi::TXN_LOCK_MIA {
+        return None;
+    }
+    NATIVE_ARM_PHASE.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).ok()?;
+    NATIVE_ARM_OWNER.store(pid,Ordering::Release);
+    Some(NativeArmWindow{_private:()})
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_arm_open(pid:u64)->bool {
+    NATIVE_ARM_PHASE.load(Ordering::Acquire)==1
+        && NATIVE_ARM_OWNER.load(Ordering::Acquire)==pid
+}
+
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
 pub(crate) struct NativeConfirmationWindow { _private: () }
@@ -803,7 +838,8 @@ fn native_confirmation_open()->bool {
 }
 #[cfg(feature = "v12-native-ota-writer-dev")]
 fn native_io_pid_allowed()->bool {
-    crate::task::current_pid()==0 || (crate::task::current_pid()==1 && native_confirmation_open())
+    let pid=crate::task::current_pid();
+    pid==0 || (pid==1 && native_confirmation_open()) || native_arm_open(pid)
 }
 #[cfg(not(feature = "v12-native-ota-writer-dev"))]
 fn native_io_pid_allowed()->bool {crate::task::current_pid()==0}
@@ -1107,7 +1143,7 @@ impl NativeDecisionWriter<'_> {
         let phase_ok=match self.owner_pid {
             0=>native_recovery_open(),
             1=>native_confirmation_open(),
-            _=>false,
+            pid=>native_arm_open(pid),
         };
         if !phase_ok || crate::task::current_pid()!=self.owner_pid
             || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
