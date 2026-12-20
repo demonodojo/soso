@@ -34,7 +34,7 @@ pub struct Report {
 pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
     -> Result<Report, HistoryError>
 {
-    inspect_inner(reader,record,guid,false,None)
+    inspect_inner(reader,record,guid,false,false,None)
 }
 
 /// Only the prospective trial record may have a pending journal. This
@@ -45,7 +45,7 @@ pub fn inspect_trial<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str)
     if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
         return Err(HistoryError::Decision);
     }
-    inspect_inner(reader,Some(record),guid,true,None)
+    inspect_inner(reader,Some(record),guid,true,false,None)
 }
 
 /// Metadata-aware history admission. The caller supplies independently
@@ -56,7 +56,7 @@ pub fn inspect_trial<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str)
 /// separate A2 integration requirement.
 pub fn inspect_with_metadata<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,
     expected:&[NativeMetadata])->Result<Report,HistoryError> {
-    inspect_inner(reader,record,guid,false,Some(expected))
+    inspect_inner(reader,record,guid,false,false,Some(expected))
 }
 
 pub fn inspect_trial_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str,
@@ -64,11 +64,25 @@ pub fn inspect_trial_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord,gu
     if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
         return Err(HistoryError::Decision);
     }
-    inspect_inner(reader,Some(record),guid,true,Some(expected))
+    inspect_inner(reader,Some(record),guid,true,false,Some(expected))
+}
+
+/// Recovery admission for a bound format-4 decision. It permits a pending
+/// current journal only when the durable EFI decision and journal form a
+/// non-diagnostic recovery action. Other operation directories remain
+/// terminal-only and must carry their own authenticated metadata inventory.
+pub fn inspect_recovery_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str,
+    expected:&[NativeMetadata])->Result<Report,HistoryError> {
+    if !matches!(record.decision,super::bootrec::Decision::Armado|super::bootrec::Decision::Probando
+        |super::bootrec::Decision::Revertir|super::bootrec::Decision::Confirmado
+        |super::bootrec::Decision::Revertido) || record.punto!=Some(record.id) {
+        return Err(HistoryError::Decision);
+    }
+    inspect_inner(reader,Some(record),guid,false,true,Some(expected))
 }
 
 fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool,
-    expected:Option<&[NativeMetadata]>)->Result<Report,HistoryError>
+    recovery:bool,expected:Option<&[NativeMetadata]>)->Result<Report,HistoryError>
 {
     let dirs = reader.directories()?;
     if dirs.len() > MAX_DIRS { return Err(HistoryError::Limit); }
@@ -99,7 +113,12 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         if j.id.dir() != dir { return Err(HistoryError::Journal); }
         let current_trial=trial && j.estado==TxnState::Probando
             && record.is_some_and(|r|r.id==j.id && r.dir==dir);
-        if !current_trial && !matches!(j.estado, TxnState::Confirmado | TxnState::Revertido | TxnState::Descartado) {
+        let current_recovery=recovery && record.is_some_and(|r|r.id==j.id && r.dir==dir)
+            && !matches!(reconcile(&EstadoEsp::Registro(record.unwrap().clone()),
+                &EstadoJournal::Diario(j.clone())),
+                Recuperacion::Normal|Recuperacion::Descartar(_)|Recuperacion::Diagnostico(_));
+        if !current_trial && !current_recovery
+            && !matches!(j.estado,TxnState::Confirmado|TxnState::Revertido|TxnState::Descartado) {
             return Err(HistoryError::Pending);
         }
         entries = entries.checked_add(j.entradas.len()).ok_or(HistoryError::Limit)?;
@@ -107,7 +126,8 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         report.journals += 1;
         if let Some(r) = record.filter(|r| r.dir == dir) {
             if r.id != j.id || r.version_nueva != j.version_nueva || r.version_anterior != j.version_anterior
-                || (!current_trial && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal) {
+                || (!current_trial && !current_recovery
+                    && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal) {
                 return Err(HistoryError::Decision);
             }
             found_current = true;
