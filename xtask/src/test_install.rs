@@ -3278,6 +3278,8 @@ fn verify_a2_kernel_pair_fixture(
         || pair.version_old!=decision.decision().version_anterior {
         return Err("A2 QEMU kernel pair and EFI decision refer to different release generations".into());
     }
+    println!("A2 QEMU kernel pair verified: {:?}, new={} old={}",
+        expected_phase,expected_new.hash,expected_old.hash);
     Ok(())
 }
 
