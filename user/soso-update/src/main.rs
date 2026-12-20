@@ -807,7 +807,7 @@ fn native_write_verified(path:&str,data:&[u8])->Result<(),String> {
     }
     let readback=read_file_bytes(path,data.len().saturating_add(1))
         .ok_or_else(||format!("no pude releer {path}"))?;
-    if readback!=data {return Err(format!("readback distinto en {path}"));}
+    if readback.as_slice()!=data {return Err(format!("readback distinto en {path}"));}
     if let Some((parent,_))=path.rsplit_once('/') {native_fsync_dir(parent)?;}
     Ok(())
 }
@@ -1102,6 +1102,8 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     if sys::rename(&base_tmp,&base_final)<0 {
         return Err("no pude publicar atómicamente el directorio de transacción A2".into());
     }
+    native_fsync_dir("/var/lib")?;
+    native_fsync_dir("/var/lib/soso-update-staging")?;
     native_fsync_dir(soso_update_core::txn::history::BASE)?;
     let a=read_file_bytes(&format!("{base_final}/diario.0"),soso_update_core::txn::history::MAX_RECORD)
         .ok_or_else(||String::from("falta diario.0 tras el rename"))?;
