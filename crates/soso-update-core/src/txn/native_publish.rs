@@ -457,7 +457,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::txn::{TxnId, TxnState, journal::Contenido};
+    use crate::txn::{TxnId, TxnState, journal::{Contenido,Progreso}};
     struct Disk { image: Vec<u8>, writes: usize, fail: u8, fenced: bool }
     impl DecisionIo for Disk {
         fn read_image(&mut self) -> Result<Vec<u8>, ()> {
