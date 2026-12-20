@@ -128,12 +128,34 @@ Avance A2.3 (armado y acreditación de invitado):
   comprobar sin habilitar escrituras. La ruta aplicar detecta el layout
   nativo y se detiene antes de usar el escritor legacy.
 
+Avance A2.4 (planificador de inventarios):
+- Se añade `txn/native_plan.rs`, un planificador puro y determinista que
+  compara la unión ordenada de los inventarios anterior y objetivo.
+  Distingue altas, bajas, cambios de contenido, cambios sólo de metadatos
+  y cambios simultáneos; genera las entradas del diario y el sidecar
+  metadata.native.rec con las imágenes before/after exactas.
+- El plan exige rutas administradas nativas, identidad de release presente
+  en ambos inventarios, SHA-256 y metadatos representables; limita el
+  inventario y los kernels, y rechaza planes vacíos o inconsistentes.
+- El serializador vuelve a leer y compara diario y sidecar antes de
+  devolver el plan. Se añaden tests para altas/bajas, contenido,
+  metadatos-only, rechazo de rutas y corrupción de readback.
+- Se exponen los metadatos de cada ruta del inventario de release y el
+  wrapper stat_v12 de libsoso para medir uid/gid/mode/nlink/mtime sin
+  recurrir al stat legacy.
+
+Estas pruebas están añadidas, no ejecutadas. El planificador todavía no
+está conectado a cmd_aplicar: faltan la obtención completa y verificación
+del inventario anterior, el adaptador de lectura/staging, la creación
+durable de punto/respaldos/diarios/cuatro sidecars y la llamada controlada
+a txn_arm_a2. La compilación no_std y CI siguen pendientes.
+
 Pendiente para cerrar A2:
-1. Implementar en soso-update la planificación completa de cambios de
-   contenido y metadatos, incluyendo altas, bajas y cambios sólo de
-   metadatos; construir Punto, diario nativo, metadata.native.rec,
-   manifest.native.rec, metadata.release.rec y su digest; escribirlos
-   de forma durable y llamar a txn_arm_a2.
+1. Integrar el planificador ya añadido con soso-update: obtener y verificar
+   el inventario anterior completo; medir los archivos activos con stat_v12;
+   descargar/copiar sólo el contenido necesario; crear Punto, respaldos,
+   etapa, diario Armado y los cuatro sidecars; sincronizar, releer y verificar
+   cada publicación; llamar a txn_arm_a2 sólo después de certificar todo.
 2. Integrar la preparación del kernel nuevo con el mismo contrato
    transaccional. La ruta de invitado actual valida el kernel activo y
    el mailbox idle, pero todavía no prepara/activa una nueva imagen de
@@ -157,7 +179,7 @@ estabilización: el siguiente bloque concreto es el planificador/stager
 de soso-update que produzca los cuatro sidecars y el diario Armado,
 y que invoque el nuevo syscall de invitado sólo tras releerlos.
 
- Los commits intermedios pueden
+Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
 para fusionar. Nunca tratar pruebas añadidas como pruebas superadas.
 No cambiar el formato predeterminado ni escribir la ROG.
