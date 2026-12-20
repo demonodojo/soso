@@ -8,8 +8,9 @@ use crate::live_models;
 
 /// Hueco de `kernel-x86_64` en la ESP live (el mismo tope que SOSOKRN / OTA).
 pub const LIVE_KERNEL_SLOT: usize = soso_update_core::UPD_KERNEL_SLOT_SIZE;
-/// p1 live: kernel 64 + SOSOKRN 64 + FAT/EFI/huecos.
-pub const LIVE_ESP_BYTES: u64 = 192 * 1024 * 1024;
+/// p1 live/installed: active kernel + retained SOSOKRN + candidate SOSONXT,
+/// plus 64 MiB for FAT, EFI loaders and transaction metadata.
+pub const LIVE_ESP_BYTES: u64 = 3 * LIVE_KERNEL_SLOT as u64 + 64 * 1024 * 1024;
 
 /// Perfil live: `SOSO_DRIVERS` si está definido; si no, `live-usb` (GPU GA107 incluida).
 pub(crate) fn live_driver_profile() -> DriverProfile {
@@ -1690,6 +1691,12 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn esp_reserves_three_kernel_slots_and_fat_headroom() {
+        assert!(LIVE_ESP_BYTES >= 3 * LIVE_KERNEL_SLOT as u64 + 64 * MIB);
+        assert_eq!(LIVE_ESP_BYTES % MIB, 0);
+    }
 
     #[test]
     fn rootfs_pequeno_recibe_cuatro_gib_de_holgura() {
