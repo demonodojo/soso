@@ -2335,7 +2335,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(Some((ino,OtaFileImage{data,permissions,mtime:st.mtime.get()})))
     }
 
-    pub(crate) fn ota_active_file_image(&mut self,relative:&str,max:usize)
+    pub fn ota_active_file_image(&mut self,relative:&str,max:usize)
         ->Result<Option<OtaFileImage>> {
         let (parent,name)=self.offline_ota_parent(relative)?;
         Ok(self.offline_ota_snapshot(parent,&name,max)?.map(|(_,image)|image))
@@ -2343,7 +2343,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
 
     /// Compare the full image and publish bytes+owner+mode+mtime in one CoW
     /// generation. No split chmod/chown/write sequence is exposed.
-    pub(crate) fn ota_publish_file_image(&mut self,relative:&str,
+    pub fn ota_publish_file_image(&mut self,relative:&str,
         expected:Option<&OtaFileImage>,target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
         self.require_writable()?;
         let (parent,name)=self.offline_ota_parent(relative)?;
