@@ -756,59 +756,6 @@ impl BoundBootPublication {
         Ok(())
     }
 }
-}
-
-#[cfg(test)]
-        if image.len()!=NATIVE_BOOTREC_SIZE {
-            return Err(RecordError::CampoInvalido("tamaño A2").into());
-        }
-        let mut selected:Option<Self>=None;
-        let mut legacy=Vec::new();
-        for (index,raw) in image.chunks_exact(NATIVE_SLOT_SIZE).enumerate() {
-            let Ok(f)=record::parse(BOOTREC_MAGIC,u16::MAX,raw) else {continue;};
-            if record::ranura(f.seq,SLOTS)!=index {
-                return Err(RecordError::CampoInvalido("ranura A2").into());
-            }
-            if f.formato<BOUND_BOOTREC_FORMAT {
-                legacy.push(BootRecord::parse(raw)?);
-                continue;
-            }
-            let candidate=Self::parse(raw)?;
-            if let Some(other)=&selected {
-                if candidate.decision.id!=other.decision.id
-                    || candidate.decision.version_nueva!=other.decision.version_nueva
-                    || candidate.decision.version_anterior!=other.decision.version_anterior
-                    || candidate.release_metadata!=other.release_metadata
-                    || candidate.transaction_metadata!=other.transaction_metadata {
-                    return Err(RecordError::CampoInvalido("identidad A2").into());
-                }
-                let (older,newer)=if candidate.decision.seq>other.decision.seq {
-                    (&other.decision,&candidate.decision)
-                } else {(&candidate.decision,&other.decision)};
-                if !newer.version_minima.as_deref().is_some_and(|floor|
-                    older.version_minima.as_deref().is_some_and(|old|crate::semver::meets_floor(floor,old))) {
-                    return Err(BootRecError::SueloInvalido);
-                }
-            }
-            if selected.as_ref().is_none_or(|old|candidate.decision.seq>old.decision.seq) {
-                selected=Some(candidate);
-            }
-        }
-        let selected=selected.ok_or(RecordError::CampoInvalido("registro A2 ausente"))?;
-        for old in legacy {
-            if old.seq>=selected.decision.seq {
-                return Err(RecordError::CampoInvalido("retroceso formato A2").into());
-            }
-            if let Some(floor)=old.version_minima.as_deref() {
-                if !selected.decision.version_minima.as_deref()
-                    .is_some_and(|current|crate::semver::meets_floor(current,floor)) {
-                    return Err(BootRecError::SueloInvalido);
-                }
-            }
-        }
-        Ok(selected)
-    }
-}
 
 #[cfg(test)]
 mod native_boot_tests {
