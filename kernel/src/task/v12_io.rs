@@ -823,6 +823,7 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         || !ota_guest_fixture_matches(guid,&record.decision().id) {
         return Err(());
     }
+    if a2_trial_permit_active(record) {return Ok(Some(true));}
     let measured=crate::ota_boot_identity::measured().ok_or(())?;
     struct TrialStore<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>,bool);
     impl<D:BlockDevice> TrialStore<'_,'_,D> {
