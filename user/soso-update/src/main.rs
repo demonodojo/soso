@@ -916,6 +916,20 @@ fn native_recover_unarmed_history()->Result<(),String> {
         return Err("el historial no es una operación A2 completa, respaldada y aún no armada en EFI".into());
     }
 
+    let mut pair_raw=vec![0u8;soso_abi::UPD_KERNEL_STAGE_META_SIZE];
+    if sys::upd_read(soso_abi::UPD_WHICH_KERNEL_STAGE_META,0,&mut pair_raw)!=pair_raw.len() as i64 {
+        return Err("no pude leer la pareja de kernel del staging A2 no armado".into());
+    }
+    let pair=soso_update_core::txn::kernel_pair::pick(&pair_raw)
+        .map_err(|e|format!("metadata de pareja A2 no armada inválida: {e:?}"))?;
+    if pair.id!=journal.id
+        || pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
+        || Some(&pair.kernel_anterior)!=journal.kernel_anterior.as_ref()
+        || Some(&pair.kernel_nuevo)!=journal.kernel_nuevo.as_ref()
+    {
+        return Err("la pareja de kernel no está en Staged ni coincide con el diario A2 no armado".into());
+    }
+
     let manifest=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
         soso_update_core::txn::history::MAX_RECORD)
         .map_err(|_|String::from("falta o no se puede verificar el manifiesto del historial A2 no armado"))?;
