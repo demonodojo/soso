@@ -2,7 +2,8 @@
 //! The caller owns an exclusive, certified file and has independently
 //! accredited the power-loss failure unit and durable flush.
 use alloc::vec::Vec;
-use super::{bootrec::{BootLayout, BootPublication, BootRecord, Decision, NATIVE_SLOT_SIZE},
+use super::{bootrec::{BootLayout, BootPublication, BootRecord, BoundBootRecord,
+        BoundBootPublication, Decision, NATIVE_SLOT_SIZE},
     journal::Journal, reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +107,145 @@ impl TerminalPublication {
         verify_pair_with_metadata(&self.next,&self.journal,release,active_kernel,metadata,read)?;
         Ok(CertifiedPublication(self))
     }
+}
+
+/// A2 decision transition. These are deliberately separate from the
+/// A1/legacy publisher: format-4 records bind both metadata digests.
+pub struct BoundPublication {
+    before:Vec<u8>,
+    publication:BoundBootPublication,
+    next:BoundBootRecord,
+    journal:Journal,
+    metadata:super::metadata::NativeMetadata,
+}
+impl BoundPublication {
+    fn evidence(current:&BoundBootRecord,journal:&Journal,manifest:&[u8],
+        release_raw:&[u8],transaction_raw:&[u8])
+        ->Result<super::metadata::NativeMetadata,PublishError> {
+        if current.decision().id!=journal.id
+            || current.decision().version_nueva!=journal.version_nueva
+            || current.decision().version_anterior!=journal.version_anterior {
+            return Err(PublishError::Journal);
+        }
+        let metadata=current.verify_inventory(journal,transaction_raw)
+            .map_err(|_|PublishError::Journal)?;
+        let release=super::metadata::release::ReleaseMetadata::admit(
+            release_raw,manifest,journal.id.0,current.release_metadata_digest())
+            .map_err(|_|PublishError::Journal)?;
+        release.validate_transaction(manifest,journal,&metadata)
+            .map_err(|_|PublishError::Journal)?;
+        Ok(metadata)
+    }
+
+    fn finish(before:&[u8],current:&BoundBootRecord,journal:&Journal,
+        metadata:super::metadata::NativeMetadata,next_decision:Decision,
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        if !BootLayout::Native.independent_slots(start_bytes,failure_unit)
+            || start_bytes%4096!=0 {
+            return Err(PublishError::Geometry);
+        }
+        let mut next=current.decision().clone();
+        next.decision=next_decision;
+        next.seq=next.seq.checked_add(1).filter(|n|*n<u64::MAX)
+            .ok_or(PublishError::Sequence)?;
+        let next=BoundBootRecord::new(next,current.release_metadata_digest(),
+            current.transaction_metadata_digest()).map_err(|_|PublishError::Decision)?;
+        let bytes=next.format().map_err(|_|PublishError::Decision)?;
+        let publication=BoundBootPublication::prepare(before,
+            next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
+            .map_err(|_|PublishError::Decision)?;
+        Ok(Self{before:before.to_vec(),publication,next,journal:journal.clone(),metadata})
+    }
+
+    /// The root apply has completed durably (journal Probando), but the
+    /// EFI decision is still Armado. This publishes only the trial state.
+    pub fn prepare_trial(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if current.decision().decision!=Decision::Armado || journal.estado!=super::TxnState::Probando
+            || !matches!(reconcile(&EstadoEsp::Registro(current.decision().clone()),
+                &EstadoJournal::Diario(journal.clone())),Recuperacion::PublicarProbando(_)) {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        Self::finish(before,current,&journal,metadata,Decision::Probando,start_bytes,failure_unit)
+    }
+
+    /// Publish Confirmado only after userspace health has independently
+    /// advanced the durable journal to Confirmado.
+    pub fn prepare_confirm(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if current.decision().decision!=Decision::Probando || journal.estado!=super::TxnState::Confirmado
+            || !matches!(reconcile(&EstadoEsp::Registro(current.decision().clone()),
+                &EstadoJournal::Diario(journal.clone())),Recuperacion::CompletarConfirmacion(_)) {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        Self::finish(before,current,&journal,metadata,Decision::Confirmado,start_bytes,failure_unit)
+    }
+
+    /// Request rollback from Armado, Probando or Confirmado. The currently
+    /// active pair must still match its own metadata before the request is
+    /// durably published; no root file is changed by this method.
+    pub fn prepare_revert_request(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        active_kernel:&super::journal::Contenido,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>,
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if !matches!(current.decision().decision,Decision::Armado|Decision::Probando|Decision::Confirmado)
+            || journal.estado!=match current.decision().decision {
+                Decision::Armado=>super::TxnState::Armado,
+                Decision::Probando=>super::TxnState::Probando,
+                Decision::Confirmado=>super::TxnState::Confirmado,
+                _=>return Err(PublishError::Decision),
+            } {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        let active_release=release_raw;
+        verify_pair_with_metadata(current.decision(),&journal,active_release,
+            active_kernel,&metadata,read)?;
+        Self::finish(before,current,&journal,metadata,Decision::Revertir,start_bytes,failure_unit)
+    }
+
+    /// Complete rollback publication after every old file and its metadata
+    /// has been restored and the journal is durably Revertido.
+    pub fn prepare_revert_complete(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        active_release:&[u8],active_kernel:&super::journal::Contenido,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>,
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if current.decision().decision!=Decision::Revertir || journal.estado!=super::TxnState::Revertido
+            || !matches!(reconcile(&EstadoEsp::Registro(current.decision().clone()),
+                &EstadoJournal::Diario(journal.clone())),Recuperacion::CompletarReversion(_)) {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        let mut next=current.decision().clone();
+        next.decision=Decision::Revertido;
+        next.seq=next.seq.checked_add(1).filter(|n|*n<u64::MAX).ok_or(PublishError::Sequence)?;
+        verify_pair_with_metadata(&next,&journal,active_release,active_kernel,&metadata,read)?;
+        Self::finish(before,current,&journal,metadata,Decision::Revertido,start_bytes,failure_unit)
+    }
+
+    /// Trial/confirmation certification is intentionally separate from
+    /// preparation so the caller can verify the actual mounted root under
+    /// the same exclusive session immediately before EFI publication.
+    pub fn certify_pair(self,active_release:&[u8],active_kernel:&super::journal::Contenido,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+        ->Result<BoundCertifiedPublication,PublishError> {
+        verify_pair_with_metadata(self.next.decision(),&self.journal,active_release,
+            active_kernel,&self.metadata,read)?;
+        Ok(BoundCertifiedPublication(self))
+    }
+
+    pub fn prospective_record(&self)->&BoundBootRecord {&self.next}
+    pub fn slot_index(&self)->usize {self.publication.offset()/NATIVE_SLOT_SIZE}
 }
 
 /// Observe an already-published trial without creating any publication
@@ -233,6 +373,35 @@ pub mod guest_fixture {
         assert_eq!(id.dir(),other.dir());
         assert_ne!(marker("esp",id),marker("esp",other));
         assert_ne!(marker("esp",id),marker("foreign",id));
+    }
+}
+
+/// Format-4 publication capability. It cannot be constructed without
+/// the bound inventory, release manifest and active root evidence.
+pub struct BoundCertifiedPublication(BoundPublication);
+
+#[derive(Default)]
+pub struct BoundSession { uncertain:bool }
+impl BoundSession {
+    pub fn uncertain(&self)->bool {self.uncertain}
+    pub fn publish(&mut self,plan:&BoundCertifiedPublication,io:&mut impl DecisionIo)
+        ->Result<(),PublishError> {
+        if self.uncertain {return Err(PublishError::Uncertain);}
+        let plan=&plan.0;
+        let before=io.read_image().map_err(|_|PublishError::Read)?;
+        if before!=plan.before {return Err(PublishError::Changed);}
+        let slot:&[u8;NATIVE_SLOT_SIZE]=plan.publication.slot().try_into()
+            .map_err(|_|PublishError::Geometry)?;
+        self.uncertain=true;
+        let result=(||{
+            io.write_slot(plan.publication.offset()/NATIVE_SLOT_SIZE,slot)
+                .map_err(|_|PublishError::Write)?;
+            io.flush().map_err(|_|PublishError::Flush)?;
+            let after=io.read_image().map_err(|_|PublishError::Read)?;
+            plan.publication.verify(&after).map_err(|_|PublishError::Verify)
+        })();
+        if result.is_err(){io.fence_uncertain();}else{self.uncertain=false;}
+        result
     }
 }
 
