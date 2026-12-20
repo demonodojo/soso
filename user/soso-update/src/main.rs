@@ -619,22 +619,6 @@ fn leer_fichero_local(path:&str)->Option<Vec<u8>> {
     native_read_verified(path,max).ok()
 }
 
-/// Copy active bytes for a metadata-only change, proving the source image is
-/// still the exact inventory image before placing it in staging.
-fn native_file_bytes(
-    path:&str,
-    expected:&soso_update_core::txn::native_plan::FileImage
-)->Result<Vec<u8>,String> {
-    let max=usize::try_from(expected.content.size).ok()
-        .and_then(|n|n.checked_add(1))
-        .ok_or_else(||format!("tamaño no representable en {path}"))?;
-    let bytes=native_read_verified(path,max)?;
-    if bytes.len() as u64!=expected.content.size || hex_sha256(&bytes)!=expected.content.hash {
-        return Err(format!("el fichero activo cambió respecto al inventario: {path}"));
-    }
-    Ok(bytes)
-}
-
 fn native_file_image(path:&str,before:soso_abi::StatV12)
     ->Result<soso_update_core::txn::native_plan::FileImage, &'static str> {
     if before.file_type!=soso_abi::FILE_TYPE_REGULAR || before.nlink!=1
