@@ -311,6 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn read_only_comparison_reports_all_change_classes_without_kernel_evidence() {
+        let before=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.0.0\n",0,0o644,1)),
+            ("bin/remove".into(),image(b"remove",0,0o644,1)),
+            ("bin/content".into(),image(b"old",0,0o644,1)),
+            ("bin/metadata".into(),image(b"same",0,0o644,1)),
+            ("bin/both".into(),image(b"old both",0,0o644,1)),
+        ]);
+        let after=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.1.0\n",0,0o644,2)),
+            ("bin/add".into(),image(b"added",0,0o755,2)),
+            ("bin/content".into(),image(b"new",0,0o644,1)),
+            ("bin/metadata".into(),image(b"same",0,0o600,2)),
+            ("bin/both".into(),image(b"new both",0,0o755,2)),
+        ]);
+        let changes=compare(&before,&after).unwrap();
+        assert_eq!(changes.len(),5);
+        assert!(changes.iter().any(|c|c.path=="bin/add"&&c.kind==ChangeKind::Added));
+        assert!(changes.iter().any(|c|c.path=="bin/remove"&&c.kind==ChangeKind::Removed));
+        assert!(changes.iter().any(|c|c.path=="bin/content"&&c.kind==ChangeKind::Content));
+        assert!(changes.iter().any(|c|c.path=="bin/metadata"&&c.kind==ChangeKind::Metadata));
+        assert!(changes.iter().any(|c|c.path=="bin/both"&&c.kind==ChangeKind::ContentAndMetadata));
+    }
+
+    #[test]
     fn rejects_incomplete_or_unrepresentable_inventories() {
         let id = TxnId([8; 32]);
         let before = BTreeMap::from([

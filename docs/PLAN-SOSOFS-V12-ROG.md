@@ -128,42 +128,50 @@ Avance A2.3 (armado y acreditación de invitado):
   comprobar sin habilitar escrituras. La ruta aplicar detecta el layout
   nativo y se detiene antes de usar el escritor legacy.
 
-Avance A2.4 (planificador de inventarios):
-- Se añade `txn/native_plan.rs`, un planificador puro y determinista que
-  compara la unión ordenada de los inventarios anterior y objetivo.
-  Distingue altas, bajas, cambios de contenido, cambios sólo de metadatos
-  y cambios simultáneos; genera las entradas del diario y el sidecar
-  metadata.native.rec con las imágenes before/after exactas.
-- El plan exige rutas administradas nativas, identidad de release presente
-  en ambos inventarios, SHA-256 y metadatos representables; limita el
-  inventario y los kernels, y rechaza planes vacíos o inconsistentes.
-- El serializador vuelve a leer y compara diario y sidecar antes de
-  devolver el plan. Se añaden tests para altas/bajas, contenido,
-  metadatos-only, rechazo de rutas y corrupción de readback.
-- Se exponen los metadatos de cada ruta del inventario de release y el
-  wrapper stat_v12 de libsoso para medir uid/gid/mode/nlink/mtime sin
-  recurrir al stat legacy.
+Avance A2.4 (planificador y preflight nativo):
+- `txn/native_plan.rs` separa la comparación determinista de inventarios
+  de la construcción del diario. La comparación clasifica altas, bajas,
+  contenido, metadatos-only y cambios mixtos sin requerir aún una decisión
+  de kernel; el constructor genera diario y metadata.native.rec y verifica
+  el roundtrip de ambos.
+- `soso-update` enumera `/bin`, `/lib` y `/etc` bajo la exclusión
+  estricta de escritores. Para cada fichero administrado usa stat_v12,
+  enlaza la ruta con el descriptor abierto mediante fstat, vuelve a medir
+  después de leer y rechaza symlinks, tipos especiales, hard links,
+  nombres duplicados, rutas que cambian y enumeraciones incompletas.
+- El objetivo se construye a partir del manifiesto y metadata.release.rec,
+  incluyendo la identidad generada etc/soso-release. El preflight compara
+  contenido y metadatos y muestra las clases de cambio sin tocar rootfs,
+  ESP ni kernel.
+- Se añade una consulta ABI de sólo lectura para la identidad del kernel
+  medida por el bootloader. Sólo responde en kernels del invitado A2
+  desechable; los kernels normales devuelven ENOTSUP. El preflight exige
+  que la medición coincida con etc/soso-release y construye el plan completo
+  con ambos kernels. No concede escritura ni habilita OTA de producción.
+- Se añaden tests de comparación pura para las cinco clases de cambio.
 
-Estas pruebas están añadidas, no ejecutadas. El planificador todavía no
-está conectado a cmd_aplicar: faltan la obtención completa y verificación
-del inventario anterior, el adaptador de lectura/staging, la creación
-durable de punto/respaldos/diarios/cuatro sidecars y la llamada controlada
-a txn_arm_a2. La compilación no_std y CI siguen pendientes.
+Los tests están añadidos, no ejecutados. No se ha compilado ni ejecutado
+QEMU. El preflight todavía no escribe el punto, respaldos, etapa ni los
+cuatro sidecars; tampoco llama a txn_arm_a2. La siguiente integración debe
+resolver antes el transporte de kernel: el shim entra actualmente por
+native_readonly_mode y chainloadea sin procesar A2, mientras que el slot
+SOSOKRN.BIN se usa como respaldo retenido y arm_a2 exige que ese respaldo
+coincida con kernel_anterior. Falta un staging inequívoco del kernel nuevo
+y una transición de shim recuperable antes de conectar la publicación.
 
 Pendiente para cerrar A2:
-1. Integrar el planificador ya añadido con soso-update: obtener y verificar
-   el inventario anterior completo; medir los archivos activos con stat_v12;
-   descargar/copiar sólo el contenido necesario; crear Punto, respaldos,
-   etapa, diario Armado y los cuatro sidecars; sincronizar, releer y verificar
-   cada publicación; llamar a txn_arm_a2 sólo después de certificar todo.
-2. Integrar la preparación del kernel nuevo con el mismo contrato
-   transaccional. La ruta de invitado actual valida el kernel activo y
-   el mailbox idle, pero todavía no prepara/activa una nueva imagen de
-   kernel junto con rootfs.
-3. Decidir y probar la política de retención de puntos y sus inventarios
-   de metadata. El adaptador actual admite un único directorio de
-   transacción; la política de staging debe podar el punto anterior
-   sólo después de verificar el nuevo respaldo.
+1. Diseñar y probar el transporte del kernel nuevo: slot de staging distinto
+   del respaldo retenido, identidad de ambos, publicación durable y shim
+   capaz de aplicar/revertir la pareja antes de chainload. No reutilizar
+   SOSOKRN.BIN simultáneamente como imagen nueva y respaldo anterior.
+2. Conectar el preflight al staging: descargar contenido cambiado, copiar
+   contenido sin cambios para modificaciones sólo de metadatos, crear Punto
+   y copias, escribir los cuatro sidecars y los diarios alternos, sincronizar
+   y releer todo. Resolver la semántica de operación huérfana si falla el
+   armado entre la publicación del diario y la decisión EFI.
+3. Sólo después conectar txn_arm_a2 y la recuperación temprana del kernel
+   al contrato del shim; el syscall y el escritor siguen siendo exclusivos
+   del invitado QEMU desechable.
 4. Añadir fixture QEMU A2 de extremo a extremo: armado, primer boot de
    prueba, confirmación PID 1, corte antes de confirmar, rollback,
    cortes en cada publicación EFI/CoW, y verificación del estado final.
