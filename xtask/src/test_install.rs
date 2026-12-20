@@ -2611,7 +2611,9 @@ fn prepare_a2_kernel_pair_fixture(
     pair_after[pair_publication.offset()..pair_publication.offset()+pair_publication.slot().len()]
         .copy_from_slice(pair_publication.slot());
 
-    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT BIN",kernel_b)?;
+    let mut staged=vec![0u8;soso_update_core::UPD_KERNEL_SLOT_SIZE as usize];
+    staged[..kernel_b.len()].copy_from_slice(kernel_b);
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT BIN",&staged)?;
     crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT MET",&pair_after)?;
     crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSOTXN BIN",&decision_after)?;
     let reread=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
