@@ -10,6 +10,7 @@ mod net;
 use alloc::format;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use libsoso::{print, println, sys};
 use soso_abi::{O_RDONLY, O_WRONLY, UPD_WHICH_KERNEL, UPD_WHICH_MAILBOX, UPD_WHICH_META, UPD_WHICH_KERNEL_STAGE, UPD_WHICH_KERNEL_STAGE_META};
@@ -452,8 +453,64 @@ fn cmd_aplicar(args: &[String]) -> u8 {
             minor: 0,
             patch: 0,
         });
-    // Never let the legacy 4 KiB updater mutate a native 16 KiB A2 root.
-    // The full writer is compiled only for the disposable guest kernel.
+    // No reinstalar a ciegas lo que esta máquina ya rechazó: sin esto, repetir
+    // `aplicar` vuelve a armar lo mismo y se entra en el bucle de aplicar,
+    // fallar y deshacer.
+    if !opts.forzar {
+        if let Some(rec) = leer_bootrec_actual() {
+            if soso_update_core::txn::punto::candidata_fallida(
+                rec.decision,
+                &rec.version_nueva,
+                &man.version_raw,
+            ) {
+                println!(
+                    "soso-update: la versión {} ya se instaló y hubo que deshacerla",
+                    man.version_raw
+                );
+                println!("  si aun así quieres intentarlo otra vez: --forzar");
+                return 0;
+            }
+        }
+    }
+    if !opts.forzar {
+        let release = read_release();
+        match oferta_de(&man, release.as_ref(), manifiesto_tiene_trabajo(&man)) {
+            Oferta::Nueva => {}
+            Oferta::Reparar => println!(
+                "soso-update: misma versión {} y build; repongo lo que no coincide con la release",
+                man.version_raw
+            ),
+            Oferta::Republicada => println!(
+                "soso-update: {} republicada ({}, {}) después de tu build",
+                man.version_raw, man.build, man.fecha
+            ),
+            Oferta::AlDia => {
+                println!("soso-update: ya estás en {} (usa --forzar)", man.version_raw);
+                return 0;
+            }
+            Oferta::BuildDistinto => {
+                let (build, fecha) = release
+                    .as_ref()
+                    .map(|r| (r.build.as_str(), r.fecha.as_str()))
+                    .unwrap_or(("?", "?"));
+                println!(
+                    "soso-update: misma versión {}, pero la release es otro build ({}, {}) y aquí hay {} ({})",
+                    man.version_raw, man.build, man.fecha, build, fecha
+                );
+                println!("  no sé cuál es más nuevo; no la instalo sin --forzar");
+                return 0;
+            }
+            Oferta::Antigua => {
+                println!(
+                    "soso-update: la release {} es más antigua que la instalada {}.{}.{}; no la instalo sin --forzar",
+                    man.version_raw, actual.major, actual.minor, actual.patch
+                );
+                return 0;
+            }
+        }
+    }
+    // Native v12 roots use the transactional A2 writer. Keep the legacy
+    // v11 path below unchanged, and do not enter it for a native layout.
     if native_layout_present() {
         let lock=sys::txn_lock(soso_abi::TXN_LOCK_TOMAR,0);
         if lock<0 {
@@ -474,25 +531,188 @@ fn cmd_aplicar(args: &[String]) -> u8 {
         }
     }
 
-    let mut pendientes = Vec::new();
-    let mut bytes_leidos = 0u64;
-    let mut ultimo_prog = sys::uptime_ms();
-    for (i, entry) in files.iter().enumerate() {
-        if file_needs_update_contando(entry, &mut bytes_leidos) {
-            pendientes.push(entry.clone());
+    // U6: si esta máquina no tiene dónde escribir la decisión, no se puede
+    // prometer vuelta atrás — y hay que decirlo **antes** de descargar y
+    // respaldar, no al final, cuando el sistema ya está tocado.
+    let faltas = migracion::diagnosticar(&inventario());
+    if !migracion::admite_recuperable(&faltas) {
+        println!("soso-update: esta instalación todavía no admite actualización recuperable");
+        for f in faltas.iter().filter(|f| f.bloquea()) {
+            println!("  {}", f.descripcion());
         }
-        let now = sys::uptime_ms();
-        if n > 0 && now.saturating_sub(ultimo_prog) >= 3000 {
-            println!(
-                "  … {} de {} ficheros revisados ({} leídos)",
-                i + 1,
-                n,
-                humano(bytes_leidos)
-            );
-            ultimo_prog = now;
+        println!("  no actualizo: prefiero no tocar nada a dejarte sin camino de regreso");
+        println!("  reinicia: al arrancar, el kernel repone los huecos que no midan lo justo");
+        libsoso::logln!("actualiza: instalación sin huecos de transición; no aplico");
+        return 1;
+    }
+
+    // La exclusión, lo primero: una segunda instancia tiene que plantarse
+    // **antes** de bajarse doce megas para nada. Desde aquí y hasta el
+    // reinicio, las rutas administradas son de esta operación.
+    if let Err(e) = tomar_exclusion() {
+        println!("soso-update: {e}");
+        return 1;
+    }
+    // Reject incompatible releases before touching the status file, staging
+    // downloads or creating a rollback point. Recheck under the transaction
+    // lock at arming as well; --forzar never bypasses the persistent floor.
+    let running = read_release().map(|r| r.version).unwrap_or_default();
+    let preflight = leer_bootrec_para_mutacion().and_then(|rec| {
+        if rec.as_ref().is_some_and(|r| !r.permite_version(&man.version_raw) || !r.permite_version(&running)) {
+            Err("actualización incompatible con el suelo de versión")
+        } else { Ok(()) }
+    });
+    if let Err(e) = preflight {
+        println!("soso-update: {e}");
+        soltar_exclusion();
+        return 1;
+    }
+    write_file(
+        "/etc/actualiza.estado",
+        &format!("APLICANDO {}\n", man.version_raw),
+    );
+    // fd 3: el relato de la actualización queda en el log persistente, no sólo
+    // en la consola de quien lanzó el comando.
+    libsoso::logln!(
+        "actualiza: aplicando {} sobre {}.{}.{} (build {})",
+        man.version_raw,
+        actual.major,
+        actual.minor,
+        actual.patch,
+        man.build
+    );
+
+    // Sólo los ficheros que de verdad cambian. El resto del pack ni se pide.
+    let cambian: Vec<FileEntry> = man
+        .files
+        .iter()
+        .filter(|f| file_needs_update(f))
+        .cloned()
+        .collect();
+
+    let etapa = match preparar_etapa(&man, &man_bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            if es_interrupcion(e) {
+                return salir_interrumpido(true);
+            }
+            println!("soso-update: {e}");
+            soltar_exclusion();
+            return 1;
+        }
+    };
+
+    // Lo que ya está bajado **y verificado** no se vuelve a pedir: es lo que
+    // hace reanudable un corte de red o un reinicio a mitad.
+    let pendientes = descarga::pendientes_de(&cambian, |f| etapa_lista(&etapa, f));
+    let ya = cambian.len() - pendientes.len();
+    if ya > 0 {
+        println!("etapa: {ya} de {} ya descargados, reanudando", cambian.len());
+    }
+
+    if let Err(e) = comprobar_espacio(&man, &cambian, &pendientes) {
+        if es_interrupcion(e) {
+            return salir_interrumpido(true);
+        }
+        println!("soso-update: {e}");
+        soltar_exclusion();
+        return 1;
+    }
+
+    if pendientes.is_empty() {
+        if cambian.is_empty() {
+            println!("rootfs: sin cambios");
+        }
+    } else {
+        let spans = plan::plan_spans(&pendientes, plan::GAP_MAX, plan::SPAN_MAX);
+        let bytes = plan::plan_bytes(&spans);
+        println!(
+            "rootfs: {} de {} ficheros, {} de {} ({} {})",
+            pendientes.len(),
+            man.files.len(),
+            humano(bytes),
+            humano(man.pack_size),
+            spans.len(),
+            if spans.len() == 1 { "petición" } else { "peticiones" }
+        );
+        // Bajar **antes** de tocar nada: mientras dura esto, `/bin`, `/lib` y la
+        // versión instalada siguen siendo las de siempre. Un corte aquí no deja
+        // el sistema a medias, sólo la etapa incompleta.
+        for span in &spans {
+            if let Err(e) = bajar_span(&opts, &etapa, &pendientes, span) {
+                if es_interrupcion(e) {
+                    println!("  lo descargado se conserva: vuelve a lanzarlo para reanudar");
+                    libsoso::logln!("actualiza: descarga interrumpida (Ctrl-C); etapa conservada");
+                    return salir_interrumpido(true);
+                }
+                println!("soso-update: {e}");
+                println!("  lo descargado se conserva: vuelve a lanzarlo para reanudar");
+                libsoso::logln!("actualiza: descarga interrumpida ({e}); etapa conservada");
+                soltar_exclusion();
+                return 1;
+            }
         }
     }
-    pendientes
+
+    // Antes de tocar el sistema: la vuelta atrás. Si no se puede crear y
+    // verificar entera, no se actualiza (U5b).
+    let punto = match preparar_punto(&man, &cambian) {
+        Ok(p) => {
+            println!(
+                "punto: vuelta atrás a {} verificada ({} ficheros)",
+                p.version,
+                p.entradas.len()
+            );
+            reservar_para_restaurar(&p);
+            p
+        }
+        Err(e) => {
+            println!("soso-update: {e}");
+            libsoso::logln!("actualiza: sin punto de recuperación ({e}); no aplico");
+            soltar_exclusion();
+            return 1;
+        }
+    };
+
+    // Y ahora se **arma**: el cliente no escribe `/bin` ni `/lib`. Deja el
+    // diario y el registro de arranque, y aplica el recuperador del kernel en
+    // el siguiente arranque, antes de cargar firmware y antes de `/bin/init`.
+    // Mientras tanto se puede seguir usando la versión de siempre.
+    // La lista entera sólo con --detalle o si es corta: una versión nueva toca
+    // cientos de ficheros y no le dicen nada a quien actualiza.
+    const LISTA_CORTA: usize = 12;
+    if opts.detalle || cambian.len() <= LISTA_CORTA {
+        for f in &cambian {
+            println!("  armado {} ({})", f.path, humano(f.size));
+        }
+    } else {
+        let bytes: u64 = cambian.iter().map(|f| f.size).sum();
+        println!(
+            "  {} ficheros preparados ({}); la lista, con --detalle",
+            cambian.len(),
+            humano(bytes)
+        );
+    }
+    if let Err(e) = armar(&opts, &man, &etapa, &cambian, &punto) {
+        println!("soso-update: {e}");
+        libsoso::logln!("actualiza: no pude armar la operación ({e})");
+        soltar_exclusion();
+        return 1;
+    }
+    // Armada: la exclusión deja de ser de este proceso y dura hasta el
+    // reinicio, que es cuando se aplica. La ventana que hay que proteger va
+    // del respaldo al reinicio, no de este `main` a su `return`.
+    let _ = sys::txn_lock(soso_abi::TXN_LOCK_ARMADO, 0);
+
+    let _ = sys::unlink("/etc/actualiza.estado");
+    libsoso::logln!("actualiza: {} armada; falta reiniciar", man.version_raw);
+    println!(
+        "soso-update: listo — reinicia para instalar soso {}",
+        man.version_raw
+    );
+    println!("  Hasta entonces sigues con la versión de ahora; la nueva se instala al");
+    println!("  arrancar, y si ese arranque falla se vuelve solo a {}.", punto.version);
+    0
 }
 
 fn file_size(path: &str) -> Option<u64> {
@@ -1278,7 +1498,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     let new_kernel=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
     let mut plan=soso_update_core::txn::native_plan::build(
         TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,&current.version,
-        new_kernel,old_kernel,&before,&after)
+        new_kernel,old_kernel.clone(),&before,&after)
         .map_err(|e|format!("no se pudo construir el plan A2: {e:?}"))?;
 
     let mut retained_total=0u64;
