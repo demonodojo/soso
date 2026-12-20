@@ -576,7 +576,7 @@ mod tests {
         record.seq=2;
         record.elevar_suelo("1.0.0").unwrap();
         let raw=meta.format(&select(&copies(&mut store,
-            &format!("{}/{}",history::BASE,record.id)).unwrap()).unwrap()).unwrap();
+            &format!("{}/{}",history::BASE,record.id.dir())).unwrap()).unwrap()).unwrap();
         let bound=super::super::bootrec::BoundBootRecord::new(record.clone(),
             [0;32],crate::sha256(&raw)).unwrap();
         assert!(run_bound_with_release(&mut store,&bound,"esp",&new,&old,Direction::Apply,
