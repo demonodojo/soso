@@ -1560,6 +1560,11 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     // sidecar, backup, rootfs file, kernel image and journal has read back.
     // Rename publishes one complete transaction directory atomically.
     crear_arbol(soso_update_core::txn::history::BASE);
+    #[cfg(feature="v12-test-ota-guest-write")]
+    if opts.test_cut==Some(TestCut::BeforeRename) {
+        println!("V12_OTA_A2_TEST_CUT_BEFORE_RENAME");
+        return Err("corte de prueba A2 antes del rename; se conserva el staging temporal".into());
+    }
     if sys::rename(&base_tmp,&base_final)<0 {
         return Err("no pude publicar atómicamente el directorio de transacción A2".into());
     }
@@ -1576,6 +1581,11 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     let mut store=AlmacenSoso{libre:u64::MAX};
     verificar_punto(&point,&mut store).map_err(|e|format!("verificación de punto A2 falló: {e:?}"))?;
 
+    #[cfg(feature="v12-test-ota-guest-write")]
+    if opts.test_cut==Some(TestCut::AfterRename) {
+        println!("V12_OTA_A2_TEST_CUT_AFTER_RENAME");
+        return Err("corte de prueba A2 tras publicar el historial y antes del armado EFI".into());
+    }
     let armed=sys::txn_arm_a2();
     if armed<0 {return Err(format!("el kernel rechazó el armado A2 (errno {})",-armed));}
     let lock=sys::txn_lock(soso_abi::TXN_LOCK_ARMADO,0);
@@ -3179,6 +3189,10 @@ fn elegir_punto(mut puntos: Vec<Punto>) -> Option<Punto> {
     None
 }
 
+#[cfg(feature="v12-test-ota-guest-write")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TestCut { BeforeRename, AfterRename }
+
 struct Opts {
     local: Option<String>,
     forzar: bool,
@@ -3192,6 +3206,8 @@ struct Opts {
     /// distintas si alguien publica a mitad de la descarga.
     origen: Origen,
     motivo: &'static str,
+    #[cfg(feature="v12-test-ota-guest-write")]
+    test_cut: Option<TestCut>,
 }
 
 fn parse_opts(args: &[String]) -> Opts {
@@ -3203,6 +3219,8 @@ fn parse_opts(args: &[String]) -> Opts {
         channel: None,
         origen: Origen::Remoto(String::new()),
         motivo: "",
+        #[cfg(feature="v12-test-ota-guest-write")]
+        test_cut: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -3214,6 +3232,10 @@ fn parse_opts(args: &[String]) -> Opts {
             "--forzar" => opts.forzar = true,
             "--detalle" | "-v" => opts.detalle = true,
             "--sin-kernel" => opts.sin_kernel = true,
+            #[cfg(feature="v12-test-ota-guest-write")]
+            "--test-cut-before-rename" => opts.test_cut=Some(TestCut::BeforeRename),
+            #[cfg(feature="v12-test-ota-guest-write")]
+            "--test-cut-after-rename" => opts.test_cut=Some(TestCut::AfterRename),
             "--channel" => {
                 i += 1;
                 opts.channel = args.get(i).cloned();
