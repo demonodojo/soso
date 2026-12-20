@@ -365,7 +365,7 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
         abi::SYS_DISK_LIST | abi::SYS_DISK_READ => Some(HostDevice::DiskRead),
         abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
-        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM => Some(HostDevice::Firmware),
+        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_TXN_ARM_A2 => Some(HostDevice::Firmware),
         abi::SYS_HALT => Some(HostDevice::Shutdown),
         abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE => Some(HostDevice::ModelStore),
         abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
@@ -697,6 +697,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
         abi::SYS_TXN_CONFIRM => sys_txn_confirm(),
+        abi::SYS_TXN_ARM_A2 => sys_txn_arm_a2(),
         abi::SYS_PING => sys_ping(a1, a2),
         abi::SYS_TXN_LOCK => sys_txn_lock(a1, a2),
         abi::SYS_PSLIST => sys_pslist(a1, a2),
@@ -5706,6 +5707,30 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 }
 
 /// Confirma la pareja kernel+rootfs tras acreditar el arranque.
+#[cfg(feature = "drv-live-disk")]
+fn sys_txn_arm_a2()->Result<u64,i64> {
+    if super::current_pid()<=1 {return Err(-abi::EPERM);}
+    if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if crate::task::v12_io::installed_root()
+            && crate::drivers::nvme::is_ota_guest_fixture()
+            && crate::drivers::txnlock::estado(super::current_pid())==abi::TXN_LOCK_MIA {
+            return match crate::drivers::live_disk::arm_a2() {
+                Ok(())=>Ok(0),
+                Err(e)=>{
+                    crate::println!("V12_OTA_A2_ARM_SYSCALL_REJECTED: {e}");
+                    Err(-abi::EIO)
+                }
+            };
+        }
+        return Err(-abi::EROFS);
+    }
+    // Production native OTA is deliberately not enabled in this phase.
+    Err(-abi::EROFS)
+}
+#[cfg(not(feature = "drv-live-disk"))]
+fn sys_txn_arm_a2()->Result<u64,i64> {Err(-abi::ENOSYS)}
+
 #[cfg(feature = "drv-live-disk")]
 fn sys_txn_confirm() -> Result<u64, i64> {
     // Only PID 1 may accredit a candidate, after its shell-readiness gate.
