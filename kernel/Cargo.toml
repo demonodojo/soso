@@ -35,6 +35,8 @@ v12-native-ota-writer-dev = ["v12-installed-root"]
 # Test-only publication on a specifically tagged emulated NVMe and root.
 # Never include in a release or a normal installed-root build.
 v12-test-ota-guest-write = ["v12-native-ota-writer-dev"]
+# QEMU A2 pair fixture: identical runtime, distinct measured kernel ELF.
+v12-test-ota-kernel-generation-b = ["v12-test-ota-guest-write"]
 # Disposable candidate only: enable reclaim of checked immutable model pages.
 # Keep disabled in release profiles until SMP, DMA and pressure tests pass.
 v12-test-model-reclaim = ["v12-installed-root"]
