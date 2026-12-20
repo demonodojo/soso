@@ -899,7 +899,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 }
                 let mut writer=NativeDecisionWriter {
                     capability:fresh,lease:&lease,certified_failure_unit:4096,
-                    allowed_index:plan.slot_index(),wrote:false,fixture:true,
+                    allowed_index:plan.slot_index(),owner_pid:0,wrote:false,fixture:true,
                 };
                 let mut session=soso_update_core::txn::native_publish::BoundSession::default();
                 session.publish(&plan,&mut writer).map_err(|e| {
@@ -1034,7 +1034,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     {
         let mut writer=NativeDecisionWriter {
             capability:fresh, lease:&lease, certified_failure_unit:4096,
-            allowed_index:plan.slot_index(), wrote:false, fixture:true,
+            allowed_index:plan.slot_index(), owner_pid:0,wrote:false, fixture:true,
         };
         let mut session=soso_update_core::txn::native_publish::Session::default();
         session.publish(&plan,&mut writer).map_err(|e| {
