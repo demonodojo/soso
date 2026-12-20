@@ -2653,6 +2653,96 @@ mod tests {
         }
     }
 
+    fn ota_offline_fixture()->OfflineV12<MemBlockDevice> {
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,1024,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,1024).unwrap();
+        let root=crate::permissions::Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut view=editor.authorized(root,0);
+            view.create("/bin",&[],0,0o755,true).unwrap();
+            view.create("/etc",&[],0,0o755,true).unwrap();
+            view.create("/bin/file",b"old",1,0o600,false).unwrap();
+            view.create("/bin/aliased",b"alias",1,0o600,false).unwrap();
+            view.link_file("/bin/aliased","/bin/second").unwrap();
+            view.symlink("/bin/link","/bin/file",1).unwrap();
+            view.symlink("/lib","/bin",1).unwrap();
+            view.create("/bin/writable",&[],0,0o777,true).unwrap();
+            view.create("/etc/soso-release",b"version=1.0.0\\n",1,0o600,false).unwrap();
+        }
+        editor
+    }
+
+    #[test]
+    fn v12_offline_ota_images_reject_aliases_and_wrong_expected_state() {
+        let mut editor=ota_offline_fixture();
+        let original=editor.ota_file_image("bin/file",1024).unwrap().unwrap();
+        let target=InodePermissions{uid:42,gid:7,mode:0o751};
+        let generation=editor.fs().generation();
+        let mut stale=original.clone();
+        stale.mtime+=1;
+        assert!(editor.ota_publish_file_image("bin/file",Some(&stale),Some((b"new",target,2))).is_err());
+        for path in ["bin/aliased","bin/second","bin/link","lib/file","bin/absent/x",
+            "bin/writable/x","bin/../etc/soso-release","models/file","var/lib/soso-update/x"] {
+            assert!(editor.ota_file_image(path,1024).is_err(),"{path}");
+            assert!(editor.ota_publish_file_image(path,None,Some((b"new",target,2))).is_err(),"{path}");
+        }
+        assert!(editor.ota_publish_file_image("bin/file",Some(&original),
+            Some((b"new",InodePermissions{mode:0o4755,..target},2))).is_err());
+        let release=editor.ota_file_image("etc/soso-release",1024).unwrap().unwrap();
+        assert!(editor.ota_publish_file_image("etc/soso-release",Some(&release),None).is_err());
+        assert_eq!(editor.fs().generation(),generation);
+        assert_eq!(editor.ota_file_image("bin/file",1024).unwrap(),Some(original));
+        assert!(editor.ota_file_image("bin/new",1024).unwrap().is_none());
+    }
+
+    #[test]
+    fn v12_offline_ota_file_images_are_atomic_at_every_write_and_flush() {
+        let mut editor=ota_offline_fixture();
+        let old=editor.ota_file_image("bin/file",1024).unwrap().unwrap();
+        let original_ino=editor.fs().resolve("/bin/file").unwrap();
+        let generation=editor.fs().generation();
+        let before=editor.into_device();
+        let perms=InodePermissions{uid:42,gid:7,mode:0o751};
+        for op in 0..4 {
+            let (path,expected,target)=match op {
+                0=>("bin/new",None,Some((&b"created"[..],perms,2))),
+                1=>("bin/file",Some(&old),Some((&b"replaced"[..],perms,3))),
+                2=>("bin/file",Some(&old),None),
+                _=>("bin/file",Some(&old),Some((old.data.as_slice(),perms,4))),
+            };
+            let attempt=|disk:CrashDisk| {
+                let mut editor=OfflineV12::open(disk,1024).unwrap();
+                let result=editor.ota_publish_file_image(path,expected,target);
+                (result,editor.into_device())
+            };
+            let make=|cut,torn|CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut,torn};
+            let (ok,complete)=attempt(make(usize::MAX,false));
+            ok.unwrap();
+            let final_report=check_v12(complete.durable.clone(),1024).unwrap();
+            assert_eq!(final_report.generation,generation+1);
+            let final_image=target.map(|(data,permissions,mtime)|OfflineFileImage{data:data.to_vec(),permissions,mtime});
+            for torn in [false,true] {
+                for cut in 0..complete.ops {
+                    let (result,disk)=attempt(make(cut,torn));
+                    assert!(result.is_err(),"op {op}, cut {cut}");
+                    let report=check_v12(disk.durable.clone(),1024).unwrap();
+                    assert!(report.generation==generation || report==final_report,"op {op}, cut {cut}");
+                    let mut recovered=OfflineV12::open(disk.durable,1024).unwrap();
+                    let committed=report.generation==generation+1;
+                    let want=if committed {final_image.as_ref()} else {expected};
+                    assert_eq!(recovered.ota_file_image(path,1024).unwrap().as_ref(),want,
+                        "op {op}, cut {cut}, torn {torn}");
+                    if path=="bin/file" && want.is_some() {
+                        assert_eq!(recovered.fs().resolve("/bin/file").unwrap(),original_ino);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn v12_atomic_regular_upsert_preserves_metadata_and_rejects_aliases() {
         use crate::permissions::{Identity, AuthorizationError};
