@@ -802,7 +802,7 @@ impl Drop for NativeArmWindow {
 pub(crate) fn begin_native_arm()->Option<NativeArmWindow> {
     let pid=crate::task::current_pid();
     if pid<=1 || !protected_root() || !crate::task::v12_io::installed_root()
-        || crate::task::v12_io::ota_quarantined() || crate::task::current_uid()!=0
+        || crate::task::v12_io::ota_quarantined() || crate::task::current_credentials().uid()!=0
         || !super::nvme::is_ota_guest_fixture()
         || crate::drivers::txnlock::estado(pid)!=soso_abi::TXN_LOCK_MIA {
         return None;
