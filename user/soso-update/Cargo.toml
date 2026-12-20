@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 soso-abi = { workspace = true }
 libsoso = { workspace = true }
-soso-http = { path = "../../crates/soso-http" }
+soso-http = { path = "../../crates/soso-http", default-features = false, features = ["crypto-rust", "pq"] }
 soso-update-core = { path = "../../crates/soso-update-core" }
 # Sólo para mirar el disco de **otra** máquina desde el live: su GPT, su ESP
 # y su sosofs. Todo de lectura; escribir en el disco ajeno es del kernel de esa
