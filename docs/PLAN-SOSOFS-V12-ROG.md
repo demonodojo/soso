@@ -105,8 +105,59 @@ origen autenticado de hashes, plan completo contra inventario anterior,
 publicación durable formato 4, transición entre operaciones distintas
 y conexión al shim/kernel. Sin compilación ni ejecución todavía.
 
-Primero se completan contratos y pruebas independientes sin habilitar
-escritores nuevos en distribución. Los commits intermedios pueden
+Avance A2.3 (armado y acreditación de invitado):
+- El registro formato 4 queda vinculado a los hashes de los inventarios
+  de release y transacción; el primer armado conserva el predecesor v3.
+- Se añade un selector ABI de solo lectura para la imagen EFI nativa de
+  16 KiB. El escritor de producción sigue bloqueado.
+- El kernel dispone de una ruta de invitado para certificar el staging,
+  el respaldo, el inventario, el digest del artefacto y la raíz activa
+  antes de publicar Armado. El syscall de armado exige root, exclusión
+  de rutas administradas y el lease de invitado; después arma la exclusión
+  hasta reiniciar.
+- El arranque de invitado consume una única receipt de prueba vinculada
+  al registro y a los dos inventarios. Sólo el primer arranque de prueba
+  recibe un permiso volátil para iniciar PID 1; si no se acredita, el
+  siguiente arranque revierte.
+- La acreditación de PID 1 revalida kernel, mailbox, metadatos y raíz,
+  avanza el diario de forma durable y publica Confirmado manteniendo
+  exclusión sobre root y ESP. El syscall de confirmación sólo se admite
+  desde PID 1 en el invitado de prueba.
+- El generador de releases produce metadata.release.rec; el cliente
+  obtiene su digest del API de assets de GitHub y valida el sidecar en
+  comprobar sin habilitar escrituras. La ruta aplicar detecta el layout
+  nativo y se detiene antes de usar el escritor legacy.
+
+Pendiente para cerrar A2:
+1. Implementar en soso-update la planificación completa de cambios de
+   contenido y metadatos, incluyendo altas, bajas y cambios sólo de
+   metadatos; construir Punto, diario nativo, metadata.native.rec,
+   manifest.native.rec, metadata.release.rec y su digest; escribirlos
+   de forma durable y llamar a txn_arm_a2.
+2. Integrar la preparación del kernel nuevo con el mismo contrato
+   transaccional. La ruta de invitado actual valida el kernel activo y
+   el mailbox idle, pero todavía no prepara/activa una nueva imagen de
+   kernel junto con rootfs.
+3. Decidir y probar la política de retención de puntos y sus inventarios
+   de metadata. El adaptador actual admite un único directorio de
+   transacción; la política de staging debe podar el punto anterior
+   sólo después de verificar el nuevo respaldo.
+4. Añadir fixture QEMU A2 de extremo a extremo: armado, primer boot de
+   prueba, confirmación PID 1, corte antes de confirmar, rollback,
+   cortes en cada publicación EFI/CoW, y verificación del estado final.
+5. Compilar no_std para kernel y ejecutar tests de sosofs/update-core,
+   xtask y QEMU; resolver fallos antes de retirar [skip ci].
+6. Mantener el bloqueo de producción. No fusionar ni publicar una ruta
+   de escritura real hasta que hardware, shim y rollback se hayan
+   verificado en una ROG.
+
+Todos los cambios recientes siguen siendo incrementales y llevan
+[skip ci]; no se ha ejecutado CI ni QEMU. El PR no está listo para
+estabilización: el siguiente bloque concreto es el planificador/stager
+de soso-update que produzca los cuatro sidecars y el diario Armado,
+y que invoque el nuevo syscall de invitado sólo tras releerlos.
+
+ Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
 para fusionar. Nunca tratar pruebas añadidas como pruebas superadas.
 No cambiar el formato predeterminado ni escribir la ROG.
