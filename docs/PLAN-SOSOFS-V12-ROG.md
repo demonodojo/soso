@@ -56,6 +56,21 @@ por la nueva interfaz. Pendiente implementar y probar el backend
 SosoFS, acreditar el origen de metadatos y ampliar el historial y
 las comprobaciones terminales. Sin compilación ni ejecución todavía.
 
+Avance A2.1 (backend offline): se añade la sustitución conjunta de
+contenido, permisos y mtime en una generación CoW y las operaciones
+compare-and-publish de imágenes de archivos en OfflineV12. La ausencia
+sólo es válida bajo un padre literal existente y protegido. Se rechazan
+enlaces, tipos especiales, estados previos divergentes y modos especiales
+no representados. El adaptador de prueba aplica la política de rutas
+administradas de soso-update-core. La API queda restringida a std y
+OfflineV12; no se añade ninguna ruta de escritura al kernel A1.
+Pruebas: cortes simulados en cada escritura y flush de altas, bajas,
+sustituciones y cambios de metadatos, reapertura del volumen y fsck;
+integración del aplicador con el backend offline real, aplicación y
+reversión. Pruebas añadidas, aún no ejecutadas. Pendientes: adaptar el
+historial y el inventario terminal, autenticar los metadatos de la
+release, validar el backend temprano del invitado y sus capacidades.
+
 Primero se completan contratos y pruebas independientes sin habilitar
 escritores nuevos en distribución. Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
