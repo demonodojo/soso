@@ -896,6 +896,9 @@ fn native_inventory()->Result<BTreeMap<String,soso_update_core::txn::native_plan
         for (name,kind,ino) in native_directory_entries(&directory)? {
             let path=format!("{}/{}",directory.trim_end_matches('/'),name);
             let relative=path.trim_start_matches('/');
+            // etc/soso-release is excluded from the downloadable pack, not
+            // from the transaction: its identity and metadata must roll back
+            // together with the managed rootfs.
             if !soso_update_core::es_inventario_nativo(relative) {continue;}
             visited+=1;
             if visited>16384 {return Err("inventario nativo supera 16384 entradas");}
