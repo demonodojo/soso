@@ -1181,6 +1181,64 @@ impl NativeDecisionWriter<'_> {
     }
 }
 
+/// Arm a fully staged native A2 transaction. Only the lock owner may call
+/// this disposable-guest entry point; all staging evidence and the old active
+/// root are re-read and certified before a single EFI slot is published.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn arm_a2()->Result<(), &'static str> {
+    use soso_update_core::txn::bootrec::BootLayout;
+    let pid=crate::task::current_pid();
+    let _arm=begin_native_arm().ok_or("A2 arm lease unavailable")?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let slot=NativeOtaDecision::certify()?;
+    if slot.layout!=BootLayout::Native {return Err("A2 requires the native 16 KiB decision file");}
+    let before=slot.read().map_err(|_|"A2 decision read failed")?;
+    let (mailbox,kernel_meta)=slot.read_native_pair()?;
+    soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&kernel_meta)
+        .map_err(|_|"kernel mailbox and metadata must be idle before arming")?;
+    let guid=alloc::string::ToString::to_string(&slot.part.guid);
+    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+    let part=pinned.part;
+    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+        || current_part(GPT_ROOT)!=Some(part) {
+        return Err("invalid A2 root window geometry");
+    }
+    let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
+    let root_window=lease.root_window(part.first_lba/8,end/8)?;
+    let plan=crate::task::v12_io::boot_prepare_arm_a2(&before,&guid,start,4096)
+        .map_err(|e| {
+            crate::println!("V12_OTA_A2_ARM_REJECTED: {e:?}");
+            "A2 staged evidence rejected"
+        })?;
+    let retained=plan.journal().kernel_anterior.as_ref().ok_or("A2 retained kernel absent")?;
+    slot.verify_retained_kernel(retained).map_err(|_|"A2 retained kernel evidence rejected")?;
+    let fresh=NativeOtaDecision::certify()?;
+    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+        || fresh.read().map_err(|_|"A2 decision reread failed")?.as_slice()!=before
+        || fresh.read_native_pair()? != (mailbox,kernel_meta) {
+        lease.poison();
+        return Err("A2 EFI evidence changed during arm");
+    }
+    let mut writer=NativeDecisionWriter{
+        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        allowed_index:plan.slot_index(),owner_pid:pid,wrote:false,fixture:true,
+    };
+    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+    session.publish(&plan,&mut writer).map_err(|e| {
+        crate::println!("V12_OTA_A2_ARM_PUBLISH_FAILED: {e:?}");
+        "A2 arm publication failed"
+    })?;
+    if crate::drivers::txnlock::armado(pid).is_err() {
+        crate::drivers::txnlock::tomar_por_el_kernel();
+        crate::task::v12_io::quarantine_ota_root();
+        return Err("A2 decision published but transaction lock could not be armed");
+    }
+    drop(root_window);
+    crate::println!("V12_OTA_A2_ARMED seq={}",plan.prospective_record().decision().seq);
+    Ok(())
+}
+
 /// Full PID-1 A2 confirmation transaction. The root window and EFI namespace
 /// lease span the health recheck, durable journal advance and format-4 slot
 /// publication so managed files cannot change between certification steps.
