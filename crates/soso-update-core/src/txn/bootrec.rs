@@ -714,6 +714,39 @@ impl BoundBootPublication {
         }
         Ok(Self{offset,image,next})
     }
+    /// First format-4 publication from a closed legacy/native format-3
+    /// decision. Preserve that exact predecessor in its original slot; no
+    /// conversion or overwrite of the only valid decision is allowed.
+    pub fn prepare_first(before:&[u8],offset:usize,bytes:&[u8])->Result<Self,BootRecError> {
+        if before.len()!=NATIVE_BOOTREC_SIZE || bytes.len()!=NATIVE_SLOT_SIZE {
+            return Err(RecordError::CampoInvalido("tamaño inicial A2").into());
+        }
+        let current=BootRecord::pick_layout(BootLayout::Native,before)?;
+        let next=BoundBootRecord::parse(bytes)?;
+        let r=next.decision();
+        if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
+            || current.seq.checked_add(1)!=Some(r.seq)
+            || r.decision!=Decision::Armado || r.version_anterior!=current.version_efectiva()
+            || r.punto!=Some(r.id) || r.dir!=r.id.dir()
+            || offset!=r.ranura()*NATIVE_SLOT_SIZE
+            || !r.version_minima.as_deref().is_some_and(|floor|
+                crate::semver::meets_floor(current.version_efectiva(),floor)
+                    && r.permite_version(&r.version_nueva)
+                    && r.permite_version(&r.version_anterior))
+            || current.version_minima.as_deref().is_some_and(|old|
+                !r.version_minima.as_deref().is_some_and(|new|crate::semver::meets_floor(new,old))) {
+            return Err(RecordError::CampoInvalido("primera decision A2").into());
+        }
+        let mut image=before.to_vec();
+        let end=offset.checked_add(bytes.len()).ok_or(RecordError::Desbordado)?;
+        image.get_mut(offset..end).ok_or(RecordError::CampoInvalido("ranura A2"))?
+            .copy_from_slice(bytes);
+        if BoundBootRecord::pick(&image)?!=next {
+            return Err(RecordError::CampoInvalido("primera publicacion A2").into());
+        }
+        Ok(Self{offset,image,next})
+    }
+
     pub fn offset(&self)->usize {self.offset}
     pub fn slot(&self)->&[u8] {&self.image[self.offset..self.offset+NATIVE_SLOT_SIZE]}
     pub fn verify(&self,after:&[u8])->Result<(),BootRecError> {
