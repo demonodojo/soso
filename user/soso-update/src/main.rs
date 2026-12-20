@@ -947,6 +947,7 @@ fn native_target_inventory(
     });
     if files.len()!=release.len() {return Err("el manifiesto y metadata.release.rec no describen el mismo inventario");}
     soso_update_core::txn::native_plan::preserve_empty_files(before,&mut files);
+    soso_update_core::txn::native_plan::preserve_active_updater(before,&mut files);
     Ok(files)
 }
 
