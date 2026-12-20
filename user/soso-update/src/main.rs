@@ -1110,6 +1110,9 @@ fn native_read_verified(path:&str,max:usize)->Result<Vec<u8>,String> {
 /// must hold TXN_LOCK_TOMAR. Any ambiguous EFI state or incomplete evidence
 /// leaves the history untouched for manual recovery.
 fn native_recover_unarmed_history()->Result<(),String> {
+    // Even an empty history is not permission to stage over an active or
+    // ambiguous EFI decision left by an interrupted transaction.
+    native_decision_idle()?;
     let mut root=soso_abi::StatV12::default();
     let stat=sys::stat_v12(soso_update_core::txn::history::BASE,&mut root);
     if stat==-soso_abi::ENOENT {return Ok(());}
@@ -1122,7 +1125,6 @@ fn native_recover_unarmed_history()->Result<(),String> {
     if entries.len()!=1 || entries[0].1!=soso_abi::FILE_TYPE_DIRECTORY {
         return Err("el historial A2 contiene más de una operación; no se descarta ninguna".into());
     }
-    native_decision_idle()?;
     let name=&entries[0].0;
     if name.len()!=16 || !name.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err("el directorio A2 huérfano tiene un identificador inválido".into());
