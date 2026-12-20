@@ -1,7 +1,8 @@
 //! Read-only native history admission. A terminal decision alone cannot
 //! prove that another operation directory is not pending.
 use alloc::{format, string::String, vec::Vec, collections::BTreeSet};
-use super::{TxnState, bootrec::BootRecord, journal::Journal, punto::Punto};
+use super::{TxnState, bootrec::BootRecord, journal::Journal, punto::Punto,
+    metadata::NativeMetadata};
 use super::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
 
 pub const BASE: &str = "/var/lib/soso-update";
@@ -12,7 +13,7 @@ const MAX_DIRS: usize = 64;
 const MAX_ENTRIES: usize = 16384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point, Backup }
+pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point, Backup, Metadata }
 
 /// Implementations must not follow symlinks, accept special files or
 /// allocate more than max bytes. None means a genuinely absent path.
@@ -33,7 +34,7 @@ pub struct Report {
 pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
     -> Result<Report, HistoryError>
 {
-    inspect_inner(reader,record,guid,false)
+    inspect_inner(reader,record,guid,false,None)
 }
 
 /// Only the prospective trial record may have a pending journal. This
@@ -44,14 +45,43 @@ pub fn inspect_trial<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str)
     if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
         return Err(HistoryError::Decision);
     }
-    inspect_inner(reader,Some(record),guid,true)
+    inspect_inner(reader,Some(record),guid,true,None)
 }
-fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool)
-    ->Result<Report,HistoryError>
+
+/// Metadata-aware history admission. The caller supplies independently
+/// authenticated inventories for every retained point, not just the current
+/// transaction. Legacy retained points must be explicitly migrated or
+/// retired before using this entry point. The policy never auto-downgrades
+/// when a sidecar is missing; selecting it from durable boot evidence is a
+/// separate A2 integration requirement.
+pub fn inspect_with_metadata<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,
+    expected:&[NativeMetadata])->Result<Report,HistoryError> {
+    inspect_inner(reader,record,guid,false,Some(expected))
+}
+
+pub fn inspect_trial_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str,
+    expected:&[NativeMetadata])->Result<Report,HistoryError> {
+    if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
+        return Err(HistoryError::Decision);
+    }
+    inspect_inner(reader,Some(record),guid,true,Some(expected))
+}
+
+fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool,
+    expected:Option<&[NativeMetadata]>)->Result<Report,HistoryError>
 {
     let dirs = reader.directories()?;
     if dirs.len() > MAX_DIRS { return Err(HistoryError::Limit); }
     if record.is_none() && !dirs.is_empty() { return Err(HistoryError::Decision); }
+    if let Some(inventories)=expected {
+        if inventories.len()>MAX_DIRS {return Err(HistoryError::Limit);}
+        let mut ids=BTreeSet::new();
+        // Full ID, not merely the abbreviated directory.
+        for m in inventories {
+            if !ids.insert(m.id().to_hex()) {return Err(HistoryError::Metadata);}
+        }
+    }
+    let mut matched_metadata=0usize;
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
     let mut found_point = false;
@@ -84,6 +114,25 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         }
         let point = reader.read(&format!("{base}/punto.rec"), MAX_RECORD)?;
         let referenced = record.is_some_and(|r| r.punto == Some(j.id));
+        let metadata=reader.read(&format!("{base}/metadata.native.rec"),MAX_RECORD)?;
+        match expected {
+            None if metadata.is_some()=>return Err(HistoryError::Metadata),
+            None=>{},
+            Some(inventories)=>{
+                let inventory=inventories.iter().find(|m|m.id()==j.id);
+                match (point.is_some(),metadata.as_deref(),inventory) {
+                    (true,Some(raw),Some(m))=>{
+                        let actual=NativeMetadata::parse(raw,&j).map_err(|_|HistoryError::Metadata)?;
+                        if actual!=*m {return Err(HistoryError::Metadata);}
+                        matched_metadata+=1;
+                    }
+                    // A discarded operation without a retained point
+                    // needs no rollback inventory.
+                    (false,None,None) if j.estado==TxnState::Descartado=>{},
+                    _=>return Err(HistoryError::Metadata),
+                }
+            }
+        }
         if let Some(bytes) = point {
             let p = Punto::parse(&bytes).map_err(|_| HistoryError::Point)?;
             p.validar_inventario_nativo(&j, guid).map_err(|_| HistoryError::Point)?;
@@ -115,6 +164,9 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         if !found_current && (trial || reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Ausente) != Recuperacion::Normal) {
             return Err(HistoryError::Decision);
         }
+    }
+    if expected.is_some_and(|inventories|matched_metadata!=inventories.len()) {
+        return Err(HistoryError::Metadata);
     }
     // Kernel backup bytes live in EFI. The expectation is exported to the
     // caller for independent readback; it is not evidence of restoration.
