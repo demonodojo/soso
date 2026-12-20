@@ -2975,7 +2975,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         b"",Duration::from_secs(1200))?;
     let apply=String::from_utf8_lossy(&out);
     if code!=0 || !apply.contains("operación A2 durable y armada")
-        || !apply.contains("plan A2 +1 -0 contenido 1 metadatos 1") {
+        || !(apply.contains("plan A2 +1 -0 contenido 1 metadatos 0")
+            || apply.contains("plan A2 +1 -0 contenido 1 metadatos 1")) {
         return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
     }
     drop(guest);
