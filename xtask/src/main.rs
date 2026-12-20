@@ -939,11 +939,15 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // llegó a ejecutarnos. bootx64.efi se sustituye por el shim tras generar
     // la imagen (el builder no permite pisar sus ficheros internos).
     let shim = build_boot_shim(&root);
-    if shim.is_some() {
-        if let Some(loader) = uefi_loader_bytes(&root) {
-            builder.set_file_contents("efi/boot/bootsoso.efi".into(), loader);
-            builder.set_file_contents("bootmark.txt".into(), vec![b'\n'; 4096]);
-        }
+    if matches!(std::env::var("SOSO_A2_TEST_SHIM").as_deref(), Ok("1")) {
+        assert!(shim.is_some(), "A2 fixture requires its experimental UEFI shim");
+    }
+    if let Some(ref shim) = shim {
+        // Allocate the shim at its actual size. After building, exchange its
+        // directory allocation with the builder's real BOOTX64.EFI.
+        builder.set_file_contents("efi/boot/bootsoso.efi".into(),
+            std::fs::read(shim).expect("read boot-shim.efi"));
+        builder.set_file_contents("bootmark.txt".into(), vec![b'\n'; 4096]);
     }
     if reserve_update_slots {
         builder.set_file_contents("SOSOUPD.TXT".into(), vec![b'\n'; soso_abi::UPD_MAILBOX_SIZE]);
@@ -1035,46 +1039,26 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
     efi.exists().then_some(efi)
 }
 
-/// Extrae los bytes del bootloader UEFI embebido en el crate `bootloader`
-/// (no hay API pública directa; la carpeta TFTP lo escribe como `bootloader`).
-fn uefi_loader_bytes(root: &Path) -> Option<Vec<u8>> {
-    let dir = root.join("target/boot-shim/tftp");
-    std::fs::create_dir_all(&dir).ok()?;
-    bootloader::DiskImageBuilder::empty()
-        .create_uefi_tftp_folder(&dir)
-        .ok()?;
-    std::fs::read(dir.join("bootloader")).ok()
-}
-
-/// Sustituye in situ el contenido de efi/boot/bootx64.efi de la imagen UEFI
-/// por el shim (los clusters sobrantes quedan a cero; LoadImage usa las
-/// cabeceras PE, no el tamaño del fichero).
+/// Install the shim by exchanging the two already allocated EFI files.
+/// Never return a partially prepared image to the QEMU or release caller.
 fn install_boot_shim(uefi_img: &Path, shim: &Path) {
     let data = std::fs::read(shim).expect("leer boot-shim.efi");
-    let Some(p1) = gpt_first_partition_lba(uefi_img) else {
-        eprintln!("xtask: aviso: sin GPT en la imagen UEFI; shim no instalado");
-        return;
-    };
-    match fat32_write::overwrite_in_dir(
-        uefi_img,
-        p1,
-        &[*b"EFI        ", *b"BOOT       "],
-        b"BOOTX64 EFI",
-        &data,
-    ) {
-        Ok(orig) => {
-            let pe_ok = data.len() >= 2 && data[0] == b'M' && data[1] == b'Z';
-            if pe_ok {
-                println!(
-                    "shim UEFI OK: bootx64.efi ← boot-shim ({} B; loader real {orig} B en efi/boot/bootsoso.efi)",
-                    data.len()
-                );
-            } else {
-                eprintln!("xtask: aviso: bootx64.efi instalado pero sin cabecera PE");
-            }
-        }
-        Err(e) => eprintln!("xtask: aviso: no pude instalar el shim UEFI: {e}"),
-    }
+    let p1 = gpt_first_partition_lba(uefi_img).expect("GPT missing from UEFI image");
+    let dir = [*b"EFI        ", *b"BOOT       "];
+    let loader = fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTX64 EFI")
+        .expect("read original EFI loader");
+    assert!(data.starts_with(b"MZ") && loader.starts_with(b"MZ"),
+        "invalid PE header in UEFI images");
+    assert_eq!(fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTSOSOEFI")
+        .expect("read allocated shim"), data);
+    fat32_write::swap_offline_file_allocations(uefi_img, p1, &dir,
+        b"BOOTX64 EFI", b"BOOTSOSOEFI").expect("install UEFI shim");
+    assert_eq!(fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTX64 EFI")
+        .expect("verify installed shim"), data);
+    assert_eq!(fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTSOSOEFI")
+        .expect("verify retained loader"), loader);
+    println!("shim UEFI OK: bootx64.efi ← boot-shim ({} B; loader real {} B en efi/boot/bootsoso.efi)",
+        data.len(), loader.len());
 }
 
 /// Primer LBA de la partición 1 leyendo la cabecera GPT de la imagen.
