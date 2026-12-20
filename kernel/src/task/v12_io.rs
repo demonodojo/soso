@@ -978,6 +978,12 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<(),()> {
+    #[cfg(feature="v12-test-ota-fail-health")]
+    {
+        let _=(record,guid);
+        crate::println!("V12_OTA_A2_TEST_HEALTH_REJECTED");
+        return Err(());
+    }
     use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{history,native_apply,native_publish::observe_bound_trial,
         native_trial::BoundBinding,bootrec::Decision,journal::Journal,
