@@ -484,52 +484,14 @@ fn rescatar(
 /// durable journal, then publishes Confirmado in a separate EFI slot.
 #[cfg(feature = "v12-test-ota-guest-write")]
 fn confirmar_a2_guest()->Option<bool> {
-    use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecError,Decision,BootLayout,BootRecord};
-    use soso_update_core::RecordError;
-    let _window=crate::drivers::live_disk::begin_native_confirmation()?;
-    let slot=crate::drivers::live_disk::NativeOtaDecision::certify().ok()?;
-    let bytes=slot.read().ok()?;
-    if slot.layout()!=BootLayout::Native {return Some(false);}
-    let bound=match BoundBootRecord::pick(&bytes) {
-        Ok(bound)=>bound,
-        Err(_)=>match BootRecord::pick_layout(BootLayout::Native,&bytes) {
-            Err(BootRecError::Registro(RecordError::Vacia))=>return Some(true),
-            Ok(old)=>return Some(matches!(old.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)),
-            _=>return Some(false),
-        },
-    };
-    match bound.decision().decision {
-        Decision::Confirmado|Decision::Revertido=>return Some(true),
-        Decision::Probando=>{},
-        _=>return Some(false),
-    }
-    let guid=alloc::string::ToString::to_string(&crate::drivers::live_disk::esp_guid()?);
-    if !crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id)
-        || slot.verify_native_idle_pair().is_err() {
-        return Some(false);
-    }
-    let start=slot.decision_start_bytes()?;
-    if crate::task::v12_io::boot_confirm_trial_a2(&bound,&guid).is_err() {
-        crate::println!("V12_OTA_A2_HEALTH_EVIDENCE_REJECTED");
-        return Some(false);
-    }
-    let (plan,report)=match crate::task::v12_io::boot_terminal_plan_a2(&bytes,start,4096,&guid) {
-        Ok(value)=>value,
+    if !super::nvme::is_ota_guest_fixture() {return None;}
+    match crate::drivers::live_disk::confirm_a2_trial_after_health() {
+        Ok(result)=>Some(result),
         Err(e)=>{
-            crate::println!("V12_OTA_A2_CONFIRM_PLAN_REJECTED: {e:?}");
-            return Some(false);
-        },
-    };
-    let Some(retained)=report.referenced_kernel.as_ref() else {return Some(false);};
-    if slot.verify_retained_kernel(retained).is_err() {return Some(false);}
-    if crate::drivers::live_disk::publish_a2_confirmation(&plan).is_err() {
-        crate::println!("V12_OTA_A2_CONFIRMATION_NOT_PUBLISHED");
-        return Some(false);
+            crate::println!("V12_OTA_A2_CONFIRMATION_REJECTED: {e}");
+            Some(false)
+        }
     }
-    crate::drivers::txnlock::liberar_del_kernel();
-    crate::println!("V12_OTA_A2_PAIR_CONFIRMED");
-    crate::otalog!("arranque: pareja A2 confirmada por PID 1");
-    Some(true)
 }
 
 pub fn confirmar() -> bool {
