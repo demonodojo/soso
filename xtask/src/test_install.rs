@@ -2357,8 +2357,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             // a successful PID-1 confirmation, then a rejected health gate
             // that must restore both the retained kernel and rootfs.
             if guest_write {
-                run_native_a2_qemu_lifecycle(root,dir,&candidate,&boot,&features,"confirm",false)?;
-                run_native_a2_qemu_lifecycle(root,dir,&candidate,&boot,&features,"rollback",true)?;
+                let a2_boot_source=dir.join("soso-uefi-a2-kernel-a.img");
+                crate::copy_sparse(&boot,&a2_boot_source);
+                run_native_a2_qemu_lifecycle(root,dir,&candidate,&a2_boot_source,&features,"confirm",false)?;
+                run_native_a2_qemu_lifecycle(root,dir,&candidate,&a2_boot_source,&features,"rollback",true)?;
+                let _=std::fs::remove_file(&boot);
+                crate::copy_sparse(&a2_boot_source,&boot);
+                std::fs::remove_file(&a2_boot_source).map_err(|e|e.to_string())?;
             }
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
@@ -2591,9 +2596,9 @@ impl A2Root {
         if offset%block_dev::BLOCK_SIZE as u64!=0 || length%block_dev::BLOCK_SIZE as u64!=0 {
             return Err("A2 root is not block aligned".into());
         }
-        let file=if writable {
+        let file=(if writable {
             std::fs::OpenOptions::new().read(true).write(true).open(image)
-        } else { std::fs::File::open(image) }.map_err(|e|e.to_string())?;
+        } else { std::fs::File::open(image) }).map_err(|e|e.to_string())?;
         Ok(Self{file,offset,blocks:length/block_dev::BLOCK_SIZE as u64,writable})
     }
     fn position(&self,b:u64)->Result<u64,block_dev::BlockError> {
@@ -2665,8 +2670,10 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     let (mut pack,mut files)=pack_rootfs_con(&root.join("rootfs"),|path|path!="bin/soso-update")
         .map_err(|e|format!("pack A2 target rootfs: {e}"))?;
     let marker_path="bin/0-a2-ota-e2e";
-    if files.iter().any(|entry|entry.path==marker_path) {
-        return Err("A2 test marker already exists in the release rootfs".into());
+    if files.iter().any(|entry|entry.path==marker_path)
+        || view.ota_active_file_image(marker_path,4096)
+            .map_err(|e|format!("inspect active A2 marker: {e:?}"))?.is_some() {
+        return Err("A2 test marker already exists in the release or active root".into());
     }
     let model_path="bin/v12-linux-models";
     let model=view.ota_active_file_image(model_path,128*1024*1024)
@@ -2748,6 +2755,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     let guid=guid_particion(image,1).ok_or("A2 disk has no ESP GUID")?;
     let fixture=guest_fixture::marker(&guid,id);
     drop(view);
+    let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
     let mut view=editor.authorized(identity,0o077);
     view.replace_or_create_regular(&format!("/{}",guest_fixture::ROOT_MARKER),
         fixture.as_bytes(),0,0o600)
