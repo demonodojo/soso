@@ -292,6 +292,33 @@ pub fn run_with_metadata<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
     run_inner(store,record,guid,active_kernel,retained_kernel,direction,Some(metadata))
 }
 
+/// no_std early-boot half of A2 admission. Publisher semantics are checked
+/// by soso-update before arming; the kernel rechecks the exact manifest,
+/// release-sidecar and transaction-sidecar hashes bound into EFI before
+/// applying anything. It needs no full manifest parser in the kernel.
+pub fn run_bound_with_inventory<S:Store>(store:&mut S,
+    bound:&super::bootrec::BoundBootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,direction:Direction,
+    manifest_bytes:&[u8],release_metadata_raw:&[u8],transaction_metadata_raw:&[u8])
+    ->Result<Journal,Error>
+{
+    let record=bound.decision();
+    let base=format!("{}/{}",history::BASE,record.dir);
+    let journal=select(&copies(store,&base)?)?;
+    if journal.id!=record.id || journal.version_nueva!=record.version_nueva
+        || journal.version_anterior!=record.version_anterior
+        || crate::sha256(manifest_bytes)!=journal.id.0
+        || crate::sha256(release_metadata_raw)!=bound.release_metadata_digest() {
+        return Err(Error::Journal);
+    }
+    let stored=store.read(&format!("{base}/{NATIVE_TRANSACTION_METADATA_NAME}"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    if stored.as_slice()!=transaction_metadata_raw {return Err(Error::Journal);}
+    let metadata=bound.verify_inventory(&journal,transaction_metadata_raw)
+        .map_err(|_|Error::Journal)?;
+    run_with_metadata(store,record,guid,active_kernel,retained_kernel,direction,&metadata)
+}
+
 /// A2 entry point: the decision must have been selected from the durable
 /// format-4 EFI image. Both release and per-installation metadata are
 /// checked against the exact manifest identity and digests before any root
@@ -320,7 +347,8 @@ pub fn run_bound_with_release<S:Store>(store:&mut S,
         .map_err(|_|Error::Journal)?;
     release.validate_transaction(manifest_bytes,&journal,&metadata)
         .map_err(|_|Error::Journal)?;
-    run_with_metadata(store,record,guid,active_kernel,retained_kernel,direction,&metadata)
+    run_bound_with_inventory(store,bound,guid,active_kernel,retained_kernel,direction,
+        manifest_bytes,release_metadata_raw,transaction_metadata_raw)
 }
 
 fn run_inner<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Contenido,
