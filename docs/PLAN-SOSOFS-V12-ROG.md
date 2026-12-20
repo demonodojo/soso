@@ -71,6 +71,22 @@ reversión. Pruebas añadidas, aún no ejecutadas. Pendientes: adaptar el
 historial y el inventario terminal, autenticar los metadatos de la
 release, validar el backend temprano del invitado y sus capacidades.
 
+Avance A2.1 (historial y cierre): el historial con metadatos exige
+inventarios autenticados por el llamante para todos los puntos retenidos,
+sin aceptar registros ausentes, duplicados ni discrepantes. La inspección
+de pruebas de arranque conserva el rechazo de operaciones pendientes
+ajenas. La certificación de la pareja incluye uid/gid, modo y mtime de
+los archivos activos además de contenido y ausencia esperada, tanto al
+confirmar como al revertir. La vía de contenido legacy rechaza sidecars
+nativos presentes. Se limita el inventario a los modos ordinarios y
+UID/GID representables en SosoFS. Pruebas añadidas de corrupción,
+discrepancias con CRC válido, ausencia y mismos bytes con metadata
+distinta. Pendiente ligar de forma durable el tipo de inventario y su
+digest a la admisión de arranque (no inferirlo por presencia del sidecar),
+definir migración/retirada de puntos legacy, autenticar el inventario
+desde el manifiesto de release e integrar los nuevos contratos con
+el backend del invitado. Ninguna prueba nueva ejecutada.
+
 Primero se completan contratos y pruebas independientes sin habilitar
 escritores nuevos en distribución. Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
