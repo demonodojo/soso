@@ -77,12 +77,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      - name: Install FAT regression test tools
+        run: sudo apt-get update && sudo apt-get install -y dosfstools
       - name: Check both UEFI shim builds before QEMU acceptance
         run: |
           rustup target add x86_64-unknown-uefi
           (cd boot-shim && cargo check --target x86_64-unknown-uefi)
           (cd boot-shim && cargo check --target x86_64-unknown-uefi --features a2-test-writer)
           cargo test -p xtask package_live::tests::esp_reserves_three_kernel_slots_and_fat_headroom -- --exact
+          cargo test -p xtask fat32_write::tests::offline_efi_swap_accepts_larger_shim -- --exact
       - name: A2 updater checks first, before QEMU acceptance
         run: |
           (cd user && cargo check -p soso-update --target x86_64-unknown-none)
@@ -103,6 +106,7 @@ jobs:
           cargo test -p soso-update-core --features std txn::native_plan::tests::empty_active_files_omitted_from_release_pack_are_preserved_not_deleted -- --exact
           cargo test -p soso-update-core --features std txn::native_publish::tests::first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root -- --exact
           cargo test -p soso-update-core --features std txn::native_publish::tests::bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps -- --exact
+          (cd kernel && cargo check --features v12-a1-desktop)
           (cd kernel && cargo check --features v12-test-ota-guest-write)
           (cd kernel && cargo check --features v12-test-ota-fail-health)
           cargo check -p xtask
