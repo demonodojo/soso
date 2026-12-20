@@ -401,8 +401,13 @@ pub mod guest_fixture {
 /// Format-4 publication capability. It cannot be constructed without
 /// the bound inventory, release manifest and active root evidence.
 pub struct BoundCertifiedPublication(BoundPublication);
+impl BoundCertifiedPublication {
+    pub fn prospective_record(&self)->&BoundBootRecord {&self.0.next}
+    pub fn current_record(&self)->&BootRecord {&self.0.verify_record}
+    pub fn slot_index(&self)->usize {self.0.slot_index()}
+}
 
-#[derive(Default)]
+#[derive(Default)
 pub struct BoundSession { uncertain:bool }
 impl BoundSession {
     pub fn uncertain(&self)->bool {self.uncertain}
