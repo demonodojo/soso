@@ -459,6 +459,146 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
     native_apply::run(&mut store,record,guid,&measured,retained,direction)
 }
 
+/// A2 admission for the single retained transaction. The release manifest
+/// and both metadata inventories are immutable staged evidence, hashed by
+/// the format-4 EFI decision. No legacy fallback is permitted.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_history_bound(record:&soso_update_core::txn::bootrec::BoundBootRecord,
+    guid:&str)->Result<soso_update_core::txn::history::Report,
+        soso_update_core::txn::history::HistoryError> {
+    use soso_update_core::txn::{bootrec::BoundBootRecord,journal::Journal,history::{self,HistoryError}};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || record.decision().dir!=record.decision().id.dir() {
+        return Err(HistoryError::Io);
+    }
+    struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,HistoryError> {
+            self.0.ota_history_list().map_err(|_|HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(HistoryError::Io)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
+    let dirs=reader.directories()?;
+    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(HistoryError::Directory);}
+    let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)?;
+    let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)?;
+    let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|HistoryError::Journal)?;
+    let manifest=reader.read(&alloc::format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
+        history::MAX_RECORD)?.ok_or(HistoryError::Metadata)?;
+    let release=reader.read(&alloc::format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME),
+        history::MAX_RECORD)?.ok_or(HistoryError::Metadata)?;
+    let transaction=reader.read(&alloc::format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME),
+        history::MAX_RECORD)?.ok_or(HistoryError::Metadata)?;
+    if soso_update_core::sha256(&manifest)!=journal.id.0
+        || soso_update_core::sha256(&release)!=record.release_metadata_digest() {
+        return Err(HistoryError::Metadata);
+    }
+    let metadata=record.verify_inventory(&journal,&transaction).map_err(|_|HistoryError::Metadata)?;
+    history::inspect_with_metadata(&mut reader,Some(record.decision()),guid,
+        core::slice::from_ref(&metadata))
+}
+
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_root_work_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord)
+    ->Result<Option<(soso_update_core::txn::native_apply::Direction,
+        soso_update_core::txn::journal::Contenido)>,()> {
+    use soso_update_core::txn::{bootrec::Decision,journal::Journal,history,
+        native_apply::Direction,reconcile::{reconcile,EstadoEsp,EstadoJournal,Recuperacion}};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || record.decision().dir!=record.decision().id.dir() {
+        return Err(());
+    }
+    if !matches!(record.decision().decision,Decision::Armado|Decision::Revertir) {return Ok(None);}
+    let mut fs=VOLUME.get().ok_or(())?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
+    let a=view.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
+    let b=view.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|())?;
+    if journal.id!=record.decision().id
+        || journal.version_nueva!=record.decision().version_nueva
+        || journal.version_anterior!=record.decision().version_anterior {
+        return Err(());
+    }
+    let direction=match (record.decision().decision,
+        reconcile(&EstadoEsp::Registro(record.decision().clone()),&EstadoJournal::Diario(journal.clone()))) {
+        (Decision::Armado,Recuperacion::Aplicar(_))=>Direction::Apply,
+        (Decision::Revertir,Recuperacion::Revertir(_)) if journal.estado!=soso_update_core::txn::TxnState::Armado=>Direction::Revert,
+        _=>return Ok(None),
+    };
+    Ok(Some((direction,journal.kernel_anterior.ok_or(())?)))
+}
+
+/// Apply or resume the format-4 transaction using the real SosoFS CoW
+/// backend. The only caller is the disposable guest recovery harness.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
+    guid:&str,retained:&soso_update_core::txn::journal::Contenido,
+    direction:soso_update_core::txn::native_apply::Direction)
+    ->Result<soso_update_core::txn::journal::Journal,soso_update_core::txn::native_apply::Error> {
+    use soso_update_core::txn::{history,native_apply::{self,Error}};
+    use sosofs::permissions::{InodePermissions,OtaFileImage};
+    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
+        || !ota_guest_fixture_matches(guid,&record.decision().id) {
+        return Err(Error::Io);
+    }
+    let measured=crate::ota_boot_identity::measured().ok_or(Error::Kernel)?;
+    struct RootStore<'a,'id,D:BlockDevice> {
+        view:sosofs::permissions::AuthorizedV12<'a,'id,D>,
+        fenced:bool,
+    }
+    impl<D:BlockDevice> history::Reader for RootStore<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.view.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
+        fn active(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.view.ota_active_read(path,max).map_err(|_|())
+        }
+        fn replace_existing(&mut self,_:&str,_:&[u8])->Result<(),()> {Err(())}
+        fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.view.ota_save_journal_copy(path,data,0).map_err(|_|())
+        }
+        fn active_image(&mut self,path:&str,max:usize)->Result<Option<native_apply::FileImage>,()> {
+            self.view.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
+                native_apply::FileImage{data:i.data,metadata:soso_update_core::txn::metadata::FileMetadata{
+                    uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+        }
+        fn publish_image(&mut self,path:&str,expected:Option<&native_apply::FileImage>,
+            target:Option<(&[u8],soso_update_core::txn::metadata::FileMetadata)>)->Result<(),()> {
+            if self.fenced {return Err(());}
+            let expected=expected.map(|i|OtaFileImage{data:i.data.clone(),
+                permissions:InodePermissions{uid:i.metadata.uid,gid:i.metadata.gid,mode:i.metadata.mode},
+                mtime:i.metadata.mtime});
+            let target=target.map(|(data,m)|(data,InodePermissions{uid:m.uid,gid:m.gid,mode:m.mode},m.mtime));
+            self.view.ota_publish_file_image(path,expected.as_ref(),target).map_err(|_|())
+        }
+        fn fence_uncertain(&mut self) {self.fenced=true;quarantine_ota_root();}
+    }
+    let mut fs=VOLUME.get().ok_or(Error::Io)?.lock();
+    let view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let mut store=RootStore{view,fenced:false};
+    let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
+    let manifest=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    let release=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    let transaction=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    native_apply::run_bound_with_release(&mut store,record,guid,&measured,retained,direction,
+        &manifest,&release,&transaction)
+}
+
 /// Observe the fully applied pending pair on a fresh boot. No trial
 /// launch, journal advance or confirmation is permitted by this result.
 #[cfg(feature="v12-test-ota-guest-write")]
