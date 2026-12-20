@@ -385,6 +385,46 @@ mod tests {
         }).is_ok());
     }
     #[test]
+    fn metadata_terminal_and_trial_require_complete_file_images() {
+        use alloc::collections::BTreeMap;
+        use crate::txn::{journal::{Accion,Entrada,Progreso},
+            metadata::{FileMetadata,NativeMetadata},native_apply::FileImage};
+        let (disk,mut j)=fixture();
+        let k=j.kernel_nuevo.clone().unwrap();
+        j.kernel_anterior=Some(k.clone());
+        let content=Contenido{size:3,hash:crate::hex_sha256(b"sam")};
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),nuevo:Some(content.clone()),respaldo:Some(content)});
+        let old=FileMetadata{uid:7,gid:9,mode:0o640,mtime:10};
+        let new=FileMetadata{uid:0,gid:0,mode:0o755,mtime:20};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),old)]),
+            BTreeMap::from([("bin/app".into(),new)])).unwrap();
+        let plan=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        let image=|metadata|Ok(Some(FileImage{data:b"sam".to_vec(),metadata}));
+        for wrong in [old,FileMetadata{uid:7,..new},FileMetadata{gid:9,..new},
+            FileMetadata{mode:0o700,..new},FileMetadata{mtime:21,..new}] {
+            assert!(matches!(plan().certify_pair_with_metadata(b"version=1.1.0\n",&k,&meta,
+                |_,_|image(wrong)),Err(PublishError::ActiveRoot)));
+        }
+        assert!(plan().certify_pair_with_metadata(b"version=1.1.0\n",&k,&meta,
+            |_,_|image(new)).is_ok());
+        let mut r=BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap();
+        r.punto=Some(r.id);
+        j.estado=TxnState::Probando;
+        assert!(observe_trial_with_metadata(&r,&j,b"version=1.1.0\n",&k,&meta,
+            |_,_|image(new)).is_ok());
+        assert_eq!(observe_trial_with_metadata(&r,&j,b"version=1.1.0\n",&k,&meta,
+            |_,_|image(old)),Err(PublishError::ActiveRoot));
+        j.estado=TxnState::Revertido;
+        j.entradas[0].progreso=Progreso::Restaurado;
+        let reverse=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        assert!(reverse().certify_pair_with_metadata(b"version=1.0.0\n",&k,&meta,
+            |_,_|image(old)).is_ok());
+        assert!(matches!(reverse().certify_pair_with_metadata(b"version=1.0.0\n",&k,&meta,
+            |_,_|image(new)),Err(PublishError::ActiveRoot)));
+    }
+
+    #[test]
     fn reversal_requires_restored_bytes_and_absence_of_created_files() {
         use crate::txn::journal::{Accion, Entrada, Progreso};
         let (mut disk,mut j)=fixture();
