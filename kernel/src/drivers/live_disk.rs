@@ -899,6 +899,12 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                         crate::println!("V12_OTA_A2_HISTORY_REJECTED: {e:?}");
                         "A2 history rejected"
                     })?;
+                if matches!(bound.decision().decision,
+                    soso_update_core::txn::bootrec::Decision::Armado|
+                    soso_update_core::txn::bootrec::Decision::Probando|
+                    soso_update_core::txn::bootrec::Decision::Revertir) {
+                    crate::drivers::txnlock::tomar_por_el_kernel();
+                }
                 if let Some(expected)=&initial.referenced_kernel {
                     slot.verify_retained_kernel(expected)?;
                 }
