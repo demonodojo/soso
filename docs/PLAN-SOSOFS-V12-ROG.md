@@ -43,6 +43,19 @@ en el merge. La OTA de producción sigue deshabilitada.
   copia/restore completo y migración de la ROG; publicar sólo
   después de revisar evidencia. B queda fuera del alcance.
 
+Avance A2.1: el inventario nativo versionado y la vía explícita del
+aplicador admiten las dos imágenes completas de cada archivo (contenido,
+uid, gid, modo, mtime o ausencia). Se comprueba el inventario persistido
+contra el autenticado, se valida el progreso y se exige una publicación
+CoW atómica de contenido y metadatos. El backend debe rechazar enlaces,
+padres ausentes, ACL no representables y estado previo discordante.
+Se añaden pruebas en memoria de altas, bajas, cambios sólo de metadatos
+y reanudación tras cada publicación durable de raíz o diario. La vía
+legacy continúa limitada a reemplazos; ningún backend real ha optado
+por la nueva interfaz. Pendiente implementar y probar el backend
+SosoFS, acreditar el origen de metadatos y ampliar el historial y
+las comprobaciones terminales. Sin compilación ni ejecución todavía.
+
 Primero se completan contratos y pruebas independientes sin habilitar
 escritores nuevos en distribución. Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
