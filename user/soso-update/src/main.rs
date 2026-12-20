@@ -1781,9 +1781,18 @@ fn arrancado_de_live() -> bool {
 /// están, miden lo que deben y sus clusters son consecutivos, así que un
 /// `upd_read` que falle es exactamente «no se puede usar».
 fn inventario() -> migracion::Inventario {
+    let mut native=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
+    let native_read=sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut native);
+    let native_layout=native_read==native.len() as i64;
+    let native_format=if native_layout {
+        soso_update_core::txn::bootrec::BoundBootRecord::pick(&native).ok().map(|_|4)
+            .or_else(||soso_update_core::txn::bootrec::BootRecord::pick_layout(
+                soso_update_core::txn::bootrec::BootLayout::Native,&native).ok().map(|r|r.formato))
+    } else {None};
     let mut huecos = Vec::new();
     for h in migracion::HUECOS {
         let which = match h.nombre {
+            "SOSOTXN.BIN" if native_layout=>soso_abi::UPD_WHICH_TXN_NATIVE,
             "SOSOTXN.BIN" => soso_abi::UPD_WHICH_TXN,
             "SOSOKRN.BIN" => soso_abi::UPD_WHICH_KERNEL,
             "SOSOKRN.MET" => soso_abi::UPD_WHICH_META,
@@ -1792,9 +1801,6 @@ fn inventario() -> migracion::Inventario {
         };
         let mut buf = [0u8; 512];
         let r = sys::upd_read(which, 0, &mut buf);
-        // «No está» y «está y no sirve» piden arreglos distintos, y decirlo mal
-        // manda a buscar el problema donde no está: costó una tarde creer que
-        // un hueco estaba fragmentado cuando nunca se había creado.
         huecos.push(if r > 0 {
             migracion::EstadoHueco::Listo
         } else if r == -libsoso::abi::ENOENT {
@@ -1805,14 +1811,10 @@ fn inventario() -> migracion::Inventario {
     }
     migracion::Inventario {
         huecos,
-        formato_registro: leer_bootrec_actual().map(|r| r.formato),
+        formato_registro:native_format.or_else(||leer_bootrec_actual().map(|r|r.formato)),
         entrada_rescate: entrada_rescate_registrada(),
-        // Desde dentro no se puede listar la raíz de la ESP: el kernel sólo
-        // sabe localizar huecos por nombre y tamaño. Así que esto se deja en
-        // «no consta» en vez de inventárselo; quien puede mirarlo de verdad es
-        // el live, con el disco delante.
-        log_fat: false,
-        es_live: arrancado_de_live(),
+        log_fat:false,
+        es_live:arrancado_de_live(),
     }
 }
 
