@@ -456,32 +456,38 @@ fn cmd_aplicar(args: &[String]) -> u8 {
     // This first integration step is read-only: measure the complete active
     // inventory and compare it with the authenticated target before staging.
     if native_layout_present() {
-        match cargar_metadata_release(&opts,&man_bytes) {
-            Ok((metadata,raw))=>{
-                println!("soso-update: inventario de release autenticado ({} rutas, SHA-256 {})",
-                    metadata.len(),soso_update_core::hex_sha256(&raw));
-                match native_inventory().and_then(|before| {
-                    let after=native_target_inventory(&man,&metadata,opts.sin_kernel)?;
-                    let changes=soso_update_core::txn::native_plan::compare(&before,&after)
-                        .map_err(|_|"el plan de inventario nativo no es válido")?;
-                    let added=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Added).count();
-                    let removed=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Removed).count();
-                    let content=changes.iter().filter(|c|matches!(c.kind,
-                        soso_update_core::txn::native_plan::ChangeKind::Content
-                        |soso_update_core::txn::native_plan::ChangeKind::ContentAndMetadata)).count();
-                    let metadata_only=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Metadata).count();
-                    println!("soso-update: inventario activo medido ({} ficheros); diferencias: +{} -{} contenido {} metadatos-only {}",
-                        before.len(),added,removed,content,metadata_only);
-                    if opts.detalle {
-                        for change in &changes {println!("  {:?} {}",change.kind,change.path);}
-                    }
-                    Ok(())
-                }) {
-                    Ok(())=>println!("soso-update: preflight A2 completado; no se ha escrito ni armado nada."),
-                    Err(e)=>println!("soso-update: preflight A2 rechazado: {e}"),
-                }
+        // The inventory is meaningful only while the kernel excludes all
+        // managed writers. Unlike the legacy path, ENOSYS is a hard failure.
+        let lock=sys::txn_lock(soso_abi::TXN_LOCK_TOMAR,0);
+        if lock<0 {
+            println!("soso-update: no puedo bloquear el inventario A2 (errno {})",-lock);
+            return 1;
+        }
+        let result=(||->Result<(),String> {
+            let (metadata,raw)=cargar_metadata_release(&opts,&man_bytes)?;
+            println!("soso-update: inventario de release autenticado ({} rutas, SHA-256 {})",
+                metadata.len(),soso_update_core::hex_sha256(&raw));
+            let before=native_inventory().map_err(String::from)?;
+            let after=native_target_inventory(&man,&metadata,opts.sin_kernel).map_err(String::from)?;
+            let changes=soso_update_core::txn::native_plan::compare(&before,&after)
+                .map_err(|_|String::from("el plan de inventario nativo no es válido"))?;
+            let added=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Added).count();
+            let removed=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Removed).count();
+            let content=changes.iter().filter(|c|matches!(c.kind,
+                soso_update_core::txn::native_plan::ChangeKind::Content
+                |soso_update_core::txn::native_plan::ChangeKind::ContentAndMetadata)).count();
+            let metadata_only=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Metadata).count();
+            println!("soso-update: inventario activo medido ({} ficheros); diferencias: +{} -{} contenido {} metadatos-only {}",
+                before.len(),added,removed,content,metadata_only);
+            if opts.detalle {
+                for change in &changes {println!("  {:?} {}",change.kind,change.path);}
             }
-            Err(e)=>println!("soso-update: no puedo iniciar A2: {e}"),
+            Ok(())
+        })();
+        soltar_exclusion();
+        match result {
+            Ok(())=>println!("soso-update: preflight A2 completado; no se ha escrito ni armado nada."),
+            Err(e)=>println!("soso-update: preflight A2 rechazado: {e}"),
         }
         return 1;
     }
@@ -1355,7 +1361,7 @@ fn native_directory_entries(path:&str)->Result<Vec<(String,u8,u64)>, &'static st
                 let name=core::str::from_utf8(entry.name_bytes())
                     .map_err(|_|"nombre nativo no UTF-8")?;
                 if name=="." || name==".." {continue;}
-                if !native_component_valid(name) || !names.insert(name.to_string()) {
+                if !native_component_valid(name) || !names.insert(String::from(name)) {
                     return Err("nombre nativo inválido o duplicado");
                 }
                 entries.push((name.into(),entry.file_type,entry.ino));
