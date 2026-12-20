@@ -469,19 +469,34 @@ fn cmd_aplicar(args: &[String]) -> u8 {
                 metadata.len(),soso_update_core::hex_sha256(&raw));
             let before=native_inventory().map_err(String::from)?;
             let after=native_target_inventory(&man,&metadata,opts.sin_kernel).map_err(String::from)?;
-            let changes=soso_update_core::txn::native_plan::compare(&before,&after)
-                .map_err(|_|String::from("el plan de inventario nativo no es válido"))?;
-            let added=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Added).count();
-            let removed=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Removed).count();
-            let content=changes.iter().filter(|c|matches!(c.kind,
-                soso_update_core::txn::native_plan::ChangeKind::Content
-                |soso_update_core::txn::native_plan::ChangeKind::ContentAndMetadata)).count();
-            let metadata_only=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Metadata).count();
-            println!("soso-update: inventario activo medido ({} ficheros); diferencias: +{} -{} contenido {} metadatos-only {}",
-                before.len(),added,removed,content,metadata_only);
-            if opts.detalle {
-                for change in &changes {println!("  {:?} {}",change.kind,change.path);}
+            if opts.sin_kernel {
+                return Err(String::from("A2 exige preparar kernel y rootfs como pareja; --sin-kernel no está permitido"));
             }
+            let mut measured=soso_abi::OtaKernelIdentity::default();
+            let measured_bytes=sys::ota_kernel_identity(&mut measured);
+            if measured_bytes!=core::mem::size_of::<soso_abi::OtaKernelIdentity>() as i64
+                || measured.size==0 {
+                return Err(String::from("el kernel no proporciona una identidad medida de invitado A2"));
+            }
+            let kernel_old=Contenido{size:measured.size,hash:soso_update_core::hex_of(measured.sha256)};
+            let current=read_release().ok_or_else(||String::from("falta la identidad de la release activa"))?;
+            if current.kernel!=kernel_old.hash {
+                return Err(String::from("el kernel medido no coincide con etc/soso-release"));
+            }
+            let kernel_new=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
+            let plan=soso_update_core::txn::native_plan::build(
+                TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,&current.version,
+                kernel_new,kernel_old,&before,&after)
+                .map_err(|e|format!("no se pudo construir el plan A2: {e:?}"))?;
+            println!("soso-update: inventario activo medido ({} ficheros); plan A2: +{} -{} contenido {} metadatos {} ({} entradas)",
+                before.len(),plan.added(),plan.removed(),plan.content_changed(),
+                plan.metadata_changed(),plan.journal.entradas.len());
+            if opts.detalle {
+                for change in &plan.changes {println!("  {:?} {}",change.kind,change.path);}
+            }
+            // Do not write a point, stage, journal or EFI decision here yet.
+            // The next block must make all four sidecars and both kernel
+            // images durable under the guest-only kernel-pair protocol.
             Ok(())
         })();
         soltar_exclusion();
