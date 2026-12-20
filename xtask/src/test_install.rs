@@ -2636,9 +2636,9 @@ fn launch_a2_kernel_pair_direct(
     crate::apply_firmware_named(&mut qemu,firmware_image,firmware_name);
     qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",image.display())])
         .args(["-device","nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=0"]);
-    qemu.args(["-serial","&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+    qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
         .stdout(Stdio::null()).stderr(Stdio::null());
-    Ok(Matar(qemu.spawn().map_err|e|e.to_string())?))
+    Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
 }
 
 fn verify_a2_kernel_pair_fixture(
@@ -2651,11 +2651,11 @@ fn verify_a2_kernel_pair_fixture(
     let active=crate::fat32_write::read_root_file(image,esp,&name)?;
     if active!=expected_active {return Err("A2 QEMU active kernel differs from expected generation".into());}
     let backup=crate::fat32_write::read_root_file(image,esp,b"SOSOKRN BIN")?;
-    if backup.len()<expected_backup.len() || backup[..expected_backup.len()]!=*expected_backup {
+    if backup.len()<expected_backup.len() || backup.get(..expected_backup.len())!=Some(expected_backup) {
         return Err("A2 QEMU retained kernel backup differs from the previous generation".into());
     }
     let pair=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
-    if kernel_pair::pick(&pair).map_error(|e|format!("A2 QEMU pair record: {e:?}"))?.phase!=expected_phase {
+    if kernel_pair::pick(&pair).map_err(|e|format!("A2 QEMU pair record: {e:?}"))?.phase!=expected_phase {
         return Err("A2 QEMU kernel-pair phase differs from expected state".into());
     }
     let decision=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
