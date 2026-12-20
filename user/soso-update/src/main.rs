@@ -924,6 +924,7 @@ fn native_inventory()->Result<BTreeMap<String,soso_update_core::txn::native_plan
 fn native_target_inventory(
     man:&Manifest,
     release:&soso_update_core::txn::metadata::release::ReleaseMetadata,
+    before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
     sin_kernel:bool,
 )->Result<BTreeMap<String,soso_update_core::txn::native_plan::FileImage>, &'static str> {
     let mut files=BTreeMap::new();
@@ -942,6 +943,14 @@ fn native_target_inventory(
         metadata:*metadata,
     });
     if files.len()!=release.len() {return Err("el manifiesto y metadata.release.rec no describen el mismo inventario");}
+    // The release pack format intentionally omits empty files. Preserve any
+    // such active managed inode byte-for-byte instead of interpreting its
+    // absence from the manifest as a deletion.
+    for (path,image) in before {
+        if image.content.size==0 && !files.contains_key(path) {
+            files.insert(path.clone(),image.clone());
+        }
+    }
     Ok(files)
 }
 
@@ -1486,7 +1495,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes.as_bytes())
         .map_err(String::from)?;
     let before=native_inventory().map_err(String::from)?;
-    let after=native_target_inventory(man,&release_metadata,false).map_err(String::from)?;
+    let after=native_target_inventory(man,&release_metadata,&before,false).map_err(String::from)?;
     let current=read_release().ok_or_else(||String::from("falta etc/soso-release activo"))?;
     let mut measured=soso_abi::OtaKernelIdentity::default();
     let n=sys::ota_kernel_identity(&mut measured);
