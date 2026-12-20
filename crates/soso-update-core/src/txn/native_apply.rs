@@ -1,6 +1,6 @@
-//! Native root-only application/reversal. Deliberately admits only
-//! replacement of existing regular files: legacy inventories do not encode
-//! ownership, modes or ACLs needed to recreate deleted files safely.
+//! Native root-only application/reversal. The legacy entry point admits
+//! only replacement. Explicit metadata-aware admission can also model
+//! creation and deletion of regular files with exact before/after metadata.
 //! The caller holds exclusive root ownership and independently verifies
 //! the actual running and retained EFI kernel. No ESP writes here.
 use alloc::{format, string::String, vec::Vec};
@@ -8,6 +8,7 @@ use super::{
     aplicador::{self, De, Sistema, Fallo},
     bootrec::{BootRecord, Decision}, history::{self, Reader},
     journal::{Accion, Contenido, Journal, Progreso}, punto::Punto,
+    metadata::{FileMetadata, NativeMetadata},
     reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion}, TxnState,
 };
 
@@ -24,6 +25,36 @@ pub trait Store: Reader {
     fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()>;
     fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()>;
     fn fence_uncertain(&mut self);
+    /// Metadata-aware backends must read a regular, unaliased file and its
+    /// metadata in one consistent snapshot; None means the path is absent
+    /// with an existing valid parent, never an unreadable or aliased path.
+    fn active_image(&mut self,_path:&str,_max:usize)->Result<Option<FileImage>,()> {Err(())}
+    /// Atomically compare the complete old image and publish the new image
+    /// or absence in one durable CoW transaction, with the same parent and
+    /// no links, ACL loss, or unrelated inode changes. No partial metadata
+    /// updates may become visible after a cut. Unsupported backends fail.
+    fn publish_image(&mut self,_path:&str,_expected:Option<&FileImage>,
+        _target:Option<(&[u8],FileMetadata)>)->Result<(),()> {Err(())}
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FileImage {
+    pub data:Vec<u8>,
+    pub metadata:FileMetadata,
+}
+
+fn image_matches(image:Option<&FileImage>,content:Option<&Contenido>,
+    metadata:Option<&FileMetadata>)->bool {
+    match (image,content,metadata) {
+        (None,None,None)=>true,
+        (Some(i),Some(c),Some(m))=>i.metadata==*m && matches(&i.data,c),
+        _=>false,
+    }
+}
+fn image_bound(e:&super::journal::Entrada)->Result<usize,Error> {
+    let before=e.respaldo.as_ref().map(bounded).transpose()?.unwrap_or(0);
+    let after=e.nuevo.as_ref().map(bounded).transpose()?.unwrap_or(0);
+    Ok(before.max(after))
 }
 fn matches(data:&[u8], c:&Contenido)->bool {
     data.len() as u64==c.size && crate::hex_sha256(data)==c.hash
@@ -56,8 +87,8 @@ fn release_matches(record:&BootRecord,bytes:&[u8],forward:bool)->bool {
 /// Already marked progress must correspond to the actual durable bytes;
 /// unmarked work may be old or new (cut between file and journal).
 fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
-    active_kernel:&Contenido,retained_kernel:&Contenido,dir:Direction)
-    ->Result<(String,Journal),Error>
+    active_kernel:&Contenido,retained_kernel:&Contenido,dir:Direction,
+    metadata:Option<&NativeMetadata>)->Result<(String,Journal),Error>
 {
     if record.dir!=record.id.dir() || record.punto!=Some(record.id)
         || record.seq.checked_add(2).is_none_or(|n|n==u64::MAX)
@@ -94,38 +125,58 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
     if j.entradas.is_empty() || j.entradas.len()>16384 || j.format().len()>history::MAX_RECORD {
         return Err(Error::Limit);
     }
+    if let Some(m)=metadata {
+        m.validate(&j).map_err(|_|Error::Journal)?;
+        // Bind the caller-authenticated inventory to the durable record.
+        let raw=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
+            .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+        if NativeMetadata::parse(&raw,&j).map_err(|_|Error::Journal)?!=*m {
+            return Err(Error::Journal);
+        }
+    }
     let mut total=0u64;
     let mut has_release=false;
     for e in &j.entradas {
-        // Reserved marker is not a managed root file, even in a test.
-        if e.accion!=Accion::Reemplazar || e.path==super::native_publish::guest_fixture::ROOT_MARKER {
+        // Keep the content-only API restricted to replacements.
+        if (metadata.is_none() && e.accion!=Accion::Reemplazar)
+            || e.path==super::native_publish::guest_fixture::ROOT_MARKER {
             return Err(Error::Unsupported);
         }
-        let old=e.respaldo.as_ref().ok_or(Error::Journal)?;
-        let new=e.nuevo.as_ref().ok_or(Error::Journal)?;
-        for c in [old,new] {
+        let old=e.respaldo.as_ref();
+        let new=e.nuevo.as_ref();
+        for c in [old,new].into_iter().flatten() {
             total=total.checked_add(c.size).ok_or(Error::Limit)?;
             if total>256*1024*1024 {return Err(Error::Limit);}
             bounded(c)?;
         }
-        let before=store.read(&source(&base,De::Respaldo,&e.path),bounded(old)?)
-            .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
-        let after=store.read(&source(&base,De::Preparado,&e.path),bounded(new)?)
-            .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
-        if !matches(&before,old) || !matches(&after,new) {return Err(Error::Evidence(e.path.clone()));}
-        if e.path=="etc/soso-release" {
-            has_release=true;
-            if before.len()>4096 || after.len()>4096
-                || !release_matches(record,&before,false) || !release_matches(record,&after,true) {
-                return Err(Error::Evidence(e.path.clone()));
+        for (de,c,forward) in [(De::Respaldo,old,false),(De::Preparado,new,true)] {
+            if let Some(c)=c {
+                let bytes=store.read(&source(&base,de,&e.path),bounded(c)?)
+                    .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
+                if !matches(&bytes,c) {return Err(Error::Evidence(e.path.clone()));}
+                if e.path=="etc/soso-release" && (bytes.len()>4096
+                    || !release_matches(record,&bytes,forward)) {
+                    return Err(Error::Evidence(e.path.clone()));
+                }
             }
         }
-        drop(before);
-        drop(after);
-        let active=store.active(&e.path,bounded(old)?.max(bounded(new)?))
-            .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
-        let old_ok=matches(&active,old);
-        let new_ok=matches(&active,new);
+        if e.path=="etc/soso-release" {
+            if e.accion!=Accion::Reemplazar || old.is_none() || new.is_none() {
+                return Err(Error::Unsupported);
+            }
+            has_release=true;
+        }
+        let (old_ok,new_ok)=if let Some(m)=metadata {
+            let active=store.active_image(&e.path,image_bound(e)?).map_err(|_|Error::Io)?;
+            (image_matches(active.as_ref(),old,m.before(&e.path)),
+             image_matches(active.as_ref(),new,m.after(&e.path)))
+        } else {
+            let old=old.ok_or(Error::Journal)?;
+            let new=new.ok_or(Error::Journal)?;
+            let active=store.active(&e.path,bounded(old)?.max(bounded(new)?))
+                .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
+            (matches(&active,old),matches(&active,new))
+        };
         if !(old_ok || new_ok)
             || (dir==Direction::Apply && e.progreso==Progreso::Aplicado && !new_ok)
             || (dir==Direction::Revert && e.progreso==Progreso::Restaurado && !old_ok)
@@ -142,7 +193,36 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
     Ok((base,j))
 }
 
-struct Adapter<'a,S> { store:&'a mut S, base:String, durable:Journal, touched:bool }
+struct Adapter<'a,S> { store:&'a mut S, base:String, durable:Journal, touched:bool,
+    metadata:Option<&'a NativeMetadata> }
+impl<S:Store> Adapter<'_,S> {
+    fn mutate_image(&mut self,path:&str,data:Option<&[u8]>)->Result<(),()> {
+        let m=self.metadata.ok_or(())?;
+        let e=self.durable.entradas.iter().find(|e|e.path==path).ok_or(())?;
+        let old=e.respaldo.as_ref();
+        let new=e.nuevo.as_ref();
+        let (want,meta)=match self.durable.estado {
+            TxnState::Aplicando=>(new,m.after(path)),
+            TxnState::Revirtiendo=>(old,m.before(path)),
+            _=>return Err(()),
+        };
+        let target=match (data,want,meta) {
+            (Some(d),Some(c),Some(m)) if matches(d,c)=>Some((d,*m)),
+            (None,None,None)=>None,
+            _=>return Err(()),
+        };
+        let bound=image_bound(e).map_err(|_|())?;
+        let current=self.store.active_image(path,bound)?;
+        if image_matches(current.as_ref(),want,meta) {return Ok(());}
+        if !image_matches(current.as_ref(),old,m.before(path))
+            && !image_matches(current.as_ref(),new,m.after(path)) {return Err(());}
+        self.touched=true;
+        self.store.publish_image(path,current.as_ref(),target)?;
+        let actual=self.store.active_image(path,bound)?;
+        if !image_matches(actual.as_ref(),want,meta) {return Err(());}
+        Ok(())
+    }
+}
 impl<S:Store> Sistema for Adapter<'_,S> {
     fn leer(&mut self,de:De,path:&str)->Option<Vec<u8>> {
         let e=self.durable.entradas.iter().find(|e|e.path==path)?;
@@ -150,6 +230,7 @@ impl<S:Store> Sistema for Adapter<'_,S> {
         self.store.read(&source(&self.base,de,path),bounded(c).ok()?).ok().flatten()
     }
     fn escribir(&mut self,path:&str,data:&[u8])->Result<(),()> {
+        if self.metadata.is_some() {return self.mutate_image(path,Some(data));}
         let e=self.durable.entradas.iter().find(|e|e.path==path).ok_or(())?;
         let old=e.respaldo.as_ref().ok_or(())?;
         let new=e.nuevo.as_ref().ok_or(())?;
@@ -164,7 +245,7 @@ impl<S:Store> Sistema for Adapter<'_,S> {
         if actual!=data {return Err(());}
         Ok(())
     }
-    fn borrar(&mut self,_:&str)->Result<(),()> {Err(())}
+    fn borrar(&mut self,path:&str)->Result<(),()> {self.mutate_image(path,None)}
     fn guardar_diario(&mut self,j:&Journal)->Result<(),()> {
         let c=copies(self.store,&self.base).map_err(|_|())?;
         if select(&c).map_err(|_|())?!=self.durable {return Err(());}
@@ -188,8 +269,22 @@ impl<S:Store> Sistema for Adapter<'_,S> {
 pub fn run<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Contenido,
     retained_kernel:&Contenido,direction:Direction)->Result<Journal,Error>
 {
-    let (base,mut j)=preflight(store,record,guid,active_kernel,retained_kernel,direction)?;
-    let mut adapter=Adapter{store,base,durable:j.clone(),touched:false};
+    run_inner(store,record,guid,active_kernel,retained_kernel,direction,None)
+}
+
+/// Experimental metadata-aware entry point. The caller must independently
+/// authenticate both the manifest and metadata and provide a backend with
+/// atomic image mutations. No existing A1 caller opts into this contract.
+pub fn run_with_metadata<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,direction:Direction,
+    metadata:&NativeMetadata)->Result<Journal,Error> {
+    run_inner(store,record,guid,active_kernel,retained_kernel,direction,Some(metadata))
+}
+
+fn run_inner<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Contenido,
+    retained_kernel:&Contenido,direction:Direction,metadata:Option<&NativeMetadata>)->Result<Journal,Error> {
+    let (base,mut j)=preflight(store,record,guid,active_kernel,retained_kernel,direction,metadata)?;
+    let mut adapter=Adapter{store,base,durable:j.clone(),touched:false,metadata};
     let result=(|| {
         match direction {
             Direction::Apply=>aplicador::aplicar(&mut j,&mut adapter),
@@ -198,10 +293,18 @@ pub fn run<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Con
         let forward=direction==Direction::Apply;
         if j.estado!=(if forward {TxnState::Probando} else {TxnState::Revertido}) {return Err(Error::Journal);}
         for e in &j.entradas {
-            let c=if forward {e.nuevo.as_ref()} else {e.respaldo.as_ref()}.ok_or(Error::Journal)?;
-            let bytes=adapter.store.active(&e.path,bounded(c)?).map_err(|_|Error::Io)?
-                .ok_or_else(||Error::Evidence(e.path.clone()))?;
-            if !matches(&bytes,c) {return Err(Error::Evidence(e.path.clone()));}
+            let c=if forward {e.nuevo.as_ref()} else {e.respaldo.as_ref()};
+            let ok=if let Some(m)=metadata {
+                let meta=if forward {m.after(&e.path)} else {m.before(&e.path)};
+                let actual=adapter.store.active_image(&e.path,image_bound(e)?).map_err(|_|Error::Io)?;
+                image_matches(actual.as_ref(),c,meta)
+            } else {
+                let c=c.ok_or(Error::Journal)?;
+                let bytes=adapter.store.active(&e.path,bounded(c)?).map_err(|_|Error::Io)?
+                    .ok_or_else(||Error::Evidence(e.path.clone()))?;
+                matches(&bytes,c)
+            };
+            if !ok {return Err(Error::Evidence(e.path.clone()));}
         }
         let release=adapter.store.active("etc/soso-release",4096).map_err(|_|Error::Io)?
             .ok_or_else(||Error::Evidence("etc/soso-release".into()))?;
