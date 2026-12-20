@@ -2556,7 +2556,7 @@ fn prepare_a2_kernel_pair_fixture(
         journal::Contenido,
         kernel_pair::{self,Record as PairRecord,Publication as PairPublication},
     };
-    if kernel_b.is_empty() || kernel_b.len() as u64>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+    if kernel_b.is_empty() || kernel_b.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
         return Err("A2 QEMU new kernel is outside the staged slot limit".into());
     }
     let boot_esp=crate::package_live::partition_range(boot_a,1)
