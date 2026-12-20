@@ -26,7 +26,7 @@ pub struct FileImage {
 }
 
 /// Preserve active zero-byte managed files omitted by the release pack format.
-—/// They have no manifest payload (empty files are not representable there),
+/// They have no manifest payload (empty files are not representable there),
 /// so absence from the target manifest must not turn them into deletions.
 pub fn preserve_empty_files(
     before:&BTreeMap<String,FileImage>,
