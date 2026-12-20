@@ -1150,10 +1150,14 @@ pub(crate) fn build_user() -> bool {
     // disco del proyecto tenga sitio.
     let tmp = root.join("target/tmp");
     std::fs::create_dir_all(&tmp).expect("no se pudo crear target/tmp");
+    let mut build_args=vec!["build","--release","--target-dir"];
+    if std::env::var_os("SOSO_V12_TEST_OTA_GUEST_WRITE").is_some() {
+        build_args.extend(["--features","soso-update/v12-test-ota-guest-write"]);
+    }
     let status = cmd
         .env("TMPDIR", &tmp)
         .current_dir(root.join("user"))
-        .args(["build", "--release", "--target-dir"])
+        .args(build_args)
         .arg(root.join("target/user"))
         .status()
         .expect("no se pudo compilar user/");
