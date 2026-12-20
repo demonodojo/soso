@@ -1102,6 +1102,12 @@ pub fn txn_confirm() -> i64 {
     syscall4(abi::SYS_TXN_CONFIRM, 0, 0, 0, 0)
 }
 
+/// Publishes a staged native A2 Armado decision. Available only in disposable
+/// OTA guest builds; production V12 remains read-only.
+pub fn txn_arm_a2() -> i64 {
+    syscall4(abi::SYS_TXN_ARM_A2,0,0,0,0)
+}
+
 /// Exclusión de escritores de la actualización: `op` es una de las
 /// `abi::TXN_LOCK_*`. `reserva` sólo lo mira `TOMAR`, en bloques de sosofs.
 pub fn txn_lock(op: u64, reserva: u64) -> i64 {
