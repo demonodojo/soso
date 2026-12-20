@@ -895,8 +895,9 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<(),()> {
-    use soso_update_core::txn::{history,native_apply, native_publish::observe_bound_trial,
-        bootrec::Decision,journal::Journal,metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
+    use soso_update_core::txn::{history,native_apply,native_publish::observe_bound_trial,
+        native_trial::BoundBinding,bootrec::Decision,journal::Journal,
+        metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
     if !installed_root() || super::current_pid()!=1 || failed() || ota_quarantined()
         || !ota_guest_fixture_matches(guid,&record.decision().id)
         || record.decision().decision!=Decision::Probando {
@@ -935,6 +936,17 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         return Err(());
     }
     let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction).map_err(|_|())?;
+    let binding=BoundBinding::new(record,&journal,guid,&transaction).map_err(|_|())?;
+    let permit=*A2_TRIAL_PERMIT.lock();
+    if !permit.is_some_and(|p|p.id==binding.id() && p.boot_seq==binding.boot_seq()
+        && p.receipt_digest==binding.digest()) {
+        return Err(());
+    }
+    let receipt=reader.read(&binding.path(),native_trial::MAX_RECEIPT)
+        .map_err(|_|())?.ok_or(())?;
+    if receipt.as_slice()!=binding.receipt() || soso_update_core::sha256(&receipt)!=binding.digest() {
+        return Err(());
+    }
     history::inspect_recovery_with_metadata(&mut reader,record.decision(),guid,
         core::slice::from_ref(&metadata)).map_err(|_|())?;
     let active_release=reader.0.ota_active_read("etc/soso-release",4096)
@@ -960,6 +972,7 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         quarantine_ota_root();
         return Err(());
     }
+    if !clear_a2_trial_permit(record) {quarantine_ota_root();return Err(());}
     Ok(())
 }
 
