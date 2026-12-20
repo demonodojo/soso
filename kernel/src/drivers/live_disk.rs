@@ -656,6 +656,12 @@ impl NativeOtaDecision {
         Ok(bytes)
     }
 
+    pub(crate) fn verify_native_idle_pair(&self)->Result<(), &'static str> {
+        let (mailbox,metadata)=self.read_native_pair()?;
+        soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&metadata)
+            .map_err(|_|"native mailbox or kernel metadata is not idle")
+    }
+
     /// Independently inspect the kernel mailbox and metadata on the same
     /// certified ESP, even when firmware entered the loader without our
     /// shim. Do not rely on cached legacy updslot handles.
@@ -1139,6 +1145,7 @@ pub(crate) fn publish_a2_confirmation(
     let lease=crate::drivers::nvme::acquire_ota_namespace()?;
     let fresh=NativeOtaDecision::certify()?;
     if fresh.layout!=BootLayout::Native {return Err("A2 confirmation requires native decision layout");}
+    fresh.verify_native_idle_pair()?;
     let before=fresh.read().map_err(|_|"A2 decision read failed")?;
     let current=BoundBootRecord::pick(&before).map_err(|_|"A2 current decision invalid")?;
     if current.decision().decision!=Decision::Probando
