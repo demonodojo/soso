@@ -77,6 +77,7 @@ jobs:
         run: |
           (cd user && cargo check -p soso-update --target x86_64-unknown-none)
           (cd user && cargo check -p soso-update --target x86_64-unknown-none --features v12-test-ota-guest-write)
+          cargo test -p soso-update-core --features std native_inventory_path_tests::release_identity_is_in_native_inventory_but_not_in_release_pack -- --exact
           cargo check -p soso-update-core --features std
           cargo test -p sosofs --features std
           cargo test -p sosofs --features std --example migrate
