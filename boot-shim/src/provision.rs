@@ -79,8 +79,8 @@ pub fn provisionar(esp: Guid) -> Result<String, String> {
             .filter(|h|matches!(h.nombre,"SOSONXT.BIN"|"SOSONXT.MET")) {
             let nombre=CString16::try_from(h.nombre).map_err(|_|"nombre inválido".to_string())?;
             match asegurar_hueco(&mut raiz,&nombre,h.tamano) {
-                Ok(Accion::YaEstaba=>detalle.push_str(&format!("{} ya estaba\\n",h.nombre)),
-                Ok(Accion::Creado)=>detalle.push_str(&format!("{} creado ({} B)\\n",h.nombre,h.tamano)),
+                Ok(Accion::YaEstaba)=>detalle.push_str(&format!("{} ya estaba\n",h.nombre)),
+                Ok(Accion::Creado)=>detalle.push_str(&format!("{} creado ({} B)\n",h.nombre,h.tamano)),
                 Err(e)=>return Err(format!("{}: {e}",h.nombre)),
             }
         }
