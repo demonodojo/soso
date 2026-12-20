@@ -3078,3 +3078,61 @@ Los intentos de push automatizado de la rama aparecen sin jobs; hace falta
 iniciar `workflow_dispatch` desde GitHub Actions para ejecutar la aceptación
 específica. No se ha realizado ninguna OTA de producción, despliegue en ROG
 ni fusión.
+
+### A2 — integración del kernel y cierre de regresiones previas (2026-12-20)
+
+El registro anterior queda supersedido por los siguientes cambios acumulados
+en el mismo PR:
+
+- `a57e169`: `soso-update` desactiva el proveedor TLS predeterminado
+  `crypto-ring` y selecciona `crypto-rust` + `pq`, compatible con el
+  target sin runtime C. La aceptación host avanzó más allá de esa compilación.
+- `902892f`: los checks del kernel se ejecutan desde su workspace y usan
+  `kernel/x86_64-soso.json`. La guarda QEMU protege todos los bytes fuera de
+  ESP y rootfs, también huecos sin particionar.
+- `ef1a7aa`: la identidad A2 del rootfs exige que `kernel=` en
+  `etc/soso-release` coincida con el hash del kernel medido. Se añaden
+  regresiones para hash discordante y campo ausente.
+- `537cb6b`: se corrigen imports, visibilidad del selector QEMU, lecturas de
+  `RootStore`, errores de publicación y propiedad del mailbox en el kernel.
+- `59efa43`: `SYS_TXN_ARM_A2` pasa a 140; 93 queda reservado a
+  `SYS_FLOCK`. Se añade una aserción de compilación contra esa colisión.
+- `083b307`: los fixtures de publicación con metadatos incluyen ahora el
+  hash del kernel en la identidad de release.
+
+**Evidencia de CI anterior, no válida como aceptación final:**
+
+- En `ef1a7aa`, la suite de `soso-update-core` ejecutó 99 tests:
+  98 pasaron y falló `metadata_terminal_and_trial_require_complete_file_images`
+  porque sus fixtures todavía usaban una identidad sin campo `kernel=`.
+  Los tests de identidad A2 y recibo de trial sí pasaron. El fixture fallido se
+  ha corregido en `083b307`.
+- En `902892f`, el host llegó a compilar el actualizador y ejecutar las
+  regresiones previas, pero falló al invocar `cargo check -p kernel` desde el
+  workspace raíz. El kernel estaba excluido de ese workspace.
+- La compilación de kernel en `902892f` había detectado errores de
+  integración; sus causas se corrigieron en `537cb6b`. La colisión de syscall
+  se corrigió después, en `59efa43`.
+
+**HEAD de desarrollo antes de esta actualización:** `083b307ca82c5fd6ba4d1c9de5c94aaa874aa874`.
+
+**Aceptación pendiente:** no se ha completado aún `migration-host` sobre el
+código corregido, ni se ha ejecutado `test-install-v12-a2` en QEMU sobre el
+HEAD final. Los commits de desarrollo anteriores llevan `[skip ci]`; esta
+actualización del roadmap activa una nueva ejecución sobre el estado completo.
+La ejecución debe superar, en orden:
+
+1. Compilación del actualizador con `crypto-rust` y ambas variantes de guest.
+2. Tests completos de `soso-update-core`, incluida la identidad kernel/rootfs.
+3. Checks del kernel desde su workspace para `v12-test-ota-guest-write` y
+   `v12-test-ota-fail-health`.
+4. `cargo check -p xtask`, build no-std de SosoFS y validación del script
+   hardware.
+5. Matriz QEMU, especialmente `test-install-v12-a2`: confirmación B,
+   rollback conjunto a A, recuperación tras cortes, conservación del updater
+   y no modificación de bytes fuera de ESP/rootfs.
+
+El workflow se activa ahora por push de esta rama y por los cambios del PR;
+`workflow_dispatch` sigue disponible como alternativa. Corregir el primer
+fallo vigente y repetir sobre el nuevo SHA hasta que host y QEMU terminen con
+éxito. No habilitar OTA de producción, no desplegar en la ROG y no fusionar.
