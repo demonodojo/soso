@@ -542,6 +542,78 @@ pub(crate) fn boot_root_work_a2(record:&soso_update_core::txn::bootrec::BoundBoo
 
 /// Apply or resume the format-4 transaction using the real SosoFS CoW
 /// backend. The only caller is the disposable guest recovery harness.
+/// Read and certify all durable A2 staging evidence before EFI may be armed.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure_unit:u64)
+    ->Result<soso_update_core::txn::native_publish::BoundCertifiedPublication,
+        soso_update_core::txn::native_publish::PublishError> {
+    use soso_update_core::txn::{history,native_apply,native_publish::BoundPublication,
+        metadata::NativeMetadata,journal::Journal};
+    use soso_update_core::txn::history::Reader as _;
+    if !installed_root() || failed() || ota_quarantined() {
+        return Err(soso_update_core::txn::native_publish::PublishError::Read);
+    }
+    let measured=crate::ota_boot_identity::measured()
+        .ok_or(soso_update_core::txn::native_publish::PublishError::Kernel)?;
+    struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.0.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(soso_update_core::txn::native_publish::PublishError::Read)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let dirs=reader.directories().map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+    if dirs.len()!=1 {return Err(soso_update_core::txn::native_publish::PublishError::History);}
+    let base=alloc::format!("{}/{}",history::BASE,dirs[0]);
+    let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+    let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+    let copies=[a.as_deref(),b.as_deref()];
+    let journal=Journal::pick_native(copies)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
+    if journal.id.dir()!=dirs[0] {return Err(soso_update_core::txn::native_publish::PublishError::History);}
+    let read_record=|reader:&mut Reader<'_,'_,_>,name:&str|
+        ->Result<alloc::vec::Vec<u8>,soso_update_core::txn::native_publish::PublishError> {
+        reader.read(&alloc::format!("{base}/{name}"),history::MAX_RECORD)
+            .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
+            .ok_or(soso_update_core::txn::native_publish::PublishError::History)
+    };
+    let manifest=read_record(&mut reader,native_apply::NATIVE_MANIFEST_NAME)?;
+    let release=read_record(&mut reader,native_apply::NATIVE_RELEASE_METADATA_NAME)?;
+    let transaction=read_record(&mut reader,native_apply::NATIVE_TRANSACTION_METADATA_NAME)?;
+    let digest_raw=read_record(&mut reader,native_apply::NATIVE_RELEASE_DIGEST_NAME)?;
+    let digest_text=core::str::from_utf8(&digest_raw)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?.trim();
+    let digest=soso_update_core::hash::decode_hex_sha256(digest_text)
+        .filter(|d|soso_update_core::hex_of(*d)==digest_text)
+        .ok_or(soso_update_core::txn::native_publish::PublishError::Journal)?;
+    if soso_update_core::sha256(&manifest)!=journal.id.0
+        || soso_update_core::sha256(&release)!=digest {
+        return Err(soso_update_core::txn::native_publish::PublishError::Journal);
+    }
+    let transaction_meta=NativeMetadata::parse(&transaction,&journal)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
+    let plan=BoundPublication::prepare_arm(before,copies,&manifest,&release,digest,
+        &transaction,start_bytes,failure_unit)?;
+    history::inspect_recovery_with_metadata(&mut reader,plan.prospective_record().decision(),
+        guid,core::slice::from_ref(&transaction_meta))
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+    let active_release=reader.read("etc/soso-release",4096)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::ActiveRoot)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::ActiveRoot)?;
+    let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
+        reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
+            native_apply::FileImage{data:i.data,metadata:soso_update_core::txn::metadata::FileMetadata{
+                uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+    };
+    plan.certify_pair(&active_release,&measured,&mut read)
+}
+
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str,retained:&soso_update_core::txn::journal::Contenido,
