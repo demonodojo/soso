@@ -113,8 +113,7 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
     let action=reconcile(&EstadoEsp::Registro(record.clone()),&EstadoJournal::Diario(j.clone()));
     let allowed=match dir {
         Direction::Apply=>record.decision==Decision::Armado && action==Recuperacion::Aplicar(j.id),
-        Direction::Revert=>record.decision==Decision::Revertir && action==Recuperacion::Revertir(j.id)
-            && j.estado!=TxnState::Armado,
+        Direction::Revert=>record.decision==Decision::Revertir && action==Recuperacion::Revertir(j.id),
     };
     if !allowed {return Err(Error::Decision);}
     let kernel=if dir==Direction::Apply {&j.kernel_nuevo} else {&j.kernel_anterior};
