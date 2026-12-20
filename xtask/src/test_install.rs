@@ -2998,6 +2998,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         return Err("A2 QEMU must use distinct non-empty kernel A and B images".into());
     }
     let release=build_a2_local_release(root,&image,&kernel_b,label)?;
+    println!("A2 QEMU release pair {} -> {}; kernel SHA-256 {} -> {}",
+        release.version_old,release.version_new,release.kernel_old_hash,release.kernel_new_hash);
     let disk_guard=a2_disk_guard(&image)?;
     let key=root.join("target/soso_test_key");
     let serial=work.join("boot-a2-update.log");
