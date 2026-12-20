@@ -415,6 +415,8 @@ pub const UPD_WHICH_MODE: u64 = 4;
 /// otherwise unchanged. A1 clients must not interpret a disabled policy
 /// as an absent update journal or as permission to stage an operation.
 pub const UPD_WHICH_POLICY: u64 = 5;
+/// Read-only native 16 KiB format-4 transaction decision (never writable via upd_write).
+pub const UPD_WHICH_TXN_NATIVE: u64 = 6;
 pub const UPD_POLICY_SIZE: usize = 512;
 pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";
 pub const UPD_POLICY_LEGACY: &[u8] = b"SOSO-OTA-POLICY v1\nstate=legacy\n";
