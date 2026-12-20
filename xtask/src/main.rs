@@ -184,6 +184,15 @@ fn main() {
             unsafe { std::env::set_var("SOSO_V12_TEST_A1","1"); }
             test_install::run(true);
         }
+        "test-install-v12-a2" => {
+            // Disposable QEMU-only shim and kernel writers. Never use on
+            // hardware; the production shim and OTA policy remain read-only.
+            unsafe {
+                std::env::set_var("SOSO_V12_TEST_OTA_GUEST_WRITE","1");
+                std::env::set_var("SOSO_A2_TEST_SHIM","1");
+            }
+            test_install::run(true);
+        }
         "ota-check-boot-pins" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [image, release, shim, loader, kernel] = args.as_slice() else {
