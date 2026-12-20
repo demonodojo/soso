@@ -554,7 +554,7 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
         return Err(soso_update_core::txn::native_publish::PublishError::Read);
     }
     let measured=crate::ota_boot_identity::measured()
-        .ok_or(soso_update_core::txn::native_publish::PublishError::Kernel)?;
+        .ok_or(soso_update_core::txn::native_publish::PublishError::ActiveKernel)?;
     struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
     impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
         fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
@@ -566,29 +566,29 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
     }
     let mut fs=VOLUME.get().ok_or(soso_update_core::txn::native_publish::PublishError::Read)?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
-    let dirs=reader.directories().map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
-    if dirs.len()!=1 {return Err(soso_update_core::txn::native_publish::PublishError::History);}
+    let dirs=reader.directories().map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
+    if dirs.len()!=1 {return Err(soso_update_core::txn::native_publish::PublishError::Journal);}
     let base=alloc::format!("{}/{}",history::BASE,dirs[0]);
     let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
     let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
     let copies=[a.as_deref(),b.as_deref()];
     let journal=Journal::pick_native(copies)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
-    if journal.id.dir()!=dirs[0] {return Err(soso_update_core::txn::native_publish::PublishError::History);}
+    if journal.id.dir()!=dirs[0] {return Err(soso_update_core::txn::native_publish::PublishError::Journal);}
     let manifest=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
-        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::Journal)?;
     let release=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
-        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::Journal)?;
     let transaction=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
-        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::Journal)?;
     let digest_raw=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_DIGEST_NAME),history::MAX_RECORD)
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
-        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::Journal)?;
     let digest_text=core::str::from_utf8(&digest_raw)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?.trim();
     let digest=soso_update_core::hash::decode_hex_sha256(digest_text)
@@ -604,7 +604,7 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
         &transaction,start_bytes,failure_unit)?;
     history::inspect_recovery_with_metadata(&mut reader,plan.prospective_record().decision(),
         guid,core::slice::from_ref(&transaction_meta))
-        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?;
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
     let active_release=reader.read("etc/soso-release",4096)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::ActiveRoot)?
         .ok_or(soso_update_core::txn::native_publish::PublishError::ActiveRoot)?;
@@ -670,11 +670,11 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
     let view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
     let mut store=RootStore{view,fenced:false};
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
-    let manifest=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+    let manifest=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
-    let release=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+    let release=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
-    let transaction=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+    let transaction=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
     native_apply::run_bound_with_inventory(&mut store,record,guid,&measured,retained,direction,
         &manifest,&release,&transaction)
@@ -986,7 +986,7 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     }
     use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{history,native_apply,native_publish::observe_bound_trial,
-        native_trial::BoundBinding,bootrec::Decision,journal::Journal,
+        native_trial::{self,BoundBinding},bootrec::Decision,journal::Journal,
         metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
     if !installed_root() || super::current_pid()!=1 || failed() || ota_quarantined()
         || !ota_guest_fixture_matches(guid,&record.decision().id)

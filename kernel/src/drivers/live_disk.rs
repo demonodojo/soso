@@ -1063,7 +1063,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     let fresh=NativeOtaDecision::certify()?;
                     if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
                         || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                        || fresh.read_native_pair()? != (mailbox,meta) {
+                        || fresh.read_native_pair()? != (mailbox.clone(),meta) {
                         lease.poison();
                         return Err("ESP changed during A2 root work");
                     }
@@ -1094,7 +1094,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 let fresh=NativeOtaDecision::certify()?;
                 if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
                     || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    || fresh.read_native_pair()? != (mailbox.clone(),meta) {
                     return Err("ESP changed during A2 publication rehearsal");
                 }
                 let mut writer=NativeDecisionWriter {
@@ -1129,7 +1129,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 let fresh=NativeOtaDecision::certify()?;
                 if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
                     || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    || fresh.read_native_pair()? != (mailbox.clone(),meta) {
                     return Err("ESP changed during trial observation");
                 }
                 crate::println!("V12_OTA_TEST_TRIAL_PAIR_OBSERVED seq={}",record.seq);
@@ -1194,7 +1194,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     let fresh=NativeOtaDecision::certify()?;
                     if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
                         || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                        || fresh.read_native_pair()? != (mailbox,meta) {
+                        || fresh.read_native_pair()? != (mailbox.clone(),meta) {
                         return Err("ESP changed during root work");
                     }
                     Ok(())
