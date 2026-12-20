@@ -12,6 +12,43 @@ No se ha inspeccionado el disco físico de la ROG. Identificar la partición
 por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
 cualquier migración; no copiar literalmente números del plan.
 
+## A2 — OTA nativa (2026-12-20)
+
+Base: merge de #246, `0a7b5fffa2bf4e2665ee2aad0a5ce65a9f1244cb`.
+En main, check, Socker OCI y los 11 jobs de SosoFS migration finalizaron
+con éxito; el job A1 registró V12_A1_DIRECT_BOOT_AND_REBOOT_OK y el test
+FAT32 específico pasó. Esto cierra la aceptación A1 en QEMU, no la
+validación física. Los workflows exclusivos de PR no se repitieron
+en el merge. La OTA de producción sigue deshabilitada.
+
+### Seguimiento A2 (nuevo PR dedicado)
+
+- [ ] A2.1: inventario transaccional versionado con metadatos de
+  creación, reemplazo y borrado; validar rutas, identidad, permisos,
+  enlaces, contenido, límites y reanudación tras cada publicación.
+- [ ] A2.2: preparación y coordinación de la pareja kernel/rootfs,
+  evidencia de ambas versiones, suelo, exclusividad y transporte
+  durable. No usar la excepción de atomicidad QEMU en hardware.
+- [ ] A2.3: permiso de arranque de prueba de un solo uso, salud ligada
+  al intento durable, confirmación y reversión reales, sin arrancar
+  parejas incoherentes ni repetir publicaciones ambiguas.
+- [ ] A2.4: integrar soso-update (planificar, aplicar, estado,
+  confirmar, revertir, recuperar); mantener rechazo temprano en A1
+  y compatibilidad v11. No conceder acceso raw general.
+- [ ] A2.5: pruebas host, cortes en cada frontera durable, QEMU con
+  dos releases y kernels distintos, arranque normal y rollback,
+  rechazo de downgrade, ENOSPC, fallos de lectura/escritura y
+  regresiones completas v11/A1.
+- [ ] A2.6: validar en NVMe desechable y acreditar release frontera,
+  copia/restore completo y migración de la ROG; publicar sólo
+  después de revisar evidencia. B queda fuera del alcance.
+
+Primero se completan contratos y pruebas independientes sin habilitar
+escritores nuevos en distribución. Los commits intermedios pueden
+llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
+para fusionar. Nunca tratar pruebas añadidas como pruebas superadas.
+No cambiar el formato predeterminado ni escribir la ROG.
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
