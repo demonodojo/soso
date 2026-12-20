@@ -2330,7 +2330,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             esperar_en_fichero(&serial_b,"V12_OTA_A2_HISTORY_REJECTED",Duration::from_secs(240))?;
             esperar_en_fichero(&serial_b,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
             drop(guest);
-            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_b,&kernel_a,
+            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
                 soso_update_core::txn::kernel_pair::Phase::Installed,
                 soso_update_core::txn::bootrec::Decision::Armado)?;
             println!("A2 QEMU: B is installed and A is retained; rebooting to exercise failed-trial rollback.");
@@ -2341,7 +2341,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             esperar_en_fichero(&serial_a,"V12_OTA_A2_HISTORY_REJECTED",Duration::from_secs(240))?;
             esperar_en_fichero(&serial_a,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
             drop(guest);
-            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_a,&kernel_a,
+            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_a,&kernel_a,&kernel_b,&kernel_a,
                 soso_update_core::txn::kernel_pair::Phase::Restored,
                 soso_update_core::txn::bootrec::Decision::Revertir)?;
             println!("A2 QEMU: generation A restored from the retained backup; rootfs remained quarantined.");
@@ -3084,7 +3084,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     let journal_state=TxnState::Probando;
     a2_verify_root(&image,&release,true,journal_state)?;
     a2_verify_disk_guard(&image,&disk_guard)?;
-    verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
+    verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
         kernel_pair::Phase::Booted,Decision::Probando)?;
 
     let serial_trial=work.join("boot-a2-generation-b-trial.log");
@@ -3110,7 +3110,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         esperar_en_fichero(&serial_restore,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",Duration::from_secs(240))?;
         esperar_en_fichero(&serial_restore,"V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
         drop(guest);
-        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,&kernel_b,&kernel_a,
             kernel_pair::Phase::Restored,Decision::Revertido)?;
         a2_verify_root(&image,&release,false,TxnState::Revertido)?;
         let serial_restored_boot=work.join("boot-a2-generation-a-restored-shell.log");
@@ -3119,7 +3119,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         esperar_en_fichero(&serial_restored_boot,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
         esperar_en_fichero(&serial_restored_boot,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
         drop(guest);
-        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,&kernel_b,&kernel_a,
             kernel_pair::Phase::Restored,Decision::Revertido)?;
         a2_verify_root(&image,&release,false,TxnState::Revertido)?;
         a2_verify_disk_guard(&image,&disk_guard)?;
@@ -3127,7 +3127,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     } else {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
         drop(guest);
-        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
             kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         let serial_confirmed_boot=work.join("boot-a2-generation-b-confirmed-shell.log");
@@ -3136,7 +3136,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         esperar_en_fichero(&serial_confirmed_boot,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
         esperar_en_fichero(&serial_confirmed_boot,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
         drop(guest);
-        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
             kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         a2_verify_disk_guard(&image,&disk_guard)?;
@@ -3243,10 +3243,11 @@ fn launch_a2_kernel_pair_direct(
 
 fn verify_a2_kernel_pair_fixture(
     image:&Path, esp:u64, expected_active:&[u8], expected_backup:&[u8],
+    expected_new_kernel:&[u8], expected_old_kernel:&[u8],
     expected_phase:soso_update_core::txn::kernel_pair::Phase,
     expected_decision:soso_update_core::txn::bootrec::Decision,
 )->Result<(),String> {
-    use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair};
+    use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair,journal::Contenido};
     let name=crate::fat32_write::find_root_kernel_name(image,esp)?;
     let active=crate::fat32_write::read_root_file(image,esp,&name)?;
     if active!=expected_active {return Err("A2 QEMU active kernel differs from expected generation".into());}
@@ -3255,13 +3256,27 @@ fn verify_a2_kernel_pair_fixture(
         return Err("A2 QEMU retained kernel backup differs from the previous generation".into());
     }
     let pair=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
-    if kernel_pair::pick(&pair).map_err(|e|format!("A2 QEMU pair record: {e:?}"))?.phase!=expected_phase {
+    let pair=kernel_pair::pick(&pair).map_err(|e|format!("A2 QEMU pair record: {e:?}"))?;
+    if pair.phase!=expected_phase {
         return Err("A2 QEMU kernel-pair phase differs from expected state".into());
     }
+    let expected_new=Contenido{size:expected_new_kernel.len() as u64,
+        hash:soso_update_core::hex_sha256(expected_new_kernel)};
+    let expected_old=Contenido{size:expected_old_kernel.len() as u64,
+        hash:soso_update_core::hex_sha256(expected_old_kernel)};
+    if pair.new_kernel!=expected_new || pair.old_kernel!=expected_old {
+        return Err("A2 QEMU kernel-pair record does not bind the exact A/B kernel images".into());
+    }
     let decision=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
-    if BoundBootRecord::pick(&decision).map_err(|e|format!("A2 QEMU bound decision: {e:?}"))?
-        .decision().decision!=expected_decision {
+    let decision=BoundBootRecord::pick(&decision)
+        .map_err(|e|format!("A2 QEMU bound decision: {e:?}"))?;
+    if decision.decision().decision!=expected_decision {
         return Err("A2 QEMU EFI decision differs from expected state".into());
+    }
+    if pair.id!=decision.decision().id
+        || pair.version_new!=decision.decision().version_nueva
+        || pair.version_old!=decision.decision().version_anterior {
+        return Err("A2 QEMU kernel pair and EFI decision refer to different release generations".into());
     }
     Ok(())
 }
