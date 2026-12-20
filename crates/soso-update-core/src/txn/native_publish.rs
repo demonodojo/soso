@@ -627,6 +627,47 @@ mod tests {
     }
 
     #[test]
+    fn first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root() {
+        use alloc::collections::BTreeMap;
+        use super::super::{bootrec::BootRecord,metadata::{NativeMetadata,FileMetadata},
+            journal::Progreso};
+        let f=a2_fixture();
+        let mut journal=f.journal.clone();
+        journal.estado=TxnState::Armado;
+        journal.seq=3;
+        for entry in &mut journal.entradas {entry.progreso=Progreso::Respaldado;}
+        let before=BTreeMap::from([
+            ("bin/app".into(),*f.metadata.before("bin/app").unwrap()),
+            ("etc/soso-release".into(),*f.metadata.before("etc/soso-release").unwrap()),
+        ]);
+        let after=BTreeMap::from([
+            ("bin/app".into(),*f.metadata.after("bin/app").unwrap()),
+            ("etc/soso-release".into(),*f.metadata.after("etc/soso-release").unwrap()),
+        ]);
+        let metadata=NativeMetadata::new(&journal,before,after).unwrap();
+        let transaction=metadata.format(&journal).unwrap();
+        let old_id=TxnId::from_manifest(b"previous stable release");
+        let mut old=BootRecord::nuevo(Decision::Idle,old_id,"1.0.0","1.0.0",1);
+        old.elevar_suelo("1.0.0").unwrap();
+        let mut image=alloc::vec![0;BootLayout::Native.size()];
+        let at=old.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&old.format_layout(BootLayout::Native).unwrap());
+        let raw=journal.format();
+        let plan=BoundPublication::prepare_arm(&image,[None,Some(raw.as_slice())],
+            &f.manifest,&f.release_raw,crate::sha256(&f.release_raw),&transaction,4096,4096)
+            .unwrap().certify_pair(&f.old_release,&f.old_kernel,
+                |p,m|a2_read(&f,false,p,m)).unwrap();
+        let mut disk=Disk{image,writes:0,fail:0,fenced:false};
+        BoundSession::default().publish(&plan,&mut disk).unwrap();
+        let armed=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(armed.decision().decision,Decision::Armado);
+        assert_eq!(armed.decision().seq,2);
+        assert_eq!(armed.decision().version_anterior,"1.0.0");
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native,&disk.image),Err(
+            super::super::bootrec::BootRecError::Registro(crate::RecordError::FormatoDesconocido(4))));
+    }
+
+    #[test]
     fn bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps() {
         let f=a2_fixture();
         let jraw=f.journal.format();
