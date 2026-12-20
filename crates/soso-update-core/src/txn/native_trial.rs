@@ -237,7 +237,7 @@ mod tests {
         let transaction=meta.format(&j).unwrap();
         let mut r=BootRecord::nuevo(Decision::Probando,id,"1.1.0","1.0.0",7).con_punto(id);
         r.elevar_suelo("1.0.0").unwrap();
-        let bound=BoundBootRecord::new(r,[3;32],crate::sha256(&transaction)).unwrap();
+        let bound=BoundBootRecord::new(r.clone(),[3;32],crate::sha256(&transaction)).unwrap();
         let binding=BoundBinding::new(&bound,&j,"abcd",&transaction).unwrap();
         let mut store=Mem::default();
         let permit=consume_bound(&mut store,binding.clone()).unwrap();
