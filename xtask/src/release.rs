@@ -148,6 +148,7 @@ pub fn run(args: &[String]) {
     native_files.insert("etc/soso-release".into(),FileMetadata{
         uid:0,gid:0,mode:0o644,mtime:identity_mtime,
     });
+    let native_file_count=native_files.len();
     let native_metadata=ReleaseMetadata::new(manifest_text.as_bytes(),native_files)
         .unwrap_or_else(|e|{eprintln!("release: metadata nativa inválida: {e:?}");exit(1)});
     let native_metadata_bytes=native_metadata.format(manifest_text.as_bytes())
@@ -175,7 +176,7 @@ pub fn run(args: &[String]) {
     println!("  rootfs.pack ({} B)", pack_blob.len());
     println!("  manifest.txt ({} ficheros)", manifest.files.len());
     println!("  metadata.release.rec ({} entradas; SHA-256 {})",
-        native_files.len(),hex_sha256(&native_metadata_bytes));
+        native_file_count,hex_sha256(&native_metadata_bytes));
 
     if !publish {
         println!("release: usa --publish para subir con gh release create");
