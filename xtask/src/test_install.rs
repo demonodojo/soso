@@ -3046,8 +3046,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
     let reapply_out=String::from_utf8_lossy(&reapply_out);
-    if reapply_code==0 || !reapply_out.contains("registro EFI no está vacío/Idle") {
-        return Err(format!("updater did not fail closed over an already armed EFI decision ({reapply_code}): {reapply_out}"));
+    if reapply_code==0 || !reapply_out.contains("no puedo bloquear la operación A2") {
+        return Err(format!("updater did not refuse a second writer while the A2 decision was armed ({reapply_code}): {reapply_out}"));
     }
     drop(guest);
 
