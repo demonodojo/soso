@@ -326,6 +326,7 @@ mod tests {
     #[derive(Clone)]
     struct Mem {
         dirs:Vec<String>, history:BTreeMap<String,Vec<u8>>, active:BTreeMap<String,Vec<u8>>,
+        metadata:BTreeMap<String,FileMetadata>,
         writes:usize, cut:Option<usize>, fenced:bool,
     }
     impl Mem {
@@ -356,6 +357,28 @@ mod tests {
             self.history.insert(path.into(),data.to_vec());self.step()
         }
         fn fence_uncertain(&mut self) {self.fenced=true;}
+        fn active_image(&mut self,path:&str,max:usize)->Result<Option<FileImage>,()> {
+            match (self.active.get(path),self.metadata.get(path)) {
+                (Some(data),Some(metadata)) if data.len()<=max=>
+                    Ok(Some(FileImage{data:data.clone(),metadata:*metadata})),
+                (None,None)=>Ok(None),
+                _=>Err(()),
+            }
+        }
+        fn publish_image(&mut self,path:&str,expected:Option<&FileImage>,
+            target:Option<(&[u8],FileMetadata)>)->Result<(),()> {
+            if self.fenced || self.active_image(path,usize::MAX)?.as_ref()!=expected {return Err(());}
+            match target {
+                Some((data,metadata))=>{
+                    self.active.insert(path.into(),data.to_vec());
+                    self.metadata.insert(path.into(),metadata);
+                }
+                None=>{self.active.remove(path);self.metadata.remove(path);}
+            }
+            // One simulated durable publication, with the possible cut
+            // after both bytes and metadata became visible.
+            self.step()
+        }
     }
     fn content(b:&[u8])->Contenido {Contenido{size:b.len() as u64,hash:crate::hex_sha256(b)}}
     fn fixture()->(Mem,BootRecord,Contenido,Contenido) {
@@ -366,7 +389,7 @@ mod tests {
         j.estado=TxnState::Armado;j.seq=1;
         j.kernel_anterior=Some(old.clone());j.kernel_nuevo=Some(new.clone());
         let mut m=Mem{dirs:alloc::vec![id.dir()],history:BTreeMap::new(),active:BTreeMap::new(),
-            writes:0,cut:None,fenced:false};
+            metadata:BTreeMap::new(),writes:0,cut:None,fenced:false};
         for (path,before,after) in [(FILE,&b"old"[..],&b"new"[..]),
             (RELEASE,&b"version=1.0.0\n"[..],&b"version=1.1.0\n"[..])] {
             m.active.insert(path.into(),before.to_vec());
@@ -382,6 +405,101 @@ mod tests {
         m.history.insert(format!("{base}/diario.1"),j.format());
         (m,BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id),old,new)
     }
+    fn metadata_fixture()->(Mem,BootRecord,Contenido,Contenido,NativeMetadata) {
+        let (mut m,r,old,new)=fixture();
+        let base=format!("{}/{}",history::BASE,r.dir);
+        let mut j=select(&copies(&mut m,&base).unwrap()).unwrap();
+        let original=FileMetadata{uid:7,gid:9,mode:0o751,mtime:10};
+        let updated=FileMetadata{uid:0,gid:0,mode:0o644,mtime:20};
+        let release=FileMetadata{uid:0,gid:0,mode:0o644,mtime:10};
+        m.metadata=BTreeMap::from([(FILE.into(),original),(RELEASE.into(),release),
+            ("lib/remove".into(),original)]);
+        m.active.insert("lib/remove".into(),b"remove me".to_vec());
+        m.history.insert(source(&base,De::Respaldo,"lib/remove"),b"remove me".to_vec());
+        m.history.insert(source(&base,De::Preparado,"bin/add"),b"new file".to_vec());
+        j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Respaldado,
+            path:"bin/add".into(),nuevo:Some(content(b"new file")),respaldo:None});
+        j.entradas.push(Entrada{accion:Accion::Borrar,progreso:Progreso::Respaldado,
+            path:"lib/remove".into(),nuevo:None,respaldo:Some(content(b"remove me"))});
+        // Metadata-only change: identical contents must not be mistaken for
+        // a completed mutation when uid, mode or mtime still differ.
+        let path="lib/metadata-only";
+        m.active.insert(path.into(),b"same".to_vec());
+        m.metadata.insert(path.into(),original);
+        for de in [De::Respaldo,De::Preparado] {
+            m.history.insert(source(&base,de,path),b"same".to_vec());
+        }
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+            path:path.into(),nuevo:Some(content(b"same")),respaldo:Some(content(b"same"))});
+        let before=m.metadata.clone();
+        let after=BTreeMap::from([(FILE.into(),updated),(RELEASE.into(),release),
+            ("bin/add".into(),updated),(path.into(),updated)]);
+        let meta=NativeMetadata::new(&j,before,after).unwrap();
+        let mut entries=j.entradas.clone();
+        for e in &mut entries {e.nuevo=None;}
+        let point=Punto::nuevo(r.id,"1.0.0","fixture","esp",old.clone(),entries);
+        m.history.insert(format!("{base}/punto.rec"),point.format());
+        m.history.insert(format!("{base}/diario.1"),j.format());
+        m.history.insert(format!("{base}/metadata.native.rec"),meta.format(&j).unwrap());
+        (m,r,old,new,meta)
+    }
+
+    #[test]
+    fn metadata_apply_and_revert_resume_after_each_publication() {
+        let (initial,r,old,new,meta)=metadata_fixture();
+        let mut applied=initial.clone();
+        let j=run_with_metadata(&mut applied,&r,"esp",&new,&old,Direction::Apply,&meta).unwrap();
+        assert_eq!(j.estado,TxnState::Probando);
+        assert!(!applied.active.contains_key("lib/remove"));
+        assert_eq!(applied.active.get("bin/add").unwrap(),b"new file");
+        assert_eq!(applied.metadata.get("lib/metadata-only"),meta.after("lib/metadata-only"));
+        for cut in 1..=applied.writes {
+            let mut m=initial.clone();m.cut=Some(cut);
+            assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
+            assert!(m.fenced);m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Probando {
+                run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).unwrap();
+            }
+            assert_eq!(m.active,applied.active,"apply cut {cut}");
+            assert_eq!(m.metadata,applied.metadata,"apply cut {cut}");
+        }
+        let mut reverse=r.clone();reverse.decision=Decision::Revertir;reverse.seq+=1;
+        applied.writes=0;
+        let mut restored=applied.clone();
+        assert_eq!(run_with_metadata(&mut restored,&reverse,"esp",&old,&old,Direction::Revert,&meta)
+            .unwrap().estado,TxnState::Revertido);
+        assert_eq!(restored.active,initial.active);
+        assert_eq!(restored.metadata,initial.metadata);
+        for cut in 1..=restored.writes {
+            let mut m=applied.clone();m.cut=Some(cut);
+            assert!(run_with_metadata(&mut m,&reverse,"esp",&old,&old,Direction::Revert,&meta).is_err());
+            assert!(m.fenced);m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Revertido {
+                run_with_metadata(&mut m,&reverse,"esp",&old,&old,Direction::Revert,&meta).unwrap();
+            }
+            assert_eq!(m.active,initial.active,"revert cut {cut}");
+            assert_eq!(m.metadata,initial.metadata,"revert cut {cut}");
+        }
+    }
+
+    #[test]
+    fn metadata_preflight_rejects_unexpected_state_before_mutation() {
+        let (initial,r,old,new,meta)=metadata_fixture();
+        let mut m=initial.clone();
+        m.metadata.get_mut("lib/remove").unwrap().mode=0o777;
+        assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
+        assert_eq!(m.writes,0);
+        let mut m=initial.clone();
+        m.history.remove(&format!("{}/{}/metadata.native.rec",history::BASE,r.dir));
+        assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
+        assert_eq!(m.writes,0);
+        let mut m=initial;
+        assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply),Err(Error::Unsupported));
+        assert_eq!(m.writes,0);
+    }
+
     #[test]
     fn preflight_rejects_bad_later_backup_before_any_write() {
         let (mut m,r,old,new)=fixture();
