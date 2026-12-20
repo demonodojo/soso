@@ -3046,7 +3046,16 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
             kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
-        println!("A2 QEMU real updater, rootfs/kernel trial and PID-1 confirmation OK");
+        let serial_confirmed_boot=work.join("boot-a2-generation-b-confirmed-shell.log");
+        let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_confirmed_boot,
+            &format!("OVMF_VARS-v12-a2-{label}-confirmed-shell.fd"))?;
+        esperar_en_fichero(&serial_confirmed_boot,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_confirmed_boot,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        drop(guest);
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
+            kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
+        a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
+        println!("A2 QEMU real updater, rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
     }
     Ok(())
 }
