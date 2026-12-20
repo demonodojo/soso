@@ -14,6 +14,7 @@ pub mod journal;
 pub mod history;
 pub mod native_publish;
 pub mod native_apply;
+pub mod native_plan;
 pub mod native_trial;
 pub mod nvme_atomic;
 pub mod metadata;
