@@ -1256,6 +1256,48 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     Ok(false)
 }
 
+/// Early boot entry point for the disposable native-A2 coordinator.
+/// A return value of false means that a durable decision was published or
+/// the evidence is ambiguous: do not start userspace before a fresh boot.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn recuperar_native()->bool {
+    if !protected_root() || !crate::task::v12_io::installed_root() {
+        return true;
+    }
+    if crate::task::v12_io::ota_quarantined() || crate::task::current_pid()!=0 {
+        return false;
+    }
+    let Some(_window)=begin_native_recovery() else {
+        crate::println!("V12_OTA_RECOVERY_WINDOW_DENIED");
+        return false;
+    };
+    let slot=match NativeOtaDecision::certify() {
+        Ok(slot)=>slot,
+        Err(e)=>{
+            crate::println!("V12_OTA_RECOVERY_SLOT_REJECTED: {e}");
+            return false;
+        }
+    };
+    let before=match slot.read() {
+        Ok(bytes)=>bytes,
+        Err(e)=>{
+            crate::println!("V12_OTA_RECOVERY_DECISION_READ_FAILED: {e:?}");
+            return false;
+        }
+    };
+    match rehearse_native_terminal(&slot,&before) {
+        Ok(true)=>{
+            crate::println!("V12_OTA_RECOVERY_DECISION_PUBLISHED_REBOOT_REQUIRED");
+            false
+        }
+        Ok(false)=>true,
+        Err(e)=>{
+            crate::println!("V12_OTA_RECOVERY_QUARANTINED: {e}");
+            false
+        }
+    }
+}
+
 /// Private development backend. Only the certified decision allocation
 /// may be addressed. Only the disposable-QEMU test has a constructor;
 /// there is no production or syscall activation.
