@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::test::{esperar_en_fichero, ssh_guion, ssh_guion_hasta};
+use crate::test::{esperar_en_fichero, ssh_exec, ssh_guion, ssh_guion_hasta};
 
 const SSH_PORT: u16 = 2242;
 const MAC: &str = "52:54:00:12:34:42";
