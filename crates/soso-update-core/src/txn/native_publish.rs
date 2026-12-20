@@ -117,6 +117,7 @@ pub struct BoundPublication {
     next:BoundBootRecord,
     journal:Journal,
     metadata:super::metadata::NativeMetadata,
+    verify_record:BootRecord,
 }
 impl BoundPublication {
     fn evidence(current:&BoundBootRecord,journal:&Journal,manifest:&[u8],
@@ -154,7 +155,8 @@ impl BoundPublication {
         let publication=BoundBootPublication::prepare(before,
             next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
             .map_err(|_|PublishError::Decision)?;
-        Ok(Self{before:before.to_vec(),publication,next,journal:journal.clone(),metadata})
+        let verify_record=next.decision().clone();
+        Ok(Self{before:before.to_vec(),publication,next,journal:journal.clone(),metadata,verify_record})
     }
 
     /// The root apply has completed durably (journal Probando), but the
@@ -208,7 +210,9 @@ impl BoundPublication {
         let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
         verify_pair_with_metadata(current.decision(),&journal,active_release,
             active_kernel,&metadata,read)?;
-        Self::finish(before,current,&journal,metadata,Decision::Revertir,start_bytes,failure_unit)
+        let mut plan=Self::finish(before,current,&journal,metadata,Decision::Revertir,start_bytes,failure_unit)?;
+        plan.verify_record=current.decision().clone();
+        Ok(plan)
     }
 
     /// Complete rollback publication after every old file and its metadata
@@ -238,7 +242,7 @@ impl BoundPublication {
     pub fn certify_pair(self,active_release:&[u8],active_kernel:&super::journal::Contenido,
         read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
         ->Result<BoundCertifiedPublication,PublishError> {
-        verify_pair_with_metadata(self.next.decision(),&self.journal,active_release,
+        verify_pair_with_metadata(&self.verify_record,&self.journal,active_release,
             active_kernel,&self.metadata,read)?;
         Ok(BoundCertifiedPublication(self))
     }
