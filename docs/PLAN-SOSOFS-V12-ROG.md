@@ -224,12 +224,16 @@ registrando el SHA exacto y los logs.
 
 **Avance posterior (PR #248):**
 
-- Se implementa recuperación de staging temporal huérfano en `soso-update`, pero
-  únicamente si el historial comprometido está vacío y el registro EFI nativo se
-  puede certificar como vacío/Idle. Registros desconocidos, decisiones activas,
-  nombres ajenos, enlaces, tipos especiales, hard links, enumeraciones parciales o
-  errores de flush hacen fallar en cerrado; se sincronizan los directorios tras retirar
-  cada árbol temporal. Se añaden pruebas unitarias del formato de nombre.
+- Se implementa recuperación de ambos estados no comprometidos. Antes del
+  rename, sólo retira temporales con nombre `id-pid` válido si el historial está
+  vacío y la decisión EFI es Idle. Después del rename pero antes del armado, sólo
+  descarta un único directorio cuyo diario esté completo en estado Armado, con todas
+  las entradas respaldadas, manifiesto/hash, metadata de release y transacción,
+  punto, respaldos e imágenes de etapa verificados, y decisión EFI aún Idle. La
+  recuperación requiere la exclusión A2. Cualquier decisión activa/ambigua, diario
+  terminal, directorio adicional, enlace, hard link, tipo especial, discrepancia o
+  fallo de lectura/flush conserva la evidencia y falla en cerrado. Se sincronizan
+  los directorios tras retirar el árbol.
 - Se añade un kernel B de prueba con ELF deliberadamente distinto y marcadores
   de arranque A/B. El nuevo comando `cargo xtask test-install-v12-a2` compila el
   shim con `a2-test-writer`, prepara un ESP desechable y comprueba en QEMU que el
@@ -267,6 +271,13 @@ duplicado/incompleto del selector `BoundBootRecord::pick`. Se retiró ese bloque
 huérfano en `6593771f60f27e5117948cdf44255c550baf7035`; el siguiente SHA debe
 repetir la compilación y todas las suites. No se considera superada ninguna prueba
 de ese primer intento.
+
+La segunda ejecución (SHA `926d56d082a9fdde6061f65eba3bcaab113ce614`)
+alcanzó `native_publish.rs` y encontró incompleto el atributo `derive` de
+`BoundSession`; se corrigió en `7a33e3f13b0f43d1ca5d5a7d517bc91c178e06fa`.
+Tampoco se considera superada ninguna prueba de esa ejecución. La recuperación
+de historial no armado añadida después aún necesita compilación y pruebas en el
+SHA final del PR.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
