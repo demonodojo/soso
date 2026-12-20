@@ -466,6 +466,7 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
 pub(crate) fn boot_history_bound(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<soso_update_core::txn::history::Report,
         soso_update_core::txn::history::HistoryError> {
+    use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{bootrec::BoundBootRecord,journal::Journal,history::{self,HistoryError}};
     if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
         || record.decision().dir!=record.decision().id.dir() {
@@ -541,6 +542,7 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
     guid:&str,retained:&soso_update_core::txn::journal::Contenido,
     direction:soso_update_core::txn::native_apply::Direction)
     ->Result<soso_update_core::txn::journal::Journal,soso_update_core::txn::native_apply::Error> {
+    use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{history,native_apply::{self,Error}};
     use sosofs::permissions::{InodePermissions,OtaFileImage};
     if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
@@ -701,6 +703,7 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
     ->Result<(soso_update_core::txn::native_publish::BoundCertifiedPublication,
         soso_update_core::txn::history::Report),
         soso_update_core::txn::native_publish::PublishError> {
+    use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{
         bootrec::{BoundBootRecord,Decision},
         history::{self,HistoryError},
@@ -895,6 +898,7 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<(),()> {
+    use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{history,native_apply,native_publish::observe_bound_trial,
         native_trial::BoundBinding,bootrec::Decision,journal::Journal,
         metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
