@@ -12,14 +12,14 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libsoso::{print, println, sys};
-use soso_abi::{O_RDONLY, O_WRONLY, UPD_WHICH_KERNEL, UPD_WHICH_MAILBOX, UPD_WHICH_META};
+use soso_abi::{O_RDONLY, O_WRONLY, UPD_WHICH_KERNEL, UPD_WHICH_MAILBOX, UPD_WHICH_META, UPD_WHICH_KERNEL_STAGE, UPD_WHICH_KERNEL_STAGE_META};
 use soso_update_core::canal::{self, Conf, Origen};
 use soso_update_core::descarga::{self, Etapa};
 use soso_update_core::txn::journal::Contenido;
 use soso_update_core::txn::punto::{crear_punto, Almacen, Cambio, CrearError, Punto};
 use soso_update_core::txn::bootrec::{BootRecord, Decision};
 use soso_update_core::txn::journal::{Accion, Entrada, Journal, Progreso};
-use soso_update_core::txn::TxnState;
+use soso_update_core::txn::{TxnState,TxnEvent};
 use soso_update_core::txn::TxnId;
 use soso_update_core::compat::{CompatError, Equipo};
 use soso_update_core::hash::{hex_sha256, Hasher};
@@ -1523,6 +1523,413 @@ fn native_target_inventory(
     });
     if files.len()!=release.len() {return Err("el manifiesto y metadata.release.rec no describen el mismo inventario");}
     Ok(files)
+}
+
+
+fn native_file_bytes(path:&str,expected:&soso_update_core::txn::native_plan::FileImage)
+    ->Result<Vec<u8>,String> {
+    if !soso_update_core::es_administrada(path) || path.starts_with('/') {
+        return Err(format!("ruta fuera del inventario nativo: {path}"));
+    }
+    let full=format!("/{path}");
+    let mut before=soso_abi::StatV12::default();
+    if sys::stat_v12(&full,&mut before)<0 || before.file_type!=soso_abi::FILE_TYPE_REGULAR
+        || before.nlink!=1 || before.mode&!0o777!=0
+        || before.size!=expected.content.size || before.uid!=expected.metadata.uid
+        || before.gid!=expected.metadata.gid || before.mode!=expected.metadata.mode
+        || before.mtime!=expected.metadata.mtime {
+        return Err(format!("metadatos o tipo cambiaron antes de respaldar {path}"));
+    }
+    let fd=sys::open(&full,O_RDONLY);
+    if fd<0 {return Err(format!("no pude abrir {path} para respaldo (errno {})",-fd));}
+    let result=(||->Result<Vec<u8>,String> {
+        let mut opened=soso_abi::Stat::default();
+        if sys::fstat(fd as u64,&mut opened)<0 || !native_fd_matches(&opened,&before) {
+            return Err(format!("{path} cambió al abrirlo"));
+        }
+        let size=usize::try_from(before.size).map_err(|_|format!("tamaño inválido en {path}"))?;
+        if size>soso_update_core::txn::history::MAX_BACKUP {
+            return Err(format!("{path} supera el límite de respaldo"));
+        }
+        let mut data=alloc::vec![0u8;size];
+        let mut offset=0usize;
+        while offset<size {
+            let n=sys::read(fd as u64,&mut data[offset..]);
+            if n<=0 {return Err(format!("lectura incompleta de {path}"));}
+            offset=offset.checked_add(n as usize).ok_or_else(||format!("tamaño desbordado en {path}"))?;
+            if offset>size {return Err(format!("{path} creció durante la lectura"));}
+        }
+        let mut extra=[0u8;1];
+        if sys::read(fd as u64,&mut extra)!=0 {return Err(format!("{path} creció durante el respaldo"));}
+        let mut after=soso_abi::Stat::default();
+        if sys::fstat(fd as u64,&mut after)<0 || !native_fd_matches(&after,&before) {
+            return Err(format!("{path} cambió durante el respaldo"));
+        }
+        if hex_sha256(&data)!=expected.content.hash {
+            return Err(format!("hash de {path} no coincide con el inventario"));
+        }
+        Ok(data)
+    })();
+    let close=sys::close(fd as u64);
+    let data=result?;
+    if close<0 {return Err(format!("no pude cerrar {path}"));}
+    let mut after=soso_abi::StatV12::default();
+    if sys::stat_v12(&full,&mut after)<0 || !native_stat_same(&before,&after) {
+        return Err(format!("la ruta {path} cambió tras el respaldo"));
+    }
+    Ok(data)
+}
+
+fn native_fsync_dir(path:&str)->Result<(),String> {
+    let fd=sys::open(path,O_RDONLY);
+    if fd<0 {return Err(format!("no pude abrir el directorio {path} para fsync"));}
+    let sync=sys::fsync(fd as u64);
+    let close=sys::close(fd as u64);
+    if sync<0 || close<0 {return Err(format!("no pude hacer durable el directorio {path}"));}
+    Ok(())
+}
+
+fn native_fsync_existing(path:&str)->Result<(),String> {
+    let fd=sys::open(path,O_RDONLY);
+    if fd<0 {return Err(format!("no pude abrir {path} para fsync"));}
+    let sync=sys::fsync(fd as u64);
+    let close=sys::close(fd as u64);
+    if sync<0 || close<0 {return Err(format!("no pude hacer durable {path}"));}
+    if let Some((parent,_))=path.rsplit_once('/') {native_fsync_dir(parent)?;}
+    Ok(())
+}
+
+/// Recreate one exact file, sync it, and verify the bytes through a fresh
+/// descriptor. Used for all A2 sidecars, backups and staged rootfs images.
+fn native_write_verified(path:&str,data:&[u8])->Result<(),String> {
+    if let Some((parent,_))=path.rsplit_once('/') {
+        crear_arbol(parent).map_err(String::from)?;
+    }
+    let _=sys::unlink(path);
+    let fd=sys::open(path,O_WRONLY);
+    if fd<0 {return Err(format!("no pude crear {path} (errno {})",-fd));}
+    let write=sys::write_all(fd as u64,data);
+    let sync=if write.is_ok(){sys::fsync(fd as u64)}else{-1};
+    let close=sys::close(fd as u64);
+    if write.is_err() || sync<0 || close<0 {
+        return Err(format!("escritura durable fallida en {path}"));
+    }
+    let readback=read_file_bytes(path,data.len().saturating_add(1))
+        .ok_or_else(||format!("no pude releer {path}"))?;
+    if readback!=data {return Err(format!("readback distinto en {path}"));}
+    if let Some((parent,_))=path.rsplit_once('/') {native_fsync_dir(parent)?;}
+    Ok(())
+}
+
+fn native_history_empty()->Result<(),String> {
+    let fd=sys::open(soso_update_core::txn::history::BASE,O_RDONLY);
+    if fd==-soso_abi::ENOENT {return Ok(());}
+    if fd<0 {return Err("no pude inspeccionar el historial A2 anterior".into());}
+    let mut batch=[soso_abi::Dirent::default();32];
+    let mut entries=0usize;
+    loop {
+        let n=sys::getdents(fd as u64,&mut batch);
+        if n<0 {let _=sys::close(fd as u64);return Err("no pude enumerar el historial A2".into());}
+        if n==0 {break;}
+        if n as usize%soso_abi::DIRENT_SIZE!=0 {
+            let _=sys::close(fd as u64);
+            return Err("getdents devolvió un registro parcial en el historial A2".into());
+        }
+        let count=(n as usize/soso_abi::DIRENT_SIZE).min(batch.len());
+        for entry in &batch[..count] {
+            let name=core::str::from_utf8(entry.name_bytes())
+                .map_err(|_|"nombre inválido en el historial A2")?;
+            if name!="." && name!=".." {entries+=1;}
+        }
+    }
+    let close=sys::close(fd as u64);
+    if close<0 {return Err("no pude cerrar el historial A2".into());}
+    if entries!=0 {
+        return Err("hay puntos A2/legacy retenidos; la rotación multi-release aún no está habilitada".into());
+    }
+    Ok(())
+}
+
+fn native_save_backups(base:&str,before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
+    journal:&Journal)->Result<(),String> {
+    for entry in &journal.entradas {
+        match (&entry.respaldo,before.get(&entry.path)) {
+            (Some(expected),Some(image)) if expected==&image.content=>{
+                let data=native_file_bytes(&entry.path,image)?;
+                let dest=format!("{base}/respaldo/{}",entry.path);
+                native_write_verified(&dest,&data)?;
+                let readback=read_file_bytes(&dest,data.len().saturating_add(1))
+                    .ok_or_else(||format!("no pude releer respaldo de {}",entry.path))?;
+                if readback!=data || hex_sha256(&readback)!=expected.hash {
+                    return Err(format!("respaldo no verificable: {}",entry.path));
+                }
+            }
+            (None,None)=>{},
+            _=>return Err(format!("el diario y el inventario discrepan en {}",entry.path)),
+        }
+    }
+    Ok(())
+}
+
+fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
+    plan:&soso_update_core::txn::native_plan::NativePlan,
+    before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
+    after:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>)
+    ->Result<String,String> {
+    let etapa=format!("{base}/etapa");
+    crear_arbol(&etapa).map_err(String::from)?;
+    let id=TxnId::from_manifest(man_bytes.as_bytes());
+    let etapa_rec=Etapa::nueva(id,man_bytes).format();
+    native_write_verified(&format!("{base}/etapa.rec"),&etapa_rec)?;
+
+    let download_paths:alloc::collections::BTreeSet<String>=plan.changes.iter()
+        .filter(|c|matches!(c.kind,
+            soso_update_core::txn::native_plan::ChangeKind::Added
+            |soso_update_core::txn::native_plan::ChangeKind::Content
+            |soso_update_core::txn::native_plan::ChangeKind::ContentAndMetadata))
+        .map(|c|c.path.clone()).filter(|p|p!="etc/soso-release").collect();
+    let mut download_files:Vec<FileEntry>=Vec::new();
+    for path in &download_paths {
+        let file=man.files.iter().find(|f|f.path==*path)
+            .ok_or_else(||format!("el manifiesto no contiene el fichero objetivo {path}"))?;
+        download_files.push(file.clone());
+    }
+    let pending=descarga::pendientes_de(&download_files,|f|etapa_lista(&etapa,f));
+    let spans=plan::plan_spans(&pending,plan::GAP_MAX,plan::SPAN_MAX);
+    for span in &spans {
+        bajar_span(opts,&etapa,&pending,span).map_err(String::from)?;
+    }
+
+    for change in &plan.changes {
+        let Some(target)=after.get(&change.path) else {continue;};
+        let destination=format!("{etapa}/{}",change.path);
+        if change.path=="etc/soso-release" {
+            let identity=texto_release(man,false);
+            native_write_verified(&destination,identity.as_bytes())?;
+        } else if let Some(old)=before.get(&change.path).filter(|old|old.content==target.content) {
+            let bytes=native_file_bytes(&change.path,old)?;
+            native_write_verified(&destination,&bytes)?;
+        } else {
+            let file=man.files.iter().find(|f|f.path==change.path)
+                .ok_or_else(||format!("falta el artefacto de {}",change.path))?;
+            if !etapa_lista(&etapa,file) {
+                return Err(format!("la etapa no contiene un fichero verificado: {}",change.path));
+            }
+            native_fsync_existing(&destination)?;
+        }
+        let raw=read_file_bytes(&destination,usize::try_from(target.content.size)
+            .unwrap_or(usize::MAX).saturating_add(1))
+            .ok_or_else(||format!("no pude releer etapa/{}",change.path))?;
+        if raw.len() as u64!=target.content.size || hex_sha256(&raw)!=target.content.hash {
+            return Err(format!("hash/tamaño de etapa no coincide: {}",change.path));
+        }
+    }
+    native_fsync_dir(&etapa)?;
+    Ok(etapa)
+}
+
+fn native_stage_kernel(opts:&Opts,man:&Manifest,man_bytes:&str,old_kernel:&Contenido,
+    version_old:&str)->Result<(),String> {
+    if man.kernel_size==0 || man.kernel_size>soso_abi::UPD_KERNEL_SLOT_SIZE as u64 {
+        return Err("tamaño del kernel nuevo fuera del slot A2".into());
+    }
+    let artifact=opts.origen.artefacto("kernel-x86_64");
+    let bytes=if opts.origen.es_local() {
+        leer_fichero_local(&artifact).ok_or_else(||format!("no pude leer {artifact}"))?
+    } else {
+        net::https_download_all(&artifact).map_err(String::from)?
+    };
+    if bytes.len() as u64!=man.kernel_size || hex_sha256(&bytes)!=man.kernel_hash {
+        return Err("el artefacto kernel-x86_64 no coincide con el manifiesto".into());
+    }
+    let mut offset=0usize;
+    while offset<bytes.len() {
+        let end=(offset+CHUNK).min(bytes.len());
+        let padded=pad_sector(&bytes[offset..end]);
+        let written=sys::upd_write(UPD_WHICH_KERNEL_STAGE,offset as u64,&padded);
+        if written!=padded.len() as i64 {
+            return Err(format!("no pude escribir SOSONXT.BIN en el offset {offset}"));
+        }
+        offset=end;
+    }
+    let mut hasher=Hasher::new();
+    let mut offset=0usize;
+    while offset<bytes.len() {
+        let end=(offset+CHUNK).min(bytes.len());
+        let take=end-offset;
+        let read_len=(take+SECTOR-1)&!(SECTOR-1);
+        let mut buffer=alloc::vec![0u8;read_len];
+        let n=sys::upd_read(UPD_WHICH_KERNEL_STAGE,offset as u64,&mut buffer);
+        if n!=read_len as i64 {return Err(format!("readback incompleto de SOSONXT.BIN en {offset}"));}
+        hasher.update(&buffer[..take]);
+        offset=end;
+    }
+    if hasher.finish_hex()!=man.kernel_hash {
+        return Err("readback SHA-256 de SOSONXT.BIN no coincide".into());
+    }
+
+    let new_kernel=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
+    let pair=soso_update_core::txn::kernel_pair::Record::new(
+        TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,version_old,
+        new_kernel,old_kernel.clone()).map_err(|e|format!("metadatos de pareja kernel inválidos: {e:?}"))?;
+    let empty=soso_update_core::txn::kernel_pair::Record::format_empty();
+    let n=sys::upd_write(UPD_WHICH_KERNEL_STAGE_META,0,&empty);
+    if n!=empty.len() as i64 {return Err("no pude reinicializar SOSONXT.MET".into());}
+    let publication=soso_update_core::txn::kernel_pair::Publication::prepare_first(&empty,pair)
+        .map_err(|e|format!("no pude preparar SOSONXT.MET: {e:?}"))?;
+    let n=sys::upd_write(UPD_WHICH_KERNEL_STAGE_META,publication.offset() as u64,publication.slot());
+    if n!=publication.slot().len() as i64 {return Err("no pude publicar el registro SOSONXT.MET".into());}
+    let mut readback=alloc::vec![0u8;soso_update_core::txn::kernel_pair::IMAGE_SIZE];
+    let n=sys::upd_read(UPD_WHICH_KERNEL_STAGE_META,0,&mut readback);
+    if n!=readback.len() as i64 {return Err("readback incompleto de SOSONXT.MET".into());}
+    publication.verify(&readback).map_err(|e|format!("readback SOSONXT.MET no válido: {e:?}"))?;
+    Ok(())
+}
+
+fn native_journal_bytes(plan:&mut soso_update_core::txn::native_plan::NativePlan)
+    ->Result<(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>),String> {
+    let mut j0=plan.journal.clone();
+    j0.seq=0;
+    j0.validate_native().map_err(|e|format!("diario inicial A2 inválido: {e:?}"))?;
+    let j0_bytes=j0.format();
+    let mut j1=j0.clone();
+    for entry in &mut j1.entradas {entry.progreso=Progreso::Respaldado;}
+    j1.avanzar(TxnEvent::DescargaVerificada)
+        .map_err(|e|format!("transición Preparado A2 inválida: {e:?}"))?;
+    j1.validate_native().map_err(|e|format!("diario Preparado A2 inválido: {e:?}"))?;
+    let j1_bytes=j1.format();
+    let mut j2=j1.clone();
+    j2.avanzar(TxnEvent::RegistroArranquePublicado)
+        .map_err(|e|format!("transición Armado A2 inválida: {e:?}"))?;
+    let j2_bytes=j2.prepare_native_advance([Some(j0_bytes.as_slice()),Some(j1_bytes.as_slice())])
+        .map_err(|e|format!("publicación del diario Armado inválida: {e:?}"))?;
+    j2.validate_native().map_err(|e|format!("diario Armado A2 inválido: {e:?}"))?;
+    plan.journal=j2.clone();
+    let metadata=plan.metadata_bytes().map_err(|e|format!("metadata.native.rec inválida: {e:?}"))?;
+    plan.verify_readback(&j2_bytes,&metadata)
+        .map_err(|e|format!("roundtrip del plan A2 falló: {e:?}"))?;
+    Ok((j0_bytes,j1_bytes,j2_bytes,metadata))
+}
+
+fn native_create_point(base:&str,build_old:&str,journal:&Journal,guid:&str)
+    ->Result<Punto,String> {
+    let entries=journal.entradas.iter().map(|e|Entrada{
+        accion:e.accion,progreso:Progreso::Respaldado,path:e.path.clone(),
+        nuevo:None,respaldo:e.respaldo.clone(),
+    }).collect();
+    let kernel=journal.kernel_anterior.clone().ok_or_else(||String::from("falta kernel anterior en el diario"))?;
+    let point=Punto::nuevo(journal.id,&journal.version_anterior,build_old,guid,kernel,entries);
+    point.validar_inventario_nativo(journal,guid)
+        .map_err(|e|format!("punto A2 no corresponde al diario: {e:?}"))?;
+    native_write_verified(&format!("{base}/punto.rec"),&point.format())?;
+    let raw=read_file_bytes(&format!("{base}/punto.rec"),soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("no pude releer punto.rec"))?;
+    if Punto::parse(&raw).map_err(|e|format!("punto.rec ilegible: {e:?}"))?!=point {
+        return Err("punto.rec cambió durante el readback".into());
+    }
+    Ok(point)
+}
+
+fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<(),String> {
+    if opts.sin_kernel {return Err("--sin-kernel no está permitido en A2".into());}
+    native_history_empty()?;
+    let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes)
+        .map_err(String::from)?;
+    let before=native_inventory().map_err(String::from)?;
+    let after=native_target_inventory(man,&release_metadata,false).map_err(String::from)?;
+    let current=read_release().ok_or_else(||String::from("falta etc/soso-release activo"))?;
+    let mut measured=soso_abi::OtaKernelIdentity::default();
+    let n=sys::ota_kernel_identity(&mut measured);
+    if n!=core::mem::size_of::<soso_abi::OtaKernelIdentity>() as i64 || measured.size==0 {
+        return Err("el kernel no proporciona identidad medida en este invitado A2".into());
+    }
+    let old_kernel=Contenido{size:measured.size,hash:soso_update_core::hex_of(measured.sha256)};
+    if current.kernel!=old_kernel.hash {return Err("kernel medido no coincide con etc/soso-release".into());}
+    let new_kernel=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
+    let mut plan=soso_update_core::txn::native_plan::build(
+        TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,&current.version,
+        new_kernel,old_kernel,&before,&after)
+        .map_err(|e|format!("no se pudo construir el plan A2: {e:?}"))?;
+
+    let mut retained_total=0u64;
+    for change in &plan.changes {
+        for image in [before.get(&change.path),after.get(&change.path)].into_iter().flatten() {
+            if image.content.size>soso_update_core::txn::history::MAX_BACKUP as u64 {
+                return Err(format!("{} supera el límite de respaldo nativo",change.path));
+            }
+            retained_total=retained_total.checked_add(image.content.size)
+                .ok_or_else(||String::from("tamaño total del respaldo desbordado"))?;
+            if retained_total>256*1024*1024 {
+                return Err("el plan supera el límite total de respaldo nativo (256 MiB)".into());
+            }
+        }
+    }
+    println!("soso-update: inventario activo ({} ficheros); plan A2 +{} -{} contenido {} metadatos {}",
+        before.len(),plan.added(),plan.removed(),plan.content_changed(),plan.metadata_changed());
+
+    let id=plan.journal.id;
+    let base_tmp=format!("/var/lib/soso-update-staging/{}-{}",id.dir(),sys::getpid());
+    let base_final=dir_punto(id);
+    let existing=sys::open(&base_tmp,O_RDONLY);
+    if existing>=0 {let _=sys::close(existing as u64);return Err("ya existe un staging A2 incompleto para este proceso".into());}
+    crear_arbol(&base_tmp).map_err(String::from)?;
+    let mut j0=plan.journal.clone();
+    j0.seq=0;
+    j0.validate_native().map_err(|e|format!("diario Descargando inválido: {e:?}"))?;
+    native_write_verified(&format!("{base_tmp}/diario.0"),&j0.format())?;
+
+    native_save_backups(&base_tmp,&before,&plan.journal)?;
+    native_stage_rootfs(opts,man,man_bytes,&base_tmp,&plan,&before,&after)?;
+    native_stage_kernel(opts,man,man_bytes,&old_kernel,&current.version)?;
+
+    let (j0_bytes,j1_bytes,j2_bytes,metadata_native)=native_journal_bytes(&mut plan)?;
+    if j0_bytes!=j0.format() {return Err("el diario inicial cambió durante la preparación".into());}
+    let guid=guid_esp();
+    if guid.is_empty() {return Err("no pude medir el GUID de la ESP".into());}
+    let point=native_create_point(&base_tmp,&current.build,&plan.journal,&guid)?;
+
+    let sidecars=[
+        (soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME,man_bytes.as_bytes().to_vec()),
+        (soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME,release_raw.clone()),
+        (soso_update_core::txn::native_apply::NATIVE_RELEASE_DIGEST_NAME,
+            format!("{}\n",hex_sha256(&release_raw)).into_bytes()),
+        (soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME,metadata_native.clone()),
+    ];
+    for (name,bytes) in &sidecars {
+        if bytes.len()>soso_update_core::txn::history::MAX_RECORD {
+            return Err(format!("{name} supera el límite de historial A2"));
+        }
+        native_write_verified(&format!("{base_tmp}/{name}"),bytes)?;
+    }
+    native_write_verified(&format!("{base_tmp}/diario.1"),&j1_bytes)?;
+    native_write_verified(&format!("{base_tmp}/diario.0"),&j2_bytes)?;
+
+    // The staging directory is outside the history namespace until every
+    // sidecar, backup, rootfs file, kernel image and journal has read back.
+    // Rename publishes one complete transaction directory atomically.
+    crear_arbol(soso_update_core::txn::history::BASE).map_err(String::from)?;
+    if sys::rename(&base_tmp,&base_final)<0 {
+        return Err("no pude publicar atómicamente el directorio de transacción A2".into());
+    }
+    native_fsync_dir(soso_update_core::txn::history::BASE)?;
+    let a=read_file_bytes(&format!("{base_final}/diario.0"),soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta diario.0 tras el rename"))?;
+    let b=read_file_bytes(&format!("{base_final}/diario.1"),soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta diario.1 tras el rename"))?;
+    let picked=Journal::pick_native([Some(a.as_slice()),Some(b.as_slice())])
+        .map_err(|e|format!("readback del diario A2 falló: {e:?}"))?;
+    if picked!=plan.journal {return Err("el diario A2 publicado no coincide con el plan".into());}
+    let mut store=AlmacenSoso{libre:u64::MAX};
+    verificar_punto(&point,&mut store).map_err(|e|format!("verificación de punto A2 falló: {e}"))?;
+
+    let armed=sys::txn_arm_a2();
+    if armed<0 {return Err(format!("el kernel rechazó el armado A2 (errno {})",-armed));}
+    let lock=sys::txn_lock(soso_abi::TXN_LOCK_ARMADO,0);
+    if lock<0 {
+        println!("soso-update: el registro A2 ya está publicado; la exclusión se transferirá en el próximo arranque");
+    }
+    println!("soso-update: A2 armada; kernel y rootfs preparados como pareja. Reinicia para instalar.");
+    Ok(())
 }
 
 fn file_exists(path: &str) -> bool {
