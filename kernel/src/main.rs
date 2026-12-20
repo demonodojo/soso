@@ -54,6 +54,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     ota_boot_identity::capture(boot_info);
 
     println!("soso {} ({})", version::version(), version::build());
+    #[cfg(all(feature="v12-test-ota-guest-write",feature="v12-test-ota-kernel-generation-b"))]
+    println!("V12_A2_TEST_KERNEL_B");
+    #[cfg(all(feature="v12-test-ota-guest-write",not(feature="v12-test-ota-kernel-generation-b")))]
+    println!("V12_A2_TEST_KERNEL_A");
     // Runtime address of a known ELF symbol, for offline PIE symbolization.
     // No fixed load address assumption: the bootloader can relocate the kernel.
     println!("SOSO_KERNEL_SYMBOL kernel_main={:#x}", kernel_main as *const () as u64);
