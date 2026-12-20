@@ -32,23 +32,60 @@ pub fn provisionar(esp: Guid) -> Result<String, String> {
         boot::open_protocol_exclusive(handle).map_err(|e| format!("abrir la ESP: {:?}", e.status()))?;
     let mut raiz = fs.open_volume().map_err(|e| format!("open_volume: {:?}", e.status()))?;
 
-    // Legacy provisioning deletes wrong-sized files before recreating
-    // them. Inspect the decision file before *any* target modification:
-    // an expanded record must not be interpreted as a broken old slot.
-    match raiz.open(cstr16!("SOSOTXN.BIN"), FileMode::Read, FileAttribute::empty()) {
+    // Inspect the decision file before *any* target modification. A native
+    // installation may provision only the two new A2 kernel-pair slots, and
+    // only while its previous decision is terminal. Never run the legacy
+    // provisioning path over a live native transaction.
+    let native = match raiz.open(cstr16!("SOSOTXN.BIN"), FileMode::Read, FileAttribute::empty()) {
         Ok(handle) => {
             let mut file = handle.into_regular_file().ok_or("registro de arranque no regular")?;
             let info = file.get_boxed_info::<FileInfo>()
                 .map_err(|e| format!("registro de arranque inaccesible: {:?}", e.status()))?;
-            if info.file_size() >= soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE as u64 {
-                return Err("registro OTA nativo; transición legacy prohibida".into());
+            let size=info.file_size();
+            drop(file);
+            if size==soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE as u64 {
+                let raw=leer_de(&mut raiz,cstr16!("SOSOTXN.BIN"))
+                    .ok_or("no pude leer el registro OTA nativo")?;
+                if raw.len()!=soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE {
+                    return Err("registro OTA nativo incompleto".into());
+                }
+                use soso_update_core::txn::bootrec::{BootLayout,BoundBootRecord,BootRecord,Decision};
+                let decision=if let Ok(bound)=BoundBootRecord::pick(&raw) {
+                    bound.decision().decision
+                } else if let Ok(record)=BootRecord::pick_layout(BootLayout::Native,&raw) {
+                    record.decision
+                } else if raw.iter().all(|b|matches!(*b,0|b'\n'|0xff)) {
+                    Decision::Idle
+                } else {
+                    return Err("registro OTA nativo ilegible; no modifico la ESP".into());
+                };
+                if !matches!(decision,Decision::Idle|Decision::Confirmado|Decision::Revertido) {
+                    return Err("hay una decisión OTA pendiente; no modifico sus slots".into());
+                }
+                true
+            } else if size>soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE as u64 {
+                return Err("registro OTA de formato futuro; transición prohibida".into());
+            } else {
+                false
             }
         }
-        Err(e) if e.status() == uefi::Status::NOT_FOUND => {}
+        Err(e) if e.status() == uefi::Status::NOT_FOUND => false,
         Err(e) => return Err(format!("no pude certificar el registro: {:?}", e.status())),
-    }
+    };
 
     let mut detalle = String::new();
+    if native {
+        for h in soso_update_core::migracion::HUECOS.iter()
+            .filter(|h|matches!(h.nombre,"SOSONXT.BIN"|"SOSONXT.MET")) {
+            let nombre=CString16::try_from(h.nombre).map_err(|_|"nombre inválido".to_string())?;
+            match asegurar_hueco(&mut raiz,&nombre,h.tamano) {
+                Ok(Accion::YaEstaba=>detalle.push_str(&format!("{} ya estaba\\n",h.nombre)),
+                Ok(Accion::Creado)=>detalle.push_str(&format!("{} creado ({} B)\\n",h.nombre,h.tamano)),
+                Err(e)=>return Err(format!("{}: {e}",h.nombre)),
+            }
+        }
+        return Ok(detalle);
+    }
     for h in HUECOS {
         let nombre = CString16::try_from(h.nombre).map_err(|_| "nombre inválido".to_string())?;
         match asegurar_hueco(&mut raiz, &nombre, h.tamano) {
