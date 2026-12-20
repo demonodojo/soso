@@ -218,6 +218,44 @@ mod tests {
         fn fence_uncertain(&mut self){self.fenced=true;}
     }
     #[test]
+    fn bound_trial_receipt_is_one_shot_and_binds_both_metadata_digests() {
+        use alloc::collections::BTreeMap;
+        use super::super::{bootrec::BoundBootRecord,metadata::{NativeMetadata,FileMetadata},
+            journal::{Accion,Entrada,Progreso}};
+        let id=TxnId::from_manifest(b"bound trial");
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Probando;j.seq=9;
+        let old=Contenido{size:3,hash:crate::hex_sha256(b"old")};
+        let new=Contenido{size:3,hash:crate::hex_sha256(b"new")};
+        j.kernel_anterior=Some(old.clone());j.kernel_nuevo=Some(new.clone());
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),respaldo:Some(old),nuevo:Some(new)});
+        let before=FileMetadata{uid:0,gid:0,mode:0o644,mtime:1};
+        let after=FileMetadata{uid:0,gid:0,mode:0o755,mtime:2};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),before)]),
+            BTreeMap::from([("bin/app".into(),after)])).unwrap();
+        let transaction=meta.format(&j).unwrap();
+        let mut r=BootRecord::nuevo(Decision::Probando,id,"1.1.0","1.0.0",7).con_punto(id);
+        r.elevar_suelo("1.0.0").unwrap();
+        let bound=BoundBootRecord::new(r,[3;32],crate::sha256(&transaction)).unwrap();
+        let binding=BoundBinding::new(&bound,&j,"abcd",&transaction).unwrap();
+        let mut store=Mem::default();
+        let permit=consume_bound(&mut store,binding.clone()).unwrap();
+        assert_eq!(permit.binding(),&binding);
+        drop(permit);
+        let mut reboot=Mem{bytes:store.bytes,..Default::default()};
+        assert!(matches!(consume_bound(&mut reboot,binding.clone()),Err(Error::AlreadyConsumed)));
+        assert_eq!(reboot.writes,0);
+        let mut changed=r.clone();changed.seq+=1;
+        let changed=BoundBootRecord::new(changed,[3;32],crate::sha256(&transaction)).unwrap();
+        assert_eq!(BoundBinding::new(&changed,&j,"abcd",&transaction).unwrap()
+            .inspect(Some(binding.receipt())),Err(Error::Foreign));
+        let changed=BoundBootRecord::new(r,[4;32],crate::sha256(&transaction)).unwrap();
+        assert_eq!(BoundBinding::new(&changed,&j,"abcd",&transaction).unwrap()
+            .inspect(Some(binding.receipt())),Err(Error::Foreign));
+    }
+
+    #[test]
     fn only_one_launch_per_durable_attempt_even_after_restart() {
         let (r,j)=fixture();
         let b=Binding::new(&r,&j,"abcd").unwrap();
