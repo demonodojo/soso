@@ -167,6 +167,7 @@ jobs:
           name: sosofs-${{ matrix.suite }}-${{ matrix.shard }}-logs
           path: |
             target/test-install/*.log
+            target/test-install/**/*.log
             target/test-resize/*.log
             target/test-v12-boot-*/*.log
             target/test-v12-crash-*/*.log
