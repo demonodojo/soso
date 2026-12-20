@@ -85,6 +85,8 @@ jobs:
           cargo test -p soso-update-core --features std txn::staging::tests::only_generated_transaction_pid_names_are_recoverable -- --exact
           cargo test -p soso-update-core --features std txn::kernel_pair::tests::kernel_pair_phases_are_ordered_and_bound_to_one_transaction -- --exact
           cargo test -p soso-update-core --features std txn::kernel_pair::tests::shim_decisions_never_boot_a_mixed_kernel_pair -- --exact
+          cargo test -p soso-update-core --features std txn::native_publish::tests::first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root -- --exact
+          cargo test -p soso-update-core --features std txn::native_publish::tests::bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps -- --exact
           cargo check -p soso-update --target x86_64-unknown-none
           cargo check -p xtask
           python3 scripts/test-sosofs-hardware-validation.py
