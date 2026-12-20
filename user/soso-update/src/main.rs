@@ -1003,7 +1003,7 @@ fn native_recover_unarmed_history()->Result<(),String> {
         .map_err(|e|format!("punto.rec no corresponde al diario A2 no armado: {e:?}"))?;
     let mut store=AlmacenSoso{libre:u64::MAX};
     verificar_punto(&point,&mut store)
-        .map_err(|e|format!("los respaldos del historial A2 no armado no son verificables: {e}"))?;
+        .map_err(|e|format!("los respaldos del historial A2 no armado no son verificables: {e:?}"))?;
 
     // Check every staged after-image before deleting it. This distinguishes a
     // complete pre-arm publication from a partial/corrupt directory.
@@ -1122,7 +1122,7 @@ fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
     let etapa=format!("{base}/etapa");
     crear_arbol(&etapa);
     let id=TxnId::from_manifest(man_bytes.as_bytes());
-    let etapa_rec=Etapa::nueva(id,man_bytes,&man.pack_size).format();
+    let etapa_rec=Etapa::nueva(id,man_bytes,man.pack_size).format();
     native_write_verified(&format!("{base}/etapa.rec"),&etapa_rec)?;
 
     let download_paths:alloc::collections::BTreeSet<String>=plan.changes.iter()
