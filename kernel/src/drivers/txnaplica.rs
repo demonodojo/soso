@@ -475,8 +475,8 @@ fn rescatar(
 /// durable journal, then publishes Confirmado in a separate EFI slot.
 #[cfg(feature = "v12-test-ota-guest-write")]
 fn confirmar_a2_guest()->Option<bool> {
-    use soso_update_core::txn::bootrec::{BoundBootRecord,Decision,BootLayout,BootRecord};
-    use soso_update_core::{BootRecError,RecordError};
+    use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecError,Decision,BootLayout,BootRecord};
+    use soso_update_core::RecordError;
     let _window=crate::drivers::live_disk::begin_native_confirmation()?;
     let slot=crate::drivers::live_disk::NativeOtaDecision::certify().ok()?;
     let bytes=slot.read().ok()?;
