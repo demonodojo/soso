@@ -490,6 +490,145 @@ impl BootRecord {
     }
 }
 
+/// A2-only decision envelope. Keep the ordinary BootRecord reader at
+/// format 3: an A1 kernel/shim must fail closed on a format-4 decision,
+/// not boot an update whose metadata contract it cannot understand.
+/// This is a serialization/admission contract, not an EFI writer.
+pub const BOUND_BOOTREC_FORMAT:u16=4;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct BoundBootRecord {
+    decision:BootRecord,
+    release_metadata:crate::Hash256,
+    transaction_metadata:crate::Hash256,
+}
+
+impl BoundBootRecord {
+    pub fn new(decision:BootRecord,release_metadata:crate::Hash256,
+        transaction_metadata:crate::Hash256)->Result<Self,BootRecError> {
+        if decision.formato!=3 || decision.version_minima.is_none()
+            || decision.dir!=decision.id.dir() || decision.punto!=Some(decision.id)
+            || decision.seq==0 || decision.seq==u64::MAX
+            || !matches!(decision.decision,Decision::Armado|Decision::Probando|
+                Decision::Confirmado|Decision::Revertir|Decision::Revertido)
+            || crate::semver::parse_floor(&decision.version_nueva).is_none()
+            || crate::semver::parse_floor(&decision.version_anterior).is_none()
+            || !decision.permite_version(&decision.version_nueva)
+            || !decision.permite_version(&decision.version_anterior) {
+            return Err(RecordError::CampoInvalido("identidad A2").into());
+        }
+        Ok(Self{decision,release_metadata,transaction_metadata})
+    }
+
+    pub fn decision(&self)->&BootRecord {&self.decision}
+    pub fn release_metadata_digest(&self)->crate::Hash256 {self.release_metadata}
+    pub fn transaction_metadata_digest(&self)->crate::Hash256 {self.transaction_metadata}
+
+    pub fn format(&self)->Result<Vec<u8>,BootRecError> {
+        let raw=self.decision.format_layout(BootLayout::Native)?;
+        let base=record::parse(BOOTREC_MAGIC,BOOTREC_FORMATO,&raw)?;
+        let body=format!("{}native_release_metadata={}\nnative_transaction_metadata={}\n",
+            base.body,crate::hex_of(self.release_metadata),crate::hex_of(self.transaction_metadata));
+        record::frame_slot(BOOTREC_MAGIC,BOUND_BOOTREC_FORMAT,base.seq,&body,NATIVE_SLOT_SIZE)
+            .map_err(BootRecError::Registro)
+    }
+
+    pub fn parse(raw:&[u8])->Result<Self,BootRecError> {
+        if raw.len()!=NATIVE_SLOT_SIZE {return Err(RecordError::CampoInvalido("ranura A2").into());}
+        let f=record::parse(BOOTREC_MAGIC,BOUND_BOOTREC_FORMAT,raw)?;
+        if f.formato!=BOUND_BOOTREC_FORMAT {
+            return Err(RecordError::FormatoDesconocido(f.formato).into());
+        }
+        let (base,binding)=f.body.split_once("native_release_metadata=")
+            .ok_or(RecordError::CampoAusente("native_release_metadata"))?;
+        let (release,transaction)=binding.split_once("\nnative_transaction_metadata=")
+            .ok_or(RecordError::CampoAusente("native_transaction_metadata"))?;
+        let transaction=transaction.strip_suffix('\n')
+            .ok_or(RecordError::CampoInvalido("native_transaction_metadata"))?;
+        let release=crate::hash::decode_hex_sha256(release)
+            .ok_or(RecordError::CampoInvalido("native_release_metadata"))?;
+        let transaction=crate::hash::decode_hex_sha256(transaction)
+            .ok_or(RecordError::CampoInvalido("native_transaction_metadata"))?;
+        let bytes=record::frame_slot(BOOTREC_MAGIC,3,f.seq,base,NATIVE_SLOT_SIZE)?;
+        let value=Self::new(BootRecord::parse(&bytes)?,release,transaction)?;
+        // The entire slot must be canonical, not just its CRC-valid prefix.
+        if value.format()?.as_slice()!=raw {
+            return Err(RecordError::CampoInvalido("registro A2 no canonico").into());
+        }
+        Ok(value)
+    }
+
+    /// Check exact persisted inventory and immutable journal identity.
+    /// The release sidecar digest is checked by the separate release
+    /// admission path, before generating the transaction inventory.
+    pub fn verify_inventory(&self,j:&super::journal::Journal,
+        raw:&[u8])->Result<super::metadata::NativeMetadata,BootRecError> {
+        if j.id!=self.decision.id || j.version_nueva!=self.decision.version_nueva
+            || j.version_anterior!=self.decision.version_anterior
+            || raw.len()>super::history::MAX_RECORD
+            || crate::sha256(raw)!=self.transaction_metadata {
+            return Err(RecordError::CampoInvalido("inventario A2").into());
+        }
+        super::metadata::NativeMetadata::parse(raw,j)
+            .map_err(|_|RecordError::CampoInvalido("inventario A2").into())
+    }
+
+    /// Initial single-operation A2 selector. Old v1-v3 records can precede
+    /// the first A2 publication, but cannot supersede it. All retained A2
+    /// slots must agree on identity and digests. Cross-operation retirement
+    /// and publication are explicitly deferred.
+    pub fn pick(image:&[u8])->Result<Self,BootRecError> {
+        if image.len()!=NATIVE_BOOTREC_SIZE {
+            return Err(RecordError::CampoInvalido("tamaño A2").into());
+        }
+        let mut selected:Option<Self>=None;
+        let mut legacy=Vec::new();
+        for (index,raw) in image.chunks_exact(NATIVE_SLOT_SIZE).enumerate() {
+            let Ok(f)=record::parse(BOOTREC_MAGIC,u16::MAX,raw) else {continue;};
+            if record::ranura(f.seq,SLOTS)!=index {
+                return Err(RecordError::CampoInvalido("ranura A2").into());
+            }
+            if f.formato<BOUND_BOOTREC_FORMAT {
+                legacy.push(BootRecord::parse(raw)?);
+                continue;
+            }
+            let candidate=Self::parse(raw)?;
+            if let Some(other)=&selected {
+                if candidate.decision.id!=other.decision.id
+                    || candidate.decision.version_nueva!=other.decision.version_nueva
+                    || candidate.decision.version_anterior!=other.decision.version_anterior
+                    || candidate.release_metadata!=other.release_metadata
+                    || candidate.transaction_metadata!=other.transaction_metadata {
+                    return Err(RecordError::CampoInvalido("identidad A2").into());
+                }
+                let (older,newer)=if candidate.decision.seq>other.decision.seq {
+                    (&other.decision,&candidate.decision)
+                } else {(&candidate.decision,&other.decision)};
+                if !newer.version_minima.as_deref().is_some_and(|floor|
+                    older.version_minima.as_deref().is_some_and(|old|crate::semver::meets_floor(floor,old))) {
+                    return Err(BootRecError::SueloInvalido);
+                }
+            }
+            if selected.as_ref().is_none_or(|old|candidate.decision.seq>old.decision.seq) {
+                selected=Some(candidate);
+            }
+        }
+        let selected=selected.ok_or(RecordError::CampoInvalido("registro A2 ausente"))?;
+        for old in legacy {
+            if old.seq>=selected.decision.seq {
+                return Err(RecordError::CampoInvalido("retroceso formato A2").into());
+            }
+            if let Some(floor)=old.version_minima.as_deref() {
+                if !selected.decision.version_minima.as_deref()
+                    .is_some_and(|current|crate::semver::meets_floor(current,floor)) {
+                    return Err(BootRecError::SueloInvalido);
+                }
+            }
+        }
+        Ok(selected)
+    }
+}
+
 #[cfg(test)]
 mod native_boot_tests {
     use super::*;
