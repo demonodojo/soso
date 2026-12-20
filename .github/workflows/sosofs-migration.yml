@@ -156,7 +156,8 @@ jobs:
           rustc --version
       - name: Identify disposable A2 test mode
         if: matrix.suite == 'test-install-v12-a2'
-        run: echo "A2 QEMU only: guest-write and shim writers are test-gated; no production OTA."
+        run: |
+          echo "A2 QEMU only: guest-write and shim writers are test-gated; no production OTA."
       - name: Installation, resize and v12 regression
         env:
           SOSO_TEST_JOBS: "1"
