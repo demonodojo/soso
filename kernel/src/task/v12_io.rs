@@ -462,7 +462,7 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
 /// A2 admission for the single retained transaction. The release manifest
 /// and both metadata inventories are immutable staged evidence, hashed by
 /// the format-4 EFI decision. No legacy fallback is permitted.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-installed-root")]
 pub(crate) fn boot_history_bound(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<soso_update_core::txn::history::Report,
         soso_update_core::txn::history::HistoryError> {
