@@ -665,6 +665,28 @@ impl NativeOtaDecision {
         // A transitional installed v12 disk may still have the legacy
         // physical decision layout. Even there the kernel mailbox must
         // be idle; legacy decision/release reconciliation follows below.
+        if self.layout==BootLayout::Native {
+            // Format 4 is understood only by this A2-capable kernel. A1
+            // kernels keep rejecting it through native_readonly.
+            if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(decision) {
+                let r=bound.decision();
+                if !matches!(r.decision,soso_update_core::txn::bootrec::Decision::Confirmado
+                    |soso_update_core::txn::bootrec::Decision::Revertido) {
+                    return Err("decision or release floor");
+                }
+                boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
+                    .map_err(|e|match e {
+                        boot_guard::GuardError::Mailbox=>"native mailbox not idle",
+                        boot_guard::GuardError::Metadata=>"native metadata not idle",
+                        _=>"unreadable decision",
+                    })?;
+                let release=crate::task::v12_io::boot_native_release()
+                    .map_err(|_|"native root release unreadable")?
+                    .ok_or("native root release unreadable")?;
+                return boot_guard::native_root_release(Some(r),&release)
+                    .map_err(|_|"decision or release floor");
+            }
+        }
         let guard=if self.layout==BootLayout::Native {
             boot_guard::native_readonly(decision,&raw_mailbox,&raw_meta)
         } else {
