@@ -487,6 +487,148 @@ mod tests {
         journal.kernel_nuevo=Some(Contenido{size:1,hash:"a".repeat(64)});
         (Disk{image,writes:0,fail:0,fenced:false},journal)
     }
+    struct A2Fixture {
+        image:Vec<u8>, record:BoundBootRecord, journal:Journal,
+        manifest:Vec<u8>, release_raw:Vec<u8>, transaction_raw:Vec<u8>,
+        metadata:super::super::metadata::NativeMetadata,
+        old_kernel:Contenido, new_kernel:Contenido,
+        old_release:Vec<u8>, new_release:Vec<u8>,
+        old_file:super::super::native_apply::FileImage,
+        new_file:super::super::native_apply::FileImage,
+    }
+    fn a2_fixture()->A2Fixture {
+        use alloc::collections::BTreeMap;
+        use super::super::{metadata::{FileMetadata,NativeMetadata,release::ReleaseMetadata},
+            journal::{Accion,Entrada,Progreso}};
+        let old_kernel=Contenido{size:10,hash:crate::hex_sha256(b"old-kernel")};
+        let new_kernel=Contenido{size:10,hash:crate::hex_sha256(b"new-kernel")};
+        let old_release=b"version=1.0.0\n".to_vec();
+        let new_release=b"version=1.1.0\n".to_vec();
+        let kernel_hash=new_kernel.hash.clone();
+        let file_hash=crate::hex_sha256(b"new");
+        let manifest=format!("SOSOREL v1\nversion=1.1.0\nbuild=a2-test\nfecha=2026-12-20\nkernel {kernel_hash} 10\npack {file_hash} 3\nf {file_hash} 0 3 bin/app\n").into_bytes();
+        let id=TxnId::from_manifest(&manifest);
+        let mut journal=Journal::nuevo(id,"1.1.0","1.0.0");
+        journal.estado=TxnState::Probando;journal.seq=5;
+        journal.kernel_anterior=Some(old_kernel.clone());
+        journal.kernel_nuevo=Some(new_kernel.clone());
+        let old_meta=FileMetadata{uid:0,gid:0,mode:0o644,mtime:10};
+        let new_meta=FileMetadata{uid:0,gid:0,mode:0o755,mtime:20};
+        journal.entradas=alloc::vec![
+            Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+                path:"bin/app".into(),respaldo:Some(Contenido{size:3,hash:crate::hex_sha256(b"old")}),
+                nuevo:Some(Contenido{size:3,hash:file_hash.clone()})},
+            Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+                path:"etc/soso-release".into(),respaldo:Some(Contenido{size:old_release.len() as u64,
+                    hash:crate::hex_sha256(&old_release)}),
+                nuevo:Some(Contenido{size:new_release.len() as u64,hash:crate::hex_sha256(&new_release)})},
+        ];
+        let before=BTreeMap::from([("bin/app".into(),old_meta),("etc/soso-release".into(),old_meta)]);
+        let after=BTreeMap::from([("bin/app".into(),new_meta),("etc/soso-release".into(),new_meta)]);
+        let metadata=NativeMetadata::new(&journal,before,after.clone()).unwrap();
+        let transaction_raw=metadata.format(&journal).unwrap();
+        let release=ReleaseMetadata::new(&manifest,after).unwrap();
+        let release_raw=release.format(&manifest).unwrap();
+        let mut old=BootRecord::nuevo(Decision::Idle,id,"1.1.0","1.0.0",1);
+        old.elevar_suelo("1.0.0").unwrap();
+        let mut armed=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",2).con_punto(id);
+        armed.elevar_suelo("1.0.0").unwrap();
+        let record=BoundBootRecord::new(armed,crate::sha256(&release_raw),
+            crate::sha256(&transaction_raw)).unwrap();
+        let mut image=alloc::vec![0;BootLayout::Native.size()];
+        let at=old.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&old.format_layout(BootLayout::Native).unwrap());
+        let at=record.decision().ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+        A2Fixture{image,record,journal,manifest,release_raw,transaction_raw,metadata,
+            old_kernel,new_kernel,old_release,new_release,
+            old_file:super::super::native_apply::FileImage{data:b"old".to_vec(),metadata:old_meta},
+            new_file:super::super::native_apply::FileImage{data:b"new".to_vec(),metadata:new_meta}}
+    }
+    fn a2_read<'a>(f:&'a A2Fixture,forward:bool,path:&str,_max:usize)
+        ->Result<Option<super::super::native_apply::FileImage>,()> {
+        if path=="bin/app" {return Ok(Some(if forward {f.new_file.clone()} else {f.old_file.clone()}));}
+        if path=="etc/soso-release" {
+            return Ok(Some(super::super::native_apply::FileImage{
+                data:if forward {f.new_release.clone()} else {f.old_release.clone()},
+                metadata:if forward {f.new_file.metadata} else {f.old_file.metadata},
+            }));
+        }
+        Err(())
+    }
+
+    #[test]
+    fn bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps() {
+        let f=a2_fixture();
+        let jraw=f.journal.format();
+        let copies=[None,Some(jraw.as_slice())];
+        let plan=BoundPublication::prepare_trial(&f.image,copies,&f.record,&f.manifest,
+            &f.release_raw,&f.transaction_raw,4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        let mut disk=Disk{image:f.image.clone(),writes:0,fail:0,fenced:false};
+        let mut session=BoundSession::default();
+        session.publish(&plan,&mut disk).unwrap();
+        let trial=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(trial.decision().decision,Decision::Probando);
+
+        let mut confirmed_j=f.journal.clone();
+        confirmed_j.estado=TxnState::Confirmado;confirmed_j.seq+=1;
+        let confirmed_raw=confirmed_j.format();
+        let confirm_copies=[Some(confirmed_raw.as_slice()),Some(jraw.as_slice())];
+        let confirm=BoundPublication::prepare_confirm(&disk.image,confirm_copies,&trial,
+            &f.manifest,&f.release_raw,&f.transaction_raw,4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        session.publish(&confirm,&mut disk).unwrap();
+        let stable=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(stable.decision().decision,Decision::Confirmado);
+
+        let request=BoundPublication::prepare_revert_request(&disk.image,confirm_copies,&stable,
+            &f.manifest,&f.release_raw,&f.transaction_raw,&f.new_release,&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m),4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        session.publish(&request,&mut disk).unwrap();
+        let reverting=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(reverting.decision().decision,Decision::Revertir);
+
+        let mut reverting_j=confirmed_j.clone();
+        reverting_j.estado=TxnState::Revirtiendo;reverting_j.seq+=1;
+        let mut restored_one=reverting_j.clone();
+        restored_one.seq+=1;restored_one.entradas[0].progreso=Progreso::Restaurado;
+        let mut restored_two=restored_one.clone();
+        restored_two.seq+=1;restored_two.entradas[1].progreso=Progreso::Restaurado;
+        let mut reverted=restored_two.clone();
+        reverted.seq+=1;reverted.estado=TxnState::Revertido;
+        let raw_reverting=reverting_j.format();
+        let raw_one=restored_one.format();
+        let raw_two=restored_two.format();
+        let raw_reverted=reverted.format();
+        let rollback_copies=[Some(raw_reverted.as_slice()),Some(raw_two.as_slice())];
+        assert!(Journal::pick_native(rollback_copies).is_ok());
+        let finish=BoundPublication::prepare_revert_complete(&disk.image,rollback_copies,&reverting,
+            &f.manifest,&f.release_raw,&f.transaction_raw,&f.old_release,&f.old_kernel,
+            |p,m|a2_read(&f,false,p,m),4096,4096).unwrap()
+            .certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).unwrap();
+        session.publish(&finish,&mut disk).unwrap();
+        assert_eq!(BoundBootRecord::pick(&disk.image).unwrap().decision().decision,Decision::Revertido);
+        assert_eq!(disk.writes,4);
+    }
+
+    #[test]
+    fn bound_publication_fences_every_uncertain_efi_write_boundary() {
+        let f=a2_fixture();
+        let raw=f.journal.format();
+        let plan=BoundPublication::prepare_trial(&f.image,[None,Some(&raw)],&f.record,
+            &f.manifest,&f.release_raw,&f.transaction_raw,4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        for fail in [1,2,3,4] {
+            let mut disk=Disk{image:f.image.clone(),writes:0,fail,fenced:false};
+            let mut session=BoundSession::default();
+            assert!(session.publish(&plan,&mut disk).is_err());
+            assert!(disk.fenced);
+            assert!(session.uncertain());
+        }
+    }
+
     #[test]
     fn only_terminal_evidence_and_native_alignment_authorize_plan() {
         let (mut disk,mut j)=fixture();
