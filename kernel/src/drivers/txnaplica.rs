@@ -174,6 +174,46 @@ fn recuperar_v12_readonly() -> bool {
                         return false;
                     }
                     if slot.layout() == soso_update_core::txn::bootrec::BootLayout::Native {
+                        if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(&bytes) {
+                            let record=bound.decision();
+                            if !matches!(record.decision,Decision::Confirmado|Decision::Revertido) {
+                                crate::println!("V12_OTA_BOOT_REJECTED: pending A2 decision");
+                                return false;
+                            }
+                            let release=match crate::task::v12_io::boot_native_release() {
+                                Ok(Some(bytes))=>bytes,
+                                _=>{
+                                    crate::println!("V12_OTA_BOOT_REJECTED: A2 root release unreadable");
+                                    return false;
+                                }
+                            };
+                            if soso_update_core::boot_guard::native_root_release(Some(record),&release).is_err() {
+                                crate::println!("V12_OTA_BOOT_REJECTED: A2 release mismatch");
+                                return false;
+                            }
+                            let Some(guid)=crate::drivers::live_disk::esp_guid() else {
+                                crate::println!("V12_OTA_BOOT_REJECTED: A2 ESP identity absent");
+                                return false;
+                            };
+                            match crate::task::v12_io::boot_history_bound(&bound,
+                                &alloc::string::ToString::to_string(&guid)) {
+                                Ok(report)=>{
+                                    if let Some(expected)=&report.referenced_kernel {
+                                        if let Err(e)=slot.verify_retained_kernel(expected) {
+                                            crate::println!("V12_OTA_BOOT_REJECTED: A2 {e}");
+                                            return false;
+                                        }
+                                    }
+                                    crate::println!("V12_OTA_FORMAT4_HISTORY_CERTIFIED journals={} points={} bytes={}",
+                                        report.journals,report.points,report.backup_bytes);
+                                    return true;
+                                }
+                                Err(e)=>{
+                                    crate::println!("V12_OTA_BOOT_REJECTED: A2 history {e:?}");
+                                    return false;
+                                }
+                            }
+                        }
                         let record = BootRecord::pick_layout(slot.layout(), &bytes).ok();
                         let release = match crate::task::v12_io::boot_native_release() {
                             Ok(Some(bytes)) => bytes,
