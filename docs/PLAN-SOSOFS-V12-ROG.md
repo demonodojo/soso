@@ -149,6 +149,9 @@ Avance A2.4 (planificador y preflight nativo):
   que la medición coincida con etc/soso-release y construye el plan completo
   con ambos kernels. No concede escritura ni habilita OTA de producción.
 - Se añaden tests de comparación pura para las cinco clases de cambio.
+- El preflight aplica ya los límites del backend temprano: 64 MiB por imagen
+  retenida y 256 MiB para la suma de before/after de las entradas cambiadas.
+  Los planes que exceden estos límites se rechazan antes de crear staging.
 
 Los tests están añadidos, no ejecutados. No se ha compilado ni ejecutado
 QEMU. El preflight todavía no escribe el punto, respaldos, etapa ni los

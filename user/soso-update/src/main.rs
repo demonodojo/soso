@@ -488,6 +488,23 @@ fn cmd_aplicar(args: &[String]) -> u8 {
                 TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,&current.version,
                 kernel_new,kernel_old,&before,&after)
                 .map_err(|e|format!("no se pudo construir el plan A2: {e:?}"))?;
+            // The early-boot native applier currently bounds one retained
+            // image to 64 MiB and the complete before/after set to 256 MiB.
+            // Reject unsupported plans here, before any staging or backup.
+            let mut retained_total=0u64;
+            for change in &plan.changes {
+                for image in [before.get(&change.path),after.get(&change.path)].into_iter().flatten() {
+                    if image.content.size>soso_update_core::txn::history::MAX_BACKUP as u64 {
+                        return Err(format!("{} supera el límite de respaldo nativo ({} MiB)",
+                            change.path,soso_update_core::txn::history::MAX_BACKUP/(1024*1024)));
+                    }
+                    retained_total=retained_total.checked_add(image.content.size)
+                        .ok_or_else(||String::from("tamaño total del respaldo desbordado"))?;
+                    if retained_total>256*1024*1024 {
+                        return Err(String::from("el plan supera el límite total de respaldo nativo (256 MiB)"));
+                    }
+                }
+            }
             println!("soso-update: inventario activo medido ({} ficheros); plan A2: +{} -{} contenido {} metadatos {} ({} entradas)",
                 before.len(),plan.added(),plan.removed(),plan.content_changed(),
                 plan.metadata_changed(),plan.journal.entradas.len());
