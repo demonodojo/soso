@@ -153,7 +153,7 @@ Avance A2.4 (planificador y preflight nativo):
   retenida y 256 MiB para la suma de before/after de las entradas cambiadas.
   Los planes que exceden estos límites se rechazan antes de crear staging.
 
-### Estado verificado de A2 en el HEAD 5e1228c (2026-12-20, 132 commits)
+### Estado verificado de A2 en el HEAD `77b8a53699441dc9adee8279c374fe92466cc975` (2026-12-20, 212 commits)
 
 Los párrafos de avance anteriores son una bitácora de estados intermedios. Este bloque
 sustituye sus listas de pendientes: no deben interpretarse como descripción del HEAD
@@ -186,41 +186,47 @@ actual. La implementación ha avanzado después de aquella nota de sólo lectura
 bajo `v12-test-ota-guest-write`. El shim normal continúa en sólo lectura. No se ha
 habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
 
-**Bloqueadores reales antes de estabilizar:**
+**Estado de aceptación pendiente antes de estabilizar:**
 
-1. No existe aún una prueba QEMU de extremo a extremo que ejecute el flujo real
-   `soso-update aplicar` → staging → armado → shim instalando un kernel nuevo distinto
-   → kernel aplicando rootfs → arranque de prueba → confirmación. El `test_install`
-   actual cubre fixtures de raíz y publicación terminal anteriores, pero no crea un
-   `BoundBootRecord` A2 ni una pareja `SOSONXT.MET`; tampoco empaqueta el shim con
-   `SOSO_A2_TEST_SHIM=1`. Los workflows actuales no ejecutan esa ruta.
-2. Falta la prueba QEMU complementaria de fallo/no acreditación y reversión real:
-   arrancar con kernel B y rootfs B, forzar rollback y demostrar que vuelve a arrancar
-   con kernel A y rootfs A, conservando el respaldo y sin modificar ESP/GPT/particiones
-   vecinas. Los dos kernels de la fixture deben tener hashes distintos.
-3. Falta cerrar la recuperación de staging huérfano. Si se corta antes del rename queda
-   un temporal bajo `/var/lib/soso-update-staging`; si se corta después del rename y
-   antes de que `txn_arm_a2` publique la decisión queda un punto en el historial.
-   `native_history_empty` rechaza cualquier historial no vacío y aún no hay una ruta
-   probada que distinga y limpie/reanude con seguridad una operación no armada. No
-   borrar evidencias si la publicación EFI pudiera haber sido incierta.
-4. La rotación multi-release sigue expresamente bloqueada: `native_history_empty`
-   admite sólo un historial vacío. La primera prueba de dos releases puede validar
-   A→B y rollback B→A; actualizar de nuevo tras una operación terminal requiere diseñar
-   y probar la política de retención/rotación, no borrar el punto anterior sin contrato.
-5. No se ha compilado ni ejecutado ningún test en este HEAD. No hay resultados de CI
-   para este SHA; las pruebas añadidas en el código no equivalen a pruebas superadas.
+1. Ya está implementado el fixture QEMU que ejecuta el `soso-update` real contra
+   una release local completa, valida el plan exacto `+1 -0 contenido 1 metadatos 1`,
+   publica `Armado`, instala un kernel B distinto y aplica el rootfs B. También
+   exige el segundo arranque de prueba y la confirmación desde PID 1.
+2. El mismo fixture tiene un segundo disco desechable con un kernel B cuyo gate de
+   salud está deliberadamente rechazado. Comprueba que se consume el receipt, se
+   publica la reversión, el shim restaura A, el kernel restaura el rootfs A y un
+   arranque posterior de A alcanza la shell. Verifica identidad de release, hashes,
+   metadatos, diario terminal y pareja ESP.
+3. Se añaden cortes de proceso del updater justo antes del rename y después del
+   rename/lectura de vuelta, antes del armado EFI. El siguiente `aplicar` debe
+   eliminar el temporal no comprometido y el historial completo no armado,
+   respectivamente, antes de publicar una operación nueva. La recuperación del
+   segundo caso verifica también los bytes reales del kernel staged, no sólo su
+   metadata.
+4. La confirmación PID 1 se intenta también en la ruta de shell candidata, pero el
+   syscall es silencioso/no-op salvo que el kernel haya admitido un trial A2 válido.
+   La feature `v12-test-ota-fail-health` sólo existe para el invitado desechable.
+5. El release pack no representa ficheros vacíos; el plan nativo conserva los ficheros
+   activos de tamaño cero que no aparecen en el pack, evitando convertirlos en bajas.
+   Se añade una regresión unitaria para esta regla.
+6. La rotación multi-release sigue expresamente bloqueada. El alcance actual valida
+   A→B, confirmación y rollback B→A. Actualizar de nuevo tras una operación terminal
+   requiere diseñar y probar la política de retención/rotación; no borrar el punto
+   anterior sin contrato.
+7. **Nada de lo anterior está aceptado todavía:** los commits de desarrollo llevan
+   `[skip ci]`; no hay compilación ni ejecución QEMU sobre este HEAD. Los nuevos
+   ensayos y las pruebas host sólo cuentan como superados cuando CI termine en el
+   SHA exacto de estabilización.
 
-**Siguiente bloque reproducible:** implementar un fixture dedicado en `xtask` que
-prepare dos imágenes de kernel distintas y dos releases locales, ejecute
-`soso-update aplicar` dentro del invitado y arranque el mismo disco expandido en QEMU
-con `SOSO_V12_TEST_OTA_GUEST_WRITE=1` y `SOSO_A2_TEST_SHIM=1`. Debe verificar por
-serial y lectura offline cada transición de la pareja, contenido/metadatos del rootfs,
-hash del kernel activo y retenido, y bytes fuera de ESP/rootfs; repetir el ciclo con
-fallo de salud para verificar rollback. Añadir cortes antes/después de rename, armado,
-instalación del kernel, aplicación CoW, receipt y confirmación. Sólo entonces ejecutar
-las pruebas host, `cargo xtask check`, la suite QEMU A2 y las regresiones v11/A1,
-registrando el SHA exacto y los logs.
+**Siguiente paso reproducible:** terminar la revisión estática de los nuevos helpers,
+compilar updater/xtask/kernel en sus variantes normales y de test, y después crear
+un único commit de estabilización sin `[skip ci]`. Ejecutar sobre ese SHA los tests
+host de `soso-update-core`, `cargo check` de `soso-update` (normal y test),
+kernel (guest-write y fail-health), `xtask`, la suite
+`cargo xtask test-install-v12-a2` completa y las regresiones v11/A1. Corregir cada
+fallo en commits incrementales y repetir CI sobre el nuevo SHA. No habilitar OTA de
+producción, no fusionar el PR y no tocar la ROG.
+
 
 **Avance posterior (PR #248):**
 
@@ -234,35 +240,35 @@ registrando el SHA exacto y los logs.
   terminal, directorio adicional, enlace, hard link, tipo especial, discrepancia o
   fallo de lectura/flush conserva la evidencia y falla en cerrado. Se sincronizan
   los directorios tras retirar el árbol.
-- Se añade un kernel B de prueba con ELF deliberadamente distinto y marcadores
-  de arranque A/B. El nuevo comando `cargo xtask test-install-v12-a2` compila el
-  shim con `a2-test-writer`, prepara un ESP desechable y comprueba en QEMU que el
-  shim conserva el kernel A, instala B, B alcanza el kernel invitado y, al no existir
-  historial A2 válido, el siguiente arranque revierte al kernel A y deja la fase
-  `Restored`. Comprueba los bytes del kernel activo y del respaldo, el registro EFI
-  y la fase de la pareja.
-- El workflow de migración incorpora la suite QEMU A2 y pruebas host de
-  `soso-update`, `soso-update-core` y `xtask`.
+- Se reemplaza la fixture de sólo transporte por una aceptación integral en
+  `cargo xtask test-install-v12-a2`: prepara dos discos nuevos desde el candidato,
+  instala el shim A, genera kernel B con hash distinto y crea una release local
+  coherente con el inventario real del rootfs (incluido el binario de prueba ya
+  instalado). Ejecuta `soso-update comprobar` y `soso-update aplicar` dentro del
+  invitado por SSH; transfiere manifiesto, metadata.release.rec, kernel y pack.
+- Antes del armado ejecuta dos cortes controlados: `--test-cut-before-rename` y
+  `--test-cut-after-rename`. La tercera ejecución normal sólo puede armar si la
+  recuperación ha limpiado ambos estados no comprometidos. Las opciones de corte
+  sólo se compilan en `soso-update` con `v12-test-ota-guest-write`; xtask activa
+  esa feature sólo en `test-install-v12-a2`.
+- El ciclo de éxito verifica staging/EFI `Armado`, kernel B y rootfs B, el permiso
+  de trial, confirmación PID 1, diario `Confirmado`, kernel A retenido y metadata
+  de release/marker. El ciclo de fallo usa `v12-test-ota-fail-health`, exige que
+  el receipt ya consumido provoque `Revertir`, que shim/kernel restauren A y el
+  rootfs original, y que un arranque posterior de A alcance la shell con diario
+  `Revertido`.
+- Se conserva el ensayo previo de pareja A/B y restauración ante historial inválido;
+  se añade además comprobación de los bytes del kernel staged antes de descartar
+  un historial no armado, y una prueba de preservación de ficheros vacíos omitidos
+  por el formato del pack.
+- El workflow de migración compila updater normal y con los cortes de test, kernel
+  guest-write y fail-health, y ejecuta la regresión unitaria de inventario vacío.
 
-**Límite explícito de esta prueba:** la nueva fixture QEMU cubre el transporte,
-instalación y recuperación de la pareja de kernels; provoca deliberadamente el rechazo
-del historial antes de modificar el rootfs. Por tanto **no** demuestra todavía
-`soso-update aplicar` completo, la aplicación CoW de rootfs B en el invitado ni su
-reversión B→A en el mismo ciclo QEMU. Esas pruebas siguen siendo obligatorias para
-cerrar A2. La suite se ejecuta con `cargo xtask test-install-v12-a2`. El comando activa
-explícitamente los escritores de prueba del kernel y shim sólo para el invitado
-QEMU desechable; el workflow instala mtools/dosfstools y compila el updater y
-xtask. Se exige que la generación B sea un ELF distinto, que el shim retenga
-A e instale B, y que un arranque B que no supera la admisión del historial
-termine en restauración A en el siguiente paso de shim. Los logs esperados son
-`V12_A2_TEST_KERNEL_B`, `V12_OTA_A2_HISTORY_REJECTED` y luego
-`V12_A2_TEST_KERNEL_A`; se verifican bytes activos/respaldo, decisión y fase
-`Restored`.
-
-La suite no sustituye la prueba integral de rootfs indicada arriba. Los commits
-de desarrollo siguen llevando `[skip ci]`; el siguiente commit de estabilización
-habilitará CI para el SHA exacto y ejecutará esta suite, los tests host y las
-regresiones.
+**Límite explícito actual:** todo este código y sus pruebas están todavía sin
+ejecutar sobre el HEAD indicado. Los mensajes/asserters de QEMU describen lo que
+la suite exige, no resultados observados. El siguiente commit de estabilización
+habilitará CI para el SHA exacto; sólo un CI completo en verde permitirá considerar
+A2 aceptada. OTA de producción, fusión del PR y cambios en la ROG siguen prohibidos.
 
 La primera ejecución de CI de estabilización (SHA
 `bb4dfc9a6ef95acc25d8043646d2987f58758e7c`) se detuvo en compilación host,
