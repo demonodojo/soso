@@ -1006,7 +1006,8 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
         "--release".to_string(),
         "--target".to_string(),
         "x86_64-unknown-uefi".to_string(),
-        "--target-dir".to_str().unwrap().to_string(),
+        "--target-dir".to_string(),
+        target_dir.to_str().unwrap().to_string(),
     ];
     // This feature is never enabled in release images by default. It exists
     // solely for disposable QEMU A2 guest fixtures.

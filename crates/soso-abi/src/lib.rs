@@ -417,7 +417,7 @@ pub const UPD_WHICH_KERNEL_STAGE: u64 = 7;
 /// A2-only descriptor for the separate staged kernel image.
 pub const UPD_WHICH_KERNEL_STAGE_META: u64 = 8;
 /// Four durable 1 KiB records for A2 kernel-pair recovery.
-pub const UPD_KERNEL_STAGE_META_SIZE: usize = 4096;
+pub const UPD_KERNEL_STAGE_META_SIZE: usize = 16 * 1024;
 /// Registro de arranque de la transacción (`SOSOTXN.BIN`, contrato U0/U5a).
 pub const UPD_WHICH_TXN: u64 = 3;
 /// Identidad live/instalado (`SOSOMODE.TXT`, U2). El cliente la lee para saber

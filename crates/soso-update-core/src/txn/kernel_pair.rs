@@ -5,7 +5,9 @@
 //! so a torn phase update cannot destroy the previous recovery state.
 use alloc::{format,string::String,vec,vec::Vec};
 use super::{bootrec::{BoundBootRecord,Decision},journal::Contenido,TxnId};
-use crate::record::{self,RecordError,SLOT_SIZE,SLOTS};
+use crate::record::{self,RecordError};
+pub const SLOT_SIZE:usize=4096;
+pub const SLOTS:usize=4;
 
 pub const MAGIC:&str="SOSO A2 kernel pair";
 pub const FORMAT:u16=1;
