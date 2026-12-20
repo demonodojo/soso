@@ -18,6 +18,7 @@ pub enum Direction { Apply, Revert }
 /// Immutable publisher inputs staged before the format-4 Armado decision.
 pub const NATIVE_MANIFEST_NAME:&str="manifest.native.rec";
 pub const NATIVE_RELEASE_METADATA_NAME:&str="metadata.release.rec";
+pub const NATIVE_RELEASE_DIGEST_NAME:&str="metadata.release.sha256";
 pub const NATIVE_TRANSACTION_METADATA_NAME:&str="metadata.native.rec";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error { Decision, Journal, Point, Kernel, Unsupported, Limit, Evidence(String), Io, Apply(Fallo) }
