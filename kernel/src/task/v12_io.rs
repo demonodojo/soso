@@ -589,11 +589,11 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
     let view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
     let mut store=RootStore{view,fenced:false};
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
-    let manifest=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+    let manifest=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
-    let release=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+    let release=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
-    let transaction=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+    let transaction=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
     native_apply::run_bound_with_inventory(&mut store,record,guid,&measured,retained,direction,
         &manifest,&release,&transaction)
@@ -815,7 +815,6 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     use soso_update_core::txn::{history,native_apply,native_trial::{self,BoundBinding},
         native_publish::observe_bound_trial,journal::Journal,metadata::{NativeMetadata,FileMetadata},TxnState};
     use soso_update_core::txn::bootrec::Decision;
-    use sosofs::permissions::{OtaFileImage};
     if !installed_root() || super::current_pid()!=0 || failed() || ota_quarantined()
         || record.decision().decision!=Decision::Probando
         || !ota_guest_fixture_matches(guid,&record.decision().id) {
@@ -823,6 +822,11 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     }
     let measured=crate::ota_boot_identity::measured().ok_or(())?;
     struct TrialStore<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>,bool);
+    impl<D:BlockDevice> TrialStore<'_,'_,D> {
+        fn read_file(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.0.ota_history_read(path,max).map_err(|_|())
+        }
+    }
     impl<D:BlockDevice> history::Reader for TrialStore<'_,'_,D> {
         fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
             self.0.ota_history_list().map_err(|_|history::HistoryError::Io)
@@ -844,17 +848,17 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     let mut fs=VOLUME.get().ok_or(())?.lock();
     let mut store=TrialStore(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077),false);
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
-    let dirs=store.directories().map_err(|_|())?;
+    let dirs=history::Reader::directories(&mut store).map_err(|_|())?;
     if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(());}
-    let a=store.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
-    let b=store.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    let a=store.read_file(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
+    let b=store.read_file(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
     let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|())?;
     if journal.estado!=TxnState::Probando {return Ok(None);}
-    let manifest=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+    let manifest=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
         .map_err(|_|())?.ok_or(())?;
-    let release=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+    let release=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|())?.ok_or(())?;
-    let transaction=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+    let transaction=store.read_file(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|())?.ok_or(())?;
     if soso_update_core::sha256(&manifest)!=journal.id.0
         || soso_update_core::sha256(&release)!=record.release_metadata_digest() {
