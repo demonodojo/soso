@@ -153,7 +153,7 @@ Avance A2.4 (planificador y preflight nativo):
   retenida y 256 MiB para la suma de before/after de las entradas cambiadas.
   Los planes que exceden estos límites se rechazan antes de crear staging.
 
-### Estado verificado de A2 en el HEAD `77b8a53699441dc9adee8279c374fe92466cc975` (2026-12-20, 212 commits)
+### Estado verificado de A2 en el HEAD `7ed9a21999b3b601402bca0d59d1859151836e46` (2026-12-20, 218 commits)
 
 Los párrafos de avance anteriores son una bitácora de estados intermedios. Este bloque
 sustituye sus listas de pendientes: no deben interpretarse como descripción del HEAD
@@ -189,7 +189,7 @@ habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
 **Estado de aceptación pendiente antes de estabilizar:**
 
 1. Ya está implementado el fixture QEMU que ejecuta el `soso-update` real contra
-   una release local completa, valida el plan exacto `+1 -0 contenido 1 metadatos 1`,
+   una release local completa, valida el plan exacto `+1 -0 contenido 1 metadatos 0/1`,
    publica `Armado`, instala un kernel B distinto y aplica el rootfs B. También
    exige el segundo arranque de prueba y la confirmación desde PID 1.
 2. El mismo fixture tiene un segundo disco desechable con un kernel B cuyo gate de
@@ -257,6 +257,12 @@ producción, no fusionar el PR y no tocar la ROG.
   el receipt ya consumido provoque `Revertir`, que shim/kernel restauren A y el
   rootfs original, y que un arranque posterior de A alcance la shell con diario
   `Revertido`.
+- La recuperación post-rename lee el kernel staged con longitud alineada a
+  sectores de 512 bytes y compara el hash sólo sobre los bytes efectivos. La suite
+  guarda y vuelve a comprobar GPT primaria/secundaria, geometría ESP/root y hashes
+  de las particiones vecinas (3–8) después del armado, de la aplicación CoW y del
+  estado terminal. También exige un nuevo arranque B después de confirmar y un
+  nuevo arranque A después del rollback.
 - Se conserva el ensayo previo de pareja A/B y restauración ante historial inválido;
   se añade además comprobación de los bytes del kernel staged antes de descartar
   un historial no armado, y una prueba de preservación de ficheros vacíos omitidos
@@ -293,6 +299,13 @@ detectó que el marcador del fixture A2 se usaba fuera de su ámbito; se limitó
 el ensayo al modo `guest_write` y se recreó el marcador en
 `efb0224c90322f9cb317b3bb56a8b6e01842964d`. Esa ejecución no llegó a lanzar
 QEMU A2. Se necesita una nueva ejecución sobre el HEAD actual.
+
+Un commit de desarrollo sin `[skip ci]` disparó accidentalmente checks
+generales sobre el SHA `b42672cac0941f1e74e13edcc8168409a2b54ae1`: el job
+`Linux real userland` terminó en `success`, pero ese SHA precede a los últimos
+cambios del fixture, a los cortes de recuperación y a la lectura alineada del
+kernel staged; no es una validación de A2. Los checks generales restantes de ese
+SHA no se consideran resultado de estabilización.
 
 La compilación Linux real-userland del SHA `c9822cc9c1aa1da0e7b7ea0d43273949642ae2ec`
 encontró que `kernel/src/drivers/txnaplica.rs` era una copia incompleta del
