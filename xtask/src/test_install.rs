@@ -2024,6 +2024,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 if closed.decision!=Decision::Revertido {return Err("native applicator reversal did not close".into());}
             }
             if guest_write {
+                println!("A2 QEMU fixture: disposable kernel-pair rehearsal; production OTA remains disabled");
                 let set_marker=|correct:bool|->Result<(),String> {
                     let file=std::fs::OpenOptions::new().read(true).write(true)
                         .open(&expanded).map_err(|e|e.to_string())?;
