@@ -2703,20 +2703,30 @@ fn a2_disk_guard(image:&Path)->Result<A2DiskGuard,String> {
     let disk_len=std::fs::metadata(image).map_err(|e|e.to_string())?.len();
     let esp=a2_partition_bytes(image,1)?;
     let root=a2_partition_bytes(image,2)?;
-    let gpt_bytes=34*512u64;
-    if disk_len<gpt_bytes*2 {return Err("A2 disk is too small for GPT guard".into());}
-    let mut ranges=vec![(0,gpt_bytes),(disk_len-gpt_bytes,gpt_bytes)];
-    for index in 3..=8 {
-        if let Some((first,last))=crate::package_live::partition_range(image,index) {
-            let start=first.checked_mul(512).ok_or("A2 neighbor offset overflow")?;
-            let len=last.checked_sub(first).and_then(|n|n.checked_add(1))
-                .and_then(|n|n.checked_mul(512)).ok_or("A2 neighbor length overflow")?;
-            ranges.push((start,len));
-        }
-    }
+    // Hash every byte outside the two authorized OTA partitions, including
+    // GPT headers, unallocated gaps and any additional partition. Guarding
+    // only GPT + partition numbers 3..8 missed arbitrary gaps between them.
+    let mut targets=vec![esp,root];
+    targets.sort_by_key(|range|range.0);
+    let mut cursor=0u64;
     let mut outside=Vec::new();
-    for (start,len) in ranges {
-        outside.push((start,len,a2_hash_disk_range(image,start,len)?));
+    for (start,len) in targets {
+        let end=start.checked_add(len).ok_or("A2 target partition range overflow")?;
+        if len==0 || start<cursor || end>disk_len {
+            return Err("A2 ESP/root ranges overlap or exceed the disk image".into());
+        }
+        if start>cursor {
+            let gap=start-cursor;
+            outside.push((cursor,gap,a2_hash_disk_range(image,cursor,gap)?));
+        }
+        cursor=end;
+    }
+    if cursor<disk_len {
+        let len=disk_len-cursor;
+        outside.push((cursor,len,a2_hash_disk_range(image,cursor,len)?));
+    }
+    if outside.is_empty() {
+        return Err("A2 disk guard has no bytes outside ESP/root".into());
     }
     Ok(A2DiskGuard{esp,root,outside})
 }

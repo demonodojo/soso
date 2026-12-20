@@ -97,8 +97,8 @@ jobs:
           cargo test -p soso-update-core --features std txn::native_plan::tests::empty_active_files_omitted_from_release_pack_are_preserved_not_deleted -- --exact
           cargo test -p soso-update-core --features std txn::native_publish::tests::first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root -- --exact
           cargo test -p soso-update-core --features std txn::native_publish::tests::bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps -- --exact
-          cargo check -p kernel --target x86_64-unknown-none --features v12-test-ota-guest-write
-          cargo check -p kernel --target x86_64-unknown-none --features v12-test-ota-fail-health
+          (cd kernel && cargo check --features v12-test-ota-guest-write)
+          (cd kernel && cargo check --features v12-test-ota-fail-health)
           cargo check -p xtask
           python3 scripts/test-sosofs-hardware-validation.py
       - name: Ensure no-std filesystem build remains available
