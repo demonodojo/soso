@@ -455,7 +455,7 @@ impl BoundCertifiedPublication {
     pub fn slot_index(&self)->usize {self.0.slot_index()}
 }
 
-#[derive(Default)
+#[derive(Default)]
 pub struct BoundSession { uncertain:bool }
 impl BoundSession {
     pub fn uncertain(&self)->bool {self.uncertain}
