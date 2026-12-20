@@ -841,6 +841,124 @@ fn native_history_empty()->Result<(),String> {
     Ok(())
 }
 
+
+/// A pre-publication crash may leave only a temporary staging directory.
+/// It is safe to remove those directories only when the native EFI decision
+/// is probably empty/Idle and the committed history namespace is empty.
+fn native_decision_idle()->Result<(),String> {
+    use soso_update_core::txn::bootrec::{BootLayout,BootRecord,BootRecError,Decision};
+    let mut raw=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
+    let n=sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut raw);
+    if n!=raw.len() as i64 {
+        return Err("no pude certificar el registro EFI antes de recuperar staging huérfano".into());
+    }
+    match BootRecord::pick_layout(BootLayout::Native,&raw) {
+        Ok(record) if record.decision==Decision::Idle && record.punto.is_none()=>Ok(()),
+        Err(BootRecError::Registro(soso_update_core::RecordError::Vacia))=>Ok(()),
+        _=>Err("el registro EFI no está vacío/Idle; se conserva todo el staging para recuperación".into()),
+    }
+}
+
+fn native_staging_name_valid(name:&str)->bool {
+    let Some((id,pid))=name.split_once('-') else {return false;};
+    id.len()==16 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        && !pid.is_empty() && pid.bytes().all(|b|b.is_ascii_digit())
+        && pid.parse::<u64>().is_ok_and(|n|n>0)
+}
+
+/// Enumerate a directory completely. Partial records and invalid names fail
+/// closed; callers never infer an empty directory from an I/O error.
+fn native_directory_entries(path:&str)->Result<Vec<String>,String> {
+    let fd=sys::open(path,O_RDONLY);
+    if fd<0 {return Err(format!("no pude abrir el directorio {path} (errno {})",-fd));}
+    let mut batch=[soso_abi::Dirent::default();32];
+    let mut names=Vec::new();
+    loop {
+        let n=sys::getdents(fd as u64,&mut batch);
+        if n<0 {let _=sys::close(fd as u64);return Err(format!("no pude enumerar {path}"));}
+        if n==0 {break;}
+        if n as usize%soso_abi::DIRENT_SIZE%0 {
+            let _=sys::close(fd as u64);
+            return Err(format!("getdents parcial en {path}"));
+        }
+        let count=(n as usize/soso_abi::DIRENT_SIZE).min(batch.len());
+        for entry in &batch[..count] {
+            let name=core::str::from_utf8(entry.name_bytes())
+                .map_err(|_xformat!("nombre no UTF-8 en {path}")))?;
+            if name=="." || name==".." {continue;}
+            if name.is_empty() || name.contains('/') || name.bytes().any(|b|b.is_ascii_control()) {
+                let _=sys::close(fd as u64);
+                return Err(format!("nombre inseguro en {path}"));
+            }
+            names.push(name.into());
+            if names.len()>65536 {
+                let _=sys::close(fd as u64);
+                return Err("staging huérfano supera el límite de entradas".into());
+            }
+        }
+    }
+    if sys::close(fd as u64)<0 {return Err(format!("no pude cerrar {path}"));}
+    Ok(names)
+}
+
+fn native_remove_staging_entry(path:&str,depth:usize,budget:&mut usize)->Result<(),String> {
+    if depth>16 || *budget==0 {return Err("staging huérfano excede los límites de recuperación".into());}
+    *budget-=1;
+    let mut link=soso_abi::Stat::default();
+    if sys::lstat(path,&mut link)<0 {return Err(format!("no pude inspeccionar {path}"));}
+    match link.file_type {
+        soso_abi::FILE_TYPE_DIRECTORY=>{
+            let children=native_directory_entries(path)?;
+            for name in children {
+                native_remove_staging_entry(&format!("{path}/{name}"),depth+1,budget)?;
+            }
+            native_fsync_dir(path)?;
+            if sys::unlink(path)<0 {return Err(format!("no pude retirar directorio huérfano {path}"));}
+        }
+        soso_abi::FILE_TYPE_REGULAR=>{
+            let mut stat=soso_abi::StatV12::default();
+            if sys::stat_v12(path,&mut stat)<0 || stat.file_type!=soso_abi::FILE_TYPE_REGULAR
+                || stat.nlink!=1 {
+                return Err(format!("fichero de staging con tipo/enlaces no verificables: {path}"));
+            }
+            if sys::unlink(path)<0 {return Err(format!("no pude retirar fichero huérfano {path}"));}
+        }
+        _=>return Err(format!("staging huérfano contiene enlace o tipo especial: {path}")),
+    }
+    if let Some((parent,_))=path.rsplit_once('/') {native_fsync_dir(parent)?;}
+    Ok(())
+}
+
+/// Remove only updater-owned `<transaction-id>-<pid>` staging directories.
+/// A committed history point or any non-idle/unknown EFI record blocks cleanup.
+fn native_cleanup_orphan_staging()->Result<(),String> {
+    const BASE:&str="/var/lib/soso-update-staging";
+    let mut root=soso_abi::Stat::default();
+    if sys::lstat(BASE,&mut root)==-soso_abi::ENOENT {return Ok(());}
+    if root.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
+        return Err("la ruta de staging A2 no es un directorio".into());
+    }
+    let names=native_directory_entries(BASE)?;
+    if names.is_empty() {return Ok(());}
+    native_decision_idle()?;
+    let mut budget=65536usize;
+    for name in names {
+        if !native_staging_name_valid(&name) {
+            return Err(format!("entrada ajena en staging A2; no se borra: {name}"));
+        }
+        let path=format!("{BASE}/{name}");
+        let mut st=soso_abi::Stat::default();
+        if sys::lstat(&path,&mut st)<0 || st.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
+            return Err(format!("staging huérfano no es un directorio normal: {name}"));
+        }
+        native_remove_staging_entry(&path,0,&mut budget)?;
+    }
+    native_fsync_dir(BASE)?;
+    native_fsync_dir("/var/lib")?;
+    println!("soso-update: retirado staging temporal huérfano sin decisión EFI");
+    Ok(())
+}
+
 fn native_save_backups(base:&str,before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
     journal:&Journal)->Result<(),String> {
     for entry in &journal.entradas {
@@ -1023,6 +1141,8 @@ fn native_create_point(base:&str,build_old:&str,journal:&Journal,guid:&str)
 
 fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<(),String> {
     if opts.sin_kernel {return Err("--sin-kernel no está permitido en A2".into());}
+    native_history_empty()?;
+    native_cleanup_orphan_staging()?;
     native_history_empty()?;
     let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes)
         .map_err(String::from)?;
@@ -2556,4 +2676,20 @@ fn partir(ruta: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((if dir.is_empty() { "/" } else { dir }, nombre))
+}
+
+#[cfg(test)]
+mod native_staging_name_tests {
+    use super::native_staging_name_valid;
+    #[test]
+    fn only_generated_transaction_pid_names_are_recoverable() {
+        assert!(native_staging_name_valid("0123456789abcdef-1"));
+        assert!(native_staging_name_valid("fedcba9876543210-4294967295"));
+        assert!(!native_staging_name_valid("0123456789abcdef-0"));
+        assert!(!native_staging_name_valid("0123456789abcdef-x"));
+        assert!(!native_staging_name_valid("0123456789abcde-1"));
+        assert!(!native_staging_name_valid("0123456789ABCDEf-1"));
+        assert!(!native_staging_name_valid("../0123456789abcdef-1"));
+        assert!(!native_staging_name_valid("0123456789abcdef-1-extra"));
+    }
 }
