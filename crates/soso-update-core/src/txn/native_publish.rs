@@ -95,6 +95,17 @@ impl TerminalPublication {
         verify_pair(&self.next,&self.journal,release,active_kernel,read)?;
         Ok(CertifiedPublication(self))
     }
+
+    /// A2 caller must select this path from authenticated durable evidence
+    /// and maintain exclusivity. The metadata inventory has already passed
+    /// strict history admission; verify the active file images as well.
+    pub fn certify_pair_with_metadata(self,release:&[u8],
+        active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+        ->Result<CertifiedPublication,PublishError> {
+        verify_pair_with_metadata(&self.next,&self.journal,release,active_kernel,metadata,read)?;
+        Ok(CertifiedPublication(self))
+    }
 }
 
 /// Observe an already-published trial without creating any publication
@@ -113,6 +124,36 @@ pub fn observe_trial(record:&BootRecord,journal:&Journal,release:&[u8],
         return Err(PublishError::Decision);
     }
     verify_pair(record,journal,release,active_kernel,read)
+}
+
+pub fn observe_trial_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+    mut read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    metadata.validate(journal).map_err(|_|PublishError::Journal)?;
+    observe_trial(record,journal,release,active_kernel,|path,max|
+        checked_metadata_read(metadata,true,path,max,&mut read))
+}
+
+fn checked_metadata_read(metadata:&super::metadata::NativeMetadata,forward:bool,
+    path:&str,max:usize,read:&mut impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<Option<Vec<u8>>,()> {
+    let want=if forward {metadata.after(path)} else {metadata.before(path)};
+    match (read(path,max)?,want) {
+        (None,None)=>Ok(None),
+        (Some(image),Some(m)) if image.metadata==*m && image.data.len()<=max=>Ok(Some(image.data)),
+        _=>Err(()),
+    }
+}
+
+fn verify_pair_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+    mut read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    metadata.validate(journal).map_err(|_|PublishError::Journal)?;
+    let forward=matches!(record.decision,Decision::Confirmado|Decision::Probando);
+    verify_pair(record,journal,release,active_kernel,|path,max|
+        checked_metadata_read(metadata,forward,path,max,&mut read))
 }
 
 fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
