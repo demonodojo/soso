@@ -782,6 +782,109 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
     Ok((certified,report))
 }
 
+#[cfg(feature="v12-test-ota-guest-write")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct A2TrialPermit {
+    id:soso_update_core::txn::TxnId,
+    boot_seq:u64,
+    receipt_digest:soso_update_core::Hash256,
+}
+#[cfg(feature="v12-test-ota-guest-write")]
+static A2_TRIAL_PERMIT:spin::Mutex<Option<A2TrialPermit>>=spin::Mutex::new(None);
+
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn a2_trial_permit_active(record:&soso_update_core::txn::bootrec::BoundBootRecord)->bool {
+    let Some(permit)=*A2_TRIAL_PERMIT.lock() else {return false;};
+    permit.id==record.decision().id && permit.boot_seq==record.decision().seq
+        && permit.receipt_digest!=[0;32]
+}
+#[cfg(feature="v12-test-ota-guest-write")]
+fn clear_a2_trial_permit(record:&soso_update_core::txn::bootrec::BoundBootRecord)->bool {
+    let mut slot=A2_TRIAL_PERMIT.lock();
+    if slot.is_some_and(|p|p.id==record.decision().id && p.boot_seq==record.decision().seq) {
+        *slot=None;true
+    } else {false}
+}
+
+/// Returns Some(true) for a newly consumed one-shot launch permit,
+/// Some(false) for a receipt already consumed on a previous boot, and
+/// None when this journal is not a first trial boot.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
+    guid:&str)->Result<Option<bool>,()> {
+    use soso_update_core::txn::{history,native_apply,native_trial::{self,BoundBinding},
+        native_publish::observe_bound_trial,journal::Journal,metadata::{NativeMetadata,FileMetadata},TxnState};
+    use soso_update_core::txn::bootrec::Decision;
+    use sosofs::permissions::{OtaFileImage};
+    if !installed_root() || super::current_pid()!=0 || failed() || ota_quarantined()
+        || record.decision().decision!=Decision::Probando
+        || !ota_guest_fixture_matches(guid,&record.decision().id) {
+        return Err(());
+    }
+    let measured=crate::ota_boot_identity::measured().ok_or(())?;
+    struct TrialStore<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>,bool);
+    impl<D:BlockDevice> history::Reader for TrialStore<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.0.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    impl<D:BlockDevice> native_trial::Store for TrialStore<'_,'_,D> {
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
+            self.0.ota_history_read(path,max).map_err(|_|())
+        }
+        fn create_once(&mut self,path:&str,bytes:&[u8])->Result<(),()> {
+            if self.1 {return Err(());}
+            self.0.ota_create_trial_attempt(path,bytes,0).map_err(|_|())
+        }
+        fn fence_uncertain(&mut self) {self.1=true;quarantine_ota_root();}
+    }
+    let mut fs=VOLUME.get().ok_or(())?.lock();
+    let mut store=TrialStore(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077),false);
+    let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
+    let dirs=store.directories().map_err(|_|())?;
+    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(());}
+    let a=store.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
+    let b=store.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|())?;
+    if journal.estado!=TxnState::Probando {return Ok(None);}
+    let manifest=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+        .map_err(|_|())?.ok_or(())?;
+    let release=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|())?.ok_or(())?;
+    let transaction=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|())?.ok_or(())?;
+    if soso_update_core::sha256(&manifest)!=journal.id.0
+        || soso_update_core::sha256(&release)!=record.release_metadata_digest() {
+        return Err(());
+    }
+    let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction).map_err(|_|())?;
+    history::inspect_recovery_with_metadata(&mut store,record.decision(),guid,
+        core::slice::from_ref(&metadata)).map_err(|_|())?;
+    let active_release=store.0.ota_active_read("etc/soso-release",4096).map_err(|_|())?.ok_or(())?;
+    let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
+        store.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
+            native_apply::FileImage{data:i.data,metadata:FileMetadata{
+                uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+    };
+    observe_bound_trial(record,&journal,&manifest,&release,&transaction,&active_release,
+        &measured,&mut read).map_err(|_|())?;
+    let binding=BoundBinding::new(record,&journal,guid,&transaction).map_err(|_|())?;
+    let permit=match native_trial::consume_bound(&mut store,binding) {
+        Ok(permit)=>permit,
+        Err(native_trial::Error::AlreadyConsumed)=>return Ok(Some(false)),
+        Err(_)=>return Err(()),
+    };
+    let binding=permit.binding();
+    let mut slot=A2_TRIAL_PERMIT.lock();
+    if slot.is_some() {return Err(());}
+    *slot=Some(A2TrialPermit{id:binding.id(),boot_seq:binding.boot_seq(),
+        receipt_digest:binding.digest()});
+    Ok(Some(true))
+}
+
 /// PID 1 health gate for A2. The caller reaches this only after init's
 /// shell-readiness policy succeeds. First certify the complete running pair,
 /// then durably advance the journal; EFI confirmation is a separate step.
