@@ -932,6 +932,20 @@ fn native_recover_unarmed_history()->Result<(),String> {
         return Err("la pareja de kernel no está en Staged ni coincide con el diario A2 no armado".into());
     }
 
+    let current=read_release().ok_or_else(||String::from("falta la identidad activa de release al recuperar historial A2"))?;
+    let mut measured=soso_abi::OtaKernelIdentity::default();
+    let measured_len=sys::ota_kernel_identity(&mut measured);
+    if measured_len!=core::mem::size_of::<soso_abi::OtaKernelIdentity>() as i64 || measured.size==0 {
+        return Err("no pude acreditar el kernel activo al recuperar historial A2".into());
+    }
+    let active_kernel=Contenido{size:measured.size,hash:soso_update_core::hex_of(measured.sha256)};
+    if current.version!=journal.version_anterior
+        || current.kernel!=active_kernel.hash
+        || Some(&active_kernel)!=journal.kernel_anterior.as_ref()
+    {
+        return Err("el rootfs o el kernel activo ya no coinciden con la generación anterior; se conserva el historial".into());
+    }
+
     let manifest=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
         soso_update_core::txn::history::MAX_RECORD)
         .map_err(|_|String::from("falta o no se puede verificar el manifiesto del historial A2 no armado"))?;
