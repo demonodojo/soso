@@ -260,6 +260,14 @@ de desarrollo siguen llevando `[skip ci]`; el siguiente commit de estabilizació
 habilitará CI para el SHA exacto y ejecutará esta suite, los tests host y las
 regresiones.
 
+La primera ejecución de CI de estabilización (SHA
+`bb4dfc9a6ef95acc25d8043646d2987f58758e7c`) se detuvo en compilación host,
+antes de ejecutar tests: `bootrec.rs` contenía una llave sobrante y un fragmento
+duplicado/incompleto del selector `BoundBootRecord::pick`. Se retiró ese bloque
+huérfano en `6593771f60f27e5117948cdf44255c550baf7035`; el siguiente SHA debe
+repetir la compilación y todas las suites. No se considera superada ninguna prueba
+de ese primer intento.
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
