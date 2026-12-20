@@ -1163,6 +1163,17 @@ fn native_recover_unarmed_history()->Result<(),String> {
         return Err("la pareja de kernel no está en Staged ni coincide con el diario A2 no armado".into());
     }
 
+    let staged_size=usize::try_from(pair.new_kernel.size)
+        .map_err(|_|String::from("tamaño del kernel staged no representable"))?;
+    if staged_size==0 || staged_size>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err("tamaño del kernel staged fuera de límites durante recuperación A2".into());
+    }
+    let mut staged_kernel=vec![0u8;staged_size];
+    if sys::upd_read(soso_abi::UPD_WHICH_KERNEL_STAGE,0,&mut staged_kernel)!=staged_size as i64
+        || hex_sha256(&staged_kernel)!=pair.new_kernel.hash {
+        return Err("la imagen de kernel staged no coincide con la pareja A2 no armada".into());
+    }
+
     let current=read_release().ok_or_else(||String::from("falta la identidad activa de release al recuperar historial A2"))?;
     let mut measured=soso_abi::OtaKernelIdentity::default();
     let measured_len=sys::ota_kernel_identity(&mut measured);
