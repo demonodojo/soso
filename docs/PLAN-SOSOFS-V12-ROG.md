@@ -229,7 +229,7 @@ registrando el SHA exacto y los logs.
   vacío y la decisión EFI es Idle. Después del rename pero antes del armado, sólo
   descarta un único directorio cuyo diario esté completo en estado Armado, con todas
   las entradas respaldadas, manifiesto/hash, metadata de release y transacción,
-  punto, respaldos e imágenes de etapa verificados, y decisión EFI aún Idle. La
+  punto, respaldos e imágenes de etapa verificados, pareja ESP en fase `Staged` coincidente con el diario, y decisión EFI aún Idle. La
   recuperación requiere la exclusión A2. Cualquier decisión activa/ambigua, diario
   terminal, directorio adicional, enlace, hard link, tipo especial, discrepancia o
   fallo de lectura/flush conserva la evidencia y falla en cerrado. Se sincronizan
