@@ -861,7 +861,7 @@ mod native_boot_tests {
         plan.verify(&terminal).unwrap();
 
         let next_id=TxnId::from_manifest(b"next release");
-        let mut next=BootRecord::nuevo(Decision::Armado,next_id,"1.2.0","1.1.0",4).con_punto(next_id);
+        let mut next=BootRecord::nuevo(Decision::Armado,next_id,"1.2.0","1.1.0",5).con_punto(next_id);
         next.elevar_suelo("1.0.0").unwrap();
         let next=BoundBootRecord::new(next,[7;32],[8;32]).unwrap();
         let bytes=next.format().unwrap();
