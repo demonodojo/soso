@@ -631,6 +631,31 @@ mod tests {
     }
 
     #[test]
+    fn a2_trial_observation_requires_the_exact_running_root_metadata() {
+        let f=a2_fixture();
+        let mut decision=f.record.decision().clone();
+        decision.seq+=1;
+        decision.decision=Decision::Probando;
+        let bound=BoundBootRecord::new(decision,f.record.release_metadata_digest(),
+            f.record.transaction_metadata_digest()).unwrap();
+        assert!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,&f.new_release,&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)).is_ok());
+        let wrong=|path:&str,max:usize| {
+            if path=="bin/app" {
+                Ok(Some(super::super::native_apply::FileImage{
+                    data:b"new".to_vec(),metadata:f.old_file.metadata,
+                }))
+            } else {a2_read(&f,true,path,max)}
+        };
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,&f.new_release,&f.new_kernel,wrong),Err(PublishError::ActiveRoot));
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,b"version=1.0.0\n",&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+    }
+
+    #[test]
     fn first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root() {
         use alloc::collections::BTreeMap;
         use super::super::{bootrec::BootRecord,metadata::{NativeMetadata,FileMetadata},
