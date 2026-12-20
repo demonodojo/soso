@@ -3017,3 +3017,36 @@ y se puede hacer ya para descubrir pronto problemas propios del NVMe de la ROG.
 - **Interferencia con otras sesiones y ramas.** Trabajan a la vez en cred6, SEC
   y socker. Los PR de este plan deben llevar los checks del workflow de
   migración y no desactivar ninguna prueba.
+
+### Reanudación A2 — inventario y preparación de aceptación (2026-12-20)
+
+Sobre el HEAD previo `8de91e51859ca595f21ece9a755e2be6b74fe79d` se han
+corregido dos discrepancias que impedían confiar en el preflight nativo:
+
+- El inventario transaccional incluye `etc/soso-release` aunque el fichero
+  esté excluido del pack descargable. Se añade `es_inventario_nativo` y una
+  regresión que distingue identidad de release y configuración local.
+- Si una release omite `bin/soso-update`, el objetivo conserva la imagen
+  activa del actualizador; si el manifiesto sí lo incluye, prevalece la imagen
+  nueva. Se añade una regresión para ambos casos.
+- El fixture QEMU exige versiones A/B y hashes de kernel distintos, y deja
+  evidencia explícita del preflight satisfactorio antes de staging.
+
+El workflow de esta rama está configurado para compilar primero
+`soso-update` (normal y con `v12-test-ota-guest-write`), ejecutar las
+regresiones de inventario y conservación del updater y, sólo si el job host
+termina bien, ejecutar la matriz QEMU que incluye
+`cargo xtask test-install-v12-a2`.
+
+**Estado de aceptación:** no se ha ejecutado ni aceptado todavía ninguna
+prueba host ni QEMU sobre estos cambios. Los workflows generales del PR
+están en cola; no hay una ejecución de `SosoFS migration` asociada al HEAD
+actual. No atribuir éxito a los ensayos descritos por el fixture: son
+aserciones pendientes de ejecución.
+
+**Siguiente paso reproducible:** en GitHub Actions, abrir `SosoFS migration`,
+usar `Run workflow` con la rama `sosofs-v12-a2-native-ota` y comprobar
+primero `migration-host`. Si pasa, dejar completar
+`migration-qemu / test-install-v12-a2` y las regresiones de la matriz.
+Corregir cualquier fallo en commits incrementales y repetir sobre el nuevo
+SHA. No habilitar OTA de producción, no fusionar y no desplegar en la ROG.
