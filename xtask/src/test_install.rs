@@ -2954,6 +2954,22 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     if code!=0 || !preflight.contains("Hay una versión nueva.") {
         return Err(format!("A2 local release preflight failed ({code}): {preflight}"));
     }
+    let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
+        b"",Duration::from_secs(1200))?;
+    let cut_out=String::from_utf8_lossy(&cut_out);
+    if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_BEFORE_RENAME") {
+        return Err(format!("A2 pre-rename crash cut was not reached ({cut_code}): {cut_out}"));
+    }
+    let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-after-rename",
+        b"",Duration::from_secs(1200))?;
+    let cut_out=String::from_utf8_lossy(&cut_out);
+    if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME") {
+        return Err(format!("A2 post-rename/pre-arm crash cut was not reached ({cut_code}): {cut_out}"));
+    }
+    // The final ordinary apply must first remove both kinds of unarmed orphan,
+    // then publish a fresh complete transaction and arm it.
     let (code,out)=ssh_exec(&key,SSH_PORT,
         "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
