@@ -612,10 +612,9 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
-    /// Offline maintenance only: keep the inode identity and publish the
-    /// new bytes, mtime and permissions in one generation. The caller has
-    /// already compared the complete old image under this exclusive borrow.
-    #[cfg(feature = "std")]
+    /// Offline/early-boot maintenance only: keep the inode identity and
+    /// publish new bytes, mtime and permissions in one generation. The
+    /// caller compares the complete old image under an exclusive borrow.
     pub(crate) fn replace_owned_offline(&mut self,ino:u64,data:&[u8],
         mtime:u64,perms:InodePermissions)->Result<(),FsError> {
         if self.sb.magic!=MAGIC_V12 {return Err(FsError::Corrupt);}
