@@ -1029,7 +1029,7 @@ fn native_recover_unarmed_history()->Result<(),String> {
     native_remove_staging_entry(&base,0,&mut budget)?;
     native_fsync_dir(soso_update_core::txn::history::BASE)?;
     native_fsync_dir("/var/lib")?;
-    println!("soso-update: descartada una operación A2 publicada pero nunca armada; rootfs y kernel siguen intactos.");
+    println!("soso-update: descartada la operación A2 no armada {name}; decisión EFI Idle, pareja Staged y kernel/rootfs anteriores verificados.");
     Ok(())
 }
 
