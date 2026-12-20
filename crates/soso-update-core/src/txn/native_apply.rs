@@ -125,14 +125,20 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
     if j.entradas.is_empty() || j.entradas.len()>16384 || j.format().len()>history::MAX_RECORD {
         return Err(Error::Limit);
     }
-    if let Some(m)=metadata {
-        m.validate(&j).map_err(|_|Error::Journal)?;
-        // Bind the caller-authenticated inventory to the durable record.
-        let raw=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
-            .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
-        if NativeMetadata::parse(&raw,&j).map_err(|_|Error::Journal)?!=*m {
-            return Err(Error::Journal);
+    let raw=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?;
+    match (metadata,raw.as_deref()) {
+        (Some(m),Some(raw))=>{
+            m.validate(&j).map_err(|_|Error::Journal)?;
+            if NativeMetadata::parse(raw,&j).map_err(|_|Error::Journal)?!=*m {
+                return Err(Error::Journal);
+            }
         }
+        // Even a replacement-only A2 transaction must not silently use
+        // the content-only path while a metadata sidecar is present.
+        (None,Some(_))=>return Err(Error::Unsupported),
+        (Some(_),None)=>return Err(Error::Journal),
+        (None,None)=>{},
     }
     let mut total=0u64;
     let mut has_release=false;
@@ -496,6 +502,21 @@ mod tests {
         assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
         assert_eq!(m.writes,0);
         let mut m=initial;
+        assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply),Err(Error::Unsupported));
+        assert_eq!(m.writes,0);
+    }
+
+    #[test]
+    fn legacy_applicator_refuses_sidecar_even_for_replacements() {
+        let (mut m,r,old,new)=fixture();
+        let base=format!("{}/{}",history::BASE,r.dir);
+        let j=select(&copies(&mut m,&base).unwrap()).unwrap();
+        let original=FileMetadata{uid:0,gid:0,mode:0o644,mtime:1};
+        let updated=FileMetadata{mtime:2,..original};
+        let before=BTreeMap::from([(FILE.into(),original),(RELEASE.into(),original)]);
+        let after=BTreeMap::from([(FILE.into(),updated),(RELEASE.into(),updated)]);
+        let meta=NativeMetadata::new(&j,before,after).unwrap();
+        m.history.insert(format!("{base}/metadata.native.rec"),meta.format(&j).unwrap());
         assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply),Err(Error::Unsupported));
         assert_eq!(m.writes,0);
     }
