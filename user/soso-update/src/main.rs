@@ -868,39 +868,6 @@ fn native_staging_name_valid(name:&str)->bool {
 
 /// Enumerate a directory completely. Partial records and invalid names fail
 /// closed; callers never infer an empty directory from an I/O error.
-fn native_directory_entries(path:&str)->Result<Vec<String>,String> {
-    let fd=sys::open(path,O_RDONLY);
-    if fd<0 {return Err(format!("no pude abrir el directorio {path} (errno {})",-fd));}
-    let mut batch=[soso_abi::Dirent::default();32];
-    let mut names=Vec::new();
-    loop {
-        let n=sys::getdents(fd as u64,&mut batch);
-        if n<0 {let _=sys::close(fd as u64);return Err(format!("no pude enumerar {path}"));}
-        if n==0 {break;}
-        if n as usize%soso_abi::DIRENT_SIZE%0 {
-            let _=sys::close(fd as u64);
-            return Err(format!("getdents parcial en {path}"));
-        }
-        let count=(n as usize/soso_abi::DIRENT_SIZE).min(batch.len());
-        for entry in &batch[..count] {
-            let name=core::str::from_utf8(entry.name_bytes())
-                .map_err(|_xformat!("nombre no UTF-8 en {path}")))?;
-            if name=="." || name==".." {continue;}
-            if name.is_empty() || name.contains('/') || name.bytes().any(|b|b.is_ascii_control()) {
-                let _=sys::close(fd as u64);
-                return Err(format!("nombre inseguro en {path}"));
-            }
-            names.push(name.into());
-            if names.len()>65536 {
-                let _=sys::close(fd as u64);
-                return Err("staging huérfano supera el límite de entradas".into());
-            }
-        }
-    }
-    if sys::close(fd as u64)<0 {return Err(format!("no pude cerrar {path}"));}
-    Ok(names)
-}
-
 fn native_remove_staging_entry(path:&str,depth:usize,budget:&mut usize)->Result<(),String> {
     if depth>16 || *budget==0 {return Err("staging huérfano excede los límites de recuperación".into());}
     *budget-=1;
@@ -908,8 +875,8 @@ fn native_remove_staging_entry(path:&str,depth:usize,budget:&mut usize)->Result<
     if sys::lstat(path,&mut link)<0 {return Err(format!("no pude inspeccionar {path}"));}
     match link.file_type {
         soso_abi::FILE_TYPE_DIRECTORY=>{
-            let children=native_directory_entries(path)?;
-            for name in children {
+            let children=native_directory_entries(path).map_err(|_|format!("no pude enumerar staging huérfano {path}"))?;
+            for (name,_,_) in children {
                 native_remove_staging_entry(&format!("{path}/{name}"),depth+1,budget)?;
             }
             native_fsync_dir(path)?;
@@ -938,17 +905,17 @@ fn native_cleanup_orphan_staging()->Result<(),String> {
     if root.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
         return Err("la ruta de staging A2 no es un directorio".into());
     }
-    let names=native_directory_entries(BASE)?;
+    let names=native_directory_entries(BASE).map_err(|_|String::from("no pude enumerar staging A2"))?;
     if names.is_empty() {return Ok(());}
     native_decision_idle()?;
     let mut budget=65536usize;
-    for name in names {
+    for (name,kind,_) in names {
         if !native_staging_name_valid(&name) {
             return Err(format!("entrada ajena en staging A2; no se borra: {name}"));
         }
         let path=format!("{BASE}/{name}");
         let mut st=soso_abi::Stat::default();
-        if sys::lstat(&path,&mut st)<0 || st.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
+        if kind!=soso_abi::FILE_TYPE_DIRECTORY || sys::lstat(&path,&mut st)<0 || st.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
             return Err(format!("staging huérfano no es un directorio normal: {name}"));
         }
         native_remove_staging_entry(&path,0,&mut budget)?;
