@@ -62,6 +62,15 @@ use crate::layout::{FT_DIR, FT_FILE, FT_SYMLINK, ROOT_INODE, NAME_MAX};
 use block_dev::BlockDevice;
 use alloc::{vec::Vec, string::String};
 
+/// One consistent regular-file image for the narrowly scoped native OTA
+/// writer. No inode number or raw filesystem handle escapes the borrow.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OtaFileImage {
+    pub data:Vec<u8>,
+    pub permissions:InodePermissions,
+    pub mtime:u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationError { Denied, InvalidPath, Filesystem(FsError) }
 impl From<FsError> for AuthorizationError {
@@ -2284,12 +2293,9 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(self.fs.replace_contents(ino,data,mtime)?)
     }
 
-    /// Offline-only lookup for metadata-aware OTA. The parent must exist
-    /// and every component must be a literal trusted directory. Unlike the
-    /// ordinary OTA reader, a final regular file may have non-root ownership:
-    /// this is maintenance of an exclusively owned offline image, not DAC
-    /// authorization derived from UID zero.
-    #[cfg(feature = "std")]
+    /// Narrow metadata-aware OTA lookup. The parent must exist and every
+    /// component must be a literal trusted directory. The final inode must
+    /// be one unaliased regular file with representable metadata.
     fn offline_ota_parent(&mut self,relative:&str)->Result<(u64,String)> {
         if self.root!=ROOT_INODE || self.identity.uid!=0
             || relative.is_empty() || relative.len()>4000
@@ -2307,9 +2313,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok((ino,String::from(name)))
     }
 
-    #[cfg(feature = "std")]
     fn offline_ota_snapshot(&mut self,parent:u64,name:&str,max:usize)
-        ->Result<Option<(u64,crate::migration::OfflineFileImage)>> {
+        ->Result<Option<(u64,OtaFileImage)>> {
         if max>64*1024*1024 {return Err(FsError::NoSpace.into());}
         let ino=match self.fs.lookup(parent,name) {
             Ok(ino)=>ino,
@@ -2318,8 +2323,6 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         };
         let st=self.fs.stat_inode(ino)?;
         let permissions=self.fs.inode_permissions(ino)?;
-        // This contract does not represent special files, hard links or
-        // set-ID/sticky semantics. Never quietly discard them on replacement.
         if st.file_type!=FT_FILE || st.nlink()!=1 || permissions.mode&!0o777!=0 {
             return Err(AuthorizationError::Denied);
         }
@@ -2329,20 +2332,19 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         data.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
         data.resize(size,0);
         self.fs.read_file_range(ino,0,size,&mut data)?;
-        Ok(Some((ino,crate::migration::OfflineFileImage{data,permissions,mtime:st.mtime.get()})))
+        Ok(Some((ino,OtaFileImage{data,permissions,mtime:st.mtime.get()})))
     }
 
-    #[cfg(feature = "std")]
-    pub(crate) fn offline_ota_file_image(&mut self,relative:&str,max:usize)
-        ->Result<Option<crate::migration::OfflineFileImage>> {
+    pub(crate) fn ota_active_file_image(&mut self,relative:&str,max:usize)
+        ->Result<Option<OtaFileImage>> {
         let (parent,name)=self.offline_ota_parent(relative)?;
         Ok(self.offline_ota_snapshot(parent,&name,max)?.map(|(_,image)|image))
     }
 
-    #[cfg(feature = "std")]
-    pub(crate) fn offline_ota_publish_file_image(&mut self,relative:&str,
-        expected:Option<&crate::migration::OfflineFileImage>,
-        target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
+    /// Compare the full image and publish bytes+owner+mode+mtime in one CoW
+    /// generation. No split chmod/chown/write sequence is exposed.
+    pub(crate) fn ota_publish_file_image(&mut self,relative:&str,
+        expected:Option<&OtaFileImage>,target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
         self.require_writable()?;
         let (parent,name)=self.offline_ota_parent(relative)?;
         self.check(parent,Access::CHANGE_DIRECTORY)?;
@@ -2372,6 +2374,22 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             }
             (Some(_),None)=>Ok(self.fs.unlink(parent,&name)?),
         }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn offline_ota_file_image(&mut self,relative:&str,max:usize)
+        ->Result<Option<crate::migration::OfflineFileImage>> {
+        Ok(self.ota_active_file_image(relative,max)?.map(|i|
+            crate::migration::OfflineFileImage{data:i.data,permissions:i.permissions,mtime:i.mtime}))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn offline_ota_publish_file_image(&mut self,relative:&str,
+        expected:Option<&crate::migration::OfflineFileImage>,
+        target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
+        let expected=expected.map(|i|OtaFileImage{data:i.data.clone(),
+            permissions:i.permissions,mtime:i.mtime});
+        self.ota_publish_file_image(relative,expected.as_ref(),target)
     }
 
     /// Only alternating native journal files under a canonical operation
