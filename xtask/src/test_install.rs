@@ -2838,7 +2838,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     let id=TxnId::from_manifest(manifest.as_bytes());
 
     let mut native_files=std::collections::BTreeMap::new();
-    for entry in &Manifest::parse(&manifest).map_err(|e|format!("parse A2 test manifest: {e}"))?
+    for entry in &Manifest::parse(&manifest).map_err(|e|format!("parse A2 test manifest: {e:?}"))?
         .files {
         if !soso_update_core::es_administrada(&entry.path) {continue;}
         let metadata=if entry.path==marker_path {
@@ -2906,7 +2906,7 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
     expected_state:soso_update_core::txn::TxnState)->Result<(),String> {
     use soso_update_core::txn::{history, journal::Journal};
     let mut editor=sosofs::migration::OfflineV12::open(
-        A2Root::open(image,false)?,sosofs::migration::OFFLINE_LIMIT)
+        A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e|format!("open A2 verification root: {e:?}"))?;
     let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
     let marker=view.ota_active_read("bin/0-a2-ota-e2e",4096)
