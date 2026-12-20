@@ -2288,6 +2288,51 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     }
                 }
             }
+
+            // Full disposable-ESP kernel-pair rehearsal. The B image is
+            // deliberately a different ELF; the failed first trial must
+            // cause the next shim boot to restore the retained A kernel.
+            let boot_a=dir.join("soso-uefi.img");
+            let _=std::fs::remove_file(&boot_a);
+            crate::copy_sparse(&boot,&boot_a);
+            crate::ota_image::install_a1_fixture_boot(&expanded,&boot_a,&crate::version::read_version(root))?;
+            let mut features_b=features.clone();
+            features_b.push("v12-test-ota-kernel-generation-b");
+            let boot_b=crate::build_image_with_extra_features(
+                &crate::drivers::profile_from_env_or_args(),false,&features_b);
+            let boot_b_esp=crate::package_live::partition_range(&boot_b,1)
+                .ok_or("A2 QEMU generation-B image has no ESP")?.0;
+            let kernel_b_name=crate::fat32_write::find_root_kernel_name(&boot_b,boot_b_esp)?;
+            let kernel_b=crate::fat32_write::read_root_file(&boot_b,boot_b_esp,&kernel_b_name)?;
+            let (kernel_a,kernel_b,_,_)=prepare_a2_kernel_pair_fixture(&expanded,&boot_a,first,&kernel_b,id)?;
+            set_marker(true)?;
+            let serial_b=dir.join("boot-v12-a2-kernel-b.log");
+            let guest=launch_a2_kernel_pair_direct(&expanded,&boot_a,&serial_b,
+                "OVMF_VARS-v12-a2-kernel-b.fd")?;
+            esperar_en_fichero(&serial_b,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_b,"V12_OTA_A2_HISTORY_REJECTED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_b,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            drop(guest);
+            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_b,&kernel_a,
+                soso_update_core::txn::kernel_pair::Phase::Installed,
+                soso_update_core::txn::bootrec::Decision::Armado)?;
+            let serial_a=dir.join("boot-v12-a2-kernel-a-restored.log");
+            let guest=launch_a2_kernel_pair_direct(&expanded,&boot_a,&serial_a,
+                "OVMF_VARS-v12-a2-kernel-a-restored.fd")?;
+            esperar_en_fichero(&serial_a,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_a,"V12_OTA_A2_HISTORY_REJECTED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_a,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            drop(guest);
+            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_a,&kernel_a,
+                soso_update_core::txn::kernel_pair::Phase::Restored,
+                soso_update_core::txn::bootrec::Decision::Revertir)?;
+            // Restore the ordinary A build for subsequent install checks.
+            let _=std::fs::remove_file(&boot);
+            crate::copy_sparse(&boot_a,&boot);
+            std::fs::write(root.join("target/kernel/x86_64-soso/debug/kernel"),&kernel_a)
+                .map_err(|e|e.to_string())?;
+            let _=std::fs::remove_file(&boot_a);
+            println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
@@ -2500,3 +2545,124 @@ fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path, test_v12: boo
     std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+
+fn prepare_a2_kernel_pair_fixture(
+    image:&Path, boot_a:&Path, esp:u64, kernel_b:&[u8],
+    id:soso_update_core::txn::TxnId,
+)->Result<(Vec<u8>,Vec<u8>,String,String),String> {
+    use soso_update_core::txn::{
+        bootrec::{BootLayout,BootRecord,BoundBootRecord,BoundBootPublication,Decision},
+        journal::Contenido,
+        kernel_pair::{self,Record as PairRecord,Publication as PairPublication},
+    };
+    if kernel_b.is_empty() || kernel_b.len() as u64>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err("A2 QEMU new kernel is outside the staged slot limit".into());
+    }
+    let boot_esp=crate::package_live::partition_range(boot_a,1)
+        .ok_or("A2 QEMU source image has no ESP")?.0;
+    let kernel_name=crate::fat32_write::find_root_kernel_name(boot_a,boot_esp)?;
+    let kernel_a=crate::fat32_write::read_root_file(boot_a,boot_esp,&kernel_name)?;
+    if kernel_a.is_empty() || kernel_a==kernel_b {
+        return Err("A2 QEMU fixture requires two different non-empty kernel images".into());
+    }
+    let decision_before=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+    if decision_before.len()!=BootLayout::Native.size() {
+        return Err("A2 QEMU native decision slot has the wrong size".into());
+    }
+    let current=BootRecord::pick_layout(BootLayout::Native,&decision_before)
+        .map_err(|e|format!("A2 QEMU predecessor decision: {e:?}"))?;
+    if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido) {
+        return Err("A2 QEMU fixture requires a closed predecessor decision".into());
+    }
+    let version_old=current.version_efectiva().to_owned();
+    let version_new="999.0.0".to_owned();
+    let floor=current.version_minima.clone().unwrap_or_else(||version_old.clone());
+    let mut next=current.clone();
+    next.decision=Decision::Armado;
+    next.id=id;
+    next.seq=current.seq.checked_add(1).ok_or("A2 QEMU decision sequence overflow")?;
+    next.version_nueva=version_new.clone();
+    next.version_anterior=version_old.clone();
+    next.dir=id.dir();
+    next.punto=Some(id);
+    next.version_minima=Some(floor);
+    next.formato=3;
+    let bound=BoundBootRecord::new(next,
+        soso_update_core::sha256(b"A2 QEMU release metadata fixture"),
+        soso_update_core::sha256(b"A2 QEMU transaction metadata fixture"))
+        .map_err(|e|format!("A2 QEMU bound decision: {e:?}"))?;
+    let bound_slot=bound.format().map_err(|e|format!("A2 QEMU bound slot: {e:?}"))?;
+    let decision_offset=bound.decision().ranura()*BootLayout::Native.slot_size();
+    let publication=BoundBootPublication::prepare_first(&decision_before,decision_offset,&bound_slot)
+        .map_err(|e|format!("A2 QEMU first bound publication: {e:?}"))?;
+    let mut decision_after=decision_before;
+    decision_after[publication.offset()..publication.offset()+bound_slot.len()]
+        .copy_from_slice(&bound_slot);
+
+    let old=Contenido{size:kernel_a.len() as u64,hash:soso_update_core::hex_sha256(&kernel_a)};
+    let new=Contenido{size:kernel_b.len() as u64,hash:soso_update_core::hex_sha256(kernel_b)};
+    let pair=PairRecord::new(id,&version_new,&version_old,new,old)
+        .map_err(|e|format!("A2 QEMU kernel pair: {e:?}"))?;
+    let pair_before=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
+    let pair_publication=PairPublication::prepare_first(&pair_before,pair)
+        .map_err(|e|format!("A2 QEMU first pair publication: {e:?}"))?;
+    let mut pair_after=pair_before;
+    pair_after[pair_publication.offset()..pair_publication.offset()+pair_publication.slot().len()]
+        .copy_from_slice(pair_publication.slot());
+
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT BIN",kernel_b)?;
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT MET",&pair_after)?;
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSOTXN BIN",&decision_after)?;
+    let reread=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+    BoundBootRecord::pick(&reread).map_err(|e|format!("A2 QEMU bound decision reread: {e:?}"))?;
+    let reread_pair=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
+    if kernel_pair::pick(&reread_pair).map_err(|e|format!("A2 QEMU pair reread: {e:?}"))?.phase
+        !=kernel_pair::Phase::Staged {
+        return Err("A2 QEMU pair did not persist in Staged".into());
+    }
+    std::fs::OpenOptions::new().read(true).write(true).open(image)
+        .and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
+    Ok((kernel_a,kernel_b.to_vec(),version_old,version_new))
+}
+
+fn launch_a2_kernel_pair_direct(
+    image:&Path, firmware_image:&Path, serial:&Path, firmware_name:&str,
+)->Result<Matar,String> {
+    let _=std::fs::remove_file(serial);
+    let mut qemu=Command::new("qemu-system-x86_64");
+    qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+    crate::apply_qemu_accel(&mut qemu);
+    crate::apply_firmware_named(&mut qemu,firmware_image,firmware_name);
+    qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",image.display())])
+        .args(["-device","nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=0"]);
+    qemu.args(["-serial","&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(Matar(qemu.spawn().map_err|e|e.to_string())?))
+}
+
+fn verify_a2_kernel_pair_fixture(
+    image:&Path, esp:u64, expected_active:&[u8], expected_backup:&[u8],
+    expected_phase:soso_update_core::txn::kernel_pair::Phase,
+    expected_decision:soso_update_core::txn::bootrec::Decision,
+)->Result<(),String> {
+    use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair};
+    let name=crate::fat32_write::find_root_kernel_name(image,esp)?;
+    let active=crate::fat32_write::read_root_file(image,esp,&name)?;
+    if active!=expected_active {return Err("A2 QEMU active kernel differs from expected generation".into());}
+    let backup=crate::fat32_write::read_root_file(image,esp,b"SOSOKRN BIN")?;
+    if backup.len()<expected_backup.len() || backup[..expected_backup.len()]!=*expected_backup {
+        return Err("A2 QEMU retained kernel backup differs from the previous generation".into());
+    }
+    let pair=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
+    if kernel_pair::pick(&pair).map_error(|e|format!("A2 QEMU pair record: {e:?}"))?.phase!=expected_phase {
+        return Err("A2 QEMU kernel-pair phase differs from expected state".into());
+    }
+    let decision=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+    if BoundBootRecord::pick(&decision).map_err(|e|format!("A2 QEMU bound decision: {e:?}"))?
+        .decision().decision!=expected_decision {
+        return Err("A2 QEMU EFI decision differs from expected state".into());
+    }
+    Ok(())
+}
+
