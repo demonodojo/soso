@@ -5708,6 +5708,8 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 /// Confirma la pareja kernel+rootfs tras acreditar el arranque.
 #[cfg(feature = "drv-live-disk")]
 fn sys_txn_confirm() -> Result<u64, i64> {
+    // Only PID 1 may accredit a candidate, after its shell-readiness gate.
+    if super::current_pid()!=1 {return Err(-abi::EPERM);}
     if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
     if crate::drivers::txnaplica::confirmar() {
         Ok(0)
