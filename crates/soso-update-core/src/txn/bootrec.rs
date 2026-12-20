@@ -633,6 +633,75 @@ impl BoundBootRecord {
 mod native_boot_tests {
     use super::*;
 
+    fn bound_fixture()->(BoundBootRecord,super::super::journal::Journal,Vec<u8>) {
+        use alloc::collections::BTreeMap;
+        use super::super::{TxnState,journal::{Journal,Entrada,Accion,Contenido,Progreso},
+            metadata::{FileMetadata,NativeMetadata}};
+        let id=TxnId::from_manifest(b"a2 release");
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Armado;j.seq=1;
+        let old=Contenido{size:3,hash:crate::hex_sha256(b"old")};
+        let new=Contenido{size:3,hash:crate::hex_sha256(b"new")};
+        j.kernel_anterior=Some(old.clone());j.kernel_nuevo=Some(new.clone());
+        j.entradas.push(Entrada{path:"bin/app".into(),accion:Accion::Reemplazar,
+            progreso:Progreso::Respaldado,respaldo:Some(old),nuevo:Some(new)});
+        let m=FileMetadata{uid:0,gid:0,mode:0o644,mtime:1};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),m)]),
+            BTreeMap::from([("bin/app".into(),FileMetadata{mode:0o755,..m})])).unwrap();
+        let raw=meta.format(&j).unwrap();
+        let mut r=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",2).con_punto(id);
+        r.elevar_suelo("1.0.0").unwrap();
+        (BoundBootRecord::new(r,crate::sha256(b"trusted release metadata"),crate::sha256(&raw)).unwrap(),j,raw)
+    }
+
+    fn put_bound(image:&mut [u8],r:&BoundBootRecord) {
+        let at=r.decision().ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&r.format().unwrap());
+    }
+
+    #[test]
+    fn bound_record_preserves_inventory_and_old_reader_rejects_it() {
+        let (r,mut j,raw)=bound_fixture();
+        let slot=r.format().unwrap();
+        assert_eq!(BoundBootRecord::parse(&slot).unwrap(),r);
+        assert!(BootRecord::parse(&slot).is_err());
+        assert!(r.verify_inventory(&j,&raw).is_ok());
+        j.estado=super::super::TxnState::Aplicando;
+        j.seq+=1;
+        assert!(r.verify_inventory(&j,&raw).is_ok());
+        let mut corrupt=raw.clone();corrupt[0]^=1;
+        assert!(r.verify_inventory(&j,&corrupt).is_err());
+        j.entradas[0].nuevo.as_mut().unwrap().hash=crate::hex_sha256(b"other");
+        assert!(r.verify_inventory(&j,&raw).is_err());
+        let mut image=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        put_bound(&mut image,&r);
+        assert_eq!(BoundBootRecord::pick(&image).unwrap(),r);
+        assert!(BootRecord::pick_layout(BootLayout::Native,&image).is_err());
+    }
+
+    #[test]
+    fn bound_selector_refuses_newer_legacy_and_conflicting_digest() {
+        let (r,_,_)=bound_fixture();
+        let mut image=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        let mut legacy=r.decision().clone();
+        legacy.seq=1;legacy.decision=Decision::Idle;
+        let at=legacy.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&legacy.format_layout(BootLayout::Native).unwrap());
+        put_bound(&mut image,&r);
+        assert_eq!(BoundBootRecord::pick(&image).unwrap(),r);
+        let mut next=r.clone();
+        next.decision.seq+=1;next.decision.decision=Decision::Probando;
+        put_bound(&mut image,&next);
+        assert_eq!(BoundBootRecord::pick(&image).unwrap(),next);
+        next.transaction_metadata[0]^=1;
+        put_bound(&mut image,&next);
+        assert!(BoundBootRecord::pick(&image).is_err());
+        legacy.seq=3;
+        let at=legacy.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&legacy.format_layout(BootLayout::Native).unwrap());
+        assert!(BoundBootRecord::pick(&image).is_err());
+    }
+
     #[test]
     fn native_boot_rejects_pending_decisions_even_without_floor() {
         for decision in [Decision::Armado, Decision::Probando, Decision::Revertir,
