@@ -120,6 +120,10 @@ pub struct BoundPublication {
     verify_record:BootRecord,
 }
 impl BoundPublication {
+    pub fn prospective_record(&self)->&BoundBootRecord {&self.next}
+    pub fn journal(&self)->&Journal {&self.journal}
+    pub fn metadata(&self)->&super::metadata::NativeMetadata {&self.metadata}
+
     fn evidence(current:&BoundBootRecord,journal:&Journal,manifest:&[u8],
         release_raw:&[u8],transaction_raw:&[u8])
         ->Result<super::metadata::NativeMetadata,PublishError> {
@@ -162,7 +166,7 @@ impl BoundPublication {
         let current=if let Some(bound)=&current_bound {bound.decision().clone()}
             else {BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|PublishError::Decision)?};
         if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
-            || current.seq==u64::MAX || current.version_efectiva()!=journal.version_anterior
+            || current.seq==u64::MAX || current.version_efectiva()!=journal.version_anterior.as_str()
             || journal.version_anterior.is_empty() || !current.permite_version(&journal.version_nueva) {
             return Err(PublishError::Decision);
         }
