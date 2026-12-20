@@ -2667,6 +2667,68 @@ fn bind_a2_root_identity_to_kernel(image:&Path,kernel:&[u8])->Result<(),String> 
     Ok(())
 }
 
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct A2DiskGuard {
+    esp:(u64,u64),
+    root:(u64,u64),
+    outside:Vec<(u64,u64,String)>,
+}
+
+fn a2_hash_disk_range(image:&Path,start:u64,len:u64)->Result<String,String> {
+    use std::io::{Read,Seek,SeekFrom};
+    let mut file=std::fs::File::open(image).map_err(|e|e.to_string())?;
+    file.seek(SeekFrom::Start(start)).map_err(|e|e.to_string())?;
+    let mut remaining=len;
+    let mut buffer=vec![0u8;64*1024];
+    let mut hash=soso_update_core::hash::Hasher::new();
+    while remaining>0 {
+        let take=remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..take]).map_err(|e|e.to_string())?;
+        hash.update(&buffer[..take]);
+        remaining-=take as u64;
+    }
+    Ok(hash.finish_hex())
+}
+
+fn a2_partition_bytes(image:&Path,index:u32)->Result<(u64,u64),String> {
+    let (first,last)=crate::package_live::partition_range(image,index)
+        .ok_or_else(||format!("A2 disk is missing partition {index}"))?;
+    let start=first.checked_mul(512).ok_or("A2 partition offset overflow")?;
+    let len=last.checked_sub(first).and_then(|n|n.checked_add(1))
+        .and_then(|n|n.checked_mul(512)).ok_or("A2 partition length overflow")?;
+    Ok((start,len))
+}
+
+fn a2_disk_guard(image:&Path)->Result<A2DiskGuard,String> {
+    let disk_len=std::fs::metadata(image).map_err(|e|e.to_string())?.len();
+    let esp=a2_partition_bytes(image,1)?;
+    let root=a2_partition_bytes(image,2)?;
+    let gpt_bytes=34*512u64;
+    if disk_len<gpt_bytes*2 {return Err("A2 disk is too small for GPT guard".into());}
+    let mut ranges=vec![(0,gpt_bytes),(disk_len-gpt_bytes,gpt_bytes)];
+    for index in 3..=8 {
+        if let Some((first,last))=crate::package_live::partition_range(image,index) {
+            let start=first.checked_mul(512).ok_or("A2 neighbor offset overflow")?;
+            let len=last.checked_sub(first).and_then(|n|n.checked_add(1))
+                .and_then(|n|n.checked_mul(512)).ok_or("A2 neighbor length overflow")?;
+            ranges.push((start,len));
+        }
+    }
+    let mut outside=Vec::new();
+    for (start,len) in ranges {
+        outside.push((start,len,a2_hash_disk_range(image,start,len)?));
+    }
+    Ok(A2DiskGuard{esp,root,outside})
+}
+
+fn a2_verify_disk_guard(image:&Path,expected:&A2DiskGuard)->Result<(),String> {
+    let actual=a2_disk_guard(image)?;
+    if actual!=*expected {
+        return Err("A2 OTA modified GPT or a partition outside ESP/rootfs".into());
+    }
+    Ok(())
+}
+
 struct A2LocalRelease {
     manifest: Vec<u8>,
     release_metadata: Vec<u8>,
@@ -2930,6 +2992,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         return Err("A2 QEMU must use distinct non-empty kernel A and B images".into());
     }
     let release=build_a2_local_release(root,&image,&kernel_b,label)?;
+    let disk_guard=a2_disk_guard(&image)?;
     let key=root.join("target/soso_test_key");
     let serial=work.join("boot-a2-update.log");
     let guest=launch_a2_update_guest(&image,&boot_a,&serial,&format!("OVMF_VARS-v12-a2-{label}-update.fd"))?;
@@ -2992,6 +3055,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         return Err("real updater did not stage the kernel pair".into());
     }
 
+    a2_verify_disk_guard(&image,&disk_guard)?;
+
     let serial_b=work.join("boot-a2-generation-b-root-apply.log");
     let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_b,
         &format!("OVMF_VARS-v12-a2-{label}-root-apply.fd"))?;
@@ -3001,6 +3066,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     drop(guest);
     let journal_state=TxnState::Probando;
     a2_verify_root(&image,&release,true,journal_state)?;
+    a2_verify_disk_guard(&image,&disk_guard)?;
     verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
         kernel_pair::Phase::Booted,Decision::Probando)?;
 
@@ -3039,6 +3105,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,
             kernel_pair::Phase::Restored,Decision::Revertido)?;
         a2_verify_root(&image,&release,false,TxnState::Revertido)?;
+        a2_verify_disk_guard(&image,&disk_guard)?;
         println!("A2 QEMU real updater, failed PID-1 health gate, rootfs/kernel rollback and restored A boot OK");
     } else {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
@@ -3055,6 +3122,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,
             kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
+        a2_verify_disk_guard(&image,&disk_guard)?;
         println!("A2 QEMU real updater, rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
     }
     Ok(())
