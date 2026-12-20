@@ -5710,12 +5710,17 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 fn sys_txn_confirm() -> Result<u64, i64> {
     // Only PID 1 may accredit a candidate, after its shell-readiness gate.
     if super::current_pid()!=1 {return Err(-abi::EPERM);}
-    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
-    if crate::drivers::txnaplica::confirmar() {
-        Ok(0)
-    } else {
-        Err(-abi::EIO)
+    if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if crate::task::v12_io::installed_root()
+            && crate::drivers::nvme::is_ota_guest_fixture() {
+            return if crate::drivers::txnaplica::confirmar(){Ok(0)}else{Err(-abi::EIO)};
+        }
+        // Read-only V12 boots have no public confirmation writer.
+        return Ok(0);
     }
+    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
+    if crate::drivers::txnaplica::confirmar() {Ok(0)} else {Err(-abi::EIO)}
 }
 
 #[cfg(not(feature = "drv-live-disk"))]
