@@ -202,6 +202,36 @@ pub fn es_administrada(ruta: &str) -> bool {
     RAICES_ADMINISTRADAS.iter().any(|r| rel.starts_with(r)) && por_que_se_excluye(rel).is_none()
 }
 
+/// Paths that belong to the authenticated native OTA inventory.
+///
+/// The release identity is intentionally omitted from the downloadable pack,
+/// but it is still transactionally replaced and must be measured, backed up,
+/// and restored with the rest of the rootfs.
+pub fn es_inventario_nativo(ruta: &str) -> bool {
+    let rel = ruta.trim_start_matches('/');
+    rel == "etc/soso-release" || es_administrada(rel)
+}
+
+#[cfg(test)]
+mod native_inventory_path_tests {
+    use super::*;
+
+    #[test]
+    fn release_identity_is_in_native_inventory_but_not_in_release_pack() {
+        assert!(es_inventario_nativo("/etc/soso-release"));
+        assert!(!es_administrada("etc/soso-release"));
+        assert_eq!(por_que_se_excluye("etc/soso-release"), Some(Excluido::ConfigLocal));
+    }
+
+    #[test]
+    fn ordinary_managed_paths_are_in_inventory_and_machine_local_config_is_not() {
+        assert!(es_inventario_nativo("bin/init"));
+        assert!(es_inventario_nativo("/lib/firmware/test.bin"));
+        assert!(!es_inventario_nativo("etc/wifi.conf"));
+        assert!(!es_inventario_nativo("var/lib/soso-update/transaction"));
+    }
+}
+
 /// Motivo por el que `rel` (ruta relativa a la raíz, sin `/` inicial) se
 /// excluye del pack, o `None` si sí viaja.
 pub fn por_que_se_excluye(rel: &str) -> Option<Excluido> {
