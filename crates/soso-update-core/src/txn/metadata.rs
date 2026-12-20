@@ -205,6 +205,64 @@ impl NativeMetadata {
 mod tests {
     use super::*;
     use crate::txn::journal::{Accion,Contenido,Progreso};
+    fn native_fixture()->(super::super::journal::Journal,BTreeMap<String,FileMetadata>,BTreeMap<String,FileMetadata>) {
+        use super::super::{journal::Journal,TxnState};
+        let id=TxnId::from_manifest(b"native metadata");
+        let mut j=Journal::nuevo(id,"1.2.0","1.1.0");
+        j.estado=TxnState::Armado;
+        j.seq=2;
+        let old=Contenido{size:1,hash:crate::hex_sha256(b"a")};
+        let new=Contenido{size:1,hash:crate::hex_sha256(b"b")};
+        j.kernel_anterior=Some(old.clone());
+        j.kernel_nuevo=Some(new.clone());
+        for (path,accion,respaldo,nuevo) in [
+            ("bin/new",Accion::Crear,None,Some(new.clone())),
+            ("bin/replace",Accion::Reemplazar,Some(old.clone()),Some(new)),
+            ("lib/remove",Accion::Borrar,Some(old),None),
+        ] {
+            j.entradas.push(Entrada{path:path.into(),accion,respaldo,nuevo,progreso:Progreso::Respaldado});
+        }
+        let m=FileMetadata{uid:7,gid:9,mode:0o755,mtime:100};
+        let n=FileMetadata{uid:0,gid:0,mode:0o644,mtime:200};
+        let before=BTreeMap::from([("bin/replace".into(),m),("lib/remove".into(),n)]);
+        let after=BTreeMap::from([("bin/new".into(),m),("bin/replace".into(),n)]);
+        (j,before,after)
+    }
+
+    #[test]
+    fn native_metadata_roundtrip_and_resume() {
+        let (mut j,before,after)=native_fixture();
+        let m=NativeMetadata::new(&j,before,after).unwrap();
+        let raw=m.format(&j).unwrap();
+        assert_eq!(NativeMetadata::parse(&raw,&j).unwrap(),m);
+        assert!(m.before("bin/new").is_none());
+        assert!(m.after("lib/remove").is_none());
+        j.estado=super::super::TxnState::Aplicando;
+        j.seq+=2;
+        j.entradas[0].progreso=Progreso::Aplicado;
+        assert_eq!(NativeMetadata::parse(&raw,&j).unwrap(),m);
+        j.entradas[0].nuevo.as_mut().unwrap().hash=crate::hex_sha256(b"c");
+        assert!(NativeMetadata::parse(&raw,&j).is_err());
+    }
+
+    #[test]
+    fn native_metadata_rejects_missing_extra_and_local_paths() {
+        let (mut j,mut before,after)=native_fixture();
+        let m=before.remove("lib/remove").unwrap();
+        assert!(NativeMetadata::new(&j,before.clone(),after.clone()).is_err());
+        before.insert("lib/remove".into(),m);
+        before.insert("etc/wifi.conf".into(),m);
+        assert!(NativeMetadata::new(&j,before.clone(),after.clone()).is_err());
+        before.remove("etc/wifi.conf");
+        let valid=NativeMetadata::new(&j,before.clone(),after.clone()).unwrap();
+        let raw=valid.format(&j).unwrap();
+        j.entradas[2].path="etc/wifi.conf".into();
+        before.remove("lib/remove");
+        before.insert("etc/wifi.conf".into(),m);
+        assert!(NativeMetadata::new(&j,before,after).is_err());
+        assert!(NativeMetadata::parse(&raw,&j).is_err());
+    }
+
     #[test]
     fn metadata_roundtrip_and_inventory() {
         let id=TxnId::from_manifest(b"release");
