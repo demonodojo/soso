@@ -2353,6 +2353,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let _=std::fs::remove_file(&boot_a);
             println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
             }
+            // Exercise the real updater and kernel path twice on fresh copies:
+            // a successful PID-1 confirmation, then a rejected health gate
+            // that must restore both the retained kernel and rootfs.
+            if guest_write {
+                run_native_a2_qemu_lifecycle(root,dir,&candidate,&boot,&features,"confirm",false)?;
+                run_native_a2_qemu_lifecycle(root,dir,&candidate,&boot,&features,"rollback",true)?;
+            }
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
@@ -2749,7 +2756,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e|format!("verify A2 release fixture root: {e:?}"))?;
     if report.unreferenced_blocks!=0 {return Err("A2 release fixture leaked root blocks".into());}
-    editor.into_inner().file.sync_all().map_err(|e|e.to_string())?;
+    drop(editor);
+    std::fs::OpenOptions::new().read(true).write(true).open(image)
+        .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
         manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel.to_vec(),
         marker,version_old,version_new,id,
@@ -2814,8 +2823,7 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
 
 fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     features:&[&str],label:&str,fail_health:bool)->Result<(),String> {
-    use soso_update_core::txn::{bootrec::{BoundBootRecord,BoundBootRecord as _,BootLayout,Decision},
-        kernel_pair,TxnState};
+    use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair,TxnState};
     let work=dir.join(format!("a2-e2e-{label}"));
     std::fs::create_dir_all(&work).map_err(|e|e.to_string())?;
     let image=work.join("nvme-v12-ota-native-layout.img");
@@ -2931,7 +2939,6 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         println!("A2 QEMU real updater, rootfs/kernel trial and PID-1 confirmation OK");
     }
-    let _=BootLayout::Native;
     Ok(())
 }
 
