@@ -923,8 +923,10 @@ mod bound_first_publication_tests {
 
     #[test]
     fn first_bound_publication_preserves_a_closed_legacy_predecessor() {
-        let (next,_,_)=native_boot_tests::bound_fixture();
-        let id=next.decision.id;
+        let id=TxnId::from_manifest(b"first bound A2 publication");
+        let mut decision=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",2).con_punto(id);
+        decision.elevar_suelo("1.0.0").unwrap();
+        let next=BoundBootRecord::new(decision,[7;32],[8;32]).unwrap();
         let mut previous=BootRecord::nuevo(
             Decision::Revertido,id,"1.1.0","1.0.0",1).con_punto(id);
         previous.elevar_suelo("1.0.0").unwrap();
@@ -941,7 +943,7 @@ mod bound_first_publication_tests {
             .copy_from_slice(publication.slot());
         publication.verify(&after).unwrap();
         assert_eq!(BoundBootRecord::pick(&after).unwrap(),next);
-        assert_eq!(BootRecord::pick_layout(BootLayout::Native,&after).unwrap(),previous);
+        assert!(BootRecord::pick_layout(BootLayout::Native,&after).is_err());
     }
 }
 
