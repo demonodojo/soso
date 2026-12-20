@@ -2634,6 +2634,10 @@ struct A2LocalRelease {
     pack: Vec<u8>,
     kernel: Vec<u8>,
     marker: Vec<u8>,
+    release_old: Vec<u8>,
+    release_old_metadata: soso_update_core::txn::metadata::FileMetadata,
+    kernel_old_hash: String,
+    kernel_new_hash: String,
     version_old: String,
     version_new: String,
     id: soso_update_core::txn::TxnId,
@@ -2657,12 +2661,19 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
         .map_err(|e|format!("open A2 release root: {e:?}"))?;
     let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
     let mut view=editor.authorized(identity,0o077);
-    let release_raw=view.ota_active_read("etc/soso-release",4096)
+    let release_image=view.ota_active_file_image("etc/soso-release",4096)
         .map_err(|e|format!("read active release identity: {e:?}"))?
         .ok_or("active release identity is missing")?;
+    let release_raw=release_image.data.clone();
+    let release_old_metadata=FileMetadata{
+        uid:release_image.permissions.uid,gid:release_image.permissions.gid,
+        mode:release_image.permissions.mode,mtime:release_image.mtime,
+    };
     let release_text=core::str::from_utf8(&release_raw).map_err(|_|"active release identity is not UTF-8")?;
     let version_old=release_text.lines().find_map(|line|line.strip_prefix("version="))
         .ok_or("active release identity has no version")?.to_owned();
+    let kernel_old_hash=release_text.lines().find_map(|line|line.strip_prefix("kernel="))
+        .ok_or("active release identity has no kernel hash")?.to_owned();
     let old=semver::parse(&version_old).ok_or("active release version is invalid")?;
     let patch=old.patch.checked_add(1).ok_or("active release patch version overflow")?;
     let version_new=format!("{}.{}.{}",old.major,old.minor,patch);
@@ -2704,6 +2715,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     }
 
     let kernel_hash=hex_sha256(kernel);
+    let kernel_new_hash=kernel_hash.clone();
     let manifest=Manifest{
         version:semver::parse(&version_new).ok_or("generated A2 version is invalid")?,
         version_raw:version_new.clone(),
@@ -2769,7 +2781,8 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
         .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
         manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel.to_vec(),
-        marker,version_old,version_new,id,
+        marker,release_old:release_raw,release_old_metadata,kernel_old_hash,kernel_new_hash,
+        version_old,version_new,id,
     })
 }
 
@@ -2797,17 +2810,38 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
     let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
     let marker=view.ota_active_read("bin/0-a2-ota-e2e",4096)
         .map_err(|e|format!("read A2 root marker: {e:?}"))?;
-    let identity=view.ota_active_read("etc/soso-release",4096)
+    let identity=view.ota_active_file_image("etc/soso-release",4096)
         .map_err(|e|format!("read A2 release identity: {e:?}"))?
         .ok_or("A2 release identity disappeared")?;
-    let identity=core::str::from_utf8(&identity).map_err(|_|"A2 release identity is not UTF-8")?;
+    let identity_text=core::str::from_utf8(&identity.data).map_err(|_|"A2 release identity is not UTF-8")?;
     let want_version=if expected_new {&release.version_new} else {&release.version_old};
-    if !identity.lines().any(|line|line==format!("version={want_version}")) {
+    if !identity_text.lines().any(|line|line==format!("version={want_version}")) {
         return Err(format!("A2 root has wrong release version; expected {want_version}"));
+    }
+    let want_kernel=if expected_new {&release.kernel_new_hash} else {&release.kernel_old_hash};
+    if !identity_text.lines().any(|line|line==format!("kernel={want_kernel}")) {
+        return Err("A2 release identity does not bind the running kernel generation".into());
+    }
+    let identity_metadata=if expected_new {
+        soso_update_core::txn::metadata::FileMetadata{uid:0,gid:0,mode:0o644,mtime:0}
+    } else {release.release_old_metadata};
+    if identity.permissions.uid!=identity_metadata.uid || identity.permissions.gid!=identity_metadata.gid
+        || identity.permissions.mode!=identity_metadata.mode || identity.mtime!=identity_metadata.mtime {
+        return Err("A2 release identity metadata was not applied or restored exactly".into());
+    }
+    if !expected_new && identity.data!=release.release_old {
+        return Err("A2 rollback did not restore the exact previous release identity".into());
     }
     if expected_new {
         if marker.as_deref()!=Some(release.marker.as_slice()) {
             return Err("A2 root did not receive the staged marker payload".into());
+        }
+        let marker_image=view.ota_active_file_image("bin/0-a2-ota-e2e",4096)
+            .map_err(|e|format!("read A2 marker metadata: {e:?}"))?
+            .ok_or("A2 marker image missing")?;
+        if marker_image.permissions.uid!=0 || marker_image.permissions.gid!=0
+            || marker_image.permissions.mode!=0o644 || marker_image.mtime!=0 {
+            return Err("A2 marker metadata was not published exactly".into());
         }
     } else if marker.is_some() {
         return Err("A2 rollback left the new root marker installed".into());
@@ -2884,8 +2918,9 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
     let apply=String::from_utf8_lossy(&out);
-    if code!=0 || !apply.contains("operación A2 durable y armada") {
-        return Err(format!("real soso-update A2 apply failed ({code}): {apply}"));
+    if code!=0 || !apply.contains("operación A2 durable y armada")
+        || !apply.contains("plan A2 +1 -0 contenido 1 metadatos 1") {
+        return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
     }
     drop(guest);
 
