@@ -209,6 +209,57 @@ mod tests {
         m.files.insert(format!("{base}/respaldo/bin/app"), b"old".to_vec());
         (m, BootRecord::nuevo(Decision::Confirmado,id,"1.1.0","1.0.0",5).con_punto(id), j)
     }
+    fn metadata_fixture()->(Memory,BootRecord,Journal,NativeMetadata) {
+        use super::super::metadata::FileMetadata;
+        let (mut m,r,j)=fixture();
+        let old=FileMetadata{uid:7,gid:9,mode:0o640,mtime:10};
+        let new=FileMetadata{uid:0,gid:0,mode:0o755,mtime:20};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),old)]),
+            BTreeMap::from([("bin/app".into(),new)])).unwrap();
+        m.files.insert(format!("{BASE}/{}/metadata.native.rec",r.dir),meta.format(&j).unwrap());
+        (m,r,j,meta)
+    }
+
+    #[test]
+    fn metadata_history_rejects_missing_unexpected_and_corrupt_inventory() {
+        let (mut m,r,j,meta)=metadata_fixture();
+        let expected=core::slice::from_ref(&meta);
+        assert!(inspect_with_metadata(&mut m,Some(&r),"esp",expected).is_ok());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Metadata));
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",&[]),Err(HistoryError::Metadata));
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",&[meta.clone(),meta.clone()]),Err(HistoryError::Metadata));
+        let path=format!("{BASE}/{}/metadata.native.rec",r.dir);
+        let raw=m.files.remove(&path).unwrap();
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Metadata));
+        let mut corrupt=raw.clone();corrupt[0]^=1;
+        m.files.insert(path.clone(),corrupt);
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Metadata));
+        // A CRC-valid but different owner/mode is also rejected against
+        // the independently supplied inventory.
+        let mut changed=*meta.after("bin/app").unwrap();changed.mode=0o600;
+        let alternate=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),*meta.before("bin/app").unwrap())]),
+            BTreeMap::from([("bin/app".into(),changed)])).unwrap();
+        m.files.insert(path.clone(),alternate.format(&j).unwrap());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Metadata));
+        m.files.insert(path,raw);
+        m.files.insert(format!("{BASE}/{}/respaldo/bin/app",r.dir),b"bad".to_vec());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Backup));
+    }
+
+    #[test]
+    fn metadata_trial_keeps_pending_and_point_admission_strict() {
+        let (mut m,mut r,mut j,meta)=metadata_fixture();
+        r.decision=Decision::Probando;j.estado=TxnState::Probando;
+        let base=format!("{BASE}/{}",r.dir);
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        let expected=core::slice::from_ref(&meta);
+        assert!(inspect_trial_with_metadata(&mut m,&r,"esp",expected).is_ok());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Pending));
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Metadata));
+        m.files.remove(&format!("{base}/punto.rec"));
+        assert!(inspect_trial_with_metadata(&mut m,&r,"esp",expected).is_err());
+    }
+
     #[test]
     fn history_requires_terminal_matching_and_complete_backups() {
         let (mut m,r,mut j)=fixture();
