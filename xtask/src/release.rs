@@ -6,6 +6,8 @@
 //! etiqueta la punta de la rama por defecto del remoto, que todavía no tiene
 //! el número nuevo.
 
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, exit};
 
@@ -13,6 +15,7 @@ use soso_update_core::hash::hex_sha256;
 use soso_update_core::manifest::Manifest;
 use soso_update_core::pack::pack_rootfs_con;
 use soso_update_core::semver::{parse as parse_semver, SemVer};
+use soso_update_core::txn::metadata::{FileMetadata, release::ReleaseMetadata};
 
 use crate::drivers::{self, DriverProfile};
 use crate::version;
@@ -118,6 +121,40 @@ pub fn run(args: &[String]) {
     let manifest_path = out_dir.join("manifest.txt");
     std::fs::write(&manifest_path, &manifest_text).expect("manifest.txt");
 
+    // Detached publisher metadata: its hash is exposed independently by the
+    // GitHub release-asset API, avoiding a circular manifest/sidecar digest.
+    // The target OS uses root ownership; host UID/GID must never leak into a
+    // release built by an unprivileged workstation account.
+    let mut native_files=BTreeMap::new();
+    for entry in &manifest.files {
+        if !soso_update_core::es_administrada(&entry.path) {continue;}
+        let path=root.join("rootfs").join(&entry.path);
+        let meta=std::fs::symlink_metadata(&path).unwrap_or_else(|e|{
+            eprintln!("release: falta metadata para {}: {e}",entry.path);exit(1)
+        });
+        if !meta.file_type().is_file() || meta.nlink()!=1 {
+            eprintln!("release: {} no es un fichero regular sin alias",entry.path);exit(1);
+        }
+        let mtime=u64::try_from(meta.mtime()).unwrap_or_else(|_|{
+            eprintln!("release: mtime negativo para {}",entry.path);exit(1)
+        });
+        native_files.insert(entry.path.clone(),FileMetadata{
+            uid:0,gid:0,mode:(meta.mode()&0o777) as u16,mtime,
+        });
+    }
+    let release_identity=root.join("rootfs/etc/soso-release");
+    let identity_mtime=std::fs::symlink_metadata(&release_identity).ok()
+        .and_then(|m|u64::try_from(m.mtime()).ok()).unwrap_or(0);
+    native_files.insert("etc/soso-release".into(),FileMetadata{
+        uid:0,gid:0,mode:0o644,mtime:identity_mtime,
+    });
+    let native_metadata=ReleaseMetadata::new(manifest_text.as_bytes(),native_files)
+        .unwrap_or_else(|e|{eprintln!("release: metadata nativa inválida: {e:?}");exit(1)});
+    let native_metadata_bytes=native_metadata.format(manifest_text.as_bytes())
+        .unwrap_or_else(|e|{eprintln!("release: no se pudo serializar metadata nativa: {e:?}");exit(1)});
+    let native_metadata_path=out_dir.join("metadata.release.rec");
+    std::fs::write(&native_metadata_path,&native_metadata_bytes).expect("metadata.release.rec");
+
     let notes = out_dir.join("NOTES.md");
     std::fs::write(
         &notes,
@@ -137,6 +174,8 @@ pub fn run(args: &[String]) {
     println!("  kernel-x86_64 ({} B)", kernel_bytes.len());
     println!("  rootfs.pack ({} B)", pack_blob.len());
     println!("  manifest.txt ({} ficheros)", manifest.files.len());
+    println!("  metadata.release.rec ({} entradas; SHA-256 {})",
+        native_files.len(),hex_sha256(&native_metadata_bytes));
 
     if !publish {
         println!("release: usa --publish para subir con gh release create");
@@ -162,6 +201,7 @@ pub fn run(args: &[String]) {
     let notas = notes.to_str().unwrap();
     let mut gh_args = argumentos_gh(&tag, &titulo, notas, &destino);
     gh_args.push(manifest_path.to_str().unwrap().to_string());
+    gh_args.push(native_metadata_path.to_str().unwrap().to_string());
     gh_args.push(pack_path.to_str().unwrap().to_string());
     gh_args.push(kernel_dst.to_str().unwrap().to_string());
     let status = Command::new("gh")
