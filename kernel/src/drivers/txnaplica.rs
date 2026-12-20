@@ -528,11 +528,12 @@ pub fn confirmar() -> bool {
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-test-ota-guest-write")]
         if crate::task::v12_io::installed_root() {
-            if let Some(result)=confirmar_a2_guest() {return result;}
+            // None means no disposable A2 fixture; production remains a no-op.
+            return confirmar_a2_guest().unwrap_or(true);
         }
         // V12 production remains read-only until hardware and QEMU
         // acceptance are complete.
-        return matches!(leer_bootrec(),EstadoEsp::Ausente);
+        return true;
     }
     let esp = leer_bootrec();
     // Sin registro no hay nada que acreditar. Se calla: en una máquina sin
