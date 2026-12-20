@@ -133,7 +133,8 @@ impl Record {
             |(Phase::Applying,Phase::BackupReady|Phase::Installed|Phase::Reverting)
             |(Phase::Installed,Phase::Booted|Phase::Reverting)
             |(Phase::Booted,Phase::Reverting|Phase::Confirmed)
-            |(Phase::Reverting,Phase::Restored));
+            |(Phase::Reverting,Phase::Restored)
+            |(Phase::Confirmed,Phase::Reverting));
         if !allowed {return Err(Error::Transition);}
         next.validate()
     }
@@ -210,14 +211,13 @@ pub fn shim_action(decision:Decision,phase:Phase)->Result<ShimAction,Error> {
         (D::Armado,P::Applying)=>A::RecoverInterruptedInstall,
         (D::Armado,P::Installed)=>A::RequestRollback,
         (D::Armado,P::Booted)=>A::KeepNew,
-        (D::Armado,P::Reverting)=>A::RestoreOld,
-        (D::Armado,P::Restored)=>return Err(Error::Decision),
-        (D::Probando,P::Installed|P::Booted)=>A::KeepNew,
-        (D::Probando,P::Reverting)=>A::RestoreOld,
-        (D::Probando,P::Restored)=>return Err(Error::Decision),
-        (D::Confirmado,P::Installed|P::Booted)=>A::MarkConfirmed,
+        (D::Armado,P::Reverting|P::Restored)=>A::RequestRollback,
+        (D::Probando,P::Booted)=>A::KeepNew,
+        (D::Probando,P::Reverting)=>A::RequestRollback,
+        (D::Confirmado,P::Booted)=>A::MarkConfirmed,
         (D::Confirmado,P::Confirmed)=>A::KeepNew,
-        (D::Revertir,P::Staged|P::BackupReady|P::Applying|P::Installed|P::Booted|P::Reverting)=>A::RestoreOld,
+        (D::Confirmado,P::Reverting)=>A::RequestRollback,
+        (D::Revertir,P::Staged|P::BackupReady|P::Applying|P::Installed|P::Booted|P::Reverting|P::Confirmed)=>A::RestoreOld,
         (D::Revertir,P::Restored)=>A::KeepOld,
         (D::Revertido,P::Restored)=>A::KeepOld,
         _=>return Err(Error::Decision),

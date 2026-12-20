@@ -162,8 +162,14 @@ fn native_readonly_mode() -> Result<bool, String> {
     if raw.len() == BootLayout::Legacy.size() { return Ok(false); }
     let mailbox = read_exact_slot(cstr16!("SOSOUPD.TXT"), soso_update_core::UPD_MAILBOX_SIZE)?;
     let meta = read_exact_slot(cstr16!("SOSOKRN.MET"), soso_update_core::UPD_KERNEL_META_SIZE)?;
-    soso_update_core::boot_guard::native_readonly(&raw, &mailbox, &meta)
-        .map_err(|e| format!("native decision: {e:?}"))?;
+    if soso_update_core::txn::bootrec::BoundBootRecord::pick(&raw).is_ok() {
+        soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&meta)
+            .map_err(|e|format!("native kernel mailbox: {e:?}"))?;
+        actualiza::atender_native(&raw)?;
+    } else {
+        soso_update_core::boot_guard::native_readonly(&raw, &mailbox, &meta)
+            .map_err(|e| format!("native decision: {e:?}"))?;
+    }
     if rescate::pedido() { return Err("native rescue is not enabled".into()); }
     Ok(true)
 }

@@ -16,6 +16,8 @@ const BUZON: &CStr16 = cstr16!("SOSOUPD.TXT");
 const SLOT: &CStr16 = cstr16!("SOSOKRN.BIN");
 const META: &CStr16 = cstr16!("SOSOKRN.MET");
 const TXN: &CStr16 = cstr16!("SOSOTXN.BIN");
+const NEXT_KERNEL: &CStr16 = cstr16!("SOSONXT.BIN");
+const NEXT_META: &CStr16 = cstr16!("SOSONXT.MET");
 
 /// Missing legacy ESP records are allowed only when the file is absent.
 /// A present, invalid record cannot authorize changes to the kernel.
@@ -56,6 +58,237 @@ fn registro() -> Result<Option<soso_update_core::txn::bootrec::BootRecord>, Stri
 }
 
 const KERNEL: &CStr16 = cstr16!("kernel-x86_64");
+
+/// A2 native kernel-pair coordinator. The production shim is deliberately
+/// read-only; only the explicitly selected disposable-test build can mutate
+/// the ESP or publish a rollback request.
+pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
+    use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair};
+    let bound=BoundBootRecord::pick(raw).map_err(|e|format!("registro A2 inválido: {e:?}"))?;
+    let image=read_pair_image()?;
+    let pair=kernel_pair::pick(&image).map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
+    pair.validate_for(&bound).map_err(|e|format!("par kernel A2 no ligado al registro: {e:?}"))?;
+
+    #[cfg(feature="a2-test-writer")]
+    {
+        use kernel_pair::{Phase,ShimAction};
+        let action=kernel_pair::shim_action(bound.decision().decision,pair.phase)
+            .map_err(|e|format!("estado de pareja kernel A2 imposible: {e:?}"))?;
+        match action {
+            ShimAction::PrepareBackup=>{
+                let _new=read_staged_kernel(&pair.new_kernel)?;
+                let old=read_active_kernel(&pair.old_kernel)?;
+                escribir_en_hueco(SLOT,&old,UPD_KERNEL_SLOT_SIZE as u64)
+                    .map_err(|e|format!("respaldo del kernel anterior: {e}"))?;
+                let _=read_backup_kernel(&pair.old_kernel)?;
+                let next=pair.advance(Phase::BackupReady)
+                    .map_err(|e|format!("transición BackupReady: {e:?}"))?;
+                let image=publish_pair_record(&image,next.clone())?;
+                install_native_kernel(&image,next)?;
+            }
+            ShimAction::InstallNew=>{
+                install_native_kernel(&image,pair)?;
+            }
+            ShimAction::RecoverInterruptedInstall=>{
+                restore_old_kernel(&pair)?;
+                let next=pair.advance(Phase::BackupReady)
+                    .map_err(|e|format!("recuperación del staging: {e:?}"))?;
+                let image=publish_pair_record(&image,next.clone())?;
+                install_native_kernel(&image,next)?;
+            }
+            ShimAction::KeepNew=>{
+                let _=read_active_kernel(&pair.new_kernel)?;
+            }
+            ShimAction::RequestRollback=>{
+                let _=publish_native_revert(raw,&bound)?;
+                let current=kernel_pair::pick(&image)
+                    .map_err(|e|format!("SOSONXT.MET cambió: {e:?}"))?;
+                if current.phase==Phase::Restored {
+                    let _=read_active_kernel(&current.old_kernel)?;
+                    return Ok(());
+                }
+                let reverting=if current.phase==Phase::Reverting {current}
+                    else {current.advance(Phase::Reverting)
+                        .map_err(|e|format!("transición Reverting: {e:?}"))?};
+                let image=if reverting==current {image.clone()}
+                    else {publish_pair_record(&image,reverting.clone())?};
+                restore_old_or_verify(&reverting)?;
+                let restored=reverting.advance(Phase::Restored)
+                    .map_err(|e|format!("transición Restored: {e:?}"))?;
+                let _=publish_pair_record(&image,restored)?;
+            }
+            ShimAction::RestoreOld=>{
+                restore_native_old_and_mark(&image,pair)?;
+            }
+            ShimAction::KeepOld=>{
+                let _=read_active_kernel(&pair.old_kernel)?;
+            }
+            ShimAction::MarkConfirmed=>{
+                let _=read_active_kernel(&pair.new_kernel)?;
+                let next=pair.advance(Phase::Confirmed)
+                    .map_err(|e|format!("transición Confirmed: {e:?}"))?;
+                let _=publish_pair_record(&image,next)?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature="a2-test-writer"))]
+    {
+        match bound.decision().decision {
+            Decision::Confirmado if pair.phase==kernel_pair::Phase::Confirmed
+                || pair.phase==kernel_pair::Phase::Booted => {
+                    let _=read_active_kernel(&pair.new_kernel)?;
+                    Ok(())
+                }
+            Decision::Revertido if pair.phase==kernel_pair::Phase::Restored => {
+                let _=read_active_kernel(&pair.old_kernel)?;
+                Ok(())
+            }
+            _=>Err("OTA A2 EFI writer disabled in this build".into()),
+        }
+    }
+}
+
+fn read_pair_image()->Result<Vec<u8>,String> {
+    let raw=leer_fichero_completo(NEXT_META,soso_update_core::txn::kernel_pair::IMAGE_SIZE+1)
+        .ok_or_else(||"no pude leer SOSONXT.MET".to_string())?;
+    if raw.len()!=soso_update_core::txn::kernel_pair::IMAGE_SIZE {
+        return Err("SOSONXT.MET tiene un tamaño inesperado".into());
+    }
+    Ok(raw)
+}
+
+fn publish_pair_record(before:&[u8],next:soso_update_core::txn::kernel_pair::Record)
+    ->Result<Vec<u8>,String> {
+    let publication=soso_update_core::txn::kernel_pair::Publication::prepare(before,next)
+        .map_err(|e|format!("no se pudo preparar SOSONXT.MET: {e:?}"))?;
+    write_slot_file(NEXT_META,publication.offset(),publication.slot())
+        .map_err(|e|format!("no se pudo publicar SOSONXT.MET: {e}"))?;
+    let after=read_pair_image()?;
+    publication.verify(&after).map_err(|e|format!("SOSONXT.MET no se relee: {e:?}"))?;
+    Ok(after)
+}
+
+fn write_slot_file(path:&CStr16,offset:usize,bytes:&[u8])->Result<(),&'static str> {
+    let mut fs=boot::get_image_file_system(boot::image_handle()).map_err(|_|"sin filesystem")?;
+    let mut root=fs.open_volume().map_err(|_|"open_volume")?;
+    let handle=root.open(path,FileMode::ReadWrite,FileAttribute::empty()).map_err(|_|"open slot")?;
+    let mut file:RegularFile=handle.into_regular_file().ok_or("not regular")?;
+    file.set_position(offset as u64).map_err(|_|"set_position")?;
+    file.write(bytes).map_err(|_|"write slot")?;
+    file.flush().map_err(|_|"flush slot")
+}
+
+fn read_staged_kernel(expected:&soso_update_core::txn::journal::Contenido)->Result<Vec<u8>,String> {
+    let mut raw=leer_fichero_bytes(NEXT_KERNEL,UPD_KERNEL_SLOT_SIZE)
+        .ok_or_else(||"no pude leer SOSONXT.BIN".to_string())?;
+    if raw.len()!=UPD_KERNEL_SLOT_SIZE {
+        return Err("SOSONXT.BIN incompleto".into());
+    }
+    verify_staged_kernel(&raw,expected.size,&expected.hash)
+        .map_err(|_|"hash del kernel staged no coincide".to_string())?;
+    raw.truncate(expected.size as usize);
+    Ok(raw)
+}
+
+fn read_active_kernel(expected:&soso_update_core::txn::journal::Contenido)->Result<Vec<u8>,String> {
+    let size=usize::try_from(expected.size).map_err(|_|"tamaño kernel inválido".to_string())?;
+    let data=leer_fichero_completo(KERNEL,size.saturating_add(1))
+        .ok_or_else(||"no pude leer kernel-x86_64".to_string())?;
+    if data.len()!=size || soso_update_core::hex_sha256(&data)!=expected.hash {
+        return Err("kernel-x86_64 no coincide con la imagen esperada".into());
+    }
+    Ok(data)
+}
+
+fn read_backup_kernel(expected:&soso_update_core::txn::journal::Contenido)->Result<Vec<u8>,String> {
+    let slot=leer_fichero_bytes(SLOT,UPD_KERNEL_SLOT_SIZE)
+        .ok_or_else(||"no pude leer SOSOKRN.BIN".to_string())?;
+    if slot.len()!=UPD_KERNEL_SLOT_SIZE {
+        return Err("SOSOKRN.BIN incompleto".into());
+    }
+    let size=usize::try_from(expected.size).map_err(|_|"tamaño backup inválido".to_string())?;
+    let data=slot.get(..size).ok_or_else(||"backup de kernel truncado".to_string())?.to_vec();
+    if soso_update_core::hex_sha256(&data)!=expected.hash {
+        return Err("hash del kernel retenido no coincide".into());
+    }
+    Ok(data)
+}
+
+fn restore_old_kernel(pair:&soso_update_core::txn::kernel_pair::Record)->Result<(),String> {
+    let old=read_backup_kernel(&pair.old_kernel)?;
+    escribir_fichero_exacto(KERNEL,&old).map_err(|e|format!("restaurar kernel anterior: {e}"))?;
+    let _=read_active_kernel(&pair.old_kernel)?;
+    Ok(())
+}
+
+#[cfg(feature="a2-test-writer")]
+fn restore_old_or_verify(pair:&soso_update_core::txn::kernel_pair::Record)->Result<(),String> {
+    if read_active_kernel(&pair.old_kernel).is_ok() {return Ok(());}
+    restore_old_kernel(pair)
+}
+
+#[cfg(feature="a2-test-writer")]
+fn restore_native_old_and_mark(before:&[u8],pair:soso_update_core::txn::kernel_pair::Record)
+    ->Result<(),String> {
+    use soso_update_core::txn::kernel_pair::Phase;
+    if pair.phase==Phase::Restored {
+        let _=read_active_kernel(&pair.old_kernel)?;
+        return Ok(());
+    }
+    let reverting=if pair.phase==Phase::Reverting {pair}
+        else {let next=pair.advance(Phase::Reverting)
+            .map_err(|e|format!("transición Reverting: {e:?}"))?;
+            let _=publish_pair_record(before,next.clone())?;next};
+    restore_old_or_verify(&reverting)?;
+    let image=read_pair_image()?;
+    let restored=reverting.advance(Phase::Restored)
+        .map_err(|e|format!("transición Restored: {e:?}"))?;
+    let _=publish_pair_record(&image,restored)?;
+    Ok(())
+}
+
+#[cfg(feature="a2-test-writer")]
+fn install_native_kernel(before:&[u8],pair:soso_update_core::txn::kernel_pair::Record)
+    ->Result<(),String> {
+    use soso_update_core::txn::kernel_pair::Phase;
+    if pair.phase!=Phase::BackupReady {return Err("backup kernel no está preparado".into());}
+    let _=read_backup_kernel(&pair.old_kernel)?;
+    let new=read_staged_kernel(&pair.new_kernel)?;
+    let applying=pair.advance(Phase::Applying)
+        .map_err(|e|format!("transición Applying: {e:?}"))?;
+    let image=publish_pair_record(before,applying.clone())?;
+    escribir_fichero_exacto(KERNEL,&new).map_err(|e|format!("instalar kernel nuevo: {e}"))?;
+    let _=read_active_kernel(&pair.new_kernel)?;
+    let installed=applying.advance(Phase::Installed)
+        .map_err(|e|format!("transición Installed: {e:?}"))?;
+    let _=publish_pair_record(&image,installed)?;
+    Ok(())
+}
+
+#[cfg(feature="a2-test-writer")]
+fn publish_native_revert(raw:&[u8],bound:&soso_update_core::txn::bootrec::BoundBootRecord)
+    ->Result<Vec<u8>,String> {
+    use soso_update_core::txn::bootrec::{BoundBootPublication,BoundBootRecord,Decision,NATIVE_SLOT_SIZE};
+    if bound.decision().decision==Decision::Revertir {return Ok(raw.to_vec());}
+    if !matches!(bound.decision().decision,Decision::Armado|Decision::Probando|Decision::Confirmado) {
+        return Err("no se puede solicitar rollback desde esta decisión".into());
+    }
+    let mut next=bound.decision().clone();
+    next.decision=Decision::Revertir;
+    next.seq=next.seq.checked_add(1).filter(|n|*n<u64::MAX)
+        .ok_or_else(||"secuencia de decisión agotada".to_string())?;
+    let next=BoundBootRecord::new(next,bound.release_metadata_digest(),
+        bound.transaction_metadata_digest()).map_err(|e|format!("decisión Revertir inválida: {e:?}"))?;
+    let bytes=next.format().map_err(|e|format!("no se pudo formar Revertir: {e:?}"))?;
+    let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
+    let publication=BoundBootPublication::prepare(raw,offset,&bytes)
+        .map_err(|e|format!("no se pudo preparar Revertir: {e:?}"))?;
+    write_slot_file(TXN,offset,publication.slot()).map_err(|e|format!("publicar Revertir: {e}"))?;
+    let after=read_decision_image()?.ok_or_else(||"registro A2 desapareció".to_string())?;
+    publication.verify(&after).map_err(|e|format!("Revertir no se relee: {e:?}"))?;
+    Ok(after)
+}
 
 /// Atiende el buzón de actualización. Devuelve una línea para el log.
 pub fn atender() -> Option<String> {

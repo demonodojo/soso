@@ -999,18 +999,21 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
     let target_dir = root.join("target/boot-shim");
     let mut cmd = Command::new("cargo");
     as_user::apply_invoking_user(&mut cmd);
-    let status = cmd
-        .args([
-            "build",
-            "--manifest-path",
-            root.join("boot-shim/Cargo.toml").to_str().unwrap(),
-            "--release",
-            "--target",
-            "x86_64-unknown-uefi",
-            "--target-dir",
-            target_dir.to_str().unwrap(),
-        ])
-        .status();
+    let mut args=vec![
+        "build".to_string(),
+        "--manifest-path".to_string(),
+        root.join("boot-shim/Cargo.toml").to_str().unwrap().to_string(),
+        "--release".to_string(),
+        "--target".to_string(),
+        "x86_64-unknown-uefi".to_string(),
+        "--target-dir".to_str().unwrap().to_string(),
+    ];
+    // This feature is never enabled in release images by default. It exists
+    // solely for disposable QEMU A2 guest fixtures.
+    if std::env::var("SOSO_A2_TEST_SHIM").as_deref()==Ok("1") {
+        args.extend(["--features".into(),"a2-test-writer".into()]);
+    }
+    let status=cmd.args(&args).status();
     if !matches!(&status, Ok(s) if s.success()) {
         eprintln!(
             "xtask: aviso: boot-shim no compiló (¿rustup target add x86_64-unknown-uefi?); \
