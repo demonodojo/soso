@@ -63,7 +63,7 @@ const KERNEL: &CStr16 = cstr16!("kernel-x86_64");
 /// read-only; only the explicitly selected disposable-test build can mutate
 /// the ESP or publish a rollback request.
 pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
-    use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair};
+    use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair};
     let bound=BoundBootRecord::pick(raw).map_err(|e|format!("registro A2 inválido: {e:?}"))?;
     let image=read_pair_image()?;
     let pair=kernel_pair::pick(&image).map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
@@ -107,7 +107,7 @@ pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
                     let _=read_active_kernel(&current.old_kernel)?;
                     return Ok(());
                 }
-                let reverting=if current.phase==Phase::Reverting {current}
+                let reverting=if current.phase==Phase::Reverting {current.clone()}
                     else {current.advance(Phase::Reverting)
                         .map_err(|e|format!("transición Reverting: {e:?}"))?};
                 let image=if reverting==current {image.clone()}
@@ -134,6 +134,7 @@ pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
     }
     #[cfg(not(feature="a2-test-writer"))]
     {
+        use soso_update_core::txn::bootrec::Decision;
         match bound.decision().decision {
             Decision::Confirmado if pair.phase==kernel_pair::Phase::Confirmed
                 || pair.phase==kernel_pair::Phase::Booted => {
