@@ -1011,7 +1011,7 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
     ];
     // This feature is never enabled in release images by default. It exists
     // solely for disposable QEMU A2 guest fixtures.
-    if std::env::var("SOSO_A2_TEST_SHIM").as_deref()==Ok("1") {
+    if matches!(std::env::var("SOSO_A2_TEST_SHIM").as_deref(),Ok("1")) {
         args.extend(["--features".into(),"a2-test-writer".into()]);
     }
     let status=cmd.args(&args).status();

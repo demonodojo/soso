@@ -95,7 +95,7 @@ impl Record {
     }
     pub fn format_empty()->Vec<u8> {vec![b'\n';IMAGE_SIZE]}
     fn parse_slot(raw:&[u8])->Result<Self,Error> {
-        let framed=record::parse(MAGIC,FORMAT,raw).map_err(|e|if e==RecordError::Vacia {Error::Empty}else{Error::Corrupt})?;
+        let framed=record::parse(MAGIC,FORMAT,raw).map_err(|e|if matches!(e,RecordError::Vacia) {Error::Empty}else{Error::Corrupt})?;
         if framed.formato!=FORMAT {return Err(Error::Corrupt);}
         let id=TxnId::from_hex(framed.requerido("id").map_err(|_|Error::Corrupt)?).ok_or(Error::Identity)?;
         let value=Self{
