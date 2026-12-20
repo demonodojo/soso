@@ -153,55 +153,74 @@ Avance A2.4 (planificador y preflight nativo):
   retenida y 256 MiB para la suma de before/after de las entradas cambiadas.
   Los planes que exceden estos límites se rechazan antes de crear staging.
 
-Los tests están añadidos, no ejecutados. No se ha compilado ni ejecutado
-QEMU. El preflight todavía no escribe el punto, respaldos, etapa ni los
-cuatro sidecars; tampoco llama a txn_arm_a2. La siguiente integración debe
-resolver antes el transporte de kernel: el shim entra actualmente por
-native_readonly_mode y chainloadea sin procesar A2, mientras que el slot
-SOSOKRN.BIN se usa como respaldo retenido y arm_a2 exige que ese respaldo
-coincida con kernel_anterior. Falta un staging inequívoco del kernel nuevo
-y una transición de shim recuperable antes de conectar la publicación.
+### Estado verificado de A2 en el HEAD 5e1228c (2026-12-20, 132 commits)
 
-Pendiente para cerrar A2:
-1. Diseñar y probar el transporte del kernel nuevo: slot de staging distinto
-   del respaldo retenido, identidad de ambos, publicación durable y shim
-   capaz de aplicar/revertir la pareja antes de chainload. No reutilizar
-   SOSOKRN.BIN simultáneamente como imagen nueva y respaldo anterior.
-2. Conectar el preflight al staging: descargar contenido cambiado, copiar
-   contenido sin cambios para modificaciones sólo de metadatos, crear Punto
-   y copias, escribir los cuatro sidecars y los diarios alternos, sincronizar
-   y releer todo. Resolver la semántica de operación huérfana si falla el
-   armado entre la publicación del diario y la decisión EFI.
-3. Sólo después conectar txn_arm_a2 y la recuperación temprana del kernel
-   al contrato del shim; el syscall y el escritor siguen siendo exclusivos
-   del invitado QEMU desechable.
-4. Añadir fixture QEMU A2 de extremo a extremo: armado, primer boot de
-   prueba, confirmación PID 1, corte antes de confirmar, rollback,
-   cortes en cada publicación EFI/CoW, y verificación del estado final.
-5. Compilar no_std para kernel y ejecutar tests de sosofs/update-core,
-   xtask y QEMU; resolver fallos antes de retirar [skip ci].
-6. Mantener el bloqueo de producción. No fusionar ni publicar una ruta
-   de escritura real hasta que hardware, shim y rollback se hayan
-   verificado en una ROG.
+Los párrafos de avance anteriores son una bitácora de estados intermedios. Este bloque
+sustituye sus listas de pendientes: no deben interpretarse como descripción del HEAD
+actual. La implementación ha avanzado después de aquella nota de sólo lectura.
 
-Los cambios recientes siguen siendo incrementales y llevan
-[skip ci]; no se ha ejecutado CI ni QEMU. El planificador y el preflight
-de soso-update ya comparan inventarios reales y construyen el plan con
-evidencia de ambos kernels, pero todavía son de sólo lectura. El siguiente
-bloque no es activar el escritor: primero hay que cerrar el contrato
-kernel/shim y la retención de dos generaciones de kernel. En particular,
-el shim actual trata el layout nativo como sólo lectura, mientras que
-SOSOKRN.BIN se usa como staging del kernel en el flujo legacy y como
-respaldo retenido en la certificación A2. No se debe reutilizar ese slot
-para ambos papeles ni publicar Armado hasta resolver la transición y
-sus cortes de energía. Después se conectarán los respaldos, la etapa,
-los cuatro sidecars y el diario preparado, y finalmente la publicación
-de invitado. No se ha compilado ni ejecutado ningún test nuevo.
+**Implementado en el código, todavía sin aceptación de pruebas:**
 
-Los commits intermedios pueden
-llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
-para fusionar. Nunca tratar pruebas añadidas como pruebas superadas.
-No cambiar el formato predeterminado ni escribir la ROG.
+- **Plan e inventarios:** `native_plan` compara inventarios completos y genera el diario
+  y `metadata.native.rec`; el backend CoW del invitado aplica imágenes de archivos
+  con contenido y uid/gid/modo/mtime, incluidas altas, bajas y cambios sólo de metadatos.
+- **Staging de rootfs:** `soso-update` crea respaldos, prepara `etapa`, descarga sólo
+  los artefactos cuyo contenido cambia y copia los bytes activos cuando sólo cambian
+  metadatos. Relee y verifica tamaño/hash, sincroniza ficheros y directorios y conserva
+  los cuatro sidecars (manifiesto, metadata de release, digest y metadata de transacción).
+- **Publicación del historial:** escribe los diarios alternos, el punto y las evidencias
+  dentro de un directorio temporal; después publica el directorio por rename, sincroniza
+  los directorios padre y vuelve a leer el diario y el punto antes de pedir el armado.
+- **Staging de kernel:** el kernel nuevo se escribe en `SOSONXT.BIN`; `SOSONXT.MET`
+  enlaza manifiesto, versiones y hashes del kernel nuevo y anterior. Las escrituras de
+  slots de staging hacen flush y la metadata se relee. `SOSOKRN.BIN` queda reservado
+  al respaldo del kernel anterior, no al kernel nuevo.
+- **Coordinación:** el shim contiene el coordinador de fases Staged/BackupReady/Applying/
+  Installed y recuperación/reversión. El kernel verifica la pareja, el kernel medido,
+  el respaldo y la raíz; el aplicador A2 trabaja antes de admitir init. El permiso de
+  prueba, receipt de un solo uso, confirmación PID 1 y publicación terminal están
+  implementados en rutas explícitas del invitado desechable.
+
+**Restricciones que siguen vigentes:** el escritor del shim sólo se compila con
+`a2-test-writer`; las escrituras del kernel y la publicación de decisiones A2 siguen
+bajo `v12-test-ota-guest-write`. El shim normal continúa en sólo lectura. No se ha
+habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
+
+**Bloqueadores reales antes de estabilizar:**
+
+1. No existe aún una prueba QEMU de extremo a extremo que ejecute el flujo real
+   `soso-update aplicar` → staging → armado → shim instalando un kernel nuevo distinto
+   → kernel aplicando rootfs → arranque de prueba → confirmación. El `test_install`
+   actual cubre fixtures de raíz y publicación terminal anteriores, pero no crea un
+   `BoundBootRecord` A2 ni una pareja `SOSONXT.MET`; tampoco empaqueta el shim con
+   `SOSO_A2_TEST_SHIM=1`. Los workflows actuales no ejecutan esa ruta.
+2. Falta la prueba QEMU complementaria de fallo/no acreditación y reversión real:
+   arrancar con kernel B y rootfs B, forzar rollback y demostrar que vuelve a arrancar
+   con kernel A y rootfs A, conservando el respaldo y sin modificar ESP/GPT/particiones
+   vecinas. Los dos kernels de la fixture deben tener hashes distintos.
+3. Falta cerrar la recuperación de staging huérfano. Si se corta antes del rename queda
+   un temporal bajo `/var/lib/soso-update-staging`; si se corta después del rename y
+   antes de que `txn_arm_a2` publique la decisión queda un punto en el historial.
+   `native_history_empty` rechaza cualquier historial no vacío y aún no hay una ruta
+   probada que distinga y limpie/reanude con seguridad una operación no armada. No
+   borrar evidencias si la publicación EFI pudiera haber sido incierta.
+4. La rotación multi-release sigue expresamente bloqueada: `native_history_empty`
+   admite sólo un historial vacío. La primera prueba de dos releases puede validar
+   A→B y rollback B→A; actualizar de nuevo tras una operación terminal requiere diseñar
+   y probar la política de retención/rotación, no borrar el punto anterior sin contrato.
+5. No se ha compilado ni ejecutado ningún test en este HEAD. No hay resultados de CI
+   para este SHA; las pruebas añadidas en el código no equivalen a pruebas superadas.
+
+**Siguiente bloque reproducible:** implementar un fixture dedicado en `xtask` que
+prepare dos imágenes de kernel distintas y dos releases locales, ejecute
+`soso-update aplicar` dentro del invitado y arranque el mismo disco expandido en QEMU
+con `SOSO_V12_TEST_OTA_GUEST_WRITE=1` y `SOSO_A2_TEST_SHIM=1`. Debe verificar por
+serial y lectura offline cada transición de la pareja, contenido/metadatos del rootfs,
+hash del kernel activo y retenido, y bytes fuera de ESP/rootfs; repetir el ciclo con
+fallo de salud para verificar rollback. Añadir cortes antes/después de rename, armado,
+instalación del kernel, aplicación CoW, receipt y confirmación. Sólo entonces ejecutar
+las pruebas host, `cargo xtask check`, la suite QEMU A2 y las regresiones v11/A1,
+registrando el SHA exacto y los logs.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
