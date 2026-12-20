@@ -220,6 +220,28 @@ pub mod release {
         files:BTreeMap<String,FileMetadata>,
     }
 
+    /// Construct the initial bound decision only after validating both
+    /// trusted publisher digests and the exact durable local inventory.
+    /// The caller still has to certify backup bytes, current kernel and
+    /// storage geometry before publication. This function performs no I/O.
+    pub fn bind_armed_decision(decision:super::super::bootrec::BootRecord,j:&Journal,
+        manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        expected_manifest:Hash256,expected_release_metadata:Hash256)
+        ->Result<super::super::bootrec::BoundBootRecord,MetadataError> {
+        use super::super::{TxnState,bootrec::{Decision,BoundBootRecord}};
+        if decision.decision!=Decision::Armado || j.estado!=TxnState::Armado
+            || decision.id!=j.id || decision.version_nueva!=j.version_nueva
+            || decision.version_anterior!=j.version_anterior {
+            return Err(MetadataError::Inventory);
+        }
+        let release=ReleaseMetadata::admit(release_raw,manifest_bytes,expected_manifest,
+            expected_release_metadata)?;
+        let metadata=NativeMetadata::parse(transaction_raw,j)?;
+        release.validate_transaction(manifest_bytes,j,&metadata)?;
+        BoundBootRecord::new(decision,expected_release_metadata,crate::sha256(transaction_raw))
+            .map_err(|_|MetadataError::Inventory)
+    }
+
     impl ReleaseMetadata {
         pub fn new(manifest_bytes:&[u8],files:BTreeMap<String,FileMetadata>)
             ->Result<Self,MetadataError> {
@@ -378,8 +400,18 @@ mod tests {
         let before=BTreeMap::from([("bin/app".into(),identity)]);
         let meta=NativeMetadata::new(&j,before.clone(),BTreeMap::from([("bin/app".into(),m)])).unwrap();
         assert!(admitted.validate_transaction(manifest,&j,&meta).is_ok());
+        use super::super::bootrec::{BootRecord,Decision};
+        let mut decision=BootRecord::nuevo(Decision::Armado,j.id,"1.1.0","1.0.0",2).con_punto(j.id);
+        decision.elevar_suelo("1.0.0").unwrap();
+        let transaction=meta.format(&j).unwrap();
+        let bound=super::release::bind_armed_decision(decision.clone(),&j,manifest,&raw,
+            &transaction,crate::sha256(manifest),crate::sha256(&raw)).unwrap();
+        assert_eq!(bound.release_metadata_digest(),crate::sha256(&raw));
+        assert_eq!(bound.verify_inventory(&j,&transaction).unwrap(),meta);
         let wrong=NativeMetadata::new(&j,before,BTreeMap::from([("bin/app".into(),identity)])).unwrap();
         assert!(admitted.validate_transaction(manifest,&j,&wrong).is_err());
+        assert!(super::release::bind_armed_decision(decision,&j,manifest,&raw,
+            &wrong.format(&j).unwrap(),crate::sha256(manifest),crate::sha256(&raw)).is_err());
         let mut altered=raw.clone();altered[0]^=1;
         assert!(ReleaseMetadata::admit(&altered,manifest,crate::sha256(manifest),crate::sha256(&raw)).is_err());
     }
