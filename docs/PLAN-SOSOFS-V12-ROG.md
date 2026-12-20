@@ -222,6 +222,32 @@ instalación del kernel, aplicación CoW, receipt y confirmación. Sólo entonce
 las pruebas host, `cargo xtask check`, la suite QEMU A2 y las regresiones v11/A1,
 registrando el SHA exacto y los logs.
 
+**Avance posterior (PR #248):**
+
+- Se implementa recuperación de staging temporal huérfano en `soso-update`, pero
+  únicamente si el historial comprometido está vacío y el registro EFI nativo se
+  puede certificar como vacío/Idle. Registros desconocidos, decisiones activas,
+  nombres ajenos, enlaces, tipos especiales, hard links, enumeraciones parciales o
+  errores de flush hacen fallar en cerrado; se sincronizan los directorios tras retirar
+  cada árbol temporal. Se añaden pruebas unitarias del formato de nombre.
+- Se añade un kernel B de prueba con ELF deliberadamente distinto y marcadores
+  de arranque A/B. El nuevo comando `cargo xtask test-install-v12-a2` compila el
+  shim con `a2-test-writer`, prepara un ESP desechable y comprueba en QEMU que el
+  shim conserva el kernel A, instala B, B alcanza el kernel invitado y, al no existir
+  historial A2 válido, el siguiente arranque revierte al kernel A y deja la fase
+  `Restored`. Comprueba los bytes del kernel activo y del respaldo, el registro EFI
+  y la fase de la pareja.
+- El workflow de migración incorpora la suite QEMU A2 y pruebas host de
+  `soso-update`, `soso-update-core` y `xtask`.
+
+**Límite explícito de esta prueba:** la nueva fixture QEMU cubre el transporte,
+instalación y recuperación de la pareja de kernels; provoca deliberadamente el rechazo
+del historial antes de modificar el rootfs. Por tanto **no** demuestra todavía
+`soso-update aplicar` completo, la aplicación CoW de rootfs B en el invitado ni su
+reversión B→A en el mismo ciclo QEMU. Esas pruebas siguen siendo obligatorias para
+cerrar A2. Los commits siguen llevando `[skip ci]`; aún no se han ejecutado tests,
+compilaciones ni QEMU en este HEAD.
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
