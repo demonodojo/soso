@@ -24,7 +24,13 @@ pub fn recuperar() -> bool {
 pub fn confirmar() -> bool {
     #[cfg(feature = "v12-test-ota-guest-write")]
     {
-        crate::drivers::live_disk::confirm_a2_trial_after_health().unwrap_or(false)
+        match crate::drivers::live_disk::confirm_a2_trial_after_health() {
+            Ok(confirmed)=>confirmed,
+            Err(e)=>{
+                crate::println!("V12_OTA_A2_CONFIRM_REJECTED: {e}");
+                false
+            }
+        }
     }
     #[cfg(not(feature = "v12-test-ota-guest-write"))]
     {
