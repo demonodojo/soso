@@ -1,6 +1,6 @@
 //! Discretionary access policy shared by offline tests and future VFS callers.
 //! A numeric UID (including zero) never grants an implicit bypass.
-use crate::layout::InodePermissions;
+pub use crate::layout::InodePermissions;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Identity<'a> {
