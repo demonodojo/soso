@@ -1168,9 +1168,11 @@ fn native_recover_unarmed_history()->Result<(),String> {
     if staged_size==0 || staged_size>soso_update_core::UPD_KERNEL_SLOT_SIZE {
         return Err("tamaño del kernel staged fuera de límites durante recuperación A2".into());
     }
-    let mut staged_kernel=vec![0u8;staged_size];
-    if sys::upd_read(soso_abi::UPD_WHICH_KERNEL_STAGE,0,&mut staged_kernel)!=staged_size as i64
-        || hex_sha256(&staged_kernel)!=pair.new_kernel.hash {
+    let staged_read_len=staged_size.checked_add(511).map(|n|n&!511)
+        .ok_or_else(||String::from("tamaño alineado del kernel staged desbordado"))?;
+    let mut staged_kernel=vec![0u8;staged_read_len];
+    if sys::upd_read(soso_abi::UPD_WHICH_KERNEL_STAGE,0,&mut staged_kernel)!=staged_read_len as i64
+        || hex_sha256(&staged_kernel[..staged_size])!=pair.new_kernel.hash {
         return Err("la imagen de kernel staged no coincide con la pareja A2 no armada".into());
     }
 
