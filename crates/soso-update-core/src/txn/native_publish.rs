@@ -140,6 +140,48 @@ impl BoundPublication {
             .map_err(|_|PublishError::Journal)
     }
 
+    /// Initial A2 arm from either a closed legacy format-3 decision or a
+    /// previous closed format-4 decision. The caller supplies the independently
+    /// authenticated publisher digest; no filesystem or EFI I/O occurs here.
+    pub fn prepare_arm(before:&[u8],copies:[Option<&[u8]>;2],manifest:&[u8],
+        release_raw:&[u8],expected_release_digest:crate::Hash256,
+        transaction_raw:&[u8],start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        if !BootLayout::Native.independent_slots(start_bytes,failure_unit) || start_bytes%4096!=0 {
+            return Err(PublishError::Geometry);
+        }
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        journal.validate_native().map_err(|_|PublishError::Journal)?;
+        if journal.estado!=super::TxnState::Armado || journal.kernel_anterior.is_none()
+            || journal.kernel_nuevo.is_none() || crate::sha256(manifest)!=journal.id.0
+            || crate::sha256(release_raw)!=expected_release_digest {
+            return Err(PublishError::Journal);
+        }
+        let metadata=super::metadata::NativeMetadata::parse(transaction_raw,&journal)
+            .map_err(|_|PublishError::Journal)?;
+        let current_bound=BoundBootRecord::pick(before).ok();
+        let current=if let Some(bound)=&current_bound {bound.decision().clone()}
+            else {BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|PublishError::Decision)?};
+        if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
+            || current.seq==u64::MAX || current.version_efectiva()!=journal.version_anterior
+            || journal.version_anterior.is_empty() || !current.permite_version(&journal.version_nueva) {
+            return Err(PublishError::Decision);
+        }
+        let seq=current.seq.checked_add(1).filter(|n|*n<u64::MAX).ok_or(PublishError::Sequence)?;
+        let floor=current.version_minima.clone().unwrap_or_else(||current.version_efectiva().into());
+        let mut next_record=BootRecord::nuevo(Decision::Armado,journal.id,&journal.version_nueva,
+            current.version_efectiva(),seq).con_punto(journal.id);
+        next_record.elevar_suelo(&floor).map_err(|_|PublishError::Decision)?;
+        let next=BoundBootRecord::new(next_record,expected_release_digest,
+            crate::sha256(transaction_raw)).map_err(|_|PublishError::Decision)?;
+        let bytes=next.format().map_err(|_|PublishError::Decision)?;
+        let publication=if current_bound.is_some() {
+            BoundBootPublication::prepare(before,next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
+        } else {
+            BoundBootPublication::prepare_first(before,next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
+        }.map_err(|_|PublishError::Decision)?;
+        Ok(Self{before:before.to_vec(),publication,next,journal,metadata,verify_record:current})
+    }
+
     fn finish(before:&[u8],current:&BoundBootRecord,journal:&Journal,
         metadata:super::metadata::NativeMetadata,next_decision:Decision,
         start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
