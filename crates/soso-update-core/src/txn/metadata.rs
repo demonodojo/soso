@@ -243,6 +243,8 @@ pub mod release {
     }
 
     impl ReleaseMetadata {
+        pub fn len(&self)->usize {self.files.len()}
+
         pub fn new(manifest_bytes:&[u8],files:BTreeMap<String,FileMetadata>)
             ->Result<Self,MetadataError> {
             let m=Self{manifest:crate::sha256(manifest_bytes),files};
