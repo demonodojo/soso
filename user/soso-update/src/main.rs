@@ -859,6 +859,21 @@ fn native_decision_idle()->Result<(),String> {
     }
 }
 
+/// Read a small recovery record only when path, descriptor and bytes agree.
+fn native_read_verified(path:&str,max:usize)->Result<Vec<u8>,String> {
+    let bytes=read_file_bytes(path,max).ok_or_else(||format!("no pude leer {path}"))?;
+    let mut stat=soso_abi::StatV12::default();
+    if sys::stat_v12(path,&mut stat)<0 || stat.file_type!=soso_abi::FILE_TYPE_REGULAR
+        || stat.nlink!=1 || stat.size>max as u64 {
+        return Err(format!("tipo, enlaces o tamaño no verificables en {path}"));
+    }
+    let image=native_file_image(path,stat).map_err(|e|format!("no pude verificar {path}: {e}"))?;
+    if image.content.size!=bytes.len() as u64 || image.content.hash!=hex_sha256(&bytes) {
+        return Err(format!("el contenido de {path} cambió durante la lectura"));
+    }
+    Ok(bytes)
+}
+
 /// If publication of the complete history directory succeeded but the
 /// EFI decision was never armed, discard that unarmed transaction. The caller
 /// must hold TXN_LOCK_TOMAR. Any ambiguous EFI state or incomplete evidence
@@ -882,10 +897,15 @@ fn native_recover_unarmed_history()->Result<(),String> {
         return Err("el directorio A2 huérfano tiene un identificador inválido".into());
     }
     let base=format!("{}/{name}",soso_update_core::txn::history::BASE);
-    let a=read_file_bytes(&format!("{base}/diario.0"),soso_update_core::txn::history::MAX_RECORD)
-        .ok_or_else(||String::from("falta diario.0 en la operación A2 no armada"))?;
-    let b=read_file_bytes(&format!("{base}/diario.1"),soso_update_core::txn::history::MAX_RECORD)
-        .ok_or_else(||String::from("falta diario.1 en la operación A2 no armada"))?;
+    let mut dir_stat=soso_abi::StatV12::default();
+    if sys::stat_v12(&base,&mut dir_stat)<0 || dir_stat.file_type!=soso_abi::FILE_TYPE_DIRECTORY
+        || dir_stat.ino!=entries[0].2 {
+        return Err("el directorio A2 cambió durante la inspección de la operación no armada".into());
+    }
+    let a=native_read_verified(&format!("{base}/diario.0"),soso_update_core::txn::history::MAX_RECORD)
+        .map_err(|_|String::from("falta o no se puede verificar diario.0 en la operación A2 no armada"))?;
+    let b=native_read_verified(&format!("{base}/diario.1"),soso_update_core::txn::history::MAX_RECORD)
+        .map_err(|_|String::from("falta o no se puede verificar diario.1 en la operación A2 no armada"))?;
     let journal=Journal::pick_native([Some(a.as_slice()),Some(b.as_slice())])
         .map_err(|e|format!("diarios de la operación A2 no armada inválidos: {e:?}"))?;
     journal.validate_native().map_err(|e|format!("diario A2 no armado inválido: {e:?}"))?;
@@ -896,31 +916,31 @@ fn native_recover_unarmed_history()->Result<(),String> {
         return Err("el historial no es una operación A2 completa, respaldada y aún no armada en EFI".into());
     }
 
-    let manifest=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
+    let manifest=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
         soso_update_core::txn::history::MAX_RECORD)
-        .ok_or_else(||String::from("falta el manifiesto del historial A2 no armado"))?;
+        .map_err(|_|String::from("falta o no se puede verificar el manifiesto del historial A2 no armado"))?;
     if TxnId::from_manifest(&manifest)!=journal.id {
         return Err("el manifiesto no autentica el identificador del historial A2".into());
     }
-    let release_raw=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME),
+    let release_raw=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME),
         soso_update_core::txn::history::MAX_RECORD)
-        .ok_or_else(||String::from("falta metadata.release.rec en el historial A2 no armado"))?;
-    let release_digest=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_DIGEST_NAME),128)
-        .ok_or_else(||String::from("falta el digest de metadata.release.rec"))?;
+        .map_err(|_|String::from("falta o no se puede verificar metadata.release.rec en el historial A2 no armado"))?;
+    let release_digest=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_DIGEST_NAME),128)
+        .map_err(|_|String::from("falta o no se puede verificar el digest de metadata.release.rec"))?;
     if String::from_utf8_lossy(&release_digest).trim()!=hex_sha256(&release_raw).as_str() {
         return Err("el digest de metadata.release.rec no coincide".into());
     }
     let _release=soso_update_core::txn::metadata::release::ReleaseMetadata::admit(
         &release_raw,&manifest,soso_update_core::sha256(&manifest),soso_update_core::sha256(&release_raw))
         .map_err(|e|format!("metadata.release.rec del historial no armado inválida: {e:?}"))?;
-    let native_raw=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME),
+    let native_raw=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME),
         soso_update_core::txn::history::MAX_RECORD)
-        .ok_or_else(||String::from("falta metadata.native.rec en el historial A2 no armado"))?;
+        .map_err(|_|String::from("falta o no se puede verificar metadata.native.rec en el historial A2 no armado"))?;
     let _native=soso_update_core::txn::metadata::NativeMetadata::parse(&native_raw,&journal)
         .map_err(|e|format!("metadata.native.rec del historial no armado inválida: {e:?}"))?;
 
-    let point_raw=read_file_bytes(&format!("{base}/punto.rec"),soso_update_core::txn::history::MAX_RECORD)
-        .ok_or_else(||String::from("falta punto.rec en el historial A2 no armado"))?;
+    let point_raw=native_read_verified(&format!("{base}/punto.rec"),soso_update_core::txn::history::MAX_RECORD)
+        .map_err(|_|String::from("falta o no se puede verificar punto.rec en el historial A2 no armado"))?;
     let point=Punto::parse(&point_raw).map_err(|e|format!("punto.rec del historial no armado inválido: {e:?}"))?;
     let guid=guid_esp();
     if guid.is_empty() {return Err("no pude medir el GUID de la ESP al recuperar el historial A2".into());}
