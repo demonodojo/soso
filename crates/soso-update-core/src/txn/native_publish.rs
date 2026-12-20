@@ -128,14 +128,16 @@ impl BoundPublication {
             || current.decision().version_anterior!=journal.version_anterior {
             return Err(PublishError::Journal);
         }
-        let metadata=current.verify_inventory(journal,transaction_raw)
-            .map_err(|_|PublishError::Journal)?;
-        let release=super::metadata::release::ReleaseMetadata::admit(
-            release_raw,manifest,journal.id.0,current.release_metadata_digest())
-            .map_err(|_|PublishError::Journal)?;
-        release.validate_transaction(manifest,journal,&metadata)
-            .map_err(|_|PublishError::Journal)?;
-        Ok(metadata)
+        // The user-space release admission parsed and validated the publisher
+        // sidecar before arming. Early boot rechecks the exact durable hashes
+        // bound into format 4, then validates the local before/after inventory.
+        // This keeps the kernel on the txn-only feature set (no manifest parser).
+        if crate::sha256(manifest)!=journal.id.0
+            || crate::sha256(release_raw)!=current.release_metadata_digest() {
+            return Err(PublishError::Journal);
+        }
+        current.verify_inventory(journal,transaction_raw)
+            .map_err(|_|PublishError::Journal)
     }
 
     fn finish(before:&[u8],current:&BoundBootRecord,journal:&Journal,
