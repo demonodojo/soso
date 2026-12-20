@@ -245,8 +245,20 @@ instalación y recuperación de la pareja de kernels; provoca deliberadamente el
 del historial antes de modificar el rootfs. Por tanto **no** demuestra todavía
 `soso-update aplicar` completo, la aplicación CoW de rootfs B en el invitado ni su
 reversión B→A en el mismo ciclo QEMU. Esas pruebas siguen siendo obligatorias para
-cerrar A2. Los commits siguen llevando `[skip ci]`; aún no se han ejecutado tests,
-compilaciones ni QEMU en este HEAD.
+cerrar A2. La suite se ejecuta con `cargo xtask test-install-v12-a2`. El comando activa
+explícitamente los escritores de prueba del kernel y shim sólo para el invitado
+QEMU desechable; el workflow instala mtools/dosfstools y compila el updater y
+xtask. Se exige que la generación B sea un ELF distinto, que el shim retenga
+A e instale B, y que un arranque B que no supera la admisión del historial
+termine en restauración A en el siguiente paso de shim. Los logs esperados son
+`V12_A2_TEST_KERNEL_B`, `V12_OTA_A2_HISTORY_REJECTED` y luego
+`V12_A2_TEST_KERNEL_A`; se verifican bytes activos/respaldo, decisión y fase
+`Restored`.
+
+La suite no sustituye la prueba integral de rootfs indicada arriba. Los commits
+de desarrollo siguen llevando `[skip ci]`; el siguiente commit de estabilización
+habilitará CI para el SHA exacto y ejecutará esta suite, los tests host y las
+regresiones.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
