@@ -75,6 +75,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Filesystem and fault-injection tests
         run: |
+          cargo check -p soso-update-core --features std
           cargo test -p sosofs --features std
           cargo test -p sosofs --features std --example migrate
           cargo test -p block-dev --features std
