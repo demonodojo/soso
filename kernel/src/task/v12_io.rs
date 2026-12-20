@@ -710,7 +710,10 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
         native_publish::{BoundPublication,PublishError},
         TxnState,
     };
-    if !installed_root() || super::current_pid()!=0 || failed() || ota_quarantined() {
+    if !installed_root() || failed() || ota_quarantined()
+        || !(super::current_pid()==0 || (super::current_pid()==1
+            && ota_guest_fixture_matches(guid,&BoundBootRecord::pick(before)
+                .map_err(|_|PublishError::Decision)?.decision().id))) {
         return Err(PublishError::Read);
     }
     let record=BoundBootRecord::pick(before).map_err(|_|PublishError::Decision)?;
