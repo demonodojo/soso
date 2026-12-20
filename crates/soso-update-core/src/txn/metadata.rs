@@ -244,6 +244,13 @@ pub mod release {
 
     impl ReleaseMetadata {
         pub fn len(&self)->usize {self.files.len()}
+        /// Metadata for one publisher-managed target path.
+        pub fn metadata(&self,path:&str)->Option<&FileMetadata> {self.files.get(path)}
+
+        /// Canonical target inventory, in path order.
+        pub fn iter(&self)->impl Iterator<Item=(&str,&FileMetadata)> {
+            self.files.iter().map(|(path,metadata)|(path.as_str(),metadata))
+        }
 
         pub fn new(manifest_bytes:&[u8],files:BTreeMap<String,FileMetadata>)
             ->Result<Self,MetadataError> {

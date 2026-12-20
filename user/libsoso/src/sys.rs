@@ -1272,6 +1272,11 @@ pub fn lstat(path:&str,out:&mut abi::Stat)->i64{
     syscall4(abi::SYS_LSTAT,path.as_ptr() as u64,path.len() as u64,out as *mut abi::Stat as u64,0)
 }
 
+/// Native SosoFS v12 lstat with ownership, mode and link count; no legacy fallback.
+pub fn stat_v12(path:&str,out:&mut abi::StatV12)->i64{
+    syscall4(abi::SYS_STAT_V12,path.as_ptr() as u64,path.len() as u64,out as *mut abi::StatV12 as u64,0)
+}
+
 pub fn link(old:&str,new:&str)->i64{
     syscall4(abi::SYS_LINK,old.as_ptr() as u64,old.len() as u64,new.as_ptr() as u64,new.len() as u64)
 }
