@@ -184,11 +184,19 @@ Pendiente para cerrar A2:
    de escritura real hasta que hardware, shim y rollback se hayan
    verificado en una ROG.
 
-Todos los cambios recientes siguen siendo incrementales y llevan
-[skip ci]; no se ha ejecutado CI ni QEMU. El PR no está listo para
-estabilización: el siguiente bloque concreto es el planificador/stager
-de soso-update que produzca los cuatro sidecars y el diario Armado,
-y que invoque el nuevo syscall de invitado sólo tras releerlos.
+Los cambios recientes siguen siendo incrementales y llevan
+[skip ci]; no se ha ejecutado CI ni QEMU. El planificador y el preflight
+de soso-update ya comparan inventarios reales y construyen el plan con
+evidencia de ambos kernels, pero todavía son de sólo lectura. El siguiente
+bloque no es activar el escritor: primero hay que cerrar el contrato
+kernel/shim y la retención de dos generaciones de kernel. En particular,
+el shim actual trata el layout nativo como sólo lectura, mientras que
+SOSOKRN.BIN se usa como staging del kernel en el flujo legacy y como
+respaldo retenido en la certificación A2. No se debe reutilizar ese slot
+para ambos papeles ni publicar Armado hasta resolver la transición y
+sus cortes de energía. Después se conectarán los respaldos, la etapa,
+los cuatro sidecars y el diario preparado, y finalmente la publicación
+de invitado. No se ha compilado ni ejecutado ningún test nuevo.
 
 Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
