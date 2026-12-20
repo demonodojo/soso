@@ -80,6 +80,8 @@ jobs:
           cargo test -p block-dev --features std
           cargo test -p mkfs-soso
           cargo test -p soso-update-core --features std
+          cargo test -p soso-update-core --features std txn::bootrec::bound_first_publication_tests::first_bound_publication_preserves_a_closed_legacy_predecessor -- --exact
+          cargo test -p soso-update-core --features std txn::staging::tests::only_generated_transaction_pid_names_are_recoverable -- --exact
           cargo check -p soso-update
           cargo check -p xtask
           python3 scripts/test-sosofs-hardware-validation.py
