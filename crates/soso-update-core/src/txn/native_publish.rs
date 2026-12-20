@@ -191,7 +191,7 @@ impl BoundPublication {
     /// active pair must still match its own metadata before the request is
     /// durably published; no root file is changed by this method.
     pub fn prepare_revert_request(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
-        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],active_release:&[u8],
         active_kernel:&super::journal::Contenido,
         read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>,
         start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
@@ -206,7 +206,6 @@ impl BoundPublication {
             return Err(PublishError::Decision);
         }
         let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
-        let active_release=release_raw;
         verify_pair_with_metadata(current.decision(),&journal,active_release,
             active_kernel,&metadata,read)?;
         Self::finish(before,current,&journal,metadata,Decision::Revertir,start_bytes,failure_unit)
