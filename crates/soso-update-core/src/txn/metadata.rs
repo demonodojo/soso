@@ -346,6 +346,44 @@ pub mod release {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "full")]
+    #[test]
+    fn publisher_metadata_requires_trusted_digests_and_exact_target_entries() {
+        use super::release::ReleaseMetadata;
+        use super::super::{TxnState,journal::{Journal,Entrada,Accion,Contenido,Progreso}};
+        let kernel=crate::hex_sha256(b"kernel");
+        let file=crate::hex_sha256(b"new");
+        let raw_manifest=format!("SOSOREL v1\nversion=1.1.0\nbuild=test\nfecha=now\nkernel {kernel} 6\npack {file} 3\nf {file} 0 3 bin/app\n");
+        let manifest=raw_manifest.as_bytes();
+        let m=FileMetadata{uid:0,gid:0,mode:0o755,mtime:10};
+        let identity=FileMetadata{mode:0o644,..m};
+        let files=BTreeMap::from([("bin/app".into(),m),("etc/soso-release".into(),identity)]);
+        let release=ReleaseMetadata::new(manifest,files.clone()).unwrap();
+        let raw=release.format(manifest).unwrap();
+        let admitted=ReleaseMetadata::admit(&raw,manifest,crate::sha256(manifest),crate::sha256(&raw)).unwrap();
+        assert_eq!(admitted,release);
+        assert!(ReleaseMetadata::admit(&raw,manifest,[0;32],crate::sha256(&raw)).is_err());
+        assert!(ReleaseMetadata::admit(&raw,manifest,crate::sha256(manifest),[0;32]).is_err());
+        let mut missing=files.clone();missing.remove("bin/app");
+        assert!(ReleaseMetadata::new(manifest,missing).is_err());
+        let mut extra=files;extra.insert("home/user/data".into(),m);
+        assert!(ReleaseMetadata::new(manifest,extra).is_err());
+        let mut j=Journal::nuevo(TxnId::from_manifest(manifest),"1.1.0","1.0.0");
+        j.estado=TxnState::Armado;j.seq=1;
+        j.kernel_nuevo=Some(Contenido{size:6,hash:kernel});
+        let old=Contenido{size:3,hash:crate::hex_sha256(b"old")};
+        j.kernel_anterior=Some(old.clone());
+        j.entradas.push(Entrada{path:"bin/app".into(),accion:Accion::Reemplazar,
+            progreso:Progreso::Respaldado,respaldo:Some(old),nuevo:Some(Contenido{size:3,hash:file})});
+        let before=BTreeMap::from([("bin/app".into(),identity)]);
+        let meta=NativeMetadata::new(&j,before.clone(),BTreeMap::from([("bin/app".into(),m)])).unwrap();
+        assert!(admitted.validate_transaction(manifest,&j,&meta).is_ok());
+        let wrong=NativeMetadata::new(&j,before,BTreeMap::from([("bin/app".into(),identity)])).unwrap();
+        assert!(admitted.validate_transaction(manifest,&j,&wrong).is_err());
+        let mut altered=raw.clone();altered[0]^=1;
+        assert!(ReleaseMetadata::admit(&altered,manifest,crate::sha256(manifest),crate::sha256(&raw)).is_err());
+    }
+
     use crate::txn::journal::{Accion,Contenido,Progreso};
     fn native_fixture()->(super::super::journal::Journal,BTreeMap<String,FileMetadata>,BTreeMap<String,FileMetadata>) {
         use super::super::{journal::Journal,TxnState};
