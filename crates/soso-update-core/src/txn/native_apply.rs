@@ -287,6 +287,37 @@ pub fn run_with_metadata<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
     run_inner(store,record,guid,active_kernel,retained_kernel,direction,Some(metadata))
 }
 
+/// A2 entry point: the decision must have been selected from the durable
+/// format-4 EFI image. Both release and per-installation metadata are
+/// checked against the exact manifest identity and digests before any root
+/// mutation. The old A1/legacy entry points remain separate.
+#[cfg(feature = "full")]
+pub fn run_bound_with_release<S:Store>(store:&mut S,
+    bound:&super::bootrec::BoundBootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,direction:Direction,
+    manifest_bytes:&[u8],release_metadata_raw:&[u8],transaction_metadata_raw:&[u8])
+    ->Result<Journal,Error>
+{
+    let record=bound.decision();
+    let base=format!("{}/{}",history::BASE,record.dir);
+    let journal=select(&copies(store,&base)?)?;
+    if journal.id!=record.id || journal.version_nueva!=record.version_nueva
+        || journal.version_anterior!=record.version_anterior {
+        return Err(Error::Journal);
+    }
+    let stored=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    if stored.as_slice()!=transaction_metadata_raw {return Err(Error::Journal);}
+    let metadata=bound.verify_inventory(&journal,transaction_metadata_raw)
+        .map_err(|_|Error::Journal)?;
+    let release=super::metadata::release::ReleaseMetadata::admit(
+        release_metadata_raw,manifest_bytes,journal.id.0,bound.release_metadata_digest())
+        .map_err(|_|Error::Journal)?;
+    release.validate_transaction(manifest_bytes,&journal,&metadata)
+        .map_err(|_|Error::Journal)?;
+    run_with_metadata(store,record,guid,active_kernel,retained_kernel,direction,&metadata)
+}
+
 fn run_inner<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Contenido,
     retained_kernel:&Contenido,direction:Direction,metadata:Option<&NativeMetadata>)->Result<Journal,Error> {
     let (base,mut j)=preflight(store,record,guid,active_kernel,retained_kernel,direction,metadata)?;
@@ -504,6 +535,24 @@ mod tests {
         let mut m=initial;
         assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply),Err(Error::Unsupported));
         assert_eq!(m.writes,0);
+    }
+
+    #[test]
+    fn bound_entry_rejects_untrusted_release_and_transaction_digests_before_mutation() {
+        let (mut store,mut record,old,new,meta)=metadata_fixture();
+        record.seq=2;
+        record.elevar_suelo("1.0.0").unwrap();
+        let raw=meta.format(&select(&copies(&mut store,
+            &format!("{}/{}",history::BASE,record.id)).unwrap()).unwrap()).unwrap();
+        let bound=super::super::bootrec::BoundBootRecord::new(record.clone(),
+            [0;32],crate::sha256(&raw)).unwrap();
+        assert!(run_bound_with_release(&mut store,&bound,"esp",&new,&old,Direction::Apply,
+            b"untrusted manifest",b"untrusted release metadata",&raw).is_err());
+        assert_eq!(store.writes,0);
+        let mut wrong=raw.clone();wrong[0]^=1;
+        assert!(run_bound_with_release(&mut store,&bound,"esp",&new,&old,Direction::Apply,
+            b"untrusted manifest",b"untrusted release metadata",&wrong).is_err());
+        assert_eq!(store.writes,0);
     }
 
     #[test]
