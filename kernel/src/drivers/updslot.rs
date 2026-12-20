@@ -51,6 +51,9 @@ pub fn init() {
     // a legacy-size transaction view of the expanded file.
     if native_layout_detected() {
         NATIVE_TXN.call_once(|| espfat::locate(b"SOSOTXN ",b"BIN",soso_update_core::UPD_BOOTREC_NATIVE_SIZE));
+        MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ",b"TXT",abi::UPD_MAILBOX_SIZE));
+        KERNEL.call_once(|| espfat::locate(b"SOSOKRN ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
+        META.call_once(|| espfat::locate(b"SOSOKRN ",b"MET",abi::UPD_KERNEL_META_SIZE));
         MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
         return;
     }
