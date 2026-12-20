@@ -267,6 +267,23 @@ mod tests {
     }
 
     #[test]
+    fn metadata_recovery_admits_only_a_consistent_pending_current_journal() {
+        let (mut m,mut r,mut j,meta)=metadata_fixture();
+        j.estado=TxnState::Probando;
+        j.seq=5;
+        let base=format!("{BASE}/{}",r.dir);
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        r.decision=Decision::Armado;
+        r.seq=6;
+        let expected=core::slice::from_ref(&meta);
+        assert!(inspect_recovery_with_metadata(&mut m,&r,"esp",expected).is_ok());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Pending));
+        j.estado=TxnState::Descargando;
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        assert!(inspect_recovery_with_metadata(&mut m,&r,"esp",expected).is_err());
+    }
+
+    #[test]
     fn metadata_trial_keeps_pending_and_point_admission_strict() {
         let (mut m,mut r,mut j,meta)=metadata_fixture();
         r.decision=Decision::Probando;j.estado=TxnState::Probando;
