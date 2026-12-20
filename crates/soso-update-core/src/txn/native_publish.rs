@@ -360,7 +360,23 @@ fn verify_pair_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
     metadata.validate(journal).map_err(|_|PublishError::Journal)?;
     let forward=matches!(record.decision,Decision::Confirmado|Decision::Probando);
     verify_pair(record,journal,release,active_kernel,|path,max|
-        checked_metadata_read(metadata,forward,path,max,&mut read))
+        checked_metadata_read(metadata,forward,path,max,&mut read))?;
+    verify_release_kernel_identity(release,active_kernel)
+}
+
+/// A2's release identity must describe the exact measured kernel generation,
+/// not merely the right rootfs version. This is deliberately scoped to the
+/// metadata-bound A2 path; legacy/A1 publication keeps its older contract.
+fn verify_release_kernel_identity(release:&[u8],active_kernel:&super::journal::Contenido)
+    ->Result<(),PublishError> {
+    let text=core::str::from_utf8(release).map_err(|_|PublishError::ActiveRoot)?;
+    let mut fields=text.lines().filter_map(|line|line.strip_prefix("kernel="));
+    let kernel=fields.next().filter(|value|!value.is_empty())
+        .ok_or(PublishError::ActiveRoot)?;
+    if fields.next().is_some() || kernel!=active_kernel.hash {
+        return Err(PublishError::ActiveRoot);
+    }
+    Ok(())
 }
 
 fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
@@ -573,8 +589,8 @@ mod tests {
             journal::{Accion,Entrada,Progreso}};
         let old_kernel=Contenido{size:10,hash:crate::hex_sha256(b"old-kernel")};
         let new_kernel=Contenido{size:10,hash:crate::hex_sha256(b"new-kernel")};
-        let old_release=b"version=1.0.0\n".to_vec();
-        let new_release=b"version=1.1.0\n".to_vec();
+        let old_release=alloc::format!("version=1.0.0\nkernel={}\n",old_kernel.hash).into_bytes();
+        let new_release=alloc::format!("version=1.1.0\nkernel={}\n",new_kernel.hash).into_bytes();
         let kernel_hash=new_kernel.hash.clone();
         let file_hash=crate::hex_sha256(b"new");
         let manifest=format!("SOSOREL v1\nversion=1.1.0\nbuild=a2-test\nfecha=2026-12-20\nkernel {kernel_hash} 10\npack {file_hash} 3\nf {file_hash} 0 3 bin/app\n").into_bytes();
@@ -632,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_trial_observation_requires_the_exact_running_root_metadata() {
+    fn a2_trial_observation_requires_exact_root_metadata_and_kernel_identity() {
         let f=a2_fixture();
         let mut decision=f.record.decision().clone();
         decision.seq+=1;
@@ -653,6 +669,13 @@ mod tests {
             &f.transaction_raw,&f.new_release,&f.new_kernel,wrong),Err(PublishError::ActiveRoot));
         assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
             &f.transaction_raw,b"version=1.0.0\n",&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+        let mismatched=alloc::format!("version=1.1.0\nkernel={}\n",f.old_kernel.hash);
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,mismatched.as_bytes(),&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,b"version=1.1.0\n",&f.new_kernel,
             |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
     }
 
