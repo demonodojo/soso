@@ -2628,6 +2628,45 @@ impl block_dev::BlockDevice for A2Root {
     }
 }
 
+fn bind_a2_root_identity_to_kernel(image:&Path,kernel:&[u8])->Result<(),String> {
+    use soso_update_core::hash::hex_sha256;
+    let mut editor=sosofs::migration::OfflineV12::open(
+        A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("open A2 root identity fixture: {e:?}"))?;
+    let mut view=editor.authorized(
+        sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let current=view.ota_active_file_image("etc/soso-release",4096)
+        .map_err(|e|format!("read A2 fixture release identity: {e:?}"))?
+        .ok_or("A2 fixture release identity is missing")?;
+    let text=core::str::from_utf8(&current.data).map_err(|_|"A2 fixture release identity is not UTF-8")?;
+    let mut found=false;
+    let mut updated=String::new();
+    for line in text.lines() {
+        if line.starts_with("kernel=") {
+            if found {return Err("duplicate kernel identity in A2 fixture release".into());}
+            updated.push_str("kernel=");
+            updated.push_str(&hex_sha256(kernel));
+            found=true;
+        } else {
+            updated.push_str(line);
+        }
+        updated.push('\n');
+    }
+    if !found {return Err("A2 fixture release identity has no kernel field".into());}
+    view.replace_or_create_regular("/etc/soso-release",updated.as_bytes(),
+        current.mtime,current.permissions.mode)
+        .map_err(|e|format!("bind A2 fixture root to measured kernel A: {e:?}"))?;
+    drop(view);
+    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("verify A2 kernel identity fixture: {e:?}"))?;
+    if report.unreferenced_blocks!=0 {return Err("A2 kernel identity fixture leaked blocks".into());}
+    drop(editor);
+    std::fs::OpenOptions::new().read(true).write(true).open(image)
+        .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
+    println!("A2 QEMU fixture: root release identity rebound to the exact measured kernel A");
+    Ok(())
+}
+
 struct A2LocalRelease {
     manifest: Vec<u8>,
     release_metadata: Vec<u8>,
@@ -2876,6 +2915,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     let esp=crate::package_live::partition_range(&boot_a,1).ok_or("A2 kernel A image has no ESP")?.0;
     let kernel_name=crate::fat32_write::find_root_kernel_name(&boot_a,esp)?;
     let kernel_a=crate::fat32_write::read_root_file(&boot_a,esp,&kernel_name)?;
+    bind_a2_root_identity_to_kernel(&image,&kernel_a)?;
 
     let mut features_b=features.to_vec();
     features_b.push("v12-test-ota-kernel-generation-b");
