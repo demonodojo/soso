@@ -3013,7 +3013,16 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,
             kernel_pair::Phase::Restored,Decision::Revertido)?;
         a2_verify_root(&image,&release,false,TxnState::Revertido)?;
-        println!("A2 QEMU real updater, failed PID-1 health gate and rootfs/kernel rollback OK");
+        let serial_restored_boot=work.join("boot-a2-generation-a-restored-shell.log");
+        let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_restored_boot,
+            &format!("OVMF_VARS-v12-a2-{label}-restored-shell.fd"))?;
+        esperar_en_fichero(&serial_restored_boot,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_restored_boot,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        drop(guest);
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,
+            kernel_pair::Phase::Restored,Decision::Revertido)?;
+        a2_verify_root(&image,&release,false,TxnState::Revertido)?;
+        println!("A2 QEMU real updater, failed PID-1 health gate, rootfs/kernel rollback and restored A boot OK");
     } else {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
         drop(guest);
