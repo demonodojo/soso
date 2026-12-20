@@ -272,7 +272,7 @@ fn cmd_comprobar(args: &[String]) -> u8 {
         }
     };
     if native_layout_present() {
-        match cargar_metadata_release(&opts,&manifest_bytes) {
+        match cargar_metadata_release(&opts,manifest_bytes.as_bytes()) {
             Ok((metadata,raw))=>println!("Inventario OTA nativo verificado: {} rutas, SHA-256 {}",
                 metadata.len(),soso_update_core::hex_sha256(&raw)),
             Err(e)=>{println!("soso-update: {e}");return 1;},
@@ -610,6 +610,31 @@ fn native_directory_entries(path:&str)->Result<Vec<(String,u8,u64)>, &'static st
 /// Read and hash one regular file while checking path/descriptor identity
 /// and metadata before and after the read. Hard links and non-representable
 /// ownership/modes are rejected instead of being silently flattened.
+
+/// Read a local release artifact only after a stable descriptor/path/hash check.
+fn leer_fichero_local(path:&str)->Option<Vec<u8>> {
+    let mut stat=soso_abi::StatV12::default();
+    if sys::stat_v12(path,&mut stat)<0 {return None;}
+    let max=usize::try_from(stat.size).ok()?.checked_add(1)?;
+    native_read_verified(path,max).ok()
+}
+
+/// Copy active bytes for a metadata-only change, proving the source image is
+/// still the exact inventory image before placing it in staging.
+fn native_file_bytes(
+    path:&str,
+    expected:&soso_update_core::txn::native_plan::FileImage
+)->Result<Vec<u8>,String> {
+    let max=usize::try_from(expected.content.size).ok()
+        .and_then(|n|n.checked_add(1))
+        .ok_or_else(||format!("tamaño no representable en {path}"))?;
+    let bytes=native_read_verified(path,max)?;
+    if bytes.len() as u64!=expected.content.size || hex_sha256(&bytes)!=expected.content.hash {
+        return Err(format!("el fichero activo cambió respecto al inventario: {path}"));
+    }
+    Ok(bytes)
+}
+
 fn native_file_image(path:&str,before:soso_abi::StatV12)
     ->Result<soso_update_core::txn::native_plan::FileImage, &'static str> {
     if before.file_type!=soso_abi::FILE_TYPE_REGULAR || before.nlink!=1
@@ -794,7 +819,7 @@ fn native_fsync_existing(path:&str)->Result<(),String> {
 /// descriptor. Used for all A2 sidecars, backups and staged rootfs images.
 fn native_write_verified(path:&str,data:&[u8])->Result<(),String> {
     if let Some((parent,_))=path.rsplit_once('/') {
-        crear_arbol(parent).map_err(String::from)?;
+        crear_arbol(parent);
     }
     let _=sys::unlink(path);
     let fd=sys::open(path,O_WRONLY);
@@ -924,10 +949,10 @@ fn native_recover_unarmed_history()->Result<(),String> {
         .map_err(|e|format!("metadata de pareja A2 no armada inválida: {e:?}"))?;
     if pair.id!=journal.id
         || pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
-        || pair.version_nueva!=journal.version_nueva
-        || pair.version_anterior!=journal.version_anterior
-        || Some(&pair.kernel_anterior)!=journal.kernel_anterior.as_ref()
-        || Some(&pair.kernel_nuevo)!=journal.kernel_nuevo.as_ref()
+        || pair.version_new!=journal.version_nueva
+        || pair.version_old!=journal.version_anterior
+        || Some(&pair.old_kernel)!=journal.kernel_anterior.as_ref()
+        || Some(&pair.new_kernel)!=journal.kernel_nuevo.as_ref()
     {
         return Err("la pareja de kernel no está en Staged ni coincide con el diario A2 no armado".into());
     }
@@ -1090,14 +1115,14 @@ fn native_save_backups(base:&str,before:&BTreeMap<String,soso_update_core::txn::
 }
 
 fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
-    plan:&soso_update_core::txn::native_plan::NativePlan,
+    plan:&soso_update_core::txn::native_plan::Plan,
     before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
     after:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>)
     ->Result<String,String> {
     let etapa=format!("{base}/etapa");
-    crear_arbol(&etapa).map_err(String::from)?;
+    crear_arbol(&etapa);
     let id=TxnId::from_manifest(man_bytes.as_bytes());
-    let etapa_rec=Etapa::nueva(id,man_bytes).format();
+    let etapa_rec=Etapa::nueva(id,man_bytes,&man.pack_size).format();
     native_write_verified(&format!("{base}/etapa.rec"),&etapa_rec)?;
 
     let download_paths:alloc::collections::BTreeSet<String>=plan.changes.iter()
@@ -1155,7 +1180,7 @@ fn native_stage_kernel(opts:&Opts,man:&Manifest,man_bytes:&str,old_kernel:&Conte
     let bytes=if opts.origen.es_local() {
         leer_fichero_local(&artifact).ok_or_else(||format!("no pude leer {artifact}"))?
     } else {
-        net::https_download_all(&artifact).map_err(String::from)?
+        net::https_download_all(&artifact,None,man.kernel_size).map_err(String::from)?
     };
     if bytes.len() as u64!=man.kernel_size || hex_sha256(&bytes)!=man.kernel_hash {
         return Err("el artefacto kernel-x86_64 no coincide con el manifiesto".into());
@@ -1204,7 +1229,7 @@ fn native_stage_kernel(opts:&Opts,man:&Manifest,man_bytes:&str,old_kernel:&Conte
     Ok(())
 }
 
-fn native_journal_bytes(plan:&mut soso_update_core::txn::native_plan::NativePlan)
+fn native_journal_bytes(plan:&mut soso_update_core::txn::native_plan::Plan)
     ->Result<(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>),String> {
     let mut j0=plan.journal.clone();
     j0.seq=0;
@@ -1254,7 +1279,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     native_history_empty()?;
     native_cleanup_orphan_staging()?;
     native_history_empty()?;
-    let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes)
+    let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes.as_bytes())
         .map_err(String::from)?;
     let before=native_inventory().map_err(String::from)?;
     let after=native_target_inventory(man,&release_metadata,false).map_err(String::from)?;
@@ -1293,7 +1318,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     let base_final=dir_punto(id);
     let existing=sys::open(&base_tmp,O_RDONLY);
     if existing>=0 {let _=sys::close(existing as u64);return Err("ya existe un staging A2 incompleto para este proceso".into());}
-    crear_arbol(&base_tmp).map_err(String::from)?;
+    crear_arbol(&base_tmp);
     let mut j0=plan.journal.clone();
     j0.seq=0;
     j0.validate_native().map_err(|e|format!("diario Descargando inválido: {e:?}"))?;
@@ -1328,7 +1353,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     // The staging directory is outside the history namespace until every
     // sidecar, backup, rootfs file, kernel image and journal has read back.
     // Rename publishes one complete transaction directory atomically.
-    crear_arbol(soso_update_core::txn::history::BASE).map_err(String::from)?;
+    crear_arbol(soso_update_core::txn::history::BASE);
     if sys::rename(&base_tmp,&base_final)<0 {
         return Err("no pude publicar atómicamente el directorio de transacción A2".into());
     }
@@ -1343,7 +1368,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
         .map_err(|e|format!("readback del diario A2 falló: {e:?}"))?;
     if picked!=plan.journal {return Err("el diario A2 publicado no coincide con el plan".into());}
     let mut store=AlmacenSoso{libre:u64::MAX};
-    verificar_punto(&point,&mut store).map_err(|e|format!("verificación de punto A2 falló: {e}"))?;
+    verificar_punto(&point,&mut store).map_err(|e|format!("verificación de punto A2 falló: {e:?}"))?;
 
     let armed=sys::txn_arm_a2();
     if armed<0 {return Err(format!("el kernel rechazó el armado A2 (errno {})",-armed));}
