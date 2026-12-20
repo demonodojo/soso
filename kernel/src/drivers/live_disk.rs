@@ -866,16 +866,16 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 if let Some(expected)=&initial.referenced_kernel {
                     slot.verify_retained_kernel(expected)?;
                 }
+                let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                let part=pinned.part;
+                let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                    || current_part(GPT_ROOT)!=Some(part) {
+                    return Err("invalid A2 root window geometry");
+                }
                 if let Some((direction,retained))=crate::task::v12_io::boot_root_work_a2(&bound)
                     .map_err(|_|"invalid A2 root work")? {
                     slot.verify_retained_kernel(&retained)?;
-                    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
-                    let part=pinned.part;
-                    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-                    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
-                        || current_part(GPT_ROOT)!=Some(part) {
-                        return Err("invalid A2 root window geometry");
-                    }
                     let window=lease.root_window(part.first_lba/8,end/8)?;
                     let result=crate::task::v12_io::boot_apply_root_a2(&bound,&guid,&retained,direction);
                     drop(window);
@@ -892,6 +892,20 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                         return Err("ESP changed during A2 root work");
                     }
                     crate::println!("V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED");
+                }
+                if bound.decision().decision==soso_update_core::txn::bootrec::Decision::Probando {
+                    let window=lease.root_window(part.first_lba/8,end/8)?;
+                    let attempt=crate::task::v12_io::boot_consume_trial_a2(&bound,&guid);
+                    drop(window);
+                    match attempt {
+                        Ok(Some(true))=>{
+                            crate::println!("V12_OTA_A2_TRIAL_LAUNCH_PERMITTED seq={}",bound.decision().seq);
+                            return Ok(false);
+                        }
+                        Ok(Some(false))=>crate::println!("V12_OTA_A2_TRIAL_ALREADY_CONSUMED_REVERTING"),
+                        Ok(None)=>{},
+                        Err(_)=>return Err("A2 trial receipt rejected"),
+                    }
                 }
                 let (plan,report)=crate::task::v12_io::boot_terminal_plan_a2(
                     before,start,4096,&guid).map_err(|e| {
