@@ -25,6 +25,20 @@ pub struct FileImage {
     pub metadata: FileMetadata,
 }
 
+/// Preserve active zero-byte managed files omitted by the release pack format.
+—/// They have no manifest payload (empty files are not representable there),
+/// so absence from the target manifest must not turn them into deletions.
+pub fn preserve_empty_files(
+    before:&BTreeMap<String,FileImage>,
+    after:&mut BTreeMap<String,FileImage>,
+) {
+    for (path,image) in before {
+        if image.content.size==0 && !after.contains_key(path) {
+            after.insert(path.clone(),image.clone());
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
     Added,
@@ -308,6 +322,24 @@ mod tests {
         let raw_journal = plan.journal_bytes();
         let raw_metadata = plan.metadata_bytes().unwrap();
         plan.verify_readback(&raw_journal, &raw_metadata).unwrap();
+    }
+
+    #[test]
+    fn empty_active_files_omitted_from_release_pack_are_preserved_not_deleted() {
+        let before=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.0.0\n",0,0o644,1)),
+            ("etc/empty-local-state".into(),image(b"",0,0o600,7)),
+            ("bin/old".into(),image(b"old",0,0o755,1)),
+        ]);
+        let mut after=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.1.0\n",0,0o644,2)),
+        ]);
+        preserve_empty_files(&before,&mut after);
+        assert_eq!(after.get("etc/empty-local-state"),before.get("etc/empty-local-state"));
+        assert!(!after.contains_key("bin/old"));
+        let changes=compare(&before,&after).unwrap();
+        assert!(!changes.iter().any(|c|c.path=="etc/empty-local-state"));
+        assert!(changes.iter().any(|c|c.path=="bin/old"&&c.kind==ChangeKind::Removed));
     }
 
     #[test]
