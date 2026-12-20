@@ -16,6 +16,7 @@ pub mod native_publish;
 pub mod native_apply;
 pub mod native_plan;
 pub mod native_trial;
+pub mod kernel_pair;
 pub mod nvme_atomic;
 pub mod metadata;
 pub mod reconcile;

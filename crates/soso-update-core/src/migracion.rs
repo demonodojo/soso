@@ -52,9 +52,9 @@ pub const HUECOS: &[Hueco] = &[
     },
     Hueco {
         nombre: "SOSONXT.MET",
-        tamano: crate::kernel_meta::KERNEL_META_SIZE,
+        tamano: crate::txn::kernel_pair::IMAGE_SIZE,
         imprescindible: true,
-        para: "la identidad y fase durable del par de kernels A2",
+        para: "cuatro registros durables de identidad y fase del par de kernels A2",
     },
     Hueco {
         nombre: "SOSOUPD.TXT",

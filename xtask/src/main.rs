@@ -952,7 +952,7 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
         );
         builder.set_file_contents(
             "SOSONXT.MET".into(),
-            vec![b'\n'; soso_update_core::KERNEL_META_SIZE],
+            vec![b'\n'; soso_abi::UPD_KERNEL_STAGE_META_SIZE],
         );
         println!(
             "ESP: huecos de actualización (SOSOUPD.TXT + SOSOKRN.BIN {} MiB + SOSOKRN.MET)",

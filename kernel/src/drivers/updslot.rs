@@ -57,7 +57,7 @@ pub fn init() {
         KERNEL.call_once(|| espfat::locate(b"SOSOKRN ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
         META.call_once(|| espfat::locate(b"SOSOKRN ",b"MET",abi::UPD_KERNEL_META_SIZE));
         NEXT_KERNEL.call_once(|| espfat::locate(b"SOSONXT ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
-        NEXT_META.call_once(|| espfat::locate(b"SOSONXT ",b"MET",abi::UPD_KERNEL_META_SIZE));
+        NEXT_META.call_once(|| espfat::locate(b"SOSONXT ",b"MET",abi::UPD_KERNEL_STAGE_META_SIZE));
         MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
         return;
     }
@@ -99,7 +99,7 @@ pub fn init() {
     } else {
         crate::println!("updslot: SOSONXT.BIN no se pudo reponer; A2 desactivada");
     }
-    if let Some(slot) = hueco(b"SOSONXT ", b"MET", abi::UPD_KERNEL_META_SIZE, "SOSONXT.MET") {
+    if let Some(slot) = hueco(b"SOSONXT ", b"MET", abi::UPD_KERNEL_STAGE_META_SIZE, "SOSONXT.MET") {
         NEXT_META.call_once(|| Some(slot));
     } else {
         crate::println!("updslot: SOSONXT.MET no se pudo reponer; A2 desactivada");
@@ -190,7 +190,7 @@ fn max_size(which: u64) -> Result<usize, i64> {
         abi::UPD_WHICH_KERNEL => abi::UPD_KERNEL_SLOT_SIZE as usize,
         abi::UPD_WHICH_META => abi::UPD_KERNEL_META_SIZE,
         abi::UPD_WHICH_KERNEL_STAGE => abi::UPD_KERNEL_SLOT_SIZE as usize,
-        abi::UPD_WHICH_KERNEL_STAGE_META => abi::UPD_KERNEL_META_SIZE,
+        abi::UPD_WHICH_KERNEL_STAGE_META => abi::UPD_KERNEL_STAGE_META_SIZE,
         abi::UPD_WHICH_TXN => soso_update_core::UPD_BOOTREC_SIZE,
         abi::UPD_WHICH_TXN_NATIVE => soso_update_core::UPD_BOOTREC_NATIVE_SIZE,
         abi::UPD_WHICH_MODE => soso_update_core::UPD_MODE_SIZE,

@@ -1,0 +1,270 @@
+//! Durable A2 kernel-pair state stored in SOSONXT.MET.
+//!
+//! The staged image and the retained image have different files. This record
+//! binds both images to one transaction and uses four alternating 1 KiB slots
+//! so a torn phase update cannot destroy the previous recovery state.
+use alloc::{format,string::String,vec,vec::Vec};
+use super::{bootrec::{BoundBootRecord,Decision},journal::Contenido,TxnId};
+use crate::record::{self,RecordError,SLOT_SIZE,SLOTS};
+
+pub const MAGIC:&str="SOSO A2 kernel pair";
+pub const FORMAT:u16=1;
+pub const IMAGE_SIZE:usize=SLOT_SIZE*SLOTS;
+pub const MAX_IMAGE_SIZE:u64=crate::UPD_KERNEL_SLOT_SIZE as u64;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Phase { Staged, BackupReady, Applying, Installed, Booted, Reverting, Restored, Confirmed }
+impl Phase {
+    fn as_str(self)->&'static str {
+        match self {
+            Self::Staged=>"staged",Self::BackupReady=>"backup-ready",Self::Applying=>"applying",
+            Self::Installed=>"installed",Self::Booted=>"booted",Self::Reverting=>"reverting",
+            Self::Restored=>"restored",Self::Confirmed=>"confirmed",
+        }
+    }
+    fn parse(s:&str)->Option<Self> {
+        Some(match s {
+            "staged"=>Self::Staged,"backup-ready"=>Self::BackupReady,"applying"=>Self::Applying,
+            "installed"=>Self::Installed,"booted"=>Self::Booted,"reverting"=>Self::Reverting,
+            "restored"=>Self::Restored,"confirmed"=>Self::Confirmed,_=>return None,
+        })
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Record {
+    pub seq:u64,
+    pub id:TxnId,
+    pub version_new:String,
+    pub version_old:String,
+    pub new_kernel:Contenido,
+    pub old_kernel:Contenido,
+    pub phase:Phase,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Error { Size, Empty, Corrupt, Identity, Sequence, Version, Kernel, Transition, Decision }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ShimAction { PrepareBackup, InstallNew, RecoverInterruptedInstall, KeepNew, RequestRollback, RestoreOld, KeepOld, MarkConfirmed }
+
+fn valid_hash(s:&str)->bool {
+    s.len()==64 && crate::hash::decode_hex_sha256(s).is_some()
+        && crate::hex_of(crate::hash::decode_hex_sha256(s).unwrap())==s
+}
+fn valid_kernel(k:&Contenido)->bool {
+    k.size>0 && k.size<=MAX_IMAGE_SIZE && valid_hash(&k.hash)
+}
+fn same_identity(a:&Record,b:&Record)->bool {
+    a.id==b.id && a.version_new==b.version_new && a.version_old==b.version_old
+        && a.new_kernel==b.new_kernel && a.old_kernel==b.old_kernel
+}
+fn valid_version(s:&str)->bool {
+    !s.is_empty() && s.len()<=64 && !s.bytes().any(|b|b==b'\n'||b==b'\r')
+        && crate::semver::parse_floor(s).is_some()
+}
+
+impl Record {
+    pub fn new(id:TxnId,version_new:&str,version_old:&str,
+        new_kernel:Contenido,old_kernel:Contenido)->Result<Self,Error> {
+        let value=Self{seq:1,id,version_new:version_new.into(),version_old:version_old.into(),
+            new_kernel,old_kernel,phase:Phase::Staged};
+        value.validate()?;
+        Ok(value)
+    }
+    pub fn validate(&self)->Result<(),Error> {
+        if self.seq==0 || self.seq==u64::MAX {return Err(Error::Sequence);}
+        if !valid_version(&self.version_new)||!valid_version(&self.version_old) {
+            return Err(Error::Version);
+        }
+        if !valid_kernel(&self.new_kernel)||!valid_kernel(&self.old_kernel) {
+            return Err(Error::Kernel);
+        }
+        Ok(())
+    }
+    fn body(&self)->String {
+        format!("id={}\nversion_new={}\nversion_old={}\nnew_size={}\nnew_hash={}\nold_size={}\nold_hash={}\nphase={}\n",
+            self.id.to_hex(),self.version_new,self.version_old,self.new_kernel.size,
+            self.new_kernel.hash,self.old_kernel.size,self.old_kernel.hash,self.phase.as_str())
+    }
+    pub fn format_slot(&self)->Result<Vec<u8>,Error> {
+        self.validate()?;
+        record::frame_slot(MAGIC,FORMAT,self.seq,&self.body(),SLOT_SIZE).map_err(|_|Error::Corrupt)
+    }
+    pub fn format_empty()->Vec<u8> {vec![b'\n';IMAGE_SIZE]}
+    fn parse_slot(raw:&[u8])->Result<Self,Error> {
+        let framed=record::parse(MAGIC,FORMAT,raw).map_err(|e|if e==RecordError::Vacia {Error::Empty}else{Error::Corrupt})?;
+        if framed.formato!=FORMAT {return Err(Error::Corrupt);}
+        let id=TxnId::from_hex(framed.requerido("id").map_err(|_|Error::Corrupt)?).ok_or(Error::Identity)?;
+        let value=Self{
+            seq:framed.seq,id,
+            version_new:framed.requerido("version_new").map_err(|_|Error::Corrupt)?.into(),
+            version_old:framed.requerido("version_old").map_err(|_|Error::Corrupt)?.into(),
+            new_kernel:Contenido{
+                size:framed.requerido("new_size").map_err(|_|Error::Corrupt)?.parse().map_err(|_|Error::Kernel)?,
+                hash:framed.requerido("new_hash").map_err(|_|Error::Corrupt)?.into(),
+            },
+            old_kernel:Contenido{
+                size:framed.requerido("old_size").map_err(|_|Error::Corrupt)?.parse().map_err(|_|Error::Kernel)?,
+                hash:framed.requerido("old_hash").map_err(|_|Error::Corrupt)?.into(),
+            },
+            phase:Phase::parse(framed.requerido("phase").map_err(|_|Error::Corrupt)?).ok_or(Error::Transition)?,
+        };
+        value.validate()?;
+        if value.format_slot()?.as_slice()!=raw {return Err(Error::Corrupt);}
+        Ok(value)
+    }
+    pub fn validate_for(&self,bound:&BoundBootRecord)->Result<(),Error> {
+        self.validate()?;
+        let r=bound.decision();
+        if self.id!=r.id || self.version_new!=r.version_nueva || self.version_old!=r.version_anterior {
+            return Err(Error::Identity);
+        }
+        if !matches!(r.decision,Decision::Armado|Decision::Probando|Decision::Confirmado
+            |Decision::Revertir|Decision::Revertido) {return Err(Error::Decision);}
+        Ok(())
+    }
+    fn validate_successor(&self,next:&Record)->Result<(),Error> {
+        if self.seq.checked_add(1)!=Some(next.seq) {return Err(Error::Sequence);}
+        if !same_identity(self,next) {return Err(Error::Identity);}
+        let allowed=matches!((self.phase,next.phase),
+            (Phase::Staged,Phase::BackupReady|Phase::Reverting)
+            |(Phase::BackupReady,Phase::Applying|Phase::Reverting)
+            |(Phase::Applying,Phase::BackupReady|Phase::Installed|Phase::Reverting)
+            |(Phase::Installed,Phase::Booted|Phase::Reverting)
+            |(Phase::Booted,Phase::Reverting|Phase::Confirmed)
+            |(Phase::Reverting,Phase::Restored));
+        if !allowed {return Err(Error::Transition);}
+        next.validate()
+    }
+    pub fn advance(&self,phase:Phase)->Result<Self,Error> {
+        let mut next=self.clone();
+        next.seq=self.seq.checked_add(1).filter(|n|*n<u64::MAX).ok_or(Error::Sequence)?;
+        next.phase=phase;
+        self.validate_successor(&next)?;
+        Ok(next)
+    }
+}
+
+pub fn pick(image:&[u8])->Result<Record,Error> {
+    if image.len()!=IMAGE_SIZE {return Err(Error::Size);}
+    let mut valid:Vec<(usize,Record)>=Vec::new();
+    let mut corrupt=false;
+    for (index,raw) in image.chunks_exact(SLOT_SIZE).enumerate() {
+        match Record::parse_slot(raw) {
+            Ok(r)=>{
+                if record::ranura(r.seq,SLOTS)!=index {return Err(Error::Sequence);}
+                valid.push((index,r));
+            }
+            Err(Error::Empty)=>{},
+            Err(_)=>corrupt=true,
+        }
+    }
+    if valid.is_empty() {return Err(if corrupt {Error::Corrupt}else{Error::Empty});}
+    valid.sort_by_key(|(_,r)|r.seq);
+    for pair in valid.windows(2) {
+        let a=&pair[0].1;let b=&pair[1].1;
+        if !same_identity(a,b) {return Err(Error::Identity);}
+        if a.seq==b.seq {return Err(Error::Sequence);}
+        if a.seq.checked_add(1)==Some(b.seq) {a.validate_successor(b)?;}
+    }
+    Ok(valid.pop().unwrap().1)
+}
+
+pub struct Publication { offset:usize,image:Vec<u8>,next:Record }
+impl Publication {
+    pub fn prepare_first(before:&[u8],next:Record)->Result<Self,Error> {
+        if before.len()!=IMAGE_SIZE || next.seq!=1 || next.phase!=Phase::Staged
+            || before.iter().any(|b|!matches!(*b,0|b'\n'|0xff)) {return Err(Error::Size);}
+        let offset=record::ranura(next.seq,SLOTS)*SLOT_SIZE;
+        let slot=next.format_slot()?;
+        let mut image=before.to_vec();
+        image[offset..offset+SLOT_SIZE].copy_from_slice(&slot);
+        if pick(&image)?!=next {return Err(Error::Corrupt);}
+        Ok(Self{offset,image,next})
+    }
+    pub fn prepare(before:&[u8],next:Record)->Result<Self,Error> {
+        let current=pick(before)?;
+        current.validate_successor(&next)?;
+        let offset=record::ranura(next.seq,SLOTS)*SLOT_SIZE;
+        let slot=next.format_slot()?;
+        let mut image=before.to_vec();
+        image[offset..offset+SLOT_SIZE].copy_from_slice(&slot);
+        if pick(&image)?!=next {return Err(Error::Corrupt);}
+        Ok(Self{offset,image,next})
+    }
+    pub fn offset(&self)->usize {self.offset}
+    pub fn slot(&self)->&[u8] {&self.image[self.offset..self.offset+SLOT_SIZE]}
+    pub fn next(&self)->&Record {&self.next}
+    pub fn verify(&self,after:&[u8])->Result<(),Error> {
+        if after!=self.image.as_slice() || pick(after)?!=self.next {return Err(Error::Corrupt);}
+        Ok(())
+    }
+}
+
+pub fn shim_action(decision:Decision,phase:Phase)->Result<ShimAction,Error> {
+    use Decision as D;use Phase as P;use ShimAction as A;
+    Ok(match (decision,phase) {
+        (D::Armado,P::Staged)=>A::PrepareBackup,
+        (D::Armado,P::BackupReady)=>A::InstallNew,
+        (D::Armado,P::Applying)=>A::RecoverInterruptedInstall,
+        (D::Armado,P::Installed)=>A::RequestRollback,
+        (D::Armado,P::Booted)=>A::KeepNew,
+        (D::Armado,P::Reverting)=>A::RestoreOld,
+        (D::Armado,P::Restored)=>return Err(Error::Decision),
+        (D::Probando,P::Installed|P::Booted)=>A::KeepNew,
+        (D::Probando,P::Reverting)=>A::RestoreOld,
+        (D::Probando,P::Restored)=>return Err(Error::Decision),
+        (D::Confirmado,P::Installed|P::Booted)=>A::MarkConfirmed,
+        (D::Confirmado,P::Confirmed)=>A::KeepNew,
+        (D::Revertir,P::Staged|P::BackupReady|P::Applying|P::Installed|P::Booted|P::Reverting)=>A::RestoreOld,
+        (D::Revertir,P::Restored)=>A::KeepOld,
+        (D::Revertido,P::Restored)=>A::KeepOld,
+        _=>return Err(Error::Decision),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture()->Record {
+        Record::new(TxnId::from_manifest(b"kernel pair fixture"),"1.1.0","1.0.0",
+            Contenido{size:3,hash:crate::hex_sha256(b"new")},
+            Contenido{size:3,hash:crate::hex_sha256(b"old")}).unwrap()
+    }
+    #[test]
+    fn four_slot_pair_metadata_survives_torn_latest_publication() {
+        let empty=Record::format_empty();
+        let first=fixture();
+        let p=Publication::prepare_first(&empty,first.clone()).unwrap();
+        let image=p.image.clone();
+        let backup=first.advance(Phase::BackupReady).unwrap();
+        let p=Publication::prepare(&image,backup.clone()).unwrap();
+        let mut torn=p.image.clone();
+        torn[p.offset]=b'X';
+        assert_eq!(pick(&torn).unwrap(),first);
+        assert_eq!(pick(&p.image).unwrap(),backup);
+    }
+    #[test]
+    fn kernel_pair_phases_are_ordered_and_bound_to_one_transaction() {
+        let staged=fixture();
+        let backup=staged.advance(Phase::BackupReady).unwrap();
+        let applying=backup.advance(Phase::Applying).unwrap();
+        let installed=applying.advance(Phase::Installed).unwrap();
+        let booted=installed.advance(Phase::Booted).unwrap();
+        assert_eq!(booted.phase,Phase::Booted);
+        assert_eq!(booted.advance(Phase::Confirmed).unwrap().phase,Phase::Confirmed);
+        assert!(booted.advance(Phase::BackupReady).is_err());
+        let mut foreign=booted.clone();foreign.id=TxnId::from_manifest(b"other");
+        assert!(booted.validate_successor(&foreign).is_err());
+    }
+    #[test]
+    fn shim_decisions_never_boot_a_mixed_kernel_pair() {
+        assert_eq!(shim_action(Decision::Armado,Phase::Staged),Ok(ShimAction::PrepareBackup));
+        assert_eq!(shim_action(Decision::Armado,Phase::Installed),Ok(ShimAction::RequestRollback));
+        assert_eq!(shim_action(Decision::Armado,Phase::Booted),Ok(ShimAction::KeepNew));
+        assert_eq!(shim_action(Decision::Revertir,Phase::Booted),Ok(ShimAction::RestoreOld));
+        assert_eq!(shim_action(Decision::Revertido,Phase::Restored),Ok(ShimAction::KeepOld));
+        assert!(shim_action(Decision::Confirmado,Phase::Restored).is_err());
+    }
+}
