@@ -368,6 +368,8 @@ pub const SYS_PING: u64 = 89;
 pub const SYS_TXN_LOCK: u64 = 91;
 /// Lista procesos del scheduler: `(out: *mut ProcInfo, max) → n`.
 pub const SYS_PSLIST: u64 = 92;
+/// Arm a fully staged native format-4 OTA (disposable guest feature only).
+pub const SYS_TXN_ARM_A2: u64 = 93;
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura
