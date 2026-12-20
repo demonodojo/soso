@@ -295,7 +295,6 @@ impl BoundPublication {
         Ok(BoundCertifiedPublication(self))
     }
 
-    pub fn prospective_record(&self)->&BoundBootRecord {&self.next}
     pub fn slot_index(&self)->usize {self.publication.offset()/NATIVE_SLOT_SIZE}
 }
 
