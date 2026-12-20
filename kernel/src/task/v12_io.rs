@@ -428,6 +428,11 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
         view:sosofs::permissions::AuthorizedV12<'a,'id,D>,
         fenced:bool,
     }
+    impl<D:BlockDevice> RootStore<'_,'_,D> {
+        fn read_file(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
     impl<D:BlockDevice> history::Reader for RootStore<'_,'_,D> {
         fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
             self.view.ota_history_list().map_err(|_|history::HistoryError::Io)
