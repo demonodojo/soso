@@ -869,6 +869,8 @@ mod tests {
         let (disk,mut j)=fixture();
         let k=j.kernel_nuevo.clone().unwrap();
         j.kernel_anterior=Some(k.clone());
+        let new_release=alloc::format!("version=1.1.0\nkernel={}\n",k.hash);
+        let old_release=alloc::format!("version=1.0.0\nkernel={}\n",k.hash);
         let content=Contenido{size:3,hash:crate::hex_sha256(b"sam")};
         j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
             path:"bin/app".into(),nuevo:Some(content.clone()),respaldo:Some(content)});
@@ -880,24 +882,24 @@ mod tests {
         let image=|metadata|Ok(Some(FileImage{data:b"sam".to_vec(),metadata}));
         for wrong in [old,FileMetadata{uid:7,..new},FileMetadata{gid:9,..new},
             FileMetadata{mode:0o700,..new},FileMetadata{mtime:21,..new}] {
-            assert!(matches!(plan().certify_pair_with_metadata(b"version=1.1.0\n",&k,&meta,
+            assert!(matches!(plan().certify_pair_with_metadata(new_release.as_bytes(),&k,&meta,
                 |_,_|image(wrong)),Err(PublishError::ActiveRoot)));
         }
-        assert!(plan().certify_pair_with_metadata(b"version=1.1.0\n",&k,&meta,
+        assert!(plan().certify_pair_with_metadata(new_release.as_bytes(),&k,&meta,
             |_,_|image(new)).is_ok());
         let mut r=BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap();
         r.punto=Some(r.id);
         j.estado=TxnState::Probando;
-        assert!(observe_trial_with_metadata(&r,&j,b"version=1.1.0\n",&k,&meta,
+        assert!(observe_trial_with_metadata(&r,&j,new_release.as_bytes(),&k,&meta,
             |_,_|image(new)).is_ok());
-        assert_eq!(observe_trial_with_metadata(&r,&j,b"version=1.1.0\n",&k,&meta,
+        assert_eq!(observe_trial_with_metadata(&r,&j,new_release.as_bytes(),&k,&meta,
             |_,_|image(old)),Err(PublishError::ActiveRoot));
         j.estado=TxnState::Revertido;
         j.entradas[0].progreso=Progreso::Restaurado;
         let reverse=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
-        assert!(reverse().certify_pair_with_metadata(b"version=1.0.0\n",&k,&meta,
+        assert!(reverse().certify_pair_with_metadata(old_release.as_bytes(),&k,&meta,
             |_,_|image(old)).is_ok());
-        assert!(matches!(reverse().certify_pair_with_metadata(b"version=1.0.0\n",&k,&meta,
+        assert!(matches!(reverse().certify_pair_with_metadata(old_release.as_bytes(),&k,&meta,
             |_,_|image(new)),Err(PublishError::ActiveRoot)));
     }
 
