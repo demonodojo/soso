@@ -859,13 +859,6 @@ fn native_decision_idle()->Result<(),String> {
     }
 }
 
-fn native_staging_name_valid(name:&str)->bool {
-    let Some((id,pid))=name.split_once('-') else {return false;};
-    id.len()==16 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
-        && !pid.is_empty() && pid.bytes().all(|b|b.is_ascii_digit())
-        && pid.parse::<u64>().is_ok_and(|n|n>0)
-}
-
 /// Enumerate a directory completely. Partial records and invalid names fail
 /// closed; callers never infer an empty directory from an I/O error.
 fn native_remove_staging_entry(path:&str,depth:usize,budget:&mut usize)->Result<(),String> {
@@ -910,7 +903,7 @@ fn native_cleanup_orphan_staging()->Result<(),String> {
     native_decision_idle()?;
     let mut budget=65536usize;
     for (name,kind,_) in names {
-        if !native_staging_name_valid(&name) {
+        if !soso_update_core::txn::staging::valid_temp_name(&name) {
             return Err(format!("entrada ajena en staging A2; no se borra: {name}"));
         }
         let path=format!("{BASE}/{name}");
@@ -2645,18 +2638,3 @@ fn partir(ruta: &str) -> Option<(&str, &str)> {
     Some((if dir.is_empty() { "/" } else { dir }, nombre))
 }
 
-#[cfg(test)]
-mod native_staging_name_tests {
-    use super::native_staging_name_valid;
-    #[test]
-    fn only_generated_transaction_pid_names_are_recoverable() {
-        assert!(native_staging_name_valid("0123456789abcdef-1"));
-        assert!(native_staging_name_valid("fedcba9876543210-4294967295"));
-        assert!(!native_staging_name_valid("0123456789abcdef-0"));
-        assert!(!native_staging_name_valid("0123456789abcdef-x"));
-        assert!(!native_staging_name_valid("0123456789abcde-1"));
-        assert!(!native_staging_name_valid("0123456789ABCDEf-1"));
-        assert!(!native_staging_name_valid("../0123456789abcdef-1"));
-        assert!(!native_staging_name_valid("0123456789abcdef-1-extra"));
-    }
-}
