@@ -1460,6 +1460,15 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     }
 }
 
+/// Complete image of one unaliased regular file for offline OTA maintenance.
+#[cfg(feature = "std")]
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OfflineFileImage {
+    pub data:Vec<u8>,
+    pub permissions:InodePermissions,
+    pub mtime:u64,
+}
+
 /// Explicit, trusted offline editor; never used by the normal boot mount.
 /// The caller must exclusively own the device and retain a backup.
 #[cfg(feature = "std")]
@@ -1514,6 +1523,22 @@ impl<D: BlockDevice> OfflineV12<D> {
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
     }
+    /// Maintenance primitives for the caller-authenticated OTA inventory.
+    /// These are deliberately absent from the mounted/kernel view. The
+    /// caller must enforce the managed-file policy and own an offline copy.
+    pub fn ota_file_image(&mut self,relative:&str,max:usize)
+        -> core::result::Result<Option<OfflineFileImage>,crate::permissions::AuthorizationError> {
+        let id=crate::permissions::Identity{uid:0,gid:0,groups:&[]};
+        self.authorized(id,0o077).offline_ota_file_image(relative,max)
+    }
+
+    pub fn ota_publish_file_image(&mut self,relative:&str,expected:Option<&OfflineFileImage>,
+        target:Option<(&[u8],InodePermissions,u64)>)
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let id=crate::permissions::Identity{uid:0,gid:0,groups:&[]};
+        self.authorized(id,0o077).offline_ota_publish_file_image(relative,expected,target)
+    }
+
     pub fn set_permissions(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
         self.0.set_permissions_offline(ino, perms)
     }
