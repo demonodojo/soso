@@ -1252,8 +1252,9 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
 pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
     use soso_update_core::RecordError;
-    if crate::task::current_pid()!=1 || !super::nvme::is_ota_guest_fixture() {
-        return Err("A2 confirmation is PID-1 guest-only");
+    if crate::task::current_pid()!=1 || !super::nvme::is_ota_guest_fixture()
+        || crate::drivers::txnlock::estado(crate::task::current_pid())!=soso_abi::TXN_LOCK_ARMADA {
+        return Err("A2 confirmation is PID-1 guest-only and requires the armed transaction lock");
     }
     let _confirmation=begin_native_confirmation().ok_or("A2 confirmation lease unavailable")?;
     let lease=crate::drivers::nvme::acquire_ota_namespace()?;
