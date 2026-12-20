@@ -577,16 +577,18 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
     let journal=Journal::pick_native(copies)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
     if journal.id.dir()!=dirs[0] {return Err(soso_update_core::txn::native_publish::PublishError::History);}
-    let read_record=|reader:&mut Reader<'_,'_,_>,name:&str|
-        ->Result<alloc::vec::Vec<u8>,soso_update_core::txn::native_publish::PublishError> {
-        reader.read(&alloc::format!("{base}/{name}"),history::MAX_RECORD)
-            .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
-            .ok_or(soso_update_core::txn::native_publish::PublishError::History)
-    };
-    let manifest=read_record(&mut reader,native_apply::NATIVE_MANIFEST_NAME)?;
-    let release=read_record(&mut reader,native_apply::NATIVE_RELEASE_METADATA_NAME)?;
-    let transaction=read_record(&mut reader,native_apply::NATIVE_TRANSACTION_METADATA_NAME)?;
-    let digest_raw=read_record(&mut reader,native_apply::NATIVE_RELEASE_DIGEST_NAME)?;
+    let manifest=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+    let release=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+    let transaction=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
+    let digest_raw=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_DIGEST_NAME),history::MAX_RECORD)
+        .map_err(|_|soso_update_core::txn::native_publish::PublishError::History)?
+        .ok_or(soso_update_core::txn::native_publish::PublishError::History)?;
     let digest_text=core::str::from_utf8(&digest_raw)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?.trim();
     let digest=soso_update_core::hash::decode_hex_sha256(digest_text)
