@@ -896,7 +896,7 @@ fn native_inventory()->Result<BTreeMap<String,soso_update_core::txn::native_plan
         for (name,kind,ino) in native_directory_entries(&directory)? {
             let path=format!("{}/{}",directory.trim_end_matches('/'),name);
             let relative=path.trim_start_matches('/');
-            if !soso_update_core::es_administrada(relative) {continue;}
+            if !soso_update_core::es_inventario_nativo(relative) {continue;}
             visited+=1;
             if visited>16384 {return Err("inventario nativo supera 16384 entradas");}
             let mut stat=soso_abi::StatV12::default();
