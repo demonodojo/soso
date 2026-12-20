@@ -20,3 +20,8 @@ gptdisk = { path = "../../crates/gptdisk" }
 espfat-core = { path = "../../crates/espfat-core" }
 sosofs = { path = "../../crates/sosofs" }
 block-dev = { path = "../../crates/block-dev" }
+
+[features]
+default = []
+# Test-only cut points for disposable A2 QEMU recovery acceptance.
+v12-test-ota-guest-write = []
