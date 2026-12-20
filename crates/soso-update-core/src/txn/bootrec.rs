@@ -822,9 +822,67 @@ mod native_boot_tests {
         j.entradas[0].nuevo.as_mut().unwrap().hash=crate::hex_sha256(b"other");
         assert!(r.verify_inventory(&j,&raw).is_err());
         let mut image=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        let mut previous=BootRecord::nuevo(Decision::Idle,r.decision.id,"1.1.0","1.0.0",1);
+        previous.elevar_suelo("1.0.0").unwrap();
+        let at=previous.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&previous.format_layout(BootLayout::Native).unwrap());
         put_bound(&mut image,&r);
         assert_eq!(BoundBootRecord::pick(&image).unwrap(),r);
         assert!(BootRecord::pick_layout(BootLayout::Native,&image).is_err());
+    }
+
+    #[test]
+    fn bound_publication_validates_state_machine_and_allows_next_transaction() {
+        let (initial,_,_)=bound_fixture();
+        let mut image=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        let mut legacy=BootRecord::nuevo(Decision::Idle,initial.decision.id,"1.1.0","1.0.0",1);
+        legacy.elevar_suelo("1.0.0").unwrap();
+        let at=legacy.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&legacy.format_layout(BootLayout::Native).unwrap());
+        put_bound(&mut image,&initial);
+
+        let mut trial=initial.clone();
+        trial.decision.seq+=1;
+        trial.decision.decision=Decision::Probando;
+        let bytes=trial.format().unwrap();
+        let plan=BoundBootPublication::prepare(&image,trial.decision.ranura()*NATIVE_SLOT_SIZE,&bytes).unwrap();
+        let mut after=image.clone();
+        after[plan.offset()..plan.offset()+NATIVE_SLOT_SIZE].copy_from_slice(plan.slot());
+        assert_eq!(plan.verify(&after),Ok(()));
+        assert_eq!(BoundBootRecord::pick(&after).unwrap(),trial);
+
+        let mut confirmed=trial.clone();
+        confirmed.decision.seq+=1;
+        confirmed.decision.decision=Decision::Confirmado;
+        let bytes=confirmed.format().unwrap();
+        let plan=BoundBootPublication::prepare(&after,confirmed.decision.ranura()*NATIVE_SLOT_SIZE,&bytes).unwrap();
+        let mut terminal=after.clone();
+        terminal[plan.offset()..plan.offset()+NATIVE_SLOT_SIZE].copy_from_slice(plan.slot());
+        plan.verify(&terminal).unwrap();
+
+        let next_id=TxnId::from_manifest(b"next release");
+        let mut next=BootRecord::nuevo(Decision::Armado,next_id,"1.2.0","1.1.0",4).con_punto(next_id);
+        next.elevar_suelo("1.0.0").unwrap();
+        let next=BoundBootRecord::new(next,[7;32],[8;32]).unwrap();
+        let bytes=next.format().unwrap();
+        let plan=BoundBootPublication::prepare(&terminal,next.decision.ranura()*NATIVE_SLOT_SIZE,&bytes).unwrap();
+        let mut second=terminal.clone();
+        second[plan.offset()..plan.offset()+NATIVE_SLOT_SIZE].copy_from_slice(plan.slot());
+        plan.verify(&second).unwrap();
+        assert_eq!(BoundBootRecord::pick(&second).unwrap(),next);
+
+        let mut skipped=next.clone();
+        skipped.decision.seq+=1;
+        skipped.decision.decision=Decision::Confirmado;
+        assert!(BoundBootPublication::prepare(&second,skipped.decision.ranura()*NATIVE_SLOT_SIZE,
+            &skipped.format().unwrap()).is_err());
+        let mut wrong_previous=BootRecord::nuevo(Decision::Armado,
+            TxnId::from_manifest(b"wrong previous"),"1.3.0","1.0.0",5)
+            .con_punto(TxnId::from_manifest(b"wrong previous"));
+        wrong_previous.elevar_suelo("1.0.0").unwrap();
+        let wrong=BoundBootRecord::new(wrong_previous,[9;32],[10;32]).unwrap();
+        assert!(BoundBootPublication::prepare(&second,wrong.decision.ranura()*NATIVE_SLOT_SIZE,
+            &wrong.format().unwrap()).is_err());
     }
 
     #[test]
