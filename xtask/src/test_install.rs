@@ -2778,6 +2778,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     let old=semver::parse(&version_old).ok_or("active release version is invalid")?;
     let patch=old.patch.checked_add(1).ok_or("active release patch version overflow")?;
     let version_new=format!("{}.{}.{}",old.major,old.minor,patch);
+    if version_new==version_old {
+        return Err("A2 QEMU fixture requires two distinct release versions".into());
+    }
 
     let (mut pack,mut files)=pack_rootfs_con(&root.join("rootfs"),|path|path!="bin/soso-update")
         .map_err(|e|format!("pack A2 target rootfs: {e}"))?;
@@ -2817,6 +2820,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
 
     let kernel_hash=hex_sha256(kernel);
     let kernel_new_hash=kernel_hash.clone();
+    if kernel_new_hash==kernel_old_hash {
+        return Err("A2 QEMU fixture requires two distinct kernel identities".into());
+    }
     let manifest=Manifest{
         version:semver::parse(&version_new).ok_or("generated A2 version is invalid")?,
         version_raw:version_new.clone(),
