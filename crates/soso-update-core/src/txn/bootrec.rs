@@ -573,11 +573,159 @@ impl BoundBootRecord {
             .map_err(|_|RecordError::CampoInvalido("inventario A2").into())
     }
 
-    /// Initial single-operation A2 selector. Old v1-v3 records can precede
-    /// the first A2 publication, but cannot supersede it. All retained A2
-    /// slots must agree on identity and digests. Cross-operation retirement
-    /// and publication are explicitly deferred.
+    /// Select the newest A2 decision after validating every retained
+    /// adjacent transition. A new transaction is admitted only after the
+    /// preceding transaction reached a terminal decision and the installed
+    /// version exactly matches its declared predecessor.
     pub fn pick(image:&[u8])->Result<Self,BootRecError> {
+        let records=native_decisions(image)?;
+        let Some(NativeDecision::Bound(selected))=records.last() else {
+            return Err(RecordError::CampoInvalido("registro A2 ausente").into());
+        };
+        if selected.decision.seq>1 {
+            let previous=records.iter().find(|r|r.seq().checked_add(1)==Some(selected.decision.seq))
+                .ok_or(RecordError::CampoInvalido("predecesor A2 ausente"))?;
+            previous.validate_successor(selected)?;
+        }
+        for pair in records.windows(2) {
+            if pair[0].seq().checked_add(1)==Some(pair[1].seq()) {
+                match &pair[1] {
+                    NativeDecision::Bound(next)=>pair[0].validate_successor(next)?,
+                    NativeDecision::Legacy(_)=>return Err(RecordError::CampoInvalido("downgrade A2").into()),
+                }
+            }
+        }
+        if records.iter().any(|r|matches!(r,NativeDecision::Legacy(old)
+            if old.seq>selected.decision.seq)) {
+            return Err(RecordError::CampoInvalido("retroceso formato A2").into());
+        }
+        Ok(selected.clone())
+    }
+}
+
+/// A retained physical decision may be an older A1/v3 record or a bound A2
+/// record. The distinction is preserved during transition validation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum NativeDecision { Legacy(BootRecord), Bound(BoundBootRecord) }
+impl NativeDecision {
+    fn seq(&self)->u64 {
+        match self {Self::Legacy(r)=>r.seq,Self::Bound(r)=>r.decision.seq}
+    }
+    fn validate_successor(&self,next:&BoundBootRecord)->Result<(),BootRecError> {
+        let n=&next.decision;
+        let (seq,decision,version,floor)=match self {
+            Self::Legacy(r)=>(r.seq,r.decision,r.version_efectiva(),r.version_minima.as_deref()),
+            Self::Bound(r)=>(r.decision.seq,r.decision.decision,r.decision.version_efectiva(),
+                r.decision.version_minima.as_deref()),
+        };
+        if seq.checked_add(1)!=Some(n.seq) {
+            return Err(RecordError::CampoInvalido("transicion A2").into());
+        }
+        let floor_ok=match (n.version_minima.as_deref(),floor) {
+            (Some(_),None)=>true,
+            (Some(new),Some(old))=>crate::semver::meets_floor(new,old),
+            _=>false,
+        };
+        if !floor_ok {return Err(BootRecError::SueloInvalido);}
+        match self {
+            Self::Legacy(r)=>{
+                if !matches!(decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
+                    || n.decision!=Decision::Armado || n.version_anterior!=version {
+                    return Err(RecordError::CampoInvalido("predecesor A1").into());
+                }
+            }
+            Self::Bound(old)=>{
+                let o=&old.decision;
+                if o.id==n.id {
+                    if o.version_nueva!=n.version_nueva || o.version_anterior!=n.version_anterior
+                        || o.punto!=n.punto || old.release_metadata!=next.release_metadata
+                        || old.transaction_metadata!=next.transaction_metadata
+                        || o.version_minima!=n.version_minima {
+                        return Err(RecordError::CampoInvalido("identidad A2").into());
+                    }
+                    let allowed=matches!((o.decision,n.decision),
+                        (Decision::Armado,Decision::Probando)
+                        |(Decision::Armado,Decision::Revertir)
+                        |(Decision::Probando,Decision::Confirmado)
+                        |(Decision::Probando,Decision::Revertir)
+                        |(Decision::Confirmado,Decision::Revertir)
+                        |(Decision::Revertir,Decision::Revertido));
+                    if !allowed {return Err(RecordError::CampoInvalido("estado A2").into());}
+                } else if !matches!(o.decision,Decision::Confirmado|Decision::Revertido)
+                    || n.decision!=Decision::Armado || n.version_anterior!=version {
+                    return Err(RecordError::CampoInvalido("nueva transaccion A2").into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn native_decisions(image:&[u8])->Result<Vec<NativeDecision>,BootRecError> {
+    if image.len()!=NATIVE_BOOTREC_SIZE {
+        return Err(RecordError::CampoInvalido("tamaño A2").into());
+    }
+    let mut records:Vec<NativeDecision>=Vec::new();
+    for (index,raw) in image.chunks_exact(NATIVE_SLOT_SIZE).enumerate() {
+        let f=match record::parse(BOOTREC_MAGIC,u16::MAX,raw) {
+            Ok(f)=>f,
+            Err(RecordError::Vacia)=>continue,
+            Err(_)=>continue,
+        };
+        if f.formato>BOUND_BOOTREC_FORMAT || record::ranura(f.seq,SLOTS)!=index {
+            return Err(RecordError::CampoInvalido("ranura/formato A2").into());
+        }
+        let candidate=if f.formato==BOUND_BOOTREC_FORMAT {
+            NativeDecision::Bound(BoundBootRecord::parse(raw)?)
+        } else {
+            NativeDecision::Legacy(BootRecord::parse(raw)?)
+        };
+        if records.iter().any(|r|r.seq()==candidate.seq()) {
+            return Err(RecordError::CampoInvalido("secuencia duplicada").into());
+        }
+        records.push(candidate);
+    }
+    records.sort_by_key(NativeDecision::seq);
+    Ok(records)
+}
+
+/// Checked A2 single-slot image. The writer must hold exclusivity, write
+/// only the 4 KiB slot, durably flush, and verify the complete image by readback.
+pub struct BoundBootPublication {
+    offset:usize,
+    image:Vec<u8>,
+    next:BoundBootRecord,
+}
+impl BoundBootPublication {
+    pub fn prepare(before:&[u8],offset:usize,bytes:&[u8])->Result<Self,BootRecError> {
+        let records=native_decisions(before)?;
+        let current=records.last().ok_or(RecordError::CampoInvalido("registro anterior A2"))?;
+        let next=BoundBootRecord::parse(bytes)?;
+        if offset!=next.decision.ranura()*NATIVE_SLOT_SIZE {
+            return Err(RecordError::CampoInvalido("ranura A2").into());
+        }
+        current.validate_successor(&next)?;
+        let mut image=before.to_vec();
+        let end=offset.checked_add(bytes.len()).ok_or(RecordError::Desbordado)?;
+        image.get_mut(offset..end).ok_or(RecordError::CampoInvalido("ranura A2"))?
+            .copy_from_slice(bytes);
+        if BoundBootRecord::pick(&image)?!=next {
+            return Err(RecordError::CampoInvalido("publicacion A2").into());
+        }
+        Ok(Self{offset,image,next})
+    }
+    pub fn offset(&self)->usize {self.offset}
+    pub fn slot(&self)->&[u8] {&self.image[self.offset..self.offset+NATIVE_SLOT_SIZE]}
+    pub fn verify(&self,after:&[u8])->Result<(),BootRecError> {
+        if after!=self.image.as_slice() || BoundBootRecord::pick(after)?!=self.next {
+            return Err(RecordError::CampoInvalido("relectura A2").into());
+        }
+        Ok(())
+    }
+}
+}
+
+#[cfg(test)]
         if image.len()!=NATIVE_BOOTREC_SIZE {
             return Err(RecordError::CampoInvalido("tamaño A2").into());
         }
