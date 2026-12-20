@@ -924,6 +924,8 @@ fn native_recover_unarmed_history()->Result<(),String> {
         .map_err(|e|format!("metadata de pareja A2 no armada inválida: {e:?}"))?;
     if pair.id!=journal.id
         || pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
+        || pair.version_nueva!=journal.version_nueva
+        || pair.version_anterior!=journal.version_anterior
         || Some(&pair.kernel_anterior)!=journal.kernel_anterior.as_ref()
         || Some(&pair.kernel_nuevo)!=journal.kernel_nuevo.as_ref()
     {
