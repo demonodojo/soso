@@ -89,6 +89,9 @@ pub use txn::{preflight, Capacidad, Necesidad, TxnEvent, TxnId, TxnState};
 /// Registro de arranque de la transacción (`SOSOTXN.BIN`, U0).
 #[cfg(feature = "txn")]
 pub const UPD_BOOTREC_SIZE: usize = txn::bootrec::BOOTREC_SIZE;
+/// Native four-slot format-4 decision image. Read-only ABI surface.
+#[cfg(feature = "txn")]
+pub const UPD_BOOTREC_NATIVE_SIZE: usize = txn::bootrec::NATIVE_BOOTREC_SIZE;
 
 /// Tamaño del buzón `SOSOUPD.TXT` en la ESP.
 pub const UPD_MAILBOX_SIZE: usize = 4096;
