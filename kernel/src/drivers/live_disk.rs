@@ -644,6 +644,10 @@ impl NativeOtaDecision {
     }
 
     pub(crate) fn layout(&self) -> soso_update_core::txn::bootrec::BootLayout { self.layout }
+    pub(crate) fn decision_start_bytes(&self)->Option<u64> {
+        self.part.first_lba.checked_add(self.slot.data_lba)
+            .and_then(|lba|lba.checked_mul(SECTOR as u64))
+    }
 
     pub(crate) fn read(&self) -> Result<alloc::vec::Vec<u8>, BlockError> {
         if !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
