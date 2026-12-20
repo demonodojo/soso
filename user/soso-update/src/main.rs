@@ -8,6 +8,7 @@ extern crate alloc;
 mod net;
 
 use alloc::format;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libsoso::{print, println, sys};
@@ -452,14 +453,33 @@ fn cmd_aplicar(args: &[String]) -> u8 {
             patch: 0,
         });
     // Never let the legacy 4 KiB updater mutate a native 16 KiB A2 root.
-    // Until staging and the kernel arm syscall are complete, validate the
-    // detached release inventory and stop before creating any transaction.
+    // This first integration step is read-only: measure the complete active
+    // inventory and compare it with the authenticated target before staging.
     if native_layout_present() {
         match cargar_metadata_release(&opts,&man_bytes) {
             Ok((metadata,raw))=>{
-                println!("soso-update: inventario A2 autenticado ({} rutas, SHA-256 {})",
+                println!("soso-update: inventario de release autenticado ({} rutas, SHA-256 {})",
                     metadata.len(),soso_update_core::hex_sha256(&raw));
-                println!("soso-update: preparación/armado A2 aún no está habilitada; no se ha escrito nada.");
+                match native_inventory().and_then(|before| {
+                    let after=native_target_inventory(&man,&metadata,opts.sin_kernel)?;
+                    let changes=soso_update_core::txn::native_plan::compare(&before,&after)
+                        .map_err(|_|"el plan de inventario nativo no es válido")?;
+                    let added=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Added).count();
+                    let removed=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Removed).count();
+                    let content=changes.iter().filter(|c|matches!(c.kind,
+                        soso_update_core::txn::native_plan::ChangeKind::Content
+                        |soso_update_core::txn::native_plan::ChangeKind::ContentAndMetadata)).count();
+                    let metadata_only=changes.iter().filter(|c|c.kind==soso_update_core::txn::native_plan::ChangeKind::Metadata).count();
+                    println!("soso-update: inventario activo medido ({} ficheros); diferencias: +{} -{} contenido {} metadatos-only {}",
+                        before.len(),added,removed,content,metadata_only);
+                    if opts.detalle {
+                        for change in &changes {println!("  {:?} {}",change.kind,change.path);}
+                    }
+                    Ok(())
+                }) {
+                    Ok(())=>println!("soso-update: preflight A2 completado; no se ha escrito ni armado nada."),
+                    Err(e)=>println!("soso-update: preflight A2 rechazado: {e}"),
+                }
             }
             Err(e)=>println!("soso-update: no puedo iniciar A2: {e}"),
         }
@@ -1282,6 +1302,189 @@ fn hash_file(path: &str) -> Option<String> {
     }
     let _ = sys::close(fd as u64);
     Some(h.finish_hex())
+}
+
+fn native_stat_same(a:&soso_abi::StatV12,b:&soso_abi::StatV12)->bool {
+    a.ino==b.ino && a.size==b.size && a.mtime==b.mtime && a.uid==b.uid
+        && a.gid==b.gid && a.nlink==b.nlink && a.mode==b.mode
+        && a.file_type==b.file_type
+}
+
+fn native_fd_matches(fd:&soso_abi::Stat,path:&soso_abi::StatV12)->bool {
+    fd.ino==path.ino && fd.size==path.size && fd.mtime==path.mtime
+        && fd.file_type==path.file_type
+}
+
+fn native_component_valid(name:&str)->bool {
+    !name.is_empty() && name!="." && name!=".." && name.len()<=soso_abi::NAME_MAX
+        && !name.contains('/') && !name.as_bytes().contains(&0)
+        && !name.chars().any(|c|c.is_control())
+}
+
+/// Enumerate one native directory and prove that the path still names the
+/// same inode after the read. stat_v12 is lstat-like; fstat binds the opened
+/// descriptor to that inode, so a symlink swap cannot redirect the scan.
+fn native_directory_entries(path:&str)->Result<Vec<(String,u8,u64)>, &'static str> {
+    let mut before=soso_abi::StatV12::default();
+    if sys::stat_v12(path,&mut before)<0 || before.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
+        return Err("directorio nativo ausente, enlazado o ilegible");
+    }
+    let fd=sys::open(path,O_RDONLY);
+    if fd<0 {return Err("no pude abrir un directorio nativo");}
+    let mut opened=soso_abi::Stat::default();
+    if sys::fstat(fd as u64,&mut opened)<0 || !native_fd_matches(&opened,&before) {
+        let _=sys::close(fd as u64);
+        return Err("el directorio cambió al abrirlo");
+    }
+    let result=(||->Result<Vec<(String,u8,u64)>, &'static str> {
+        let mut entries=Vec::new();
+        let mut names=alloc::collections::BTreeSet::new();
+        let mut batch=[soso_abi::Dirent::default();32];
+        loop {
+            let n=sys::getdents(fd as u64,&mut batch);
+            if n<0 {return Err("falló getdents durante el inventario");}
+            if n==0 {break;}
+            if n as usize%soso_abi::DIRENT_SIZE!=0 {
+                return Err("getdents devolvió un registro parcial");
+            }
+            let count=(n as usize/soso_abi::DIRENT_SIZE).min(batch.len());
+            for entry in &batch[..count] {
+                if entry.name_len as usize>soso_abi::NAME_MAX {
+                    return Err("nombre nativo demasiado largo");
+                }
+                let name=core::str::from_utf8(entry.name_bytes())
+                    .map_err(|_|"nombre nativo no UTF-8")?;
+                if name=="." || name==".." {continue;}
+                if !native_component_valid(name) || !names.insert(name.to_string()) {
+                    return Err("nombre nativo inválido o duplicado");
+                }
+                entries.push((name.into(),entry.file_type,entry.ino));
+                if entries.len()>16384 {return Err("directorio nativo supera el límite");}
+            }
+        }
+        Ok(entries)
+    })();
+    let after_fd_result={
+        let mut after=soso_abi::Stat::default();
+        sys::fstat(fd as u64,&mut after)>=0 && native_fd_matches(&after,&before)
+    };
+    let close=sys::close(fd as u64);
+    let entries=result?;
+    if close<0 || !after_fd_result {return Err("el directorio cambió durante el inventario");}
+    let mut after=soso_abi::StatV12::default();
+    if sys::stat_v12(path,&mut after)<0 || !native_stat_same(&before,&after) {
+        return Err("el directorio cambió durante el inventario");
+    }
+    Ok(entries)
+}
+
+/// Read and hash one regular file while checking path/descriptor identity
+/// and metadata before and after the read. Hard links and non-representable
+/// ownership/modes are rejected instead of being silently flattened.
+fn native_file_image(path:&str,before:soso_abi::StatV12)
+    ->Result<soso_update_core::txn::native_plan::FileImage, &'static str> {
+    if before.file_type!=soso_abi::FILE_TYPE_REGULAR || before.nlink!=1
+        || before.uid==u32::MAX || before.gid==u32::MAX || before.mode&!0o777!=0 {
+        return Err("fichero nativo enlazado o con metadatos no representables");
+    }
+    let fd=sys::open(path,O_RDONLY);
+    if fd<0 {return Err("no pude abrir un fichero del inventario nativo");}
+    let result=(||->Result<String, &'static str> {
+        let mut opened=soso_abi::Stat::default();
+        if sys::fstat(fd as u64,&mut opened)<0 || !native_fd_matches(&opened,&before) {
+            return Err("el fichero cambió al abrirlo");
+        }
+        let mut hasher=Hasher::new();
+        let mut total=0u64;
+        let mut buffer=alloc::vec![0u8;HASH_BUF];
+        loop {
+            let n=sys::read(fd as u64,&mut buffer);
+            if n<0 {return Err("falló la lectura de un fichero nativo");}
+            if n==0 {break;}
+            total=total.checked_add(n as u64).ok_or("tamaño de fichero desbordado")?;
+            if total>before.size {return Err("el fichero creció durante el inventario");}
+            hasher.update(&buffer[..n as usize]);
+        }
+        if total!=before.size {return Err("lectura nativa incompleta");}
+        let mut after=soso_abi::Stat::default();
+        if sys::fstat(fd as u64,&mut after)<0 || !native_fd_matches(&after,&before) {
+            return Err("el fichero cambió durante la lectura");
+        }
+        Ok(hasher.finish_hex())
+    })();
+    let close=sys::close(fd as u64);
+    let hash=result?;
+    if close<0 {return Err("no pude cerrar un fichero del inventario nativo");}
+    let mut after=soso_abi::StatV12::default();
+    if sys::stat_v12(path,&mut after)<0 || !native_stat_same(&before,&after) {
+        return Err("la ruta cambió durante la lectura nativa");
+    }
+    Ok(soso_update_core::txn::native_plan::FileImage {
+        content:Contenido{size:before.size,hash},
+        metadata:soso_update_core::txn::metadata::FileMetadata{
+            uid:before.uid,gid:before.gid,mode:before.mode,mtime:before.mtime,
+        },
+    })
+}
+
+/// Complete measured inventory of the managed native roots. Missing roots,
+/// links, special files, hard-link aliases, duplicate names and read races
+/// abort the whole scan; they are never interpreted as file deletions.
+fn native_inventory()->Result<BTreeMap<String,soso_update_core::txn::native_plan::FileImage>, &'static str> {
+    let mut pending=alloc::vec![String::from("/etc"),String::from("/lib"),String::from("/bin")];
+    let mut files=BTreeMap::new();
+    let mut visited=0usize;
+    while let Some(directory)=pending.pop() {
+        for (name,kind,ino) in native_directory_entries(&directory)? {
+            let path=format!("{}/{}",directory.trim_end_matches('/'),name);
+            let relative=path.trim_start_matches('/');
+            if !soso_update_core::es_administrada(relative) {continue;}
+            visited+=1;
+            if visited>16384 {return Err("inventario nativo supera 16384 entradas");}
+            let mut stat=soso_abi::StatV12::default();
+            if sys::stat_v12(&path,&mut stat)<0 || stat.ino!=ino || stat.file_type!=kind {
+                return Err("la entrada cambió durante el inventario nativo");
+            }
+            match kind {
+                soso_abi::FILE_TYPE_DIRECTORY=>pending.push(path),
+                soso_abi::FILE_TYPE_REGULAR=>{
+                    let image=native_file_image(&path,stat)?;
+                    if files.insert(relative.into(),image).is_some() {
+                        return Err("ruta duplicada en el inventario nativo");
+                    }
+                }
+                _=>return Err("enlace o tipo especial dentro de una raíz administrada"),
+            }
+        }
+    }
+    if !files.contains_key("etc/soso-release") {
+        return Err("falta etc/soso-release en el inventario activo");
+    }
+    Ok(files)
+}
+
+fn native_target_inventory(
+    man:&Manifest,
+    release:&soso_update_core::txn::metadata::release::ReleaseMetadata,
+    sin_kernel:bool,
+)->Result<BTreeMap<String,soso_update_core::txn::native_plan::FileImage>, &'static str> {
+    let mut files=BTreeMap::new();
+    for entry in &man.files {
+        if !soso_update_core::es_administrada(&entry.path) {continue;}
+        let metadata=release.metadata(&entry.path).ok_or("falta metadata de un fichero objetivo")?;
+        files.insert(entry.path.clone(),soso_update_core::txn::native_plan::FileImage{
+            content:Contenido{size:entry.size,hash:entry.hash_hex.clone()},
+            metadata:*metadata,
+        });
+    }
+    let identity=texto_release(man,sin_kernel);
+    let metadata=release.metadata("etc/soso-release").ok_or("falta metadata de etc/soso-release")?;
+    files.insert("etc/soso-release".into(),soso_update_core::txn::native_plan::FileImage{
+        content:Contenido{size:identity.len() as u64,hash:hex_sha256(identity.as_bytes())},
+        metadata:*metadata,
+    });
+    if files.len()!=release.len() {return Err("el manifiesto y metadata.release.rec no describen el mismo inventario");}
+    Ok(files)
 }
 
 fn file_exists(path: &str) -> bool {

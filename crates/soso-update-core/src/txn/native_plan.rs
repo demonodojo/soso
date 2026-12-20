@@ -132,6 +132,55 @@ fn valid_kernel(kernel: &Contenido) -> bool {
     kernel.size > 0 && valid_hash(&kernel.hash)
 }
 
+/// Compare two complete inventories without requiring kernel evidence.
+/// This is also used by the read-only soso-update preflight; it never
+/// authorizes staging or publication by itself.
+pub fn compare(
+    before: &BTreeMap<String, FileImage>,
+    after: &BTreeMap<String, FileImage>,
+) -> Result<Vec<Change>, PlanError> {
+    if before.len() > 16384 || after.len() > 16384 {
+        return Err(PlanError::Limit);
+    }
+    if !before.contains_key("etc/soso-release") || !after.contains_key("etc/soso-release") {
+        return Err(PlanError::MissingReleaseIdentity);
+    }
+    for (path, image) in before.iter().chain(after.iter()) {
+        valid_image(path, image)?;
+    }
+    let mut paths = BTreeSet::new();
+    paths.extend(before.keys().map(String::as_str));
+    paths.extend(after.keys().map(String::as_str));
+    let mut changes = Vec::new();
+    for path in paths {
+        let old = before.get(path);
+        let new = after.get(path);
+        if old == new {
+            continue;
+        }
+        let kind = match (old, new) {
+            (None, Some(_)) => ChangeKind::Added,
+            (Some(_), None) => ChangeKind::Removed,
+            (Some(a), Some(b)) => {
+                let content = a.content != b.content;
+                let metadata = a.metadata != b.metadata;
+                match (content, metadata) {
+                    (true, true) => ChangeKind::ContentAndMetadata,
+                    (true, false) => ChangeKind::Content,
+                    (false, true) => ChangeKind::Metadata,
+                    (false, false) => continue,
+                }
+            }
+            (None, None) => continue,
+        };
+        if path == "etc/soso-release" && !matches!((old, new), (Some(_), Some(_))) {
+            return Err(PlanError::MissingReleaseIdentity);
+        }
+        changes.push(Change { path: path.into(), kind });
+    }
+    Ok(changes)
+}
+
 /// Build the complete change plan from two measured inventories.
 ///
 /// Both maps must contain every managed regular file in their respective
@@ -156,19 +205,10 @@ pub fn build(
     if !valid_kernel(&kernel_new) || !valid_kernel(&kernel_old) {
         return Err(PlanError::Kernel);
     }
-    if before.len() > 16384 || after.len() > 16384 {
-        return Err(PlanError::Limit);
+    let changes = compare(before, after)?;
+    if changes.is_empty() {
+        return Err(PlanError::NoChanges);
     }
-    if !before.contains_key("etc/soso-release") || !after.contains_key("etc/soso-release") {
-        return Err(PlanError::MissingReleaseIdentity);
-    }
-    for (path, image) in before.iter().chain(after.iter()) {
-        valid_image(path, image)?;
-    }
-
-    let mut paths = BTreeSet::new();
-    paths.extend(before.keys().map(String::as_str));
-    paths.extend(after.keys().map(String::as_str));
 
     let mut journal = Journal::nuevo(id, version_new, version_old);
     journal.estado = TxnState::Descargando;
@@ -177,35 +217,16 @@ pub fn build(
 
     let mut old_metadata = BTreeMap::new();
     let mut new_metadata = BTreeMap::new();
-    let mut changes = Vec::new();
-
-    for path in paths {
+    for change in &changes {
+        let path = change.path.as_str();
         let old = before.get(path);
         let new = after.get(path);
-        if old == new {
-            continue;
-        }
-        let (action, kind) = match (old, new) {
-            (None, Some(_)) => (Accion::Crear, ChangeKind::Added),
-            (Some(_), None) => (Accion::Borrar, ChangeKind::Removed),
-            (Some(a), Some(b)) => {
-                let content = a.content != b.content;
-                let metadata = a.metadata != b.metadata;
-                let kind = match (content, metadata) {
-                    (true, true) => ChangeKind::ContentAndMetadata,
-                    (true, false) => ChangeKind::Content,
-                    (false, true) => ChangeKind::Metadata,
-                    (false, false) => continue,
-                };
-                (Accion::Reemplazar, kind)
-            }
-            (None, None) => continue,
+        let action = match change.kind {
+            ChangeKind::Added => Accion::Crear,
+            ChangeKind::Removed => Accion::Borrar,
+            ChangeKind::Content | ChangeKind::Metadata | ChangeKind::ContentAndMetadata =>
+                Accion::Reemplazar,
         };
-
-        if path == "etc/soso-release" && action != Accion::Reemplazar {
-            return Err(PlanError::MissingReleaseIdentity);
-        }
-
         if let Some(image) = old {
             old_metadata.insert(path.into(), image.metadata);
         }
@@ -219,11 +240,6 @@ pub fn build(
             nuevo: new.map(|i| i.content.clone()),
             respaldo: old.map(|i| i.content.clone()),
         });
-        changes.push(Change { path: path.into(), kind });
-    }
-
-    if changes.is_empty() {
-        return Err(PlanError::NoChanges);
     }
     if changes.len() > 16384 {
         return Err(PlanError::Limit);

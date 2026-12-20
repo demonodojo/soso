@@ -1340,6 +1340,11 @@ pub struct Stat {
     pub _pad: [u8; 7],
 }
 
+/// File type values shared by native stat/getdents consumers.
+pub const FILE_TYPE_REGULAR: u8 = 1;
+pub const FILE_TYPE_DIRECTORY: u8 = 2;
+pub const FILE_TYPE_SYMLINK: u8 = 3;
+
 /// Separate extended stat ABI; the original Stat layout remains unchanged.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
