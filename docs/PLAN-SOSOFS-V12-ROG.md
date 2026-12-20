@@ -279,6 +279,15 @@ Tampoco se considera superada ninguna prueba de esa ejecución. La recuperación
 de historial no armado añadida después aún necesita compilación y pruebas en el
 SHA final del PR.
 
+Una compilación Linux real-userland posterior (SHA `6242f281144172bf0cda7bdab02a4a0dfa39a916`)
+detectó un segundo accesor `prospective_record` duplicado en `native_publish.rs`;
+se retiró en `cb958a689e75a9329bdb8d964e1238884640b90b`. La compilación QEMU
+del test de instalación (SHA `0cef4158763430c802b9da1fdd16c69ba9822e0f`)
+detectó que el marcador del fixture A2 se usaba fuera de su ámbito; se limitó
+el ensayo al modo `guest_write` y se recreó el marcador en
+`efb0224c90322f9cb317b3bb56a8b6e01842964d`. Esa ejecución no llegó a lanzar
+QEMU A2. Se necesita una nueva ejecución sobre el HEAD actual.
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
