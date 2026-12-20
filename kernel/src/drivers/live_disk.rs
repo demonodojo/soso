@@ -712,7 +712,7 @@ impl NativeOtaDecision {
         }
     }
 
-    fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
+    pub(crate) fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
         use soso_update_core::boot_guard;
         if !crate::task::v12_io::installed_root() || !native_io_pid_allowed()
             || current_part(GPT_ESP) != Some(self.part)
@@ -1143,6 +1143,83 @@ impl NativeDecisionWriter<'_> {
         }
         Ok(())
     }
+}
+
+/// Full PID-1 A2 confirmation transaction. The root window and EFI namespace
+/// lease span the health recheck, durable journal advance and format-4 slot
+/// publication so managed files cannot change between certification steps.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
+    use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
+    use soso_update_core::RecordError;
+    if crate::task::current_pid()!=1 || !super::nvme::is_ota_guest_fixture() {
+        return Err("A2 confirmation is PID-1 guest-only");
+    }
+    let _confirmation=begin_native_confirmation().ok_or("A2 confirmation lease unavailable")?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let slot=NativeOtaDecision::certify()?;
+    if slot.layout!=BootLayout::Native {return Ok(false);}
+    let before=slot.read().map_err(|_|"A2 decision read failed")?;
+    let bound=match BoundBootRecord::pick(&before) {
+        Ok(bound)=>bound,
+        Err(_)=>match BootRecord::pick_layout(BootLayout::Native,&before) {
+            Err(BootRecError::Registro(RecordError::Vacia))=>return Ok(true),
+            Ok(old)=>return Ok(matches!(old.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)),
+            _=>return Ok(false),
+        },
+    };
+    match bound.decision().decision {
+        Decision::Confirmado|Decision::Revertido=>return Ok(true),
+        Decision::Probando=>{},
+        _=>return Ok(false),
+    }
+    let guid=alloc::string::ToString::to_string(&slot.part.guid);
+    if !crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id)
+        || !crate::task::v12_io::a2_trial_permit_active(&bound) {
+        return Ok(false);
+    }
+    let (mailbox,metadata)=slot.read_native_pair()?;
+    soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&metadata)
+        .map_err(|_|"A2 confirmation requires idle kernel mailbox and metadata")?;
+    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+    let part=pinned.part;
+    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+        || current_part(GPT_ROOT)!=Some(part) {
+        return Err("invalid A2 confirmation root geometry");
+    }
+    let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
+    let root_window=lease.root_window(part.first_lba/8,end/8)?;
+    crate::task::v12_io::boot_confirm_trial_a2(&bound,&guid)
+        .map_err(|_|"A2 trial health evidence rejected")?;
+    let (plan,report)=crate::task::v12_io::boot_terminal_plan_a2(&before,start,4096,&guid)
+        .map_err(|e| {
+            crate::println!("V12_OTA_A2_CONFIRM_PLAN_REJECTED: {e:?}");
+            "A2 confirmation plan rejected"
+        })?;
+    if report.referenced_kernel.as_ref().is_none_or(|k|slot.verify_retained_kernel(k).is_err()) {
+        return Err("A2 retained kernel evidence rejected");
+    }
+    let fresh=NativeOtaDecision::certify()?;
+    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+        || fresh.read().map_err(|_|"A2 decision reread failed")?.as_slice()!=before
+        || fresh.read_native_pair()? != (mailbox,metadata) {
+        lease.poison();
+        return Err("A2 EFI evidence changed during confirmation");
+    }
+    let mut writer=NativeDecisionWriter{
+        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
+    };
+    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+    session.publish(&plan,&mut writer).map_err(|e| {
+        crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
+        "A2 confirmation publication failed"
+    })?;
+    drop(root_window);
+    crate::drivers::txnlock::liberar_del_kernel();
+    crate::println!("V12_OTA_A2_PAIR_CONFIRMED");
+    Ok(true)
 }
 
 /// PID-1-only format-4 confirmation publication. The certified plan must
