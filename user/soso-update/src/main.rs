@@ -943,14 +943,7 @@ fn native_target_inventory(
         metadata:*metadata,
     });
     if files.len()!=release.len() {return Err("el manifiesto y metadata.release.rec no describen el mismo inventario");}
-    // The release pack format intentionally omits empty files. Preserve any
-    // such active managed inode byte-for-byte instead of interpreting its
-    // absence from the manifest as a deletion.
-    for (path,image) in before {
-        if image.content.size==0 && !files.contains_key(path) {
-            files.insert(path.clone(),image.clone());
-        }
-    }
+    soso_update_core::txn::native_plan::preserve_empty_files(before,&mut files);
     Ok(files)
 }
 
