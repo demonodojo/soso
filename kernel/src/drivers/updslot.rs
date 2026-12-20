@@ -284,8 +284,8 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
         }
         // A successful publication must survive loss of power, not merely
         // reach the controller's volatile write cache.
-        if which == abi::UPD_WHICH_TXN {
-            return crate::drivers::live_disk::disk_flush().is_ok();
+        if which == abi::UPD_WHICH_TXN || staging {
+            if crate::drivers::live_disk::disk_flush().is_err() {return false;}
         }
         true
     });
@@ -301,6 +301,9 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
             crate::println!("updslot: decision publication uncertain; reboot for recovery");
         }
         verified
+    } else if staging && which==abi::UPD_WHICH_KERNEL_STAGE_META {
+        let mut after=alloc::vec![0u8;data.len()];
+        ok && read(which,offset,&mut after).ok()==Some(after.len()) && after==data
     } else { ok };
     // Los huecos pequeños son las decisiones durables de la actualización, así
     // que se registran enteros. El kernel llega en miles de trozos: sólo se
