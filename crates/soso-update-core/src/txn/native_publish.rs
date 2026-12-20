@@ -525,8 +525,9 @@ mod tests {
                     hash:crate::hex_sha256(&old_release)}),
                 nuevo:Some(Contenido{size:new_release.len() as u64,hash:crate::hex_sha256(&new_release)})},
         ];
+        let release_new_meta=FileMetadata{uid:0,gid:0,mode:0o644,mtime:20};
         let before=BTreeMap::from([("bin/app".into(),old_meta),("etc/soso-release".into(),old_meta)]);
-        let after=BTreeMap::from([("bin/app".into(),new_meta),("etc/soso-release".into(),new_meta)]);
+        let after=BTreeMap::from([("bin/app".into(),new_meta),("etc/soso-release".into(),release_new_meta)]);
         let metadata=NativeMetadata::new(&journal,before,after.clone()).unwrap();
         let transaction_raw=metadata.format(&journal).unwrap();
         let release=ReleaseMetadata::new(&manifest,after).unwrap();
@@ -553,7 +554,9 @@ mod tests {
         if path=="etc/soso-release" {
             return Ok(Some(super::super::native_apply::FileImage{
                 data:if forward {f.new_release.clone()} else {f.old_release.clone()},
-                metadata:if forward {f.new_file.metadata} else {f.old_file.metadata},
+                metadata:if forward {
+                    super::super::metadata::FileMetadata{uid:0,gid:0,mode:0o644,mtime:20}
+                } else {f.old_file.metadata},
             }));
         }
         Err(())
