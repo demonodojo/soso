@@ -787,7 +787,6 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     guid:&str)->Result<(),()> {
     use soso_update_core::txn::{history,native_apply, native_publish::observe_bound_trial,
         bootrec::Decision,journal::Journal,metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
-    use sosofs::permissions::FileMetadata as _;
     if !installed_root() || super::current_pid()!=1 || failed() || ota_quarantined()
         || !ota_guest_fixture_matches(guid,&record.decision().id)
         || record.decision().decision!=Decision::Probando {
