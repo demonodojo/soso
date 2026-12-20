@@ -3042,6 +3042,13 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
             || apply.contains("plan A2 +1 -0 contenido 1 metadatos 1")) {
         return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
     }
+    let (reapply_code,reapply_out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        b"",Duration::from_secs(1200))?;
+    let reapply_out=String::from_utf8_lossy(&reapply_out);
+    if reapply_code==0 || !reapply_out.contains("registro EFI no está vacío/Idle") {
+        return Err(format!("updater did not fail closed over an already armed EFI decision ({reapply_code}): {reapply_out}"));
+    }
     drop(guest);
 
     let esp_lba=crate::package_live::partition_range(&image,1).ok_or("A2 disk has no ESP")?.0;
