@@ -664,6 +664,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_READLINK => sys_readlink(a1,a2,a3,a4),
         abi::SYS_LSTAT => sys_lstat(a1,a2,a3),
         abi::SYS_STAT_V12 => sys_stat_v12(a1,a2,a3),
+        abi::SYS_OTA_KERNEL_IDENTITY => sys_ota_kernel_identity(a1),
         abi::SYS_LINK => sys_link(a1,a2,a3,a4),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
@@ -2622,6 +2623,27 @@ fn v12_native_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64)
         core::mem::size_of::<abi::Stat>()) };
     linux_copyout(out, bytes)
 }
+fn sys_ota_kernel_identity(out:u64)->Result<u64,i64> {
+    #[cfg(feature="v12-test-ota-guest-write")]
+    {
+        if !super::v12_io::installed_root() || super::v12_io::ota_quarantined() {
+            return Err(-abi::EACCES);
+        }
+        let measured=crate::ota_boot_identity::measured().ok_or(-abi::ENOTSUP)?;
+        let hash=soso_update_core::hash::decode_hex_sha256(&measured.hash).ok_or(-abi::EIO)?;
+        let identity=abi::OtaKernelIdentity{size:measured.size,sha256:hash};
+        let bytes=unsafe{core::slice::from_raw_parts(
+            (&identity as *const abi::OtaKernelIdentity).cast::<u8>(),
+            core::mem::size_of::<abi::OtaKernelIdentity>())};
+        linux_copyout(out,bytes)
+    }
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    {
+        let _=out;
+        Err(-abi::ENOTSUP)
+    }
+}
+
 fn sys_stat_v12(path_ptr:u64,path_len:u64,out:u64)->Result<u64,i64> {
     let raw=user_str(path_ptr,path_len)?;
     let raw=v12_route(&raw);

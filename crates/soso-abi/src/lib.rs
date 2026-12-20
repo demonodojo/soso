@@ -240,6 +240,12 @@ pub const SYS_CHOWN: u64 = 136;
 pub const SYS_CHOWN_ADMIN: u64 = 137;
 /// Native permission-aware lstat, without legacy fallback.
 pub const SYS_STAT_V12: u64 = 138;
+/// Read-only measured kernel identity; only disposable A2 guest kernels implement it.
+pub const SYS_OTA_KERNEL_IDENTITY: u64 = 139;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OtaKernelIdentity { pub size: u64, pub sha256: [u8; 32] }
+const _: [();40]=[();core::mem::size_of::<OtaKernelIdentity>()];
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
