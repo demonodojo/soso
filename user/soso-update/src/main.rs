@@ -1172,6 +1172,9 @@ fn native_recover_unarmed_history()->Result<(),String> {
     }
     let staged_read_len=staged_size.checked_add(511).map(|n|n&!511)
         .ok_or_else(||String::from("tamaño alineado del kernel staged desbordado"))?;
+    if staged_read_len>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err("kernel staged alineado excede el slot ESP durante recuperación A2".into());
+    }
     let mut staged_kernel=vec![0u8;staged_read_len];
     if sys::upd_read(soso_abi::UPD_WHICH_KERNEL_STAGE,0,&mut staged_kernel)!=staged_read_len as i64
         || hex_sha256(&staged_kernel[..staged_size])!=pair.new_kernel.hash {
