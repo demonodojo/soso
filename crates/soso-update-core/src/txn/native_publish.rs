@@ -253,6 +253,23 @@ impl BoundPublication {
     pub fn slot_index(&self)->usize {self.publication.offset()/NATIVE_SLOT_SIZE}
 }
 
+/// A2 trial observation. This proves that the currently running kernel,
+/// release bytes and every managed file image match the bound inventory;
+/// it is not itself a health signal. PID 1 may advance the journal only
+/// after its shell-readiness policy has succeeded.
+pub fn observe_bound_trial(record:&BoundBootRecord,journal:&Journal,manifest:&[u8],
+    release_raw:&[u8],transaction_raw:&[u8],active_release:&[u8],
+    active_kernel:&super::journal::Contenido,
+    read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    if record.decision().decision!=Decision::Probando || journal.estado!=super::TxnState::Probando
+        || record.decision().punto!=Some(record.decision().id) {
+        return Err(PublishError::Decision);
+    }
+    let metadata=BoundPublication::evidence(record,journal,manifest,release_raw,transaction_raw)?;
+    verify_pair_with_metadata(record.decision(),journal,active_release,active_kernel,&metadata,read)
+}
+
 /// Observe an already-published trial without creating any publication
 /// authority. This verifies consistency, NOT successful userspace boot.
 pub fn observe_trial(record:&BootRecord,journal:&Journal,release:&[u8],
