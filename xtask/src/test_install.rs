@@ -3260,6 +3260,10 @@ fn verify_a2_kernel_pair_fixture(
     if pair.phase!=expected_phase {
         return Err("A2 QEMU kernel-pair phase differs from expected state".into());
     }
+    if expected_new_kernel.is_empty() || expected_old_kernel.is_empty()
+        || expected_new_kernel==expected_old_kernel {
+        return Err("A2 QEMU verification requires two distinct non-empty kernel generations".into());
+    }
     let expected_new=Contenido{size:expected_new_kernel.len() as u64,
         hash:soso_update_core::hex_sha256(expected_new_kernel)};
     let expected_old=Contenido{size:expected_old_kernel.len() as u64,
