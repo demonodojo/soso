@@ -39,6 +39,21 @@ pub fn preserve_empty_files(
     }
 }
 
+/// Keep the currently running updater when a publisher deliberately omits it
+/// from the release pack. The process must remain available for the next OTA;
+/// if the release includes the path, its target image takes precedence.
+pub fn preserve_active_updater(
+    before:&BTreeMap<String,FileImage>,
+    after:&mut BTreeMap<String,FileImage>,
+) {
+    const PATH:&str="bin/soso-update";
+    if !after.contains_key(PATH) {
+        if let Some(image)=before.get(PATH) {
+            after.insert(PATH.into(),image.clone());
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
     Added,
@@ -340,6 +355,23 @@ mod tests {
         let changes=compare(&before,&after).unwrap();
         assert!(!changes.iter().any(|c|c.path=="etc/empty-local-state"));
         assert!(changes.iter().any(|c|c.path=="bin/old"&&c.kind==ChangeKind::Removed));
+    }
+
+    #[test]
+    fn active_updater_omitted_from_release_pack_is_preserved() {
+        let before=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.0.0\\n",0,0o644,1)),
+            ("bin/soso-update".into(),image(b"running updater",0,0o755,4)),
+        ]);
+        let mut after=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.1.0\\n",0,0o644,2)),
+        ]);
+        preserve_active_updater(&before,&mut after);
+        assert_eq!(after.get("bin/soso-update"),before.get("bin/soso-update"));
+
+        after.insert("bin/soso-update".into(),image(b"new updater",0,0o755,5));
+        preserve_active_updater(&before,&mut after);
+        assert_eq!(after["bin/soso-update"].content.hash,hex_sha256(b"new updater"));
     }
 
     #[test]
