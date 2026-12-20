@@ -889,7 +889,7 @@ fn native_recover_unarmed_history()->Result<(),String> {
     let journal=Journal::pick_native([Some(a.as_slice()),Some(b.as_slice())])
         .map_err(|e|format!("diarios de la operación A2 no armada inválidos: {e:?}"))?;
     journal.validate_native().map_err(|e|format!("diario A2 no armado inválido: {e:?}"))?;
-    if journal.id.dir()!=name || journal.estado!=TxnState::Armado
+    if journal.id.dir()!=name.as_str() || journal.estado!=TxnState::Armado
         || journal.entradas.iter().any(|e|e.progreso!=Progreso::Respaldado)
         || journal.kernel_anterior.is_none() || journal.kernel_nuevo.is_none()
     {
@@ -907,7 +907,7 @@ fn native_recover_unarmed_history()->Result<(),String> {
         .ok_or_else(||String::from("falta metadata.release.rec en el historial A2 no armado"))?;
     let release_digest=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_DIGEST_NAME),128)
         .ok_or_else(||String::from("falta el digest de metadata.release.rec"))?;
-    if String::from_utf8_lossy(&release_digest).trim()!=hex_sha256(&release_raw) {
+    if String::from_utf8_lossy(&release_digest).trim()!=hex_sha256(&release_raw).as_str() {
         return Err("el digest de metadata.release.rec no coincide".into());
     }
     let _release=soso_update_core::txn::metadata::release::ReleaseMetadata::admit(
@@ -938,13 +938,14 @@ fn native_recover_unarmed_history()->Result<(),String> {
                 return Err("una imagen de etapa supera el límite de recuperación".into());
             }
             let path=format!("{base}/etapa/{}",entry.path);
-            if file_size(&path)!=Some(after.size) {
-                return Err(format!("tamaño de etapa discordante en {}",entry.path));
+            let mut stat=soso_abi::StatV12::default();
+            if sys::stat_v12(&path,&mut stat)<0 {
+                return Err(format!("falta la imagen de etapa {}",entry.path));
             }
-            let bytes=read_file_bytes(&path,soso_update_core::txn::history::MAX_BACKUP)
-                .ok_or_else(||format!("falta la imagen de etapa {}",entry.path))?;
-            if bytes.len() as u64!=after.size || hex_sha256(&bytes)!=after.hash {
-                return Err(format!("hash de etapa discordante en {}",entry.path));
+            let image=native_file_image(&path,stat)
+                .map_err(|e|format!("no pude verificar la imagen de etapa {}: {e}",entry.path))?;
+            if image.content!=*after {
+                return Err(format!("hash o tamaño de etapa discordante en {}",entry.path));
             }
         }
     }
