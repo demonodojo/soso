@@ -1187,6 +1187,10 @@ fn lanzar_shell(candidate: bool) -> u8 {
 /// Candidate readiness is not release/OTA accreditation.
 fn shell_ready_action(candidate:bool)->bool {
     if candidate {
+        // Candidate boots remain read-only by default. The kernel returns
+        // success without writing for ordinary candidates; only a matching
+        // disposable A2 guest fixture can publish PID-1 confirmation.
+        confirmar_pareja();
         println!("V12_CANDIDATE_SHELL_READY");
         return true;
     }
