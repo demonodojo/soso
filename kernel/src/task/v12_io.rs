@@ -499,7 +499,7 @@ pub(crate) fn boot_history_bound(record:&soso_update_core::txn::bootrec::BoundBo
         return Err(HistoryError::Metadata);
     }
     let metadata=record.verify_inventory(&journal,&transaction).map_err(|_|HistoryError::Metadata)?;
-    history::inspect_with_metadata(&mut reader,Some(record.decision()),guid,
+    history::inspect_recovery_with_metadata(&mut reader,record.decision(),guid,
         core::slice::from_ref(&metadata))
 }
 
@@ -750,7 +750,7 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
     }
     let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction)
         .map_err(|_|PublishError::Journal)?;
-    let report=history::inspect_with_metadata(&mut reader,Some(record.decision()),guid,
+    let report=history::inspect_recovery_with_metadata(&mut reader,record.decision(),guid,
         core::slice::from_ref(&metadata)).map_err(|_|PublishError::Journal)?;
     let active_release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
