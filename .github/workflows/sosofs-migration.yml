@@ -130,6 +130,11 @@ jobs:
           cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
+      - name: Record exact A2 fixture revision
+        if: matrix.suite == 'test-install-v12-a2'
+        run: |
+          git rev-parse HEAD
+          rustc --version
       - name: Installation, resize and v12 regression
         env:
           SOSO_TEST_JOBS: "1"
