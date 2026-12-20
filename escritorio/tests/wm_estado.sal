@@ -1,0 +1,49 @@
+import "../src/wm.sal"
+
+fn main() -> Int ! alloc
+    st = Estado.new()
+    st.repintar = 0
+    _a = wm_danar_rect(&mut st, 10, 10, 20, 20, 100, 100)
+    _b = wm_danar_rect(&mut st, 20, 15, 30, 25, 100, 100)
+    if st.reg_n != 1
+        return 1
+    if wm_reg_area(&st, 0) != 300
+        return 2
+    _c = wm_danar_rect(&mut st, 50, 50, 60, 60, 100, 100)
+    if st.reg_n != 2
+        return 3
+    _d = wm_danar_rect(&mut st, 0, 0, 100, 100, 100, 100)
+    if st.reg_n != 0 || st.repintar == 0
+        return 4
+
+    id = wm_surf_fondo()
+    _g = list_set(&mut st.geometrias, id, Geometria(true, 1, 2, 30, 40, 0, 5))
+    g = list_get(&st.geometrias, id)
+    if !g.coincide(1, 2, 30, 40, 0, 5) || !g.visible()
+        return 5
+    if g.coincide(1, 2, 30, 40, 0, 6)
+        return 6
+    _o = wm_geo_olvidar(&mut st)
+    nueva = list_get(&st.geometrias, id)
+    if nueva.valida || nueva.visible()
+        return 7
+
+    if wm_cli_atasco(&mut st, 1) != 0
+        return 8
+    _m = wm_cli_marcar(&mut st, 1, 42)
+    if wm_cli_atasco(&mut st, 1) != 42 || wm_cli_atasco(&mut st, 2) != 0
+        return 9
+    _n = wm_cli_marcar(&mut st, 1, 0)
+    if wm_cli_atasco(&mut st, 1) != 0
+        return 10
+
+    ptr = wm_scr(&mut st, 64)
+    _p = bytes_set_u8(bytes_view_mem(ptr, 64), 0, 77)
+    ptr2 = wm_scr(&mut st, 32)
+    if ptr != ptr2 || bytes_get_u8(st.scr_buf, 0) != 77
+        return 11
+    ptr3 = wm_scr(&mut st, 128)
+    _q = bytes_set_u8(bytes_view_mem(ptr3, 128), 127, 88)
+    if bytes_len(st.scr_buf) != 128 || bytes_get_u8(st.scr_buf, 127) != 88
+        return 12
+    0

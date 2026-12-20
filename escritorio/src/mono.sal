@@ -144,6 +144,52 @@ fn mono_pintar_fotograma(b: &mut Bytes, s: Int, f: Int) -> Int ! alloc
         y = y + 1
     0
 
+# Un sprite conserva su propio búfer y su escala.
+struct SpriteMono
+    lado: Int
+    fotograma: Int
+    pixeles: Bytes
+
+init SpriteMono(lado: Int, fotograma: Int) ! alloc
+    SpriteMono(lado, fotograma, bytes_new(0))
+
+method SpriteMono.preparar(&mut self) -> Int ! alloc
+    if bytes_len(self.pixeles) == 0
+        self.pixeles = bytes_new(self.lado * self.lado * 4)
+        _p = mono_pintar_fotograma(&mut self.pixeles, self.lado, self.fotograma)
+    0
+
+struct CacheMono
+    fotogramas: List[SpriteMono]
+
+init CacheMono(lado: Int) ! alloc
+    fotogramas = list_new[SpriteMono]()
+    i = 0
+    while i < mono_n_fotogramas()
+        _s = list_push(&mut fotogramas, SpriteMono.new(lado, i))
+        i = i + 1
+    CacheMono(fotogramas)
+
+# Superficie de píxeles de 32 bits: puede ser una vista del SHM o una copia
+# privada del fondo. Bytes conserva la propiedad que corresponda a cada caso.
+struct LienzoMono
+    pixeles: Bytes
+    ancho: Int
+    alto: Int
+    fmt: Int
+
+init LienzoMono(ancho: Int, alto: Int, fmt: Int) ! alloc
+    LienzoMono(bytes_new(ancho * alto * 4), ancho, alto, fmt)
+
+method LienzoMono.longitud(&self) -> Int
+    bytes_len(self.pixeles)
+
+method LienzoMono.ptr(&self) -> Int
+    bytes_ptr(self.pixeles)
+
+method LienzoMono.copiar(&mut self, origen: &LienzoMono) -> Int ! alloc
+    copiar_rect(self.ptr(), self.longitud(), self.ancho, origen.ptr(), origen.longitud(), origen.ancho, 4, self.fmt, 0, 0, 0, 0, self.ancho, self.alto)
+
 # ---- pintar en la pantalla ----------------------------------------------------
 
 # Píxel rgb → u32 en memoria del framebuffer (fmt 1 BGR: [b,g,r,255]).
@@ -160,54 +206,60 @@ fn mono_px_rgb(v: Int, fmt: Int) -> Int
         ((v & 255) << 16) + (v & 65280) + ((v >> 16) & 255)
 
 # Oscurece toda la superficie (el escritorio queda detrás, en penumbra).
-fn mono_oscurecer(ptr: Int, len: Int, k: Int) -> Int ! alloc
-    b = bytes_view_mem(ptr, len)
+method LienzoMono.oscurecer(&mut self, k: Int) -> Int
+    len = self.longitud()
     i = 0
     while i + 4 <= len
-        v = bytes_get_u32(b, i)
+        v = bytes_get_u32(self.pixeles, i)
         r = (((v >> 16) & 255) * k) >> 8
         g = (((v >> 8) & 255) * k) >> 8
         bl = ((v & 255) * k) >> 8
-        _w = bytes_set_u32(b, i, (255 << 24) + (r << 16) + (g << 8) + bl)
+        _w = bytes_set_u32(&mut self.pixeles, i, (255 << 24) + (r << 16) + (g << 8) + bl)
         i = i + 4
     0
 
 # Copia el sprite en (x, y) de la superficie dw×dh, mezclando los bordes.
-fn mono_blit(dptr: Int, dlen: Int, dw: Int, dh: Int, fmt: Int, spr: &Bytes, s: Int, x: Int, y: Int, espejo: Int) -> Int ! alloc
-    d = bytes_view_mem(dptr, dlen)
+method LienzoMono.pintar(&mut self, spr: &SpriteMono, x: Int, y: Int, espejo: Bool) -> Int
+    s = spr.lado
     ya = max(0, 0 - y)
-    yb = min(s, dh - y)
+    yb = min(s, self.alto - y)
     xa = max(0, 0 - x)
-    xb = min(s, dw - x)
+    xb = min(s, self.ancho - x)
     sy = ya
     while sy < yb
-        fila = (y + sy) * dw
+        fila = (y + sy) * self.ancho
         sx = xa
         while sx < xb
             fx = sx
-            if espejo != 0
+            if espejo
                 fx = s - 1 - sx
-            v = bytes_get_u32(spr, (sy * s + fx) * 4)
+            v = bytes_get_u32(spr.pixeles, (sy * s + fx) * 4)
             a = (v >> 24) & 255
             if a > 0
                 o = (fila + x + sx) * 4
                 rgb = v & 16777215
                 if a < 255
-                    rgb = mezclar_rgb(rgb, mono_px_rgb(bytes_get_u32(d, o), fmt), a)
-                _w = bytes_set_u32(d, o, mono_px_mem(rgb, fmt))
+                    rgb = mezclar_rgb(rgb, mono_px_rgb(bytes_get_u32(self.pixeles, o), self.fmt), a)
+                _w = bytes_set_u32(&mut self.pixeles, o, mono_px_mem(rgb, self.fmt))
             sx = sx + 1
         sy = sy + 1
     0
 
+# Rasteriza bajo demanda y reutiliza el sprite en las siguientes llamadas.
+method CacheMono.pintar(&mut self, pantalla: &mut LienzoMono, f: Int, x: Int, y: Int, espejo: Bool) -> Int ! alloc
+    sprite = list_get(&mut self.fotogramas, f)
+    _p = sprite.preparar()
+    pantalla.pintar(&sprite, x, y, espejo)
+
 # Restaura desde `limpio` el cuadro s×s en (x, y), recortado a la superficie.
-fn mono_restaurar(dptr: Int, limpio: Int, len: Int, dw: Int, dh: Int, fmt: Int, s: Int, x: Int, y: Int) -> Int ! alloc
+method LienzoMono.restaurar(&mut self, limpio: &LienzoMono, s: Int, x: Int, y: Int) -> Int ! alloc
     xa = max(0, x)
     ya = max(0, y)
-    xb = min(dw, x + s)
-    yb = min(dh, y + s)
+    xb = min(self.ancho, x + s)
+    yb = min(self.alto, y + s)
     if xb > xa
         if yb > ya
-            _c = copiar_rect(dptr, len, dw, limpio, len, dw, 4, fmt, xa, ya, xa, ya, xb - xa, yb - ya)
+            _c = copiar_rect(self.ptr(), self.longitud(), self.ancho, limpio.ptr(), limpio.longitud(), limpio.ancho, 4, self.fmt, xa, ya, xa, ya, xb - xa, yb - ya)
     0
 
 # Posición del mono en `--once` (la prueba del WM mira un píxel de la barriga).
@@ -268,10 +320,10 @@ fn mono_golpe_en(k: Int) -> Int
         0
 
 # Punto de la pantalla donde pega, con el mono en (x, y) y lado s.
-fn mono_impacto_x(x: Int, s: Int, espejo: Int) -> Int
+fn mono_impacto_x(x: Int, s: Int, espejo: Bool) -> Int
     k = s / mono_arte()
     ax = mono_impacto_ax()
-    if espejo != 0
+    if espejo
         ax = mono_arte() - 1 - ax
     x + ax * k + k / 2
 
@@ -316,15 +368,15 @@ fn mono_dir_dy(d: Int) -> Int
         -1
 
 # Celda (gx, gy) de k×k píxeles.
-fn mono_celda(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, k: Int, gx: Int, gy: Int, rgb: Int) -> Int ! alloc
-    rellenar_rect(ptr, len, w, h, w, 4, fmt, gx * k, gy * k, gx * k + k, gy * k + k, rgb)
+method LienzoMono.celda(&mut self, k: Int, gx: Int, gy: Int, rgb: Int) -> Int ! alloc
+    rellenar_rect(self.ptr(), self.longitud(), self.ancho, self.alto, self.ancho, 4, self.fmt, gx * k, gy * k, gx * k + k, gy * k + k, rgb)
 
-fn mono_celda_alfa(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, k: Int, gx: Int, gy: Int, rgb: Int, alfa: Int) -> Int ! alloc
-    rellenar_rect_alfa(ptr, len, w, h, w, 4, fmt, gx * k, gy * k, gx * k + k, gy * k + k, rgb, alfa)
+method LienzoMono.celda_alfa(&mut self, k: Int, gx: Int, gy: Int, rgb: Int, alfa: Int) -> Int ! alloc
+    rellenar_rect_alfa(self.ptr(), self.longitud(), self.ancho, self.alto, self.ancho, 4, self.fmt, gx * k, gy * k, gx * k + k, gy * k + k, rgb, alfa)
 
 # Una rama de grieta desde la celda (gx, gy): avanza torciendo al azar, con un
 # filo claro al lado de cada celda rota. Devuelve la semilla.
-fn mono_rama(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, k: Int, gx0: Int, gy0: Int, d0: Int, largo: Int, semilla: Int, hijas: Int) -> Int ! alloc
+method LienzoMono.rama(&mut self, k: Int, gx0: Int, gy0: Int, d0: Int, largo: Int, semilla: Int, hijas: Int) -> Int ! alloc
     sem = semilla
     d = d0
     gx = gx0
@@ -339,17 +391,17 @@ fn mono_rama(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, k: Int, gx0: Int, gy0
             d = mod_pos(d + 7, 8)
         gx = gx + mono_dir_dx(d)
         gy = gy + mono_dir_dy(d)
-        _l = mono_celda_alfa(ptr, len, w, h, fmt, k, gx - mono_dir_dy(d), gy + mono_dir_dx(d), color_rgb(235, 240, 250), 70)
-        _o = mono_celda(ptr, len, w, h, fmt, k, gx, gy, color_rgb(12, 12, 16))
+        _l = self.celda_alfa(k, gx - mono_dir_dy(d), gy + mono_dir_dx(d), color_rgb(235, 240, 250), 70)
+        _o = self.celda(k, gx, gy, color_rgb(12, 12, 16))
         if t == 9
             if hijas > 0
-                sem = mono_rama(ptr, len, w, h, fmt, k, gx, gy, mod_pos(d + 2, 8), largo / 2, sem, hijas - 1)
+                sem = self.rama(k, gx, gy, mod_pos(d + 2, 8), largo / 2, sem, hijas - 1)
         i = i + 1
     sem
 
 # Rompe la pantalla en (cx, cy): agujero, grietas y trozos desplazados. Cuanto
 # más `fuerza` (1..3), más grande. Devuelve el radio en celdas que pudo tocar.
-fn mono_grieta(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, cx: Int, cy: Int, k: Int, semilla: Int, fuerza: Int) -> Int ! alloc
+method LienzoMono.grieta(&mut self, cx: Int, cy: Int, k: Int, semilla: Int, fuerza: Int) -> Int ! alloc
     gx = cx / k
     gy = cy / k
     sem = mono_lcg(semilla + gx * 31 + gy * 17)
@@ -363,10 +415,10 @@ fn mono_grieta(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, cx: Int, cy: Int, k
         # `copiar_rect` no recorta: sólo trozos enteros dentro de la pantalla.
         if ox >= 0
             if oy >= 0
-                if ox * k + 2 * k <= w
-                    if oy * k + k <= h
-                        _c = copiar_rect(ptr, len, w, ptr, len, w, 4, fmt, ox * k + k, oy * k, ox * k, oy * k, k, k)
-        _s = mono_celda_alfa(ptr, len, w, h, fmt, k, ox, oy, color_rgb(0, 0, 0), 90)
+                if ox * k + 2 * k <= self.ancho
+                    if oy * k + k <= self.alto
+                        _c = copiar_rect(self.ptr(), self.longitud(), self.ancho, self.ptr(), self.longitud(), self.ancho, 4, self.fmt, ox * k + k, oy * k, ox * k, oy * k, k, k)
+        _s = self.celda_alfa(k, ox, oy, color_rgb(0, 0, 0), 90)
         j = j + 1
     # Ramas.
     r = 0
@@ -376,13 +428,149 @@ fn mono_grieta(ptr: Int, len: Int, w: Int, h: Int, fmt: Int, cx: Int, cy: Int, k
         d = mod_pos(sem, 8)
         sem = mono_lcg(sem)
         largo = 3 + mod_pos(sem, 3 + 3 * fuerza)
-        sem = mono_rama(ptr, len, w, h, fmt, k, gx, gy, d, largo, sem, 1)
+        sem = self.rama(k, gx, gy, d, largo, sem, 1)
         r = r + 1
     # Agujero del golpe.
     a = 0
     while a < fuerza
-        _h1 = mono_celda(ptr, len, w, h, fmt, k, gx - a, gy, color_rgb(6, 6, 8))
-        _h2 = mono_celda(ptr, len, w, h, fmt, k, gx + a, gy, color_rgb(6, 6, 8))
-        _h3 = mono_celda(ptr, len, w, h, fmt, k, gx, gy - a, color_rgb(6, 6, 8))
+        _h1 = self.celda(k, gx - a, gy, color_rgb(6, 6, 8))
+        _h2 = self.celda(k, gx + a, gy, color_rgb(6, 6, 8))
+        _h3 = self.celda(k, gx, gy - a, color_rgb(6, 6, 8))
         a = a + 1
     6 + 6 * fuerza + 3
+
+# La acción y su tick forman un único estado: sólo puede estar caminando,
+# saludando o golpeando en un momento dado.
+enum AccionMono
+    MonoAndando
+    MonoPausa(Int)
+    MonoGolpe(Int)
+
+struct MovimientoMono
+    x: Int
+    y: Int
+    dir: Int
+    fase: Int
+    accion: AccionMono
+    proxima: Int
+    semilla: Int
+    fotograma: Int
+    fuerza: Int
+
+init MovimientoMono(ancho: Int, alto: Int, lado: Int, semilla: Int, once: Bool)
+    x = 0 - lado
+    y = mono_suelo(alto, lado, semilla)
+    if once
+        x = mono_once_x(ancho, lado)
+        y = mono_once_y(alto, lado)
+    MovimientoMono(x, y, 1, 0, MonoAndando, 40 + mod_pos(semilla, 60), semilla, mono_f_quieto(), 0)
+
+method MovimientoMono.espejo(&self) -> Bool
+    if self.dir < 0
+        true
+    else
+        false
+
+method MovimientoMono.andar(&mut self, ancho: Int, alto: Int, lado: Int) -> Int ! alloc
+    self.fotograma = mono_f_andar(self.fase)
+    self.fase = mod_pos(self.fase + 1, 8)
+    self.x = self.x + self.dir * mono_paso_px(lado)
+    self.proxima = self.proxima - 1
+    if self.proxima <= 0 && self.x >= 0 && self.x + lado <= ancho
+        self.semilla = mono_lcg(self.semilla)
+        if mod_pos(self.semilla, 10) < 7
+            self.accion = MonoGolpe(0)
+        else
+            self.accion = MonoPausa(0)
+        self.semilla = mono_lcg(self.semilla)
+        self.proxima = 60 + mod_pos(self.semilla, 100)
+    if self.dir > 0 && self.x > ancho
+        self.dir = -1
+        self.semilla = mono_lcg(self.semilla)
+        self.y = mono_suelo(alto, lado, self.semilla)
+    elsif self.dir < 0 && self.x < 0 - lado
+        self.dir = 1
+        self.semilla = mono_lcg(self.semilla)
+        self.y = mono_suelo(alto, lado, self.semilla)
+    0
+
+method MovimientoMono.avanzar(&mut self, ancho: Int, alto: Int, lado: Int, once: Bool) -> Int ! alloc
+    self.fuerza = 0
+    if once
+        self.fotograma = mono_f_quieto()
+        return 0
+    match &self.accion
+        MonoAndando => self.andar(ancho, alto, lado)
+        MonoGolpe(tick) =>
+            self.fotograma = mono_f_golpe_tick(tick)
+            self.fuerza = mono_golpe_en(tick)
+            if tick + 1 >= mono_golpe_ticks()
+                self.accion = MonoAndando
+            else
+                self.accion = MonoGolpe(tick + 1)
+            0
+        MonoPausa(tick) =>
+            self.fotograma = mono_f_pausa(tick)
+            if tick + 1 >= mono_pausa_ticks()
+                self.accion = MonoAndando
+            else
+                self.accion = MonoPausa(tick + 1)
+            0
+
+# Rectángulo que abarca el sprite anterior, el nuevo y posibles grietas.
+struct DanioMono
+    x0: Int
+    y0: Int
+    x1: Int
+    y1: Int
+
+method DanioMono.incluir(&mut self, x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+    self.x0 = min(self.x0, x0)
+    self.y0 = min(self.y0, y0)
+    self.x1 = max(self.x1, x1)
+    self.y1 = max(self.y1, y1)
+    0
+
+struct AnimacionMono
+    pantalla: LienzoMono
+    limpio: LienzoMono
+    cache: CacheMono
+    movimiento: MovimientoMono
+    lado: Int
+    primero: Bool
+
+init AnimacionMono(pantalla: LienzoMono, semilla: Int, once: Bool) ! alloc
+    lado = mono_lado(pantalla.alto)
+    limpio = LienzoMono.new(pantalla.ancho, pantalla.alto, pantalla.fmt)
+    _o = pantalla.oscurecer(110)
+    _c = limpio.copiar(&pantalla)
+    movimiento = MovimientoMono.new(pantalla.ancho, pantalla.alto, lado, semilla, once)
+    AnimacionMono(pantalla, limpio, CacheMono.new(lado), movimiento, lado, true)
+
+method AnimacionMono.avanzar(&mut self, once: Bool) -> DanioMono ! alloc
+    ox = self.movimiento.x
+    oy = self.movimiento.y
+    s = self.lado
+    _m = self.movimiento.avanzar(self.pantalla.ancho, self.pantalla.alto, s, once)
+    x = self.movimiento.x
+    y = self.movimiento.y
+    f = self.movimiento.fotograma
+    fuerza = self.movimiento.fuerza
+    espejo = self.movimiento.espejo()
+    dano = DanioMono(min(ox, x), min(oy, y), max(ox, x) + s, max(oy, y) + s)
+    if fuerza > 0
+        # La grieta queda en el fondo cuando el mono se marcha.
+        k = s / mono_arte()
+        gx = mono_impacto_x(x, s, espejo)
+        gy = mono_impacto_y(y, s)
+        self.movimiento.semilla = mono_lcg(self.movimiento.semilla)
+        rc = self.limpio.grieta(gx, gy, k, self.movimiento.semilla, fuerza) * k
+        _cg = self.pantalla.restaurar(&self.limpio, 2 * rc, gx - rc, gy - rc)
+        _d = dano.incluir(gx - rc, gy - rc, gx + rc, gy + rc)
+    _r = self.pantalla.restaurar(&self.limpio, s, ox, oy)
+    _b = self.cache.pintar(&mut self.pantalla, f, x, y, espejo)
+    if self.primero
+        self.primero = false
+        DanioMono(0, 0, self.pantalla.ancho, self.pantalla.alto)
+    else
+        dano

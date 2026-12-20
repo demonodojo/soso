@@ -2,24 +2,21 @@ import "../src/mono.sal"
 
 # Rasteriza el fotograma `f` a lado `s` y devuelve el píxel (sx, sy) del sprite.
 fn sprite_px(s: Int, f: Int, sx: Int, sy: Int) -> Int ! alloc
-    own = bytes_new(s * s * 4)
-    b = bytes_view_mem(bytes_ptr(own), s * s * 4)
-    _p = mono_pintar_fotograma(&mut b, s, f)
-    bytes_get_u32(b, (sy * s + sx) * 4)
+    sprite = SpriteMono.new(s, f)
+    _p = sprite.preparar()
+    bytes_get_u32(sprite.pixeles, (sy * s + sx) * 4)
 
 # Dos fotogramas del ciclo de andar son distintos.
 fn fotogramas_distintos(s: Int, f0: Int, f1: Int) -> Int ! alloc
     n = s * s * 4
-    a_own = bytes_new(n)
-    b_own = bytes_new(n)
-    a = bytes_view_mem(bytes_ptr(a_own), n)
-    b = bytes_view_mem(bytes_ptr(b_own), n)
-    _p0 = mono_pintar_fotograma(&mut a, s, f0)
-    _p1 = mono_pintar_fotograma(&mut b, s, f1)
+    a = SpriteMono.new(s, f0)
+    b = SpriteMono.new(s, f1)
+    _p0 = a.preparar()
+    _p1 = b.preparar()
     dif = 0
     i = 0
     while i < n
-        if bytes_get_u32(a, i) != bytes_get_u32(b, i)
+        if bytes_get_u32(a.pixeles, i) != bytes_get_u32(b.pixeles, i)
             dif = dif + 1
         i = i + 4
     dif
@@ -29,23 +26,20 @@ fn sin_rastro() -> Int ! alloc
     w = 300
     h = 200
     len = w * h * 4
-    pant_own = bytes_new(len)
-    limpio_own = bytes_new(len)
-    pant = bytes_ptr(pant_own)
-    limpio = bytes_ptr(limpio_own)
+    pant = LienzoMono.new(w, h, fmt_bgr())
+    limpio = LienzoMono.new(w, h, fmt_bgr())
     fondo = color_rgb(10, 20, 30)
-    _f = rellenar_rect(pant, len, w, h, w, 4, fmt_bgr(), 0, 0, w, h, fondo)
-    _c = copiar_rect(limpio, len, w, pant, len, w, 4, fmt_bgr(), 0, 0, 0, 0, w, h)
+    _f = rellenar_rect(pant.ptr(), len, w, h, w, 4, fmt_bgr(), 0, 0, w, h, fondo)
+    _c = limpio.copiar(&pant)
     s = 100
-    spr_own = bytes_new(s * s * 4)
-    spr = bytes_view_mem(bytes_ptr(spr_own), s * s * 4)
-    _p = mono_pintar_fotograma(&mut spr, s, mono_f_quieto())
-    _b1 = mono_blit(pant, len, w, h, fmt_bgr(), &spr, s, -20, 30, 0)
-    _r = mono_restaurar(pant, limpio, len, w, h, fmt_bgr(), s, -20, 30)
-    _b2 = mono_blit(pant, len, w, h, fmt_bgr(), &spr, s, 180, 90, 1)
-    if pixel_leer(pant, len, w, 4, fmt_bgr(), 30, 30 + mono_prueba_dy(s)) != fondo
+    spr = SpriteMono.new(s, mono_f_quieto())
+    _p = spr.preparar()
+    _b1 = pant.pintar(&spr, -20, 30, false)
+    _r = pant.restaurar(&limpio, s, -20, 30)
+    _b2 = pant.pintar(&spr, 180, 90, true)
+    if pixel_leer(pant.ptr(), len, w, 4, fmt_bgr(), 30, 30 + mono_prueba_dy(s)) != fondo
         1
-    elsif pixel_leer(pant, len, w, 4, fmt_bgr(), 180 + s - 1 - mono_prueba_dx(s), 90 + mono_prueba_dy(s)) != mono_piel()
+    elsif pixel_leer(pant.ptr(), len, w, 4, fmt_bgr(), 180 + s - 1 - mono_prueba_dx(s), 90 + mono_prueba_dy(s)) != mono_piel()
         2
     else
         0
@@ -55,11 +49,11 @@ fn grieta_ok() -> Int ! alloc
     w = 400
     h = 300
     len = w * h * 4
-    own = bytes_new(len)
-    p = bytes_ptr(own)
+    lienzo = LienzoMono.new(w, h, fmt_bgr())
+    p = lienzo.ptr()
     fondo = color_rgb(90, 120, 160)
     _f = rellenar_rect(p, len, w, h, w, 4, fmt_bgr(), 0, 0, w, h, fondo)
-    r = mono_grieta(p, len, w, h, fmt_bgr(), 200, 150, 4, 12345, 3)
+    r = lienzo.grieta(200, 150, 4, 12345, 3)
     cambiados = 0
     y = 150 - 40
     while y < 150 + 40
@@ -77,12 +71,107 @@ fn grieta_ok() -> Int ! alloc
         3
     elsif r * 4 > 150
         4
-    elsif mono_grieta(p, len, w, h, fmt_bgr(), 1, 1, 4, 777, 3) < 0
+    elsif lienzo.grieta(1, 1, 4, 777, 3) < 0
         5
-    elsif mono_grieta(p, len, w, h, fmt_bgr(), w - 2, h - 2, 4, 778, 3) < 0
+    elsif lienzo.grieta(w - 2, h - 2, 4, 778, 3) < 0
         6
     else
         0
+
+# El estado de la animación se avanza sin sockets ni reloj.
+fn movimiento_ok() -> Int ! alloc
+    w = 400
+    h = 300
+    s = mono_lado(h)
+    m = MovimientoMono.new(w, h, s, 12345, false)
+    _a = m.avanzar(w, h, s, false)
+    if m.x != 0 - s + mono_paso_px(s) || m.fotograma != 0
+        return 1
+    m.x = 100
+    m.y = 100
+    m.accion = MonoGolpe(4)
+    _g = m.avanzar(w, h, s, false)
+    if m.fuerza != 1 || m.fotograma != mono_f_golpe() || m.x != 100
+        return 2
+    m.accion = MonoGolpe(mono_golpe_ticks() - 1)
+    _f = m.avanzar(w, h, s, false)
+    _c = m.avanzar(w, h, s, false)
+    if m.x != 100 + mono_paso_px(s) || m.fuerza != 0
+        return 3
+    m.accion = MonoPausa(10)
+    _p = m.avanzar(w, h, s, false)
+    if m.fotograma != mono_f_parpadeo()
+        return 4
+    m.accion = MonoPausa(mono_pausa_ticks() - 1)
+    _p2 = m.avanzar(w, h, s, false)
+    _a2 = m.avanzar(w, h, s, false)
+    if m.x != 100 + 2 * mono_paso_px(s)
+        return 5
+    m.x = w
+    _v = m.avanzar(w, h, s, false)
+    if !m.espejo()
+        return 6
+    m.x = 0 - s
+    _v2 = m.avanzar(w, h, s, false)
+    if m.espejo()
+        return 7
+    0
+
+fn animacion_ok() -> Int ! alloc
+    w = 400
+    h = 300
+    pantalla = LienzoMono.new(w, h, fmt_bgr())
+    fondo = color_rgb(90, 120, 160)
+    _f = rellenar_rect(pantalla.ptr(), pantalla.longitud(), w, h, w, 4, fmt_bgr(), 0, 0, w, h, fondo)
+    a = AnimacionMono.new(pantalla, 12345, true)
+    d = a.avanzar(true)
+    if d.x0 != 0 || d.y0 != 0 || d.x1 != w || d.y1 != h
+        return 1
+    s = a.lado
+    x = mono_once_x(w, s)
+    y = mono_once_y(h, s)
+    if pixel_leer(a.pantalla.ptr(), a.pantalla.longitud(), w, 4, fmt_bgr(), x + mono_prueba_dx(s), y + mono_prueba_dy(s)) != mono_piel()
+        return 2
+    sprite = list_get(&a.cache.fotogramas, mono_f_quieto())
+    if bytes_len(sprite.pixeles) != s * s * 4
+        return 3
+    ptr = bytes_ptr(sprite.pixeles)
+    d2 = a.avanzar(true)
+    if d2.x0 != x || d2.y0 != y || d2.x1 != x + s || d2.y1 != y + s
+        return 4
+    sprite2 = list_get(&a.cache.fotogramas, mono_f_quieto())
+    if bytes_ptr(sprite2.pixeles) != ptr
+        return 5
+    0
+
+# El martillazo modifica el fondo y comunica toda la región de la grieta.
+fn animacion_golpe_ok() -> Int ! alloc
+    w = 400
+    h = 300
+    pantalla = LienzoMono.new(w, h, fmt_bgr())
+    _f = rellenar_rect(pantalla.ptr(), pantalla.longitud(), w, h, w, 4, fmt_bgr(), 0, 0, w, h, color_rgb(90, 120, 160))
+    a = AnimacionMono.new(pantalla, 12345, false)
+    a.movimiento.x = 100
+    a.movimiento.y = 100
+    _d0 = a.avanzar(false)
+    a.movimiento.accion = MonoGolpe(4)
+    s = a.lado
+    gx = mono_impacto_x(a.movimiento.x, s, false)
+    gy = mono_impacto_y(a.movimiento.y, s)
+    fondo = pixel_leer(a.limpio.ptr(), a.limpio.longitud(), w, 4, fmt_bgr(), gx, gy)
+    dano = a.avanzar(false)
+    roto = pixel_leer(a.limpio.ptr(), a.limpio.longitud(), w, 4, fmt_bgr(), gx, gy)
+    if roto == fondo || dano.x0 > gx || dano.y0 > gy || dano.x1 <= gx || dano.y1 <= gy
+        return 1
+    a.movimiento.accion = MonoAndando
+    a.movimiento.proxima = 1000
+    i = 0
+    while i < 80
+        _d = a.avanzar(false)
+        i = i + 1
+    if pixel_leer(a.pantalla.ptr(), a.pantalla.longitud(), w, 4, fmt_bgr(), gx, gy) != roto
+        return 2
+    0
 
 fn main() -> Int ! alloc
     s = 96
@@ -122,5 +211,11 @@ fn main() -> Int ! alloc
         16
     elsif grieta_ok() != 0
         30 + grieta_ok()
+    elsif movimiento_ok() != 0
+        40 + movimiento_ok()
+    elsif animacion_ok() != 0
+        50 + animacion_ok()
+    elsif animacion_golpe_ok() != 0
+        60 + animacion_golpe_ok()
     else
         0

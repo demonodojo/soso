@@ -3,208 +3,101 @@ import "proto.sal"
 import "superficie.sal"
 import "mono.sal"
 
-fn mono_cliente_crear(sock: Int, w: Int, h: Int, once: Int) -> Int ! io, alloc
-    m = msg_nuevo()
-    _h = msg_encode_hola(m, proto_version())
-    _w1 = write_fd(sock, m, msg_len())
-    m2 = msg_nuevo()
-    _t = msg_titulo_copiar(m2, 16, d"Mono")
-    _c = msg_encode_crear(m2, w, h, 16)
-    _w2 = write_fd(sock, m2, msg_len())
-    rep = msg_nuevo()
+# La conexión conserva los dos mensajes de trabajo durante toda su vida.
+struct ConexionMono
+    sock: Int
+    salida: Bytes
+    entrada: Bytes
+
+init ConexionMono(sock: Int) ! alloc
+    ConexionMono(sock, bytes_new(msg_len()), bytes_new(msg_len()))
+
+method ConexionMono.crear(&mut self, w: Int, h: Int, once: Bool) -> Int ! io, alloc
+    m = bytes_ptr(self.salida)
+    _h = msg_encode_hola_app(m, proto_version(), 0)
+    _w1 = write_fd(self.sock, m, msg_len())
+    _t = msg_titulo_copiar(m, 16, d"Mono")
+    _c = msg_encode_crear(m, w, h, 16)
+    _w2 = write_fd(self.sock, m, msg_len())
+    rep = bytes_ptr(self.entrada)
     n = 0
     espera = 0
     limite = 60000
-    if once != 0
+    if once
         limite = 3000
-    fin = 0
-    while fin == 0
-        if espera >= limite
-            fin = 1
-        if fin == 0
-            n = read_timeout_fd(sock, rep, msg_len(), 100)
-            if n == msg_len()
-                fin = 1
-            else
-                _s = sleep_ms(10)
-                espera = espera + 110
+    while n != msg_len() && espera < limite
+        n = read_timeout_fd(self.sock, rep, msg_len(), 100)
+        if n != msg_len()
+            _s = sleep_ms(10)
+            espera = espera + 110
     if n != msg_len()
-        1
-    else
-        if msg_get_op(rep) != op_ventana()
-            2
-        else
-            sid = msg_get_u32(rep, 8)
-            cw = msg_get_u32(rep, 12)
-            ch = msg_get_u32(rep, 16)
-            ptr = shm_map(sid)
-            if ptr < 0
-                3
-            else
-                slen = cw * ch * 4
-                fmt = msg_get_u32(rep, 20)
-                _a = mono_animar(sock, ptr, slen, cw, ch, fmt, once)
-                _x = close_fd(sock)
-                0
+        return 1
+    if msg_get_op(rep) != op_ventana()
+        return 2
+    sid = msg_get_u32(rep, 8)
+    cw = msg_get_u32(rep, 12)
+    ch = msg_get_u32(rep, 16)
+    ptr = shm_map(sid)
+    if ptr < 0
+        return 3
+    fmt = msg_get_u32(rep, 20)
+    pantalla = LienzoMono(bytes_view_mem(ptr, cw * ch * 4), cw, ch, fmt)
+    mono_animar(self, pantalla, once)
 
-fn mono_danio(sock: Int, md: Int, x0: Int, y0: Int, x1: Int, y1: Int, w: Int, h: Int) -> Int ! io, alloc
-    xa = max(0, x0)
-    ya = max(0, y0)
-    xb = min(w, x1)
-    yb = min(h, y1)
-    if xb > xa
-        if yb > ya
-            _dm = msg_encode_danio(md, xa, ya, xb - xa, yb - ya)
-            return write_fd(sock, md, msg_len())
+method ConexionMono.danio(&mut self, rect: &DanioMono, w: Int, h: Int) -> Int ! io, alloc
+    xa = max(0, rect.x0)
+    ya = max(0, rect.y0)
+    xb = min(w, rect.x1)
+    yb = min(h, rect.y1)
+    if xb > xa && yb > ya
+        md = bytes_ptr(self.salida)
+        _dm = msg_encode_danio(md, xa, ya, xb - xa, yb - ya)
+        return write_fd(self.sock, md, msg_len())
     1
 
-# Bucle del salvapantallas sobre la superficie (que llega con el escritorio
-# capturado): la oscurece, guarda esa copia limpia y en cada fotograma
-# restaura el cuadro anterior del mono y lo pinta en el nuevo.
-fn mono_animar(sock: Int, ptr: Int, slen: Int, cw: Int, ch: Int, fmt: Int, once: Int) -> Int ! io, alloc
-    s = mono_lado(ch)
-    _o = mono_oscurecer(ptr, slen, 110)
-    limpio_own = bytes_new(slen)
-    limpio = bytes_ptr(limpio_own)
-    _c = copiar_rect(limpio, slen, cw, ptr, slen, cw, 4, fmt, 0, 0, 0, 0, cw, ch)
-    md_own = bytes_new(msg_len())
-    md = bytes_ptr(md_own)
-    rep_own = bytes_new(msg_len())
-    rep = bytes_ptr(rep_own)
-    tam = s * s * 4
-    cache_own = bytes_new(tam * mono_n_fotogramas())
-    cache = bytes_ptr(cache_own)
-    hecho_own = bytes_new(mono_n_fotogramas())
-    hecho = bytes_view_mem(bytes_ptr(hecho_own), mono_n_fotogramas())
-    k0 = 0
-    while k0 < mono_n_fotogramas()
-        _h0 = bytes_set_u8(hecho, k0, 0)
-        k0 = k0 + 1
-    semilla = mono_lcg(uptime_ms() + 7)
-    dir = 1
-    x = 0 - s
-    y = mono_suelo(ch, s, semilla)
-    fase = 0
-    pausa = -1
-    golpe = -1
-    proxima = 40 + mod_pos(semilla, 60)
-    if once != 0
-        x = mono_once_x(cw, s)
-        y = mono_once_y(ch, s)
-    ox = x
-    oy = y
-    primero = 1
-    seguir = 1
-    while seguir != 0
-        f = mono_f_andar(fase)
-        fuerza = 0
-        if once != 0
-            f = mono_f_quieto()
-        elsif golpe >= 0
-            f = mono_f_golpe_tick(golpe)
-            fuerza = mono_golpe_en(golpe)
-            golpe = golpe + 1
-            if golpe >= mono_golpe_ticks()
-                golpe = -1
-        elsif pausa >= 0
-            f = mono_f_pausa(pausa)
-            pausa = pausa + 1
-            if pausa >= mono_pausa_ticks()
-                pausa = -1
-        else
-            fase = mod_pos(fase + 1, 8)
-            x = x + dir * mono_paso_px(s)
-            proxima = proxima - 1
-            if proxima <= 0
-                # Se para sólo donde se le ve entero.
-                if x >= 0
-                    if x + s <= cw
-                        # Casi siempre a martillazos; a veces saluda.
-                        semilla = mono_lcg(semilla)
-                        if mod_pos(semilla, 10) < 7
-                            golpe = 0
-                        else
-                            pausa = 0
-                        semilla = mono_lcg(semilla)
-                        proxima = 60 + mod_pos(semilla, 100)
-            if dir > 0
-                if x > cw
-                    dir = -1
-                    semilla = mono_lcg(semilla)
-                    y = mono_suelo(ch, s, semilla)
-            else
-                if x < 0 - s
-                    dir = 1
-                    semilla = mono_lcg(semilla)
-                    y = mono_suelo(ch, s, semilla)
-        spr = bytes_view_mem(cache + f * tam, tam)
-        if bytes_get_u8(hecho, f) == 0
-            _pf = mono_pintar_fotograma(&mut spr, s, f)
-            _hf = bytes_set_u8(hecho, f, 1)
-        espejo = 0
-        if dir < 0
-            espejo = 1
-        dx0 = min(ox, x)
-        dy0 = min(oy, y)
-        dx1 = max(ox, x) + s
-        dy1 = max(oy, y) + s
-        if fuerza > 0
-            # El golpe rompe la copia limpia: la grieta se queda aunque el mono
-            # se vaya. Se pasa a la pantalla y entra en el daño.
-            k = s / mono_arte()
-            gx = mono_impacto_x(x, s, espejo)
-            gy = mono_impacto_y(y, s)
-            semilla = mono_lcg(semilla)
-            rc = mono_grieta(limpio, slen, cw, ch, fmt, gx, gy, k, semilla, fuerza) * k
-            _cg = mono_restaurar(ptr, limpio, slen, cw, ch, fmt, 2 * rc, gx - rc, gy - rc)
-            dx0 = min(dx0, gx - rc)
-            dy0 = min(dy0, gy - rc)
-            dx1 = max(dx1, gx + rc)
-            dy1 = max(dy1, gy + rc)
-        _r = mono_restaurar(ptr, limpio, slen, cw, ch, fmt, s, ox, oy)
-        _b = mono_blit(ptr, slen, cw, ch, fmt, &spr, s, x, y, espejo)
-        wn = 0
-        if primero != 0
-            wn = mono_danio(sock, md, 0, 0, cw, ch, cw, ch)
-            primero = 0
-        else
-            wn = mono_danio(sock, md, dx0, dy0, dx1, dy1, cw, ch)
-        ox = x
-        oy = y
-        if wn <= 0
-            seguir = 0
-        rn = read_timeout_fd(sock, rep, msg_len(), 1)
-        if rn > 0
-            if msg_get_op(rep) == op_cerrar_wm()
-                seguir = 0
-        if once != 0
-            seguir = 0
-        if seguir != 0
+method ConexionMono.cerrar_solicitado(&mut self) -> Bool ! io, alloc
+    rep = bytes_ptr(self.entrada)
+    rn = read_timeout_fd(self.sock, rep, msg_len(), 1)
+    if rn > 0 && msg_get_op(rep) == op_cerrar_wm()
+        true
+    else
+        false
+
+# Bucle del salvapantallas: la animación posee su fondo y su caché. La
+# conexión únicamente comunica el daño y recibe el cierre del WM.
+fn mono_animar(conexion: &mut ConexionMono, pantalla: LienzoMono, once: Bool) -> Int ! io, alloc
+    animacion = AnimacionMono.new(pantalla, mono_lcg(uptime_ms() + 7), once)
+    seguir = true
+    while seguir
+        dano = animacion.avanzar(once)
+        wn = conexion.danio(&dano, animacion.pantalla.ancho, animacion.pantalla.alto)
+        cerrar = conexion.cerrar_solicitado()
+        if wn <= 0 || cerrar || once
+            seguir = false
+        if seguir
             _s = sleep_ms(mono_frame_ms())
     0
 
-fn mono_arg_once() -> Int ! io, alloc
+fn mono_arg_once() -> Bool ! io, alloc
     a = 1
-    ok = 0
     while a < argc()
-        if ok == 0
-            if str_eq(argv(a), d"--once") != 0
-                ok = 1
+        if str_eq(argv(a), d"--once") != 0
+            return true
         a = a + 1
-    ok
+    false
 
 fn main() -> Int ! io, alloc
     sock = -1
     intento = 0
-    while intento < 60
-        if sock < 0
-            sock = tcp_connect(puerto_wm(), 5000)
-        if sock >= 0
-            intento = 60
+    while intento < 60 && sock < 0
+        sock = tcp_connect(puerto_wm(), 5000)
         if sock < 0
             intento = intento + 1
             _s = sleep_ms(100)
     if sock < 0
         1
     else
-        mono_cliente_crear(sock, 640, 480, mono_arg_once())
+        conexion = ConexionMono.new(sock)
+        rc = conexion.crear(640, 480, mono_arg_once())
+        _x = close_fd(sock)
+        rc

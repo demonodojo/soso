@@ -92,6 +92,79 @@ method Superficies.set_stride(&mut self, slot: Int, v: Int) -> Int
     q.stride = v
     0
 
+# Rectángulos de daño en coordenadas de pantalla.
+struct RegionDanada
+    x0: Int
+    y0: Int
+    x1: Int
+    y1: Int
+
+method RegionDanada.area(&self) -> Int
+    (self.x1 - self.x0) * (self.y1 - self.y0)
+
+method RegionDanada.area_union(&self, x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+    (max(x1, self.x1) - min(x0, self.x0)) * (max(y1, self.y1) - min(y0, self.y0))
+
+method RegionDanada.fijar(&mut self, x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+    self.x0 = x0
+    self.y0 = y0
+    self.x1 = x1
+    self.y1 = y1
+    0
+
+method RegionDanada.fundir(&mut self, x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+    self.fijar(min(x0, self.x0), min(y0, self.y0), max(x1, self.x1), max(y1, self.y1))
+
+fn regiones_nuevas() -> List[RegionDanada] ! alloc
+    regiones = list_new[RegionDanada]()
+    i = 0
+    while i < wm_reg_max()
+        _r = list_push(&mut regiones, RegionDanada(0, 0, 0, 0))
+        i = i + 1
+    regiones
+
+# Última geometría comunicada al compositor por cada superficie.
+struct Geometria
+    valida: Bool
+    x: Int
+    y: Int
+    w: Int
+    h: Int
+    flags: Int
+    z: Int
+
+method Geometria.coincide(&self, x: Int, y: Int, w: Int, h: Int, flags: Int, z: Int) -> Bool
+    self.valida && self.x == x && self.y == y && self.w == w && self.h == h && self.flags == flags && self.z == z
+
+method Geometria.visible(&self) -> Bool
+    self.valida && wm_geo_visible(self.w, self.h, self.flags)
+
+method Geometria.fijar(&mut self, x: Int, y: Int, w: Int, h: Int, flags: Int, z: Int) -> Int
+    self.valida = true
+    self.x = x
+    self.y = y
+    self.w = w
+    self.h = h
+    self.flags = flags
+    self.z = z
+    0
+
+fn geometrias_nuevas() -> List[Geometria] ! alloc
+    geometrias = list_new[Geometria]()
+    i = 0
+    while i < wm_surf_max()
+        _g = list_push(&mut geometrias, Geometria(false, 0, 0, 0, 0, 0, 0))
+        i = i + 1
+    geometrias
+
+fn marcas_cliente_nuevas() -> List[Int] ! alloc
+    marcas = list_new[Int]()
+    i = 0
+    while i < tab_cap()
+        _m = list_push(&mut marcas, 0)
+        i = i + 1
+    marcas
+
 # Estado del gestor de ventanas. Antes era un bloque de 544 bytes con accesores
 # por desplazamiento; ahora es un struct con campos y la tabla de paneles viva.
 struct Estado
@@ -110,8 +183,8 @@ struct Estado
     dx1: Int
     dy1: Int
     salir: Int
-    msg_buf: Int
-    evt_buf: Int
+    msg_buf: Bytes
+    evt_buf: Bytes
     tab: Tabla
     focus: Int
     mosaic: Int
@@ -142,7 +215,7 @@ struct Estado
     ss_pid: Int
     ss_slot: Int
     ss_cap: Int
-    cursor_bak: Int
+    cursor_bak: Bytes
     clic_t: Int
     clic_i: Int
     hover: Int
@@ -150,25 +223,24 @@ struct Estado
     pend_app: Int
     pend_grupo: Int
     hover_pest: Int
-    escena: Int
+    escena: Bytes
     drop: Int
     ctx: Int
     ctx_x: Int
     ctx_y: Int
     ctx_modo: Int
     prims: Int
-    prims_buf: Int
+    prims_buf: Bytes
     pw: Int
     ph: Int
     pfmt: Int
     comp_fallos: Int
-    cli_atasco: Int
+    cli_atasco: List[Int]
     # Daño por región (ver `wm_danar`): hasta `wm_reg_max()` rectángulos en
-    # `reg_buf`, y el búfer auxiliar donde se pinta cada uno.
+    # `regiones`, y el búfer auxiliar donde se pinta cada uno.
     reg_n: Int
-    reg_buf: Int
-    scr_ptr: Int
-    scr_cap: Int
+    regiones: List[RegionDanada]
+    scr_buf: Bytes
     ctx_sel: Int
     # Escena GPU (también la de `--escena-cpu`): repintados pendientes por
     # superficie y la última geometría mandada de cada una.
@@ -177,9 +249,9 @@ struct Estado
     g_cab: Int
     g_bar: Int
     g_pop: Int
-    geo_buf: Int
+    geometrias: List[Geometria]
     cur_ok: Int
-    esp_buf: Int
+    esp_buf: Bytes
     listo: Int
     listo_lst: Int
     # Fondo de pantalla (`/var/fondo/fondo.sfi`, ver `wm_fondo_vigilar`): sólo
@@ -187,8 +259,7 @@ struct Estado
     # búfer guarda los píxeles en formato del framebuffer y detrás el color
     # medio de cada fila; `fondo_ok` dice si vale.
     fondo_auto: Int
-    fondo_buf: Int
-    fondo_cap: Int
+    fondo_buf: Bytes
     fondo_ok: Int
     fondo_filas: Int
     fondo_gen: Int
@@ -199,7 +270,7 @@ struct Estado
     # Reloj de la barra: minuto pintado, búfer de `clock_gettime` y zona
     # horaria (minutos sobre UTC y si sigue el horario de verano de la UE).
     reloj_min: Int
-    reloj_buf: Int
+    reloj_buf: Bytes
     zona_min: Int
     zona_ue: Int
     # Encaje a media pantalla durante un arrastre (`encaje_zona`) y posición
@@ -211,36 +282,36 @@ struct Estado
     # Indicador de red de la barra: estado pintado, último sondeo y búfer.
     red_est: Int
     red_chk: Int
-    red_buf: Int
+    red_buf: Bytes
     # Indicador de batería (`bat_estado`), último sondeo y búfer de `SYS_BATERIA`.
     bat_est: Int
     bat_chk: Int
-    bat_buf: Int
+    bat_buf: Bytes
     bat_lanzado: Int
     # Portapapeles (`wm_clip_cap` bytes de UTF-8) y selección con el ratón:
     # panel que se está seleccionando (-1 ninguno), panel con la selección a
     # la vista, y celda y hora del último clic para el doble clic.
-    clip: Int
+    clip: Bytes
     clip_n: Int
     sel_ix: Int
     sel_vis: Int
     sel_c: Int
     sel_t: Int
 
-init Estado(evt_buf: Int, msg_buf: Int) ! alloc
+init Estado() ! alloc
     Estado(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-           msg_buf, evt_buf, Tabla.new(), -1, 0, 0, 0, -1, 0, 0, 0, 0, 0,
+           bytes_new(msg_len()), bytes_new(24 * 8), Tabla.new(), -1, 0, 0, 0, -1, 0, 0, 0, 0, 0,
            0, 0, 0, 0, 1, 0, -1, 0, 0, Superficies.new(), tema_oscuro(), -1, -1,
            Fuentes.new(), 0, 0, -1, -1, 0,
-           bytes_leak(bytes_new(wm_cursor_bak_len())), 0, 0, 0,
-           -1, 0, 0, 0, esc_nueva(wm_escena_cap()), -1, -1, 0, 0, 0, 0,
-           bytes_leak(bytes_new(prims_fondo_buf_len())), 0, 0, 0, 0,
-           bytes_leak(bytes_new(tab_cap() * 4)),
-           0, bytes_leak(bytes_new(wm_reg_max() * 32)), 0, 0, -1,
-           0, 0, 0, 0, 0, bytes_leak(bytes_new(wm_geo_bytes())), 0,
-           bytes_leak(bytes_new(wm_esp_bytes())), 65535, 1,
-           0, 0, 0, 0, 0, 0, -100000, 0, -1, -1, bytes_leak(bytes_new(64)), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_leak(bytes_new(64)), -1, -100000, bytes_leak(bytes_new(64)), 0,
-           bytes_leak(bytes_new(wm_clip_cap())), 0, -1, -1, -1, 0)
+           bytes_new(wm_cursor_bak_len()), 0, 0, 0,
+           -1, 0, 0, 0, bytes_new(wm_escena_cap() * esc_prim_bytes()), -1, -1, 0, 0, 0, 0,
+           bytes_new(prims_fondo_buf_len()), 0, 0, 0, 0,
+           marcas_cliente_nuevas(),
+           0, regiones_nuevas(), bytes_new(0), -1,
+           0, 0, 0, 0, 0, geometrias_nuevas(), 0,
+           bytes_new(wm_esp_bytes()), 65535, 1,
+           0, bytes_new(0), 0, 0, 0, -100000, 0, -1, -1, bytes_new(64), 60, 1, 0, 0, 0, 0, -1, -100000, bytes_new(64), -1, -100000, bytes_new(64), 0,
+           bytes_new(wm_clip_cap()), 0, -1, -1, -1, 0)
 
 fn wm_escena_cap() -> Int
     160
@@ -251,30 +322,6 @@ fn comp_puerto() -> Int
 # Barra, menú, puntero, una por ranura (`3 + i`, `tab_cap` = 16) y el fondo.
 fn wm_surf_max() -> Int
     20
-
-fn wm_surf_slot() -> Int
-    48
-
-fn wm_surf_tab_bytes() -> Int
-    wm_surf_max() * wm_surf_slot()
-
-fn wm_surf_id() -> Int
-    0
-
-fn wm_surf_sid() -> Int
-    8
-
-fn wm_surf_ptr() -> Int
-    16
-
-fn wm_surf_w() -> Int
-    24
-
-fn wm_surf_h() -> Int
-    32
-
-fn wm_surf_stride() -> Int
-    40
 
 fn wm_surf_bar() -> Int
     0
@@ -292,9 +339,6 @@ fn wm_surf_fondo() -> Int
 
 fn wm_surf_win(i: Int) -> Int
     3 + i
-
-fn wm_surf_off(slot: Int, field: Int) -> Int
-    slot * wm_surf_slot() + field
 
 fn wm_cursor_w() -> Int
     12
@@ -355,26 +399,18 @@ fn wm_hover_ranura(v: Int, escala: Int) -> Int
 fn wm_reg_max() -> Int
     4
 
-fn wm_reg_get(st: &mut Estado, k: Int, c: Int) -> Int ! alloc
-    bytes_get_i64(bytes_view_mem(st.reg_buf, wm_reg_max() * 32), k * 32 + c * 8)
+fn wm_reg_area(st: &Estado, k: Int) -> Int
+    r = list_get(&st.regiones, k)
+    r.area()
 
-fn wm_reg_set(st: &mut Estado, k: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Int ! alloc
-    b = bytes_view_mem(st.reg_buf, wm_reg_max() * 32)
-    _a = bytes_set_i64(b, k * 32, x0)
-    _b = bytes_set_i64(b, k * 32 + 8, y0)
-    _c = bytes_set_i64(b, k * 32 + 16, x1)
-    _d = bytes_set_i64(b, k * 32 + 24, y1)
-    0
+# Área del rectángulo que envuelve la región y el rectángulo dado.
+fn wm_reg_area_union(st: &Estado, k: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+    r = list_get(&st.regiones, k)
+    r.area_union(x0, y0, x1, y1)
 
-fn wm_reg_area(st: &mut Estado, k: Int) -> Int ! alloc
-    (wm_reg_get(st, k, 2) - wm_reg_get(st, k, 0)) * (wm_reg_get(st, k, 3) - wm_reg_get(st, k, 1))
-
-# Área del rectángulo que envuelve la región `k` y el rectángulo dado.
-fn wm_reg_area_union(st: &mut Estado, k: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Int ! alloc
-    (max(x1, wm_reg_get(st, k, 2)) - min(x0, wm_reg_get(st, k, 0))) * (max(y1, wm_reg_get(st, k, 3)) - min(y0, wm_reg_get(st, k, 1)))
-
-fn wm_reg_fundir(st: &mut Estado, k: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Int ! alloc
-    wm_reg_set(st, k, min(x0, wm_reg_get(st, k, 0)), min(y0, wm_reg_get(st, k, 1)), max(x1, wm_reg_get(st, k, 2)), max(y1, wm_reg_get(st, k, 3)))
+fn wm_reg_fundir(st: &mut Estado, k: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+    r = list_get(&mut st.regiones, k)
+    r.fundir(x0, y0, x1, y1)
 
 fn wm_rects_cortan(ax0: Int, ay0: Int, ax1: Int, ay1: Int, bx0: Int, by0: Int, bx1: Int, by1: Int) -> Int
     if ax0 >= bx1
@@ -438,13 +474,15 @@ fn wm_danar_rect(st: &mut Estado, x0: Int, y0: Int, x1: Int, y1: Int, sw: Int, s
     k = 0
     while k < st.reg_n
         if hecho == 0
-            if wm_rects_cortan(x0, y0, x1, y1, wm_reg_get(st, k, 0) - 1, wm_reg_get(st, k, 1) - 1, wm_reg_get(st, k, 2) + 1, wm_reg_get(st, k, 3) + 1) != 0
+            r = list_get(&st.regiones, k)
+            if wm_rects_cortan(x0, y0, x1, y1, r.x0 - 1, r.y0 - 1, r.x1 + 1, r.y1 + 1) != 0
                 _f = wm_reg_fundir(st, k, x0, y0, x1, y1)
                 hecho = 1
         k = k + 1
     if hecho == 0
         if st.reg_n < wm_reg_max()
-            _s = wm_reg_set(st, st.reg_n, x0, y0, x1, y1)
+            r = list_get(&mut st.regiones, st.reg_n)
+            _s = r.fijar(x0, y0, x1, y1)
             st.reg_n = st.reg_n + 1
         else
             mejor = 0
@@ -661,10 +699,9 @@ fn wm_pintar_o_danar(st: &mut Estado, z: Int, x0: Int, y0: Int, x1: Int, y1: Int
 
 # Búfer auxiliar de al menos `n` bytes.
 fn wm_scr(st: &mut Estado, n: Int) -> Int ! alloc
-    if n > st.scr_cap
-        st.scr_ptr = bytes_leak(bytes_new(n))
-        st.scr_cap = n
-    st.scr_ptr
+    if n > bytes_len(st.scr_buf)
+        st.scr_buf = bytes_new(n)
+    bytes_ptr(st.scr_buf)
 
 # Fondo (el mismo que `wm_pintar_fondo`) de la región, trasladado.
 fn wm_fondo_region(st: &mut Estado, b: Int, bl: Int, rw: Int, rh: Int, bpp: Int, fmt: Int, rx0: Int, ry0: Int, sh: Int) -> Int ! alloc
@@ -676,7 +713,7 @@ fn wm_fondo_region(st: &mut Estado, b: Int, bl: Int, rw: Int, rh: Int, bpp: Int,
         xb = min(rx0 + rw, st.pw)
         if yb > ya
             if xb > xa
-                _c = copiar_rect(b, bl, rw, st.fondo_buf, st.fondo_cap, st.pw, bpp, fmt, xa - rx0, ya - ry0, xa, ya, xb - xa, yb - ya)
+                _c = copiar_rect(b, bl, rw, bytes_ptr(st.fondo_buf), bytes_len(st.fondo_buf), st.pw, bpp, fmt, xa - rx0, ya - ry0, xa, ya, xb - xa, yb - ya)
         return 0
     t = wm_tema_id(st)
     ar = tema_fondo_arriba(t)
@@ -732,10 +769,11 @@ fn wm_contenido_region(st: &mut Estado, i: Int, b: Int, bl: Int, rw: Int, rh: In
 
 # Recompone la región `k` en el búfer auxiliar y la copia a `compos`.
 fn wm_repintar_region(st: &mut Estado, k: Int, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! io, alloc
-    rx0 = wm_reg_get(st, k, 0)
-    ry0 = wm_reg_get(st, k, 1)
-    rx1 = wm_reg_get(st, k, 2)
-    ry1 = wm_reg_get(st, k, 3)
+    r = list_get(&st.regiones, k)
+    rx0 = r.x0
+    ry0 = r.y0
+    rx1 = r.x1
+    ry1 = r.y1
     rw = rx1 - rx0
     rh = ry1 - ry0
     if rw <= 0
@@ -779,7 +817,7 @@ fn wm_repintar_region(st: &mut Estado, k: Int, compos: Int, clen: Int, sw: Int, 
         wm_marcar_dirty(st, rx0, ry0, rx1, ry1)
 
 fn wm_cursor_bak(st: &mut Estado) -> Int ! alloc
-    st.cursor_bak
+    bytes_ptr(st.cursor_bak)
 
 fn wm_cursor_bak_len() -> Int
     wm_cursor_w() * wm_cursor_h() * 4
@@ -1167,14 +1205,13 @@ fn wm_fondo_lanzar(arg: String) -> Int ! io, alloc
 # Carga los píxeles (y las medias por fila) que siguen a la cabecera.
 fn wm_fondo_leer(st: &mut Estado, fd: Int, w: Int, h: Int, gen: Int) -> Int ! io, alloc
     n = w * h * 4 + h * 4
-    if n > st.fondo_cap
+    if n > bytes_len(st.fondo_buf)
         st.fondo_ok = 0
-        st.fondo_buf = bytes_leak(bytes_new(n))
-        st.fondo_cap = n
-    leido = wm_leer_todo(fd, st.fondo_buf, n)
+        st.fondo_buf = bytes_new(n)
+    leido = wm_leer_todo(fd, bytes_ptr(st.fondo_buf), n)
     if leido == n
         st.fondo_ok = 1
-        st.fondo_filas = st.fondo_buf + w * h * 4
+        st.fondo_filas = w * h * 4
         st.fondo_gen = gen
     else
         # A medias el búfer ya no vale: degradado hasta el próximo intento.
@@ -1231,7 +1268,7 @@ fn wm_fondo_vigilar(st: &mut Estado, sw: Int, sh: Int, fmt: Int) -> Int ! io, al
 # Color medio de la fila `y` de la imagen de fondo.
 fn wm_fondo_fila_img(st: &mut Estado, y: Int, sh: Int) -> Int ! alloc
     yy = max(0, min(y, sh - 1))
-    bytes_get_u32(bytes_view_mem(st.fondo_filas, sh * 4), yy * 4) & 16777215
+    bytes_get_u32(st.fondo_buf, st.fondo_filas + yy * 4) & 16777215
 
 fn wm_fondo_rgb_fila(st: &mut Estado, y: Int, sh: Int) -> Int ! alloc
     if st.fondo_ok != 0
@@ -1262,7 +1299,7 @@ fn wm_menu_rgb_fila(st: &mut Estado, y: Int, sh: Int, my: Int) -> Int ! alloc
 fn wm_pintar_fondo(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! alloc
     bh = wm_bar_h(st)
     if st.fondo_ok != 0
-        _c = copiar_rect(compos, clen, stride, st.fondo_buf, st.fondo_cap, sw, bpp, fmt, 0, bh, 0, bh, sw, sh - bh)
+        _c = copiar_rect(compos, clen, stride, bytes_ptr(st.fondo_buf), bytes_len(st.fondo_buf), sw, bpp, fmt, 0, bh, 0, bh, sw, sh - bh)
         return 0
     _g = degradado_vertical(compos, clen, sw, sh, stride, bpp, fmt, 0, bh, sw, sh, tema_fondo_arriba(wm_tema_id(st)), tema_fondo_abajo(wm_tema_id(st)))
     0
@@ -1277,7 +1314,7 @@ fn wm_broadcast_tema(st: &mut Estado) -> Int ! io, alloc
             if st.tab.tipo(i) == tab_tipo_cli()
                 if st.tab.fase(i) == 2
                     fd = st.tab.fd(i)
-                    msg = st.msg_buf
+                    msg = bytes_ptr(st.msg_buf)
                     _e = msg_encode_tema(msg, wm_tema_id(st))
                     _w = wm_cli_enviar(st, fd, msg)
         i = i + 1
@@ -1305,7 +1342,7 @@ fn wm_enviar_escala_slot(st: &mut Estado, i: Int) -> Int ! io, alloc
         if st.tab.fase(i) == 2
             fd = st.tab.fd(i)
             nv = wm_tab_escala(st, i)
-            msg = st.msg_buf
+            msg = bytes_ptr(st.msg_buf)
             _e = msg_encode_escala(msg, nv, fuente_gw(nv), fuente_gh(nv))
             _w = wm_cli_enviar(st, fd, msg)
     0
@@ -1490,28 +1527,28 @@ fn wm_texto(st: &mut Estado, compos: Int, clen: Int, stride: Int, bpp: Int, fmt:
 
 # Un rectángulo redondeado suelto, como escena de una primitiva (barra, menú, lista de ventanas).
 fn wm_esc_rr(st: &mut Estado, compos: Int, clen: Int, w: Int, h: Int, stride: Int, bpp: Int, fmt: Int, x0: Int, y0: Int, x1: Int, y1: Int, rs: Int, rgb: Int) -> Int ! alloc
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = esc_rrect(e, cap, 0, x0, y0, x1, y1, rs, rgb, 255, 0, 0)
     esc_cpu_ejecutar(compos, clen, w, h, stride, bpp, fmt, e, cap, n)
 
 # Rectángulo redondeado con alfa (resaltes sobre la barra o el panel).
 fn wm_esc_rr_alfa(st: &mut Estado, compos: Int, clen: Int, w: Int, h: Int, stride: Int, bpp: Int, fmt: Int, x0: Int, y0: Int, x1: Int, y1: Int, rs: Int, rgb: Int, alfa: Int) -> Int ! alloc
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = esc_rrect(e, cap, 0, x0, y0, x1, y1, rs, rgb, alfa, 0, 0)
     esc_cpu_ejecutar(compos, clen, w, h, stride, bpp, fmt, e, cap, n)
 
 # Icono `tipo` (iconos.sal) de lado `s` en (x, y).
 fn wm_icono(st: &mut Estado, compos: Int, clen: Int, w: Int, h: Int, stride: Int, bpp: Int, fmt: Int, tipo: Int, x: Int, y: Int, s: Int) -> Int ! alloc
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = icono_escena(e, cap, 0, tipo, x, y, s)
     esc_cpu_ejecutar(compos, clen, w, h, stride, bpp, fmt, e, cap, n)
 
 # Icono con sombra suave debajo (baldosas del panel).
 fn wm_icono_sombra(st: &mut Estado, compos: Int, clen: Int, w: Int, h: Int, stride: Int, bpp: Int, fmt: Int, tipo: Int, x: Int, y: Int, s: Int, alfa: Int) -> Int ! alloc
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = esc_sombra(e, cap, 0, x, y, x + s, y + s, s * 24 / 100, max(2, s / 16), max(4, s / 6), color_rgb(0, 0, 0), alfa)
     _s = esc_cpu_ejecutar(compos, clen, w, h, stride, bpp, fmt, e, cap, n)
@@ -1552,7 +1589,7 @@ fn wm_pintar_boton_barra(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: I
             _h = wm_esc_rr_alfa(st, compos, clen, sw, sh, stride, bpp, fmt, x0, ty, x0 + bw, ty + bt, rs, tema_texto(tema), wm_alfa_hover(st))
         s = gh * 8 / 10
         ix = x0 + lanz_margen(gw)
-        e = st.escena
+        e = bytes_ptr(st.escena)
         cap = wm_escena_cap()
         n = icono_rejilla(e, cap, 0, ix, ty + (bt - s) / 2, s, fg)
         _g = esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
@@ -1803,7 +1840,7 @@ fn wm_cerrar_indice(st: &mut Estado, i: Int) -> Int ! io, alloc
 fn wm_cerrar_pestana(st: &mut Estado, m: Int) -> Int ! io, alloc
     if st.tab.tipo(m) == tab_tipo_cli()
         fd = st.tab.fd(m)
-        msg = st.msg_buf
+        msg = bytes_ptr(st.msg_buf)
         _e = msg_set_op(msg, op_cerrar_wm())
         _w = wm_cli_enviar(st, fd, msg)
     wm_cerrar_indice(st, m)
@@ -2111,7 +2148,12 @@ fn wm_compose(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stride:
         if gmode == 0
             r = 0
             while r < st.reg_n
-                if wm_ctx_toca(st, wm_reg_get(st, r, 0), wm_reg_get(st, r, 1), wm_reg_get(st, r, 2), wm_reg_get(st, r, 3)) != 0
+                region = list_get(&st.regiones, r)
+                x0 = region.x0
+                y0 = region.y0
+                x1 = region.x1
+                y1 = region.y1
+                if wm_ctx_toca(st, x0, y0, x1, y1) != 0
                     ctx_pinta = 1
                 _rg = wm_repintar_region(st, r, compos, clen, sw, sh, stride, bpp, fmt)
                 r = r + 1
@@ -2154,13 +2196,11 @@ fn wm_gpu_ocultar_fuera_de_z(st: &mut Estado) -> Int ! io, alloc
     i = 0
     while i < tab_cap()
         id = wm_surf_win(i)
-        if id < wm_geo_n()
+        if id < wm_surf_max()
             if wm_en_z(st, i) == 0
-                oculta = 0
-                if wm_geo_get(st, id, 0) != 0
-                    if wm_geo_visible(wm_geo_get(st, id, 3), wm_geo_get(st, id, 4), wm_geo_get(st, id, 5)) == 0
-                        oculta = 1
-                if oculta == 0
+                g = list_get(&st.geometrias, id)
+                oculta = g.valida && !g.visible()
+                if !oculta
                     _g = wm_comp_send_geom(st, fd, id, 0, 0, 0, 0, comp_geom_hidden(), 50)
         i = i + 1
     0
@@ -2689,7 +2729,7 @@ fn wm_pintar_marco_s(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp:
     gmode = wm_comp_gpu_mode(st)
     maxim = wm_maximizada(st, i)
     # El marco se describe como escena de primitivas y se ejecuta con el backend CPU.
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = 0
     if gmode == 0
@@ -2759,95 +2799,63 @@ fn wm_comp_tgt(st: &mut Estado, compos: Int, surf_id: Int) -> Int ! alloc
             compos
 
 fn wm_comp_send_bind(st: &mut Estado, fd: Int, id: Int, sid: Int, w: Int, h: Int, stride: Int) -> Int ! io, alloc
-    m = st.msg_buf
+    m = bytes_ptr(st.msg_buf)
     _e = msg_encode_comp_bind(m, id, sid, w, h, stride)
     _w = wm_comp_escribir(st, fd, m, msg_len())
     0
 
-# Caché de la última geometría mandada por superficie: (válida, x, y, w, h, flags, z).
-fn wm_geo_n() -> Int
-    20
-
-fn wm_geo_bytes() -> Int
-    wm_geo_n() * 56
-
-fn wm_geo_get(st: &mut Estado, id: Int, c: Int) -> Int ! alloc
-    bytes_get_i64(bytes_view_mem(st.geo_buf, wm_geo_bytes()), id * 56 + c * 8)
-
-fn wm_geo_set(st: &mut Estado, id: Int, c: Int, v: Int) -> Int ! alloc
-    bytes_set_i64(bytes_view_mem(st.geo_buf, wm_geo_bytes()), id * 56 + c * 8, v)
-    0
-
 # Olvida todas: la siguiente geometría de cada superficie se manda sí o sí.
-fn wm_geo_olvidar(st: &mut Estado) -> Int ! alloc
+fn wm_geo_olvidar(st: &mut Estado) -> Int
     k = 0
-    while k < wm_geo_n()
-        _v = wm_geo_set(st, k, 0, 0)
+    while k < wm_surf_max()
+        g = list_get(&mut st.geometrias, k)
+        g.valida = false
         k = k + 1
     0
 
-fn wm_geo_visible(w: Int, h: Int, flags: Int) -> Int
-    if (flags & comp_geom_hidden()) != 0
-        0
-    elsif w <= 0
-        0
-    elsif h <= 0
-        0
-    else
-        1
+fn wm_geo_visible(w: Int, h: Int, flags: Int) -> Bool
+    (flags & comp_geom_hidden()) == 0 && w > 0 && h > 0
 
 # Manda la geometría sólo si cambió, y daña lo que ocupaba antes y lo que ocupa
 # ahora: el COMMIT recompone ese rectángulo con lo que haya debajo.
 fn wm_comp_send_geom(st: &mut Estado, fd: Int, id: Int, x: Int, y: Int, w: Int, h: Int, flags: Int, z: Int) -> Int ! io, alloc
     if id < 0
         wm_comp_send_geom_ya(st, fd, id, x, y, w, h, flags, z)
-    elsif id >= wm_geo_n()
+    elsif id >= wm_surf_max()
         wm_comp_send_geom_ya(st, fd, id, x, y, w, h, flags, z)
     else
-        igual = 0
-        if wm_geo_get(st, id, 0) != 0
-            if wm_geo_get(st, id, 1) == x
-                if wm_geo_get(st, id, 2) == y
-                    if wm_geo_get(st, id, 3) == w
-                        if wm_geo_get(st, id, 4) == h
-                            if wm_geo_get(st, id, 5) == flags
-                                if wm_geo_get(st, id, 6) == z
-                                    igual = 1
-        if igual != 0
+        g = list_get(&st.geometrias, id)
+        igual = g.coincide(x, y, w, h, flags, z)
+        visible = g.visible()
+        ox = g.x
+        oy = g.y
+        ow = g.w
+        oh = g.h
+        if igual
             0
         else
-            if wm_geo_get(st, id, 0) != 0
-                ow = wm_geo_get(st, id, 3)
-                oh = wm_geo_get(st, id, 4)
-                if wm_geo_visible(ow, oh, wm_geo_get(st, id, 5)) != 0
-                    ox = wm_geo_get(st, id, 1)
-                    oy = wm_geo_get(st, id, 2)
-                    _do = wm_marcar_dirty(st, ox, oy, ox + ow, oy + oh)
-            if wm_geo_visible(w, h, flags) != 0
+            if visible
+                _do = wm_marcar_dirty(st, ox, oy, ox + ow, oy + oh)
+            if wm_geo_visible(w, h, flags)
                 _dn = wm_marcar_dirty(st, x, y, x + w, y + h)
-            _a = wm_geo_set(st, id, 0, 1)
-            _b = wm_geo_set(st, id, 1, x)
-            _c = wm_geo_set(st, id, 2, y)
-            _d = wm_geo_set(st, id, 3, w)
-            _e = wm_geo_set(st, id, 4, h)
-            _f = wm_geo_set(st, id, 5, flags)
-            _g = wm_geo_set(st, id, 6, z)
+            nueva = list_get(&mut st.geometrias, id)
+            _g = nueva.fijar(x, y, w, h, flags, z)
             wm_comp_send_geom_ya(st, fd, id, x, y, w, h, flags, z)
 
 fn wm_comp_send_geom_ya(st: &mut Estado, fd: Int, id: Int, x: Int, y: Int, w: Int, h: Int, flags: Int, z: Int) -> Int ! io, alloc
-    m = st.msg_buf
+    m = bytes_ptr(st.msg_buf)
     _e = msg_encode_comp_geom(m, id, x, y, w, h, flags, z)
     _w = wm_comp_escribir(st, fd, m, msg_len())
     0
 
 fn wm_comp_send_dmap(st: &mut Estado, fd: Int, id: Int, x: Int, y: Int, w: Int, h: Int) -> Int ! io, alloc
-    m = st.msg_buf
+    m = bytes_ptr(st.msg_buf)
     _e = msg_encode_comp_dmap(m, id, x, y, w, h)
     _w = wm_comp_escribir(st, fd, m, msg_len())
     0
 
 fn wm_comp_send_commit(st: &mut Estado, fd: Int, x: Int, y: Int, w: Int, h: Int, flags: Int) -> Int ! io, alloc
-    m = st.msg_buf
+    m = bytes_ptr(st.msg_buf)
     _e = msg_encode_comp_commit(m, x, y, w, h, flags)
     _w = wm_comp_escribir(st, fd, m, msg_len())
     0
@@ -3001,9 +3009,9 @@ fn wm_prims_fondo(st: &mut Estado, fd: Int, x0: Int, y0: Int, x1: Int, y1: Int) 
         2
     else
         tema = wm_tema_id(st)
-        buf = st.prims_buf
+        buf = bytes_ptr(st.prims_buf)
         total = prims_fondo_comando(buf, st.pfmt, x0, ya, x1 - x0, y1 - ya, bh, st.pw, st.ph, tema_fondo_arriba(tema), tema_fondo_abajo(tema))
-        m = st.msg_buf
+        m = bytes_ptr(st.msg_buf)
         _e = msg_encode_comp_prims(m, total, x0, ya, x1 - x0, y1 - ya, comp_gprim_flag_no_present())
         w1 = wm_comp_escribir(st, fd, m, msg_len())
         w2 = 0
@@ -3021,7 +3029,7 @@ fn wm_prims_fondo(st: &mut Estado, fd: Int, x0: Int, y0: Int, x1: Int, y1: Int) 
 # que llegó tarde a su espera (PRIMS_ACK tras su plazo) desalineaba todas las
 # siguientes y cada fotograma contaba como fallo.
 fn wm_comp_esperar(st: &mut Estado, fd: Int, op: Int, plazo: Int) -> Int ! io, alloc
-    m = st.msg_buf
+    m = bytes_ptr(st.msg_buf)
     r = -1
     vueltas = 0
     t0 = uptime_ms()
@@ -3327,7 +3335,7 @@ fn wm_comp_flush(st: &mut Estado, compos: Int, clen: Int) -> Int ! io, alloc
             y1 = st.dy1
             if x1 > x0
                 if y1 > y0
-                    m = st.msg_buf
+                    m = bytes_ptr(st.msg_buf)
                     _e = msg_encode_comp_frame(m, x0, y0, x1 - x0, y1 - y0)
                     _w = wm_comp_escribir(st, fd, m, msg_len())
                     st.dx0 = 0
@@ -3410,7 +3418,7 @@ fn wm_redim_slot_uno(st: &mut Estado, i: Int, fmt: Int, compos: Int, clen: Int, 
                 sptr = shm_map(sid)
                 if sptr >= 0
                     old = st.tab.shm_id(i)
-                    msg = st.msg_buf
+                    msg = bytes_ptr(st.msg_buf)
                     _e = msg_encode_redim(msg, cw, ch, sid)
                     _w = wm_cli_enviar(st, fd, msg)
                     if old > 0
@@ -3610,7 +3618,7 @@ fn wm_atender_cliente_tab(st: &mut Estado, i: Int, compos: Int, clen: Int, strid
         if seguir == 0
             tandas = wm_cli_tandas()
         else
-            m = st.msg_buf
+            m = bytes_ptr(st.msg_buf)
             n = read_timeout_fd(fd, m, msg_len(), 1)
             if n == 0
                 _c = wm_cerrar_indice(st, i)
@@ -3645,7 +3653,7 @@ fn wm_reenviar_raton_slot(st: &mut Estado, i0: Int, x: Int, y: Int, botones: Int
                     if lx < cw
                         if ly < ch
                             fd = st.tab.fd(i)
-                            msg = st.msg_buf
+                            msg = bytes_ptr(st.msg_buf)
                             _e = msg_encode_raton(msg, lx, ly, botones)
                             _w = wm_cli_enviar(st, fd, msg)
     0
@@ -3730,7 +3738,7 @@ fn wm_pintar_encaje(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, s
     y1 = sh - m
     r = metrica_radio(wm_gh_wm(st)) * 2
     ac = tema_acento(wm_tema_id(st))
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = esc_rrect(e, cap, 0, x0, y0, x1, y1, esc_radios(r, r, r, r), ac, 56, 0, 0)
     n = esc_rrect(e, cap, n, x0, y0, x1, y0 + 2, esc_radios(1, 1, 1, 1), ac, 200, 0, 0)
@@ -3977,11 +3985,11 @@ fn wm_local(st: &mut Estado, t: Int) -> Int
     l
 
 fn wm_ahora_utc(st: &mut Estado) -> Int ! io, alloc
-    r = syscall(72, 0, st.reloj_buf, 0, 0, 0, 0)
+    r = syscall(72, 0, bytes_ptr(st.reloj_buf), 0, 0, 0, 0)
     if r < 0
         0
     else
-        bytes_get_i64(bytes_view_mem(st.reloj_buf, 16), 0)
+        bytes_get_i64(st.reloj_buf, 0)
 
 fn wm_dos_cifras(v: Int) -> String ! alloc
     if v < 10
@@ -4103,7 +4111,7 @@ fn wm_bat_sondear(st: &mut Estado) -> Int ! io, alloc
     if ahora - st.bat_chk < 10000
         return 0
     st.bat_chk = ahora
-    b = st.bat_buf
+    b = bytes_ptr(st.bat_buf)
     v = bytes_view_mem(b, 32)
     k = 0
     while k < 32
@@ -4154,7 +4162,7 @@ fn wm_pintar_bat(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stri
         _t = wm_texto(st, compos, clen, stride, bpp, fmt, txt, xt, ty + 2, wm_color_texto_barra(st), wm_barra_rgb_fila(st, ty + gh / 2, sh))
         xt = xt - 6
     tema = wm_tema_id(st)
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = icono_bat_escena(e, cap, 0, st.bat_est, xt - bat_icono_ancho(s), y, s, wm_color_texto_barra(st), tema_texto_tenue(tema), bg)
     _x = esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
@@ -4168,7 +4176,7 @@ fn wm_red_sondear(st: &mut Estado) -> Int ! io, alloc
     if ahora - st.red_chk < 2000
         return 0
     st.red_chk = ahora
-    b = st.red_buf
+    b = bytes_ptr(st.red_buf)
     v = bytes_view_mem(b, 64)
     k = 0
     while k < 64
@@ -4191,7 +4199,7 @@ fn wm_pintar_red(st: &mut Estado, compos: Int, clen: Int, sw: Int, sh: Int, stri
     y = (wm_bar_h(st) - s) / 2
     bg = wm_barra_rgb_fila(st, y + s / 2, sh)
     tema = wm_tema_id(st)
-    e = st.escena
+    e = bytes_ptr(st.escena)
     cap = wm_escena_cap()
     n = icono_red_escena(e, cap, 0, st.red_est, x1 - s, y, s, wm_color_texto_barra(st), tema_texto_tenue(tema), bg)
     _x = esc_cpu_ejecutar(compos, clen, sw, sh, stride, bpp, fmt, e, cap, n)
@@ -4682,7 +4690,7 @@ fn wm_sel_copiar(st: &mut Estado, p: Int) -> Int ! alloc
         if st.tab.term_sel_hay(p) != 0
             cols = st.tab.term_cols(p)
             glen = cols * st.tab.term_rows(p) * celda_bytes()
-            st.clip_n = st.tab.term_sel_texto(p, st.tab.shm_ptr(p), glen, st.clip, wm_clip_cap())
+            st.clip_n = st.tab.term_sel_texto(p, st.tab.shm_ptr(p), glen, bytes_ptr(st.clip), wm_clip_cap())
     0
 
 # Ctrl+Mayús+C: copia la selección de la terminal con foco, si la tiene.
@@ -4700,12 +4708,12 @@ fn wm_pegar(st: &mut Estado) -> Int ! io, alloc
     if fi >= 0
         if n > 0
             p = st.tab.grupo_panel_activo(fi)
-            clip = bytes_view_mem(st.clip, wm_clip_cap())
+            clip = bytes_view_mem(bytes_ptr(st.clip), wm_clip_cap())
             if st.tab.tipo(p) == tab_tipo_term()
                 # A trozos de un mensaje: un `write` por tecla serían 64 Ki
                 # llamadas para un portapapeles lleno.
                 fd = st.tab.fd(p)
-                msg = bytes_view_mem(st.msg_buf, msg_len())
+                msg = bytes_view_mem(bytes_ptr(st.msg_buf), msg_len())
                 o = 0
                 while o < n
                     k = min(n - o, msg_len())
@@ -4713,7 +4721,7 @@ fn wm_pegar(st: &mut Estado) -> Int ! io, alloc
                     while j < k
                         _b = bytes_set_u8(msg, j, bytes_get_u8(clip, o + j))
                         j = j + 1
-                    w = write_fd(fd, st.msg_buf, k)
+                    w = write_fd(fd, bytes_ptr(st.msg_buf), k)
                     if w <= 0
                         o = n
                     o = o + k
@@ -4864,7 +4872,7 @@ fn wm_raton_btn(st: &mut Estado, x: Int, y: Int, botones: Int, compos: Int, clen
 fn wm_reenviar_tecla(st: &mut Estado, key: Int, mods: Int) -> Int ! io, alloc
     if st.fase == 2
         fd = st.cli_fd
-        msg = st.msg_buf
+        msg = bytes_ptr(st.msg_buf)
         _e = msg_encode_tecla(msg, key, mods)
         _w = wm_cli_enviar(st, fd, msg)
     0
@@ -4876,13 +4884,13 @@ fn wm_tecla_foco(st: &mut Estado, key: Int) -> Int ! io, alloc
     if fi >= 0
         if st.tab.tipo(fi) == tab_tipo_term()
             fd = st.tab.fd(fi)
-            msg = st.msg_buf
+            msg = bytes_ptr(st.msg_buf)
             b = bytes_view_mem(msg, msg_len())
             bytes_set_u8(b, 0, u8(key))
             _w = write_fd(fd, msg, 1)
         if st.tab.tipo(fi) != tab_tipo_term()
             _s = st.cargar_panel(fi)
-            msg = st.msg_buf
+            msg = bytes_ptr(st.msg_buf)
             _e = msg_encode_tecla(msg, key, 0)
             _w = wm_cli_enviar(st, st.cli_fd, msg)
             _t = st.guardar_panel(fi)
@@ -4920,7 +4928,7 @@ fn wm_tecla_foco_secuencia(st: &mut Estado, evt: Int, evt_len: Int, i: Int, n: I
                         if fin == 68
                             flecha = 1
                     if flecha != 0
-                        msg = st.msg_buf
+                        msg = bytes_ptr(st.msg_buf)
                         b = bytes_view_mem(msg, msg_len())
                         _a = bytes_set_u8(b, 0, 27)
                         _b = bytes_set_u8(b, 1, u8(intro))
@@ -5153,7 +5161,7 @@ fn wm_slot_atender_term(st: &mut Estado, i: Int, compos: Int, clen: Int, stride:
         if vivo < 0
             _c = wm_cerrar_indice(st, i)
         if vivo >= 0
-            buf = st.msg_buf
+            buf = bytes_ptr(st.msg_buf)
             n = 0
             if wm_listo(st, i) != 0
                 n = read_timeout_fd(fd, buf, msg_len(), 1)
@@ -5367,13 +5375,14 @@ fn wm_cli_plazo_ms() -> Int
 fn wm_cli_atasco_max_ms() -> Int
     3000
 
-# Marca por ranura (u32): 0 = al día; 1 = mensaje partido, hay que cortar ya;
+# Marca por ranura: 0 = al día; 1 = mensaje partido, hay que cortar ya;
 # si no, centésimas de segundo (+2) desde que no cabe nada.
 fn wm_cli_atasco(st: &mut Estado, i: Int) -> Int ! alloc
-    msg_get_u32(st.cli_atasco, i * 4)
+    list_get(&st.cli_atasco, i)
 
 fn wm_cli_marcar(st: &mut Estado, i: Int, v: Int) -> Int ! alloc
-    msg_set_u32(st.cli_atasco, i * 4, v)
+    list_set(&mut st.cli_atasco, i, v)
+    0
 
 fn wm_cli_ahora() -> Int ! io
     uptime_ms() / 10 + 2
@@ -5555,7 +5564,7 @@ fn wm_keepalive_arranque_ms() -> Int
 fn wm_tick(st: &mut Estado, listener: Int, compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! io, alloc
     _ka = fb_keepalive(wm_keepalive_ms())
     _ps = wm_cargar_psf(st, sw)
-    evt = st.evt_buf
+    evt = bytes_ptr(st.evt_buf)
     _in = wm_drenar_input(st, evt, 24 * 8, compos, clen, sw, sh, stride, bpp, fmt)
     _ss = wm_ss_idle(st, compos, clen, sw, sh, stride, bpp, fmt)
     _fv = wm_fondo_vigilar(st, sw, sh, fmt)
@@ -5612,7 +5621,7 @@ fn wm_plazo_espera(st: &mut Estado) -> Int ! alloc
 
 fn wm_esperar(st: &mut Estado, listener: Int) -> Int ! io, alloc
     plazo = wm_plazo_espera(st)
-    b = bytes_view_mem(st.esp_buf, wm_esp_bytes())
+    b = bytes_view_mem(bytes_ptr(st.esp_buf), wm_esp_bytes())
     _e0 = bytes_set_u32(b, 0, esperar_entrada())
     _e1 = bytes_set_u32(b, 4, listener)
     n = 2
@@ -5622,7 +5631,7 @@ fn wm_esperar(st: &mut Estado, listener: Int) -> Int ! io, alloc
             _e = bytes_set_u32(b, n * 4, st.tab.fd(i))
             n = n + 1
         i = i + 1
-    r = esperar(st.esp_buf, n, plazo)
+    r = esperar(bytes_ptr(st.esp_buf), n, plazo)
     if r < 0
         st.listo = 65535
         st.listo_lst = 1

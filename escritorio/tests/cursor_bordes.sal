@@ -6,9 +6,7 @@ fn comprobar_cursor(x: Int, y: Int) -> Int ! alloc
     len = w * h * 4
     own = bytes_new(len)
     buf = bytes_ptr(own)
-    evt = bytes_new(192)
-    msg = bytes_new(32)
-    st = Estado.new(bytes_ptr(evt), bytes_ptr(msg))
+    st = Estado.new()
     fondo = color_rgb(27, 45, 63)
     _f = rellenar_rect(buf, len, w, h, w, 4, fmt_bgr(), 0, 0, w, h, fondo)
     _c = wm_pintar_cursor_buf(&mut st, buf, len, w, 4, fmt_bgr(), x, y)

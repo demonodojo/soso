@@ -50,11 +50,7 @@ fn prueba_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, 
     listener = tcp_listen(puerto_wm())
     ok = 1
     if listener >= 0
-        evt_own = bytes_new(24 * 8)
-        msg_own = bytes_new(msg_len())
-        evt = bytes_ptr(evt_own)
-        msg = bytes_ptr(msg_own)
-        st = Estado.new(evt, msg)
+        st = Estado.new()
         _r = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
         _t1 = wm_abrir_terminal(&mut st, sw, sh)
         t0i = -1
@@ -174,11 +170,7 @@ fn prueba_mono_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: 
     if listener < 0
         ok = 7
     if listener >= 0
-        evt_own = bytes_new(24 * 8)
-        msg_own = bytes_new(msg_len())
-        evt = bytes_ptr(evt_own)
-        msg = bytes_ptr(msg_own)
-        st = Estado.new(evt, msg)
+        st = Estado.new()
         mono_pid = -1
         _r = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
         warm = 0
@@ -276,11 +268,7 @@ fn bucle_grafico(ejecutar: String) -> Int ! io, alloc
             bpp = fb_info_bpp(info)
             fmt = fb_info_formato(info)
             plen = compos_len(stride, sh, bpp)
-            evt_own = bytes_new(24 * 8)
-            msg_own = bytes_new(msg_len())
-            evt = bytes_ptr(evt_own)
-            msg = bytes_ptr(msg_own)
-            st = Estado.new(evt, msg)
+            st = Estado.new()
             sin_comp = arg_flag(d"--sin-comp")
             # Pruebas: el compositor compone la escena «GPU» en CPU (ver soso-comp).
             st.escena_cpu = arg_flag(d"--escena-cpu")
@@ -373,11 +361,7 @@ fn prueba_web_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: I
     listener = tcp_listen(puerto_wm())
     ok = 1
     if listener >= 0
-        evt_own = bytes_new(24 * 8)
-        msg_own = bytes_new(msg_len())
-        evt = bytes_ptr(evt_own)
-        msg = bytes_ptr(msg_own)
-        st = Estado.new(evt, msg)
+        st = Estado.new()
         _r = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
         web_pid = spawn_io_4(d"/var/paquetes/soso-web/bin/soso-web", d"--grafico", d"--local", d"/var/paquetes/soso-web/share/ejemplo/web-prueba.html", fd_tty_heredado(), fd_tty_heredado(), fd_tty_heredado(), fd_kernel_log())
         t0 = uptime_ms()
@@ -592,20 +576,12 @@ fn prueba_layout_preparar(st: &mut Estado, sw: Int, sh: Int) -> Int ! io, alloc
     0
 
 fn prueba_layout_mosaic_only(sw: Int, sh: Int) -> Int ! io, alloc
-    evt_own = bytes_new(24 * 8)
-    msg_own = bytes_new(msg_len())
-    evt = bytes_ptr(evt_own)
-    msg = bytes_ptr(msg_own)
-    st = Estado.new(evt, msg)
+    st = Estado.new()
     _prep = prueba_layout_preparar(&mut st, sw, sh)
     prueba_layout_mosaic(&mut st, sw, sh)
 
 fn prueba_layout_modo(compos: Int, clen: Int, sw: Int, sh: Int, stride: Int, bpp: Int, fmt: Int) -> Int ! io, alloc
-    evt_own = bytes_new(24 * 8)
-    msg_own = bytes_new(msg_len())
-    evt = bytes_ptr(evt_own)
-    msg = bytes_ptr(msg_own)
-    st = Estado.new(evt, msg)
+    st = Estado.new()
     _r = rellenar_rect(compos, clen, sw, sh, stride, bpp, fmt, 0, 0, sw, sh, wm_color_fondo(&mut st))
     _prep = prueba_layout_preparar(&mut st, sw, sh)
     ok = prueba_layout_mosaic(&mut st, sw, sh)
@@ -647,11 +623,7 @@ fn fotograma() -> Int ! io, alloc
             plen = compos_len(stride, sh, bpp)
             compos_own = bytes_new(plen)
             compos = bytes_ptr(compos_own)
-            evt_own = bytes_new(24 * 8)
-            msg_own = bytes_new(msg_len())
-            evt = bytes_ptr(evt_own)
-            msg = bytes_ptr(msg_own)
-            st = Estado.new(evt, msg)
+            st = Estado.new()
             _bg = wm_pintar_fondo(&mut st, compos, plen, sw, sh, stride, bpp, fmt)
             listener = tcp_listen(puerto_wm())
             if listener < 0

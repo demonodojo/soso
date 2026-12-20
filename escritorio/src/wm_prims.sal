@@ -21,7 +21,8 @@ fn prims_fondo_escena(e: Int, y_barra: Int, sw: Int, sh: Int, arriba: Int, abajo
 # Escribe en `buf` el comando GPRIM del fondo para el rectángulo (px, py, pw, ph) y devuelve
 # su longitud. RT, pitch y pantalla los rellena el compositor; no presenta (lo hace el COMMIT).
 fn prims_fondo_comando(buf: Int, fmt: Int, px: Int, py: Int, pw: Int, ph: Int, y_barra: Int, sw: Int, sh: Int, arriba: Int, abajo: Int) -> Int ! alloc
-    e = esc_nueva(prims_fondo_cap())
+    escena = bytes_new(prims_fondo_cap() * esc_prim_bytes())
+    e = bytes_ptr(escena)
     n = prims_fondo_escena(e, y_barra, sw, sh, arriba, abajo)
     m = comp_gprim_volcar(buf, 0, sw, sh, 0, comp_gprim_flag_no_present(), fmt, px, py, pw, ph, e, prims_fondo_cap(), n)
     comp_gprim_blobs(buf, m, buf, 0, buf, 0)
