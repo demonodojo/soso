@@ -779,6 +779,81 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
     Ok((certified,report))
 }
 
+/// PID 1 health gate for A2. The caller reaches this only after init's
+/// shell-readiness policy succeeds. First certify the complete running pair,
+/// then durably advance the journal; EFI confirmation is a separate step.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
+    guid:&str)->Result<(),()> {
+    use soso_update_core::txn::{history,native_apply, native_publish::observe_bound_trial,
+        bootrec::Decision,journal::Journal,metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
+    use sosofs::permissions::FileMetadata as _;
+    if !installed_root() || super::current_pid()!=1 || failed() || ota_quarantined()
+        || !ota_guest_fixture_matches(guid,&record.decision().id)
+        || record.decision().decision!=Decision::Probando {
+        return Err(());
+    }
+    let measured=crate::ota_boot_identity::measured().ok_or(())?;
+    struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
+            self.0.ota_history_list().map_err(|_|history::HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(())?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
+    let dirs=reader.directories().map_err(|_|())?;
+    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(());}
+    let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
+        .map_err(|_|())?;
+    let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
+        .map_err(|_|())?;
+    let copies=[a.as_deref(),b.as_deref()];
+    let mut journal=Journal::pick_native(copies).map_err(|_|())?;
+    if journal.estado!=TxnState::Probando || journal.id!=record.decision().id {return Err(());}
+    let manifest=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+        .map_err(|_|())?.ok_or(())?;
+    let release=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|())?.ok_or(())?;
+    let transaction=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|())?.ok_or(())?;
+    if soso_update_core::sha256(&manifest)!=journal.id.0
+        || soso_update_core::sha256(&release)!=record.release_metadata_digest() {
+        return Err(());
+    }
+    let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction).map_err(|_|())?;
+    history::inspect_recovery_with_metadata(&mut reader,record.decision(),guid,
+        core::slice::from_ref(&metadata)).map_err(|_|())?;
+    let active_release=reader.0.ota_active_read("etc/soso-release",4096)
+        .map_err(|_|())?.ok_or(())?;
+    let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
+        reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
+            native_apply::FileImage{data:i.data,metadata:FileMetadata{
+                uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+    };
+    observe_bound_trial(record,&journal,&manifest,&release,&transaction,&active_release,
+        &measured,&mut read).map_err(|_|())?;
+    journal.avanzar(TxnEvent::PruebaSuperada).map_err(|_|())?;
+    let bytes=journal.prepare_native_advance(copies).map_err(|_|())?;
+    let index=(journal.seq%2) as usize;
+    let path=alloc::format!("{base}/diario.{index}");
+    reader.0.ota_save_journal_copy(&path,&bytes,0).map_err(|_|())?;
+    let after_a=reader.0.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
+    let after_b=reader.0.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    let after=[after_a,after_b];
+    if after[index].as_deref()!=Some(bytes.as_slice())
+        || after[1-index]!=if index==0 {a} else {b}
+        || Journal::pick_native([after[0].as_deref(),after[1].as_deref()]).map_err(|_|())?!=journal {
+        quarantine_ota_root();
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Prepare the prospective terminal decision under one filesystem lock.
 /// Only called by a future exclusive early-recovery coordinator that has
 /// independently accredited the ESP failure unit. This performs no writes.
