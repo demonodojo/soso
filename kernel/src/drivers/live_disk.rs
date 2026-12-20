@@ -1121,6 +1121,41 @@ impl NativeDecisionWriter<'_> {
     }
 }
 
+/// PID-1-only format-4 confirmation publication. The certified plan must
+/// have been built after the init health gate and the durable journal
+/// transition. This remains available only in the disposable guest feature.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn publish_a2_confirmation(
+    plan:&soso_update_core::txn::native_publish::BoundCertifiedPublication)
+    ->Result<(), &'static str> {
+    use soso_update_core::txn::bootrec::{BoundBootRecord,Decision,BootLayout};
+    if !native_confirmation_open() || crate::task::current_pid()!=1
+        || !super::nvme::is_ota_guest_fixture()
+        || plan.current_record().decision!=Decision::Probando
+        || plan.prospective_record().decision().decision!=Decision::Confirmado
+        || plan.current_record().id!=plan.prospective_record().decision().id {
+        return Err("invalid A2 confirmation capability");
+    }
+    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let fresh=NativeOtaDecision::certify()?;
+    if fresh.layout!=BootLayout::Native {return Err("A2 confirmation requires native decision layout");}
+    let before=fresh.read().map_err(|_|"A2 decision read failed")?;
+    let current=BoundBootRecord::pick(&before).map_err(|_|"A2 current decision invalid")?;
+    if current.decision().decision!=Decision::Probando
+        || current.decision().id!=plan.prospective_record().decision().id {
+        return Err("A2 decision changed before confirmation");
+    }
+    let mut writer=NativeDecisionWriter{
+        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
+    };
+    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+    session.publish(plan,&mut writer).map_err(|e| {
+        crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
+        "A2 confirmation publication failed"
+    })
+}
+
 #[cfg(feature = "v12-native-ota-writer-dev")]
 impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter<'_> {
     fn read_image(&mut self) -> Result<alloc::vec::Vec<u8>, ()> {
