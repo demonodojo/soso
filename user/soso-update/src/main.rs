@@ -392,6 +392,33 @@ fn fecha_humana(f: &str) -> String {
     String::from(f.trim())
 }
 
+/// Load the publisher's detached A2 inventory. For GitHub releases the
+/// expected digest comes from the release-assets API, never from hashing the
+/// downloaded bytes; local bundles are explicitly trusted local input.
+fn cargar_metadata_release(opts:&Opts,manifest_bytes:&[u8])
+    ->Result<(soso_update_core::txn::metadata::release::ReleaseMetadata,Vec<u8>),String> {
+    let path=opts.origen.artefacto("metadata.release.rec");
+    let raw=match &opts.origen {
+        Origen::Local(_)=>read_file_bytes(&path,soso_update_core::txn::history::MAX_RECORD)
+            .ok_or_else(||"falta metadata.release.rec en el bundle local".to_string())?,
+        Origen::Remoto(_)=>net::https_get_bytes(&path,None)
+            .map_err(|e|format!("no pude descargar metadata.release.rec: {e}"))?,
+    };
+    if raw.len()>soso_update_core::txn::history::MAX_RECORD {
+        return Err("metadata.release.rec supera el límite".into());
+    }
+    let expected=match &opts.origen {
+        Origen::Local(_)=>soso_update_core::sha256(&raw),
+        Origen::Remoto(base)=>net::release_asset_sha256(base,"metadata.release.rec")
+            .map_err(|e|format!("no pude autenticar metadata.release.rec: {e}"))?,
+    };
+    let manifest_hash=soso_update_core::sha256(manifest_bytes);
+    let metadata=soso_update_core::txn::metadata::release::ReleaseMetadata::admit(
+        &raw,manifest_bytes,manifest_hash,expected)
+        .map_err(|e|format!("inventario de release no válido: {e:?}"))?;
+    Ok((metadata,raw))
+}
+
 fn cmd_aplicar(args: &[String]) -> u8 {
     let opts = parse_opts(args);
     let (man, man_bytes) = match load_manifest_con_bytes(&opts) {
