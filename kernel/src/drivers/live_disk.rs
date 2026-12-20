@@ -816,6 +816,75 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     let guid = alloc::string::ToString::to_string(&slot.part.guid);
     #[cfg(feature = "v12-test-ota-guest-write")]
     if super::nvme::is_ota_guest_fixture() {
+        if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(before) {
+            if crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id) {
+                let initial=crate::task::v12_io::boot_history_bound(&bound,&guid)
+                    .map_err(|e| {
+                        crate::println!("V12_OTA_A2_HISTORY_REJECTED: {e:?}");
+                        "A2 history rejected"
+                    })?;
+                if let Some(expected)=&initial.referenced_kernel {
+                    slot.verify_retained_kernel(expected)?;
+                }
+                if let Some((direction,retained))=crate::task::v12_io::boot_root_work_a2(&bound)
+                    .map_err(|_|"invalid A2 root work")? {
+                    slot.verify_retained_kernel(&retained)?;
+                    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                    let part=pinned.part;
+                    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                        || current_part(GPT_ROOT)!=Some(part) {
+                        return Err("invalid A2 root window geometry");
+                    }
+                    let window=lease.root_window(part.first_lba/8,end/8)?;
+                    let result=crate::task::v12_io::boot_apply_root_a2(&bound,&guid,&retained,direction);
+                    drop(window);
+                    if let Err(e)=result {
+                        lease.poison();
+                        crate::println!("V12_OTA_A2_ROOT_FAILED: {e:?}");
+                        return Err("A2 root application failed");
+                    }
+                    let fresh=NativeOtaDecision::certify()?;
+                    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                        || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                        || fresh.read_native_pair()? != (mailbox,meta) {
+                        lease.poison();
+                        return Err("ESP changed during A2 root work");
+                    }
+                    crate::println!("V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED");
+                }
+                let (plan,report)=crate::task::v12_io::boot_terminal_plan_a2(
+                    before,start,4096,&guid).map_err(|e| {
+                        crate::println!("V12_OTA_A2_PLAN_REJECTED: {e:?}");
+                        "A2 terminal evidence rejected"
+                    })?;
+                if let Some(expected)=&report.referenced_kernel {
+                    slot.verify_retained_kernel(expected)?;
+                }
+                let fresh=NativeOtaDecision::certify()?;
+                if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                    || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    return Err("ESP changed during A2 publication rehearsal");
+                }
+                let mut writer=NativeDecisionWriter {
+                    capability:fresh,lease:&lease,certified_failure_unit:4096,
+                    allowed_index:plan.slot_index(),wrote:false,fixture:true,
+                };
+                let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+                session.publish(&plan,&mut writer).map_err(|e| {
+                    crate::println!("V12_OTA_A2_PUBLISH_FAILED: {e:?}");
+                    "A2 guest decision publication failed"
+                })?;
+                crate::println!("V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED state={:?} seq={}",
+                    plan.prospective_record().decision().decision,
+                    plan.prospective_record().decision().seq);
+                return Ok(true);
+            }
+        }
+    }
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if super::nvme::is_ota_guest_fixture() {
         use soso_update_core::txn::bootrec::BootRecord;
         let record=BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|"invalid guest decision")?;
         if crate::task::v12_io::ota_guest_fixture_matches(&guid,&record.id) {
