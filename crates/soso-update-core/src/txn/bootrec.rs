@@ -915,6 +915,36 @@ mod native_boot_tests {
     }
 }
 
+
+#[cfg(test)]
+mod bound_first_publication_tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn first_bound_publication_preserves_a_closed_legacy_predecessor() {
+        let (next,_,_)=native_boot_tests::bound_fixture();
+        let id=next.decision.id;
+        let mut previous=BootRecord::nuevo(
+            Decision::Revertido,id,"1.1.0","1.0.0",1).con_punto(id);
+        previous.elevar_suelo("1.0.0").unwrap();
+        let mut before=vec![0;NATIVE_BOOTREC_SIZE];
+        let at=previous.ranura()*NATIVE_SLOT_SIZE;
+        before[at..at+NATIVE_SLOT_SIZE]
+            .copy_from_slice(&previous.format_layout(BootLayout::Native).unwrap());
+
+        let slot=next.format().unwrap();
+        let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
+        let publication=BoundBootPublication::prepare_first(&before,offset,&slot).unwrap();
+        let mut after=before.clone();
+        after[publication.offset()..publication.offset()+NATIVE_SLOT_SIZE]
+            .copy_from_slice(publication.slot());
+        publication.verify(&after).unwrap();
+        assert_eq!(BoundBootRecord::pick(&after).unwrap(),next);
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native,&after).unwrap(),previous);
+    }
+}
+
 #[cfg(test)]
 mod publication_tests {
     use super::*;
