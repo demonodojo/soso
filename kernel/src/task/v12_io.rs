@@ -595,7 +595,7 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
     let transaction=store.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
         .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
-    native_apply::run_bound_with_release(&mut store,record,guid,&measured,retained,direction,
+    native_apply::run_bound_with_inventory(&mut store,record,guid,&measured,retained,direction,
         &manifest,&release,&transaction)
 }
 
