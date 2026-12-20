@@ -288,6 +288,16 @@ el ensayo al modo `guest_write` y se recreó el marcador en
 `efb0224c90322f9cb317b3bb56a8b6e01842964d`. Esa ejecución no llegó a lanzar
 QEMU A2. Se necesita una nueva ejecución sobre el HEAD actual.
 
+La compilación Linux real-userland del SHA `c9822cc9c1aa1da0e7b7ea0d43273949642ae2ec`
+encontró que `kernel/src/drivers/txnaplica.rs` era una copia incompleta del
+aplicador de core: referenciaba módulos `super::` inexistentes y no definía
+`recuperar` ni `confirmar`. Se sustituyó por adaptadores finos al coordinador
+de `live_disk`: recuperación temprana A2 y confirmación PID 1, ambas limitadas
+a las features de invitado desechable; los kernels normales conservan el bloqueo
+de OTA. Se añadió al host CI una compilación del kernel con
+`v12-test-ota-guest-write`. Estas correcciones aún requieren ejecución CI.
+
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
