@@ -1,774 +1,657 @@
-//! Recuperador temprano de actualizaciones (entrega U5).
-//!
-//! Corre **justo después de montar sosofs y antes de cargar firmware de `/lib`
-//! y de arrancar `/bin/init`**. Ese sitio no es casual: si una actualización se
-//! quedó a medias, nadie puede consumir un `/lib` mezclado ni ejecutar un
-//! `/bin/init` que quizá sea el nuevo con el resto viejo.
-//!
-//! Aquí sólo está la E/S. La decisión la toma `reconcile` (U0) y la ejecución
-//! `aplicador` (U5), los dos en `soso-update-core` y probados en host, cortando
-//! en cada paso.
+//! Native root-only application/reversal. The legacy entry point admits
+//! only replacement. Explicit metadata-aware admission can also model
+//! creation and deletion of regular files with exact before/after metadata.
+//! The caller holds exclusive root ownership and independently verifies
+//! the actual running and retained EFI kernel. No ESP writes here.
+use alloc::{format, string::String, vec::Vec};
+use super::{
+    aplicador::{self, De, Sistema, Fallo},
+    bootrec::{BootRecord, Decision}, history::{self, Reader},
+    journal::{Accion, Contenido, Journal, Progreso}, punto::Punto,
+    metadata::{FileMetadata, NativeMetadata},
+    reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion}, TxnState,
+};
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction { Apply, Revert }
 
-use soso_update_core::txn::aplicador::{self, De, Sistema};
-use soso_update_core::txn::bootrec::{BootRecError, BootRecord, Decision, BOOTREC_SIZE};
-use soso_update_core::txn::journal::Journal;
-use soso_update_core::txn::punto::Punto;
-use soso_update_core::txn::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
-use soso_update_core::RecordError;
+/// Immutable publisher inputs staged before the format-4 Armado decision.
+pub const NATIVE_MANIFEST_NAME:&str="manifest.native.rec";
+pub const NATIVE_RELEASE_METADATA_NAME:&str="metadata.release.rec";
+pub const NATIVE_RELEASE_DIGEST_NAME:&str="metadata.release.sha256";
+pub const NATIVE_TRANSACTION_METADATA_NAME:&str="metadata.native.rec";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error { Decision, Journal, Point, Kernel, Unsupported, Limit, Evidence(String), Io, Apply(Fallo) }
 
-use crate::drivers::espfat;
+/// Each mutation must be a durable CoW publication. Reads must reject
+/// aliases and special files and enforce max before allocation. The
+/// implementation must hold exclusivity across the entire call.
+pub trait Store: Reader {
+    fn active(&mut self, path:&str,max:usize)->Result<Option<Vec<u8>>,()>;
+    fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()>;
+    fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()>;
+    fn fence_uncertain(&mut self);
+    /// Metadata-aware backends must read a regular, unaliased file and its
+    /// metadata in one consistent snapshot; None means the path is absent
+    /// with an existing valid parent, never an unreadable or aliased path.
+    fn active_image(&mut self,_path:&str,_max:usize)->Result<Option<FileImage>,()> {Err(())}
+    /// Atomically compare the complete old image and publish the new image
+    /// or absence in one durable CoW transaction, with the same parent and
+    /// no links, ACL loss, or unrelated inode changes. No partial metadata
+    /// updates may become visible after a cut. Unsupported backends fail.
+    fn publish_image(&mut self,_path:&str,_expected:Option<&FileImage>,
+        _target:Option<(&[u8],FileMetadata)>)->Result<(),()> {Err(())}
+}
 
-const DIR_BASE: &str = "/var/lib/soso-update";
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FileImage {
+    pub data:Vec<u8>,
+    pub metadata:FileMetadata,
+}
 
-/// Ejecuta lo que toque. Devuelve `false` si el arranque **no** debe seguir
-/// como normal (pareja incoherente: hace falta diagnóstico desde el live).
-pub fn recuperar() -> bool {
-    if crate::task::v12_io::root_test() {
-        #[cfg(feature = "v12-native-ota-writer-dev")]
-        if crate::task::v12_io::installed_root() {
-            let Some(_window) = crate::drivers::live_disk::begin_native_recovery() else {
-                crate::println!("V12_OTA_BOOT_REJECTED: early recovery lease unavailable");
-                return false;
-            };
-            // Drop seals the lease on every return, including rejection.
-            return recuperar_v12_readonly();
-        }
-        return recuperar_v12_readonly();
+fn image_matches(image:Option<&FileImage>,content:Option<&Contenido>,
+    metadata:Option<&FileMetadata>)->bool {
+    match (image,content,metadata) {
+        (None,None,None)=>true,
+        (Some(i),Some(c),Some(m))=>i.metadata==*m && matches(&i.data,c),
+        _=>false,
     }
-    // A protected root that failed native admission, or a native decision
-    // selected with a legacy kernel mount, must never enter legacy recovery.
-    if crate::drivers::live_disk::protected_root()
-        || crate::drivers::updslot::native_layout_detected()
-    {
-        crate::println!("V12_OTA_BOOT_REJECTED: native root not admitted");
-        return false;
+}
+fn image_bound(e:&super::journal::Entrada)->Result<usize,Error> {
+    let before=e.respaldo.as_ref().map(bounded).transpose()?.unwrap_or(0);
+    let after=e.nuevo.as_ref().map(bounded).transpose()?.unwrap_or(0);
+    Ok(before.max(after))
+}
+fn matches(data:&[u8], c:&Contenido)->bool {
+    data.len() as u64==c.size && crate::hex_sha256(data)==c.hash
+}
+fn bounded(c:&Contenido)->Result<usize,Error> {
+    if c.size>history::MAX_BACKUP as u64 {return Err(Error::Limit);}
+    Ok(c.size as usize)
+}
+fn copies(store:&mut impl Store,base:&str)->Result<[Option<Vec<u8>>;2],Error> {
+    Ok([
+        store.read(&format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|Error::Io)?,
+        store.read(&format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|Error::Io)?,
+    ])
+}
+fn select(c:&[Option<Vec<u8>>;2])->Result<Journal,Error> {
+    Journal::pick_native([c[0].as_deref(),c[1].as_deref()]).map_err(|_|Error::Journal)
+}
+fn source(base:&str,de:De,path:&str)->String {
+    let dir=match de {De::Preparado=>"etapa",De::Respaldo=>"respaldo"};
+    format!("{base}/{dir}/{path}")
+}
+fn release_matches(record:&BootRecord,bytes:&[u8],forward:bool)->bool {
+    let mut r=record.clone();
+    r.decision=if forward {Decision::Confirmado} else {Decision::Revertido};
+    crate::boot_guard::native_root_release(Some(&r),bytes).is_ok()
+}
+
+/// Admit exactly one operation for this first native writer. Validate
+/// every stage, backup and active file before the first mutation.
+/// Already marked progress must correspond to the actual durable bytes;
+/// unmarked work may be old or new (cut between file and journal).
+fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,dir:Direction,
+    metadata:Option<&NativeMetadata>)->Result<(String,Journal),Error>
+{
+    if record.dir!=record.id.dir() || record.punto!=Some(record.id)
+        || record.seq.checked_add(2).is_none_or(|n|n==u64::MAX)
+        || !record.permite_version(&record.version_anterior)
+        || !record.permite_version(&record.version_nueva) {
+        return Err(Error::Decision);
     }
-    if crate::fs::FS.get().is_none() {
-        return true;
+    let dirs=store.directories().map_err(|_|Error::Io)?;
+    if dirs.len()!=1 || dirs[0]!=record.dir {return Err(Error::Unsupported);}
+    let base=format!("{}/{}",history::BASE,record.dir);
+    let j=select(&copies(store,&base)?)?;
+    if j.id!=record.id || j.version_nueva!=record.version_nueva
+        || j.version_anterior!=record.version_anterior {
+        return Err(Error::Journal);
     }
-    let esp = leer_bootrec();
-    // Sin registro en la ESP no hay ninguna operación armada: el camino normal.
-    let dir = match &esp {
-        EstadoEsp::Registro(r) => r.dir.clone(),
-        _ => match buscar_dir_unico() {
-            Some(d) => d,
-            None => return true,
-        },
+    let action=reconcile(&EstadoEsp::Registro(record.clone()),&EstadoJournal::Diario(j.clone()));
+    let allowed=match dir {
+        Direction::Apply=>record.decision==Decision::Armado && action==Recuperacion::Aplicar(j.id),
+        Direction::Revert=>record.decision==Decision::Revertir && action==Recuperacion::Revertir(j.id),
     };
-    let diario = leer_diario(&dir);
-    if matches!(esp, EstadoEsp::Ausente) && matches!(diario, EstadoJournal::Ausente) {
-        return true;
+    if !allowed {return Err(Error::Decision);}
+    let kernel=if dir==Direction::Apply {&j.kernel_nuevo} else {&j.kernel_anterior};
+    if kernel.as_ref()!=Some(active_kernel) || j.kernel_anterior.as_ref()!=Some(retained_kernel)
+        || active_kernel.size==0 || retained_kernel.size==0
+        || active_kernel.size>crate::UPD_KERNEL_SLOT_SIZE as u64
+        || retained_kernel.size>crate::UPD_KERNEL_SLOT_SIZE as u64 {
+        return Err(Error::Kernel);
     }
-
-    if let EstadoEsp::Registro(rec) = &esp {
-        if rec.version_minima.is_some() {
-            if rec.seq == u64::MAX || !rec.permite_version(rec.version_efectiva())
-                || (matches!(rec.decision, Decision::Armado | Decision::Probando)
-                    && (!rec.permite_version(&rec.version_nueva) || !rec.permite_version(&rec.version_anterior)))
-            {
-                crate::println!("txn: versión incompatible con el suelo de arranque");
-                return false;
+    let p=store.read(&format!("{base}/punto.rec"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Point)?;
+    Punto::parse(&p).map_err(|_|Error::Point)?.validar_inventario_nativo(&j,guid)
+        .map_err(|_|Error::Point)?;
+    if j.entradas.is_empty() || j.entradas.len()>16384 || j.format().len()>history::MAX_RECORD {
+        return Err(Error::Limit);
+    }
+    let raw=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?;
+    match (metadata,raw.as_deref()) {
+        (Some(m),Some(raw))=>{
+            m.validate(&j).map_err(|_|Error::Journal)?;
+            if NativeMetadata::parse(raw,&j).map_err(|_|Error::Journal)?!=*m {
+                return Err(Error::Journal);
             }
-            if let EstadoJournal::Diario(j) = &diario {
-                if matches!(rec.decision, Decision::Armado | Decision::Probando | Decision::Revertir)
-                    && (j.version_nueva != rec.version_nueva || j.version_anterior != rec.version_anterior)
-                {
-                    crate::println!("txn: versiones del diario incompatibles con el registro");
-                    return false;
+        }
+        // Even a replacement-only A2 transaction must not silently use
+        // the content-only path while a metadata sidecar is present.
+        (None,Some(_))=>return Err(Error::Unsupported),
+        (Some(_),None)=>return Err(Error::Journal),
+        (None,None)=>{},
+    }
+    let mut total=0u64;
+    let mut has_release=false;
+    for e in &j.entradas {
+        // Keep the content-only API restricted to replacements.
+        if (metadata.is_none() && e.accion!=Accion::Reemplazar)
+            || e.path==super::native_publish::guest_fixture::ROOT_MARKER {
+            return Err(Error::Unsupported);
+        }
+        let old=e.respaldo.as_ref();
+        let new=e.nuevo.as_ref();
+        for c in [old,new].into_iter().flatten() {
+            total=total.checked_add(c.size).ok_or(Error::Limit)?;
+            if total>256*1024*1024 {return Err(Error::Limit);}
+            bounded(c)?;
+        }
+        for (de,c,forward) in [(De::Respaldo,old,false),(De::Preparado,new,true)] {
+            if let Some(c)=c {
+                let bytes=store.read(&source(&base,de,&e.path),bounded(c)?)
+                    .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
+                if !matches(&bytes,c) {return Err(Error::Evidence(e.path.clone()));}
+                if e.path=="etc/soso-release" && (bytes.len()>4096
+                    || !release_matches(record,&bytes,forward)) {
+                    return Err(Error::Evidence(e.path.clone()));
                 }
             }
         }
-    }
-    let accion = reconcile(&esp, &diario);
-    crate::println!("txn: {accion:?}");
-    crate::otalog!("arranque: reconciliación → {accion:?}");
-
-    match accion {
-        Recuperacion::Normal => true,
-        Recuperacion::Descartar(_) => true,
-        Recuperacion::RetrocederAPreparado(_) => true,
-        Recuperacion::Aplicar(id) => {
-            let ok = ejecutar(&dir, diario, true);
-            if ok {
-                // Paso 4 del orden de aplicación: la pareja nueva queda a
-                // prueba. Si el arranque no llega a confirmarse, el siguiente
-                // encontrará esto y la deshará.
-                if !publicar(&esp, Decision::Probando, id) { return false; }
-                // Y hasta que se acredite, esas rutas no las toca nadie: la
-                // reversión saldría de unos respaldos que describen el sistema
-                // tal como estaba, no como lo dejara otro programa.
-                crate::drivers::txnlock::tomar_por_el_kernel();
+        if e.path=="etc/soso-release" {
+            if e.accion!=Accion::Reemplazar || old.is_none() || new.is_none() {
+                return Err(Error::Unsupported);
             }
-            ok
+            has_release=true;
         }
-        Recuperacion::Revertir(id) => {
-            let ok = ejecutar(&dir, diario, false);
-            if ok {
-                // Publicar la decisión es parte de deshacer, no un adorno: sin
-                // esto la ESP se queda diciendo «probando» con la versión
-                // vieja ya puesta, y el primer programa que salde la
-                // acreditación la da por buena —confirmando una versión que
-                // acabamos de quitar—.
-                if !publicar(&esp, Decision::Revertido, id) { return false; }
-            }
-            ok
-        }
-        Recuperacion::PublicarProbando(id) => {
-            if !publicar(&esp, Decision::Probando, id) { return false; }
-            crate::drivers::txnlock::tomar_por_el_kernel();
-            true
-        }
-        Recuperacion::CompletarConfirmacion(id) => {
-            publicar(&esp, Decision::Confirmado, id)
-        }
-        Recuperacion::CompletarReversion(id) => {
-            publicar(&esp, Decision::Revertido, id)
-        }
-        Recuperacion::Rescatar(punto) => rescatar(&esp, punto, diario, &dir),
-        Recuperacion::Diagnostico(motivo) => {
-            crate::println!(
-                "txn: PAREJA INCOHERENTE ({motivo:?}) — no arranco así; \
-                 recupera desde el USB live"
-            );
-            crate::otalog!("arranque: pareja incoherente ({motivo:?})");
-            false
-        }
-    }
-}
-
-/// Until the V12 transaction writer is connected, only an unambiguously
-/// clean root may boot. Never silently skip an armed or unreadable update.
-fn recuperar_v12_readonly() -> bool {
-    use crate::task::v12_io::{boot_read,boot_list};
-    #[cfg(feature = "v12-installed-root")]
-    let esp = if crate::task::v12_io::installed_root() {
-        // Missing ESP is not an empty transaction on an installed root.
-        if !crate::drivers::live_disk::protected_root()
-            || !crate::drivers::live_disk::esp_available() {
-            crate::println!("V12_OTA_BOOT_REJECTED: installed ESP absent");
-            return false;
-        }
-        match crate::drivers::live_disk::NativeOtaDecision::certify() {
-            Ok(slot) => match slot.read() {
-                Ok(bytes) => {
-                    crate::println!("V12_OTA_ESP_CERTIFIED");
-                    if let Err(e) = slot.verify_native_pair(&bytes) {
-                        #[cfg(feature = "v12-native-ota-writer-dev")]
-                        if e == "decision or release floor" {
-                            match crate::drivers::live_disk::rehearse_native_terminal(&slot, &bytes) {
-                                Ok(false) => {
-                                    #[cfg(feature = "v12-test-ota-guest-write")]
-                                    if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(&bytes) {
-                                        if crate::task::v12_io::a2_trial_permit_active(&bound) {
-                                            crate::println!("V12_OTA_A2_TRIAL_BOOT_ADMITTED");
-                                            return true;
-                                        }
-                                    }
-                                    crate::println!("V12_OTA_TERMINAL_REHEARSED: no write authorized");
-                                },
-                                Ok(true) => {
-                                    // Keep this boot quarantined even after
-                                    // a successful test write. Only a new
-                                    // boot can admit the durable decision.
-                                    return false;
-                                }
-                                Err(reason) => crate::println!("V12_OTA_TERMINAL_REHEARSAL_REJECTED: {reason}"),
-                            }
-                        }
-                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
-                        return false;
-                    }
-                    if slot.layout() == soso_update_core::txn::bootrec::BootLayout::Native {
-                        if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(&bytes) {
-                            let record=bound.decision();
-                            if !matches!(record.decision,Decision::Confirmado|Decision::Revertido) {
-                                crate::println!("V12_OTA_BOOT_REJECTED: pending A2 decision");
-                                return false;
-                            }
-                            let release=match crate::task::v12_io::boot_native_release() {
-                                Ok(Some(bytes))=>bytes,
-                                _=>{
-                                    crate::println!("V12_OTA_BOOT_REJECTED: A2 root release unreadable");
-                                    return false;
-                                }
-                            };
-                            if soso_update_core::boot_guard::native_root_release(Some(record),&release).is_err() {
-                                crate::println!("V12_OTA_BOOT_REJECTED: A2 release mismatch");
-                                return false;
-                            }
-                            let Some(guid)=crate::drivers::live_disk::esp_guid() else {
-                                crate::println!("V12_OTA_BOOT_REJECTED: A2 ESP identity absent");
-                                return false;
-                            };
-                            match crate::task::v12_io::boot_history_bound(&bound,
-                                &alloc::string::ToString::to_string(&guid)) {
-                                Ok(report)=>{
-                                    if let Some(expected)=&report.referenced_kernel {
-                                        if let Err(e)=slot.verify_retained_kernel(expected) {
-                                            crate::println!("V12_OTA_BOOT_REJECTED: A2 {e}");
-                                            return false;
-                                        }
-                                    }
-                                    crate::println!("V12_OTA_FORMAT4_HISTORY_CERTIFIED journals={} points={} bytes={}",
-                                        report.journals,report.points,report.backup_bytes);
-                                    return true;
-                                }
-                                Err(e)=>{
-                                    crate::println!("V12_OTA_BOOT_REJECTED: A2 history {e:?}");
-                                    return false;
-                                }
-                            }
-                        }
-                        let record = BootRecord::pick_layout(slot.layout(), &bytes).ok();
-                        let release = match crate::task::v12_io::boot_native_release() {
-                            Ok(Some(bytes)) => bytes,
-                            _ => {
-                                crate::println!("V12_OTA_BOOT_REJECTED: native root release unreadable");
-                                return false;
-                            }
-                        };
-                        if soso_update_core::boot_guard::native_root_release(record.as_ref(), &release).is_err() {
-                            crate::println!("V12_OTA_BOOT_REJECTED: native root release mismatch");
-                            return false;
-                        }
-                        crate::println!("V12_OTA_NATIVE_PAIR_CERTIFIED");
-                        let Some(guid) = crate::drivers::live_disk::esp_guid() else {
-                            crate::println!("V12_OTA_BOOT_REJECTED: native ESP identity absent");
-                            return false;
-                        };
-                        match crate::task::v12_io::boot_history(record.as_ref(), &alloc::string::ToString::to_string(&guid)) {
-                            Ok(report) => {
-                                if let Some(expected) = &report.referenced_kernel {
-                                    if let Err(e) = slot.verify_retained_kernel(expected) {
-                                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
-                                        return false;
-                                    }
-                                    crate::println!("V12_OTA_KERNEL_BACKUP_CERTIFIED bytes={}", expected.size);
-                                }
-                                crate::println!("V12_OTA_HISTORY_CERTIFIED journals={} points={} bytes={}",
-                                    report.journals, report.points, report.backup_bytes);
-                                return true;
-                            }
-                            Err(e) => {
-                                crate::println!("V12_OTA_BOOT_REJECTED: native history {e:?}");
-                                return false;
-                            }
-                        }
-                    }
-                    interpretar_bootrec_layout(slot.layout(), &bytes)
-                }
-                Err(_) => EstadoEsp::Roto,
-            },
-            Err(e) => {
-                crate::println!("V12_OTA_ESP_REJECTED: {e}");
-                EstadoEsp::Roto
-            }
-        }
-    } else { leer_bootrec() };
-    #[cfg(not(feature = "v12-installed-root"))]
-    let esp = leer_bootrec();
-    let dir=match &esp {
-        EstadoEsp::Registro(r)=>{
-            // Rescue may refer to a retained point distinct from the
-            // operation directory, but directory names are always the
-            // canonical 16 lowercase hex digits, never an arbitrary path.
-            if r.dir != r.id.dir() {
-                crate::println!("V12_OTA_BOOT_REJECTED: invalid operation directory");
-                return false;
-            }
-            r.dir.clone()
-        },
-        EstadoEsp::Roto=>{
-            crate::println!("V12_OTA_BOOT_REJECTED: unreadable decision");
-            return false;
-        },
-        EstadoEsp::Ausente=>match boot_list(DIR_BASE) {
-            Ok(None)=>return true,
-            Ok(Some(entries)) if entries.is_empty()=>return true,
-            _=>return false,
-        },
-    };
-    let (a,b)=copias(&dir);
-    let (da,db)=match (boot_read(&a),boot_read(&b)) {
-        (Ok(a),Ok(b))=>(a,b),
-        _=>return false,
-    };
-    let diario=match (&da,&db) {
-        (None,None)=>EstadoJournal::Ausente,
-        _=>match Journal::pick_native([da.as_deref(),db.as_deref()]) {
-            Ok(j) if j.id.dir()==dir && j.seq!=u64::MAX => EstadoJournal::Diario(j),
-            _=>{
-                crate::println!("V12_OTA_BOOT_REJECTED: invalid journal copies");
-                return false;
-            },
-        },
-    };
-    if let EstadoEsp::Registro(rec)=&esp {
-        if let EstadoJournal::Diario(j)=&diario {
-            if j.version_nueva!=rec.version_nueva || j.version_anterior!=rec.version_anterior {
-                crate::println!("V12_OTA_BOOT_REJECTED: journal versions disagree");
-                return false;
-            }
-        }
-        // With a floor, read the actual root release, not just the two
-        // versions declared by the ESP. Never admit a pending decision.
-        let release = if rec.version_minima.is_some() {
-            match boot_read("/etc/soso-release") {
-                Ok(Some(bytes)) => Some(bytes),
-                _ => {
-                    crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
-                    return false;
-                }
-            }
-        } else { None };
-        let version = release.as_deref().and_then(|bytes| {
-            let text = core::str::from_utf8(bytes).ok()?;
-            let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
-            let version = versions.next()?;
-            if versions.next().is_some() { return None; }
-            Some(version)
-        });
-        if !rec.permite_arranque_sin_recuperacion(version) {
-            crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
-            return false;
-        }
-    }
-    if !matches!(reconcile(&esp,&diario),Recuperacion::Normal) {
-        crate::println!("V12_OTA_BOOT_REJECTED: journal requires recovery");
-        return false;
-    }
-    true
-}
-
-fn ejecutar(dir: &str, diario: EstadoJournal, aplicar: bool) -> bool {
-    let EstadoJournal::Diario(mut j) = diario else {
-        return false;
-    };
-    let mut sis = Vfs { dir: String::from(dir) };
-    let r = if aplicar {
-        aplicador::aplicar(&mut j, &mut sis)
-    } else {
-        aplicador::revertir(&mut j, &mut sis)
-    };
-    match r {
-        Ok(()) => {
-            let verbo = if aplicar { "aplicada" } else { "revertida" };
-            crate::println!("txn: actualización {verbo} ({} entradas)", j.entradas.len());
-            crate::otalog!("arranque: operación {verbo}, {} entradas", j.entradas.len());
-            true
-        }
-        Err(e) => {
-            crate::println!("txn: fallo {e:?} — no arranco con una pareja a medias");
-            crate::otalog!("arranque: fallo del aplicador {e:?}");
-            false
-        }
-    }
-}
-
-/// Restaura un **punto retenido** (U5d): la vuelta atrás pedida desde fuera del
-/// sistema actualizado, que no depende de la operación en curso.
-///
-/// No lleva diario de progreso y no le hace falta: cada paso es idempotente, así
-/// que un corte a mitad se arregla repitiéndolo entero en el arranque siguiente
-/// —el registro sigue diciendo `rescatar` hasta que termina—.
-fn rescatar(
-    esp: &EstadoEsp,
-    punto: soso_update_core::txn::TxnId,
-    diario: EstadoJournal,
-    // Directorio de la **operación** (el del registro de arranque), que no
-    // tiene por qué ser el del punto: se rescata un punto retenido, y el
-    // diario que hay que cerrar es el de la operación en curso.
-    dir_op: &str,
-) -> bool {
-    let dir = punto.dir();
-    let ruta = format!("{DIR_BASE}/{dir}/punto.rec");
-    let datos = if crate::task::v12_io::root_test() {
-        crate::task::v12_io::boot_read(&ruta).ok().flatten()
-    } else {
-        crate::vfs::resolve(&ruta).ok().and_then(|i| crate::vfs::read_file(i).ok())
-    };
-    let Some(datos) = datos else {
-        crate::println!("txn: rescate pedido pero no encuentro el punto en {ruta}");
-        crate::otalog!("arranque: rescate sin punto en disco");
-        return false;
-    };
-    let p = match Punto::parse(&datos) {
-        Ok(p) => p,
-        Err(e) => {
-            crate::println!("txn: el punto de rescate está ilegible ({e:?})");
-            return false;
-        }
-    };
-    if let EstadoEsp::Registro(rec) = esp {
-        if rec.version_minima.is_some() && (!rec.permite_version(&p.version) || p.version != rec.version_anterior) {
-            crate::println!("txn: punto de rescate incompatible con el suelo");
-            return false;
-        }
-    }
-    // Reserve both remaining EFI decisions (restored-at-trial and
-    // accreditation) and the legacy journal closure before touching data.
-    let EstadoEsp::Registro(rec) = esp else { return false; };
-    if !rec.seq.checked_add(2).is_some_and(|last| last < u64::MAX) {
-        crate::println!("txn: secuencia de rescate agotada");
-        return false;
-    }
-    if let EstadoJournal::Diario(j) = &diario {
-        if soso_update_core::txn::rescate::reserva_cierre(j).is_err() {
-            crate::println!("txn: secuencia de diario insuficiente para rescate");
-            return false;
-        }
-    }
-    if crate::task::v12_io::root_test() {
-        let EstadoJournal::Diario(j) = &diario else { return false; };
-        let Some(guid) = crate::drivers::live_disk::esp_guid() else { return false; };
-        if let Err(e) = p.validar_rescate_nativo(rec, j, &alloc::string::ToString::to_string(&guid)) {
-            crate::println!("txn: punto nativo no acreditado ({e:?})");
-            return false;
-        }
-        // The native retained-point executor still needs per-entry
-        // evidence and a dedicated EFI publisher. Do not enter the
-        // legacy restoration/closure sequence on this root.
-        return false;
-    }
-    let mut sis = Vfs { dir: String::from(&dir) };
-    // Se comprueba **entero antes** de escribir nada: restaurar a medias desde
-    // un punto roto deja una pareja mezclada, que es lo que se quiere evitar.
-    if let Err(e) = p.verificar(&mut sis) {
-        crate::println!("txn: el punto de rescate no está completo ({e:?}); no lo uso");
-        crate::otalog!("arranque: punto de rescate incompleto {e:?}");
-        return false;
-    }
-    match aplicador::restaurar(&p.entradas, &mut sis) {
-        Ok(()) => {
-            crate::println!(
-                "txn: restaurada la versión {} desde el punto ({} entradas)",
-                p.version,
-                p.entradas.len()
-            );
-            crate::otalog!("arranque: restaurada {} desde punto retenido", p.version);
-            // El diario de la operación deshecha se cierra **antes** de publicar
-            // la decisión: si se corta en medio, el registro sigue diciendo
-            // `rescatar` y el arranque siguiente repite el rescate entero, que
-            // es idempotente. Al revés quedaría una pareja incoherente.
-            if let EstadoJournal::Diario(mut j) = diario {
-                if soso_update_core::txn::rescate::cerrar_diario_durable(
-                    &mut j, |next| escribir_diario(dir_op, next),
-                ).is_err() {
-                    crate::println!("txn: no pude cerrar el diario tras el rescate");
-                    crate::otalog!("arranque: diario abierto tras rescatar");
-                    return false;
-                }
-            }
-            // A prueba: falta que este arranque llegue a init. Si no llega, el
-            // siguiente lo verá y lo dirá en vez de repetir la restauración.
-            if !publicar(esp, Decision::RestauradoAPrueba, punto) { return false; }
-            crate::drivers::txnlock::tomar_por_el_kernel();
-            true
-        }
-        Err(e) => {
-            crate::println!("txn: fallo restaurando el punto ({e:?})");
-            crate::otalog!("arranque: fallo restaurando punto {e:?}");
-            false
-        }
-    }
-}
-
-/// Confirma la pareja: primero la evidencia en sosofs, después la decisión en
-/// la ESP. Si se corta entre las dos, `reconcile` lo completa al arrancar.
-/// PID 1's shell-readiness confirmation for the disposable format-4 OTA
-/// path. It first verifies the actual running kernel/root pair, advances the
-/// durable journal, then publishes Confirmado in a separate EFI slot.
-#[cfg(feature = "v12-test-ota-guest-write")]
-fn confirmar_a2_guest()->Option<bool> {
-    if !super::nvme::is_ota_guest_fixture() {return None;}
-    match crate::drivers::live_disk::confirm_a2_trial_after_health() {
-        Ok(result)=>Some(result),
-        Err(e)=>{
-            crate::println!("V12_OTA_A2_CONFIRMATION_REJECTED: {e}");
-            Some(false)
-        }
-    }
-}
-
-pub fn confirmar() -> bool {
-    // The disposable format-4 path confirms only through PID 1's health gate.
-    if crate::task::v12_io::root_test() {
-        #[cfg(feature = "v12-test-ota-guest-write")]
-        if crate::task::v12_io::installed_root() {
-            // None means no disposable A2 fixture; production remains a no-op.
-            return confirmar_a2_guest().unwrap_or(true);
-        }
-        // V12 production remains read-only until hardware and QEMU
-        // acceptance are complete.
-        return true;
-    }
-    let esp = leer_bootrec();
-    // Sin registro no hay nada que acreditar. Se calla: en una máquina sin
-    // hueco en la ESP esto pasa en cada invocación del cliente.
-    let EstadoEsp::Registro(rec) = &esp else {
-        return true;
-    };
-    match rec.decision {
-        // La pareja nueva se acredita.
-        Decision::Probando => {
-            let dir = rec.dir.clone();
-            if let EstadoJournal::Diario(mut j) = leer_diario(&dir) {
-                if j.avanzar(soso_update_core::txn::TxnEvent::PruebaSuperada).is_ok() {
-                    let _ = escribir_diario(&dir, &j);
-                }
-            }
-            if !publicar(&esp, Decision::Confirmado, rec.id) { return false; }
-            crate::drivers::txnlock::liberar_del_kernel();
-            crate::println!("txn: pareja confirmada ({})", rec.version_nueva);
-            crate::otalog!("arranque: pareja confirmada");
-        }
-        // La versión restaurada sí arranca: la vuelta atrás queda cerrada.
-        Decision::RestauradoAPrueba => {
-            if !publicar(&esp, Decision::Revertido, rec.id) { return false; }
-            crate::drivers::txnlock::liberar_del_kernel();
-            crate::println!("txn: versión restaurada acreditada ({})", rec.version_anterior);
-            crate::otalog!("arranque: versión restaurada acreditada");
-        }
-        // Ya cerrado: acreditar es idempotente y el cliente lo salda en cada
-        // orden, así que aquí no hay nada que decir.
-        _ => {}
-    }
-    true
-}
-
-/// El sistema, visto por el aplicador. Las rutas del diario son relativas a la
-/// raíz; el área de preparación y el respaldo cuelgan del directorio de la
-/// operación.
-struct Vfs {
-    dir: String,
-}
-
-impl Vfs {
-    fn ruta(&self, de: De, rel: &str) -> String {
-        match de {
-            De::Preparado => format!("{DIR_BASE}/{}/etapa/{rel}", self.dir),
-            De::Respaldo => format!("{DIR_BASE}/{}/respaldo/{rel}", self.dir),
-        }
-    }
-}
-
-impl Sistema for Vfs {
-    fn leer(&mut self, de: De, rel: &str) -> Option<Vec<u8>> {
-        let ruta = self.ruta(de, rel);
-        if crate::task::v12_io::root_test() {
-            return crate::task::v12_io::boot_read(&ruta).ok().flatten();
-        }
-        let ino = crate::vfs::resolve(&ruta).ok()?;
-        crate::vfs::read_file(ino).ok()
-    }
-
-    fn escribir(&mut self, rel: &str, datos: &[u8]) -> Result<(), ()> {
-        let destino = format!("/{rel}");
-        if crate::task::v12_io::root_test() {
-            return crate::task::v12_io::boot_write(&destino,datos,modo_nuevo_v12(&destino,datos)).map_err(|_|());
-        }
-        crear_arbol(parent_of(&destino));
-        let (dir, nombre) = split_padre(&destino).ok_or(())?;
-        let padre = crate::vfs::resolve(dir).map_err(|_| ())?;
-        let mtime = crate::time::wall_secs();
-        let _ = crate::vfs::unlink(padre, nombre);
-        crate::vfs::create_file(padre, nombre, datos, mtime)
-            .map(|_| ())
-            .map_err(|_| ())
-    }
-
-    fn borrar(&mut self, rel: &str) -> Result<(), ()> {
-        let destino = format!("/{rel}");
-        if crate::task::v12_io::root_test() {
-            return crate::task::v12_io::boot_remove(&destino).map_err(|_|());
-        }
-        let Some((dir, nombre)) = split_padre(&destino) else {
-            return Ok(());
+        let (old_ok,new_ok)=if let Some(m)=metadata {
+            let active=store.active_image(&e.path,image_bound(e)?).map_err(|_|Error::Io)?;
+            (image_matches(active.as_ref(),old,m.before(&e.path)),
+             image_matches(active.as_ref(),new,m.after(&e.path)))
+        } else {
+            let old=old.ok_or(Error::Journal)?;
+            let new=new.ok_or(Error::Journal)?;
+            let active=store.active(&e.path,bounded(old)?.max(bounded(new)?))
+                .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
+            (matches(&active,old),matches(&active,new))
         };
-        let Ok(padre) = crate::vfs::resolve(dir) else {
-            return Ok(());
+        if !(old_ok || new_ok)
+            || (dir==Direction::Apply && e.progreso==Progreso::Aplicado && !new_ok)
+            || (dir==Direction::Revert && e.progreso==Progreso::Restaurado && !old_ok)
+            || (matches!(j.estado,TxnState::Preparado|TxnState::Armado) && !old_ok) {
+            return Err(Error::Evidence(e.path.clone()));
+        }
+    }
+    let release=store.active("etc/soso-release",4096).map_err(|_|Error::Io)?
+        .ok_or_else(||Error::Evidence("etc/soso-release".into()))?;
+    if !(release_matches(record,&release,false) || release_matches(record,&release,true))
+        || (record.version_anterior!=record.version_nueva && !has_release) {
+        return Err(Error::Evidence("etc/soso-release".into()));
+    }
+    Ok((base,j))
+}
+
+struct Adapter<'a,S> { store:&'a mut S, base:String, durable:Journal, touched:bool,
+    metadata:Option<&'a NativeMetadata> }
+impl<S:Store> Adapter<'_,S> {
+    fn mutate_image(&mut self,path:&str,data:Option<&[u8]>)->Result<(),()> {
+        let m=self.metadata.ok_or(())?;
+        let e=self.durable.entradas.iter().find(|e|e.path==path).ok_or(())?;
+        let old=e.respaldo.as_ref();
+        let new=e.nuevo.as_ref();
+        let (want,meta)=match self.durable.estado {
+            TxnState::Aplicando=>(new,m.after(path)),
+            TxnState::Revirtiendo=>(old,m.before(path)),
+            _=>return Err(()),
         };
-        // Que ya no esté no es un error: la operación es idempotente.
-        let _ = crate::vfs::unlink(padre, nombre);
+        let target=match (data,want,meta) {
+            (Some(d),Some(c),Some(m)) if matches(d,c)=>Some((d,*m)),
+            (None,None,None)=>None,
+            _=>return Err(()),
+        };
+        let bound=image_bound(e).map_err(|_|())?;
+        let current=self.store.active_image(path,bound)?;
+        if image_matches(current.as_ref(),want,meta) {return Ok(());}
+        if !image_matches(current.as_ref(),old,m.before(path))
+            && !image_matches(current.as_ref(),new,m.after(path)) {return Err(());}
+        self.touched=true;
+        self.store.publish_image(path,current.as_ref(),target)?;
+        let actual=self.store.active_image(path,bound)?;
+        if !image_matches(actual.as_ref(),want,meta) {return Err(());}
         Ok(())
     }
-
-    fn guardar_diario(&mut self, j: &Journal) -> Result<(), ()> {
-        escribir_diario(&self.dir, j)
+}
+impl<S:Store> Sistema for Adapter<'_,S> {
+    fn leer(&mut self,de:De,path:&str)->Option<Vec<u8>> {
+        let e=self.durable.entradas.iter().find(|e|e.path==path)?;
+        let c=match de {De::Preparado=>e.nuevo.as_ref()?,De::Respaldo=>e.respaldo.as_ref()?};
+        self.store.read(&source(&self.base,de,path),bounded(c).ok()?).ok().flatten()
+    }
+    fn escribir(&mut self,path:&str,data:&[u8])->Result<(),()> {
+        if self.metadata.is_some() {return self.mutate_image(path,Some(data));}
+        let e=self.durable.entradas.iter().find(|e|e.path==path).ok_or(())?;
+        let old=e.respaldo.as_ref().ok_or(())?;
+        let new=e.nuevo.as_ref().ok_or(())?;
+        let want=if self.durable.estado==TxnState::Revirtiendo {old} else if self.durable.estado==TxnState::Aplicando {new} else {return Err(());};
+        if !matches(data,want) {return Err(());}
+        let current=self.store.active(path,bounded(old).map_err(|_|())?.max(bounded(new).map_err(|_|())?))?.ok_or(())?;
+        if matches(&current,want) {return Ok(());}
+        if !matches(&current,old) && !matches(&current,new) {return Err(());}
+        self.touched=true;
+        self.store.replace_existing(path,data)?;
+        let actual=self.store.active(path,data.len())?.ok_or(())?;
+        if actual!=data {return Err(());}
+        Ok(())
+    }
+    fn borrar(&mut self,path:&str)->Result<(),()> {self.mutate_image(path,None)}
+    fn guardar_diario(&mut self,j:&Journal)->Result<(),()> {
+        let c=copies(self.store,&self.base).map_err(|_|())?;
+        if select(&c).map_err(|_|())?!=self.durable {return Err(());}
+        let bytes=j.prepare_native_advance([c[0].as_deref(),c[1].as_deref()]).map_err(|_|())?;
+        if bytes.len()>history::MAX_RECORD {return Err(());}
+        let index=(j.seq%2) as usize;
+        let path=format!("{}/diario.{index}",self.base);
+        self.touched=true;
+        self.store.save_copy(&path,&bytes)?;
+        let after=copies(self.store,&self.base).map_err(|_|())?;
+        if after[index].as_deref()!=Some(bytes.as_slice()) || after[1-index]!=c[1-index]
+            || select(&after).map_err(|_|())?!=*j {return Err(());}
+        self.durable=j.clone();
+        Ok(())
     }
 }
 
-/// Legacy OTA manifests do not encode modes. For newly created system
-/// files use the same conservative inference as migration; existing
-/// regular files retain their metadata in boot_write.
-fn modo_nuevo_v12(path:&str,data:&[u8])->u16 {
-    if sosofs::policy::PRIVATE_PATHS.contains(&path) {0o600}
-    else if data.starts_with(b"\x7fELF") || data.starts_with(b"#!") {0o755}
-    else {0o644}
+/// Root-only completion. Apply returns Probando, reverse Revertido.
+/// No normal boot is authorized by this result. A failed operation
+/// after any mutation fences this Store; restart must re-read copies.
+pub fn run<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Contenido,
+    retained_kernel:&Contenido,direction:Direction)->Result<Journal,Error>
+{
+    run_inner(store,record,guid,active_kernel,retained_kernel,direction,None)
 }
 
-fn parent_of(path: &str) -> &str {
-    path.rfind('/').filter(|&i| i > 0).map_or("/", |i| &path[..i])
+/// Experimental metadata-aware entry point. The caller must independently
+/// authenticate both the manifest and metadata and provide a backend with
+/// atomic image mutations. No existing A1 caller opts into this contract.
+pub fn run_with_metadata<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,direction:Direction,
+    metadata:&NativeMetadata)->Result<Journal,Error> {
+    run_inner(store,record,guid,active_kernel,retained_kernel,direction,Some(metadata))
 }
 
-fn split_padre(path: &str) -> Option<(&str, &str)> {
-    let i = path.rfind('/')?;
-    let nombre = &path[i + 1..];
-    if nombre.is_empty() {
-        return None;
+/// no_std early-boot half of A2 admission. Publisher semantics are checked
+/// by soso-update before arming; the kernel rechecks the exact manifest,
+/// release-sidecar and transaction-sidecar hashes bound into EFI before
+/// applying anything. It needs no full manifest parser in the kernel.
+pub fn run_bound_with_inventory<S:Store>(store:&mut S,
+    bound:&super::bootrec::BoundBootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,direction:Direction,
+    manifest_bytes:&[u8],release_metadata_raw:&[u8],transaction_metadata_raw:&[u8])
+    ->Result<Journal,Error>
+{
+    let record=bound.decision();
+    let base=format!("{}/{}",history::BASE,record.dir);
+    let journal=select(&copies(store,&base)?)?;
+    if journal.id!=record.id || journal.version_nueva!=record.version_nueva
+        || journal.version_anterior!=record.version_anterior
+        || crate::sha256(manifest_bytes)!=journal.id.0
+        || crate::sha256(release_metadata_raw)!=bound.release_metadata_digest() {
+        return Err(Error::Journal);
     }
-    Some((if i == 0 { "/" } else { &path[..i] }, nombre))
+    let stored=store.read(&format!("{base}/{NATIVE_TRANSACTION_METADATA_NAME}"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    if stored.as_slice()!=transaction_metadata_raw {return Err(Error::Journal);}
+    let metadata=bound.verify_inventory(&journal,transaction_metadata_raw)
+        .map_err(|_|Error::Journal)?;
+    run_with_metadata(store,record,guid,active_kernel,retained_kernel,direction,&metadata)
 }
 
-fn crear_arbol(dir: &str) {
-    let mtime = crate::time::wall_secs();
-    let mut actual = match crate::vfs::resolve("/") {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    for parte in dir.trim_start_matches('/').split('/') {
-        if parte.is_empty() {
-            continue;
+/// A2 entry point: the decision must have been selected from the durable
+/// format-4 EFI image. Both release and per-installation metadata are
+/// checked against the exact manifest identity and digests before any root
+/// mutation. The old A1/legacy entry points remain separate.
+#[cfg(feature = "full")]
+pub fn run_bound_with_release<S:Store>(store:&mut S,
+    bound:&super::bootrec::BoundBootRecord,guid:&str,
+    active_kernel:&Contenido,retained_kernel:&Contenido,direction:Direction,
+    manifest_bytes:&[u8],release_metadata_raw:&[u8],transaction_metadata_raw:&[u8])
+    ->Result<Journal,Error>
+{
+    let record=bound.decision();
+    let base=format!("{}/{}",history::BASE,record.dir);
+    let journal=select(&copies(store,&base)?)?;
+    if journal.id!=record.id || journal.version_nueva!=record.version_nueva
+        || journal.version_anterior!=record.version_anterior {
+        return Err(Error::Journal);
+    }
+    let stored=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
+        .map_err(|_|Error::Io)?.ok_or(Error::Journal)?;
+    if stored.as_slice()!=transaction_metadata_raw {return Err(Error::Journal);}
+    let metadata=bound.verify_inventory(&journal,transaction_metadata_raw)
+        .map_err(|_|Error::Journal)?;
+    let release=super::metadata::release::ReleaseMetadata::admit(
+        release_metadata_raw,manifest_bytes,journal.id.0,bound.release_metadata_digest())
+        .map_err(|_|Error::Journal)?;
+    release.validate_transaction(manifest_bytes,&journal,&metadata)
+        .map_err(|_|Error::Journal)?;
+    run_bound_with_inventory(store,bound,guid,active_kernel,retained_kernel,direction,
+        manifest_bytes,release_metadata_raw,transaction_metadata_raw)
+}
+
+fn run_inner<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&Contenido,
+    retained_kernel:&Contenido,direction:Direction,metadata:Option<&NativeMetadata>)->Result<Journal,Error> {
+    let (base,mut j)=preflight(store,record,guid,active_kernel,retained_kernel,direction,metadata)?;
+    let mut adapter=Adapter{store,base,durable:j.clone(),touched:false,metadata};
+    let result=(|| {
+        match direction {
+            Direction::Apply=>aplicador::aplicar(&mut j,&mut adapter),
+            Direction::Revert=>aplicador::revertir(&mut j,&mut adapter),
+        }.map_err(Error::Apply)?;
+        let forward=direction==Direction::Apply;
+        if j.estado!=(if forward {TxnState::Probando} else {TxnState::Revertido}) {return Err(Error::Journal);}
+        for e in &j.entradas {
+            let c=if forward {e.nuevo.as_ref()} else {e.respaldo.as_ref()};
+            let ok=if let Some(m)=metadata {
+                let meta=if forward {m.after(&e.path)} else {m.before(&e.path)};
+                let actual=adapter.store.active_image(&e.path,image_bound(e)?).map_err(|_|Error::Io)?;
+                image_matches(actual.as_ref(),c,meta)
+            } else {
+                let c=c.ok_or(Error::Journal)?;
+                let bytes=adapter.store.active(&e.path,bounded(c)?).map_err(|_|Error::Io)?
+                    .ok_or_else(||Error::Evidence(e.path.clone()))?;
+                matches(&bytes,c)
+            };
+            if !ok {return Err(Error::Evidence(e.path.clone()));}
         }
-        actual = match crate::vfs::lookup(actual, parte) {
-            Ok(i) => i,
-            Err(_) => match crate::vfs::mkdir(actual, parte, mtime) {
-                Ok(i) => i,
-                Err(_) => return,
-            },
-        };
-    }
+        let release=adapter.store.active("etc/soso-release",4096).map_err(|_|Error::Io)?
+            .ok_or_else(||Error::Evidence("etc/soso-release".into()))?;
+        if !release_matches(record,&release,forward) {return Err(Error::Evidence("etc/soso-release".into()));}
+        if adapter.durable!=j {return Err(Error::Journal);}
+        Ok(j)
+    })();
+    if result.is_err() && adapter.touched {adapter.store.fence_uncertain();}
+    result
 }
 
-// ── Registros ────────────────────────────────────────────────────────────
-
-fn leer_bootrec() -> EstadoEsp {
-    let Some(slot) = espfat::locate(b"SOSOTXN ", b"BIN", BOOTREC_SIZE) else {
-        // A mounted installed candidate must have the complete pre-created
-        // record. Missing, fragmented, wrong-sized and unreadable FAT
-        // slots are not evidence of an empty transaction.
-        if crate::task::v12_io::installed_root()
-            || crate::drivers::updslot::native_layout_detected() {
-            return EstadoEsp::Roto;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use crate::txn::{TxnId, journal::Entrada};
+    const FILE:&str="bin/fixture";
+    const RELEASE:&str="etc/soso-release";
+    #[derive(Clone)]
+    struct Mem {
+        dirs:Vec<String>, history:BTreeMap<String,Vec<u8>>, active:BTreeMap<String,Vec<u8>>,
+        metadata:BTreeMap<String,FileMetadata>,
+        writes:usize, cut:Option<usize>, fenced:bool,
+    }
+    impl Mem {
+        fn step(&mut self)->Result<(),()> {
+            self.writes+=1;
+            if self.cut==Some(self.writes) {Err(())} else {Ok(())}
         }
-        // Preserve the legacy and ESP-less standalone test behavior.
-        return EstadoEsp::Ausente;
-    };
-    let mut buf = alloc::vec![0u8; BOOTREC_SIZE];
-    for (i, trozo) in buf.chunks_mut(espfat::SECTOR).enumerate() {
-        if espfat::read(slot.data_lba + i as u64, trozo).is_err() {
-            return EstadoEsp::Roto;
+    }
+    impl Reader for Mem {
+        fn directories(&mut self)->Result<Vec<String>,history::HistoryError> {Ok(self.dirs.clone())}
+        fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,history::HistoryError> {
+            match self.history.get(path) {
+                Some(b) if b.len()>max=>Err(history::HistoryError::Limit),
+                b=>Ok(b.cloned()),
+            }
         }
     }
-    interpretar_bootrec(&buf)
-}
-
-fn interpretar_bootrec(buf: &[u8]) -> EstadoEsp {
-    interpretar_bootrec_layout(soso_update_core::txn::bootrec::BootLayout::Legacy, buf)
-}
-
-fn interpretar_bootrec_layout(layout: soso_update_core::txn::bootrec::BootLayout, buf: &[u8]) -> EstadoEsp {
-    match BootRecord::pick_layout(layout, buf) {
-        Ok(r) => EstadoEsp::Registro(r),
-        Err(BootRecError::Registro(RecordError::Vacia)) => EstadoEsp::Ausente,
-        Err(_) => EstadoEsp::Roto,
-    }
-}
-
-/// Publica una decisión en la ESP, por turnos de ranura.
-fn publicar(esp: &EstadoEsp, decision: Decision, id: soso_update_core::txn::TxnId) -> bool {
-    let EstadoEsp::Registro(actual) = esp else { return false; };
-    let mut nuevo = actual.clone();
-    nuevo.decision = decision;
-    nuevo.id = id;
-    let Some(seq) = actual.seq.checked_add(1) else { return false; };
-    nuevo.seq = seq;
-    let Ok(bytes) = nuevo.format() else { return false; };
-    let offset = (nuevo.ranura() * soso_update_core::SLOT_SIZE) as u64;
-    if crate::drivers::updslot::write(soso_abi::UPD_WHICH_TXN, offset, &bytes).is_err() {
-        crate::println!("txn: no pude publicar {decision:?} en SOSOTXN.BIN");
-        return false;
-    }
-    crate::otalog!("arranque: registro de arranque → {decision:?}");
-    true
-}
-
-fn copias(dir: &str) -> (String, String) {
-    (
-        format!("{DIR_BASE}/{dir}/diario.0"),
-        format!("{DIR_BASE}/{dir}/diario.1"),
-    )
-}
-
-fn leer_diario(dir: &str) -> EstadoJournal {
-    let (a, b) = copias(dir);
-    let leer = |p: &str| {
-        crate::vfs::resolve(p)
-            .ok()
-            .and_then(|i| crate::vfs::read_file(i).ok())
-            .unwrap_or_default()
-    };
-    let (da, db) = (leer(&a), leer(&b));
-    if da.is_empty() && db.is_empty() {
-        return EstadoJournal::Ausente;
-    }
-    match Journal::pick(&[&da, &db]) {
-        Ok(j) => EstadoJournal::Diario(j),
-        Err(_) => EstadoJournal::Roto,
-    }
-}
-
-/// Escribe el diario en la copia que le toca por secuencia: una escritura
-/// cortada no puede llevarse por delante la anterior.
-fn escribir_diario(dir: &str, j: &Journal) -> Result<(), ()> {
-    let (a, b) = copias(dir);
-    if crate::task::v12_io::root_test() {
-        use crate::task::v12_io::{boot_read, boot_write};
-        // Only early kernel recovery may enter this path; the native
-        // boot_read/write helpers enforce PID 0 and the authorized root.
-        if dir != j.id.dir() { return Err(()); }
-        let paths = [&a, &b];
-        let before = [boot_read(&a).map_err(|_|())?, boot_read(&b).map_err(|_|())?];
-        let bytes = j.prepare_native_advance([before[0].as_deref(),before[1].as_deref()])
-            .map_err(|_|())?;
-        let index = (j.seq % 2) as usize;
-        boot_write(paths[index], &bytes, 0o600).map_err(|_|())?;
-        let after = [boot_read(&a).map_err(|_|())?, boot_read(&b).map_err(|_|())?];
-        if after[index].as_deref()!=Some(bytes.as_slice())
-            || after[1-index]!=before[1-index]
-            || Journal::pick_native([after[0].as_deref(),after[1].as_deref()]).map_err(|_|())? != *j {
-            return Err(());
+    impl Store for Mem {
+        fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()> {
+            match self.active.get(path) {Some(b) if b.len()>max=>Err(()), b=>Ok(b.cloned())}
         }
-        return Ok(());
+        fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced || !self.active.contains_key(path) {return Err(());}
+            self.active.insert(path.into(),data.to_vec());self.step()
+        }
+        fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()> {
+            if self.fenced {return Err(());}
+            self.history.insert(path.into(),data.to_vec());self.step()
+        }
+        fn fence_uncertain(&mut self) {self.fenced=true;}
+        fn active_image(&mut self,path:&str,max:usize)->Result<Option<FileImage>,()> {
+            match (self.active.get(path),self.metadata.get(path)) {
+                (Some(data),Some(metadata)) if data.len()<=max=>
+                    Ok(Some(FileImage{data:data.clone(),metadata:*metadata})),
+                (None,None)=>Ok(None),
+                _=>Err(()),
+            }
+        }
+        fn publish_image(&mut self,path:&str,expected:Option<&FileImage>,
+            target:Option<(&[u8],FileMetadata)>)->Result<(),()> {
+            if self.fenced || self.active_image(path,usize::MAX)?.as_ref()!=expected {return Err(());}
+            match target {
+                Some((data,metadata))=>{
+                    self.active.insert(path.into(),data.to_vec());
+                    self.metadata.insert(path.into(),metadata);
+                }
+                None=>{self.active.remove(path);self.metadata.remove(path);}
+            }
+            // One simulated durable publication, with the possible cut
+            // after both bytes and metadata became visible.
+            self.step()
+        }
     }
-    let destino = if j.seq % 2 == 0 { a } else { b };
-    let (padre, nombre) = split_padre(&destino).ok_or(())?;
-    let ino_padre = crate::vfs::resolve(padre).map_err(|_| ())?;
-    let mtime = crate::time::wall_secs();
-    let datos = j.format();
-    let _ = crate::vfs::unlink(ino_padre, nombre);
-    crate::vfs::create_file(ino_padre, nombre, &datos, mtime)
-        .map(|_| ())
-        .map_err(|_| ())
-}
+    fn content(b:&[u8])->Contenido {Contenido{size:b.len() as u64,hash:crate::hex_sha256(b)}}
+    fn fixture()->(Mem,BootRecord,Contenido,Contenido) {
+        let id=TxnId::from_manifest(b"native root replacement");
+        let base=format!("{}/{}",history::BASE,id.dir());
+        let old=content(b"old kernel"); let new=content(b"new kernel");
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Armado;j.seq=1;
+        j.kernel_anterior=Some(old.clone());j.kernel_nuevo=Some(new.clone());
+        let mut m=Mem{dirs:alloc::vec![id.dir()],history:BTreeMap::new(),active:BTreeMap::new(),
+            metadata:BTreeMap::new(),writes:0,cut:None,fenced:false};
+        for (path,before,after) in [(FILE,&b"old"[..],&b"new"[..]),
+            (RELEASE,&b"version=1.0.0\n"[..],&b"version=1.1.0\n"[..])] {
+            m.active.insert(path.into(),before.to_vec());
+            m.history.insert(source(&base,De::Respaldo,path),before.to_vec());
+            m.history.insert(source(&base,De::Preparado,path),after.to_vec());
+            j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+                path:path.into(),nuevo:Some(content(after)),respaldo:Some(content(before))});
+        }
+        let mut entries=j.entradas.clone();
+        for e in &mut entries {e.nuevo=None;}
+        let point=Punto::nuevo(id,"1.0.0","fixture","esp",old.clone(),entries);
+        m.history.insert(format!("{base}/punto.rec"),point.format());
+        m.history.insert(format!("{base}/diario.1"),j.format());
+        (m,BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id),old,new)
+    }
+    fn metadata_fixture()->(Mem,BootRecord,Contenido,Contenido,NativeMetadata) {
+        let (mut m,r,old,new)=fixture();
+        let base=format!("{}/{}",history::BASE,r.dir);
+        let mut j=select(&copies(&mut m,&base).unwrap()).unwrap();
+        let original=FileMetadata{uid:7,gid:9,mode:0o751,mtime:10};
+        let updated=FileMetadata{uid:0,gid:0,mode:0o644,mtime:20};
+        let release=FileMetadata{uid:0,gid:0,mode:0o644,mtime:10};
+        m.metadata=BTreeMap::from([(FILE.into(),original),(RELEASE.into(),release),
+            ("lib/remove".into(),original)]);
+        m.active.insert("lib/remove".into(),b"remove me".to_vec());
+        m.history.insert(source(&base,De::Respaldo,"lib/remove"),b"remove me".to_vec());
+        m.history.insert(source(&base,De::Preparado,"bin/add"),b"new file".to_vec());
+        j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Respaldado,
+            path:"bin/add".into(),nuevo:Some(content(b"new file")),respaldo:None});
+        j.entradas.push(Entrada{accion:Accion::Borrar,progreso:Progreso::Respaldado,
+            path:"lib/remove".into(),nuevo:None,respaldo:Some(content(b"remove me"))});
+        // Metadata-only change: identical contents must not be mistaken for
+        // a completed mutation when uid, mode or mtime still differ.
+        let path="lib/metadata-only";
+        m.active.insert(path.into(),b"same".to_vec());
+        m.metadata.insert(path.into(),original);
+        for de in [De::Respaldo,De::Preparado] {
+            m.history.insert(source(&base,de,path),b"same".to_vec());
+        }
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Respaldado,
+            path:path.into(),nuevo:Some(content(b"same")),respaldo:Some(content(b"same"))});
+        let before=m.metadata.clone();
+        let after=BTreeMap::from([(FILE.into(),updated),(RELEASE.into(),release),
+            ("bin/add".into(),updated),(path.into(),updated)]);
+        let meta=NativeMetadata::new(&j,before,after).unwrap();
+        let mut entries=j.entradas.clone();
+        for e in &mut entries {e.nuevo=None;}
+        let point=Punto::nuevo(r.id,"1.0.0","fixture","esp",old.clone(),entries);
+        m.history.insert(format!("{base}/punto.rec"),point.format());
+        m.history.insert(format!("{base}/diario.1"),j.format());
+        m.history.insert(format!("{base}/metadata.native.rec"),meta.format(&j).unwrap());
+        (m,r,old,new,meta)
+    }
 
-/// Sin registro en la ESP, busca si hay una única operación en sosofs. Sirve
-/// para el caso «la ESP se borró con el rootfs a medias», que `reconcile`
-/// resuelve deshaciendo.
-fn buscar_dir_unico() -> Option<String> {
-    let ino = crate::vfs::resolve(DIR_BASE).ok()?;
-    let entradas = crate::vfs::read_dir(ino).ok()?;
-    let mut it = entradas
-        .into_iter()
-        .map(|(n, _)| n)
-        .filter(|n| n != "." && n != "..");
-    let primero = it.next()?;
-    if it.next().is_some() {
-        return None;
+    #[test]
+    fn metadata_apply_and_revert_resume_after_each_publication() {
+        let (initial,r,old,new,meta)=metadata_fixture();
+        let mut applied=initial.clone();
+        let j=run_with_metadata(&mut applied,&r,"esp",&new,&old,Direction::Apply,&meta).unwrap();
+        assert_eq!(j.estado,TxnState::Probando);
+        assert!(!applied.active.contains_key("lib/remove"));
+        assert_eq!(applied.active.get("bin/add").unwrap(),b"new file");
+        assert_eq!(applied.metadata.get("lib/metadata-only"),meta.after("lib/metadata-only"));
+        for cut in 1..=applied.writes {
+            let mut m=initial.clone();m.cut=Some(cut);
+            assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
+            assert!(m.fenced);m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Probando {
+                run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).unwrap();
+            }
+            assert_eq!(m.active,applied.active,"apply cut {cut}");
+            assert_eq!(m.metadata,applied.metadata,"apply cut {cut}");
+        }
+        let mut reverse=r.clone();reverse.decision=Decision::Revertir;reverse.seq+=1;
+        applied.writes=0;
+        let mut restored=applied.clone();
+        assert_eq!(run_with_metadata(&mut restored,&reverse,"esp",&old,&old,Direction::Revert,&meta)
+            .unwrap().estado,TxnState::Revertido);
+        assert_eq!(restored.active,initial.active);
+        assert_eq!(restored.metadata,initial.metadata);
+        for cut in 1..=restored.writes {
+            let mut m=applied.clone();m.cut=Some(cut);
+            assert!(run_with_metadata(&mut m,&reverse,"esp",&old,&old,Direction::Revert,&meta).is_err());
+            assert!(m.fenced);m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Revertido {
+                run_with_metadata(&mut m,&reverse,"esp",&old,&old,Direction::Revert,&meta).unwrap();
+            }
+            assert_eq!(m.active,initial.active,"revert cut {cut}");
+            assert_eq!(m.metadata,initial.metadata,"revert cut {cut}");
+        }
     }
-    Some(primero)
+
+    #[test]
+    fn metadata_preflight_rejects_unexpected_state_before_mutation() {
+        let (initial,r,old,new,meta)=metadata_fixture();
+        let mut m=initial.clone();
+        m.metadata.get_mut("lib/remove").unwrap().mode=0o777;
+        assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
+        assert_eq!(m.writes,0);
+        let mut m=initial.clone();
+        m.history.remove(&format!("{}/{}/metadata.native.rec",history::BASE,r.dir));
+        assert!(run_with_metadata(&mut m,&r,"esp",&new,&old,Direction::Apply,&meta).is_err());
+        assert_eq!(m.writes,0);
+        let mut m=initial;
+        assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply),Err(Error::Unsupported));
+        assert_eq!(m.writes,0);
+    }
+
+    #[test]
+    fn bound_entry_rejects_untrusted_release_and_transaction_digests_before_mutation() {
+        let (mut store,mut record,old,new,meta)=metadata_fixture();
+        record.seq=2;
+        record.elevar_suelo("1.0.0").unwrap();
+        let raw=meta.format(&select(&copies(&mut store,
+            &format!("{}/{}",history::BASE,record.id)).unwrap()).unwrap()).unwrap();
+        let bound=super::super::bootrec::BoundBootRecord::new(record.clone(),
+            [0;32],crate::sha256(&raw)).unwrap();
+        assert!(run_bound_with_release(&mut store,&bound,"esp",&new,&old,Direction::Apply,
+            b"untrusted manifest",b"untrusted release metadata",&raw).is_err());
+        assert_eq!(store.writes,0);
+        let mut wrong=raw.clone();wrong[0]^=1;
+        assert!(run_bound_with_release(&mut store,&bound,"esp",&new,&old,Direction::Apply,
+            b"untrusted manifest",b"untrusted release metadata",&wrong).is_err());
+        assert_eq!(store.writes,0);
+    }
+
+    #[test]
+    fn legacy_applicator_refuses_sidecar_even_for_replacements() {
+        let (mut m,r,old,new)=fixture();
+        let base=format!("{}/{}",history::BASE,r.dir);
+        let j=select(&copies(&mut m,&base).unwrap()).unwrap();
+        let original=FileMetadata{uid:0,gid:0,mode:0o644,mtime:1};
+        let updated=FileMetadata{mtime:2,..original};
+        let before=BTreeMap::from([(FILE.into(),original),(RELEASE.into(),original)]);
+        let after=BTreeMap::from([(FILE.into(),updated),(RELEASE.into(),updated)]);
+        let meta=NativeMetadata::new(&j,before,after).unwrap();
+        m.history.insert(format!("{base}/metadata.native.rec"),meta.format(&j).unwrap());
+        assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply),Err(Error::Unsupported));
+        assert_eq!(m.writes,0);
+    }
+
+    #[test]
+    fn preflight_rejects_bad_later_backup_before_any_write() {
+        let (mut m,r,old,new)=fixture();
+        let base=format!("{}/{}",history::BASE,r.dir);
+        m.history.insert(source(&base,De::Respaldo,RELEASE),b"bad".to_vec());
+        assert!(run(&mut m,&r,"esp",&new,&old,Direction::Apply).is_err());
+        assert_eq!(m.writes,0); assert!(!m.fenced);
+    }
+    #[test]
+    fn replacement_and_reversal_resume_after_every_durable_step() {
+        let (initial,r,old,new)=fixture();
+        let mut complete=initial.clone();
+        assert_eq!(run(&mut complete,&r,"esp",&new,&old,Direction::Apply).unwrap().estado,TxnState::Probando);
+        let steps=complete.writes;
+        for cut in 1..=steps {
+            let mut m=initial.clone();m.cut=Some(cut);
+            assert!(run(&mut m,&r,"esp",&new,&old,Direction::Apply).is_err());
+            assert!(m.fenced);
+            // Drop volatile fault/fence as on a new boot. A durable final
+            // state requires publication, not another application.
+            m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Probando {
+                assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Apply).unwrap().estado,TxnState::Probando);
+            }
+            assert_eq!(m.active,complete.active);
+        }
+        let mut reverse=r.clone(); reverse.decision=Decision::Revertir;
+        reverse.seq+=1;
+        complete.writes=0;
+        let mut restored=complete.clone();
+        assert_eq!(run(&mut restored,&reverse,"esp",&old,&old,Direction::Revert).unwrap().estado,TxnState::Revertido);
+        assert_eq!(restored.active,initial.active);
+        for cut in 1..=restored.writes {
+            let mut m=complete.clone();m.cut=Some(cut);
+            assert!(run(&mut m,&reverse,"esp",&old,&old,Direction::Revert).is_err());
+            assert!(m.fenced);m.fenced=false;m.cut=None;
+            let base=format!("{}/{}",history::BASE,r.dir);
+            if select(&copies(&mut m,&base).unwrap()).unwrap().estado!=TxnState::Revertido {
+                assert_eq!(run(&mut m,&reverse,"esp",&old,&old,Direction::Revert).unwrap().estado,TxnState::Revertido);
+            }
+            assert_eq!(m.active,initial.active);
+        }
+    }
+    #[test]
+    fn cannot_apply_with_previous_kernel_or_revert_without_explicit_decision() {
+        let (mut m,r,old,new)=fixture();
+        assert_eq!(run(&mut m,&r,"esp",&old,&old,Direction::Apply),Err(Error::Kernel));
+        assert_eq!(run(&mut m,&r,"esp",&new,&old,Direction::Revert),Err(Error::Decision));
+        assert_eq!(m.writes,0);
+    }
 }

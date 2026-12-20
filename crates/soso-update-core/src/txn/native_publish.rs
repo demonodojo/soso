@@ -450,6 +450,8 @@ pub struct BoundCertifiedPublication(BoundPublication);
 impl BoundCertifiedPublication {
     pub fn prospective_record(&self)->&BoundBootRecord {&self.0.next}
     pub fn current_record(&self)->&BootRecord {&self.0.verify_record}
+    pub fn journal(&self)->&Journal {&self.0.journal}
+    pub fn metadata(&self)->&super::metadata::NativeMetadata {&self.0.metadata}
     pub fn slot_index(&self)->usize {self.0.slot_index()}
 }
 

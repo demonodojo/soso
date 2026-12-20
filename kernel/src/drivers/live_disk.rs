@@ -712,6 +712,104 @@ impl NativeOtaDecision {
         }
     }
 
+    pub(crate) fn read_kernel_pair_record(&self)
+        ->Result<soso_update_core::txn::kernel_pair::Record,&'static str> {
+        use soso_update_core::txn::kernel_pair;
+        if self.layout!=soso_update_core::txn::bootrec::BootLayout::Native
+            || !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
+            || current_part(GPT_ESP)!=Some(self.part) {
+            return Err("native kernel-pair context changed");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let meta=volume.certificar_exclusivo(b"SOSONXT ",b"MET",kernel_pair::IMAGE_SIZE,self.part.sectors)
+            .map_err(|_|"A2 kernel-pair metadata certificate")?;
+        if meta.size as usize!=kernel_pair::IMAGE_SIZE {
+            return Err("A2 kernel-pair metadata size mismatch");
+        }
+        let start=self.part.first_lba.checked_add(meta.data_lba).ok_or("kernel-pair LBA overflow")?;
+        if start%8!=0 {return Err("A2 kernel-pair metadata is not 4 KiB aligned");}
+        let mut raw=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        self.part.read_sectors(meta.data_lba,&mut raw).map_err(|_|"A2 kernel-pair metadata read")?;
+        kernel_pair::pick(&raw).map_err(|_|"A2 kernel-pair metadata invalid")
+    }
+
+    pub(crate) fn verify_staged_kernel(&self,expected:&soso_update_core::txn::journal::Contenido)
+        ->Result<(), &'static str> {
+        if self.layout!=soso_update_core::txn::bootrec::BootLayout::Native
+            || !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
+            || current_part(GPT_ESP)!=Some(self.part)
+            || expected.size==0 || expected.size>soso_update_core::UPD_KERNEL_SLOT_SIZE as u64 {
+            return Err("A2 staged-kernel context or size invalid");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let staged=volume.certificar_exclusivo(b"SOSONXT ",b"BIN",
+            soso_update_core::UPD_KERNEL_SLOT_SIZE,self.part.sectors)
+            .map_err(|_|"A2 staged-kernel certificate")?;
+        if staged.size as usize!=soso_update_core::UPD_KERNEL_SLOT_SIZE {
+            return Err("A2 staged-kernel slot size mismatch");
+        }
+        let mut hasher=soso_update_core::Hasher::new();
+        let mut buffer=alloc::vec![0u8;64*1024];
+        let mut remaining=expected.size;
+        let mut offset=0u64;
+        while remaining>0 {
+            let take=(remaining as usize).min(buffer.len());
+            let read_len=(take+511)&!511;
+            let lba=staged.data_lba.checked_add(offset/512).ok_or("staged-kernel LBA overflow")?;
+            self.part.read_sectors(lba,&mut buffer[..read_len]).map_err(|_|"A2 staged-kernel read")?;
+            hasher.update(&buffer[..take]);
+            remaining-=take as u64;
+            offset+=read_len as u64;
+        }
+        if hasher.finish_hex()!=expected.hash {
+            return Err("A2 staged-kernel hash mismatch");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature="v12-test-ota-guest-write")]
+    pub(crate) fn mark_kernel_pair_booted(&self,bound:&soso_update_core::txn::bootrec::BoundBootRecord,
+        lease:&crate::drivers::nvme::OtaNamespaceLease)->Result<(), &'static str> {
+        use soso_update_core::txn::{bootrec::Decision,kernel_pair::{self,Phase}};
+        if !native_recovery_open() || crate::task::current_pid()!=0
+            || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
+            || !super::nvme::is_ota_guest_fixture() || current_part(GPT_ESP)!=Some(self.part)
+            || bound.decision().decision!=Decision::Armado {
+            return Err("A2 kernel boot marker is not authorized");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let slot=volume.certificar_exclusivo(b"SOSONXT ",b"MET",kernel_pair::IMAGE_SIZE,self.part.sectors)
+            .map_err(|_|"A2 kernel-pair metadata certificate")?;
+        if slot.size as usize!=kernel_pair::IMAGE_SIZE {return Err("A2 kernel-pair metadata size mismatch");}
+        let start=self.part.first_lba.checked_add(slot.data_lba).ok_or("kernel-pair LBA overflow")?;
+        if start%8!=0 {return Err("A2 kernel-pair metadata is not 4 KiB aligned");}
+        let mut before=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        self.part.read_sectors(slot.data_lba,&mut before).map_err(|_|"A2 kernel-pair metadata read")?;
+        let pair=kernel_pair::pick(&before).map_err(|_|"A2 kernel-pair metadata invalid")?;
+        pair.validate_for(bound).map_err(|_|"A2 kernel-pair metadata does not match decision")?;
+        if pair.phase==Phase::Booted {return Ok(());}
+        if pair.phase!=Phase::Installed {return Err("A2 kernel was not installed before boot");}
+        let measured=crate::ota_boot_identity::measured().ok_or("A2 running kernel identity unavailable")?;
+        if measured.size!=pair.new_kernel.size || measured.hash!=pair.new_kernel.hash {
+            return Err("A2 running kernel differs from staged kernel");
+        }
+        let next=pair.advance(Phase::Booted).map_err(|_|"invalid A2 kernel boot transition")?;
+        let publication=kernel_pair::Publication::prepare(&before,next)
+            .map_err(|_|"cannot prepare A2 kernel boot marker")?;
+        let page:&[u8;4096]=publication.slot().try_into().map_err(|_|"A2 kernel marker page size")?;
+        let absolute=start.checked_add((publication.offset()/512) as u64)
+            .ok_or("A2 kernel marker LBA overflow")?;
+        if absolute%8!=0 {return Err("A2 kernel marker is not a native page");}
+        crate::drivers::nvme::write_ota_page_fua(lease,absolute/8,page)
+            .map_err(|_|"A2 kernel boot marker write failed")?;
+        let mut after=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        self.part.read_sectors(slot.data_lba,&mut after).map_err(|_|"A2 kernel marker readback failed")?;
+        publication.verify(&after).map_err(|_|"A2 kernel boot marker readback mismatch")
+    }
+
     pub(crate) fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
         use soso_update_core::boot_guard;
         if !crate::task::v12_io::installed_root() || !native_io_pid_allowed()
@@ -905,8 +1003,44 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     soso_update_core::txn::bootrec::Decision::Revertir) {
                     crate::drivers::txnlock::tomar_por_el_kernel();
                 }
+                let pair=slot.read_kernel_pair_record()?;
+                pair.validate_for(&bound).map_err(|_|"A2 kernel-pair metadata mismatch")?;
                 if let Some(expected)=&initial.referenced_kernel {
+                    if expected!=&pair.old_kernel {return Err("A2 old kernel differs from retained history");}
                     slot.verify_retained_kernel(expected)?;
+                }
+                let measured=crate::ota_boot_identity::measured().ok_or("A2 running kernel identity absent")?;
+                match bound.decision().decision {
+                    soso_update_core::txn::bootrec::Decision::Armado
+                    |soso_update_core::txn::bootrec::Decision::Probando
+                    |soso_update_core::txn::bootrec::Decision::Confirmado=>{
+                        if measured.size!=pair.new_kernel.size || measured.hash!=pair.new_kernel.hash {
+                            return Err("A2 running kernel is not the new kernel");
+                        }
+                        if bound.decision().decision==soso_update_core::txn::bootrec::Decision::Armado {
+                            if pair.phase==soso_update_core::txn::kernel_pair::Phase::Installed {
+                                slot.verify_staged_kernel(&pair.new_kernel)?;
+                                slot.mark_kernel_pair_booted(&bound,&lease)?;
+                            } else if pair.phase!=soso_update_core::txn::kernel_pair::Phase::Booted {
+                                return Err("A2 kernel boot marker is missing");
+                            }
+                        } else if !matches!(pair.phase,
+                            soso_update_core::txn::kernel_pair::Phase::Booted
+                            |soso_update_core::txn::kernel_pair::Phase::Confirmed) {
+                            return Err("A2 trial kernel-pair phase mismatch");
+                        }
+                    }
+                    soso_update_core::txn::bootrec::Decision::Revertir
+                    |soso_update_core::txn::bootrec::Decision::Revertido=>{
+                        if measured.size!=pair.old_kernel.size || measured.hash!=pair.old_kernel.hash {
+                            return Err("A2 running kernel is not the retained kernel");
+                        }
+                        if !matches!(pair.phase,soso_update_core::txn::kernel_pair::Phase::Reverting
+                            |soso_update_core::txn::kernel_pair::Phase::Restored) {
+                            return Err("A2 rollback kernel-pair phase mismatch");
+                        }
+                    }
+                    _=>return Err("A2 decision not supported by kernel-pair recovery"),
                 }
                 let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
                 let part=pinned.part;
@@ -1217,12 +1351,22 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
             crate::println!("V12_OTA_A2_ARM_REJECTED: {e:?}");
             "A2 staged evidence rejected"
         })?;
-    let retained=plan.journal().kernel_anterior.as_ref().ok_or("A2 retained kernel absent")?;
-    slot.verify_retained_kernel(retained).map_err(|_|"A2 retained kernel evidence rejected")?;
+    let journal=plan.journal();
+    let pair=slot.read_kernel_pair_record()?;
+    pair.validate_for(plan.prospective_record()).map_err(|_|"A2 staged kernel-pair identity mismatch")?;
+    if pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
+        || journal.kernel_nuevo.as_ref()!=Some(&pair.new_kernel)
+        || journal.kernel_anterior.as_ref()!=Some(&pair.old_kernel)
+        || journal.version_nueva!=pair.version_new || journal.version_anterior!=pair.version_old {
+        return Err("A2 staged kernel-pair differs from the durable journal");
+    }
+    slot.verify_staged_kernel(&pair.new_kernel)?;
     let fresh=NativeOtaDecision::certify()?;
     if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
         || fresh.read().map_err(|_|"A2 decision reread failed")?.as_slice()!=before
-        || fresh.read_native_pair()? != (mailbox,kernel_meta) {
+        || fresh.read_native_pair()? != (mailbox,kernel_meta)
+        || fresh.read_kernel_pair_record()? != pair
+        || fresh.verify_staged_kernel(&pair.new_kernel).is_err() {
         lease.poison();
         return Err("A2 EFI evidence changed during arm");
     }

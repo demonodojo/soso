@@ -534,7 +534,7 @@ pub(crate) fn boot_root_work_a2(record:&soso_update_core::txn::bootrec::BoundBoo
     let direction=match (record.decision().decision,
         reconcile(&EstadoEsp::Registro(record.decision().clone()),&EstadoJournal::Diario(journal.clone()))) {
         (Decision::Armado,Recuperacion::Aplicar(_))=>Direction::Apply,
-        (Decision::Revertir,Recuperacion::Revertir(_)) if journal.estado!=soso_update_core::txn::TxnState::Armado=>Direction::Revert,
+        (Decision::Revertir,Recuperacion::Revertir(_))=>Direction::Revert,
         _=>return Ok(None),
     };
     Ok(Some((direction,journal.kernel_anterior.ok_or(())?)))
