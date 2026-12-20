@@ -944,7 +944,7 @@ fn native_recover_unarmed_history()->Result<(),String> {
             }
             let image=native_file_image(&path,stat)
                 .map_err(|e|format!("no pude verificar la imagen de etapa {}: {e}",entry.path))?;
-            if image.content!=*after {
+            if &image.content!=after {
                 return Err(format!("hash o tamaño de etapa discordante en {}",entry.path));
             }
         }
