@@ -3025,6 +3025,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     if code!=0 || !preflight.contains("Hay una versión nueva.") {
         return Err(format!("A2 local release preflight failed ({code}): {preflight}"));
     }
+    println!("A2 QEMU real soso-update preflight accepted release {} before any rootfs/ESP mutation",
+        release.version_new);
     let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
         "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
         b"",Duration::from_secs(1200))?;
