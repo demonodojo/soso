@@ -612,6 +612,22 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
+    /// Offline maintenance only: keep the inode identity and publish the
+    /// new bytes, mtime and permissions in one generation. The caller has
+    /// already compared the complete old image under this exclusive borrow.
+    #[cfg(feature = "std")]
+    pub(crate) fn replace_owned_offline(&mut self,ino:u64,data:&[u8],
+        mtime:u64,perms:InodePermissions)->Result<(),FsError> {
+        if self.sb.magic!=MAGIC_V12 {return Err(FsError::Corrupt);}
+        let st=self.stat_inode(ino)?;
+        if st.file_type!=FT_FILE || st.nlink()!=1 {return Err(FsError::NotAFile);}
+        let r=(|| {
+            self.replace_contents_inner(ino,data,mtime)?;
+            self.set_permissions_inner(ino,perms)
+        })();
+        self.finish(r)
+    }
+
     /// Copy one already-authorized inode into a new name. The source
     /// stays untouched; new extents, dirent and permissions are published
     /// together. A directory is copied shallowly, a symlink literally.
