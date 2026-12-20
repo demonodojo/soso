@@ -2322,6 +2322,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             let kernel_b=crate::fat32_write::read_root_file(&boot_b,boot_b_esp,&kernel_b_name)?;
             let (kernel_a,kernel_b,_,_)=prepare_a2_kernel_pair_fixture(&expanded,&boot_a,first,&kernel_b,id)?;
             set_marker(true)?;
+            println!("A2 QEMU: booting generation B with deliberately unauthenticated history; expect root quarantine.");
             let serial_b=dir.join("boot-v12-a2-kernel-b.log");
             let guest=launch_a2_kernel_pair_direct(&expanded,&boot_a,&serial_b,
                 "OVMF_VARS-v12-a2-kernel-b.fd")?;
@@ -2332,6 +2333,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             verify_a2_kernel_pair_fixture(&expanded,first,&kernel_b,&kernel_a,
                 soso_update_core::txn::kernel_pair::Phase::Installed,
                 soso_update_core::txn::bootrec::Decision::Armado)?;
+            println!("A2 QEMU: B is installed and A is retained; rebooting to exercise failed-trial rollback.");
             let serial_a=dir.join("boot-v12-a2-kernel-a-restored.log");
             let guest=launch_a2_kernel_pair_direct(&expanded,&boot_a,&serial_a,
                 "OVMF_VARS-v12-a2-kernel-a-restored.fd")?;
@@ -2342,6 +2344,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             verify_a2_kernel_pair_fixture(&expanded,first,&kernel_a,&kernel_a,
                 soso_update_core::txn::kernel_pair::Phase::Restored,
                 soso_update_core::txn::bootrec::Decision::Revertir)?;
+            println!("A2 QEMU: generation A restored from the retained backup; rootfs remained quarantined.");
             // Restore the ordinary A build for subsequent install checks.
             let _=std::fs::remove_file(&boot);
             crate::copy_sparse(&boot_a,&boot);
