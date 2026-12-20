@@ -693,6 +693,92 @@ pub(crate) fn boot_consume_trial_receipt(binding:soso_update_core::txn::native_t
     Ok(())
 }
 
+/// A2 format-4 decision coordinator for the disposable guest. It reads
+/// the complete immutable evidence and the active root under one SosoFS
+/// borrow; no EFI write occurs until the caller consumes the certified plan.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u64,guid:&str)
+    ->Result<(soso_update_core::txn::native_publish::BoundCertifiedPublication,
+        soso_update_core::txn::history::Report),
+        soso_update_core::txn::native_publish::PublishError> {
+    use soso_update_core::txn::{
+        bootrec::{BoundBootRecord,Decision},
+        history::{self,HistoryError},
+        journal::Journal,
+        metadata::{NativeMetadata,FileMetadata},
+        native_apply::{self,FileImage},
+        native_publish::{BoundPublication,PublishError},
+        TxnState,
+    };
+    if !installed_root() || super::current_pid()!=0 || failed() || ota_quarantined() {
+        return Err(PublishError::Read);
+    }
+    let record=BoundBootRecord::pick(before).map_err(|_|PublishError::Decision)?;
+    if record.decision().dir!=record.decision().id.dir() {
+        return Err(PublishError::Journal);
+    }
+    let measured=crate::ota_boot_identity::measured().ok_or(PublishError::ActiveKernel)?;
+    struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
+    impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
+        fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,HistoryError> {
+            self.0.ota_history_list().map_err(|_|HistoryError::Io)
+        }
+        fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
+            self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
+        }
+    }
+    let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
+    let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
+    let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
+    let dirs=reader.directories().map_err(|_|PublishError::Journal)?;
+    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(PublishError::Journal);}
+    let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?;
+    let copies=[a.as_deref(),b.as_deref()];
+    let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+    let manifest=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?.ok_or(PublishError::Journal)?;
+    let release_meta=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?.ok_or(PublishError::Journal)?;
+    let transaction=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
+        .map_err(|_|PublishError::Journal)?.ok_or(PublishError::Journal)?;
+    if soso_update_core::sha256(&manifest)!=journal.id.0
+        || soso_update_core::sha256(&release_meta)!=record.release_metadata_digest() {
+        return Err(PublishError::Journal);
+    }
+    let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction)
+        .map_err(|_|PublishError::Journal)?;
+    let report=history::inspect_with_metadata(&mut reader,Some(record.decision()),guid,
+        core::slice::from_ref(&metadata)).map_err(|_|PublishError::Journal)?;
+    let active_release=reader.0.ota_active_read("etc/soso-release",4096)
+        .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
+    let mut read=|path:&str,max:usize|->Result<Option<FileImage>,()> {
+        reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
+            FileImage{data:i.data,metadata:FileMetadata{uid:i.permissions.uid,gid:i.permissions.gid,
+                mode:i.permissions.mode,mtime:i.mtime}}))
+    };
+    let plan=match (record.decision().decision,journal.estado) {
+        (Decision::Armado,TxnState::Probando)=>BoundPublication::prepare_trial(before,copies,
+            &record,&manifest,&release_meta,&transaction,start_bytes,failure_unit)?,
+        (Decision::Probando,TxnState::Confirmado)=>BoundPublication::prepare_confirm(before,copies,
+            &record,&manifest,&release_meta,&transaction,start_bytes,failure_unit)?,
+        // A Probando record seen on a fresh boot with no health accreditation
+        // is a failed attempt. Publish Revertir first; root changes happen
+        // only on the following recovery pass.
+        (Decision::Probando,TxnState::Probando)=>BoundPublication::prepare_revert_request(
+            before,copies,&record,&manifest,&release_meta,&transaction,&active_release,&measured,
+            &mut read,start_bytes,failure_unit)?,
+        (Decision::Revertir,TxnState::Revertido)=>BoundPublication::prepare_revert_complete(
+            before,copies,&record,&manifest,&release_meta,&transaction,&active_release,&measured,
+            &mut read,start_bytes,failure_unit)?,
+        _=>return Err(PublishError::Decision),
+    };
+    let certified=plan.certify_pair(&active_release,&measured,read)?;
+    Ok((certified,report))
+}
+
 /// Prepare the prospective terminal decision under one filesystem lock.
 /// Only called by a future exclusive early-recovery coordinator that has
 /// independently accredited the ESP failure unit. This performs no writes.
