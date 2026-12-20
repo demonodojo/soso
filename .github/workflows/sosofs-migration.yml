@@ -85,6 +85,7 @@ jobs:
           cargo test -p block-dev --features std
           cargo test -p mkfs-soso
           cargo test -p soso-update-core --features std
+          cargo test -p soso-update-core --features std txn::native_trial::tests::bound_trial_receipt_is_one_shot_and_binds_both_metadata_digests -- --exact
           cargo test -p soso-update-core --features std txn::bootrec::bound_first_publication_tests::first_bound_publication_preserves_a_closed_legacy_predecessor -- --exact
           cargo test -p soso-update-core --features std txn::staging::tests::only_generated_transaction_pid_names_are_recoverable -- --exact
           cargo test -p soso-update-core --features std txn::kernel_pair::tests::kernel_pair_phases_are_ordered_and_bound_to_one_transaction -- --exact
