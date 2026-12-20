@@ -87,6 +87,24 @@ definir migración/retirada de puntos legacy, autenticar el inventario
 desde el manifiesto de release e integrar los nuevos contratos con
 el backend del invitado. Ninguna prueba nueva ejecutada.
 
+Avance A2.1/A2.2 (identidad persistente): se define un inventario de
+metadatos de la release con el hash del manifiesto exacto, las rutas
+administradas y los permisos del fichero de identidad generado. La
+admisión exige ambos hashes obtenidos de una fuente de confianza
+independiente y contrasta las entradas nuevas del diario con el
+manifiesto. Se introduce una envoltura de decisión formato 4, limitada
+a ranuras nativas de 4 KiB, con suelo de versión y los SHA-256 de los
+inventarios de release y transacción. Los lectores anteriores conservan
+el formato máximo 3 y rechazan una decisión formato 4. El selector
+experimental de una sola operación rechaza digests contradictorios y
+un registro legacy posterior. Se vincula la decisión Armado con los
+inventarios admitidos; no se concede autoridad de escritura ni se
+cambia la ruta de arranque. Pruebas añadidas de roundtrip, identidad,
+retroceso y metadatos discordantes. Faltan productor de artefactos,
+origen autenticado de hashes, plan completo contra inventario anterior,
+publicación durable formato 4, transición entre operaciones distintas
+y conexión al shim/kernel. Sin compilación ni ejecución todavía.
+
 Primero se completan contratos y pruebas independientes sin habilitar
 escritores nuevos en distribución. Los commits intermedios pueden
 llevar [skip ci]; ejecutar CI completo antes de considerar A2 lista
