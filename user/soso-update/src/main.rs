@@ -246,6 +246,11 @@ fn cmd_estado() -> u8 {
     0
 }
 
+fn native_layout_present()->bool {
+    let mut image=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
+    sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut image)==image.len() as i64
+}
+
 fn cmd_comprobar(args: &[String]) -> u8 {
     let opts = parse_opts(args);
     // El origen **antes** de ir a por el manifiesto: DNS, TLS y descarga pueden
@@ -255,7 +260,7 @@ fn cmd_comprobar(args: &[String]) -> u8 {
     if opts.detalle {
         println!("  origen: {} [{}]", describe_origen(&opts.origen), opts.motivo);
     }
-    let man = match load_manifest(&opts) {
+    let (man,manifest_bytes) = match load_manifest_con_bytes(&opts) {
         Ok(m) => m,
         Err(e) => {
             if es_interrupcion(e) {
@@ -265,6 +270,14 @@ fn cmd_comprobar(args: &[String]) -> u8 {
             return 1;
         }
     };
+    if native_layout_present() {
+        match cargar_metadata_release(&opts,&manifest_bytes) {
+            Ok((metadata,raw))=>println!("Inventario OTA nativo verificado: {} rutas, SHA-256 {}",
+                metadata.len(),soso_update_core::hex_sha256(&raw)),
+            Err(e)=>{println!("soso-update: {e}");return 1;},
+        }
+        println!("OTA nativa A2: preflight disponible; escritura de producción aún deshabilitada.");
+    }
     let release = read_release();
     match &release {
         Some(r) => println!("Instalada:  soso {} ({})", r.version, fecha_humana(&r.fecha)),
