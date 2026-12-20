@@ -360,11 +360,11 @@ mod tests {
     #[test]
     fn active_updater_omitted_from_release_pack_is_preserved() {
         let before=BTreeMap::from([
-            ("etc/soso-release".into(),image(b"version=1.0.0\\n",0,0o644,1)),
+            ("etc/soso-release".into(),image(b"version=1.0.0\n",0,0o644,1)),
             ("bin/soso-update".into(),image(b"running updater",0,0o755,4)),
         ]);
         let mut after=BTreeMap::from([
-            ("etc/soso-release".into(),image(b"version=1.1.0\\n",0,0o644,2)),
+            ("etc/soso-release".into(),image(b"version=1.1.0\n",0,0o644,2)),
         ]);
         preserve_active_updater(&before,&mut after);
         assert_eq!(after.get("bin/soso-update"),before.get("bin/soso-update"));
