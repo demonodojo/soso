@@ -451,6 +451,20 @@ fn cmd_aplicar(args: &[String]) -> u8 {
             minor: 0,
             patch: 0,
         });
+    // Never let the legacy 4 KiB updater mutate a native 16 KiB A2 root.
+    // Until staging and the kernel arm syscall are complete, validate the
+    // detached release inventory and stop before creating any transaction.
+    if native_layout_present() {
+        match cargar_metadata_release(&opts,&man_bytes) {
+            Ok((metadata,raw))=>{
+                println!("soso-update: inventario A2 autenticado ({} rutas, SHA-256 {})",
+                    metadata.len(),soso_update_core::hex_sha256(&raw));
+                println!("soso-update: preparación/armado A2 aún no está habilitada; no se ha escrito nada.");
+            }
+            Err(e)=>println!("soso-update: no puedo iniciar A2: {e}"),
+        }
+        return 1;
+    }
     // No reinstalar a ciegas lo que esta máquina ya rechazó: sin esto, repetir
     // `aplicar` vuelve a armar lo mismo y se entra en el bucle de aplicar,
     // fallar y deshacer.
