@@ -126,6 +126,7 @@ impl NativeMetadata {
         m.validate(j)?;
         Ok(m)
     }
+    pub fn id(&self)->TxnId {self.id}
     pub fn before(&self,path:&str)->Option<&FileMetadata> {self.before.get(path)}
     pub fn after(&self,path:&str)->Option<&FileMetadata> {self.after.get(path)}
     pub fn validate(&self,j:&super::journal::Journal)->Result<(),MetadataError> {
@@ -138,8 +139,8 @@ impl NativeMetadata {
             let before=self.before(&e.path);
             let after=self.after(&e.path);
             if before.is_some()!=e.respaldo.is_some() || after.is_some()!=e.nuevo.is_some()
-                || before.is_some_and(|m|!valid_mode(m.mode))
-                || after.is_some_and(|m|!valid_mode(m.mode)) {
+                || [before,after].into_iter().flatten().any(|m|
+                    m.uid==u32::MAX || m.gid==u32::MAX || m.mode&!0o777!=0) {
                 return Err(MetadataError::Inventory);
             }
             old_count+=usize::from(before.is_some());
