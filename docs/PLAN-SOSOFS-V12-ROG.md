@@ -3050,3 +3050,31 @@ primero `migration-host`. Si pasa, dejar completar
 `migration-qemu / test-install-v12-a2` y las regresiones de la matriz.
 Corregir cualquier fallo en commits incrementales y repetir sobre el nuevo
 SHA. No habilitar OTA de producción, no fusionar y no desplegar en la ROG.
+
+### A2 — reanudación adicional y correcciones de compilación (2026-12-20)
+
+Desde el registro anterior se han añadido estas correcciones en el PR #248:
+
+- El test de `native_apply` forma la ruta de historial con
+  `record.id.dir()`; no intenta formatear `TxnId` como `Display`.
+- El test de `native_trial` conserva el `BootRecord` al construir el
+  `BoundBootRecord`, evitando usar un valor ya movido.
+- La verificación QEMU del par de kernels compara tamaño y SHA-256 exactos
+  de las imágenes A y B, y comprueba que ID y versiones del registro
+  `SOSONXT.MET` coinciden con la decisión EFI. También rechaza fixtures con
+  imágenes vacías o idénticas.
+- El workflow incorpora regresiones explícitas de identidad, conservación del
+  actualizador y recibo de trial, y la matriz QEMU mantiene la secuencia
+  confirmación B y rollback conjunto a A.
+
+**HEAD de desarrollo:** `b04fc19b2d87f6c6ea36f8f3a56d0270772c7c45`.
+
+**Validación:** el registro host antiguo de SHA `0cef4158763430c802b9da1fdd16c69ba9822e0f`
+mostró E0277 en el formato de `TxnId` y E0382 en el test de trial; ambos
+sitios se han corregido en el HEAD de desarrollo. No se ha ejecutado todavía
+`migration-host` ni `test-install-v12-a2` sobre el SHA actual. Los checks
+generales del PR están pendientes/en cola y no sustituyen esa aceptación.
+Los intentos de push automatizado de la rama aparecen sin jobs; hace falta
+iniciar `workflow_dispatch` desde GitHub Actions para ejecutar la aceptación
+específica. No se ha realizado ninguna OTA de producción, despliegue en ROG
+ni fusión.
