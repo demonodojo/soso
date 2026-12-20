@@ -2289,6 +2289,21 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 }
             }
 
+            if guest_write {
+                let set_marker=|correct:bool|->Result<(),String> {
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    use soso_update_core::txn::native_publish::guest_fixture;
+                    let selected=if correct {id} else {TxnId::from_manifest(b"wrong fixture")};
+                    let body=guest_fixture::marker(&guid,selected);
+                    let path=format!("/{}",guest_fixture::ROOT_MARKER);
+                    view.replace_or_create_regular(&path,body.as_bytes(),0,0o600)
+                        .map_err(|e|format!("{e:?}"))
+                };
             // Full disposable-ESP kernel-pair rehearsal. The B image is
             // deliberately a different ELF; the failed first trial must
             // cause the next shim boot to restore the retained A kernel.
@@ -2333,6 +2348,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 .map_err(|e|e.to_string())?;
             let _=std::fs::remove_file(&boot_a);
             println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
+            }
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
         compare_neighbours()?;
