@@ -859,6 +859,104 @@ fn native_decision_idle()->Result<(),String> {
     }
 }
 
+/// If publication of the complete history directory succeeded but the
+/// EFI decision was never armed, discard that unarmed transaction. The caller
+/// must hold TXN_LOCK_TOMAR. Any ambiguous EFI state or incomplete evidence
+/// leaves the history untouched for manual recovery.
+fn native_recover_unarmed_history()->Result<(),String> {
+    let mut root=soso_abi::StatV12::default();
+    let stat=sys::stat_v12(soso_update_core::txn::history::BASE,&mut root);
+    if stat==-soso_abi::ENOENT {return Ok(());}
+    if stat<0 || root.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
+        return Err("no pude inspeccionar la raíz del historial A2 huérfano".into());
+    }
+    let entries=native_directory_entries(soso_update_core::txn::history::BASE)
+        .map_err(String::from)?;
+    if entries.is_empty() {return Ok(());}
+    if entries.len()!=1 || entries[0].1!=soso_abi::FILE_TYPE_DIRECTORY {
+        return Err("el historial A2 contiene más de una operación; no se descarta ninguna".into());
+    }
+    native_decision_idle()?;
+    let name=&entries[0].0;
+    if name.len()!=16 || !name.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("el directorio A2 huérfano tiene un identificador inválido".into());
+    }
+    let base=format!("{}/{name}",soso_update_core::txn::history::BASE);
+    let a=read_file_bytes(&format!("{base}/diario.0"),soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta diario.0 en la operación A2 no armada"))?;
+    let b=read_file_bytes(&format!("{base}/diario.1"),soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta diario.1 en la operación A2 no armada"))?;
+    let journal=Journal::pick_native([Some(a.as_slice()),Some(b.as_slice())])
+        .map_err(|e|format!("diarios de la operación A2 no armada inválidos: {e:?}"))?;
+    journal.validate_native().map_err(|e|format!("diario A2 no armado inválido: {e:?}"))?;
+    if journal.id.dir()!=name || journal.estado!=TxnState::Armado
+        || journal.entradas.iter().any(|e|e.progreso!=Progreso::Respaldado)
+        || journal.kernel_anterior.is_none() || journal.kernel_nuevo.is_none()
+    {
+        return Err("el historial no es una operación A2 completa, respaldada y aún no armada en EFI".into());
+    }
+
+    let manifest=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
+        soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta el manifiesto del historial A2 no armado"))?;
+    if TxnId::from_manifest(&manifest)!=journal.id {
+        return Err("el manifiesto no autentica el identificador del historial A2".into());
+    }
+    let release_raw=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME),
+        soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta metadata.release.rec en el historial A2 no armado"))?;
+    let release_digest=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_DIGEST_NAME),128)
+        .ok_or_else(||String::from("falta el digest de metadata.release.rec"))?;
+    if String::from_utf8_lossy(&release_digest).trim()!=hex_sha256(&release_raw) {
+        return Err("el digest de metadata.release.rec no coincide".into());
+    }
+    let _release=soso_update_core::txn::metadata::release::ReleaseMetadata::admit(
+        &release_raw,&manifest,soso_update_core::sha256(&manifest),soso_update_core::sha256(&release_raw))
+        .map_err(|e|format!("metadata.release.rec del historial no armado inválida: {e:?}"))?;
+    let native_raw=read_file_bytes(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME),
+        soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta metadata.native.rec en el historial A2 no armado"))?;
+    let _native=soso_update_core::txn::metadata::NativeMetadata::parse(&native_raw,&journal)
+        .map_err(|e|format!("metadata.native.rec del historial no armado inválida: {e:?}"))?;
+
+    let point_raw=read_file_bytes(&format!("{base}/punto.rec"),soso_update_core::txn::history::MAX_RECORD)
+        .ok_or_else(||String::from("falta punto.rec en el historial A2 no armado"))?;
+    let point=Punto::parse(&point_raw).map_err(|e|format!("punto.rec del historial no armado inválido: {e:?}"))?;
+    let guid=guid_esp();
+    if guid.is_empty() {return Err("no pude medir el GUID de la ESP al recuperar el historial A2".into());}
+    point.validar_inventario_nativo(&journal,&guid)
+        .map_err(|e|format!("punto.rec no corresponde al diario A2 no armado: {e:?}"))?;
+    let mut store=AlmacenSoso{libre:u64::MAX};
+    verificar_punto(&point,&mut store)
+        .map_err(|e|format!("los respaldos del historial A2 no armado no son verificables: {e}"))?;
+
+    // Check every staged after-image before deleting it. This distinguishes a
+    // complete pre-arm publication from a partial/corrupt directory.
+    for entry in &journal.entradas {
+        if let Some(after)=&entry.nuevo {
+            if after.size>soso_update_core::txn::history::MAX_BACKUP as u64 {
+                return Err("una imagen de etapa supera el límite de recuperación".into());
+            }
+            let path=format!("{base}/etapa/{}",entry.path);
+            if file_size(&path)!=Some(after.size) {
+                return Err(format!("tamaño de etapa discordante en {}",entry.path));
+            }
+            let bytes=read_file_bytes(&path,soso_update_core::txn::history::MAX_BACKUP)
+                .ok_or_else(||format!("falta la imagen de etapa {}",entry.path))?;
+            if bytes.len() as u64!=after.size || hex_sha256(&bytes)!=after.hash {
+                return Err(format!("hash de etapa discordante en {}",entry.path));
+            }
+        }
+    }
+
+    let mut budget=16384usize;
+    native_remove_staging_entry(&base,0,&mut budget)?;
+    native_fsync_dir(soso_update_core::txn::history::BASE)?;
+    native_fsync_dir("/var/lib")?;
+    println!("soso-update: descartada una operación A2 publicada pero nunca armada; rootfs y kernel siguen intactos.");
+    Ok(())
+}
+
 /// Enumerate a directory completely. Partial records and invalid names fail
 /// closed; callers never infer an empty directory from an I/O error.
 fn native_remove_staging_entry(path:&str,depth:usize,budget:&mut usize)->Result<(),String> {
@@ -1101,6 +1199,7 @@ fn native_create_point(base:&str,build_old:&str,journal:&Journal,guid:&str)
 
 fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<(),String> {
     if opts.sin_kernel {return Err("--sin-kernel no está permitido en A2".into());}
+    native_recover_unarmed_history()?;
     native_history_empty()?;
     native_cleanup_orphan_staging()?;
     native_history_empty()?;
