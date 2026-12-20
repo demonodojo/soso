@@ -6,17 +6,279 @@
 //! Keeping this module as an adapter avoids a second, divergent copy of the
 //! updater implementation inside the kernel.
 
+use alloc::format;
+use alloc::string::String;
+use soso_update_core::txn::bootrec::{BootRecError, BootRecord, Decision, BOOTREC_SIZE};
+use soso_update_core::txn::journal::Journal;
+use soso_update_core::txn::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
+use soso_update_core::RecordError;
+use crate::drivers::espfat;
+const DIR_BASE: &str = "/var/lib/soso-update";
+
 /// Recover or admit the early A2 boot transition before userspace starts.
 /// Production kernels keep OTA disabled and therefore perform no write here.
 pub fn recuperar() -> bool {
-    #[cfg(feature = "v12-native-ota-writer-dev")]
-    {
-        crate::drivers::live_disk::recuperar_native()
+    if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-native-ota-writer-dev")]
+        if crate::task::v12_io::installed_root() {
+            let Some(_window) = crate::drivers::live_disk::begin_native_recovery() else {
+                crate::println!("V12_OTA_BOOT_REJECTED: early recovery lease unavailable");
+                return false;
+            };
+            return recuperar_v12_readonly();
+        }
+        return recuperar_v12_readonly();
     }
-    #[cfg(not(feature = "v12-native-ota-writer-dev"))]
-    {
-        true
+    if crate::drivers::live_disk::protected_root()
+        || crate::drivers::updslot::native_layout_detected() {
+        crate::println!("V12_OTA_BOOT_REJECTED: native root not admitted");
+        return false;
     }
+    true
+}
+
+/// Read-only admission is mandatory even without a writer feature.
+/// The experimental coordinator is called only on a certified pending decision.
+fn recuperar_v12_readonly() -> bool {
+    use crate::task::v12_io::{boot_read,boot_list};
+    #[cfg(feature = "v12-installed-root")]
+    let esp = if crate::task::v12_io::installed_root() {
+        // Missing ESP is not an empty transaction on an installed root.
+        if !crate::drivers::live_disk::protected_root()
+            || !crate::drivers::live_disk::esp_available() {
+            crate::println!("V12_OTA_BOOT_REJECTED: installed ESP absent");
+            return false;
+        }
+        match crate::drivers::live_disk::NativeOtaDecision::certify() {
+            Ok(slot) => match slot.read() {
+                Ok(bytes) => {
+                    crate::println!("V12_OTA_ESP_CERTIFIED");
+                    if let Err(e) = slot.verify_native_pair(&bytes) {
+                        #[cfg(feature = "v12-native-ota-writer-dev")]
+                        if e == "decision or release floor" {
+                            match crate::drivers::live_disk::rehearse_native_terminal(&slot, &bytes) {
+                                Ok(false) => {
+                                    #[cfg(feature = "v12-test-ota-guest-write")]
+                                    if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(&bytes) {
+                                        if crate::task::v12_io::a2_trial_permit_active(&bound) {
+                                            crate::println!("V12_OTA_A2_TRIAL_BOOT_ADMITTED");
+                                            return true;
+                                        }
+                                    }
+                                    crate::println!("V12_OTA_TERMINAL_REHEARSED: no write authorized");
+                                },
+                                Ok(true) => {
+                                    // Keep this boot quarantined even after
+                                    // a successful test write. Only a new
+                                    // boot can admit the durable decision.
+                                    return false;
+                                }
+                                Err(reason) => crate::println!("V12_OTA_TERMINAL_REHEARSAL_REJECTED: {reason}"),
+                            }
+                        }
+                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
+                        return false;
+                    }
+                    if slot.layout() == soso_update_core::txn::bootrec::BootLayout::Native {
+                        if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(&bytes) {
+                            let record=bound.decision();
+                            if !matches!(record.decision,Decision::Confirmado|Decision::Revertido) {
+                                crate::println!("V12_OTA_BOOT_REJECTED: pending A2 decision");
+                                return false;
+                            }
+                            let release=match crate::task::v12_io::boot_native_release() {
+                                Ok(Some(bytes))=>bytes,
+                                _=>{
+                                    crate::println!("V12_OTA_BOOT_REJECTED: A2 root release unreadable");
+                                    return false;
+                                }
+                            };
+                            if soso_update_core::boot_guard::native_root_release(Some(record),&release).is_err() {
+                                crate::println!("V12_OTA_BOOT_REJECTED: A2 release mismatch");
+                                return false;
+                            }
+                            let Some(guid)=crate::drivers::live_disk::esp_guid() else {
+                                crate::println!("V12_OTA_BOOT_REJECTED: A2 ESP identity absent");
+                                return false;
+                            };
+                            match crate::task::v12_io::boot_history_bound(&bound,
+                                &alloc::string::ToString::to_string(&guid)) {
+                                Ok(report)=>{
+                                    if let Some(expected)=&report.referenced_kernel {
+                                        if let Err(e)=slot.verify_retained_kernel(expected) {
+                                            crate::println!("V12_OTA_BOOT_REJECTED: A2 {e}");
+                                            return false;
+                                        }
+                                    }
+                                    crate::println!("V12_OTA_FORMAT4_HISTORY_CERTIFIED journals={} points={} bytes={}",
+                                        report.journals,report.points,report.backup_bytes);
+                                    return true;
+                                }
+                                Err(e)=>{
+                                    crate::println!("V12_OTA_BOOT_REJECTED: A2 history {e:?}");
+                                    return false;
+                                }
+                            }
+                        }
+                        let record = BootRecord::pick_layout(slot.layout(), &bytes).ok();
+                        let release = match crate::task::v12_io::boot_native_release() {
+                            Ok(Some(bytes)) => bytes,
+                            _ => {
+                                crate::println!("V12_OTA_BOOT_REJECTED: native root release unreadable");
+                                return false;
+                            }
+                        };
+                        if soso_update_core::boot_guard::native_root_release(record.as_ref(), &release).is_err() {
+                            crate::println!("V12_OTA_BOOT_REJECTED: native root release mismatch");
+                            return false;
+                        }
+                        crate::println!("V12_OTA_NATIVE_PAIR_CERTIFIED");
+                        let Some(guid) = crate::drivers::live_disk::esp_guid() else {
+                            crate::println!("V12_OTA_BOOT_REJECTED: native ESP identity absent");
+                            return false;
+                        };
+                        match crate::task::v12_io::boot_history(record.as_ref(), &alloc::string::ToString::to_string(&guid)) {
+                            Ok(report) => {
+                                if let Some(expected) = &report.referenced_kernel {
+                                    if let Err(e) = slot.verify_retained_kernel(expected) {
+                                        crate::println!("V12_OTA_BOOT_REJECTED: {e}");
+                                        return false;
+                                    }
+                                    crate::println!("V12_OTA_KERNEL_BACKUP_CERTIFIED bytes={}", expected.size);
+                                }
+                                crate::println!("V12_OTA_HISTORY_CERTIFIED journals={} points={} bytes={}",
+                                    report.journals, report.points, report.backup_bytes);
+                                return true;
+                            }
+                            Err(e) => {
+                                crate::println!("V12_OTA_BOOT_REJECTED: native history {e:?}");
+                                return false;
+                            }
+                        }
+                    }
+                    interpretar_bootrec_layout(slot.layout(), &bytes)
+                }
+                Err(_) => EstadoEsp::Roto,
+            },
+            Err(e) => {
+                crate::println!("V12_OTA_ESP_REJECTED: {e}");
+                EstadoEsp::Roto
+            }
+        }
+    } else { leer_bootrec() };
+    #[cfg(not(feature = "v12-installed-root"))]
+    let esp = leer_bootrec();
+    let dir=match &esp {
+        EstadoEsp::Registro(r)=>{
+            // Rescue may refer to a retained point distinct from the
+            // operation directory, but directory names are always the
+            // canonical 16 lowercase hex digits, never an arbitrary path.
+            if r.dir != r.id.dir() {
+                crate::println!("V12_OTA_BOOT_REJECTED: invalid operation directory");
+                return false;
+            }
+            r.dir.clone()
+        },
+        EstadoEsp::Roto=>{
+            crate::println!("V12_OTA_BOOT_REJECTED: unreadable decision");
+            return false;
+        },
+        EstadoEsp::Ausente=>match boot_list(DIR_BASE) {
+            Ok(None)=>return true,
+            Ok(Some(entries)) if entries.is_empty()=>return true,
+            _=>return false,
+        },
+    };
+    let (a,b)=copias(&dir);
+    let (da,db)=match (boot_read(&a),boot_read(&b)) {
+        (Ok(a),Ok(b))=>(a,b),
+        _=>return false,
+    };
+    let diario=match (&da,&db) {
+        (None,None)=>EstadoJournal::Ausente,
+        _=>match Journal::pick_native([da.as_deref(),db.as_deref()]) {
+            Ok(j) if j.id.dir()==dir && j.seq!=u64::MAX => EstadoJournal::Diario(j),
+            _=>{
+                crate::println!("V12_OTA_BOOT_REJECTED: invalid journal copies");
+                return false;
+            },
+        },
+    };
+    if let EstadoEsp::Registro(rec)=&esp {
+        if let EstadoJournal::Diario(j)=&diario {
+            if j.version_nueva!=rec.version_nueva || j.version_anterior!=rec.version_anterior {
+                crate::println!("V12_OTA_BOOT_REJECTED: journal versions disagree");
+                return false;
+            }
+        }
+        // With a floor, read the actual root release, not just the two
+        // versions declared by the ESP. Never admit a pending decision.
+        let release = if rec.version_minima.is_some() {
+            match boot_read("/etc/soso-release") {
+                Ok(Some(bytes)) => Some(bytes),
+                _ => {
+                    crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
+                    return false;
+                }
+            }
+        } else { None };
+        let version = release.as_deref().and_then(|bytes| {
+            let text = core::str::from_utf8(bytes).ok()?;
+            let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
+            let version = versions.next()?;
+            if versions.next().is_some() { return None; }
+            Some(version)
+        });
+        if !rec.permite_arranque_sin_recuperacion(version) {
+            crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
+            return false;
+        }
+    }
+    if !matches!(reconcile(&esp,&diario),Recuperacion::Normal) {
+        crate::println!("V12_OTA_BOOT_REJECTED: journal requires recovery");
+        return false;
+    }
+    true
+}
+
+fn leer_bootrec() -> EstadoEsp {
+    let Some(slot) = espfat::locate(b"SOSOTXN ", b"BIN", BOOTREC_SIZE) else {
+        // A mounted installed candidate must have the complete pre-created
+        // record. Missing, fragmented, wrong-sized and unreadable FAT
+        // slots are not evidence of an empty transaction.
+        if crate::task::v12_io::installed_root()
+            || crate::drivers::updslot::native_layout_detected() {
+            return EstadoEsp::Roto;
+        }
+        // Preserve the legacy and ESP-less standalone test behavior.
+        return EstadoEsp::Ausente;
+    };
+    let mut buf = alloc::vec![0u8; BOOTREC_SIZE];
+    for (i, trozo) in buf.chunks_mut(espfat::SECTOR).enumerate() {
+        if espfat::read(slot.data_lba + i as u64, trozo).is_err() {
+            return EstadoEsp::Roto;
+        }
+    }
+    interpretar_bootrec(&buf)
+}
+
+fn interpretar_bootrec(buf: &[u8]) -> EstadoEsp {
+    interpretar_bootrec_layout(soso_update_core::txn::bootrec::BootLayout::Legacy, buf)
+}
+
+fn interpretar_bootrec_layout(layout: soso_update_core::txn::bootrec::BootLayout, buf: &[u8]) -> EstadoEsp {
+    match BootRecord::pick_layout(layout, buf) {
+        Ok(r) => EstadoEsp::Registro(r),
+        Err(BootRecError::Registro(RecordError::Vacia)) => EstadoEsp::Ausente,
+        Err(_) => EstadoEsp::Roto,
+    }
+}
+
+fn copias(dir: &str) -> (String, String) {
+    (
+        format!("{DIR_BASE}/{dir}/diario.0"),
+        format!("{DIR_BASE}/{dir}/diario.1"),
+    )
 }
 
 /// PID 1 may confirm a disposable A2 trial only after the kernel health
