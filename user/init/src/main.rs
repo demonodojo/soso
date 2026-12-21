@@ -56,6 +56,10 @@ fn main(args: &[String]) -> u8 {
         if fd < 0 || sys::write(fd as u64, b"remote-writeback") != 16 {
             return 1;
         }
+        let extra = sys::open("/tmp/init-cache-kill-extra", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if extra < 0 || sys::write(extra as u64, b"second-dirty-file") != 17 {
+            return 2;
+        }
         let ready = sys::open("/tmp/init-cache-kill-ready", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
         if ready < 0 || sys::close(ready as u64) != 0 { return 2; }
         // Keep the dirty descriptor open until the parent terminates us.
@@ -1438,10 +1442,12 @@ fn suite() -> u8 {
     check!(n == 14 && &buf[..14] == b"exit-writeback", "cache exit: data published before WAIT_EXIT");
     check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache exit: cleanup");
 
-    for mode in ["blocked", "running"] {
+    for mode in ["blocked", "running", "stopped"] {
         let name = "/tmp/init-cache-kill";
+        let extra = "/tmp/init-cache-kill-extra";
         let ready = "/tmp/init-cache-kill-ready";
         let _ = sys::unlink(name);
+        let _ = sys::unlink(extra);
         let _ = sys::unlink(ready);
         let child = sys::spawn("/bin/init", &alloc::format!("cache-kill-write {mode}"));
         check!(child > 0, "cache remote exit: spawn {mode}");
@@ -1461,6 +1467,10 @@ fn suite() -> u8 {
             check!(false, "cache remote exit: child ready {mode}");
         }
         let _ = sys::sleep_ms(30);
+        if mode == "stopped" {
+            check!(sys::kill(child, abi::SIGSTOP) == 1, "cache remote exit: stop child");
+            check!(esperar(child, abi::WUNTRACED) == Some((abi::WAIT_STOP, abi::SIGSTOP as u8)), "cache remote exit: child stopped");
+        }
         check!(sys::kill(child, abi::SIGKILL) == 1, "cache remote exit: signal {mode}");
         check!(esperar(child, 0) == Some((abi::WAIT_EXIT, 137)), "cache remote exit: wait {mode}");
         let fd = sys::open(name, abi::O_RDONLY);
@@ -1468,6 +1478,11 @@ fn suite() -> u8 {
         let n = sys::read(fd as u64, &mut buf);
         check!(n == 16 && &buf[..16] == b"remote-writeback", "cache remote exit: exact data {mode}");
         check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache remote exit: cleanup {mode}");
+        let fd = sys::open(extra, abi::O_RDONLY);
+        check!(fd >= 0, "cache remote exit: reopen second file {mode}");
+        let n = sys::read(fd as u64, &mut buf);
+        check!(n == 17 && &buf[..17] == b"second-dirty-file", "cache remote exit: second file published before wait {mode}");
+        check!(sys::close(fd as u64) == 0 && sys::unlink(extra) == 0, "cache remote exit: extra cleanup {mode}");
         check!(sys::unlink(ready) == 0, "cache remote exit: ready cleanup {mode}");
     }
 
