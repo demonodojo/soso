@@ -3445,10 +3445,16 @@ fn esperar_hijo(f: &mut SyscallFrame, pid: i64, flags: u64, nuevo: bool) -> Resu
         .iter()
         .position(|p| p.pid == me)
         .expect("wait sin proceso");
+    if procs[idx].kill_pending {
+        let code = procs[idx].kill_code;
+        drop(procs);
+        super::exit_current(code);
+    }
+    super::addrspace::activate_kernel();
     procs[idx].ctx = ctx_from_frame(f);
     procs[idx].state = State::WaitingChild { filtro, flags, nuevo, linux_status: None };
-    drop(procs);
     crate::arch::percpu::set_current_pid(0);
+    drop(procs);
     super::schedule();
 }
 
@@ -7291,10 +7297,16 @@ fn linux_wait4(f:&mut SyscallFrame,pid:i64,status:u64,flags:u64,rusage:u64)->Res
     let mut ctx=ctx_from_frame(f);
     ctx.rdi=f.rdi;ctx.rsi=f.rsi;ctx.rdx=f.rdx;ctx.r10=f.r10;ctx.r8=f.r8;ctx.r9=f.r9;
     ctx.rcx=f.rip;ctx.r11=f.rflags;
+    if procs[idx].kill_pending {
+        let code=procs[idx].kill_code;
+        drop(procs);
+        super::exit_current(code);
+    }
+    super::addrspace::activate_kernel();
     procs[idx].ctx=ctx;
     procs[idx].state=State::WaitingChild{filtro,flags,nuevo:false,linux_status:Some(status)};
-    drop(procs);
     crate::arch::percpu::set_current_pid(0);
+    drop(procs);
     super::schedule()
 }
 
