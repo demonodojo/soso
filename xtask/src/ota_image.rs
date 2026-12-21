@@ -153,8 +153,6 @@ pub(crate) fn update_sparse_range(
             let offset = start.checked_add(index.checked_mul(WINDOW).ok_or("window offset overflow")?)
                 .ok_or("window offset overflow")?;
             let size = (end - offset).min(WINDOW) as usize;
-            hash.update(&offset.to_le_bytes());
-            hash.update(&(size as u64).to_le_bytes());
             let mut position = offset;
             let stop = offset + size as u64;
             while position < stop {
@@ -163,8 +161,14 @@ pub(crate) fn update_sparse_range(
                 if read == 0 {
                     return Err("short read while hashing sparse range".into());
                 }
-                hash.update(&buffer[..read]);
                 position += read as u64;
+            }
+            // Ignore allocated all-zero windows as well as holes. The
+            // fingerprint is over logical bytes, not filesystem allocation.
+            if buffer[..size].iter().any(|byte| *byte != 0) {
+                hash.update(&offset.to_le_bytes());
+                hash.update(&(size as u64).to_le_bytes());
+                hash.update(&buffer[..size]);
             }
         }
         return Ok(());
@@ -958,6 +962,29 @@ mod tests {
         drop(target);
         std::fs::remove_file(src).unwrap();
         std::fs::remove_file(dst).unwrap();
+    }
+
+    #[test]
+    fn sparse_digest_ignores_all_zero_allocation_layout() {
+        let (sparse_path, dense_path) = temp_paths();
+        let sparse = OpenOptions::new().read(true).write(true).create_new(true)
+            .open(&sparse_path).unwrap();
+        let dense = OpenOptions::new().read(true).write(true).create_new(true)
+            .open(&dense_path).unwrap();
+        let len = 8 * 1024 * 1024u64;
+        sparse.set_len(len).unwrap();
+        dense.set_len(len).unwrap();
+        let mut writer = dense.try_clone().unwrap();
+        writer.write_all(&vec![0u8; len as usize]).unwrap();
+        assert_eq!(
+            hash_sparse_range(&sparse, 0, len).unwrap(),
+            hash_sparse_range(&dense, 0, len).unwrap()
+        );
+        drop(writer);
+        drop(sparse);
+        drop(dense);
+        std::fs::remove_file(sparse_path).unwrap();
+        std::fs::remove_file(dense_path).unwrap();
     }
 
     #[test]
