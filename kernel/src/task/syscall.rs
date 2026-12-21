@@ -1728,6 +1728,40 @@ pub fn soltar_fds_aplazando(p: &mut super::Process) {
     }
 }
 
+/// Detach only legacy filesystem descriptors from the final table of a
+/// task exiting on its own CPU. Called with PROCS held, while the task is
+/// still Running. No other thread shares this table. Keep pipe, socket, PTY
+/// and protected v12 lease teardown on the existing path.
+pub(super) fn take_exit_files(p: &mut super::Process) -> Vec<Fd> {
+    let mut files = Vec::new();
+    if p.state != State::Running || !p.fds.es_la_ultima() {
+        return files;
+    }
+    // A failed allocation leaves all descriptors in the table for the
+    // existing synchronous close path.
+    if files.try_reserve_exact(p.fds.len()).is_err() {
+        return files;
+    }
+    for slot in p.fds.iter_mut() {
+        if matches!(slot.as_ref(), Some(Fd::File { .. } | Fd::WriteBuf { .. } | Fd::StreamWrite { .. })) {
+            if let Some(fd) = slot.take() {
+                files.push(fd);
+            }
+        }
+    }
+    files
+}
+
+/// Finish detached files synchronously, with no PROCS/NET guard. The
+/// exiting process remains Running until this returns; wait cannot yet
+/// report WAIT_EXIT. Retain the normal teardown quota policy.
+pub(super) fn close_exit_files(owner_pid: u64, files: Vec<Fd>) {
+    let cuota: CuotaDisco = (0, alloc::string::String::new());
+    for fd in files {
+        let _ = drop_fd_con(owner_pid, &cuota, fd);
+    }
+}
+
 fn close_all_fds(fds: &mut Vec<Option<Fd>>, owner_pid: u64) {
     // Preserve synchronous publication before wait/exit and the existing
     // teardown quota policy (writes already checked it). Do not recurse into
