@@ -4024,6 +4024,8 @@ fn proc_state_abi(s: super::State) -> u8 {
         State::WaitingSocket { .. } | State::WaitingUdp { .. } => PROC_STATE_WAIT_SOCKET,
         State::WaitingEventos { .. } => abi::PROC_STATE_WAIT_EVENTOS,
         State::WaitingFlock { .. } => abi::PROC_STATE_WAIT_FLOCK,
+        // Internal teardown is not a reapable zombie; keep the public ABI unchanged.
+        State::Finishing { .. } => PROC_STATE_SLEEPING,
         State::Zombie(_) => PROC_STATE_ZOMBIE,
     }
 }
