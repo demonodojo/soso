@@ -1563,6 +1563,22 @@ fn suite() -> u8 {
     }
     check!(interrumpidos == 2, "wait de ambos del grupo (130)");
 
+    // Exercise delivery while children are still Running or transitioning
+    // into sleep, and after they have blocked. Use exact waits so that an
+    // unrelated child cannot accidentally satisfy the regression.
+    for delay in [0u64, 1, 5, 20, 0, 1, 5, 20] {
+        let leader = sys::spawn("/bin/init", "sleep 30000");
+        let member = sys::spawn("/bin/init", "sleep 30000");
+        check!(leader > 0 && member > 0, "group handoff: spawn pair");
+        check!(sys::setpgid(leader as u64, leader as u64) == 0, "group handoff: leader");
+        check!(sys::setpgid(member as u64, leader as u64) == 0, "group handoff: member");
+        if delay != 0 { let _ = sys::sleep_ms(delay); }
+        check!(sys::kill(-leader, abi::SIGINT) == 2, "group handoff: two targets, delay={delay}");
+        let expected = Some((abi::WAIT_EXIT, abi::exit_by_signal(abi::SIGINT as u8)));
+        check!(esperar(leader, 0) == expected, "group handoff: wait leader, delay={delay}");
+        check!(esperar(member, 0) == expected, "group handoff: wait member, delay={delay}");
+    }
+
     if suite_senales() != 0 {
         return 1;
     }
