@@ -1193,7 +1193,7 @@ fn native_recover_unarmed_history()->Result<(),String> {
     }
     let active_kernel=Contenido{size:measured.size,hash:soso_update_core::hex_of(measured.sha256)};
     if current.version!=journal.version_anterior
-        || current.kernel!=active_kernel.hash
+        || (!current.kernel.is_empty() && current.kernel!=active_kernel.hash)
         || Some(&active_kernel)!=journal.kernel_anterior.as_ref()
     {
         return Err("el rootfs o el kernel activo ya no coinciden con la generación anterior; se conserva el historial".into());
