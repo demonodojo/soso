@@ -7,6 +7,7 @@ on:
       - 'kernel/src/vfs.rs'
       - 'kernel/src/fs.rs'
       - 'kernel/src/drivers/serial.rs'
+      - 'kernel/src/drivers/fb.rs'
       - 'kernel/src/arch/percpu.rs'
       - 'kernel/src/task/addrspace.rs'
       - 'kernel/src/task/mmap.rs'
