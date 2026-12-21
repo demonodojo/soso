@@ -2924,6 +2924,17 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     drop(view);
     let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
     let mut view=editor.authorized(identity,0o077);
+    // The candidate root need not contain /var/lib, and SosoFS creates one
+    // directory at a time: create missing ancestors before the marker.
+    for path in ["/var","/var/lib"] {
+        match view.path_metadata(path,false) {
+            Ok((_,st,_)) if st.file_type==sosofs::layout::FT_DIR=>{},
+            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                view.create(path,&[],0,0o755,true)
+                    .map_err(|e|format!("create A2 fixture directory {path}: {e:?}"))?,
+            _=>return Err(format!("unexpected A2 fixture directory {path}")),
+        }
+    }
     view.replace_or_create_regular(&format!("/{}",guest_fixture::ROOT_MARKER),
         fixture.as_bytes(),0,0o600)
         .map_err(|e|format!("write A2 guest fixture marker: {e:?}"))?;
