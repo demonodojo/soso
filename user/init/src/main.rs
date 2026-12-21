@@ -1446,13 +1446,21 @@ fn suite() -> u8 {
     // escritorio). Sin pantalla (`fb_set_mode` falla) no hay nada que probar.
     if sys::fb_set_mode(abi::FB_MODE_GRAPHICS).is_ok() {
         let h = sys::spawn("/bin/init", "sleep 30000");
+        check!(h > 0, "framebuffer: spawn del hijo independiente ({h})");
         let _ = sys::sleep_ms(100);
-        let _ = sys::kill(h, abi::SIGKILL);
-        let _ = esperar(h, 0);
-        let sigue = sys::fb_keepalive(5_000);
-        let _ = sys::fb_keepalive(0);
+        check!(sys::kill(h, abi::SIGKILL) == 0, "framebuffer: terminar solo el hijo");
+        check!(esperar(h, 0) == salida(137), "framebuffer: recoger el hijo terminado");
+        // Exercise repeated arm/renew/disarm transitions while other CPUs
+        // are polling the watchdog. A stale timestamp must not kill us.
+        for _ in 0..64 {
+            let sigue = sys::fb_keepalive(5_000);
+            check!(sigue.is_ok(), "framebuffer: sigue siendo dueño tras morir otro proceso ({sigue:?})");
+            let renueva = sys::fb_keepalive(5_000);
+            check!(renueva.is_ok(), "framebuffer: renovar vigilante ({renueva:?})");
+            let apaga = sys::fb_keepalive(0);
+            check!(apaga.is_ok(), "framebuffer: desarmar vigilante ({apaga:?})");
+        }
         let suelta = sys::fb_set_mode(abi::FB_MODE_CONSOLE);
-        check!(sigue.is_ok(), "framebuffer: sigue siendo dueño tras morir otro proceso ({sigue:?})");
         check!(suelta.is_ok(), "framebuffer: el dueño devuelve la consola ({suelta:?})");
     }
 
