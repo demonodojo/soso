@@ -1805,11 +1805,15 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let release=std::str::from_utf8(&release).map_err(|e|e.to_string())?
                     .lines().find_map(|l|l.strip_prefix("version=")).ok_or("missing release")?;
                 if create {
-                    for path in ["/var/lib/soso-update",base.as_str()] {
+                    // Minimal installed roots need not contain /var/lib.
+                    // SosoFS creates one directory at a time; create every
+                    // missing ancestor in order before the transaction tree.
+                    for path in ["/var","/var/lib","/var/lib/soso-update",base.as_str()] {
                         match view.path_metadata(path,false) {
                             Ok((_,st,_)) if path!=base.as_str() && st.file_type==sosofs::layout::FT_DIR=>{},
                             Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
-                                view.create(path,&[],0,0o700,true).map_err(|e|format!("{e:?}"))?,
+                                view.create(path,&[],0,0o700,true)
+                                    .map_err(|e|format!("create terminal fixture directory {path}: {e:?}"))?,
                             _=>return Err(format!("unexpected fixture directory {path}")),
                         }
                     }
