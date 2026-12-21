@@ -4173,67 +4173,42 @@ fn sys_disk_write(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
 /// el destino es un único fichero pre-asignado, no un LBA a elección.
 #[cfg(feature = "drv-live-disk")]
 fn convert_writebuf_to_stream(cuota: &CuotaDisco, f: &mut Fd, data: &[u8]) -> Result<(), i64> {
-    let Fd::WriteBuf {
-        inode,
-        dir,
-        name,
-        pos,
-        protegida,
-    } = f
-    else {
-        return Ok(());
+    let Fd::WriteBuf { inode, pos, protegida, .. } = f else {
+        return Err(-abi::EINVAL);
     };
-    let dir_val = *dir;
-    let name_val = name.clone();
-    let protegida_val = *protegida;
     if alloc::sync::Arc::strong_count(pos) != 1 { return Err(-abi::ENOMEM); }
     let written = *pos.lock();
     let ino_val = *inode;
-    // El prefijo vive en la caché desde N-001. Se saca una copia y se suelta la
-    // entrada: a partir de aquí el fichero lo lleva `StreamWrite`.
-    let mut prefix = super::fcache::pendiente(ino_val)
-        .map(|(_, _, d)| d)
-        .unwrap_or_default();
-    prefix.truncate(written);
-    super::fcache::cerrar(ino_val);
-    // Cuota C4: el prefijo también se publica, y cuenta igual que el resto.
-    comprobar_cabe_disco(cuota, prefix.len() as u64)?;
-    let mtime = crate::time::wall_secs();
-    let inode = if prefix.is_empty() {
-        None
-    } else {
-        Some(with_vfs(|| crate::vfs::create_file(dir_val, &name_val, &prefix, mtime))?)
-    };
-    let new_pos = written + data.len();
-    let mut buf = alloc::vec::Vec::new();
+    let protegida_val = *protegida;
+    sigue_pudiendo_publicar(protegida_val)?;
+    let st = with_vfs(|| crate::vfs::stat_inode(ino_val))?;
+    if st.nlink() != 1 || st._pad[..4] != [0; 4] {
+        return Err(-abi::ENOMEM);
+    }
+
+    // Keep an exclusive reservation through all fallible operations.
+    // If any fails, Drop restores the original buffered descriptor.
+    let conversion = super::fcache::reservar_conversion(ino_val, written)?;
+    let new_pos = written.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+    comprobar_cabe_disco(cuota, (new_pos as u64).saturating_sub(st.size.get()))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(data.len()).map_err(|_| -abi::ENOMEM)?;
     buf.extend_from_slice(data);
+    let name = conversion.name.clone();
+    let dir = conversion.dir;
+    let mtime = crate::time::wall_secs();
+    let published = with_vfs(|| crate::vfs::publish_file_inode(
+        ino_val, dir, &name, &conversion.data, mtime
+    ))?;
+
+    // No fallible operation between publishing the prefix and transferring
+    // ownership. The new input remains buffered (one bounded syscall's
+    // payload) and is flushed by subsequent writes, fsync or close.
     *f = Fd::StreamWrite {
-        dir: dir_val,
-        name: name_val,
-        inode,
-        pos: new_pos,
-        buf,
+        dir, name, inode: Some(published), pos: new_pos, buf,
         protegida: protegida_val,
     };
-    if let Fd::StreamWrite {
-        dir,
-        name,
-        inode,
-        buf,
-        ..
-    } = f
-    {
-        while buf.len() >= STREAM_FLUSH {
-            let chunk: Vec<u8> = buf.drain(..STREAM_FLUSH).collect();
-            let mtime = crate::time::wall_secs();
-            if let Some(ino) = *inode {
-                with_vfs(|| crate::vfs::append_file(ino, &chunk, mtime))?;
-            } else {
-                let ino = with_vfs(|| crate::vfs::create_file(*dir, name, &chunk, mtime))?;
-                *inode = Some(ino);
-            }
-        }
-    }
+    conversion.confirmar();
     Ok(())
 }
 
