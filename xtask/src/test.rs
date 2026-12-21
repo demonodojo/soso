@@ -884,7 +884,14 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 espera += Duration::from_secs(180);
             }
             esperar_en_fichero(&slot.serial, "sosh —", espera)?;
-            esperar_red_guest(&slot.serial)
+            esperar_red_guest(&slot.serial)?;
+            if std::env::var("SOSO_LOCK_DIAG").as_deref() == Ok("1") {
+                let serial = fs::read(&slot.serial).map_err(|e| e.to_string())?;
+                if lock_diag_anchor(&String::from_utf8_lossy(&serial)).is_none() {
+                    return Err("diagnostic build missing SOSO_LOCK_DIAG anchor".into());
+                }
+            }
+            Ok(())
         })
         .is_ok();
     if arrancado {
@@ -1500,10 +1507,17 @@ fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
                 let _ = monitor.set_write_timeout(Some(Duration::from_secs(2)));
                 // Multiple snapshots distinguish a stable spin from a CPU
                 // that is still making progress. Collect before probing SSH.
+                let anchor = fs::read(&slot.serial).ok().and_then(|bytes|
+                    lock_diag_anchor(&String::from_utf8_lossy(&bytes)));
                 let mut samples = String::new();
                 for i in 0..3 {
                     if i != 0 { std::thread::sleep(Duration::from_millis(250)); }
                     samples.push_str(&format!("sample {i}\n{}\n", volcar_cpus(&mut monitor)));
+                    if let Some((addr, words, slots)) = anchor {
+                        samples.push_str(&volcar_lock_diag(&mut monitor, addr, words, slots));
+                    } else {
+                        samples.push_str("lock-diag: no valid anchor in this guest\n");
+                    }
                 }
                 samples
             }
@@ -7584,6 +7598,67 @@ fn volcar_cpus(mon: &mut std::os::unix::net::UnixStream) -> String {
         if l.starts_with("CPU#") || ["RAX=", "RBX=", "RCX=", "RDX=", "RSI=", "RDI=", "RBP=", "RSP=", "R8 =", "R9 =", "R10=", "R11=", "R12=", "R13=", "R14=", "R15=", "RIP=", "CS =", "CR0=", "CR2=", "CR3=", "CR4=", "FS =", "GS ="].iter().any(|prefix| l.starts_with(prefix)) {
             out.push_str("  ");
             out.push_str(l.trim_end());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+// The boot line contains a relocated virtual address and the fixed atomic
+// layout. Parse numbers only; never feed guest-provided strings to HMP.
+fn lock_diag_anchor(serial: &str) -> Option<(u64, usize, usize)> {
+    serial.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("SOSO_LOCK_DIAG addr=0x")?;
+        let mut fields = rest.split_whitespace();
+        let addr = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let words: usize = fields.next()?.strip_prefix("words=")?.parse().ok()?;
+        let slots: usize = fields.next()?.strip_prefix("slots=")?.parse().ok()?;
+        if fields.next().is_some() || addr == 0 || addr % 8 != 0
+            || !(2..=33).contains(&slots) || words != slots + 4
+            || addr.checked_add((words * 3 * 8) as u64).is_none()
+        {
+            return None;
+        }
+        Some((addr, words, slots))
+    })
+}
+
+// Guest virtual memory via the local test monitor. This is independent of
+// the kernel console and lock ownership; never ask SSH to report a deadlock.
+// Samples are live observations, not a simultaneous atomic snapshot.
+fn volcar_lock_diag(
+    mon: &mut std::os::unix::net::UnixStream,
+    addr: u64,
+    words: usize,
+    slots: usize,
+) -> String {
+    let mut out = format!(
+        "lock-diag: words={words} slots={slots}; owner (CPU+1, 0=free/transition, {slots}=early), acquired, contended, try_misses, waiters[0..{}]\n",
+        slots - 1
+    );
+    let _ = mon.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut buf = [0u8; 8192];
+    for (i, label) in ["PROCS", "FS", "CONSOLE"].into_iter().enumerate() {
+        let base = addr + (i * words * 8) as u64;
+        out.push_str(&format!("lock-diag {label} at {base:#x}:\n"));
+        if mon.write_all(format!("x /{words}xg {base:#x}\n").as_bytes()).is_err() {
+            out.push_str("lock-diag: monitor write failed\n");
+            break;
+        }
+        let mut raw = Vec::new();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && raw.len() < 32768 {
+            match mon.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(_) if !raw.is_empty() => break,
+                Err(_) => {}
+            }
+        }
+        if raw.is_empty() {
+            out.push_str("lock-diag: no monitor response\n");
+        } else {
+            out.push_str(&String::from_utf8_lossy(&raw));
             out.push('\n');
         }
     }
