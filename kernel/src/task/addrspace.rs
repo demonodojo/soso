@@ -106,6 +106,7 @@ struct Brk {
 pub struct MmapBook {
     pub regions: Vec<MmapRegion>,
     pub next: u64,
+    revision: u64,
 }
 
 struct AddrSpaceInner {
@@ -262,6 +263,7 @@ impl AddrSpace {
                 mmap: Mutex::new(MmapBook {
                     regions: Vec::new(),
                     next: soso_abi::MMAP_BASE,
+                    revision: 0,
                 }),
                 brk: Mutex::new(Brk::default()),
                 inodo_elf: AtomicU64::new(0),
@@ -348,7 +350,24 @@ impl AddrSpace {
     }
 
     pub fn with_mmap_mut<R>(&self, f: impl FnOnce(&mut MmapBook) -> R) -> R {
-        f(&mut self.inner.mmap.lock())
+        let mut book = self.inner.mmap.lock();
+        // Conservatively invalidate snapshots even for callers using this
+        // mutable API for inspection. Never reuse a previous revision.
+        book.revision = book.revision.checked_add(1).expect("mmap revision exhausted");
+        f(&mut book)
+    }
+
+    pub(super) fn mmap_fault_snapshot(&self, addr: u64) -> Option<(MmapRegion, u64)> {
+        let book = self.inner.mmap.lock();
+        Some((mmap::find_region(&book.regions, addr)?.clone(), book.revision))
+    }
+
+    pub(super) fn with_mmap_revision<R>(&self, revision: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let book = self.inner.mmap.lock();
+        if book.revision != revision { return None; }
+        // Keep the region book stable during the PTE installation.
+        // The callback must not reenter the mmap book or perform I/O.
+        Some(f())
     }
 
     pub fn find_mmap_region(&self, addr: u64) -> Option<MmapRegion> {
@@ -580,6 +599,10 @@ impl AddrSpace {
     /// frame remains owned by the caller.
     #[cfg(feature = "v12-installed-root")]
     pub fn map_new_model_page(&self, va: u64, frame: PhysFrame) -> Option<()> {
+        self.map_new_fault_page(va, frame, UserProt::R)
+    }
+
+    pub(super) fn map_new_fault_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
         if va == 0 || va % 4096 != 0
             || va.checked_add(4096).is_none_or(|end| end > USER_MAX)
         {
@@ -597,7 +620,7 @@ impl AddrSpace {
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             mapper
-                .map_to_with_table_flags(page, frame, UserProt::R.leaf_flags(), PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa)
                 .ok()?
                 .flush();
         }
@@ -903,6 +926,7 @@ impl AddrSpace {
                 // No-op válido: la región existe y mide lo que dice.
                 return Some(addr);
             }
+            book.revision = book.revision.checked_add(1).expect("mmap revision exhausted");
             book.regions[idx].len = new_len;
             if book.next < grow_end {
                 book.next = grow_end;
@@ -930,12 +954,13 @@ impl AddrSpace {
             self.unmap_range(start, hasta - start);
         }
         let mut book = self.inner.mmap.lock();
-        if let Some(r) = book
+        if let Some(i) = book
             .regions
-            .iter_mut()
-            .find(|r| r.virt_start == addr && r.inode == 0 && !r.v12_snapshot && r.len == new_len)
+            .iter()
+            .position(|r| r.virt_start == addr && r.inode == 0 && !r.v12_snapshot && r.len == new_len)
         {
-            r.len = old_len;
+            book.revision = book.revision.checked_add(1).expect("mmap revision exhausted");
+            book.regions[i].len = old_len;
         }
     }
 
