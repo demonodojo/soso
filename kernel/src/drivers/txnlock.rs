@@ -46,10 +46,15 @@ static EXCL: Mutex<Exclusion> = Mutex::new(Exclusion {
 /// Estado actual, soltando de paso una exclusión cuyo dueño ya no vive.
 fn vigente(e: &mut Exclusion) -> Estado {
     if let Estado::Dueño(pid) = e.estado {
-        if !crate::task::exists(pid) {
+        // Publication on close/dup2 may already hold PROCS. Never wait
+        // for it while holding EXCL, and never confuse contention with a
+        // dead owner. Keep the exclusion/reservation until a later query
+        // can establish that the owner really has gone.
+        let muerto = crate::task::PROCS.try_lock().is_some_and(|procs|
+            !procs.iter().any(|p| p.pid == pid && !matches!(p.state, crate::task::State::Zombie(_))));
+        if muerto {
             e.estado = Estado::Libre;
             e.reserva = 0;
-            crate::println!("txn: exclusión soltada (el pid {pid} que la tenía ya no está)");
         }
     }
     e.estado
