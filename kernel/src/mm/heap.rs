@@ -5,7 +5,8 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
-use talc::{ClaimOnOom, Span, Talc, Talck};
+use talc::{ClaimOnOom, Span, Talc};
+use crate::arch::percpu::{TrackedMutex, LOCK_TALC, LOCK_HEAP_NOTES};
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::structures::paging::mapper::{MapToError, Translate};
@@ -38,8 +39,11 @@ static HEAP_MAPEADO: core::sync::atomic::AtomicU64 =
 static BINS_PA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static BINS_ALIAS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-static TALC: Talck<Mutex<()>, ClaimOnOom> =
-    Talc::new(unsafe { ClaimOnOom::new(Span::empty()) }).lock();
+// Talc's raw malloc/free remain protected by one spin mutex, now visible
+// to the same diagnostic monitor as PROCS and FS.
+static TALC: TrackedMutex<Talc<ClaimOnOom>> = TrackedMutex::new(
+    Talc::new(unsafe { ClaimOnOom::new(Span::empty()) }), LOCK_TALC
+);
 
 /// Ocho bytes detrás de cada reserva de Rust (`Vec`, `Box`, smoltcp). El
 /// centinela de `lx_kmalloc` no cubre estas: un desbordamiento lineal pisa
@@ -76,7 +80,7 @@ struct Tabla {
     v: [Nota; NOTAS_MAX],
 }
 
-static TABLA: Mutex<Tabla> = Mutex::new(Tabla {
+static TABLA: TrackedMutex<Tabla> = TrackedMutex::new(Tabla {
     n: 0,
     cursor: 0,
     v: [Nota {
@@ -84,7 +88,7 @@ static TABLA: Mutex<Tabla> = Mutex::new(Tabla {
         size: 0,
         ra: 0,
     }; NOTAS_MAX],
-});
+}, LOCK_HEAP_NOTES);
 
 static EN_REVISION: AtomicBool = AtomicBool::new(false);
 
@@ -184,14 +188,12 @@ pub fn bins_alias() -> u64 {
     BINS_ALIAS.load(Ordering::Relaxed)
 }
 
-pub(super) fn with_talc_audit(f: impl FnOnce(&Talc<ClaimOnOom>)) {
-    // La auditoría también retiene talc: una IRQ que reserve memoria no
-    // puede interrumpir el recorrido aunque entrar aquí use try_lock.
+pub(super) fn with_talc_audit<R>(f: impl FnOnce(&Talc<ClaimOnOom>) -> R) -> Option<R> {
+    // Return only scalar audit evidence. The caller reports it after
+    // releasing Talc; no console, allocation or DMA inspection in the lock.
     without_interrupts(|| {
-        if let Some(guard) = TALC.try_lock() {
-            f(&*guard);
-        }
-    });
+        TALC.try_lock().map(|guard| f(&*guard))
+    })
 }
 
 struct ConCentinela;
@@ -369,7 +371,11 @@ unsafe impl GlobalAlloc for ConCentinela {
             let Some(grande) = con_cola(layout) else {
                 return core::ptr::null_mut();
             };
-            let p = unsafe { TALC.alloc(grande) };
+            let p = {
+                let mut talc = TALC.lock();
+                unsafe { talc.malloc(grande) }
+                    .map_or(core::ptr::null_mut(), |p| p.as_ptr())
+            };
             if !p.is_null() {
                 unsafe {
                     core::ptr::write_unaligned(p.add(layout.size()) as *mut u64, CENTINELA_RUST);
@@ -400,7 +406,11 @@ unsafe impl GlobalAlloc for ConCentinela {
             let ra = ra_de_quien_reserva();
             registrar_free(ptr as usize, layout.size(), ra);
             quitar(ptr as usize, layout.size());
-            unsafe { TALC.dealloc(ptr, grande) };
+            {
+                let mut talc = TALC.lock();
+                // GlobalAlloc::dealloc requires a non-null live allocation.
+                unsafe { talc.free(core::ptr::NonNull::new_unchecked(ptr), grande) };
+            }
         });
     }
 }
