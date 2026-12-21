@@ -83,7 +83,8 @@ jobs:
                   readelf -lW "$elf" || true
                   serial="target/smp-107/cpu-serial-$n.log"
                   runtime=$(sed -n 's/.*SOSO_KERNEL_SYMBOL kernel_main=0x\([0-9a-fA-F]*\).*/\1/p' "$serial" | tail -1 || true)
-                  link=$(nm -n "$elf" | awk '$3 ~ /kernel_main/ && $2 ~ /^[tT]$/ && $3 !~ /closure/ {print $1; exit}')
+                  # Read the full nm stream: early awk exit can trip pipefail.
+                  link=$(nm -n "$elf" | awk '$3 ~ /kernel_main/ && $2 ~ /^[tT]$/ && $3 !~ /closure/ && !found {print $1; found=1}' || true)
                   if [[ -n "$runtime" && -n "$link" ]]; then
                     bias=$((16#$runtime - 16#$link))
                     printf 'kernel relocation bias: 0x%x\n' "$bias"
@@ -98,7 +99,7 @@ jobs:
                   else
                     echo "Missing kernel relocation anchor; cannot resolve runtime RIP reliably"
                   fi
-                } 2>&1 | tee "target/smp-107/symbols-$n.log"
+                } 2>&1 | tee "target/smp-107/symbols-$n.log" || echo "Symbol collection failed for repetition $n"
               fi
             fi
           done
