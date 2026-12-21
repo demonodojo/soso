@@ -468,16 +468,9 @@ extern "x86-interrupt" fn page_fault_handler(
         let exc = ExceptionSnapshot::new(&stack_frame, addr);
         con_rsp_alineado(kill_shim, 0, exc.arg());
     }
-    // Escalares primero: el Debug del frame puede volver a fallar y perder
-    // el diagnóstico. [rsp] delata quién hizo `call` a una dirección mala.
+    // Do not dereference the interrupted stack pointer here. The fault
+    // may itself have been caused by an unmapped/corrupted stack.
     let mut exc = ExceptionSnapshot::new(&stack_frame, 0);
-    let rsp = exc.rsp;
-    let ret = if rsp % 8 == 0 && rsp != 0 {
-        unsafe { core::ptr::read_volatile(rsp as *const u64) }
-    } else {
-        0
-    };
-    exc.extra = ret;
     exc.detail = error_code.bits();
     let _ = con_rsp_alineado(kernel_pf_panic_shim, addr, exc.arg());
     loop {}
@@ -512,39 +505,14 @@ extern "sysv64" fn exception_panic_shim(kind: u64, snapshot: u64) -> u64 {
 }
 
 extern "sysv64" fn kernel_pf_panic_shim(addr: u64, snapshot: u64) -> u64 {
-    let ExceptionSnapshot { rip, rsp, extra: ret, cs, detail: err } =
+    let ExceptionSnapshot { rip, rsp, cs, detail: err, .. } =
         unsafe { ExceptionSnapshot::read(snapshot) };
-    rastro_de_pila(rsp);
-    crate::println!("rastro: rsp en {}", crate::arch::gdt::zona_de_pila(rsp));
-    volcado_junto_a_rsp(rsp);
-    let marca = crate::mm::heap::ultimo_punto();
-    let n = marca.iter().position(|&b| b == 0).unwrap_or(marca.len());
-    if n > 0 {
-        let s = core::str::from_utf8(&marca[..n]).unwrap_or("?");
-        crate::println!("heap: último punto intacto «{s}»");
-    }
-    let (dir, ptr, len) = crate::net::device::ultima_trama();
-    if dir != 0 {
-        let lado = if dir == b'R' { "rx" } else { "tx" };
-        crate::println!("red: última trama {lado} ptr={ptr:#x} len={len}");
-    }
-    // Los bytes de la instrucción, por si la foto se come un dígito del rip.
-    // Sólo hasta el final de la página: el fetch ya pasó, un byte de más no.
-    let n = (0x1000 - (rip & 0xfff)).min(8) as usize;
-    let mut raw = [0u8; 8];
-    for i in 0..n {
-        raw[i] = unsafe { core::ptr::read_volatile((rip + i as u64) as *const u8) };
-    }
-    crate::println!(
-        "pf: ins {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]
-    );
-    #[cfg(feature = "lxdde")]
-    crate::lxdde::avisar_kmalloc_en_pf();
-    crate::mm::heap::localizar_en_pf(addr);
-    crate::mm::heap::informar_dma_en_pf(addr);
+    // Persist the original hardware frame before anything that might fault
+    // again or wait for a lock owned by this CPU. In particular do not
+    // dereference RIP/RSP, scan heap/DMA, or acquire a diagnostic lock.
+    crate::arch::percpu::record_kernel_fault(rip, rsp, addr, err);
     panic!(
-        "EXCEPTION: page fault at {addr:#x} rip={rip:#x} rsp={rsp:#x} [rsp]={ret:#x} cs={cs:#x} err={err:#x}"
+        "EXCEPTION: page fault at {addr:#x} rip={rip:#x} rsp={rsp:#x} cs={cs:#x} err={err:#x}"
     );
 }
 
