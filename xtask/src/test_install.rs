@@ -2424,10 +2424,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 soso_update_core::txn::bootrec::Decision::Revertir)?;
             println!("A2 QEMU: generation A restored from the retained backup; rootfs remained quarantined.");
             // Restore the ordinary A build for subsequent install checks.
+            // Rebuild A through cargo instead of writing A's bytes over its
+            // output: cargo's fingerprint would still say B is fresh, and the
+            // next generation-B build would package A without relinking.
+            let _=crate::build_image_with_extra_features(
+                &crate::drivers::profile_from_env_or_args(),false,&features);
             let _=std::fs::remove_file(&boot);
             crate::copy_sparse(&boot_a,&boot);
-            std::fs::write(root.join("target/kernel/x86_64-soso/debug/kernel"),&kernel_a)
-                .map_err(|e|e.to_string())?;
             let _=std::fs::remove_file(&boot_a);
             println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
             }
@@ -2834,7 +2837,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
         return Err("A2 test marker already exists in the release or active root".into());
     }
     let model_path="bin/v12-linux-models";
-    let model=view.ota_active_file_image(model_path,128*1024*1024)
+    // 64 MiB is the backend's per-image cap; asking for more is NoSpace
+    // whatever the file's real size.
+    let model=view.ota_active_file_image(model_path,64*1024*1024)
         .map_err(|e|format!("read installed Linux fixture: {e:?}"))?
         .ok_or("installed Linux fixture is missing from A2 root")?;
     if let Some(entry)=files.iter().find(|entry|entry.path==model_path) {
@@ -3017,6 +3022,11 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair,TxnState};
     println!("A2 QEMU {label}: preparing independent disk and kernel generations A/B.");
     let work=dir.join(format!("a2-e2e-{label}"));
+    // Disposable per-lifecycle directory: a previous failed run leaves its
+    // disk here, and prepare_copy refuses to overwrite (create_new).
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(|e|format!("clear {}: {e}",work.display()))?;
+    }
     std::fs::create_dir_all(&work).map_err(|e|e.to_string())?;
     let image=work.join("nvme-v12-ota-native-layout.img");
     crate::ota_image::prepare_copy(candidate,&image)?;
