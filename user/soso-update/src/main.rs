@@ -3301,6 +3301,7 @@ fn read_release() -> Option<ReleaseInfo> {
     let mut build = String::new();
     let mut fecha = String::new();
     let mut kernel = String::new();
+    let mut kernel_seen=false;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("version=") {
             version = v.into();
@@ -3309,6 +3310,10 @@ fn read_release() -> Option<ReleaseInfo> {
         } else if let Some(v) = line.strip_prefix("fecha=") {
             fecha = v.into();
         } else if let Some(v) = line.strip_prefix("kernel=") {
+            // Absence is the A1 legacy format. An empty or duplicate field is
+            // malformed, not a legacy identity that may be silently upgraded.
+            if kernel_seen || v.is_empty() {return None;}
+            kernel_seen=true;
             kernel = v.into();
         }
     }
