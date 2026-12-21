@@ -1517,40 +1517,26 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
 /// publicar toca el VFS, y hacerlo con el candado de la caché cogido monta un
 /// abrazo mortal con cualquier otro camino que abra un fichero.
 fn volcar_si_es_el_ultimo(cuota: &CuotaDisco, inode: u64) -> Result<(), i64> {
-    if super::fcache::refs(inode) <= 1 {
-        if let Some((dir, name, mut datos)) = super::fcache::pendiente(inode) {
-            let mtime = crate::time::wall_secs();
-            // `name` vacío significa que la entrada se creó por un camino que
-            // no conocía la ruta; publicar ahí escribiría en el sitio
-            // equivocado, así que se prefiere no publicar y que se vea.
-            if !name.is_empty() {
-                // Cuota C4: el crecimiento neto de este fichero (lo nuevo
-                // menos lo que ya ocupaba en disco) es lo que se cobra.
-                // Si no cabe entero, se publica recortado al hueco que
-                // quede y el resto se pierde con su ENOSPC ya avisado en el
-                // `write`: truncar aquí sería peor que recortar, porque el
-                // fichero ya tenía contenido válido en disco.
-                let previo = with_vfs(|| crate::vfs::stat_inode(inode))
-                    .map(|st| st.size.get())
-                    .unwrap_or(0);
-                let extra = (datos.len() as u64).saturating_sub(previo);
-                if comprobar_cabe_disco(cuota, extra).is_err() {
-                    if let Some(hueco) = hueco_para(cuota, previo) {
-                        datos.truncate(hueco.min(datos.len()));
-                    }
-                }
-                let result = with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime));
-                if result.is_ok() { super::fcache::limpio(inode); }
-                if let Err(e) = result {
-                    // The FD was already removed. Release its cache reference
-                    // even if the original inode no longer exists.
-                    super::fcache::cerrar(inode);
-                    return Err(e);
+    let Some(mut cierre) = super::fcache::iniciar_cierre(inode) else {
+        return Ok(());
+    };
+    // The final-close guard removes the entry even on a failed publication.
+    // No CACHE lock is held during filesystem operations.
+    if let Some((dir, name, mut datos)) = cierre.pendiente.take() {
+        let mtime = crate::time::wall_secs();
+        if !name.is_empty() {
+            let previo = with_vfs(|| crate::vfs::stat_inode(inode))
+                .map(|st| st.size.get())
+                .unwrap_or(0);
+            let extra = (datos.len() as u64).saturating_sub(previo);
+            if comprobar_cabe_disco(cuota, extra).is_err() {
+                if let Some(hueco) = hueco_para(cuota, previo) {
+                    datos.truncate(hueco.min(datos.len()));
                 }
             }
+            with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime))?;
         }
     }
-    super::fcache::cerrar(inode);
     Ok(())
 }
 
@@ -1580,7 +1566,11 @@ pub fn drop_fd(fd: Fd) -> Result<(), i64> {
 fn drop_fd_con(owner_pid: u64, cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
     match fd {
         Fd::WriteBuf { inode, protegida, .. } => {
-            sigue_pudiendo_publicar_de(owner_pid, protegida)?;
+            if let Err(e) = sigue_pudiendo_publicar_de(owner_pid, protegida) {
+                // The descriptor has already been detached, even on EROFS.
+                super::fcache::cerrar(inode);
+                return Err(e);
+            }
             volcar_si_es_el_ultimo(cuota, inode)?;
         }
         Fd::StreamWrite {
@@ -2387,7 +2377,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                 if st.size.get()>1024*1024 {return Err(-abi::EINVAL)}
                 let data=with_vfs(||crate::vfs::read_file(ino))?;
                 let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(data.len())} else {0};
-                super::fcache::abrir(ino,dir,&name,||data);
+                super::fcache::abrir(ino,dir,&name,||data)?;
                 if flags & abi::O_TRUNC!=0 {super::fcache::truncar(ino,0).ok_or(-abi::EIO)?;}
                 let fd=Fd::WriteBuf{inode:ino,dir,name,pos:alloc::sync::Arc::new(spin::Mutex::new(if flags & abi::O_TRUNC!=0{0}else{pos})),protegida:soso_update_core::es_administrada(&path)};
                 return super::with_current(|p|alloc_fd(p,fd));
@@ -2455,7 +2445,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             // streaming solo.
             {
                 let ino = lookup.unwrap();
-                super::fcache::abrir(ino, dir, &name, || data);
+                super::fcache::abrir(ino, dir, &name, || data)?;
                 Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(pos)), protegida }
             }
         } else if (!exists || flags & abi::O_TRUNC != 0)
@@ -2480,7 +2470,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                     with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?
                 }
             };
-            super::fcache::abrir(ino, dir, &name, Vec::new);
+            super::fcache::abrir(ino, dir, &name, Vec::new)?;
             if exists {
                 // Si otro descriptor ya lo tenía en la caché, `abrir` conserva su
                 // contenido: `O_TRUNC` lo vacía igualmente.
@@ -2552,7 +2542,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                 let data = with_vfs(|| crate::vfs::read_file(ino))?;
                 {
                     let (pdir, pname) = resolve_parent(&path).unwrap_or((0, String::new()));
-                    super::fcache::abrir(ino, pdir, &pname, || data);
+                    super::fcache::abrir(ino, pdir, &pname, || data)?;
                     Fd::File { inode: ino, pos: 0 }
                 }
             }
@@ -5659,7 +5649,7 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
             // El hijo comparte el contenido con el padre: una referencia más,
             // no una copia. Antes se clonaba el `Vec` entero y los dos
             // descriptores quedaban desconectados.
-            super::fcache::abrir(*inode, 0, "", Vec::new);
+            super::fcache::retener(*inode);
             Fd::File {
                 inode: *inode,
                 pos: *pos,
@@ -5671,7 +5661,7 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
             pos: *pos,
         },
         Fd::WriteBuf { inode, dir, name, pos, protegida } => {
-            super::fcache::abrir(*inode, *dir, name, Vec::new);
+            super::fcache::retener(*inode);
             Fd::WriteBuf {
                 inode: *inode,
                 dir: *dir,
