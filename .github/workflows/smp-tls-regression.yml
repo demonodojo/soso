@@ -40,6 +40,7 @@ jobs:
       SOSO_TEST_STRICT_SMP: "1"
       SOSO_DIAG_ONLY: ${{ matrix.only }}
       SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
+      SOSO_INIT_TEST_TIMEOUT_SECS: ${{ matrix.suite == 'scheduler-only' && '900' || '420' }}
     steps:
       - uses: actions/checkout@v4
       - run: |
