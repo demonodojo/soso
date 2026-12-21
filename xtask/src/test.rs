@@ -1513,8 +1513,8 @@ fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
                 for i in 0..3 {
                     if i != 0 { std::thread::sleep(Duration::from_millis(250)); }
                     samples.push_str(&format!("sample {i}\n{}\n", volcar_cpus(&mut monitor)));
-                    if let Some((addr, words, slots)) = anchor {
-                        samples.push_str(&volcar_lock_diag(&mut monitor, addr, words, slots));
+                    if let Some((phys, words, slots)) = anchor {
+                        samples.push_str(&volcar_lock_diag(&mut monitor, phys, words, slots));
                     } else {
                         samples.push_str("lock-diag: no valid anchor in this guest\n");
                     }
@@ -7611,24 +7611,26 @@ fn lock_diag_anchor(serial: &str) -> Option<(u64, usize, usize)> {
         let rest = line.trim().strip_prefix("SOSO_LOCK_DIAG addr=0x")?;
         let mut fields = rest.split_whitespace();
         let addr = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let phys = u64::from_str_radix(fields.next()?.strip_prefix("phys=0x")?, 16).ok()?;
         let words: usize = fields.next()?.strip_prefix("words=")?.parse().ok()?;
         let slots: usize = fields.next()?.strip_prefix("slots=")?.parse().ok()?;
-        if fields.next().is_some() || addr == 0 || addr % 8 != 0
+        if fields.next()? != "locks=5" || fields.next()? != "heap_words=6"
+            || fields.next().is_some() || addr == 0 || addr % 4096 != 0
+            || phys == 0 || phys % 4096 != 0
             || !(2..=33).contains(&slots) || words != slots + 4
-            || addr.checked_add((words * 3 * 8) as u64).is_none()
+            || (words * 5 + slots * 6) * 8 > 4096
+            || phys.checked_add(4096).is_none()
         {
             return None;
         }
-        Some((addr, words, slots))
+        Some((phys, words, slots))
     })
 }
 
-// Guest virtual memory via the local test monitor. This is independent of
-// the kernel console and lock ownership; never ask SSH to report a deadlock.
-// Samples are live observations, not a simultaneous atomic snapshot.
+// Physical reads are independent of the selected CPU's current CR3.
 fn volcar_lock_diag(
     mon: &mut std::os::unix::net::UnixStream,
-    addr: u64,
+    phys: u64,
     words: usize,
     slots: usize,
 ) -> String {
@@ -7637,32 +7639,42 @@ fn volcar_lock_diag(
         slots - 1
     );
     let _ = mon.set_read_timeout(Some(Duration::from_millis(300)));
+    for (i, label) in ["PROCS", "FS", "CONSOLE", "TALC", "HEAP_NOTES"].into_iter().enumerate() {
+        let base = phys + (i * words * 8) as u64;
+        out.push_str(&format!("lock-diag {label} physical {base:#x}:\n"));
+        out.push_str(&dump_diag_words(mon, base, words));
+    }
+    let base = phys + (5 * words * 8) as u64;
+    out.push_str("heap-diag: rows by CPU (last=early): sequence, phase, size, align, ptr, completed\n");
+    out.push_str("heap phases: 0=done,1=alloc-check,2=alloc-wait,3=malloc,4=alloc-note,6=free-check,7=free-note,8=free-wait,9=free\n");
+    out.push_str(&dump_diag_words(mon, base, slots * 6));
+    out
+}
+
+fn dump_diag_words(
+    mon: &mut std::os::unix::net::UnixStream,
+    base: u64,
+    words: usize,
+) -> String {
+    if mon.write_all(format!("xp /{words}xg {base:#x}\n").as_bytes()).is_err() {
+        return "lock-diag: monitor write failed\n".into();
+    }
     let mut buf = [0u8; 8192];
-    for (i, label) in ["PROCS", "FS", "CONSOLE"].into_iter().enumerate() {
-        let base = addr + (i * words * 8) as u64;
-        out.push_str(&format!("lock-diag {label} at {base:#x}:\n"));
-        if mon.write_all(format!("x /{words}xg {base:#x}\n").as_bytes()).is_err() {
-            out.push_str("lock-diag: monitor write failed\n");
-            break;
-        }
-        let mut raw = Vec::new();
-        let end = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < end && raw.len() < 32768 {
-            match mon.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&buf[..n]),
-                Err(_) if !raw.is_empty() => break,
-                Err(_) => {}
-            }
-        }
-        if raw.is_empty() {
-            out.push_str("lock-diag: no monitor response\n");
-        } else {
-            out.push_str(&String::from_utf8_lossy(&raw));
-            out.push('\n');
+    let mut raw = Vec::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end && raw.len() < 32768 {
+        match mon.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) if !raw.is_empty() => break,
+            Err(_) => {}
         }
     }
-    out
+    if raw.is_empty() {
+        "lock-diag: no monitor response\n".into()
+    } else {
+        format!("{}\n", String::from_utf8_lossy(&raw))
+    }
 }
 
 fn hmp_y_esperar(
@@ -7979,15 +7991,17 @@ mod tests {
     fn lock_diag_anchor_validates_relocated_layout() {
         use super::lock_diag_anchor;
         assert_eq!(
-            lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 words=21 slots=17\n"),
-            Some((0x10000008000, 21, 17))
+            lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 phys=0x200000 words=21 slots=17 locks=5 heap_words=6\n"),
+            Some((0x200000, 21, 17))
         );
         for malformed in [
-            "SOSO_LOCK_DIAG addr=0x1 words=21 slots=17",
-            "SOSO_LOCK_DIAG addr=0x1000 words=20 slots=17",
-            "SOSO_LOCK_DIAG addr=0x1000 words=9999 slots=9995",
-            "SOSO_LOCK_DIAG addr=0xfffffffffffffff8 words=21 slots=17",
-            "SOSO_LOCK_DIAG addr=0x1000 words=21 slots=17 extra",
+            "SOSO_LOCK_DIAG addr=0x1 phys=0x200000 words=21 slots=17 locks=5 heap_words=6",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200001 words=21 slots=17 locks=5 heap_words=6",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=20 slots=17 locks=5 heap_words=6",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=9999 slots=9995 locks=5 heap_words=6",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0xfffffffffffff000 words=21 slots=17 locks=5 heap_words=6",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=6 heap_words=6",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=5 heap_words=6 extra",
             "boot without diagnostic marker",
         ] {
             assert_eq!(lock_diag_anchor(malformed), None, "{malformed}");
