@@ -625,6 +625,9 @@ pub(crate) fn prepare_copy(source: &Path, target: &Path) -> Result<(), String> {
     let result = (|| {
         let len = meta.len();
         if copy_sparse_range(&src,&dst,0,len)?.is_none() {
+            // SEEK_DATA/SEEK_HOLE may have moved the shared file offset before
+            // reporting that this filesystem needs the dense fallback.
+            src.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
             let mut buf = vec![0; 1024*1024];
             let mut off = 0u64;
             while off < len {
