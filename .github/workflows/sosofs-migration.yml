@@ -93,6 +93,7 @@ jobs:
           (cd boot-shim && cargo check --target x86_64-unknown-uefi)
           (cd boot-shim && cargo check --target x86_64-unknown-uefi --features a2-test-writer)
           cargo test -p xtask package_live::tests::esp_reserves_three_kernel_slots_and_fat_headroom -- --exact
+          cargo test -p xtask package_live::tests::live_esp_a2_candidate_slots_match_the_migration_contract -- --exact
           cargo test -p xtask fat32_write::tests::offline_efi_swap_accepts_larger_shim -- --exact
       - name: A2 updater checks first, before QEMU acceptance
         run: |
