@@ -245,3 +245,58 @@ pub fn iniciar_cierre(ino: u64) -> Option<UltimoCierre> {
     let pendiente = Some((e.dir, core::mem::take(&mut e.name), core::mem::take(&mut e.data)));
     Some(UltimoCierre { ino, pendiente })
 }
+
+
+/// Reserve an exclusive buffered writer during transition to streaming.
+/// On error the original data and descriptor remain valid, with no copy
+/// of the potentially large buffer and no cache lock held during I/O.
+pub struct ReservaConversion {
+    ino: u64,
+    pub dir: u64,
+    pub name: String,
+    pub data: Vec<u8>,
+    confirmada: bool,
+}
+
+impl ReservaConversion {
+    pub fn confirmar(mut self) {
+        self.confirmada = true;
+    }
+}
+
+impl Drop for ReservaConversion {
+    fn drop(&mut self) {
+        let retired = {
+            let mut c = CACHE.lock();
+            if self.confirmada {
+                c.remove(&self.ino)
+            } else {
+                let e = c.get_mut(&self.ino).expect("reserved conversion disappeared");
+                debug_assert!(e.closing && e.refs == 1);
+                e.data = core::mem::take(&mut self.data);
+                e.closing = false;
+                None
+            }
+        };
+        drop(retired);
+    }
+}
+
+/// A streaming writer cannot represent a hole, a non-final cursor or the
+/// shared state of other opens. Refuse conversion without mutating them.
+pub fn reservar_conversion(ino: u64, pos: usize) -> Result<ReservaConversion, i64> {
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino).ok_or(-soso_abi::EIO)?;
+    if e.closing || e.refs != 1 || e.data.len() != pos || e.name.is_empty() {
+        return Err(-soso_abi::ENOMEM);
+    }
+    let name = e.name.clone();
+    e.closing = true;
+    Ok(ReservaConversion {
+        ino,
+        dir: e.dir,
+        name,
+        data: core::mem::take(&mut e.data),
+        confirmada: false,
+    })
+}
