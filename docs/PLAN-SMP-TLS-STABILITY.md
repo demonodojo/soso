@@ -180,6 +180,39 @@ revisar la publicación síncrona de archivos en muerte remota bajo PROCS,
 y comprobar si los fallos de página originales se resuelven. La causa
 raíz no está demostrada. No fusionar hasta tener resultados del SHA.
 
+## Diagnóstico de VirtIO y DMA
+CI 50815468549 sobre a8c5a6d: al revisar, 21/24 jobs SMP correctos,
+1 fallido (combined 4 instrumentado), 2 combined 8 en curso. Todas
+las suites aisladas TLS/scheduler pasan en ambos modos. Combined 4
+instrumentado falla 1/5 durante reject-untrusted, con capturas repetidas:
+CPU 3 posee PROCS/FS y su RIP cae en VirtQueue<...,16>::can_pop
+dentro de add_notify_wait_pop; CPU 0 posee NET y su RIP se encuentra
+en la entrada de page_fault_handler; CPU 1 espera NET; CPU 2 está
+en el scheduler. TALC y HEAP_NOTES libres. No hay un primer fallo
+de kernel registrado en la página física: no asumir que el handler
+alcanzó el shim, ni que VirtIO causó la falta. La cola de 16 es
+compatible con el camino de bloque; falta identificar el dispositivo.
+
+- 1e250ae, 3136df0, 1dbb31e: seguimiento BLK0/BLK1, camino común
+  de E/S para rootfs/modelos/live y registro de operación pendiente
+  (lectura, escritura, flush, sector, bytes, entradas al driver,
+  retornos y errores). Se registra después de adquirir el lock del
+  dispositivo, no se afirma que la petición llegó al hardware.
+- ff5884f: seguimiento del mutex de la NIC VirtIO; retirar el printk
+  de la primera MSI-X en IRQ dura (se mantiene el contador).
+- 5d7da5b, 8fc04f6: seguimiento DMA_FREE y diagnóstico de listas DMA
+  con try_lock y copia escalar, sin imprimir con sus locks cogidos.
+- 6cd6268: captura física por QEMU, diez locks, heap, faltas y dos
+  registros de E/S; 426 words con MAX_CPUS=16, verificados en el
+  arranque de los guests instrumentados. Test host ajustado al layout.
+
+No introducir un timeout que devuelva/desasigne un buffer DMA mientras
+el dispositivo aún lo pueda usar. Para abortar peticiones será necesario
+verificar un protocolo de reset/quiescencia y propiedad de descriptores.
+Las rutas de FS bajo PROCS (mmap y muerte remota) siguen pendientes;
+la instrumentación no demuestra aún un ciclo de locks. Validar las
+modificaciones nuevas antes de atribuirles una mejora.
+
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
 - [ ] Validar el arreglo del vigilante con el test de framebuffer en 1/2/4/8 CPU.
