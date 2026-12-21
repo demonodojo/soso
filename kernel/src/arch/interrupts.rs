@@ -2,7 +2,6 @@
 
 use crate::arch::{apic, gdt, pit};
 use crate::println;
-use core::sync::atomic::{AtomicU64, Ordering};
 use pic8259::ChainedPics;
 use spin::{Lazy, Mutex};
 use x86_64::structures::idt::{
@@ -152,19 +151,10 @@ extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame
         use x86_64::registers::model_specific::Msr;
         unsafe { Msr::new(0x17a).read() } // IA32_MCG_STATUS
     };
-    stash_exc(
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame.stack_pointer.as_u64(),
-        mcg,
-    );
-    EXC_VECTOR.store(18, Ordering::Relaxed);
-    let _ = con_rsp_alineado(exception_vector_panic_shim, 0, 0);
+    let exc = ExceptionSnapshot::new(&stack_frame, mcg);
+    let _ = con_rsp_alineado(exception_vector_panic_shim, 18, exc.arg());
     loop {}
 }
-
-static EXC_VECTOR: AtomicU64 = AtomicU64::new(0);
-static WATCH_VALOR: AtomicU64 = AtomicU64::new(0);
-static WATCH_IDX: AtomicU64 = AtomicU64::new(0);
 
 /// `#DB`. Si viene de un watchpoint de `hwbp` sobre `bins` de talc, decide
 /// si la escritura es legítima (talc con su candado tomado y valor dentro
@@ -184,23 +174,15 @@ extern "x86-interrupt" fn debug_handler(stack_frame: InterruptStackFrame) {
     if legitima {
         return;
     }
-    stash_exc(
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame.stack_pointer.as_u64(),
-        addr,
-    );
-    WATCH_VALOR.store(valor, Ordering::Relaxed);
-    WATCH_IDX.store(idx as u64, Ordering::Relaxed);
-    let _ = con_rsp_alineado(watch_panic_shim, 0, 0);
+    let mut exc = ExceptionSnapshot::new(&stack_frame, addr);
+    exc.detail = valor;
+    let _ = con_rsp_alineado(watch_panic_shim, idx as u64, exc.arg());
     loop {}
 }
 
-extern "sysv64" fn watch_panic_shim(_: u64, _b: u64) -> u64 {
-    let rip = EXC_RIP.load(Ordering::Relaxed);
-    let rsp = EXC_RSP.load(Ordering::Relaxed);
-    let addr = EXC_EXTRA.load(Ordering::Relaxed);
-    let valor = WATCH_VALOR.load(Ordering::Relaxed);
-    let idx = WATCH_IDX.load(Ordering::Relaxed);
+extern "sysv64" fn watch_panic_shim(idx: u64, snapshot: u64) -> u64 {
+    let ExceptionSnapshot { rip, rsp, extra: addr, detail: valor, .. } =
+        unsafe { ExceptionSnapshot::read(snapshot) };
     let via = match idx {
         2 => "alias del mapa físico",
         0 | 1 => "VA del heap",
@@ -222,24 +204,17 @@ extern "sysv64" fn watch_panic_shim(_: u64, _b: u64) -> u64 {
 
 fn excepcion_generica(stack_frame: &InterruptStackFrame, vector: u8, error_code: u64) {
     crate::arch::cpu_hardening::clac_en_entrada_isr();
-    stash_exc(
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame.stack_pointer.as_u64(),
-        error_code,
-    );
+    let exc = ExceptionSnapshot::new(stack_frame, error_code);
     if desde_usuario(stack_frame) {
-        EXC_VECTOR.store(vector as u64, Ordering::Relaxed);
-        con_rsp_alineado(kill_vector_shim, vector as u64, 0);
+        con_rsp_alineado(kill_vector_shim, vector as u64, exc.arg());
     }
-    EXC_VECTOR.store(vector as u64, Ordering::Relaxed);
-    let _ = con_rsp_alineado(exception_vector_panic_shim, 0, 0);
+    let _ = con_rsp_alineado(exception_vector_panic_shim, vector as u64, exc.arg());
     loop {}
 }
 
-extern "sysv64" fn kill_vector_shim(vector: u64, _: u64) -> u64 {
-    let rip = EXC_RIP.load(Ordering::Relaxed);
-    let rsp = EXC_RSP.load(Ordering::Relaxed);
-    let extra = EXC_EXTRA.load(Ordering::Relaxed);
+extern "sysv64" fn kill_vector_shim(vector: u64, snapshot: u64) -> u64 {
+    let ExceptionSnapshot { rip, rsp, extra, .. } =
+        unsafe { ExceptionSnapshot::read(snapshot) };
     crate::println!(
         "task: excepción de usuario: {} vector={} error={extra:#x} rip={rip:#x} rsp={rsp:#x}",
         nombre_excepcion(vector as u8),
@@ -249,11 +224,10 @@ extern "sysv64" fn kill_vector_shim(vector: u64, _: u64) -> u64 {
     crate::task::kill_current("excepción de CPU")
 }
 
-extern "sysv64" fn exception_vector_panic_shim(_: u64, _b: u64) -> u64 {
-    let rip = EXC_RIP.load(Ordering::Relaxed);
-    let rsp = EXC_RSP.load(Ordering::Relaxed);
-    let extra = EXC_EXTRA.load(Ordering::Relaxed);
-    let v = EXC_VECTOR.load(Ordering::Relaxed) as u8;
+extern "sysv64" fn exception_vector_panic_shim(vector: u64, snapshot: u64) -> u64 {
+    let ExceptionSnapshot { rip, rsp, extra, .. } =
+        unsafe { ExceptionSnapshot::read(snapshot) };
+    let v = vector as u8;
     panic!(
         "EXCEPTION: {} (vector {v}, error {extra:#x}) rip={rip:#x} rsp={rsp:#x}",
         nombre_excepcion(v)
@@ -346,46 +320,59 @@ fn desde_usuario(stack_frame: &InterruptStackFrame) -> bool {
     stack_frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3
 }
 
-static EXC_RIP: AtomicU64 = AtomicU64::new(0);
-static EXC_RSP: AtomicU64 = AtomicU64::new(0);
-static EXC_EXTRA: AtomicU64 = AtomicU64::new(0);
-static EXC_CS: AtomicU64 = AtomicU64::new(0);
-static EXC_ERR: AtomicU64 = AtomicU64::new(0);
+// One snapshot per exception invocation, not per machine or CPU. A nested
+// exception has its own stack frame; early exceptions need no initialized GS.
+// The aligned trampoline consumes the pointer synchronously, before the
+// handler's stack frame ends. No allocation, locks or shared scratch storage.
+#[derive(Clone, Copy)]
+struct ExceptionSnapshot {
+    rip: u64,
+    rsp: u64,
+    extra: u64,
+    cs: u64,
+    detail: u64,
+}
 
-fn stash_exc(rip: u64, rsp: u64, extra: u64) {
-    EXC_RIP.store(rip, Ordering::Relaxed);
-    EXC_RSP.store(rsp, Ordering::Relaxed);
-    EXC_EXTRA.store(extra, Ordering::Relaxed);
+impl ExceptionSnapshot {
+    #[inline(always)]
+    fn new(frame: &InterruptStackFrame, extra: u64) -> Self {
+        Self {
+            rip: frame.instruction_pointer.as_u64(),
+            rsp: frame.stack_pointer.as_u64(),
+            extra,
+            cs: frame.code_segment.0 as u64,
+            detail: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn arg(&self) -> u64 {
+        self as *const Self as u64
+    }
+
+    /// Safety: arg must originate from a live ExceptionSnapshot in the
+    /// invoking handler; it may not be retained beyond the trampoline call.
+    #[inline(always)]
+    unsafe fn read(arg: u64) -> Self {
+        unsafe { *(arg as *const Self) }
+    }
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
-    stash_exc(
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame.stack_pointer.as_u64(),
-        0,
-    );
+    let exc = ExceptionSnapshot::new(&stack_frame, 0);
     if desde_usuario(&stack_frame) {
-        con_rsp_alineado(kill_shim, 2, 0);
+        con_rsp_alineado(kill_shim, 2, exc.arg());
     }
-    let _ = con_rsp_alineado(exception_panic_shim, 0, 0);
+    let _ = con_rsp_alineado(exception_panic_shim, 0, exc.arg());
     loop {}
 }
 
 extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_code: u64) {
+    let exc = ExceptionSnapshot::new(&stack_frame, error_code);
     if desde_usuario(&stack_frame) {
-        stash_exc(
-            stack_frame.instruction_pointer.as_u64(),
-            stack_frame.stack_pointer.as_u64(),
-            error_code,
-        );
-        con_rsp_alineado(kill_shim, 1, error_code);
+        con_rsp_alineado(kill_shim, 1, exc.arg());
     }
-    stash_exc(
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame.stack_pointer.as_u64(),
-        error_code,
-    );
-    let _ = con_rsp_alineado(exception_panic_shim, 1, 0);
+    let _ = con_rsp_alineado(exception_panic_shim, 1, exc.arg());
     loop {}
 }
 
@@ -426,11 +413,11 @@ extern "sysv64" fn mmap_fault_shim(addr: u64, error_bits: u64) -> u64 {
 }
 
 /// Mata el proceso actual con el mensaje indexado (no retorna).
-extern "sysv64" fn kill_shim(motivo: u64, dato: u64) -> u64 {
+extern "sysv64" fn kill_shim(motivo: u64, snapshot: u64) -> u64 {
+    let ExceptionSnapshot { rip, rsp, extra: dato, .. } =
+        unsafe { ExceptionSnapshot::read(snapshot) };
     match motivo {
         0 => {
-            let rip = EXC_RIP.load(Ordering::Relaxed);
-            let rsp = EXC_RSP.load(Ordering::Relaxed);
             crate::println!(
                 "task: page fault de usuario en {dato:#x} rip={rip:#x} rsp={rsp:#x}"
             );
@@ -445,8 +432,6 @@ extern "sysv64" fn kill_shim(motivo: u64, dato: u64) -> u64 {
             crate::task::kill_current("page fault")
         }
         1 => {
-            let rip = EXC_RIP.load(Ordering::Relaxed);
-            let rsp = EXC_RSP.load(Ordering::Relaxed);
             crate::println!(
                 "task: general protection fault de usuario error={dato:#x} rip={rip:#x} rsp={rsp:#x}"
             );
@@ -454,8 +439,6 @@ extern "sysv64" fn kill_shim(motivo: u64, dato: u64) -> u64 {
             crate::task::kill_current("general protection fault")
         }
         2 => {
-            let rip = EXC_RIP.load(Ordering::Relaxed);
-            let rsp = EXC_RSP.load(Ordering::Relaxed);
             crate::println!("task: invalid opcode de usuario rip={rip:#x} rsp={rsp:#x}");
             crate::task::dump_user_stack_n(rsp, 48);
             crate::task::kill_current("invalid opcode")
@@ -481,28 +464,22 @@ extern "x86-interrupt" fn page_fault_handler(
         }
         // Sin el `rip` el mensaje dice **qué** dirección tocó pero no **quién**,
         // y sin eso no hay forma de traducirlo a una función: el proceso muere
-        // y se lleva la pista. Va por los estáticos porque el trampolín de
-        // alineación sólo pasa dos argumentos.
-        stash_exc(
-            stack_frame.instruction_pointer.as_u64(),
-            stack_frame.stack_pointer.as_u64(),
-            0,
-        );
-        con_rsp_alineado(kill_shim, 0, addr);
+        // y se lleva la pista. La foto local viaja por el trampolín.
+        let exc = ExceptionSnapshot::new(&stack_frame, addr);
+        con_rsp_alineado(kill_shim, 0, exc.arg());
     }
     // Escalares primero: el Debug del frame puede volver a fallar y perder
     // el diagnóstico. [rsp] delata quién hizo `call` a una dirección mala.
-    let rip = stack_frame.instruction_pointer.as_u64();
-    let rsp = stack_frame.stack_pointer.as_u64();
+    let mut exc = ExceptionSnapshot::new(&stack_frame, 0);
+    let rsp = exc.rsp;
     let ret = if rsp % 8 == 0 && rsp != 0 {
         unsafe { core::ptr::read_volatile(rsp as *const u64) }
     } else {
         0
     };
-    stash_exc(rip, rsp, ret);
-    EXC_CS.store(stack_frame.code_segment.0 as u64, Ordering::Relaxed);
-    EXC_ERR.store(error_code.bits(), Ordering::Relaxed);
-    let _ = con_rsp_alineado(kernel_pf_panic_shim, addr, 0);
+    exc.extra = ret;
+    exc.detail = error_code.bits();
+    let _ = con_rsp_alineado(kernel_pf_panic_shim, addr, exc.arg());
     loop {}
 }
 
@@ -510,19 +487,14 @@ extern "x86-interrupt" fn double_fault_handler(
     stack_frame: InterruptStackFrame,
     _error_code: u64,
 ) -> ! {
-    stash_exc(
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame.stack_pointer.as_u64(),
-        0,
-    );
-    let _ = con_rsp_alineado(exception_panic_shim, 2, 0);
+    let exc = ExceptionSnapshot::new(&stack_frame, 0);
+    let _ = con_rsp_alineado(exception_panic_shim, 2, exc.arg());
     loop {}
 }
 
-extern "sysv64" fn exception_panic_shim(kind: u64, _: u64) -> u64 {
-    let rip = EXC_RIP.load(Ordering::Relaxed);
-    let rsp = EXC_RSP.load(Ordering::Relaxed);
-    let extra = EXC_EXTRA.load(Ordering::Relaxed);
+extern "sysv64" fn exception_panic_shim(kind: u64, snapshot: u64) -> u64 {
+    let ExceptionSnapshot { rip, rsp, extra, .. } =
+        unsafe { ExceptionSnapshot::read(snapshot) };
     match kind {
         0 => panic!("EXCEPTION: invalid opcode rip={rip:#x} rsp={rsp:#x}"),
         1 => panic!(
@@ -539,12 +511,9 @@ extern "sysv64" fn exception_panic_shim(kind: u64, _: u64) -> u64 {
     }
 }
 
-extern "sysv64" fn kernel_pf_panic_shim(addr: u64, _: u64) -> u64 {
-    let rip = EXC_RIP.load(Ordering::Relaxed);
-    let rsp = EXC_RSP.load(Ordering::Relaxed);
-    let ret = EXC_EXTRA.load(Ordering::Relaxed);
-    let cs = EXC_CS.load(Ordering::Relaxed);
-    let err = EXC_ERR.load(Ordering::Relaxed);
+extern "sysv64" fn kernel_pf_panic_shim(addr: u64, snapshot: u64) -> u64 {
+    let ExceptionSnapshot { rip, rsp, extra: ret, cs, detail: err } =
+        unsafe { ExceptionSnapshot::read(snapshot) };
     rastro_de_pila(rsp);
     crate::println!("rastro: rsp en {}", crate::arch::gdt::zona_de_pila(rsp));
     volcado_junto_a_rsp(rsp);
