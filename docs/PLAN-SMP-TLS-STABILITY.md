@@ -10,10 +10,21 @@ En tls-only 2 se repiten esperas en FS y consola; en tls-only 4 se repiten
 PROCS, page_fault_handler y CRC. No demuestra aún un ciclo de locks ni
 un fallo criptográfico. Confirmar los fallos también en main.
 
+CI 50744884260 sobre d01dabc: cinco de seis jobs pasan, incluido combined 4.
+TLS-only 4 pasa las dos primeras repeticiones y falla en la tercera.
+Los registros apuntan de nuevo a PROCS, page_fault_handler y drop_fd_con.
+El test engloba conexión PQ, clásica y dos rechazos; el nombre del test
+no permite atribuir el bloqueo exclusivamente a ML-KEM.
+
 ## Cambios
 - aa719ee: serializar lectura de inodos retenidos con reemplazo bajo FS.
 - 119a854: tres procesos independientes deben sobrevivir al reemplazo del
   mismo ejecutable; verificar todos los PID y resultados.
+- d92992ab: conservar los resultados de todas las repeticiones, incluso si falla alguna.
+- 80b177d: contexto de excepción local a cada invocación, sin almacenamiento global ni GS.
+- c2450d81: identificar cada etapa TLS, sin cambiar aserciones ni plazos.
+
+Los tres últimos cambios aún no tienen CI verificado.
 
 ## Pendiente
 - [ ] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones.
@@ -24,8 +35,12 @@ un fallo criptográfico. Confirmar los fallos también en main.
   conflictivos; preservar evidencias antes de cambiar el scheduler.
 - [ ] Revisar resolución de mmap y duración de PROCS, cuotas y vida
   de AddrSpace; no liberar el lock sin asegurar invariantes.
-- [ ] Revisar diagnóstico de excepciones por CPU, incluidos arranque
-  temprano y excepciones anidadas; evitar depender de GS no inicializado.
+- [x] Revisar almacenamiento de contexto de excepciones y sustituirlo por
+  una foto local a cada invocación, sin dependencia de GS.
+- [ ] Compilar y validar el cambio en QEMU, incluyendo excepciones simultáneas.
+- [ ] Revisar cierres de descriptores durante la muerte de procesos: la
+  publicación de archivos puede ocurrir bajo PROCS. No aplazarla sin
+  preservar la visibilidad de los datos al regresar wait y la política de cuotas.
 - [ ] Separar TLS convencional/PQ, añadir controles de 1 y 8 CPU y
   repetir matrices para confirmar que no quedan bloqueos.
 - [ ] Validar CI final del SHA exacto y no fusionar hasta estabilizar.
