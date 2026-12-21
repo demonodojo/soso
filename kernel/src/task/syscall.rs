@@ -1762,6 +1762,28 @@ pub(super) fn close_exit_files(owner_pid: u64, files: Vec<Fd>) {
     }
 }
 
+// These are the descriptor kinds that can publish legacy file data on
+// close. Check and detach only while PROCS owns the final descriptor table.
+fn legacy_file_close(fd: &Fd) -> bool {
+    matches!(fd, Fd::File { .. } | Fd::WriteBuf { .. } | Fd::StreamWrite { .. })
+}
+
+pub(super) fn has_death_files(p: &super::Process) -> bool {
+    p.fds.es_la_ultima() && p.fds.iter().flatten().any(legacy_file_close)
+}
+
+pub(super) fn take_death_file(p: &mut super::Process) -> Option<Fd> {
+    if !p.fds.es_la_ultima() { return None; }
+    let slot = p.fds.iter_mut().find(|slot| slot.as_ref().is_some_and(legacy_file_close))?;
+    slot.take()
+}
+
+pub(super) fn close_death_file(owner_pid: u64, fd: Fd) {
+    // Match the existing normal/remote teardown quota policy.
+    let cuota: CuotaDisco = (0, alloc::string::String::new());
+    let _ = drop_fd_con(owner_pid, &cuota, fd);
+}
+
 fn close_all_fds(fds: &mut Vec<Option<Fd>>, owner_pid: u64) {
     // Preserve synchronous publication before wait/exit and the existing
     // teardown quota policy (writes already checked it). Do not recurse into
