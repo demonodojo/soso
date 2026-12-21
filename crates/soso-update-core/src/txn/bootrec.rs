@@ -582,6 +582,36 @@ impl BoundBootRecord {
         let Some(NativeDecision::Bound(selected))=records.last() else {
             return Err(RecordError::CampoInvalido("registro A2 ausente").into());
         };
+
+        // Validate the retained format-1/2/3 history with the legacy reader,
+        // but only after removing format-4 slots. A valid A1 history can
+        // contain several consecutive legacy decisions before its first
+        // bound A2 publication; those are not a downgrade.
+        let mut legacy_image=alloc::vec![0u8;NATIVE_BOOTREC_SIZE];
+        for (index,raw) in image.chunks_exact(NATIVE_SLOT_SIZE).enumerate() {
+            if let Ok(f)=record::parse(BOOTREC_MAGIC,u16::MAX,raw) {
+                if f.formato<=BOOTREC_FORMATO {
+                    let start=index*NATIVE_SLOT_SIZE;
+                    legacy_image[start..start+NATIVE_SLOT_SIZE].copy_from_slice(raw);
+                }
+            }
+        }
+        if legacy_image.iter().any(|byte|*byte!=0) {
+            BootRecord::pick_layout(BootLayout::Native,&legacy_image)?;
+        }
+
+        // Once format 4 has appeared, no later legacy record is admissible,
+        // even if another bound record follows it. Before that boundary,
+        // preserve the full legacy history and validate its floor above.
+        let mut saw_bound=false;
+        for record in &records {
+            match record {
+                NativeDecision::Bound(_)=>saw_bound=true,
+                NativeDecision::Legacy(_) if saw_bound=>
+                    return Err(RecordError::CampoInvalido("downgrade A2").into()),
+                NativeDecision::Legacy(_)=>{},
+            }
+        }
         if selected.decision.seq>1 {
             let previous=records.iter().find(|r|r.seq().checked_add(1)==Some(selected.decision.seq))
                 .ok_or(RecordError::CampoInvalido("predecesor A2 ausente"))?;
@@ -589,15 +619,10 @@ impl BoundBootRecord {
         }
         for pair in records.windows(2) {
             if pair[0].seq().checked_add(1)==Some(pair[1].seq()) {
-                match &pair[1] {
-                    NativeDecision::Bound(next)=>pair[0].validate_successor(next)?,
-                    NativeDecision::Legacy(_)=>return Err(RecordError::CampoInvalido("downgrade A2").into()),
+                if let NativeDecision::Bound(next)=&pair[1] {
+                    pair[0].validate_successor(next)?;
                 }
             }
-        }
-        if records.iter().any(|r|matches!(r,NativeDecision::Legacy(old)
-            if old.seq>selected.decision.seq)) {
-            return Err(RecordError::CampoInvalido("retroceso formato A2").into());
         }
         Ok(selected.clone())
     }
@@ -920,6 +945,36 @@ mod native_boot_tests {
 mod bound_first_publication_tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn first_bound_publication_accepts_multiple_closed_legacy_predecessors() {
+        let old_id=TxnId::from_manifest(b"legacy A1 history");
+        let mut first=BootRecord::nuevo(Decision::Idle,old_id,"1.0.0","1.0.0",1);
+        first.elevar_suelo("1.0.0").unwrap();
+        let mut previous=BootRecord::nuevo(Decision::Confirmado,old_id,"1.1.0","1.0.0",2)
+            .con_punto(old_id);
+        previous.elevar_suelo("1.0.0").unwrap();
+
+        let id=TxnId::from_manifest(b"first bound A2 after A1 history");
+        let mut decision=BootRecord::nuevo(Decision::Armado,id,"1.2.0","1.1.0",3).con_punto(id);
+        decision.elevar_suelo("1.0.0").unwrap();
+        let next=BoundBootRecord::new(decision,[7;32],[8;32]).unwrap();
+
+        let mut before=vec![0;NATIVE_BOOTREC_SIZE];
+        for record in [&first,&previous] {
+            let at=record.ranura()*NATIVE_SLOT_SIZE;
+            before[at..at+NATIVE_SLOT_SIZE]
+                .copy_from_slice(&record.format_layout(BootLayout::Native).unwrap());
+        }
+        let slot=next.format().unwrap();
+        let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
+        let publication=BoundBootPublication::prepare_first(&before,offset,&slot).unwrap();
+        let mut after=before.clone();
+        after[publication.offset()..publication.offset()+NATIVE_SLOT_SIZE]
+            .copy_from_slice(publication.slot());
+        publication.verify(&after).unwrap();
+        assert_eq!(BoundBootRecord::pick(&after).unwrap(),next);
+    }
 
     #[test]
     fn first_bound_publication_preserves_a_closed_legacy_predecessor() {
