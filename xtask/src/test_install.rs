@@ -2746,19 +2746,8 @@ struct A2DiskGuard {
 }
 
 fn a2_hash_disk_range(image:&Path,start:u64,len:u64)->Result<String,String> {
-    use std::io::{Read,Seek,SeekFrom};
-    let mut file=std::fs::File::open(image).map_err(|e|e.to_string())?;
-    file.seek(SeekFrom::Start(start)).map_err(|e|e.to_string())?;
-    let mut remaining=len;
-    let mut buffer=vec![0u8;64*1024];
-    let mut hash=soso_update_core::hash::Hasher::new();
-    while remaining>0 {
-        let take=remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..take]).map_err(|e|e.to_string())?;
-        hash.update(&buffer[..take]);
-        remaining-=take as u64;
-    }
-    Ok(hash.finish_hex())
+    let file=std::fs::File::open(image).map_err(|e|e.to_string())?;
+    crate::ota_image::hash_sparse_range(&file,start,len)
 }
 
 fn a2_partition_bytes(image:&Path,index:u32)->Result<(u64,u64),String> {
