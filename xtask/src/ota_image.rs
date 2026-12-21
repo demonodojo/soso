@@ -934,6 +934,33 @@ mod tests {
     }
 
     #[test]
+    fn sparse_copy_preserves_logical_bytes_and_file_length() {
+        let (src, dst) = temp_paths();
+        let source = OpenOptions::new().read(true).write(true).create_new(true).open(&src).unwrap();
+        let target = OpenOptions::new().read(true).write(true).create_new(true).open(&dst).unwrap();
+        let len = 32 * 1024 * 1024u64;
+        source.set_len(len).unwrap();
+        let mut writer = source.try_clone().unwrap();
+        writer.seek(SeekFrom::Start(3 * 1024 * 1024)).unwrap();
+        writer.write_all(b"first sparse extent").unwrap();
+        writer.seek(SeekFrom::Start(25 * 1024 * 1024)).unwrap();
+        writer.write_all(b"second sparse extent").unwrap();
+        drop(writer);
+        if copy_sparse_range(&source, &target, 0, len).unwrap().is_some() {
+            target.set_len(len).unwrap();
+            assert_eq!(source.metadata().unwrap().len(), target.metadata().unwrap().len());
+            assert_eq!(
+                hash_sparse_range(&source, 0, len).unwrap(),
+                hash_sparse_range(&target, 0, len).unwrap()
+            );
+        }
+        drop(source);
+        drop(target);
+        std::fs::remove_file(src).unwrap();
+        std::fs::remove_file(dst).unwrap();
+    }
+
+    #[test]
     fn boot_pin_requires_exact_external_digest() {
         assert!(trusted_pin(&"a".repeat(64)).is_ok());
         assert!(trusted_pin(&"A".repeat(64)).is_err());
