@@ -51,6 +51,21 @@ fn main(args: &[String]) -> u8 {
         // WAIT_EXIT until the kernel has finished publishing its contents.
         return 0;
     }
+    if cmd == "cache-kill-write" {
+        let fd = sys::open("/tmp/init-cache-kill", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd < 0 || sys::write(fd as u64, b"remote-writeback") != 16 {
+            return 1;
+        }
+        let ready = sys::open("/tmp/init-cache-kill-ready", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if ready < 0 || sys::close(ready as u64) != 0 { return 2; }
+        // Keep the dirty descriptor open until the parent terminates us.
+        // Exercise both a blocked task and one executing on a different CPU.
+        if op == "running" {
+            loop { core::hint::spin_loop(); }
+        }
+        let _ = sys::sleep_ms(30_000);
+        return 3;
+    }
     if cmd == "tcp-backlog-server" {
         return tcp_backlog_server();
     }
@@ -1422,6 +1437,39 @@ fn suite() -> u8 {
     let n = sys::read(fd as u64, &mut buf);
     check!(n == 14 && &buf[..14] == b"exit-writeback", "cache exit: data published before WAIT_EXIT");
     check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache exit: cleanup");
+
+    for mode in ["blocked", "running"] {
+        let name = "/tmp/init-cache-kill";
+        let ready = "/tmp/init-cache-kill-ready";
+        let _ = sys::unlink(name);
+        let _ = sys::unlink(ready);
+        let child = sys::spawn("/bin/init", &alloc::format!("cache-kill-write {mode}"));
+        check!(child > 0, "cache remote exit: spawn {mode}");
+        let mut st = abi::Stat::default();
+        let start = sys::uptime_ms();
+        let mut prepared = false;
+        while sys::uptime_ms().saturating_sub(start) < 10_000 {
+            if sys::stat(ready, &mut st) == 0 {
+                prepared = true;
+                break;
+            }
+            let _ = sys::sleep_ms(5);
+        }
+        if !prepared {
+            let _ = sys::kill(child, abi::SIGKILL);
+            let _ = esperar(child, 0);
+            check!(false, "cache remote exit: child ready {mode}");
+        }
+        let _ = sys::sleep_ms(30);
+        check!(sys::kill(child, abi::SIGKILL) == 1, "cache remote exit: signal {mode}");
+        check!(esperar(child, 0) == Some((abi::WAIT_EXIT, 137)), "cache remote exit: wait {mode}");
+        let fd = sys::open(name, abi::O_RDONLY);
+        check!(fd >= 0, "cache remote exit: reopen {mode}");
+        let n = sys::read(fd as u64, &mut buf);
+        check!(n == 16 && &buf[..16] == b"remote-writeback", "cache remote exit: exact data {mode}");
+        check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache remote exit: cleanup {mode}");
+        check!(sys::unlink(ready) == 0, "cache remote exit: ready cleanup {mode}");
+    }
 
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
