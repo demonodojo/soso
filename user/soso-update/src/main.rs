@@ -1518,7 +1518,13 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
         return Err("el kernel no proporciona identidad medida en este invitado A2".into());
     }
     let old_kernel=Contenido{size:measured.size,hash:soso_update_core::hex_of(measured.sha256)};
-    if current.kernel!=old_kernel.hash {return Err("kernel medido no coincide con etc/soso-release".into());}
+    // A1 release identities were generated before the kernel digest was
+    // recorded in etc/soso-release. The running kernel is still measured
+    // independently and becomes the A2 predecessor identity in the journal;
+    // if an older identity already declares a digest, it must match exactly.
+    if !current.kernel.is_empty() && current.kernel!=old_kernel.hash {
+        return Err("kernel medido no coincide con etc/soso-release".into());
+    }
     let new_kernel=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
     let mut plan=soso_update_core::txn::native_plan::build(
         TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,&current.version,
