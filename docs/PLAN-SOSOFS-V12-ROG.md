@@ -3210,3 +3210,38 @@ causa todavía demostrada. No se relajará ni se omitirá ese caso.
 los tres casos de instalación pasan y que A2 llega al ensayo de confirmación
 PID 1 y rollback kernel+rootfs; después aislar y corregir el bloqueo SMP/TLS
 de cuatro CPU. No activar OTA de producción, no desplegar en ROG y no fusionar.
+
+
+### A2 — diagnóstico y corrección del fixture terminal tras CI #50710063376 (2026-12-21)
+
+**HEAD de entrada:** `27eeb84f19078381b65b665853df416b0bbb9f59`.
+
+La matriz push y la matriz del PR coinciden: `migration-host`, instalación normal,
+A1 y los demás casos QEMU pasan; el único job fallido es
+`test-install-v12-a2`. SMP/TLS también pasó en los checks del PR. Los logs
+serie y el artefacto `sosofs-test-install-v12-a2-none-logs` confirman que
+los rechazos de layout nativo, mailbox, metadatos y decisiones OTA ya se
+ejecutan. El fallo ocurre al preparar el fixture terminal de
+`comprobar_arranque_v12`, antes de crear los logs de sus ensayos posteriores.
+
+La causa estaba en `write_journal(create=true)`: el fixture intentaba crear
+`/var/lib/soso-update` sin garantizar que existieran los directorios padres.
+En una raíz mínima, `AuthorizedV12::create` no crea recursivamente los
+ancestros y devolvía `Filesystem(NotFound)`.
+
+**Corrección en `xtask/src/test_install.rs`:** crear y validar en orden
+`/var`, `/var/lib`, `/var/lib/soso-update` y el directorio de transacción.
+Se mantiene el rechazo de componentes existentes que no sean directorios y
+se añade contexto al error de creación. No se modifican los criterios de
+aceptación ni las comprobaciones OTA.
+
+**Commit de corrección:** `6d537ba521f979821e4762933ce3d0903e212017`
+(`fix(test): create A2 terminal fixture parent directories [skip ci]`).
+
+**Validación pendiente:** repetir la puerta host y la matriz QEMU completa
+sobre el SHA final. En particular, comprobar que el fixture terminal avanza,
+que se ejecutan las dos releases A/B y que la confirmación y el fallo de salud
+restauran conjuntamente kernel y rootfs. Mantener sin cambios los ensayos de
+cortes, la conservación del kernel anterior y las guardas de bytes ajenos a
+ESP/rootfs. No habilitar OTA de producción, no desplegar en la ROG y no
+fusionar.
