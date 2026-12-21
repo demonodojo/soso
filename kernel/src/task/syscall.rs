@@ -1565,24 +1565,22 @@ pub(super) fn defer_close_tcp_fd(p: &mut super::Process, fd: u64, expected_slot:
     if matches!(entry.as_ref(), Some(Fd::Tcp { slot }) if *slot == expected_slot) {
         if let Some(closed) = entry.take() {
             p.fds.set_legacy_cloexec(fd as usize, false);
-            aplazar_cierre(closed);
+            aplazar_cierre(closed, p.pid);
         }
     }
 }
 
 /// Cierra un fd y aplica efectos secundarios (commit, pipes).
 pub fn drop_fd(fd: Fd) -> Result<(), i64> {
-    drop_fd_con(&cuota_actual(), fd)
+    drop_fd_con(super::current_pid(), &cuota_actual(), fd)
 }
 
-/// Como [`drop_fd`], con la cuota ya fotografiada por el llamante. Los sitios
-/// que llegan aquí con `PROCS` cogido (`soltar_fds` al morir el proceso,
-/// drenado de aplazados) fotografían antes de entrar, o no hay foto que
-/// pasar y el volcado publica sin preguntar.
-fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
+/// Close using the descriptor owner's identity, not the current CPU's task.
+/// The caller supplies the quota snapshot; never reacquire PROCS here.
+fn drop_fd_con(owner_pid: u64, cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
     match fd {
         Fd::WriteBuf { inode, protegida, .. } => {
-            sigue_pudiendo_publicar(protegida)?;
+            sigue_pudiendo_publicar_de(owner_pid, protegida)?;
             volcar_si_es_el_ultimo(cuota, inode)?;
         }
         Fd::StreamWrite {
@@ -1593,7 +1591,7 @@ fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
             protegida,
             ..
         } => {
-            sigue_pudiendo_publicar(protegida)?;
+            sigue_pudiendo_publicar_de(owner_pid, protegida)?;
             flush_stream_write(cuota, dir, &name, &mut inode, &mut buf)?;
         }
         Fd::File { inode, .. } => {
@@ -1616,10 +1614,23 @@ fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
 /// Cierra todos los fds abiertos de un proceso (p. ej. al hacer exit).
 /// Descriptores de procesos muertos cuyo cierre se aplaza (ver
 /// [`aplazar_cierre_fds`]).
-// Exec closes carry the live process quota; teardown closes retain the legacy policy.
-static FDS_APLAZADOS: spin::Mutex<Vec<(Fd, Option<alloc::sync::Arc<CuotaDisco>>)>> = spin::Mutex::new(Vec::new());
+struct DeferredFd {
+    fd: Fd,
+    owner_pid: u64,
+    cuota: Option<alloc::sync::Arc<CuotaDisco>>,
+}
+static FDS_APLAZADOS: spin::Mutex<Vec<DeferredFd>> = spin::Mutex::new(Vec::new());
 static HAY_FDS_APLAZADOS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+static DRAINING_FDS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct DeferredDrain;
+impl Drop for DeferredDrain {
+    fn drop(&mut self) {
+        DRAINING_FDS.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Saca los descriptores de la tabla para cerrarlos más tarde, en
 /// [`drenar_fds_aplazados`].
@@ -1630,10 +1641,14 @@ static HAY_FDS_APLAZADOS: core::sync::atomic::AtomicBool =
 /// varios, era un ABBA contra `kill`, que va PROCS → red). Hacía falta que
 /// sobreviviera al cierre de la sesión un proceso con un socket y fuera de la
 /// CPU — `soso-wm --prueba-web` o `--prueba-layout` desde SSH.
-pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
-    for slot in fds.iter_mut() {
+fn aplazar_cierre_fds(p: &mut super::Process) {
+    // Capture the dying owner's quota and identity while the process table
+    // is still locked. The scheduler/SSH drainer may run on another CPU.
+    let cuota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
+    let pid = p.pid;
+    for slot in p.fds.iter_mut() {
         if let Some(fd) = slot.take() {
-            aplazar_cierre(fd);
+            queue_fd_close(fd, pid, Some(cuota.clone()));
         }
     }
 }
@@ -1643,14 +1658,17 @@ pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
 /// que se desaloja), y la lista la vacía el planificador en el mismo core.
 pub(super) fn defer_exec_close(p: &super::Process, fd: Fd, cuota: &alloc::sync::Arc<CuotaDisco>) {
     release_last_flock(p, &fd);
-    queue_fd_close(fd, Some(cuota.clone()));
+    queue_fd_close(fd, p.pid, Some(cuota.clone()));
 }
 
-fn aplazar_cierre(fd: Fd) { queue_fd_close(fd, None); }
+// Only sockets without file publication use the no-quota queue path.
+fn aplazar_cierre(fd: Fd, pid: u64) { queue_fd_close(fd, pid, None); }
 
-fn queue_fd_close(fd: Fd, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
+fn queue_fd_close(fd: Fd, owner_pid: u64, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        FDS_APLAZADOS.lock().push((fd, cuota));
+        let mut pending = FDS_APLAZADOS.lock();
+        pending.push(DeferredFd { fd, owner_pid, cuota });
+        // The flag describes the queue under the same lock as its contents.
         HAY_FDS_APLAZADOS.store(true, core::sync::atomic::Ordering::Release);
     });
 }
@@ -1659,21 +1677,29 @@ fn queue_fd_close(fd: Fd, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
 /// Debe ejecutarse sin NET ni PROCS: el cierre TCP/UDP toma NET y
 /// SSH toma PROCS mientras mantiene NET.
 pub fn drenar_fds_aplazados() {
-    if !HAY_FDS_APLAZADOS.swap(false, core::sync::atomic::Ordering::AcqRel) {
+    use core::sync::atomic::Ordering;
+    if !HAY_FDS_APLAZADOS.load(Ordering::Acquire)
+        || DRAINING_FDS.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
         return;
     }
+    // A competing scheduler/syscall never spins for the drainer: it may be
+    // closing a socket or performing filesystem I/O. New work remains queued
+    // for the next pass. No queue mutex is held during any close callback.
+    let _drain = DeferredDrain;
     let lista = x86_64::instructions::interrupts::without_interrupts(|| {
-        core::mem::take(&mut *FDS_APLAZADOS.lock())
+        let mut pending = FDS_APLAZADOS.lock();
+        let lista = core::mem::take(&mut *pending);
+        HAY_FDS_APLAZADOS.store(false, Ordering::Release);
+        lista
     });
-    // Cuota C4: aquí el dueño ya murió; lo aplazado se publica sin
-    // preguntar (los `write` ya cortaron con ENOSPC al escribir).
     let sin_cuota: CuotaDisco = (0, alloc::string::String::new());
-    for (fd, cuota) in lista {
+    for DeferredFd { fd, owner_pid, cuota } in lista {
         if let Fd::PtyMaster(pty) = fd {
             super::pty::cerrar_master_diferido(pty);
             continue;
         }
-        let _ = drop_fd_con(cuota.as_deref().unwrap_or(&sin_cuota), fd);
+        let _ = drop_fd_con(owner_pid, cuota.as_deref().unwrap_or(&sin_cuota), fd);
     }
 }
 
@@ -1690,12 +1716,12 @@ pub fn drenar_fds_aplazados() {
 /// descriptores. Sólo el **último** que la usa la cierra ([`close_all_fds`]):
 /// un hilo que termina no puede cerrarle los sockets ni las tuberías a sus
 /// hermanos. Los demás se quedan con una tabla vacía, que ya no retiene nada.
-pub fn soltar_fds(fds: &mut super::TablaFds) {
+pub fn soltar_fds(fds: &mut super::TablaFds, owner_pid: u64) {
     if fds.es_la_ultima() {
         // Los cerrojos de `flock` son del proceso: mueren con su último hilo.
         // Uno que sobrevive a su dueño no es un candado, es un bloqueo.
         super::cerrojo::soltar_todos(fds.id());
-        close_all_fds(fds);
+        close_all_fds(fds, owner_pid);
     } else {
         *fds = super::TablaFds::nueva(Vec::new());
     }
@@ -1703,28 +1729,27 @@ pub fn soltar_fds(fds: &mut super::TablaFds) {
 
 /// Como [`soltar_fds`], pero aplazando todos los cierres
 /// ([`aplazar_cierre_fds`]): para quien tiene el candado de la red cogido.
-pub fn soltar_fds_aplazando(fds: &mut super::TablaFds) {
-    if fds.es_la_ultima() {
-        super::cerrojo::soltar_todos(fds.id());
-        aplazar_cierre_fds(fds);
+pub fn soltar_fds_aplazando(p: &mut super::Process) {
+    if p.fds.es_la_ultima() {
+        super::cerrojo::soltar_todos(p.fds.id());
+        aplazar_cierre_fds(p);
     } else {
-        *fds = super::TablaFds::nueva(Vec::new());
+        p.fds = super::TablaFds::nueva(Vec::new());
     }
 }
 
-pub fn close_all_fds(fds: &mut Vec<Option<Fd>>) {
-    // Cuota C4: la foto se toma antes de empezar; el proceso moribundo
-    // sigue en la tabla (sus llamantes tienen `PROCS` cogido, así que el
-    // `try_lock` de `disco_actual` dará «sin cuota» y el volcado publicará
-    // sin recortar — los `write` ya cortaron con ENOSPC al escribir).
-    let cuota = cuota_actual();
+fn close_all_fds(fds: &mut Vec<Option<Fd>>, owner_pid: u64) {
+    // Preserve synchronous publication before wait/exit and the existing
+    // teardown quota policy (writes already checked it). Do not recurse into
+    // PROCS to retrieve a quota while the caller owns the process table.
+    let cuota: CuotaDisco = (0, alloc::string::String::new());
     for slot in fds.iter_mut() {
         if let Some(fd) = slot.take() {
             match fd {
                 Fd::PtyMaster(pty) => super::pty::cerrar_master_diferido(pty),
-                Fd::Tcp { .. } | Fd::Udp { .. } => aplazar_cierre(fd),
+                Fd::Tcp { .. } | Fd::Udp { .. } => aplazar_cierre(fd, owner_pid),
                 fd => {
-                    let _ = drop_fd_con(&cuota, fd);
+                    let _ = drop_fd_con(owner_pid, &cuota, fd);
                 }
             }
         }
@@ -2210,10 +2235,14 @@ fn puede_escribir(path: &str) -> Result<(), i64> {
 /// Se comprueba al publicar, que es cuando el contenido llega de verdad al
 /// disco.
 fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
+    sigue_pudiendo_publicar_de(super::current_pid(), protegida)
+}
+
+fn sigue_pudiendo_publicar_de(owner_pid: u64, protegida: bool) -> Result<(), i64> {
     if !protegida {
         return Ok(());
     }
-    crate::drivers::txnlock::comprobar_ruta_administrada(super::current_pid())
+    crate::drivers::txnlock::comprobar_ruta_administrada(owner_pid)
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
@@ -2546,7 +2575,7 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
         p.fds.set_legacy_cloexec(fd as usize, false);
         Ok::<_, i64>(cerrado)
     })?;
-    drop_fd_con(&cuota_syscall(), cerrado)?;
+    drop_fd_con(super::current_pid(), &cuota_syscall(), cerrado)?;
     Ok(0)
 }
 
@@ -5603,7 +5632,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
                 fd @ (Fd::Tcp { .. } | Fd::Udp { .. } | Fd::PtyMaster(_)) => {
                     close_outside = Some(fd);
                 }
-                fd => drop_fd_con(&cuota, fd)?,
+                fd => drop_fd_con(p.pid, &cuota, fd)?,
             }
         }
         // Clone only after any fallible publication of the old target.
@@ -5616,7 +5645,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     })?;
     // PROCS is released. Preserve synchronous close semantics for dup2.
     if let Some(fd) = close_outside {
-        drop_fd_con(&cuota, fd)?;
+        drop_fd_con(super::current_pid(), &cuota, fd)?;
     }
     Ok(result)
 }
