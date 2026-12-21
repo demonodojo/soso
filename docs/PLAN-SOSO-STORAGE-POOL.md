@@ -1,0 +1,246 @@
+# Soso Storage Pool — architecture, roadmap and tracking
+
+Status: proposed / implementation not started (2026-12-21).
+Scope: shared persistent storage for SosoFS, SosoMFS and a proposed SosoLogFS.
+This is a separate workstream from [SosoFS v12 A2](PLAN-SOSOFS-V12-ROG.md).
+The name and on-disk format version are provisional; do not imply that
+SosoFS v13 or a production storage format has been approved.
+
+## Motivation and current baseline
+
+The current documented live/installed disk layout is GPT with an EFI system
+partition, SosoFS and SosoMFS. SosoFS serves ordinary files; /models is
+routed to SosoMFS, a read-only model catalogue with a separate atomic import
+path (SYS_SOM_*). The existing soso-resize tool grows the root filesystem
+by taking free space from the end of the models partition.
+
+Sources to audit: README.md, crates/sosofs, crates/sosomfs,
+crates/sosomfs/src/{lib,volume_set,import,layout,fs}.rs, block-dev,
+the VFS and boot/storage paths, tools/mkfs-soso and mkfs-sosomfs,
+soso-install, soso-resize, soso-update and the migration roadmap.
+SosoMFS already exposes VolumeSet, SingleDev, BlockCache and ImportSession.
+These are starting points, not proof that its current on-disk layout supports
+arbitrary extent relocation or discard.
+
+Goal: let multiple independent filesystem instances draw from and return
+space to a common pool, without resizing GPT partitions during normal use.
+
+## Target layering
+
+```mermaid
+flowchart TD
+    VFS[VFS and service interfaces]
+    VFS --> FS[SosoFS: general files]
+    VFS --> MFS[SosoMFS: model catalogue]
+    VFS --> LOG[SosoLogFS: logs and events]
+    FS --> API[Pool volume / extent interface]
+    MFS --> API
+    LOG --> API
+    API --> POOL[Transactional allocator and volume metadata]
+    POOL --> DEV[Physical block devices]
+```
+
+A pool is not a filesystem. It owns physical extents, volume identities,
+allocation accounting and the metadata necessary to recover mappings.
+Each filesystem owns its own semantic metadata. The VFS retains mount and
+permission boundaries. Initial target: one pool on one GPT data partition,
+with EFI remaining outside the pool. Other disks, RAID, encryption,
+deduplication and cross-volume sharing are not required for the first release.
+
+### Two-stage approach
+
+1. Compatibility layer: expose sparse logical block devices backed by the
+   pool. Preserve existing filesystem formats and stable logical LBAs.
+   Explicitly distinguish logical capacity from committed physical usage.
+   A fixed logical size may remain necessary for legacy filesystems;
+   physical allocations grow on demand. A volume can return space only when
+   its filesystem supplies a trustworthy discard/reclaim contract.
+2. Native integration: evaluate direct extent allocation interfaces for
+   SosoFS, SosoMFS and SosoLogFS to avoid redundant maps and improve
+   allocation locality. Native format changes require explicit review,
+   migration plans and independent version negotiation.
+
+Do not silently enable thin overcommit for root/OTA. Sparse allocation alone
+does not make the legacy filesystem grow or shrink its logical address space.
+Compare the compatibility layer against direct extent integration before
+freezing a production format.
+
+## Allocation, durability and interfaces
+
+- Versioned pool superblocks, persistent volume table, extent map and free
+  space accounting; explicit feature flags and format compatibility.
+- Aligned extent allocation with size/alignment hints, contiguous preference
+  and a bounded fragmentation strategy. No requirement for a single
+  contiguous physical range per logical volume.
+- Stable volume IDs and logical block addresses; define read/write/flush,
+  allocate, discard, query usage, reserve/release and error semantics.
+  Validate all ranges and arithmetic. Never permit access to another
+  volume's extents through a volume-local address.
+- Zero-on-first-read for unmapped blocks; prevent stale data exposure on
+  reallocation. Define ordering between zeroing, data persistence and
+  publishing new mappings.
+- Atomic pool metadata publication with checksums and durable commit
+  boundaries. Specify ordering with filesystem transactions and flushes.
+  Recover the old or new consistent state after each interrupted operation;
+  no double allocation, leaked reachable blocks or lost acknowledged writes.
+- Reserved metadata/recovery headroom, per-volume hard limits, optional
+  guarantees and admission control. Distinguish reservations from consumed
+  extents; report both. ENOSPC must be explicit and must not corrupt another
+  volume. Retention runs outside critical allocator locks.
+- SMP: document locking and I/O lifetime rules, concurrent allocation,
+  discard versus outstanding I/O, lock ordering and bounded memory use.
+  No discard before a durable filesystem update and all relevant references
+  and in-flight I/O are gone. Device TRIM is optional and separate from
+  logical reclamation.
+- Observability: physical versus logical usage, reserved/free/reclaimable
+  extents, high-water marks, fragmentation, latency and allocation failures.
+  Provide read-only inspection/checking before repair tooling.
+
+## Filesystem-specific design
+
+### SosoFS
+
+Preserve v11/v12 compatibility, CoW and checksum semantics, permissions,
+hard/symbolic links and existing application behavior. Audit allocator,
+geometry assumptions, flush ordering and free-space reporting. Integrate
+discard only for blocks no longer reachable from any committed root,
+including retained recovery state. Initial volume must be usable without
+changing the SosoFS disk format; evaluate direct extent ownership later.
+OTA must reserve staging and rollback capacity before publishing any change.
+
+### SosoMFS
+
+Keep /models and catalogue/import semantics. Audit VolumeSet and model
+extent/layout assumptions, model shard alignment, cache and any physical
+address assumptions in read or GPU paths. Prefer large aligned extents and
+coalesced I/O; allow fragmentation where necessary without breaking stable
+logical addresses. Measure model load/stream throughput and memory.
+Catalogue publication must remain atomic; a failed import must reclaim
+unpublished storage safely. Model deletion/replacement must defer reclamation
+until readers are finished. A read-only VFS mount does not mean the underlying
+catalogue and import path never write.
+
+### SosoLogFS (new, provisional)
+
+A log store with an optional filesystem-compatible /var/log facade:
+append records into bounded segments, rotate/seal, checksum records and
+segments, index by time and optionally service/source, compress sealed
+segments when beneficial. Define crash recovery for partial records and
+durable acknowledgements; define ordering under concurrent producers and
+clock changes. Support retention by age and byte budget; drop only eligible
+sealed segments, never active or pinned audit segments. Explicit policies
+for backpressure, loss counters, protected logs and low-space operation.
+Deletion returns complete safe-to-reclaim extents to the pool. Provide
+sequential reads, tail and time-range queries; specify POSIX compatibility
+rather than promising arbitrary mutation. Start uncompressed with a simple
+index and benchmark before introducing compression or per-CPU buffering.
+
+## Roadmap / checklist
+
+A gate is complete only with evidence recorded below. A design decision is
+not an implementation or a passing test.
+
+### P0 — audit and architecture decision
+- [ ] P0.1 Inventory current block device traits, SosoFS allocation/CoW,
+  SosoMFS VolumeSet/import/layout, GPT/installer/resize, boot and OTA.
+  Record relevant file paths and commit SHA.
+- [ ] P0.2 Identify logical/physical addressing, alignment, discard and
+  ordering constraints and existing format compatibility boundaries.
+- [ ] P0.3 Compare thin virtual block devices vs native extent APIs,
+  including amplification, memory, fragmentation, reclaim, boot and
+  migration; document chosen first prototype and non-goals.
+- [ ] P0.4 Specify pool format and recovery state machine, admission control,
+  volume identities and accounting invariants; review before implementation.
+
+### P1 — host-only pool prototype
+- [ ] P1.1 New no_std-capable pool crate/interface; host test block device;
+  define errors and alignment/range checks.
+- [ ] P1.2 Persistent volume registry, sparse extent mapping and free map.
+- [ ] P1.3 Durable transaction protocol, mount/recovery, consistency checker.
+- [ ] P1.4 Reservations, per-volume quotas, ENOSPC and discard.
+- [ ] P1.5 Model-based allocator tests, randomized operations, injected
+  short I/O and power cuts at every durable boundary; concurrent stress.
+
+### P2 — virtual devices and existing filesystems
+- [ ] P2.1 Integrate pool-backed block device into kernel behind an
+  explicit experimental option; keep legacy GPT paths working.
+- [ ] P2.2 Mount existing SosoFS formats; safe reclamation and logical
+  capacity handling; validate CoW recovery, metadata and user workloads.
+- [ ] P2.3 Mount SosoMFS; atomic model import/deletion, alignment, concurrent
+  readers, cache invalidation and reclamation.
+- [ ] P2.4 QEMU with both volumes competing for a common pool; demonstrate
+  allocation/release/reuse without partition resizing and isolation under
+  ENOSPC; compare throughput and RAM to legacy GPT.
+
+### P3 — SosoLogFS
+- [ ] P3.1 Format/API and retention policies; record/segment CRC and rotation.
+- [ ] P3.2 Append/read/index/recovery; durable ack and concurrent producers.
+- [ ] P3.3 Integrate /var/log facade and logging services; explicit limits
+  and fallback behavior; no unbounded memory buffers.
+- [ ] P3.4 Segment eviction and pool reclaim; test retention, pinned logs,
+  pressure, partial writes and reboot. Add compression only if measured.
+
+### P4 — integration, boot and migration
+- [ ] P4.1 Offline mkpool/inspect/check and experimental installer layout;
+  boot discovery by explicit IDs and independent EFI recovery path.
+- [ ] P4.2 Migration on disposable images from existing separate GPT
+  filesystems, full verified backup/restore and failure recovery. Prefer
+  copy-based migration first; no in-place repartitioning by default.
+- [ ] P4.3 Integrate with stable v12 OTA contract; prove reservation,
+  root/kernel trial boot, confirmation and rollback under pool pressure.
+- [ ] P4.4 QEMU end-to-end including legacy boot, pool boot, three
+  filesystems, reboot, upgrade, rollback and power-loss recovery.
+- [ ] P4.5 Evaluate native extent API, snapshots/clones and shared block
+  references as optional subsequent design; no cross-volume sharing until
+  durable ownership/reference accounting is proven.
+
+### P5 — stabilization and release decision
+- [ ] P5.1 Host tests, full CI matrix, deterministic crash tests and QEMU
+  passed on the exact candidate SHA; no relaxed gates.
+- [ ] P5.2 Benchmark against baseline (random/sequential I/O, model
+  throughput, append p95/p99, recovery, write amplification, fragmentation,
+  CPU/RAM); record workloads and hardware, then set regression thresholds.
+- [ ] P5.3 Validate on disposable NVMe with full backup and recovery.
+- [ ] P5.4 Review format stability, migration and compatibility, docs,
+  support tooling and release policy before any production enablement.
+
+## Acceptance examples
+
+- Two existing volumes grow into a common pool; deleting/reclaiming a
+  model or eligible log segment makes its extents reusable by SosoFS.
+  Verify physical allocation counters and data integrity, not just df.
+- Reads of unmapped or newly assigned space return zero and never another
+  volume's old data; malformed metadata and out-of-range I/O fail closed.
+- Randomized mixed operations and interrupted commits preserve extent
+  ownership, mapping consistency and recovery; verify after every remount.
+- Filling logs/models cannot consume reserved root/OTA/recovery headroom.
+  Existing data remains readable; writes return defined errors.
+- SosoMFS model load/stream behavior and atomic import are preserved,
+  including failed imports and concurrent reads during replacement.
+- Log acknowledgement durability, tail ordering, retention, pinned segments
+  and loss accounting remain correct during pressure and crash recovery.
+- Legacy GPT install and v11/v12 tests remain green; no production OTA,
+  disk migration or ROG deployment is enabled by this workstream.
+
+## Working rules and progress ledger
+
+Use incremental commits with [skip ci] during early design/development;
+this skips eligible CI triggers, not local tests. Do not edit global workflow
+configuration merely to suppress CI. Run focused tests as changes land.
+At stabilization create a candidate commit without the skip marker and
+verify the complete relevant CI on its exact SHA. Record failures honestly.
+Do not merge without explicit approval. Do not enable production pool/OTA,
+change the ROG disk, or disrupt the separate v12 A2 workstream.
+
+For every completed block record date, ID, commit SHA, changed files,
+commands/results, remaining risks, next concrete task. Keep the checklist
+and ledger updated together; unresolved decisions remain marked open.
+
+| Date | Block | State | Evidence / next action |
+| --- | --- | --- | --- |
+| 2026-12-21 | Planning | Draft | README and SosoMFS public module exports reviewed; roadmap created. No code, tests or format validation yet. Begin P0.1. |
+
+Open decisions: physical pool format; mapping granularity; exact reserve and
+quota policy; legacy discard interface; minimum logical capacities;
+SosoMFS alignment constraints; log facade compatibility; boot discovery;
+migration strategy; later native extent integration and multi-device support.
