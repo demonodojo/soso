@@ -32,7 +32,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use spin::Mutex;
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator};
 
 /// Ticks del sistema (`pit::HZ` = 1 kHz) por rodaja de tiempo: 20 ms.
@@ -1665,100 +1664,187 @@ fn cobrar_tick_cpu(procs: &mut Vec<Process>, pid: u64) {
 /// el racimo entero se sirve con **una sola petición** al dispositivo.
 const RACIMO: u64 = 128 * 1024;
 
-/// Buffer de tránsito del racimo.
-///
-/// POR QUÉ NO SE PIDEN FRAMES CONTIGUOS. Sería más directo reservar 32 frames
-/// consecutivos y leer encima sin copiar, como hace el camino de 2 MiB. Pero
-/// `allocate_contiguous` sólo avanza el cursor bump y **nunca** reconsolida la
-/// lista de libres (`deallocate_2m` devuelve 512 frames sueltos), así que pedir
-/// contigüidad en cada falta se come el pool de bloques grandes hasta que
-/// `allocate_2m` deja de encontrar nada y el camino de 2 MiB muere en silencio.
-/// La copia extra son unos microsegundos por racimo, frente a las 31 lecturas
-/// de disco que ahorra.
-static TRANSITO: Mutex<[u8; RACIMO as usize]> = Mutex::new([0; RACIMO as usize]);
+// A file fault is admitted under PROCS, but its frame/buffer and disk
+// transfer are private to the faulting CPU. Reacquire PROCS only to validate
+// the address space, mmap revision and *current* quota and install the PTEs.
+// Keep a strong reference to the original space until the plan is discarded.
+struct LegacyFileFault {
+    space: AddrSpace,
+    region: mmap::MmapRegion,
+    revision: u64,
+    addr: u64,
+    error_bits: u64,
+    available: u64,
+}
 
-/// Sirve la falta trayendo el racimo de 128 KiB que la contiene, con una sola
-/// lectura. Devuelve `false` ante cualquier contratiempo: el llamante cae al
-/// camino de 4 KiB, que siempre funciona.
-fn racimo(space: &AddrSpace, region: &mmap::MmapRegion, addr: u64) -> bool {
-    let pagina_va = addr & !0xfff;
-    let off_pagina = region.file_offset + pagina_va.saturating_sub(region.virt_start);
-    // Alinear por **offset de fichero**, no por VA: así dos faltas seguidas del
-    // mismo tramo caen en el mismo racimo y no se relee nada.
-    let off_base = off_pagina & !(RACIMO - 1);
-    let atras = off_pagina - off_base;
-    if pagina_va < region.virt_start + atras {
-        return false;
+// A frame remains owned by this guard until a successful PTE install.
+// A stale plan, quota change or I/O error cannot leak an unpublished frame.
+struct FaultFrame {
+    frame: Option<x86_64::structures::paging::PhysFrame>,
+    huge: bool,
+}
+impl FaultFrame {
+    fn allocate(huge: bool) -> Option<Self> {
+        let mut fa = crate::mm::FRAME_ALLOC.get()?.lock();
+        let frame = if huge { fa.allocate_2m()? } else { fa.allocate_frame()? };
+        Some(Self { frame: Some(frame), huge })
     }
-    let va_base = pagina_va - atras;
-    if va_base < region.virt_start {
-        return false;
+    fn frame(&self) -> x86_64::structures::paging::PhysFrame {
+        self.frame.expect("fault frame already installed")
     }
-    // Racimo **parcial** cuando no cabe uno entero.
-    //
-    // Rechazarlo era peor que no tenerlo: los shards de `tiny` miden 64 KiB y
-    // nunca alcanzan los 128 KiB, así que el racimo no entraba jamás donde más
-    // falta hacía, y donde sí entraba se leía hasta el final del racimo aunque
-    // el fichero acabase antes. Recortar al final de la región y del fichero
-    // deja el racimo del tamaño exacto de lo que hay.
-    let hasta = RACIMO
-        .min(region.virt_start + region.len - va_base)
-        .min(region.file_len - off_base);
-    let bytes = (hasta / 4096 * 4096) as usize;
-    // Con una sola página no hay nada que amortizar y sí una copia que pagar.
-    if bytes < 2 * 4096 {
-        return false;
+    fn installed(&mut self) {
+        self.frame = None;
     }
-    let paginas = bytes / 4096;
-    // Bajo presión, ni intentarlo: el racimo es un acelerador, no un requisito.
-    if !crate::mm::reclaim::ensure_free_frames(paginas) {
-        return false;
-    }
-    let mut buf = TRANSITO.lock();
-    if crate::fs::load_file_range_racimo(region.inode, off_base as usize, &mut buf[..bytes]).is_err() {
-        return false;
-    }
-    let mut servida = false;
-    for i in 0..paginas {
-        let va = va_base + (i * 4096) as u64;
-        // Reclaim puede haber evictado páginas sueltas de este tramo: el racimo
-        // puede estar medio presente.
-        if space.is_mapped(va) {
-            if va == pagina_va {
-                servida = true;
-            }
-            continue;
-        }
-        let frame = {
-            let mut fa = match crate::mm::FRAME_ALLOC.get() {
-                Some(f) => f.lock(),
-                None => break,
-            };
-            match fa.allocate_frame() {
-                Some(f) => f,
-                None => break,
-            }
-        };
-        let dst = unsafe {
-            &mut *crate::mm::phys_to_virt(frame.start_address().as_u64())
-                .as_mut_ptr::<[u8; 4096]>()
-        };
-        dst.copy_from_slice(&buf[i * 4096..(i + 1) * 4096]);
-        if space
-            .map_page(va, frame, mmap::region_prot(region))
-            .is_none()
-        {
+}
+impl Drop for FaultFrame {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            let mut fa = crate::mm::FRAME_ALLOC.get().unwrap().lock();
             unsafe {
-                crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);
+                if self.huge { fa.deallocate_2m(frame); }
+                else { fa.deallocate_frame(frame); }
             }
-            break;
-        }
-        crate::mm::reclaim::register(space, va, false);
-        if va == pagina_va {
-            servida = true;
         }
     }
-    servida
+}
+
+impl LegacyFileFault {
+    fn page_va(&self) -> u64 { self.addr & !0xfff }
+
+    fn mapped_with_access(&self) -> bool {
+        use x86_64::structures::paging::PageTableFlags as Flags;
+        self.space.translate_flags(self.page_va()).is_some_and(|f|
+            f.contains(Flags::PRESENT | Flags::USER_ACCESSIBLE)
+            && (self.error_bits & 2 == 0 || f.contains(Flags::WRITABLE))
+            && (self.error_bits & 16 == 0 || !f.contains(Flags::NO_EXECUTE)))
+    }
+
+    /// None means the snapshot changed: replan, never publish old bytes.
+    /// No filesystem operation or reclaim pressure scan in this callback.
+    fn commit(&self, f: impl FnOnce(u64) -> bool) -> Option<bool> {
+        with_current_memoria(|p, available| {
+            if p.space.as_ref().is_none_or(|sp| sp.id() != self.space.id()) {
+                return None;
+            }
+            self.space.with_mmap_revision(self.revision, || {
+                if self.mapped_with_access() { return true; }
+                f(available)
+            })
+        })
+    }
+
+    fn try_huge(&self) -> Option<bool> {
+        const HUGE: u64 = 2 * 1024 * 1024;
+        let r = &self.region;
+        let va = self.addr & !(HUGE - 1);
+        let Some(delta) = va.checked_sub(r.virt_start) else { return Some(false); };
+        let Some(off) = r.file_offset.checked_add(delta) else { return Some(false); };
+        if self.available < 512 || delta.checked_add(HUGE).is_none_or(|end| end > r.len)
+            || off % HUGE != 0 || off.checked_add(HUGE).is_none_or(|end| end > r.file_len)
+            || self.space.is_mapped(va) {
+            return Some(false);
+        }
+        if !r.writable { let _ = crate::mm::reclaim::ensure_free_frames(512); }
+        let Some(mut pending) = FaultFrame::allocate(true) else { return Some(false); };
+        let phys = pending.frame().start_address().as_u64();
+        if !(0..HUGE).step_by(4096).all(|n|
+            crate::mm::virt_to_phys(crate::mm::phys_to_virt(phys+n).as_u64()).is_some()) {
+            return Some(false);
+        }
+        let dst = unsafe { core::slice::from_raw_parts_mut(
+            crate::mm::phys_to_virt(phys).as_mut_ptr::<u8>(), HUGE as usize) };
+        if crate::fs::load_file_range(r.inode, off as usize, dst).is_err() {
+            return Some(false);
+        }
+        self.commit(|available| {
+            if available < 512 || self.space.map_page_2m(va, pending.frame(), mmap::region_prot(r)).is_none() {
+                return false;
+            }
+            pending.installed();
+            if !r.writable { crate::mm::reclaim::register(&self.space, va, true); }
+            true
+        })
+    }
+
+    fn try_cluster(&self) -> Option<bool> {
+        let r = &self.region;
+        if r.writable || self.available < RACIMO / 4096 { return Some(false); }
+        let page = self.page_va();
+        let Some(off) = page.checked_sub(r.virt_start).and_then(|d|r.file_offset.checked_add(d))
+            else { return Some(false); };
+        let base_off = off & !(RACIMO-1);
+        let Some(base_va) = page.checked_sub(off-base_off) else { return Some(false); };
+        let Some(delta) = base_va.checked_sub(r.virt_start) else { return Some(false); };
+        let bytes = (RACIMO.min(r.len.saturating_sub(delta))
+            .min(r.file_len.saturating_sub(base_off)) / 4096 * 4096) as usize;
+        if bytes < 8192 || page-base_va >= bytes as u64 { return Some(false); }
+        let pages = bytes / 4096;
+        if !crate::mm::reclaim::ensure_free_frames(pages) { return Some(false); }
+        // Private heap buffer: never hold a shared transit lock while
+        // reacquiring PROCS after the disk transfer.
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(bytes).is_err() { return Some(false); }
+        buf.resize(bytes, 0u8);
+        if crate::fs::load_file_range_racimo(r.inode, base_off as usize, &mut buf).is_err() {
+            return Some(false);
+        }
+        self.commit(|available| {
+            if available < pages as u64 { return false; }
+            let mut served = false;
+            for i in 0..pages {
+                let va = base_va + (i*4096) as u64;
+                if self.space.is_mapped(va) {
+                    if va == page { served = self.mapped_with_access(); }
+                    continue;
+                }
+                let Some(mut pending) = FaultFrame::allocate(false) else { break; };
+                let dst = unsafe { &mut *crate::mm::phys_to_virt(
+                    pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
+                dst.copy_from_slice(&buf[i*4096..(i+1)*4096]);
+                if self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
+                    break;
+                }
+                pending.installed();
+                crate::mm::reclaim::register(&self.space, va, false);
+                if va == page { served = true; }
+            }
+            served
+        })
+    }
+
+    fn resolve(&self) -> Option<bool> {
+        // A missing file leaf may be populated, but a reserved-bit or
+        // protection fault cannot be repaired by publishing fresh data.
+        if self.error_bits & 9 != 0 || (self.error_bits & 16 != 0 && !self.region.exec) {
+            return Some(false);
+        }
+        match self.try_huge() { Some(false) => {}, result => return result }
+        match self.try_cluster() { Some(false) => {}, result => return result }
+        let r = &self.region;
+        let va = self.page_va();
+        let Some(off) = va.checked_sub(r.virt_start).and_then(|d|r.file_offset.checked_add(d))
+            else { return Some(false); };
+        let bytes = r.file_len.saturating_sub(off).min(4096) as usize;
+        if bytes == 0 { return Some(false); }
+        if !r.writable && !crate::mm::reclaim::ensure_free_frames(1) { return Some(false); }
+        let Some(mut pending) = FaultFrame::allocate(false) else { return Some(false); };
+        let dst = unsafe { &mut *crate::mm::phys_to_virt(
+            pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
+        dst.fill(0);
+        if crate::vfs::read_file_range_mmap(r.inode, off as usize, bytes, &mut dst[..bytes]).is_err() {
+            // If another thread changed the book while reading, replan
+            // rather than report a failure for an obsolete file mapping.
+            return self.commit(|_| false);
+        }
+        self.commit(|available| {
+            if available == 0 || self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
+                return false;
+            }
+            pending.installed();
+            if !r.writable { crate::mm::reclaim::register(&self.space, va, false); }
+            true
+        })
+    }
 }
 
 /// Diagnóstico cuando `handle_mmap_fault` no puede servir la falta (el PFH
@@ -1789,19 +1875,30 @@ pub fn handle_mmap_fault(addr: u64, is_write: bool) -> bool {
 
 /// Resolve a real hardware page fault using its own architectural error code.
 pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
+    // A changed mmap book invalidates the entire pending read. Retry with
+    // fresh admission rather than install stale contents. Bound retries
+    // when other threads continuously mutate the same address space.
+    for _ in 0..4 {
+        if let Some(result) = handle_mmap_fault_once(addr, error_bits) {
+            return result;
+        }
+    }
+    mmap_fault_fail(addr, error_bits & 2 != 0, "mmap changed repeatedly");
+    false
+}
+
+fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
     // Architectural #PF bits, captured from this interrupt frame, never
     // from a mutable shared exception diagnostic slot.
     let is_write = error_bits & 2 != 0;
-    const HUGE: u64 = 2 * 1024 * 1024;
     if current_pid() == 0 {
-        return false;
+        return Some(false);
     }
-    // Keep quota and address-space decisions under PROCS, but capture only
-    // scalar diagnostic data there. Printing and allocator/reclaim statistics
-    // must not extend the process-table critical section on a failed fault.
+    // Admit the fault under PROCS. Legacy file reads use a private plan
+    // after releasing the process table; anonymous/v12 paths stay here.
+    let mut file_plan = None;
     let mut reason = None;
     let mut neighbors: [Option<mmap::MmapRegion>; 2] = [None, None];
-    let mut file_detail: Option<(u64, usize, u64, Option<usize>)> = None;
     let resolved = with_current_memoria(|p, available| {
         let space = p.space.as_ref().unwrap().clone();
         // Crecimiento de la pila principal: debajo de los 64 KiB iniciales.
@@ -1814,7 +1911,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             }
             return space.ensure_mapped(addr & !0xfff).is_some();
         }
-        let region = match space.find_mmap_region(addr) {
+        let (region, revision) = match space.mmap_fault_snapshot(addr) {
             Some(r) => r,
             None => {
                 reason = Some((is_write, "sin región mmap"));
@@ -2013,142 +2110,34 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             reason = Some((is_write, "tope de memoria (mmap)"));
             return false;
         }
-        // Presión de memoria: evictar pesos mmap RO antes de pedir frames nuevos.
-        if !region.writable && region.inode != 0 {
-            if !crate::mm::reclaim::ensure_free_frames(1) {
-                reason = Some((is_write, "sin frames tras reclaim"));
-                return false;
-            }
-        }
-        // Los guards de FRAME_ALLOC no pueden seguir vivos al llamar a
-        // map_page*, que toma el mismo spinlock para los frames de tablas.
-        let free_frame = |frame| unsafe {
-            crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);
-        };
-
-        // --- camino de página grande (2 MiB) ---
-        // Si ya hay alguna PTE de 4 KiB en la ventana (p. ej. un fault anterior
-        // cayó aquí porque no había bloque contiguo), `map_page_2m` falla. Antes
-        // devolvíamos false y matábamos el proceso (bench: page fault en
-        // 0x1000a00000 tras mapear embed y empezar el siguiente shard). Cualquier
-        // fallo del camino huge cae al de 4 KiB.
-        let va_2m = addr & !(HUGE - 1);
-        let off_2m = region.file_offset + va_2m.saturating_sub(region.virt_start);
-        let huge_ok = region.inode != 0
-            && va_2m >= region.virt_start
-            && va_2m + HUGE <= region.virt_start + region.len
-            && off_2m % HUGE == 0
-            && off_2m + HUGE <= region.file_len
-            && !space.is_mapped(va_2m);
-        if huge_ok && available >= 512 {
-            if !region.writable && region.inode != 0 {
-                let _ = crate::mm::reclaim::ensure_free_frames(512);
-            }
-            let frame2m = crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_2m();
-            if let Some(frame) = frame2m {
-                let phys_base = frame.start_address().as_u64();
-                let virt_ok = (0..HUGE).step_by(4096).all(|off| {
-                    crate::mm::virt_to_phys(crate::mm::phys_to_virt(phys_base + off).as_u64())
-                        .is_some()
-                });
-                if !virt_ok {
-                    unsafe {
-                        crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_2m(frame);
-                    }
-                    // fall through → 4 KiB
-                } else {
-                let dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        crate::mm::phys_to_virt(phys_base).as_mut_ptr::<u8>(),
-                        HUGE as usize,
-                    )
-                };
-                if crate::fs::load_file_range(region.inode, off_2m as usize, dst).is_ok()
-                    && space
-                        .map_page_2m(va_2m, frame, mmap::region_prot(&region))
-                        .is_some()
-                {
-                    if !region.writable && region.inode != 0 {
-                        crate::mm::reclaim::register(&space, va_2m, true);
-                    }
-                    return true;
-                }
-                unsafe {
-                    crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_2m(frame);
-                }
-                // fall through → 4 KiB
-                }
-            }
-            // sin bloque contiguo libre: se sirve con páginas de 4 KiB
-        }
-
-        // --- camino de racimo (128 KiB) ---
-        // Entre el de 2 MiB y el de 4 KiB, para los shards que no llegan a
-        // 2 MiB: con el modelo `tiny` (2,3 MiB repartidos en tensores de
-        // decenas de KiB) el camino huge no entra NUNCA, y la carga en frío
-        // eran 577 faltas de 4 KiB, cada una con su viaje al disco.
-        if available >= RACIMO / 4096 && region.inode != 0 && !region.writable && racimo(&space, &region, addr) {
+        if region.inode != 0 {
+            file_plan = Some(LegacyFileFault { space, region, revision, addr, error_bits, available });
             return true;
         }
 
-        // --- camino de página de 4 KiB ---
-        let page_va = addr & !0xfff;
-        let page_off = page_va - region.virt_start;
-        let file_off = (region.file_offset + page_off) as usize;
-        let allocated = crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame();
-        let Some(frame) = allocated else {
+        // Anonymous page: no backing I/O, retain serialized quota admission.
+        let Some(mut pending) = FaultFrame::allocate(false) else {
             reason = Some((is_write, "allocate_frame vacío"));
             return false;
         };
-        // rellenar el frame directamente (sin buffer de 4 KiB en la pila);
-        // la lectura se recorta al tamaño del fichero (última página
-        // parcial → resto a cero)
-        let dst = unsafe {
-            &mut *crate::mm::phys_to_virt(frame.start_address().as_u64())
-                .as_mut_ptr::<[u8; 4096]>()
-        };
+        let dst = unsafe { &mut *crate::mm::phys_to_virt(
+            pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
         dst.fill(0);
-        if region.inode != 0 {
-            let avail = (region.file_len as usize).saturating_sub(file_off).min(4096);
-            if avail == 0 {
-                free_frame(frame);
-                file_detail = Some((region.inode, file_off, region.file_len, None));
-                reason = Some((is_write, "offset fuera del fichero"));
-                return false;
-            }
-            if crate::vfs::read_file_range_mmap(region.inode, file_off, avail, &mut dst[..avail])
-                .is_err()
-            {
-                free_frame(frame);
-                file_detail = Some((region.inode, file_off, region.file_len, Some(avail)));
-                reason = Some((is_write, "lectura FS falló"));
-                return false;
-            }
-        }
-        if space
-            .map_page(page_va, frame, mmap::region_prot(&region))
-            .is_none()
-        {
-            free_frame(frame);
+        if space.map_new_fault_page(addr & !0xfff, pending.frame(), mmap::region_prot(&region)).is_none() {
             reason = Some((is_write, "map_page falló"));
             return false;
         }
-        if !region.writable && region.inode != 0 {
-            crate::mm::reclaim::register(&space, page_va, false);
-        }
+        pending.installed();
         true
     });
-    if let Some((inode, file_off, file_len, avail)) = file_detail {
-        match avail {
-            Some(avail) => crate::println!(
-                "mmap-fault: pid={} va={addr:#x} lectura FS falló (ino={inode} file_off={file_off} avail={avail})",
-                current_pid()
-            ),
-            None => crate::println!(
-                "mmap-fault: pid={} va={addr:#x} offset de fichero fuera de rango (ino={inode} file_off={file_off} file_len={file_len})",
-                current_pid()
-            ),
+    if let Some(plan) = file_plan {
+        let result = plan.resolve();
+        if result == Some(false) {
+            crate::println!("mmap-fault: legacy file ino={} va={addr:#x} offset={:#x} len={:#x}",
+                plan.region.inode, plan.region.file_offset, plan.region.file_len);
+            mmap_fault_fail(addr, is_write, "file fault preparation/commit failed");
         }
+        return result;
     }
     if let Some((write, reason)) = reason {
         mmap_fault_fail(addr, write, reason);
@@ -2161,7 +2150,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             );
         }
     }
-    resolved
+    Some(resolved)
 }
 
 pub fn init() {
