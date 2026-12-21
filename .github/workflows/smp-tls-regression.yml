@@ -4,6 +4,13 @@ on:
   pull_request:
     paths:
       - 'kernel/src/main.rs'
+      - 'kernel/src/vfs.rs'
+      - 'kernel/src/fs.rs'
+      - 'kernel/src/drivers/serial.rs'
+      - 'kernel/src/arch/percpu.rs'
+      - 'kernel/src/task/addrspace.rs'
+      - 'kernel/src/task/mmap.rs'
+      - 'kernel/src/mm/**'
       - 'kernel/src/net/**'
       - 'kernel/src/arch/interrupts.rs'
       - 'kernel/src/task/mod.rs'
