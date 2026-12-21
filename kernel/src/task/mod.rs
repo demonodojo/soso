@@ -598,7 +598,7 @@ pub fn kill_console(console: Console) {
         .collect();
     for pid in pids {
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && p.state != State::Running) {
-            syscall::soltar_fds_aplazando(&mut p.fds);
+            syscall::soltar_fds_aplazando(p);
         }
         deliver_death(&mut procs, pid, 255, true);
     }
@@ -1030,7 +1030,7 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
         procs[idx].contenedor
     }else{0};
-    syscall::soltar_fds(&mut procs[idx].fds);
+    syscall::soltar_fds(&mut procs[idx].fds, pid);
     crate::drivers::fb::release_owner_if(pid);
     if procs[idx].is_thread {
         // Un hilo no se espera: se retira y suelta su referencia al espacio.
@@ -3220,7 +3220,7 @@ pub fn exit_current(code: u8) -> ! {
             // Clear a Linux TID while the page tables are protected by PROCS.
             let cleared=linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
                 sp.write_user(join_uaddr,&0u32.to_le_bytes()).is_some());
-            syscall::soltar_fds(&mut procs[idx].fds);
+            syscall::soltar_fds(&mut procs[idx].fds, pid);
             space = procs.remove(idx).space;
             retire_v12_overlay_if_last(&procs,overlay_namespace);
             crate::arch::percpu::set_current_pid(0);
@@ -3241,7 +3241,7 @@ pub fn exit_current(code: u8) -> ! {
             schedule();
         }
         // Los cerrojos de `flock` los suelta `soltar_fds` con el último hilo.
-        syscall::soltar_fds(&mut procs[idx].fds);
+        syscall::soltar_fds(&mut procs[idx].fds, pid);
         let parent = procs[idx].parent;
         if despertar_padre(&mut procs, idx, soso_abi::WAIT_EXIT, code) {
             space = procs.remove(idx).space;
@@ -4452,7 +4452,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
                 procs[idx].contenedor
             }else{0};
-            syscall::soltar_fds(&mut procs[idx].fds);
+            syscall::soltar_fds(&mut procs[idx].fds, pid);
             crate::drivers::fb::release_owner_if(pid);
             procs[idx].kill_pending = false;
             procs[idx].kill_orphan = false;
