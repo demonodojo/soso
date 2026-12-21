@@ -5023,8 +5023,13 @@ fn sys_fb_info(out: u64) -> Result<u64, i64> {
 }
 
 fn sys_fb_keepalive(plazo_ms: u64) -> Result<u64, i64> {
-    let pid = super::current_pid();
-    crate::drivers::fb::set_keepalive_for(pid, plazo_ms).map(|_| 0)
+    // poll_fb_watchdog observes the owner, timeout and last heartbeat under
+    // PROCS, both from the timer and the scheduler. Publish the entire
+    // renewal in the same critical section, including disarming it.
+    // set_keepalive_for only touches atomics; it does not acquire PROCS or FB.
+    super::with_current(|p| {
+        crate::drivers::fb::set_keepalive_for(p.pid, plazo_ms).map(|_| 0)
+    })
 }
 
 fn sys_fb_set_mode(mode: u64) -> Result<u64, i64> {
