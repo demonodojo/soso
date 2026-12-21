@@ -3328,3 +3328,37 @@ desplegar en ROG.
 copia sparse y la igualdad lógica de bytes; `8a1a9d4` añade marcadores de
 progreso a los ciclos reales A/B. Este commit cierra la tanda de desarrollo y
 activa la matriz completa en un único SHA.
+
+
+### A2 — marcador de cuarentena esperado incorrecto en el arnés QEMU (2026-12-21)
+
+La ejecución #50779860699 sobre `4309a2fa223bf6fdf3b4e1ddbd19ee99d212f5b6`
+ya no agotó el timeout global. Pasó los cuatro fixtures de decisión terminal,
+los seis cortes de publicación (prefijo, flush y readback), el cierre terminal
+y los ensayos de aplicación/reversión del rootfs de prueba. Falló después en
+el caso de selector incorrecto de confirmación, esperando durante 240 s el
+texto `V12_OTA_ROOT_INIT_BLOCKED`.
+
+El artefacto `sosofs-test-install-v12-a2-none-logs` incluye
+`boot-v12-ota-guest-confirm-wrong-marker.log`. En ese arranque aparecen
+`V12_OTA_ROOT_QUARANTINED` y
+`V12_ROOT_INIT_BLOCKED: incoherent kernel/rootfs update`. El kernel emite
+el segundo marcador sin el prefijo `OTA_`; el arnés tenía una errata aislada
+en la espera de `xtask/src/test_install.rs` (caso de selector incorrecto).
+Los otros usos del marcador en el mismo arnés ya esperaban el texto correcto.
+No es un fallo de la cuarentena ni una autorización indebida de init: el log
+muestra el bloqueo de init, pero el test no reconocía su nombre real.
+
+- `ddb952b`: corregir la espera para usar exactamente
+  `V12_ROOT_INIT_BLOCKED`, manteniendo el timeout, la comprobación de disco
+  inmutable y las verificaciones de rechazo del selector.
+- Se relanza A1 por separado para repetir el fallo externo de repositorio
+  Microsoft (HTTP 403) observado en el intento anterior. El resultado de
+  ese reintento sobre el SHA anterior no sustituye la matriz del SHA final.
+
+**Siguiente validación obligatoria:** matriz completa sobre el nuevo SHA,
+incluidos A1 y A2. A2 debe continuar desde el caso del selector incorrecto,
+completar confirmación y reversión del rootfs/kernel A/B en ciclos de release
+independientes y verificar el arranque final con B confirmado y A restaurado.
+No reducir escenarios ni timeouts. No fusionar, habilitar OTA de producción
+ni desplegar en ROG.
