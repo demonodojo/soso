@@ -132,7 +132,20 @@ Cannot access memory; no inferir propietarios de esa captura.
 - 02a70c3: prueba host del formato y recuento de palabras y verificación
   de lectura de la página física completa al arrancar cada guest.
 
-Los cambios posteriores a e181869 requieren nueva validación en CI.
+Validación de ff297c8, CI 50789132336: al preparar la segunda tanda,
+11/12 jobs SMP y diagnostic-host han pasado, incluido TLS-only 4 (3/3)
+y combined 4 (5/5); solo combined 2 sigue ejecutándose. Los otros cinco
+workflows del mismo SHA han terminado con success. El guest TLS-only 4
+verifica la lectura física de las 207 palabras en las tres repeticiones.
+
+Segunda tanda de control: mismo código de kernel y userspace, mismas
+44 repeticiones (1/2/4/8 CPU, tres suites), SOSO_LOCK_DIAG=0. El CI de
+pull_request usará el modo normal; workflow_dispatch permitirá seleccionar
+0 o 1 para reproducir ambos modos. Cada repetición sin telemetría debe
+tener log de serie y no contener el ancla SOSO_LOCK_DIAG. No se desactivan
+los centinelas, la auditoría ni las comprobaciones del asignador.
+No fusionar por el éxito de una sola tanda; el origen exacto del bloqueo
+anterior sigue sin demostrarse.
 
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
