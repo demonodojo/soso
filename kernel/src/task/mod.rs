@@ -115,6 +115,9 @@ pub enum State {
     /// `flock` sin `LOCK_NB` esperando a que otro dueño suelte `ino`; `dueno`
     /// es el id de la tabla de descriptores (ver [`cerrojo`]).
     WaitingFlock { ino: u64, dueno: u64, exclusivo: bool },
+    /// No longer schedulable, but legacy file publication must finish
+    /// before wait can observe a zombie. A single scheduler claims it.
+    Finishing { code: u8, claimed: bool },
     Zombie(u8),
 }
 
@@ -597,7 +600,7 @@ pub fn kill_console(console: Console) {
         .map(|p| p.pid)
         .collect();
     for pid in pids {
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && p.state != State::Running) {
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && !matches!(p.state, State::Running | State::Finishing { .. })) {
             syscall::soltar_fds_aplazando(p);
         }
         deliver_death(&mut procs, pid, 255, true);
@@ -637,7 +640,7 @@ fn signal_one(procs: &mut Vec<Process>, pid: u64, sig: u8) -> bool {
     let Some(idx) = procs.iter().position(|p| p.pid == pid) else {
         return false;
     };
-    if matches!(procs[idx].state, State::Zombie(_)) {
+    if matches!(procs[idx].state, State::Zombie(_) | State::Finishing { .. }) {
         return false;
     }
     if sig == 0 {
@@ -730,7 +733,7 @@ fn parar(procs: &mut Vec<Process>, idx: usize, sig: u8) {
     let esp = procs[idx].space.as_ref().map(|s| s.id());
     let mut ya_parado = true;
     for p in procs.iter_mut() {
-        if mismo_espacio(p, esp) && !matches!(p.state, State::Zombie(_)) {
+        if mismo_espacio(p, esp) && !matches!(p.state, State::Zombie(_) | State::Finishing { .. }) {
             ya_parado &= p.senales.detenido;
             p.senales.detenido = true;
         }
@@ -751,7 +754,7 @@ fn continuar(procs: &mut Vec<Process>, idx: usize) {
     let esp = procs[idx].space.as_ref().map(|s| s.id());
     let mut estaba = false;
     for p in procs.iter_mut() {
-        if mismo_espacio(p, esp) {
+        if mismo_espacio(p, esp) && !matches!(p.state, State::Finishing { .. }) {
             estaba |= p.senales.detenido;
             p.senales.detenido = false;
         }
@@ -1014,6 +1017,11 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
     if orphan {
         procs[idx].parent = 0;
     }
+    if matches!(procs[idx].state, State::Finishing { .. }) {
+        // The original exit status and the claimed file close are immutable.
+        // SSH teardown may still orphan the pending task.
+        return;
+    }
     if procs[idx].state == State::Running {
         procs[idx].kill_pending = true;
         procs[idx].kill_code = code;
@@ -1023,6 +1031,54 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
         senal::marcar();
         return;
     }
+    if queue_file_death(&mut procs[idx], code) {
+        return;
+    }
+    finish_death_locked(procs, idx, code);
+}
+
+/// Publish a pending death without allocating a queue entry or performing I/O.
+/// Call with PROCS held, only after the task is no longer executing in user mode.
+fn queue_file_death(p: &mut Process, code: u8) -> bool {
+    if !syscall::has_death_files(p) { return false; }
+    p.kill_pending = true;
+    p.state = State::Finishing { code, claimed: false };
+    true
+}
+
+/// Scheduler context only, never under NET or in a hardware IRQ.
+/// Claim exactly one task; detach individual descriptors under PROCS and
+/// perform the close without it. Finalization shares the same PROCS guard
+/// as the last check, so a parent cannot reap an incomplete publication.
+fn drain_one_file_death() {
+    let (pid, code) = {
+        let mut procs = PROCS.lock();
+        let Some(p) = procs.iter_mut().find(|p|
+            matches!(p.state, State::Finishing { claimed: false, .. })) else { return; };
+        let State::Finishing { code, .. } = p.state else { unreachable!() };
+        p.state = State::Finishing { code, claimed: true };
+        (p.pid, code)
+    };
+    loop {
+        let fd = {
+            let mut procs = PROCS.lock();
+            let idx = procs.iter().position(|p| p.pid == pid)
+                .expect("claimed file death disappeared");
+            debug_assert_eq!(procs[idx].state, State::Finishing { code, claimed: true });
+            match syscall::take_death_file(&mut procs[idx]) {
+                Some(fd) => fd,
+                None => {
+                    finish_death_locked(&mut procs, idx, code);
+                    return;
+                }
+            }
+        };
+        syscall::close_death_file(pid, fd);
+    }
+}
+
+fn finish_death_locked(procs: &mut Vec<Process>, idx: usize, code: u8) {
+    let pid = procs[idx].pid;
     // Un proceso muerto no puede seguir teniendo descriptores abiertos: un
     // zombi con el extremo de escritura de una tubería impedía el EOF a quien
     // la leía (cargo esperando a un rustc que ya había salido) hasta que
@@ -1168,7 +1224,7 @@ pub fn kill_target(pid: i64, sig: u64) -> Result<u32, i64> {
     let mut denied = false;
     let mut targets = Vec::new();
     for target in &*procs {
-        if (cont != 0 && target.contenedor != cont) || matches!(target.state, State::Zombie(_)) {
+        if (cont != 0 && target.contenedor != cont) || matches!(target.state, State::Zombie(_) | State::Finishing { .. }) {
             continue;
         }
         if single != Some(target.pid) && group != Some(target.pgid) { continue; }
@@ -1214,7 +1270,7 @@ pub fn setpgid(pid: u64, pgid: u64) -> Result<(), i64> {
     let Some(p) = procs.iter_mut().find(|p| p.pid == target) else {
         return Err(-soso_abi::ESRCH);
     };
-    if matches!(p.state, State::Zombie(_)) {
+    if matches!(p.state, State::Zombie(_) | State::Finishing { .. }) {
         return Err(-soso_abi::ESRCH);
     }
     if mi_cont != 0 && p.contenedor != mi_cont {
@@ -3507,6 +3563,7 @@ extern "C" fn schedule_inner() -> ! {
         pty::drenar_cierres();
         crate::mm::reclaim::drain_retired();
         x86_64::instructions::interrupts::disable();
+        drain_one_file_death();
         let now = crate::arch::pit::uptime_ms();
         let mut procs = PROCS.lock();
 
@@ -4406,7 +4463,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
         p.pid != cur
             && !p.senales.detenido
             && match p.state {
-                State::Runnable => true,
+                State::Runnable | State::Finishing { claimed: false, .. } => true,
                 State::Sleeping(t) => ahora >= t,
                 State::LinuxSleeping { deadline_ns, .. } =>
                     ahora.saturating_mul(1_000_000) >= deadline_ns,
@@ -4462,6 +4519,14 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
             };
             let orphan = procs[idx].kill_orphan;
             let pid = procs[idx].pid;
+            // Keep the established thread teardown path. For process
+            // exits with legacy file I/O, leave the IRQ and PROCS before
+            // publishing data; the scheduler completes the death.
+            if !procs[idx].is_thread && queue_file_death(&mut procs[idx], code) {
+                if orphan { procs[idx].parent = 0; }
+                crate::arch::percpu::set_current_pid(0);
+                return 1;
+            }
             let parent = procs[idx].parent;
             let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
                 procs[idx].contenedor
