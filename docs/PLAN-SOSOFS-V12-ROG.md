@@ -3166,3 +3166,47 @@ se ocultarán ni se relajarán.
 **Pendiente:** ejecutar de nuevo host, shim/FAT, A1, A2, cortes de energía y
 resto de checks obligatorios en este SHA; corregir el primer fallo vigente.
 No activar OTA de producción, no desplegar en ROG y no fusionar.
+
+### A2 — corrección de slots de instalación y resultado CI #506999 (2026-12-21)
+
+El CI #506999 completó la puerta host y 9/12 casos QEMU, pero fallaron
+`test-install`, `test-install-v12-a1` y `test-install-v12-a2`. Los tres
+artefactos muestran el mismo fallo exacto en las dos comprobaciones de ESP:
+faltaban `SOSONXT.BIN` (slot contiguo de 64 MiB) y `SOSONXT.MET` (16 KiB).
+El instalador clonaba la ESP live y ésta sólo precreaba `SOSOKRN`; el kernel
+instalado podía reponer los huecos al arrancar, pero eso llega demasiado tarde:
+la garantía de instalación recuperable exige que estén presentes antes del
+primer arranque. Como el arnés aborta las fases v12 cuando falla la
+comprobación de ESP, esa ejecución no llegó a validar el ciclo A2 completo.
+
+Corrección aplicada en `xtask/src/package_live.rs`:
+- La ESP live ahora precrea `SOSONXT.BIN` de 64 MiB y `SOSONXT.MET` con
+  `kernel_pair::IMAGE_SIZE`, además de los slots retenidos `SOSOKRN.*`.
+- El tamaño del metadata slot usa el contrato de `soso-update-core`; una
+  prueba de xtask comprueba que coincide con el ABI y con el inventario U6.
+- La capacidad ESP sigue reservando tres slots de kernel (kernel live,
+  retenido y candidato) más 64 MiB de holgura; no se reduce ningún slot.
+
+También se eliminó una llamada espuria a `SYS_TXN_CONFIRM` en los arranques
+ordinarios de PID 1. Sólo el camino de lanzamiento explícito de candidato
+puede acreditar un trial A2; en un arranque normal, con el escritor OTA
+deshabilitado, la llamada devolvía `EROFS` y producía el mensaje falso
+«no pude confirmar la pareja». La confirmación del buzón legado permanece.
+
+El filtro del workflow ahora incluye `xtask/src/package_live.rs`,
+`kernel/src/drivers/updslot.rs` y `user/init/**`, para que cambios en estos
+puntos ejecuten la aceptación SosoFS.
+
+**SMP/TLS pendiente separado:** en #506999 falló sólo la combinación de cuatro
+CPU con scheduler+TLS; las otras cinco combinaciones pasaron. El artefacto
+muestra que, tras varias ejecuciones SSH, el guest deja de aceptar conexiones.
+Las muestras de CPU sitúan un core en `page_fault_handler`, otro esperando
+el mutex del rootfs y dos en `schedule_inner` esperando `PROCS`. Es evidencia
+de posible bloqueo entre gestión de fallos de página, VFS y scheduler, no una
+causa todavía demostrada. No se relajará ni se omitirá ese caso.
+
+**HEAD tras estas correcciones:** `8cb3d3f48e6c4a1cce6f39671a6a0b989a5dff5f`.
+**Siguiente paso:** ejecutar CI completo sobre el nuevo HEAD; comprobar que
+los tres casos de instalación pasan y que A2 llega al ensayo de confirmación
+PID 1 y rollback kernel+rootfs; después aislar y corregir el bloqueo SMP/TLS
+de cuatro CPU. No activar OTA de producción, no desplegar en ROG y no fusionar.
