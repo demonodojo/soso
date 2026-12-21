@@ -89,7 +89,7 @@ pub fn retener(ino: u64) {
 
 /// Longitud actual, o `None` si no está.
 pub fn largo(ino: u64) -> Option<usize> {
-    CACHE.lock().get(&ino).map(|e| e.data.len())
+    CACHE.lock().get(&ino).filter(|e| !e.closing).map(|e| e.data.len())
 }
 
 /// Copia hasta `dst.len()` bytes desde `pos`. Devuelve cuántos.
@@ -151,7 +151,7 @@ pub fn truncar(ino: u64, len: usize) -> Option<()> {
 pub fn pendiente(ino: u64) -> Option<(u64, String, Vec<u8>)> {
     let c = CACHE.lock();
     let e = c.get(&ino)?;
-    if !e.sucio {
+    if !e.sucio || e.closing {
         return None;
     }
     Some((e.dir, e.name.clone(), e.data.clone()))
@@ -219,11 +219,15 @@ pub fn iniciar_cierre(ino: u64) -> Option<UltimoCierre> {
         e.refs -= 1;
         return None;
     }
+    // A clean final close needs no disk publication or reopen exclusion.
+    // Drop its buffer after releasing the cache lock.
+    if !e.sucio {
+        let retired = c.remove(&ino);
+        drop(c);
+        drop(retired);
+        return None;
+    }
     e.closing = true;
-    let pendiente = if e.sucio {
-        Some((e.dir, core::mem::take(&mut e.name), core::mem::take(&mut e.data)))
-    } else {
-        None
-    };
+    let pendiente = Some((e.dir, core::mem::take(&mut e.name), core::mem::take(&mut e.data)));
     Some(UltimoCierre { ino, pendiente })
 }
