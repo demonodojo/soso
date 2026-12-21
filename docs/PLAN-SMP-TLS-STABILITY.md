@@ -213,6 +213,33 @@ Las rutas de FS bajo PROCS (mmap y muerte remota) siguen pendientes;
 la instrumentación no demuestra aún un ciclo de locks. Validar las
 modificaciones nuevas antes de atribuirles una mejora.
 
+## Terminación remota y CR3 del planificador
+- a8d4dc3: eliminar las activaciones CR3 de procesos bloqueados
+  durante sondeo TTY/pipe/socket. Esas rutas usan copias verificadas
+  del AddrSpace explícito a través del mapeo físico. No dejar un CR3
+  prestado al soltar PROCS y quedar ocioso.
+- 3b59537, c9558b6, e6c2882, 2e92dbf: estado interno Finishing para
+  muerte con ficheros legacy en una tabla exclusiva. Un planificador
+  reclama el proceso y retira descriptores de uno en uno bajo PROCS,
+  sin reservar una cola, publicando fuera de PROCS/NET y de la IRQ
+  del temporizador. Solo después se ejecuta la finalización previa y
+  se publica WAIT_EXIT. La ABI de ps lo representa como Sleeping.
+  Una muerte posterior no puede reclamarlo de nuevo; teardown SSH
+  puede dejarlo huérfano sin tocar sus descriptores. Un proceso
+  detenido sigue siendo elegible para finalizar.
+- 69344e0: ampliar regresión de muerte remota a dos ficheros sucios
+  por proceso y tres casos: bloqueado, activo y detenido. Comprobar
+  datos exactos de ambos inmediatamente después de wait.
+
+Alcance: se conserva la política histórica de cuota de salida y la
+finalización previa para tipos de FD no legacy, tablas compartidas,
+cierre de consola bajo NET y muerte de hilos en el timer. Falta
+validar que pipe/PTY, señales y wait mantienen sus invariantes; no
+dar por eliminadas todas las rutas de E/S bajo PROCS (mmap sigue ahí).
+No se modifica el protocolo VirtIO de abortar DMA; falta identificar
+la petición atascada mediante el nuevo diagnóstico antes de diseñar
+un reset seguro. Estos cambios no tienen aún resultados de CI.
+
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
 - [ ] Validar el arreglo del vigilante con el test de framebuffer en 1/2/4/8 CPU.
