@@ -1721,13 +1721,23 @@ impl LegacyFileFault {
 
     /// None means the snapshot changed: replan, never publish old bytes.
     /// No filesystem operation or reclaim pressure scan in this callback.
-    fn commit(&self, f: impl FnOnce(u64) -> bool) -> Option<bool> {
+    fn commit(&self, base: u64, bytes: u64, f: impl FnOnce(u64) -> bool) -> Option<bool> {
         with_current_memoria(|p, available| {
             if p.space.as_ref().is_none_or(|sp| sp.id() != self.space.id()) {
                 return None;
             }
-            self.space.with_mmap_revision(self.revision, || {
+            self.space.with_mmap_revision(self.revision, |book| {
                 if self.mapped_with_access() { return true; }
+                // The latest region wins at overlapping ELF boundaries.
+                // Do not install a bulk extent across a different region.
+                let Some(winner) = mmap::find_region(&book.regions, self.addr) else { return false; };
+                let Some(end) = base.checked_add(bytes) else { return false; };
+                if base % 4096 != 0 || bytes % 4096 != 0 || self.page_va() < base
+                    || self.page_va() >= end || (base..end).step_by(4096).any(|va|
+                        !mmap::find_region(&book.regions, va).is_some_and(|r| core::ptr::eq(r, winner)))
+                {
+                    return false;
+                }
                 f(available)
             })
         })
@@ -1756,7 +1766,7 @@ impl LegacyFileFault {
         if crate::fs::load_file_range(r.inode, off as usize, dst).is_err() {
             return Some(false);
         }
-        self.commit(|available| {
+        self.commit(va, HUGE, |available| {
             if available < 512 || self.space.map_page_2m(va, pending.frame(), mmap::region_prot(r)).is_none() {
                 return false;
             }
@@ -1788,7 +1798,7 @@ impl LegacyFileFault {
         if crate::fs::load_file_range_racimo(r.inode, base_off as usize, &mut buf).is_err() {
             return Some(false);
         }
-        self.commit(|available| {
+        self.commit(base_va, bytes as u64, |available| {
             if available < pages as u64 { return false; }
             let mut served = false;
             for i in 0..pages {
@@ -1834,9 +1844,9 @@ impl LegacyFileFault {
         if crate::vfs::read_file_range_mmap(r.inode, off as usize, bytes, &mut dst[..bytes]).is_err() {
             // If another thread changed the book while reading, replan
             // rather than report a failure for an obsolete file mapping.
-            return self.commit(|_| false);
+            return self.commit(va, 4096, |_| false);
         }
-        self.commit(|available| {
+        self.commit(va, 4096, |available| {
             if available == 0 || self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
                 return false;
             }
@@ -1883,6 +1893,10 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             return result;
         }
     }
+    // A real user instruction can refault after repeated concurrent
+    // invalidation. Do not kill it merely for an unrelated book edit.
+    // Synthetic syscall prefaults instead fail so the caller revalidates.
+    if error_bits & 4 != 0 { return true; }
     mmap_fault_fail(addr, error_bits & 2 != 0, "mmap changed repeatedly");
     false
 }
