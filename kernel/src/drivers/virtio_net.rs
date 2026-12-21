@@ -9,7 +9,8 @@ use crate::drivers::virtio_hal::HalImpl;
 use crate::klogln;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::{Mutex, Once};
+use spin::Once;
+use crate::arch::percpu::{TrackedMutex, LOCK_VIRTIO_NIC};
 use virtio_drivers::device::net::VirtIONet;
 use virtio_drivers::transport::DeviceType;
 use virtio_drivers::transport::pci::bus::{Cam, Command, DeviceFunction, MmioCam, PciRoot};
@@ -23,7 +24,7 @@ pub const BUF_LEN: usize = 2048;
 
 pub type Nic = VirtIONet<HalImpl, PciTransport, QUEUE_SIZE>;
 
-pub static NET: Once<Mutex<Nic>> = Once::new();
+pub static NET: Once<TrackedMutex<Nic>> = Once::new();
 
 /// Contador de interrupciones MSI-X recibidas (diagnóstico).
 pub static MSI_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -68,7 +69,7 @@ fn probe() -> Option<[u8; 6]> {
         let nic: Nic = VirtIONet::new(transport, BUF_LEN)
             .expect("fallo inicializando virtio-net");
         let mac = nic.mac_address();
-        NET.call_once(|| Mutex::new(nic));
+        NET.call_once(|| TrackedMutex::new(nic, LOCK_VIRTIO_NIC));
 
         // MSI-X después de crear el dispositivo (colas ya habilitadas).
         if let Err(e) = try_enable_msix(df) {
@@ -186,12 +187,9 @@ fn find_virtio_common_cfg(bus: u8, dev: u8, func: u8) -> Option<(u64, u32)> {
 /// es la de Linux: la IRQ dura sólo hace ack y `__napi_schedule`; la pila corre
 /// en softirq.
 fn net_irq_handler() {
-    let n = MSI_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
-    if n == 0 {
-        // `klogln!` sí es seguro desde IRQ: el serie toma su candado siempre
-        // bajo `without_interrupts`, así que nadie puede sostenerlo con IF=1.
-        klogln!("net: primera IRQ MSI-X recibida");
-    }
+    // A hard IRQ must not spin for another CPU's console. The atomic
+    // counter records even the first interrupt without acquiring a log lock.
+    MSI_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     if let Some(nic) = NET.get() {
         if let Some(mut nic) = nic.try_lock() {
             let _ = nic.ack_interrupt();
