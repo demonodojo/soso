@@ -152,7 +152,11 @@ pub const LOCK_CONSOLE: usize = 2;
 pub const LOCK_TALC: usize = 3;
 pub const LOCK_HEAP_NOTES: usize = 4;
 pub const LOCK_NET: usize = 5;
-const LOCK_COUNT: usize = 6;
+pub const LOCK_BLK0: usize = 6;
+pub const LOCK_BLK1: usize = 7;
+pub const LOCK_VIRTIO_NIC: usize = 8;
+pub const LOCK_DMA_FREE: usize = 9;
+const LOCK_COUNT: usize = 10;
 
 #[repr(C)]
 struct LockStats {
@@ -223,23 +227,68 @@ impl FaultRecord {
     }
 }
 
+// Device-level progress is separate from lock ownership. Only the owner
+// of the corresponding block device mutex writes this row.
+const IO_WORDS: usize = 6;
+const IO_DEVICES: usize = 2;
+#[repr(C)]
+struct IoRecord {
+    submitted: AtomicU64,
+    operation: AtomicU64,
+    sector: AtomicU64,
+    bytes: AtomicU64,
+    completed: AtomicU64,
+    errors: AtomicU64,
+}
+impl IoRecord {
+    const fn new() -> Self {
+        Self {
+            submitted: AtomicU64::new(0), operation: AtomicU64::new(0),
+            sector: AtomicU64::new(0), bytes: AtomicU64::new(0),
+            completed: AtomicU64::new(0), errors: AtomicU64::new(0),
+        }
+    }
+}
+
 #[repr(C, align(4096))]
 struct DiagnosticPage {
     locks: [LockStats; LOCK_COUNT],
     heap: [HeapProgress; DIAG_SLOTS],
     fault: [FaultRecord; DIAG_SLOTS],
+    io: [IoRecord; IO_DEVICES],
 }
 static LOCK_STATS: DiagnosticPage = DiagnosticPage {
     locks: [const { LockStats::new() }; LOCK_COUNT],
     heap: [const { HeapProgress::new() }; DIAG_SLOTS],
     fault: [const { FaultRecord::new() }; DIAG_SLOTS],
+    io: [const { IoRecord::new() }; IO_DEVICES],
 };
 const _: () = assert!(core::mem::size_of::<HeapProgress>() == HEAP_WORDS * 8);
 const _: () = assert!(core::mem::offset_of!(DiagnosticPage, heap) == LOCK_COUNT * LOCK_WORDS * 8);
 const _: () = assert!(core::mem::size_of::<FaultRecord>() == FAULT_WORDS * 8);
 const _: () = assert!(core::mem::offset_of!(DiagnosticPage, fault)
     == (LOCK_COUNT * LOCK_WORDS + DIAG_SLOTS * HEAP_WORDS) * 8);
+const _: () = assert!(core::mem::size_of::<IoRecord>() == IO_WORDS * 8);
+const _: () = assert!(core::mem::offset_of!(DiagnosticPage, io)
+    == (LOCK_COUNT * LOCK_WORDS + DIAG_SLOTS * (HEAP_WORDS + FAULT_WORDS)) * 8);
 const _: () = assert!(core::mem::size_of::<DiagnosticPage>() == 4096);
+
+pub(crate) fn io_begin(slot: u32, op: u64, sector: u64, bytes: usize) {
+    if !lock_diag_enabled() { return; }
+    let Some(r) = LOCK_STATS.io.get(slot as usize) else { return; };
+    r.sector.store(sector, Ordering::Relaxed);
+    r.bytes.store(bytes as u64, Ordering::Relaxed);
+    r.submitted.fetch_add(1, Ordering::Relaxed);
+    r.operation.store(op, Ordering::Release);
+}
+
+pub(crate) fn io_end(slot: u32, ok: bool) {
+    if !lock_diag_enabled() { return; }
+    let Some(r) = LOCK_STATS.io.get(slot as usize) else { return; };
+    if !ok { r.errors.fetch_add(1, Ordering::Relaxed); }
+    r.completed.fetch_add(1, Ordering::Relaxed);
+    r.operation.store(0, Ordering::Release);
+}
 
 pub(crate) fn record_kernel_fault(rip: u64, rsp: u64, addr: u64, error: u64) {
     if !lock_diag_enabled() { return; }
@@ -291,8 +340,8 @@ pub fn log_lock_diag_anchor() {
         let addr = (&raw const LOCK_STATS) as u64;
         if let Some(phys) = crate::mm::virt_to_phys(addr) {
             crate::println!(
-                "SOSO_LOCK_DIAG addr={addr:#x} phys={phys:#x} words={} slots={} locks={} heap_words={} fault_words={}",
-                LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT, HEAP_WORDS, FAULT_WORDS
+                "SOSO_LOCK_DIAG addr={addr:#x} phys={phys:#x} words={} slots={} locks={} heap_words={} fault_words={} io_words={} io_devices={}",
+                LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT, HEAP_WORDS, FAULT_WORDS, IO_WORDS, IO_DEVICES
             );
         }
     }
