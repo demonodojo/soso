@@ -42,6 +42,15 @@ fn main(args: &[String]) -> u8 {
     if cmd == "test" {
         return suite();
     }
+    if cmd == "cache-exit-write" {
+        let fd = sys::open("/tmp/init-cache-exit", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd < 0 || sys::write(fd as u64, b"exit-writeback") != 14 {
+            return 1;
+        }
+        // Deliberately leave the descriptor open. The parent must not see
+        // WAIT_EXIT until the kernel has finished publishing its contents.
+        return 0;
+    }
     if cmd == "tcp-backlog-server" {
         return tcp_backlog_server();
     }
@@ -1402,6 +1411,17 @@ fn suite() -> u8 {
         }
         check!(good, "cache close race: all 16 rounds persist exact bytes");
     }
+
+    let name = "/tmp/init-cache-exit";
+    let _ = sys::unlink(name);
+    let child = sys::spawn("/bin/init", "cache-exit-write");
+    check!(child > 0, "cache exit: child spawned");
+    check!(esperar(child, 0) == Some((abi::WAIT_EXIT, 0)), "cache exit: child finished");
+    let fd = sys::open(name, abi::O_RDONLY);
+    check!(fd >= 0, "cache exit: open immediately after wait");
+    let n = sys::read(fd as u64, &mut buf);
+    check!(n == 14 && &buf[..14] == b"exit-writeback", "cache exit: data published before WAIT_EXIT");
+    check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache exit: cleanup");
 
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
