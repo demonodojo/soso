@@ -30,6 +30,9 @@ struct Entrada {
     data: Vec<u8>,
     /// Cuántos descriptores lo tienen abierto. A cero, se vuelca y se quita.
     refs: usize,
+    // Last close owns this entry until publication finishes. No new open
+    // may attach to a snapshot while it is being written to disk.
+    closing: bool,
     /// Si hay cambios sin escribir al disco.
     sucio: bool,
     /// Dónde republicarlo: `create_file` necesita padre y nombre, no el inodo.
@@ -45,10 +48,11 @@ static CACHE: Mutex<BTreeMap<u64, Entrada>> = Mutex::new(BTreeMap::new());
 /// El contenido se pide por closure y no por valor para no leer el fichero
 /// cuando ya está en la caché — que es justo el caso que hace falta que sea
 /// barato, porque es el del segundo descriptor.
-pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) {
+pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) -> Result<(), i64> {
     let mut c = CACHE.lock();
     match c.get_mut(&ino) {
         Some(e) => {
+            if e.closing { return Err(-soso_abi::EAGAIN); }
             e.refs += 1;
             // Si la entrada nació sin ruta —por un clonado de descriptor, que
             // no la conoce— y ahora sí se sabe, se completa: sin ella el
@@ -64,6 +68,7 @@ pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) {
                 Entrada {
                     data: cargar(),
                     refs: 1,
+                    closing: false,
                     sucio: false,
                     dir,
                     name: String::from(name),
@@ -71,6 +76,15 @@ pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) {
             );
         }
     }
+    Ok(())
+}
+
+/// A dup always starts from a live descriptor and cannot be the final close.
+pub fn retener(ino: u64) {
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino).expect("cache reference missing on dup");
+    assert!(!e.closing && e.refs > 0);
+    e.refs += 1;
 }
 
 /// Longitud actual, o `None` si no está.
@@ -159,6 +173,7 @@ pub fn cerrar(ino: u64) -> bool {
     let Some(e) = c.get_mut(&ino) else {
         return false;
     };
+    if e.closing { return false; }
     e.refs = e.refs.saturating_sub(1);
     if e.refs == 0 {
         c.remove(&ino);
@@ -170,4 +185,45 @@ pub fn cerrar(ino: u64) -> bool {
 /// Cuántos descriptores quedan sobre ese inodo. Para diagnóstico.
 pub fn refs(ino: u64) -> usize {
     CACHE.lock().get(&ino).map(|e| e.refs).unwrap_or(0)
+}
+
+
+/// Exclusive responsibility for a final close. Keep the inode registered
+/// during the I/O, but never retain the CACHE lock during that I/O.
+/// Drop releases the final reference on success or on any error.
+pub struct UltimoCierre {
+    ino: u64,
+    pub pendiente: Option<(u64, String, Vec<u8>)>,
+}
+
+impl Drop for UltimoCierre {
+    fn drop(&mut self) {
+        let retired = {
+            let mut c = CACHE.lock();
+            debug_assert!(c.get(&self.ino).is_some_and(|e| e.closing && e.refs == 1));
+            c.remove(&self.ino)
+        };
+        drop(retired);
+    }
+}
+
+/// Decrement a non-final reference, or claim the final reference and its
+/// dirty data, in one critical section. Two simultaneous closes cannot
+/// both decide that the other one will write the file.
+pub fn iniciar_cierre(ino: u64) -> Option<UltimoCierre> {
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino)?;
+    debug_assert!(!e.closing && e.refs > 0);
+    if e.closing || e.refs == 0 { return None; }
+    if e.refs > 1 {
+        e.refs -= 1;
+        return None;
+    }
+    e.closing = true;
+    let pendiente = if e.sucio {
+        Some((e.dir, core::mem::take(&mut e.name), core::mem::take(&mut e.data)))
+    } else {
+        None
+    };
+    Some(UltimoCierre { ino, pendiente })
 }
