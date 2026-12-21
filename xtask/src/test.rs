@@ -3261,26 +3261,38 @@ fn ssh_tls_post_cuantico(key: &Path, ssh_port: u16) -> Result<(), String> {
         Ok((c, String::from_utf8_lossy(&out).into_owned()))
     };
     // Post-cuántico exigido contra un servidor que sólo habla ML-KEM.
-    let (c, t) = pide(format!("10.0.2.2:{p_pq} --pq"))?;
+    eprintln!("      [tls] stage=pq-required start");
+    let (c, t) = pide(format!("10.0.2.2:{p_pq} --pq"))
+        .map_err(|e| format!("tls stage=pq-required: {e}"))?;
     if c != 0 || !t.contains("X25519MLKEM768") || !t.contains("HTTP/1.0 200 ok") {
         return Err(format!("tls --pq contra servidor ML-KEM: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=pq-required ok");
     // Sin `--pq`, el mismo cliente se entiende con uno clásico, y lo dice.
-    let (c, t) = pide(format!("10.0.2.2:{p_cl}"))?;
+    eprintln!("      [tls] stage=classic start");
+    let (c, t) = pide(format!("10.0.2.2:{p_cl}"))
+        .map_err(|e| format!("tls stage=classic: {e}"))?;
     if c != 0 || !t.contains(" X25519 ") || !t.contains("HTTP/1.0 200 ok") {
         return Err(format!("tls contra servidor clásico: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=classic ok");
     // Con `--pq` el clásico se rechaza: nada de caer a X25519 sin avisar.
-    let (c, t) = pide(format!("10.0.2.2:{p_cl} --pq"))?;
+    eprintln!("      [tls] stage=reject-classic start");
+    let (c, t) = pide(format!("10.0.2.2:{p_cl} --pq"))
+        .map_err(|e| format!("tls stage=reject-classic: {e}"))?;
     if c != 1 || !t.contains("tls: 10.0.2.2") || t.contains("200 ok") {
         return Err(format!("tls --pq contra servidor clásico debía fallar: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=reject-classic ok");
     // Un certificado que no encadena con ninguna raíz: rechazado.
+    eprintln!("      [tls] stage=reject-untrusted start");
     let (c, t) = ssh_exec(key, ssh_port, "rm /etc/tls/raices.pem", b"", limite)
-        .and_then(|_| pide(format!("10.0.2.2:{p_pq}")))?;
+        .and_then(|_| pide(format!("10.0.2.2:{p_pq}")))
+        .map_err(|e| format!("tls stage=reject-untrusted: {e}"))?;
     if c != 1 || !t.contains("TLS") || t.contains("200 ok") {
         return Err(format!("sin la CA el certificado debía rechazarse: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=reject-untrusted ok");
     let _ = fs::remove_dir_all(&dir);
     // Contra Internet de verdad sólo si se pide: depende de la red del host.
     if std::env::var("SOSO_TLS_INTERNET").is_ok_and(|v| v == "1") {
