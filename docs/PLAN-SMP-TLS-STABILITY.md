@@ -24,12 +24,17 @@ no permite atribuir el bloqueo exclusivamente a ML-KEM.
 - 80b177d: contexto de excepción local a cada invocación, sin almacenamiento global ni GS.
 - c2450d81: identificar cada etapa TLS, sin cambiar aserciones ni plazos.
 
-Los tres últimos cambios aún no tienen CI verificado.
+- 338c1d4: propagar errores al conservar ejecutables y serializar la retirada de copias.
+- a7f9789: ampliar la matriz estricta a 1/2/4/8 CPU (44 repeticiones).
+- 29ddef0: emitir diagnósticos ordinarios de fallos mmap fuera de PROCS, conservando las decisiones de cuotas y mapeo.
+
+Los cambios posteriores a d01dabc aún requieren validación en CI.
 
 ## Pendiente
 - [ ] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones.
-- [ ] Revisar retención/liberación de inodos y publicación de reemplazos
-  ante errores de memoria o IO; mantener semántica y orden de locks.
+- [x] Revisar retención/liberación de inodos y propagar errores al conservar
+  ejecutables; validar la corrección en CI y revisar la semántica tras fallos
+  de publicación del backend.
 - [ ] Capturar propietarios y esperas de PROCS, FS y consola mediante
   instrumentación diagnóstica no bloqueante, sin imprimir con locks
   conflictivos; preservar evidencias antes de cambiar el scheduler.
@@ -41,6 +46,9 @@ Los tres últimos cambios aún no tienen CI verificado.
 - [ ] Revisar cierres de descriptores durante la muerte de procesos: la
   publicación de archivos puede ocurrir bajo PROCS. No aplazarla sin
   preservar la visibilidad de los datos al regresar wait y la política de cuotas.
-- [ ] Separar TLS convencional/PQ, añadir controles de 1 y 8 CPU y
-  repetir matrices para confirmar que no quedan bloqueos.
+- [x] Identificar etapas TLS clásica/PQ y añadir controles de 1 y 8 CPU.
+- [ ] Ejecutar matriz ampliada y confirmar resultados; si persiste el fallo,
+  aislar la etapa en un guest independiente.
+- [ ] Verificar diagnósticos fuera de PROCS y medir contención restante;
+  las operaciones de mapeo y cuota siguen serializadas.
 - [ ] Validar CI final del SHA exacto y no fusionar hasta estabilizar.
