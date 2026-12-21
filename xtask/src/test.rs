@@ -7976,6 +7976,25 @@ mod tests {
     use super::texto_generado_antes_de_resumen;
 
     #[test]
+    fn lock_diag_anchor_validates_relocated_layout() {
+        use super::lock_diag_anchor;
+        assert_eq!(
+            lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 words=21 slots=17\n"),
+            Some((0x10000008000, 21, 17))
+        );
+        for malformed in [
+            "SOSO_LOCK_DIAG addr=0x1 words=21 slots=17",
+            "SOSO_LOCK_DIAG addr=0x1000 words=20 slots=17",
+            "SOSO_LOCK_DIAG addr=0x1000 words=9999 slots=9995",
+            "SOSO_LOCK_DIAG addr=0xfffffffffffffff8 words=21 slots=17",
+            "SOSO_LOCK_DIAG addr=0x1000 words=21 slots=17 extra",
+            "boot without diagnostic marker",
+        ] {
+            assert_eq!(lock_diag_anchor(malformed), None, "{malformed}");
+        }
+    }
+
+    #[test]
     fn q4k_ignora_el_aviso_gsp_del_dispositivo_software() {
         let texto = "\
 alpha\n\
