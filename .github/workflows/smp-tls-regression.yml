@@ -59,8 +59,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/smp-107
+          failures=0
           for n in $(seq 1 "$SOSO_DIAG_REPEATS"); do
-            rm -f target/test-sys-serial.cpu.log target/test-sys-serial.cpu-serial.log
+            # Never attribute a previous guest's diagnostics to this run.
+            rm -f target/test-sys-serial.log target/test-sys-serial.cpu.log target/test-sys-serial.cpu-serial.log \
+              target/test-sys-serial.qemu-reset.log target/test-sys-serial.qemu-stderr.log
             echo "SMP ${SOSO_QEMU_SMP}, repetition $n"
             rc=0
             cargo xtask test -- --guest sys --only "$SOSO_DIAG_ONLY" 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
@@ -69,7 +72,9 @@ jobs:
             cp -f target/test-sys-serial.cpu-serial.log "target/smp-107/cpu-serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.qemu-reset.log "target/smp-107/qemu-reset-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.qemu-stderr.log "target/smp-107/qemu-stderr-$n.log" 2>/dev/null || true
+            printf 'repetition=%s exit=%s\n' "$n" "$rc" | tee -a target/smp-107/results.log
             if [ "$rc" -ne 0 ]; then
+              failures=$((failures+1))
               elf="${SOSO_KERNEL_ELF:-target/kernel/x86_64-soso/debug/kernel}"
               snapshot="target/smp-107/cpu-$n.log"
               if [ -f "$elf" ] && [ -f "$snapshot" ]; then
@@ -95,9 +100,10 @@ jobs:
                   fi
                 } 2>&1 | tee "target/smp-107/symbols-$n.log"
               fi
-              exit "$rc"
             fi
           done
+          echo "Failed repetitions: $failures/$SOSO_DIAG_REPEATS" | tee -a target/smp-107/results.log
+          test "$failures" -eq 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
