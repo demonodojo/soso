@@ -64,7 +64,7 @@ jobs:
       SOSO_QEMU_ACCEL: tcg
       SOSO_TEST_JOBS: "1"
       SOSO_TEST_STRICT_SMP: "1"
-      # Compare normal and instrumented guests at the same SHA.
+      # Validate accumulated VirtIO, remote teardown and mmap fixes in both modes.
       SOSO_LOCK_DIAG: ${{ matrix.diag }}
       SOSO_DIAG_ONLY: ${{ matrix.only }}
       SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
