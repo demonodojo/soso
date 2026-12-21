@@ -3599,8 +3599,9 @@ extern "C" fn schedule_inner() -> ! {
             if let State::WaitingTty { buf, len, .. } = procs[i].state
                 && procs[i].console.has_input()
             {
-                // La copia necesita su espacio activo.
-                procs[i].space.as_ref().unwrap().activate();
+                // The copy uses the explicit AddrSpace via its physical
+                // mapping, not the current CR3. Never borrow a task's CR3
+                // merely to poll a blocked descriptor.
                 // Y revalidar el rango, igual que en pipe y socket: se comprobó al
                 // entrar en la syscall, pero otro hilo pudo desmapearlo durante la
                 // espera y `tty_read_into` escribe con un puntero pelado.
@@ -3649,7 +3650,6 @@ extern "C" fn schedule_inner() -> ! {
                 deadline_ms,
             } = procs[i].state
             {
-                procs[i].space.as_ref().unwrap().activate();
                 // El plazo se mira antes que nada: vencido, se contesta EAGAIN
                 // igual que en el camino TCP. «Todavía no hay datos» y «el otro
                 // extremo cerró» siguen siendo cosas distintas (0 es EOF).
@@ -3756,7 +3756,6 @@ extern "C" fn schedule_inner() -> ! {
                 deadline_ms,
             } = procs[i].state
             {
-                procs[i].space.as_ref().unwrap().activate();
                 // A shared descriptor table can change while a thread sleeps.
                 // Do not return or close a replacement descriptor on wakeup.
                 if (connect || accept)
@@ -3987,8 +3986,8 @@ fn pipe_wake_write(
     }
 }
 
-/// Copia bytes de la consola al buffer de usuario (CR3 del proceso ya
-/// activo; el rango se validó en la syscall).
+/// Copia bytes de la consola al buffer de usuario mediante su AddrSpace,
+/// sin cambiar el CR3 del kernel.
 ///
 /// Ctrl-D (`0x04`) es VEOF, como en Unix: no es un byte de datos. Si esta
 /// lectura iba vacía, `read` devuelve 0 (EOF). Si ya había bytes, los entrega
