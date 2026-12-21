@@ -1,6 +1,6 @@
 # Soso Storage Pool — architecture, roadmap and tracking
 
-Status: proposed / implementation not started (2026-12-21).
+Status: experimental in-memory allocator started (2026-12-21); no persistent format or kernel integration.
 Scope: shared persistent storage for SosoFS, SosoMFS and a proposed SosoLogFS.
 This is a separate workstream from [SosoFS v12 A2](PLAN-SOSOFS-V12-ROG.md).
 The name and on-disk format version are provisional; do not imply that
@@ -222,6 +222,53 @@ not an implementation or a passing test.
 - Legacy GPT install and v11/v12 tests remain green; no production OTA,
   disk migration or ROG deployment is enabled by this workstream.
 
+## Initial code audit (2026-12-21)
+
+Baseline PR head: f99cec079054dc3aabcd25ba670dec450026be4f.
+Partial P0.1 findings, not a closed architecture gate:
+
+- `crates/block-dev/src/lib.rs`: 4 KiB blocks, mutable block device
+  methods, flush, cache invalidation and grouped reads. BlockError has
+  Io/OutOfRange only; there is no discard or ENOSPC variant. Keep the
+  existing trait unchanged until error and reclamation semantics are reviewed.
+- `crates/sosofs/src/{lib,fs,write}.rs`: CoW, dual superblocks, internal
+  free bitmap and allocation runs; mount checks logical geometry against
+  device size, grow is explicit. Audit all retained roots and bitmap
+  publication before issuing any discard.
+- `crates/sosomfs/src/{volume_set,layout,import}.rs`: SingleDev tracks
+  logical capacity, supports batched reads; model layout contains LBAs,
+  8 MiB segments, 4 KiB / 64 KiB / 2 MiB alignment classes. Import uses
+  next_free_lba and dual-superblock publication. No safe arbitrary
+  hole reuse is assumed; audit all catalogue references and readers.
+- `crates/soso-log-core/src/lib.rs`: existing native log ring, flow,
+  rotation, sectors and text logic, with /var/log currently on SosoFS.
+  Reuse these policies and test fixtures rather than duplicate logging.
+- Remaining audit: concrete NVMe/virtio and partition adapters, kernel
+  VFS and mount paths, install/resize, boot/OTA integration and cache/DMA
+  lifetime behavior. Review complete source and call sites before P0 closes.
+
+### Prototype A: volatile allocator
+
+`crates/soso-storage-pool` is a dependency-free no_std prototype.
+A BTreeMap of free physical runs and per-volume logical extent maps support
+first-fit aligned allocation, whole-extent release/coalescing, translation,
+logical bounds and accounting. The physical data range is supplied by the
+caller; the crate does not expose a block device or write data. Mutation
+requires exclusive access. Logical capacities may exceed physical space;
+there is no reservation policy yet, so it must not be used for root or OTA.
+This is a reversible experiment, not a chosen on-disk format.
+
+Tests authored: inter-volume reuse, alignment and coalescing, invalid
+operations leaving accounting intact, deterministic mixed-operation ownership
+and accounting checks. Run `cargo test --locked -p soso-storage-pool`,
+`cargo check --locked -p soso-storage-pool`, and
+`cargo fmt -p soso-storage-pool -- --check`. No local Rust toolchain is
+available in the authoring environment; these commands have not been run.
+No P0/P1 acceptance checkbox is marked complete.
+
+Next: finish P0.1 and P0.2; run the prototype tests; then specify durable
+metadata and reservations before any real I/O or persistence integration.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -238,7 +285,8 @@ and ledger updated together; unresolved decisions remain marked open.
 
 | Date | Block | State | Evidence / next action |
 | --- | --- | --- | --- |
-| 2026-12-21 | Planning | Draft | README and SosoMFS public module exports reviewed; roadmap created. No code, tests or format validation yet. Begin P0.1. |
+| 2026-12-21 | Planning | Draft | README and SosoMFS public module exports reviewed; roadmap created. | 
+| 2026-12-21 | P0.1 / P1 prototype | Partial, untested | Baseline f99cec0; allocator eebbe20b04d71b157fff4e5a649e6f2328790910, crate manifest 7844059b793b0ee9b40d510aca2250bb16363937; workspace/lock registration. Four tests authored, none executed. Continue remaining audit and run host tests. |
 
 Open decisions: physical pool format; mapping granularity; exact reserve and
 quota policy; legacy discard interface; minimum logical capacities;
