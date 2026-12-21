@@ -5988,7 +5988,8 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
     let cuota = cuota_syscall();
     with_fd(fd, |slot| {
         match slot {
-            Fd::WriteBuf { inode, .. } => {
+            Fd::WriteBuf { inode, protegida, .. } => {
+                sigue_pudiendo_publicar(*protegida)?;
                 // `fsync` publica aunque queden descriptores abiertos: el que
                 // lo pide quiere los bytes en disco ahora.
                 if let Some((dir, name, datos)) = super::fcache::pendiente(*inode) {
@@ -6008,8 +6009,10 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
                 name,
                 inode,
                 buf,
+                protegida,
                 ..
             } => {
+                sigue_pudiendo_publicar(*protegida)?;
                 flush_stream_write(&cuota, *dir, name, inode, buf)?;
             }
             _ => {}
