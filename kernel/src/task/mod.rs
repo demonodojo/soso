@@ -4449,6 +4449,10 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
                     .clone()
             };
         }
+        // This interrupt will not return to the outgoing user context.
+        // Leave its CR3 before making the task Runnable or releasing its
+        // address space in the kill path. PROCS still excludes other CPUs.
+        addrspace::activate_kernel();
         if procs[idx].kill_pending || matches!(procs[idx].state, State::Zombie(_)) {
             let code = if procs[idx].kill_pending {
                 procs[idx].kill_code
