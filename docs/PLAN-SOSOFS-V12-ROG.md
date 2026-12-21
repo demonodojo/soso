@@ -3295,10 +3295,10 @@ comparaba secuencialmente las regiones grandes.
 - `ota_image::sparse_extents` usa `SEEK_DATA/SEEK_HOLE` en Linux; si el
   filesystem no lo soporta, mantiene el recorrido completo como fallback.
 - `update_sparse_range` calcula una huella lógica de ventanas de 1 MiB que
-  contienen datos, incluyendo todos los bytes y ceros de cada ventana. Los
-  agujeros omitidos son ceros por definición; una escritura no nula en un
-  agujero incorpora la ventana y cambia la huella. La huella es independiente
-  de la fragmentación de extents.
+  contienen bytes no nulos, incluyendo todos los bytes y ceros de cada ventana.
+  Los agujeros y ventanas enteramente cero se omiten; una escritura no nula en
+  un agujero incorpora la ventana y cambia la huella. La huella es independiente
+  de la fragmentación de extents y de la asignación física de bloques cero.
 - `prepare_copy` copia los extents de datos y verifica las regiones ajenas a
   ESP con la misma huella lógica. No se cambia qué regiones se comparan.
 - Los ensayos conservan los cuatro fixtures de decisión, seis cortes de
@@ -3310,9 +3310,11 @@ comparaba secuencialmente las regiones grandes.
 
 Commits de desarrollo: `2b1178a` (huellas sparse y prueba de cambios en
 agujeros), `98fedac` (fallback de copia), `df877af` (inmutabilidad del
-fixture terminal), `fbdb63a` (guarda fuera de ESP/root) y `fd6b874`
-(marcadores de progreso). Todos llevan `[skip ci]`; la siguiente ejecución
-completa debe ser sobre un SHA final único.
+fixture terminal), `fbdb63a` (guarda fuera de ESP/root), `fd6b874` y
+`8a1a9d4` (marcadores de progreso), `7cec90d` (regresión de copia sparse),
+`8f6b260` (equivalencia de asignación cero) y `d435119` (lecturas
+posicionales cortas). Los commits de desarrollo llevan `[skip ci]`; el
+siguiente SHA de esta rama activa la matriz completa.
 
 **Validación pendiente:** ejecutar CI host y matriz QEMU completa. En A2 deben
 aparecer y pasar `terminal-reversal-pending`, `terminal-reverted`,
