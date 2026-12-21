@@ -149,6 +149,9 @@ const DIAG_SLOTS: usize = MAX_CPUS + 1; // final slot = GS not initialized
 pub const LOCK_PROCS: usize = 0;
 pub const LOCK_FS: usize = 1;
 pub const LOCK_CONSOLE: usize = 2;
+pub const LOCK_TALC: usize = 3;
+pub const LOCK_HEAP_NOTES: usize = 4;
+const LOCK_COUNT: usize = 5;
 
 #[repr(C)]
 struct LockStats {
@@ -176,18 +179,18 @@ impl LockStats {
     }
 }
 
-static LOCK_STATS: [LockStats; 3] = [const { LockStats::new() }; 3];
+static LOCK_STATS: [LockStats; LOCK_COUNT] = [const { LockStats::new() }; LOCK_COUNT];
 const LOCK_WORDS: usize = 4 + DIAG_SLOTS;
 const _: () = assert!(core::mem::size_of::<LockStats>() == LOCK_WORDS * 8);
 
 #[inline(always)]
-fn lock_diag_enabled() -> bool {
+pub(crate) fn lock_diag_enabled() -> bool {
     option_env!("SOSO_LOCK_DIAG") == Some("1")
 }
 
 // Read the base itself, not memory through GS: this is valid even in the
 // bootloader's initial context or before an AP has installed its PerCpu.
-fn diagnostic_cpu_slot() -> usize {
+pub(crate) fn diagnostic_cpu_slot() -> usize {
     let gs = unsafe { Msr::new(IA32_GS_BASE).read() } as usize;
     let base = (&raw const PERCPU) as usize;
     let stride = core::mem::size_of::<PerCpu>();
@@ -202,8 +205,8 @@ fn diagnostic_cpu_slot() -> usize {
 pub fn log_lock_diag_anchor() {
     if lock_diag_enabled() {
         crate::println!(
-            "SOSO_LOCK_DIAG addr={:#x} words={} slots={}",
-            LOCK_STATS.as_ptr() as usize, LOCK_WORDS, DIAG_SLOTS
+            "SOSO_LOCK_DIAG addr={:#x} words={} slots={} locks={}",
+            LOCK_STATS.as_ptr() as usize, LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT
         );
     }
 }
