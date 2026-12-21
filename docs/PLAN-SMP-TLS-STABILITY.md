@@ -147,6 +147,39 @@ los centinelas, la auditoría ni las comprobaciones del asignador.
 No fusionar por el éxito de una sola tanda; el origen exacto del bloqueo
 anterior sigue sin demostrarse.
 
+## Segunda tanda y revisión de transición SMP
+- CI instrumentado 50789132336: 11/12 jobs SMP correctos. Combined 2
+  falla 2/5: un bloqueo en init y otro en TLS clásico. Primera captura:
+  CPU 1 posee PROCS y espera FS; CPU 0 posee FS; TALC, HEAP_NOTES y
+  CONSOLE libres. Los contadores permanecen constantes. No se demuestra
+  que Talc sea la causa raíz.
+- CI normal 50800138124 sobre 9f5eb16: 9/12 jobs correctos. Scheduler
+  4 falla 1/3 y combined 4 falla 1/5 tras setpgid de dos hijos; TLS 8
+  falla 2/3 en reject-classic. Aparecen page_fault_handler, PROCS,
+  NET/tcp_close y Talc/dealloc. Los demás cinco workflows pasan en
+  ambas tandas.
+- c502ef2, e6ddc91, a09e856: seguimiento del lock NET real y primera
+  falta de página de kernel por CPU (RIP, RSP, CR2, error y marcador de
+  registro completo). La página física de diagnóstico contiene 330
+  words con MAX_CPUS=16, y el host verifica que todos sean legibles.
+- 9202d17: preservar el marco original antes de panic y no desreferenciar
+  RIP/RSP ni recorrer heap/DMA desde el handler fatal. El panic sigue
+  siendo fatal; no se intenta recuperar una falta de kernel.
+- 015b0d9: eliminar force_unlock y flush síncrono desde muerte/panic de
+  usuario; el log se conserva y persiste por las rutas normales. No
+  liberar por la fuerza locks que otra CPU pueda estar usando.
+- 015b0d9, 77bf52b, fd8e49b, 7585801: retirarse al CR3 de kernel antes
+  de publicar bloqueo/desalojo; actualizar estado y current_pid bajo
+  PROCS en block_current, wait nativo/Linux, futex y timer. Atender
+  kill_pending antes de dormir. No modificar la autorización de señales.
+- e6ab0be: ocho rondas de señales a dos hijos del mismo grupo, con
+  esperas de 0/1/5/20 ms y waitpid exacto por PID y código.
+
+Validar ambas variantes con la misma matriz estricta. Aún se necesita
+revisar la publicación síncrona de archivos en muerte remota bajo PROCS,
+y comprobar si los fallos de página originales se resuelven. La causa
+raíz no está demostrada. No fusionar hasta tener resultados del SHA.
+
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
 - [ ] Validar el arreglo del vigilante con el test de framebuffer en 1/2/4/8 CPU.
