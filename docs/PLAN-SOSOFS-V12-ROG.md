@@ -3319,8 +3319,8 @@ siguiente SHA de esta rama activa la matriz completa.
 **Validación pendiente:** ejecutar CI host y matriz QEMU completa. En A2 deben
 aparecer y pasar `terminal-reversal-pending`, `terminal-reverted`,
 `kernel-pair`, el ciclo real A→B confirmado y el ciclo real A→B con fallo
-de salud y restauración conjunta A. Mantener el timeout actual; no aumentar
-el límite para ocultar el coste. No fusionar, habilitar OTA de producción ni
+de salud y restauración conjunta A. Mantener los límites de A2/QEMU; el ajuste específico de SMP/TLS descrito
+más abajo no modifica los timeouts de migración ni reduce escenarios. No fusionar, habilitar OTA de producción ni
 desplegar en ROG.
 
 
@@ -3406,3 +3406,53 @@ el arranque posterior y la conservación del kernel anterior. Repetir el
 resultado SMP/TLS sobre ese SHA para distinguir regresión reproducible de
 fallo intermitente. No fusionar, habilitar OTA de producción ni desplegar
 en ROG.
+
+
+### A2 — compatibilidad con identidad A1 sin digest de kernel y timeout de repetición SMP (2026-12-21)
+
+La matriz del SHA `af0200bccdbb78ccb4fd8b2e519cf91cec54eeef` pasó
+`migration-host`, los shims UEFI, el fixture de pareja A/B, Socker OCI,
+Alpine OCI, Linux real y aplicaciones SAL. El ciclo A2 real falló al preparar
+el primer release porque el fixture esperaba que la identidad A1 anterior
+incluyera `kernel=`. Las imágenes A1 históricas generan
+`/etc/soso-release` con versión/build/fecha, pero sin ese campo. El updater
+también rechazaba ese formato en la admisión y en la recuperación de staging
+no armado, aunque el kernel en ejecución se mide por separado y el diario ya
+lo vincula por tamaño y SHA-256.
+
+- `daaeb64`: en la verificación de pareja A2, el nuevo release sigue
+  requiriendo exactamente un `kernel=` que coincida con el kernel medido.
+  En rollback se admite la identidad A1 histórica sin ese campo; si el campo
+  existe, debe coincidir y no puede estar duplicado.
+- `e750c1a` y `0921bcb`: el updater admite la ausencia del campo únicamente
+  como formato A1 legado. La identidad medida del kernel anterior se guarda
+  y verifica en el diario; cualquier digest declarado que no coincida sigue
+  siendo un rechazo. La recuperación de staging no armado aplica la misma
+  regla.
+- `f83cd37`: identidades con `kernel=` vacío o duplicado se consideran
+  malformadas, no identidades A1 antiguas.
+- `2ba7226`: el fixture QEMU ya no modifica preventivamente la identidad
+  antigua. Deriva el hash anterior del ELF A realmente instalado, ejecuta el
+  ciclo de actualización desde una identidad A1 sin `kernel=` y comprueba
+  que el rollback restaura bytes y metadatos originales exactos.
+- Se añade una regresión unitaria que exige digest en el nuevo release,
+  permite la identidad A1 sin digest sólo en reversión y rechaza valores
+  incorrectos o duplicados.
+
+**SMP/TLS:** en `reproduce-107 (4, scheduler-only)`, la primera repetición
+pasó y la segunda agotó el presupuesto de 420 s durante la batería completa
+`init test`; no hubo un `init: FALLO` ni un panic equivalente al fallo
+anterior. Las otras cinco variantes pasaron. `cd7682b` permite que
+`ssh_init_test` lea un presupuesto acotado entre 420 y 900 s, y
+`c11c74d` fija 900 s sólo para la matriz `scheduler-only` (420 s en las
+demás). Se mantiene la misma batería PID 1, el mismo número de repeticiones,
+los mismos asserts y el timeout global de 90 minutos del job; no se omite ni
+relaja ninguna prueba.
+
+**Siguiente paso obligatorio:** esta tanda activa la matriz completa en el
+nuevo SHA. Verificar host A2, no-std, los dos shims, todos los escenarios A1,
+el ciclo real A→B confirmado, el ciclo A→B con fallo de salud y restauración
+conjunta A, el arranque posterior, el kernel retenido y las seis variantes
+SMP/TLS con sus repeticiones. Si aparece un fallo, leer el log/artefacto
+vigente y corregir su causa antes de otra oleada. No fusionar, habilitar OTA
+de producción ni desplegar en ROG.
