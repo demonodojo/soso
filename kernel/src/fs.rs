@@ -316,7 +316,7 @@ impl BlockDevice for ModelsDev {
 pub type Fs = Sosofs<CachedBlockDevice<RootDev>>;
 pub type ModelsFs = Sosomfs<sosomfs::SingleDev<ModelsDev>>;
 
-pub static FS: Once<Mutex<Fs>> = Once::new();
+pub static FS: Once<crate::arch::percpu::TrackedMutex<Fs>> = Once::new();
 pub static MODELS: Once<Mutex<ModelsFs>> = Once::new();
 
 // No legacy VFS or importer receives this volume. Descriptor routing for
@@ -566,7 +566,7 @@ fn mount_live() {
                 fs.generation(),
                 fs.block_count()
             );
-            FS.call_once(|| Mutex::new(fs));
+            FS.call_once(|| crate::arch::percpu::TrackedMutex::new(fs, crate::arch::percpu::LOCK_FS));
         }
         Err(e) => println!("fs: live sosofs falló ({e:?})"),
     }
@@ -677,7 +677,7 @@ pub fn init() {
                 fs.generation(),
                 fs.block_count()
             );
-            FS.call_once(|| Mutex::new(fs));
+            FS.call_once(|| crate::arch::percpu::TrackedMutex::new(fs, crate::arch::percpu::LOCK_FS));
         }
         Err(e) => println!("fs: sin sosofs en disco 0 ({e:?})"),
     }
