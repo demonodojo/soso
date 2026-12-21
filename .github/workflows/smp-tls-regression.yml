@@ -9,6 +9,8 @@ on:
       - 'kernel/src/drivers/serial.rs'
       - 'kernel/src/drivers/fb.rs'
       - 'kernel/src/drivers/txnlock.rs'
+      - 'kernel/src/drivers/virtio*.rs'
+      - 'kernel/src/drivers/dma.rs'
       - 'kernel/src/arch/percpu.rs'
       - 'kernel/src/task/addrspace.rs'
       - 'kernel/src/task/mmap.rs'
