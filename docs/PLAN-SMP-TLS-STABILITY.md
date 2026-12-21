@@ -16,6 +16,14 @@ Los registros apuntan de nuevo a PROCS, page_fault_handler y drop_fd_con.
 El test engloba conexión PQ, clásica y dos rechazos; el nombre del test
 no permite atribuir el bloqueo exclusivamente a ML-KEM.
 
+CI 50757294590 sobre 3aba7fb: TLS-only pasa 3/3 en 1, 2, 4 y 8 CPU.
+Scheduler-only 8 pasa 2/3: en la tercera repetición, init termina por SIGKILL
+justo después de la suite de señales, antes del primer resultado de framebuffer.
+El guest sigue respondiendo y probe de hilos pasa sus 22 comprobaciones.
+Hay una carrera en el armado del vigilante: el plazo se publicaba antes
+que la marca temporal, sin serialización con poll_fb_watchdog (bajo PROCS).
+La corrección se debe validar, no se ha demostrado aún que explique el fallo.
+
 ## Cambios
 - aa719ee: serializar lectura de inodos retenidos con reemplazo bajo FS.
 - 119a854: tres procesos independientes deben sobrevivir al reemplazo del
@@ -28,10 +36,15 @@ no permite atribuir el bloqueo exclusivamente a ML-KEM.
 - a7f9789: ampliar la matriz estricta a 1/2/4/8 CPU (44 repeticiones).
 - 29ddef0: emitir diagnósticos ordinarios de fallos mmap fuera de PROCS, conservando las decisiones de cuotas y mapeo.
 
-Los cambios posteriores a d01dabc aún requieren validación en CI.
+- 3aba7fb: ejecutar matriz ampliada y evitar que el diagnóstico interrumpa las repeticiones.
+- 5bac72f: serializar renovación/desarmado de keepalive con poll_fb_watchdog.
+- 82aecb7 y 0c4f244: comprobar PID y terminación del hijo, y 64 ciclos de armado, renovación y desarmado del vigilante.
+
+Los cambios posteriores a 3aba7fb requieren nueva validación en CI.
 
 ## Pendiente
-- [ ] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones.
+- [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
+- [ ] Validar el arreglo del vigilante con el test de framebuffer en 1/2/4/8 CPU.
 - [x] Revisar retención/liberación de inodos y propagar errores al conservar
   ejecutables; validar la corrección en CI y revisar la semántica tras fallos
   de publicación del backend.
