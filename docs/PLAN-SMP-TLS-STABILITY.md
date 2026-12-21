@@ -62,7 +62,27 @@ fallan al compilar init por usar la función local salida fuera de su ámbito
 - 19862f9: corregir el E0425 del nuevo test framebuffer.
 - 065b143: test host para validar límites y formato del ancla diagnóstica.
 
-Los cambios posteriores a 3f174655 requieren nueva validación en CI.
+CI 50763161458 sobre e181869: diagnostic-host pasa. En check 50763161444
+pasan qemu-sys y qemu-socker-smp 2/4; Linux real userland 50763161454 pasa.
+La matriz instrumentada y el resto de jobs aún no han terminado.
+
+- bf3fe58, 857cae5, c67d680: decidir el último cierre bajo CACHE y conservar
+  una entrada reservada mientras se publica; el guard libera la entrada
+  incluso si falla la I/O. Un open concurrente durante publicación sucia
+  recibe EAGAIN; los cierres limpios no reservan la entrada. Un WriteBuf
+  cuyo cierre es rechazado libera su referencia.
+- 6a88b5b: 16 rondas con dos hilos cerrando escritor y lector de un mismo
+  inodo; reabrir y comprobar los bytes exactos tras ambos joins.
+- a928c32: revalidar exclusión de actualizaciones en fsync de escritor
+  cacheado y streaming.
+- be4acb2, 18ac117: separar descriptores de archivos legacy en exit_current
+  si la tabla es exclusiva y la tarea sigue Running. Publicar sin PROCS
+  antes de avisar WAIT_EXIT; mantener los otros cierres, tablas compartidas
+  y muerte remota en la ruta previa y la política histórica de cuota.
+- 15f98a1: hijo sale dejando archivo abierto; el padre comprueba datos
+  inmediatamente después de wait.
+
+Los cambios posteriores a e181869 requieren nueva validación en CI.
 
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
@@ -81,11 +101,18 @@ Los cambios posteriores a 3f174655 requieren nueva validación en CI.
 - [ ] Compilar y validar el cambio en QEMU, incluyendo excepciones simultáneas.
 - [x] Revisar contexto y sincronización de cierres diferidos; eliminar la
   espera de PROCS bajo EXCL y evitar drenadores concurrentes.
-- [ ] Validar cierre TCP/PTY, exec/dup2, wait y publicación con cuota; falta
-  reducir I/O síncrona bajo PROCS sin romper la visibilidad al volver wait.
-- [ ] Revisar el writeback de caché compartida y la referencia de WriteBuf
-  cuando la publicación se rechaza; no cambiar su semántica sin cubrir el
-  último lector y la exclusión de actualizaciones.
+- [x] Reducir I/O bajo PROCS en exit_current de tarea Running con tabla
+  exclusiva (archivos legacy); prueba de visibilidad tras wait añadida.
+- [x] Hacer atómica la elección del último cierre de caché y liberar la
+  referencia de WriteBuf rechazada; añadir regresión de cierres concurrentes.
+- [ ] Validar cierre TCP/PTY, exec/dup2, wait y publicación con cuota, incluida
+  la nueva regresión. Revisar muerte remota y cierre en timer por separado.
+- [ ] Revisar efectos de open concurrente con EAGAIN y lecturas iniciales
+  obtenidas antes de adquirir CACHE; probar reapertura tras writeback.
+- [ ] Completar revisión de autorización de writeback del último lector
+  y de identidad de escritores mezclados; revisar conversión a streaming
+  y gestión de referencias ante fallo de admisión de FD. No cambiar cuotas
+  ni relajar la exclusión.
 - [x] Identificar etapas TLS clásica/PQ y añadir controles de 1 y 8 CPU.
 - [ ] Ejecutar matriz ampliada y confirmar resultados; si persiste el fallo,
   aislar la etapa en un guest independiente.
