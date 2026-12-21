@@ -3051,6 +3051,7 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
 fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     features:&[&str],label:&str,fail_health:bool)->Result<(),String> {
     use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair,TxnState};
+    println!("A2 QEMU {label}: preparing independent disk and kernel generations A/B.");
     let work=dir.join(format!("a2-e2e-{label}"));
     std::fs::create_dir_all(&work).map_err(|e|e.to_string())?;
     let image=work.join("nvme-v12-ota-native-layout.img");
@@ -3103,7 +3104,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     if code!=0 || !preflight.contains("Hay una versión nueva.") {
         return Err(format!("A2 local release preflight failed ({code}): {preflight}"));
     }
-    println!("A2 QEMU real soso-update preflight accepted release {} before any rootfs/ESP mutation",
+    println!("A2 QEMU {label}: real soso-update preflight accepted release {} before any rootfs/ESP mutation",
         release.version_new);
     let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
         "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
@@ -3151,6 +3152,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     }
 
     a2_verify_disk_guard(&image,&disk_guard)?;
+    println!("A2 QEMU {label}: update armed; rebooting into generation B to apply rootfs.");
 
     let serial_b=work.join("boot-a2-generation-b-root-apply.log");
     let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_b,
@@ -3164,6 +3166,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     a2_verify_disk_guard(&image,&disk_guard)?;
     verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
         kernel_pair::Phase::Booted,Decision::Probando)?;
+    println!("A2 QEMU {label}: rootfs B applied with kernel B; starting health/trial boot.");
 
     let serial_trial=work.join("boot-a2-generation-b-trial.log");
     let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_trial,
@@ -3201,7 +3204,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
             kernel_pair::Phase::Restored,Decision::Revertido)?;
         a2_verify_root(&image,&release,false,TxnState::Revertido)?;
         a2_verify_disk_guard(&image,&disk_guard)?;
-        println!("A2 QEMU real updater, failed PID-1 health gate, rootfs/kernel rollback and restored A boot OK");
+        println!("A2 QEMU {label}: failed PID-1 health gate, rootfs/kernel rollback and restored A boot OK");
     } else {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
         drop(guest);
@@ -3218,7 +3221,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
             kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         a2_verify_disk_guard(&image,&disk_guard)?;
-        println!("A2 QEMU real updater, rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
+        println!("A2 QEMU {label}: rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
     }
     Ok(())
 }
